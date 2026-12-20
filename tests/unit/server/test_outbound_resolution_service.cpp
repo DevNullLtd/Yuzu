@@ -1,0 +1,452 @@
+/**
+ * test_outbound_resolution_service.cpp -- PR 1.9 (outbound REST engine): the operator resolution
+ * service (outbound_resolution_service.hpp) over a fake backend and a fake audit sink. No
+ * Postgres. The store's own guards are tested in test_outbound_request_store_resolution.cpp.
+ */
+#include "outbound_resolution_service.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <yuzu/metrics.hpp>
+
+#include <chrono>
+#include <functional>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace yuzu::server::outbound;
+using Err = ResolutionError;
+using S = RequestState;
+
+namespace {
+
+constexpr const char* kId = "11111111-2222-3333-4444-555555555555";
+
+/// A one-request backend that behaves as the store's guarded statements do, and records the order
+/// of its calls together with the audit rows (`events`).
+struct FakeBackend final : ResolutionBackend {
+    bool is_open = true;
+    RequestHead head;
+    std::optional<RequestError> head_error;
+    std::optional<RequestError> change_error;
+    /// Called once right after the first `head_of`: lets a test move the request on between the
+    /// service's read and its change.
+    std::function<void(FakeBackend&)> after_first_read;
+    bool first_read_done = false;
+    std::vector<std::string>* events = nullptr;
+    int changes = 0;
+    std::int32_t last_attempt = -1;
+    std::string last_ref;
+    std::chrono::seconds last_ttl{0};
+
+    FakeBackend() {
+        head.state = S::NeedsResolution;
+        head.attempt_no = 2;
+        head.generation = 1;
+        head.outcome_reason = std::string{reason::kClaimLostAfterIntent};
+    }
+    void log(const std::string& what) const {
+        if (events)
+            events->push_back(what);
+    }
+    bool open() const override { return is_open; }
+    Result<RequestHead> head_of(std::string_view) const override {
+        if (head_error)
+            return std::unexpected(*head_error);
+        auto answer = head;
+        auto* self = const_cast<FakeBackend*>(this);
+        if (!first_read_done) {
+            self->first_read_done = true;
+            if (after_first_read)
+                after_first_read(*self);
+        }
+        return answer;
+    }
+    Result<TransitionOutcome> finish(const char* what, bool allowed, S to,
+                                     std::string_view why, bool bump) {
+        log(std::string{"change:"} + what);
+        if (change_error)
+            return std::unexpected(*change_error);
+        ++changes;
+        if (!allowed)
+            return TransitionOutcome{};
+        head.state = to;
+        head.outcome_reason = std::string{why};
+        if (bump)
+            ++head.generation;
+        return TransitionOutcome{true, head.state, head.generation};
+    }
+    Result<TransitionOutcome> cancel(std::string_view) override {
+        return finish("cancel", head.state == S::Pending || head.state == S::RetryWait,
+                      S::Cancelled, reason::kOperatorCancelled, false);
+    }
+    Result<TransitionOutcome> resolve_delivered(std::string_view, std::int32_t attempt,
+                                                std::string_view ref) override {
+        last_attempt = attempt;
+        last_ref = std::string{ref};
+        return finish("delivered", head.state == S::NeedsResolution && head.attempt_no == attempt,
+                      S::Delivered, reason::kOperatorDelivered, false);
+    }
+    Result<TransitionOutcome> resolve_send_again(std::string_view, std::int32_t attempt,
+                                                 std::chrono::seconds ttl) override {
+        last_attempt = attempt;
+        last_ttl = ttl;
+        return finish("send_again",
+                      head.state == S::NeedsResolution && head.attempt_no == attempt, S::Pending,
+                      reason::kOperatorResend, true);
+    }
+    Result<TransitionOutcome> resolve_abandon(std::string_view, std::int32_t attempt) override {
+        last_attempt = attempt;
+        return finish("abandon", head.state == S::NeedsResolution && head.attempt_no == attempt,
+                      S::Abandoned, reason::kOperatorAbandoned, false);
+    }
+};
+
+struct Harness {
+    FakeBackend backend;
+    std::vector<std::string> events;
+    std::vector<SubmitAuditRow> rows;
+    bool audit_down = false;
+    bool fail_from_second = false; ///< the first row is stored, the later ones are not
+    bool audit_throws = false;
+    yuzu::MetricsRegistry metrics;
+    ResolutionService service;
+    Actor actor;
+
+    Harness()
+        : service(backend, [this](const SubmitAuditRow& row) {
+              events.push_back("audit:" + row.result);
+              if (audit_throws)
+                  throw std::runtime_error("sink down");
+              if (audit_down || (fail_from_second && !rows.empty()))
+                  return false;
+              rows.push_back(row);
+              return true;
+          }) {
+        backend.events = &events;
+        service.set_metrics(&metrics);
+        actor.principal = "operator-1";
+        actor.correlation_id = "corr-1";
+    }
+
+    ResolveCommand command(ResolveAction action) const {
+        ResolveCommand c;
+        c.id = kId;
+        c.action = action;
+        c.expected_attempt_no = 2;
+        c.confirm_duplicate_risk = action == ResolveAction::SendAgain;
+        return c;
+    }
+    std::string counter(const char* action, const char* result) {
+        return std::to_string(static_cast<long long>(
+            metrics
+                .counter(std::string{kOperatorActionsMetric},
+                         {{"action", action}, {"result", result}})
+                .value()));
+    }
+};
+
+Err error_of(const ResolutionService::Result<ResolutionResult>& r) {
+    return r ? Err::kCount : r.error().error;
+}
+
+} // namespace
+
+TEST_CASE("resolution service: the attempted audit row comes before the change, the outcome row "
+          "after",
+          "[outbound_resolution]") {
+    Harness h;
+    const auto r = h.service.resolve(h.actor, h.command(ResolveAction::Abandon));
+    REQUIRE(r.has_value());
+    CHECK(h.events == std::vector<std::string>{"audit:attempted", "change:abandon",
+                                               "audit:success"});
+    CHECK(r->state == S::Abandoned);
+    CHECK_FALSE(r->repeat);
+    CHECK(r->audit_persisted);
+    REQUIRE(h.rows.size() == 2);
+    CHECK(h.rows[0].action == kResolveAuditAction);
+    CHECK(h.rows[0].result == "attempted");
+    CHECK(h.rows[1].result == "success");
+    CHECK(h.rows[1].target_id == kId);
+    CHECK(h.counter("abandon", "applied") == "1");
+}
+
+TEST_CASE("resolution service: cancel writes its own audit action", "[outbound_resolution]") {
+    Harness h;
+    h.backend.head.state = S::RetryWait;
+    const auto r = h.service.cancel(h.actor, kId, std::nullopt);
+    REQUIRE(r.has_value());
+    CHECK(r->state == S::Cancelled);
+    REQUIRE(h.rows.size() == 2);
+    CHECK(h.rows[0].action == kCancelAuditAction);
+    CHECK(h.events.front() == "audit:attempted");
+    CHECK(h.counter("cancel", "applied") == "1");
+}
+
+TEST_CASE("resolution service: an audit store that is down changes nothing",
+          "[outbound_resolution]") {
+    Harness h;
+    h.audit_down = true;
+    const auto r = h.service.resolve(h.actor, h.command(ResolveAction::SendAgain));
+    CHECK(error_of(r) == Err::Unavailable);
+    CHECK(h.backend.changes == 0);
+    CHECK(h.backend.head.state == S::NeedsResolution);
+    CHECK(retry_after_seconds(Err::Unavailable) == kStoreUnavailableRetrySeconds);
+    CHECK(h.counter("send_again", "failed") == "1");
+
+    Harness t;
+    t.audit_throws = true;
+    CHECK(error_of(t.service.cancel(t.actor, kId, std::nullopt)) == Err::Unavailable);
+    CHECK(t.backend.changes == 0);
+}
+
+TEST_CASE("resolution service: an outcome row that cannot be stored is counted and the change "
+          "stands",
+          "[outbound_resolution]") {
+    Harness h;
+    h.fail_from_second = true;
+    const auto r = h.service.resolve(h.actor, h.command(ResolveAction::Delivered));
+    REQUIRE(r.has_value());
+    CHECK(r->state == S::Delivered);
+    CHECK_FALSE(r->audit_persisted);
+    CHECK(h.backend.changes == 1);
+    CHECK(h.metrics
+              .counter(std::string{kResolutionAuditFailuresMetric},
+                       {{"action", std::string{kResolveAuditAction}}})
+              .value() == 1.0);
+    CHECK(h.counter("delivered", "applied") == "1");
+}
+
+TEST_CASE("resolution service: a repeat of an applied action is a success that changes and "
+          "audits nothing",
+          "[outbound_resolution]") {
+    Harness h;
+    REQUIRE(h.service.resolve(h.actor, h.command(ResolveAction::Delivered)).has_value());
+    const auto rows_before = h.rows.size();
+    const auto changes_before = h.backend.changes;
+    const auto again = h.service.resolve(h.actor, h.command(ResolveAction::Delivered));
+    REQUIRE(again.has_value());
+    CHECK(again->repeat);
+    CHECK(again->state == S::Delivered);
+    CHECK(h.rows.size() == rows_before);
+    CHECK(h.backend.changes == changes_before);
+    CHECK(h.counter("delivered", "repeat") == "1");
+
+    Harness c;
+    c.backend.head.state = S::Pending;
+    REQUIRE(c.service.cancel(c.actor, kId, std::nullopt).has_value());
+    const auto cancel_again = c.service.cancel(c.actor, kId, std::nullopt);
+    REQUIRE(cancel_again.has_value());
+    CHECK(cancel_again->repeat);
+    CHECK(c.backend.changes == 1);
+
+    Harness s;
+    const auto first = s.service.resolve(s.actor, s.command(ResolveAction::SendAgain));
+    REQUIRE(first.has_value());
+    CHECK(first->generation == 2);
+    const auto second = s.service.resolve(s.actor, s.command(ResolveAction::SendAgain));
+    REQUIRE(second.has_value());
+    CHECK(second->repeat);
+    CHECK(second->generation == 2);
+    CHECK(s.backend.changes == 1);
+}
+
+TEST_CASE("resolution service: another action on a finished request is wrong_state, with the "
+          "state",
+          "[outbound_resolution]") {
+    Harness h;
+    REQUIRE(h.service.resolve(h.actor, h.command(ResolveAction::Abandon)).has_value());
+    const auto r = h.service.resolve(h.actor, h.command(ResolveAction::Delivered));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().error == Err::WrongState);
+    REQUIRE(r.error().current_state.has_value());
+    CHECK(*r.error().current_state == S::Abandoned);
+    CHECK(h.counter("delivered", "refused") == "1");
+    CHECK(h.rows.back().result == "denied");
+}
+
+TEST_CASE("resolution service: a stale attempt number is attempt_mismatch and changes nothing",
+          "[outbound_resolution]") {
+    Harness h;
+    h.backend.head.attempt_no = 3;
+    for (const auto action : {ResolveAction::Delivered, ResolveAction::SendAgain,
+                              ResolveAction::Abandon}) {
+        const auto r = h.service.resolve(h.actor, h.command(action));
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().error == Err::AttemptMismatch);
+        REQUIRE(r.error().current_state.has_value());
+        CHECK(*r.error().current_state == S::NeedsResolution);
+    }
+    CHECK(h.backend.head.state == S::NeedsResolution);
+    CHECK(h.backend.head.generation == 1);
+}
+
+TEST_CASE("resolution service: cancel of a request that is being sent is in_flight",
+          "[outbound_resolution]") {
+    Harness h;
+    h.backend.head.state = S::Sending;
+    const auto r = h.service.cancel(h.actor, kId, std::nullopt);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().error == Err::InFlight);
+    CHECK(retry_after_seconds(Err::InFlight) == 0);
+    CHECK(h.backend.head.state == S::Sending);
+
+    // The sender claimed it between the service's read and its change.
+    Harness race;
+    race.backend.head.state = S::Pending;
+    race.backend.after_first_read = [](FakeBackend& b) { b.head.state = S::Sending; };
+    const auto lost = race.service.cancel(race.actor, kId, std::nullopt);
+    REQUIRE_FALSE(lost.has_value());
+    CHECK(lost.error().error == Err::InFlight);
+
+    for (const auto state : {S::Delivered, S::Dead, S::Expired, S::Abandoned, S::NeedsResolution}) {
+        Harness other;
+        other.backend.head.state = state;
+        CHECK(error_of(other.service.cancel(other.actor, kId, std::nullopt)) == Err::WrongState);
+    }
+}
+
+TEST_CASE("resolution service: send_again needs the duplicate risk confirmed",
+          "[outbound_resolution]") {
+    Harness h;
+    auto command = h.command(ResolveAction::SendAgain);
+    command.confirm_duplicate_risk = false;
+    CHECK(error_of(h.service.resolve(h.actor, command)) == Err::DuplicateRiskUnconfirmed);
+    CHECK(h.events.empty());
+    CHECK(h.backend.changes == 0);
+    CHECK(h.backend.head.state == S::NeedsResolution);
+
+    command.confirm_duplicate_risk = true;
+    const auto r = h.service.resolve(h.actor, command);
+    REQUIRE(r.has_value());
+    CHECK(r->state == S::Pending);
+    CHECK(r->generation == 2);
+    // The lifetime is the default one: the submitted ttl is not kept.
+    CHECK(h.backend.last_ttl == kDefaultTtl);
+}
+
+TEST_CASE("resolution service: input the service refuses is bad_request before anything is read "
+          "or written",
+          "[outbound_resolution]") {
+    Harness h;
+    auto bad_id = h.command(ResolveAction::Abandon);
+    bad_id.id = "not-an-id";
+    CHECK(error_of(h.service.resolve(h.actor, bad_id)) == Err::BadRequest);
+
+    auto negative = h.command(ResolveAction::Abandon);
+    negative.expected_attempt_no = -1;
+    CHECK(error_of(h.service.resolve(h.actor, negative)) == Err::BadRequest);
+
+    auto ref_on_abandon = h.command(ResolveAction::Abandon);
+    ref_on_abandon.external_ref = "INC0012345";
+    CHECK(error_of(h.service.resolve(h.actor, ref_on_abandon)) == Err::BadRequest);
+
+    for (const std::string& ref : {std::string{}, std::string(kMaxExternalRefBytes + 1, 'a'),
+                                   std::string{"a\0b", 3}, std::string{"a\nb"},
+                                   std::string{"\xC3\x28"}}) {
+        auto command = h.command(ResolveAction::Delivered);
+        command.external_ref = ref;
+        CHECK(error_of(h.service.resolve(h.actor, command)) == Err::BadRequest);
+    }
+    for (const std::string& note : {std::string(kMaxNoteBytes + 1, 'n'), std::string{"a\0b", 3},
+                                    std::string{"line\nbreak"}}) {
+        auto command = h.command(ResolveAction::Abandon);
+        command.note = note;
+        CHECK(error_of(h.service.resolve(h.actor, command)) == Err::BadRequest);
+        CHECK(error_of(h.service.cancel(h.actor, kId, note)) == Err::BadRequest);
+    }
+    CHECK(error_of(h.service.cancel(h.actor, "x", std::nullopt)) == Err::BadRequest);
+
+    Actor nobody = h.actor;
+    nobody.principal.clear();
+    CHECK(error_of(h.service.resolve(nobody, h.command(ResolveAction::Abandon))) ==
+          Err::BadRequest);
+
+    CHECK(h.events.empty());
+    CHECK(h.backend.changes == 0);
+
+    CHECK(valid_note(std::string(kMaxNoteBytes, 'n')));
+    CHECK(valid_external_ref(std::string(kMaxExternalRefBytes, 'r')));
+    CHECK_FALSE(valid_external_ref(""));
+}
+
+TEST_CASE("resolution service: unknown id and store faults map to not_found and unavailable",
+          "[outbound_resolution]") {
+    Harness missing;
+    missing.backend.head_error = RequestError::NotFound;
+    CHECK(error_of(missing.service.cancel(missing.actor, kId, std::nullopt)) == Err::NotFound);
+    CHECK(missing.events.empty());
+
+    for (const auto fault : {RequestError::DbError, RequestError::Unavailable, RequestError::Busy}) {
+        Harness read_fault;
+        read_fault.backend.head_error = fault;
+        CHECK(error_of(read_fault.service.resolve(read_fault.actor,
+                                                  read_fault.command(ResolveAction::Abandon))) ==
+              Err::Unavailable);
+        CHECK(read_fault.events.empty());
+
+        Harness write_fault;
+        write_fault.backend.change_error = fault;
+        CHECK(error_of(write_fault.service.resolve(write_fault.actor,
+                                                   write_fault.command(ResolveAction::Abandon))) ==
+              Err::Unavailable);
+        CHECK(write_fault.backend.head.state == S::NeedsResolution);
+    }
+
+    Harness closed;
+    closed.backend.is_open = false;
+    CHECK(error_of(closed.service.cancel(closed.actor, kId, std::nullopt)) == Err::Unavailable);
+    CHECK(closed.events.empty());
+}
+
+TEST_CASE("resolution service: a reference and a note never reach a log-visible place other than "
+          "the note's audit row",
+          "[outbound_resolution]") {
+    Harness h;
+    auto command = h.command(ResolveAction::Delivered);
+    command.external_ref = "INC0012345";
+    command.note = "checked with the vendor";
+    REQUIRE(h.service.resolve(h.actor, command).has_value());
+    CHECK(h.backend.last_ref == "INC0012345");
+    REQUIRE(h.rows.size() == 2);
+    for (const auto& row : h.rows) {
+        CHECK(row.detail.find("INC0012345") == std::string::npos);
+        CHECK(row.detail.find("ref_set=true ref_len=10") != std::string::npos);
+        CHECK(row.detail.find("note=") != std::string::npos);
+        CHECK(row.principal == "operator-1");
+        CHECK(row.target_id == kId);
+    }
+    const auto rendered = h.metrics.serialize();
+    CHECK(rendered.find("INC0012345") == std::string::npos);
+    CHECK(rendered.find("checked with the vendor") == std::string::npos);
+}
+
+TEST_CASE("resolution service: the audit detail names the surface, token and approval of the call",
+          "[outbound_resolution]") {
+    Harness h;
+    h.actor.surface = SubmitSurface::Mcp;
+    h.actor.token_id = "tok-1";
+    h.actor.approval_id = "appr-9";
+    REQUIRE(h.service.resolve(h.actor, h.command(ResolveAction::Abandon)).has_value());
+    REQUIRE_FALSE(h.rows.empty());
+    CHECK(h.rows[0].detail.find("surface=mcp") != std::string::npos);
+    CHECK(h.rows[0].detail.find("token=tok-1") != std::string::npos);
+    CHECK(h.rows[0].detail.find("approval=appr-9") != std::string::npos);
+    CHECK(h.rows[0].detail.find("action=abandon") != std::string::npos);
+    CHECK(h.rows[0].detail.find("from=needs_resolution") != std::string::npos);
+}
+
+TEST_CASE("resolution service: action and error names are fixed", "[outbound_resolution]") {
+    CHECK(resolve_action_from_name("delivered") == ResolveAction::Delivered);
+    CHECK(resolve_action_from_name("send_again") == ResolveAction::SendAgain);
+    CHECK(resolve_action_from_name("abandon") == ResolveAction::Abandon);
+    CHECK_FALSE(resolve_action_from_name("replay").has_value());
+    CHECK_FALSE(resolve_action_from_name("").has_value());
+    for (std::size_t i = 0; i < static_cast<std::size_t>(Err::kCount); ++i) {
+        const auto error = static_cast<Err>(i);
+        CHECK(resolution_error_name(error) != "unknown");
+        CHECK_FALSE(resolution_error_message(error).empty());
+        CHECK(retry_after_seconds(error) == (error == Err::Unavailable ? 5U : 0U));
+    }
+}

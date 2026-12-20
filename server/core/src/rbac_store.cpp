@@ -692,8 +692,8 @@ void RbacStore::seed_defaults() {
         // floor, so an RBAC-off install stays admin-only.
         "OutboundConnection",
         // Outbound requests (PR 1.8): submit (Execute) and read (Read) of the requests the sender
-        // delivers. Write is for the cancel and resolve routes of a later release; nothing
-        // consumes it yet. The Administrator loop below grants every operation and NO other role
+        // delivers. Write is consumed by the cancel and resolve routes (PR 1.9) and their
+        // MCP twins. The Administrator loop below grants every operation and NO other role
         // is seeded; a custom role may be granted it. `Read` is in the topology floor, so an
         // RBAC-off install stays admin-only.
         "OutboundRequest"

@@ -11608,6 +11608,15 @@ McpServer::HandlerFn McpServer::build_handler(
                     // only, never a value or the key), which binds the payload digest, the caller
                     // key and the lifetime; the mint and the recall both reach this line, so both
                     // compute the same string.
+                    // cancel_outbound_request and resolve_outbound_request (PR 1.9): RBAC before
+                    // any ticket is minted, the same order, so a token without
+                    // OutboundRequest:Write creates no approval row for an approver to see. The
+                    // handler repeats the check after the ticket is consumed.
+                    if (tool_name == "cancel_outbound_request" ||
+                        tool_name == "resolve_outbound_request") {
+                        if (!perm_fn(req, res, "OutboundRequest", "Write"))
+                            return;
+                    }
                     if (tool_name == "submit_outbound_request") {
                         namespace ob = yuzu::server::outbound;
                         if (!perm_fn(req, res, "OutboundRequest", "Execute"))
@@ -12427,9 +12436,19 @@ McpServer::HandlerFn McpServer::build_handler(
 
                     // What a minted ticket tells the caller. submit_outbound_request names its
                     // approvers (a second administrator with MFA, holding OutboundRequest:Execute).
+                    // cancel_outbound_request and resolve_outbound_request (PR 1.9) name theirs too:
+                    // the approval covers this one action on this request, with these arguments.
                     const std::string mint_remediation =
                         tool_name == "submit_outbound_request"
                             ? std::string{yuzu::server::outbound::kApproverRemediation}
+                        : (tool_name == "cancel_outbound_request" ||
+                           tool_name == "resolve_outbound_request")
+                            ? std::string{
+                                  "a second administrator must approve this approval_id (see "
+                                  "status_url), with MFA; the person who made the call cannot "
+                                  "approve it. Then call again with the SAME arguments plus "
+                                  "approval_id. The approval covers this one action on this "
+                                  "request; a call without approval_id mints a new approval"}
                             : std::string{
                                   "an admin must approve this approval_id (see status_url), then "
                                   "re-call this tool with the approval_id argument to execute"};

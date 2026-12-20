@@ -14,7 +14,19 @@
 // consumed. The handler repeats the tier, permission and principal checks, takes the lifetime
 // that remains of the ticket's, and queues the request through the enqueue service.
 //
-// Every read and the submit come through ToolDeps closures; this file holds no store.
+// Operator actions (PR 1.9): cancel_outbound_request and resolve_outbound_request, twins of POST
+// /api/v1/outbound/requests/{id}/cancel and .../resolve (outbound_resolution_routes.cpp). Both are
+// OutboundRequest:Write, so the supervised tier needs an approval ticket for each (the generic gate
+// in mcp_server.cpp; the ticket's subject is the canonical arguments) and the operator and
+// readonly tiers are refused by tier_allows(). The handlers repeat the tier, permission and
+// principal checks, read the arguments with the REST routes' own body parsers
+// (parse_cancel_body, parse_resolve_body), and call ResolutionService through ToolDeps closures. The
+// service writes the audit rows and makes the one store change; a handler writes no SQL and no
+// audit row of an action. A `note` and an `external_ref` reach the service only; the generic
+// mcp.<tool> row names the request, the action and a repeat flag, never either of them.
+//
+// Every read, the submit and the two operator actions come through ToolDeps closures; this file
+// holds no store.
 
 #include "mcp_tool_registry.hpp"
 
@@ -37,6 +49,7 @@
 #include "mcp_tool_helpers.hpp" // answer, answer_unwired, dump_replace
 #include "outbound_connection_admin.hpp" // connection_projection, refusal_of
 #include "outbound_request_routes.hpp"    // request_item_view, request_view
+#include "outbound_resolution_routes.hpp" // parse_cancel_body, parse_resolve_body, resolution_refusal_of
 #include "outbound_submit_common.hpp"     // is_federated_principal, submit_refusal_of
 #include "outbound_submit_ticket.hpp"     // parse_submit_arguments, OutboundRequestPorts
 
@@ -457,6 +470,208 @@ void handle_get_outbound_request(const ToolCallContext& ctx) {
             kGetRequestOutputSchema, "id=" + found->id);
 }
 
+// ----------------------------------------------------------------------------------------------
+// Operator actions on requests (PR 1.9)
+// ----------------------------------------------------------------------------------------------
+
+constexpr const char* kCancelInputSchema =
+    R"j({"type":"object","properties":{"id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[0-9A-Za-z-]{1,64}$","description":"The request id, from list_outbound_requests or get_outbound_request"},"note":{"type":"string","minLength":1,"maxLength":256,"description":"Optional free text for the audit record, at most 256 bytes of text without control characters. It is recorded in the audit trail only and is never shown by a read, a log or a metric; put no secret in it"},"approval_id":{"type":"string","minLength":1,"maxLength":128,"description":"Approval ticket id from a prior approval_required response; supply it after a second administrator has approved, with exactly the same other arguments"}},"required":["id"],"additionalProperties":false})j";
+constexpr const char* kResolveInputSchema =
+    R"j({"type":"object","properties":{"id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[0-9A-Za-z-]{1,64}$","description":"The request id of a request in state needs_resolution, from list_outbound_requests (state filter) or get_outbound_request"},"action":{"type":"string","enum":["delivered","send_again","abandon"],"description":"delivered: you checked the vendor and the effect is there. send_again: you checked and it is not there; the vendor may still apply the first send, so this can duplicate it (needs confirm_duplicate_risk true). abandon: stop; nothing more is sent"},"expected_attempt_no":{"type":"integer","minimum":1,"maximum":2147483647,"description":"Required for every action: the attempt_no that get_outbound_request showed. A different current value refuses the call (attempt_mismatch), so a stale view cannot resolve a request that moved on"},"external_ref":{"type":"string","minLength":1,"maxLength":256,"description":"Only with action delivered, optional: the vendor's reference to its record, 1 to 256 bytes of text without control characters. It is stored on the request and shown by get_outbound_request as untrusted text; it is not written to the audit trail"},"confirm_duplicate_risk":{"type":"boolean","description":"Only with action send_again, and it must be true there: you accept that the vendor may apply the request twice"},"note":{"type":"string","minLength":1,"maxLength":256,"description":"Optional free text for the audit record, at most 256 bytes of text without control characters. It is recorded in the audit trail only and is never shown by a read, a log or a metric; put no secret in it"},"approval_id":{"type":"string","minLength":1,"maxLength":128,"description":"Approval ticket id from a prior approval_required response; supply it after a second administrator has approved, with exactly the same other arguments"}},"required":["id","action","expected_attempt_no"],"additionalProperties":false})j";
+
+/// The answer of both tools: the state the request is in now.
+constexpr const char* kResolutionOutputSchema =
+    R"j({"type":"object","properties":{"request_id":{"type":"string"},"state":{"type":"string","enum":["pending","sending","retry_wait","needs_resolution","delivered","dead","cancelled","expired","abandoned"],"description":"The state the request is in now: cancelled, delivered, pending (send_again) or abandoned"},"generation":{"type":"integer","description":"Raised by one when send_again queues the request again"},"repeat":{"type":"boolean","description":"True when the same action had been applied before: nothing was changed and no new audit row was written"},"audit_persisted":{"type":"boolean","description":"Present (false) only when an audit row for this call failed to persist; the change itself was made"}},"required":["request_id","state","generation","repeat"],"additionalProperties":false})j";
+
+/// A refused operator action, answered. A caller fault (a bad argument, an unknown request, a
+/// request in another state or at another attempt, an unconfirmed duplicate risk) is invalid params
+/// with no hint: the caller must read the request and decide again. Only a store or audit fault
+/// carries the fixed wait, because nothing was changed and the same call can be repeated.
+void refuse_resolution(const ToolCallContext& ctx, const outbound::ResolutionFailure& failure) {
+    const auto refusal = outbound::resolution_refusal_of(failure.error);
+    const std::string reason{refusal.reason};
+    const std::string with_state = outbound::state_remediation(failure);
+    const std::string_view remediation =
+        with_state.empty() ? refusal.remediation : std::string_view{with_state};
+    if (refusal.caller_fault) {
+        const bool audit_ok = ctx.audit("denied", "reason=" + reason);
+        answer(ctx, ctx.a4_error(kInvalidParams, refusal.message, remediation, -1, {},
+                                 audit_ok)); // retry-hint-exempt: caller fault, retrying changes nothing
+        return;
+    }
+    const bool audit_ok = ctx.audit("failure", "reason=" + reason);
+    answer(ctx, ctx.a4_error(kInternalError, refusal.message, remediation,
+                             outbound::retry_after_ms_of(refusal.retry_after_seconds), {},
+                             audit_ok));
+}
+
+/// The success row, then the answer. The generic row names the request, the action and whether the
+/// action was a repeat; never a note or a reference.
+void succeed_resolution(const ToolCallContext& ctx, const outbound::ResolutionResult& result,
+                        std::string_view action) {
+    nlohmann::json body{{"request_id", result.request_id},
+                        {"state", std::string{outbound::state_name(result.state)}},
+                        {"generation", result.generation},
+                        {"repeat", result.repeat}};
+    if (!result.audit_persisted)
+        body["audit_persisted"] = false;
+    succeed(ctx, std::move(body), kResolutionOutputSchema,
+            "request_id=" + result.request_id + " action=" + std::string{action} +
+                " state=" + std::string{outbound::state_name(result.state)} +
+                " repeat=" + (result.repeat ? "true" : "false"));
+}
+
+/// A request id argument: 1 to 64 characters of letters, digits and '-'.
+bool request_id_shaped(const std::string& id) {
+    return !id.empty() && id.size() <= 64 && std::all_of(id.begin(), id.end(), [](unsigned char c) {
+               return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+                      (c >= 'a' && c <= 'z') || c == '-';
+           });
+}
+
+/// The arguments of an operator action split into what the tool handles itself and what the REST
+/// routes' own body parsers read.
+struct ActionArguments {
+    std::string id;
+    std::optional<std::string> approval_id;
+    std::string body; ///< the remaining arguments as the JSON body of the REST twin
+};
+
+/// `id` (required, shaped) and `approval_id` (optional, 1 to 128 bytes) are taken out; every other
+/// argument is left for the REST twin's parser, which refuses an unknown key or a wrong type.
+/// `empty_when_bare` makes the body empty when nothing is left (a cancel without a note).
+std::optional<ActionArguments> split_action_arguments(const nlohmann::json& args,
+                                                      bool empty_when_bare) {
+    ActionArguments out;
+    nlohmann::json rest = args;
+    const auto id = rest.find("id");
+    if (id == rest.end() || !id->is_string())
+        return std::nullopt;
+    out.id = id->get<std::string>();
+    if (!request_id_shaped(out.id))
+        return std::nullopt;
+    rest.erase("id");
+    if (const auto approval = rest.find("approval_id"); approval != rest.end()) {
+        if (!approval->is_string())
+            return std::nullopt;
+        auto text = approval->get<std::string>();
+        if (text.empty() || text.size() > 128)
+            return std::nullopt;
+        out.approval_id = std::move(text);
+        rest.erase("approval_id");
+    }
+    out.body = (empty_when_bare && rest.empty()) ? std::string{} : rest.dump();
+    return out;
+}
+
+/// Who acts: the session behind the call, through the MCP surface.
+outbound::Actor actor_of(const ToolCallContext& ctx, const auth::Session& session,
+                         std::optional<std::string> approval_id) {
+    outbound::Actor actor;
+    actor.principal = session.username;
+    actor.correlation_id = ctx.res.get_header_value("X-Correlation-Id");
+    actor.surface = outbound::SubmitSurface::Mcp;
+    if (!session.api_token_id.empty() && session.api_token_id.size() <= outbound::kMaxTokenIdBytes)
+        actor.token_id = session.api_token_id;
+    actor.approval_id = std::move(approval_id);
+    return actor;
+}
+
+/// An engine principal does not act on requests, as on the REST routes.
+void refuse_engine(const ToolCallContext& ctx) {
+    const bool audit_ok = ctx.audit("denied", "reason=engine_principal");
+    answer(ctx, ctx.a4_error(kPermissionDenied, "engine principals cannot act on outbound requests",
+                             "use an administrator account", -1, {},
+                             audit_ok)); // retry-hint-exempt: the principal's kind never changes
+}
+
+void handle_cancel_outbound_request(const ToolCallContext& ctx) {
+    const ToolDeps* deps = ctx.deps;
+    if (deps == nullptr || !deps->outbound_cancel_fn || !deps->session_fn) {
+        answer_unwired(ctx, "service unavailable", "dependency unwired; failing closed", {},
+                       "cancel_outbound_request: ToolDeps or its closure unwired - misconfigured "
+                       "call site; failing closed");
+        return;
+    }
+    // The approval gate in mcp_server.cpp has already admitted this call and consumed its ticket;
+    // the checks below are the handler's own.
+    if (!admitted(ctx, kRequestSecurable, "Write"))
+        return;
+    const auto session = deps->session_fn(ctx.req);
+    if (!session) {
+        refuse_session(ctx);
+        return;
+    }
+    if (session->is_engine()) {
+        refuse_engine(ctx);
+        return;
+    }
+    const auto split = split_action_arguments(ctx.args, /*empty_when_bare=*/true);
+    if (!split) {
+        refuse_arguments(ctx, "id must be a request id; approval_id, when given, a string of 1 to "
+                              "128 characters");
+        return;
+    }
+    const auto note = outbound::parse_cancel_body(split->body);
+    if (!note) {
+        refuse_arguments(ctx, note.error().message);
+        return;
+    }
+    const auto done = deps->outbound_cancel_fn(actor_of(ctx, *session, split->approval_id),
+                                               split->id, *note);
+    if (!done) {
+        refuse_resolution(ctx, done.error());
+        return;
+    }
+    succeed_resolution(ctx, *done, "cancel");
+}
+
+void handle_resolve_outbound_request(const ToolCallContext& ctx) {
+    const ToolDeps* deps = ctx.deps;
+    if (deps == nullptr || !deps->outbound_resolve_fn || !deps->session_fn) {
+        answer_unwired(ctx, "service unavailable", "dependency unwired; failing closed", {},
+                       "resolve_outbound_request: ToolDeps or its closure unwired - misconfigured "
+                       "call site; failing closed");
+        return;
+    }
+    if (!admitted(ctx, kRequestSecurable, "Write"))
+        return;
+    const auto session = deps->session_fn(ctx.req);
+    if (!session) {
+        refuse_session(ctx);
+        return;
+    }
+    if (session->is_engine()) {
+        refuse_engine(ctx);
+        return;
+    }
+    const auto split = split_action_arguments(ctx.args, /*empty_when_bare=*/false);
+    if (!split) {
+        refuse_arguments(ctx, "id must be a request id; approval_id, when given, a string of 1 to "
+                              "128 characters");
+        return;
+    }
+    auto body = outbound::parse_resolve_body(split->body);
+    if (!body) {
+        refuse_arguments(ctx, body.error().message);
+        return;
+    }
+    outbound::ResolveCommand command;
+    command.id = split->id;
+    command.action = body->action;
+    command.expected_attempt_no = body->expected_attempt_no;
+    command.external_ref = std::move(body->external_ref);
+    command.confirm_duplicate_risk = body->confirm_duplicate_risk;
+    command.note = std::move(body->note);
+    const auto done =
+        deps->outbound_resolve_fn(actor_of(ctx, *session, split->approval_id), command);
+    if (!done) {
+        refuse_resolution(ctx, done.error());
+        return;
+    }
+    succeed_resolution(ctx, *done, outbound::resolve_action_name(command.action));
+}
+
 // Positional initialisation only (no designated initialisers): the lexical CI gates
 // (check-api-parity.py, check-mcp-retry-hints.py) read this slice, and the securable of a record is
 // a string literal for the same reason (the one spelling kRequestSecurable stands for).
@@ -529,6 +744,52 @@ constexpr ToolRecord kToolRecords[] = {
      kGetRequestInputSchema, kGetRequestOutputSchema, "OutboundRequest", "Read",
      ServiceScopeClass::denied, ToolEffect::ReadOnly, true, "Get outbound request",
      &handle_get_outbound_request},
+    {"cancel_outbound_request",
+     "Cancel one outbound request that has not been sent: its state must be pending or "
+     "retry_wait. It ends as cancelled for good and nothing more is sent for it; a request "
+     "being sent (state sending) is refused as in_flight, so read it again once the attempt "
+     "ends, and a request already cancelled answers success with repeat true and changes "
+     "nothing. The caller_key of a cancelled request stays used: to ask for the same call "
+     "again, submit with a new caller_key. It does not undo a send that already happened and "
+     "it cannot end a needs_resolution request (use resolve_outbound_request). At the "
+     "supervised tier the first call returns approval_required with an approval_id; a second "
+     "administrator with MFA approves it (the caller cannot), then call again with the SAME "
+     "arguments plus approval_id; a call without approval_id mints a new approval. Operator "
+     "and readonly tokens and service-scoped tokens are refused. "
+     "Idempotent: repeating the call is safe. Optional note goes to the audit trail only. "
+     "Errors: a bad argument, an unknown id, wrong_state or in_flight is invalid params with "
+     "no retry hint (the state names the remedy); a store or audit fault changed nothing and "
+     "carries retry_after_ms 5000. Requires OutboundRequest:Write.",
+     kCancelInputSchema, kResolutionOutputSchema, "OutboundRequest", "Write",
+     ServiceScopeClass::denied, ToolEffect::Destructive, true, "Cancel outbound request",
+     &handle_cancel_outbound_request},
+    {"resolve_outbound_request",
+     "DUPLICATE RISK: action send_again sends the request a second time, and the vendor may "
+     "already have applied the first send, so it can create a duplicate record or a second "
+     "effect; it needs confirm_duplicate_risk true. Settles one outbound request in state "
+     "needs_resolution, that is, a send whose outcome the engine could not determine (the "
+     "vendor may or may not have acted). Check the vendor first, then choose: delivered "
+     "(the effect is there; optional external_ref records the vendor's reference), send_again "
+     "(it is not there; the request goes back to pending under a new wire key), or abandon "
+     "(stop: nothing more is sent). Yuzu cannot verify your answer; the request is marked as "
+     "resolved by an operator and nothing more is claimed. expected_attempt_no is required "
+     "for every action: pass the attempt_no that get_outbound_request showed, and a different "
+     "current value refuses the call as attempt_mismatch. delivered and abandon end the "
+     "request for good; the caller_key of an abandoned request stays used, so a new call "
+     "needs a new caller_key. A request waiting in needs_resolution holds queue capacity "
+     "until an operator acts. Repeating the same action on a request it already settled "
+     "answers success with repeat true and changes nothing. At the supervised tier the first "
+     "call returns approval_required with an approval_id; a second administrator with MFA "
+     "approves it (the caller cannot), then call again with the SAME arguments plus "
+     "approval_id; a call without approval_id mints a new approval. Operator and readonly "
+     "tokens and service-scoped tokens are refused. Optional note goes to the audit trail "
+     "only. Errors: a bad argument, an unknown id, wrong_state, attempt_mismatch or "
+     "duplicate_risk_unconfirmed is invalid params with no retry hint (read the request and "
+     "decide again); a store or audit fault changed nothing and carries retry_after_ms 5000. "
+     "Requires OutboundRequest:Write.",
+     kResolveInputSchema, kResolutionOutputSchema, "OutboundRequest", "Write",
+     ServiceScopeClass::denied, ToolEffect::Destructive, true, "Resolve outbound request",
+     &handle_resolve_outbound_request},
 };
 
 static_assert(records_well_formed(kToolRecords),

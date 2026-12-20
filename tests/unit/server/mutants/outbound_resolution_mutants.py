@@ -1,0 +1,321 @@
+"""Mutation suite for operator resolution of outbound requests: cancel and resolve (PR 1.9).
+
+Each mutant is one text patch applied to a COPY of the server sources in a fresh temporary
+directory. The sources under test and the store, service, route, MCP tool, policy and step-up test
+files are compiled with the compile commands of an existing build directory, the runner's own
+main, and linked against that build's libraries; only those objects come from the copy. The real
+files are only ever read: their SHA-256 is checked before and after.
+
+  * The unmodified copy (baseline) must pass, run at least one case and skip none.
+  * A mutant is KILLED when the build succeeds, the run reports the baseline's case count and at
+    least one case fails. A build failure, a timeout, a crash or a patch whose anchor is not found
+    exactly once is an ERROR, never a kill.
+
+The store-backed cases need Postgres: YUZU_TEST_POSTGRES_DSN must be set
+(docs/postgres-store-playbook.md step 7).
+
+Not a meson test: it is run by hand, one C++ build at a time:
+  nice -n 19 python3 <this file> --build DIR --report FILE
+
+usage: outbound_resolution_mutants.py [--check-anchors] --build DIR [--only SUBSTR] [--jobs N] [--report FILE]
+--build is a configured and built meson directory whose source tree is at the commit under test.
+--check-anchors only reads the real sources and reports every patch anchor that does not occur
+exactly once; it builds and runs nothing.
+Exit 0 only when the baseline passes and every selected mutant is killed.
+"""
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[4]
+SRC = "server/core/src"
+SOURCES = tuple(f"{SRC}/{n}.cpp" for n in (
+    "outbound_request_store", "outbound_resolution_service", "outbound_resolution_routes",
+    "mcp_tools_outbound"))
+TESTS = ("tests/unit/test_runner_main.cpp",) + tuple(f"tests/unit/server/{n}.cpp" for n in (
+    "test_outbound_request_store_resolution", "test_outbound_resolution_service",
+    "test_outbound_resolution_routes", "test_outbound_request_routes", "test_mcp_tools_outbound",
+    "test_mcp_step_up_policy", "test_step_up_policy", "test_body_cap_policy", "test_mcp_server"))
+
+STORE = "outbound_request_store.cpp"
+SERVICE = "outbound_resolution_service.cpp"
+ROUTES = "outbound_resolution_routes.cpp"
+MCP = "mcp_tools_outbound.cpp"
+
+# name, file, [(old, new)]
+MUTANTS = [
+    ("01-cancel-allowed-on-sending", STORE, [
+        ("updated_at = now() WHERE id = $1::uuid AND state IN ('pending','retry_wait') AND \"\n        \"attempt_token IS NULL RETURNING state, generation\"",
+         "updated_at = now() WHERE id = $1::uuid AND state IN ('pending','retry_wait','sending') AND \"\n        \"true RETURNING state, generation\"")]),
+    ("02-delivered-state-guard-removed", STORE, [
+        ("updated_at = now() WHERE id = $1::uuid AND state = 'needs_resolution' AND \"\n        \"attempt_no = $2::integer RETURNING state, generation\"",
+         "updated_at = now() WHERE id = $1::uuid AND true AND \"\n        \"attempt_no = $2::integer RETURNING state, generation\"")]),
+    ("03-send-again-state-guard-removed", STORE, [
+        ("\"state = 'needs_resolution' AND attempt_no = $2::integer RETURNING state, generation\"",
+         "\"true AND attempt_no = $2::integer RETURNING state, generation\"")]),
+    ("04-abandon-state-guard-removed", STORE, [
+        ("\"AND state = 'needs_resolution' AND attempt_no = $2::integer RETURNING state, generation\"",
+         "\"AND attempt_no = $2::integer RETURNING state, generation\"")]),
+    ("05-delivered-attempt-no-check-removed", STORE, [
+        ("\"attempt_no = $2::integer RETURNING state, generation\",\n        {std::string{id}, std::to_string(attempt_no), std::string{reason::kOperatorDelivered}",
+         "\"$2::integer = $2::integer RETURNING state, generation\",\n        {std::string{id}, std::to_string(attempt_no), std::string{reason::kOperatorDelivered}")]),
+    ("06-send-again-attempt-no-check-removed", STORE, [
+        ("\"state = 'needs_resolution' AND attempt_no = $2::integer RETURNING state, generation\"",
+         "\"state = 'needs_resolution' AND $2::integer = $2::integer RETURNING state, generation\"")]),
+    ("07-abandon-attempt-no-check-removed", STORE, [
+        ("\"AND state = 'needs_resolution' AND attempt_no = $2::integer RETURNING state, generation\"",
+         "\"AND state = 'needs_resolution' AND $2::integer = $2::integer RETURNING state, generation\"")]),
+    ("08-generation-not-incremented", STORE, [
+        ("\"generation = generation + 1, attempt_token = NULL", "\"generation = generation, attempt_token = NULL")]),
+    ("09-expires-at-not-reset", STORE, [
+        ("next_attempt_at = now(), expires_at = now() + make_interval(secs => \"",
+         "next_attempt_at = now(), expires_at = expires_at - make_interval(secs => \"")]),
+    ("10-send-again-token-not-cleared", STORE, [
+        ("\"generation = generation + 1, attempt_token = NULL, claim_expires_at = NULL, \"",
+         "\"generation = generation + 1, \"")]),
+    ("11-duplicate-risk-check-removed", SERVICE, [
+        ("if (plan.kind == Plan::Kind::SendAgain && !command.confirm_duplicate_risk) {",
+         "if (false && plan.kind == Plan::Kind::SendAgain && !command.confirm_duplicate_risk) {")]),
+    ("12-attempted-audit-fail-open", SERVICE, [
+        ("if (!write(\"attempted\", std::string{}))", "if (false && !write(\"attempted\", std::string{}))")]),
+    ("13-reference-copied-into-audit-row", SERVICE, [
+        ("    if (!plan.note.empty())\n        base += \" note=\" + audit_token(plan.note);",
+         "    base += \" ref=\" + plan.ref;\n    if (!plan.note.empty())\n        base += \" note=\" + audit_token(plan.note);")]),
+    ("14-repeat-not-detected", SERVICE, [
+        ("    if (is_repeat(*head))\n        return repeat_result(*head);",
+         "    if (false && is_repeat(*head))\n        return repeat_result(*head);")]),
+    ("15-attempt-mismatch-not-reported", SERVICE, [
+        ("now->attempt_no != plan.expected_attempt_no) {", "false) {")]),
+    ("16-in-flight-not-reported", SERVICE, [
+        ("            if (now->state == RequestState::Sending)\n                error = ResolutionError::InFlight;", "")]),
+    ("17-outcome-audit-failure-not-counted", SERVICE, [
+        ("        if (metrics_ != nullptr)\n            metrics_->counter(std::string{kResolutionAuditFailuresMetric},",
+         "        if (false && metrics_ != nullptr)\n            metrics_->counter(std::string{kResolutionAuditFailuresMetric},")]),
+    ("18-route-skips-permission", ROUTES, [
+        ('if (!deps_.perm_fn(req, res, kTargetType, "Write"))', 'if (false && !deps_.perm_fn(req, res, kTargetType, "Write"))')]),
+    ("19-route-asks-read-not-write", ROUTES, [
+        ('if (!deps_.perm_fn(req, res, kTargetType, "Write"))', 'if (!deps_.perm_fn(req, res, kTargetType, "Read"))')]),
+    ("20-cancel-step-up-row-removed", "step_up_policy.hpp", [
+        ('    {"POST",   R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/cancel)",       '
+         'StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/requests/{id}/cancel"},\n', "")]),
+    ("21-resolve-step-up-row-removed", "step_up_policy.hpp", [
+        ('    {"POST",   R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/resolve)",      '
+         'StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/requests/{id}/resolve"},\n', "")]),
+    ("22-supervised-write-pair-removed", "mcp_policy.hpp", [
+        ('        if (securable_type == "OutboundRequest" && operation == "Write") return true;\n', "")]),
+    ("23-operator-tier-allowed-write", "mcp_policy.hpp", [
+        ('    if (mcp_tier == "operator") {\n        if (operation == "Read") return true;\n',
+         '    if (mcp_tier == "operator") {\n        if (operation == "Read") return true;\n'
+         '        if (securable_type == "OutboundRequest" && operation == "Write") return true;\n')]),
+    ("24-resolve-tool-service-scope-open", MCP, [
+        ('ServiceScopeClass::denied, ToolEffect::Destructive, true, "Resolve outbound request",',
+         'ServiceScopeClass::global_safe, ToolEffect::Destructive, true, "Resolve outbound request",')]),
+    ("25-resolution-retry-after-dropped", MCP, [
+        ('outbound::retry_after_ms_of(refusal.retry_after_seconds), {},\n                             audit_ok));\n}',
+         '-1, {},\n                             audit_ok));\n}')]),
+    ("26-resolve-tool-destructive-hint-dropped", MCP, [
+        ('ServiceScopeClass::denied, ToolEffect::Destructive, true, "Resolve outbound request",',
+         'ServiceScopeClass::denied, ToolEffect::Additive, true, "Resolve outbound request",')]),
+    ("27-cancel-tool-destructive-hint-dropped", MCP, [
+        ('ServiceScopeClass::denied, ToolEffect::Destructive, true, "Cancel outbound request",',
+         'ServiceScopeClass::denied, ToolEffect::Additive, true, "Cancel outbound request",')]),
+]
+
+
+def check_anchors():
+    """Read-only: every anchor must occur exactly once in the real file."""
+    bad = 0
+    for name, target, patches in MUTANTS:
+        path = REPO / SRC / target
+        text = path.read_text() if path.exists() else None
+        for old, _ in patches:
+            n = -1 if text is None else text.count(old)
+            if n != 1:
+                bad += 1
+                print(f"{name}: anchor found {n} times in {target}: {old[:70]!r}")
+    print("anchors ok" if not bad else f"{bad} anchor(s) wrong")
+    return 0 if not bad else 1
+
+
+def hashes():
+    files = [REPO / SRC / "server.cpp"] + sorted((REPO / SRC).glob("outbound_*"))
+    files += [REPO / t for t in TESTS]
+    return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+
+
+def patch(text, patches, name):
+    for old, new in patches:
+        if text.count(old) != 1:
+            raise ValueError(f"{name}: anchor found {text.count(old)} times: {old[:60]!r}")
+        text = text.replace(old, new)
+    return text
+
+
+class Build:
+    """The compile and link commands of an existing build directory, retargeted to a copy."""
+
+    def __init__(self, build):
+        self.dir = build.resolve()
+        db = json.loads((self.dir / "compile_commands.json").read_text())
+        root = None
+        self.commands = {}
+        for entry in db:
+            path = Path(os.path.normpath(os.path.join(entry["directory"], entry["file"])))
+            if path.name == "server.cpp" and path.parent.name == "src":
+                root = path.parents[3]
+        if root is None:
+            raise RuntimeError("server.cpp is not in compile_commands.json")
+        self.root = root
+        for entry in db:
+            path = Path(os.path.normpath(os.path.join(entry["directory"], entry["file"])))
+            if path.is_relative_to(root):
+                self.commands.setdefault(path.relative_to(root).as_posix(), entry)
+        lines = (self.dir / "build.ninja").read_text().split("\n")
+        start = next(i for i, ln in enumerate(lines) if ln.startswith("build tests/yuzu_server_tests:"))
+        args = next(ln for ln in lines[start + 1:] if ln.lstrip().startswith("LINK_ARGS"))
+        self.link_args = shlex.split(args.split("=", 1)[1])
+
+    def compile(self, rel, tree, out):
+        entry = self.commands[rel]
+        args = shlex.split(entry["command"])
+        if Path(args[0]).name == "ccache":
+            args = args[1:]
+        cmd, skip = [], False
+        for a in args:
+            if skip:
+                skip = False
+            elif a in ("-o", "-MF", "-MQ", "-MT"):
+                skip = True
+            elif a in ("-c", "-MD", "-MMD", entry["file"]):
+                continue
+            else:
+                # include paths of the copied directories point at the copy
+                for d in (SRC, "tests/unit"):
+                    a = re.sub(rf"^(-I|-iquote|-isystem)?(\.\./)+{d}(?=$|/)",
+                               lambda m: (m.group(1) or "") + str(tree / d), a)
+                cmd.append(a)
+        cmd += ["-g0", "-c", str(tree / rel), "-o", str(out)]
+        done = subprocess.run(cmd, cwd=entry["directory"], capture_output=True, text=True,
+                              timeout=1800)
+        if done.returncode != 0:
+            raise RuntimeError(f"compile of {rel} failed:\n{done.stderr[:3000]}")
+
+    def link(self, objects, out):
+        cmd = ["c++", "-o", str(out), *map(str, objects), *self.link_args]
+        done = subprocess.run(cmd, cwd=self.dir, capture_output=True, text=True, timeout=1800)
+        if done.returncode != 0:
+            raise RuntimeError(f"link failed:\n{done.stderr[:3000]}")
+
+
+def build_and_run(build, args, work, name, target, patches, cache):
+    """(case count, failed count, skipped count) of the patched copy; raises otherwise. `cache`
+    holds the baseline objects, reused for every unit the patch cannot reach."""
+    tree = work / name
+    shutil.copytree(REPO / SRC, tree / SRC)
+    shutil.copytree(REPO / "tests/unit", tree / "tests/unit",
+                    ignore=shutil.ignore_patterns("*.cpp"))
+    for rel in TESTS:
+        shutil.copy(REPO / rel, tree / rel)
+    if target:
+        path = tree / SRC / target
+        path.write_text(patch(path.read_text(), patches, name))
+    objects, todo = [], []
+    for rel in SOURCES + TESTS:
+        reuse = rel in cache and (target is None or (target.endswith(".cpp")
+                                                     and Path(rel).name != target))
+        out = cache[rel] if reuse else tree / (Path(rel).stem + ".o")
+        objects.append(out)
+        if not reuse:
+            todo.append((rel, out))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        for f in [pool.submit(build.compile, rel, tree, out) for rel, out in todo]:
+            f.result()
+    if target is None:
+        cache.update(dict(zip(SOURCES + TESTS, objects)))
+    exe = tree / "t"
+    build.link(objects, exe)
+    run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=900)
+    out = run.stdout + run.stderr
+    ok = re.search(r"^All tests passed \(\d+ assertions? in (\d+) test cases?\)", out, re.M)
+    if ok and run.returncode == 0:
+        return int(ok.group(1)), 0, 0
+    bad = re.search(r"^test cases:\s+(\d+) \|.*$", out, re.M)
+    if bad and run.returncode >= 0:
+        line = bad.group(0)
+        failed = re.search(r"(\d+) failed", line)
+        skipped = re.search(r"(\d+) skipped", line)
+        return (int(bad.group(1)), int(failed.group(1)) if failed else 0,
+                int(skipped.group(1)) if skipped else 0)
+    raise RuntimeError(f"{name}: no usable test summary (rc {run.returncode}):\n{out[-2000:]}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--check-anchors", action="store_true")
+    ap.add_argument("--build", type=Path)
+    ap.add_argument("--only", default="")
+    ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--report")
+    args = ap.parse_args()
+    if args.check_anchors:
+        return check_anchors()
+    if args.build is None:
+        ap.error("--build is required")
+    if not os.environ.get("YUZU_TEST_POSTGRES_DSN"):
+        print("YUZU_TEST_POSTGRES_DSN is not set: the store mutants would survive by skipping")
+        return 2
+    before = hashes()
+    selected = [m for m in MUTANTS if args.only in m[0]]
+    if not selected:
+        print("no mutant matches --only")
+        return 2
+    commit = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True,
+                            text=True).stdout.strip()
+    dirty = subprocess.run(["git", "-C", str(REPO), "status", "--porcelain"], capture_output=True,
+                           text=True).stdout.strip()
+    lines = [f"commit {commit}" + (" (tree NOT clean)" if dirty else " (clean tree)")]
+
+    def note(line):
+        print(line, flush=True)
+        lines.append(line)
+
+    build = Build(args.build)
+    ok = True
+    with tempfile.TemporaryDirectory(prefix="yuzu_test_mut_") as td:
+        work, cache = Path(td), {}
+        cases, failed, skipped = build_and_run(build, args, work, "baseline", None, [], cache)
+        note(f"baseline: {cases} cases, {failed} failed, {skipped} skipped")
+        if failed or skipped or not cases:
+            ok = False
+        else:
+            for name, target, patches in selected:
+                try:
+                    n, f, _ = build_and_run(build, args, work, name, target, patches, cache)
+                    verdict = (f"KILLED (run, {f} cases failed)" if n == cases and f
+                               else f"SURVIVED ({n} cases, {f} failed)")
+                except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
+                    verdict = f"ERROR: {e}"
+                ok = ok and verdict.startswith("KILLED")
+                note(f"{name}: {verdict}")
+                shutil.rmtree(work / name, ignore_errors=True)
+    if hashes() != before:
+        note("ERROR: a real source file changed during the run")
+        ok = False
+    scope = "PARTIAL RUN" if args.only else "ALL MUTANTS KILLED"
+    note(scope if ok else "FAILED")
+    if args.report:
+        Path(args.report).write_text("\n".join(lines) + "\n")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

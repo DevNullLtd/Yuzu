@@ -333,6 +333,10 @@ inline constexpr TwinRow kExpectedTwins[] = {
     {"submit_outbound_request", "OutboundRequest", "Execute", false},
     {"list_outbound_requests", "OutboundRequest", "Read", true},
     {"get_outbound_request", "OutboundRequest", "Read", true},
+    // PR 1.9: twins of POST /api/v1/outbound/requests/{id}/cancel and .../resolve. Both are Write
+    // tools, so at the supervised tier each is approval-gated; the operator tier is refused.
+    {"cancel_outbound_request", "OutboundRequest", "Write", false},
+    {"resolve_outbound_request", "OutboundRequest", "Write", false},
 };
 
 } // namespace yuzu::server::twin_table

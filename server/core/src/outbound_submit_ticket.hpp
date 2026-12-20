@@ -214,6 +214,8 @@ struct ApproverPermission {
 
 inline constexpr ApproverPermission kApproverPermissions[] = {
     {"mcp.submit_outbound_request", "OutboundRequest", "Execute"},
+    {"mcp.cancel_outbound_request", "OutboundRequest", "Write"},
+    {"mcp.resolve_outbound_request", "OutboundRequest", "Write"},
 };
 
 /// The row of `definition_id`, or nullptr when a ticket of it needs no permission beyond

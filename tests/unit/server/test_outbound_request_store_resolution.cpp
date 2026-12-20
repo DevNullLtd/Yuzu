@@ -1,0 +1,556 @@
+/**
+ * test_outbound_request_store_resolution.cpp -- PR 1.9 (outbound REST engine): the operator writes
+ * of the Postgres request store (outbound_request_store.hpp): cancel, resolve_delivered,
+ * resolve_send_again, resolve_abandon, head_of, attempts_for and the needs_resolution gauges.
+ *
+ * The [pg] cases skip when YUZU_TEST_POSTGRES_DSN is unset and fail when it is set but broken
+ * (docs/postgres-store-playbook.md section 7).
+ */
+#include "outbound_request_store.hpp"
+
+#include "outbound_request_support.hpp"
+#include "pg/pg_pool.hpp"
+#include "pg/pg_raii.hpp"
+
+#include "../test_helpers.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <yuzu/metrics.hpp>
+
+#include <libpq-fe.h>
+
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace yuzu::server::outbound;
+using yuzu::server::pg::PgConn;
+using yuzu::server::pg::PgPool;
+using yuzu::server::pg::PgResult;
+using Err = RequestError;
+using S = RequestState;
+using yuzu::test::error_of;
+
+namespace {
+
+constexpr const char* kLock = "server_background_leader";
+constexpr std::int64_t kEpoch = 100;
+
+LeaderFence fence() {
+    return LeaderFence{kLock, kEpoch};
+}
+
+void run_sql(const std::string& dsn, const std::string& sql) {
+    PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    PgResult res{PQexec(conn.get(), sql.c_str())};
+    INFO(sql << " -> " << PQerrorMessage(conn.get()));
+    REQUIRE(res.ok());
+}
+
+std::string query(const std::string& dsn, const std::string& sql) {
+    PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    PgResult res{PQexec(conn.get(), sql.c_str())};
+    INFO(sql << " -> " << PQerrorMessage(conn.get()));
+    REQUIRE(res.ok());
+    std::string out;
+    for (int i = 0; i < PQntuples(res.get()); ++i)
+        out += std::string{i ? "\n" : ""} + PQgetvalue(res.get(), i, 0);
+    return out;
+}
+
+void setup_template(const std::string& dsn) {
+    PgPool pool{{.conninfo = dsn, .size = 1}};
+    OutboundRequestStore store{pool};
+    if (!store.is_open())
+        throw std::runtime_error("outboundresolution template: store failed to migrate");
+    // The reclaim reads the elector's table; make it, with one leader at epoch kEpoch.
+    PgConn conn{PQconnectdb(dsn.c_str())};
+    PgResult res{PQexec(
+        conn.get(),
+        "CREATE SCHEMA IF NOT EXISTS leader_elector;"
+        "CREATE TABLE leader_elector.leader_state (lock_key TEXT PRIMARY KEY, "
+        "current_leader_epoch BIGINT NOT NULL, holder_id TEXT NOT NULL, acquired_at TIMESTAMPTZ "
+        "NOT NULL DEFAULT now());"
+        "INSERT INTO leader_elector.leader_state VALUES ('server_background_leader', 100, 'me', "
+        "now())")};
+    if (!res.ok())
+        throw std::runtime_error("outboundresolution template: leader_state not made");
+}
+
+yuzu::test::PgTestTemplate resolution_tpl{"outboundresolution", &setup_template};
+
+struct Fixture {
+    std::optional<yuzu::test::PostgresTestDb> db;
+    std::optional<PgPool> pool;
+    std::unique_ptr<OutboundRequestStore> store;
+    yuzu::MetricsRegistry metrics;
+    std::int64_t next_connection = 0;
+
+    explicit Fixture(std::size_t pool_size = 8) {
+        if (yuzu::test::pg_admin_dsn_env() == nullptr)
+            SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
+        db.emplace(resolution_tpl);
+        INFO("fixture status (blank == database came up OK): " << db->error());
+        REQUIRE(db->available());
+        pool.emplace(PgPool::Options{.conninfo = db->dsn(), .size = pool_size});
+        REQUIRE(pool->valid());
+        store = std::make_unique<OutboundRequestStore>(*pool);
+        REQUIRE(store->is_open());
+        store->set_metrics(&metrics);
+    }
+    void sql(const std::string& text) const { run_sql(db->dsn(), text); }
+    [[nodiscard]] std::string value(const std::string& text) const {
+        return query(db->dsn(), text);
+    }
+    [[nodiscard]] std::string column(const std::string& id, const std::string& col) const {
+        return value("SELECT (" + col + ")::text FROM outbound_request_store.request WHERE id = '" +
+                     id + "'");
+    }
+    [[nodiscard]] std::string attempt_rows(const std::string& id) const {
+        return value("SELECT count(*) FROM outbound_request_store.attempt WHERE request_id = '" +
+                     id + "'");
+    }
+
+    /// `connection` 0 gives each request a connection of its own, so the one-in-flight rule does
+    /// not hold back a case that claims several requests.
+    std::string enqueue(const std::string& key, std::int64_t connection = 0) {
+        if (connection == 0)
+            connection = 1000 + next_connection++;
+        NewRequest r;
+        r.connection_id = connection;
+        r.pack = "example_api";
+        r.pack_version = 1;
+        r.pack_digest = *sha256_bytes("pack-bytes");
+        r.definition_id = "create_record";
+        r.submitter = "alice";
+        r.namespace_key = *namespace_key("alice", connection, "create_record");
+        r.caller_key = key;
+        r.payload_digest = *payload_digest("example_api", 1, r.pack_digest, "create_record",
+                                           connection, 4, "payload-" + key);
+        r.variables = std::string{"\0\0\0\1x", 5} + key;
+        r.body_bytes = 10;
+        const auto out = store->enqueue(r);
+        REQUIRE(out.has_value());
+        return out->id;
+    }
+    RequestRecord claim() {
+        const auto got = store->claim_next(fence());
+        REQUIRE(got.has_value());
+        REQUIRE(got->has_value());
+        return **got;
+    }
+    /// A request that was sent once and whose claim was lost after the send intent: it waits in
+    /// `needs_resolution` with attempt number 1. `token` receives the attempt's token.
+    std::string needs_resolution(const std::string& key, std::string* token = nullptr) {
+        const auto id = enqueue(key);
+        const auto rec = claim();
+        REQUIRE(rec.id == id);
+        REQUIRE(rec.attempt_token.has_value());
+        if (token)
+            *token = *rec.attempt_token;
+        const auto intent = store->record_send_intent(id, *rec.attempt_token, fence());
+        REQUIRE(intent.has_value());
+        REQUIRE(*intent);
+        sql("UPDATE outbound_request_store.request SET claim_expires_at = now() - interval "
+            "'1 second' WHERE id = '" +
+            id + "'");
+        const auto counts = store->reclaim_expired(10, fence());
+        REQUIRE(counts.has_value());
+        REQUIRE(counts->ambiguous == 1);
+        REQUIRE(column(id, "state") == "needs_resolution");
+        return id;
+    }
+};
+
+} // namespace
+
+TEST_CASE("request store[pg]: cancel ends a pending or retry_wait request and nothing else",
+          "[pg][outbound_request][outbound_resolution]") {
+    Fixture f;
+    const auto pending = f.enqueue("k-pending");
+    const auto waiting = f.enqueue("k-waiting");
+    f.sql("UPDATE outbound_request_store.request SET state = 'retry_wait' WHERE id = '" + waiting +
+          "'");
+    for (const auto& id : {pending, waiting}) {
+        const auto out = f.store->cancel(id);
+        REQUIRE(out.has_value());
+        CHECK(out->applied);
+        CHECK(out->state_after == S::Cancelled);
+        CHECK(f.column(id, "state") == "cancelled");
+        CHECK(f.column(id, "outcome_reason") == "operator_cancelled");
+        CHECK(f.attempt_rows(id) == "0");
+        // The time is the database's own now(), not a bound value.
+        CHECK(f.value("SELECT (abs(extract(epoch FROM (updated_at - now()))) < 5)::int FROM "
+                      "outbound_request_store.request WHERE id = '" +
+                      id + "'") == "1");
+    }
+    // Cancelled again, or in any other state: zero rows, nothing changed.
+    CHECK_FALSE(f.store->cancel(pending)->applied);
+
+    const auto sending = f.enqueue("k-sending");
+    const auto rec = f.claim();
+    REQUIRE(rec.id == sending);
+    const auto refused = f.store->cancel(sending);
+    REQUIRE(refused.has_value());
+    CHECK_FALSE(refused->applied);
+    CHECK(f.column(sending, "state") == "sending");
+    CHECK(f.column(sending, "attempt_token") == *rec.attempt_token);
+
+    const auto held = f.needs_resolution("k-held");
+    CHECK_FALSE(f.store->cancel(held)->applied);
+    CHECK(f.column(held, "state") == "needs_resolution");
+
+    for (const char* state : {"delivered", "dead", "expired", "abandoned"}) {
+        const auto id = f.enqueue(std::string{"k-"} + state);
+        f.sql(std::string{"UPDATE outbound_request_store.request SET state = '"} + state +
+              "', outcome_reason = 'x' WHERE id = '" + id + "'");
+        CHECK_FALSE(f.store->cancel(id)->applied);
+        CHECK(f.column(id, "state") == state);
+    }
+    CHECK(error_of(f.store->cancel("not-an-id")) == Err::BadId);
+    const auto unknown = f.store->cancel("00000000-0000-0000-0000-000000000000");
+    REQUIRE(unknown.has_value());
+    CHECK_FALSE(unknown->applied);
+}
+
+TEST_CASE("request store[pg]: cancel and claim racing on many threads never both win",
+          "[pg][outbound_request][outbound_resolution]") {
+    Fixture f(24);
+    std::vector<std::string> ids;
+    for (int i = 0; i < 16; ++i)
+        ids.push_back(f.enqueue("race-" + std::to_string(i)));
+    std::atomic<int> start{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&] {
+            while (start.load() == 0)
+                std::this_thread::yield();
+            for (const auto& id : ids)
+                (void)f.store->cancel(id);
+        });
+        threads.emplace_back([&] {
+            while (start.load() == 0)
+                std::this_thread::yield();
+            for (std::size_t i = 0; i < ids.size(); ++i) {
+                const auto got = f.store->claim_next(fence());
+                if (got && got->has_value() && (*got)->attempt_token)
+                    (void)f.store->record_send_intent((*got)->id, *(*got)->attempt_token, fence());
+            }
+        });
+    }
+    start.store(1);
+    for (auto& t : threads)
+        t.join();
+    int cancelled = 0;
+    int sent = 0;
+    for (const auto& id : ids) {
+        const auto state = f.column(id, "state");
+        const auto attempts = f.attempt_rows(id);
+        if (state == "cancelled") {
+            ++cancelled;
+            // A cancelled request was never claimed: no attempt row, attempt number 0.
+            CHECK(attempts == "0");
+            CHECK(f.column(id, "attempt_no") == "0");
+        } else {
+            CHECK(state == "sending");
+            ++sent;
+        }
+        CHECK_FALSE((state == "cancelled" && attempts != "0"));
+    }
+    CHECK(cancelled + sent == 16);
+}
+
+TEST_CASE("request store[pg]: each resolve works only on needs_resolution with the attempt "
+          "number the caller saw",
+          "[pg][outbound_request][outbound_resolution]") {
+    Fixture f;
+    const auto id = f.needs_resolution("k-guard");
+    REQUIRE(f.column(id, "attempt_no") == "1");
+
+    // Wrong attempt number: zero rows, nothing changed, for every action.
+    CHECK_FALSE(f.store->resolve_delivered(id, 0, "REF")->applied);
+    CHECK_FALSE(f.store->resolve_delivered(id, 2, "REF")->applied);
+    CHECK_FALSE(f.store->resolve_send_again(id, 2, kDefaultTtl)->applied);
+    CHECK_FALSE(f.store->resolve_abandon(id, 2)->applied);
+    CHECK(f.column(id, "state") == "needs_resolution");
+    CHECK(f.column(id, "generation") == "1");
+    CHECK(f.column(id, "external_ref").empty());
+
+    // Wrong state: pending, sending and terminal rows are refused.
+    const auto pending = f.enqueue("k-pending");
+    CHECK_FALSE(f.store->resolve_delivered(pending, 0, "")->applied);
+    CHECK_FALSE(f.store->resolve_send_again(pending, 0, kDefaultTtl)->applied);
+    CHECK_FALSE(f.store->resolve_abandon(pending, 0)->applied);
+    CHECK(f.column(pending, "state") == "pending");
+
+    const auto done = f.store->resolve_abandon(id, 1);
+    REQUIRE(done.has_value());
+    CHECK(done->applied);
+    CHECK_FALSE(f.store->resolve_delivered(id, 1, "REF")->applied);
+    CHECK_FALSE(f.store->resolve_send_again(id, 1, kDefaultTtl)->applied);
+    CHECK_FALSE(f.store->resolve_abandon(id, 1)->applied);
+    CHECK(f.column(id, "state") == "abandoned");
+
+    // Arguments the store refuses before it runs a statement.
+    CHECK(error_of(f.store->resolve_delivered("x", 1, "")) == Err::BadId);
+    CHECK(error_of(f.store->resolve_delivered(id, -1, "")) == Err::DbError);
+    CHECK(error_of(f.store->resolve_delivered(id, 1, std::string(kMaxExternalRefBytes + 1, 'r'))) ==
+          Err::DbError);
+    CHECK(error_of(f.store->resolve_send_again(id, 1, std::chrono::seconds{0})) == Err::BadTtl);
+    CHECK(error_of(f.store->resolve_send_again(id, 1, kMaxTtl + std::chrono::seconds{1})) ==
+          Err::BadTtl);
+    CHECK(error_of(f.store->resolve_abandon("x", 1)) == Err::BadId);
+}
+
+TEST_CASE("request store[pg]: resolve delivered stores the reference and the operator reason",
+          "[pg][outbound_request][outbound_resolution]") {
+    Fixture f;
+    const auto with_ref = f.needs_resolution("k-ref");
+    const auto without = f.needs_resolution("k-noref");
+    REQUIRE(f.column(with_ref, "audit_owed") == "true");
+
+    const auto a = f.store->resolve_delivered(with_ref, 1, "INC0012345");
+    REQUIRE(a.has_value());
+    CHECK(a->applied);
+    CHECK(a->state_after == S::Delivered);
+    CHECK(f.column(with_ref, "state") == "delivered");
+    CHECK(f.column(with_ref, "outcome_reason") == "operator_delivered");
+    CHECK(f.column(with_ref, "external_ref") == "INC0012345");
+    // The audit flag is left as it was: the sender's own row is still owed.
+    CHECK(f.column(with_ref, "audit_owed") == "true");
+
+    const auto b = f.store->resolve_delivered(without, 1, "");
+    REQUIRE(b.has_value());
+    CHECK(b->applied);
+    CHECK(f.column(without, "state") == "delivered");
+    CHECK(f.value("SELECT (external_ref IS NULL)::int FROM outbound_request_store.request WHERE "
+                  "id = '" +
+                  without + "'") == "1");
+}
+
+TEST_CASE("request store[pg]: send again bumps the generation, resets the lifetime and can be "
+          "claimed again",
+          "[pg][outbound_request][outbound_resolution]") {
+    Fixture f;
+    const auto id = f.needs_resolution("k-again");
+    // The request's own lifetime has passed: without a reset the expiry pass would end it.
+    f.sql("UPDATE outbound_request_store.request SET expires_at = now() - interval '1 second', "
+          "created_at = now() - interval '1 hour' WHERE id = '" +
+          id + "'");
+    const auto key_before = f.column(id, "caller_key");
+    const auto digest_before = f.column(id, "payload_digest");
+    const auto wire_before = derive_wire_key(id, 1);
+
+    const auto out = f.store->resolve_send_again(id, 1, std::chrono::seconds{3600});
+    REQUIRE(out.has_value());
+    CHECK(out->applied);
+    CHECK(out->state_after == S::Pending);
+    CHECK(out->generation == 2);
+    CHECK(f.column(id, "state") == "pending");
+    CHECK(f.column(id, "generation") == "2");
+    CHECK(f.column(id, "outcome_reason") == "operator_resend");
+    CHECK(f.column(id, "attempt_no") == "1");
+    CHECK(f.value("SELECT (attempt_token IS NULL AND claim_expires_at IS NULL)::int FROM "
+                  "outbound_request_store.request WHERE id = '" +
+                  id + "'") == "1");
+    // due now, and expires an hour after the database's now()
+    CHECK(f.value("SELECT (next_attempt_at <= now())::int FROM outbound_request_store.request "
+                  "WHERE id = '" +
+                  id + "'") == "1");
+    CHECK(f.value("SELECT (abs(extract(epoch FROM (expires_at - now())) - 3600) < 5)::int FROM "
+                  "outbound_request_store.request WHERE id = '" +
+                  id + "'") == "1");
+    // the caller key and the payload digest are untouched
+    CHECK(f.column(id, "caller_key") == key_before);
+    CHECK(f.column(id, "payload_digest") == digest_before);
+    // the vendor would see another key
+    const auto wire_after = derive_wire_key(id, out->generation);
+    REQUIRE(wire_before.has_value());
+    REQUIRE(wire_after.has_value());
+    CHECK(*wire_before != *wire_after);
+
+    const auto expired = f.store->expire_due(10);
+    REQUIRE(expired.has_value());
+    CHECK(expired->empty());
+    CHECK(f.column(id, "state") == "pending");
+
+    // The sender claims it again: a new attempt, the old attempt's evidence stays.
+    const auto rec = f.claim();
+    CHECK(rec.id == id);
+    CHECK(rec.generation == 2);
+    CHECK(rec.attempt_no == 2);
+    CHECK(f.attempt_rows(id) == "1");
+}
+
+TEST_CASE("request store[pg]: abandon frees the queue and the caller key stays",
+          "[pg][outbound_request][outbound_resolution]") {
+    Fixture f;
+    const auto id = f.needs_resolution("k-abandon");
+    const auto before = f.store->count_queue();
+    REQUIRE(before.has_value());
+    CHECK(before->by_state[static_cast<std::size_t>(S::NeedsResolution)] == 1);
+    const auto queued_before = before->queued_requests();
+
+    const auto out = f.store->resolve_abandon(id, 1);
+    REQUIRE(out.has_value());
+    CHECK(out->applied);
+    CHECK(out->state_after == S::Abandoned);
+    CHECK(f.column(id, "outcome_reason") == "operator_abandoned");
+    const auto after = f.store->count_queue();
+    REQUIRE(after.has_value());
+    CHECK(after->queued_requests() == queued_before - 1);
+    CHECK(after->by_state[static_cast<std::size_t>(S::NeedsResolution)] == 0);
+
+    // The same caller key still finds the request (a retry needs a new key).
+    const auto hit = f.store->find_by_key(*namespace_key("alice", 1000, "create_record"), "k-abandon");
+    REQUIRE(hit.has_value());
+    REQUIRE(hit->has_value());
+    CHECK((*hit)->id == id);
+    CHECK((*hit)->state == S::Abandoned);
+
+    const auto cancelled = f.enqueue("k-cancelled");
+    REQUIRE(f.store->cancel(cancelled)->applied);
+    const auto hit_cancelled =
+        f.store->find_by_key(*namespace_key("alice", 1001, "create_record"), "k-cancelled");
+    REQUIRE(hit_cancelled.has_value());
+    REQUIRE(hit_cancelled->has_value());
+    CHECK((*hit_cancelled)->state == S::Cancelled);
+}
+
+TEST_CASE("request store[pg]: every operator action works on a row whose variables are not "
+          "canonical",
+          "[pg][outbound_request][outbound_resolution]") {
+    Fixture f;
+    const std::string garbage = "UPDATE outbound_request_store.request SET variables = "
+                                "'\\xffffffff'::bytea WHERE id = '";
+    const auto pending = f.enqueue("k-garbage-pending");
+    f.sql(garbage + pending + "'");
+    CHECK(f.store->cancel(pending)->applied);
+
+    const auto a = f.needs_resolution("k-garbage-a");
+    const auto b = f.needs_resolution("k-garbage-b");
+    const auto c = f.needs_resolution("k-garbage-c");
+    for (const auto& id : {a, b, c})
+        f.sql(garbage + id + "'");
+    CHECK(f.store->resolve_abandon(a, 1)->applied);
+    CHECK(f.store->resolve_delivered(b, 1, "REF")->applied);
+    CHECK(f.store->resolve_send_again(c, 1, kDefaultTtl)->applied);
+    // the variables were never read or rewritten
+    CHECK(f.column(a, "variables") == "\\xffffffff");
+    CHECK(f.column(c, "variables") == "\\xffffffff");
+    CHECK(f.store->head_of(a)->state == S::Abandoned);
+}
+
+TEST_CASE("request store[pg]: head_of answers the columns an operator action needs",
+          "[pg][outbound_request][outbound_resolution]") {
+    Fixture f;
+    const auto id = f.needs_resolution("k-head");
+    const auto head = f.store->head_of(id);
+    REQUIRE(head.has_value());
+    CHECK(head->state == S::NeedsResolution);
+    CHECK(head->attempt_no == 1);
+    CHECK(head->generation == 1);
+    REQUIRE(head->outcome_reason.has_value());
+    CHECK(*head->outcome_reason == reason::kClaimLostAfterIntent);
+
+    const auto pending = f.enqueue("k-head-pending");
+    const auto fresh = f.store->head_of(pending);
+    REQUIRE(fresh.has_value());
+    CHECK(fresh->attempt_no == 0);
+    CHECK_FALSE(fresh->outcome_reason.has_value());
+
+    CHECK(error_of(f.store->head_of("00000000-0000-0000-0000-000000000000")) == Err::NotFound);
+    CHECK(error_of(f.store->head_of("x")) == Err::BadId);
+}
+
+TEST_CASE("request store[pg]: attempts_for lists the attempt evidence, late results included",
+          "[pg][outbound_request][outbound_resolution]") {
+    Fixture f;
+    std::string token;
+    const auto id = f.needs_resolution("k-evidence", &token);
+    auto list = f.store->attempts_for(id);
+    REQUIRE(list.has_value());
+    REQUIRE(list->size() == 1);
+    CHECK((*list)[0].attempt_no == 1);
+    CHECK_FALSE((*list)[0].result.has_value());
+    CHECK_FALSE((*list)[0].settled_at_ms.has_value());
+    CHECK_FALSE((*list)[0].late_result);
+    CHECK((*list)[0].send_intent_at_ms > 0);
+
+    // A former sender's result arrives after the claim was lost: evidence only.
+    const auto late = f.store->record_late_result(id, token, "ok");
+    REQUIRE(late.has_value());
+    REQUIRE(*late);
+    list = f.store->attempts_for(id);
+    REQUIRE(list.has_value());
+    REQUIRE(list->size() == 1);
+    REQUIRE((*list)[0].result.has_value());
+    CHECK(*(*list)[0].result == "ok");
+    CHECK((*list)[0].late_result);
+    REQUIRE((*list)[0].settled_at_ms.has_value());
+    CHECK(*(*list)[0].settled_at_ms >= (*list)[0].send_intent_at_ms);
+    CHECK(f.column(id, "state") == "needs_resolution");
+
+    const auto none = f.store->attempts_for(f.enqueue("k-no-attempt"));
+    REQUIRE(none.has_value());
+    CHECK(none->empty());
+    CHECK(error_of(f.store->attempts_for("x")) == Err::BadId);
+}
+
+TEST_CASE("request store[pg]: the needs_resolution gauges follow the queue",
+          "[pg][outbound_request][outbound_resolution]") {
+    Fixture f;
+    const auto empty = f.store->needs_resolution_stats();
+    REQUIRE(empty.has_value());
+    CHECK(empty->count == 0);
+    CHECK(empty->oldest_age_seconds == 0);
+
+    const auto old_one = f.needs_resolution("k-old");
+    f.sql("UPDATE outbound_request_store.request SET updated_at = now() - interval '2 hours' "
+          "WHERE id = '" +
+          old_one + "'");
+    const auto young = f.needs_resolution("k-young");
+    const auto stats = f.store->needs_resolution_stats();
+    REQUIRE(stats.has_value());
+    CHECK(stats->count == 2);
+    CHECK(stats->oldest_age_seconds >= 7195);
+    CHECK(stats->oldest_age_seconds < 7300);
+
+    f.store->refresh_resolution_gauges();
+    CHECK(f.metrics.gauge("yuzu_server_outbound_needs_resolution").value() == 2.0);
+    CHECK(f.metrics.gauge("yuzu_server_outbound_needs_resolution_oldest_age_seconds").value() >=
+          7195.0);
+
+    // A state change refreshes them without a separate call.
+    REQUIRE(f.store->resolve_abandon(old_one, 1)->applied);
+    CHECK(f.metrics.gauge("yuzu_server_outbound_needs_resolution").value() == 1.0);
+    CHECK(f.metrics.gauge("yuzu_server_outbound_needs_resolution_oldest_age_seconds").value() <
+          100.0);
+    REQUIRE(f.store->resolve_abandon(young, 1)->applied);
+    CHECK(f.metrics.gauge("yuzu_server_outbound_needs_resolution").value() == 0.0);
+    CHECK(f.metrics.gauge("yuzu_server_outbound_needs_resolution_oldest_age_seconds").value() ==
+          0.0);
+}
+
+TEST_CASE("request store[pg]: operator actions count the state the request entered",
+          "[pg][outbound_request][outbound_resolution]") {
+    Fixture f;
+    const auto id = f.enqueue("k-count");
+    REQUIRE(f.store->cancel(id)->applied);
+    CHECK(f.metrics
+              .counter("yuzu_server_outbound_requests_total", {{"state", "cancelled"}})
+              .value() == 1.0);
+    // a refused (zero-row) action counts nothing
+    REQUIRE_FALSE(f.store->cancel(id)->applied);
+    CHECK(f.metrics
+              .counter("yuzu_server_outbound_requests_total", {{"state", "cancelled"}})
+              .value() == 1.0);
+}

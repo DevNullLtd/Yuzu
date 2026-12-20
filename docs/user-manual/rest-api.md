@@ -14768,6 +14768,8 @@ service-scoped token are refused.
 | `POST /api/v1/outbound/requests` | `submit_outbound_request` | `OutboundRequest:Execute` |
 | `GET /api/v1/outbound/requests` | `list_outbound_requests` | `OutboundRequest:Read` |
 | `GET /api/v1/outbound/requests/{id}` | `get_outbound_request` | `OutboundRequest:Read` |
+| `POST /api/v1/outbound/requests/{id}/cancel` | `cancel_outbound_request` | `OutboundRequest:Write` |
+| `POST /api/v1/outbound/requests/{id}/resolve` | `resolve_outbound_request` | `OutboundRequest:Write` |
 
 #### `POST /api/v1/outbound/requests`
 
@@ -14826,6 +14828,65 @@ vendor text are never returned. The credential failures (unavailable, mismatch, 
 one neutral `outcome_reason`. `attempt_no` counts every claim, including claims given back for pacing.
 `audit_pending` means the audit row for the latest finished attempt is not yet confirmed; rows for
 earlier attempts may be missing.
+
+A single get also returns `accepted_actions` (`["cancel"]` for `pending` and `retry_wait`; `["delivered",
+"send_again", "abandon"]` for `needs_resolution`; empty otherwise) and `resolved_by_operator` (true when
+an operator ended or moved the request). For a request in `needs_resolution` it returns `attempts`:
+each with `attempt_no`, `send_intent_at_ms`, `late_result` and, when set, `result` and `settled_at_ms`,
+so the operator can decide. A stored row the server cannot read answers `422` with the reason
+`unreadable_row`, not a server fault; cancel and abandon still work on it.
+
+#### `POST /api/v1/outbound/requests/{id}/cancel`
+
+End a `pending` or `retry_wait` request as `cancelled`. **Permission:** `OutboundRequest:Write`
+(Administrator by default), MFA step-up on a browser session. The body is empty or one JSON object `{note?}` (`note`: at most 256 bytes, audit row only). `data` is
+`{request_id, state, generation, repeat}`, with `audit_persisted: false` (and the header
+`Sec-Audit-Failed: true`) when the change committed and its outcome audit row could not be stored. A token of the
+supervised tier or lower is refused with `403`; use `cancel_outbound_request`. Audited as
+`outbound.request.cancel`.
+
+| Status | When |
+|---|---|
+| `200` | cancelled, or the request was already cancelled (nothing changed) |
+| `400` | a malformed body (`bad_body`), id or note (`bad_request`) |
+| `403` | no `OutboundRequest:Write`, an engine principal, a service-scoped token or a lower-tier token |
+| `404` | no such request (`not_found`) |
+| `409` `in_flight` | the request is `sending`: its attempt finishes first |
+| `409` `wrong_state` | any other state; the answer names the current state |
+| `503` | the audit store or request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000` |
+
+#### `POST /api/v1/outbound/requests/{id}/resolve`
+
+Settle a request in `needs_resolution`. **Permission:** `OutboundRequest:Write`, MFA step-up on a
+browser session. **Sending again can deliver the request twice**: if the first attempt reached the
+vendor, the vendor may already have acted on it. The body (at most 4 KiB, strict JSON; an unknown or
+repeated key is refused):
+
+| Field | Required | Notes |
+|---|---|---|
+| `action` | yes | `delivered`, `send_again` or `abandon` |
+| `expected_attempt_no` | yes | the attempt number read from the get view, an integer from 1 to 2147483647 |
+| `external_ref` | no | `delivered` only; at most 256 bytes |
+| `confirm_duplicate_risk` | `send_again` | must be `true`; refused with any other action |
+| `note` | no | at most 256 bytes; audit row only |
+
+`data` is `{request_id, state, generation, repeat}` (and `audit_persisted: false` as for cancel). `delivered` ends the request `delivered`, `abandon` ends it
+`abandoned`, `send_again` returns it to `pending` with the generation raised by one. A repeat of an
+action that already took effect is `200` and changes nothing.
+
+| Status | When |
+|---|---|
+| `200` | resolved, or the same action had already taken effect |
+| `400` | a malformed body (`bad_body`), or a bad `action`, id or field (`bad_request`) |
+| `403` | no `OutboundRequest:Write`, an engine principal, a service-scoped token or a lower-tier token |
+| `404` | no such request (`not_found`) |
+| `413` | the body is over 4 KiB |
+| `409` `wrong_state` | the request is not in `needs_resolution` (and is not already in the requested end state) |
+| `409` `attempt_mismatch` | `expected_attempt_no` is not the request's current attempt number |
+| `422` `duplicate_risk_unconfirmed` | `send_again` without `confirm_duplicate_risk: true` |
+| `503` | the audit store or request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000` |
+
+Audited as `outbound.request.resolve`. See the [operator runbook](../outbound-runbook.md).
 
 ## Legacy API Endpoints
 
@@ -17498,7 +17559,7 @@ curl -s -X POST https://yuzu.example.com/login/mfa/stepup \
 
 #### Step-up envelope on high-risk endpoints
 
-A fresh MFA proof is required on 49 named high-risk routes (listed below; 47 ordinary rows and the 2 factor-credential rows, `POST /api/settings/mfa/recovery-codes` and `/disable`) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`; un-enrolled accounts and API-token and MCP-token callers pass (the two factor-credential rows accept only a local session, see the bullet below), and engine principals are denied. The three JIT-elevation routes, whose handlers apply their own stricter check, are separate. Other mutating routes and all MCP tools are not MFA-step-up gated in this release. The 48 are checked by one central step-up check that runs after the session is resolved and after the server-wide same-site check (a cross-site or header-less cookie write is answered `403` `cross-site request refused` before it), and **before** the route's own authorization, own same-site copy and body checks. These routes return `401` with an MFA step-up envelope when the calling session's `mfa_verified_at` is older than `mfa_step_up_window_secs` (the JIT-elevation routes at the end of this list use a 300s window instead when that flag is `0` or less; a positive value is used as it is).
+A fresh MFA proof is required on 51 named high-risk routes (listed below; 49 ordinary rows and the 2 factor-credential rows, `POST /api/settings/mfa/recovery-codes` and `/disable`) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`; un-enrolled accounts and API-token and MCP-token callers pass (the two factor-credential rows accept only a local session, see the bullet below), and engine principals are denied. The three JIT-elevation routes, whose handlers apply their own stricter check, are separate. Other mutating routes and all MCP tools are not MFA-step-up gated in this release. The 48 are checked by one central step-up check that runs after the session is resolved and after the server-wide same-site check (a cross-site or header-less cookie write is answered `403` `cross-site request refused` before it), and **before** the route's own authorization, own same-site copy and body checks. These routes return `401` with an MFA step-up envelope when the calling session's `mfa_verified_at` is older than `mfa_step_up_window_secs` (the JIT-elevation routes at the end of this list use a 300s window instead when that flag is `0` or less; a positive value is used as it is).
 
 Other outcomes of that check:
 
@@ -17528,6 +17589,8 @@ The server refuses to start (exit status `1`) if a mutating route is registered 
 - `POST /api/v1/guaranteed-state/policy-generation/raise` (raise the Guardian policy generation)
 - `POST /api/v1/inventory/removals/epoch-bump` (bump the removals feed epoch)
 - `POST /api/v1/outbound/requests` (queue an outbound request)
+- `POST /api/v1/outbound/requests/{id}/cancel` (cancel a queued outbound request)
+- `POST /api/v1/outbound/requests/{id}/resolve` (settle an outbound request whose send outcome is unknown)
 - `PUT /api/v1/config/{key}` (write a runtime-configuration override; its legacy twin `PUT /api/config/{key}` is not step-up gated)
 - `POST /api/v1/crypto/revocation-sources` (register a CRL source)
 - `PUT /api/v1/crypto/revocation-sources/{id}` (replace a CRL source)

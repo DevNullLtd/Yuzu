@@ -1,0 +1,806 @@
+/**
+ * test_outbound_resolution_routes.cpp -- PR 1.9: POST /api/v1/outbound/requests/{id}/cancel and
+ * /resolve over an in-process TestRouteSink (no socket, no database): the gate order, the strict
+ * body parsers, the answer of each refusal, the repeat answer, and what never reaches a body or
+ * an audit row. The service is a fake behind the routes' closures; the service itself is tested
+ * in test_outbound_resolution_service.cpp, and the real permission gate (service-scoped,
+ * operator-tier and supervised MCP tokens) in test_auth_routes.cpp.
+ */
+#include "outbound_resolution_routes.hpp"
+
+#include "body_cap_policy.hpp"
+#include "step_up_policy.hpp"
+#include "test_route_sink.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <nlohmann/json.hpp>
+
+#include <iterator>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+using namespace yuzu::server;
+using namespace yuzu::server::outbound;
+using yuzu::server::test::TestRouteSink;
+using json = nlohmann::json;
+
+namespace {
+
+constexpr const char* kId = "0b9b1f0e-6f0a-4c36-9f55-0f2f6f3a1111";
+constexpr const char* kNoteMarker = "NOTEMARKER-ticket-4711";
+constexpr const char* kRefMarker = "REFMARKER-INC0012345";
+
+std::string path_of(std::string_view tail, std::string_view id = kId) {
+    return "/api/v1/outbound/requests/" + std::string{id} + std::string{tail};
+}
+
+struct AuditRow {
+    std::string action, result, target_type, target_id, detail;
+};
+
+struct CancelCall {
+    Actor actor;
+    std::string id;
+    std::optional<std::string> note;
+};
+
+struct Harness {
+    // The session and the gates.
+    std::string username{"alice"};
+    std::string auth_source{"api_token"}; // a token write needs no same-site Origin
+    std::string principal_kind{"human"};
+    std::string api_token_id;
+    bool authenticated{true};
+    std::optional<std::string> denied_op; // perm_fn refuses this operation
+    bool step_up_ok{true};
+    bool ready{true};
+    bool wire_auth{true};
+    std::vector<std::string> perm_calls;
+    std::vector<std::string> step_up_labels;
+    std::vector<AuditRow> audit;
+
+    // The service.
+    std::vector<CancelCall> cancels;
+    std::vector<std::pair<Actor, ResolveCommand>> resolves;
+    ResolutionService::Result<ResolutionResult> cancel_answer{
+        ResolutionResult{kId, RequestState::Cancelled, 1, false, true}};
+    ResolutionService::Result<ResolutionResult> resolve_answer{
+        ResolutionResult{kId, RequestState::Delivered, 1, false, true}};
+
+    OutboundResolutionRoutes routes;
+    TestRouteSink sink; // after the route owner
+
+    void start() {
+        OutboundResolutionRoutes::Deps deps;
+        if (wire_auth) {
+            deps.auth_fn = [this](const httplib::Request&,
+                                  httplib::Response& res) -> std::optional<auth::Session> {
+                if (!authenticated) {
+                    res.status = 401;
+                    return std::nullopt;
+                }
+                return session();
+            };
+            deps.perm_fn = [this](const httplib::Request&, httplib::Response& res,
+                                  const std::string& type, const std::string& op) {
+                perm_calls.push_back(type + ":" + op);
+                if (denied_op && *denied_op == op) {
+                    res.status = 403;
+                    res.set_content(R"({"error":{"code":403,"message":"no"}})", "application/json");
+                    return false;
+                }
+                return true;
+            };
+        }
+        deps.audit_fn = [this](const httplib::Request&, const std::string& action,
+                               const std::string& result, const std::string& type,
+                               const std::string& id, const std::string& detail) {
+            audit.push_back({action, result, type, id, detail});
+            return true;
+        };
+        deps.write_gate = WriteGate{
+            [this](const httplib::Request&) -> std::optional<auth::Session> { return session(); },
+            {}};
+        deps.step_up_fn = [this](const httplib::Request&, httplib::Response& res,
+                                 const auth::Session&, const std::string& label) {
+            step_up_labels.push_back(label);
+            if (!step_up_ok) {
+                res.status = 401;
+                return false;
+            }
+            return true;
+        };
+        deps.cancel_fn = [this](const Actor& actor, std::string_view id,
+                                const std::optional<std::string>& note) {
+            cancels.push_back({actor, std::string{id}, note});
+            return cancel_answer;
+        };
+        deps.resolve_fn = [this](const Actor& actor, const ResolveCommand& command) {
+            resolves.emplace_back(actor, command);
+            return resolve_answer;
+        };
+        deps.ready_fn = [this] { return ready; };
+        routes.register_routes(sink, std::move(deps));
+    }
+
+    [[nodiscard]] auth::Session session() const {
+        auth::Session s;
+        s.username = username;
+        s.role = auth::Role::admin;
+        s.auth_source = auth_source;
+        s.principal_kind = principal_kind;
+        s.api_token_id = api_token_id;
+        return s;
+    }
+
+    std::unique_ptr<httplib::Response> post(const std::string& path, const std::string& body = {}) {
+        auto res = sink.dispatch("POST", path, body);
+        REQUIRE(res);
+        return res;
+    }
+    std::unique_ptr<httplib::Response> cancel(const std::string& body = {}) {
+        return post(path_of("/cancel"), body);
+    }
+    std::unique_ptr<httplib::Response> resolve(const std::string& body) {
+        return post(path_of("/resolve"), body);
+    }
+    [[nodiscard]] std::size_t service_calls() const { return cancels.size() + resolves.size(); }
+};
+
+json abandon_body() {
+    return {{"action", "abandon"}, {"expected_attempt_no", 2}};
+}
+json delivered_body() {
+    return {{"action", "delivered"}, {"expected_attempt_no", 2}, {"external_ref", kRefMarker}};
+}
+json send_again_body() {
+    return {{"action", "send_again"}, {"expected_attempt_no", 2}, {"confirm_duplicate_risk", true}};
+}
+
+json body_of(const httplib::Response& res) {
+    return json::parse(res.body);
+}
+bool has(const std::string& text, std::string_view needle) {
+    return text.find(needle) != std::string::npos;
+}
+
+} // namespace
+
+// --- the pinned limits and rows --------------------------------------------------------------
+
+TEST_CASE("the body cap of a cancel or resolve is 4 KiB and holds the longest note and reference",
+          "[outbound_resolution_routes][caps]") {
+    CHECK(kResolutionBodyMaxBytes == 4096);
+    CHECK(kResolutionBodyMaxBytes >= 6 * (kMaxNoteBytes + kMaxExternalRefBytes));
+    // Both routes fall under the one request row of body_cap_policy.hpp, which is wider.
+    for (const char* tail : {"/cancel", "/resolve"}) {
+        const auto cap = resolve_body_cap("POST", path_of(tail));
+        INFO(tail);
+        CHECK(cap.path_class == "outbound_requests");
+        CHECK(cap.max_body_bytes >= kResolutionBodyMaxBytes);
+        CHECK(cap.requires_measurable);
+    }
+}
+
+TEST_CASE("both routes have a kRequired step-up row with the label the handler passes",
+          "[outbound_resolution_routes][stepup]") {
+    for (const char* tail : {"cancel", "resolve"}) {
+        const auto* row = step_up_policy_for("POST", path_of(std::string{"/"} + tail));
+        INFO(tail);
+        REQUIRE(row != nullptr);
+        CHECK(row->cls == StepUpClass::kRequired);
+        CHECK(step_up_policy_for_label("POST /api/v1/outbound/requests/{id}/" + std::string{tail}) ==
+              row);
+    }
+}
+
+// --- the gate order ---------------------------------------------------------------------------
+
+TEST_CASE("cancel and resolve: an unwired gate answers 503 and the service is not asked",
+          "[outbound_resolution_routes][auth]") {
+    Harness h;
+    h.wire_auth = false;
+    h.start();
+    CHECK(h.cancel()->status == 503);
+    CHECK(h.resolve(abandon_body().dump())->status == 503);
+    CHECK(h.service_calls() == 0);
+}
+
+TEST_CASE("cancel and resolve: no session answers 401 and nothing else runs",
+          "[outbound_resolution_routes][auth]") {
+    Harness h;
+    h.authenticated = false;
+    h.start();
+    CHECK(h.cancel()->status == 401);
+    CHECK(h.resolve(abandon_body().dump())->status == 401);
+    CHECK(h.service_calls() == 0);
+    CHECK(h.perm_calls.empty());
+    CHECK(h.step_up_labels.empty());
+}
+
+TEST_CASE("cancel and resolve ask OutboundRequest:Write and no other operation",
+          "[outbound_resolution_routes][auth]") {
+    Harness h;
+    h.start();
+    CHECK(h.cancel()->status == 200);
+    CHECK(h.resolve(abandon_body().dump())->status == 200);
+    REQUIRE(h.perm_calls.size() == 2);
+    CHECK(h.perm_calls[0] == "OutboundRequest:Write");
+    CHECK(h.perm_calls[1] == "OutboundRequest:Write");
+}
+
+TEST_CASE("cancel and resolve: a caller without Write (no grant, or Read and Execute only) is "
+          "refused 403 before step-up and before the service",
+          "[outbound_resolution_routes][auth]") {
+    Harness h;
+    h.denied_op = "Write";
+    h.start();
+    CHECK(h.cancel()->status == 403);
+    CHECK(h.resolve(abandon_body().dump())->status == 403);
+    CHECK(h.service_calls() == 0);
+    CHECK(h.step_up_labels.empty());
+}
+
+TEST_CASE("cancel and resolve: an engine principal is refused 403 with one denied row each",
+          "[outbound_resolution_routes][auth]") {
+    Harness h;
+    h.principal_kind = "engine";
+    h.auth_source = "engine_token";
+    h.start();
+    CHECK(h.cancel()->status == 403);
+    CHECK(h.resolve(abandon_body().dump())->status == 403);
+    CHECK(h.service_calls() == 0);
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[0].action == "outbound.request.cancel");
+    CHECK(h.audit[1].action == "outbound.request.resolve");
+    for (const auto& row : h.audit) {
+        CHECK(row.result == "denied");
+        CHECK(row.target_type == "OutboundRequest");
+        CHECK(row.target_id == kId);
+    }
+}
+
+TEST_CASE("cancel and resolve: step-up runs with the pinned labels and a stale proof stops the call",
+          "[outbound_resolution_routes][stepup]") {
+    Harness h;
+    h.start();
+    CHECK(h.cancel()->status == 200);
+    CHECK(h.resolve(abandon_body().dump())->status == 200);
+    REQUIRE(h.step_up_labels.size() == 2);
+    CHECK(h.step_up_labels[0] == "POST /api/v1/outbound/requests/{id}/cancel");
+    CHECK(h.step_up_labels[1] == "POST /api/v1/outbound/requests/{id}/resolve");
+
+    Harness stale;
+    stale.step_up_ok = false;
+    stale.start();
+    CHECK(stale.cancel()->status == 401);
+    CHECK(stale.resolve(send_again_body().dump())->status == 401);
+    CHECK(stale.service_calls() == 0);
+}
+
+TEST_CASE("cancel and resolve: a service that is not open answers 503 with the 5 second hint",
+          "[outbound_resolution_routes][auth]") {
+    Harness h;
+    h.ready = false;
+    h.start();
+    const auto a = h.cancel();
+    const auto b = h.resolve(abandon_body().dump());
+    for (const auto* res : {a.get(), b.get()}) {
+        CHECK(res->status == 503);
+        CHECK(res->get_header_value("Retry-After") == "5");
+        CHECK(body_of(*res)["error"]["retry_after_ms"] == 5000);
+    }
+    CHECK(h.service_calls() == 0);
+}
+
+TEST_CASE("cancel and resolve: a body over 4 KiB is 413 and the service is not asked",
+          "[outbound_resolution_routes][caps]") {
+    Harness h;
+    h.start();
+    const std::string big(kResolutionBodyMaxBytes + 1, ' ');
+    CHECK(h.cancel(big)->status == 413);
+    CHECK(h.resolve(big)->status == 413);
+    CHECK(h.service_calls() == 0);
+}
+
+// --- what the service is given ---------------------------------------------------------------
+
+TEST_CASE("cancel: the actor and the note reach the service; the id is the one in the path",
+          "[outbound_resolution_routes][cancel]") {
+    Harness h;
+    h.api_token_id = "tok-1";
+    h.start();
+    const auto res = h.cancel(json{{"note", kNoteMarker}}.dump());
+    REQUIRE(res->status == 200);
+    REQUIRE(h.cancels.size() == 1);
+    const auto& call = h.cancels[0];
+    CHECK(call.actor.principal == "alice");
+    CHECK(call.actor.surface == SubmitSurface::Rest);
+    CHECK_FALSE(call.actor.correlation_id.empty());
+    CHECK(call.actor.token_id == "tok-1");
+    CHECK_FALSE(call.actor.approval_id.has_value());
+    CHECK(call.id == kId);
+    CHECK(call.note == kNoteMarker);
+
+    const auto j = body_of(*res)["data"];
+    CHECK(j["request_id"] == kId);
+    CHECK(j["state"] == "cancelled");
+    CHECK(j["generation"] == 1);
+    CHECK(j["repeat"] == false);
+    CHECK_FALSE(j.contains("audit_persisted"));
+    CHECK(res->get_header_value("Cache-Control") == "no-store, private");
+}
+
+TEST_CASE("cancel: no body and an empty object are both a cancel with no note",
+          "[outbound_resolution_routes][cancel]") {
+    Harness h;
+    h.start();
+    CHECK(h.cancel()->status == 200);
+    CHECK(h.cancel("{}")->status == 200);
+    REQUIRE(h.cancels.size() == 2);
+    CHECK_FALSE(h.cancels[0].note.has_value());
+    CHECK_FALSE(h.cancels[1].note.has_value());
+}
+
+TEST_CASE("an API token id past the column is not recorded in the actor",
+          "[outbound_resolution_routes][cancel]") {
+    Harness h;
+    h.api_token_id = std::string(kMaxTokenIdBytes + 1, 't');
+    h.start();
+    CHECK(h.cancel()->status == 200);
+    REQUIRE(h.cancels.size() == 1);
+    CHECK_FALSE(h.cancels[0].actor.token_id.has_value());
+}
+
+TEST_CASE("resolve: each action's command reaches the service as read",
+          "[outbound_resolution_routes][resolve]") {
+    Harness h;
+    h.start();
+    auto with_note = delivered_body();
+    with_note["note"] = kNoteMarker;
+    REQUIRE(h.resolve(with_note.dump())->status == 200);
+    REQUIRE(h.resolve(send_again_body().dump())->status == 200);
+    REQUIRE(h.resolve(abandon_body().dump())->status == 200);
+    REQUIRE(h.resolves.size() == 3);
+
+    const auto& d = h.resolves[0].second;
+    CHECK(d.id == kId);
+    CHECK(d.action == ResolveAction::Delivered);
+    CHECK(d.expected_attempt_no == 2);
+    CHECK(d.external_ref == kRefMarker);
+    CHECK_FALSE(d.confirm_duplicate_risk);
+    CHECK(d.note == kNoteMarker);
+
+    const auto& s = h.resolves[1].second;
+    CHECK(s.action == ResolveAction::SendAgain);
+    CHECK(s.confirm_duplicate_risk);
+    CHECK_FALSE(s.external_ref.has_value());
+    CHECK_FALSE(s.note.has_value());
+
+    const auto& a = h.resolves[2].second;
+    CHECK(a.action == ResolveAction::Abandon);
+    CHECK_FALSE(a.confirm_duplicate_risk);
+    CHECK(h.resolves[0].first.principal == "alice");
+    CHECK(h.resolves[0].first.surface == SubmitSurface::Rest);
+}
+
+TEST_CASE("resolve: send_again without confirm_duplicate_risk reaches the service as not "
+          "confirmed and the service's 422 is the answer",
+          "[outbound_resolution_routes][resolve]") {
+    Harness h;
+    h.resolve_answer =
+        std::unexpected(ResolutionFailure{ResolutionError::DuplicateRiskUnconfirmed, {}});
+    h.start();
+    const auto res = h.resolve(json{{"action", "send_again"}, {"expected_attempt_no", 2}}.dump());
+    CHECK(res->status == 422);
+    REQUIRE(h.resolves.size() == 1);
+    CHECK_FALSE(h.resolves[0].second.confirm_duplicate_risk);
+    const auto j = body_of(*res);
+    CHECK(j["error"]["reason"] == "duplicate_risk_unconfirmed");
+    CHECK(has(j["error"]["remediation"].get<std::string>(), "confirm_duplicate_risk"));
+}
+
+// --- the parsers ------------------------------------------------------------------------------
+
+TEST_CASE("parse_resolve_body: the happy paths", "[outbound_resolution_routes][parser]") {
+    const auto d = parse_resolve_body(delivered_body().dump());
+    REQUIRE(d.has_value());
+    CHECK(d->action == ResolveAction::Delivered);
+    CHECK(d->expected_attempt_no == 2);
+    CHECK(d->external_ref == kRefMarker);
+
+    const auto s = parse_resolve_body(send_again_body().dump());
+    REQUIRE(s.has_value());
+    CHECK(s->action == ResolveAction::SendAgain);
+    CHECK(s->confirm_duplicate_risk);
+
+    // `false` is allowed with any action; the reference is optional for delivered.
+    const auto a = parse_resolve_body(
+        json{{"action", "abandon"}, {"expected_attempt_no", 1}, {"confirm_duplicate_risk", false}}
+            .dump());
+    REQUIRE(a.has_value());
+    CHECK_FALSE(a->confirm_duplicate_risk);
+    const auto bare = parse_resolve_body(
+        json{{"action", "delivered"}, {"expected_attempt_no", 2147483647}}.dump());
+    REQUIRE(bare.has_value());
+    CHECK(bare->expected_attempt_no == 2147483647);
+    CHECK_FALSE(bare->external_ref.has_value());
+}
+
+TEST_CASE("parse_resolve_body: every shape fault is refused with fixed text that names no value",
+          "[outbound_resolution_routes][parser]") {
+    const auto with = [](json base, const char* key, json value) {
+        base[key] = std::move(value);
+        return base.dump();
+    };
+    const auto without = [](json base, const char* key) {
+        base.erase(key);
+        return base.dump();
+    };
+    const std::vector<std::string> bad = {
+        "",
+        "[]",
+        "7",
+        R"({"action":"abandon",)",
+        // An unknown key, and a key of nobody's body.
+        with(abandon_body(), "extra", 1),
+        with(abandon_body(), "expected_state", "pending"),
+        // Missing required keys.
+        without(abandon_body(), "action"),
+        without(abandon_body(), "expected_attempt_no"),
+        // The action.
+        with(abandon_body(), "action", "resend"),
+        with(abandon_body(), "action", "ABANDON"),
+        with(abandon_body(), "action", ""),
+        with(abandon_body(), "action", 1),
+        with(abandon_body(), "action", json::array({"abandon"})),
+        // The attempt number.
+        with(abandon_body(), "expected_attempt_no", 0),
+        with(abandon_body(), "expected_attempt_no", -1),
+        with(abandon_body(), "expected_attempt_no", 2147483648LL),
+        with(abandon_body(), "expected_attempt_no", 1.5),
+        with(abandon_body(), "expected_attempt_no", "2"),
+        with(abandon_body(), "expected_attempt_no", nullptr),
+        // The reference: wrong action, wrong type, empty, over the limit, control byte.
+        with(abandon_body(), "external_ref", "R-1"),
+        with(send_again_body(), "external_ref", "R-1"),
+        with(delivered_body(), "external_ref", 5),
+        with(delivered_body(), "external_ref", ""),
+        with(delivered_body(), "external_ref", std::string(kMaxExternalRefBytes + 1, 'r')),
+        with(delivered_body(), "external_ref", std::string("a\x01"
+                                                           "b")),
+        with(delivered_body(), "external_ref", std::string("a\nb")),
+        // The duplicate-risk flag: wrong type, and true with another action.
+        with(send_again_body(), "confirm_duplicate_risk", "true"),
+        with(send_again_body(), "confirm_duplicate_risk", 1),
+        with(abandon_body(), "confirm_duplicate_risk", true),
+        with(delivered_body(), "confirm_duplicate_risk", true),
+        // The note: wrong type, over the limit, control byte.
+        with(abandon_body(), "note", 5),
+        with(abandon_body(), "note", std::string(kMaxNoteBytes + 1, 'n')),
+        with(abandon_body(), "note", std::string("a\x01"
+                                                 "b")),
+        // A raw NUL and an escaped NUL.
+        std::string{"{\"action\":\"abandon\",\"expected_attempt_no\":2,\"note\":\"a"} + '\0' +
+            "b\"}",
+        R"({"action":"abandon","expected_attempt_no":2,"note":"a\u0000b"})",
+        // Not UTF-8.
+        std::string("{\"action\":\"abandon\",\"expected_attempt_no\":2,\"note\":\"\xff\"}"),
+    };
+    for (const auto& text : bad) {
+        INFO(text);
+        const auto r = parse_resolve_body(text);
+        REQUIRE_FALSE(r.has_value());
+        CHECK_FALSE(r.error().message.empty());
+        CHECK_FALSE(has(std::string{r.error().message}, "R-1"));
+        CHECK_FALSE(has(std::string{r.error().message}, kRefMarker));
+    }
+}
+
+TEST_CASE("parse_resolve_body: a duplicate key is refused", "[outbound_resolution_routes][parser]") {
+    CHECK_FALSE(parse_resolve_body(
+                    R"({"action":"abandon","action":"send_again","expected_attempt_no":2})")
+                    .has_value());
+    CHECK_FALSE(parse_resolve_body(
+                    R"({"action":"abandon","expected_attempt_no":2,"expected_attempt_no":3})")
+                    .has_value());
+}
+
+TEST_CASE("the longest note and reference are accepted by both parsers",
+          "[outbound_resolution_routes][parser]") {
+    auto body = delivered_body();
+    body["external_ref"] = std::string(kMaxExternalRefBytes, 'r');
+    body["note"] = std::string(kMaxNoteBytes, 'n');
+    const auto r = parse_resolve_body(body.dump());
+    REQUIRE(r.has_value());
+    CHECK(r->external_ref->size() == kMaxExternalRefBytes);
+    CHECK(r->note->size() == kMaxNoteBytes);
+    const auto c = parse_cancel_body(json{{"note", std::string(kMaxNoteBytes, 'n')}}.dump());
+    REQUIRE(c.has_value());
+    REQUIRE(c->has_value());
+    CHECK((*c)->size() == kMaxNoteBytes);
+}
+
+TEST_CASE("parse_cancel_body: only a note, and nothing that is not one object",
+          "[outbound_resolution_routes][parser]") {
+    const auto none = parse_cancel_body("");
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none->has_value());
+    CHECK(parse_cancel_body("{}").has_value());
+    const std::vector<std::string> bad = {
+        "[]",
+        "null",
+        "7",
+        R"({"note":)",
+        R"({"expected_state":"pending"})",
+        R"({"note":"x","extra":1})",
+        R"({"note":5})",
+        R"({"note":"a","note":"b"})",
+        json{{"note", std::string(kMaxNoteBytes + 1, 'n')}}.dump(),
+        R"({"note":"a\u0000b"})",
+    };
+    for (const auto& text : bad) {
+        INFO(text);
+        const auto r = parse_cancel_body(text);
+        REQUIRE_FALSE(r.has_value());
+        CHECK_FALSE(r.error().message.empty());
+    }
+}
+
+TEST_CASE("a bad body is 400 bad_body with one denied row, and the service is not asked",
+          "[outbound_resolution_routes][parser]") {
+    Harness h;
+    h.start();
+    auto bad_resolve = abandon_body();
+    bad_resolve["note"] = 5;
+    const auto a = h.resolve(bad_resolve.dump());
+    const auto b = h.cancel(R"({"expected_state":"pending"})");
+    CHECK(a->status == 400);
+    CHECK(b->status == 400);
+    CHECK(body_of(*a)["error"]["reason"] == "bad_body");
+    CHECK(h.service_calls() == 0);
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[0].action == "outbound.request.resolve");
+    CHECK(h.audit[1].action == "outbound.request.cancel");
+    for (const auto& row : h.audit) {
+        CHECK(row.result == "denied");
+        CHECK(has(row.detail, "reason=bad_body"));
+        CHECK(row.target_id == kId);
+    }
+    // A refused delivered body never echoes the reference it held.
+    auto wrong_action = delivered_body();
+    wrong_action["action"] = "abandon";
+    const auto c = h.resolve(wrong_action.dump());
+    CHECK(c->status == 400);
+    CHECK_FALSE(has(c->body, kRefMarker));
+    CHECK_FALSE(has(h.audit.back().detail, kRefMarker));
+}
+
+TEST_CASE("an id that is not 1 to 64 characters of letters, digits and hyphens is no route",
+          "[outbound_resolution_routes][parser]") {
+    Harness h;
+    h.start();
+    for (const auto* tail : {"/cancel", "/resolve"}) {
+        INFO(tail);
+        const auto too_long =
+            h.sink.dispatch("POST", path_of(tail, std::string(65, 'a')), abandon_body().dump());
+        CHECK((too_long == nullptr || too_long->status == 404));
+        const auto odd = h.sink.dispatch("POST", path_of(tail, "abc;def"), abandon_body().dump());
+        CHECK((odd == nullptr || odd->status == 404));
+    }
+    CHECK(h.service_calls() == 0);
+}
+
+// --- the answers ------------------------------------------------------------------------------
+
+TEST_CASE("every refusal of the service has its fixed status, reason, text and hint",
+          "[outbound_resolution_routes][errors]") {
+    struct Row {
+        ResolutionError error;
+        int status;
+        const char* reason;
+        std::uint32_t hint;
+    };
+    const Row rows[] = {
+        {ResolutionError::BadRequest, 400, "bad_request", 0},
+        {ResolutionError::NotFound, 404, "not_found", 0},
+        {ResolutionError::WrongState, 409, "wrong_state", 0},
+        {ResolutionError::AttemptMismatch, 409, "attempt_mismatch", 0},
+        {ResolutionError::InFlight, 409, "in_flight", 0},
+        {ResolutionError::DuplicateRiskUnconfirmed, 422, "duplicate_risk_unconfirmed", 0},
+        {ResolutionError::Unavailable, 503, "unavailable", 5},
+    };
+    // The table covers every code of the enum.
+    CHECK(std::size(rows) == static_cast<std::size_t>(ResolutionError::kCount));
+    for (const auto& row : rows) {
+        const auto refusal = resolution_refusal_of(row.error);
+        INFO(row.reason);
+        CHECK(refusal.status == row.status);
+        CHECK(refusal.reason == row.reason);
+        CHECK(refusal.message == resolution_error_message(row.error));
+        CHECK(refusal.retry_after_seconds == row.hint);
+        CHECK(refusal.caller_fault == (row.error != ResolutionError::Unavailable));
+
+        for (const bool is_cancel : {true, false}) {
+            Harness h;
+            auto& answer = is_cancel ? h.cancel_answer : h.resolve_answer;
+            answer = std::unexpected(ResolutionFailure{row.error, std::nullopt});
+            h.start();
+            const auto res = is_cancel ? h.cancel() : h.resolve(abandon_body().dump());
+            CHECK(res->status == row.status);
+            const auto j = body_of(*res);
+            CHECK(j["error"]["reason"] == row.reason);
+            CHECK(j["error"]["message"] == std::string{resolution_error_message(row.error)});
+            if (row.hint > 0) {
+                CHECK(res->get_header_value("Retry-After") == std::to_string(row.hint));
+                CHECK(j["error"]["retry_after_ms"] == row.hint * 1000);
+            } else {
+                CHECK(res->get_header_value("Retry-After").empty());
+                CHECK(j["error"]["retry_after_ms"].is_null());
+            }
+            CHECK_FALSE(j.contains("data"));
+        }
+    }
+}
+
+TEST_CASE("a refusal that found the request in a state names that state in the remediation",
+          "[outbound_resolution_routes][errors]") {
+    for (const auto error : {ResolutionError::WrongState, ResolutionError::AttemptMismatch,
+                             ResolutionError::InFlight}) {
+        Harness h;
+        h.resolve_answer = std::unexpected(ResolutionFailure{error, RequestState::Delivered});
+        h.start();
+        const auto res = h.resolve(abandon_body().dump());
+        CHECK(res->status == 409);
+        const auto text = body_of(*res)["error"]["remediation"].get<std::string>();
+        INFO(text);
+        CHECK(has(text, "the request is now delivered"));
+    }
+    // Without a state the fixed remediation stands alone.
+    Harness h;
+    h.resolve_answer =
+        std::unexpected(ResolutionFailure{ResolutionError::WrongState, std::nullopt});
+    h.start();
+    const auto text =
+        body_of(*h.resolve(abandon_body().dump()))["error"]["remediation"].get<std::string>();
+    CHECK_FALSE(has(text, "the request is now"));
+    CHECK_FALSE(text.empty());
+}
+
+TEST_CASE("a repeat of an applied action is 200 with repeat true, and the route writes no row",
+          "[outbound_resolution_routes][repeat]") {
+    Harness h;
+    h.resolve_answer = ResolutionResult{kId, RequestState::Abandoned, 3, true, true};
+    h.cancel_answer = ResolutionResult{kId, RequestState::Cancelled, 1, true, true};
+    h.start();
+    const auto a = h.resolve(abandon_body().dump());
+    CHECK(a->status == 200);
+    CHECK(body_of(*a)["data"]["repeat"] == true);
+    CHECK(body_of(*a)["data"]["state"] == "abandoned");
+    CHECK(body_of(*a)["data"]["generation"] == 3);
+    const auto c = h.cancel();
+    CHECK(c->status == 200);
+    CHECK(body_of(*c)["data"]["repeat"] == true);
+    // The audit rows of an action are the service's; the route wrote none.
+    CHECK(h.audit.empty());
+    CHECK(h.resolves.size() == 1);
+    CHECK(h.cancels.size() == 1);
+}
+
+TEST_CASE("a lost outcome audit row keeps the 200 and says so",
+          "[outbound_resolution_routes][audit]") {
+    Harness h;
+    h.resolve_answer = ResolutionResult{kId, RequestState::Delivered, 1, false, false};
+    h.cancel_answer = ResolutionResult{kId, RequestState::Cancelled, 1, false, false};
+    h.start();
+    const auto a = h.cancel();
+    const auto b = h.resolve(delivered_body().dump());
+    for (const auto* res : {a.get(), b.get()}) {
+        CHECK(res->status == 200);
+        CHECK(body_of(*res)["data"]["audit_persisted"] == false);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
+    // An action whose audit row persisted carries neither.
+    Harness ok;
+    ok.start();
+    const auto res = ok.resolve(abandon_body().dump());
+    CHECK_FALSE(body_of(*res)["data"].contains("audit_persisted"));
+    CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+}
+
+TEST_CASE("the audit store down is the service's 503 with the hint and no data",
+          "[outbound_resolution_routes][audit]") {
+    Harness h;
+    h.resolve_answer =
+        std::unexpected(ResolutionFailure{ResolutionError::Unavailable, std::nullopt});
+    h.start();
+    const auto res = h.resolve(send_again_body().dump());
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Retry-After") == "5");
+    CHECK_FALSE(body_of(*res).contains("data"));
+}
+
+// --- what never leaves the route -------------------------------------------------------------
+
+TEST_CASE("a note and a reference are in no response and in no row the route writes",
+          "[outbound_resolution_routes][negative]") {
+    // Every answer the route can give, with a note and a reference in the request.
+    std::vector<ResolutionService::Result<ResolutionResult>> answers = {
+        ResolutionResult{kId, RequestState::Delivered, 1, false, true},
+        ResolutionResult{kId, RequestState::Delivered, 1, true, false}};
+    for (std::size_t i = 0; i < static_cast<std::size_t>(ResolutionError::kCount); ++i)
+        answers.push_back(std::unexpected(
+            ResolutionFailure{static_cast<ResolutionError>(i), RequestState::NeedsResolution}));
+
+    auto request = delivered_body();
+    request["note"] = kNoteMarker;
+    for (const auto& answer : answers) {
+        Harness h;
+        h.resolve_answer = answer;
+        h.start();
+        const auto res = h.resolve(request.dump());
+        CHECK_FALSE(has(res->body, kNoteMarker));
+        CHECK_FALSE(has(res->body, kRefMarker));
+        for (const auto& [name, value] : res->headers) {
+            CHECK_FALSE(has(value, kNoteMarker));
+            CHECK_FALSE(has(value, kRefMarker));
+        }
+        for (const auto& row : h.audit) {
+            CHECK_FALSE(has(row.detail, kNoteMarker));
+            CHECK_FALSE(has(row.detail, kRefMarker));
+        }
+    }
+    // The same on cancel.
+    Harness c;
+    c.start();
+    const auto res = c.cancel(json{{"note", kNoteMarker}}.dump());
+    CHECK_FALSE(has(res->body, kNoteMarker));
+    // And on a refused body.
+    Harness bad;
+    bad.start();
+    auto wrong = request;
+    wrong["expected_attempt_no"] = 0;
+    const auto refused = bad.resolve(wrong.dump());
+    CHECK(refused->status == 400);
+    CHECK_FALSE(has(refused->body, kNoteMarker));
+    CHECK_FALSE(has(refused->body, kRefMarker));
+    for (const auto& row : bad.audit) {
+        CHECK_FALSE(has(row.detail, kNoteMarker));
+        CHECK_FALSE(has(row.detail, kRefMarker));
+    }
+}
+
+TEST_CASE("every response is private and not cached, with a correlation id",
+          "[outbound_resolution_routes][negative]") {
+    Harness h;
+    h.start();
+    const auto a = h.cancel();
+    const auto b = h.resolve(abandon_body().dump());
+    const auto c = h.resolve("[]");
+    for (const auto* res : {a.get(), b.get(), c.get()}) {
+        CHECK(res->get_header_value("Cache-Control") == "no-store, private");
+        CHECK_FALSE(res->get_header_value("X-Correlation-Id").empty());
+    }
+}
+
+TEST_CASE("resolution_refusal_of: a hint only on a 503, fixed names, and no state sentence "
+          "without a state",
+          "[outbound_resolution_routes][errors]") {
+    for (std::size_t i = 0; i < static_cast<std::size_t>(ResolutionError::kCount); ++i) {
+        const auto error = static_cast<ResolutionError>(i);
+        const auto r = resolution_refusal_of(error);
+        INFO(resolution_error_name(error));
+        CHECK(r.status >= 400);
+        CHECK(r.status < 600);
+        CHECK(r.reason == resolution_error_name(error));
+        if (r.retry_after_seconds > 0)
+            CHECK(r.status == 503);
+        if (r.caller_fault)
+            CHECK(r.retry_after_seconds == 0);
+    }
+    CHECK(state_remediation(ResolutionFailure{ResolutionError::NotFound, std::nullopt}).empty());
+}

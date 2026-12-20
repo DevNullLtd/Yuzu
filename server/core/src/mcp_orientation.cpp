@@ -382,10 +382,13 @@ constexpr std::string_view kRevocationSources[] = {
 constexpr std::string_view kOutboundConnections[] = {"list_outbound_connections",
                                                      "get_outbound_connection"};
 
-// Outbound requests (PR 1.8): submit one (approval-gated at the supervised tier), list them, read one.
+// Outbound requests: submit one, list them, read one (PR 1.8); cancel one, or settle one whose send
+// outcome is unknown (PR 1.9). Submit, cancel and resolve are approval-gated at the supervised tier.
 constexpr std::string_view kOutboundRequests[] = {"submit_outbound_request",
                                                   "list_outbound_requests",
-                                                  "get_outbound_request"};
+                                                  "get_outbound_request",
+                                                  "cancel_outbound_request",
+                                                  "resolve_outbound_request"};
 
 constexpr std::array<ToolFamily, 45> kFamilies{{
     {"Fleet & agents", "connected agents, their OS/arch/version, and details", kFleet},
@@ -517,9 +520,11 @@ constexpr std::array<ToolFamily, 45> kFamilies{{
     {"Outbound connections", "read the configured outbound HTTPS destinations and what each "
                              "may be used for (creating and changing them is REST only)",
      kOutboundConnections},
-    {"Outbound requests", "queue a call to an external service through a connection (a supervised "
-                          "token needs a second administrator's approval; success means queued, "
-                          "not delivered) and read the queue",
+    {"Outbound requests", "queue a call to an external service through a connection, read the "
+                          "queue, cancel a request that has not been sent, and settle one whose "
+                          "send outcome is unknown (a supervised token needs a second "
+                          "administrator's approval for each of the three writes; success means "
+                          "queued, not delivered)",
      kOutboundRequests},
 }};
 

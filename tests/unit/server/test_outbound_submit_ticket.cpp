@@ -421,7 +421,13 @@ TEST_CASE("submit ticket: the approver table names the one extra permission",
     CHECK(ob::approver_permission_for("mcp.execute_instruction") == nullptr);
     CHECK(ob::approver_permission_for("submit_outbound_request") == nullptr);
     CHECK(ob::approver_permission_for("") == nullptr);
-    CHECK(std::size(ob::kApproverPermissions) == 1);
+    for (const char* id : {"mcp.cancel_outbound_request", "mcp.resolve_outbound_request"}) {
+        const auto* w = ob::approver_permission_for(id);
+        REQUIRE(w != nullptr);
+        CHECK(w->securable == "OutboundRequest");
+        CHECK(w->operation == "Write");
+    }
+    CHECK(std::size(ob::kApproverPermissions) == 3);
 }
 
 TEST_CASE("submit ticket: the answers a ticket gives are fixed text that names no value",

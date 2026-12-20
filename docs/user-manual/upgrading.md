@@ -84,6 +84,27 @@ and `get_outbound_request`. See [outbound requests](outbound-requests.md). What 
   queued.
 - No outbound pack ships in this release, so there is nothing to submit until one is installed.
 
+## Behaviour change: operators can cancel and resolve outbound requests (REST and MCP)
+
+Administrators can now end a queued outbound request (`POST /api/v1/outbound/requests/{id}/cancel`,
+MCP `cancel_outbound_request`) and settle one whose send outcome is unknown
+(`POST /api/v1/outbound/requests/{id}/resolve`, MCP `resolve_outbound_request`). See
+[outbound requests](outbound-requests.md) and the [operator runbook](../outbound-runbook.md). What
+changes on upgrade:
+
+- **`OutboundRequest:Write` is now used.** It was seeded to the Administrator role in the previous
+  release and nothing used it. Both routes and both tools need it.
+- **Both REST routes need MFA step-up on a browser session**, and a supervised MCP token is refused on
+  them and must use the tools with an approval ticket. The approver also needs `OutboundRequest:Write`.
+- **Sending again can deliver a request twice.** It needs `confirm_duplicate_risk: true`, and every
+  resolve names the attempt the operator saw.
+- **New reasons** `operator_cancelled`, `operator_delivered`, `operator_resend` and
+  `operator_abandoned` can appear on a request, and the get view gains `accepted_actions`,
+  `resolved_by_operator` and, for a `needs_resolution` request, `attempts`.
+- **New metrics** show the backlog: `yuzu_server_outbound_needs_resolution`,
+  `yuzu_server_outbound_needs_resolution_oldest_age_seconds` and the counter
+  `yuzu_server_outbound_operator_actions_total`.
+
 ## Behaviour change: new `outbound_request_store` schema
 
 The server creates the `outbound_request_store` schema (tables `request` and `attempt`) at its first

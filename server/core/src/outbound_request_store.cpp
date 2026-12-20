@@ -50,6 +50,9 @@ constexpr const char* kClaimLockSql =
 constexpr const char* kRequestsMetric = "yuzu_server_outbound_requests_total";
 constexpr const char* kDepthMetric = "yuzu_server_outbound_queue_depth";
 constexpr const char* kBytesMetric = "yuzu_server_outbound_queue_bytes";
+constexpr const char* kNeedsResolutionMetric = "yuzu_server_outbound_needs_resolution";
+constexpr const char* kNeedsResolutionAgeMetric =
+    "yuzu_server_outbound_needs_resolution_oldest_age_seconds";
 constexpr const char* kDegradeMetric = "yuzu_server_outbound_request_read_degrade_total";
 constexpr const char* kReasonStoreNotOpen = "store_not_open";
 constexpr const char* kReasonPoolTimeout = "pool_acquire_timeout";
@@ -486,6 +489,14 @@ void OutboundRequestStore::set_metrics(yuzu::MetricsRegistry* metrics) {
         metrics_->gauge(kDepthMetric, {{"state", state}});
     }
     metrics_->gauge(kBytesMetric);
+    metrics_->describe(kNeedsResolutionMetric,
+                       "Outbound requests waiting in needs_resolution for an operator", "gauge");
+    metrics_->describe(kNeedsResolutionAgeMetric,
+                       "Seconds the oldest outbound request has waited in needs_resolution "
+                       "(0 when none)",
+                       "gauge");
+    metrics_->gauge(kNeedsResolutionMetric);
+    metrics_->gauge(kNeedsResolutionAgeMetric);
 }
 
 void OutboundRequestStore::refresh_gauges() const {
@@ -500,6 +511,7 @@ void OutboundRequestStore::refresh_gauges() const {
                     {{"state", std::string{state_name(static_cast<RequestState>(i))}}})
             .set(static_cast<double>(counts->by_state[i]));
     metrics_->gauge(kBytesMetric).set(static_cast<double>(counts->queued_bytes));
+    refresh_resolution_gauges();
 }
 
 OutboundRequestStore::Result<EnqueueOutcome> OutboundRequestStore::enqueue(const NewRequest& req) {
@@ -1390,6 +1402,275 @@ OutboundRequestStore::Result<bool> OutboundRequestStore::mark_audit_owed(std::st
     if (raised)
         refresh_gauges();
     return raised;
+}
+
+// --- operator actions (PR 1.9) ---------------------------------------------------------------------
+
+namespace {
+
+/// One guarded UPDATE ... RETURNING state, generation: zero rows is `applied = false`.
+std::expected<TransitionOutcome, Error>
+run_transition(pg::PgPool& pool, const std::string& sql,
+               const std::vector<std::optional<std::string>>& params, const char* step) {
+    TransitionOutcome outcome;
+    const auto done = in_write_txn(pool, [&](PGconn* conn, Error& fault) {
+        const pg::PgResult res = pg::exec_params(conn, sql.c_str(), params);
+        const auto rows = returning_rows(res, step, fault);
+        if (!rows)
+            return false;
+        if (*rows == 0)
+            return true;
+        const auto state = state_from_name(text_at(res, 0, 0));
+        const auto generation = int_at(res, 0, 1);
+        if (*rows != 1 || !state || !generation) {
+            spdlog::error("outbound_request_store: {} answered an unexpected row", step);
+            fault = Error::DbError;
+            return false;
+        }
+        outcome.applied = true;
+        outcome.state_after = *state;
+        outcome.generation = static_cast<std::int32_t>(*generation);
+        return true;
+    });
+    if (!done)
+        return std::unexpected(done.error());
+    return outcome;
+}
+
+} // namespace
+
+OutboundRequestStore::Result<RequestHead> OutboundRequestStore::head_of(std::string_view id) const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    if (!is_uuid_text(id))
+        return std::unexpected(Error::BadId);
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    const pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT state, attempt_no, generation, outcome_reason FROM "
+        "outbound_request_store.request WHERE id = $1::uuid",
+        std::vector<std::string>{std::string{id}});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("outbound_request_store: {}", failure(res, "head read failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    if (PQntuples(res.get()) == 0)
+        return std::unexpected(Error::NotFound);
+    const auto state = state_from_name(text_at(res, 0, 0));
+    const auto attempt = int_at(res, 0, 1);
+    const auto generation = int_at(res, 0, 2);
+    if (!state || !attempt || !generation) {
+        spdlog::error("outbound_request_store: a request head is not what the schema promises");
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    RequestHead head;
+    head.state = *state;
+    head.attempt_no = static_cast<std::int32_t>(*attempt);
+    head.generation = static_cast<std::int32_t>(*generation);
+    head.outcome_reason = optional_text(res, 0, 3);
+    return head;
+}
+
+OutboundRequestStore::Result<TransitionOutcome> OutboundRequestStore::cancel(std::string_view id) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!is_uuid_text(id))
+        return std::unexpected(Error::BadId);
+    if (!transition_allowed(RequestState::Pending, RequestState::Cancelled) ||
+        !transition_allowed(RequestState::RetryWait, RequestState::Cancelled))
+        return std::unexpected(Error::DbError);
+    // A claimed request is `sending` and holds a token, so it never matches: a cancel cannot race
+    // the sender into a half-sent state. If the sender claims between a caller's read and this
+    // statement, the statement matches nothing.
+    const auto out = run_transition(
+        pool_,
+        "UPDATE outbound_request_store.request SET state = 'cancelled', outcome_reason = $2, "
+        "updated_at = now() WHERE id = $1::uuid AND state IN ('pending','retry_wait') AND "
+        "attempt_token IS NULL RETURNING state, generation",
+        {std::string{id}, std::string{reason::kOperatorCancelled}}, "cancel failed");
+    if (out && out->applied) {
+        if (metrics_)
+            metrics_->counter(kRequestsMetric, {{"state", "cancelled"}}).increment();
+        refresh_gauges();
+    }
+    return out;
+}
+
+OutboundRequestStore::Result<TransitionOutcome>
+OutboundRequestStore::resolve_delivered(std::string_view id, std::int32_t attempt_no,
+                                        std::string_view ref) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!is_uuid_text(id))
+        return std::unexpected(Error::BadId);
+    if (!transition_allowed(RequestState::NeedsResolution, RequestState::Delivered) ||
+        attempt_no < 0 || ref.size() > kMaxExternalRefBytes)
+        return std::unexpected(Error::DbError);
+    const auto out = run_transition(
+        pool_,
+        "UPDATE outbound_request_store.request SET state = 'delivered', outcome_reason = $3, "
+        "external_ref = $4::text, attempt_token = NULL, claim_expires_at = NULL, "
+        "updated_at = now() WHERE id = $1::uuid AND state = 'needs_resolution' AND "
+        "attempt_no = $2::integer RETURNING state, generation",
+        {std::string{id}, std::to_string(attempt_no), std::string{reason::kOperatorDelivered},
+         ref.empty() ? std::optional<std::string>{} : std::optional<std::string>{std::string{ref}}},
+        "resolve delivered failed");
+    if (out && out->applied) {
+        if (metrics_)
+            metrics_->counter(kRequestsMetric, {{"state", "delivered"}}).increment();
+        refresh_gauges();
+    }
+    return out;
+}
+
+OutboundRequestStore::Result<TransitionOutcome>
+OutboundRequestStore::resolve_send_again(std::string_view id, std::int32_t attempt_no,
+                                         std::chrono::seconds ttl) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!is_uuid_text(id))
+        return std::unexpected(Error::BadId);
+    if (ttl < std::chrono::seconds{1} || ttl > kMaxTtl)
+        return std::unexpected(Error::BadTtl);
+    if (!transition_allowed(RequestState::NeedsResolution, RequestState::Pending) ||
+        attempt_no < 0)
+        return std::unexpected(Error::DbError);
+    // generation + 1 changes the wire key the vendor sees. `attempt_no` keeps counting, so the
+    // evidence of the earlier attempts stays unique. `expires_at` is reset: without it the expiry
+    // pass would end the request at once. The caller key and the payload digest are not touched.
+    const auto out = run_transition(
+        pool_,
+        "UPDATE outbound_request_store.request SET state = 'pending', outcome_reason = $3, "
+        "generation = generation + 1, attempt_token = NULL, claim_expires_at = NULL, "
+        "next_attempt_at = now(), expires_at = now() + make_interval(secs => "
+        "$4::double precision), updated_at = now() WHERE id = $1::uuid AND "
+        "state = 'needs_resolution' AND attempt_no = $2::integer RETURNING state, generation",
+        {std::string{id}, std::to_string(attempt_no), std::string{reason::kOperatorResend},
+         std::to_string(ttl.count())},
+        "resolve send again failed");
+    if (out && out->applied) {
+        if (metrics_)
+            metrics_->counter(kRequestsMetric, {{"state", "pending"}}).increment();
+        refresh_gauges();
+    }
+    return out;
+}
+
+OutboundRequestStore::Result<TransitionOutcome>
+OutboundRequestStore::resolve_abandon(std::string_view id, std::int32_t attempt_no) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!is_uuid_text(id))
+        return std::unexpected(Error::BadId);
+    if (!transition_allowed(RequestState::NeedsResolution, RequestState::Abandoned) ||
+        attempt_no < 0)
+        return std::unexpected(Error::DbError);
+    const auto out = run_transition(
+        pool_,
+        "UPDATE outbound_request_store.request SET state = 'abandoned', outcome_reason = $3, "
+        "attempt_token = NULL, claim_expires_at = NULL, updated_at = now() WHERE id = $1::uuid "
+        "AND state = 'needs_resolution' AND attempt_no = $2::integer RETURNING state, generation",
+        {std::string{id}, std::to_string(attempt_no), std::string{reason::kOperatorAbandoned}},
+        "resolve abandon failed");
+    if (out && out->applied) {
+        if (metrics_)
+            metrics_->counter(kRequestsMetric, {{"state", "abandoned"}}).increment();
+        refresh_gauges();
+    }
+    return out;
+}
+
+OutboundRequestStore::Result<std::vector<AttemptEvidence>>
+OutboundRequestStore::attempts_for(std::string_view id) const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    if (!is_uuid_text(id))
+        return std::unexpected(Error::BadId);
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    const std::string sql = "SELECT attempt_no, " + ms("send_intent_at") + ", result, " +
+                            ms("settled_at") +
+                            ", late_result FROM outbound_request_store.attempt WHERE "
+                            "request_id = $1::uuid ORDER BY attempt_no, send_intent_at";
+    const pg::PgResult res =
+        pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{std::string{id}});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("outbound_request_store: {}", failure(res, "attempts read failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    std::vector<AttemptEvidence> out;
+    for (int row = 0; row < PQntuples(res.get()); ++row) {
+        const auto attempt = int_at(res, row, 0);
+        const auto intent = int_at(res, row, 1);
+        const auto settled = is_null(res, row, 3) ? std::optional<std::int64_t>{}
+                                                  : int_at(res, row, 3);
+        if (!attempt || !intent || (!is_null(res, row, 3) && !settled)) {
+            spdlog::error("outbound_request_store: an attempt row is not what the schema promises");
+            count_degrade(metrics_, kReasonQueryError);
+            return std::unexpected(Error::DbError);
+        }
+        AttemptEvidence evidence;
+        evidence.attempt_no = static_cast<std::int32_t>(*attempt);
+        evidence.send_intent_at_ms = *intent;
+        evidence.result = optional_text(res, row, 2);
+        evidence.settled_at_ms = settled;
+        evidence.late_result = text_at(res, row, 4) == "t";
+        out.push_back(std::move(evidence));
+    }
+    return out;
+}
+
+OutboundRequestStore::Result<NeedsResolutionStats>
+OutboundRequestStore::needs_resolution_stats() const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    const pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT count(*), COALESCE(GREATEST(0, floor(EXTRACT(EPOCH FROM (now() - "
+        "min(updated_at)))))::bigint, 0) FROM outbound_request_store.request WHERE "
+        "state = 'needs_resolution'",
+        std::vector<std::string>{});
+    const auto count = res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) == 1
+                           ? int_at(res, 0, 0)
+                           : std::nullopt;
+    const auto age = count ? int_at(res, 0, 1) : std::nullopt;
+    if (!count || !age) {
+        spdlog::error("outbound_request_store: {}", failure(res, "needs_resolution stats failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    return NeedsResolutionStats{*count, *age};
+}
+
+void OutboundRequestStore::refresh_resolution_gauges() const {
+    if (!metrics_)
+        return;
+    const auto stats = needs_resolution_stats();
+    if (!stats)
+        return;
+    metrics_->gauge(kNeedsResolutionMetric).set(static_cast<double>(stats->count));
+    metrics_->gauge(kNeedsResolutionAgeMetric).set(static_cast<double>(stats->oldest_age_seconds));
 }
 
 std::string encode_list_cursor(const ListCursor& cursor) {
