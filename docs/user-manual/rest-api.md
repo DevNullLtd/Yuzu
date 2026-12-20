@@ -5240,7 +5240,7 @@ row fails to persist, the response carries a `Sec-Audit-Failed: true` header
 | `policy.dispatch` | Written by the server (principal `system`) when policy evaluation refuses to dispatch a check, fix or post-fix check; `result=denied`. When it is written and when it can be lost: see the audit log manual. |
 | `policy.enable` | A policy enabled via `POST /api/policies/{id}/enable`. `result` ∈ {`success`, `denied`}. Denied detail is `reason=<token> instruction=<id>` (400, a fragment instruction policy evaluation does not dispatch). |
 | `policy.evaluate` | Compliance evaluation forced for a policy via `POST /api/policies/{id}/evaluate`. `result` ∈ {`success`, `denied`, `error`}. Success detail format `execution_id=<id>`. A refused dispatch (the check names an action policy evaluation does not run) answers its own `409` and audits `result=denied` with `detail=reason=<token>`. Note: the other `409` rejection (no check instruction / no matching agents) returns without emitting an audit row; the `503` degraded-evaluation case (`policy_evaluator_->evaluate_now` returning an error, e.g. an InstructionStore DB/lease failure per ADR-0058, or #4981 PR-1's scope-evaluation abort) DOES audit, `result=error`, detail = the specific underlying-cause string (not a fixed literal — see the route's own 503 documentation) — matches `policy.remediate`'s own `error`-vs-`denied` convention: an infra degrade is not an operator denial. |
-| `policy.remediate` | Manual remediation triggered via `POST /api/policies/{id}/remediate`. `result` ∈ {`success`, `denied`, `error`}. Success detail `execution_id=<id> agents=<n>` (`agents` = delivered count, see the route doc); denied detail carries the reason (`reason=<token>` when the fix names an action policy evaluation does not run, which answers `409`; or e.g. fragment defines no `fix` instruction, no non-compliant agents, a target is already claimed for remediation, or a target has reached its fix-retry cap for this policy); `error` is a genuine store/evaluator degrade, distinct from `denied`. |
+| `policy.remediate` | Manual remediation triggered via `POST /api/policies/{id}/remediate`. `result` ∈ {`success`, `denied`, `error`}. Success detail `execution_id=<id> agents=<n>` (`agents` = delivered count, see the route doc); denied detail carries the reason (`reason=<token>` when the fix names an action policy evaluation does not run, which answers `409`; or e.g. fragment defines no `fix` instruction, no non-compliant agents, a target is already claimed for remediation, a target has reached its fix-retry cap for this policy, or `reason=fix_blocked_four_eyes` (`403`) while four-eyes is enforcing); `error` is a genuine store/evaluator degrade, or `reason=four_eyes_state_unknown` (`503`) when the four-eyes state could not be read, distinct from `denied`. |
 | `quarantine.enable` | Device quarantined (`attempt`, `success` or `failure`; `denied` when the dispatch approval check refuses the request, with `reason=<label> securable=<name>` in the detail, or when the request's two session look-ups named different principals, with `authenticated principal changed during the request now=<account>` in the detail) |
 | `quarantine.disable` | Device released from quarantine (`attempt`, `success` or `failure`; `denied` in the same two cases as `quarantine.enable`) |
 | `ca.cert.issued` | Internal CA signed a per-agent client certificate at enrollment. `target_type=AgentCertificate`, `target_id=<serial>`, `result=success`. Also emitted by `POST /api/v1/ca/issue-code-signing` (gap-matrix #10) / MCP `issue_code_signing_cert`: `target_type=CodeSigningCertificate`, `target_id=<label>` on a rejected request or `<serial_hex>` on success, `detail` carries `purpose=code-signing`; `result=success`, `result=denied` (no CA root, or a bad/unparseable CSR), or `result=failure` (a genuine 5xx — key-load, signing, or `ca_store` write failure). |
@@ -6470,6 +6470,13 @@ when the action belongs to a Forensics-tier plugin; the fix itself is sent by th
 checked here). The authoriser's own message is the body, no
 device status is written and the claims are released. It is decided after the dispatch gate
 (a gated or destructive fix is still the `409` below) and before the stored-pair check below.
+**Response (403), four-eyes:** four-eyes is enforcing on this server and the fix instruction changes
+a device (`error.reason` `fix_blocked_four_eyes`). It is decided before any target is claimed and
+nothing is sent. The targeted devices that no other remediation owns and that are below the retry
+cap show `blocked`, phase `fix`, reason `fix_blocked_four_eyes`; a device with a remediation in
+flight, or at its retry cap, keeps its status. A fix the dispatch gate refuses for another reason
+(the `409` below) and an operator refused for another reason (the `401`/`403` above) keep those
+answers. See [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing).
 **Response (404):** policy not found. **Response (409):** the fix names an action
 that policy evaluation does not run, or an instruction whose approval mode is not `auto` (a refused dispatch, with the same error body
 as `/evaluate` above; the targets become `blocked` and their claims are released;
@@ -6487,7 +6494,8 @@ per-`(policy, agent)` claim in `PolicyStore`, safe across replicas, HA WS-3
 3.4) or it has exhausted its fix-retry cap for this policy. The response body
 message is `"remediation already in flight or retry cap reached for this
 policy"`.
-**Response (503):** either the policy evaluator isn't wired ("policy evaluation
+**Response (503):** either the four-eyes state could not be read (`error.reason`
+`four_eyes_state_unknown`, `retry_after_ms` 5000; nothing was claimed, sent or written), the policy evaluator isn't wired ("policy evaluation
 not available"), the caller's visible devices could not be read (`error.reason`
 `visibility_unavailable`, `retry_after_ms` 5000; nothing was claimed), the caller authorisation
 could not be answered (`error.reason` `fix_instruction_authorization_unavailable`,
@@ -6518,8 +6526,10 @@ caller is `denied` with `reason=fix_instruction_not_authorized` (`403`),
 `reason=fix_instruction_unauthenticated` (`401`), `reason=fix_instruction_unknown` (`400`) or
 `reason=fix_instruction_changed` (`409`); `error` with
 `reason=fix_instruction_authorization_unavailable` or `reason=visibility_unavailable` (`503`) when the
-check could not be answered. The response's `error.reason` carries the same `fix_instruction_*` or
-`visibility_unavailable` token. A refused dispatch is `denied` with `reason=<token>`. A remediation
+check could not be answered. Four-eyes: `denied` with `reason=fix_blocked_four_eyes` (`403`), and
+`error` with `reason=four_eyes_state_unknown` (`503`). The response's `error.reason` carries the same
+`fix_instruction_*`, `visibility_unavailable` or four-eyes token. A refused dispatch is `denied` with
+`reason=<token>`; the four-eyes refusal also writes a `policy.dispatch` `denied` row. A remediation
 that fails inside the server answers `500` and is audited `error` with `reason=remediate_failed`; if
 the fix may already have been sent, its devices read `fixing`, the attempt counts against the retry
 cap, and the targets stay claimed until `fixing_stale_seconds` passes, so read the policy's device
@@ -8203,6 +8213,19 @@ The per-step approval check (a step whose instruction is not `auto` is refused w
 unknown-instruction `400` run only when the approval manager and the instruction store are both
 wired and open; if either is not, this legacy route skips them and goes on to dispatch. The v1 twin
 refuses with `503` instead. The route replies `202` after the steps have been dispatched.
+
+**Four-eyes, before the run:** while four-eyes is enforcing (or this server cannot read its
+four-eyes state), a workflow with any step whose instruction changes a device is refused whole
+before anything is created or sent, as the v1 twin and MCP `execute_workflow` refuse it: `403`
+`second_person_required` (`retry_after_ms` `null`) or `500` `four_eyes_state_unknown`
+(`retry_after_ms` `5000`), an A4 error with `error.reason`, `error.message`, `error.remediation`
+and `error.correlation_id`, and an error toast. No execution row exists yet, so this answer carries
+**no** `execution_id`. The route writes one `workflow.execute` `denied` row,
+`reason=<token> step=<instruction id> action=<plugin>.<action> sent=none`. This check runs in the
+same pass as the unknown-instruction `400`, so only when the instruction store is wired and open
+and the capability registry is set; a step whose instruction no longer exists is not judged here.
+The send-time refusal below still applies to a run that passed it.
+
 A step refused at send time by the targeting gate is recorded failed at once, with no retry and no
 retry sleep. A step refused at send time by four-eyes (`second_person_required`, or
 `four_eyes_state_unknown` once its retries are spent) stops the run whatever its `onFailure` says:

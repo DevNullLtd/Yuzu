@@ -121,13 +121,38 @@ refused: a schedule is held and tried again at the next tick without moving on, 
 is retried with back-off, a remediation answers a retryable `503` and writes no status, and a
 deployment holds for that poll.
 
-Each stop of a schedule, a queued occurrence, a remediation or a deployment poll adds one to
-`yuzu_four_eyes_automation_refused_total{automation,reason}` (`automation` is `schedule`,
-`schedule_delivery`, `policy_remediation` or `deployment`). `YuzuFourEyesAutomationRefused`
-(warning) fires while it has risen in the last 15 minutes, and a schedule counts again at every due
-time. To stop the alert, disable the schedules and policies whose actions change a device, and close
-the page of a held deployment (a deployment advances only while its page polls it). Make the change
-by hand instead, with a second person's approval, once a release can record one.
+Each stop adds one to `yuzu_four_eyes_automation_refused_total{automation,reason}`.
+`YuzuFourEyesAutomationRefused` (warning) is active while that counter has risen in the last 15
+minutes, so it fires for about 15 minutes after each refusal and then clears on its own; an
+automation that is refused less often than every 15 minutes makes it fire and clear in turn. What
+caused it, and what to do, depends on the `automation` label:
+
+| `automation` | What adds one | What to do |
+|---|---|---|
+| `schedule` | A schedule whose action changes a device reached a due time (once per due time with `second_person_required`; once per tick while the state is unknown). | Disable that schedule (the audit row names it) until the change can be made with a second person's approval, or accept the alert at each due time. |
+| `schedule_delivery` | An occurrence already in the outbox was refused and marked failed. Each occurrence counts once. | Nothing to disable: the alert clears 15 minutes after the last queued occurrence is refused. The `command.outbox_delivered` `denied` rows name the missed occurrences. |
+| `policy_remediation` | An operator asked for a manual remediation (`POST /api/policies/{id}/remediate`, the dashboard button). Remediation is never automatic, so no policy needs disabling. | Nothing to disable: tell operators remediation is refused while four-eyes is enforcing. The alert clears 15 minutes after the last request. |
+| `deployment` | A held `/auto` Deploy run was advanced: its deploy page polled it (once per poll). | Close the deploy page, or delete the deployment if it should not run later. |
+
+With `reason` `four_eyes_state_unknown` the server could not read its four-eyes state: follow
+`YuzuFourEyesStateUnknown` (critical), which fires for the same outage once the state has been
+unreadable for more than 180 seconds. Make a refused change by hand instead, with a second person's
+approval, once a release can record one.
+
+### Limits of the automation stops
+
+* **An occurrence queued before four-eyes was turned on is lost.** It is marked failed when it is
+  refused and is not replayed when four-eyes is turned off; the schedule's later due times run as
+  before. The audit rows above are the record of what was missed.
+* **A held deployment does not finish on its own.** A deployment advances only while its deploy
+  page polls it (there is no background runner), so a held deployment stays `running` while
+  nobody has its page open, and resumes only when someone opens the page after four-eyes stops
+  refusing.
+* **Two servers can disagree for a while.** Each server acts on the row it last read: it re-reads
+  every 60 seconds, so for up to about 60 seconds after another server turns four-eyes on, an
+  automation on this server can still claim and send; and while reads fail it keeps the last value
+  for up to 180 seconds (see [What this build does not protect](#what-this-build-does-not-protect)).
+  One server is the supported shape for this preview.
 
 ## The durable state
 

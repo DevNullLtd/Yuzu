@@ -34,7 +34,7 @@ device, and report why (details: [four-eyes.md](four-eyes.md#automations-that-st
 
 They return in a later release that records a second person's approval for an automated run. New
 metric `yuzu_four_eyes_automation_refused_total{automation,reason}` and alert
-`YuzuFourEyesAutomationRefused` (warning). Disable the affected schedules and policies to stop the alert.
+`YuzuFourEyesAutomationRefused` (warning), which fires for about 15 minutes after each refusal. What to do depends on its `automation` label: see [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing).
 
 ## Behaviour change: the four-eyes preview flag, a new database table, and two new ways a server refuses (#6498)
 

@@ -10473,9 +10473,11 @@ groups:
         # Four-eyes P2 (owner ruling D2 A): while four-eyes is enforcing, a schedule, a schedule's
         # outbox delivery, a policy remediation or an /auto Deploy run whose action changes a device
         # stops before it sends anything (four_eyes_automation.hpp). The counter is pre-seeded at 0
-        # for every automation and reason at boot, so the first refusal is an increase. Each
-        # schedule firing counts again, so the alert stays on while such a schedule is enabled:
-        # that is the point, the automation is not running.
+        # for every automation and reason at boot, so the first refusal is an increase. The alert
+        # is active for about 15 minutes after each refusal and then clears; a schedule refused
+        # less often than every 15 minutes makes it fire and clear in turn. Only the schedule and
+        # deployment labels have something to disable or close: schedule_delivery counts each
+        # queued occurrence once, and policy_remediation counts manual remediate requests.
         expr: |
           sum by (instance, automation, reason) (increase(yuzu_four_eyes_automation_refused_total[15m])) > 0
         for: 0m
@@ -10487,7 +10489,8 @@ groups:
             On {{ $labels.instance }} four-eyes refused a {{ $labels.automation }} run with
             {{ $labels.reason }} in the last 15 minutes, before anything was sent. While four-eyes is
             enforcing, schedules, policy remediation and /auto Deploy runs that change a device do not
-            run. Disable the schedule, policy or deployment, or make the change by hand with a second
-            person's approval. With four_eyes_state_unknown the state could not be read: see
-            YuzuFourEyesStateUnknown.
+            run. schedule: disable the schedule the audit row names. deployment: close its deploy
+            page, or delete it. schedule_delivery and policy_remediation: nothing to disable, it
+            clears 15 minutes after the last refusal. With four_eyes_state_unknown the state could not
+            be read: see YuzuFourEyesStateUnknown.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing"
