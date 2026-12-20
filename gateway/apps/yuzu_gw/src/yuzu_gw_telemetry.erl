@@ -379,7 +379,8 @@ handle_event([yuzu, gw, upstream, notify_coalesced], #{count := N}, _Meta, _Conf
 %% reason is on which counter is the give-up table in yuzu_gw_guardian, the one source
 %% of both label sets below. `forward_retried` counts sends that failed and were held
 %% again. `forward_recovered` counts held forwards indexed again after a restart of
-%% the upstream process. `forward_held` carries the hold's four gauges. The label
+%% the upstream process, and those the queue lacked after a repair of the hold's counters
+%% (a session killed between its admit and its wake-up). `forward_held` carries the hold's four gauges. The label
 %% values are closed sets: anything else folds to "unknown".
 handle_event([yuzu, gw, guardian, forward_accepted], #{count := N}, _Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_forward_accepted_total, [], N);

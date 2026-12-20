@@ -159,13 +159,13 @@
 %%% Recording the steps instead cannot be exact: a kill between a step and its record leaves a
 %%% step nobody can classify, and ETS has no write that spans two objects. A recount scans every
 %%% entry once (about 0.2 s at 250,000 entries over 25,000 agents) and only happens after a kill
-%%% inside the span. A pid is reused only after about 2^28 processes have been spawned on the
+%%% inside the span. The upstream's accepted count and wake-up cast run inside the same span (`admit_with/5'), so a kill between the row and the cast is a kill the repair sees, and the upstream indexes the row the queue lacks after it. A pid is reused only after about 2^28 processes have been spawned on the
 %%% node, so a dead reservation is found long before its pid names another process.
 %%% @end
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_guardian_store).
 
--export([settle/0, note_peerless/1, peerless_count/0, peerless_causes/0, peer_key/1, peer_limits/0, peer_count/1, peer_bytes/1, ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, admit/4, origin/1, take/1, release/2, delete/1,
+-export([settle/0, note_peerless/1, peerless_count/0, peerless_causes/0, peer_key/1, peer_limits/0, peer_count/1, peer_bytes/1, ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, admit/4, admit_with/5, origin/1, take/1, release/2, delete/1,
          mark_owed/2, mark_owed/3, mark/4, stamp_hold/3, ack_hold/2, ask/3, done/4, release_ask/3,
          ask_timeout/3, no_custody/1, no_custody/3, delete_owed/1, replace_row/4, adopt_row/3, owed/1,
          owed_count/0, owed_oldest_ms/0, owed_ready/2, owed_rows/0, no_custody_rows/0, asked_rows/0, asked_count/0,
@@ -436,14 +436,35 @@ admit(AgentId, Frame, NowMs) when is_integer(NowMs) ->
 %% entry carries them, so a later give-up of it can say which session it belonged to.
 -spec admit(term(), term(), origin(), integer()) -> {ok, pos_integer()} | {error, refusal()}.
 admit(AgentId, Frame, Origin, NowMs) when is_map(Origin), is_integer(NowMs) ->
+    admit_with(AgentId, Frame, Origin, NowMs, fun(_Seq) -> ok end).
+
+%% @doc admit/4, and Held is called with the sequence number of an admitted entry INSIDE the
+%% admit's reservation (see "The counters"), after the row is written and before the reservation
+%% is removed. The caller's own follow-up to an admit (the upstream's accepted count and its
+%% wake-up cast, yuzu_gw_upstream:forward_guardian_message/3) goes there, so a kill between
+%% the row and that follow-up leaves a dead reservation and the next settle/0 repairs it,
+%% where a kill after admit/4 has returned leaves nothing for anything to find: a held row the
+%% upstream never indexed. An exception from Held takes the same path as one from the admit. It
+%% is not called for a refusal. Keep it short and never make a call in it that waits.
+-spec admit_with(term(), term(), origin(), integer(), fun((pos_integer()) -> term())) ->
+          {ok, pos_integer()} | {error, refusal()}.
+admit_with(AgentId, Frame, Origin, NowMs, Held)
+  when is_map(Origin), is_integer(NowMs), is_function(Held, 1) ->
     try ets:lookup(?TABLE, meta) of
         [{meta, A, Max, MaxBytes, PerAgent, _Ttl}] ->
             case too_large(Frame) of
                 true  -> {error, too_large};
                 false -> section(admit_reserved,
                                  fun() ->
-                                     do_admit(A, Max, MaxBytes, PerAgent, AgentId, Frame,
-                                              Origin, NowMs)
+                                     case do_admit(A, Max, MaxBytes, PerAgent, AgentId, Frame,
+                                                   Origin, NowMs) of
+                                         {ok, Seq} = Ok ->
+                                             _ = Held(Seq),
+                                             fault(admit_woken),
+                                             Ok;
+                                         {error, _} = Refused ->
+                                             Refused
+                                     end
                                  end)
             end;
         [] ->

@@ -1247,12 +1247,19 @@ forward_guardian_message(AgentId, ResponseFrame) ->
 %% the session's own give-up and marks the agent for that session.
 -spec forward_guardian_message(binary(), map(), yuzu_gw_guardian_store:origin()) -> ok.
 forward_guardian_message(AgentId, ResponseFrame, Origin) ->
-    case yuzu_gw_guardian_store:admit(AgentId, ResponseFrame, Origin,
-                                      erlang:monotonic_time(millisecond)) of
-        {ok, Seq} ->
-            %% Counted before the wake-up, so accepted is never behind delivered.
-            telemetry:execute([yuzu, gw, guardian, forward_accepted], #{count => 1}, #{}),
-            gen_server:cast(?SERVER, {guardian_wake, Seq, AgentId});
+    %% The accepted count and the wake-up run INSIDE the admit's reservation (admit_with/5): a
+    %% session killed between the row and the cast leaves a dead reservation, the tick's repair
+    %% finds it and indexes the row (guardian_reindex_unqueued/1). Done after the admit had
+    %% returned, a kill there would leave a reservation of nothing and a row the queue lacks.
+    Held = fun(Seq) ->
+                   %% Counted before the wake-up, so accepted is never behind delivered.
+                   telemetry:execute([yuzu, gw, guardian, forward_accepted], #{count => 1}, #{}),
+                   gen_server:cast(?SERVER, {guardian_wake, Seq, AgentId})
+           end,
+    case yuzu_gw_guardian_store:admit_with(AgentId, ResponseFrame, Origin,
+                                           erlang:monotonic_time(millisecond), Held) of
+        {ok, _Seq} ->
+            ok;
         {error, Reason} ->
             log_guardian_refusal(AgentId, Reason),
             yuzu_gw_guardian:give_up(AgentId, Reason, 1, Origin#{from => session})
@@ -2486,8 +2493,14 @@ handle_info({timeout, TRef, guardian_due}, #state{gtimer = {_, TRef}} = State) -
 %% safety net (a drain also follows every result and every breaker move).
 handle_info(guardian_tick, State) ->
     Before = notify_counts(State),
-    ok = guardian_settle_counters(),
-    State0 = guardian_sweep_start(State),
+    %% A repair means a session or this process was killed inside an admit or a delete: a
+    %% killed admit may have left a held row no wake-up will ever name, so index what the
+    %% queue lacks before the sweep looks at the table.
+    State00 = case guardian_settle_counters() of
+                  repaired -> guardian_reindex_unqueued(State);
+                  _        -> State
+              end,
+    State0 = guardian_sweep_start(State00),
     State1 = guardian_owed_sweep(State0),
     State2 = guardian_signal_tick(State1),
     emit_guardian_held(State2),
@@ -4952,6 +4965,8 @@ guardian_settle_counters() ->
                                            "The Guardian hold's counters could not be repaired yet: "
                                            "a live admit or delete outlasted the wait", []),
             ok;
+        repaired ->
+            repaired;
         _ ->
             ok
     catch
@@ -4961,6 +4976,39 @@ guardian_settle_counters() ->
                                            [Class, Reason]),
             ok
     end.
+
+%% After a repair of the hold's counters: index the held rows the queue does not know. A session
+%% killed after its row was written and before its wake-up was cast (inside the admit's
+%% reservation, yuzu_gw_guardian_store:admit_with/5) leaves such a row. Nothing would send it:
+%% the drain reads the index. The TTL sweep reads the table, so the row would end at its TTL as
+%% a give-up (never delivered), or at the restart that indexes every row. The queue's put is idempotent on the
+%% sequence number, so a row already indexed, or one whose wake-up is still in the mailbox,
+%% is not queued twice. An entry in flight is never one of these (it is in the queue), so it is
+%% left alone. The scan copies no frame and runs only after a repair, which has just recounted
+%% every row. These rows were counted accepted if the session got that far; if it did not, the
+%% balance reads above `accepted' by one (see gateway.md).
+guardian_reindex_unqueued(#state{gq = Q0} = State) ->
+    Now = erlang:monotonic_time(millisecond),
+    Entries = try yuzu_gw_guardian_store:scan_index()
+              catch error:badarg -> []
+              end,
+    {Q, Indexed} =
+        lists:foldl(
+          fun(#{in_flight := true}, Acc) ->
+                  Acc;
+             (#{seq := Seq, agent := AgentId, attempts := Attempts}, {QAcc, N}) ->
+                  case yuzu_gw_guardian_queue:put(AgentId, Seq, Attempts, Now, QAcc) of
+                      {queued, QNext}  -> {QNext, N + 1};
+                      {duplicate, _}   -> {QAcc, N}
+                  end
+          end, {Q0, 0}, Entries),
+    case Indexed of
+        0 -> ok;
+        _ -> telemetry:execute([yuzu, gw, guardian, forward_recovered], #{count => Indexed}, #{}),
+             logger:warning("Indexed ~b held guardian forward(s) the queue did not have, after a "
+                            "repair of the hold's counters", [Indexed])
+    end,
+    State#state{gq = Q}.
 
 %% init/1: index what a restarted instance finds in the table, in admission order
 %% (so each agent's order is kept). An entry that was in flight may have been sent
@@ -4972,7 +5020,7 @@ recover_guardian(#state{gq = Q0} = State) ->
     %% A kill of this process or of a session in the middle of a change of the hold's counters
     %% leaves a reservation that names a dead process: repair it now, so the counters equal the
     %% rows before the first entry is indexed (K4; the tick repairs one that is left later).
-    ok = guardian_settle_counters(),
+    _ = guardian_settle_counters(),
     Entries = try yuzu_gw_guardian_store:scan_index()
               catch error:badarg -> []
               end,

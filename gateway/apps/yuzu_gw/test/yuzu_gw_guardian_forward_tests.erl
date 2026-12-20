@@ -125,6 +125,10 @@ guardian_forward_test_() ->
        {timeout, 60, fun sweep_chain_is_never_duplicated/0}},
       {"UP-2: expired entries met at dequeue are cleared in slices, and the process answers between them",
        {timeout, 60, fun dequeue_expiry_is_sliced/0}},
+      {"a session killed between the held row and the wake-up: the tick's repair indexes the row and it is delivered",
+       {timeout, 30, fun session_killed_before_the_wake_is_indexed_and_delivered/0}},
+      {"a session killed after the wake-up: the repair indexes nothing twice and the event is delivered once",
+       {timeout, 30, fun session_killed_after_the_wake_is_delivered_once/0}},
       {"perf-3: a wake-up does the put and the drain only, never release_settled",
        fun wake_does_not_settle/0},
       {"the drain window halves on an unacknowledged answer and a timeout and regrows by one per delivery",
@@ -1459,6 +1463,55 @@ queued(Msg) ->
 %% release_settled would release (their keys are not held), leaves them alone; a handler
 %% that does settle (the tick) releases them. The breaker is set open so the Guardian
 %% drain starts nothing from this process.
+%% A session killed (as a kill, no `after' runs) at Point of the admit while it forwards one
+%% event; it must really have died there.
+forward_killed_at(Point, Agent, N) ->
+    {_, Ref} = spawn_monitor(
+                 fun() ->
+                     put({yuzu_gw_guardian_store, die_at}, Point),
+                     _ = yuzu_gw_upstream:forward_guardian_message(Agent, frame(N), #{peer => <<"10.0.0.1">>})
+                 end),
+    receive {'DOWN', Ref, process, _, killed} -> ok
+    after 5000 -> erlang:error(session_not_killed)
+    end.
+
+%% The row is written, the session dies before it counts the event or wakes the upstream
+%% process: nothing but the dead reservation says the row exists. The tick's repair finds it
+%% and the upstream indexes the row, so the event is sent and delivered, not left to expire.
+%% It was never counted accepted (the session died first): the documented over-count by one.
+session_killed_before_the_wake_is_indexed_and_delivered() ->
+    forward_killed_at(admit_row, agent(1), 1),
+    barrier(),
+    ?assertEqual(1, held()),
+    ?assertEqual(0, c(forward_accepted)),
+    ?assertEqual(0, calls()),
+    yuzu_gw_upstream ! guardian_tick,
+    await(fun() -> c(forward_delivered) =:= 1 end),
+    await(fun() -> held() =:= 0 end),
+    ?assertEqual([{agent(1), frame(1)}], call_log()),
+    ?assertEqual(1, c(forward_recovered)),
+    ?assertEqual(0, given_up()),
+    %% the next tick has nothing to repair and sends nothing again
+    yuzu_gw_upstream ! guardian_tick,
+    barrier(),
+    ?assertEqual(1, calls()),
+    ?assertEqual(1, c(forward_recovered)).
+
+%% Killed once the wake-up is cast and counted but before the reservation ends: the upstream
+%% already queued the row, so the repair that follows indexes nothing and the event is sent
+%% once.
+session_killed_after_the_wake_is_delivered_once() ->
+    forward_killed_at(admit_woken, agent(1), 1),
+    await(fun() -> c(forward_delivered) =:= 1 end),
+    yuzu_gw_upstream ! guardian_tick,
+    barrier(),
+    ?assertEqual(1, c(forward_accepted)),
+    ?assertEqual(0, c(forward_recovered)),
+    await(fun() -> held() =:= 0 end),
+    ?assertEqual(1, calls()),
+    ?assertEqual(0, given_up()),
+    assert_balanced().
+
 wake_does_not_settle() ->
     State0 = sys:get_state(yuzu_gw_upstream),
     Key = {<<"agent-w">>, <<"session">>, <<"home">>},

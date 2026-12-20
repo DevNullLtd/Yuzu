@@ -1931,7 +1931,7 @@ peer_full_is_returned_and_owed_test() ->
 -define(PAUSE, {yuzu_gw_guardian_store, pause_at}).
 
 fault_points() ->
-    [admit_reserved, admit_agent, admit_peer, admit_count, admit_bytes, admit_row,
+    [admit_reserved, admit_agent, admit_peer, admit_count, admit_bytes, admit_row, admit_woken,
      delete_reserved, delete_taken, delete_bytes, delete_count, delete_peer, delete_agent].
 
 a_kill_at_every_step_leaves_the_counters_equal_to_the_rows_test_() ->
@@ -1949,6 +1949,7 @@ killed_at(Point) ->
              admit_count -> fun() -> yuzu_gw_guardian_store:admit(<<"a">>, frame(3), Origin, 0) end;
              admit_bytes -> fun() -> yuzu_gw_guardian_store:admit(<<"a">>, frame(3), Origin, 0) end;
              admit_row   -> fun() -> yuzu_gw_guardian_store:admit(<<"a">>, frame(3), Origin, 0) end;
+             admit_woken -> fun() -> yuzu_gw_guardian_store:admit(<<"a">>, frame(3), Origin, 0) end;
              _           -> fun() -> yuzu_gw_guardian_store:delete(S1) end
          end,
     ?assertEqual(killed, die_at(Point, Op)),
@@ -1994,6 +1995,50 @@ raised_at(Point) ->
     [ok = yuzu_gw_guardian_store:delete(maps:get(seq, E)) || E <- yuzu_gw_guardian_store:scan()],
     ?assertEqual(#{count => 0, bytes => 0}, yuzu_gw_guardian_store:counts()),
     assert_counters_match_rows().
+
+%% admit_with/5: the caller's follow-up runs inside the admit's reservation, with the sequence
+%% number of the row that was just written, so a kill in it is a kill the repair sees.
+admit_with_runs_the_follow_up_inside_the_reservation_test() ->
+    with_store([], fun() ->
+        Me = self(),
+        {ok, Seq} = yuzu_gw_guardian_store:admit_with(
+                      <<"a">>, frame(1), #{}, 0,
+                      fun(S) -> Me ! {held, S, reservations(), yuzu_gw_guardian_store:scan()} end),
+        receive {held, Seq, Resv, Rows} ->
+                ?assertEqual([Me], Resv),
+                ?assertEqual([Seq], [maps:get(seq, R) || R <- Rows])
+        after 1000 -> erlang:error(follow_up_not_run) end,
+        ?assertEqual([], reservations()),
+        assert_counters_match_rows()
+    end).
+
+admit_with_does_not_run_the_follow_up_on_a_refusal_test() ->
+    with_store([{guardian_hold_max_per_agent, 16}], fun() ->
+        [{ok, _} = yuzu_gw_guardian_store:admit(<<"a">>, frame(N), #{}, 0) || N <- lists:seq(1, 16)],
+        Me = self(),
+        ?assertEqual({error, agent_full},
+                     yuzu_gw_guardian_store:admit_with(<<"a">>, frame(17), #{}, 0,
+                                                      fun(S) -> Me ! {ran, S} end)),
+        receive {ran, _} -> erlang:error(follow_up_ran_on_refusal) after 0 -> ok end
+    end).
+
+%% A kill in the follow-up leaves the row and a dead reservation, which the repair finds.
+a_kill_in_the_admit_follow_up_is_repaired_test() ->
+    with_store([], fun() ->
+        ?assertEqual(killed,
+                     die_at_with(fun() -> yuzu_gw_guardian_store:admit_with(
+                                            <<"a">>, frame(1), #{}, 0,
+                                            fun(_) -> exit(self(), kill), receive never -> ok end end)
+                                 end)),
+        ?assertEqual(1, length(yuzu_gw_guardian_store:scan())),
+        ?assertEqual(repaired, yuzu_gw_guardian_store:settle()),
+        assert_counters_match_rows()
+    end).
+
+%% Run Op in a process; its exit reason.
+die_at_with(Op) ->
+    {_Pid, Ref} = spawn_monitor(fun() -> _ = Op() end),
+    receive {'DOWN', Ref, process, _, Reason} -> Reason after 5000 -> timeout end.
 
 %% Run Op in a process that raises an error at Point; what it raised.
 raise_at(Point, Op) ->
