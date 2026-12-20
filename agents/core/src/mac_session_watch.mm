@@ -1,6 +1,6 @@
 // mac_session_watch.mm -- the macOS console-user watch (mac_session_watch.hpp): the thin OS shell.
 //
-// A SystemConfiguration dynamic-store notification on State:/Users/ConsoleUser is delivered on the watch's own
+// A SystemConfiguration dynamic-store notification on State:/Users/ConsoleUser is delivered on the watch's own // personal-data-ok: a SystemConfiguration key name, not a home path
 // serial queue and calls SessionWatchGate::fire(). Every store call, set-up and teardown alike, runs on that
 // queue, so a configd that does not answer blocks the queue and never an agent thread.
 //

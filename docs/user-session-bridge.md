@@ -506,7 +506,7 @@ an unknown list reaches nobody (`not_reachable`, fail closed). From a usable lis
    rows and do not count to the first limit.
 
 A change of the console user pokes the bridge at once: the agent subscribes to the console user of the
-SystemConfiguration dynamic store (`State:/Users/ConsoleUser`) on its own serial queue, and each change
+SystemConfiguration dynamic store (`State:/Users/ConsoleUser`) on its own serial queue, and each change <!-- personal-data-ok: a SystemConfiguration key name, not a home path -->
 makes the bridge list the sessions again, so a survey for a user who signs in later is shown when the
 session appears. The five-minute relist remains the backstop (a store that does not answer, or a
 notification that was lost): a survey for a user who is not signed in at the send time is shown at the

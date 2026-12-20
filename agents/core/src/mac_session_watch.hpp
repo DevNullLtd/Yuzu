@@ -43,7 +43,7 @@ private:
 };
 
 #if defined(__APPLE__)
-/// A subscription to the console user of the SystemConfiguration dynamic store (`State:/Users/ConsoleUser`).
+/// A subscription to the console user of the SystemConfiguration dynamic store (`State:/Users/ConsoleUser`). // personal-data-ok: a SystemConfiguration key name, not a home path
 /// Every change calls `fn` on the watch's own serial queue, through a SessionWatchGate. The constructor only
 /// queues the set-up and the destructor only queues the teardown, so a configd that does not answer costs
 /// the queue and no agent thread; a failed set-up logs once and the watch stays quiet (the 300 s relist is the
