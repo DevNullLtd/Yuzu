@@ -170,7 +170,7 @@ Pipe-delimited rows via `write_output()`, one line per process (or, for `query`,
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `found` | bool | - | Windows, Linux, macOS | `true` | One leading row: true if at least one process name contains the filter (case-insensitive substring), false if none does and every process could be judged. When none does and a process could not be judged, there is no found row: the answer is the one row error\|filter_unevaluated\|name and the command fails. Values: true, false. |
+| `found` | bool | - | Windows, Linux, macOS | `true` | One leading row: true if at least one process name contains the filter (case-insensitive substring), false if none does and every process could be judged. When none does and a process could not be judged, there is no found row: the answer is the one row error\|filter_unevaluated\|name and the command fails. When the OS gave no listing there is no found row either: the answer is the one row error\|not_listed\|<cause> and the command fails. Values: true, false. |
 | `pid` | int64 | - | Windows, Linux, macOS | `1936` | The matching process's numeric identifier. Absent (no row) when found=false. Values: integer. |
 | `name` | string | - | Windows, Linux, macOS | `svchost.exe` | The matching process's short name, same format and truncation rules as processes.list's name column. Absent (no row) when found=false. Values: free text. |
 <!-- END GENERATED -->
@@ -446,5 +446,5 @@ summary||||||||||||||||||||||||complete||3|3|3|0|0|0|0|0|0
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_b.hpp`
 - Tests: `tests/test_processes_definition.py` · `tests/unit/test_processes_detail_answer.cpp` · `tests/unit/test_processes_detail_rows.cpp` · `tests/unit/test_processes_filters.cpp` · `tests/unit/test_processes_local_dispatcher.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
-- Changelog: `changelog.d/2026-12-16-processes-detail-and-filters.added.md` · `changelog.d/2026-12-16-processes-filter-refusals.changed.md` · `changelog.d/2026-12-17-processes-list-cut-names.changed.md` · `changelog.d/2026-12-17-processes-query-cut-names.fixed.md`
+- Changelog: `changelog.d/2026-12-16-processes-detail-and-filters.added.md` · `changelog.d/2026-12-16-processes-filter-refusals.changed.md` · `changelog.d/2026-12-17-processes-list-cut-names.changed.md` · `changelog.d/2026-12-17-processes-query-cut-names.fixed.md` · `changelog.d/2026-12-20-processes-failed-listing.fixed.md`
 <!-- END GENERATED -->
