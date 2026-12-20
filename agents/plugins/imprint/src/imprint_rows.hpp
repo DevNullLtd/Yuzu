@@ -53,6 +53,7 @@ inline constexpr std::size_t kMaxAnswerBytes = kMaxAnswerRows * (kMaxLineBytes +
 static_assert(kMaxAnswerRows < kStoreRowsPerAgent, "the trailer is never the row the store's row cap drops");
 static_assert(kMaxAnswerBytes <= 1024 * 1024, "an answer is at most 1 MiB, so no row is ever cut for bytes");
 static_assert(kMaxAnswerBytes < kStoreBytesPerRow, "the whole answer fits the store's per-row byte cap");
+static_assert(kStoredRemainderRows == kMaxGapRows + 1, "a volume's stored rows are read one past what an answer states");
 static_assert(kMaxGapRows >= kMaxVolumeRows, "every shown volume can fold to one volume-wide gap row");
 
 /// The kinds of row an answer counts, each with its own cap. `fixed` rows are the few the action always writes
@@ -97,37 +98,6 @@ private:
     std::array<std::size_t, 4> kept_{};
     std::array<std::size_t, 4> cut_{};
     std::vector<std::string> rows_;
-};
-
-// ---- the snapshot an answer is built from ----
-
-/// One stored name of a file whose stored digest is one asked for, from a file the store holds as `hashed`.
-struct DigestMatch {
-    Sha256Digest digest{};
-    int64_t file_row{0};
-    int64_t path_row{0};
-    int64_t size{0};
-    int64_t hashed_at{0};
-    int64_t volume_id{0};
-    std::string path; ///< the mount path followed by the names under it, in the walk's spelling
-};
-
-/// The stored remainder rows of one volume (reasons `in_remainder` holds for), the first kMaxGapRows + 1 and how
-/// many the volume holds.
-struct VolumeRemainder {
-    std::vector<CoverageRow> rows;
-    int64_t total{0};
-};
-
-/// Everything an answer is built from, read in ONE store call, so the rows, the verdict, the switch and the
-/// trailer all come from the same facts.
-struct AnswerSnapshot {
-    Settings settings;
-    WriteFence fence;
-    std::vector<VolumeRecord> volumes;
-    std::vector<VolumeRemainder> remainders; ///< one per volume, in the same order
-    DeviceFacts facts;
-    std::vector<std::vector<DigestMatch>> matches; ///< one list per digest asked for, in the same order
 };
 
 // ---- shared rows ----

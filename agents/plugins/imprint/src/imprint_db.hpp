@@ -28,6 +28,7 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -315,6 +316,44 @@ struct PendingFile {
     std::string path;
 };
 
+/// One stored name of a file whose stored digest is one asked for, from a file the store holds as `hashed`.
+struct DigestMatch {
+    Sha256Digest digest{};
+    int64_t file_row{0};
+    int64_t path_row{0};
+    int64_t size{0};
+    int64_t hashed_at{0};
+    int64_t volume_id{0};
+    std::string path; ///< the mount path followed by the names under it, in the walk's spelling
+};
+
+/// Stored coverage rows an answer reads for one volume: one past the gap rows it can state (kMaxGapRows,
+/// imprint_rows.hpp, asserts it), so the answer can tell the volume holds more.
+inline constexpr std::size_t kStoredRemainderRows = 25;
+
+/// The stored coverage rows of one volume, the first kStoredRemainderRows (the remainder an answer states), and how
+/// many the volume holds.
+struct VolumeRemainder {
+    std::vector<CoverageRow> rows;
+    int64_t total{0};
+};
+
+/// What an answer reads from the store besides the digests: how many matches each digest may show.
+struct AnswerRead {
+    std::size_t quota{0}; ///< a digest's read stops one past it, so the answer can tell that it was cut
+};
+
+/// Everything an answer is built from, read in ONE store call, so the rows, the verdict, the switch and the
+/// trailer all come from the same facts.
+struct AnswerSnapshot {
+    Settings settings;
+    WriteFence fence;
+    std::vector<VolumeRecord> volumes;
+    std::vector<VolumeRemainder> remainders; ///< one per volume, in the same order
+    DeviceFacts facts;
+    std::vector<std::vector<DigestMatch>> matches; ///< one list per digest asked for, in the same order
+};
+
 /// A stored directory below a parent.
 struct ChildDir {
     int64_t dir_row{0};
@@ -418,6 +457,13 @@ inline constexpr const char* kCoalesceNameCountSql =
 inline constexpr const char* kPendingBatchSql =
     "SELECT file_row, volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, continuity FROM files "
     "WHERE hash_state = 'pending' AND (size, file_row) > (?1, ?2) ORDER BY size, file_row LIMIT ?3";
+/// The names of the files the store holds as `hashed` under one digest, in (file row, path row) order: an index
+/// scan on files_by_sha256 and paths_by_file. ?1 the digest, ?2 the limit.
+inline constexpr const char* kDigestMatchSql =
+    "SELECT f.file_row, p.path_row, f.size, f.hashed_at, f.volume_id, p.dir_row, p.name "
+    "FROM files f JOIN paths p ON p.file_row = f.file_row "
+    "WHERE f.sha256 = ?1 AND f.hash_state = 'hashed' "
+    "ORDER BY f.file_row, p.path_row LIMIT ?2";
 /// One page of a directory's child directories in name order, resumed after the last name read: an
 /// index scan on the dirs table's UNIQUE (volume_id, parent_dir_row, name). ?1 volume, ?2 parent
 /// row, ?3 the name to resume after (empty for the first page), ?4 the limit.
@@ -657,6 +703,13 @@ public:
     /// rows and file states of the volumes the index walks, each under its D13 reason.
     [[nodiscard]] std::expected<DeviceFacts, std::string> device_facts();
 
+    /// What an answer to a lookup is built from, read in one store call: for each digest the names of the files the
+    /// store holds as `hashed` under it, in (file row, path row) order and up to `read.quota + 1` of them; the
+    /// volumes; each walked volume's stored coverage rows; the device facts; and the settings with their write
+    /// fence.
+    [[nodiscard]] std::expected<AnswerSnapshot, std::string>
+    answer_snapshot(std::span<const Sha256Digest> digests, const AnswerRead& read);
+
     /// Records (or refreshes) one uncovered scope. One row per volume, scope, kind and reason. `pass` stamps the row
     /// (0 is a standing row, written by the policy or the plan, which a row of a pass never takes over); a count
     /// reason adds to a row of the same pass and replaces one of another.
@@ -758,6 +811,11 @@ private:
     std::expected<std::vector<VolumeRecord>, std::string> volumes_locked();
     std::expected<std::vector<CoverageRow>, std::string> coverage_locked(int64_t volume_id);
     std::expected<DeviceFacts, std::string> device_facts_locked();
+    std::expected<FencedSettings, std::string> fenced_read_locked();
+    std::expected<std::vector<DigestMatch>, std::string>
+    digest_matches_locked(const Sha256Digest& digest, std::size_t limit,
+                          const std::map<int64_t, std::string>& mounts);
+    std::expected<VolumeRemainder, std::string> volume_remainder_locked(int64_t volume_id);
     IndexingState indexing_state_locked(const Settings& settings,
                                         std::optional<int64_t> free_disk_bytes);
     std::expected<int64_t, std::string> apply_budget_locked(int64_t budget_bytes);

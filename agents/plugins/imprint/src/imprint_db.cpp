@@ -751,6 +751,10 @@ std::expected<FencedSettings, std::string> ImprintDb::fenced_settings() {
     const StoreCall call{*this};
     if (!call)
         return std::unexpected(call.refusal());
+    return fenced_read_locked();
+}
+
+std::expected<FencedSettings, std::string> ImprintDb::fenced_read_locked() {
     auto settings = settings_locked();
     if (!settings)
         return std::unexpected(std::move(settings.error()));
@@ -1447,6 +1451,116 @@ std::expected<DeviceFacts, std::string> ImprintDb::device_facts_locked() {
     if (rc != SQLITE_DONE)
         return std::unexpected(std::format("device facts: {}", sqlite3_errmsg(db_.get())));
     return facts;
+}
+
+std::expected<std::vector<DigestMatch>, std::string>
+ImprintDb::digest_matches_locked(const Sha256Digest& digest, std::size_t limit,
+                                 const std::map<int64_t, std::string>& mounts) {
+    // Only a file the store holds as hashed matches: a row that is pending, unreadable, unstable or skipped keeps
+    // no digest it can be asked about. The partial index files_by_sha256 serves the lookup, and the rows come in
+    // (file row, path row) order.
+    auto stmt = prepare(db_.get(), kDigestMatchSql);
+    if (!stmt)
+        return std::unexpected(std::move(stmt.error()));
+    if (!bind_all(stmt->get(), std::span<const std::uint8_t>{digest}, static_cast<int64_t>(limit)))
+        return std::unexpected(std::format("digest matches: bind: {}", sqlite3_errmsg(db_.get())));
+    std::vector<DigestMatch> out;
+    std::vector<std::pair<int64_t, std::string>> names; // each match's directory row and name
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(stmt->get())) == SQLITE_ROW) {
+        DigestMatch m;
+        m.digest = digest;
+        m.file_row = sqlite3_column_int64(stmt->get(), 0);
+        m.path_row = sqlite3_column_int64(stmt->get(), 1);
+        m.size = sqlite3_column_int64(stmt->get(), 2);
+        m.hashed_at = sqlite3_column_int64(stmt->get(), 3);
+        m.volume_id = sqlite3_column_int64(stmt->get(), 4);
+        names.emplace_back(sqlite3_column_int64(stmt->get(), 5), column_text(stmt->get(), 6).value_or(""));
+        out.push_back(std::move(m));
+    }
+    if (rc != SQLITE_DONE)
+        return std::unexpected(std::format("digest matches: {}", sqlite3_errmsg(db_.get())));
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        const auto mount = mounts.find(out[i].volume_id);
+        if (mount == mounts.end())
+            return std::unexpected(std::format("file {} names a volume the store does not hold", out[i].file_row));
+        auto dir = dir_scope_locked(names[i].first, mount->second);
+        if (!dir)
+            return std::unexpected(std::move(dir.error()));
+        out[i].path = join_scope(*dir, names[i].second);
+    }
+    return out;
+}
+
+std::expected<VolumeRemainder, std::string> ImprintDb::volume_remainder_locked(int64_t volume_id) {
+    VolumeRemainder out;
+    auto count = prepare(db_.get(), "SELECT count(*) FROM coverage WHERE volume_id = ?1");
+    if (!count)
+        return std::unexpected(std::move(count.error()));
+    if (!bind_all(count->get(), volume_id) || sqlite3_step(count->get()) != SQLITE_ROW)
+        return std::unexpected(std::format("coverage count: {}", sqlite3_errmsg(db_.get())));
+    out.total = sqlite3_column_int64(count->get(), 0);
+    // One past what an answer can state, so it can tell the volume holds more.
+    auto stmt = prepare(db_.get(), "SELECT scope_path, kind, reason, entries, recorded_at, pass FROM coverage "
+                                   "WHERE volume_id = ?1 ORDER BY scope_path, kind, reason LIMIT ?2");
+    if (!stmt)
+        return std::unexpected(std::move(stmt.error()));
+    if (!bind_all(stmt->get(), volume_id, static_cast<int64_t>(kStoredRemainderRows)))
+        return std::unexpected(std::format("coverage: bind: {}", sqlite3_errmsg(db_.get())));
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(stmt->get())) == SQLITE_ROW) {
+        CoverageRow r;
+        r.scope_path = column_text(stmt->get(), 0).value_or("");
+        r.kind = column_text(stmt->get(), 1).value_or("");
+        r.reason = column_text(stmt->get(), 2).value_or("");
+        r.entries = sqlite3_column_int64(stmt->get(), 3);
+        r.recorded_at = sqlite3_column_int64(stmt->get(), 4);
+        r.pass = sqlite3_column_int64(stmt->get(), 5);
+        out.rows.push_back(std::move(r));
+    }
+    if (rc != SQLITE_DONE)
+        return std::unexpected(std::format("coverage: {}", sqlite3_errmsg(db_.get())));
+    return out;
+}
+
+std::expected<AnswerSnapshot, std::string> ImprintDb::answer_snapshot(std::span<const Sha256Digest> digests,
+                                                                      const AnswerRead& read) {
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
+    AnswerSnapshot snap;
+    auto fenced = fenced_read_locked();
+    if (!fenced)
+        return std::unexpected(std::move(fenced.error()));
+    snap.settings = std::move(fenced->settings);
+    snap.fence = std::move(fenced->fence);
+    auto volumes = volumes_locked();
+    if (!volumes)
+        return std::unexpected(std::move(volumes.error()));
+    snap.volumes = std::move(*volumes);
+    std::map<int64_t, std::string> mounts;
+    for (const VolumeRecord& v : snap.volumes) {
+        mounts.emplace(v.volume_id, v.mount_path);
+        VolumeRemainder remainder;
+        if (v.state == VolumeState::current || v.state == VolumeState::capped) {
+            auto rows = volume_remainder_locked(v.volume_id);
+            if (!rows)
+                return std::unexpected(std::move(rows.error()));
+            remainder = std::move(*rows);
+        }
+        snap.remainders.push_back(std::move(remainder));
+    }
+    auto facts = device_facts_locked();
+    if (!facts)
+        return std::unexpected(std::move(facts.error()));
+    snap.facts = *facts;
+    for (const Sha256Digest& digest : digests) {
+        auto matches = digest_matches_locked(digest, read.quota + 1, mounts);
+        if (!matches)
+            return std::unexpected(std::move(matches.error()));
+        snap.matches.push_back(std::move(*matches));
+    }
+    return snap;
 }
 
 /// The statements one slice's entry writes use, prepared on first use and kept for the holder's life:
