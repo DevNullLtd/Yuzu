@@ -264,7 +264,8 @@ TEST_CASE("macos disk tokens: a finished run maps to a value or the whole token"
     struct Case {
         const char* name;
         TerminationReason why;
-        bool tool_ran;
+        bool tool_ran;   ///< the convenience flags are deliberately free of the reason
+        bool timed_out;  ///< (the cause follows termination_reason alone)
         int exit_code;
         bool truncated;
         const char* cause; ///< what follows the prefix; empty for a parsed run
@@ -272,27 +273,34 @@ TEST_CASE("macos disk tokens: a finished run maps to a value or the whole token"
     };
     constexpr TerminationReason kExit = TerminationReason::exited;
     for (const Case c : {
-             Case{"deadline", TerminationReason::deadline, true, -1, false, "deadline_exceeded",
-                  false},
-             Case{"cancelled", TerminationReason::cancelled, true, -1, false, "deadline_exceeded",
-                  false},
-             Case{"deadline before the tool ran", TerminationReason::deadline, false, -1, false,
+             Case{"deadline", TerminationReason::deadline, true, true, -1, false,
                   "deadline_exceeded", false},
-             Case{"spawn error", TerminationReason::spawn_error, false, -1, false, "spawn_error",
+             Case{"cancelled", TerminationReason::cancelled, true, true, -1, false,
+                  "deadline_exceeded", false},
+             Case{"deadline before the tool ran", TerminationReason::deadline, false, true, -1,
+                  false, "deadline_exceeded", false},
+             Case{"deadline with both flags clear", TerminationReason::deadline, false, false, -1,
+                  false, "deadline_exceeded", false},
+             Case{"spawn error", TerminationReason::spawn_error, false, false, -1, false,
+                  "spawn_error", false},
+             Case{"spawn error with both flags set", TerminationReason::spawn_error, true, true,
+                  -1, false, "spawn_error", false},
+             Case{"signalled", TerminationReason::signaled, true, false, -1, false, "terminated",
                   false},
-             Case{"signalled", TerminationReason::signaled, true, -1, false, "terminated", false},
-             Case{"line limit", TerminationReason::line_limit, true, -1, false, "terminated",
-                  false},
-             Case{"non-zero exit", kExit, true, 1, false, "exit_1", false},
-             Case{"truncated", kExit, true, 0, true, "output_truncated", false},
-             Case{"parse error", kExit, true, 0, false, "shape_unrecognised", true},
-             Case{"parsed", kExit, true, 0, false, "", true},
+             Case{"line limit", TerminationReason::line_limit, true, false, -1, false,
+                  "terminated", false},
+             Case{"non-zero exit", kExit, true, false, 1, false, "exit_1", false},
+             Case{"clean exit with timed_out set", kExit, true, true, 0, false,
+                  "shape_unrecognised", true},
+             Case{"truncated", kExit, true, false, 0, true, "output_truncated", false},
+             Case{"parse error", kExit, true, false, 0, false, "shape_unrecognised", true},
+             Case{"parsed", kExit, true, false, 0, false, "", true},
          }) {
         CAPTURE(c.name);
         SubprocessResult r;
         r.termination_reason = c.why;
         r.tool_ran = c.tool_ran;
-        r.timed_out = c.why == TerminationReason::deadline || c.why == TerminationReason::cancelled;
+        r.timed_out = c.timed_out;
         r.exit_code = c.exit_code;
         r.output_truncated = c.truncated;
         r.output = "bytes";
