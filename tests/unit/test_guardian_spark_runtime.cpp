@@ -17631,7 +17631,7 @@ TEST_CASE("folded drifts are carried into the drift reported after a fix write",
     CHECK(d2[0].drift.collapsed_count == 1);
 }
 
-TEST_CASE("a failed write or a stale generation does not open the window (#3388 guard)",
+TEST_CASE("a failed write or a stale generation does not clear the debounce anchor (#3388 guard)",
           "[spark][runtime][10543]") {
     {
         DriftAfterCompliantRig rig;

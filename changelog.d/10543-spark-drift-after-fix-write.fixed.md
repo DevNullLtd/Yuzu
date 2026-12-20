@@ -1,1 +1,1 @@
-- Guardian (Spark path, dormant until the flip): a drift after a successful fix write is now reported even when no fix signal was built; a failed write and repeated drifts still fold inside the debounce window (#10543).
+- Guardian (Spark path, dormant until the flip): a drift after a successful fix write is now reported even when no fix signal was built; a failed write and repeated drifts still fold inside the debounce window. The live legacy guards are unchanged (#10543).

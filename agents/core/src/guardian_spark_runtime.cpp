@@ -4719,8 +4719,8 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
                     // debounce window. The server's last word is "compliant", and a drift
                     // the observer does not write would otherwise wait for a later sweep.
                     // Since #10543 the fix-write sites clear the anchor themselves, so the
-                    // decider already reports these natively; this stays as the defence for a
-                    // generation with emit_compliant_edge false.
+                    // decider already reports these natively; this is now live only for a
+                    // generation with emit_compliant_edge false (a compliant read no write made).
                     const bool folded_edge = !sig.would_report &&
                                              out.verdict == ComplianceVerdict::Drifted &&
                                              rg->eval.emit.last_compliant == true;

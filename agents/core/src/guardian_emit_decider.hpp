@@ -60,7 +60,7 @@ struct EmitDeciderState {
     std::uint64_t suppressed{0};
 };
 
-/// The server has been (or is about to be) told "compliant" for this rule: the next drift
+/// The server is being told "compliant" for this rule: the next drift
 /// is news, so a window opened by an earlier drift must not fold it (Ruling 108, #9907
 /// item 1, #10543). Clears the anchor only; `suppressed` stays so the next reported drift
 /// still carries the count folded before. The ONE home for that pair: the compliant edge

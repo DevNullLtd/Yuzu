@@ -130,3 +130,24 @@ TEST_CASE("decide_emit: emit_compliant_edge=false parity mode still folds across
     REQUIRE(decide_emit(true, s, 1000, at_ms(100), false).kind == EmitKind::Silent);
     REQUIRE(decide_emit(false, s, 1000, at_ms(200), false).kind == EmitKind::Silent);
 }
+
+// #10543: a successful fix write tells the server "compliant" without a CompliantEdge being
+// returned, so the runtime calls mark_told_compliant directly. It clears the anchor, keeps the
+// folded count, and sets last_compliant; a drift inside the window then emits.
+TEST_CASE("mark_told_compliant clears the anchor, keeps the folded count, sets last_compliant",
+          "[spark][decider][10543]") {
+    EmitDeciderState s;
+    REQUIRE(decide_emit(false, s, 1000, at_ms(0)).kind == EmitKind::Drift);
+    REQUIRE(decide_emit(false, s, 1000, at_ms(50)).kind == EmitKind::Silent); // suppressed = 1
+    mark_told_compliant(s);
+    CHECK(s.last_compliant == true);
+    CHECK_FALSE(s.last_emit.has_value());
+    CHECK(s.suppressed == 1);
+    const auto r = decide_emit(false, s, 1000, at_ms(100)); // inside the old window
+    REQUIRE(r.kind == EmitKind::Drift);
+    CHECK(r.collapsed_count == 1);
+    // The write's own compliant read afterwards is not a second edge.
+    EmitDeciderState t;
+    mark_told_compliant(t);
+    CHECK(decide_emit(true, t, 1000, at_ms(0)).kind == EmitKind::Silent);
+}
