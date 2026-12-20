@@ -18,15 +18,22 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <future>
 #include <memory>
+#include <vector>
+
+#ifdef __APPLE__
+#include <yuzu/agent/scoped_cfref.hpp>
+#endif
 
 using namespace std::chrono_literals;
 using yuzu::agent::BoundedStatus;
 using yuzu::agent::GuiSession;
 using yuzu::agent::GuiSessionsRead;
 using yuzu::agent::kGuiSessionsDeadline;
+using yuzu::agent::parse_gui_sessions_for_test;
 using yuzu::agent::read_gui_sessions;
 using yuzu::agent::read_gui_sessions_for_test;
 
@@ -83,6 +90,110 @@ TEST_CASE("a never-returning reader times out, then Abandoned, then recovers",
                BoundedStatus::Completed;
     }));
 }
+
+#ifdef __APPLE__
+namespace {
+
+using yuzu::agent::ScopedCFRef;
+
+ScopedCFRef<CFNumberRef> cf_number(std::int64_t n) {
+    return ScopedCFRef<CFNumberRef>{CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &n)};
+}
+
+/// A SessionInfo row from five values (borrowed: the dictionary retains them).
+ScopedCFRef<CFDictionaryRef> cf_row(CFTypeRef uid, CFTypeRef asid, CFTypeRef user, CFTypeRef console,
+                                    CFTypeRef done) {
+    const void* keys[] = {CFSTR("kCGSSessionUserIDKey"), CFSTR("kCGSSessionAuditIDKey"),
+                          CFSTR("kCGSSessionUserNameKey"), CFSTR("kCGSSessionOnConsoleKey"),
+                          CFSTR("kCGSessionLoginDoneKey")};
+    const void* values[] = {uid, asid, user, console, done};
+    return ScopedCFRef<CFDictionaryRef>{CFDictionaryCreate(kCFAllocatorDefault, keys, values, 5,
+                                                           &kCFTypeDictionaryKeyCallBacks,
+                                                           &kCFTypeDictionaryValueCallBacks)};
+}
+
+ScopedCFRef<CFDictionaryRef> good_row(std::int64_t uid = 501) {
+    const auto id = cf_number(uid);
+    const auto asid = cf_number(100015);
+    return cf_row(id.get(), asid.get(), CFSTR("kim"), kCFBooleanTrue, kCFBooleanTrue);
+}
+
+ScopedCFRef<CFArrayRef> cf_rows(const std::vector<ScopedCFRef<CFDictionaryRef>>& rows) {
+    std::vector<const void*> items;
+    for (const auto& row : rows)
+        items.push_back(row.get());
+    return ScopedCFRef<CFArrayRef>{CFArrayCreate(kCFAllocatorDefault, items.data(),
+                                                 static_cast<CFIndex>(items.size()),
+                                                 &kCFTypeArrayCallBacks)};
+}
+
+} // namespace
+
+TEST_CASE("parse_gui_sessions_for_test: a good row parses", "[bounded_os_call][agent][mac_gui]") {
+    std::vector<ScopedCFRef<CFDictionaryRef>> rows;
+    rows.push_back(good_row());
+    const auto r = parse_gui_sessions_for_test(cf_rows(rows).get());
+    REQUIRE(r.well_formed);
+    REQUIRE(r.sessions.size() == 1);
+    CHECK(r.sessions[0].uid == 501);
+    CHECK(r.sessions[0].asid == 100015);
+    CHECK(r.sessions[0].user == "kim");
+    CHECK(r.sessions[0].on_console);
+    CHECK(r.sessions[0].login_done);
+}
+
+TEST_CASE("parse_gui_sessions_for_test: a wrong-typed value is not well formed",
+          "[bounded_os_call][agent][mac_gui]") {
+    const auto asid = cf_number(100015);
+    std::vector<ScopedCFRef<CFDictionaryRef>> rows;
+    rows.push_back(good_row());
+    rows.push_back(cf_row(CFSTR("501"), asid.get(), CFSTR("lee"), kCFBooleanTrue, kCFBooleanFalse));
+    const auto r = parse_gui_sessions_for_test(cf_rows(rows).get());
+    CHECK_FALSE(r.well_formed);
+    CHECK(r.sessions.empty()); // the good row before it is not kept
+}
+
+TEST_CASE("parse_gui_sessions_for_test: a negative uid is not well formed",
+          "[bounded_os_call][agent][mac_gui]") {
+    std::vector<ScopedCFRef<CFDictionaryRef>> rows;
+    rows.push_back(good_row(-1));
+    CHECK_FALSE(parse_gui_sessions_for_test(cf_rows(rows).get()).well_formed);
+}
+
+TEST_CASE("parse_gui_sessions_for_test: a uid above uint32 is not well formed",
+          "[bounded_os_call][agent][mac_gui]") {
+    std::vector<ScopedCFRef<CFDictionaryRef>> rows;
+    rows.push_back(good_row(std::int64_t{4294967295} + 1));
+    CHECK_FALSE(parse_gui_sessions_for_test(cf_rows(rows).get()).well_formed);
+    rows.clear();
+    rows.push_back(good_row(4294967295)); // the largest uint32 is accepted
+    CHECK(parse_gui_sessions_for_test(cf_rows(rows).get()).well_formed);
+}
+
+TEST_CASE("parse_gui_sessions_for_test: 257 rows is not well formed, 256 is",
+          "[bounded_os_call][agent][mac_gui]") {
+    std::vector<ScopedCFRef<CFDictionaryRef>> rows;
+    for (std::size_t i = 0; i < yuzu::agent::kMaxGuiRows; ++i)
+        rows.push_back(good_row());
+    CHECK(parse_gui_sessions_for_test(cf_rows(rows).get()).well_formed);
+    rows.push_back(good_row());
+    const auto r = parse_gui_sessions_for_test(cf_rows(rows).get());
+    CHECK_FALSE(r.well_formed);
+    CHECK(r.sessions.empty());
+}
+
+TEST_CASE("parse_gui_sessions_for_test: what is not an array answers unknown",
+          "[bounded_os_call][agent][mac_gui]") {
+    CHECK_FALSE(parse_gui_sessions_for_test(nullptr).well_formed);
+    CHECK_FALSE(parse_gui_sessions_for_test(CFSTR("not an array")).well_formed);
+}
+#else
+TEST_CASE("parse_gui_sessions_for_test answers unknown off macOS", "[bounded_os_call][agent][mac_gui]") {
+    const auto r = parse_gui_sessions_for_test(nullptr);
+    CHECK_FALSE(r.well_formed);
+    CHECK(r.sessions.empty());
+}
+#endif
 
 #ifdef __APPLE__
 // The one automated run of the Core Foundation path: the real SystemConfiguration read and the row parse,
