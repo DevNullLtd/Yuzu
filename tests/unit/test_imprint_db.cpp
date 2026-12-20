@@ -2537,7 +2537,7 @@ TEST_CASE("imprint db: the pending files of named sizes and rows are read by ind
     CHECK(names(*s.db->pending_of_sizes(sizes, 5, all[1].file_row, 100)) == "9:nine");
     CHECK(s.db->pending_of_sizes(sizes, 9, all[2].file_row, 100)->empty());
     CHECK(s.db->pending_of_sizes({}, -1, 0, 100)->empty());
-    // By row: in the order asked, a row that is gone or no longer pending is left out.
+    // By row: in the order asked, a row that is gone or does not read pending is left out.
     const std::vector<int64_t> rows{all[2].file_row, 99999, all[0].file_row};
     CHECK(names(*s.db->pending_of_rows(rows)) == "9:nine,5:five-a");
     CHECK(s.db->pending_of_rows({})->empty());
