@@ -149,7 +149,7 @@ MUTANTS = [
     ("34-reconciler-writes-a-request-with-an-empty-reason", "outbound_audit_reconciler.cpp", [
         ("if (!r.outcome_reason || r.outcome_reason->empty())", "if (!r.outcome_reason)")]),
     ("35-reconciler-ignores-the-leader-gate", "outbound_audit_reconciler.cpp", [
-        ("if (!deps_.backend.open() || (deps_.leader_ok && !deps_.leader_ok()))",
+        ("if (!deps_.backend.open() || !deps_.leader_ok || !deps_.leader_ok())",
          "if (!deps_.backend.open())")]),
     ("36-reconciler-writes-the-reference", "outbound_audit_reconciler.cpp", [
         ('(r.external_ref ? " has_ref=true" : " has_ref=false")',
