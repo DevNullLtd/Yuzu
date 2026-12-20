@@ -318,7 +318,8 @@ static_assert(kChainCauseCount == 14);
 /// for a partial chain, in either watch mode, and only when repairing it can help or has not yet
 /// been reported. A TRANSIENT partial cause (`is_transient_partial`: the arm's time budget, a
 /// resource error, no wait) can clear on a retry, so it repairs on every periodic verification. A
-/// PERMANENT partial cause (the path itself causes it: denied, vanished, too deep, ...) cannot be
+/// PERMANENT partial cause (the path itself causes it: denied, vanished, too deep, ...; `stale` and
+/// `install_failed` are not of this kind and repair every time, see the body) cannot be
 /// repaired, so re-arming it every interval would only cost K-1 opens and registrations on an
 /// audited subtree each time; it repairs once per partial episode, while `warned` (the watch's
 /// ChainPartial warn has been claimed for logging, `RegWatch::chain_partial_warned`) is still
@@ -328,7 +329,12 @@ static_assert(kChainCauseCount == 14);
 /// shelter installs nothing from the verification: it stages an ordinary re-arm, which builds the
 /// chain for the new shelter (#9604), so no chain is kept across a move.
 [[nodiscard]] constexpr bool periodic_wants_chain(ChainCause installed, bool warned) noexcept {
-    return is_partial(installed) && (is_transient_partial(installed) || !warned);
+    // `stale` (a kept chain that no longer fits the held depth) and `install_failed` (an install
+    // that threw) are not caused by the path: a re-arm builds a fresh chain and clears them, so
+    // they repair on every periodic verification like a transient cause.
+    return is_partial(installed) &&
+           (is_transient_partial(installed) || installed == ChainCause::stale ||
+            installed == ChainCause::install_failed || !warned);
 }
 
 // -- Observability -----------------------------------------------------------------------------

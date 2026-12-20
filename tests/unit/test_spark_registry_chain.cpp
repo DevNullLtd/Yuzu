@@ -625,13 +625,18 @@ TEST_CASE("Registry chain L8: periodic_wants_chain", "[spark][mechanism][7877][r
         INFO("cause " << static_cast<int>(c));
         for (const bool warned : {false, true}) {
             INFO("warned " << warned);
-            const bool expected = is_partial(c) && (is_transient_partial(c) || !warned);
+            // `stale` and `install_failed` are not caused by the path: they repair every time.
+            const bool repairable = is_transient_partial(c) || c == ChainCause::stale ||
+                                    c == ChainCause::install_failed;
+            const bool expected = is_partial(c) && (repairable || !warned);
             CHECK(periodic_wants_chain(c, warned) == expected);
         }
         // A transient cause repairs whether or not its warn was claimed; a permanent one only
         // until it was; a chain that is not partial never does.
         CHECK(periodic_wants_chain(c, false) == is_partial(c));
-        CHECK(periodic_wants_chain(c, true) == (is_partial(c) && is_transient_partial(c)));
+        CHECK(periodic_wants_chain(c, true) ==
+              (is_partial(c) && (is_transient_partial(c) || c == ChainCause::stale ||
+                                 c == ChainCause::install_failed)));
     }
     for (const bool warned : {false, true}) {
         CHECK_FALSE(periodic_wants_chain(ChainCause::complete, warned));
@@ -643,10 +648,11 @@ TEST_CASE("Registry chain L8: periodic_wants_chain", "[spark][mechanism][7877][r
     }
     CHECK(periodic_wants_chain(ChainCause::denied, false));
     CHECK_FALSE(periodic_wants_chain(ChainCause::denied, true));
+    // Repairable whatever the warn flag says: a re-arm builds a fresh chain and clears them.
     CHECK(periodic_wants_chain(ChainCause::install_failed, false));
-    CHECK_FALSE(periodic_wants_chain(ChainCause::install_failed, true));
+    CHECK(periodic_wants_chain(ChainCause::install_failed, true));
     CHECK(periodic_wants_chain(ChainCause::stale, false));
-    CHECK_FALSE(periodic_wants_chain(ChainCause::stale, true));
+    CHECK(periodic_wants_chain(ChainCause::stale, true));
 }
 
 // ---------------------------------------------------------------------------------------------
