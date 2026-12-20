@@ -7,7 +7,11 @@
 
 #include <algorithm>
 #include <exception>
+#include <random>
+#include <system_error>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #include "outbound_credential_injection.hpp"
 #include "outbound_pack.hpp"
@@ -26,6 +30,16 @@ constexpr const char* kStaleMetric = "yuzu_server_outbound_stale_settlements_tot
 constexpr const char* kReclaimedMetric = "yuzu_server_outbound_reclaimed_total";
 constexpr const char* kStatusClassMetric = "yuzu_server_outbound_send_status_class_total";
 constexpr const char* kAuditOwedMetric = "yuzu_server_outbound_audit_owed";
+constexpr const char* kRetriesMetric = "yuzu_server_outbound_retries_total";
+constexpr const char* kThrottledMetric = "yuzu_server_outbound_throttled_total";
+constexpr const char* kThrottleBeyondMetric = "yuzu_server_outbound_throttle_beyond_horizon_total";
+constexpr const char* kInFlightMetric = "yuzu_server_outbound_in_flight";
+constexpr const char* kPacedMetric = "yuzu_server_outbound_paced_total";
+
+/// The reasons a request goes back to retry_wait after a send (the label of the retries counter).
+constexpr std::string_view kRetryReasons[] = {reason::kNotSent, reason::kNoEffect,
+                                              reason::kReadFailed, reason::kAuthFailed,
+                                              reason::kThrottled};
 
 constexpr const char* kPrincipal = "system:outbound-sender";
 constexpr const char* kCorrelation = "outbound-sender";
@@ -34,6 +48,63 @@ constexpr const char* kOutcomeAction = "outbound.request.outcome";
 constexpr const char* kRevokedAction = "outbound.request.authorization_revoked";
 
 constexpr std::string_view kStatusClasses[] = {"2xx", "3xx", "4xx", "5xx", "none"};
+
+/// The extra worker threads of `OutboundSender::run`. Every thread started here is joined by
+/// `join_all` and by the destructor, so none outlives the call that made the group. A thread that
+/// cannot be started is logged and skipped: the sender then runs with fewer workers.
+class WorkerGroup {
+public:
+    WorkerGroup() = default;
+    WorkerGroup(const WorkerGroup&) = delete;
+    WorkerGroup& operator=(const WorkerGroup&) = delete;
+    WorkerGroup(WorkerGroup&&) = delete;
+    WorkerGroup& operator=(WorkerGroup&&) = delete;
+    ~WorkerGroup() { join_all(); }
+
+    void start(std::function<void()> fn) {
+        try {
+            threads_.emplace_back(std::move(fn));
+        } catch (const std::system_error& e) {
+            spdlog::error("outbound_sender: a worker thread could not be started ({})", e.what());
+        }
+    }
+    void join_all() noexcept {
+        for (auto& t : threads_) {
+            if (t.joinable())
+                t.join();
+        }
+        threads_.clear();
+    }
+
+private:
+    std::vector<std::thread> threads_;
+};
+
+/// Counts one attempt in flight for the gauge, for as long as it lives. The count and the gauge
+/// change under one mutex, so the gauge never ends on a value an earlier change left behind.
+class InFlightScope {
+public:
+    InFlightScope(std::mutex& mu, std::int64_t& n, yuzu::MetricsRegistry* m)
+        : mu_(mu), n_(n), metrics_(m) {
+        change(+1);
+    }
+    InFlightScope(const InFlightScope&) = delete;
+    InFlightScope& operator=(const InFlightScope&) = delete;
+    InFlightScope(InFlightScope&&) = delete;
+    InFlightScope& operator=(InFlightScope&&) = delete;
+    ~InFlightScope() { change(-1); }
+
+private:
+    void change(std::int64_t by) {
+        const std::lock_guard<std::mutex> lock{mu_};
+        n_ += by;
+        if (metrics_)
+            metrics_->gauge(kInFlightMetric).set(static_cast<double>(n_));
+    }
+    std::mutex& mu_;
+    std::int64_t& n_;
+    yuzu::MetricsRegistry* metrics_;
+};
 
 /// Zeroes the credential header an attempt injected, once, on every route out of the attempt, and
 /// then tells the test observer (empty in production) what the request holds. The header value is
@@ -78,10 +149,10 @@ private:
 /// outbound_sender.hpp states.
 class AttemptRun {
 public:
-    AttemptRun(SenderDeps& deps, AuditThrottle& hold_throttle, const RequestRecord& record,
-               Clock::time_point claimed_at)
-        : deps_(deps), throttle_(hold_throttle), rec_(record), claimed_at_(claimed_at),
-          wipe_(deps.wipe_observer) {}
+    AttemptRun(SenderDeps& deps, AuditThrottle& hold_throttle, OutboundSendPacer& pacer,
+               const JitterFn& jitter, const RequestRecord& record, Clock::time_point claimed_at)
+        : deps_(deps), throttle_(hold_throttle), pacer_(pacer), jitter_(jitter), rec_(record),
+          claimed_at_(claimed_at), wipe_(deps.wipe_observer) {}
 
     void run() {
         if (!rec_.attempt_token) {
@@ -207,6 +278,29 @@ private:
         }
     }
 
+    /// Give the claim back unsent because the connection is being spaced. No audit row: nothing
+    /// was refused, the request only waits. The delay is the remaining time rounded up to whole
+    /// seconds, at least one.
+    void release_paced(std::chrono::milliseconds wait) {
+        if (deps_.metrics)
+            deps_.metrics->counter(kPacedMetric).increment();
+        const auto f = fence();
+        if (!f) {
+            spdlog::warn("outbound_sender: request {}: no leadership to release the claim",
+                         rec_.id);
+            return;
+        }
+        ReleaseSpec spec;
+        spec.to = RequestState::RetryWait;
+        spec.reason = std::string{reason::kPaced};
+        spec.delay =
+            std::max(std::chrono::seconds{1}, std::chrono::ceil<std::chrono::seconds>(wait));
+        const auto released = deps_.backend.release_unsent(rec_.id, token_, spec, *f);
+        if (!released)
+            spdlog::warn("outbound_sender: request {}: release failed ({}); the claim will expire",
+                         rec_.id, request_error_name(released.error()));
+    }
+
     /// True when the whole send (its deadline, the transport's drain wait and the margin) still
     /// fits before the local claim deadline. Used before and after the send intent.
     [[nodiscard]] bool claim_has_room() const {
@@ -221,6 +315,13 @@ private:
     /// Steps 3 to 8 of the attempt. `intent_tried_` is set once the intent insert was tried: an
     /// exception from then on is ambiguous, never "not sent".
     BeforeSend before_send() {
+        // 2. Spacing: a connection inside its minimum interval, or held after a throttle or a
+        // refused credential, gets the claim back unsent; nothing is read or written for it.
+        if (const auto wait = pacer_.wait_needed(rec_.connection_id, now());
+            wait > std::chrono::milliseconds{0}) {
+            release_paced(wait);
+            return BeforeSend::Stop;
+        }
         // 3. Reauthorise on one snapshot of the connection.
         switch (deps_.authority.check(rec_.submitter)) {
         case AuthorityVerdict::Permitted:
@@ -379,11 +480,13 @@ private:
         try {
             result = deps_.transport.send(prepared_->request, Deadline{now() + kSendDeadline});
         } catch (...) {
+            pacer_.note_send_end(rec_.connection_id, now());
             wipe_.wipe();
             spdlog::error("outbound_sender: request {}: the transport threw; ambiguous", rec_.id);
             settle_with(exception_result());
             return;
         }
+        pacer_.note_send_end(rec_.connection_id, now());
         // 12. Wipe, before anything else runs.
         wipe_.wipe();
         // 11. Classify; an exception here is ambiguous too.
@@ -393,12 +496,38 @@ private:
                                   std::chrono::system_clock::time_point{
                                       std::chrono::milliseconds{rec_.expires_at_ms}}};
             const auto verdict = classify_send_result(*definition_, result, ctx);
-            spec = map_result(verdict.verdict.evaluation.outcome, result.core.outcome);
+            ResultInput in;
+            in.outcome = verdict.verdict.evaluation.outcome;
+            in.transport = result.core.outcome;
+            in.retry_after = verdict.verdict.evaluation.retry_after;
+            in.reference = verdict.verdict.extracted.reference;
+            // The Retry-After reader gives delay 0 and no "beyond" at or past expiry, so the
+            // sender checks the request's own expiry itself.
+            in.expired = ctx.now >= ctx.expires_at;
+            in.attempt_no = rec_.attempt_no;
+            const MappedResult mapped = map_result(in, jitter_);
+            spec = mapped.spec;
+            throttled_ = mapped.throttled;
+            if (mapped.pacer_hold > std::chrono::seconds{0})
+                pacer_.hold_for(rec_.connection_id, mapped.pacer_hold, now());
         } catch (...) {
             spec = exception_result();
         }
         count_status(result.core.status);
-        settle_with(spec);
+        if (settle_with(spec))
+            count_settled(spec);
+    }
+
+    /// The counters of a settle that took effect: retries by reason, throttles.
+    void count_settled(const SettleSpec& spec) const {
+        if (!deps_.metrics)
+            return;
+        if (spec.to == RequestState::RetryWait)
+            deps_.metrics->counter(kRetriesMetric, {{"reason", spec.reason}}).increment();
+        if (throttled_)
+            deps_.metrics->counter(kThrottledMetric).increment();
+        if (spec.reason == reason::kThrottleBeyondHorizon)
+            deps_.metrics->counter(kThrottleBeyondMetric).increment();
     }
 
     void count_status(int status) const {
@@ -427,7 +556,7 @@ private:
     /// the outcome audit. When the settle is stale the sender tries to store the late result; if
     /// that store itself fails the result is only logged. Either way the request is left to expire
     /// and be reclaimed as ambiguous.
-    void settle_with(const SettleSpec& spec) {
+    bool settle_with(const SettleSpec& spec) {
         const auto f = fence();
         if (!f) {
             // Leadership is known lost: the settle cannot run, which is the stale case.
@@ -436,7 +565,7 @@ private:
                          rec_.id);
             count_stale();
             record_late(spec);
-            return;
+            return false;
         }
         const auto settled = deps_.backend.settle(rec_.id, token_, spec, *f);
         if (!settled) {
@@ -446,18 +575,22 @@ private:
                           "expire as ambiguous",
                           rec_.id, request_error_name(settled.error()));
             record_late(spec);
-            return;
+            return false;
         }
         if (!*settled) {
             // Stale: another leader owns the request. Only evidence is written, no state.
             count_stale();
             record_late(spec);
-            return;
+            return false;
         }
-        const std::string detail =
-            base_detail() + " state=" + std::string{state_name(spec.to)} + " reason=" + spec.reason;
-        if (audit(kOutcomeAction, spec.to == RequestState::Delivered ? "success" : "recorded",
-                  detail)) {
+        // The value of a reference is never written to an audit row, only whether one is held.
+        const std::string detail = base_detail() + " state=" + std::string{state_name(spec.to)} +
+                                   " reason=" + spec.reason +
+                                   (spec.external_ref ? " has_ref=true" : " has_ref=false");
+        // A delivery whose reference could not be read is flagged: it is recorded, not a success.
+        const bool clean_success =
+            spec.to == RequestState::Delivered && spec.reason != reason::kDeliveredReferenceUnknown;
+        if (audit(kOutcomeAction, clean_success ? "success" : "recorded", detail)) {
             (void)deps_.backend.mark_audit_written(rec_.id, rec_.attempt_no);
         } else {
             // The flag stays set; a failed audit write never causes a second send of this request.
@@ -465,10 +598,14 @@ private:
                          "audit_owed stays set",
                          rec_.id);
         }
+        return true;
     }
 
     SenderDeps& deps_;
     AuditThrottle& throttle_;
+    OutboundSendPacer& pacer_;
+    const JitterFn& jitter_;
+    bool throttled_ = false;
     const RequestRecord& rec_;
     Clock::time_point claimed_at_;
     std::string token_;
@@ -557,58 +694,100 @@ bool AuditThrottle::admit(const std::string& key, Clock::time_point now) {
 
 // --- result table ----------------------------------------------------------------------------
 
-SettleSpec map_result(ContractOutcome outcome, SendOutcome transport) {
-    SettleSpec spec;
-    const auto hold = [&](std::string_view result, std::string_view why) {
-        spec.to = RequestState::RetryWait;
+MappedResult map_result(const ResultInput& in, const JitterFn& jitter) {
+    MappedResult out;
+    SettleSpec& spec = out.spec;
+    const auto set = [&](RequestState to, std::string_view result, std::string_view why) {
+        spec.to = to;
         spec.result = std::string{result};
         spec.reason = std::string{why};
-        spec.delay = kRetryHold;
     };
-    switch (outcome) {
+    // A wait: backoff for this attempt, raised to the vendor's Retry-After when it gave one.
+    const auto wait = [&](RequestState to, std::string_view result, std::string_view why) {
+        set(to, result, why);
+        spec.delay = next_delay(in.attempt_no, in.retry_after, jitter).seconds;
+    };
+    // A vendor's request to slow down. The connection waits as long as the request does; when the
+    // request itself ends, it still waits the vendor's stated time (at most the 72 hour horizon),
+    // so the requests queued behind it respect the vendor's delay too.
+    const auto throttle = [&] {
+        out.throttled = true;
+        const Delay d = next_delay(in.attempt_no, in.retry_after, jitter);
+        if (throttle_ends_request(in.retry_after, in.expired)) {
+            set(RequestState::Dead, reason::kThrottled, reason::kThrottleBeyondHorizon);
+            out.pacer_hold = std::min(d.seconds, kRetryAfterHorizonCap);
+            return;
+        }
+        set(RequestState::RetryWait, reason::kThrottled, reason::kThrottled);
+        spec.delay = d.seconds;
+        out.pacer_hold = d.seconds;
+    };
+    switch (in.outcome) {
     case ContractOutcome::Delivered:
-        spec.to = RequestState::Delivered;
-        spec.result = "delivered";
-        spec.reason = std::string{reason::kDelivered};
-        return spec;
+        set(RequestState::Delivered, reason::kDelivered, reason::kDelivered);
+        // A reference past the column's bound is not stored; the delivery stands.
+        if (in.reference && !in.reference->empty() && in.reference->size() <= kMaxExternalRefBytes)
+            spec.external_ref = *in.reference;
+        return out;
     case ContractOutcome::Rejected:
+        set(RequestState::Dead, "rejected", reason::kRejectedByVendor);
+        return out;
     case ContractOutcome::AuthFailed:
-        spec.to = RequestState::Dead;
-        spec.result = "rejected";
-        spec.reason = std::string{reason::kRejectedByVendor};
-        return spec;
+        // A rotated or wrong credential is an operator's fix: the request waits (it is still
+        // bound by its expiry) and so does the connection, so one bad credential does not burn
+        // every request queued behind it.
+        set(RequestState::RetryWait, reason::kAuthFailed, reason::kAuthFailed);
+        spec.delay = kAuthHold;
+        out.pacer_hold = kAuthHold;
+        return out;
     case ContractOutcome::Throttled:
-        hold("throttled", reason::kNoEffect);
-        return spec;
+        throttle();
+        return out;
     case ContractOutcome::NoEffect:
-    case ContractOutcome::ReadFailed:
-        if (transport == SendOutcome::NotSent)
-            hold("not_sent", reason::kNotSent);
-        else if (outcome == ContractOutcome::ReadFailed)
-            // A read whose transport answer was ambiguous or effect-assumed: retry-safe for a
-            // read, but the attempt must not say "no effect" about a send that may have landed.
-            hold("read_failed", reason::kNoEffect);
+        if (in.retry_after) { // a vendor that says "no effect" and "wait" is throttling
+            throttle();
+            return out;
+        }
+        if (in.transport == SendOutcome::NotSent)
+            wait(RequestState::RetryWait, reason::kNotSent, reason::kNotSent);
         else
-            hold("no_effect", reason::kNoEffect);
-        return spec;
+            wait(RequestState::RetryWait, reason::kNoEffect, reason::kNoEffect);
+        return out;
+    case ContractOutcome::ReadFailed:
+        wait(RequestState::RetryWait, reason::kReadFailed, reason::kReadFailed);
+        return out;
     case ContractOutcome::EffectAssumed:
-        spec.to = RequestState::NeedsResolution;
-        spec.result = "effect_assumed";
-        spec.reason = std::string{reason::kEffectAssumed};
-        return spec;
+        // A success whose reference or body could not be read: the effect almost certainly
+        // happened, and waiting for an operator would invite a duplicate. Delivered, flagged.
+        set(RequestState::Delivered, reason::kDeliveredReferenceUnknown,
+            reason::kDeliveredReferenceUnknown);
+        return out;
     case ContractOutcome::Ambiguous:
     case ContractOutcome::kCount:
         break;
     }
-    spec.to = RequestState::NeedsResolution;
-    spec.result = "ambiguous";
-    spec.reason = std::string{reason::kAmbiguousSend};
-    return spec;
+    // Ambiguous, and any value outside the enum: an operator decides, nothing is repeated.
+    set(RequestState::NeedsResolution, "ambiguous", reason::kAmbiguousSend);
+    return out;
 }
 
 // --- the sender ------------------------------------------------------------------------------
 
-OutboundSender::OutboundSender(SenderDeps deps) : deps_(std::move(deps)) {}
+namespace {
+
+/// A uniform whole number from 0 to `ceiling`, from a generator each thread seeds once.
+std::int64_t process_jitter(std::int64_t ceiling) {
+    if (ceiling <= 0)
+        return 0;
+    thread_local std::mt19937_64 gen{std::random_device{}()};
+    return std::uniform_int_distribution<std::int64_t>{0, ceiling}(gen);
+}
+
+} // namespace
+
+OutboundSender::OutboundSender(SenderDeps deps)
+    : deps_(std::move(deps)), jitter_fn_(deps_.jitter ? deps_.jitter : JitterFn{process_jitter}),
+      pacer_(deps_.min_send_interval) {}
 
 Clock::time_point OutboundSender::now() const {
     return deps_.now ? deps_.now() : Clock::now();
@@ -637,6 +816,23 @@ void OutboundSender::seed_metrics() {
     for (const auto label : kStatusClasses)
         m->counter(kStatusClassMetric, {{"class", std::string{label}}});
     m->gauge(kAuditOwedMetric);
+    m->describe(kRetriesMetric, "Outbound requests sent back to retry_wait after a send, by reason",
+                "counter");
+    m->describe(kThrottledMetric, "Outbound sends the vendor answered with a request to slow down",
+                "counter");
+    m->describe(kThrottleBeyondMetric,
+                "Outbound requests ended because the vendor's stated wait is beyond their life",
+                "counter");
+    m->describe(kInFlightMetric, "Attempts in progress now (workers inside an attempt)", "gauge");
+    m->describe(kPacedMetric,
+                "Outbound claims given back unsent because the connection is being spaced",
+                "counter");
+    for (const auto why : kRetryReasons)
+        m->counter(kRetriesMetric, {{"reason", std::string{why}}});
+    m->counter(kThrottledMetric);
+    m->counter(kThrottleBeyondMetric);
+    m->gauge(kInFlightMetric);
+    m->counter(kPacedMetric);
 }
 
 std::size_t OutboundSender::tick() {
@@ -645,12 +841,25 @@ std::size_t OutboundSender::tick() {
     const auto first = deps_.fence ? deps_.fence() : std::nullopt;
     if (!first)
         return 0;
+    housekeeping(*first);
+    return claim_loop();
+}
 
+std::size_t OutboundSender::work() {
+    if (!deps_.backend.open())
+        return 0;
+    const auto first = deps_.fence ? deps_.fence() : std::nullopt;
+    if (!first)
+        return 0;
+    return claim_loop();
+}
+
+void OutboundSender::housekeeping(const LeaderFence& first) {
     // Housekeeping first: requests past their time, then claims a crash or a pause left behind.
     if (const auto expired = deps_.backend.expire_due(kMaxClaimsPerTick); !expired)
         spdlog::warn("outbound_sender: expiring requests failed ({})",
                      request_error_name(expired.error()));
-    const auto reclaimed = deps_.backend.reclaim_expired(kMaxClaimsPerTick, *first);
+    const auto reclaimed = deps_.backend.reclaim_expired(kMaxClaimsPerTick, first);
     if (!reclaimed) {
         spdlog::warn("outbound_sender: reclaiming claims failed ({})",
                      request_error_name(reclaimed.error()));
@@ -666,7 +875,9 @@ std::size_t OutboundSender::tick() {
         if (const auto owed = deps_.backend.count_audit_owed())
             deps_.metrics->gauge(kAuditOwedMetric).set(static_cast<double>(*owed));
     }
+}
 
+std::size_t OutboundSender::claim_loop() {
     std::size_t attempted = 0;
     while (attempted < kMaxClaimsPerTick) {
         if ((deps_.stop_requested && deps_.stop_requested()) ||
@@ -692,8 +903,44 @@ std::size_t OutboundSender::tick() {
     return attempted;
 }
 
+bool OutboundSender::stopping() const {
+    // No stop function means nothing could ever end run(): read it as "stop".
+    return !deps_.stop_requested || deps_.stop_requested();
+}
+
+void OutboundSender::worker_loop(bool with_housekeeping) {
+    while (!stopping()) {
+        std::size_t attempted = 0;
+        try {
+            // The leader gate: a replica that is not the leader does nothing, not even the
+            // housekeeping. No gate function means "not the leader" (fail closed).
+            if (deps_.leader_ok && deps_.leader_ok())
+                attempted = with_housekeeping ? tick() : work();
+        } catch (const std::exception& e) {
+            spdlog::error("outbound_sender: a pass threw ({}) - continuing", e.what());
+        } catch (...) {
+            spdlog::error("outbound_sender: a pass threw an unknown exception - continuing");
+        }
+        if (attempted > 0)
+            continue;
+        for (int i = 0; i < 10 && !stopping(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    }
+}
+
+void OutboundSender::run() {
+    // The group joins every thread it started when this function returns, however it returns.
+    WorkerGroup group;
+    const std::size_t workers = std::max<std::size_t>(deps_.workers, 1);
+    for (std::size_t i = 1; i < workers; ++i)
+        group.start([this] { worker_loop(false); });
+    worker_loop(true);
+    group.join_all();
+}
+
 void OutboundSender::attempt_one(const RequestRecord& record, Clock::time_point claimed) {
-    AttemptRun run{deps_, hold_throttle_, record, claimed};
+    const InFlightScope in_flight{in_flight_mutex_, in_flight_, deps_.metrics};
+    AttemptRun run{deps_, hold_throttle_, pacer_, jitter_fn_, record, claimed};
     run.run();
 }
 

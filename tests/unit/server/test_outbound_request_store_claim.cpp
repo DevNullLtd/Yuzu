@@ -8,6 +8,7 @@
  */
 #include "outbound_request_store.hpp"
 
+#include "outbound_audit_reconciler.hpp"
 #include "outbound_request_support.hpp"
 #include "outbound_sender.hpp"
 #include "pg/pg_pool.hpp"
@@ -22,6 +23,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <map>
 #include <chrono>
 #include <mutex>
 #include <optional>
@@ -100,6 +102,7 @@ struct Fixture {
     std::optional<yuzu::test::PostgresTestDb> db;
     std::optional<PgPool> pool;
     std::unique_ptr<OutboundRequestStore> store;
+    std::int64_t next_connection = 0;
 
     explicit Fixture(std::size_t pool_size = 8) {
         if (yuzu::test::pg_admin_dsn_env() == nullptr)
@@ -126,18 +129,22 @@ struct Fixture {
                      id + "'");
     }
 
-    std::string enqueue(const std::string& key) {
+    /// `connection` 0 gives each request a connection of its own, so the one-in-flight rule does
+    /// not hold back a case that claims several requests; a case about that rule names one.
+    std::string enqueue(const std::string& key, std::int64_t connection = 0) {
+        if (connection == 0)
+            connection = 1000 + next_connection++;
         NewRequest r;
-        r.connection_id = 7;
+        r.connection_id = connection;
         r.pack = "example_api";
         r.pack_version = 1;
         r.pack_digest = *sha256_bytes("pack-bytes");
         r.definition_id = "create_record";
         r.submitter = "alice";
-        r.namespace_key = *namespace_key("alice", 7, "create_record");
+        r.namespace_key = *namespace_key("alice", connection, "create_record");
         r.caller_key = key;
-        r.payload_digest = *payload_digest("example_api", 1, r.pack_digest, "create_record", 7, 4,
-                                           "payload-" + key);
+        r.payload_digest = *payload_digest("example_api", 1, r.pack_digest, "create_record",
+                                           connection, 4, "payload-" + key);
         r.variables = std::string{"\0\0\0\1x", 5} + key;
         r.body_bytes = 10;
         const auto out = store->enqueue(r);
@@ -411,6 +418,39 @@ TEST_CASE("request store[pg]: reclaim ends a lost claim by whether an attempt ro
     CHECK(f.claim().id == before.id);
 }
 
+TEST_CASE(
+    "request store[pg]: reclaim keeps the reason of an owed audit row only for an unsent claim",
+    "[pg][outbound_request][outbound_claim]") {
+    Fixture f;
+    f.enqueue("owed");
+    f.enqueue("plain");
+    f.enqueue("owed_after");
+    const auto owed = f.claim();
+    const auto plain = f.claim();
+    const auto owed_after = f.claim();
+    REQUIRE(f.store->record_send_intent(owed_after.id, *owed_after.attempt_token, fence()).value());
+    for (const auto* id : {&owed.id, &owed_after.id})
+        f.sql("UPDATE outbound_request_store.request SET audit_owed = true, outcome_reason = "
+              "'earlier_reason' WHERE id = '" +
+              *id + "'");
+    f.sql("UPDATE outbound_request_store.request SET claim_expires_at = now() - interval '1 "
+          "second'");
+
+    const auto counts = f.store->reclaim_expired(10, fence());
+    REQUIRE(counts.has_value());
+    CHECK(counts->unsent == 2);
+    CHECK(counts->ambiguous == 1);
+    CHECK(f.column(owed.id, "state") == "retry_wait");
+    CHECK(f.column(owed.id, "outcome_reason") == "earlier_reason"); // kept: the flag is set
+    CHECK(f.column(owed.id, "audit_owed") == "true");
+    CHECK(f.column(plain.id, "state") == "retry_wait");
+    CHECK(f.column(plain.id, "outcome_reason") == "claim_lost_before_intent"); // replaced
+    CHECK(f.column(plain.id, "audit_owed") == "false");
+    CHECK(f.column(owed_after.id, "state") == "needs_resolution");
+    CHECK(f.column(owed_after.id, "outcome_reason") == "claim_lost_after_intent"); // its own
+    CHECK(f.column(owed_after.id, "audit_owed") == "true");
+}
+
 TEST_CASE("request store[pg]: release_unsent returns an unsent claim, or ends it dead",
           "[pg][outbound_request][outbound_claim]") {
     Fixture f;
@@ -453,6 +493,44 @@ TEST_CASE("request store[pg]: release_unsent returns an unsent claim, or ends it
     CHECK(error_of(f.store->settle(other.id, *other.attempt_token, settle_to(S::Pending, "x"),
                                    fence())) == Err::DbError);
     CHECK(f.column(other.id, "state") == "sending");
+}
+
+TEST_CASE("request store[pg]: a give-back keeps the reason of an owed audit row, else replaces it",
+          "[pg][outbound_request][outbound_claim]") {
+    Fixture f;
+    f.enqueue("owed");
+    f.enqueue("plain");
+    f.enqueue("owed_dead");
+    const auto owed = f.claim();
+    const auto plain = f.claim();
+    const auto owed_dead = f.claim();
+    // A flag left by an earlier attempt that ended retry_wait with a reason of its own.
+    for (const auto* id : {&owed.id, &owed_dead.id})
+        f.sql("UPDATE outbound_request_store.request SET audit_owed = true, outcome_reason = "
+              "'earlier_reason' WHERE id = '" +
+              *id + "'");
+
+    ReleaseSpec paced;
+    paced.to = S::RetryWait;
+    paced.reason = "paced";
+    paced.delay = std::chrono::seconds{1};
+    CHECK(f.store->release_unsent(owed.id, *owed.attempt_token, paced, fence()).value());
+    CHECK(f.column(owed.id, "state") == "retry_wait");
+    CHECK(f.column(owed.id, "outcome_reason") == "earlier_reason"); // kept: the flag is set
+    CHECK(f.column(owed.id, "audit_owed") == "true");
+
+    CHECK(f.store->release_unsent(plain.id, *plain.attempt_token, paced, fence()).value());
+    CHECK(f.column(plain.id, "outcome_reason") == "paced"); // replaced: no flag set
+    CHECK(f.column(plain.id, "audit_owed") == "false");
+
+    ReleaseSpec to_dead;
+    to_dead.to = S::Dead;
+    to_dead.reason = "connection_removed";
+    CHECK(
+        f.store->release_unsent(owed_dead.id, *owed_dead.attempt_token, to_dead, fence()).value());
+    CHECK(f.column(owed_dead.id, "state") == "dead");
+    CHECK(f.column(owed_dead.id, "outcome_reason") == "connection_removed"); // dead keeps its own
+    CHECK(f.column(owed_dead.id, "audit_owed") == "true");
 }
 
 TEST_CASE("request store[pg]: the table refuses an impossible sending row",
@@ -563,8 +641,11 @@ public:
     RequestResult<std::int64_t> count_audit_owed() const override {
         return store.count_audit_owed();
     }
-    std::expected<Connection, ConnectionError> connection(std::int64_t) const override {
-        return conn;
+    std::expected<Connection, ConnectionError> connection(std::int64_t id) const override {
+        Connection c = conn;
+        c.id = id;
+        c.spec.host = "c" + std::to_string(id) + ".example.com"; // a host per connection
+        return c;
     }
     std::expected<OpenedCredential, ConnectionError>
     open_credential(const Connection&) const override {
@@ -576,10 +657,13 @@ public:
 class ScriptedTransport final : public OutboundTransport {
 public:
     SendResult result;
-    int sends = 0;
+    std::atomic<int> sends{0};
     std::function<void()> during_send;
-    SendResult send(const PreparedRequest&, Deadline) override {
+    std::function<void(const PreparedRequest&)> on_request; ///< must be thread-safe
+    SendResult send(const PreparedRequest& request, Deadline) override {
         ++sends;
+        if (on_request)
+            on_request(request);
         if (during_send)
             during_send();
         return result;
@@ -600,6 +684,8 @@ const char* kE2ePack = R"json({
     "path_segments": ["api", "records"],
     "variables": [{"name": "title", "type": "string", "data_class": "operational", "max_len": 200}],
     "body_template": {"title": {"$var": "title"}},
+    "extraction": [{"name": "ref", "source": "json_pointer", "pointer": "/id",
+                    "is_reference": true}],
     "rules": [{"status_lo": 201, "status_hi": 201, "pointer": "/id", "outcome": "delivered"}],
     "guarantee": {"class": "receiver_dedup", "carrier": "header", "header": "Idempotency-Key",
                   "scope": "account", "same_key_diff": "refused", "window_seconds": 86400}},
@@ -614,6 +700,8 @@ struct E2e {
     AllowAll authority;
     std::int64_t epoch = kEpoch;
     std::vector<std::string> audits;
+    bool audit_up = true;
+    std::chrono::steady_clock::time_point clock = std::chrono::steady_clock::now();
     OutboundSender sender;
 
     static DefinitionCatalogue make_catalogue() {
@@ -621,45 +709,51 @@ struct E2e {
         packs.push_back(std::move(*parse_pack(kE2ePack)));
         return DefinitionCatalogue{std::move(packs)};
     }
-    E2e()
+    explicit E2e(std::size_t workers = 1)
         : catalogue(make_catalogue()), backend(*f.store),
-          sender(SenderDeps{backend,
-                            catalogue,
-                            transport,
-                            authority,
-                            [this](const SubmitAuditRow& row) {
-                                audits.push_back(row.action);
-                                return true;
-                            },
-                            [this]() -> std::optional<LeaderFence> {
-                                return LeaderFence{kLock, epoch};
-                            },
-                            [] { return true; },
-                            [] { return false; },
-                            {},
-                            {},
-                            nullptr}) {
+          sender(
+              SenderDeps{backend,
+                         catalogue,
+                         transport,
+                         authority,
+                         [this](const SubmitAuditRow& row) {
+                             if (!audit_up && row.action == "outbound.request.outcome")
+                                 return false;
+                             audits.push_back(row.action);
+                             return true;
+                         },
+                         [this]() -> std::optional<LeaderFence> {
+                             return LeaderFence{kLock, epoch};
+                         },
+                         [] { return true; },
+                         [] { return false; },
+                         [this] { return clock; },
+                         {},
+                         nullptr,
+                         [](std::int64_t ceiling) { return ceiling; },
+                         std::chrono::milliseconds{0}, // no spacing: each case sends again at once
+                         workers}) {
         transport.result.core.outcome = SendOutcome::Definite;
         transport.result.core.reason = OutcomeReason::Complete;
         transport.result.core.status = 201;
         transport.result.core.response_body = R"({"id":"r1"})";
     }
     /// A request the way the service queues it: the pack's digest and the canonical variables.
-    std::string enqueue(const std::string& key) {
+    std::string enqueue(const std::string& key, std::int64_t connection = 7) {
         const auto* def = catalogue.find("example_api", "create_record");
         const auto* pack = catalogue.find_pack("example_api");
         NewRequest r;
-        r.connection_id = 7;
+        r.connection_id = connection;
         r.pack = "example_api";
         r.pack_version = 1;
         r.pack_digest = pack->digest();
         r.definition_id = "create_record";
         r.submitter = "alice";
-        r.namespace_key = *namespace_key("alice", 7, "create_record");
+        r.namespace_key = *namespace_key("alice", connection, "create_record");
         r.caller_key = key;
         r.variables = *canonical_variable_bytes(*def, {{"title", "t-" + key}});
-        r.payload_digest =
-            *payload_digest("example_api", 1, r.pack_digest, "create_record", 7, 4, r.variables);
+        r.payload_digest = *payload_digest("example_api", 1, r.pack_digest, "create_record",
+                                           connection, 4, r.variables);
         r.body_bytes = 10;
         const auto out = f.store->enqueue(r);
         REQUIRE(out.has_value());
@@ -710,7 +804,7 @@ TEST_CASE("sender over the store[pg]: nothing sent holds the request and it is t
     CHECK(e.sender.tick() == 1);
     CHECK(e.f.column(id, "state") == "retry_wait");
     CHECK(e.f.column(id, "outcome_reason") == "not_sent");
-    CHECK(e.sender.tick() == 0); // held for kRetryHold
+    CHECK(e.sender.tick() == 0); // waits its backoff (5 s in this rig)
     e.f.sql("UPDATE outbound_request_store.request SET next_attempt_at = now() WHERE id = '" + id +
             "'");
     e.transport.result = {};
@@ -780,4 +874,537 @@ TEST_CASE("sender over the store[pg]: a leader handover mid-send changes nothing
     CHECK(e.sender.tick() == 0);
     CHECK(e.f.column(id, "state") == "needs_resolution");
     CHECK(e.transport.sends == 1);
+}
+
+// --- PR 1.7: one request in flight per connection ----------------------------------------------
+
+namespace {
+
+/// Delivers `rec` the way the sender would: the intent, then the settle.
+void finish(Fixture& f, const RequestRecord& rec, S to = S::Delivered) {
+    REQUIRE(f.store->record_send_intent(rec.id, *rec.attempt_token, fence()).value());
+    REQUIRE(
+        f.store->settle(rec.id, *rec.attempt_token, settle_to(to, "delivered"), fence()).value());
+}
+
+} // namespace
+
+TEST_CASE("request store[pg]: a connection with a request sending is not claimed again; another "
+          "connection is",
+          "[pg][outbound_request][outbound_claim]") {
+    Fixture f;
+    const auto a1 = f.enqueue("a1", 7);
+    const auto a2 = f.enqueue("a2", 7);
+    const auto b1 = f.enqueue("b1", 8);
+    const auto first = f.claim();
+    CHECK(first.id == a1);
+    const auto second = f.claim(); // a2 waits behind a1; the oldest claimable is b1
+    CHECK(second.id == b1);
+    const auto none = f.store->claim_next(fence());
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none->has_value());
+    CHECK(f.column(a2, "state") == "pending");
+    CHECK(f.value("SELECT count(*) FROM outbound_request_store.request WHERE state = 'sending' "
+                  "AND connection_id = 7") == "1");
+    // When the first request leaves `sending`, the next one of the connection is claimed.
+    finish(f, first);
+    CHECK(f.claim().id == a2);
+}
+
+TEST_CASE("request store[pg]: a retry_wait request waits for its turn like any other",
+          "[pg][outbound_request][outbound_claim]") {
+    Fixture f;
+    const auto a1 = f.enqueue("a1", 7);
+    const auto a2 = f.enqueue("a2", 7);
+    const auto rec = f.claim();
+    REQUIRE(rec.id == a1);
+    finish(f, rec, S::RetryWait); // back to retry_wait, due again at once (no delay given)
+    // a2 has waited longer than the retried a1, so it goes next; a1 then waits behind it.
+    const auto next = f.claim();
+    CHECK(next.id == a2);
+    const auto none = f.store->claim_next(fence());
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none->has_value());
+    CHECK(f.column(a1, "state") == "retry_wait");
+    finish(f, next);
+    CHECK(f.claim().id == a1);
+}
+
+TEST_CASE("request store[pg]: a request whose claim has expired still holds its connection until "
+          "reclaim",
+          "[pg][outbound_request][outbound_claim]") {
+    Fixture f;
+    const auto a1 = f.enqueue("a1", 7);
+    const auto a2 = f.enqueue("a2", 7);
+    const auto rec = f.claim();
+    REQUIRE(rec.id == a1);
+    REQUIRE(f.store->record_send_intent(rec.id, *rec.attempt_token, fence()).value());
+    f.sql("UPDATE outbound_request_store.request SET claim_expires_at = now() - interval '1 "
+          "second' WHERE id = '" +
+          a1 + "'");
+    // The former sender may still be sending: the connection is not used until reclaim resolves it.
+    const auto none = f.store->claim_next(fence());
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none->has_value());
+    CHECK(f.column(a2, "state") == "pending");
+    const auto counts = f.store->reclaim_expired(10, fence());
+    REQUIRE(counts.has_value());
+    CHECK(counts->ambiguous == 1); // an intent existed: needs_resolution, never sent again
+    CHECK(f.claim().id == a2);     // now the connection is free
+}
+
+TEST_CASE("request store[pg]: concurrent claimers never put two requests of a connection in "
+          "flight",
+          "[pg][outbound_request][outbound_claim]") {
+    Fixture f(16);
+    for (int i = 0; i < 6; ++i) {
+        f.enqueue("a" + std::to_string(i), 7);
+        f.enqueue("b" + std::to_string(i), 8);
+    }
+    std::mutex mu;
+    std::vector<std::int64_t> connections;
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+        threads.emplace_back([&] {
+            for (int i = 0; i < 6; ++i) {
+                const auto got = f.store->claim_next(fence());
+                if (got && got->has_value()) {
+                    const std::lock_guard<std::mutex> lock{mu};
+                    connections.push_back((*got)->connection_id);
+                }
+            }
+        });
+    }
+    for (auto& t : threads)
+        t.join();
+    // Twelve requests were due, nothing settled in between: exactly one per connection.
+    std::ranges::sort(connections);
+    CHECK(connections == std::vector<std::int64_t>{7, 8});
+    CHECK(f.value("SELECT count(*) FROM outbound_request_store.request WHERE state = 'sending'") ==
+          "2");
+}
+
+TEST_CASE("request store[pg]: a claim that waits on the claim lock answers Busy",
+          "[pg][outbound_request][outbound_claim]") {
+    Fixture f;
+    f.enqueue("k1");
+    PgConn holder{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+    PgResult begin{PQexec(holder.get(), "BEGIN")};
+    PgResult lock{PQexec(holder.get(),
+                         "SELECT pg_advisory_xact_lock(hashtextextended('outbound_request_store:"
+                         "claim', 0))")};
+    REQUIRE(lock.ok());
+    CHECK(error_of(f.store->claim_next(fence())) == Err::Busy);
+    PgResult rollback{PQexec(holder.get(), "ROLLBACK")};
+    CHECK(f.claim().state == S::Sending);
+}
+
+TEST_CASE("request store[pg]: the claim lock is not the enqueue lock",
+          "[pg][outbound_request][outbound_claim]") {
+    Fixture f;
+    f.enqueue("k1");
+    PgConn holder{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+    PgResult begin{PQexec(holder.get(), "BEGIN")};
+    PgResult lock{PQexec(holder.get(),
+                         "SELECT pg_advisory_xact_lock(hashtextextended('outbound_request_store:"
+                         "enqueue', 0))")};
+    REQUIRE(lock.ok());
+    // A claim does not wait for a long enqueue, and an enqueue does not wait for a claim.
+    CHECK(f.claim().state == S::Sending);
+    PgResult rollback{PQexec(holder.get(), "ROLLBACK")};
+}
+
+TEST_CASE("request store[pg]: settle keeps the reference and the reason within their bounds",
+          "[pg][outbound_request][outbound_claim]") {
+    Fixture f;
+    f.enqueue("k1");
+    const auto rec = f.claim();
+    REQUIRE(f.store->record_send_intent(rec.id, *rec.attempt_token, fence()).value());
+    // Too long a reference is refused before the statement; nothing changed.
+    auto too_long = settle_to(S::Delivered, "delivered");
+    too_long.external_ref = std::string(kMaxExternalRefBytes + 1, 'x');
+    CHECK(error_of(f.store->settle(rec.id, *rec.attempt_token, too_long, fence())) == Err::DbError);
+    CHECK(f.column(rec.id, "state") == "sending");
+    // A reference on anything but a delivery is refused too.
+    auto wrong_state = settle_to(S::RetryWait, "no_effect", std::chrono::seconds{5});
+    wrong_state.external_ref = "ref-1";
+    CHECK(error_of(f.store->settle(rec.id, *rec.attempt_token, wrong_state, fence())) ==
+          Err::DbError);
+    // An empty reference is refused (the column would hold it, but it names nothing).
+    auto empty = settle_to(S::Delivered, "delivered");
+    empty.external_ref = "";
+    CHECK(error_of(f.store->settle(rec.id, *rec.attempt_token, empty, fence())) == Err::DbError);
+    // A good one is stored with the reason.
+    auto ok = settle_to(S::Delivered, "delivered");
+    ok.reason = "delivered";
+    ok.external_ref = std::string(kMaxExternalRefBytes, 'r');
+    REQUIRE(f.store->settle(rec.id, *rec.attempt_token, ok, fence()).value());
+    CHECK(f.column(rec.id, "external_ref") == std::string(kMaxExternalRefBytes, 'r'));
+    CHECK(f.column(rec.id, "outcome_reason") == "delivered");
+    CHECK(f.column(rec.id, "state") == "delivered");
+}
+
+TEST_CASE("request store[pg]: a settle without a reference leaves external_ref empty",
+          "[pg][outbound_request][outbound_claim]") {
+    Fixture f;
+    f.enqueue("k1");
+    const auto rec = f.claim();
+    finish(f, rec);
+    CHECK(f.column(rec.id, "external_ref IS NULL") == "true");
+}
+
+TEST_CASE("request store[pg]: list_audit_owed is oldest first, bounded, settled only and aged",
+          "[pg][outbound_request][outbound_claim]") {
+    Fixture f;
+    std::vector<std::string> ids;
+    for (int i = 0; i < 5; ++i)
+        ids.push_back(f.enqueue("k" + std::to_string(i)));
+    for (const auto& id : ids)
+        f.sql("UPDATE outbound_request_store.request SET audit_owed = true, state = 'dead', "
+              "outcome_reason = 'rejected_by_vendor', attempt_no = 1, updated_at = now() - "
+              "interval '1 minute' WHERE id = '" +
+              id + "'");
+    // Order by age: make k3 the oldest and k0 the newest of the aged ones.
+    f.sql("UPDATE outbound_request_store.request SET updated_at = now() - interval '1 hour' "
+          "WHERE id = '" +
+          ids[3] + "'");
+    f.sql("UPDATE outbound_request_store.request SET updated_at = now() - interval '2 minutes' "
+          "WHERE id = '" +
+          ids[0] + "'");
+    const auto page = f.store->list_audit_owed(100, std::chrono::seconds{10});
+    REQUIRE(page.has_value());
+    REQUIRE(page->rows.size() == 5);
+    CHECK(page->unreadable == 0);
+    CHECK(page->rows[0].id == ids[3]);
+    CHECK(page->rows[1].id == ids[0]);
+    for (const auto& r : page->rows) {
+        CHECK(r.audit_owed);
+        CHECK_FALSE(r.variables.has_value()); // never the variables
+    }
+    // The limit bounds the page.
+    const auto two = f.store->list_audit_owed(2, std::chrono::seconds{10});
+    REQUIRE(two.has_value());
+    CHECK(two->rows.size() == 2);
+    // A request settled less than min_age ago is left to the sender's own audit write.
+    f.sql("UPDATE outbound_request_store.request SET updated_at = now() WHERE id = '" + ids[1] +
+          "'");
+    const auto aged = f.store->list_audit_owed(100, std::chrono::seconds{10});
+    REQUIRE(aged.has_value());
+    CHECK(aged->rows.size() == 4);
+    // A request being sent now is not listed, whatever its flag says.
+    f.sql("UPDATE outbound_request_store.request SET state = 'retry_wait' WHERE id = '" + ids[2] +
+          "'");
+    f.sql("UPDATE outbound_request_store.request SET next_attempt_at = now() WHERE id = '" +
+          ids[2] + "'");
+    const auto rec = f.claim(); // claims a due row: ids[2] (retry_wait), now `sending`
+    CHECK(rec.id == ids[2]);
+    // Aged again, so only its state keeps it out of the list: not the min_age.
+    f.sql("UPDATE outbound_request_store.request SET updated_at = now() - interval '1 minute' "
+          "WHERE id = '" +
+          ids[2] + "'");
+    const auto during = f.store->list_audit_owed(100, std::chrono::seconds{10});
+    REQUIRE(during.has_value());
+    CHECK(
+        std::ranges::none_of(during->rows, [&](const RequestRecord& r) { return r.id == ids[2]; }));
+    // A cleared flag is gone from the list.
+    REQUIRE(f.store->mark_audit_written(ids[3], 1).value());
+    const auto after = f.store->list_audit_owed(100, std::chrono::seconds{10});
+    REQUIRE(after.has_value());
+    CHECK(
+        std::ranges::none_of(after->rows, [&](const RequestRecord& r) { return r.id == ids[3]; }));
+}
+
+TEST_CASE("request store: list_audit_owed on a store that did not open is refused",
+          "[outbound_request][outbound_claim]") {
+    PgPool pool{{.conninfo = "this is not a conninfo string"}};
+    OutboundRequestStore store{pool};
+    REQUIRE_FALSE(store.is_open());
+    CHECK(error_of(store.list_audit_owed(10, std::chrono::seconds{10})) == Err::Unavailable);
+}
+
+// --- PR 1.7: the sender over the store, end to end on class D -----------------------------------
+
+TEST_CASE("sender over the store[pg]: 503 is ambiguous, waits for an operator and is sent once",
+          "[pg][outbound_request][outbound_claim][outbound_sender]") {
+    E2e e;
+    const auto id = e.enqueue("k1");
+    e.transport.result.core.status = 503;
+    e.transport.result.core.response_body = "{}";
+    CHECK(e.sender.tick() == 1);
+    CHECK(e.f.column(id, "state") == "needs_resolution");
+    CHECK(e.f.column(id, "outcome_reason") == "ambiguous_send");
+    for (int i = 0; i < 3; ++i)
+        CHECK(e.sender.tick() == 0);
+    CHECK(e.transport.sends == 1);
+}
+
+TEST_CASE("sender over the store[pg]: a clean success keeps the vendor's reference",
+          "[pg][outbound_request][outbound_claim][outbound_sender]") {
+    E2e e;
+    const auto id = e.enqueue("k1");
+    CHECK(e.sender.tick() == 1);
+    CHECK(e.f.column(id, "state") == "delivered");
+    CHECK(e.f.column(id, "external_ref") == "r1");
+    CHECK(e.f.column(id, "audit_owed") == "false");
+}
+
+TEST_CASE("sender over the store[pg]: Retry-After is honoured, never an earlier attempt",
+          "[pg][outbound_request][outbound_claim][outbound_sender]") {
+    E2e e;
+    const auto id = e.enqueue("k1");
+    e.transport.result.core.status = 429;
+    e.transport.result.core.response_body = "{}";
+    e.transport.result.core.response_headers = {{"Retry-After", "600"}};
+    CHECK(e.sender.tick() == 1);
+    CHECK(e.f.column(id, "state") == "retry_wait");
+    CHECK(e.f.column(id, "outcome_reason") == "throttled");
+    // The database's clock plus at least the stated 600 s.
+    CHECK(e.f.value("SELECT (extract(epoch FROM (next_attempt_at - now())) > 590)::int FROM "
+                    "outbound_request_store.request WHERE id = '" +
+                    id + "'") == "1");
+    CHECK(e.sender.tick() == 0); // nothing is due
+    CHECK(e.transport.sends == 1);
+}
+
+TEST_CASE("sender over the store[pg]: a Retry-After beyond the horizon ends the request dead",
+          "[pg][outbound_request][outbound_claim][outbound_sender]") {
+    E2e e;
+    const auto id = e.enqueue("k1");
+    e.transport.result.core.status = 429;
+    e.transport.result.core.response_body = "{}";
+    e.transport.result.core.response_headers = {{"Retry-After", "400000"}};
+    CHECK(e.sender.tick() == 1);
+    CHECK(e.f.column(id, "state") == "dead");
+    CHECK(e.f.column(id, "outcome_reason") == "throttle_beyond_horizon");
+    CHECK(e.f.column(id, "audit_owed") == "false");
+}
+
+TEST_CASE("sender over the store[pg]: a refused credential holds the request, and it succeeds "
+          "after the hold and a change",
+          "[pg][outbound_request][outbound_claim][outbound_sender]") {
+    E2e e;
+    const auto id = e.enqueue("k1");
+    const auto other = e.enqueue("k2");
+    e.transport.result.core.status = 401;
+    e.transport.result.core.response_body = "{}";
+    CHECK(e.sender.tick() == 2); // k1 is sent; k2 of the same connection is given back unsent
+    CHECK(e.transport.sends == 1);
+    CHECK(e.f.column(id, "state") == "retry_wait");
+    CHECK(e.f.column(id, "outcome_reason") == "auth_failed");
+    CHECK(e.f.column(other, "state") == "retry_wait");
+    CHECK(e.f.column(other, "outcome_reason") == "paced");
+    CHECK(e.f.attempts() == "1"); // the given-back request has no attempt row
+    // The operator fixes the credential; the due time and the hold pass.
+    e.f.sql("UPDATE outbound_request_store.request SET next_attempt_at = now()");
+    e.clock += kAuthHold + std::chrono::seconds{1};
+    e.transport.result.core.status = 201;
+    e.transport.result.core.response_body = R"({"id":"r1"})";
+    CHECK(e.sender.tick() == 2);
+    CHECK(e.f.column(id, "state") == "delivered");
+    CHECK(e.f.column(other, "state") == "delivered");
+}
+
+TEST_CASE("sender over the store[pg]: nothing sent before the first byte retries with backoff",
+          "[pg][outbound_request][outbound_claim][outbound_sender]") {
+    E2e e;
+    const auto id = e.enqueue("k1");
+    e.transport.result = {};
+    e.transport.result.core.outcome = SendOutcome::NotSent;
+    e.transport.result.core.reason = OutcomeReason::DestinationRefused;
+    CHECK(e.sender.tick() == 1);
+    CHECK(e.f.column(id, "state") == "retry_wait");
+    CHECK(e.f.column(id, "outcome_reason") == "not_sent");
+    // The jitter answers the ceiling in this rig: 5 s for the first attempt.
+    CHECK(e.f.value("SELECT (extract(epoch FROM (next_attempt_at - now())) BETWEEN 1 AND 6)::int "
+                    "FROM outbound_request_store.request WHERE id = '" +
+                    id + "'") == "1");
+}
+
+TEST_CASE("sender over the store[pg]: a success whose body is too large is delivered, flagged",
+          "[pg][outbound_request][outbound_claim][outbound_sender]") {
+    E2e e;
+    const auto id = e.enqueue("k1");
+    e.transport.result = {};
+    e.transport.result.core.outcome = SendOutcome::EffectAssumed;
+    e.transport.result.core.reason = OutcomeReason::SuccessOverCap;
+    e.transport.result.core.status = 201;
+    CHECK(e.sender.tick() == 1);
+    CHECK(e.f.column(id, "state") == "delivered");
+    CHECK(e.f.column(id, "outcome_reason") == "delivered_reference_unknown");
+    CHECK(e.f.column(id, "external_ref IS NULL") == "true");
+}
+
+TEST_CASE("sender over the store[pg]: an audit store that is down after a send is reconciled with "
+          "exactly one send",
+          "[pg][outbound_request][outbound_claim][outbound_sender][outbound_reconciler]") {
+    E2e e;
+    const auto id = e.enqueue("k1");
+    e.audit_up = false; // the outcome row cannot be stored
+    CHECK(e.sender.tick() == 1);
+    CHECK(e.f.column(id, "state") == "delivered");
+    CHECK(e.f.column(id, "audit_owed") == "true");
+    CHECK(e.sender.tick() == 0);
+
+    StoreReconcilerBackend backend{*e.f.store};
+    std::vector<SubmitAuditRow> rows;
+    bool audit_ok = false;
+    OutboundAuditReconciler reconciler{ReconcilerDeps{backend,
+                                                      [&](const SubmitAuditRow& row) {
+                                                          if (!audit_ok)
+                                                              return false;
+                                                          rows.push_back(row);
+                                                          return true;
+                                                      },
+                                                      [] { return false; }, [] { return true; },
+                                                      nullptr}};
+    e.f.sql("UPDATE outbound_request_store.request SET updated_at = now() - interval '1 minute'");
+    // Still down: nothing is written and the flag stays.
+    CHECK(reconciler.pass().failed == 1);
+    CHECK(e.f.column(id, "audit_owed") == "true");
+    audit_ok = true;
+    CHECK(reconciler.pass().written == 1);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].target_id == id);
+    CHECK(rows[0].detail.find("reconciled=true") != std::string::npos);
+    CHECK(rows[0].detail.find("has_ref=true") != std::string::npos);
+    CHECK(rows[0].detail.find("r1") == std::string::npos); // the value is never written
+    CHECK(e.f.column(id, "audit_owed") == "false");
+    CHECK(reconciler.pass().written == 0);
+    // The request was sent once and nothing in the reconciler could send it again.
+    CHECK(e.transport.sends == 1);
+    CHECK(e.f.column(id, "state") == "delivered");
+}
+
+TEST_CASE("sender over the store[pg]: a request reclaimed as ambiguous gets its audit row from the "
+          "reconciler",
+          "[pg][outbound_request][outbound_claim][outbound_sender][outbound_reconciler]") {
+    E2e e;
+    const auto id = e.enqueue("k1");
+    const auto rec = e.f.claim();
+    REQUIRE(e.f.store->record_send_intent(id, *rec.attempt_token, fence()).value());
+    e.f.sql("UPDATE outbound_request_store.request SET claim_expires_at = now() - interval '1 "
+            "second' WHERE id = '" +
+            id + "'");
+    CHECK(e.sender.tick() == 0);
+    CHECK(e.f.column(id, "state") == "needs_resolution");
+    e.f.sql("UPDATE outbound_request_store.request SET updated_at = now() - interval '1 minute'");
+    StoreReconcilerBackend backend{*e.f.store};
+    std::vector<SubmitAuditRow> rows;
+    OutboundAuditReconciler reconciler{ReconcilerDeps{backend,
+                                                      [&](const SubmitAuditRow& row) {
+                                                          rows.push_back(row);
+                                                          return true;
+                                                      },
+                                                      [] { return false; }, [] { return true; },
+                                                      nullptr}};
+    CHECK(reconciler.pass().written == 1);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].detail.find("reason=claim_lost_after_intent") != std::string::npos);
+    CHECK(e.transport.sends == 0);
+}
+
+TEST_CASE("sender over the store[pg]: a request that expires while its audit row is owed is "
+          "reconciled with the attempt's own reason",
+          "[pg][outbound_request][outbound_claim][outbound_sender][outbound_reconciler]") {
+    E2e e;
+    const auto id = e.enqueue("k1");
+    e.transport.result = {};
+    e.transport.result.core.outcome = SendOutcome::NotSent;
+    e.transport.result.core.reason = OutcomeReason::DestinationRefused;
+    e.audit_up = false; // the outcome row of the attempt cannot be stored
+    CHECK(e.sender.tick() == 1);
+    CHECK(e.f.column(id, "state") == "retry_wait");
+    CHECK(e.f.column(id, "outcome_reason") == "not_sent");
+    CHECK(e.f.column(id, "audit_owed") == "true");
+    e.f.sql("UPDATE outbound_request_store.request SET created_at = now() - interval '2 hours', "
+            "expires_at = now() - interval '1 hour', updated_at = now() - interval '1 minute' "
+            "WHERE id = '" +
+            id + "'");
+    CHECK(e.f.store->expire_due(10).value().size() == 1);
+    CHECK(e.f.column(id, "state") == "expired");
+    CHECK(e.f.column(id, "outcome_reason") == "not_sent");
+    CHECK(e.f.column(id, "audit_owed") == "true");
+    e.f.sql("UPDATE outbound_request_store.request SET updated_at = now() - interval '1 minute'");
+
+    StoreReconcilerBackend backend{*e.f.store};
+    std::vector<SubmitAuditRow> rows;
+    OutboundAuditReconciler reconciler{ReconcilerDeps{backend,
+                                                      [&](const SubmitAuditRow& row) {
+                                                          rows.push_back(row);
+                                                          return true;
+                                                      },
+                                                      [] { return false; }, [] { return true; },
+                                                      nullptr}};
+    CHECK(reconciler.pass().written == 1);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].detail.find("state=expired") != std::string::npos);
+    CHECK(rows[0].detail.find("reason=not_sent") != std::string::npos);
+    CHECK(rows[0].detail.find("expired_unsent") == std::string::npos);
+    CHECK(e.f.column(id, "audit_owed") == "false");
+    CHECK(e.transport.sends == 1);
+}
+
+TEST_CASE("sender over the store[pg]: with four workers two connections run side by side and one "
+          "connection never has two in flight",
+          "[pg][outbound_request][outbound_claim][outbound_sender]") {
+    E2e e{4};
+    std::vector<std::string> ids;
+    for (int i = 0; i < 5; ++i) {
+        ids.push_back(e.enqueue("a" + std::to_string(i), 7));
+        ids.push_back(e.enqueue("b" + std::to_string(i), 8));
+    }
+    std::mutex mu;
+    std::map<std::string, int> running;
+    int max_per_host = 0;
+    int max_total = 0;
+    int total = 0;
+    e.transport.on_request = [&](const PreparedRequest& request) {
+        const std::string host = request.url.substr(8, request.url.find(':', 8) - 8);
+        {
+            const std::lock_guard<std::mutex> lock{mu};
+            max_per_host = std::max(max_per_host, ++running[host]);
+            max_total = std::max(max_total, ++total);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{60});
+        const std::lock_guard<std::mutex> lock{mu};
+        --running[host];
+        --total;
+    };
+    std::atomic<bool> stop{false};
+    // The sender reads its stop flag from the rig's deps; this case runs it with its own.
+    SenderDeps deps{e.backend,
+                    e.catalogue,
+                    e.transport,
+                    e.authority,
+                    [](const SubmitAuditRow&) { return true; },
+                    [&]() -> std::optional<LeaderFence> {
+                        return LeaderFence{kLock, e.epoch};
+                    },
+                    [] { return true; },
+                    [&] { return stop.load(); },
+                    {},
+                    {},
+                    nullptr,
+                    [](std::int64_t ceiling) { return ceiling; },
+                    std::chrono::milliseconds{0},
+                    4};
+    OutboundSender pool{std::move(deps)};
+    std::thread runner{[&] {
+        pool.run();
+    }};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{90};
+    while (std::chrono::steady_clock::now() < deadline &&
+           e.f.value("SELECT count(*) FROM outbound_request_store.request WHERE state = "
+                     "'delivered'") != "10")
+        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    stop = true;
+    runner.join(); // every worker is joined before run() returns
+    CHECK(e.f.value("SELECT count(*) FROM outbound_request_store.request WHERE state = "
+                    "'delivered'") == "10");
+    CHECK(e.transport.sends == 10);
+    CHECK(max_per_host == 1);
+    CHECK(max_total >= 2); // the two connections were in flight together
+    CHECK(e.f.attempts() == "10");
 }
