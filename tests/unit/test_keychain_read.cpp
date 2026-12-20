@@ -32,7 +32,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <limits>
 #include <memory>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -488,6 +492,46 @@ TEST_CASE("keychain page plan: ids above an exclusive floor, in order, whole run
     CHECK(fits.more);
 }
 
+TEST_CASE("keychain second copy: a failed copy leaves the item untouched and is never an id of no bytes",
+          "[keychain][agent][cert_store]") {
+    using yuzu::agent::TrustSettingsItem;
+    using yuzu::agent::detail::take_certificate_copy;
+    const std::vector<unsigned char> der = {0x30, 0x03, 0x02, 0x01, 0x05};
+
+    // a copy that failed: false, and nothing of the item is set (the caller leaves it out and reports the page changed)
+    KeychainItem failed;
+    CHECK_FALSE(take_certificate_copy(failed, std::nullopt, "ab", 3));
+    CHECK(failed.id.empty());
+    CHECK(failed.der.empty());
+    CHECK(failed.der_len == 0);
+    CHECK(failed.dup_index == 0);
+    CHECK_FALSE(failed.over_object_bound);
+
+    // a copy that answered: the id the caller hashed, the length, the bytes and the run position
+    KeychainItem item;
+    CHECK(take_certificate_copy(item, std::optional<std::span<const unsigned char>>(std::span<const unsigned char>(der)), "cd", 2));
+    CHECK(item.id == "cd");
+    CHECK(item.der == der);
+    CHECK(item.der_len == der.size());
+    CHECK(item.dup_index == 2);
+    CHECK_FALSE(item.over_object_bound);
+
+    // the trust-settings item takes the same copy
+    TrustSettingsItem trust;
+    CHECK_FALSE(take_certificate_copy(trust, std::nullopt, "ef", 0));
+    CHECK(trust.id.empty());
+    CHECK(take_certificate_copy(trust, std::optional<std::span<const unsigned char>>(std::span<const unsigned char>(der)), "ef", 1));
+    CHECK(trust.der == der);
+
+    // over the object bound: measured and named, never copied
+    const std::vector<unsigned char> big(yuzu::agent::kMaxKeychainObjectBytes + 1, 0x41);
+    KeychainItem over;
+    CHECK(take_certificate_copy(over, std::optional<std::span<const unsigned char>>(std::span<const unsigned char>(big)), "ff", 0));
+    CHECK(over.over_object_bound);
+    CHECK(over.der.empty());
+    CHECK(over.der_len == big.size());
+}
+
 TEST_CASE("keychain page plan: identical certificates are one run, never split, and a run over the page is reported",
           "[keychain][agent][cert_store]") {
     const auto c = candidates_of({"b", "a", "a", "c", "a"});
@@ -508,6 +552,73 @@ TEST_CASE("keychain page plan: identical certificates are one run, never split, 
     auto after = plan_page(c, "a", 3, 1u << 20);
     CHECK(after.selected.size() == 2); // b, c
     CHECK_FALSE(after.more);
+}
+
+TEST_CASE("keychain field bound: a text is judged by its length, and one over the bound is refused before it is built",
+          "[keychain][agent][cert_store]") {
+    using yuzu::agent::kMaxTrustConstraintBytes;
+    using yuzu::agent::detail::fits_field_bound;
+    CHECK(fits_field_bound(0));
+    CHECK(fits_field_bound(kMaxTrustConstraintBytes));
+    CHECK_FALSE(fits_field_bound(kMaxTrustConstraintBytes + 1));
+    CHECK_FALSE(fits_field_bound(std::numeric_limits<std::uint64_t>::max())); // a length no buffer could hold
+}
+
+TEST_CASE("keychain constraint text: a whole policy text is a pair, one over the bound marks the constraint cut and never reads as no policy",
+          "[keychain][agent][cert_store]") {
+    using yuzu::agent::kMaxTrustConstraintBytes;
+    using yuzu::agent::detail::add_constraint_text;
+    using yuzu::agent::detail::FieldText;
+    std::vector<std::pair<std::string, std::string>> kv;
+    CHECK_FALSE(add_constraint_text(kv, "policy", {})); // no string: nothing to add, nothing cut
+    CHECK(kv.empty());
+    CHECK_FALSE(add_constraint_text(kv, "policy_string", {FieldText::State::whole, "", 0})); // empty: no pair
+    CHECK(kv.empty());
+    CHECK_FALSE(add_constraint_text(kv, "policy", {FieldText::State::whole, "1.2.840.113635.100.1.3", 22}));
+    REQUIRE(kv.size() == 1);
+    CHECK(kv[0].first == "policy");
+    CHECK(kv[0].second == "1.2.840.113635.100.1.3");
+    CHECK(add_constraint_text(kv, "policy_string", {FieldText::State::over_bound, "", kMaxTrustConstraintBytes + 1}));
+    CHECK(kv.size() == 1); // the cut text is no pair: the flag is what says it was there
+}
+
+TEST_CASE("keychain list cut: a list asked for with a limit of cap + 1 uses at most cap entries and says it was cut",
+          "[keychain][agent][cert_store]") {
+    using yuzu::agent::kMaxKeychainPageCerts;
+    using yuzu::agent::detail::cut_list;
+    constexpr std::size_t cap = kMaxKeychainPageCerts;
+    // under the cap and at it: every entry is used and the list is whole
+    for (const std::size_t found : {std::size_t{0}, std::size_t{1}, cap - 1, cap}) {
+        INFO("found " << found);
+        CHECK(cut_list(found, cap).used == found);
+        CHECK_FALSE(cut_list(found, cap).cut);
+    }
+    // the one entry past the cap, the only one the OS is asked for: cap are used and the cut is told
+    CHECK(cut_list(cap + 1, cap).used == cap);
+    CHECK(cut_list(cap + 1, cap).cut);
+    // a list the OS built longer than asked is still cut at the cap
+    CHECK(cut_list(cap * 3, cap).used == cap);
+    CHECK(cut_list(cap * 3, cap).cut);
+    CHECK(cut_list(1, 0).cut); // no room at all: nothing is used
+    CHECK(cut_list(1, 0).used == 0);
+}
+
+TEST_CASE("keychain key association: a hash the key list holds is present; one it lacks is none only on a whole list",
+          "[keychain][agent][cert_store]") {
+    using yuzu::agent::KeychainKeyAssociation;
+    using yuzu::agent::detail::key_association_of;
+    using yuzu::agent::detail::KeyListAnswer;
+    for (const KeyListAnswer list : {KeyListAnswer::failed, KeyListAnswer::cut, KeyListAnswer::whole}) {
+        INFO("list " << static_cast<int>(list));
+        // a hash found in the keys read is present, whatever else the list did
+        CHECK(key_association_of(list, true, true) == KeychainKeyAssociation::present);
+        // a certificate with no public key hash cannot be matched against any list
+        CHECK(key_association_of(list, false, false) == KeychainKeyAssociation::unknown);
+    }
+    CHECK(key_association_of(KeyListAnswer::whole, true, false) == KeychainKeyAssociation::none);
+    // a cut list or one that could not be read says nothing about the keys it did not reach: never none
+    CHECK(key_association_of(KeyListAnswer::cut, true, false) == KeychainKeyAssociation::unknown);
+    CHECK(key_association_of(KeyListAnswer::failed, true, false) == KeychainKeyAssociation::unknown);
 }
 
 TEST_CASE("the discover reads return the injected answer", "[keychain][agent][cert_store]") {

@@ -1,5 +1,5 @@
 # Certificates plugin: the list/details/delete actions and the `discover`, `scan` and `walk` actions (ADR-3010). Multi-TU shape
-# follows agents/plugins/file_search/meson.build: one plugin TU and one shell per OS, each #if-gated inside (empty
+# follows agents/plugins/files/meson.build: one plugin TU and one shell per OS, each #if-gated inside (empty
 # elsewhere), so every one is listed unconditionally. The extractor (cert_*.hpp, sealed_token.hpp) and the
 # shared walker are headers in agents/shared.
 cert_deps = [yuzu_sdk_dep, yuzu_agent_core_dep, spdlog_dep]
@@ -11,7 +11,7 @@ cert_deps += dependency('openssl', required: true, include_type: 'system')
 # the cert9 reader opens a SQLite image in memory (sqlite3_deserialize): no path, no journal beside a profile
 cert_deps += sqlite3_dep
 if host_machine.system() == 'windows'
-  # shell32: SHGetKnownFolderPath (the scan roots, certificates_scan_win.cpp); ole32: CoTaskMemFree for its result.
+  # shell32: SHGetKnownFolderPath (the scan roots and the program data folder, certificates_file_leg_win.cpp); ole32: CoTaskMemFree for its result.
   # meson links no default Windows library list, so each is named, as components and autoruns do.
   cert_deps += [cxx.find_library('crypt32'), cxx.find_library('shell32'), cxx.find_library('ole32')]
 endif
@@ -36,6 +36,7 @@ certificates_plugin_lib = shared_library(
     'src/certificates_discover_linux.cpp',
     'src/certificates_discover_macos.cpp',
     'src/certificates_scan_win.cpp',
+    'src/certificates_file_leg_win.cpp',
     'src/certificates_scan_linux.cpp',
     'src/certificates_scan_macos.cpp',
     'src/certificates_walk_linux.cpp',

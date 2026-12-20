@@ -32,7 +32,7 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      and flagged in every other, and nothing else of the families is allowed in it: no PKCS12_parse, no
      PKCS12_decrypt_skey, no PKCS8_decrypt, no EVP_PKCS82PKEY, no d2i_PrivateKey, no EVP_PKEY. The three
      key-derivation entry points (PKCS12_verify_mac, PKCS12_pbe_crypt_ex, PKCS12_key_gen_utf8_ex: DERIVATIONS) are
-     allowed only inside a `budgeted_*` wrapper whose body asks `.admit(` BEFORE the call, and PKCS12_pbe_crypt_ex
+     allowed only inside a `budgeted_*` wrapper whose body asks `.admit_kdf(` BEFORE the call, and PKCS12_pbe_crypt_ex
      only with a library context argument; their context-free forms (PKCS12_pbe_crypt, PKCS12_item_decrypt_d2i*,
      PKCS5_PBKDF2_HMAC, EVP_PBE_*) are never allowed. No provider is ever loaded (no OSSL_PROVIDER_*, no
      ossl_*provider*): the reader works in a private context with what the default provider carries. The default
@@ -51,9 +51,11 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      unwrapped property list, each payload, the text gathered for a payload, the Decode alias and the decoder parse_profile
      passes), with no WipeProfileOnExit; the six shells that build a file leg for discover or scan (discover and scan on
      Linux, macOS and Windows)
-     build it through `paced(..., ctx.pace)`; run_walk spells the one-walk slot, the stop, the pace hook taken
-     from the governor, the busy answer and the walk's cursor label, and walk_stages applies the leg wrappers and the
-     source pacing (no unit test links the plugin file);
+     build it through `paced(..., ctx.pace)`; run_walk spells the stop, the pace hook taken
+     from the governor, the busy answer and the walk's cursor label, walk_stages applies the leg wrappers and the
+     source pacing, and the paged-action table names each action's slot, trailer kind and body, `run_action` takes the
+     slot before the body parses a request, and `execute` reaches an action only through that table (no unit test
+     links the plugin file);
   5. every OS: no string literal naming a private key PEM label or a key or key-store file extension, no
      PKCS#11 call (C_Login, C_GetAttributeValue, C_Sign*, ...), no dlopen or dlsym (a PKCS#11 module is
      never loaded);
@@ -75,15 +77,15 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      its own metadata files (certificates_container_layers.hpp), never by asking a daemon.
 
   6. the keystore password (ADR-3011): `yuzu_ctx_get_secret(` appears exactly once under the plugin source, in
-     certificates_plugin.cpp inside run_slice_action, and the C++ wrapper `get_secret(` nowhere; the identifier
+     certificates_plugin.cpp inside run_scan, and the C++ wrapper `get_secret(` nowhere; the identifier
      `operator_password` is named in the files that hand it down and read it, and no statement that names it (or
      the resolved `pw` of a reader) formats, logs, throws, stores or copies it; every OPENSSL_utf82uni call is
      owned on the next line by a PlainDeleter built with the length it returned; the digest of a Java store and the
      derived key and HMAC of a BKS store are each a SecretArray, the file names no hand-wipe guard, and PlainDeleter takes
      its length from an explicit constructor, holds it with no default and cleanses it before it frees, under a null
      check; and
-     `run_slice_contained` has no catch of its own and one run_contained( call (the recovery whose log line a test
-     captures).
+     `run_action` has no catch of its own and one run_action_contained( call (the one containment route of the four
+     paged actions, whose log line a test captures).
 
   9. one wiping type (agents/shared/secret_bytes.hpp): SecretBuffer's destructor wipes the whole capacity under a null
      check, SecretValue's destructor wipes the whole value, `zero_fill` is a const volatile function pointer to
@@ -95,8 +97,9 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
   9c. every `base64_decode` call in a scanned file spells the SecretBytes instantiation, so a decoded body is held in
      the wiping type from its first byte; a file that decodes no secret is named, with its reason, in BASE64_ALLOWED;
   9d. a plain copy out of the wiping type: no scanned file builds a std::string or std::vector from the `.view()` of
-     one except the two sites of COPY_OUT_SITES (`RangeReader::read` in certificates_discover.hpp, the headers of a signed
-     PE or Mach-O image, and the blob of an accepted SSH key in cert_ssh_blob.hpp);
+     one except the two sites of COPY_OUT_SITES (`public_text` in certificates_discover.hpp, the one copy of public file
+     structure: the headers of a signed PE or Mach-O image and the Linux account list, and the blob of an accepted SSH key
+     in cert_ssh_blob.hpp);
 
   8. no object is ever fetched (a certificate, a revocation list, a signed relative and a firmware variable all
      carry URLs: an issuer, a distribution point, an OCSP responder, a timestamp authority): no file the gate reads
@@ -125,7 +128,7 @@ KEYCHAIN_HPP = ROOT / "agents/core/include/yuzu/agent/keychain_read.hpp"
 SHARED_NAMES = ("cert_der.hpp", "cert_object.hpp", "cert_rows.hpp", "cert_filter.hpp", "cert_x509.hpp",
                 "cert_ssh_blob.hpp", "cert_ssh.hpp", "cert_openpgp.hpp", "cert_keybox.hpp",
                 "secret_bytes.hpp", "sealed_token.hpp", "cert_revocation.hpp", "cert_request.hpp", "cert_cvc.hpp", "cert_cms.hpp",
-                "cert_signed_relatives.hpp", "cert_efi_siglist.hpp", "cert_jwk.hpp", "hmac_sha256.hpp")
+                "cert_signed_relatives.hpp", "cert_efi_siglist.hpp", "cert_jwk.hpp", "hmac_sha256.hpp", "cert_budget.hpp")
 WIN_READ = WIN_READ_CPP.name
 
 # The SSH and OpenPGP fixtures hold PUBLIC material only and say where they came from.
@@ -171,7 +174,7 @@ PER_FILE_CHECKED = {
     KEYSTORE_FILE: {"ASN1_item_d2i_ex", "ASN1_ITEM_rptr"},
 }
 # The key-derivation entry points: allowed in KEYSTORE_FILE only, and only inside a `budgeted_*` wrapper that asks
-# `.admit(` first. Every context-free form is banned outright (it would run in the process's global context).
+# `.admit_kdf(` first. Every context-free form is banned outright (it would run in the process's global context).
 DERIVATIONS = ("PKCS12_verify_mac", "PKCS12_pbe_crypt_ex", "PKCS12_key_gen_utf8_ex")
 # Never loaded, anywhere: the reader works in a private context on the default provider only (ruling 2026-12-04).
 PROVIDER_LOWER = re.compile(r"\bossl_\w*provider\w*\b")
@@ -197,10 +200,11 @@ PKCS12_TEXT_FILES = {"certificates_scan.hpp", "cert_rows.hpp", KEYSTORE_FILE, "c
 PRIVATE_KEY_IDENT = re.compile(r"\b\w*[Pp]rivate_?[Kk]ey\w*\b")
 PRIVATE_KEY_IDENT_ALLOWED = {"private_key_hashes"}
 
-# The ABI-seam containment of `discover`, `scan` and `walk` is the shared template (certificates_contained.hpp): a test
-# captures the template's log line (a fixed line with no exception text), so the recovery lives there and nowhere else.
+# The ABI-seam containment of `discover`, `scan`, `walk` and `protocols` is the one shared template
+# (`run_action_contained`, certificates_contained.hpp): a test captures its log line (a fixed line with no exception
+# text), so the recovery lives there and nowhere else.
 PLUGIN_FILE = "certificates_plugin.cpp"
-SLICE_CONTAINED = re.compile(r"\bint\s+run_slice_contained\s*\([^)]*\)\s*noexcept\s*\{")
+RUN_ACTION = re.compile(r"\bint\s+run_action\s*\([^)]*\)\s*noexcept\s*\{")
 
 # The one keystore password a scan delivers (ADR-3010 D10c, ADR-3011): a `const char*` named `operator_password`,
 # handed from the action to the keystore readers and nowhere else. Its identifier is allowed in these files only, and
@@ -358,7 +362,7 @@ def _call_args(code: str, name_at: int) -> list[str]:
 
 
 def derivation_findings(name: str, ident: str) -> list[str]:
-    """Every key-derivation entry point sits in a `budgeted_*` function that asks `.admit(` first, and a
+    """Every key-derivation entry point sits in a `budgeted_*` function that asks `.admit_kdf(` first, and a
     PKCS12_pbe_crypt_ex is given a library context."""
     out = []
     wrappers = []  # (name, body start, body end) of each DEFINITION of a budgeted_* function
@@ -372,12 +376,12 @@ def derivation_findings(name: str, ident: str) -> list[str]:
         inside = [w for w in wrappers if w[1] < call.start() < w[2]]
         if not inside:
             out.append(f"{name}: {call.group(1)} is called outside a budgeted_* wrapper (key-derivation work is "
-                       "bounded in total: KdfBudget::admit first)")
+                       "bounded in total: Budget::admit_kdf first)")
             continue
         _, body_at, _ = inside[0]
-        admit_at = ident.find(".admit(", body_at)
+        admit_at = ident.find(".admit_kdf(", body_at)
         if admit_at == -1 or admit_at > call.start():
-            out.append(f"{name}: {call.group(1)} is called before the wrapper's .admit( (budget first)")
+            out.append(f"{name}: {call.group(1)} is called before the wrapper's .admit_kdf( (budget first)")
         if call.group(1) == "PKCS12_pbe_crypt_ex":
             args = _call_args(ident, call.start())
             if len(args) < 10 or args[-2] in ("nullptr", "NULL", "0"):
@@ -415,18 +419,18 @@ def asn1_item_findings(name: str, ident: str) -> list[str]:
 
 
 def containment_findings(name: str, ident: str) -> list[str]:
-    """`run_slice_contained` hands the slice to the shared `run_contained` template: no catch of its own and
+    """`run_action` hands the call to the shared `run_action_contained` template: no catch of its own and
     exactly one call (the recovery that logs a fixed line is the header template a test can capture)."""
-    body = _function_body(ident, SLICE_CONTAINED)
+    body = _function_body(ident, RUN_ACTION)
     if not body:
-        return [f"{name}: run_slice_contained not found (the containment of discover, scan and walk: update this gate)"]
+        return [f"{name}: run_action not found (the containment of the four paged actions: update this gate)"]
     out = []
     if re.search(r"\bcatch\b", body):
-        out.append(f"{name}: run_slice_contained holds a catch (the recovery is run_contained in "
+        out.append(f"{name}: run_action holds a catch (the recovery is run_action_contained in "
                    "certificates_contained.hpp, the one template a test captures)")
-    calls = len(re.findall(r"\brun_contained\s*\(", body))
+    calls = len(re.findall(r"\brun_action_contained\s*\(", body))
     if calls != 1:
-        out.append(f"{name}: run_slice_contained calls run_contained {calls} times (exactly one)")
+        out.append(f"{name}: run_action calls run_action_contained {calls} times (exactly one)")
     return out
 
 
@@ -577,11 +581,11 @@ def wipe_guard_findings(src: str) -> list[str]:
     return out
 
 
-RUN_SLICE_ACTION = re.compile(r"\bint\s+run_slice_action\s*\([^)]*\)\s*\{")
+RUN_SCAN = re.compile(r"\bSliceResult\s+run_scan\s*\([^)]*\)\s*\{")
 
 
 def secret_call_findings(sources: dict[str, str]) -> list[str]:
-    """The one secret read of the plugin: exactly one `yuzu_ctx_get_secret(` call, in run_slice_action, and no use of
+    """The one secret read of the plugin: exactly one `yuzu_ctx_get_secret(` call, in run_scan, and no use of
     the C++ wrapper (a second call site is a second place a password could be kept or copied)."""
     out, calls = [], []
     for name, text in sources.items():
@@ -590,15 +594,15 @@ def secret_call_findings(sources: dict[str, str]) -> list[str]:
             if re.match(r"\s*\(", ident[m.end():]) and not ident[:m.start()].rstrip().endswith("("):
                 calls.append((name, ident, m.start()))
             else:  # `(yuzu_ctx_get_secret)(...)`, `&yuzu_ctx_get_secret`, `= yuzu_ctx_get_secret;`: a second way to reach it
-                out.append(f"{name}: names yuzu_ctx_get_secret other than as a direct call (the one secret read is a plain call in run_slice_action)")
+                out.append(f"{name}: names yuzu_ctx_get_secret other than as a direct call (the one secret read is a plain call in run_scan)")
         for m in re.finditer(r"\bget_secret\s*\(", ident):
-            out.append(f"{name}: calls the wrapper get_secret( (the one secret read is yuzu_ctx_get_secret in run_slice_action)")
+            out.append(f"{name}: calls the wrapper get_secret( (the one secret read is yuzu_ctx_get_secret in run_scan)")
     if len(calls) != 1:
         out.append(f"yuzu_ctx_get_secret( is called {len(calls)} times under the certificates plugin source (exactly one)")
     for name, ident, pos in calls:
-        span = _function_span(ident, RUN_SLICE_ACTION) if name == PLUGIN_FILE else None
+        span = _function_span(ident, RUN_SCAN) if name == PLUGIN_FILE else None
         if span is None or not (span[0] <= pos < span[1]):
-            out.append(f"{name}: yuzu_ctx_get_secret( outside run_slice_action of {PLUGIN_FILE} (the one secret read)")
+            out.append(f"{name}: yuzu_ctx_get_secret( outside run_scan of {PLUGIN_FILE} (the one secret read)")
     return out
 
 
@@ -659,17 +663,19 @@ PACED_SHELLS = ("certificates_discover_linux.cpp", "certificates_discover_macos.
                 "certificates_scan_linux.cpp", "certificates_scan_macos.cpp", "certificates_scan_win.cpp")
 FILE_LEG_CALL = re.compile(r"\bmake_(?:posix|win)_file_leg\s*\(")
 PACED_LEG = re.compile(r"\bpaced\s*\(\s*(?:cd::)?make_(?:posix|win)_file_leg\s*\(.*\)\s*,\s*ctx\.pace\s*\)", re.S)
-RUN_WALK = re.compile(r"\bint\s+run_walk\s*\([^)]*\)\s*\{")
+RUN_WALK = re.compile(r"\bSliceResult\s+run_walk\s*\([^)]*\)\s*\{")
 WALK_STAGES = re.compile(r"\binline\s+std::vector<cd::Stage>\s+walk_stages\s*\([^)]*\)\s*\{")
 RUN_WALK_PINS = (
-    (re.compile(r"\bcw::with_walk_slot\s*\("), "the one-walk slot (with_walk_slot)"),
     (re.compile(r"\bcw::walk_stop\s*\("), "the stop (walk_stop: the deadline or the governor's yield)"),
     (re.compile(r"\bplatform\.stop\s*=\s*stop\b"), "the stop handed to the file legs (platform.stop = stop)"),
     (re.compile(r"\benv\.stop\s*=\s*stop\b"), "the stop handed to the driver (env.stop = stop)"),
     (re.compile(r"\bplatform\.pace\s*=[^;]*\bgovernor\.pace\s*\("), "the pace hook taken from the governor"),
     (re.compile(r"\bwalk\.view_ok\s*=\s*view_ok\b"), "the thread's view of the disks (walk.view_ok = view_ok)"),
     (re.compile(r"\bwalk\.links_are_gaps\s*=\s*true\b"), "the Windows link gap (walk.links_are_gaps = true)"),
-    (re.compile(r"\benv\.busy_reason\s*=[^;]*\bcw::walk_busy\s*\("), "the busy answer before any plan (busy_reason = walk_busy)"),
+    (re.compile(r"\benv\.busy_reason\s*=[^;]*\bcertificates_governor::admit\s*\(\s*static_cast<bool>\(\s*hold\s*\)\s*,"
+                r"\s*\[&\]\s*\{\s*return\s+(?:yuzu::)?certificates_governor::refused_by_load\s*\([^,]*,\s*load\.precheck\s*\(\s*sleep\s*\)"
+                r"\s*,\s*watch\s*\)"),
+     "the busy answer before any plan (busy_reason = admit(the slot hold, refused_by_load(the load precheck, the watch)))"),
     (re.compile(r"\benv\.cursor\s*=\s*cw::kWalkCursor\b"), "the walk's own cursor label (env.cursor = kWalkCursor)"),
     (re.compile(r"\benv\.stages\s*=\s*cw::walk_stages\s*\("), "the stages (env.stages = walk_stages)"),
 )
@@ -918,6 +924,43 @@ def _span_findings(name: str, ident: str, header: re.Pattern, pins, what: str, l
     return out
 
 
+# The route of the four paged actions: one table names each action's slot, trailer kind and body, `run_action` takes the
+# slot from its descriptor BEFORE the body parses a request (an action answers `busy` ahead of any request parse), and
+# `execute` reaches an action only through the table.
+PAGED_ACTION_ROWS = (
+    ("discover", "certificates_discover", "discover", "run_discover"),
+    ("scan", "certificates_scan", "discover", "run_scan"),
+    ("walk", "certificates_walk", "discover", "run_walk"),
+    ("protocols", "certificates_protocols", "protocols", "run_protocols"),
+)
+PAGED_ACTIONS_TABLE = re.compile(r"\bkPagedActions\s*\[\s*\]\s*=\s*\{")
+RUN_ACTION_PINS = (
+    (re.compile(r"\btry_hold_action_slot\s*\(\s*action\.slot\s*\)"), "the family's slot, taken from the descriptor"),
+    (re.compile(r"\baction\.body\s*\("), "the body of the action"),
+)
+RUN_ACTION_BODY_PIN = RUN_ACTION_PINS[-1][0]  # every other pin precedes it
+EXECUTE_ROUTE = re.compile(
+    r"for\s*\(\s*const\s+ActionDescriptor\s*&\s*(\w+)\s*:\s*kPagedActions\s*\)\s*if\s*\([^)]*\)\s*"
+    r"return\s+run_action\s*\(\s*\1\b")
+
+
+def action_route_findings(name: str, src: str) -> list[str]:
+    code = lexh.lex(src)
+    ident = lexh.lex(src, keep_strings=False)
+    out = _span_findings(name, ident, RUN_ACTION, RUN_ACTION_PINS, "run_action", RUN_ACTION_BODY_PIN)
+    table = PAGED_ACTIONS_TABLE.search(code)
+    body = code[table.end():_matching_brace(code, table.end() - 1)] if table else ""
+    if not body:
+        out.append(f"{name}: kPagedActions is not found (renamed? update this gate)")
+    for label, slot, kind, fn in PAGED_ACTION_ROWS:
+        row = (rf'\{{\s*"{label}"\s*,\s*(?:yuzu::agent::)?ActionSlotId::{slot}\s*,\s*"{kind}"\s*,\s*&{fn}\s*\}}')
+        if body and not re.search(row, body):
+            out.append(f"{name}: kPagedActions has no row for {label} (slot {slot}, trailer kind {kind}, body {fn})")
+    if not EXECUTE_ROUTE.search(ident):
+        out.append(f"{name}: execute does not reach an action through kPagedActions into run_action")
+    return out
+
+
 def wiring_findings(name: str, src: str) -> list[str]:
     """The lines that join the walk's tested helpers sit in the plugin file and in walk_stages: deleting one leaves
     every unit test green, so each is pinned in code (a comment or a string does not count)."""
@@ -925,8 +968,48 @@ def wiring_findings(name: str, src: str) -> list[str]:
         return []
     ident = lexh.lex(src, keep_strings=False)
     if name == PLUGIN_FILE:
-        return _span_findings(name, ident, RUN_WALK, RUN_WALK_PINS, "run_walk", RUN_WALK_STAGES_PIN)
+        return (_span_findings(name, ident, RUN_WALK, RUN_WALK_PINS, "run_walk", RUN_WALK_STAGES_PIN)
+                + action_route_findings(name, src))
     return _span_findings(name, ident, WALK_STAGES, WALK_STAGES_PINS, "walk_stages")
+
+
+# ---- every answer is logged and counted (the governor's wiring in the plugin) ----
+# The plugin library has its own log registry, so no test of it can read its lines: the wiring is pinned here and the
+# line itself is pinned by the governor's unit tests. A held slot's `busy` answer goes through the same call.
+GOVERNED_ANSWER = re.compile(r"\bvoid\s+governed_answer\s*\([^)]*\)\s*noexcept\s*\{")
+GOVERNED_ANSWER_PINS = (
+    (re.compile(r"\bcertificates_governor::log_answer\s*\(\s*action\s*,\s*result\.status\s*,\s*result\.reason\s*,\s*held\s*\)"),
+     "the answer's log line (log_answer(action, status, reason, the holder's age))"),
+    (re.compile(r"\bcertificates_governor::log_unanswered\s*\(\s*action\s*,\s*result\.unanswered\s*\)"),
+     "the line of a read that did not answer (log_unanswered(action, the cause))"),
+    (re.compile(r"\bg_heartbeat\.count_answer\s*\(\s*result\.status\s*,\s*result\.reason\s*,\s*result\.whole\s*\(\s*\)\s*\)"),
+     "the answer's counter (count_answer(status, reason, whole()): this slice's gap and unanswered read, not the cursor's)"),
+)
+GOVERNED_CALL = ((re.compile(r"\bgoverned_answer\s*\("), "a call of governed_answer"),)
+GOVERNED_CALLERS = ((RUN_ACTION, "run_action"),)
+
+
+# The device load is asked only of a call the family slot admitted: the load check is called from nowhere but the
+# busy_reason lambdas that `admit` runs.
+LOAD_CHECK = re.compile(r"\bdevice_refuses_call\s*\(")
+BUSY_REASON_LAMBDA = re.compile(r"\benv\.busy_reason\s*=\s*\[[^\]]*\]\s*(?:\([^)]*\)\s*)?\{")
+
+
+def load_check_findings(name: str, ident: str) -> list[str]:
+    spans = [(m.end() - 1, _matching_brace(ident, m.end() - 1)) for m in BUSY_REASON_LAMBDA.finditer(ident)]
+    return [f"{name}: calls device_refuses_call outside a busy_reason lambda (the load is asked only of an admitted call)"
+            for m in LOAD_CHECK.finditer(ident)
+            if not re.search(r"\bbool\s+$", ident[:m.start()]) and not any(a < m.start() < b for a, b in spans)]
+
+
+def governed_findings(name: str, src: str) -> list[str]:
+    if name != PLUGIN_FILE:
+        return []
+    ident = lexh.lex(src, keep_strings=False)
+    out = _span_findings(name, ident, GOVERNED_ANSWER, GOVERNED_ANSWER_PINS, "governed_answer")
+    for header, what in GOVERNED_CALLERS:
+        out.extend(_span_findings(name, ident, header, GOVERNED_CALL, what))
+    return out + load_check_findings(name, ident)
 
 
 def findings(name: str, src: str) -> list[str]:
@@ -1191,7 +1274,8 @@ def secret_tree_findings() -> list[str]:
 COPY_OUT_OPEN = re.compile(r"\bstd::(?:string|vector\s*<[^<>]*>)\s*(?:\w+\s*)?[({]")
 COPY_OUT_VIEW = re.compile(r"(?:\.|->)\s*view\s*\(\s*\)")
 COPY_OUT_SITES = {  # file -> the one plain copy it may make out of the wiping type: the text inside the brackets
-    # RangeReader::read: the headers of a signed PE or Mach-O image, which are public file structure
+    # public_text: the headers of a signed PE or Mach-O image (RangeReader::read) and the account list (read_small_file),
+    # which are public file structure
     "certificates_discover.hpp": "bytes.view()",
     # the blob of an accepted SSH key, reached only after decode_key_blob accepted it
     "cert_ssh_blob.hpp": "blob->view()",
@@ -1266,6 +1350,118 @@ def base64_decode_findings(name: str, src: str) -> list[str]:
             "what a certificate file decodes is held in the wiping type" for _ in plain[:1]]
 
 
+# ---- the one cap on certificates per source (ADR-3010 D7) ----
+# `kMaxCertsPerSource` is defined once, in cert_budget.hpp, and every reader of a container takes it from there. Every
+# other constant of the value 4096 in the files this gate reads counts something else and is named here with what: a
+# new one fails until its author says what it counts, so a second certificate cap cannot appear under another name.
+CAP_FILE = "cert_budget.hpp"
+CAP_NAME = "kMaxCertsPerSource"
+OTHER_4096 = {
+    "kMaxCertPackets": "packets of ONE certificate",
+    "kMaxCalls": "ranged read calls of one file",
+    "kMaxPositionBytes": "bytes of one cursor position",
+    "kListCap": "names one directory listing is asked for",
+    "kMaxWhereBytes": "bytes of a where clause",
+    "kInlineValueBytes": "bytes of an inline row value",
+    "kMaxIdentityFieldBytes": "bytes of a place column",
+    "kPemWindow": "base64 characters in one window of a PEM body hashed without being held",
+}
+CAP_4096 = re.compile(r"\b(k[A-Za-z0-9_]+)\s*(?:=|\{)\s*4'?096\s*[;}]")
+
+
+def one_cap_findings(name: str, src: str) -> list[str]:
+    code = lexh.code_only(src)
+    out = []
+    for m in CAP_4096.finditer(code):
+        ident = m.group(1)
+        if ident == CAP_NAME and name == CAP_FILE or ident in OTHER_4096:
+            continue
+        out.append(f"{name}: defines {ident} = 4096, a second cap on certificates or an unnamed quantity (the one cap is "
+                   f"{CAP_NAME} in {CAP_FILE}; a constant that counts something else is named in OTHER_4096)")
+    defined = len(re.findall(rf"\b{CAP_NAME}\s*(?:=|\{{)", code))
+    if name == CAP_FILE and defined != 1:
+        out.append(f"{name}: defines {CAP_NAME} {defined} times (exactly one)")
+    if name != CAP_FILE and defined:
+        out.append(f"{name}: defines {CAP_NAME} (it is defined once, in {CAP_FILE})")
+    return out
+
+
+# ---- a PEM read never prompts (ADR-3010 D10) ----
+# A null PEM password callback makes OpenSSL ask the terminal or standard input for a passphrase when a block carries an
+# encryption header. Every PEM_read call in the shared certificate headers, the plugin source and agent_csr.cpp passes
+# the one named refusing callback as its third argument, never null and never a callback written inline.
+PEM_CALLBACK = "refuse_pem_password"
+PEM_READ_CALL = re.compile(r"\bPEM_read\w*\s*\(")
+AGENT_CSR_CPP = ROOT / "agents/core/src/agent_csr.cpp"
+PEM_READS_EXPECTED = 3  # the loop of cert_x509.hpp and the certificate and key reads of agent_csr.cpp
+
+
+def pem_prompt_findings(name: str, src: str) -> list[str]:
+    code = lexh.code_only(src)
+    out = []
+    for m in PEM_READ_CALL.finditer(code):
+        args = _call_args(code, m.start())
+        callback = args[2] if len(args) > 2 else ""
+        if not re.fullmatch(rf"(?:\w+::)*{PEM_CALLBACK}", callback):
+            out.append(f"{name}: {m.group(0).rstrip(' (')} does not pass {PEM_CALLBACK} as its callback "
+                       f"({callback or 'none'}): a null or inline callback lets OpenSSL prompt a terminal for a passphrase")
+    return out
+
+
+# ---- one read budget per container, built one way (ADR-3010 D7) ----
+# Production text builds a Budget only through production_budget(), so the limits are the production limits and no
+# reader carries a cap of its own. cert_budget.hpp defines the class and that function; tests build a Budget directly
+# (they are not read here). A variable of type Budget, a temporary of it, or a smart pointer or optional of it is a
+# construction; a reference or a pointer to one is a parameter and is not.
+BUDGET_TYPE = r"(?:\w+::)*Budget"
+BUDGET_VARIABLE = re.compile(rf"(?<![\w:]){BUDGET_TYPE}\s+[A-Za-z_]\w*\s*([({{=;])")
+BUDGET_TEMPORARY = re.compile(rf"(?<![\w:]){BUDGET_TYPE}\s*[({{]")
+BUDGET_WRAPPED = re.compile(rf"<\s*{BUDGET_TYPE}\s*>")
+BUDGET_FROM_FACTORY = re.compile(r"\s*(?:\w+::)*production_budget\s*\(")
+
+
+def budget_construction_findings(name: str, src: str) -> list[str]:
+    if name == CAP_FILE:
+        return []
+    code = lexh.code_only(src)
+    out = []
+    for m in BUDGET_VARIABLE.finditer(code):
+        if m.group(1) == "=" and BUDGET_FROM_FACTORY.match(code, m.end()):
+            continue
+        out.append(f"{name}: builds a Budget without production_budget() ({code[m.start():m.end()].strip()}): the "
+                   "limits are the production limits and a reader carries no cap of its own")
+    for rule in (BUDGET_TEMPORARY, BUDGET_WRAPPED):
+        out.extend(f"{name}: builds a Budget without production_budget() ({m.group(0).strip()})"
+                   for m in rule.finditer(code))
+    return out
+
+
+# ---- the read budget is built only at the named containers (ADR-3010 D7) ----
+# One container is one budget: a file, an image, the login keychain export, a firmware variable, a protocols file and
+# the decode of one delivered row each build exactly one, and a decoder takes the caller's. A call anywhere else is a
+# second budget over a read that already has one, and a call that has gone from a named file means a container lost its
+# budget: either way this table is the thing to update, with the ADR-3010 D7 container list.
+BUDGET_SITES = {
+    "certificates_discover.hpp": 3,        # the image's regions, each file, the decode of one delivered row
+    "certificates_discover_macos.cpp": 1,  # the login keychain export
+    "certificates_firmware.hpp": 1,        # one firmware variable
+    "protocols_action.hpp": 1,             # the protocols file
+}
+PRODUCTION_BUDGET_CALL = re.compile(r"(?<![\w])(?:\w+::)*production_budget\s*\(")
+
+
+def budget_site_findings(name: str, src: str) -> list[str]:
+    if name == CAP_FILE:
+        return []
+    calls = len(PRODUCTION_BUDGET_CALL.findall(lexh.code_only(src)))
+    want = BUDGET_SITES.get(name, 0)
+    if calls == want:
+        return []
+    return [f"{name}: {calls} production_budget() call(s) where the container sites hold {want}: a read builds no budget "
+            "of its own (it takes the caller's), and a new or removed container is a change to BUDGET_SITES and to the "
+            "ADR-3010 D7 container list"]
+
+
 def scanned_files() -> list[pathlib.Path]:
     plugin = sorted(p for p in PLUGIN_DIR.rglob("*") if p.is_file())
     return plugin + [WIN_READ_CPP, WIN_READ_HPP, KEYCHAIN_CPP, KEYCHAIN_HPP] + [ROOT / "agents/shared" / n for n in SHARED_NAMES]
@@ -1312,12 +1508,25 @@ def scan() -> list[str]:
         out.extend(pem_wipe_guard_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(shell_pace_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(wiring_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(governed_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(sniff_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(fetch_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(base64_decode_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(one_cap_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(budget_construction_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(budget_site_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(pem_prompt_findings(path.name, path.read_text(encoding="utf-8")))
         if path.name == KEYSTORE_FILE:
             out.extend(password_constant_findings(path.read_text(encoding="utf-8")))
             out.extend(wipe_guard_findings(path.read_text(encoding="utf-8")))
+    if AGENT_CSR_CPP.is_file():
+        out.extend(pem_prompt_findings(AGENT_CSR_CPP.name, AGENT_CSR_CPP.read_text(encoding="utf-8")))
+    else:
+        out.append(f"{AGENT_CSR_CPP.name}: not found")
+    reads = sum(len(PEM_READ_CALL.findall(lexh.code_only(p.read_text(encoding="utf-8"))))
+                for p in [*files, AGENT_CSR_CPP] if p.is_file())
+    if reads < PEM_READS_EXPECTED:
+        out.append(f"found {reads} PEM_read calls, expected at least {PEM_READS_EXPECTED} (renamed? update this gate)")
     out.extend(secret_call_findings({p.name: p.read_text(encoding="utf-8") for p in files
                                      if p.is_file() and p.parent == PLUGIN_DIR}))
     if FIXTURES.is_file():
@@ -1440,15 +1649,15 @@ def self_check() -> list[str]:
                 errs.append(f"self-check: did not flag {never} inside {file}, where only a PKCS#12 spelling is allowed")
     if not findings("elsewhere.hpp", 'const char* a[] = {"pkcs12"};'):
         errs.append("self-check: did not flag a PKCS#12 spelling outside the files that may use one")
-    # key-derivation work: an entry point only inside a budgeted_* wrapper that asks .admit( first (a positive
+    # key-derivation work: an entry point only inside a budgeted_* wrapper that asks .admit_kdf( first (a positive
     # control first, then every way the exemption could be widened)
     wrapper_good = ("inline int budgeted_verify_mac(Budget& b, PKCS12* p) {\n"
-                    "  const auto v = b.admit(1);\n"
+                    "  const auto v = b.admit_kdf(1);\n"
                     "  if (v != 0) return v;\n"
                     "  return PKCS12_verify_mac(p, nullptr, 0);\n"
                     "}\n")
     crypt_good = ("inline int budgeted_decrypt(Budget& b, Ctx* ctx) {\n"
-                  "  const auto v = b.admit(1);\n"
+                  "  const auto v = b.admit_kdf(1);\n"
                   "  return PKCS12_pbe_crypt_ex(alg, pw, -1, in, n, &out, &len, 0, ctx, nullptr) ? v : 0;\n"
                   "}\n")
     for good in (wrapper_good, crypt_good):
@@ -1456,10 +1665,10 @@ def self_check() -> list[str]:
             errs.append(f"self-check: flagged the good wrapper shape: {findings(KEYSTORE_FILE, good)}")
     derivation_bad = (
         "void f() { PKCS12_verify_mac(p, nullptr, 0); }\n",
-        wrapper_good.replace("  const auto v = b.admit(1);\n  if (v != 0) return v;\n", ""),
+        wrapper_good.replace("  const auto v = b.admit_kdf(1);\n  if (v != 0) return v;\n", ""),
         wrapper_good.replace("budgeted_verify_mac", "verify_mac"),
-        wrapper_good.replace("  const auto v = b.admit(1);\n  if (v != 0) return v;\n  return PKCS12_verify_mac(p, nullptr, 0);",
-                             "  const auto r = PKCS12_verify_mac(p, nullptr, 0);\n  const auto v = b.admit(1);\n  return r;"),
+        wrapper_good.replace("  const auto v = b.admit_kdf(1);\n  if (v != 0) return v;\n  return PKCS12_verify_mac(p, nullptr, 0);",
+                             "  const auto r = PKCS12_verify_mac(p, nullptr, 0);\n  const auto v = b.admit_kdf(1);\n  return r;"),
         crypt_good.replace("0, ctx, nullptr)", "0, nullptr, nullptr)"),
         crypt_good.replace("PKCS12_pbe_crypt_ex(alg, pw, -1, in, n, &out, &len, 0, ctx, nullptr)", "PKCS12_pbe_crypt(alg, pw, -1, in, n, &out, &len, 0)"),
         wrapper_good.replace("PKCS12_verify_mac", "PKCS12_item_decrypt_d2i_ex"),
@@ -1511,24 +1720,25 @@ def self_check() -> list[str]:
                           ("certificates_plugin.cpp", f'log("tried {DEFAULT_PASSWORD}");\n')):
         if not findings(bad_file, bad):
             errs.append(f"self-check: did not flag {bad!r} in {bad_file}")
-    # the containment of discover, scan and walk: the shared template only (a positive control first, then each mutation)
-    contained_good = ("int run_slice_contained(Ctx& ctx, Params p, bool scan) noexcept {\n"
-                      "  return run_contained([&] { return run_slice_action(ctx, p, scan); }, [&] {}, [&] {}, \"x\");\n"
+    # the containment of the four paged actions: the shared template only (a positive control first, then each mutation)
+    contained_good = ("int run_action(const ActionDescriptor& action, Ctx* c, Ctx& ctx, Params p) noexcept {\n"
+                      "  return run_action_contained(action.label, action.trailer_kind, w, [] {}, [] {}, [&] { return 0; });\n"
                       "}\n")
-    if findings(PLUGIN_FILE, contained_good):
-        errs.append(f"self-check: flagged the good containment shape: {findings(PLUGIN_FILE, contained_good)}")
-    for bad in (contained_good.replace("  return run_contained(", "  try { return run_contained(").replace(
-                    "\"x\");\n", "\"x\"); } catch (const std::exception& e) { spdlog::warn(\"{}\", e.what()); return 1; }\n"),
-                contained_good.replace("run_contained(", "run_slice_action_only("),
-                contained_good.replace("  return run_contained(", "  run_contained([] {}, [] {}, [] {}, \"y\");\n  return run_contained(")):
-        if not findings(PLUGIN_FILE, bad):
+    if containment_findings(PLUGIN_FILE, contained_good):
+        errs.append(f"self-check: flagged the good containment shape: {containment_findings(PLUGIN_FILE, contained_good)}")
+    for bad in (contained_good.replace("  return run_action_contained(", "  try { return run_action_contained(").replace(
+                    "return 0; });\n", "return 0; }); } catch (const std::exception& e) { spdlog::warn(\"{}\", e.what()); return 1; }\n"),
+                contained_good.replace("run_action_contained(", "run_action_only("),
+                contained_good.replace("  return run_action_contained(",
+                                       "  run_action_contained(a, b, w, [] {}, [] {}, [] {});\n  return run_action_contained(")):
+        if not containment_findings(PLUGIN_FILE, bad):
             errs.append(f"self-check: did not flag the containment mutation {bad!r}")
     # the delivered keystore password stays a pointer (a positive control first, then every forbidden spelling)
     pointer_good = ("void f(const char* operator_password) {\n"
                     "  const char* pw = password_of(candidate, operator_password);\n"
                     "  const bool given = operator_password != nullptr;\n"
                     "  auto keep = [stop, operator_password] { return stop(); };\n"
-                    "  with_password.parse = scan_parser(stop, operator_password);\n"
+                    "  with_password.parse = scan_parser(operator_password);\n"
                     "  // operator_password is never logged: spdlog::warn(operator_password)\n"
                     "  auto doc = \"operator_password never throw std::string(operator_password)\";\n"
                     "  return OpenedWith::operator_password;\n"
@@ -1606,8 +1816,8 @@ def self_check() -> list[str]:
                  "  yuzu::shared::SecretArray<EVP_MAX_MD_SIZE> md; // the digest\n"
                  "  return OpenedWith::not_verified;\n"
                  "}\n"
-                 "inline KdfBudget::Verdict budgeted_bks_mac(KdfBudget& budget, const BksStore& store, const char* pw,\n"
-                 "                                           bool& matched) {\n"
+                 "inline bool budgeted_bks_mac(sc::Budget& budget, const BksStore& store, const char* pw,\n"
+                 "                             bool& matched) {\n"
                  "  yuzu::shared::SecretArray<20> key;\n"
                  "  yuzu::shared::SecretArray<EVP_MAX_MD_SIZE> mac;\n"
                  "  return verdict;\n"
@@ -1645,7 +1855,7 @@ def self_check() -> list[str]:
     if base64_decode_findings(next(iter(BASE64_ALLOWED)), "void f() { auto a = base64_decode(t); }\n"):
         errs.append("self-check: flagged a named allow-list entry")
     # the one secret read: a positive control, then a second call, a call elsewhere and the wrapper
-    action_good = ("int run_slice_action(Ctx* c, Ctx& ctx, Params p, bool scan) {\n"
+    action_good = ("SliceResult run_scan(const ActionCall& call) {\n"
                    "  const char* s = yuzu_ctx_get_secret(c, ref);\n"
                    "}\n")
     if secret_call_findings({PLUGIN_FILE: action_good, "certificates_scan.hpp": "// yuzu_ctx_get_secret( in a comment\n"}):
@@ -1654,8 +1864,8 @@ def self_check() -> list[str]:
             ("a second call in the same function",
              {PLUGIN_FILE: action_good.replace("}\n", "  auto t = yuzu_ctx_get_secret(c, other);\n}\n")}),
             ("a call in another file", {PLUGIN_FILE: action_good, "certificates_scan.hpp": "auto t = yuzu_ctx_get_secret(c, k);\n"}),
-            ("a call outside run_slice_action", {PLUGIN_FILE: "void other() { yuzu_ctx_get_secret(c, r); }\n" + action_good}),
-            ("no call at all", {PLUGIN_FILE: "int run_slice_action(Ctx* c, Ctx& ctx, Params p, bool scan) {}\n"}),
+            ("a call outside run_scan", {PLUGIN_FILE: "void other() { yuzu_ctx_get_secret(c, r); }\n" + action_good}),
+            ("no call at all", {PLUGIN_FILE: "SliceResult run_scan(const ActionCall& call) {}\n"}),
             ("the wrapper", {PLUGIN_FILE: action_good + "void g() { auto v = PluginContext{c}.get_secret(r); }\n"}),
             ("a parenthesised call", {PLUGIN_FILE: action_good.replace("yuzu_ctx_get_secret(c, ref)", "(yuzu_ctx_get_secret)(c, ref)")}),
             ("a pointer to it", {PLUGIN_FILE: action_good + "auto* fn = &yuzu_ctx_get_secret;\n"}),
@@ -1814,9 +2024,46 @@ def self_check() -> list[str]:
     if shell_pace_findings("certificates_walk_linux.cpp", "const auto leg = make_posix_file_leg(m, s);\n"):
         errs.append("self-check: applied the shell pace rule to a walk shell (walk_stages paces those)")
     # 4c. run_walk and walk_stages spell the lines that join the tested helpers
+    route_good = (
+        "int run_action(const ActionDescriptor& action, Ctx* c, Ctx& ctx, Params p) noexcept {\n"
+        "    const yuzu::agent::ActionSlotHold hold = yuzu::agent::try_hold_action_slot(action.slot);\n"
+        "    const auto result = action.body({c, ctx, p, hold, write});\n"
+        "}\n"
+        "constexpr ActionDescriptor kPagedActions[] = {\n"
+        "    {\"discover\", yuzu::agent::ActionSlotId::certificates_discover, \"discover\", &run_discover},\n"
+        "    {\"scan\", yuzu::agent::ActionSlotId::certificates_scan, \"discover\", &run_scan},\n"
+        "    {\"walk\", yuzu::agent::ActionSlotId::certificates_walk, \"discover\", &run_walk},\n"
+        "    {\"protocols\", yuzu::agent::ActionSlotId::certificates_protocols, \"protocols\", &run_protocols},\n"
+        "};\n"
+        "int execute() {\n"
+        "    for (const ActionDescriptor& paged : kPagedActions)\n"
+        "        if (action == paged.label)\n"
+        "            return run_action(paged, ctx_, ctx, params);\n"
+        "}\n")
+    # the action route: the slot is taken before the body, every action has its row, and execute goes through the table
+    hold_line = "    const yuzu::agent::ActionSlotHold hold = yuzu::agent::try_hold_action_slot(action.slot);\n"
+    body_line = "    const auto result = action.body({c, ctx, p, hold, write});\n"
+    mutations = [(f"without the row of {row[0]}", route_good.replace(next(r + "\n" for r in route_good.splitlines()
+                                                                         if f'{{"{row[0]}"' in r), ""))
+                 for row in PAGED_ACTION_ROWS]
+    mutations += [
+        ("the walk row on the scan slot", route_good.replace("ActionSlotId::certificates_walk", "ActionSlotId::certificates_scan")),
+        ("the protocols row on the discover trailer", route_good.replace('"protocols", &run_protocols', '"discover", &run_protocols')),
+        ("a row on a body of another action", route_good.replace("&run_scan}", "&run_discover}")),
+        ("no slot taken", route_good.replace(hold_line, "")),
+        ("the slot taken after the body", route_good.replace(hold_line + body_line, body_line + hold_line)),
+        ("the slot named in a comment", route_good.replace(hold_line, "    // " + hold_line.strip() + "\n")),
+        ("execute without the table", route_good.replace("return run_action(paged, ctx_, ctx, params);", "return 0;")),
+        ("a run_action outside the table", route_good.replace("for (const ActionDescriptor& paged : kPagedActions)\n        if (action == paged.label)\n    ", "")),
+    ]
+    if action_route_findings(PLUGIN_FILE, route_good):
+        errs.append(f"self-check: flagged the good action route: {action_route_findings(PLUGIN_FILE, route_good)}")
+    for what, bad in mutations:
+        if not action_route_findings(PLUGIN_FILE, bad):
+            errs.append(f"self-check: did not flag the action route {what}")
     run_walk_good = (
-        "int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {\n"
-        "  return cw::with_walk_slot(slot, [&](bool in_progress) {\n"
+        "SliceResult run_walk(const ActionCall& call) {\n"
+        "    const yuzu::agent::ActionSlotHold& hold = call.hold;\n"
         "    const auto stop = [&governor] { return cw::walk_stop(governor, fsr::Clock::now()); };\n"
         "    walk.platform = slice_platform(governor.deadline());\n"
         "    walk.platform.stop = stop;\n"
@@ -1825,31 +2072,25 @@ def self_check() -> list[str]:
         "    walk.links_are_gaps = true;\n"
         "    env.stop = stop;\n"
         "    env.cursor = cw::kWalkCursor;\n"
-        "    env.busy_reason = [&] { return cw::walk_busy(in_progress, [&] { return load.precheck(sleep); }); };\n"
+        "    env.busy_reason = [&] { return yuzu::certificates_governor::admit(static_cast<bool>(hold), [&] { return yuzu::certificates_governor::refused_by_load(\"walk\", load.precheck(sleep), watch); }); };\n"
         "    env.stages = cw::walk_stages(walk, a, b, c, d);\n"
-        "  });\n"
         "}\n")
-    if wiring_findings(PLUGIN_FILE, run_walk_good):
-        errs.append(f"self-check: flagged the good run_walk: {wiring_findings(PLUGIN_FILE, run_walk_good)}")
+    if wiring_findings(PLUGIN_FILE, run_walk_good + route_good):
+        errs.append(f"self-check: flagged the good run_walk: {wiring_findings(PLUGIN_FILE, run_walk_good + route_good)}")
     for line in (ln for ln in run_walk_good.splitlines() if any(rx.search(ln) for rx, _ in RUN_WALK_PINS)):
-        if "with_walk_slot" in line:
-            removed = run_walk_good.replace(line + "\n", "  return [&](bool in_progress) {\n")
-        else:
-            removed = run_walk_good.replace(line + "\n", "")
-        if not wiring_findings(PLUGIN_FILE, removed):
+        removed = run_walk_good.replace(line + "\n", "")
+        if not wiring_findings(PLUGIN_FILE, removed + route_good):
             errs.append(f"self-check: did not flag run_walk without {line.strip()!r}")
         for hidden in (run_walk_good.replace(line, "// " + line.strip()), run_walk_good.replace(line, "/* " + line.strip() + " */"),
                        run_walk_good.replace(line, '  auto note = "' + line.strip().replace('"', "") + '";')):
-            if "with_walk_slot" in line:
-                continue  # the opening line changes the function's shape: covered by the removal above
-            if not wiring_findings(PLUGIN_FILE, hidden):
+            if not wiring_findings(PLUGIN_FILE, hidden + route_good):
                 errs.append(f"self-check: counted a comment or a string as run_walk's {line.strip()!r}")
     # every pin precedes `env.stages =`: moving the stages line above another pin is named
     stages_line = "    env.stages = cw::walk_stages(walk, a, b, c, d);\n"
-    for line in (ln for ln in run_walk_good.splitlines() if any(rx.search(ln) for rx, _ in RUN_WALK_PINS) and "with_walk_slot" not in ln
+    for line in (ln for ln in run_walk_good.splitlines() if any(rx.search(ln) for rx, _ in RUN_WALK_PINS)
                  and "env.stages" not in ln):
         reordered = run_walk_good.replace(stages_line, "").replace(line + "\n", stages_line + line + "\n")
-        if not wiring_findings(PLUGIN_FILE, reordered):
+        if not wiring_findings(PLUGIN_FILE, reordered + route_good):
             errs.append(f"self-check: did not flag the stages built before {line.strip()!r}")
     if wiring_findings(PLUGIN_FILE, "int other() { return 0; }\n") == []:
         errs.append("self-check: did not flag a plugin file with no run_walk")
@@ -1865,6 +2106,31 @@ def self_check() -> list[str]:
                 stages_good.replace("pruned(leg, all)", "leg"), stages_good.replace("paced_sources(plan(), pace)", "/* paced_sources(plan(), pace) */ plan()")):
         if not wiring_findings(WALK_HEADER, bad):
             errs.append(f"self-check: did not flag a mutated walk_stages: {bad!r}")
+    governed_good = (
+        "void governed_answer(std::string_view action, const R& result) noexcept {\n"
+        "    yuzu::certificates_governor::log_answer(action, result.status, result.reason, held);\n"
+        "    yuzu::certificates_governor::log_unanswered(action, result.unanswered);\n"
+        "    g_heartbeat.count_answer(result.status, result.reason, result.whole());\n"
+        "}\n"
+        "int run_action(const ActionDescriptor& action, C* c, yuzu::Params params) noexcept {\n"
+        "    governed_answer(action.label, result, stamp.held_for());\n}\n"
+        "bool device_refuses_call(std::string_view action) {\n    return false;\n}\n"
+        "void lambdas() {\n    env.busy_reason = [&hold, action] {\n"
+        "        return admit(hold, [action] { return device_refuses_call(action); });\n    };\n}\n")
+    if governed_findings(PLUGIN_FILE, governed_good):
+        errs.append(f"self-check: flagged the good governed wiring: {governed_findings(PLUGIN_FILE, governed_good)}")
+    stray = "bool busy = device_refuses_call(action);\n"
+    if not governed_findings(PLUGIN_FILE, governed_good + stray):
+        errs.append("self-check: did not flag a load check outside a busy_reason lambda")
+    if governed_findings(PLUGIN_FILE, governed_good + "// " + stray):
+        errs.append("self-check: flagged a load check named in a comment")
+    for line in ("    yuzu::certificates_governor::log_answer(action, result.status, result.reason, held);\n",
+                 "    yuzu::certificates_governor::log_unanswered(action, result.unanswered);\n",
+                 "    g_heartbeat.count_answer(result.status, result.reason, result.whole());\n",
+                 "    governed_answer(action.label, result, stamp.held_for());\n"):
+        for hidden in ("", "    // " + line.strip() + "\n"):
+            if not governed_findings(PLUGIN_FILE, governed_good.replace(line, hidden)):
+                errs.append(f"self-check: did not flag the governed wiring without {line.strip()!r}")
     sqlite_good = 'sqlite3_open_v2(":memory:", &raw, F, nullptr);\nsqlite3_deserialize(db, "main", p, n, n, f);\n'
     if findings(NSS_FILE, sqlite_good):
         errs.append(f"self-check: flagged the good SQLite shape: {findings(NSS_FILE, sqlite_good)}")
@@ -2119,7 +2385,7 @@ def self_check() -> list[str]:
     # a profile's plaintext: the unwrapped property list, each payload, the text gathered for a payload, the Decode alias
     # and the decoder parse_profile passes are all SecretBytes, and no hand-wipe guard is named
     profile_good = {
-        PROFILE_SCAN_FILE: ("inline cd::ParsedFile parse_profile_file(const std::string& name, std::string_view bytes, KdfBudget& budget,\n"
+        PROFILE_SCAN_FILE: ("inline cd::ParsedFile parse_profile_file(const std::string& name, std::string_view bytes, shc::Budget& budget,\n"
                             "                                         yuzu::shared::SecretBytes& scratch) {\n"
                             "  cd::ParsedFile out;\n"
                             "  yuzu::shared::SecretBytes unwrapped;\n"
@@ -2273,6 +2539,82 @@ def self_check() -> list[str]:
             ("a renamed stamped_chunk", fs_read_good.replace("stamped_chunk", "stamped_chunk_x"))):
         if not fs_read_type_findings(bad):
             errs.append(f"self-check: did not flag the reader types with {what}")
+    # the one cap: its own definition and every named other quantity pass; a second certificate cap does not
+    cap_good = "inline constexpr std::size_t kMaxCertsPerSource = 4096;\n"
+    if one_cap_findings(CAP_FILE, cap_good):
+        errs.append(f"self-check: flagged the one cap in {CAP_FILE}: {one_cap_findings(CAP_FILE, cap_good)}")
+    for ident in OTHER_4096:
+        if one_cap_findings("other.hpp", f"inline constexpr std::size_t {ident} = 4096;\n"):
+            errs.append(f"self-check: flagged the named quantity {ident}")
+    for what, name, bad in (
+            ("a cap under another name", "cert_cms.hpp", "inline constexpr std::size_t kMaxBarCerts = 4096;\n"),
+            ("a cap spelled with a digit separator", "p.hpp", "inline constexpr std::size_t kMaxFooCerts = 4'096;\n"),
+            ("a brace-initialised cap", "p.hpp", "inline constexpr std::size_t kMaxFooCerts{4096};\n"),
+            ("the cap name defined in a second file", "p.hpp", cap_good),
+            ("the cap defined twice", CAP_FILE, cap_good + cap_good.replace("4096", "4097"))):
+        if not one_cap_findings(name, bad):
+            errs.append(f"self-check: did not flag {what}")
+    if one_cap_findings("p.hpp", "// kMaxFooCerts = 4096;\nconstexpr auto s = \"kMaxBar = 4096;\";\n"):
+        errs.append("self-check: flagged a comment or a string that names a 4096 constant")
+    # the one way to build a Budget: production_budget() and parameters pass; any other construction does not
+    budget_good = (
+        "sc::Budget budget = sc::production_budget(leg.stop);\n"
+        "yuzu::shared::cert::Budget b2 = production_budget({});\n"
+        "auto b3 = shc::production_budget(stop);\n"
+        "bool f(sc::Budget& b, const shc::Budget& c, Budget* p, BudgetLimits l = {}) { return true; }\n"
+        "// sc::Budget c(limits, now, {}, stop);\n"
+        "constexpr auto s = \"Budget d{limits}\";\n")
+    if budget_construction_findings("p.hpp", budget_good):
+        errs.append(f"self-check: flagged a good Budget: {budget_construction_findings('p.hpp', budget_good)}")
+    if budget_construction_findings(CAP_FILE, "Budget b(limits, now, {}, stop);\n"):
+        errs.append(f"self-check: flagged the Budget class's own file {CAP_FILE}")
+    for what, bad in (
+            ("a Budget built from its limits", "sc::Budget b(sc::BudgetLimits{}, {}, std::nullopt, {});\n"),
+            ("a brace-built Budget", "Budget b{limits, now, deadline, stop};\n"),
+            ("a Budget assigned from another source", "sc::Budget b = make_budget();\n"),
+            ("a Budget declared without a factory", "sc::Budget b;\n"),
+            ("a Budget temporary", "return Budget(BudgetLimits{}, now, std::nullopt, stop);\n"),
+            ("a Budget in a smart pointer", "auto b = std::make_unique<sc::Budget>(limits);\n"),
+            ("a Budget in an optional", "std::optional<Budget> b;\n")):
+        if not budget_construction_findings("p.hpp", bad):
+            errs.append(f"self-check: did not flag {what}")
+    # production_budget() is called only at the named container sites, as many times as each holds
+    site = "sc::Budget b = sc::production_budget(stop);\n"
+    site_comment = "// production_budget(stop) is named here\nconstexpr auto s = \"production_budget(\";\n"
+    if budget_site_findings("certificates_firmware.hpp", site) or budget_site_findings("p.hpp", site_comment):
+        errs.append("self-check: flagged a container's one budget, or a comment or a string that names the factory")
+    if budget_site_findings(CAP_FILE, site + site):
+        errs.append(f"self-check: flagged the Budget class's own file {CAP_FILE}")
+    for what, name, text in (
+            ("a decoder that builds its own budget", "cert_signed_relatives.hpp", site),
+            ("a second budget in a container's file", "certificates_firmware.hpp", site + site),
+            ("a container that lost its budget", "certificates_firmware.hpp", "int x = 0;\n"),
+            ("a row decode with no budget of its own", "certificates_discover.hpp", site + site),
+            ("the factory under a namespace in a plain file", "certificates_scan.hpp",
+             "auto b = yuzu::shared::cert::production_budget({});\n")):
+        if not budget_site_findings(name, text):
+            errs.append(f"self-check: did not flag {what}")
+    if budget_site_findings("certificates_discover.hpp", site * 3):
+        errs.append("self-check: flagged the three container sites of certificates_discover.hpp")
+    # a PEM read passes the named refusing callback: the named function in either spelling passes, anything else does not
+    pem_good = (
+        "auto a = PEM_read_bio_X509(bio.get(), nullptr, detail::refuse_pem_password, nullptr);\n"
+        "auto b = PEM_read_bio_PrivateKey(bio.get(), nullptr, refuse_pem_password, nullptr);\n"
+        "// PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);\n"
+        "constexpr auto s = \"PEM_read_bio_X509(b, 0, 0, 0)\";\n")
+    if pem_prompt_findings("p.hpp", pem_good):
+        errs.append(f"self-check: flagged a good PEM read: {pem_prompt_findings('p.hpp', pem_good)}")
+    for what, bad in (
+            ("a null callback", "auto c = PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr);\n"),
+            ("a NULL callback", "auto c = PEM_read_bio_X509(bio, NULL, NULL, NULL);\n"),
+            ("a zero callback", "auto c = PEM_read_bio_PrivateKey(bio, nullptr, 0, nullptr);\n"),
+            ("an inline callback", "auto c = PEM_read_bio_PrivateKey(bio, nullptr, [](char*, int, int, void*) { return 0; }, nullptr);\n"),
+            ("another named callback", "auto c = PEM_read_bio_X509(bio, nullptr, pem_def_callback, nullptr);\n"),
+            ("the stdio form with a null callback", "auto c = PEM_read_X509(fp, nullptr, nullptr, nullptr);\n"),
+            ("a call with the callback left out", "auto c = PEM_read_bio_X509(bio);\n"),
+            ("an _ex read with a null callback", "auto c = PEM_read_bio_X509_ex(bio, nullptr, nullptr, nullptr, ctx, nullptr);\n")):
+        if not pem_prompt_findings("p.hpp", bad):
+            errs.append(f"self-check: did not flag {what}")
     return errs
 
 

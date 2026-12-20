@@ -22,6 +22,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <yuzu/agent/action_slot.hpp>
+#include <yuzu/agent/kv_store.hpp>
 #include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
@@ -30,6 +32,7 @@
 #include "local_dispatcher.hpp"
 
 #include "certificates_discover.hpp"
+#include "test_helpers.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -37,6 +40,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -254,7 +258,7 @@ TEST_CASE("certificates plugin: discover on the build host answers with coverage
         REQUIRE(trailer.starts_with("discover|"));
         trailers.push_back(trailer);
         const auto t = columns(trailer);
-        REQUIRE(t.size() == 7);
+        REQUIRE(t.size() == 9);
         if (t[1] == "busy") { // a loaded host: the same cursor is returned, nothing was read
             CHECK(t[2] == "device_busy");
             CHECK(t[6] == "coverage=partial");
@@ -264,6 +268,8 @@ TEST_CASE("certificates plugin: discover on the build host answers with coverage
         REQUIRE(t[1] == "ok");
         CHECK(t[4].size() == 10); // q=8hex
         CHECK((t[6] == "coverage=complete" || t[6] == "coverage=partial"));
+        CHECK(t[7].starts_with("gaps="));
+        CHECK(t[8].starts_with("not_attempted="));
         std::string next;
         for (const auto& row : rows) {
             const auto c = columns(row);
@@ -485,6 +491,57 @@ TEST_CASE("certificates plugin: an invalid scan request or a forged cursor is re
     refuse("scan", {{"cursor", "cd1.AAAA.00000000000000000000000000000000"}}, "bad_cursor");
     // a named reference with nothing delivered reads nothing: no scope is installed here, so the one secret read gets NULL
     refuse("scan", {{"keystore_secret_ref", "it_ks"}}, "secret_not_delivered");
+    plugin->descriptor->shutdown(ctx.get());
+}
+
+TEST_CASE("certificates plugin: discover, scan and walk answer busy|action_in_progress while their family slot is held, reading nothing",
+          "[certificates_discover][certificates_scan][certificates_walk][plugin]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const yuzu::test::TempDir dir{"yuzu_test_cert_slot_"};
+    std::error_code ec;
+    fs::create_directories(dir.path, ec);
+    auto kv = yuzu::agent::KvStore::open(dir.path / "kv_store.db");
+    REQUIRE(kv.has_value());
+    yuzu::agent::StandalonePluginContext ctx("certificates", {}, &*kv);
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    // the busy answers reach the real host storage: one counter per answer kind, bound and zeroed by init
+    const auto busy_count = [&] { return kv->get("certificates", "heartbeat.busy_slot"); };
+    CHECK_FALSE(busy_count().has_value());
+    int busy = 0;
+    const std::string forged = "cd1.AAAA.00000000000000000000000000000000";
+    for (const auto& [action, family] :
+         {std::pair<std::string_view, yuzu::agent::ActionSlotId>{"discover", yuzu::agent::ActionSlotId::certificates_discover},
+          {"scan", yuzu::agent::ActionSlotId::certificates_scan},
+          {"walk", yuzu::agent::ActionSlotId::certificates_walk}}) {
+        const yuzu::agent::ActionSlotHold held = yuzu::agent::try_hold_action_slot(family);
+        REQUIRE(held);
+        // the slot answers once the request and its cursor are judged: the trailer alone, no plan built, no read, no cursor
+        const auto r = run(*plugin, action, {});
+        CHECK(r.rc == 0);
+        const auto rows = captured_rows(r.captured);
+        REQUIRE(rows.size() == 1);
+        INFO(rows[0]);
+        CHECK(rows[0].starts_with("discover|busy|action_in_progress|seq=0|q="));
+        CHECK(rows[0].contains("|coverage=partial|"));
+        CHECK(busy_count() == std::optional<std::string>{std::to_string(++busy)});
+        // a forged cursor is refused first, as without a held slot
+        const auto bad = run(*plugin, action, {{"cursor", forged}});
+        CHECK(bad.rc == 1);
+        const auto bad_rows = captured_rows(bad.captured);
+        REQUIRE(bad_rows.size() == 1);
+        CHECK(bad_rows[0].starts_with("discover|invalid|bad_cursor|"));
+        // a request the action refuses at parse is answered `invalid`, not `busy`: the slot answers last
+        const auto typo = run(*plugin, action, {{"source_kinds", "dsik"}});
+        CHECK(typo.rc == 1);
+        const auto typo_rows = captured_rows(typo.captured);
+        REQUIRE(typo_rows.size() == 1);
+        CHECK(typo_rows[0].starts_with("discover|invalid|bad_source_kinds|"));
+        CHECK(busy_count() == std::optional<std::string>{std::to_string(busy)}); // refused requests are not busy answers
+    }
     plugin->descriptor->shutdown(ctx.get());
 }
 

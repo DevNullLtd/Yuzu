@@ -17,7 +17,7 @@
 
 #include <yuzu/agent/walk_read.hpp>
 
-#include "win_bounded_run.hpp" // new_slot, contained_setup
+#include "bounded_run.hpp" // new_slot, contained_setup
 
 #include <yuzu/agent/bounded_single_flight.hpp>
 
@@ -82,7 +82,7 @@ constexpr std::size_t kMaxVolumeSlots = 384;
 
 /// nullptr when the slot could not be made (the caller's read is then Rejected).
 [[nodiscard]] SingleFlightSlot* volume_slot(Kind kind, const std::string& walk_root) noexcept {
-    const auto made = win::detail::contained_setup([&] {
+    const auto made = bounded_run::contained_setup([&] {
         static std::mutex mtx;
         static auto* const slots = new std::map<std::pair<Kind, std::string>, SingleFlightSlot*>;
         const std::lock_guard lock{mtx};
@@ -91,15 +91,15 @@ constexpr std::size_t kMaxVolumeSlots = 384;
             key.second.clear();
         SingleFlightSlot*& slot = (*slots)[key];
         if (slot == nullptr)
-            slot = &win::detail::new_slot();
+            slot = &bounded_run::new_slot();
         return slot;
     });
     return made.value_or(nullptr);
 }
 
-SingleFlightSlot& g_space_slot = win::detail::new_slot();
+SingleFlightSlot& g_space_slot = bounded_run::new_slot();
 #if !defined(_WIN32)
-SingleFlightSlot& g_mounts_slot = win::detail::new_slot();
+SingleFlightSlot& g_mounts_slot = bounded_run::new_slot();
 #endif
 
 std::atomic<void (*)()> g_test_hook{nullptr};

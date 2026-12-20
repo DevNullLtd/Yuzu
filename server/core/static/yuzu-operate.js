@@ -1445,7 +1445,8 @@
       var chooser = deviceChooser();
       body.appendChild(chooser.node);
       var baseline = newestRunId(id);
-      var outcome = '';   // 'ok' (202) or 'timeout' (the request did not finish in time)
+      var outcome = '';   // 'ok' (202), 'aborted' (202: stopped after sending) or 'timeout'
+      var abortedMsg = '';
       YuzuDialog.form({
         title: 'Run workflow',
         body: body,
@@ -1468,15 +1469,33 @@
             return r.text().then(function (t) {
               var data = null;
               try { data = JSON.parse(t); } catch (e) { /* not JSON */ }
-              if (r.ok) { outcome = 'ok'; return null; }
+              // Read the body status, not only the HTTP code: a run that stopped after sending
+              // answers 202 with status 'aborted'.
+              if (r.ok) {
+                if (data && data.status === 'aborted') {
+                  // A four-eyes refusal stopped the run after earlier steps were sent: not a
+                  // started run, and not safe to run again blind.
+                  outcome = 'aborted';
+                  abortedMsg = (sentence(data.message) ||
+                    'The run stopped before it finished. Steps that were sent stay applied.') +
+                    (sentence(data.remediation) ? ' ' + sentence(data.remediation) : '');
+                } else {
+                  outcome = 'ok';
+                }
+                return null;
+              }
+              // A refused run still exists when the error names it: show it in the list.
+              if (data && data.error && typeof data.error.execution_id === 'string') loadRuns();
               if (r.status === 401) return 'Your session has expired. Sign in again.';
               var msg = data && data.error && typeof data.error.message === 'string' ? data.error.message : '';
-              if (r.status === 403) return msg || 'You do not have permission to run this workflow.';
+              var rem = data && data.error && typeof data.error.remediation === 'string' ? data.error.remediation : '';
+              // Whatever the status, the remediation the server sent follows the message.
+              var withRem = function (text) { return sentence(rem) ? sentence(text) + ' ' + sentence(rem) : text; };
+              if (r.status === 403) return withRem(msg || 'You do not have permission to run this workflow.');
               if (r.status === 429 || r.status === 503) {
-                var rem = data && data.error && typeof data.error.remediation === 'string' ? data.error.remediation : '';
                 return runRefusalText(r.status, msg, r.headers.get('Retry-After'), rem);
               }
-              return msg || 'Could not start the run (HTTP ' + r.status + ').';
+              return withRem(msg || 'Could not start the run (HTTP ' + r.status + ').');
             });
           }, function () {
             // Timeout or a dropped connection: the server may still be running it.
@@ -1491,7 +1510,11 @@
           watchRun(id, baseline);
           return;
         }
-        showToast('Workflow run started', 'success');
+        if (outcome === 'aborted') {
+          showToast(abortedMsg, 'warning');
+        } else {
+          showToast('Workflow run started', 'success');
+        }
         loadRuns();
         if (recentDet.open && selectedId === id) loadRecent();
       }, function () { /* another dialog is open: nothing to do */ });

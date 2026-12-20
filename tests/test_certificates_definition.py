@@ -4,7 +4,7 @@
 discover's result columns and filters, takes its one keystore password by reference (ADR-3011), and states the window,
 tiers, depth and unsupported formats the code holds; the walk definition states the bounds of certificates_walk.hpp):
 the row_kind-first field_1..field_N columns against the row shapes
-agents/shared/cert_rows.hpp documents and writes, the eleven row kinds, every parameter and its bound
+agents/shared/cert_rows.hpp documents and writes, the twelve row kinds, every parameter and its bound
 against the header that enforces it (the convenience table is read from cert_filter.hpp, so a parameter
 added there without a definition entry fails here), the approval mode against the catalogue gate, the
 wording that must not drift, and the roadmap acceptance that nothing shipped under content/ seeds a result
@@ -31,9 +31,12 @@ PROTOCOLS_MODEL = PLUGIN_SRC / "protocols_model.hpp"
 PROTOCOLS_LEGS = PLUGIN_SRC / "protocols_legs.hpp"
 PROTOCOLS_ACTION = PLUGIN_SRC / "protocols_action.hpp"
 CERT_ROWS = SHARED / "cert_rows.hpp"
+CERT_COVERAGE = SHARED / "cert_coverage.hpp"
 CERT_FILTER = SHARED / "cert_filter.hpp"
 CERT_OBJECT = SHARED / "cert_object.hpp"
 DISCOVER = PLUGIN_SRC / "certificates_discover.hpp"
+GOVERNOR = PLUGIN_SRC / "certificates_governor.hpp"
+CONTAINED = PLUGIN_SRC / "certificates_contained.hpp"
 BUNDLE_SERVICE = REPO_ROOT / "server" / "core" / "src" / "bundle_service.hpp"
 README = REPO_ROOT / "agents" / "plugins" / "certificates" / "README.md"
 
@@ -123,8 +126,8 @@ def _source_kinds() -> list:
 
 
 def _coverage_reasons() -> list:
-    m = re.search(r"kCoverageReasons\s*=\s*\{\{?([^}]*)\}\}?\s*;", _text(DISCOVER))
-    assert m, "kCoverageReasons not found in certificates_discover.hpp"
+    m = re.search(r"kReasons\s*=\s*\{\{?([^}]*)\}\}?\s*;", _text(CERT_COVERAGE))
+    assert m, "kReasons not found in cert_coverage.hpp"
     return re.findall(r'"(\w+)"', m.group(1))
 
 
@@ -156,9 +159,9 @@ class CertificatesDiscoverColumns(unittest.TestCase):
         names = [c["name"] for c in _definition()["spec"]["result"]["columns"]]
         self.assertEqual(names, ["row_kind"] + [f"field_{i}" for i in range(1, widest + 1)])
 
-    def test_row_kind_values_are_the_eleven_shapes_cert_rows_writes(self):
+    def test_row_kind_values_are_the_twelve_shapes_cert_rows_writes(self):
         kinds = _row_kinds()
-        self.assertEqual(len(kinds), 11)
+        self.assertEqual(len(kinds), 12)
         row_kind = _definition()["spec"]["result"]["columns"][0]
         self.assertEqual(row_kind["values"], kinds)
         self.assertEqual(sorted(_row_shapes()), sorted(kinds), "the banner documents every kind and no other")
@@ -167,6 +170,11 @@ class CertificatesDiscoverColumns(unittest.TestCase):
         text = _text(CERT_ROWS)
         for kind in _row_kinds():
             with self.subTest(kind=kind):
+                if kind == "discover":  # the one trailer builder takes its kind; the driver names it
+                    self.assertIn("std::string row(kind);", text)
+                    self.assertIn('std::string_view trailer_kind = "discover";', _text(DISCOVER), "the driver does not name the discover trailer")
+                    self.assertIn("trailer_row(kind,", _text(DISCOVER), "the driver does not write the trailer from its kind")
+                    continue
                 self.assertRegex(text, rf'std::string row = "{kind}"', f"no writer starts a `{kind}` row")
 
     def test_each_column_names_every_kind_that_fills_it(self):
@@ -232,7 +240,7 @@ class CertificatesDiscoverParameters(unittest.TestCase):
         names = re.search(r"kKindNames\s*=\s*\{([^}]*)\}", _text(CERT_OBJECT))
         self.assertTrue(names, "kKindNames not found in cert_object.hpp")
         self.assertEqual(props["kind"]["validation"]["enum"], re.findall(r'"([^"]+)"', names.group(1)))
-        self.assertIn("kind_from_name(detail::lower(v))", filt)
+        self.assertIn("kind_from_name(ascii_lower(v))", filt)
         self.assertEqual(props["key_present"]["validation"]["enum"], ["true", "false", "present", "none", "unknown"])
         for spelling in ("true", "present", "false", "none", "unknown"):
             with self.subTest(spelling=spelling):
@@ -328,12 +336,21 @@ def _expr(path: Path, name: str) -> int:
     return value
 
 
+def _declared_reasons() -> list:
+    """The (identifier, token) pairs of protocols_model.hpp's `reason` and `bounded_reason` namespaces, in order."""
+    text = _text(PROTOCOLS_MODEL)
+    out = []
+    for ns in ("reason", "bounded_reason"):
+        m = re.search(rf"namespace {ns} \{{(.*?)\}} // namespace {ns}", text, re.S)
+        assert m, f"namespace {ns} not found in protocols_model.hpp"
+        out += re.findall(r'inline constexpr Reason (\w+) = "(\w+)";', m.group(1))
+    return out
+
+
 def _reason_table() -> list:
-    """The names in kProtocolReasons of protocols_model.hpp, in order."""
-    m = re.search(r"kProtocolReasons\s*=\s*\{(.*?)\};", _text(PROTOCOLS_MODEL), re.S)
-    assert m, "kProtocolReasons not found in protocols_model.hpp"
-    names = re.findall(r"(?:reason|bounded_reason)::(\w+)", m.group(1))
-    assert len(names) > 30, "kProtocolReasons parsed to too few reasons"
+    """The reasons a protocols source ends with: the declared constants of protocols_model.hpp, in order."""
+    names = [ident for ident, _ in _declared_reasons()]
+    assert len(names) > 30, "protocols_model.hpp declares too few reasons"
     return names
 
 
@@ -343,6 +360,41 @@ def _resolve_table() -> list:
     names = re.findall(r"token\(Resolve::(\w+)\)", m.group(1))
     assert len(names) == 10, "kResolveTokens parsed to the wrong count"
     return names
+
+
+def _enum_tokens(enum: str) -> list:
+    """The tokens of protocols_model.hpp's `token(<enum>)` switch, in the enum's order."""
+    m = re.search(rf"constexpr std::string_view token\({enum} \w+\) \{{(.*?)\n\}}", _text(PROTOCOLS_MODEL), re.S)
+    assert m, f"token({enum}) not found in protocols_model.hpp"
+    out = re.findall(rf'case {enum}::\w+:\s*return "(\w+)";', m.group(1))
+    assert out, f"token({enum}) has no cases"
+    return out
+
+
+def _source_kinds_of_specs() -> list:
+    """The source kinds protocols_legs.hpp gives a SourceSpec: the literals of its `spec_of(..., "<kind>")` calls."""
+    kinds = []
+    for kind in re.findall(r'spec_of\([^;]*?,\s*"(\w+)"\);', _text(PROTOCOLS_LEGS)):
+        if kind not in kinds:
+            kinds.append(kind)
+    assert kinds, "no spec_of call found in protocols_legs.hpp"
+    return kinds
+
+
+def _trailer_statuses() -> list:
+    """The first literal of every `trailer("<status>", ...)` call of the one driver and the protocols action."""
+    found = []
+    for path in (DISCOVER, PROTOCOLS_ACTION):
+        for status in re.findall(r'\btrailer\(\s*"(\w+)"', _text(path)):
+            if status not in found:
+                found.append(status)
+    return found
+
+
+def _coverage_state_tokens() -> list:
+    m = re.search(r"kCoverageStateTokens\s*=\s*\{([^}]*)\}", _text(CERT_COVERAGE))
+    assert m, "kCoverageStateTokens not found in cert_coverage.hpp"
+    return re.findall(r'"(\w+)"', m.group(1))
 
 
 def _struct_shape(doc_marker: str) -> list:
@@ -369,11 +421,11 @@ class CertificatesProtocolsDefinition(unittest.TestCase):
         self.assertIn('std::string r = "binding|"', model)
         self.assertIn('std::string row = "coverage"', _text(CERT_ROWS))
         self.assertIn('std::string row = "cursor"', _text(CERT_ROWS))
-        self.assertIn('"protocols|"', action)
+        self.assertIn('out.trailer_kind = "protocols";', action)
 
     def test_each_column_names_every_kind_that_fills_it(self):
         columns = {c["name"]: c for c in _protocols()["spec"]["result"]["columns"]}
-        widths = {"proto": 9, "binding": 12, "coverage": 5, "cursor": 1, "protocols": 5}
+        widths = {"proto": 9, "binding": 12, "coverage": 5, "cursor": 1, "protocols": 8}
         for kind, width in widths.items():
             for i in range(1, width + 1):
                 with self.subTest(kind=kind, field=i):
@@ -405,7 +457,7 @@ class CertificatesProtocolsDefinition(unittest.TestCase):
     def test_the_parameters_are_the_three_the_plugin_reads_and_their_bounds_are_the_headers(self):
         params = _protocols()["spec"]["parameters"]["properties"]
         self.assertEqual(list(params), ["family", "implementation", "cursor"])
-        self.assertEqual(params["family"]["validation"]["enum"], ["all", "tls", "ssh", "ipsec"])
+        self.assertEqual(params["family"]["validation"]["enum"], ["all"] + _enum_tokens("Family"))
         self.assertEqual(params["implementation"]["validation"]["maxLength"],
                          _expr(PROTOCOLS_ACTION, "kMaxImplementationBytes"))
         # the parameter is NAMED `cursor`: the server erases it from approvals and records by that key name
@@ -414,13 +466,14 @@ class CertificatesProtocolsDefinition(unittest.TestCase):
                       _text(REPO_ROOT / "server" / "core" / "src" / "sensitive_instruction_params.hpp"))
         for name in params:
             self.assertNotIn("default", params[name], "no parameter has a default")
-        for token in ("bad_family", "unknown_implementation", "bad_cursor", "no_source_here"):
+        for token in ("bad_family", "unknown_implementation", "no_source_here"):
             self.assertIn(token, _text(PROTOCOLS_ACTION) + _text(PROTOCOLS_MODEL))
+        self.assertIn("bad_cursor", _text(DISCOVER))  # the cursor check is the driver's
 
     def test_the_reason_and_resolve_tables_are_the_headers(self):
         columns = {c["name"]: c for c in _protocols()["spec"]["result"]["columns"]}
         reasons = _reason_table()
-        self.assertEqual(len(reasons), len(set(reasons)), "kProtocolReasons repeats a reason")
+        self.assertEqual(len(reasons), len(set(reasons)), "protocols_model.hpp declares a reason twice")
         listed = re.search(r'"-": (.*?)\. protocols:', columns["field_4"]["description"])
         self.assertTrue(listed, "field_4 lists no reasons")
         text = listed.group(1).replace(" or ", ", ")
@@ -429,16 +482,72 @@ class CertificatesProtocolsDefinition(unittest.TestCase):
         self.assertTrue(resolve, "field_11 lists no resolve tokens")
         self.assertEqual([t.strip() for t in resolve.group(1).replace(" or ", ", ").split(",")], _resolve_table())
 
+    def test_each_closed_vocabulary_in_the_column_text_is_the_header_enum(self):
+        columns = {c["name"]: c["description"] for c in _protocols()["spec"]["result"]["columns"]}
+
+        def after(column: str, lead: str) -> str:
+            """The text of `column` from `lead` to the end of its sentence group (the next `. ` or `: `)."""
+            text = columns[column]
+            at = text.find(lead)
+            self.assertGreaterEqual(at, 0, f"{column} does not say {lead!r}")
+            return text[at + len(lead):]
+
+        def listed(column: str, lead: str, close: str = ")") -> list:
+            """`a, b or c` read after `lead`, up to `close`."""
+            m = re.match(rf"([\w ,]+?){re.escape(close)}", after(column, lead))
+            self.assertTrue(m, f"{column}: no list after {lead!r}")
+            return [t.strip() for t in m.group(1).replace(" or ", ", ").split(",")]
+
+        def in_order(column: str, lead: str, tokens: list) -> None:
+            """Each token is named in the sentence after `lead`, in the enum's order (prose between them is allowed)."""
+            sentence = re.match(r"[^.]*(?:\.[^ ][^.]*)*", after(column, lead)).group(0)
+            at = 0
+            for token in tokens:
+                hit = re.compile(rf"\b{re.escape(token)}\b").search(sentence, at)
+                self.assertTrue(hit, f"{column}: {token!r} is not named after {lead!r}, in order")
+                at = hit.end()
+
+        cases = [
+            ("family", listed("field_1", "the family ("), _enum_tokens("Family")),
+            ("role", listed("field_3", "the role of the setting or service ("), _enum_tokens("Role")),
+            ("coverage state", listed("field_3", "coverage: the state ("), _coverage_state_tokens()),
+            ("reference kind", listed("field_8", "the reference kind ("), _enum_tokens("RefKind")),
+            ("source kind", listed("field_2", "coverage: the source kind ("), _source_kinds_of_specs()),
+            ("trailer status", listed("field_1", "protocols: the status, ", "."), _trailer_statuses()),
+        ]
+        for name, in_text, in_header in cases:
+            with self.subTest(vocabulary=name):
+                # an enum is spelled in its order; the source kinds and the statuses are found in the code in the order
+                # the code meets them, so those two are compared as sets
+                if name in ("source kind", "trailer status"):
+                    self.assertEqual(sorted(in_text), sorted(in_header))
+                else:
+                    self.assertEqual(in_text, in_header)
+        with self.subTest(vocabulary="status reasons"):
+            # the reasons a protocols trailer carries: each is a quoted token some code emits, and every internal_error
+            # reason the one driver, the contained runner and the protocols request check write is listed
+            stated = [t for t in re.match(r"([\w ,]+?),? whose trailer", after("field_2", 'protocols: the reason, or "-" (')
+                                          .replace(" or ", ", ")).group(1).split(",")]
+            stated = [t.strip() for t in stated if t.strip()]
+            emitters = "\n".join(_text(p) for p in (DISCOVER, PROTOCOLS_ACTION, GOVERNOR, CONTAINED))
+            for token in stated:
+                self.assertIn(f'"{token}"', emitters, f"field_2 lists {token!r}, which no code emits")
+            written = set(re.findall(r'"internal_error",\s*"(\w+)"', emitters))
+            self.assertTrue(written, "no internal_error reason found in the sources")
+            self.assertLessEqual(written, set(stated), "an internal_error reason the code writes is not listed in field_2")
+        with self.subTest(vocabulary="origin"):
+            in_order("field_4", "proto: the origin (", _enum_tokens("Origin"))
+        with self.subTest(vocabulary="use"):
+            in_order("field_12", "binding: the use, ", _enum_tokens("Use"))
+
     def test_every_reason_constant_is_in_the_table(self):
-        text = _text(PROTOCOLS_MODEL)
-        declared = re.findall(r'inline constexpr std::string_view (\w+) = "(\w+)";',
-                              re.search(r"namespace reason \{(.*?)\} // namespace reason", text, re.S).group(1))
+        declared = _declared_reasons()
         self.assertGreater(len(declared), 30)
-        table = _reason_table()
+        shared = _coverage_reasons()
         for ident, value in declared:
             with self.subTest(reason=ident):
                 self.assertEqual(ident, value, "a reason constant is spelled as its token")
-                self.assertIn(ident, table)
+                self.assertIn(ident, shared, "a protocols reason is a token of the one shared table")
 
     def test_the_readme_tables_and_numbers_are_the_headers(self):
         readme = _text(README)
@@ -694,7 +803,7 @@ class CertificatesScanDefinition(unittest.TestCase):
         window = _product(PLUGIN_SRC / "certificates_discover.hpp", "kFileWindowBytes")
         self.assertIn(f"{window // (1024 * 1024)} mib", text)
         self.assertIn(f"{_product(PLUGIN_SRC / 'certificates_discover.hpp', 'kSniffBytes') // 1024} kib", text)
-        self.assertIn(f"{_int_constant(PLUGIN_SRC / 'certificates_discover.hpp', 'kMaxCertsPerContainer')} certificates", text)
+        self.assertIn(f"{_int_constant(SHARED / 'cert_budget.hpp', 'kMaxCertsPerSource'):,} certificates", text)
         self.assertIn(f"at most {_int_constant(SCAN, 'kMaxScanUsers')})", text)
         # each tier 1 spelling inside the sentence that lists them, never anywhere in the text: a bare token such as
         # `ks` or `der` matches elsewhere in the description and would pass whatever the list said
@@ -725,11 +834,11 @@ class CertificatesScanDefinition(unittest.TestCase):
         disc = PLUGIN_SRC / "certificates_discover.hpp"
         self.assertIn(f"{_product(disc, 'kFileWindowBytes') // (1024 * 1024)} MiB", scan)
         self.assertIn(f"{_product(disc, 'kSniffBytes') // 1024} KiB", scan)
-        self.assertIn(f"{_product(disc, 'kMaxCertsPerContainer')} certificates", scan)
+        self.assertIn(f"{_product(SHARED / 'cert_budget.hpp', 'kMaxCertsPerSource'):,} certificates", scan)
         self.assertIn(f"at most {_int_constant(SCAN, 'kMaxScanUsers')} users", scan)
-        self.assertIn(f"{_product(SCAN.parent / 'certificates_keystore_pkcs.hpp', 'kKdfMaxIterations'):,} iterations", scan)
-        self.assertIn(f"{_product(SCAN.parent / 'certificates_keystore_pkcs.hpp', 'kKdfMaxTotalIterations'):,} iteration units", scan)
-        self.assertIn(f"{_int_constant(SCAN.parent / 'certificates_keystore_pkcs.hpp', 'kKdfMaxEncryptedSafes')} encrypted safes", scan)
+        self.assertIn(f"{_product(SHARED / 'cert_budget.hpp', 'kKdfMaxIterations'):,} iterations", scan)
+        self.assertIn(f"{_product(SHARED / 'cert_budget.hpp', 'kKdfMaxTotalIterations'):,} iteration units", scan)
+        self.assertIn(f"{_int_constant(SHARED / 'cert_budget.hpp', 'kKdfMaxEncryptedSafes')} encrypted safes", scan)
         for ext in _constant_list(SCAN, "kTier1Extensions") + _constant_list(SCAN, "kTier2Extensions"):
             self.assertIn(f"`{ext}`", scan, ext)
         for name in _constant_list(SCAN, "kTier1Names"):
@@ -822,7 +931,8 @@ class CertificatesWalkDefinition(unittest.TestCase):
             "are freed, not wiped",
             "no secret is fetched", "read-only", "one call is one slice", "a slice is not a snapshot", "coverage row",
             "join on id and occ_id", "on by default", "forensics:read", "personal data", "never opened",
-            "then the disks", "is not followed and is not reported", "is not named", "a path rule", "one walk runs at a time", "answers busy with the cursor it was given",
+            "then the disks", "is not followed and is not reported", "a gap row names the directory", "a path rule", "one walk runs at a time", "answers busy with the cursor it was given",
+            "action_in_progress or device_busy",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
@@ -833,9 +943,11 @@ class CertificatesWalkDefinition(unittest.TestCase):
 
     def test_every_reason_it_names_is_in_the_closed_table_and_every_mount_reason_is_named(self):
         text = _words(_walk_definition()["metadata"]["description"])
-        reasons = set(_coverage_reasons()) | set(_constant_list(DISCOVER, "kCoverageStates"))
+        reasons = set(_coverage_reasons()) | set(_constant_list(CERT_COVERAGE, "kCoverageStateTokens"))
         for token in sorted(set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", text))):
             if token in ("occ_id", "opened_with", "source_kinds"):  # a column, a property and a parameter, not reasons
+                continue
+            if token in ("device_busy", "action_in_progress"):  # the trailer's admission reasons (certificates_governor.hpp)
                 continue
             if token in _constant_list(SCAN, "kTier1Names"):  # a file name the scan rule reads, not a reason
                 continue
@@ -865,7 +977,7 @@ class CertificatesWalkDefinition(unittest.TestCase):
         window = _product(DISCOVER, "kFileWindowBytes")
         self.assertIn(f"{window // (1024 * 1024)} mib", text)
         self.assertIn(f"{_product(DISCOVER, 'kSniffBytes') // 1024} kib", text)
-        self.assertIn(f"{_int_constant(DISCOVER, 'kMaxCertsPerContainer')} certificates", text)
+        self.assertIn(f"{_int_constant(SHARED / 'cert_budget.hpp', 'kMaxCertsPerSource'):,} certificates", text)
         listing = re.search(r"\(the extensions (.*?) and the names (.*?)\)", text)
         self.assertTrue(listing, "the sentence that lists the tier 1 extensions and names is gone")
         for ext in _constant_list(SCAN, "kTier1Extensions"):
@@ -909,7 +1021,7 @@ class CertificatesWalkReadme(unittest.TestCase):
                        "no_progress", "deadline_exceeded", "unreadable_file", "read_failed"):
             with self.subTest(reason=reason):
                 self.assertIn(reason, section)
-                self.assertIn(reason, _coverage_reasons() + _constant_list(DISCOVER, "kCoverageStates"))
+                self.assertIn(reason, _coverage_reasons() + _constant_list(CERT_COVERAGE, "kCoverageStateTokens"))
         for source in ("walk:user_directories", "walk:volumes", "walk:mounts", "walk:disks", "walk:profiles"):
             self.assertIn(source, section)
         self.assertIn("`PUT /api/v1/plugin-config/certificates/kill-switch?action=walk", section)
@@ -920,11 +1032,11 @@ class CertificatesWalkReadme(unittest.TestCase):
 
     def test_the_walk_section_makes_none_of_the_claims_the_code_does_not_hold(self):
         section = self._walk_section().lower()
-        for phrase in ("exhaustive", "no entry is skipped", "every file", "snapshot of the device", "complete walk",
-                       "a skipped directory is named"):
+        for phrase in ("exhaustive", "no entry is skipped", "every file", "snapshot of the device", "complete walk"):
             with self.subTest(forbidden=phrase):
                 self.assertNotIn(phrase, section)
-        for phrase in ("first reason wins", "is not a snapshot", "not named", "more than one chunk", "reported by each stage that reads it"):
+        for phrase in ("in the order met", "is not a snapshot", "named in a `gap` row with `no_progress`", "more than one chunk",
+                       "reported by each stage that reads it"):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, section)
 

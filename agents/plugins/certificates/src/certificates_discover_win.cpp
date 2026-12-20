@@ -25,9 +25,8 @@
 #include "certificates_ssh_openpgp.hpp"
 #include "certificates_win_blob.hpp"
 
-#include <win_profiles.hpp>
-
 #include <yuzu/agent/win_cert_store_read.hpp>
+#include <yuzu/agent/win_profile_list_read.hpp>
 
 #include <array>
 #include <memory>
@@ -54,23 +53,6 @@ constexpr std::array<LocationInfo, 8> kLocations = {{
     {wcs::CertStoreLocation::CurrentService, "service"},
 }};
 
-Source failing_source(std::string id, std::string kind, SourceStatus status) {
-    Source s;
-    s.id = std::move(id);
-    s.kind = std::move(kind);
-    s.read = [status](const std::string&, std::size_t, std::size_t) {
-        Chunk c;
-        c.ok = false;
-        c.failure = status;
-        return c;
-    };
-    return s;
-}
-
-SourceStatus bounded_failure(yuzu::agent::BoundedStatus status) {
-    return {"inaccessible", std::string(yuzu::agent::bounded_cause(status))};
-}
-
 Source store_source(const LocationInfo& loc, const std::string& system_name) {
     const yuzu::certificates_win::StoreIdentity where =
         yuzu::certificates_win::store_identity(loc.location, loc.kind, system_name);
@@ -81,9 +63,9 @@ Source store_source(const LocationInfo& loc, const std::string& system_name) {
         KeyedPage page;
         const wcs::CertStorePage read = wcs::read_cert_store_page(loc.location, system_name, floor, items, bytes,
                                                                   wcs::kCertStorePageDeadline);
-        if (read.status != yuzu::agent::BoundedStatus::Completed) {
+        if (const auto gap = bounded_gap(read.status)) {
             page.ok = false;
-            page.failure = bounded_failure(read.status);
+            page.failure = *gap;
             return page;
         }
         if (read.win_error != 0) {
@@ -96,7 +78,7 @@ Source store_source(const LocationInfo& loc, const std::string& system_name) {
         for (const wcs::CertStoreItem& it : read.items) {
             page.items.push_back(yuzu::certificates_win::store_item(it, where));
             if (it.props_cut)
-                page.gaps.push_back({"partial", "walk_budget"});
+                page.gaps.push_back({CoverageState::partial, "walk_budget"});
         }
         return page;
     });
@@ -112,17 +94,16 @@ std::vector<Source> store_plan() {
     for (const LocationInfo& loc : kLocations) {
         const std::string location_name = wcs::cert_store_location_name(loc.location);
         const wcs::CertStoreNames names = wcs::read_cert_store_names(loc.location, wcs::kCertStoreNamesDeadline);
-        if (names.status != yuzu::agent::BoundedStatus::Completed) {
-            plan.push_back(failing_source("win:" + location_name, loc.kind, bounded_failure(names.status)));
+        if (const auto gap = bounded_gap(names.status)) {
+            plan.push_back(status_source("win:" + location_name, loc.kind, *gap));
             continue;
         }
-        if (names.win_error != 0) {
-            plan.push_back(
-                failing_source("win:" + location_name, loc.kind, yuzu::certificates_win::open_status(names.win_error)));
+        if (const auto row = yuzu::certificates_win::location_status(names.win_error, names.truncated, names.names.size())) {
+            plan.push_back(status_source("win:" + location_name, loc.kind, *row));
             continue;
         }
         if (names.truncated)
-            plan.push_back(failing_source("win:" + location_name + ":names", loc.kind, {"partial", "walk_budget"}));
+            plan.push_back(status_source("win:" + location_name + ":names", loc.kind, {CoverageState::partial, "walk_budget"}));
         for (const std::string& name : names.names) {
             plan.push_back(store_source(loc, name));
             if (loc.location == wcs::CertStoreLocation::Users) // the profiles the live Users sources cover
@@ -131,22 +112,26 @@ std::vector<Source> store_plan() {
     }
 
     // Profiles the live Users sources do not cover: each is one coverage row, never a read. The registry answers go
-    // to the pure plan (certificates_win_blob.hpp), which decides what is reported.
-    const auto listing = yuzu::win::enumerate_profile_list();
-    facts.list_ok = listing.root_rc == ERROR_SUCCESS;
+    // to the pure plan (certificates_win_blob.hpp), which decides what is reported. One bounded call reads the
+    // ProfileList and the HKEY_USERS names (ADR-3008); a call that did not answer is one failing source.
+    const auto listing = yuzu::agent::win::read_profile_list(yuzu::agent::win::kProfileListDeadline);
+    if (const auto gap = bounded_gap(listing.status)) {
+        plan.push_back(status_source("win:profiles", "user", *gap));
+        return plan;
+    }
+    facts.list_ok = listing.root_rc == yuzu::agent::win::kProfileListSuccess;
     facts.walk_complete = yuzu::certificates_win::profile_walk_complete(listing.last_rc, listing.probe_rc);
     facts.truncated = listing.truncated;
     for (const auto& rec : listing.records)
         facts.records.push_back({rec.sid});
-    const auto hku = yuzu::win::enumerate_hku_subkeys_checked();
-    if (!hku.error.empty()) { // a listing that failed or moved is never read as "no profile is loaded"
-        plan.push_back(failing_source("win:profiles", "user", {"inaccessible", "hku_list_incomplete"}));
+    if (!listing.hku_error.empty()) { // a listing that failed or moved is never read as "no profile is loaded"
+        plan.push_back(status_source("win:profiles", "user", {CoverageState::inaccessible, "hku_list_incomplete"}));
         return plan;
     }
-    facts.hku_names = hku.names; // read at once: the HKU gate pins that no return lies between the check and this
+    facts.hku_names = listing.hku_names; // read at once: the HKU gate pins that no return lies between the check and this
 
     for (const auto& step : yuzu::certificates_win::plan_profiles(facts))
-        plan.push_back(failing_source(step.id, "user", step.status));
+        plan.push_back(status_source(step.id, "user", step.status));
     return plan;
 }
 
@@ -154,7 +139,7 @@ std::vector<Source> store_plan() {
 /// leaves no leg and no root: one failing source, never "no SSH directory" (key_source).
 Source ssh_source(const PlatformCtx& ctx) {
     namespace ko = ::yuzu::certificates_ssh_openpgp;
-    const auto program_data = known_folder_program_data();
+    const auto program_data = known_folder(KnownFolder::program_data);
     const std::string root = program_data ? *program_data + "/ssh" : std::string{};
     return ko::key_source(program_data ? "win:ssh:" + root : "win:ssh", "machine", root, ko::kKeyDirDepth,
                           ko::ssh_machine_dir_admit, true,

@@ -12,7 +12,7 @@
 //              3 and 4: {length (4) | bytes}
 // A key, secret or sealed entry is skipped by its length and never inspected; the public chain before it is read.
 // The integrity value covers everything after the iteration count up to the HMAC; the key is derived from the
-// password with the iteration count the FILE states, which is why the caller asks KdfBudget::admit first.
+// password with the iteration count the FILE states, which is why the caller asks Budget::admit_kdf first.
 //
 // THE FILE'S NUMBERS ARE BOUNDED BEFORE USE: the salt length is judged against the bytes that remain and against
 // kBksMaxSaltBytes, the iteration count is only read (never looped on here), every length is checked before a view
@@ -42,7 +42,8 @@ struct BksStore {
 /// The layout of a BKS file; nullopt when the header is not one (a version other than 1 or 2, a salt that is empty
 /// or too long, no iteration count, or a first entry type that no entry has): a BKS file has no magic, so this is
 /// the whole of its recognition.
-[[nodiscard]] inline std::optional<BksStore> read_bks_store(std::span<const unsigned char> bytes, std::size_t max_certs) {
+[[nodiscard]] inline std::optional<BksStore> read_bks_store(std::span<const unsigned char> bytes,
+                                                          ::yuzu::shared::cert::Budget& budget) {
     detail::ByteReader r(bytes);
     BksStore out;
     out.version = r.u32();
@@ -70,8 +71,8 @@ struct BksStore {
             out.end = StoreEnd::unsupported_entry;
             return out;
         }
-        if (out.entries.size() >= max_certs) { // entries are bounded on their own: one may hold no certificate
-            out.end = StoreEnd::over_cap;
+        if (!budget.step()) {
+            out.end = StoreEnd::budget;
             return out;
         }
         StoreEntry entry;
@@ -84,10 +85,10 @@ struct BksStore {
             return out;
         }
         for (std::uint32_t c = 0; c < chain && r.ok() && !out.tally.capped; ++c)
-            detail::read_cert(r, /*typed=*/true, entry.certs, out.tally, max_certs);
+            detail::read_cert(r, /*typed=*/true, entry.certs, out.tally, budget);
         if (r.ok() && !out.tally.capped) {
             if (type == 1) {
-                detail::read_cert(r, /*typed=*/true, entry.certs, out.tally, max_certs);
+                detail::read_cert(r, /*typed=*/true, entry.certs, out.tally, budget);
             } else if (type == 2) {
                 (void)r.u8();
                 (void)r.utf();
@@ -101,9 +102,10 @@ struct BksStore {
             out.end = StoreEnd::truncated;
             return out;
         }
-        out.entries.push_back(std::move(entry));
+        if (!entry.certs.empty()) // an entry with no certificate is read past and not kept (certificates_keystore_java.hpp)
+            out.entries.push_back(std::move(entry));
         if (out.tally.capped) {
-            out.end = StoreEnd::over_cap;
+            out.end = StoreEnd::budget;
             return out;
         }
     }

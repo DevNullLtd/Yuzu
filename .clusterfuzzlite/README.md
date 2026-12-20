@@ -4,7 +4,7 @@
 touching the fuzzed compile closure — the parser families under `server/core/src/`
 and `agents/shared/` (the ordered walker, `fs_walk*.hpp`, among them), the components ZIP reader and native-library (ELF and Mach-O) adapter under
 `agents/plugins/components/src/`, and the file_search sources under
-`agents/plugins/file_search/src/`, plus `tests/fuzz/` and `.clusterfuzzlite/` (see the
+`agents/plugins/files/src/`, plus `tests/fuzz/` and `.clusterfuzzlite/` (see the
 workflow's `paths:`) — and fuzzes **what the PR changed** for a short budget
 (code-change mode, ASan). Findings surface as the workflow's SARIF / crash
 artifacts — file them as issues; don't fix them inside unrelated PRs.
@@ -40,6 +40,7 @@ download-miss warnings in the job logs.
 | `fuzz_file_search_cursor` | the file search resume cursor (`fs1:` token) | caller-supplied bytes choose where a walk resumes; a malformed cursor must be refused before any filesystem call; forgery is refused by the `fsv1` token that wraps it |
 | `fuzz_file_search_names` | the reversible name encoding of result rows | file names are attacker-chosen bytes and must round-trip exactly |
 | `fuzz_file_search_glob` | the leaf-name pattern compiler and matcher | operator patterns meet attacker-chosen file names; matching must stay bounded |
+| `fuzz_file_search_regex` | the bounded name regex (compiler and simulation) | a caller pattern meets attacker-chosen file names; the program and step bounds must hold |
 | `fuzz_file_search_volume_cursor` | the search's volume cursor (`fsv1` token, wrapping the `fs1:` cursor) | caller-supplied bytes choose which mount a search resumes on; a forged token must be refused before any filesystem call |
 | `fuzz_cert_der` | the DER reader, the certificate walk with its extension records, typed extension decoders and value spans, and certificate-only PEM framing | a planted file's bytes decide what the agent reads from a certificate; every offset, length and nesting depth is attacker-chosen, and a block with any other label must never be decoded |
 | `fuzz_cert_keystore` | the JKS, JCEKS and BKS layout readers of the certificate scan (entry walk, certificate views, the ranges an integrity value covers) | the bytes of a keystore found on disk decide every length, count and string length the reader follows; each must be judged against the bytes that remain, nothing may be allocated from a stated count, and no view may leave the input |

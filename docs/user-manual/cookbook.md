@@ -312,8 +312,11 @@ List and query running processes. Demonstrates multi-row results and aggregation
 
 | Action | Definition ID | Description |
 |---|---|---|
-| `list` | `crossplatform.process.list` | List all running processes (PID + name) |
+| `list` | `crossplatform.process.list` | List running processes (PID + name); optional `pid` and `name` filters |
 | `query` | `crossplatform.process.query` | Search processes by name substring |
+| `detail` | `crossplatform.process.detail` | Owner, start time, state, CPU, memory, threads, handles and I/O per process, then a summary row that says whether the answer is whole; optional `pid`, `name`, `user` and `min_age` filters |
+
+`list`, `list_hashed`, `list_tree` and `query` answer one error row, and list nothing, for a filter the action does not take (`error|filter_not_supported|<key>`) or a filter value that does not parse (`error|filter_invalid|<key>`).
 
 #### Python: Check if a Process is Running Across the Fleet
 
@@ -358,32 +361,32 @@ result.found == true
 
 ---
 
-### 1.4 Filesystem (`filesystem`)
+### 1.4 Files (`files`)
 
 Secure file operations with path canonicalization. Demonstrates parameter-heavy definitions and the `base_dir` security constraint.
 
-#### Key Actions (15 total)
+#### Key Actions (18 total)
 
 | Action | Definition ID | Type | Description |
 |---|---|---|---|
-| `exists` | `device.filesystem.exists` | question | Check if a path exists |
-| `list_dir` | `device.filesystem.list_dir` | question | List directory contents |
-| `file_hash` | `device.filesystem.file_hash` | question | SHA-256 hash of a file |
-| `read` | `device.filesystem.read` | question | Read file contents (size-limited) |
-| `search` | `device.filesystem.search` | question | Search file for pattern matches |
-| `replace` | `device.filesystem.replace` | action | Find and replace in a file |
-| `write_content` | `device.filesystem.write_content` | action | Write content to a file |
-| `create_temp` | `device.filesystem.create_temp` | question | Create a secure temp file |
+| `exists` | `crossplatform.files.exists` | question | Check if a path exists |
+| `list_dir` | `crossplatform.files.list_dir` | question | List directory contents |
+| `file_hash` | `crossplatform.files.file_hash` | question | SHA-256 hash of a file |
+| `read` | `crossplatform.files.read` | question | Read file contents (size-limited) |
+| `search_content` | `crossplatform.files.search_content` | question | Search file for pattern matches |
+| `replace` | `crossplatform.files.replace` | action | Find and replace in a file |
+| `write_content` | `crossplatform.files.write_content` | action | Write content to a file |
+| `create_temp` | `crossplatform.files.create_temp` | question | Create a secure temp file |
 
 #### Python: Check if a Config File Exists on Specific Machines
 
 ```python
-exec_id = execute("device.filesystem.exists",
+exec_id = execute("crossplatform.files.exists",
                   scope='agent_id IN ("agent-007", "agent-042")',
                   params={"path": "/etc/nginx/nginx.conf"})
 summary = wait_for(exec_id)
 
-responses = get_responses("device.filesystem.exists", exec_id)
+responses = get_responses("crossplatform.files.exists", exec_id)
 for row in responses:
     exists = row["output"].get("exists", "false")
     print(f"{row['agent_id']}: {'EXISTS' if exists == 'true' else 'MISSING'}")
@@ -392,14 +395,14 @@ for row in responses:
 #### Python: Hash a Binary Across All Windows Machines
 
 ```python
-exec_id = execute("device.filesystem.file_hash",
+exec_id = execute("crossplatform.files.file_hash",
                   scope='ostype == "windows"',
                   params={
                       "path": "C:\\Windows\\System32\\cmd.exe",
                       "algorithm": "sha256"
                   })
 wait_for(exec_id)
-responses = get_responses("device.filesystem.file_hash", exec_id)
+responses = get_responses("crossplatform.files.file_hash", exec_id)
 
 # Find machines with unexpected hashes
 known_hash = "abc123..."  # expected hash
@@ -424,7 +427,7 @@ result.hash == 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 
 #### Dashboard UI
 
-1. **Instructions > Definitions** > `device.filesystem.exists`
+1. **Instructions > Definitions** > `crossplatform.files.exists`
 2. Click **Execute**
 3. Parameters: **Path** = `/etc/ssh/sshd_config`, **Base Directory** = `/etc` (optional restriction)
 4. Scope: `ostype == "linux" AND tag:role == "server"`
@@ -943,7 +946,8 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 
 | Definition ID | Action | Type | Platforms | Parameters | Result Columns |
 |---|---|---|---|---|---|
-| `crossplatform.process.list` | list | Q | WLM | *(none)* | pid:int64, name:string |
+| `crossplatform.process.list` | list | Q | WLM | pid:int64, name:string | pid:int64, name:string |
+| `crossplatform.process.detail` | detail | Q | WLM | pid:int64, name:string, user:string, min_age:int64 | row_kind:string, then 34 columns: the process fields and the summary row's counts (see `agents/plugins/processes/README.md`) |
 | `crossplatform.process.query` | query | Q | WLM | name:string (req) | found:bool, pid:int64, name:string |
 | `crossplatform.service.list` | list | Q | WLM | *(none)* | name:string, display_name:string, status:string, startup_type:string |
 | `crossplatform.service.running` | running | Q | WLM | *(none)* | name:string, display_name:string, status:string, startup_type:string |
@@ -1021,21 +1025,21 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 
 | Definition ID | Action | Type | Platforms | Parameters | Result Columns |
 |---|---|---|---|---|---|
-| `device.filesystem.exists` | exists | Q | WLM | path:string (req), base_dir:string | exists:bool, type:string, size:int64 |
-| `device.filesystem.list_dir` | list_dir | Q | WLM | path:string (req), base_dir:string | entry_name:string, entry_type:string, size:int64 |
-| `device.filesystem.file_hash` | file_hash | Q | WLM | path:string (req), algorithm:string | hash:string, algorithm:string, size:int64 |
-| `device.filesystem.read` | read | Q | WLM | path:string (req), base_dir:string, max_bytes:int32 | content:clob, size:int64 |
-| `device.filesystem.search` | search | Q | WLM | path:string (req), pattern:string (req), base_dir:string | total_matches:int32, line:int32, text:string |
-| `device.filesystem.replace` | replace | A | WLM | path:string (req), search:string (req), replace:string (req) | replacements_made:int32 |
-| `device.filesystem.write_content` | write_content | A | WLM | path:string (req), content:string (req) | status:string, bytes_written:int64 |
-| `device.filesystem.create_temp` | create_temp | Q | WLM | prefix:string | path:string |
-| `device.filesystem.delete` | delete | A | WLM | path:string (req) | status:string |
-| `device.filesystem.copy` | copy | A | WLM | source:string (req), dest:string (req) | status:string, bytes:int64 |
-| `device.filesystem.move` | move | A | WLM | source:string (req), dest:string (req) | status:string |
-| `device.filesystem.mkdir` | mkdir | A | WLM | path:string (req) | status:string |
-| `device.filesystem.permissions` | permissions | Q | WLM | path:string (req) | owner:string, group:string, mode:string |
-| `device.filesystem.set_permissions` | set_permissions | A | WLM | path:string (req), mode:string (req) | status:string |
-| `device.filesystem.disk_usage` | disk_usage | Q | WLM | path:string (req) | total_bytes:int64, used_bytes:int64, free_bytes:int64 |
+| `crossplatform.files.exists` | exists | Q | WLM | path:string (req), base_dir:string | exists:bool, type:string, size:int64 |
+| `crossplatform.files.list_dir` | list_dir | Q | WLM | path:string (req), base_dir:string | entry_name:string, entry_type:string, size:int64 |
+| `crossplatform.files.file_hash` | file_hash | Q | WLM | path:string (req), algorithm:string | hash:string, algorithm:string, size:int64 |
+| `crossplatform.files.read` | read | Q | WLM | path:string (req), base_dir:string, max_bytes:int32 | content:clob, size:int64 |
+| `crossplatform.files.search_content` | search_content | Q | WLM | path:string (req), pattern:string (req), base_dir:string | total_matches:int32, line:int32, text:string |
+| `crossplatform.files.replace` | replace | A | WLM | path:string (req), search:string (req), replace:string (req) | replacements_made:int32 |
+| `crossplatform.files.write_content` | write_content | A | WLM | path:string (req), content:string (req) | status:string, bytes_written:int64 |
+| `crossplatform.files.create_temp` | create_temp | Q | WLM | prefix:string | path:string |
+| `crossplatform.files.delete` | delete | A | WLM | path:string (req) | status:string |
+| `crossplatform.files.copy` | copy | A | WLM | source:string (req), dest:string (req) | status:string, bytes:int64 |
+| `crossplatform.files.move` | move | A | WLM | source:string (req), dest:string (req) | status:string |
+| `crossplatform.files.mkdir` | mkdir | A | WLM | path:string (req) | status:string |
+| `crossplatform.files.permissions` | permissions | Q | WLM | path:string (req) | owner:string, group:string, mode:string |
+| `crossplatform.files.set_permissions` | set_permissions | A | WLM | path:string (req), mode:string (req) | status:string |
+| `crossplatform.files.disk_usage` | disk_usage | Q | WLM | path:string (req) | total_bytes:int64, used_bytes:int64, free_bytes:int64 |
 
 ### Execution
 
@@ -1108,7 +1112,7 @@ execute("crossplatform.service.list", scope='ostype == "windows" AND tag:env == 
 execute("crossplatform.process.query", scope='hostname LIKE "web-*"', params={"name": "nginx"})
 
 # Hash a file across all Linux machines
-execute("device.filesystem.file_hash", scope='ostype == "linux"',
+execute("crossplatform.files.file_hash", scope='ostype == "linux"',
         params={"path": "/usr/bin/ssh", "algorithm": "sha256"})
 
 # Read a registry value on Windows

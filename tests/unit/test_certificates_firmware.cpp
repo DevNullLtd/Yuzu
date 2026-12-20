@@ -26,6 +26,8 @@
  *  - the resume by index and occurrence (the object id alone skips an owner): "resume".
  *  - an over-bound object carrying no bytes: "over object bound".
  *  - the unsupported builders: "the unsupported builders".
+ *  - the action's stop carried into each variable's budget (a budget built with no stop): "the action's stop reaches
+ *    each variable's budget".
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -143,9 +145,9 @@ struct Fake {
 /// Every gap names a state and a reason of the driver's closed vocabularies.
 void check_vocabulary(const cd::Chunk& c) {
     for (const cd::SourceStatus& g : c.gaps) {
-        INFO(g.state << "|" << g.reason);
-        CHECK(std::ranges::find(cd::kCoverageStates, g.state) != cd::kCoverageStates.end());
-        CHECK(cd::known_reason(g.reason));
+        INFO(sc::token(g.state) << "|" << g.reason.view());
+        CHECK(std::ranges::find(cd::kCoverageStates, sc::token(g.state)) != cd::kCoverageStates.end());
+        CHECK(cd::known_reason(g.reason.view()));
     }
 }
 
@@ -282,17 +284,17 @@ TEST_CASE("firmware sources: over-cap variable is partial", "[cert][firmware]") 
         CHECK(c.ok);
         CHECK(c.items.empty());
         REQUIRE(c.gaps.size() == 1);
-        CHECK(c.gaps[0].state == "partial");
-        CHECK(c.gaps[0].reason == "walk_budget");
+        CHECK(c.gaps[0].state == cd::CoverageState::partial);
+        CHECK(c.gaps[0].reason.view() == "walk_budget");
     }
     SECTION("a variable of more certificates than the framing keeps") {
-        std::vector<unsigned char> tags(sc::efi::kMaxSigListCerts + 1, 1);
+        std::vector<unsigned char> tags(sc::kMaxCertsPerSource + 1, 1);
         fake.set(EfiVar::db, ok(x509_variable(tags)));
         const cd::Chunk c = read(source_of(fw::firmware_sources(fake.reader()), "firmware:secure_boot"));
-        CHECK(c.items.size() == sc::efi::kMaxSigListCerts); // what framed is kept
+        CHECK(c.items.size() == sc::kMaxCertsPerSource); // what framed is kept
         REQUIRE(c.gaps.size() == 1);
-        CHECK(c.gaps[0].state == "partial");
-        CHECK(c.gaps[0].reason == "walk_budget");
+        CHECK(c.gaps[0].state == cd::CoverageState::partial);
+        CHECK(c.gaps[0].reason.view() == "resource_exhausted"); // the one per-source cap, named for what it is
     }
 }
 
@@ -305,8 +307,8 @@ TEST_CASE("firmware sources: unknown signature list type is partial|format_unsup
     const cd::Chunk c = read(source_of(fw::firmware_sources(fake.reader()), "firmware:secure_boot"));
     REQUIRE(c.items.size() == 1); // the list the build reads is still read
     REQUIRE(c.gaps.size() == 1);
-    CHECK(c.gaps[0].state == "partial");
-    CHECK(c.gaps[0].reason == "format_unsupported");
+    CHECK(c.gaps[0].state == cd::CoverageState::partial);
+    CHECK(c.gaps[0].reason.view() == "format_unsupported");
 }
 
 TEST_CASE("firmware sources: a variable that does not frame to its end is partial|format_unsupported",
@@ -318,8 +320,8 @@ TEST_CASE("firmware sources: a variable that does not frame to its end is partia
     const cd::Chunk c = read(source_of(fw::firmware_sources(fake.reader()), "firmware:secure_boot"));
     CHECK(c.items.size() == 2);
     REQUIRE(c.gaps.size() == 1);
-    CHECK(c.gaps[0].state == "partial");
-    CHECK(c.gaps[0].reason == "format_unsupported");
+    CHECK(c.gaps[0].state == cd::CoverageState::partial);
+    CHECK(c.gaps[0].reason.view() == "format_unsupported");
 }
 
 TEST_CASE("firmware sources: no efi directory is complete and absent", "[cert][firmware]") {
@@ -330,7 +332,7 @@ TEST_CASE("firmware sources: no efi directory is complete and absent", "[cert][f
         CHECK(c.ok);
         CHECK(c.items.empty());
         CHECK(c.gaps.empty());
-        CHECK(c.complete_reason == "absent");
+        CHECK(c.complete_reason.view() == "absent");
     }
 
     // one variable that is there makes the source not `absent`, even when it holds nothing the build reads
@@ -368,8 +370,8 @@ TEST_CASE("firmware sources: the coverage table, one row per status of a variabl
         CHECK(c.ok);
         CHECK(c.items.empty());
         REQUIRE(c.gaps.size() == 1);
-        CHECK(c.gaps[0].state == row.state);
-        CHECK(c.gaps[0].reason == row.reason);
+        CHECK(sc::token(c.gaps[0].state) == row.state);
+        CHECK(c.gaps[0].reason.view() == row.reason);
         CHECK(c.complete_reason.empty());
         check_vocabulary(c);
     }
@@ -385,8 +387,8 @@ TEST_CASE("firmware sources: unavailable firmware surface is never complete", "[
         INFO(s.id);
         const cd::Chunk c = read(s);
         CHECK_FALSE(c.ok); // the source does not answer: not an empty success, not complete with no rows
-        CHECK(c.failure.state == "inaccessible");
-        CHECK(c.failure.reason == "not_readable");
+        CHECK(c.failure.state == cd::CoverageState::inaccessible);
+        CHECK(c.failure.reason.view() == "not_readable");
         CHECK(c.items.empty());
         CHECK(c.gaps.empty());
         CHECK(c.complete_reason.empty());
@@ -402,8 +404,8 @@ TEST_CASE("firmware sources: a source with no variable read or absent answers wi
     fake.set(EfiVar::dbx, status(EfiVariableStatus::too_large));
     const cd::Chunk c = read(source_of(fw::firmware_sources(fake.reader()), "firmware:secure_boot"));
     CHECK_FALSE(c.ok);
-    CHECK(c.failure.state == "inaccessible");
-    CHECK(c.failure.reason == "permission_denied");
+    CHECK(c.failure.state == cd::CoverageState::inaccessible);
+    CHECK(c.failure.reason.view() == "permission_denied");
     CHECK(c.items.empty());
     check_vocabulary(c);
 
@@ -412,6 +414,24 @@ TEST_CASE("firmware sources: a source with no variable read or absent answers wi
     const cd::Chunk partial = read(source_of(fw::firmware_sources(fake.reader()), "firmware:secure_boot"));
     CHECK(partial.ok);
     CHECK(partial.gaps.size() == 3);
+}
+
+TEST_CASE("firmware sources: the action's stop reaches each variable's budget, and the lists read before it are kept",
+          "[cert][firmware][budget]") {
+    Fake fake;
+    for (const EfiVar var : {EfiVar::pk, EfiVar::kek, EfiVar::db, EfiVar::dbx})
+        fake.set(var, ok(x509_variable({static_cast<unsigned char>(0x10 + static_cast<unsigned char>(var))})));
+    // the stop is asked once per signature list: it fires at the third ask, which is the third variable's list
+    int asked = 0;
+    const cd::Chunk c = read(source_of(fw::firmware_sources(fake.reader(), [&asked] { return ++asked >= 3; }), "firmware:secure_boot"));
+    CHECK(c.ok);
+    REQUIRE(c.items.size() == 2); // PK and KEK, read before the stop
+    CHECK(prop(c.items[0], "efi.variable") == "PK");
+    CHECK(prop(c.items[1], "efi.variable") == "KEK");
+    REQUIRE(c.gaps.size() == 1);
+    CHECK(c.gaps[0].state == cd::CoverageState::partial);
+    CHECK(c.gaps[0].reason.view() == "deadline_exceeded");
+    check_vocabulary(c);
 }
 
 TEST_CASE("firmware sources: one unread variable makes the source partial and keeps the others' rows", "[cert][firmware]") {
@@ -426,8 +446,8 @@ TEST_CASE("firmware sources: one unread variable makes the source partial and ke
     CHECK(prop(c.items[0], "efi.variable") == "PK");
     CHECK(prop(c.items[1], "efi.variable") == "dbx");
     REQUIRE(c.gaps.size() == 2); // both are told; the driver's coverage row shows the first
-    CHECK(c.gaps[0].reason == "permission_denied");
-    CHECK(c.gaps[1].reason == "deadline_exceeded");
+    CHECK(c.gaps[0].reason.view() == "permission_denied");
+    CHECK(c.gaps[1].reason.view() == "deadline_exceeded");
     CHECK(c.complete_reason.empty());
     check_vocabulary(c);
 }
@@ -530,9 +550,9 @@ TEST_CASE("firmware sources: the unsupported builders return the three ids with 
         CHECK(s.kind == "firmware");
         const cd::Chunk c = read(s);
         CHECK_FALSE(c.ok);
-        CHECK(c.failure.state == "unsupported");
-        CHECK(c.failure.reason == "not_supported_here");
+        CHECK(c.failure.state == cd::CoverageState::unsupported);
+        CHECK(c.failure.reason.view() == "not_supported_here");
         CHECK(c.items.empty());
-        CHECK(cd::known_reason(c.failure.reason));
+        CHECK(cd::known_reason(c.failure.reason.view()));
     }
 }

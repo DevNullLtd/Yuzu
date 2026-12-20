@@ -257,11 +257,12 @@ Response (devices with gaps only):
       "missing_tags": ["role", "environment", "location", "service"]
     }
   ],
-  "meta": { "api_version": "v1" }
+  "meta": { "api_version": "v1" },
+  "devices_omitted": 0
 }
 ```
 
-A fully compliant fleet returns an empty array: `{"data": []}`.
+`devices_omitted` is always present. It counts the devices with a gap that the caller's management-group scope withheld (`0` for an unconfined caller). The report evaluates only devices that hold at least one tag row, so a device that is absent from `data` is compliant, holds no tag row at all, or is outside the caller's scope; do not read an absent device as any one of them. A fully compliant fleet returns an empty array: `{"data": [], "devices_omitted": 0}`.
 
 ### Compliance in the Dashboard
 
@@ -428,7 +429,7 @@ All endpoints require an authenticated session. Permissions listed are the RBAC 
 
 | Method | Path | Permission | Description |
 |---|---|---|---|
-| GET | `/api/v1/tag-compliance` | Tag:Read | List devices missing one or more category tags |
+| GET | `/api/v1/tag-compliance` | Tag:Read (global or group-scoped) | List devices missing one or more category tags. A group-scoped holder sees only the devices in its management groups |
 
 ### Tags CRUD
 
@@ -437,6 +438,7 @@ All endpoints require an authenticated session. Permissions listed are the RBAC 
 | GET | `/api/v1/tags?agent_id=X` | Tag:Read | Get all tags for a device |
 | PUT | `/api/v1/tags` | Tag:Write | Set a tag (body: `agent_id`, `key`, `value`) |
 | DELETE | `/api/v1/tags/:agent_id/:key` | Tag:Delete | Remove a tag |
+| POST | `/api/v1/tags/query` | Tag:Read (global or group-scoped) | Find the devices that carry a tag key (and optionally a value). A group-scoped holder sees only the devices in its management groups; a service-scoped token is refused. Returns agent ids only (the complete list, in no defined order), never a tag value; tag values can carry personal data such as an owner or a location |
 
 ### Management Group Role Delegation
 

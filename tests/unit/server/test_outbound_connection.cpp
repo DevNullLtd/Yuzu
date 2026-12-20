@@ -166,6 +166,16 @@ TEST_CASE("connection: port and path prefix", "[outbound_connection]") {
         INFO(bad);
         CHECK(with_prefix(bad) == Err::BadPathPrefix);
     }
+    // Control bytes and anything outside ASCII are refused (CR, LF, NUL, DEL, a UTF-8 letter, a
+    // lone high byte), each on its own and after valid segments.
+    for (const std::string& bad :
+         {std::string{"/a\r"}, std::string{"/a\nb"}, std::string{"/a\0b", 4}, std::string{"/\0", 2},
+          std::string{"/a\x7f"}, std::string{"/\xc3\xa9"}, std::string{"/a/\xc3\xa9/b"},
+          std::string{"/a\xff"}}) {
+        INFO(bad.size() << " bytes, last byte "
+                        << static_cast<int>(static_cast<unsigned char>(bad.back())));
+        CHECK(with_prefix(bad) == Err::BadPathPrefix);
+    }
     CHECK_FALSE(with_prefix("/a/b/").has_value());
     CHECK_FALSE(with_prefix("/" + std::string(kMaxPathPrefixBytes - 1, 'a')).has_value());
     CHECK(with_prefix("/" + std::string(kMaxPathPrefixBytes, 'a')) == Err::BadPathPrefix);
@@ -288,8 +298,7 @@ TEST_CASE("connection: no credential may make a header value longer than kMaxHea
     CHECK(cred(AuthScheme::Basic, a(100), a(2966)) == Err::BadCredential);
 }
 
-TEST_CASE("connection: host_port and destination policy",
-          "[outbound_connection]") {
+TEST_CASE("connection: host_port and destination policy", "[outbound_connection]") {
     Connection c;
     c.spec = base();
     CHECK(c.host_port() == "records.example.com:443");
@@ -318,4 +327,17 @@ TEST_CASE("connection: every error has its own name", "[outbound_connection]") {
     CHECK(names.size() == static_cast<std::size_t>(Err::kCount));
     CHECK_FALSE(names.contains("unknown"));
     CHECK(connection_error_name(Err::kCount) == "unknown");
+}
+
+TEST_CASE("connection: allows is exact on pack and id, and an empty list allows nothing",
+          "[outbound_connection]") {
+    Connection c;
+    c.spec = base();
+    c.spec.allowed = {{"example_api", "create_record"}};
+    CHECK(c.allows("example_api", "create_record"));
+    CHECK_FALSE(c.allows("example_api", "ping"));
+    CHECK_FALSE(c.allows("other_api", "create_record"));
+    CHECK_FALSE(c.allows("example_api", ""));
+    c.spec.allowed.clear();
+    CHECK_FALSE(c.allows("example_api", "create_record"));
 }

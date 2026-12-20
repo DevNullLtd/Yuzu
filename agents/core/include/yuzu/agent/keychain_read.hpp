@@ -69,6 +69,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -219,7 +220,7 @@ YUZU_EXPORT KeychainReadResult read_keychain_bounded_for_test(const std::string&
 // The reads of the certificates plugin's `discover` action (ADR-3010): a keychain page, the keychain
 // search list and the trust settings of a domain. They are NOT built on read_keychain_bounded or
 // bounded_call_ex: each is one exported function on detail::bounded_single_flight with a slot and a
-// deadline of its own (ADR-3008 D1, D2), through the shell win_bounded_run.hpp provides, so at most one
+// deadline of its own (ADR-3008 D1, D2), through the shell bounded_run.hpp provides, so at most one
 // worker of each is ever abandoned and none takes a slot of the shared bounded_call ceiling. The worker owns
 // every CoreFoundation object; the caller gets copies. Every field of a result but `status` is meaningful
 // only when status == Completed. The reads above, their driver and their 2000 cap are not touched.
@@ -231,7 +232,8 @@ inline constexpr std::chrono::milliseconds kTrustSettingsDeadline{15000};
 
 /// The most certificates one page read looks at in a keychain or a trust domain; past it the read says so.
 inline constexpr std::size_t kMaxKeychainPageCerts = 20000;
-/// The most bytes one trust-constraint text is kept at (kMaxPropBytes of the row layer).
+/// The most bytes one text read from a keychain is kept at (kMaxPropBytes of the row layer): a trust-constraint text is
+/// cut at it, and a label or policy text over it is refused whole.
 inline constexpr std::size_t kMaxTrustConstraintBytes = 64u * 1024;
 /// The most keychains the search-list read names.
 inline constexpr std::size_t kMaxKeychainListPaths = 64;
@@ -248,7 +250,9 @@ struct KeychainItem {
     std::uint64_t der_len = 0;
     bool over_object_bound = false;
     std::uint32_t dup_index = 0;        ///< among items of the same id in the keychain, in result order
-    std::string label;                  ///< kSecAttrLabel, UTF-8
+    std::string label;                  ///< kSecAttrLabel, UTF-8; empty when over_bound
+    std::uint64_t label_length = 0;     ///< the label's length in UTF-8 octets (0: no label)
+    bool label_over_bound = false;      ///< the label was over kMaxTrustConstraintBytes: refused whole, its length kept, no value
     std::optional<std::int64_t> created;  ///< kSecAttrCreationDate, Unix seconds
     std::optional<std::int64_t> modified; ///< kSecAttrModificationDate, Unix seconds
     KeychainKeyAssociation key_association = KeychainKeyAssociation::unknown;
@@ -262,6 +266,7 @@ struct KeychainPage {
     std::string detail;
     bool more = false;   ///< certificates remain above this page
     bool capped = false; ///< the keychain holds more than kMaxKeychainPageCerts; the rest were not looked at
+    bool changed = false; ///< a certificate the plan chose could not be copied again: it is left out of `items`
     std::vector<KeychainItem> items; ///< in id order, a run of identical ids in dup_index order
 };
 
@@ -297,6 +302,7 @@ struct TrustSettingsRead {
     std::string detail;
     bool more = false;
     bool capped = false;
+    bool changed = false; ///< a certificate the plan chose could not be copied again: it is left out of `items`
     std::vector<TrustSettingsItem> items;
 };
 
@@ -378,6 +384,26 @@ struct PagePlan {
     return plan;
 }
 
+/// A selected certificate's second copy of its DER, filled into its item (KeychainItem or TrustSettingsItem). `bytes` is
+/// nullopt when the copy failed or answered nothing: the item is left untouched and the answer is false, because the plan
+/// chose the certificate under an id these bytes do not carry, and the caller leaves the item out and reports its page
+/// changed. `id` is the SHA-256 of `bytes` as 64 lowercase hex digits. A certificate over kMaxKeychainObjectBytes is
+/// measured and named, never copied. Pure.
+template <class Item>
+[[nodiscard]] bool take_certificate_copy(Item& item, const std::optional<std::span<const unsigned char>>& bytes,
+                                         std::string id, std::uint32_t dup_index) {
+    if (!bytes)
+        return false;
+    item.id = std::move(id);
+    item.der_len = bytes->size();
+    item.dup_index = dup_index;
+    if (bytes->size() > kMaxKeychainObjectBytes)
+        item.over_object_bound = true;
+    else
+        item.der.assign(bytes->begin(), bytes->end());
+    return true;
+}
+
 /// A trust-constraint value with the three separators escaped (`%`, `;`, `=`), so one `key=value;...` text
 /// reads back unambiguously.
 [[nodiscard]] inline std::string escape_trust_value(const std::string& v) {
@@ -393,6 +419,59 @@ struct PagePlan {
             out += c;
     }
     return out;
+}
+
+/// Whether a text of `count` code units or bytes fits the field bound. A UTF-16 unit is at least one UTF-8 byte, so a
+/// string longer than the bound in units is over it in bytes: the length is judged before any buffer is built. Pure.
+[[nodiscard]] constexpr bool fits_field_bound(std::uint64_t count) noexcept {
+    return count <= kMaxTrustConstraintBytes;
+}
+
+/// A text read from a CoreFoundation string: not a string at all, the whole UTF-8 text, or a text over the field bound,
+/// which is refused whole and keeps only its length in UTF-8 octets.
+struct FieldText {
+    enum class State { absent, whole, over_bound } state = State::absent;
+    std::string text;           ///< the text, when whole
+    std::uint64_t length = 0;   ///< its UTF-8 length, when whole or over the bound
+};
+
+/// A policy string or a policy OID of one trust constraint, added to the constraint's `key=value` pairs when it is whole
+/// and non-empty; true when it was over the field bound, which makes the constraint cut. A policy too long to keep must
+/// never read as a constraint with no policy. Pure.
+[[nodiscard]] inline bool add_constraint_text(std::vector<std::pair<std::string, std::string>>& kv, std::string key,
+                                              FieldText text) {
+    if (text.state == FieldText::State::whole && !text.text.empty())
+        kv.emplace_back(std::move(key), std::move(text.text));
+    return text.state == FieldText::State::over_bound;
+}
+
+/// What the list of private keys answered: it could not be read, it was read and cut at the page bound, or it was read
+/// whole.
+enum class KeyListAnswer { failed, cut, whole };
+
+/// The association of a certificate with a private key, from what the key list answered. A public key hash the list
+/// holds is `present`. One it does not hold is `none` only when the list was read whole: a failed or a cut list says
+/// nothing about the keys it did not reach, so the answer is `unknown`, never `none`. A certificate with no public key
+/// hash cannot be matched and is `unknown`. Pure.
+[[nodiscard]] constexpr KeychainKeyAssociation key_association_of(KeyListAnswer list, bool hash_known,
+                                                                  bool hash_held) noexcept {
+    if (!hash_known)
+        return KeychainKeyAssociation::unknown;
+    if (hash_held)
+        return KeychainKeyAssociation::present;
+    return list == KeyListAnswer::whole ? KeychainKeyAssociation::none : KeychainKeyAssociation::unknown;
+}
+
+/// A list the OS answered with `found` entries after being asked for `cap + 1`: the entries a reader uses (never more than
+/// `cap`) and whether the list held more than `cap`. An entry past `cap` is never looked at, and the cut is told to the
+/// caller, who never reads a cut list as a whole one. Pure.
+struct ListCut {
+    std::size_t used = 0;
+    bool cut = false;
+};
+
+[[nodiscard]] constexpr ListCut cut_list(std::size_t found, std::size_t cap) noexcept {
+    return found > cap ? ListCut{cap, true} : ListCut{found, false};
 }
 
 /// One constraint dictionary as canonical text: its keys in alphabetical order, `key=value` joined by `;`,

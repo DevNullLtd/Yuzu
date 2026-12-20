@@ -490,7 +490,7 @@ fails the CEL → `non_compliant`; one that satisfies it → `compliant`. A chec
 
 <a id="forensics-tier-plugins-as-policy-checks"></a>
 **A policy check on a Forensics-tier action yields a verdict and nothing else.** The Forensics-tier plugins
-(`app_usage`, `browser_inventory`, `certificates`, `execution_artifacts`, `file_search`, `interaction`,
+(`app_usage`, `browser_inventory`, `certificates`, `execution_artifacts`, `interaction`,
 `privacy_permissions`, `process_introspect`, `remote_access_audit`; the set is derived from the capability catalogue)
 fall into two groups for policy evaluation.
 

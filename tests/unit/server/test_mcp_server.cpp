@@ -3622,8 +3622,9 @@ TEST_CASE("MCP 2383: RBAC catalogue mirrors have the expected cardinality", "[mc
     // AnalyticsConfig — Settings read-twins) = 33,
     // + 3 #4031 additions (Directory, Enrollment, OidcConfig) = 36,
     // + 2 Wave 7 (Forensics, Decommission — PR7.2) = 38,
-    // + 1 ADR-0070 R1 (RevocationSource, slice 2b-1a) = 39.
-    CHECK(rbac_securables_for_test().size() == 39);
+    // + 1 ADR-0070 R1 (RevocationSource, slice 2b-1a) = 39,
+    // + 1 (OutboundConnection) = 40.
+    CHECK(rbac_securables_for_test().size() == 40);
 }
 
 TEST_CASE("MCP 2383: three-way dispatch classifier — knownness decides first", "[mcp][2g]") {
@@ -25415,7 +25416,7 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
     yuzu::server::ApprovalManager& appr = *appr_bundle;
 
     static const yuzu::server::CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
-    REQUIRE(registry.classify("file_search", "search").has_value());
+    REQUIRE(registry.classify("files", "search").has_value());
     const auto has_permission = [](std::string_view, std::string_view,
                                    yuzu::server::authz::Operation) { return true; };
 
@@ -25466,7 +25467,7 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
     const auto arguments = [](const std::string& root, const std::string& cursor,
                               const std::string& approval_id,
                               const std::string& agent = "dev-1") {
-        nlohmann::json a = {{"plugin", "file_search"},
+        nlohmann::json a = {{"plugin", "files"},
                             {"action", "search"},
                             {"agent_ids", nlohmann::json::array({agent})},
                             {"params", {{"root", root}, {"pattern", "*.bin"}}}};
@@ -25689,7 +25690,8 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
 
 // #8891: a covered read whose stored rows are Forensics-tier is refused up front, before any ticket
 // exists, when the caller cannot read those rows (the approval would be spent on results they
-// cannot see). Keyed on the catalogue row, so it covers file_search.search and certificates.walk.
+// cannot see). Keyed on the catalogue row, so it covers certificates.walk; files.search
+// stores ordinary rows and is not refused here.
 TEST_CASE("MCP C8 continuation: a covered Forensics-tier read is refused before any ticket for a "
           "caller without Forensics:Read",
           "[mcp][pg][integration][execute][security][approval][continuation]") {
@@ -25749,9 +25751,17 @@ TEST_CASE("MCP C8 continuation: a covered Forensics-tier read is refused before 
         return body.contains("error") && body["error"]["code"] == code &&
                body["error"]["data"].value("reason", "") == reason;
     };
-    const std::pair<const char*, const char*> kCovered[] = {{"file_search", "search"},
-                                                            {"certificates", "walk"}};
+    const std::pair<const char*, const char*> kCovered[] = {{"certificates", "walk"}};
 
+    SECTION("an ordinary covered read mints a ticket for a caller the Forensics resolver denies") {
+        ts.forensics_for_test.viewer();
+        const auto body = call("files", "search");
+        INFO(body.dump());
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["data"].contains("approval_id"));
+        CHECK(appr.pending_count() == 1);
+        CHECK(dispatched == 0);
+    }
     SECTION("a caller the Forensics resolver denies mints nothing, for every covered row") {
         ts.forensics_for_test.viewer();
         for (const auto& [plugin, action] : kCovered) {
@@ -25764,13 +25774,13 @@ TEST_CASE("MCP C8 continuation: a covered Forensics-tier read is refused before 
     }
     SECTION("an approved, unspent ticket recalled after the grant is gone is refused and not consumed") {
         ts.forensics_for_test.admin();
-        const auto minted = call("file_search", "search");
+        const auto minted = call("certificates", "walk");
         REQUIRE(minted.contains("error"));
         const std::string approval_id = minted["error"]["data"]["approval_id"].get<std::string>();
         REQUIRE(appr.approve(approval_id, "reviewer-bob", "").has_value());
 
         ts.forensics_for_test.viewer();
-        CHECK(refused_with(call("file_search", "search", approval_id),
+        CHECK(refused_with(call("certificates", "walk", approval_id),
                            yuzu::server::mcp::kPermissionDenied, "forensics_read_required"));
         const auto row = appr.get(approval_id);
         REQUIRE(row.has_value());
@@ -25779,22 +25789,24 @@ TEST_CASE("MCP C8 continuation: a covered Forensics-tier read is refused before 
     }
     SECTION("an Unknown resolver answer is a retryable internal error and mints nothing") {
         ts.forensics_for_test.unknown();
-        const auto body = call("file_search", "search");
+        const auto body = call("certificates", "walk");
         INFO(body.dump());
         CHECK(refused_with(body, yuzu::server::mcp::kInternalError, "forensics_tier_unresolved"));
         CHECK(body["error"]["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
         CHECK(appr.pending_count() == 0);
     }
-    SECTION("a row with no continuation still mints for the same caller, and a reader mints for both") {
+    SECTION(
+        "a row with no continuation still mints for the same caller, and a reader mints for the "
+        "covered row") {
         ts.forensics_for_test.viewer();
-        CHECK(call("file_search", "package_files")["error"]["code"] ==
+        CHECK(call("files", "package_files")["error"]["code"] ==
               yuzu::server::mcp::kApprovalRequired);
         CHECK(appr.pending_count() == 1);
 
         ts.forensics_for_test.admin();
         for (const auto& [plugin, action] : kCovered)
             CHECK(call(plugin, action)["error"]["code"] == yuzu::server::mcp::kApprovalRequired);
-        CHECK(appr.pending_count() == 3);
+        CHECK(appr.pending_count() == 2);
     }
 }
 
@@ -25841,7 +25853,7 @@ TEST_CASE("MCP C8 continuation: a covered read is refused before any ticket when
         },
         "supervised");
 
-    const nlohmann::json args = {{"plugin", "file_search"},
+    const nlohmann::json args = {{"plugin", "files"},
                                  {"action", "search"},
                                  {"agent_ids", nlohmann::json::array({"dev-1"})},
                                  {"params", {{"root", "/data"}}}};
@@ -26842,7 +26854,9 @@ TEST_CASE("MCP execute_instruction: a build-time denial reports status=dispatch_
           "reason and the shared text, not no_agents_reached",
           "[mcp][integration][execute][dispatch_secrets]") {
     for (const auto reason : {yuzu::server::detail::DispatchDenialReason::SecretNotConfigured,
-                              yuzu::server::detail::DispatchDenialReason::SecretUnavailable}) {
+                              yuzu::server::detail::DispatchDenialReason::SecretUnavailable,
+                              yuzu::server::detail::DispatchDenialReason::SecondPersonRequired,
+                              yuzu::server::detail::DispatchDenialReason::FourEyesStateUnknown}) {
         McpTestServer ts; // a fresh server per reason: start_with_dispatch is once per server
         auto dispatch = [reason](const std::string&, const std::string&,
                                  const std::vector<std::string>&, const std::string&,
@@ -26869,7 +26883,8 @@ TEST_CASE("MCP execute_instruction: a build-time denial reports status=dispatch_
         const auto message = sc["message"].get<std::string>();
         CHECK(message.find("example.secret_check") != std::string::npos);
         CHECK(message.find("no agents") == std::string::npos);
-        if (reason == yuzu::server::detail::DispatchDenialReason::SecretUnavailable)
+        if (reason == yuzu::server::detail::DispatchDenialReason::SecretUnavailable ||
+            reason == yuzu::server::detail::DispatchDenialReason::FourEyesStateUnknown)
             CHECK(sc["retry_after_ms"] == 5000);
         else
             CHECK(sc["retry_after_ms"].is_null());
@@ -28166,6 +28181,48 @@ TEST_CASE("MCP #3687: Forbidden denial is discriminated, dispatch_fn NOT invoked
     REQUIRE_FALSE(ts.audit_log.empty());
     CHECK(ts.audit_log.back() == "mcp.execute_instruction|denied");
     CHECK(ts.audit_details.back().find("reason=forbidden") != std::string::npos);
+}
+
+TEST_CASE("MCP four-eyes: the pre-dispatch dry run answers both four-eyes reasons by cause, the "
+          "unreadable-state one with retry_after_ms 5000 (C-1), dispatch_fn NOT invoked",
+          "[mcp][integration][execute][3687][four_eyes]") {
+    using R = yuzu::server::detail::DispatchDenialReason;
+    for (const auto reason : {R::SecondPersonRequired, R::FourEyesStateUnknown}) {
+        const std::string token(yuzu::server::detail::to_string(reason));
+        INFO(token);
+        yuzu::MetricsRegistry reg;
+        McpTestServer ts;
+        ts.metrics_for_test = &reg;
+        ts.authorize_dispatch_fn_for_test = deny_with(reason, "Infrastructure",
+                                                      yuzu::server::authz::Operation::Write);
+        bool dispatched = false;
+        auto dispatch = [&](const std::string&, const std::string&, const std::vector<std::string>&,
+                            const std::string&,
+                            const std::unordered_map<std::string, std::string>&,
+                            const std::string&, const yuzu::server::DispatchCaller&)
+            -> yuzu::server::ConfinedDispatchOutcome {
+            dispatched = true;
+            return {.sent = 1, .command_id = "cmd"};
+        };
+        ts.start_with_dispatch(dispatch, "operator");
+
+        auto res = ts.call(
+            R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"execute_instruction","arguments":{"plugin":"os_info","action":"version"}}})");
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] ==
+              (reason == R::SecondPersonRequired ? yuzu::server::mcp::kPermissionDenied
+                                                 : yuzu::server::mcp::kInternalError));
+        REQUIRE(body["error"].contains("data"));
+        CHECK(body["error"]["data"]["reason"] == token);
+        if (reason == R::FourEyesStateUnknown)
+            CHECK(body["error"]["data"]["retry_after_ms"] == 5000);
+        else
+            CHECK(body["error"]["data"]["retry_after_ms"].is_null());
+        CHECK_FALSE(dispatched);
+        CHECK(reg.counter("yuzu_server_dispatch_denied_total", {{"reason", token}}).value() == 1.0);
+    }
 }
 
 TEST_CASE("MCP #3687: ApprovalRequired denial is discriminated (NOT the kApprovalRequired "
@@ -31771,6 +31828,29 @@ TEST_CASE("MCP operator surface: set_plugin_secret seals a REAL row (proven by d
         CHECK(d.find(plaintext) == std::string::npos);
 }
 
+TEST_CASE("MCP operator surface: set_plugin_kill_switch refuses a plugin or action no capability "
+          "row names, as the REST route does",
+          "[pg][mcp][integration][operator_surface]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, operator_surface_plugincfg_tpl);
+    PluginConfigPgWired w{db.dsn()};
+    McpTestServer ts;
+    ts.plugin_config_store_for_test = &w.store;
+    ts.start();
+
+    for (const char* arguments : {R"({"plugin":"file_search","enabled":false})",
+                                  R"({"plugin":"files","action":"no_such","enabled":false})"}) {
+        CAPTURE(arguments);
+        auto res = ts.call(std::string(R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":)") +
+                           R"({"name":"set_plugin_kill_switch","arguments":)" + arguments + "}}");
+        REQUIRE(res);
+        CHECK(res->body.find("no capability row names this plugin or action") != std::string::npos);
+    }
+    for (const auto& row : ts.audit_log) // refused before the attempted row
+        CHECK_FALSE(row.starts_with("plugin_config.kill_switch.set|"));
+    CHECK(w.store.action_allowed("file_search", "search"));
+    CHECK(w.store.action_allowed("files", "no_such"));
+}
+
 TEST_CASE("MCP operator surface: set_plugin_kill_switch actually flips PluginConfigStore::"
           "action_allowed() — the real dispatch-gate decision, not just the echoed response",
           "[pg][mcp][integration][operator_surface]") {
@@ -31781,12 +31861,12 @@ TEST_CASE("MCP operator surface: set_plugin_kill_switch actually flips PluginCon
     ts.start();
 
     // Baseline: no row yet -> the fail-closed dispatch gate reads "not killed".
-    CHECK(w.store.action_allowed("firewall", "block"));
+    CHECK(w.store.action_allowed("firewall", "rules"));
 
     yuzu::test::LogCapture logs;
     auto off_res = ts.call(
         R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"set_plugin_kill_switch",)"
-        R"("arguments":{"plugin":"firewall","action":"block","enabled":false,"reason":"incident 99"}}})");
+        R"("arguments":{"plugin":"firewall","action":"rules","enabled":false,"reason":"incident 99"}}})");
     logs.stop();
     REQUIRE(off_res);
     CHECK(logs.text().find("covers a protective action") == std::string::npos); // ordinary pair: no warning
@@ -31801,14 +31881,14 @@ TEST_CASE("MCP operator surface: set_plugin_kill_switch actually flips PluginCon
 
     // The proof: the REAL fail-closed chokepoint every dispatch caller
     // shares — not a re-read through get_plugin_kill_switch — now says no.
-    CHECK_FALSE(w.store.action_allowed("firewall", "block"));
+    CHECK_FALSE(w.store.action_allowed("firewall", "rules"));
     // A different action under the same plugin is unaffected (action-level
     // scoping, not a plugin-wide side effect).
     CHECK(w.store.action_allowed("firewall", "quarantine"));
 
     auto get_res = ts.call(
         R"({"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"get_plugin_kill_switch",)"
-        R"("arguments":{"plugin":"firewall","action":"block"}}})");
+        R"("arguments":{"plugin":"firewall","action":"rules"}}})");
     REQUIRE(get_res);
     auto get_payload = operator_surface_payload(get_res);
     CHECK(get_payload["enabled"] == false);
@@ -31816,11 +31896,11 @@ TEST_CASE("MCP operator surface: set_plugin_kill_switch actually flips PluginCon
 
     auto on_res = ts.call(
         R"({"jsonrpc":"2.0","method":"tools/call","id":3,"params":{"name":"set_plugin_kill_switch",)"
-        R"("arguments":{"plugin":"firewall","action":"block","enabled":true,"reason":"resolved"}}})");
+        R"("arguments":{"plugin":"firewall","action":"rules","enabled":true,"reason":"resolved"}}})");
     REQUIRE(on_res);
     // Flipped back — proven directly against the same chokepoint again, not
     // by trusting the tool's own success response.
-    CHECK(w.store.action_allowed("firewall", "block"));
+    CHECK(w.store.action_allowed("firewall", "rules"));
 
     REQUIRE(ts.audit_log.size() == 7);
     CHECK(ts.audit_log[0] == "plugin_config.kill_switch.set|attempted");
@@ -41556,6 +41636,476 @@ TEST_CASE("MCP get_tags surfaces a degraded tag store as kInternalError, never a
     REQUIRE(body.contains("error"));
     CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
     CHECK(body["error"]["message"] == "Tag store unavailable");
+}
+
+// ── search_agents_by_tag: admit-then-filter through fleet_read_fn_ (the sole gate) ────────────
+
+namespace {
+constexpr const char* kSearchByTagCall =
+    R"({"jsonrpc":"2.0","method":"tools/call","id":7001,"params":{"name":"search_agents_by_tag","arguments":{"key":"role"}}})";
+
+// The ids of a search_agents_by_tag response, from structuredContent.agent_ids.
+std::set<std::string> search_tag_ids(const std::unique_ptr<httplib::Response>& res) {
+    std::set<std::string> ids;
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("result"));
+    for (const auto& a : body["result"]["structuredContent"]["agent_ids"])
+        ids.insert(a.get<std::string>());
+    return ids;
+}
+// content[0].text as JSON: the bare array when unconfined, {agent_ids, scope_basis} when scoped.
+nlohmann::json search_tag_text(const std::unique_ptr<httplib::Response>& res) {
+    auto body = nlohmann::json::parse(res->body);
+    return nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+}
+void seed_search_tags(yuzu::server::TagStore& tags) {
+    for (const char* id : {"agent-1", "agent-2", "agent-3", "agent-4"})
+        REQUIRE(tags.set_tag(id, "role", "web", "server").has_value());
+}
+} // namespace
+
+TEST_CASE("MCP search_agents_by_tag: a confined caller sees exactly the in-scope ids, in both "
+          "content and structuredContent",
+          "[pg][mcp][integration][tag][confinement]") {
+    yuzu::test::TagStorePg tag_bundle;
+    seed_search_tags(*tag_bundle);
+    McpTestServer ts;
+    ts.tag_store_for_test = tag_bundle.get();
+    std::vector<std::pair<std::string, std::string>> asked;
+    ts.fleet_read_fn_for_test = [&asked](const httplib::Request&, httplib::Response&,
+                                         const std::string& sec, const std::string& op)
+        -> yuzu::server::authz::FleetReadGate {
+        asked.emplace_back(sec, op);
+        return {true, std::unordered_set<std::string>{"agent-1", "agent-3"}};
+    };
+    ts.start();
+
+    auto res = ts.call(kSearchByTagCall);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(search_tag_ids(res) == std::set<std::string>{"agent-1", "agent-3"});
+    CHECK(res->body.find("agent-2") == std::string::npos);
+    CHECK(res->body.find("agent-4") == std::string::npos);
+    REQUIRE(asked.size() == 1);
+    CHECK(asked[0] == std::make_pair(std::string{"Tag"}, std::string{"Read"}));
+
+    auto body = nlohmann::json::parse(res->body);
+    const auto& sc = body["result"]["structuredContent"];
+    // Both channels carry the marker, so a client reading only the text sees it too.
+    CHECK(search_tag_text(res) == sc);
+    // Confinement is a STATUS, never a count of hidden agents.
+    CHECK(sc.value("scope_basis", "") == "authority_scoped");
+    CHECK_FALSE(sc.contains("devices_omitted"));
+    CHECK_FALSE(sc.contains("count"));
+    CHECK(ts.audit_log.back() == "mcp.search_agents_by_tag|success");
+}
+
+TEST_CASE("MCP search_agents_by_tag: an unconfined caller (nullopt scope) sees every id and "
+          "keeps the bare array",
+          "[pg][mcp][integration][tag][confinement]") {
+    yuzu::test::TagStorePg tag_bundle;
+    seed_search_tags(*tag_bundle);
+    McpTestServer ts;
+    ts.tag_store_for_test = tag_bundle.get();
+    ts.start(); // the fixture's default gate admits unfiltered
+
+    auto res = ts.call(kSearchByTagCall);
+    REQUIRE(res);
+    CHECK(search_tag_ids(res) ==
+          std::set<std::string>{"agent-1", "agent-2", "agent-3", "agent-4"});
+    auto body = nlohmann::json::parse(res->body);
+    CHECK_FALSE(body["result"]["structuredContent"].contains("scope_basis"));
+    CHECK(search_tag_text(res).is_array());
+}
+
+TEST_CASE("MCP search_agents_by_tag: a deny-all scope (present, empty) lists no ids, not an "
+          "error",
+          "[pg][mcp][integration][tag][confinement]") {
+    yuzu::test::TagStorePg tag_bundle;
+    seed_search_tags(*tag_bundle);
+    McpTestServer ts;
+    ts.tag_store_for_test = tag_bundle.get();
+    ts.fleet_read_fn_for_test = [](const httplib::Request&, httplib::Response&,
+                                   const std::string&, const std::string&)
+        -> yuzu::server::authz::FleetReadGate {
+        return {true, yuzu::server::authz::deny_all()};
+    };
+    ts.start();
+
+    auto res = ts.call(kSearchByTagCall);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(search_tag_ids(res).empty());
+    CHECK(res->body.find("agent-") == std::string::npos);
+    CHECK(search_tag_text(res).value("scope_basis", "") == "authority_scoped");
+}
+
+TEST_CASE("MCP search_agents_by_tag: a gate that denies writes its own response and no id is "
+          "served",
+          "[pg][mcp][integration][tag][confinement]") {
+    yuzu::test::TagStorePg tag_bundle;
+    seed_search_tags(*tag_bundle);
+    McpTestServer ts;
+    ts.tag_store_for_test = tag_bundle.get();
+    ts.fleet_read_fn_for_test = [](const httplib::Request&, httplib::Response& res,
+                                   const std::string&, const std::string&)
+        -> yuzu::server::authz::FleetReadGate {
+        res.status = 403;
+        res.set_content(R"({"error":{"message":"permission denied"}})", "application/json");
+        return {};
+    };
+    ts.start();
+
+    auto res = ts.call(kSearchByTagCall);
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(res->body.find("agent-") == std::string::npos);
+    CHECK(res->body.find("permission denied") != std::string::npos);
+    CHECK(std::find(ts.audit_log.begin(), ts.audit_log.end(),
+                    "mcp.search_agents_by_tag|success") == ts.audit_log.end());
+}
+
+TEST_CASE("MCP search_agents_by_tag: fails closed when fleet_read_fn_ is genuinely unwired",
+          "[pg][mcp][integration][tag][confinement]") {
+    yuzu::test::TagStorePg tag_bundle;
+    seed_search_tags(*tag_bundle);
+    McpTestServer ts;
+    ts.tag_store_for_test = tag_bundle.get();
+    ts.fleet_read_fn_for_test = {};
+    ts.start();
+
+    auto res = ts.call(kSearchByTagCall);
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"].get<int>() == yuzu::server::mcp::kInternalError);
+    CHECK(body["error"]["message"].get<std::string>().find("service unavailable") !=
+          std::string::npos);
+    CHECK(res->body.find("agent-") == std::string::npos);
+    CHECK(ts.audit_log.back() == "mcp.search_agents_by_tag|failure");
+}
+
+TEST_CASE("MCP search_agents_by_tag: the fleet-read gate is the sole gate (a denying perm_fn "
+          "does not refuse the scoped caller the gate admits)",
+          "[pg][mcp][integration][tag][confinement]") {
+    yuzu::test::TagStorePg tag_bundle;
+    seed_search_tags(*tag_bundle);
+    McpTestServer ts;
+    ts.tag_store_for_test = tag_bundle.get();
+    int perm_calls = 0;
+    ts.real_perm_fn_for_test = [&perm_calls](const httplib::Request&, httplib::Response& res,
+                                             const std::string&, const std::string&) -> bool {
+        ++perm_calls;
+        res.status = 403;
+        return false;
+    };
+    ts.fleet_read_fn_for_test = [](const httplib::Request&, httplib::Response&,
+                                   const std::string&, const std::string&)
+        -> yuzu::server::authz::FleetReadGate {
+        return {true, std::unordered_set<std::string>{"agent-2"}};
+    };
+    ts.start();
+
+    auto res = ts.call(kSearchByTagCall);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(search_tag_ids(res) == std::set<std::string>{"agent-2"});
+    CHECK(perm_calls == 0);
+}
+
+TEST_CASE("MCP search_agents_by_tag: a degraded tag store is a retryable error with "
+          "retry_after_ms, never an empty list",
+          "[pg][mcp][integration][tag][failclosed]") {
+    yuzu::test::TagStorePg tag_bundle;
+    seed_search_tags(*tag_bundle);
+    McpTestServer ts;
+    ts.tag_store_for_test = tag_bundle.get();
+    ts.start();
+    {
+        yuzu::server::pg::PgConn conn{PQconnectdb(tag_bundle.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult r{PQexec(conn.get(), "DROP TABLE tag_store.tags CASCADE")};
+        REQUIRE(r.ok());
+    }
+
+    auto res = ts.call(kSearchByTagCall);
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+    CHECK(body["error"]["message"] == "Tag store unavailable");
+    REQUIRE(body["error"].contains("data"));
+    CHECK(body["error"]["data"]["retry_after_ms"].get<int>() ==
+          yuzu::server::mcp::kMcpStoreFaultRetryMs);
+    CHECK_FALSE(body.contains("result"));
+    CHECK(ts.audit_log.back() == "mcp.search_agents_by_tag|failure");
+}
+
+TEST_CASE("MCP search_agents_by_tag: tools/list bounds key and value, states the scope contract "
+          "and types scope_basis",
+          "[mcp][integration][a5][tag]") {
+    McpTestServer ts;
+    ts.start();
+
+    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":7002})");
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    const nlohmann::json* tool = nullptr;
+    for (const auto& t : body["result"]["tools"])
+        if (t["name"] == "search_agents_by_tag")
+            tool = &t;
+    REQUIRE(tool != nullptr);
+    const auto& props = (*tool)["inputSchema"]["properties"];
+    CHECK(props["key"]["maxLength"].get<int>() == 64);
+    CHECK(props["value"]["maxLength"].get<int>() == 448);
+    const auto description = (*tool)["description"].get<std::string>();
+    CHECK(description.find("scope_basis") != std::string::npos);
+    CHECK(description.find("authority_scoped") != std::string::npos);
+    CHECK((*tool)["outputSchema"]["properties"].contains("scope_basis"));
+    CHECK((*tool)["annotations"]["readOnlyHint"].get<bool>());
+    CHECK_FALSE((*tool)["annotations"]["destructiveHint"].get<bool>());
+}
+
+TEST_CASE("MCP search_agents_by_tag: a service-scoped token is refused with no id and the gate and "
+          "store are never reached",
+          "[pg][mcp][integration][tag][confinement]") {
+    yuzu::test::TagStorePg tag_bundle;
+    seed_search_tags(*tag_bundle);
+    McpTestServer ts;
+    ts.tag_store_for_test = tag_bundle.get();
+    ts.mock_token_scope_service = "printers";
+    int gate_calls = 0;
+    ts.fleet_read_fn_for_test = [&gate_calls](const httplib::Request&, httplib::Response&,
+                                              const std::string&, const std::string&)
+        -> yuzu::server::authz::FleetReadGate {
+        ++gate_calls;
+        return {true, std::nullopt};
+    };
+    ts.start("readonly");
+
+    auto res = ts.call(kSearchByTagCall);
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK_FALSE(body.contains("result"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
+    CHECK(res->body.find("agent-") == std::string::npos);
+    // The denial is the structural class refusal: neither the fleet-read gate nor the store
+    // read behind it ran, and no success row was written.
+    CHECK(gate_calls == 0);
+    CHECK(std::find(ts.audit_log.begin(), ts.audit_log.end(),
+                    "mcp.search_agents_by_tag|success") == ts.audit_log.end());
+}
+
+namespace {
+std::string search_tag_call_json(const std::string& key, const std::string& value,
+                                 bool with_value = true) {
+    nlohmann::json args = {{"key", key}};
+    if (with_value)
+        args["value"] = value;
+    return nlohmann::json({{"jsonrpc", "2.0"},
+                           {"method", "tools/call"},
+                           {"id", 7003},
+                           {"params", {{"name", "search_agents_by_tag"}, {"arguments", args}}}})
+        .dump();
+}
+bool wrote_search_tag_audit(const std::vector<std::string>& log) {
+    return std::any_of(log.begin(), log.end(), [](const std::string& row) {
+        return row.rfind("mcp.search_agents_by_tag|", 0) == 0;
+    });
+}
+} // namespace
+
+TEST_CASE("MCP search_agents_by_tag: the published key and value bounds are enforced with no "
+          "audit row and no ids",
+          "[pg][mcp][integration][tag][confinement]") {
+    yuzu::test::TagStorePg tag_bundle;
+    seed_search_tags(*tag_bundle);
+    McpTestServer ts;
+    ts.tag_store_for_test = tag_bundle.get();
+    int gate_calls = 0;
+    ts.fleet_read_fn_for_test = [&gate_calls](const httplib::Request&, httplib::Response&,
+                                              const std::string&, const std::string&)
+        -> yuzu::server::authz::FleetReadGate {
+        ++gate_calls;
+        return {true, std::nullopt};
+    };
+    ts.start();
+
+    // A refusal: kInvalidParams, the fixed text, no agent ids and no audit row at all.
+    const auto expect_refused = [&](const std::string& key, const std::string& value,
+                                    const char* text) {
+        ts.audit_log.clear();
+        auto res = ts.call(search_tag_call_json(key, value));
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK_FALSE(body.contains("result"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(body["error"]["message"].get<std::string>().find(text) != std::string::npos);
+        CHECK(res->body.find("agent-") == std::string::npos);
+        CHECK_FALSE(wrote_search_tag_audit(ts.audit_log));
+    };
+    // An accepted call: a result carrying the seeded ids' shape and a success audit row.
+    const auto expect_accepted = [&](const std::string& key, const std::string& value) {
+        ts.audit_log.clear();
+        auto res = ts.call(search_tag_call_json(key, value));
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("result"));
+        CHECK_FALSE(body.contains("error"));
+        CHECK(search_tag_ids(res).empty()); // nothing carries the probe key
+        REQUIRE_FALSE(ts.audit_log.empty());
+        CHECK(ts.audit_log.back() == "mcp.search_agents_by_tag|success");
+    };
+
+    SECTION("a key with CR LF is refused (CWE-117), whatever the value") {
+        expect_refused("role\r\nmcp.forged|success", "", "key must be at most 64 bytes");
+        expect_refused("role\n", "web", "key must be at most 64 bytes");
+    }
+    SECTION("a key of 65 bytes is refused, one of exactly 64 is accepted") {
+        expect_refused(std::string(65, 'k'), "", "key must be at most 64 bytes");
+        expect_accepted(std::string(64, 'k'), "");
+    }
+    SECTION("the key bound is in BYTES: 33 two-byte characters refused, 32 accepted") {
+        std::string two_byte;
+        for (int i = 0; i < 33; ++i)
+            two_byte += "\xC3\xA9"; // U+00E9, two bytes each
+        REQUIRE(two_byte.size() == 66);
+        expect_refused(two_byte, "", "key must be at most 64 bytes");
+        two_byte.resize(64); // 32 whole characters
+        expect_accepted(two_byte, "");
+    }
+    SECTION("a value of 449 bytes is refused, one of exactly 448 is accepted") {
+        expect_refused("role", std::string(449, 'v'), "value must be at most 448 bytes");
+        expect_accepted("probe", std::string(448, 'v'));
+    }
+    SECTION("a value holding a NUL byte is refused as caller input, not left to fail in the bind") {
+        expect_refused("role", std::string("we\0b", 4), "value must be at most 448 bytes");
+        expect_refused("role", std::string(1, '\0'), "value must be at most 448 bytes");
+    }
+    SECTION("any other control byte in a value is accepted: the writer stores it, so it must be findable") {
+        expect_accepted("probe", std::string("we\x01" "b"));
+        expect_accepted("probe", "web\r\n");
+        expect_accepted("probe", "tab\there");
+    }
+    SECTION("a stored value holding a newline round-trips through the filter") {
+        REQUIRE(ts.tag_store_for_test->set_tag("agent-1", "owner_note", "line1\nline2", "test").has_value());
+        ts.audit_log.clear();
+        auto res = ts.call(search_tag_call_json("owner_note", "line1\nline2"));
+        REQUIRE(res);
+        CHECK(search_tag_ids(res) == std::set<std::string>{"agent-1"});
+        CHECK(ts.audit_log.back() == "mcp.search_agents_by_tag|success");
+    }
+    SECTION("a stored value with a 0x01 byte, and a 448-byte value of newlines, are findable") {
+        const std::string low("a\x01" "b");
+        const std::string longnl(448, '\n');
+        REQUIRE(ts.tag_store_for_test->set_tag("agent-3", "owner_note", low, "test").has_value());
+        REQUIRE(ts.tag_store_for_test->set_tag("agent-4", "owner_note", longnl, "test").has_value());
+        auto r1 = ts.call(search_tag_call_json("owner_note", low));
+        REQUIRE(r1);
+        CHECK(search_tag_ids(r1) == std::set<std::string>{"agent-3"});
+        auto r2 = ts.call(search_tag_call_json("owner_note", longnl));
+        REQUIRE(r2);
+        CHECK(search_tag_ids(r2) == std::set<std::string>{"agent-4"});
+    }
+    SECTION("the fleet gate is consulted once, before the refusal") {
+        gate_calls = 0;
+        expect_refused("role\r\n", "", "key must be at most 64 bytes");
+        CHECK(gate_calls == 1);
+    }
+    SECTION("an omitted value and a clean key still reach the store") {
+        ts.audit_log.clear();
+        auto res = ts.call(search_tag_call_json("role", "", /*with_value=*/false));
+        REQUIRE(res);
+        CHECK(search_tag_ids(res) ==
+              std::set<std::string>{"agent-1", "agent-2", "agent-3", "agent-4"});
+        CHECK(ts.audit_log.back() == "mcp.search_agents_by_tag|success");
+    }
+}
+
+TEST_CASE("MCP search_agents_by_tag: a non-string key or value is refused, never read as empty",
+          "[pg][mcp][integration][tag][confinement]") {
+    yuzu::test::TagStorePg tag_bundle;
+    seed_search_tags(*tag_bundle);
+    McpTestServer ts;
+    ts.tag_store_for_test = tag_bundle.get();
+    ts.fleet_read_fn_for_test = [](const httplib::Request&, httplib::Response&, const std::string&,
+                                   const std::string&) -> yuzu::server::authz::FleetReadGate {
+        return {true, std::nullopt};
+    };
+    ts.start();
+
+    const auto call_args = [&](const nlohmann::json& args) {
+        ts.audit_log.clear();
+        return ts.call(nlohmann::json({{"jsonrpc", "2.0"},
+                                       {"method", "tools/call"},
+                                       {"id", 7004},
+                                       {"params", {{"name", "search_agents_by_tag"},
+                                                   {"arguments", args}}}})
+                           .dump());
+    };
+    const auto expect_refused = [&](const nlohmann::json& args) {
+        auto res = call_args(args);
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK_FALSE(body.contains("result"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(res->body.find("agent-") == std::string::npos);
+        CHECK_FALSE(wrote_search_tag_audit(ts.audit_log));
+    };
+
+    SECTION("a non-string value would have meant every agent holding the key") {
+        expect_refused({{"key", "role"}, {"value", 5}});
+        expect_refused({{"key", "role"}, {"value", nullptr}});
+        expect_refused({{"key", "role"}, {"value", {{"a", 1}}}});
+        expect_refused({{"key", "role"}, {"value", nlohmann::json::array()}});
+    }
+    SECTION("a missing or non-string key is refused") {
+        expect_refused(nlohmann::json::object());
+        expect_refused({{"value", "web"}});
+        expect_refused({{"key", 5}});
+        expect_refused({{"key", nullptr}});
+    }
+    SECTION("an empty key is refused, as it is on both REST twins") {
+        expect_refused({{"key", ""}});
+        expect_refused({{"key", ""}, {"value", "web"}});
+        // The refusal is the empty-key branch, not some other -32602.
+        auto res = call_args({{"key", ""}});
+        REQUIRE(res);
+        CHECK(res->body.find("key is required (a non-empty string)") != std::string::npos);
+    }
+    SECTION("an omitted value and a string value are still served") {
+        auto res = call_args({{"key", "role"}});
+        REQUIRE(res);
+        CHECK(search_tag_ids(res).size() == 4);
+        res = call_args({{"key", "role"}, {"value", ""}});
+        REQUIRE(res);
+        CHECK(search_tag_ids(res).size() == 4);
+    }
+}
+
+TEST_CASE("MCP search_agents_by_tag: a denying gate answers before an unsafe key is judged",
+          "[pg][mcp][integration][tag][confinement]") {
+    yuzu::test::TagStorePg tag_bundle;
+    seed_search_tags(*tag_bundle);
+    McpTestServer ts;
+    ts.tag_store_for_test = tag_bundle.get();
+    ts.fleet_read_fn_for_test = [](const httplib::Request&, httplib::Response& res,
+                                   const std::string&, const std::string&)
+        -> yuzu::server::authz::FleetReadGate {
+        res.status = 403;
+        res.set_content(R"({"error":{"message":"permission denied"}})", "application/json");
+        return {};
+    };
+    ts.start();
+
+    auto res = ts.call(search_tag_call_json(std::string(65, 'k'), ""));
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(res->body.find("permission denied") != std::string::npos);
+    CHECK(res->body.find("64 bytes") == std::string::npos);
 }
 
 TEST_CASE("MCP set_tag operator sets the tag and fires the agent tag-push",
@@ -62059,12 +62609,14 @@ std::int64_t wf_epoch_now() {
 // refuse the gated pair from a given call index on.
 struct WfMcpFx {
     std::string ro_id;    // os_info.os_version, approval_mode auto
-    std::string gated_id; // filesystem.create_temp (ExecuteGate::AdminOrApproval), approval_mode auto
+    std::string gated_id; // files.create_temp (ExecuteGate::AdminOrApproval), approval_mode auto
     std::vector<std::string> step_ids;
     int run_calls{0};
     int dispatches{0};
     int authorize_calls{0};
     std::optional<int> deny_gated_from; // 0-based authorizer call index; unset == admit everything
+    // The reason the denied pair answers with (default ApprovalRequired).
+    std::optional<yuzu::server::detail::DispatchDenialReason> deny_reason;
     // 1-based index of the dispatch whose send fan-out throws on its 3rd send (two sends were
     // accepted first); unset == never throws.
     std::optional<int> throw_on_dispatch;
@@ -62112,7 +62664,7 @@ struct WfMcpFx {
             return *id;
         };
         ro_id = make("wf-ro", "os_info", "os_version");
-        gated_id = make("wf-gated", "filesystem", "create_temp");
+        gated_id = make("wf-gated", "files", "create_temp");
         step_ids = {ro_id, gated_id};
         api = std::make_shared<yuzu::server::test::FnWorkflowApi>(
             yuzu::server::test::FnWorkflowApi::ListFn{},
@@ -62234,10 +62786,11 @@ struct WfMcpFx {
             const int n = authorize_calls++;
             if (on_authorize)
                 on_authorize(n);
-            if (deny_gated_from && n >= *deny_gated_from && plugin == "filesystem")
+            if (deny_gated_from && n >= *deny_gated_from && plugin == "files")
                 return std::unexpected(yuzu::server::detail::DispatchDenial{
-                    yuzu::server::detail::DispatchDenialReason::ApprovalRequired, "FileRetrieval",
-                    yuzu::server::authz::Operation::Write});
+                    deny_reason.value_or(
+                        yuzu::server::detail::DispatchDenialReason::ApprovalRequired),
+                    "FileRetrieval", yuzu::server::authz::Operation::Write});
             static constexpr yuzu::server::CommandCapability kRow{
                 .plugin = "unused",
                 .action = "unused",
@@ -62456,7 +63009,7 @@ TEST_CASE("MCP execute_workflow: the ticket binds the ordered step effects; a st
     const auto minted = appr.get(approval_id);
     REQUIRE(minted.has_value());
     CHECK(minted->scope_expression.starts_with(
-        R"(effect=["workflow",2,["os_info.os_version","filesystem.create_temp"],")"));
+        R"(effect=["workflow",2,["os_info.os_version","files.create_temp"],")"));
     CHECK(minted->scope_expression.find("\n{") != std::string::npos);
 
     // An editor repoints step 1 at another pair (same plugin, so the caller may run either).
@@ -62568,7 +63121,7 @@ TEST_CASE("MCP execute_workflow: a step repointed after the ticket check but bef
     REQUIRE(fx.authorize_calls == 2);
     fx.on_authorize = [&](int n) {
         if (n == 4)
-            WfMcpFx::repoint(store, fx.gated_id, "filesystem", "list");
+            WfMcpFx::repoint(store, fx.gated_id, "files", "list");
     };
     auto recall = ts.call(wf_exec_call(wf_recall_args(approval_id), 2));
     REQUIRE(recall);
@@ -62603,7 +63156,7 @@ TEST_CASE("MCP execute_workflow: a step repointed mid-run is not sent, is audite
         -> std::expected<std::string, std::string> {
         ++fx.run_calls;
         (void)fn(fx.step_ids[0], "[]", "{}");
-        WfMcpFx::repoint(store, fx.gated_id, "filesystem", "list");
+        WfMcpFx::repoint(store, fx.gated_id, "files", "list");
         const auto late = fn(fx.step_ids[1], "[]", "{}");
         // The refusal is PERMANENT: the engine must not retry it with sleeps.
         REQUIRE_FALSE(late.has_value());
@@ -63152,6 +63705,43 @@ TEST_CASE("MCP execute_workflow: an untiered session is refused by the handler's
     CHECK(fx.dispatches == 2);
 }
 
+TEST_CASE("MCP execute_workflow: the precheck answers both four-eyes reasons by cause, the "
+          "unreadable-state one retryable with retry_after_ms 5000, and sends nothing (C-2)",
+          "[mcp][pg][workflow][twin][security][authorize][four_eyes]") {
+    using R = yuzu::server::detail::DispatchDenialReason;
+    for (const auto reason : {R::SecondPersonRequired, R::FourEyesStateUnknown}) {
+        const std::string token(yuzu::server::detail::to_string(reason));
+        INFO(token);
+        YUZU_REQUIRE_PG_DB_TPL(instr_db, mcp_instr_tpl);
+        pg::PgPool instr_pool{{.conninfo = instr_db.dsn(), .size = 2}};
+        yuzu::server::InstructionStore store(instr_pool);
+        REQUIRE(store.is_open());
+        yuzu::test::ApprovalManagerPg appr_bundle;
+        yuzu::server::ApprovalManager& appr = *appr_bundle;
+        WfMcpFx fx;
+        fx.seed(store);
+        fx.deny_gated_from = 0;
+        fx.deny_reason = reason;
+        McpTestServer ts;
+        fx.wire(ts, store, appr);
+        ts.start_with_dispatch(fx.dispatch_fn());
+        auto refused = ts.call(wf_exec_call(R"({"workflow_id":"wf-1","agent_ids":["a1"]})", 1));
+        REQUIRE(refused);
+        INFO(refused->body);
+        const auto j = nlohmann::json::parse(refused->body);
+        REQUIRE(j.contains("error"));
+        CHECK(j["error"]["data"].value("reason", "") == token); // never dispatch_denied
+        if (reason == R::SecondPersonRequired) {
+            CHECK(j["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
+            CHECK(j["error"]["data"]["retry_after_ms"].is_null());
+        } else {
+            CHECK(j["error"]["code"] == yuzu::server::mcp::kInternalError);
+            CHECK(j["error"]["data"]["retry_after_ms"] == 5000);
+        }
+        CHECK(fx.dispatches == 0);
+        CHECK(fx.run_calls == 0);
+    }
+}
 
 // ── idempotent execute (#2146) ────────────────────────────────────────────────────────────────
 
@@ -64029,7 +64619,7 @@ TEST_CASE("MCP execute_workflow: publishes the legacy workflow.executed once for
             -> std::expected<std::string, std::string> {
             ++fx.run_calls;
             (void)fn(fx.step_ids[0], "[]", "{}");
-            WfMcpFx::repoint(store, fx.gated_id, "filesystem", "list");
+            WfMcpFx::repoint(store, fx.gated_id, "files", "list");
             (void)fn(fx.step_ids[1], "[]", "{}");
             return std::string{"exec-1"};
         };
@@ -73811,11 +74401,10 @@ struct FileSearchJobFakes {
             calls.push_back("cancel");
             return Runner::CancelResult{"cancelled", "cancelled", cancel_changes};
         };
-        d.ports.results = [this](const std::string&, const std::string&,
-                                 const yuzu::server::ForensicsVisibility&,
-                                 const yuzu::server::ResultsRequest&, yuzu::server::ForensicsSurface,
-                                 const Runner::Origin&)
-            -> std::expected<Store::ResultsPage, std::string> {
+        d.ports.results =
+            [this](const std::string&, const std::string&, const yuzu::server::authz::VisibleSet&,
+                   const yuzu::server::ResultsRequest&, std::string_view,
+                   const Runner::Origin&) -> std::expected<Store::ResultsPage, std::string> {
             calls.push_back("results");
             return page;
         };

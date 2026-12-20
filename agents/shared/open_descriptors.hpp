@@ -191,17 +191,6 @@ inline bool time_spent(const DescriptorBudget& budget) {
     return budget.out_of_time && budget.out_of_time();
 }
 
-/// True once three quarters of `deadline`, counted from `started`, have elapsed: the point after
-/// which the reader takes no new process or descriptor, so the partial answer returns inside the
-/// caller's wait instead of being thrown away as TimedOut. Written as `elapsed >= deadline -
-/// deadline / 4`, so it multiplies nothing and no deadline overflows it.
-[[nodiscard]] constexpr bool time_budget_spent(std::chrono::steady_clock::time_point started,
-                                               std::chrono::milliseconds deadline,
-                                               std::chrono::steady_clock::time_point now) noexcept {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(now - started) >=
-           deadline - deadline / 4;
-}
-
 /// The endpoints of sockets, and which socket each belongs to. Rows point into `endpoints`, so a
 /// socket held by parent and child gives each its own row on the same endpoint.
 struct EndpointJoin {
