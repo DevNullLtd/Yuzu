@@ -5811,6 +5811,17 @@ test('agent guardian sender-refusal wiring lexical gate (#5690)',
   timeout: 30,
 )
 
+# PR 3 gate (docs/yuzu-guardian-design-v1.1.md 7.4, owner ruling 2026-12-20): the server's
+# ForwardGuardianMessage handler may not answer INVALID_ARGUMENT until a mass-rejection rule has
+# shipped and been proven on the rig. Lexical over gateway_service_impl.cpp and guardian_ingest.*;
+# carries its own in-memory mutation self-test. No build required.
+test('guardian forward never answers INVALID_ARGUMENT lexical gate (PR 3 gate)',
+  _python3_test,
+  args: [files('test_guardian_forward_no_invalid_argument_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # Registry path verification is OFF unless the operator opts in (REG-15-I2, #7836): the Catch2 cases
 # observe the factory default and the Config field and clamp, but nothing unit-tests that main.cpp
 # defaults the option to 0 with a post-parse range check (not a CLI11 validator, which drops an env

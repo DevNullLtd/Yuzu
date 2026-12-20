@@ -1247,10 +1247,19 @@ gate below is met:**
 | A `__guard__` frame whose action is not `event` | no | `INVALID_ARGUMENT` (it can never be stored) |
 | A mislabelled frame (plugin is not `__guard__`, or a command id is set) | no | `INVALID_ARGUMENT` (the gateway never sends one, so reaching this is a gateway bug the server counts) |
 | A store error | no | `acknowledged = false` (rule 1) |
-| Same event id, DIFFERENT fields (a collision) | no | `INVALID_ARGUMENT`, and a server counter of its own |
+| Same event id, DIFFERENT fields (a collision) | no | `acknowledged = false`, and a server counter of its own (never `INVALID_ARGUMENT`: see below) |
 | No guaranteed-state store wired | no | `acknowledged = false`, not `INVALID_ARGUMENT`: a deployment state, not a property of the report, so the gateway retries and returns it |
 | The detail field is too large | yes, with the field cleared | `acknowledged = true` (correct) |
 | (the proto comment) | n/a | PR 3 also corrects the comment on the Guardian forward in `proto/yuzu/gateway/v1/gateway.proto`, which still says a forward is dropped if the upstream circuit is open; that has been wrong since the gateway began to hold forwards |
+
+The owner adopted PR 3's answers for the other rows as written; the collision row alone was changed
+from `INVALID_ARGUMENT`, because it is decided from stored state and the PR 3 gate (owner ruling
+2026-12-20) requires `INVALID_ARGUMENT` to come only from stateless checks. The gateway classifies
+`acknowledged = false` as `{retry, unacknowledged, counted}`, so a collision is retried and then
+returned to the agent (owed); it is never `lost{rejected}`. `ALREADY_EXISTS` would also be kept
+off `lost{rejected}`, since the gateway classifies it as `{retry, status, counted}`
+(`classification_of_every_status` pins status 6), but rules 3 and 4 above keep it off this call, so
+PR 3 uses `acknowledged = false`, or a different non-terminal answer it justifies and counts.
 
 **The PR 3 gate (owner ruling, 2026-12-20).** The gateway has no defence against mass rejection. A
 brake on INVALID_ARGUMENT was built in this change, and was removed again before it shipped: its
@@ -1266,13 +1275,25 @@ sends INVALID_ARGUMENT on this call and no released agent keeps a copy to send a
   nothing lost".** A distinct status alone is not enough: a server with a validator bug cannot label
   its own fault.
 - Until that rule has shipped, an `INVALID_ARGUMENT` answer or a local encode error ends the report
-  as `lost{rejected}`, and nothing else ends a report early (the classifier of this change, pinned by
-  `classification_of_every_status`). That is why the status must stay unsent until the rule exists.
+  as `lost{rejected}`, and nothing else ends a report as lost on the server's answer (the classifier
+  of this change, pinned by `classification_of_every_status`; the other early ends, `attempts` and
+  `poison`, return the report and it stays owed). That is why the status must stay unsent until the rule exists.
 - PR 3 must also carry: `INVALID_ARGUMENT` only from a closed list of stateless checks on the frame
   (no stored state, so a store fault cannot produce it); a server counter per
   reason on that list; an acceptance test that feeds the server frames from every released agent
   build (version skew is the likeliest cause of a mass rejection); and a counter of its own for the
-  id-collision row, the one refusal in the table that depends on stored state.
+  id-collision row, the one case in the table that reads stored state, which is answered
+  `acknowledged = false` and not `INVALID_ARGUMENT`.
+- **The mass-rejection rule must not be steerable by an enrolled device.** No enrolled device may
+  be able to author the evidence that trips the rule or the evidence that releases it: a rule that
+  counts which agents were answered `INVALID_ARGUMENT`, or counts frames the agents chose, fails this
+  criterion (it is the reason the removed brake failed). The evidence must come from something the
+  gateway or the server observes without trusting a device's frame.
+- **The gate is tested.** `tests/test_guardian_forward_no_invalid_argument_lexical.py` fails if
+  `ForwardGuardianMessage` in `server/core/src/gateway_service_impl.cpp` can return
+  `INVALID_ARGUMENT` (or any non-OK status other than the on-behalf result), or if
+  `ingest_guardian_response` stops returning void. It runs in the `docs` meson suite and in the
+  `docs-lint` workflow. The change that meets this gate edits that test and cites the rig evidence.
 - **A candidate rule, not a decision.** For an agent that keeps a copy, `INVALID_ARGUMENT` would end
   the gateway's tries at once and return the report, with the agent owed, always, with no memory and
   no change to the replay gate; only an agent that keeps no copy would lose it (`lost{no_custody}`).
@@ -1283,7 +1304,7 @@ sends INVALID_ARGUMENT on this call and no released agent keeps a copy to send a
   server does not refuse); in a lasting fault the agents with full tails replay about every 10
   minutes, a load estimated, not measured: for 5,000 agents about 8 agents a second, against the 21 to 31
   agents a second the replay path was measured to serve with 384-frame tails (`docs/user-manual/gateway.md`,
-  "What was measured"); and it changes the R4 clause "a single device's is still lost". The rule is decided in PR 3,
+  "What was measured"); and it changes the rule above that `INVALID_ARGUMENT` ends a single device's report as lost. The rule is decided in PR 3,
   with PR 4 built and measured; any rule should keep its state in the per-agent owed row, not in the
   upstream client process.
 
