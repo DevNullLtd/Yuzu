@@ -7,7 +7,9 @@
 
 #include "disk_actions_linux_parsers.hpp"
 
+#include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ll = yuzu::disk_actions::linuxleg;
@@ -77,6 +79,54 @@ std::vector<std::string> cols(const std::string& row) {
 
 bool has_token(const dp::Report& r, const std::string& t) {
     return r.reason.find(t) != std::string::npos;
+}
+
+/// A reader over fixture text: no file, directory or link is opened. A read with no entry is
+/// `missing`; a listing with no entry is `absent`.
+struct FakeReader {
+    std::map<std::string, ll::RawRead> files; ///< "<name>/<rel>"
+    std::map<std::string, ll::RawRead> links; ///< "<name>"
+    std::map<std::string, ll::Listing> slave_lists;
+
+    ll::RawRead attr(const std::string& name, std::string_view rel) const {
+        const auto it = files.find(name + "/" + std::string{rel});
+        return it == files.end() ? ll::RawRead{} : it->second;
+    }
+    ll::RawRead link(const std::string& name) const {
+        const auto it = links.find(name);
+        return it == links.end() ? ll::RawRead{} : it->second;
+    }
+    ll::Listing slaves(const std::string& name, std::size_t limit) const {
+        const auto it = slave_lists.find(name);
+        if (it == slave_lists.end())
+            return {};
+        ll::Listing out = it->second;
+        if (out.names.size() > limit)
+            out.names.resize(limit);
+        return out;
+    }
+
+    void put(const std::string& key, std::string text) {
+        files[key] = {ll::RawRead::Kind::ok, std::move(text)};
+    }
+    void put_kind(const std::string& key, ll::RawRead::Kind kind) { files[key] = {kind, {}}; }
+    void add_disk(const std::string& name, const char* devno, const char* sectors) {
+        put(name + "/dev", std::string{devno} + "\n");
+        put(name + "/size", std::string{sectors} + "\n");
+    }
+    void add_part(const std::string& name, const char* devno, const char* sectors, const char* number,
+                  const std::string& disk) {
+        add_disk(name, devno, sectors);
+        put(name + "/partition", std::string{number} + "\n");
+        links[name] = {ll::RawRead::Kind::ok, "../../devices/pci0000:00/block/" + disk + "/" + name};
+    }
+};
+
+std::vector<std::string> numbered(const char* prefix, std::size_t n) {
+    std::vector<std::string> out;
+    for (std::size_t i = 0; i < n; ++i)
+        out.push_back(prefix + std::to_string(i));
+    return out;
 }
 
 } // namespace
@@ -497,4 +547,143 @@ TEST_CASE("linux topology: an md array with an unresolved member keeps the row a
     REQUIRE(rep.data_rows.size() == 1);
     CHECK(rep.data_rows[0] == "topology|md|md0|-|sda1|level=raid1");
     CHECK(has_token(rep, "linux:topology:unresolved_member"));
+}
+
+TEST_CASE("linux assemble_device: a plain disk reads dev and size and nothing else",
+          "[disk_actions_linux]") {
+    FakeReader rd;
+    rd.add_disk("sda", "8:0", "20971520");
+    const auto d = ll::assemble_device(rd, "sda");
+    CHECK(d.name == "sda");
+    CHECK(d.dev.read == ll::Read::ok);
+    CHECK(d.size.read == ll::Read::ok);
+    CHECK(d.partition.read == ll::Read::absent);
+    CHECK(d.parent.read == ll::Read::absent);
+    CHECK(d.dm_name.read == ll::Read::absent);
+    CHECK(d.md_level.read == ll::Read::absent);
+    CHECK(d.slaves_read == ll::Read::absent);
+}
+
+TEST_CASE("linux assemble_device: a partition's parent is the disk its link target sits under",
+          "[disk_actions_linux]") {
+    FakeReader rd;
+    rd.add_part("sda1", "8:1", "2048", "1", "sda");
+    const auto d = ll::assemble_device(rd, "sda1");
+    CHECK(d.parent.read == ll::Read::ok);
+    CHECK(d.parent.text == "sda");
+}
+
+TEST_CASE("linux assemble_device: a failed read is unread and constrains each action",
+          "[disk_actions_linux]") {
+    for (const auto kind : {ll::RawRead::Kind::failed, ll::RawRead::Kind::over_cap}) {
+        FakeReader rd;
+        rd.add_disk("sda", "8:0", "20971520");
+        rd.add_part("sda1", "8:1", "2048", "1", "sda");
+        rd.put_kind("sda1/size", kind);
+        ll::Snapshot s;
+        s.mounts = yuzu::shared::mount_entries("22 1 8:1 / / rw - ext4 /dev/sda1 rw\n");
+        s.devs = {ll::assemble_device(rd, "sda"), ll::assemble_device(rd, "sda1")};
+        CHECK(s.devs[1].size.read == ll::Read::unread); // never absent
+        for (const auto& rep : {ll::build_volumes(s), ll::build_partitions(s), ll::build_topology(s)}) {
+            CAPTURE(rep.reason);
+            CHECK(rep.level == dp::Level::Constrained);
+            CHECK(rep.data_rows.empty()); // a device without a usable size has no row
+        }
+        CHECK(ll::build_partitions(s).reason == "linux:partitions:attr_unread");
+    }
+}
+
+TEST_CASE("linux assemble_device: a listed device whose dev vanished has no row and constrains",
+          "[disk_actions_linux]") {
+    FakeReader rd;
+    rd.add_disk("sda", "8:0", "20971520");
+    rd.files.erase("sda/dev"); // gone between the listing and the read
+    ll::Snapshot s;
+    s.devs = {ll::assemble_device(rd, "sda")};
+    CHECK(s.devs[0].dev.read == ll::Read::absent);
+    const auto rep = ll::build_topology(s);
+    CHECK(rep.level == dp::Level::Constrained);
+    CHECK(rep.reason == "linux:topology:attr_unread");
+}
+
+TEST_CASE("linux assemble_device: a failed or parentless link target leaves the disk unnamed",
+          "[disk_actions_linux]") {
+    struct Case {
+        const char* name;
+        ll::RawRead link;
+    };
+    for (const auto& c : {Case{"link read failed", {ll::RawRead::Kind::failed, {}}},
+                          Case{"link target has no parent", {ll::RawRead::Kind::ok, "sda1"}}}) {
+        CAPTURE(c.name);
+        FakeReader rd;
+        rd.add_part("sda1", "8:1", "2048", "1", "sda");
+        rd.links["sda1"] = c.link;
+        ll::Snapshot s;
+        s.devs = {ll::assemble_device(rd, "sda1")};
+        CHECK(s.devs[0].parent.read == ll::Read::unread);
+        const auto rep = ll::build_partitions(s);
+        REQUIRE(rep.data_rows.size() == 1);
+        CHECK(rep.data_rows[0] == "partition|-|sda1|1048576|-|-|sysfs");
+        CHECK(rep.level == dp::Level::Constrained);
+        CHECK(rep.reason == "linux:partitions:attr_unread,linux:partitions:unresolved_member");
+    }
+}
+
+TEST_CASE("linux assemble_device: dm and md attributes are read for those names alone",
+          "[disk_actions_linux]") {
+    FakeReader rd;
+    rd.add_disk("sda", "8:0", "2048");
+    rd.put("sda/dm/name", "never-read\n");
+    rd.put("sda/md/level", "never-read\n");
+    CHECK(ll::assemble_device(rd, "sda").dm_name.read == ll::Read::absent);
+    CHECK(ll::assemble_device(rd, "sda").md_level.read == ll::Read::absent);
+
+    rd.add_disk("dm-0", "253:0", "2048");
+    rd.put("dm-0/dm/name", "vg0-root\n");
+    rd.put("dm-0/dm/uuid", "LVM-x\n");
+    const auto dm0 = ll::assemble_device(rd, "dm-0");
+    CHECK(dm0.dm_name.text == "vg0-root\n");
+    CHECK(dm0.dm_uuid.text == "LVM-x\n");
+
+    rd.add_disk("md0", "9:0", "2048");
+    rd.put("md0/md/level", "raid1\n");
+    rd.put("md0/md/uuid", "u\n");
+    const auto md0 = ll::assemble_device(rd, "md0");
+    CHECK(md0.md_level.text == "raid1\n");
+    CHECK(md0.md_uuid.text == "u\n");
+
+    rd.add_disk("md1", "9:1", "2048");
+    rd.put_kind("md1/md/level", ll::RawRead::Kind::failed);
+    rd.put("md1/md/uuid", "u\n");
+    const auto md1 = ll::assemble_device(rd, "md1");
+    CHECK(md1.md_level.read == ll::Read::unread);
+    CHECK(md1.md_uuid.read == ll::Read::absent); // the uuid is read only after the level
+}
+
+TEST_CASE("linux assemble_device: slaves at 255, 256 and 257 entries", "[disk_actions_linux]") {
+    struct Case {
+        std::size_t n;
+        ll::Read read;
+        std::size_t kept;
+    };
+    for (const Case c : {Case{ll::kMaxSlaves - 1, ll::Read::ok, ll::kMaxSlaves - 1},
+                         Case{ll::kMaxSlaves, ll::Read::ok, ll::kMaxSlaves},
+                         Case{ll::kMaxSlaves + 1, ll::Read::unread, ll::kMaxSlaves}}) {
+        CAPTURE(c.n);
+        FakeReader rd;
+        rd.add_disk("dm-0", "253:0", "2048");
+        rd.slave_lists["dm-0"] = {ll::Read::ok, numbered("sd", c.n), false};
+        const auto d = ll::assemble_device(rd, "dm-0");
+        CHECK(d.slaves_read == c.read);
+        CHECK(d.slaves.size() == c.kept);
+    }
+}
+
+TEST_CASE("linux assemble_device: a failed slaves listing is unread", "[disk_actions_linux]") {
+    FakeReader rd;
+    rd.add_disk("dm-0", "253:0", "2048");
+    rd.slave_lists["dm-0"] = {ll::Read::ok, {"sda"}, true}; // the iteration failed part-way
+    CHECK(ll::assemble_device(rd, "dm-0").slaves_read == ll::Read::unread);
+    rd.slave_lists["dm-0"] = {ll::Read::unread, {}, false};
+    CHECK(ll::assemble_device(rd, "dm-0").slaves_read == ll::Read::unread);
 }

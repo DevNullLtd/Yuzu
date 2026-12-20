@@ -8,6 +8,15 @@
  * is unit-tested on every host. Nothing under a mount point is opened, stat'ed or statvfs'ed:
  * sizes come from sysfs only.
  *
+ * READER. The shell supplies a Reader (disk_actions_linux.cpp: SysfsReader) and assemble_device
+ * turns what it answers into a BlockDev, so which read fault means what is decided here and tested
+ * with a fake. A Reader answers:
+ *   RawRead attr(name, rel)             /sys/class/block/<name>/<rel>, at most the shell's byte cap
+ *   RawRead link(name)                  the target of /sys/class/block/<name>
+ *   Listing slaves(name, limit)         the entry names of <name>/slaves, at most `limit` of them
+ * A device name is a directory entry, never a path, and `rel` is one of the fixed attribute names
+ * below.
+ *
  * PARTIAL READS. A failed read is never an empty or a reduced success (the contract at
  * disk_actions_partitions.hpp). Each block-device attribute is `absent` (ENOENT: the attribute
  * does not exist for this device, such as `partition` on a whole disk) or `unread` (any other
@@ -51,7 +60,9 @@
 #include <network_fstype.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <initializer_list>
 #include <map>
 #include <optional>
@@ -86,6 +97,25 @@ struct BlockDev {
     Read slaves_read = Read::absent;
     std::vector<std::string> slaves;
 };
+
+/// The outcome of one raw read: `missing` is ENOENT, `failed` any other error, `over_cap` a value
+/// past the read's byte cap. Only `ok` carries text.
+struct RawRead {
+    enum class Kind { ok, missing, failed, over_cap };
+    Kind kind = Kind::missing;
+    std::string text;
+};
+
+/// A directory listing: `read` as for an attribute, `incomplete` when the iteration failed part-way.
+/// `names` holds at most the limit the caller asked for.
+struct Listing {
+    Read read = Read::absent;
+    std::vector<std::string> names;
+    bool incomplete = false;
+};
+
+/// Most entries read from a device's slaves/ directory; one past it is `unread`, never a partial list.
+inline constexpr std::size_t kMaxSlaves = 256;
 
 struct Snapshot {
     yuzu::shared::MountTable mounts;
@@ -266,6 +296,67 @@ inline void whole_disks(const BlockDev& d, const Index& ix, std::set<std::string
         out.insert(d.name);
     }
 }
+
+[[nodiscard]] inline Attr to_attr(const RawRead& r) {
+    switch (r.kind) {
+    case RawRead::Kind::ok:
+        return {Read::ok, r.text};
+    case RawRead::Kind::missing:
+        return {Read::absent, {}};
+    case RawRead::Kind::failed:
+    case RawRead::Kind::over_cap:
+        break;
+    }
+    return {Read::unread, {}};
+}
+
+/// The whole disk a partition sits under: the second-to-last component of its /sys/class/block link
+/// target (.../block/<disk>/<partition>). A failed read, or a target with no such component, is
+/// `unread`.
+[[nodiscard]] inline Attr parent_of(const RawRead& link) {
+    if (link.kind != RawRead::Kind::ok)
+        return {Read::unread, {}};
+    const std::string parent =
+        std::filesystem::path{link.text}.parent_path().filename().string();
+    return parent.empty() ? Attr{Read::unread, {}} : Attr{Read::ok, parent};
+}
+
+} // namespace impl
+
+/// One /sys/class/block entry read through `rd`. `dm/` and `md/` exist only on those device kinds,
+/// so they are read for those names alone; the md uuid only when the level was read. A slaves/
+/// listing that fails part-way or holds more than kMaxSlaves entries is `unread`.
+template <class Reader>
+[[nodiscard]] BlockDev assemble_device(Reader& rd, const std::string& name) {
+    BlockDev d;
+    d.name = name;
+    d.dev = impl::to_attr(rd.attr(name, "dev"));
+    d.size = impl::to_attr(rd.attr(name, "size"));
+    d.partition = impl::to_attr(rd.attr(name, "partition"));
+    if (d.partition.read == Read::ok)
+        d.parent = impl::parent_of(rd.link(name));
+    if (name.compare(0, 3, "dm-") == 0) {
+        d.dm_name = impl::to_attr(rd.attr(name, "dm/name"));
+        d.dm_uuid = impl::to_attr(rd.attr(name, "dm/uuid"));
+    }
+    if (name.compare(0, 2, "md") == 0) {
+        d.md_level = impl::to_attr(rd.attr(name, "md/level"));
+        if (d.md_level.read == Read::ok)
+            d.md_uuid = impl::to_attr(rd.attr(name, "md/uuid"));
+    }
+    Listing slaves = rd.slaves(name, kMaxSlaves + 1);
+    d.slaves_read = slaves.read;
+    if (slaves.read == Read::ok) {
+        if (slaves.incomplete || slaves.names.size() > kMaxSlaves)
+            d.slaves_read = Read::unread;
+        if (slaves.names.size() > kMaxSlaves)
+            slaves.names.resize(kMaxSlaves);
+        d.slaves = std::move(slaves.names);
+    }
+    return d;
+}
+
+namespace impl {
 
 /// Opens the report: the source tokens, then the per-device read faults. True when the action
 /// cannot answer at all (a source is unreadable).

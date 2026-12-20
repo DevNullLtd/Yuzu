@@ -52,76 +52,59 @@ namespace fs = std::filesystem;
 
 constexpr std::size_t kMountTableCap = 16u * 1024 * 1024;
 constexpr std::size_t kMaxBlockDevices = 4096;
-constexpr std::size_t kMaxSlaves = 256;
 constexpr std::size_t kAttrCap = 4096;
 const fs::path kSysBlock = "/sys/class/block";
 
-/// One sysfs attribute. Only ENOENT is `absent`; an over-cap read, a refusal and any other errno are
-/// `unread`.
-ll::Attr read_attr(const fs::path& path) {
-    const auto r = yuzu::shared::read_file_no_follow(path.string(), kAttrCap);
-    if (r.ok())
-        return {ll::Read::ok, r.data};
-    const bool missing = r.error == yuzu::shared::ReadError::io && r.err == ENOENT;
-    return {missing ? ll::Read::absent : ll::Read::unread, {}};
-}
+/// The reads the pure layer asks for (disk_actions_linux_parsers.hpp, READER): bounded
+/// no-follow file reads, directory listings and one link read. Nothing here decides what a fault
+/// means.
+struct SysfsReader {
+    /// /sys/class/block/<name>/<rel>. Only ENOENT is `missing`; an over-cap read, a refusal and any
+    /// other errno are not `ok`.
+    ll::RawRead attr(const std::string& name, std::string_view rel) const {
+        const auto r = yuzu::shared::read_file_no_follow((kSysBlock / name / rel).string(), kAttrCap);
+        if (r.ok())
+            return {ll::RawRead::Kind::ok, r.data};
+        if (r.error == yuzu::shared::ReadError::io && r.err == ENOENT)
+            return {ll::RawRead::Kind::missing, {}};
+        return {r.error == yuzu::shared::ReadError::oversized ? ll::RawRead::Kind::over_cap
+                                                              : ll::RawRead::Kind::failed,
+                {}};
+    }
 
-/// The entry names of a directory, up to `cap`. `absent` when the directory does not exist, `unread`
-/// for any other failure, a failure part-way through the listing or an over-cap directory.
-ll::Read list_names(const fs::path& dir, std::size_t cap, std::vector<std::string>& out,
-                    bool& incomplete) {
-    std::error_code ec;
-    fs::directory_iterator it{dir, ec};
-    if (ec)
-        return ec == std::errc::no_such_file_or_directory ? ll::Read::absent : ll::Read::unread;
-    for (; it != fs::directory_iterator{}; it.increment(ec)) {
-        if (ec || out.size() >= cap) {
-            incomplete = true;
-            break;
+    ll::RawRead link(const std::string& name) const {
+        std::error_code ec;
+        const fs::path target = fs::read_symlink(kSysBlock / name, ec);
+        if (ec)
+            return {ll::RawRead::Kind::failed, {}};
+        return {ll::RawRead::Kind::ok, target.string()};
+    }
+
+    /// The entry names of a directory, at most `limit`. `absent` when the directory does not exist,
+    /// `unread` for any other failure to open it; a failure part-way sets `incomplete`.
+    ll::Listing list(const fs::path& dir, std::size_t limit) const {
+        ll::Listing out;
+        std::error_code ec;
+        fs::directory_iterator it{dir, ec};
+        if (ec) {
+            out.read = ec == std::errc::no_such_file_or_directory ? ll::Read::absent
+                                                                  : ll::Read::unread;
+            return out;
         }
-        out.push_back(it->path().filename().string());
+        out.read = ll::Read::ok;
+        for (; it != fs::directory_iterator{} && out.names.size() < limit; it.increment(ec)) {
+            if (ec)
+                break;
+            out.names.push_back(it->path().filename().string());
+        }
+        out.incomplete = static_cast<bool>(ec);
+        return out;
     }
-    if (ec)
-        incomplete = true;
-    return ll::Read::ok;
-}
 
-/// The whole disk a partition sits under: the second-to-last component of its /sys/class/block link
-/// target (.../block/<disk>/<partition>).
-ll::Attr read_parent(const std::string& name) {
-    std::error_code ec;
-    const fs::path target = fs::read_symlink(kSysBlock / name, ec);
-    const std::string parent = target.parent_path().filename().string();
-    if (ec || parent.empty())
-        return {ll::Read::unread, {}};
-    return {ll::Read::ok, parent};
-}
-
-ll::BlockDev read_device(const std::string& name) {
-    const fs::path dir = kSysBlock / name;
-    ll::BlockDev d;
-    d.name = name;
-    d.dev = read_attr(dir / "dev");
-    d.size = read_attr(dir / "size");
-    d.partition = read_attr(dir / "partition");
-    if (d.partition.read == ll::Read::ok)
-        d.parent = read_parent(name);
-    // dm/ and md/ exist only on those device kinds; for any other device they are absent.
-    if (name.compare(0, 3, "dm-") == 0) {
-        d.dm_name = read_attr(dir / "dm" / "name");
-        d.dm_uuid = read_attr(dir / "dm" / "uuid");
+    ll::Listing slaves(const std::string& name, std::size_t limit) const {
+        return list(kSysBlock / name / "slaves", limit);
     }
-    if (name.compare(0, 2, "md") == 0) {
-        d.md_level = read_attr(dir / "md" / "level");
-        if (d.md_level.read == ll::Read::ok)
-            d.md_uuid = read_attr(dir / "md" / "uuid");
-    }
-    bool slaves_incomplete = false;
-    d.slaves_read = list_names(dir / "slaves", kMaxSlaves, d.slaves, slaves_incomplete);
-    if (slaves_incomplete)
-        d.slaves_read = ll::Read::unread;
-    return d;
-}
+};
 
 ll::Snapshot read_snapshot() {
     ll::Snapshot s;
@@ -131,13 +114,18 @@ ll::Snapshot read_snapshot() {
     else
         s.mountinfo_unread = true;
 
-    std::vector<std::string> names;
-    if (list_names(kSysBlock, kMaxBlockDevices, names, s.enumeration_incomplete) != ll::Read::ok) {
+    const SysfsReader rd;
+    ll::Listing blocks = rd.list(kSysBlock, kMaxBlockDevices + 1);
+    if (blocks.read != ll::Read::ok) {
         s.sysfs_unread = true;
         return s;
     }
-    for (const std::string& name : names)
-        s.devs.push_back(read_device(name));
+    if (blocks.incomplete || blocks.names.size() > kMaxBlockDevices)
+        s.enumeration_incomplete = true;
+    if (blocks.names.size() > kMaxBlockDevices)
+        blocks.names.resize(kMaxBlockDevices);
+    for (const std::string& name : blocks.names)
+        s.devs.push_back(ll::assemble_device(rd, name));
     return s;
 }
 
