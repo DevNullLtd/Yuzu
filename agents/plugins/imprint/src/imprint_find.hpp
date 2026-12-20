@@ -499,6 +499,33 @@ private:
     std::shared_ptr<LookupQueue> queue_;
 };
 
+/**
+ * A ticket held by the one that posted it until it hands the ticket on to its wait. A holder that leaves first (anything
+ * thrown between the post and the wait) takes the ticket away with it, so its place is not held against every later
+ * lookup: only a wait ends a ticket's slot.
+ */
+class PostedTicket {
+public:
+    PostedTicket(LookupQueue& queue, std::uint64_t ticket) noexcept : queue_{queue}, ticket_{ticket} {}
+    ~PostedTicket() {
+        if (held_)
+            (void)queue_.wait(ticket_, std::chrono::steady_clock::now()); // a deadline that has passed: no wait
+    }
+    PostedTicket(const PostedTicket&) = delete;
+    PostedTicket& operator=(const PostedTicket&) = delete;
+
+    /// The ticket, from here on the waiter's to take away.
+    [[nodiscard]] std::uint64_t hand_on() noexcept {
+        held_ = false;
+        return ticket_;
+    }
+
+private:
+    LookupQueue& queue_;
+    std::uint64_t ticket_;
+    bool held_{true};
+};
+
 /// One lookup's whole budget, from its first call to its last. The wait for the worker ends one store call
 /// before it, so the read that follows starts inside the budget and ends within it.
 inline constexpr std::chrono::milliseconds kFindBudget{60'000};

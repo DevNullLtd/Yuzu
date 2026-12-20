@@ -475,14 +475,17 @@ private:
         imprint::LookupOps ops;
         ops.now = [] { return std::chrono::steady_clock::now(); };
         ops.read = [&](const imprint::AnswerRead& read) { return db->answer_snapshot(request->digests, read); };
-        ops.post = [&](std::vector<int64_t> sizes, std::vector<imprint::RehashRow> rows) {
+        ops.post = [&](std::vector<int64_t> sizes, std::vector<imprint::RehashRow> rows) -> std::optional<std::uint64_t> {
             const auto ticket = lookups->post(std::move(sizes), std::move(rows));
-            if (ticket) {
+            if (!ticket)
+                return std::nullopt;
+            imprint::PostedTicket held{*lookups, *ticket}; // anything thrown before the wait takes the ticket away
+            {
                 std::lock_guard lock(mu_);
                 if (worker_)
                     worker_->wake();
             }
-            return ticket;
+            return held.hand_on();
         };
         ops.wait = [&](std::uint64_t ticket, std::chrono::steady_clock::time_point deadline) {
             return lookups->wait(ticket, deadline);

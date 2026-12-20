@@ -1005,6 +1005,26 @@ TEST_CASE("imprint lookup queue: replacing its owner closes the queue it held, a
     CHECK(LookupQueueOwner::open()->queue()->post({4}, {}).has_value());
 }
 
+TEST_CASE("imprint lookup queue: a posted ticket whose poster leaves frees its place, and one handed on stays",
+          "[imprint][find][queue]") {
+    LookupQueue q;
+    for (std::size_t i = 0; i < 2 * kMaxLookupTickets; ++i) {
+        const auto id = q.post({1}, {});
+        REQUIRE(id.has_value()); // a place a poster left behind would refuse the fifth
+        const PostedTicket held{q, *id};
+    }
+    CHECK_FALSE(q.next().has_value());
+    const auto id = q.post({2}, {});
+    REQUIRE(id.has_value());
+    std::uint64_t handed = 0;
+    {
+        PostedTicket held{q, *id};
+        handed = held.hand_on();
+    }
+    CHECK(handed == *id);
+    CHECK(q.next().has_value()); // the waiter's now: leaving the guard took nothing away
+}
+
 TEST_CASE("imprint lookup queue: the worker takes tickets in order and a tick releases only what preceded it",
           "[imprint][find][queue]") {
     LookupQueue q;
