@@ -33,19 +33,19 @@
       ],
       "legs": {
         "linux": {
-          "fallback": "CONSTRAINED/PARTIAL when a name filter cannot be checked against a process: processes:filter_unevaluated",
+          "fallback": "CONSTRAINED/PARTIAL when a name filter cannot be checked against a process: processes:filter_unevaluated; when the OS gave no listing: processes:not_listed:<cause>",
           "mechanism": "/proc enumeration",
           "rung": "1",
           "support": "supported"
         },
         "macos": {
-          "fallback": "CONSTRAINED/PARTIAL when a name filter cannot be checked against a process: processes:filter_unevaluated",
+          "fallback": "CONSTRAINED/PARTIAL when a name filter cannot be checked against a process: processes:filter_unevaluated; when the OS gave no listing: processes:not_listed:<cause>",
           "mechanism": "sysctl(KERN_PROC_ALL)",
           "rung": "1",
           "support": "supported"
         },
         "windows": {
-          "fallback": "",
+          "fallback": "CONSTRAINED/PARTIAL when the OS gave no listing: processes:not_listed:<cause>",
           "mechanism": "CreateToolhelp32Snapshot",
           "rung": "1",
           "support": "supported"
@@ -57,19 +57,19 @@
       "definition_ids": [],
       "legs": {
         "linux": {
-          "fallback": "CONSTRAINED/PARTIAL when another user's /proc/<pid>/exe is unreadable (no CAP_SYS_PTRACE): processes:exe_unreadable; when a filter cannot be checked against a process: processes:filter_unevaluated",
+          "fallback": "CONSTRAINED/PARTIAL when another user's /proc/<pid>/exe is unreadable (no CAP_SYS_PTRACE): processes:exe_unreadable; when a filter cannot be checked against a process: processes:filter_unevaluated; when the OS gave no listing: processes:not_listed:<cause>",
           "mechanism": "/proc enumeration + readlink(/proc/<pid>/exe) + SHA-256",
           "rung": "1",
           "support": "supported"
         },
         "macos": {
-          "fallback": "CONSTRAINED/PARTIAL when a filter cannot be checked against a process: processes:filter_unevaluated",
+          "fallback": "CONSTRAINED/PARTIAL when a filter cannot be checked against a process: processes:filter_unevaluated; when the OS gave no listing: processes:not_listed:<cause>",
           "mechanism": "sysctl(KERN_PROC_ALL) + proc_pidpath + SHA-256",
           "rung": "1",
           "support": "supported"
         },
         "windows": {
-          "fallback": "CONSTRAINED/PARTIAL when a filter cannot be checked against a process: processes:filter_unevaluated",
+          "fallback": "CONSTRAINED/PARTIAL when a filter cannot be checked against a process: processes:filter_unevaluated; when the OS gave no listing: processes:not_listed:<cause>",
           "mechanism": "CreateToolhelp32Snapshot + QueryFullProcessImageNameW + SHA-256",
           "rung": "1",
           "support": "supported"
@@ -81,19 +81,19 @@
       "definition_ids": [],
       "legs": {
         "linux": {
-          "fallback": "CONSTRAINED/PARTIAL when another user's /proc/<pid>/exe is unreadable (no CAP_SYS_PTRACE): processes:exe_unreadable; when a filter cannot be checked against a process: processes:filter_unevaluated",
+          "fallback": "CONSTRAINED/PARTIAL when another user's /proc/<pid>/exe is unreadable (no CAP_SYS_PTRACE): processes:exe_unreadable; when a filter cannot be checked against a process: processes:filter_unevaluated; when the OS gave no listing: processes:not_listed:<cause>",
           "mechanism": "/proc enumeration + readlink(/proc/<pid>/exe) + SHA-256",
           "rung": "1",
           "support": "supported"
         },
         "macos": {
-          "fallback": "CONSTRAINED/PARTIAL when a filter cannot be checked against a process: processes:filter_unevaluated",
+          "fallback": "CONSTRAINED/PARTIAL when a filter cannot be checked against a process: processes:filter_unevaluated; when the OS gave no listing: processes:not_listed:<cause>",
           "mechanism": "sysctl(KERN_PROC_ALL) + proc_pidpath + SHA-256",
           "rung": "1",
           "support": "supported"
         },
         "windows": {
-          "fallback": "CONSTRAINED/PARTIAL when a filter cannot be checked against a process: processes:filter_unevaluated",
+          "fallback": "CONSTRAINED/PARTIAL when a filter cannot be checked against a process: processes:filter_unevaluated; when the OS gave no listing: processes:not_listed:<cause>",
           "mechanism": "CreateToolhelp32Snapshot + QueryFullProcessImageNameW + SHA-256",
           "rung": "1",
           "support": "supported"
@@ -107,19 +107,19 @@
       ],
       "legs": {
         "linux": {
-          "fallback": "when the name filter cannot be checked against a process: CONSTRAINED/PARTIAL beside a match, error|filter_unevaluated|name with none: processes:filter_unevaluated",
+          "fallback": "when the name filter cannot be checked against a process: CONSTRAINED/PARTIAL beside a match, error|filter_unevaluated|name with none: processes:filter_unevaluated; when the OS gave no listing: CONSTRAINED/PARTIAL with error|not_listed|<cause>: processes:not_listed:<cause>",
           "mechanism": "/proc enumeration",
           "rung": "1",
           "support": "supported"
         },
         "macos": {
-          "fallback": "when the name filter cannot be checked against a process: CONSTRAINED/PARTIAL beside a match, error|filter_unevaluated|name with none: processes:filter_unevaluated",
+          "fallback": "when the name filter cannot be checked against a process: CONSTRAINED/PARTIAL beside a match, error|filter_unevaluated|name with none: processes:filter_unevaluated; when the OS gave no listing: CONSTRAINED/PARTIAL with error|not_listed|<cause>: processes:not_listed:<cause>",
           "mechanism": "sysctl(KERN_PROC_ALL)",
           "rung": "1",
           "support": "supported"
         },
         "windows": {
-          "fallback": "",
+          "fallback": "when the OS gave no listing: CONSTRAINED/PARTIAL with error|not_listed|<cause>: processes:not_listed:<cause>",
           "mechanism": "CreateToolhelp32Snapshot",
           "rung": "1",
           "support": "supported"
