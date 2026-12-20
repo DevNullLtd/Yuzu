@@ -2331,8 +2331,10 @@ and levels the agent sends.
   layer it cannot list; Windows reports `windows:planned` for topology, meaning not read; Fibre
   Channel adapters and iSCSI sessions are planned everywhere. A Mac reports chassis, baseboard and
   machine-id as unsupported (`macos:public_smbios_api:absent`, `macos:os_machine_id:absent`),
-  and its one DIMM row is the memory total, constrained `macos:per_dimm_api:absent`; its swap
-  row is what macOS has allocated at collection time, so the total moves. The stored sections are served by
+  and its one DIMM row is the memory total, constrained `macos:per_dimm_api:absent`; its one
+  swap row names the swap device and carries no sizes, because macOS grows swap on demand and the
+  total moves: `total_mb` reads null. A Linux `/proc/swaps` read that is refused is
+  `permission_denied` with `linux:swap:denied`. The stored sections are served by
   `GET /api/v1/hardware/{id}` and the MCP `get_hardware_ci` tool, and the Overview lens of the
   device's Hardware page renders them.
   `blob_version` says which format an agent last sent. A device whose agent is still on
