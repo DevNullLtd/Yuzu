@@ -232,4 +232,27 @@ build_topology_report(const std::vector<ApfsContainer>& containers,
     return rep;
 }
 
+/// The `partitions` answer over a reader: `read_disks()` is a std::expected<std::vector<PhysicalDisk>,
+/// std::string> whose error is the whole provenance token. The shell passes the real `diskutil`
+/// read; a test passes a fixture.
+template <class ReadDisks>
+[[nodiscard]] partitions::Report partitions_report(ReadDisks&& read_disks) {
+    const auto disks = read_disks();
+    return disks ? build_partitions_report(*disks, {}) : build_partitions_report({}, disks.error());
+}
+
+/// The `topology` answer over two readers. The containers are read first; a failed read ends the
+/// answer there, so the disks reader is not called (`diskutil` runs once, not twice, on a fault).
+template <class ReadContainers, class ReadDisks>
+[[nodiscard]] partitions::Report topology_report(ReadContainers&& read_containers,
+                                                 ReadDisks&& read_disks) {
+    const auto containers = read_containers();
+    if (!containers)
+        return build_topology_report({}, {}, containers.error());
+    const auto disks = read_disks();
+    if (!disks)
+        return build_topology_report({}, {}, disks.error());
+    return build_topology_report(*containers, *disks, {});
+}
+
 } // namespace yuzu::disk_actions::macos

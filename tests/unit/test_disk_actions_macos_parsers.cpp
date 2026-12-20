@@ -106,6 +106,88 @@ TEST_CASE("macos partitions: a failed source carries its token and no rows",
     CHECK(r.data_rows.empty());
 }
 
+TEST_CASE("macos partitions_report: a failed disks read is the exact constrained answer",
+          "[disk_actions][macos_parsers]") {
+    const auto r = macos::partitions_report(
+        []() -> std::expected<std::vector<PhysicalDisk>, std::string> {
+            return std::unexpected("macos:diskutil_list:exit_1");
+        });
+    CHECK(r.level == partitions::Level::Constrained);
+    CHECK(r.status_row == "status|partitions|constrained|macos:diskutil_list:exit_1");
+    CHECK(r.data_rows.empty());
+}
+
+TEST_CASE("macos partitions_report: a read disk list gives the rows of the builder",
+          "[disk_actions][macos_parsers]") {
+    int reads = 0;
+    const auto r = macos::partitions_report(
+        [&]() -> std::expected<std::vector<PhysicalDisk>, std::string> {
+            ++reads;
+            return boot_disk();
+        });
+    CHECK(reads == 1);
+    CHECK(r.status_row == kStatusPartitionsOk);
+    CHECK(r.data_rows == build_partitions_report(boot_disk(), "").data_rows);
+}
+
+TEST_CASE("macos topology_report: a failed containers read does not read the disks",
+          "[disk_actions][macos_parsers]") {
+    int container_reads = 0;
+    int disk_reads = 0;
+    const auto r = macos::topology_report(
+        [&]() -> std::expected<std::vector<ApfsContainer>, std::string> {
+            ++container_reads;
+            return std::unexpected("macos:diskutil_apfs_list:deadline_exceeded");
+        },
+        [&]() -> std::expected<std::vector<PhysicalDisk>, std::string> {
+            ++disk_reads;
+            return boot_disk();
+        });
+    CHECK(container_reads == 1);
+    CHECK(disk_reads == 0);
+    CHECK(r.status_row == "status|topology|constrained|macos:diskutil_apfs_list:deadline_exceeded");
+    CHECK(r.data_rows.empty());
+}
+
+TEST_CASE("macos topology_report: a failed disks read after the containers is its own token",
+          "[disk_actions][macos_parsers]") {
+    int disk_reads = 0;
+    const auto r = macos::topology_report(
+        []() -> std::expected<std::vector<ApfsContainer>, std::string> {
+            return boot_containers();
+        },
+        [&]() -> std::expected<std::vector<PhysicalDisk>, std::string> {
+            ++disk_reads;
+            return std::unexpected("macos:diskutil_list:exit_1");
+        });
+    CHECK(disk_reads == 1);
+    CHECK(r.status_row == "status|topology|constrained|macos:diskutil_list:exit_1");
+    CHECK(r.data_rows.empty());
+}
+
+TEST_CASE("macos topology_report: containers then disks give the rows of the boot layout",
+          "[disk_actions][macos_parsers]") {
+    std::vector<int> order;
+    const auto r = macos::topology_report(
+        [&]() -> std::expected<std::vector<ApfsContainer>, std::string> {
+            order.push_back(0);
+            return boot_containers();
+        },
+        [&]() -> std::expected<std::vector<PhysicalDisk>, std::string> {
+            order.push_back(1);
+            return boot_disk();
+        });
+    CHECK(order == std::vector<int>{0, 1});
+    CHECK(r.status_row == kStatusTopologyOk);
+    REQUIRE(r.data_rows.size() == 3);
+    CHECK(r.data_rows[0] == "topology|apfs_container|disk1|00000000-0000-4000-8000-000000000001|"
+                            "disk0s1|diskutil");
+    CHECK(r.data_rows[1] == "topology|apfs_container|disk2|00000000-0000-4000-8000-000000000002|"
+                            "disk0s3|diskutil");
+    CHECK(r.data_rows[2] == "topology|apfs_container|disk3|00000000-0000-4000-8000-000000000003|"
+                            "disk0s2|diskutil");
+}
+
 TEST_CASE("macos partitions: a pipe in the type is escaped once", "[disk_actions][macos_parsers]") {
     const auto r = build_partitions_report({{"disk0", {part("disk0s1", "a|b\\c")}}}, "");
     REQUIRE(r.data_rows.size() == 1);
