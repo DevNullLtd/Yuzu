@@ -1772,6 +1772,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
             verifier = app / "yuzu-agent"
             verifier.write_text('#!/bin/sh\nset -eu\n[ "$1" = --verify-plugin-signature ]\n[ "$3" = --plugin-trust-bundle ]\ncmp "$2" "$2.sig"\n')
             verifier.chmod(0o755)
+            self._add_session_helper(app)
             (app.parent / "Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": "1.0"}))
             plugins = root / "bundle/plugins"
             plugins.mkdir()
@@ -2029,6 +2030,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
             executable = app / "yuzu-agent"
             executable.write_text("#!/bin/sh\nexit 42\n")
             executable.chmod(0o755)
+            self._add_session_helper(app)
             with (app.parent / "Info.plist").open("wb") as output:
                 plistlib.dump({"CFBundleShortVersionString": "1.0"}, output)
             plugins = root / "bundle/plugins"
@@ -2084,6 +2086,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
             executable = app / "yuzu-agent"
             executable.write_text("#!/bin/sh\nexit 0\n")
             executable.chmod(0o755)
+            self._add_session_helper(app)
             with (app.parent / "Info.plist").open("wb") as output:
                 plistlib.dump({"CFBundleShortVersionString": "1.0"}, output)
             plugins = root / "bundle/plugins"
@@ -2115,11 +2118,18 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
             self.assertEqual((app.parent / "Info.plist").read_bytes(), b"mutated source plist")
             self.assertEqual(captured.read_bytes(), b"original staged bytes")
 
+    @staticmethod
+    def _add_session_helper(macos: Path) -> None:
+        """The bundle the package builder reads carries the per-user helper beside the daemon."""
+        (macos / "yuzu-session-helper").write_text("#!/bin/sh\nexit 0\n")
+        (macos / "yuzu-session-helper").chmod(0o755)
+
     def _bundle_fixture(self, root: Path, productbuild: str) -> tuple[Path, dict[str, str]]:
         app = root / "bundle/YuzuAgent.app/Contents/MacOS"
         app.mkdir(parents=True)
         (app / "yuzu-agent").write_text("#!/bin/sh\nexit 0\n")
         (app / "yuzu-agent").chmod(0o755)
+        self._add_session_helper(app)
         with (app.parent / "Info.plist").open("wb") as output:
             plistlib.dump({"CFBundleShortVersionString": "1.0"}, output)
         (root / "bundle/plugins").mkdir()
@@ -2150,26 +2160,64 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
             self.assertTrue((output / "YuzuAgent-1.0-macos-arm64.pkg").is_file())
 
     @macos_userland
-    def test_bundle_lane_payload_carries_no_session_helper_and_no_launch_agent(self) -> None:
-        # ADR-3003, macOS Update: only the loose lane delivers the helper and its LaunchAgent. The bundle
-        # lane's package holds neither, so a bundle install answers the interaction actions not_reachable.
-        with tempfile.TemporaryDirectory(prefix="yuzu_test_macos_bundle_nohelper_") as temporary:
+    def test_bundle_lane_payload_carries_the_session_helper_launch_agent(self) -> None:
+        # ADR-3003, macOS Update: the bundle lane delivers the helper inside the app and its LaunchAgent
+        # beside the daemon's definition, and the plist names the bundle's helper, not the loose path.
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_macos_bundle_helper_pkg_") as temporary:
             root = Path(temporary)
             output, env = self._bundle_fixture(root, "#!/bin/sh\nfor last; do :; done\n: > \"$last\"\n")
             pkgbuild = root / "tools/pkgbuild"
             pkgbuild.write_text('#!/bin/sh\nset -eu\nroot=; last=\nwhile [ "$#" -gt 0 ]; do case "$1" in '
                                 '--root) root="$2"; shift 2 ;; *) last="$1"; shift ;; esac; done\n'
-                                '(cd "$root" && find . -print) > "$CAPTURED_PAYLOAD"\n: > "$last"\n')
+                                '(cd "$root" && find . -print) > "$CAPTURED_PAYLOAD"\n'
+                                'cp "$root/Library/LaunchAgents/.com.yuzu.session-helper.incoming.plist" "$CAPTURED_PLIST"\n'
+                                ': > "$last"\n')
             result = subprocess.run([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(root / "bundle"),
                                      "--version", "1.0", "--output", str(output)],
                                     capture_output=True, text=True,
-                                    env={**env, "CAPTURED_PAYLOAD": str(root / "payload.txt")})
+                                    env={**env, "CAPTURED_PAYLOAD": str(root / "payload.txt"),
+                                         "CAPTURED_PLIST": str(root / "helper.plist")})
             self.assertEqual(result.returncode, 0, result.stderr)
             payload = (root / "payload.txt").read_text()
-            # The capture saw the bundle lane's payload, and it names neither the helper nor its plist.
             self.assertIn("./usr/local/lib/yuzu/.plugins.incoming/echo.dylib", payload)
-            self.assertNotIn("session-helper", payload)
-            self.assertNotIn("LaunchAgents", payload)
+            self.assertIn("./Library/LaunchAgents/.com.yuzu.session-helper.incoming.plist", payload)
+            # The helper itself travels inside the sealed archive, not as a loose payload entry.
+            self.assertNotIn("./usr/local/bin", payload)
+            definition = plistlib.loads((root / "helper.plist").read_bytes())
+            self.assertEqual(definition["Label"], "com.yuzu.session-helper")
+            self.assertEqual(definition["ProgramArguments"], [
+                "/Library/Application Support/YuzuAgent/YuzuAgent.app/Contents/MacOS/yuzu-session-helper"])
+
+    @macos_userland
+    def test_bundle_lane_refuses_a_bundle_without_the_session_helper(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_macos_bundle_nohelper_") as temporary:
+            root = Path(temporary)
+            output, env = self._bundle_fixture(root, "#!/bin/sh\nfor last; do :; done\n: > \"$last\"\n")
+            (root / "bundle/YuzuAgent.app/Contents/MacOS/yuzu-session-helper").unlink()
+            result = subprocess.run([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(root / "bundle"),
+                                     "--version", "1.0", "--output", str(output)],
+                                    capture_output=True, text=True, env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("no executable yuzu-session-helper", result.stderr)
+
+    @macos_userland
+    def test_bundle_lane_verifies_the_helper_under_its_signing_identifier(self) -> None:
+        # codesign is asked to check the helper against its own identifier; a bundle whose helper carries
+        # another identifier fails the package build.
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_macos_bundle_helper_id_") as temporary:
+            root = Path(temporary)
+            output, env = self._bundle_fixture(root, "#!/bin/sh\nfor last; do :; done\n: > \"$last\"\n")
+            (root / "tools/codesign").write_text(
+                '#!/bin/sh\ncase "$*" in *-R=*) echo "$*" >> "$CODESIGN_LOG"; '
+                'case "$*" in *\'identifier "com.yuzu.session-helper"\'*) exit "${HELPER_VERDICT:-0}" ;; esac; exit 9 ;; esac\nexit 0\n')
+            for verdict, accepted in (("0", True), ("3", False)):
+                log = root / f"codesign-{verdict}.log"
+                result = subprocess.run([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(root / "bundle"),
+                                         "--version", "1.0", "--output", str(root / f"dist{verdict}")],
+                                        capture_output=True, text=True,
+                                        env={**env, "CODESIGN_LOG": str(log), "HELPER_VERDICT": verdict})
+                self.assertEqual(result.returncode == 0, accepted, result.stderr)
+                self.assertIn("yuzu-session-helper", log.read_text())
 
     @macos_userland
     def test_builder_fails_when_no_package_was_written(self) -> None:
@@ -2407,6 +2455,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
             executable.parent.mkdir(parents=True)
             executable.write_text("#!/bin/sh\nexit 42\n")
             executable.chmod(0o755)
+            self._add_session_helper(executable.parent)
             with (app / "Contents/Info.plist").open("wb") as output:
                 plistlib.dump({"CFBundleShortVersionString": "1.0"}, output)
             plugins = root / "bundle/plugins"

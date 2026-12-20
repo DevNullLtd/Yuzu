@@ -129,9 +129,12 @@ if [[ -n "$BUNDLE_DIR" ]]; then
         install -m 755 "$plugin" "$STAGED_PLUGINS/$(basename "$plugin")"
         [[ ! -f "$plugin.sig" ]] || install -m 644 "$plugin.sig" "$STAGED_PLUGINS/$(basename "$plugin").sig"
     done
-    # Validate only this private archive snapshot. Source bundle paths are
-    # intentionally never read again, closing validation-to-publication races.
+    # The per-user session helper ships inside the bundle. Validate only this private archive snapshot.
+    # Source bundle paths are intentionally never read again, closing validation-to-publication races.
+    STAGED_HELPER="$STAGED_APP/Contents/MacOS/yuzu-session-helper"
+    [[ -x "$STAGED_HELPER" ]] || { echo "ERROR: staged bundle has no executable yuzu-session-helper" >&2; exit 1; }
     codesign --verify --deep --strict --verbose=2 "$STAGED_APP"
+    codesign --verify --strict -R='identifier "com.yuzu.session-helper"' "$STAGED_HELPER"
     [[ ! -f "$STAGED_POLICY" ]] || POLICY_ARGS=(--plugin-signing-policy "$STAGED_POLICY")
     CMS_ENFORCEMENT=0
     if [[ -f "$STAGED_POLICY" ]] || compgen -G "$STAGED_PLUGINS/*.dylib.sig" >/dev/null; then
@@ -146,6 +149,12 @@ if [[ -n "$BUNDLE_DIR" ]]; then
                 echo "ERROR: all external plugins must have CMS sidecars when signing policy is present" >&2; exit 1; }
         done
     fi
+    # The LaunchAgent that starts the helper names the bundle's copy, in the place the loose lane stages it.
+    install -d "${STAGING}/Library/LaunchAgents"
+    install -m 644 "$SCRIPT_DIR/com.yuzu.session-helper.plist" \
+        "${STAGING}/Library/LaunchAgents/.com.yuzu.session-helper.incoming.plist"
+    /usr/libexec/PlistBuddy -c 'Set :ProgramArguments:0 /Library/Application Support/YuzuAgent/YuzuAgent.app/Contents/MacOS/yuzu-session-helper' \
+        "${STAGING}/Library/LaunchAgents/.com.yuzu.session-helper.incoming.plist"
     python3 "$SCRIPT_DIR/generate-launchd-plist.py" --source "$SCRIPT_DIR/com.yuzu.agent.plist" \
         --output "${STAGING}/Library/LaunchDaemons/.com.yuzu.agent.incoming.plist" \
         --bundle-executable "/Library/Application Support/YuzuAgent/YuzuAgent.app/Contents/MacOS/yuzu-agent" \
