@@ -248,6 +248,29 @@ TEST_CASE("a spent budget releases the slot, starts nothing and answers TimedOut
     CHECK(calls->load() == 0);
 }
 
+TEST_CASE("a negative deadline reads as spent and a huge one is clamped before it becomes a time point",
+          "[bounded_os_call][agent]") {
+    static SingleFlightSlot slot;
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    for (const auto wait : {SlotWait::none, SlotWait::within_deadline}) {
+        const auto spent = bounded_single_flight(slot, -5s, wait, [calls] { return ++*calls; });
+        CHECK(spent.status == BoundedStatus::TimedOut);
+        CHECK_FALSE(spent.value.has_value());
+        CHECK(slot.try_acquire().result == SingleFlightSlot::Acquire::acquired);
+        slot.release();
+    }
+    CHECK(calls->load() == 0);
+
+    // milliseconds::max() added to now() would overflow the clock's rep; clamped, the call runs.
+    for (const auto wait : {SlotWait::none, SlotWait::within_deadline}) {
+        const auto r =
+            bounded_single_flight(slot, std::chrono::milliseconds::max(), wait, [] { return 7; });
+        CHECK(r.status == BoundedStatus::Completed);
+        REQUIRE(r.value.has_value());
+        CHECK(*r.value == 7);
+    }
+}
+
 TEST_CASE("a call that throws answers TimedOut with threw set; a call that stalls answers it clear",
           "[bounded_os_call][agent]") {
     static SingleFlightSlot slot;

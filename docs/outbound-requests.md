@@ -24,7 +24,7 @@ and the rules the queue keeps.
 | `expired` | finished unsent: it was not sent before its expiry |
 
 A new request is `pending`, and the store's `expire_due` turns a `pending` or `retry_wait` request whose
-expiry has passed into `expired` with the reason `expired_unsent`; the sender's tick calls it. A request that is `sending` never expires: its attempt
+expiry has passed into `expired` with the reason `expired_unsent` (a request whose outcome audit row is still owed keeps the stored reason of that outcome); the sender's tick calls it. A request that is `sending` never expires: its attempt
 finishes first. The sender ([outbound sender](outbound-sender.md)) makes the other moves: it claims a
 request (`sending`), settles it, releases an unsent claim and reclaims an expired one. The full table of allowed moves is in
 `outbound_request.hpp` and is checked by a test over every pair of states.
