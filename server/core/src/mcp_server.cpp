@@ -18454,13 +18454,16 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 const std::string& exec_id = parsed->execution_id;
+                // One key, `cid=`, on every row this call writes, so the domain row and the
+                // generic row of one call read as a pair.
+                const std::string cid = yuzu::server::detail::make_correlation_id();
                 const auto degraded = [&] {
                     // The generic row records a read that could not be served, best effort: the
                     // answer is the same whether or not the row lands, and it is the same for a
                     // run that exists, one the caller cannot see and one that does not exist.
-                    (void)mcp_audit("failure", exec_id);
+                    (void)mcp_audit("failure", "cid=" + cid);
                     res.set_content(a4_error(kInternalError, "execution tracker degraded", {},
-                                             /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                             /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs, cid),
                                     "application/json");
                 };
 
@@ -18498,7 +18501,6 @@ McpServer::HandlerFn McpServer::build_handler(
                     // Both rows are written, the domain row and the generic one; an
                     // unrestricted caller's not-found leaves neither, because it discloses
                     // nothing a scoped read withholds.
-                    const std::string cid = yuzu::server::detail::make_correlation_id();
                     bool audit_ok = true;
                     if (gate.scope) {
                         const bool domain_ok = yuzu::server::detail::try_persist_audit(
@@ -18518,8 +18520,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 // one lost withholds the data (the error carries no audit_persisted field).
                 const bool domain_audit_ok = yuzu::server::detail::try_persist_audit(
                     audit_fn, req, "execution.targets.fetch", "success", "Execution", exec_id,
-                    "surface=mcp rows=" + std::to_string(page->rows.size()));
-                const bool tool_audit_ok = mcp_audit("success", exec_id);
+                    "surface=mcp rows=" + std::to_string(page->rows.size()) + " cid=" + cid);
+                const bool tool_audit_ok = mcp_audit("success", "cid=" + cid);
                 if (!domain_audit_ok || !tool_audit_ok) {
                     res.set_content(
                         a4_error(kInternalError,

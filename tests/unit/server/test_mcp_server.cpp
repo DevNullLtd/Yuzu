@@ -22799,7 +22799,11 @@ TEST_CASE("MCP get_execution_targets: an unrestricted caller sees never-reached 
             std::vector<std::string>{"execution.targets.fetch|success",
                                      "mcp.get_execution_targets|success"});
     CHECK(rig.ts.audit_target_ids.front() == id);
-    CHECK(rig.ts.audit_details.front() == "surface=mcp rows=3");
+    // One correlation key on both rows of the call, the same value.
+    REQUIRE(rig.ts.audit_details.size() == 2);
+    const std::string& domain_detail = rig.ts.audit_details.front();
+    REQUIRE(domain_detail.starts_with("surface=mcp rows=3 cid="));
+    CHECK(rig.ts.audit_details.back() == domain_detail.substr(domain_detail.find("cid=")));
 }
 
 TEST_CASE("MCP get_execution_targets: a lost audit row serves no rows",
@@ -23093,6 +23097,8 @@ TEST_CASE("MCP get_execution_targets: a degraded read is a retryable error, alik
     REQUIRE_FALSE(rig.ts.audit_log.empty());
     for (const auto& row : rig.ts.audit_log)
         CHECK(row == "mcp.get_execution_targets|failure");
+    for (const auto& detail : rig.ts.audit_details)
+        CHECK(detail.starts_with("cid="));
 }
 
 TEST_CASE("MCP get_execution_targets: an unresolved identity under a confined scope fails closed",
