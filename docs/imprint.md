@@ -575,11 +575,13 @@ of any digests, and a scheduled `imprint.find` is refused, since its digests wou
 ### 7.2 Reading the index's state
 
 `imprint.status` reports the index from the store, in place. It needs `FileRetrieval:Read`, no approval, and
-its rows are read at `Forensics:Read`. It starts no walk and hashes nothing. Its rows are `indexing|state`,
-the store's `data_bytes`, `physical_bytes` and `entries` (`unknown` when a figure could not be read),
-`baseline|<note>` (why the baseline is not indexing: the switch off, a volume list the device could not give or
-gave in part, a filesystem scope the agent could not make, a store failure), one `exclusion` row for each
-excluded directory no walk has reached (32 at most, then `exclusions_dropped`), the `volume`, `gap` and
+its rows are read at `Forensics:Read`. It starts no walk and hashes nothing. It reads the store and asks once,
+through agent core's bounded call, for the free space of the store's volume, which the `indexing|state` row
+needs. Its rows are `indexing|state`, the store's `data_bytes`, `physical_bytes` and `entries` (`unknown` when a
+figure could not be read), `baseline|<note>` (why the baseline is not indexing; the note is one of `starting`,
+`running`, `off`, `store_dir_unnamed`, `fs_scope_unavailable`, `plan_unreadable`, `plan_partial` and
+`store_error`), one `exclusion` row for each excluded directory no walk has reached (32 at most, then
+`exclusions_dropped`), the `volume`, `gap` and
 `coverage` rows of section 7.1 with the same caps, and the trailer `status|<ok or failed>|<reason>|volumes=|gaps=|exclusions=|rows=`.
 An answer has at most 82 rows. While the switch is off the `coverage` row reads `partial` with `off=1`.
 
