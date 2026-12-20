@@ -2315,6 +2315,92 @@ TEST_CASE("discover slices: a source missing from a plan whose read did not answ
     CHECK(d.page_calls > 0);
 }
 
+namespace {
+
+/// The slices that follow `cursor` over `plan`, to the end of the run.
+std::vector<Answer> finish_over(std::vector<cd::Source>& plan, std::string cursor) {
+    std::vector<Answer> out;
+    for (int i = 0; !cursor.empty() && i < 200; ++i) {
+        const auto req = request_of({{"cursor", cursor}});
+        out.push_back(run(env_for(req, &plan, 96u << 10, 24u << 10), req));
+        cursor = out.back().cursor();
+    }
+    return out;
+}
+
+/// How many slices wrote a coverage row for `id`, and the certificates they wrote.
+std::size_t coverage_rows_of(const std::vector<Answer>& answers, const std::string& id) {
+    std::size_t n = 0;
+    for (const auto& a : answers)
+        n += static_cast<std::size_t>(std::ranges::count(coverage_ids(a), id));
+    return n;
+}
+
+std::size_t certs_of(const std::vector<Answer>& answers) {
+    std::size_t n = 0;
+    for (const auto& a : answers)
+        n += a.count("cert");
+    return n;
+}
+
+} // namespace
+
+TEST_CASE("discover slices: a source added below the cursor is reported once, not read, and the run does not end complete",
+          "[certificates_discover]") {
+    FakeStore a = store_of("a", 3), b = store_of("b", 4), c = store_of("c", 1200), d = store_of("d", 5);
+    std::vector<cd::Source> settled = {keyed("win:A", "machine", a), keyed("win:C", "machine", c), keyed("win:D", "machine", d)};
+    std::vector<cd::Source> grown = {keyed("win:A", "machine", a), keyed("win:B", "machine", b), keyed("win:C", "machine", c),
+                                     keyed("win:D", "machine", d)};
+    const auto req = request_of();
+    const Answer first = run(env_for(req, &settled, 96u << 10, 24u << 10), req);
+    REQUIRE_FALSE(first.cursor().empty());
+    REQUIRE(cd::decode_cursor(first.cursor(), test_key())->key == "win:C");
+
+    const auto rest = finish_over(grown, first.cursor());
+    REQUIRE(rest.size() > 3); // C alone takes several more slices
+    CHECK(coverage_rows_of(rest, "plan") == 1); // the next cursor carries the digest of the grown plan: no later slice counts it again
+    CHECK(coverage_rows_of(rest, "win:B") == 0);
+    CHECK(b.page_calls == 0); // the new source is reported, not read: a rerun finds it
+    CHECK(coverage_by_source(rest.front()).at("plan")[2] == "plan_changed");
+    CHECK(rest.back().trailer().starts_with("discover|ok|"));
+    CHECK(rest.back().trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0")); // one gap, whatever the slice count
+    CHECK(certs_of(rest) > 5); // the rest of C and all of D
+
+    // a replay of the first slice over the grown plan answers the same rows and counts
+    const auto again = request_of({{"cursor", first.cursor()}});
+    CHECK(run(env_for(again, &grown, 96u << 10, 24u << 10), again).rows == rest.front().rows);
+}
+
+TEST_CASE("discover slices: a source added above the cursor is read and the run ends complete", "[certificates_discover]") {
+    FakeStore a = store_of("a", 3), c = store_of("c", 400), d = store_of("d", 5), e = store_of("e", 6);
+    std::vector<cd::Source> settled = {keyed("win:A", "machine", a), keyed("win:C", "machine", c), keyed("win:D", "machine", d)};
+    std::vector<cd::Source> grown = {keyed("win:A", "machine", a), keyed("win:C", "machine", c), keyed("win:D", "machine", d),
+                                     keyed("win:E", "machine", e)};
+    const auto req = request_of();
+    const Answer first = run(env_for(req, &settled, 96u << 10, 24u << 10), req);
+    REQUIRE_FALSE(first.cursor().empty());
+
+    const auto rest = finish_over(grown, first.cursor());
+    CHECK(coverage_rows_of(rest, "plan") == 0);
+    CHECK(coverage_rows_of(rest, "win:E") == 1);
+    CHECK(e.page_calls > 0);
+    CHECK(rest.back().trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+}
+
+TEST_CASE("discover slices: a source done before the cursor leaving the plan is one counted plan_changed row", "[certificates_discover]") {
+    FakeStore a = store_of("a", 3), b = store_of("b", 3), c = store_of("c", 400);
+    std::vector<cd::Source> settled = {keyed("win:A", "machine", a), keyed("win:B", "machine", b), keyed("win:C", "machine", c)};
+    std::vector<cd::Source> shrunk = {keyed("win:B", "machine", b), keyed("win:C", "machine", c)}; // A logged off
+    const auto req = request_of();
+    const Answer first = run(env_for(req, &settled, 96u << 10, 24u << 10), req);
+    REQUIRE_FALSE(first.cursor().empty());
+
+    const auto rest = finish_over(shrunk, first.cursor());
+    CHECK(coverage_rows_of(rest, "plan") == 1);
+    CHECK(coverage_rows_of(rest, "win:B") == 0); // done before the cursor: not read again
+    CHECK(rest.back().trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0"));
+}
+
 TEST_CASE("discover stages: they run in order and a stage's plan is built only when a slice reaches it",
           "[certificates_discover][stages]") {
     const auto req = request_of();
