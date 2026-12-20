@@ -1375,7 +1375,7 @@ bool SessionBridge::Impl::start_member(const std::string& stream_id, const strea
         stream::Member& cm = candidate.members[action.member];
         if (!action.bind_key.empty())
             cm.user_key = action.bind_key; // bound at the first session seen for the account
-        stream::add_shown(cm, now_w);
+        stream::add_requested(cm, now_w);
         if (!write_record_locked(candidate)) {
             ++m.attempts; // fail closed: no form without its trail
             m.next_attempt_at = now_w + stream::backoff_seconds(m.attempts);

@@ -1285,9 +1285,9 @@ TEST_CASE("session bridge: a survey is stored, started in every session and answ
     CHECK(has_line(done, "user|CORP\\adoe"));
     CHECK(std::ranges::count(done.lines, "status|answered") == 2);
     CHECK(std::ranges::count(done.lines, "answer|yes") == 2);
-    // The delivery trail: written before each form was shown, and the way each one ended.
-    const std::string shown = "trail|shown " + stream::utc_text(created);
-    CHECK(std::ranges::count(done.lines, shown) == 2);
+    // The delivery trail: written before each form was sent to a helper, and the way each one ended.
+    const std::string requested = "trail|requested " + stream::utc_text(created);
+    CHECK(std::ranges::count(done.lines, requested) == 2);
     CHECK(std::ranges::count(done.lines, "trail|closed answered " + stream::utc_text(created)) == 2);
 
     SECTION("the same survey is found by its command id") {
@@ -1573,7 +1573,7 @@ TEST_CASE("session bridge: a collector, one greeting per helper, and the reads i
         for (const auto& start : second->sent_of<wire::StreamStart>())
             CHECK(start.second.kv == std::vector<wire::KeyValue>{{"pref", "two"}});
         const auto lines = h.result_of(a).lines;
-        CHECK(std::ranges::count_if(lines, [](const auto& l) { return l.starts_with("trail|re_shown"); }) == 1);
+        CHECK(std::ranges::count_if(lines, [](const auto& l) { return l.starts_with("trail|re_requested"); }) == 1);
         CHECK(std::ranges::any_of(lines, [](const auto& l) { return l.find(" disconnect") != std::string::npos; }));
     }
 }
@@ -1649,7 +1649,7 @@ TEST_CASE("session bridge: a store that cannot be written keeps nothing and show
         advance(5s);
         h.bridge->poke();
         REQUIRE(wait_stream_starts(h.backend->pipe(0), 1));
-        CHECK(has_line(h.result_of(id), "trail|shown " + stream::utc_text(test_wall())));
+        CHECK(has_line(h.result_of(id), "trail|requested " + stream::utc_text(test_wall())));
     }
     SECTION("an outcome the store will not take is held, and the collector is not restarted") {
         const std::string id = stream_id_in(h.defer());

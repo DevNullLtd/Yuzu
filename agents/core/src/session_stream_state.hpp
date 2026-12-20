@@ -98,9 +98,10 @@ struct Gap {
     std::string reason; ///< a daemon token: retry, disconnect, start_failed, row_limit, row_dropped
 };
 
-/// One delivery event, authored by the daemon. event: shown | re_shown | closed. reason: for
-/// closed, the outcome (answered, suppressed, declined, cancelled, retry, disconnect,
-/// window_end); empty for shown and re_shown. The account is the member's.
+/// One delivery event, authored by the daemon. event: requested | re_requested | closed. A request is
+/// written before the form is sent to the helper, so it says the daemon asked, never that a form was drawn.
+/// reason: for closed, the outcome (answered, suppressed, declined, cancelled, retry, disconnect,
+/// window_end); empty for requested and re_requested. The account is the member's.
 struct TrailEntry {
     std::string event;
     std::string reason;
@@ -676,11 +677,11 @@ inline void add_trail(Member& m, std::string event, std::string reason, std::int
     m.trail.push_back({std::move(event), std::move(reason), at});
 }
 
-/// The trail entry for a form about to be shown: re_shown once any earlier one was.
-inline void add_shown(Member& m, std::int64_t now) {
+/// The trail entry for a form about to be sent to the helper: re_requested once any earlier request was.
+inline void add_requested(Member& m, std::int64_t now) {
     const bool before = std::ranges::any_of(
-        m.trail, [](const TrailEntry& t) { return t.event == "shown" || t.event == "re_shown"; });
-    add_trail(m, before ? "re_shown" : "shown", "", now);
+        m.trail, [](const TrailEntry& t) { return t.event == "requested" || t.event == "re_requested"; });
+    add_trail(m, before ? "re_requested" : "requested", "", now);
 }
 
 /// How a run ended, from the helper's clamped return code.
