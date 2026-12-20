@@ -41,6 +41,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <functional>
 #include <initializer_list>
 #include <optional>
@@ -232,6 +233,100 @@ namespace detail {
     }
     if (out.size() != package_count)
         return {};
+    return out;
+}
+
+// -- the memory and processors ladders --------------------------------------------------------
+
+/// One rung that gave no answer, and why. The reason is a closed token (no host data), logged once
+/// per skipped rung so an empty or reduced list is explained.
+struct Skip {
+    std::string_view rung;
+    std::string reason;
+};
+
+inline constexpr std::string_view kRungTable = "table";
+inline constexpr std::string_view kRungDmidecode = "dmidecode";
+inline constexpr std::string_view kRungMeminfo = "meminfo";
+
+inline constexpr std::string_view kSkipTableUnread = "table_unread";
+inline constexpr std::string_view kSkipTableIncomplete = "table_incomplete";
+inline constexpr std::string_view kSkipNoDimmRows = "no_dimm_rows";
+inline constexpr std::string_view kSkipToolAbsent = "tool_absent";
+inline constexpr std::string_view kSkipTotalUnread = "total_unread";
+
+/// What the dmidecode rung answers. `cause` is the one failure token of the run (empty for a run that
+/// exited 0 with its whole output): a cut-short run is never parsed.
+struct DmidecodeRun {
+    bool tool_absent = false;
+    std::string cause;
+    std::string output;
+};
+
+struct MemoryLadder {
+    std::vector<std::string> rows;
+    std::string_view rung; ///< the rung that answered; empty when none did
+    std::vector<Skip> skipped;
+};
+
+/// The MemTotal line of /proc/meminfo as megabytes. Never throws; nullopt when the line is absent or
+/// its number does not parse.
+[[nodiscard]] inline std::optional<std::uint64_t> parse_meminfo_total_mb(std::string_view text) {
+    constexpr std::string_view kKey = "MemTotal:";
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        auto eol = text.find('\n', pos);
+        if (eol == std::string_view::npos)
+            eol = text.size();
+        std::string_view line = text.substr(pos, eol - pos);
+        pos = eol + 1;
+        if (!line.starts_with(kKey))
+            continue;
+        line.remove_prefix(kKey.size());
+        const auto kb = line.ends_with(" kB") ? line.substr(0, line.size() - 3) : line;
+        const auto v = yuzu::hardware::linuxutil::detail::parse_uint(kb);
+        return v ? std::optional<std::uint64_t>{*v / 1024} : std::nullopt;
+    }
+    return std::nullopt;
+}
+
+/// The Linux `memory` ladder over three injected rungs; the first to answer wins and the later ones
+/// are never called. 1. the SMBIOS type 17 structures (all or nothing). 2. dmidecode. 3. the
+/// /proc/meminfo total. A rung that gave nothing is named in `skipped` with its reason.
+[[nodiscard]] inline MemoryLadder
+memory_rows_linux(const std::function<std::optional<TableRead>()>& table_fn,
+                  const std::function<DmidecodeRun()>& dmidecode_fn,
+                  const std::function<std::optional<std::string>()>& meminfo_fn) {
+    MemoryLadder out;
+    if (const auto table = table_fn()) {
+        if (auto rows = dimm_rows_from_table(table->table)) {
+            out.rows = std::move(*rows);
+            out.rung = kRungTable;
+            return out;
+        }
+        out.skipped.push_back({kRungTable, std::string{kSkipTableIncomplete}});
+    } else {
+        out.skipped.push_back({kRungTable, std::string{kSkipTableUnread}});
+    }
+    const DmidecodeRun run = dmidecode_fn();
+    if (run.tool_absent) {
+        out.skipped.push_back({kRungDmidecode, std::string{kSkipToolAbsent}});
+    } else if (!run.cause.empty()) {
+        out.skipped.push_back({kRungDmidecode, run.cause});
+    } else if (auto rows = yuzu::hardware::linuxutil::parse_dmidecode_memory(run.output); !rows.empty()) {
+        out.rows = std::move(rows);
+        out.rung = kRungDmidecode;
+        return out;
+    } else {
+        out.skipped.push_back({kRungDmidecode, std::string{kSkipNoDimmRows}});
+    }
+    const auto text = meminfo_fn();
+    if (const auto mb = text ? parse_meminfo_total_mb(*text) : std::nullopt) {
+        out.rows.push_back(std::format("dimm|total|{}|unknown|0|-|-|-", *mb));
+        out.rung = kRungMeminfo;
+    } else {
+        out.skipped.push_back({kRungMeminfo, std::string{kSkipTotalUnread}});
+    }
     return out;
 }
 

@@ -53,6 +53,7 @@
 #include <iterator>
 
 #include <yuzu/agent/subprocess_runner.hpp> // yuzu::agent::run_bounded_subprocess/probe_tool_path (Wave 3, ADR-3002)
+#include <yuzu/agent/runner_status.hpp>  // run_failure_cause: the one cause token of a finished run
 
 #include "hardware_linux_estate.hpp" // dimm_rows_from_table, socket_designations
 #include "hardware_linux_parsers.hpp"
@@ -547,57 +548,37 @@ int do_processors(yuzu::CommandContext& ctx, [[maybe_unused]] std::string_view d
 
 int do_memory(yuzu::CommandContext& ctx, [[maybe_unused]] std::string_view data_dir) {
 #ifdef __linux__
-    // Ladder: the SMBIOS type 17 structures read in-process (the live table, else the start-up
-    // snapshot); then dmidecode (needs root); then the /proc/meminfo total. The table rung is all or
-    // nothing: this action carries no status row, so a partial DIMM list would read as a smaller RAM
-    // total, and an incomplete table falls through to the next rung.
-    // hardware/do_memory#1 — dmidecode runs unprivileged here: it typically
-    // fails EPERM/empty (docs/agent-spawn-sink-manifest.md), and the
-    // existing EPERM->empty->/proc/meminfo fallback is preserved exactly
-    // below. Rung 2 via the bounded runner instead of a raw popen; the text
-    // parsing itself is now the pure, unit-tested
-    // hardware_linux_parsers.hpp::parse_dmidecode_memory.
-    auto dmidecode_path =
-        yuzu::agent::probe_tool_path({"/usr/sbin/dmidecode", "/sbin/dmidecode"});
-    std::vector<std::string> dimm_rows;
-    if (const auto table = yuzu::hardware::linuxestate::read_system_dmi_table(data_dir))
-        if (auto rows = yuzu::hardware::linuxestate::dimm_rows_from_table(table->table))
-            dimm_rows = std::move(*rows);
-    if (dimm_rows.empty() && !dmidecode_path.empty()) {
-        auto res = yuzu::agent::run_bounded_subprocess(
-            {dmidecode_path, "-t", "memory"},
-            yuzu::agent::SubprocessOptions{.deadline = std::chrono::seconds(10)});
-        // A deadline/truncation partway through dmidecode's per-DIMM block
-        // stream can leave tool_ran=true over a partial device list -- treat
-        // that the same as a failed run (falls through to /proc/meminfo)
-        // rather than silently accepting a reduced RAM total.
-        if (res.tool_ran && !res.timed_out && !res.output_truncated && res.exit_code == 0) {
-            dimm_rows = yuzu::hardware::linuxutil::parse_dmidecode_memory(res.output);
-        } else {
-            spdlog::warn("hardware: degraded shell-out (timed_out={}, tool_ran={}, "
-                         "truncated={}, exit_code={}): {} -t memory",
-                         res.timed_out, res.tool_ran, res.output_truncated, res.exit_code,
-                         dmidecode_path);
-        }
-    }
-    if (!dimm_rows.empty()) {
-        for (const auto& row : dimm_rows)
-            ctx.write_output(row);
-    } else {
-        // Fallback: just report total memory from /proc/meminfo
-        std::ifstream meminfo("/proc/meminfo");
-        std::string line;
-        while (std::getline(meminfo, line)) {
-            if (line.starts_with("MemTotal:")) {
-                auto pos = line.find_first_of("0123456789");
-                if (pos != std::string::npos) {
-                    auto kb = std::stoull(line.substr(pos));
-                    ctx.write_output(std::format("dimm|total|{}|unknown|0|-|-|-", kb / 1024));
-                }
-                break;
-            }
-        }
-    }
+    // Ladder (memory_rows_linux): the SMBIOS type 17 structures read in-process (the live table, else
+    // the start-up snapshot); then dmidecode (needs root); then the /proc/meminfo total. The table rung
+    // is all or nothing: this action carries no status row, so a partial DIMM list would read as a
+    // smaller RAM total, and an incomplete table falls through to the next rung.
+    namespace lx = yuzu::hardware::linuxestate;
+    const auto ladder = lx::memory_rows_linux(
+        [&] { return lx::read_system_dmi_table(data_dir); },
+        [] {
+            // hardware/do_memory#1 -- dmidecode runs unprivileged here: it typically fails
+            // EPERM/empty (docs/agent-spawn-sink-manifest.md). Rung 2 via the bounded runner instead of
+            // a raw popen; the text parsing is the pure, unit-tested parse_dmidecode_memory. A run cut
+            // short (deadline, truncation, a non-zero exit) names its cause and is never parsed: a
+            // partial device list would read as a reduced RAM total.
+            const auto path = yuzu::agent::probe_tool_path({"/usr/sbin/dmidecode", "/sbin/dmidecode"});
+            if (path.empty())
+                return lx::DmidecodeRun{.tool_absent = true, .cause = {}, .output = {}};
+            auto res = yuzu::agent::run_bounded_subprocess(
+                {path, "-t", "memory"},
+                yuzu::agent::SubprocessOptions{.deadline = std::chrono::seconds(10)});
+            return lx::DmidecodeRun{.tool_absent = false,
+                                    .cause = yuzu::agent::run_failure_cause(res),
+                                    .output = std::move(res.output)};
+        },
+        []() -> std::optional<std::string> {
+            std::ifstream meminfo("/proc/meminfo");
+            if (!meminfo)
+                return std::nullopt;
+            return std::string((std::istreambuf_iterator<char>(meminfo)), std::istreambuf_iterator<char>());
+        });
+    for (const auto& row : ladder.rows)
+        ctx.write_output(row);
 
 #elif defined(__APPLE__)
     const auto mem = sysctl_value<uint64_t>("hw.memsize");
