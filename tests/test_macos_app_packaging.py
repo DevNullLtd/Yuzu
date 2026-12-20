@@ -2101,6 +2101,54 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
                 bundle.build(args)
             self.assertEqual(sentinel.read_text(), "unchanged")
 
+    def test_bundle_build_stages_and_signs_the_session_helper_before_the_app(self) -> None:
+        # The helper ships in Contents/MacOS under its own identifier (the daemon's peer requirement names
+        # it), signed before the app seals it as nested code.
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_macos_bundle_helper_") as temporary:
+            root = Path(temporary)
+            bin_dir = root / "bin"
+            (bin_dir / "agents/core").mkdir(parents=True)
+            (bin_dir / "agents/plugins/echo").mkdir(parents=True)
+            for name in ("agents/core/yuzu-agent", "agents/core/libyuzu_agent_core.dylib",
+                         "agents/core/yuzu-session-helper", "agents/plugins/echo/echo.dylib"):
+                (bin_dir / name).write_bytes(name.encode())
+            profile = root / "profile.provisionprofile"
+            profile.write_bytes(b"profile")
+            signed: list[tuple[str, str | None]] = []
+            checked: list[list[str]] = []
+
+            def record_sign(path: Path, identity: str, *, entitlements=None, identifier=None) -> None:
+                signed.append((path.name, identifier))
+
+            def record_target(paths) -> None:
+                checked.append([Path(path).name for path in paths])
+
+            args = type("Args", (), {
+                "bin_dir": str(bin_dir), "profile": str(profile), "output_dir": str(root / "out"),
+                "bundle_id": "com.example.yuzu", "sign_identity": "unused", "version": "1.0",
+                "final_plugin_sig_dir": None, "plugin_trust_bundle": None,
+                "runtime_plugin_trust_bundle": None,
+            })()
+            with mock.patch.multiple(
+                    bundle, parse_profile=mock.DEFAULT, validate_profile=mock.DEFAULT,
+                    local_device_id=mock.DEFAULT, require_es_sdk=mock.DEFAULT,
+                    require_matching_architectures=mock.DEFAULT, verify_code=mock.DEFAULT,
+                    ensure_no_build_paths=mock.DEFAULT, relocate=mock.DEFAULT) as patched, \
+                    mock.patch.object(bundle, "select_identity", return_value=("fp", "ID")), \
+                    mock.patch.object(bundle, "profile_app_identity", return_value=("PFX", "id", "TEAM")), \
+                    mock.patch.object(bundle, "copy_dependency_closure", return_value={}), \
+                    mock.patch.object(bundle, "require_macos_deployment_target", side_effect=record_target), \
+                    mock.patch.object(bundle, "sign", side_effect=record_sign):
+                result = bundle.build(args)
+            helper = result / "YuzuAgent.app/Contents/MacOS/yuzu-session-helper"
+            self.assertEqual(helper.read_bytes(), b"agents/core/yuzu-session-helper")
+            self.assertLess(signed.index(("yuzu-session-helper", "com.yuzu.session-helper")),
+                            signed.index(("YuzuAgent.app", None)))
+            # The deployment target and the build-path scan both cover the helper.
+            self.assertTrue(all("yuzu-session-helper" in names for names in checked))
+            scanned = [path.name for path in patched["ensure_no_build_paths"].call_args.args[0]]
+            self.assertIn("yuzu-session-helper", scanned)
+
     def test_otool_dependency_parser_excludes_an_id_by_load_command_type(self) -> None:
         output = (
             "libyuzu_agent_core.dylib:\n"

@@ -209,6 +209,8 @@ _DYLIB_DEPENDENCY_COMMANDS = frozenset({
     "LC_LOAD_UPWARD_DYLIB",
     "LC_LAZY_LOAD_DYLIB",
 })
+_SESSION_HELPER_NAME = "yuzu-session-helper"
+_SESSION_HELPER_ID = "com.yuzu.session-helper"  # the identifier session_bridge_mac_rules.hpp's peer requirement names
 _MACOS_DEPLOYMENT_TARGET = "13.3"
 
 
@@ -366,8 +368,10 @@ def relocate(path: Path, copied: dict[Path, Path], *, executable: bool, source: 
     replace_rpaths(path, ["@executable_path/../Frameworks"] if executable else ["@loader_path"])
 
 
-def sign(path: Path, identity: str, *, entitlements: Path | None = None) -> None:
+def sign(path: Path, identity: str, *, entitlements: Path | None = None, identifier: str | None = None) -> None:
     command = ["codesign", "--force", "--sign", identity, "--options", "runtime", "--timestamp=none"]
+    if identifier is not None:
+        command += ["--identifier", identifier]
     if entitlements is not None:
         command += ["--entitlements", str(entitlements)]
     run(command + [str(path)])
@@ -403,9 +407,10 @@ def build(args: argparse.Namespace) -> Path:
     require_es_sdk()
     agent = find_first([bin_dir / "yuzu-agent", bin_dir / "agents/core/yuzu-agent"])
     core = find_first([bin_dir / "libyuzu_agent_core.dylib", bin_dir / "agents/core/libyuzu_agent_core.dylib"])
+    helper = find_first([bin_dir / "yuzu-session-helper", bin_dir / "agents/core/yuzu-session-helper"])
     plugins = find_plugins(bin_dir)
-    require_matching_architectures(agent, [core, *plugins])
-    require_macos_deployment_target([agent, core, *plugins])
+    require_matching_architectures(agent, [core, helper, *plugins])
+    require_macos_deployment_target([agent, core, helper, *plugins])
     signed_sources = [plugin for plugin in plugins if Path(str(plugin) + ".sig").is_file()]
     trust_bundle = Path(args.plugin_trust_bundle) if args.plugin_trust_bundle else None
     if signed_sources and len(signed_sources) != len(plugins):
@@ -439,6 +444,11 @@ def build(args: argparse.Namespace) -> Path:
         for source, destination in copied.items():
             relocate(destination, copied, executable=False, source=source)
         relocate(macos / "yuzu-agent", copied, executable=True, source=agent)
+        # The per-user session helper ships in the bundle beside the daemon. Nested code in Contents/MacOS
+        # is signed before the app, under its own identifier: the daemon's peer requirement names it.
+        shutil.copy2(helper, macos / _SESSION_HELPER_NAME)
+        relocate(macos / _SESSION_HELPER_NAME, copied, executable=True, source=helper)
+        sign(macos / _SESSION_HELPER_NAME, identity, identifier=_SESSION_HELPER_ID)
 
         plugin_dir = staging / "plugins"
         plugin_dir.mkdir()
@@ -454,8 +464,8 @@ def build(args: argparse.Namespace) -> Path:
                     raise BundleError(f"{sidecar.name} covers pre-signing bytes; provide a final-byte sidecar")
                 shutil.copy2(final_sidecar, plugin_dir / sidecar.name)
         staged_machos = [*frameworks.iterdir(), *plugin_dir.glob("*.dylib")]
-        require_matching_architectures(macos / "yuzu-agent", staged_machos)
-        require_macos_deployment_target([macos / "yuzu-agent", *staged_machos])
+        require_matching_architectures(macos / "yuzu-agent", [macos / _SESSION_HELPER_NAME, *staged_machos])
+        require_macos_deployment_target([macos / "yuzu-agent", macos / _SESSION_HELPER_NAME, *staged_machos])
         for library in frameworks.iterdir():
             sign(library, identity)
         sign(app, identity, entitlements=entitlements)
@@ -470,7 +480,7 @@ def build(args: argparse.Namespace) -> Path:
             }, sort_keys=True) + "\n")
         for plugin in plugin_dir.glob("*.dylib"):
             verify_code(plugin)
-        ensure_no_build_paths([macos / "yuzu-agent", *frameworks.iterdir(), *plugin_dir.glob("*.dylib")])
+        ensure_no_build_paths([macos / "yuzu-agent", macos / _SESSION_HELPER_NAME, *frameworks.iterdir(), *plugin_dir.glob("*.dylib")])
         if output.exists():
             output.rmdir()
         output.mkdir()
