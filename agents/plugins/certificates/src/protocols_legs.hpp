@@ -21,8 +21,9 @@
 // never interrupted: a read can run one chunk call past the slice deadline, and a listing is one walker
 // call on the action thread with no deadline of its own (a dead mount nothing names can hold it). A read
 // the slice clock cuts between chunks interrupts the source with no change of coverage. A bounded call
-// that did not answer ends the source: inaccessible, the call's own cause (deadline_exceeded,
-// call_in_progress or abandoned_call_pending), and no further file or listing call.
+// that did not answer ends the source with the call's own cause (deadline_exceeded, call_in_progress or
+// abandoned_call_pending) in SourceEnd::unanswered, no coverage status of its own and no further file or listing
+// call: the driver asks the source again at the next slice.
 //
 // MOUNTS. The shells build the boundaries on the host's mount table. A table that cannot be read in
 // full is not an empty host: every read and every listing then answers mount_table_unreadable
@@ -103,7 +104,8 @@ inline constexpr std::size_t kMaxOversizeReads = 4;    ///< files over kMaxConfi
 /// moved while it was read, so none of it is used. Both are read failures, never an absent file.
 /// `link`: the path is a link (or a link lies on it), which the reader never follows.
 /// `invalid`: a spelling the reader refuses (a `.` component, a filesystem root).
-/// `unanswered`: the bounded call did not complete (FileRead::answer says how); the source stops.
+/// `unanswered`: the bounded call did not complete (FileRead::answer says how); the source stops and names the cause
+/// (SourceEnd::unanswered).
 /// `out_of_time`: the slice clock ended the read between two chunks; the source is interrupted, not failed.
 enum class ReadStatus {
     ok, absent, unreadable, refused_mount, mount_table_unreadable, over_bound, link, invalid, unanswered, out_of_time,
@@ -118,20 +120,16 @@ struct FileRead {
 /// Reads one regular file whole, up to kMaxConfigBytes, following no link.
 using ReadFileFn = std::function<FileRead(const std::string& path)>;
 
-/// A directory answers in the reader's words too, from the call that types it before it is listed:
-/// `link` (the path is or lies under a link), `invalid` (a spelling the reader refuses: a `.` component, a
-/// filesystem root) and `unanswered` (ListResult::answer says how the call ended).
-enum class ListStatus {
-    ok, absent, unreadable, refused_mount, mount_table_unreadable, link, invalid, unanswered, permission_denied
-};
 /// An entry the leg lists but never enters: a link, a mount point or anything that is not a file or a
 /// directory. `why` is the coverage reason a matching one ends the source with.
 struct SkippedEntry {
     std::string name;
-    std::string_view why;
+    Reason why;
 };
+/// A directory answers in the reader's words too (ReadStatus), from the call that types it before it is listed;
+/// `over_bound`, `out_of_time` and `changed` are never a listing's answer.
 struct ListResult {
-    ListStatus status = ListStatus::unreadable;
+    ReadStatus status = ReadStatus::unreadable;
     std::vector<std::string> names;     ///< regular files, one level (no link, no directory)
     std::vector<std::string> dirs;      ///< subdirectories, one level (no link)
     std::vector<SkippedEntry> skipped;  ///< the other entries: never entered, never silent
@@ -164,35 +162,28 @@ struct Boundaries {
 };
 
 struct SourceEnd {
-    CoverageState state = CoverageState::complete;
-    std::string_view reason;
+    ::yuzu::shared::cert::CoverageTally tally; ///< every status the source met, in first-met order
     bool interrupted = false;
     std::size_t rows = 0; ///< rows the sink ACCEPTED (a row it refused is not counted)
     /// The most file text bytes held at once by the sizes the leg saw: a floor, since the reader's chunk copies
     /// and a libxml2 document are not counted.
     std::size_t peak_buffer_bytes = 0;
+    /// ParseEnd::unanswered: the cause of the boundary call that did not answer, empty when every call did.
+    std::string_view unanswered{};
+
+    [[nodiscard]] CoverageState state() const noexcept { return tally.state(); }
+    /// The first reason the source met, empty when it met none.
+    [[nodiscard]] Reason reason() const noexcept { return tally.first_reason(); }
 };
 
-using CollectFn = std::function<SourceEnd(const Boundaries&, const RowSink&)>;
-
-/// What a finished collection means to its caller. `continuing`: the collection was interrupted (the sink
-/// refused a row or the clock ran out), so its state is not final and the source is read again from where it
-/// stopped; it is NEVER read as complete. Every other value is the source's final coverage state. This is the one
-/// place `state` and `interrupted` are read together.
-enum class SourceOutcome { complete, partial, inaccessible, unsupported, not_attempted, continuing };
-
-[[nodiscard]] constexpr SourceOutcome source_outcome(const SourceEnd& e) noexcept {
-    if (e.interrupted)
-        return SourceOutcome::continuing;
-    switch (e.state) {
-    case CoverageState::complete: return SourceOutcome::complete;
-    case CoverageState::partial: return SourceOutcome::partial;
-    case CoverageState::inaccessible: return SourceOutcome::inaccessible;
-    case CoverageState::unsupported: return SourceOutcome::unsupported;
-    case CoverageState::not_attempted: return SourceOutcome::not_attempted;
-    }
-    return SourceOutcome::partial;
+/// A source that ended in one state for one reason.
+[[nodiscard]] inline SourceEnd ended_in(CoverageState state, Reason why) {
+    SourceEnd e;
+    e.tally.add(state, why);
+    return e;
 }
+
+using CollectFn = std::function<SourceEnd(const Boundaries&, const RowSink&)>;
 
 /// How a file's bytes become text. `text`: a UTF-8 byte-order mark is stripped, and a file that starts with a
 /// UTF-16 mark or holds a NUL byte is not parsed (a line walker cannot read it: `unsupported_encoding`).
@@ -218,11 +209,15 @@ struct SourceSpec {
 // ---------------------------------------------------------------------------
 
 /// `/etc`, `/var` and `/tmp` are links to `/private/...` on macOS and the reader follows no link, so
-/// a path a config names is read at its real spelling. Any other path is unchanged.
+/// a path a config names is read at its real spelling. The first component folds ASCII case (a case-insensitive volume
+/// resolves `/Etc` to the same link) and is written in its real, lower-case spelling. Any other path is unchanged.
 [[nodiscard]] inline std::string macos_private_alias(std::string_view path) {
-    for (const std::string_view root : {"/etc", "/var", "/tmp"})
-        if (path == root || (path.starts_with(root) && path.size() > root.size() && path[root.size()] == '/'))
-            return "/private" + std::string(path);
+    for (const std::string_view root : {"/etc", "/var", "/tmp"}) {
+        if (path.size() < root.size() || (path.size() > root.size() && path[root.size()] != '/'))
+            continue;
+        if (lower_ascii(path.substr(0, root.size())) == root)
+            return "/private" + std::string(root) + std::string(path.substr(root.size()));
+    }
     return std::string(path);
 }
 
@@ -335,11 +330,25 @@ struct SourceSpec {
     return p == pattern.size();
 }
 
+/// True when a Windows path is spelled in a form the reader turns away without opening anything and that is no file of a
+/// local drive: a UNC or device path (two separators first, `\\server\share`, `\\?\C:`), a rooted path with no drive
+/// (`\Windows\x`, `/x`) and a drive-relative path (`C:x`, `C:`). A path with no leading separator and no drive is relative to
+/// the directory the config sits in and is judged where it is joined.
+[[nodiscard]] inline bool names_windows_unrooted(std::string_view path) {
+    if (path.empty())
+        return false;
+    if (path[0] == '/' || path[0] == '\\')
+        return true;
+    const bool drive = path.size() >= 2 && path[1] == ':' && std::isalpha(static_cast<unsigned char>(path[0])) != 0;
+    return drive && (path.size() == 2 || (path[2] != '/' && path[2] != '\\'));
+}
+
 /// True when a path a config names is never handed to a reader: a `..` component, a secret-store spelling
-/// (names_secret) or, on Windows, a data stream (names_stream). The one refusal rule an include and a
-/// certificate reference share.
+/// (names_secret) or, on Windows, a data stream (names_stream) or a UNC, rooted or drive-relative spelling
+/// (names_windows_unrooted). The one refusal rule an include and a certificate reference share.
 [[nodiscard]] inline bool path_refused(std::string_view path, bool macos, bool windows) {
-    return has_dotdot_component(path) || names_secret(path, macos || windows) || (windows && names_stream(path));
+    return has_dotdot_component(path) || names_secret(path, macos || windows) ||
+           (windows && (names_stream(path) || names_windows_unrooted(path)));
 }
 
 namespace detail {
@@ -448,34 +457,34 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
     using yuzu::shared::fs_walk::DirEntry;
     ListResult out;
     if (!refused_mounts) {
-        out.status = ListStatus::mount_table_unreadable;
+        out.status = ReadStatus::mount_table_unreadable;
         return out;
     }
     auto typed = reader(dir, *refused_mounts, 0, 1);
     if (typed.call != yuzu::agent::BoundedStatus::Completed) {
-        out.status = ListStatus::unanswered;
+        out.status = ReadStatus::unanswered;
         out.answer = typed.call;
         return out;
     }
     switch (typed.chunk.status) {
     case fr::ReadStatus::not_found:
     case fr::ReadStatus::ok:
-        out.status = ListStatus::absent;
+        out.status = ReadStatus::absent;
         return out;
     case fr::ReadStatus::mount_refused:
-        out.status = ListStatus::refused_mount;
+        out.status = ReadStatus::refused_mount;
         return out;
     case fr::ReadStatus::link:
-        out.status = ListStatus::link;
+        out.status = ReadStatus::link;
         return out;
     case fr::ReadStatus::invalid:
-        out.status = ListStatus::invalid;
+        out.status = ReadStatus::invalid;
         return out;
     case fr::ReadStatus::not_regular:
     case fr::ReadStatus::refused:
         break;
     case fr::ReadStatus::permission_denied:
-        out.status = ListStatus::permission_denied;
+        out.status = ReadStatus::permission_denied;
         return out;
     case fr::ReadStatus::placeholder:
     case fr::ReadStatus::io:
@@ -483,15 +492,15 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
     case fr::ReadStatus::partial: // never a chunk's answer (read_bounded refuses it as invalid)
     case fr::ReadStatus::unanswered:
     case fr::ReadStatus::changed:
-        out.status = ListStatus::unreadable;
+        out.status = ReadStatus::unreadable;
         return out;
     }
     auto r = ops.list(dir, max_entries);
     if (r.error) {
-        out.status = ListStatus::unreadable;
+        out.status = ReadStatus::unreadable;
         return out;
     }
-    out.status = ListStatus::ok;
+    out.status = ReadStatus::ok;
     out.truncated = r.truncated;
     for (auto& e : r.entries) {
         switch (e.type) {
@@ -589,40 +598,22 @@ public:
     /// Decode::text its UTF-8 byte-order mark is stripped and UTF-16 or binary text is not given to `use`
     /// (partial, unsupported_encoding, so no parser adds a default row for it). Returns false
     /// when the collection must stop. An absent file is not an error (callers name their candidates). A
-    /// read the bounded call did not answer ends the source: inaccessible, the call's own cause, and no
-    /// further file call. `named`: a path a config file names (an include), or one a listing returned, spends
+    /// read the bounded call did not answer ends the source with the call's own cause in SourceEnd::unanswered, and
+    /// no further file call. `named`: a path a config file names (an include), or one a listing returned, spends
     /// the file bound whether or not it is there, and a file that is not there ends the source partial
     /// (named_file_absent); a plan candidate that was never listed does neither (the candidate list is its own
     /// bound, and its absence is the host not having the product).
-    template <class F>
-    bool with_file(std::string path, F&& use, bool named = false, Decode decode = Decode::text) {
-        if (files_dead_ || !alive())
-            return false;
-        if (refuses(path))
-            return true;
-        if (files_read_ >= kMaxSourceFiles) {
-            end_.partial(reason::include_files);
-            return true;
-        }
-        if (oversize_ >= kMaxOversizeReads) { // each over-size file costs a read of kMaxConfigBytes: no more are read
-            end_.partial(reason::config_over_parse_bound);
-            return false;
-        }
-        if (macos_)
-            path = macos_private_alias(path);
-        if (named)
-            ++files_read_;
-        auto fr = b_.read_file(path);
-        if (!named && fr.status != ReadStatus::absent)
-            ++files_read_;
-        switch (fr.status) {
+    /// What a failed read or listing leaves in the source's coverage, for both: the closed reason of its status
+    /// (a refusal, a read that failed, a path the reader refuses), and, for an unanswered call, the cause with the
+    /// source's files ended (a dead mount or a held slot answers the next file the same way). True when `s` was such a
+    /// failure and is noted; false for ok, absent, over_bound and out_of_time, which each caller decides.
+    [[nodiscard]] bool note_unread(ReadStatus s, yuzu::agent::BoundedStatus answer) {
+        switch (s) {
+        case ReadStatus::ok:
         case ReadStatus::absent:
-            // A file a config names, or a listing has just returned, that is not there is never silent: the
-            // source is not complete. A plan candidate that was never listed may be absent (the host does not
-            // have that product).
-            if (named)
-                end_.partial(reason::named_file_absent);
-            return true;
+        case ReadStatus::over_bound:
+        case ReadStatus::out_of_time:
+            return false;
         case ReadStatus::unreadable:
             end_.note(CoverageState::inaccessible, reason::unreadable);
             return true;
@@ -644,18 +635,53 @@ public:
         case ReadStatus::invalid: // a spelling the reader refuses is a refused path, never an absent file
             end_.note(CoverageState::partial, reason::include_path_refused);
             return true;
+        case ReadStatus::unanswered:
+            files_dead_ = true;
+            end_.unanswered = yuzu::agent::bounded_cause(answer);
+            return true;
+        }
+        return false;
+    }
+
+    template <class F>
+    bool with_file(std::string path, F&& use, bool named = false, Decode decode = Decode::text) {
+        if (files_dead_ || !alive())
+            return false;
+        if (refuses(path))
+            return true;
+        if (files_read_ >= kMaxSourceFiles) {
+            end_.partial(reason::include_files);
+            return true;
+        }
+        if (oversize_ >= kMaxOversizeReads) { // each over-size file costs a read of kMaxConfigBytes: no more are read
+            end_.partial(reason::config_over_parse_bound);
+            return false;
+        }
+        if (macos_)
+            path = macos_private_alias(path);
+        if (named)
+            ++files_read_;
+        auto fr = b_.read_file(path);
+        if (!named && fr.status != ReadStatus::absent)
+            ++files_read_;
+        if (note_unread(fr.status, fr.answer))
+            return !files_dead_; // an unanswered read ends the source's files, and the parse with them
+        switch (fr.status) {
+        case ReadStatus::absent:
+            // A file a config names, or a listing has just returned, that is not there is never silent: the
+            // source is not complete. A plan candidate that was never listed may be absent (the host does not
+            // have that product).
+            if (named)
+                end_.partial(reason::named_file_absent);
+            return true;
         case ReadStatus::over_bound:
             ++oversize_;
             end_.note(CoverageState::partial, reason::config_over_parse_bound);
             return true;
-        case ReadStatus::unanswered:
-            files_dead_ = true; // a dead mount or a held slot answers the next file the same way
-            end_.note(CoverageState::inaccessible, yuzu::agent::bounded_cause(fr.answer));
-            return false;
         case ReadStatus::out_of_time: // the slice ended mid-file: no coverage change, the source resumes later
             end_.interrupted = true;
             return false;
-        case ReadStatus::ok:
+        default: // ok (the failures were noted above)
             break;
         }
         present_ = true;
@@ -690,34 +716,10 @@ public:
         if (refuses(dir))
             return std::nullopt;
         const auto r = b_.list_dir(macos_ ? macos_private_alias(dir) : dir, kMaxListEntries);
-        switch (r.status) {
-        case ListStatus::absent:
+        if (note_unread(r.status, r.answer))
             return std::nullopt;
-        case ListStatus::unreadable:
-            end_.note(CoverageState::inaccessible, reason::unreadable);
+        if (r.status != ReadStatus::ok) // absent: the directory is not there
             return std::nullopt;
-        case ListStatus::permission_denied:
-            end_.note(CoverageState::inaccessible, reason::permission_denied);
-            return std::nullopt;
-        case ListStatus::refused_mount:
-            end_.note(CoverageState::inaccessible, reason::refused_mount);
-            return std::nullopt;
-        case ListStatus::mount_table_unreadable:
-            end_.note(CoverageState::inaccessible, reason::mount_table_unreadable);
-            return std::nullopt;
-        case ListStatus::link:
-            end_.note(CoverageState::inaccessible, reason::link_not_followed);
-            return std::nullopt;
-        case ListStatus::invalid:
-            end_.note(CoverageState::partial, reason::include_path_refused);
-            return std::nullopt;
-        case ListStatus::unanswered:
-            files_dead_ = true;
-            end_.note(CoverageState::inaccessible, yuzu::agent::bounded_cause(r.answer));
-            return std::nullopt;
-        case ListStatus::ok:
-            break;
-        }
         if (r.truncated)
             end_.partial(reason::include_entries);
         // macOS and Windows volumes are case-insensitive by default, so a pattern and an entry name are compared
@@ -811,8 +813,8 @@ public:
         };
     }
 
-    /// One registry call: nullopt when it was not made or did not answer (noted with the call's own cause,
-    /// bounded_cause). A missing key (ERROR_FILE_NOT_FOUND 2, ERROR_PATH_NOT_FOUND 3) is an empty answer; any
+    /// One registry call: nullopt when it was not made or did not answer (the call's own cause, bounded_cause, is
+    /// SourceEnd::unanswered). A missing key (ERROR_FILE_NOT_FOUND 2, ERROR_PATH_NOT_FOUND 3) is an empty answer; any
     /// other error on the key is `unreadable`; a child cap is a reason. What a child or a value reports of
     /// itself is for the parser (detail::child_state, reg_probe): only error 2 there means absent.
     [[nodiscard]] std::optional<yuzu::agent::win::RegRead> reg(const yuzu::agent::win::RegRequest& req) {
@@ -821,7 +823,7 @@ public:
         auto r = b_.read_reg(req);
         if (r.status != yuzu::agent::BoundedStatus::Completed) {
             reg_dead_ = true; // an unanswered call: every later one would be refused the same way
-            end_.note(CoverageState::inaccessible, yuzu::agent::bounded_cause(r.status));
+            end_.unanswered = yuzu::agent::bounded_cause(r.status);
             return std::nullopt;
         }
         if (r.win_error == detail::kErrorFileNotFound || r.win_error == detail::kErrorPathNotFound)
@@ -840,9 +842,9 @@ public:
     [[nodiscard]] SourceEnd finish(bool file_source) {
         // The row cap stops the parse through the sink's refusal, but it is a final end, not an interruption.
         const bool interrupted = end_.interrupted && !capped_;
-        if (file_source && !present_ && end_.state == CoverageState::complete && !interrupted)
-            end_.reason = reason::absent;
-        return SourceEnd{end_.state, end_.reason, interrupted, rows_, peak_};
+        if (file_source && !present_ && end_.state() == CoverageState::complete && !interrupted && end_.unanswered.empty())
+            end_.tally.add(CoverageState::complete, reason::absent);
+        return SourceEnd{end_.tally, interrupted, rows_, peak_, end_.unanswered};
     }
 
 private:
@@ -910,10 +912,10 @@ using FileParse = std::function<bool(Src&, const std::string& path, std::string_
 }
 
 [[nodiscard]] inline SourceSpec unsupported_source(std::string_view id, Family f, std::string_view impl,
-                                                   std::string_view why) {
+                                                   Reason why) {
     auto s = spec_of(id, f, impl, "unsupported");
     s.collect = [why](const Boundaries&, const RowSink&) {
-        return SourceEnd{CoverageState::unsupported, why, false, 0, 0};
+        return ended_in(CoverageState::unsupported, why);
     };
     return s;
 }
@@ -994,7 +996,7 @@ inline FileParse eap_xml_parse() {
 
 /// crypto-policies, TLS: one parser per file, chosen by its name. A fragment is not a whole configuration, so no
 /// default rows are added. The openssh and libreswan back-ends are two sources of their own (one family and one
-/// implementation each, so a filter on either is exact).
+/// implementation each, so a filter on either is exact; plan_linux binds their parsers).
 inline FileParse crypto_policies_parse() {
     return [](Src& s, const std::string& path, std::string_view text) {
         const auto name = path.substr(path.find_last_of('/') + 1);
@@ -1014,34 +1016,15 @@ inline FileParse crypto_policies_parse() {
     };
 }
 
-/// crypto-policies, SSH: the client and server back-ends, the dialect by file name.
-inline FileParse crypto_policies_ssh_parse() {
-    return [](Src& s, const std::string& path, std::string_view text) {
-        const auto name = path.substr(path.find_last_of('/') + 1);
-        SshState st;
-        st.dialect = name == "openssh.config" ? SshDialect::client : SshDialect::server;
-        return parse_ssh_config(text, s.ctx(path), st, s.out(), nullptr);
-    };
-}
-
-/// crypto-policies, IPsec: the libreswan back-end.
-inline FileParse crypto_policies_ipsec_parse() {
-    return [](Src& s, const std::string& path, std::string_view text) {
-        return parse_ipsec_conf(text, s.ctx(path), s.out(), nullptr);
-    };
-}
-
 /// One crypto-policies source. Where crypto-policies is not installed there is no system policy file to read:
-/// the absent source is `not_attempted`, `no_system_policy_file`, not `complete`.
+/// the absent source is `unsupported`, `no_system_policy_file`, not `complete`.
 [[nodiscard]] inline SourceSpec crypto_policies_source(std::string_view id, Family f, std::string_view impl,
                                                        std::vector<std::string> patterns, FileParse parse) {
     auto s = file_source(id, f, impl, std::move(patterns), std::move(parse));
     s.collect = [inner = std::move(s.collect)](const Boundaries& b, const RowSink& sink) {
         auto e = inner(b, sink);
-        if (e.state == CoverageState::complete && e.reason == reason::absent) {
-            e.state = CoverageState::not_attempted;
-            e.reason = reason::no_system_policy_file;
-        }
+        if (e.state() == CoverageState::complete && e.reason() == reason::absent)
+            e.tally = ended_in(CoverageState::unsupported, reason::no_system_policy_file).tally;
         return e;
     };
     return s;
@@ -1103,8 +1086,8 @@ inline SourceSpec schannel_protocols() {
             const std::string key = std::string(kSchannel) + "\\Protocols\\" + std::string(p);
             bool cut = false;
             const auto kids = children_of(s, key, sv_list({"Enabled", "DisabledByDefault"}), &cut);
-            if (!kids)
-                return;
+            if (!kids) // noted by Src::reg: a key that failed does not hide the protocols after it (once the registry is dead
+                continue; // or the slice has ended, every later call answers with no OS call)
             if (!parse_schannel_protocol(s.ctx(key), p, *kids, s.out(), cut))
                 return;
         }
@@ -1127,8 +1110,8 @@ inline SourceSpec schannel_suite_order() {
             {"SYSTEM\\CurrentControlSet\\Control\\Cryptography\\Configuration\\Local\\SSL\\00010002", "local"}};
         for (const auto& [key, scope] : keys) {
             auto r = s.reg(RegRequest{key, sv_list({"Functions"}), false, false});
-            if (!r)
-                return;
+            if (!r) // the policy key failing does not hide the local one
+                continue;
             const yuzu::agent::win::RegKeyValues empty;
             if (!parse_schannel_suite_order(s.ctx(key), scope, r->keys.empty() ? empty : r->keys[0], s.out()))
                 return;
@@ -1148,8 +1131,8 @@ inline SourceSpec httpsys() {
     return registry_source("win.httpsys", "schannel:httpsys", [](Src& s) {
         for (const std::string_view branch : {"SslBindingInfo", "SslSniBindingInfo"}) {
             const auto recs = httpsys_records(s, branch);
-            if (!recs)
-                return;
+            if (!recs) // the IP bindings failing does not hide the SNI bindings
+                continue;
             if (!parse_httpsys(s.ctx("SYSTEM\\CurrentControlSet\\Services\\HTTP\\Parameters\\" + std::string(branch)), *recs,
                                s.out()))
                 return;
@@ -1214,7 +1197,7 @@ inline SourceSpec sqlserver() {
                     instances.push_back({child.child, wow64});
         }
         for (const auto& inst : instances) {
-            if (!inst.name.starts_with("MSSQL"))
+            if (!lower_ascii(inst.name).starts_with("mssql")) // the registry folds case: so does the merge above
                 continue;
             if (!valid_sql_instance_key(inst.name)) { // an instance key the report will not put into a path
                 s.end().partial(reason::malformed_config);
@@ -1311,13 +1294,23 @@ inline SourceSpec sqlserver() {
                                             "/etc/crypto-policies/back-ends/nss.config",
                                             "/etc/crypto-policies/back-ends/java.config"},
                                            crypto_policies_parse()));
+        // the SSH back-ends: the client and server files, the dialect by file name
         p.push_back(crypto_policies_source("linux.crypto_policies_ssh", Family::ssh, "openssh",
                                            {"/etc/crypto-policies/back-ends/openssh.config",
                                             "/etc/crypto-policies/back-ends/opensshserver.config"},
-                                           crypto_policies_ssh_parse()));
+                                           [](Src& s, const std::string& path, std::string_view text) {
+                                               SshState st;
+                                               st.dialect = path.substr(path.find_last_of('/') + 1) == "openssh.config"
+                                                                ? SshDialect::client
+                                                                : SshDialect::server;
+                                               return parse_ssh_config(text, s.ctx(path), st, s.out(), nullptr);
+                                           }));
+        // the libreswan back-end
         p.push_back(crypto_policies_source("linux.crypto_policies_ipsec", Family::ipsec, "libreswan",
                                            {"/etc/crypto-policies/back-ends/libreswan.config"},
-                                           crypto_policies_ipsec_parse()));
+                                           [](Src& s, const std::string& path, std::string_view text) {
+                                               return parse_ipsec_conf(text, s.ctx(path), s.out(), nullptr);
+                                           }));
         p.push_back(file_source("linux.gnutls", Family::tls, "gnutls", {"/etc/gnutls/config"},
                                 [](Src& s, const std::string& path, std::string_view text) {
                                     return parse_gnutls_config(text, s.ctx(path), "gnutls", s.out());
@@ -1415,10 +1408,28 @@ inline SourceSpec sqlserver() {
 /// shells defines it.
 [[nodiscard]] Boundaries make_os_boundaries(std::chrono::steady_clock::time_point deadline);
 
+/// The boundaries of a POSIX shell: the file, directory and certificate reads over its mount table (`mounts`, the
+/// one thing a shell reads for itself) and the no-link walker leg `ops` it built from that table. Linux and macOS
+/// differ in nothing else.
+[[nodiscard]] inline Boundaries make_posix_boundaries(const RefusedMounts& mounts, yuzu::shared::fs_walk::FsOps ops,
+                                                      std::chrono::steady_clock::time_point deadline) {
+    const auto shared_ops = std::make_shared<const yuzu::shared::fs_walk::FsOps>(std::move(ops));
+    Boundaries b;
+    b.read_file = [mounts, deadline](const std::string& path) {
+        return read_config_file(path, mounts, deadline, read_chunk_call, steady_now);
+    };
+    b.list_dir = [shared_ops, mounts](const std::string& dir, std::size_t max) {
+        return list_config_dir(*shared_ops, dir, max, mounts, read_chunk_call);
+    };
+    b.read_cert_file = make_cert_file_reader(mounts, deadline);
+    b.out_of_time = [deadline] { return steady_now() >= deadline; };
+    return b;
+}
+
 /// Reads one source (and only that one), streaming its rows to the sink, and says how it ended.
 [[nodiscard]] inline SourceEnd collect_source(const SourceSpec& spec, const Boundaries& b, const RowSink& sink) {
     if (!spec.collect)
-        return SourceEnd{CoverageState::not_attempted, reason::unreadable, false, 0, 0};
+        return ended_in(CoverageState::not_attempted, reason::unreadable);
     return spec.collect(b, sink);
 }
 

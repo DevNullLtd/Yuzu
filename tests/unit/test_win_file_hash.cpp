@@ -20,7 +20,7 @@
 
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
-#include "win_bounded_run.hpp" // agents/core/src
+#include "bounded_run.hpp" // agents/core/src
 #include "win_junction_test_support.hpp" // empty off Windows
 #include "test_getenv.hpp"
 
@@ -163,7 +163,7 @@ std::unique_ptr<HandleHashOps> serving_ops(const std::shared_ptr<Calls>& calls,
 
 /// A slot of the case's own, never destroyed: an abandoned worker may outlive the case.
 SingleFlightSlot& fresh_slot() {
-    return yuzu::agent::win::detail::new_slot();
+    return yuzu::agent::bounded_run::new_slot();
 }
 
 /// True once the slot admits and completes a call again.

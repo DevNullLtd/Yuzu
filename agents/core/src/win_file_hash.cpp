@@ -5,7 +5,7 @@
 #include <yuzu/agent/win_file_hash.hpp>
 
 #include "hash_pacer.hpp"
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 #include "win_held_file.hpp" // duplicate_held, facts_of (Windows only)
 
 #include <bounded_file_hash.hpp>
@@ -309,7 +309,7 @@ HandleHashResult run_setup(SingleFlightSlot& slot, Make&& make, std::uint64_t ma
                            std::chrono::milliseconds deadline, std::shared_ptr<const std::atomic<bool>> cancel,
                            HashIoMode io_mode, const yuzu::shared::file_search::GovernorLimits& pace,
                            ExposeView expose) {
-    auto ops = detail::contained_setup(make);
+    auto ops = bounded_run::contained_setup(make);
     if (!ops || !*ops)
         return HandleHashResult{};
     return run(slot, std::move(*ops), max_bytes, deadline, std::move(cancel), io_mode, pace, std::move(expose));

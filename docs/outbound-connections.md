@@ -5,7 +5,8 @@ server authenticates, and which request definitions (from the shipped packs,
 [`outbound-pack-format.md`](outbound-pack-format.md)) may use it. The server stores connections in
 Postgres (schema `outbound_connection_store`, [ADR-0077](adr/0077-outbound-connection-store.md)).
 
-Nothing sends a request yet. Connections are administered over REST, and read over MCP
+Nothing sends a request yet; queued requests are described in
+[`outbound-requests.md`](outbound-requests.md). Connections are administered over REST, and read over MCP
 ([user manual](user-manual/outbound-connections.md)); there is no dashboard page.
 
 ## Fields
@@ -27,8 +28,11 @@ definition is refused. The store holds at most 1000 connections.
 Each connection has a revision. An update states the revision it read and is refused as `changed`
 when another update has committed since. Pausing does not move it.
 
-The allowed list and the pause flag are stored data. Nothing in this release checks either when a
-request is sent, because nothing sends a request.
+The allowed list and the pause flag are stored data. The sender checks both on the claimed request,
+on one snapshot of the row: a paused connection holds its requests and its credential is not opened,
+and a definition the connection does not allow ends the request ([outbound
+sender](outbound-sender.md#what-is-checked-at-send-time)). Nothing submits a request yet, so nothing
+is sent.
 
 ## Destination rules
 
@@ -71,7 +75,9 @@ and secret to 3066 bytes together.
 
 The sealed value also carries the destination it was stored for: host, port, path prefix,
 authentication and key header, so that a sender can refuse a row that was changed directly in the
-database. This release opens no credential and makes no such check. So that the sealed destination
+database. The sender opens the credential for one send (`open_credential`) and refuses when the sealed
+destination is not the row's: that is audited as `outbound_connection.credential.binding_mismatch`
+(the connection id only) and counted, and the request ends `dead`. So that the sealed destination
 is the row's own, **a change to any of those five needs the credential again** (a change to `none`
 drops the credential). A change to the allowed list alone keeps the stored one.
 

@@ -2289,23 +2289,26 @@ yuzu::shared::SecretArray<yuzu::shared::sealed_token::kKeyBytes> discover_key() 
 
 /// One device-load reading per call against a baseline the reader keeps: the rates (processor, disk) need two readings,
 /// so the first check of a call waits out its precheck window for the second. A reading the agent could not finish is
-/// every signal unchecked, which is not busy.
-yuzu::shared::file_search::LoadReader baselined_load_reader() {
-    return [baseline = yuzu::agent::DeviceLoadBaseline{}]() mutable {
-        return yuzu::agent::keep_load_read(baseline,
-                                           yuzu::agent::read_device_load(baseline, yuzu::agent::kDeviceLoadDeadline));
+/// empty: the check judges it as every signal unchecked and refuses the call (certificates_governor.hpp, LoadWatch).
+yuzu::certificates_governor::LoadWatch::Read baselined_load_read() {
+    return [baseline = yuzu::agent::DeviceLoadBaseline{}]() mutable -> std::optional<yuzu::shared::DeviceLoadReading> {
+        const auto read = yuzu::agent::read_device_load(baseline, yuzu::agent::kDeviceLoadDeadline);
+        if (read.status != yuzu::agent::BoundedStatus::Completed)
+            return std::nullopt;
+        return yuzu::agent::keep_load_read(baseline, read);
     };
 }
 
-/// The device-load check ahead of one `discover`, `scan` or `protocols` call: true when the device reads busy, and the
-/// refusal is logged with the signals and values that made it so. The walk keeps its tracker for the slice (its governor
-/// samples it) and calls `precheck` itself.
+/// The device-load check ahead of one `discover`, `scan` or `protocols` call: true when the device reads busy or its load
+/// could not be read, and the refusal is logged with the signals and values that made it so. The walk keeps its tracker
+/// for the slice (its governor samples it) and calls `precheck` itself.
 bool device_refuses_call(std::string_view action) {
-    yuzu::shared::file_search::LoadTracker load(yuzu::shared::file_search::LoadLimits{}, baselined_load_reader(), 0);
-    const bool refused = load.precheck([](std::chrono::milliseconds d) { std::this_thread::sleep_for(d); });
-    if (refused)
+    yuzu::certificates_governor::LoadWatch watch(baselined_load_read());
+    yuzu::shared::file_search::LoadTracker load(yuzu::shared::file_search::LoadLimits{}, watch.reader(), 0);
+    const bool busy = load.precheck([](std::chrono::milliseconds d) { std::this_thread::sleep_for(d); });
+    if (busy)
         yuzu::certificates_governor::log_load(action, load.report(), "busy");
-    return refused;
+    return yuzu::certificates_governor::refused_by_load(action, busy, watch);
 }
 
 /// What a slice of `discover`, of `scan` and of `walk` shares: the action's stop predicate and, on macOS, the console
@@ -2363,59 +2366,70 @@ yuzu::certificates_governor::HeldSince& held_since(yuzu::agent::ActionSlotId id)
     return g_held_since[static_cast<std::size_t>(id)];
 }
 
-/// The one place a call's answer is governed after the slice: its log line and its counter.
+/// The one place a call's answer is governed after the slice: its log line, the line of a read that did not answer, and
+/// its counter.
 void governed_answer(std::string_view action, const yuzu::certificates_discover::SliceResult& result,
                      std::optional<std::chrono::milliseconds> held) noexcept {
     yuzu::certificates_governor::log_answer(action, result.status, result.reason, held);
-    g_heartbeat.count_answer(result.status, result.reason, !result.slice_gap);
+    if (!result.unanswered.empty())
+        yuzu::certificates_governor::log_unanswered(action, result.unanswered);
+    g_heartbeat.count_answer(result.status, result.reason, result.whole());
 }
 
-/// One slice of `discover` or of `scan`: the same driver, cursor key, load check, decode and rows, with the plan, the
-/// `source_kinds` vocabulary and, for `scan`, the keystore password as the only differences. A cursor of one action is
-/// refused by the other (its query and its plan differ). `plugin_ctx` is the C context `init` kept: the one place a
-/// secret is read from.
-int run_slice_action(YuzuPluginContext* plugin_ctx, yuzu::CommandContext& ctx, yuzu::Params params, bool scan) {
-    namespace cd = yuzu::certificates_discover;
-    const std::string_view action = scan ? "scan" : "discover";
-    yuzu::certificates_governor::log_event(action, "start");
-    // The family's slot, held for the whole call: a second call of the family is answered `busy` ahead of any plan.
-    const yuzu::agent::ActionSlotId family =
-        scan ? yuzu::agent::ActionSlotId::certificates_scan : yuzu::agent::ActionSlotId::certificates_discover;
-    const yuzu::agent::ActionSlotHold hold = yuzu::agent::try_hold_action_slot(family);
-    const yuzu::certificates_governor::HoldStamp stamp(held_since(family), static_cast<bool>(hold),
-                                                       std::chrono::steady_clock::now());
-    cd::Request req = cd::parse_request([&](std::string_view name) { return std::string(params.get(name)); },
-                                        scan ? std::span<const std::string_view>(cd::kScanSourceKinds)
-                                             : std::span<const std::string_view>(cd::kSourceKinds));
-    // The ONE keystore password of a scan: the parameter names a secret (a reference, never a value) the operator
-    // configured for this plugin, and the server delivered it with this command (ADR-3011) when the row's escalation
-    // admitted it. The pointer is agent memory, valid until execute returns and on this thread only: it is handed down
-    // as a `const char*` to the keystore readers by the plan below, never copied, stored, logged or put in a row.
-    const char* operator_password = nullptr;
-    if (scan) {
-        const std::string ref(params.get(yuzu::certificates_scan::kKeystoreSecretParam));
-        operator_password = yuzu::certificates_scan::apply_secret_ref(
-            req, ref, ref.empty() ? nullptr : yuzu_ctx_get_secret(plugin_ctx, ref.c_str()));
+/// What the one action runner hands an action's body: the call, its parameters, the family slot it holds (or was refused)
+/// and the writer of its rows. `plugin_ctx` is the C context `init` kept: the one place a secret is read from.
+struct ActionCall {
+    YuzuPluginContext* plugin_ctx;
+    yuzu::CommandContext& ctx;
+    yuzu::Params params;
+    const yuzu::agent::ActionSlotHold& hold;
+    const yuzu::certificates_discover::RowWriter& write;
+
+    [[nodiscard]] yuzu::certificates_discover::ParamFn param() const {
+        return [this](std::string_view name) { return std::string(params.get(name)); };
     }
+};
+
+/// One slice of `discover` or of `scan`: the same driver, cursor key, load check, decode and rows, over the plan `make_plan`
+/// builds from the platform context. A cursor of one action is refused by the other (its query and its plan differ).
+template <class MakePlan>
+yuzu::certificates_discover::SliceResult run_plan_slice(const ActionCall& call, const yuzu::certificates_discover::Request& req,
+                                                        std::string_view action, MakePlan make_plan) {
+    namespace cd = yuzu::certificates_discover;
     const auto deadline = std::chrono::steady_clock::now() + kDiscoverActionBudget;
-
     const cd::PlatformCtx platform = slice_platform(deadline);
-
     cd::SliceEnv env;
     env.request = &req;
-    env.make_plan = [platform, scan, operator_password] {
-        return scan ? yuzu::certificates_scan::build_scan_plan(platform, operator_password)
-                    : cd::build_platform_plan(platform);
-    };
+    env.make_plan = [platform, make_plan] { return make_plan(platform); };
     env.key = discover_key(); // a draw that failed at init is tried again here
-    env.busy_reason = [&hold, action] {
+    env.busy_reason = [&hold = call.hold, action] {
         return yuzu::certificates_governor::admit(static_cast<bool>(hold), [action] { return device_refuses_call(action); });
     };
     env.stop = platform.stop;
     env.decode = yuzu::certificates_ssh_openpgp::decode_object;
-    const cd::SliceResult result = cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); });
-    governed_answer(action, result, stamp.held_for());
-    return result.exit_code;
+    return cd::run_slice(env, call.write);
+}
+
+yuzu::certificates_discover::SliceResult run_discover(const ActionCall& call) {
+    namespace cd = yuzu::certificates_discover;
+    const cd::Request req = cd::parse_request(call.param(), std::span<const std::string_view>(cd::kSourceKinds));
+    return run_plan_slice(call, req, "discover", [](const cd::PlatformCtx& platform) { return cd::build_platform_plan(platform); });
+}
+
+yuzu::certificates_discover::SliceResult run_scan(const ActionCall& call) {
+    namespace cd = yuzu::certificates_discover;
+    cd::Request req = cd::parse_request(call.param(), std::span<const std::string_view>(cd::kScanSourceKinds));
+    // The ONE keystore password of a scan: the parameter names a secret (a reference, never a value) the operator
+    // configured for this plugin, and the server delivered it with this command (ADR-3011) when the row's escalation
+    // admitted it. The pointer is agent memory, valid until execute returns and on this thread only: it is handed down
+    // as a `const char*` to the keystore readers by the plan below, never copied, stored, logged or put in a row.
+    const std::string ref(call.params.get(yuzu::certificates_scan::kKeystoreSecretParam));
+    const char* operator_password = yuzu::certificates_scan::apply_secret_ref(
+        req, ref, ref.empty() ? nullptr : yuzu_ctx_get_secret(call.plugin_ctx, ref.c_str()));
+    const auto make_plan = [operator_password](const cd::PlatformCtx& platform) {
+        return yuzu::certificates_scan::build_scan_plan(platform, operator_password);
+    };
+    return run_plan_slice(call, req, "scan", make_plan);
 }
 
 /// One slice of `walk` (ADR-3010 D12): the same driver, cursor key and rows, over the stages of certificates_walk.hpp
@@ -2424,17 +2438,12 @@ int run_slice_action(YuzuPluginContext* plugin_ctx, yuzu::CommandContext& ctx, y
 /// slice governor paces every listing and read at a half duty cycle and ends the slice when the device stays busy.
 /// The thread's view of the disks (no dataless download on macOS, no error dialogs and cloud files shown as they are
 /// on Windows) is held by guards for the whole slice.
-int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
+yuzu::certificates_discover::SliceResult run_walk(const ActionCall& call) {
     namespace cd = yuzu::certificates_discover;
     namespace cw = yuzu::certificates_walk;
     namespace fsr = yuzu::shared::file_search;
-    const cd::Request req = cd::parse_request([&](std::string_view name) { return std::string(params.get(name)); },
-                                              std::span<const std::string_view>(cw::kWalkSourceKinds));
-    yuzu::certificates_governor::log_event("walk", "start");
-    // The walk slot, held for the whole call: a second walk is answered `busy` ahead of any plan.
-    const yuzu::agent::ActionSlotHold hold = yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_walk);
-    const yuzu::certificates_governor::HoldStamp stamp(held_since(yuzu::agent::ActionSlotId::certificates_walk),
-                                                       static_cast<bool>(hold), std::chrono::steady_clock::now());
+    const yuzu::agent::ActionSlotHold& hold = call.hold; // the walk slot: a second walk is answered `busy` ahead of any plan
+    const cd::Request req = cd::parse_request(call.param(), std::span<const std::string_view>(cw::kWalkSourceKinds));
     // The walker leg kept between slices is touched only by the call that holds the walk slot. The guard drops it at its
     // construction when this call starts a new pass or finds it expired, and at the end of the call unless the slice
     // left a pass to continue: a refused cursor, a failed slice and a throw drop it. A call refused the slot touches
@@ -2457,7 +2466,8 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
     const auto sleep = [](std::chrono::milliseconds d) { std::this_thread::sleep_for(d); };
     const fsr::GovernorLimits limits = cw::walk_governor_limits();
     // one reading per call against a baseline kept for the slice: the rates need two
-    fsr::LoadTracker load(limits.load, baselined_load_reader(), 0);
+    yuzu::certificates_governor::LoadWatch watch(baselined_load_read());
+    fsr::LoadTracker load(limits.load, watch.reader(), 0);
     fsr::SliceGovernor governor(limits, {[] { return fsr::Clock::now(); }, sleep}, &load);
     const auto stop = [&governor] { return cw::walk_stop(governor, fsr::Clock::now()); };
 
@@ -2476,7 +2486,9 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
     env.decode = yuzu::certificates_ssh_openpgp::decode_object;
     env.cursor = cw::kWalkCursor;
     env.busy_reason = [&] {
-        return yuzu::certificates_governor::admit(static_cast<bool>(hold), [&] { return load.precheck(sleep); });
+        return yuzu::certificates_governor::admit(static_cast<bool>(hold), [&] {
+            return yuzu::certificates_governor::refused_by_load("walk", load.precheck(sleep), watch);
+        });
     };
     // one read of the disks per slice, shared by the scan stage (which judges the same Windows ProfileList) and the volume stage
     const cw::VolumesFn volumes = cw::read_once([] { return cw::read_walk_volumes(); });
@@ -2487,27 +2499,20 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
         },
         volumes,
         [](const cw::WalkUnit& unit, const std::function<bool()>& unit_stop) { return cw::make_walk_leg(unit, unit_stop); });
-    const cd::SliceResult result = cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); });
+    const cd::SliceResult result = cd::run_slice(env, call.write);
     release.settle(result.status);
     yuzu::certificates_governor::log_load("walk", load.report(), result.status);
     if (load.report().yielded)
         g_heartbeat.count(yuzu::certificates_governor::Outcome::load_yield);
-    governed_answer("walk", result, stamp.held_for());
-    return result.exit_code;
+    return result;
 }
 
 /// The protocols action: the sources of this OS, one slice at a time under a sealed cursor (protocols_action.hpp).
 /// The cursor key is discover's: one key per process. The family slot is held for the whole call and the device-load
 /// check is the one discover and scan make: a second call or a busy device answers `busy` ahead of any boundary.
-int run_protocols(yuzu::CommandContext& ctx, yuzu::Params params) {
+yuzu::certificates_discover::SliceResult run_protocols(const ActionCall& call) {
     namespace cp = yuzu::certificates_protocols;
-    yuzu::certificates_governor::log_event("protocols", "start");
-    const yuzu::agent::ActionSlotHold hold =
-        yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_protocols);
-    const yuzu::certificates_governor::HoldStamp stamp(held_since(yuzu::agent::ActionSlotId::certificates_protocols),
-                                                       static_cast<bool>(hold), std::chrono::steady_clock::now());
-    const cp::ProtoRequest req =
-        cp::parse_protocols_request([&](std::string_view name) { return std::string(params.get(name)); });
+    const cp::ProtoRequest req = cp::parse_protocols_request(call.param());
     cp::ProtoEnv env;
     env.request = &req;
 #if defined(_WIN32)
@@ -2520,55 +2525,52 @@ int run_protocols(yuzu::CommandContext& ctx, yuzu::Params params) {
     env.plan = cp::plan_linux();
 #endif
     env.key = discover_key(); // a draw that failed at init is tried again here
-    env.busy_reason = [&hold] {
+    env.busy_reason = [&hold = call.hold] {
         return yuzu::certificates_governor::admit(static_cast<bool>(hold), [] { return device_refuses_call("protocols"); });
     };
     env.make_boundaries = [](std::chrono::steady_clock::time_point deadline) { return cp::make_os_boundaries(deadline); };
     env.clock = [] { return std::chrono::steady_clock::now(); };
-    const auto result = cp::run_protocols_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); });
-    governed_answer("protocols", result, stamp.held_for());
-    return result.exit_code;
+    return yuzu::certificates_discover::run_slice(cp::protocols_slice_env(env), call.write);
 }
 
-/// The protocols action's containment (certificates_contained.hpp): the trailer is `internal_error`, reason
-/// `action_failed`, and the typed result status `certificates:protocols:internal_error`.
-int run_protocols_contained(yuzu::CommandContext& ctx, yuzu::Params params) noexcept {
-    return yuzu::certificates::run_contained(
-        [&] { return run_protocols(ctx, params); },
-        [&] {
-            g_heartbeat.count(yuzu::certificates_governor::Outcome::failed);
-            ctx.write_output(yuzu::certificates_protocols::protocols_trailer_row("internal_error", "action_failed", 0,
-                                                                                "00000000", false));
-        },
-        [&] {
-            ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
-                                  "certificates:protocols:internal_error");
-        },
-        "protocols");
-}
+/// One paged action: its name, the family slot it holds, the kind its trailer carries and the body that parses its request,
+/// builds its env and runs the driver.
+struct ActionDescriptor {
+    std::string_view label;
+    yuzu::agent::ActionSlotId slot;
+    std::string_view trailer_kind;
+    yuzu::certificates_discover::SliceResult (*body)(const ActionCall&);
+};
 
-/// The containment of `discover`, `scan` and `walk` at the plugin ABI seam, under the one template all the paged
-/// actions share (certificates_contained.hpp): the trailer is `internal_error`, reason `action_failed`, and the
-/// typed result status `certificates:<action>:internal_error`. `run_slice_action` parses the request before the
-/// slice's own catch and `run_slice` writes its coverage, cursor and trailer rows outside the source loop's catch,
-/// so an allocation failure or a throwing output callback could otherwise cross the C boundary.
-int run_slice_contained(YuzuPluginContext* plugin_ctx, yuzu::CommandContext& ctx, yuzu::Params params,
-                        std::string_view action) noexcept {
-    return yuzu::certificates::run_contained(
-        [&] {
-            return action == "walk" ? run_walk(ctx, params)
-                                    : run_slice_action(plugin_ctx, ctx, params, action == "scan");
+constexpr ActionDescriptor kPagedActions[] = {
+    {"discover", yuzu::agent::ActionSlotId::certificates_discover, "discover", &run_discover},
+    {"scan", yuzu::agent::ActionSlotId::certificates_scan, "discover", &run_scan},
+    {"walk", yuzu::agent::ActionSlotId::certificates_walk, "discover", &run_walk},
+    {"protocols", yuzu::agent::ActionSlotId::certificates_protocols, "protocols", &run_protocols},
+};
+
+/// The one route of `discover`, `scan`, `walk` and `protocols`: the family's slot is taken first, held for the whole call and
+/// ahead of any request parse (a second call is answered `busy` before anything is built), the body runs the driver, and the
+/// answer is governed (its log line and its counter). The call is contained at the plugin ABI seam under the one template all
+/// the paged actions share (certificates_contained.hpp): a request parse before the slice's own catch, and the coverage,
+/// cursor and trailer rows `run_slice` writes outside the source loop's catch, could otherwise cross the C boundary.
+int run_action(const ActionDescriptor& action, YuzuPluginContext* plugin_ctx, yuzu::CommandContext& ctx,
+               yuzu::Params params) noexcept {
+    const yuzu::certificates_discover::RowWriter write = [&ctx](std::string_view row) { ctx.write_output(std::string(row)); };
+    return yuzu::certificates::run_action_contained(
+        action.label, action.trailer_kind, write, [] { g_heartbeat.count(yuzu::certificates_governor::Outcome::failed); },
+        [&ctx](const std::string& text) {
+            ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN, text.c_str());
         },
         [&] {
-            g_heartbeat.count(yuzu::certificates_governor::Outcome::failed);
-            ctx.write_output(::yuzu::shared::cert::trailer_row("internal_error", "action_failed", 0, "00000000",
-                                                                std::nullopt, false));
-        },
-        [&] {
-            ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
-                                  ("certificates:" + std::string(action) + ":internal_error").c_str());
-        },
-        action);
+            yuzu::certificates_governor::log_event(action.label, "start");
+            const yuzu::agent::ActionSlotHold hold = yuzu::agent::try_hold_action_slot(action.slot);
+            const yuzu::certificates_governor::HoldStamp stamp(held_since(action.slot), static_cast<bool>(hold),
+                                                               std::chrono::steady_clock::now());
+            const auto result = action.body({plugin_ctx, ctx, params, hold, write});
+            governed_answer(action.label, result, stamp.held_for());
+            return result.exit_code;
+        });
 }
 
 
@@ -2630,9 +2632,9 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "bounded content read + ordered walker over the fixed trust roots, the machine's SSH directory and the "
          "system OpenPGP keyrings, libcrypto + the in-tree DER walk and the in-tree SSH and OpenPGP decoders, and the "
          "UEFI Secure Boot variables and the shim's MOK lists through agent core's bounded read of one variable",
-         "the TPM endorsement certificate is reported unsupported (not_supported_here), so an answer that reads the "
-         "firmware kind is coverage=partial; a firmware variable that cannot be read is named in its coverage row and "
-         "is never reported as empty"},
+         "the TPM endorsement certificate is reported unsupported (not_supported_here), which is not a gap, so an answer "
+         "that reads the firmware kind can say coverage=complete; a firmware variable that cannot be read is named in "
+         "its coverage row and is never reported as empty"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 2,
          "SecItem keychain pages + trust settings (in-process, bounded) + security find-certificate argv "
@@ -2932,11 +2934,9 @@ public:
             return 0;
         }
 
-        if (action == "discover" || action == "scan" || action == "walk")
-            return run_slice_contained(ctx_, ctx, params, action);
-
-        if (action == "protocols")
-            return run_protocols_contained(ctx, params);
+        for (const ActionDescriptor& paged : kPagedActions)
+            if (action == paged.label)
+                return run_action(paged, ctx_, ctx, params);
 
         ctx.write_output(std::format("unknown action: {}", action));
         return 1;

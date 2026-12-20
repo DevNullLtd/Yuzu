@@ -15,7 +15,7 @@ scope: >-
 builds-on: >-
   ADR-3002 (acquisition ladder; the in-process native calls these reads make)
 related: ["3002-acquisition-ladder", "0016-agent-daily-sync-framework"]
-context-refs: ["agents/core/include/yuzu/agent/bounded_single_flight.hpp", "agents/core/include/yuzu/agent/bounded_status.hpp", "agents/core/src/win_bounded_run.hpp", "agents/shared/bounded_wait.hpp", "tests/test_bounded_os_call_lexical.py", "docs/cpp-conventions.md"]
+context-refs: ["agents/core/include/yuzu/agent/bounded_single_flight.hpp", "agents/core/include/yuzu/agent/bounded_status.hpp", "agents/core/src/bounded_run.hpp", "agents/shared/bounded_wait.hpp", "tests/test_bounded_os_call_lexical.py", "docs/cpp-conventions.md"]
 ---
 
 # ADR-3008: bounded OS calls live in agent-core
@@ -192,9 +192,9 @@ call together.
   `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`, a
   direct include of the driver, a `_for_test` seam in plugin sources and any spelling of
   `read_file_content_chunk` in a plugin (its allow-list names three files of the certificates plugin:
-  `certificates_file_leg.hpp`, the POSIX leg the `discover` and `scan` shells share, `certificates_scan_win.cpp`,
-  the Windows shell of `scan` (ADR-3010), and `protocols_reader.cpp`, which reads the protocol configuration
-  files and types a directory by one byte; and three files of the `files` plugin: `files_actions.cpp`, and
+  `certificates_file_leg.hpp`, the POSIX leg the `discover` and `scan` shells share, and
+  `certificates_file_leg_win.cpp`, the Windows leg both shells share (ADR-3010, the first consumers), and `protocols_reader.cpp`, which reads the protocol configuration files and types a
+  directory by one byte; and three files of the `files` plugin: `files_actions.cpp`, and
   `file_search_posix.cpp` and `file_search_win.cpp`, the two OS shells that take a matched file's digest; a
   plugin that reads a file's content adds its file to the gate, on purpose).
 - `write_file_content` (`file_content_write.hpp`) is the one write of a file's content. The gate allow-lists one

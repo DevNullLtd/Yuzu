@@ -1,7 +1,7 @@
 /**
  * test_bounded_single_flight.cpp -- yuzu::agent::SingleFlightSlot, detail::bounded_single_flight,
  * the BoundedStatus mapping (bounded_status.hpp) and the Net* page loop
- * yuzu::agent::win::detail::drain_net_pages and contained_setup (win_bounded_run.hpp).
+ * bounded_run::drain_net_pages and contained_setup (bounded_run.hpp).
  *
  * The driver is instantiated in THIS image with test-owned static slots (a slot must outlive any
  * abandoned worker). Ordering comes from promises and the slot's waiter count, every gate is
@@ -21,7 +21,7 @@
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
 #include "thread_pool.hpp"
-#include "win_bounded_run.hpp" // agents/core/src
+#include "bounded_run.hpp" // agents/core/src
 
 #include <spdlog/sinks/base_sink.h>
 #include <spdlog/spdlog.h>
@@ -52,12 +52,12 @@ using yuzu::agent::BoundedStatus;
 using yuzu::agent::SingleFlightSlot;
 using yuzu::agent::SlotWait;
 using yuzu::agent::detail::bounded_single_flight;
-using yuzu::agent::win::detail::contained_setup;
-using yuzu::agent::win::detail::drain_net_pages;
-using yuzu::agent::win::detail::Drained;
-using yuzu::agent::win::detail::kMaxNetPages;
-using yuzu::agent::win::detail::NetPage;
-using yuzu::agent::win::detail::run_bounded_read;
+using yuzu::agent::bounded_run::contained_setup;
+using yuzu::agent::bounded_run::drain_net_pages;
+using yuzu::agent::bounded_run::Drained;
+using yuzu::agent::bounded_run::kMaxNetPages;
+using yuzu::agent::bounded_run::NetPage;
+using yuzu::agent::bounded_run::run_bounded_read;
 
 namespace {
 

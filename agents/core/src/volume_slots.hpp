@@ -6,7 +6,7 @@
  * agent-core. Portable, so the sharing rule is tested on every OS.
  */
 
-#include "win_bounded_run.hpp" // new_slot, contained_setup
+#include "bounded_run.hpp" // new_slot, contained_setup
 
 #include <yuzu/agent/bounded_single_flight.hpp>
 
@@ -30,14 +30,14 @@ public:
 
     /// nullptr when the slot could not be made (the caller's read is then Rejected).
     [[nodiscard]] SingleFlightSlot* get(unsigned read, const std::string& root) noexcept {
-        const auto made = win::detail::contained_setup([&] {
+        const auto made = bounded_run::contained_setup([&] {
             const std::lock_guard lock{mtx_};
             std::pair<unsigned, std::string> key{read, root};
             if (!slots_.contains(key) && slots_.size() >= cap_)
                 key.second.clear();
             SingleFlightSlot*& slot = slots_[key];
             if (slot == nullptr)
-                slot = &win::detail::new_slot();
+                slot = &bounded_run::new_slot();
             return slot;
         });
         return made.value_or(nullptr);

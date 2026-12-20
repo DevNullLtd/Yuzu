@@ -134,7 +134,7 @@ inline constexpr unsigned kApplication = 1; ///< the class of every TR-03110 tag
         return rec;
     got.id = std::move(rec.id);
     got.decode = DecodeStatus::ok;
-    got.walked_as_certificate = true;
+    got.walked_as_object = true;
     return got;
 }
 

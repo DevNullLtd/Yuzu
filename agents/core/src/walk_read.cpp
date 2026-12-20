@@ -17,8 +17,8 @@
 
 #include <yuzu/agent/walk_read.hpp>
 
+#include "bounded_run.hpp" // new_slot, contained_setup
 #include "volume_slots.hpp"
-#include "win_bounded_run.hpp" // new_slot, contained_setup
 
 #include <yuzu/agent/bounded_single_flight.hpp>
 
@@ -93,16 +93,16 @@ static_assert(detail::kMaxVolumeSlots == kReadsPerRoot * kRootsBeforeSharing);
 /// nullptr when the slot could not be made (the caller's read is then Rejected).
 [[nodiscard]] SingleFlightSlot* volume_slot(Kind kind, const std::string& walk_root) noexcept {
     // Never destroyed: an abandoned worker can return after the process has begun to exit.
-    const auto table = win::detail::contained_setup([] {
+    const auto table = bounded_run::contained_setup([] {
         static auto* const slots = new detail::VolumeSlots{detail::kMaxVolumeSlots};
         return slots;
     });
     return table ? (*table)->get(static_cast<unsigned>(kind), walk_root) : nullptr;
 }
 
-SingleFlightSlot& g_space_slot = win::detail::new_slot();
+SingleFlightSlot& g_space_slot = bounded_run::new_slot();
 #if !defined(_WIN32)
-SingleFlightSlot& g_mounts_slot = win::detail::new_slot();
+SingleFlightSlot& g_mounts_slot = bounded_run::new_slot();
 #endif
 
 std::atomic<void (*)()> g_test_hook{nullptr};
