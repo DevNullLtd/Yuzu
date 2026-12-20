@@ -1090,6 +1090,33 @@ TEST_CASE("imprint baseline: a stop commits the position and the next slice resu
     CHECK(r.cursors_at_release.back() == cursor);
 }
 
+TEST_CASE("imprint baseline: a baseline stopped part way reads building, and no answer built from it is complete",
+          "[imprint][baseline][verdict]") {
+    Rig r;
+    for (int i = 0; i < 5; ++i)
+        r.add_file("/r/f" + std::to_string(i), 100 + static_cast<std::uint64_t>(i));
+    r.stop = [&r] { return r.stamp_calls >= 2; };
+    REQUIRE(r.slice() == SliceOutcome::more); // stopped between two files: the baseline has not reached its end
+    CHECK(r.text("SELECT state FROM volumes") == "building");
+    const auto verdict = verdict_of(*r.db->device_facts());
+    CHECK_FALSE(verdict.complete);
+    CHECK(verdict.count(Reason::reconciling) == 1);
+
+    // The answer a lookup builds from the same store says so, and a digest it does not hold is not read as absent.
+    FindRequest request;
+    request.digests.push_back(Sha256Digest{});
+    const auto answer = answer_find(request, r.db->answer_snapshot(request.digests, AnswerRead{.quota = 3}),
+                                    [](const std::string&) { return false; });
+    CHECK_FALSE(answer.complete);
+    REQUIRE(answer.rows.size() >= 2);
+    const auto& coverage = answer.rows[answer.rows.size() - 2];
+    CHECK(coverage.starts_with("coverage|partial|"));
+    CHECK(coverage.find("reconciling=1") != std::string::npos);
+    const auto state = answer_state(answer.rows);
+    CHECK(state.known);
+    CHECK_FALSE(state.absent_is_certain());
+}
+
 TEST_CASE("imprint baseline: a full store keeps the earlier position and is no stall",
           "[imprint][baseline]") {
     Rig r;
