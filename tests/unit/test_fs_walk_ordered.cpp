@@ -165,6 +165,7 @@ struct Rig {
 DirEntry D(std::string n) { return {std::move(n), T::dir}; }
 DirEntry F(std::string n) { return {std::move(n), T::file}; }
 DirEntry L(std::string n) { return {std::move(n), T::link}; }
+DirEntry O(std::string n) { return {std::move(n), T::other}; }
 DirEntry M(std::string n) { return {std::move(n), T::network_mount}; }
 /// An entry the leg cannot search: reported with `c`, whatever its type.
 DirEntry G(std::string n, T t, Cause c) {
@@ -569,6 +570,102 @@ TEST_CASE("walk_ordered: a network mount is one gap, counted, never visited or l
     CHECK(res.stats.mounts_skipped == 1);
     CHECK(r.visits == Strs{"/r/f"});
     CHECK(r.fs.listed == Strs{"/r"});
+}
+
+TEST_CASE("walk_ordered: a skipped link is returned with its text only when the consumer asks, bounded in count",
+          "[fs_walk][walk_ordered]") {
+    Rig r;
+    r.dir("/r", {F("a"), D("d"), L("l1"), L("l2")});
+    r.dir("/r/d", {L("l3")});
+    auto ops = r.ops();
+    Strs asked;
+    ops.read_link = [&asked](const std::string& dir, const std::string& name) -> std::optional<std::string> {
+        asked.push_back(walk_detail::join(dir, name));
+        return name == "l2" ? std::nullopt : std::optional<std::string>("to-" + name); // l2's text cannot be read
+    };
+
+    // off by default: the links are counted and no text is read
+    const auto off = walk_ordered("/r", {}, {}, ops, r.fs.clock + 1h, r.visitor());
+    CHECK(off.stats.links_skipped == 3);
+    CHECK(off.links.empty());
+    CHECK(asked.empty());
+
+    WalkLimits ask;
+    ask.report_links = true;
+    const auto on = walk_ordered("/r", {}, ask, ops, r.fs.clock + 1h, r.visitor());
+    CHECK(on.stats.links_skipped == 3);
+    REQUIRE(on.links.size() == 3);
+    CHECK(asked == Strs{"/r/d/l3", "/r/l1", "/r/l2"}); // in walk order, one read each
+    CHECK(on.links[0].path == "/r/d/l3");
+    CHECK(on.links[0].text == std::optional<std::string>{"to-l3"});
+    CHECK(on.links[1].text == std::optional<std::string>{"to-l1"});
+    CHECK(on.links[2].path == "/r/l2");
+    CHECK_FALSE(on.links[2].text.has_value()); // unread text is nullopt, the link is still returned
+    CHECK(on.links_dropped == 0);
+
+    // a leg with no link text still returns the link, with no text
+    ops.read_link = {};
+    const auto bare = walk_ordered("/r", {}, ask, ops, r.fs.clock + 1h, r.visitor());
+    REQUIRE(bare.links.size() == 3);
+    CHECK_FALSE(bare.links[0].text.has_value());
+}
+
+TEST_CASE("walk_ordered: skipped links past the bound are counted, not kept", "[fs_walk][walk_ordered]") {
+    Rig r;
+    std::vector<DirEntry> many;
+    for (std::size_t i = 0; i < kMaxOrderedLinks + 44; ++i)
+        many.push_back(L("l" + std::to_string(1000 + i)));
+    r.dir("/r", many);
+    auto ops = r.ops();
+    ops.read_link = [](const std::string&, const std::string&) { return std::optional<std::string>{"t"}; };
+    WalkLimits ask;
+    ask.report_links = true;
+    ask.max_entries = 1000;
+    const auto res = walk_ordered("/r", {}, ask, ops, r.fs.clock + 1h, r.visitor());
+    CHECK(res.stats.links_skipped == kMaxOrderedLinks + 44);
+    CHECK(res.links.size() == kMaxOrderedLinks);
+    CHECK(res.links_dropped == 44);
+}
+
+TEST_CASE("walk_ordered: a skipped special entry is returned by name only when the consumer asks, under the link bound",
+          "[fs_walk][walk_ordered]") {
+    Rig r;
+    r.dir("/r", {F("a"), O("fifo"), L("l1"), D("d")});
+    r.dir("/r/d", {O("sock")});
+    auto ops = r.ops();
+    Strs asked;
+    ops.read_link = [&asked](const std::string& dir, const std::string& name) {
+        asked.push_back(walk_detail::join(dir, name));
+        return std::optional<std::string>("to-" + name);
+    };
+
+    // off by default, and asking for links alone never returns a special entry
+    CHECK(walk_ordered("/r", {}, {}, ops, r.fs.clock + 1h, r.visitor()).links.empty());
+    WalkLimits links_only;
+    links_only.report_links = true;
+    const auto linked = walk_ordered("/r", {}, links_only, ops, r.fs.clock + 1h, r.visitor());
+    REQUIRE(linked.links.size() == 1);
+    CHECK(linked.links[0].path == "/r/l1");
+    CHECK_FALSE(linked.links[0].special);
+
+    asked.clear();
+    WalkLimits ask;
+    ask.report_specials = true;
+    const auto on = walk_ordered("/r", {}, ask, ops, r.fs.clock + 1h, r.visitor());
+    CHECK(on.stats.links_skipped == 1); // the stat counts links only
+    REQUIRE(on.links.size() == 2);      // the special entries, in walk order, with no text asked of the leg
+    CHECK(on.links[0].path == "/r/d/sock");
+    CHECK(on.links[0].special);
+    CHECK_FALSE(on.links[0].text.has_value());
+    CHECK(on.links[1].path == "/r/fifo");
+    CHECK(on.links[1].special);
+    CHECK(asked.empty());
+
+    // both asked: one list, one bound
+    ask.report_links = true;
+    const auto both = walk_ordered("/r", {}, ask, ops, r.fs.clock + 1h, r.visitor());
+    CHECK(both.links.size() == 3);
+    CHECK(both.links_dropped == 0);
 }
 
 TEST_CASE("walk_ordered: a directory on another device is one gap and none of its entries is visited",

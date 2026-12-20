@@ -148,7 +148,7 @@ inline std::string utf16be_of_ascii(std::string_view ascii) {
 /// version 2 and 2 bytes in version 1.
 inline std::string reseal_bks(std::string bytes, const char* password) {
     constexpr std::size_t kMac = 20;
-    auto budget = yuzu::shared::cert::production_budget({}, {});
+    auto budget = yuzu::shared::cert::production_budget({});
     const auto store = yuzu::certificates_keystore::read_bks_store(
         {reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size()}, budget);
     REQUIRE(store.has_value());

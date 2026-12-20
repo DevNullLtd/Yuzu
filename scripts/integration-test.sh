@@ -2561,7 +2561,7 @@ if $USE_TLS && ! $REUSE_STACK; then
 #       (the same call through POST /api/v1/commands, the route that records an execution row)
 #   secret_driver.py <web-port> <user> <password> scan <agent-id> <fingerprint> [<keystore_secret_ref>]
 # `scan` runs certificates.scan with a fingerprint filter and follows its cursor to the end (or to the deadline in
-# YUZU_IT_SCAN_DEADLINE seconds, default 600), then prints SLICES, STATUS, DONE, BUSY_ONLY, one OCC line per occurrence
+# YUZU_IT_SCAN_DEADLINE seconds, default 600), then prints SLICES, STATUS, COUNTS (the last trailer: coverage, gaps, not_attempted), DONE, BUSY_ONLY, one OCC line per occurrence
 # (tab separated: place, container.format, ks.opened_with, joined per occ_id) and one COV line per coverage row (source id, state, reason).
 # Prints KEY=value lines (STATUS, REASON, MESSAGE, OUTPUT, AGENTS_REACHED); exits 0 whenever it
 # got an HTTP answer, 1 when it could not (login, connect).
@@ -2671,7 +2671,7 @@ elif cmd == "scan":
                 return rows
             time.sleep(0.5)
 
-    cursor, slices, rows, status, done, busy_only = "", 0, [], "no slice", False, True
+    cursor, slices, rows, status, done, busy_only, counts = "", 0, [], "no slice", False, True, "no trailer"
     while time.time() < deadline:
         params = {"fingerprint": fingerprint}
         if reference:
@@ -2689,6 +2689,7 @@ elif cmd == "scan":
         trailer = next((r for r in reversed(got) if r.startswith("discover|")), "")
         columns = trailer.split("|")
         status = "|".join(columns[1:3]) if len(columns) > 2 else "no trailer"
+        counts = "|".join(columns[6:9]) if len(columns) > 8 else "no trailer"  # coverage, gaps, not_attempted
         if len(columns) > 1 and columns[1] == "busy":
             time.sleep(5)
             continue
@@ -2709,6 +2710,7 @@ elif cmd == "scan":
             props.setdefault(c[2], {})[c[3]] = c[5]
     print("SLICES=%d" % slices)
     print("STATUS=%s" % flat(status))
+    print("COUNTS=%s" % flat(counts))
     print("DONE=%s" % ("yes" if done else "no"))
     print("BUSY_ONLY=%s" % ("yes" if busy_only and slices > 0 else "no"))
     for occ_id, where in path.items():

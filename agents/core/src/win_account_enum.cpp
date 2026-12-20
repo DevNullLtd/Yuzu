@@ -3,7 +3,7 @@
 
 #include <yuzu/agent/win_account_enum.hpp>
 
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 
 #ifdef _WIN32
 
@@ -28,8 +28,8 @@ namespace yuzu::agent::win {
 namespace {
 
 // Process-wide: one read in flight per function.
-SingleFlightSlot& g_users_slot = detail::new_slot();
-SingleFlightSlot& g_members_slot = detail::new_slot();
+SingleFlightSlot& g_users_slot = bounded_run::new_slot();
+SingleFlightSlot& g_members_slot = bounded_run::new_slot();
 
 #ifdef _WIN32
 
@@ -40,11 +40,11 @@ struct NetFree {
 
 LocalUsersRead read_users_raw() {
     DWORD resume = 0;
-    auto drained = detail::drain_net_pages<LocalUser>(kMaxLocalAccounts, [&resume] {
+    auto drained = bounded_run::drain_net_pages<LocalUser>(kMaxLocalAccounts, [&resume] {
         LPUSER_INFO_2 raw = nullptr;
         DWORD got = 0;
         DWORD total = 0;
-        detail::NetPage<LocalUser> page;
+        bounded_run::NetPage<LocalUser> page;
         // The API takes LPBYTE* and writes a pointer to an array of the level-2 struct `raw` is
         // typed for, owned by the unique_ptr right after the call.
         page.status =
@@ -71,11 +71,11 @@ LocalUsersRead read_users_raw() {
 GroupMembersRead read_members_raw(const std::string& group_utf8) {
     const std::wstring group = yuzu::win::to_wide(group_utf8);
     DWORD_PTR resume = 0;
-    auto drained = detail::drain_net_pages<GroupMember>(kMaxLocalAccounts, [&group, &resume] {
+    auto drained = bounded_run::drain_net_pages<GroupMember>(kMaxLocalAccounts, [&group, &resume] {
         LPLOCALGROUP_MEMBERS_INFO_2 raw = nullptr;
         DWORD got = 0;
         DWORD total = 0;
-        detail::NetPage<GroupMember> page;
+        bounded_run::NetPage<GroupMember> page;
         // The API takes LPBYTE* and writes a pointer to an array of the level-2 struct `raw` is
         // typed for, owned by the unique_ptr right after the call.
         page.status =
@@ -121,20 +121,20 @@ GroupMembersRead read_members_raw(const std::string&) {
 // The driver is instantiated here so every byte the detached thread runs is agent-core text.
 
 LocalUsersRead read_local_users(std::chrono::milliseconds deadline) {
-    return detail::run_bounded_read<LocalUsersRead>(g_users_slot, deadline, "local_users",
+    return bounded_run::run_bounded_read<LocalUsersRead>(g_users_slot, deadline, "local_users",
                                                     [] { return read_users_raw(); });
 }
 
 LocalUsersRead read_local_users_for_test(std::chrono::milliseconds deadline,
                                          const std::function<LocalUsersRead()>& reader) {
-    return detail::run_bounded_read<LocalUsersRead>(g_users_slot, deadline, "local_users", reader);
+    return bounded_run::run_bounded_read<LocalUsersRead>(g_users_slot, deadline, "local_users", reader);
 }
 
 GroupMembersRead read_local_group_members(const std::string& group_utf8,
                                           std::chrono::milliseconds deadline) {
     // The name is copied into the worker, which may outlive this call. Init-capture: a plain copy
     // capture of a const& makes a const member, whose "move" can throw (the driver refuses it).
-    return detail::run_bounded_read<GroupMembersRead>(
+    return bounded_run::run_bounded_read<GroupMembersRead>(
         g_members_slot, deadline, "local_group_members",
         [group = group_utf8] { return read_members_raw(group); });
 }
@@ -142,7 +142,7 @@ GroupMembersRead read_local_group_members(const std::string& group_utf8,
 GroupMembersRead
 read_local_group_members_for_test(std::chrono::milliseconds deadline,
                                   const std::function<GroupMembersRead()>& reader) {
-    return detail::run_bounded_read<GroupMembersRead>(g_members_slot, deadline,
+    return bounded_run::run_bounded_read<GroupMembersRead>(g_members_slot, deadline,
                                                       "local_group_members", reader);
 }
 

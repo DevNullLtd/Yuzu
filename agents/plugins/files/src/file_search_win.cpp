@@ -298,7 +298,7 @@ std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root, 
                                                        bool depth_limited) {
     if (root == fsr::kAllVolumesRoot) {
         const auto until = wr::Clock::now() + kVolumeDiscoveryDeadline;
-        // The ONE read of the volume names; the lexical gate allows this file to call it and no other.
+        // The ONE read of the volume names in this plugin; the lexical gate allows this file and the certificates Windows facts to call it.
         const auto listing = yuzu::agent::win::read_volume_names(yuzu::agent::win::kVolumeNamesDeadline);
         return wr::windows_mount_table(
             listing,
