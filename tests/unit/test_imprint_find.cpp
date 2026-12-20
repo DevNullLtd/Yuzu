@@ -1185,7 +1185,7 @@ TEST_CASE("imprint find: a rehash confirms a file only while the answer still ho
     CHECK(status.at(13) == "unstable");
     // no answer from the worker: the way the ticket ended names why
     LookupAnswer none;
-    for (const auto& [end, reason] : std::vector<std::pair<TicketEnd, const char*>>{{TicketEnd::timed_out, "timeout"},
+    for (const auto& [end, reason] : std::vector<std::pair<TicketEnd, const char*>>{{TicketEnd::timed_out, "budget"},
                                                                                      {TicketEnd::released, "not_running"},
                                                                                      {TicketEnd::closed, "interrupted"},
                                                                                      {TicketEnd::finished, "budget"}}) {
@@ -1262,7 +1262,7 @@ TEST_CASE("imprint lookup: a first read that takes its whole wait leaves the wor
     const auto out = run_lookup(request, ops);
     // the first read ended at the last moment the wait may end: the wait is over before it starts
     CHECK(out.worker.end == TicketEnd::timed_out);
-    CHECK(out.rehash.at(11) == "timeout");
+    CHECK(out.rehash.at(11) == "budget");
     // and the second read begins when the wait ended, one store call short of the budget
     CHECK(stepped.began.back() == kStoreCallDeadline);
     CHECK(stepped.t - stepped.start <= kFindBudget);

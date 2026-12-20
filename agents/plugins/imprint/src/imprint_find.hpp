@@ -577,8 +577,9 @@ struct LookupOutcome {
             reason = done->outcome;
         } else {
             switch (worker.end) {
-            case TicketEnd::timed_out:
-                reason = "timeout";
+            case TicketEnd::timed_out: // the lookup's time ran out: `timeout` is one file's own hash deadline
+            case TicketEnd::finished:
+                reason = "budget";
                 break;
             case TicketEnd::released:
                 reason = "not_running";
@@ -586,9 +587,6 @@ struct LookupOutcome {
             case TicketEnd::closed:
             case TicketEnd::open:
                 reason = "interrupted";
-                break;
-            case TicketEnd::finished:
-                reason = "budget";
                 break;
             }
         }
