@@ -338,6 +338,25 @@ TEST_CASE("reconciler: it can only list and clear a flag; it holds no way to sen
     CHECK(store.marks == 2);
 }
 
+TEST_CASE("reconciler: an empty leader callback denies the pass", "[outbound_reconciler]") {
+    Rig rig;
+    rig.store.page.rows = {owed("a", S::Dead, "x")};
+    OutboundAuditReconciler rec{ReconcilerDeps{rig.store,
+                                               [&](const SubmitAuditRow& row) {
+                                                   rig.rows.push_back(row);
+                                                   return true;
+                                               },
+                                               [] { return false; },
+                                               {},
+                                               nullptr}};
+    const auto counts = rec.pass();
+    CHECK(counts.written == 0);
+    CHECK(counts.failed == 0);
+    CHECK(rig.rows.empty());         // no row written
+    CHECK(rig.store.marked.empty()); // no flag cleared
+    CHECK(rig.store.lists == 0);     // the list was never read
+}
+
 TEST_CASE("reconciler: run() passes until the stop flag is set", "[outbound_reconciler]") {
     Rig rig;
     rig.store.page.rows = {owed("a", S::Dead, "x")};

@@ -59,7 +59,7 @@ inline constexpr std::chrono::seconds kReconcileMinAge{10};
 
 /// What one pass did.
 struct ReconcileCounts {
-    std::size_t written = 0;  ///< audit row stored and flag cleared
+    std::size_t written = 0;  ///< outcome rows stored (the flag was cleared, or was already clear)
     std::size_t skipped = 0;  ///< could not be built into a row; flag kept
     std::size_t failed = 0;   ///< audit write failed (the pass stopped), or the flag stayed set
     bool store_error = false; ///< the owed list could not be read
@@ -96,7 +96,7 @@ struct ReconcilerDeps {
     SubmitAuditSink audit;
     /// Has the process been asked to stop?
     std::function<bool()> stop_requested;
-    /// May this process act as leader (the job's gate)?
+    /// May this process act as leader (the job's gate)? An empty callback denies the pass.
     std::function<bool()> leader_ok;
     yuzu::MetricsRegistry* metrics = nullptr;
 };

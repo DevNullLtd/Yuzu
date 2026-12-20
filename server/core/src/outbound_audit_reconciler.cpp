@@ -68,7 +68,9 @@ void OutboundAuditReconciler::seed_metrics() {
     auto* m = deps_.metrics;
     if (m == nullptr)
         return;
-    m->describe(kReconciledMetric, "Outbound outcome audit rows the reconciler handled, by result",
+    m->describe(kReconciledMetric,
+                "Outbound outcome audit rows the reconciler handled, by result (written: the row "
+                "was stored)",
                 "counter");
     for (const auto result : kResults)
         m->counter(kReconciledMetric, {{"result", std::string{result}}});
@@ -81,7 +83,7 @@ ReconcileCounts OutboundAuditReconciler::pass() {
             deps_.metrics->counter(kReconciledMetric, {{"result", result}})
                 .increment(static_cast<double>(n));
     };
-    if (!deps_.backend.open() || (deps_.leader_ok && !deps_.leader_ok()))
+    if (!deps_.backend.open() || !deps_.leader_ok || !deps_.leader_ok())
         return counts;
     auto page = deps_.backend.list_audit_owed(kReconcileBatch, kReconcileMinAge);
     if (!page) {
@@ -126,7 +128,9 @@ ReconcileCounts OutboundAuditReconciler::pass() {
                          request.id, request_error_name(marked.error()));
             break;
         }
-        // A false answer means the flag was already clear or another attempt's: nothing owed.
+        // The row is stored, so it is counted `written`, whatever the flag answer: false means the
+        // flag was already clear or another attempt's (nothing owed); true means this call cleared
+        // it.
         ++counts.written;
         count("written");
     }

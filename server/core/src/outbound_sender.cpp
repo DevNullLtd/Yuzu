@@ -823,7 +823,7 @@ void OutboundSender::seed_metrics() {
     m->describe(kThrottleBeyondMetric,
                 "Outbound requests ended because the vendor's stated wait is beyond their life",
                 "counter");
-    m->describe(kInFlightMetric, "Outbound requests being attempted now", "gauge");
+    m->describe(kInFlightMetric, "Attempts in progress now (workers inside an attempt)", "gauge");
     m->describe(kPacedMetric,
                 "Outbound claims given back unsent because the connection is being spaced",
                 "counter");
