@@ -13,6 +13,7 @@
 
 #include <file_search_names.hpp> // encode_name: the one canonical spelling of a name in a row
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -212,6 +213,87 @@ struct TrailerCount {
         out += std::format("|{}={}", c.key, c.value);
     out += std::format("|rows={}", rows_before);
     return out;
+}
+
+// ---- the remainder (ADR-3019 D13) ----
+
+/// The scopes an answer cannot vouch for, as gap rows. It errs wide, never narrow: a scope it cannot state is
+/// stated as a larger one that holds it, and a volume it cannot show makes the remainder the whole device.
+struct Remainder {
+    std::vector<std::string> rows;
+    int64_t dropped{0};       ///< stored rows folded into a volume-wide row, in no row of their own
+    bool whole_device{false}; ///< a volume was not shown, so no scope names what that volume leaves out
+};
+
+/// The reason a stored coverage row has. A kind this build does not know reads `failed`, which is in the
+/// remainder: a row it cannot read is stated, never dropped.
+[[nodiscard]] inline Reason reason_of_row(const CoverageRow& row) noexcept {
+    for (const auto kind : {CoverageKind::excluded, CoverageKind::evicted, CoverageKind::unadmitted, CoverageKind::gap,
+                            CoverageKind::failed}) {
+        if (row.kind == to_string(kind))
+            return reason_of(kind, row.reason);
+    }
+    return Reason::failed;
+}
+
+/// `gap|<scope>|<reason>|entries=<n|unknown>`
+[[nodiscard]] inline std::string gap_row(std::string_view scope, std::string_view reason, int64_t entries) {
+    return entries > 0 ? std::format("gap|{}|{}|entries={}", field(scope), reason, entries)
+                       : std::format("gap|{}|{}|entries=unknown", field(scope), reason);
+}
+
+/// The remainder of the shown volumes. A volume still being walked, or one the index does not cover, is one
+/// volume-wide row with its state as the reason. A walked volume gives its stored remainder rows and, while any
+/// file on the device waits for its hash, one volume-wide `pending` row (the store counts pending files for the
+/// device, not for a volume). A volume whose rows pass its share of kMaxGapRows, or whose scope does not fit a
+/// line, folds to one volume-wide `folded` row, counted in `dropped`.
+[[nodiscard]] inline Remainder remainder_rows(const AnswerSnapshot& snap, const ShownVolumes& shown) {
+    Remainder out;
+    out.whole_device = shown.dropped > 0;
+    const std::size_t share = shown.shown.empty() ? 0 : std::max<std::size_t>(1, kMaxGapRows / shown.shown.size());
+    const bool pending = snap.facts.counted[static_cast<std::size_t>(Reason::pending)] > 0;
+    for (const auto i : shown.shown) {
+        const VolumeRecord& v = snap.volumes[i];
+        if (v.state == VolumeState::building || v.state == VolumeState::reconciling ||
+            v.state == VolumeState::unsupported) {
+            out.rows.push_back(gap_row(v.mount_path, to_string(v.state), 0));
+            continue;
+        }
+        if (v.state == VolumeState::detached)
+            continue; // unknown until it is attached again: no scope of it is in the remainder (in_remainder)
+        std::vector<std::string> own;
+        const VolumeRemainder& stored = snap.remainders[i];
+        bool fits = true;
+        int64_t rows = 0;
+        for (const CoverageRow& row : stored.rows) {
+            const Reason reason = reason_of_row(row);
+            if (!in_remainder(reason))
+                continue;
+            ++rows;
+            own.push_back(gap_row(row.scope_path, to_string(reason), row.entries));
+            fits = fits && own.back().size() <= kMaxLineBytes;
+        }
+        rows = std::max(rows, stored.total); // the read stops one past the rows an answer can carry
+        if (pending) {
+            ++rows;
+            own.push_back(gap_row(v.mount_path, "pending", 0));
+        }
+        if (static_cast<std::size_t>(rows) > share || !fits || own.size() > share) {
+            out.rows.push_back(std::format("gap|{}|folded|entries={}", field(v.mount_path), rows));
+            out.dropped += rows;
+            continue;
+        }
+        for (auto& row : own)
+            out.rows.push_back(std::move(row));
+    }
+    return out;
+}
+
+/// The gap rows, then `gaps_dropped|<n>`.
+inline void add_gap_rows(AnswerBuilder& out, const Remainder& remainder) {
+    for (const auto& row : remainder.rows)
+        out.add(RowKind::gap, row);
+    out.add(RowKind::fixed, std::format("gaps_dropped|{}", remainder.dropped));
 }
 
 /// A digest as lower-case hex.

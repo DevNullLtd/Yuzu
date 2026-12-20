@@ -236,3 +236,159 @@ TEST_CASE("imprint rows: a trailer carries its counts and the rows before it", "
     CHECK(trailer_row("find", "ok", "", {{"digests", 2}, {"matches", 5}}, 9) == "find|ok|-|digests=2|matches=5|rows=9");
     CHECK(trailer_row("status", "failed", "store_unavailable", {}, 0) == "status|failed|store_unavailable|rows=0");
 }
+
+namespace {
+
+CoverageRow stored(std::string scope, std::string kind = "gap", std::string reason = "entry_unreadable",
+                   int64_t entries = 2) {
+    CoverageRow r;
+    r.scope_path = std::move(scope);
+    r.kind = std::move(kind);
+    r.reason = std::move(reason);
+    r.entries = entries;
+    return r;
+}
+
+/// One volume per mount, each with the stored rows given, the device holding `pending` files.
+AnswerSnapshot snapshot_of(std::vector<std::pair<VolumeRecord, std::vector<CoverageRow>>> vols, int64_t pending = 0) {
+    AnswerSnapshot snap;
+    for (auto& [v, rows] : vols) {
+        VolumeRemainder rem;
+        rem.total = static_cast<int64_t>(rows.size());
+        rem.rows = std::move(rows);
+        snap.volumes.push_back(std::move(v));
+        snap.remainders.push_back(std::move(rem));
+    }
+    snap.facts.add(Reason::pending, pending);
+    return snap;
+}
+
+VolumeRecord in_state(std::string mount, VolumeState state, int64_t id = 1) {
+    auto v = volume_at(std::move(mount), id);
+    v.state = state;
+    return v;
+}
+
+Remainder remainder_of(const AnswerSnapshot& snap) { return remainder_rows(snap, shown_volumes(snap.volumes)); }
+
+} // namespace
+
+TEST_CASE("imprint remainder: a walked volume with nothing left out has no gap row", "[imprint][find][remainder]") {
+    const auto r = remainder_of(snapshot_of({{in_state("/a", VolumeState::current), {}}}));
+    CHECK(r.rows.empty());
+    CHECK(r.dropped == 0);
+    CHECK_FALSE(r.whole_device);
+}
+
+TEST_CASE("imprint remainder: a pending file anywhere gives every walked shown volume a volume-wide pending row",
+          "[imprint][find][remainder]") {
+    const auto r = remainder_of(snapshot_of(
+        {{in_state("/a", VolumeState::current, 1), {}}, {in_state("/b", VolumeState::capped, 2), {}}}, 5));
+    REQUIRE(r.rows.size() == 2);
+    CHECK(r.rows[0] == "gap|/a|pending|entries=unknown");
+    CHECK(r.rows[1] == "gap|/b|pending|entries=unknown");
+}
+
+TEST_CASE("imprint remainder: a building, reconciling or unsupported volume is one volume-wide row of its state",
+          "[imprint][find][remainder]") {
+    const auto r = remainder_of(snapshot_of({{in_state("/a", VolumeState::building, 1), {stored("/a/x")}},
+                                             {in_state("/b", VolumeState::reconciling, 2), {}},
+                                             {in_state("/c", VolumeState::unsupported, 3), {}},
+                                             {in_state("/d", VolumeState::detached, 4), {stored("/d/x")}}},
+                                            9));
+    REQUIRE(r.rows.size() == 3);
+    CHECK(r.rows[0] == "gap|/a|building|entries=unknown");
+    CHECK(r.rows[1] == "gap|/b|reconciling|entries=unknown");
+    CHECK(r.rows[2] == "gap|/c|unsupported|entries=unknown");
+    CHECK(r.dropped == 0);
+}
+
+TEST_CASE("imprint remainder: a walked volume states its stored rows by class and entries", "[imprint][find][remainder]") {
+    const auto r = remainder_of(snapshot_of({{in_state("/a", VolumeState::current),
+                                              {stored("/a/x", "excluded", "operator_excluded", 0),
+                                               stored("/a/y", "evicted", "", 7), stored("/a/z", "failed", "x", 3)}}}));
+    REQUIRE(r.rows.size() == 3);
+    CHECK(r.rows[0] == "gap|/a/x|excluded|entries=unknown");
+    CHECK(r.rows[1] == "gap|/a/y|evicted|entries=7");
+    CHECK(r.rows[2] == "gap|/a/z|failed|entries=3");
+}
+
+TEST_CASE("imprint remainder: rows past a volume's share fold to one volume-wide row", "[imprint][find][remainder]") {
+    std::vector<CoverageRow> many;
+    for (int i = 0; i < 25; ++i)
+        many.push_back(stored("/a/d" + std::to_string(i)));
+    auto snap = snapshot_of({{in_state("/a", VolumeState::current), many}});
+    snap.remainders[0].rows.resize(25);
+    snap.remainders[0].total = 30; // the store holds more than it read
+    auto r = remainder_of(snap);
+    REQUIRE(r.rows.size() == 1);
+    CHECK(r.rows[0] == "gap|/a|folded|entries=30");
+    CHECK(r.dropped == 30);
+
+    // with 16 volumes the share is one row: two stored rows fold, one row stays
+    std::vector<std::pair<VolumeRecord, std::vector<CoverageRow>>> vols;
+    for (int64_t i = 1; i <= 16; ++i)
+        vols.push_back({in_state("/v" + std::to_string(i), VolumeState::current, i),
+                        i == 1 ? std::vector<CoverageRow>{stored("/v1/a"), stored("/v1/b")}
+                               : std::vector<CoverageRow>{stored("/v" + std::to_string(i) + "/a")}});
+    r = remainder_of(snapshot_of(std::move(vols)));
+    CHECK(r.rows.size() == 16);
+    CHECK(r.rows[0] == "gap|/v1|folded|entries=2");
+    CHECK(r.dropped == 2);
+}
+
+TEST_CASE("imprint remainder: a scope too long for a line folds to its volume", "[imprint][find][remainder]") {
+    const auto r = remainder_of(snapshot_of({{in_state("/a", VolumeState::current), {stored("/a/" + std::string(5000, 'x'))}}}));
+    REQUIRE(r.rows.size() == 1);
+    CHECK(r.rows[0] == "gap|/a|folded|entries=1");
+}
+
+TEST_CASE("imprint remainder: seventeen volumes read as the whole device", "[imprint][find][remainder]") {
+    std::vector<std::pair<VolumeRecord, std::vector<CoverageRow>>> vols;
+    for (int64_t i = 1; i <= 17; ++i)
+        vols.push_back({in_state("/v" + std::to_string(i), VolumeState::current, i), {}});
+    const auto snap = snapshot_of(std::move(vols));
+    const auto shown = shown_volumes(snap.volumes);
+    CHECK(shown.dropped == 1);
+    CHECK(remainder_rows(snap, shown).whole_device);
+}
+
+TEST_CASE("imprint remainder: every stored scope lies under an emitted scope or the answer reads whole-device",
+          "[imprint][find][remainder]") {
+    const auto under = [](const std::string& scope, const std::string& base) {
+        return scope == base || (scope.size() > base.size() && scope.starts_with(base) && scope[base.size()] == '/');
+    };
+    for (const std::size_t volume_count : {1u, 3u, 16u, 17u}) {
+        for (const std::size_t rows_each : {0u, 1u, 2u, 30u}) {
+            for (const int64_t pending : {0, 4}) {
+                std::vector<std::pair<VolumeRecord, std::vector<CoverageRow>>> vols;
+                for (std::size_t v = 1; v <= volume_count; ++v) {
+                    const std::string mount = "/v" + std::to_string(v);
+                    std::vector<CoverageRow> rows;
+                    for (std::size_t r = 0; r < std::min<std::size_t>(rows_each, 25); ++r)
+                        rows.push_back(stored(mount + "/d" + std::to_string(r)));
+                    vols.push_back({in_state(mount, VolumeState::current, static_cast<int64_t>(v)), std::move(rows)});
+                }
+                auto snap = snapshot_of(std::move(vols), pending);
+                for (auto& rem : snap.remainders)
+                    rem.total = static_cast<int64_t>(rows_each);
+                const auto shown = shown_volumes(snap.volumes);
+                const auto remainder = remainder_rows(snap, shown);
+                REQUIRE(remainder.rows.size() <= kMaxGapRows);
+                if (remainder.whole_device)
+                    continue;
+                for (std::size_t i = 0; i < snap.volumes.size(); ++i) {
+                    for (const auto& row : snap.remainders[i].rows) {
+                        bool covered = false;
+                        for (const auto& emitted : remainder.rows) {
+                            const auto scope = emitted.substr(4, emitted.find('|', 4) - 4);
+                            covered = covered || under(row.scope_path, scope);
+                        }
+                        INFO(row.scope_path << " volumes=" << volume_count << " rows=" << rows_each);
+                        CHECK(covered);
+                    }
+                }
+            }
+        }
+    }
+}
