@@ -49,7 +49,7 @@
 #include "engine_principal_store.hpp"   // EnginePrincipalStore (fwd-declared only in mcp_server.hpp)
 #include "openapi_spec_access.hpp"      // openapi_spec_json() (discover_routes tool)
 #include "outbound_url_policy.hpp"       // url_audit_detail: audit rows never carry a destination URL in full
-#include "outbound_submit_ticket.hpp"    // submit_outbound_request: the approval gate's own checks and ticket subject
+#include "outbound_submit_ticket.hpp" // submit_outbound_request: the approval gate's own checks and ticket subject
 #include "guardian_order_json.hpp"       // UP-14: the shared JSON of a device's ordering block (REST twin)
 #include "guardian_rule_body_shape.hpp" // SG-5: the one rule type table and value sets
 #include "guardian_rule_spec.hpp"        // #2146 Batch B1: derive_rule_spec / dangerous_enforce_in_spec (create/update)
@@ -7377,14 +7377,11 @@ constexpr std::string_view kRbacOps[] = {"Read",   "Write",  "Execute", "Delete"
 // today (#4028 ships those 8 routes REST-only per #520 — see docs/mcp-server.md); they are mirrored
 // here purely to keep this catalogue in lockstep with the seeded set, same as every other entry.
 constexpr std::string_view kRbacSecurables[] = {
-    "Infrastructure", "UserManagement",     "InstructionDefinition", "InstructionSet",
-    "Execution",      "Schedule",           "Approval",              "Tag",
-    "AuditLog",       "Response",           "ManagementGroup",       "ApiToken",
-    "Security",       "Policy",             "DeviceToken",           "SoftwareDeployment",
-    "License",        "FileRetrieval",      "GuaranteedState",       "Inventory",
-    "AccessReview",   "SoftwareLicensing",  "EnginePrincipal",       "PluginConfig",
-    "PluginSecret",   "UploadGrant",
-    "PowerManagement",
+    "Infrastructure", "UserManagement", "InstructionDefinition", "InstructionSet", "Execution",
+    "Schedule", "Approval", "Tag", "AuditLog", "Response", "ManagementGroup", "ApiToken",
+    "Security", "Policy", "DeviceToken", "SoftwareDeployment", "License", "FileRetrieval",
+    "GuaranteedState", "Inventory", "AccessReview", "SoftwareLicensing", "EnginePrincipal",
+    "PluginConfig", "PluginSecret", "UploadGrant", "PowerManagement",
     // #4030/#4032: mirrors rbac_store.cpp's types[] addition — see that
     // array's comment for the full seeding-gap rationale.
     "Workflow",
@@ -7392,15 +7389,13 @@ constexpr std::string_view kRbacSecurables[] = {
     // addition — ProductPack was used as an RBAC securable string by the
     // already-shipped /api/product-packs* routes but was never seeded on
     // either side, so no role could ever be granted ProductPack:*.
-    "ProductPack",
-    "TlsConfig",      "PluginSigning",      "ServerConfig",          "AnalyticsConfig",
+    "ProductPack", "TlsConfig", "PluginSigning", "ServerConfig", "AnalyticsConfig",
     // #4031: mirrors rbac_store.cpp's types[] additions (MOVE TOGETHER; same
     // binding test) — Directory (AD/Entra directory-sync, prerequisite 1 fix),
     // Enrollment (auto-approve rules + pending-agent visibility), OidcConfig
     // (OIDC SSO config read — deliberately NOT "Directory", see the naming
     // trap called out in the issue and in discovery_routes.cpp).
-    "Directory", "Enrollment", "OidcConfig",
-    "Forensics",
+    "Directory", "Enrollment", "OidcConfig", "Forensics",
     // Decommission has NO MCP consumer by design — the erasure verb is
     // REST-only (ADR-1005 twin-existence exception #2102). It is listed so
     // the seeded-catalogues binding test in test_rbac_store.cpp keeps the
@@ -11373,9 +11368,9 @@ McpServer::HandlerFn McpServer::build_handler(
                     "application/json");
             };
 
-            // submit_outbound_request only: what is left of the requested lifetime when its approval
-            // is used, worked out by the approval gate below BEFORE the ticket is consumed and
-            // handed to the handler in the context. Empty for every other call.
+            // submit_outbound_request only: what is left of the requested lifetime when its
+            // approval is used, worked out by the approval gate below BEFORE the ticket is consumed
+            // and handed to the handler in the context. Empty for every other call.
             std::optional<std::chrono::seconds> submit_remaining_ttl;
 
             // ── C8: Generic tier + approval checks via catalogue().security ──
@@ -11601,9 +11596,9 @@ McpServer::HandlerFn McpServer::build_handler(
                         }
                     }
 
-                    // submit_outbound_request (PR 1.8): the checks that make a refusal free, then the
-                    // ticket's own subject. RBAC FIRST, because the checks read the stores
-                    // (a key lookup, the queue size, the connection), so a token without
+                    // submit_outbound_request (PR 1.8): the checks that make a refusal free, then
+                    // the ticket's own subject. RBAC FIRST, because the checks read the stores (a
+                    // key lookup, the queue size, the connection), so a token without
                     // OutboundRequest:Execute learns nothing. Then, before any ticket is minted
                     // or consumed: a federated principal, the arguments, the enqueue service's dry
                     // run and the caller-key lookup (outbound_submit_ticket.hpp). A refusal
@@ -11622,20 +11617,18 @@ McpServer::HandlerFn McpServer::build_handler(
                         const auto gate = ob::evaluate_submit_gate(
                             args, session->username, tool_deps_.outbound_request_ports);
                         if (const auto* refusal = std::get_if<ob::GateRefusal>(&gate)) {
-                            const bool audit_ok =
-                                mcp_audit(refusal->caller_fault ? "denied" : "failure",
-                                          "reason=" + refusal->reason +
-                                              " correlation_id=" + submit_cid);
+                            const bool audit_ok = mcp_audit(
+                                refusal->caller_fault ? "denied" : "failure",
+                                "reason=" + refusal->reason + " correlation_id=" + submit_cid);
                             const int code = refusal->code == ob::GateCode::InvalidParams
                                                  ? kInvalidParams
                                                  : (refusal->code == ob::GateCode::PermissionDenied
                                                         ? kPermissionDenied
                                                         : kInternalError);
-                            res.set_content(
-                                a4_error(code, refusal->message, refusal->remediation,
-                                         refusal->retry_after_ms, submit_cid, audit_ok,
-                                         refusal->reason),
-                                "application/json");
+                            res.set_content(a4_error(code, refusal->message, refusal->remediation,
+                                                     refusal->retry_after_ms, submit_cid, audit_ok,
+                                                     refusal->reason),
+                                            "application/json");
                             return;
                         }
                         if (const auto* existing = std::get_if<ob::GateExisting>(&gate)) {
@@ -11643,13 +11636,14 @@ McpServer::HandlerFn McpServer::build_handler(
                                 {"request_id", existing->request_id},
                                 {"state", std::string{ob::state_name(existing->state)}},
                                 {"existing", true}};
-                            if (!mcp_audit("success", "request_id=" + existing->request_id +
-                                                          " existing=true correlation_id=" +
-                                                          submit_cid))
+                            if (!mcp_audit("success",
+                                           "request_id=" + existing->request_id +
+                                               " existing=true correlation_id=" + submit_cid))
                                 existing_body["audit_persisted"] = false;
-                            res.set_content(success_response(id, tool_result(existing_body.dump(),
-                                                                             ob::kMcpSubmitOutputSchema)),
-                                            "application/json");
+                            res.set_content(
+                                success_response(id, tool_result(existing_body.dump(),
+                                                                 ob::kMcpSubmitOutputSchema)),
+                                "application/json");
                             return;
                         }
                         canon = std::get<ob::GateProceed>(gate).subject;
@@ -12454,9 +12448,8 @@ McpServer::HandlerFn McpServer::build_handler(
                             mcp_audit("pending",
                                       mint_detail_prefix + "approval_id=" + existing->id +
                                           " (deduped)");
-                            res.set_content(
-                                approval_required_error(existing->id, mint_remediation),
-                                "application/json");
+                            res.set_content(approval_required_error(existing->id, mint_remediation),
+                                            "application/json");
                             return;
                         }
                         // Per-submitter sub-cap (governance sec8-MEDIUM-1): dedup
@@ -12705,11 +12698,11 @@ McpServer::HandlerFn McpServer::build_handler(
                             "application/json");
                         return;
                     }
-                    // submit_outbound_request: the same tool and principal, an unspent ticket, but a
-                    // different subject: the arguments (the payload, the caller key or the lifetime)
-                    // changed after the approval was requested. Told apart from an ordinary
-                    // mismatch for the principal who requested the ticket only, while it is
-                    // unspent, as for the effect move above. The ticket is not consumed.
+                    // submit_outbound_request: the same tool and principal, an unspent ticket, but
+                    // a different subject: the arguments (the payload, the caller key or the
+                    // lifetime) changed after the approval was requested. Told apart from an
+                    // ordinary mismatch for the principal who requested the ticket only, while it
+                    // is unspent, as for the effect move above. The ticket is not consumed.
                     if (tool_name == "submit_outbound_request" && appr &&
                         appr->definition_id == definition_id &&
                         appr->submitted_by == session->username && appr->consumed_at == 0 &&
@@ -12720,18 +12713,17 @@ McpServer::HandlerFn McpServer::build_handler(
                             yuzu::server::detail::ensure_correlation_id(res);
                         const bool audit_ok = mcp_audit(
                             "denied",
-                            "reason=" +
-                                std::string{yuzu::server::outbound::kDigestMismatchReason} +
+                            "reason=" + std::string{yuzu::server::outbound::kDigestMismatchReason} +
                                 " approval_id=" + supplied_id +
                                 " refused: the request differs from the approved one (ticket not "
-                                "consumed) correlation_id=" + changed_cid);
-                        res.set_content(
-                            a4_error(kPermissionDenied,
-                                     yuzu::server::outbound::kDigestMismatchMessage,
-                                     yuzu::server::outbound::kDigestMismatchRemediation, -1,
-                                     changed_cid, audit_ok,
-                                     yuzu::server::outbound::kDigestMismatchReason),
-                            "application/json");
+                                "consumed) correlation_id=" +
+                                changed_cid);
+                        res.set_content(a4_error(kPermissionDenied,
+                                                 yuzu::server::outbound::kDigestMismatchMessage,
+                                                 yuzu::server::outbound::kDigestMismatchRemediation,
+                                                 -1, changed_cid, audit_ok,
+                                                 yuzu::server::outbound::kDigestMismatchReason),
+                                        "application/json");
                         return;
                     }
                     if (!appr || appr->definition_id != definition_id ||
@@ -12802,7 +12794,8 @@ McpServer::HandlerFn McpServer::build_handler(
                                 "denied", "reason=" + std::string{parsed.error().reason} +
                                               " approval_id=" + supplied_id +
                                               " refused: the arguments are not valid (ticket not "
-                                              "consumed) correlation_id=" + ttl_cid);
+                                              "consumed) correlation_id=" +
+                                              ttl_cid);
                             res.set_content(
                                 a4_error(kInvalidParams, std::string{parsed.error().message},
                                          "correct the arguments and re-call; the approval was "
@@ -12814,15 +12807,16 @@ McpServer::HandlerFn McpServer::build_handler(
                         const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
                                                std::chrono::system_clock::now().time_since_epoch())
                                                .count();
-                        const auto left = ob::remaining_ttl(
-                            ob::requested_ttl(*parsed),
-                            std::chrono::seconds{now_s - appr->submitted_at});
+                        const auto left =
+                            ob::remaining_ttl(ob::requested_ttl(*parsed),
+                                              std::chrono::seconds{now_s - appr->submitted_at});
                         if (!left) {
                             const bool audit_ok = mcp_audit(
                                 "denied", "reason=ticket_ttl_elapsed approval_id=" + supplied_id +
                                               " refused: the lifetime asked for ended before the "
                                               "approval was used (ticket not consumed) "
-                                              "correlation_id=" + ttl_cid);
+                                              "correlation_id=" +
+                                              ttl_cid);
                             res.set_content(
                                 a4_error(kInvalidParams,
                                          "the lifetime asked for ended before the approval was "
@@ -12831,7 +12825,8 @@ McpServer::HandlerFn McpServer::build_handler(
                                          "this lifetime; call again without approval_id and with "
                                          "a larger ttl_seconds (at most 86400)",
                                          -1, ttl_cid, audit_ok,
-                                         "ticket_ttl_elapsed"), // retry-hint-exempt: the lifetime has ended
+                                         "ticket_ttl_elapsed"), // retry-hint-exempt: the lifetime
+                                                                // has ended
                                 "application/json");
                             return;
                         }
@@ -13379,9 +13374,17 @@ McpServer::HandlerFn McpServer::build_handler(
                         return a4_error(code, message, remediation, retry_after_ms, cid_override,
                                         audit_ok);
                     };
-                const ToolCallContext ctx{req,     res,       id,           args,
-                                          tier,    perm_fn,   ctx_audit,    ctx_a4_error,
-                                          &tool_result, &tool_deps_, submit_remaining_ttl};
+                const ToolCallContext ctx{req,
+                                          res,
+                                          id,
+                                          args,
+                                          tier,
+                                          perm_fn,
+                                          ctx_audit,
+                                          ctx_a4_error,
+                                          &tool_result,
+                                          &tool_deps_,
+                                          submit_remaining_ttl};
                 dispatch_registry_handler(registry_handler, tool_name, ctx);
                 return;
             }

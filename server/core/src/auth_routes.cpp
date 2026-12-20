@@ -257,7 +257,8 @@ std::string approval_gated_remediation(std::string_view securable_type, std::str
                "submit_outbound_request tool (POST /mcp/v1/) with a caller_key: the first call "
                "returns an approval_id, and once a second administrator with MFA approves it, "
                "repeat the same call with that approval_id and the same caller_key. The approval "
-               "covers the submit, not the send; a call without the approval_id returns the pending "
+               "covers the submit, not the send; a call without the approval_id returns the "
+               "pending "
                "ticket for the same arguments, or mints a new one";
     // Pairs and routes with no MCP tool: product pack install and uninstall, and the
     // response-templates routes of a definition (the other InstructionDefinition:Write routes

@@ -9586,7 +9586,8 @@ public:
 
         // OutboundRequestStore and the enqueue service (#9382, ADR-0078): born on Postgres,
         // authoritative, fail-closed. They read the connection store and the catalogue, so they
-        // are built after it and torn down before it. Requests are submitted over REST and MCP (PR 1.8) and delivered by the sender.
+        // are built after it and torn down before it. Requests are submitted over REST and MCP
+        // (PR 1.8) and delivered by the sender.
         if (pg_pool_ && !startup_failed_ && outbound_connection_store_) {
             outbound_request_store_ = std::make_unique<outbound::OutboundRequestStore>(*pg_pool_);
             if (!outbound_request_store_->is_open()) {
@@ -24204,23 +24205,21 @@ private:
                 .perm_fn = perm_fn,
                 .write_gate = WriteGate{resolve_session_fn, cfg_.csrf_trusted_origins},
                 .step_up_fn = step_up_fn,
-                .submit_fn =
-                    [this](const outbound::SubmitRequest& request)
+                .submit_fn = [this](const outbound::SubmitRequest& request)
                     -> std::expected<outbound::Accepted, outbound::RequestError> {
                     if (!outbound_enqueue_service_)
                         return std::unexpected(outbound::RequestError::Unavailable);
                     return outbound_enqueue_service_->submit(request);
                 },
-                .get_fn =
-                    [this](std::string_view id)
+                .get_fn = [this](std::string_view id)
                     -> std::expected<outbound::RequestRecord, outbound::RequestError> {
                     if (!outbound_request_store_)
                         return std::unexpected(outbound::RequestError::Unavailable);
                     return outbound_request_store_->get(id);
                 },
-                .list_fn =
-                    [this](const outbound::ListFilter& filter,
-                           const std::optional<outbound::ListCursor>& after, std::size_t limit)
+                .list_fn = [this](const outbound::ListFilter& filter,
+                                  const std::optional<outbound::ListCursor>& after,
+                                  std::size_t limit)
                     -> std::expected<outbound::ListPage, outbound::RequestError> {
                     if (!outbound_request_store_)
                         return std::unexpected(outbound::RequestError::Unavailable);
@@ -27643,8 +27642,7 @@ private:
                     return std::unexpected(outbound::RequestError::Unavailable);
                 return outbound_enqueue_service_->dry_run(request);
             };
-            tool_deps.outbound_request_ports.submit =
-                [this](const outbound::SubmitRequest& request)
+            tool_deps.outbound_request_ports.submit = [this](const outbound::SubmitRequest& request)
                 -> std::expected<outbound::Accepted, outbound::RequestError> {
                 if (!outbound_enqueue_service_)
                     return std::unexpected(outbound::RequestError::Unavailable);
@@ -27658,8 +27656,7 @@ private:
                     return std::unexpected(outbound::RequestError::Unavailable);
                 return outbound_request_store_->list(filter, after, limit);
             };
-            tool_deps.outbound_request_ports.get =
-                [this](std::string_view id)
+            tool_deps.outbound_request_ports.get = [this](std::string_view id)
                 -> std::expected<outbound::RequestRecord, outbound::RequestError> {
                 if (!outbound_request_store_)
                     return std::unexpected(outbound::RequestError::Unavailable);

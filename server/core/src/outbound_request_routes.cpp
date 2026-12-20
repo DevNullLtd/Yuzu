@@ -293,19 +293,19 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     // One row of the route's own for a refusal it makes before the service runs.
     const auto refuse_audited = [this, count](const httplib::Request& req, httplib::Response& res,
                                               int status, std::string_view message,
-                                              std::string_view reason,
-                                              std::string_view remediation,
+                                              std::string_view reason, std::string_view remediation,
                                               std::string_view metric_reason) {
         count(metric_reason);
         (void)detail::emit_behavioral_audit(
             deps_.audit_fn, req, res, kSubmitVerb, "denied", kTargetType, "new",
-            "reason=" + std::string{reason} + " correlation_id=" + detail::ensure_correlation_id(res));
+            "reason=" + std::string{reason} +
+                " correlation_id=" + detail::ensure_correlation_id(res));
         rest_error(res, status, message, reason, remediation);
     };
 
-    sink.Post("/api/v1/outbound/requests", [this, unwired, ready, count, refuse_audited](
-                                               const httplib::Request& req,
-                                               httplib::Response& res) {
+    sink.Post("/api/v1/outbound/requests", [this, unwired, ready, count,
+                                            refuse_audited](const httplib::Request& req,
+                                                            httplib::Response& res) {
         (void)prepare(res);
         if (unwired(res))
             return;
@@ -407,14 +407,12 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     return bad("state is not a request state");
                 filter.state = *state;
             } else if (name == "connection_id") {
-                const auto id =
-                    whole_number(value, 1, std::numeric_limits<std::int64_t>::max());
+                const auto id = whole_number(value, 1, std::numeric_limits<std::int64_t>::max());
                 if (!id)
                     return bad("connection_id must be a positive integer");
                 filter.connection_id = *id;
             } else if (name == "limit") {
-                const auto n =
-                    whole_number(value, 1, static_cast<std::int64_t>(ob::kMaxListPage));
+                const auto n = whole_number(value, 1, static_cast<std::int64_t>(ob::kMaxListPage));
                 if (!n)
                     return bad("limit must be an integer from 1 to 100");
                 limit = *n;

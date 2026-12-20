@@ -106,7 +106,8 @@ OutboundEnqueueService::prepare(const SubmitRequest& request) const {
     if (ttl < std::chrono::seconds{1} || ttl > kMaxTtl)
         return std::unexpected(E::BadTtl);
     // A token id is recorded on the row, whose column holds at most kMaxTokenIdBytes.
-    if (request.token_id && (request.token_id->empty() || request.token_id->size() > kMaxTokenIdBytes))
+    if (request.token_id &&
+        (request.token_id->empty() || request.token_id->size() > kMaxTokenIdBytes))
         return std::unexpected(E::BadSubmitter);
 
     // 4. The definition is shipped.
@@ -139,18 +140,16 @@ OutboundEnqueueService::prepare(const SubmitRequest& request) const {
             request.variables, kPlaceholderWireKey};
         const auto rendered = render(*out.definition, input);
         if (!rendered)
-            return std::unexpected(rendered.error() == RenderFault::BodyTooLarge
-                                       ? E::BodyTooLarge
-                                       : E::BadVariables);
+            return std::unexpected(rendered.error() == RenderFault::BodyTooLarge ? E::BodyTooLarge
+                                                                                 : E::BadVariables);
         out.body_bytes = static_cast<std::int32_t>(rendered->body.size());
     }
 
     // 7. Digests.
     const auto ns = namespace_key(request.submitter, request.connection_id, request.definition_id);
-    const auto payload =
-        payload_digest(out.pack->name(), out.pack->version(), out.pack->digest(),
-                       request.definition_id, request.connection_id, kOutboundRegistryVersion,
-                       *variables);
+    const auto payload = payload_digest(out.pack->name(), out.pack->version(), out.pack->digest(),
+                                        request.definition_id, request.connection_id,
+                                        kOutboundRegistryVersion, *variables);
     if (!ns || !payload)
         return std::unexpected(E::Unavailable);
     out.ns = *ns;
@@ -215,8 +214,7 @@ std::expected<Accepted, RequestError> OutboundEnqueueService::submit(const Submi
         base_detail += " token=" + audit_token(*request.token_id);
     if (request.approval_id)
         base_detail += " approval=" + audit_token(*request.approval_id);
-    const auto write = [&](const char* result, const std::string& target,
-                           const std::string& more) {
+    const auto write = [&](const char* result, const std::string& target, const std::string& more) {
         if (!audit_)
             return false;
         try {
@@ -307,7 +305,8 @@ std::expected<bool, RequestError> StoreSubmitBackend::has_room(std::string_view 
     return requests_.has_room(submitter, body_bytes);
 }
 
-std::expected<bool, RequestError> StoreSubmitBackend::mark_submit_audit_written(std::string_view id) {
+std::expected<bool, RequestError>
+StoreSubmitBackend::mark_submit_audit_written(std::string_view id) {
     return requests_.mark_submit_audit_written(id);
 }
 

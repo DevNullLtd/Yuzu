@@ -1187,8 +1187,10 @@ TEST_CASE("AuthRoutes::require_permission - a supervised MCP token cannot submit
           "[pg][auth_routes][scope][mcp]") {
     AuthRoutesFixture fix;
     auto now = std::chrono::duration_cast<std::chrono::seconds>(
-                   std::chrono::system_clock::now().time_since_epoch()).count();
-    auto sup = fix.api_tokens->create_token("mcp-ob-sup", "test_user", now + 3600, "", "supervised");
+                   std::chrono::system_clock::now().time_since_epoch())
+                   .count();
+    auto sup =
+        fix.api_tokens->create_token("mcp-ob-sup", "test_user", now + 3600, "", "supervised");
     auto op = fix.api_tokens->create_token("mcp-ob-op", "test_user", now + 3600, "", "operator");
     auto ro = fix.api_tokens->create_token("mcp-ob-ro", "test_user", now + 3600, "", "readonly");
     REQUIRE(sup.has_value());

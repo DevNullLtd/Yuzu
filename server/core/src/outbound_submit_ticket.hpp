@@ -96,8 +96,8 @@ parse_submit_arguments(const nlohmann::json& arguments);
 
 /// What is left of the lifetime when the approval is consumed. `ticket_age` is the time since the
 /// approval was created. nullopt when nothing is left (the approval outlived the lifetime).
-[[nodiscard]] std::optional<std::chrono::seconds> remaining_ttl(std::chrono::seconds requested,
-                                                                std::chrono::seconds ticket_age) noexcept;
+[[nodiscard]] std::optional<std::chrono::seconds>
+remaining_ttl(std::chrono::seconds requested, std::chrono::seconds ticket_age) noexcept;
 
 /// The service request for `args`. `principal` is the submitter and the audit principal; the
 /// correlation id, the token id and the approval id are shown in the audit rows only.
@@ -118,9 +118,9 @@ inline constexpr std::string_view kSubjectHeader = "outbound_submit v1";
 }
 
 /// The subject text for `args` with the payload digest the dry run returned. One value per line;
-/// control and non-ASCII bytes in any shown name are folded to '_', a name over kSubjectNameClip bytes is cut
-/// and ends in "..."; no value of a variable and no caller key appears. Deterministic: the same
-/// arguments and digest give the same text, which is what the re-call is matched against.
+/// control and non-ASCII bytes in any shown name are folded to '_', a name over kSubjectNameClip
+/// bytes is cut and ends in "..."; no value of a variable and no caller key appears. Deterministic:
+/// the same arguments and digest give the same text, which is what the re-call is matched against.
 /// nullopt when the binding digest cannot be computed (the digest provider failed).
 [[nodiscard]] std::optional<std::string> build_ticket_subject(const SubmitArguments& args,
                                                               const Sha256Digest& payload_digest);
@@ -230,8 +230,10 @@ approver_permission_for(std::string_view definition_id) noexcept {
 
 /// The remediation of the approval-required answer of this tool: it says who may approve.
 inline constexpr std::string_view kApproverRemediation =
-    "a second administrator must approve this approval_id (see status_url), with MFA; the approver needs "
+    "a second administrator must approve this approval_id (see status_url), with MFA; the approver "
+    "needs "
     "OutboundRequest:Execute, and the person who made the call cannot approve it. The approval "
-    "approves the submit, not the send. A call without approval_id returns the pending approval for the same arguments, or mints a new one";
+    "approves the submit, not the send. A call without approval_id returns the pending approval "
+    "for the same arguments, or mints a new one";
 
 } // namespace yuzu::server::outbound

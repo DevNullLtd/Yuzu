@@ -123,15 +123,14 @@ const std::vector<pg::PgMigration>& migrations() {
         // order index (newest first, on the same millisecond-truncated time `list` compares and
         // returns) and the per-submitter queue count index. A NULL token id is a row from before v2
         // or a submit without a token.
-        {2,
-         "ALTER TABLE request ADD COLUMN token_id TEXT "
-         "CHECK (token_id IS NULL OR length(token_id) BETWEEN 1 AND 128);"
-         "ALTER TABLE request ADD COLUMN submit_audit_owed BOOLEAN NOT NULL DEFAULT FALSE;"
-         "CREATE INDEX request_submit_audit_owed_idx ON request (id) WHERE submit_audit_owed;"
-         "CREATE INDEX request_list_idx ON request "
-         "(date_trunc('milliseconds', created_at AT TIME ZONE 'UTC') DESC, id DESC);"
-         "CREATE INDEX request_submitter_queue_idx ON request (submitter) "
-         "WHERE state IN ('pending','sending','retry_wait','needs_resolution');"},
+        {2, "ALTER TABLE request ADD COLUMN token_id TEXT "
+            "CHECK (token_id IS NULL OR length(token_id) BETWEEN 1 AND 128);"
+            "ALTER TABLE request ADD COLUMN submit_audit_owed BOOLEAN NOT NULL DEFAULT FALSE;"
+            "CREATE INDEX request_submit_audit_owed_idx ON request (id) WHERE submit_audit_owed;"
+            "CREATE INDEX request_list_idx ON request "
+            "(date_trunc('milliseconds', created_at AT TIME ZONE 'UTC') DESC, id DESC);"
+            "CREATE INDEX request_submitter_queue_idx ON request (submitter) "
+            "WHERE state IN ('pending','sending','retry_wait','needs_resolution');"},
     };
     return kMigrations;
 }
@@ -582,8 +581,8 @@ OutboundRequestStore::Result<EnqueueOutcome> OutboundRequestStore::enqueue(const
             return answer_existing(*found);
 
         // The cap, under the lock, so two enqueues cannot both pass it.
-        const pg::PgResult cap = pg::exec_params(
-            conn, kCapSql, std::vector<std::string>{req.submitter});
+        const pg::PgResult cap =
+            pg::exec_params(conn, kCapSql, std::vector<std::string>{req.submitter});
         if (cap.status() != PGRES_TUPLES_OK)
             return statement_failed(cap, "queue count failed", fault);
         const auto queued = PQntuples(cap.get()) == 1 ? int_at(cap, 0, 0) : std::nullopt;
@@ -1271,8 +1270,9 @@ OutboundRequestStore::list_audit_owed(std::size_t limit, std::chrono::seconds mi
     return page;
 }
 
-OutboundRequestStore::Result<ListPage> OutboundRequestStore::list(
-    const ListFilter& filter, const std::optional<ListCursor>& after, std::size_t limit) const {
+OutboundRequestStore::Result<ListPage>
+OutboundRequestStore::list(const ListFilter& filter, const std::optional<ListCursor>& after,
+                           std::size_t limit) const {
     if (!open_) {
         count_degrade(metrics_, kReasonStoreNotOpen);
         return std::unexpected(Error::Unavailable);
@@ -1299,11 +1299,12 @@ OutboundRequestStore::Result<ListPage> OutboundRequestStore::list(
         "ORDER BY date_trunc('milliseconds', created_at AT TIME ZONE 'UTC') DESC, id DESC "
         "LIMIT $5::bigint";
     std::vector<std::optional<std::string>> params;
-    params.push_back(filter.state ? std::optional<std::string>{std::string{state_name(*filter.state)}}
-                                  : std::nullopt);
-    params.push_back(filter.connection_id ? std::optional<std::string>{std::to_string(
-                                                *filter.connection_id)}
-                                          : std::nullopt);
+    params.push_back(filter.state
+                         ? std::optional<std::string>{std::string{state_name(*filter.state)}}
+                         : std::nullopt);
+    params.push_back(filter.connection_id
+                         ? std::optional<std::string>{std::to_string(*filter.connection_id)}
+                         : std::nullopt);
     params.push_back(after ? std::optional<std::string>{std::to_string(after->created_at_ms)}
                            : std::nullopt);
     params.push_back(after ? std::optional<std::string>{after->id} : std::nullopt);
@@ -1407,11 +1408,11 @@ OutboundRequestStore::Result<bool> OutboundRequestStore::mark_audit_owed(std::st
         return std::unexpected(Error::BadId);
     bool raised = false;
     const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
-        const pg::PgResult res = pg::exec_params(
-            conn,
-            "UPDATE outbound_request_store.request SET submit_audit_owed = true WHERE id = $1::uuid "
-            "AND NOT submit_audit_owed RETURNING id",
-            std::vector<std::string>{std::string{id}});
+        const pg::PgResult res = pg::exec_params(conn,
+                                                 "UPDATE outbound_request_store.request SET "
+                                                 "submit_audit_owed = true WHERE id = $1::uuid "
+                                                 "AND NOT submit_audit_owed RETURNING id",
+                                                 std::vector<std::string>{std::string{id}});
         const auto rows = returning_rows(res, "audit flag failed", fault);
         if (!rows)
             return false;

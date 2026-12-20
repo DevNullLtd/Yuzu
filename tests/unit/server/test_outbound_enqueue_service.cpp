@@ -577,9 +577,9 @@ TEST_CASE("dry run: a key used for the same payload is existing, for another pay
     Rig rig;
     const auto first = rig.service.dry_run(rig.request());
     REQUIRE(first.has_value());
-    rig.backend.key_hit = std::optional<KeyHit>{
-        KeyHit{"99999999-2222-3333-4444-555555555555", RequestState::Delivered,
-               to_hex(first->payload_digest)}};
+    rig.backend.key_hit =
+        std::optional<KeyHit>{KeyHit{"99999999-2222-3333-4444-555555555555",
+                                     RequestState::Delivered, to_hex(first->payload_digest)}};
     // An existing key is answered before the cap, so a full queue does not matter.
     rig.backend.room = std::unexpected(Err::QueueFull);
     const auto same = rig.service.dry_run(rig.request());
@@ -587,8 +587,8 @@ TEST_CASE("dry run: a key used for the same payload is existing, for another pay
     REQUIRE(same->existing.has_value());
     CHECK(same->existing->request_id == "99999999-2222-3333-4444-555555555555");
     CHECK(same->existing->state == RequestState::Delivered);
-    rig.backend.key_hit = std::optional<KeyHit>{
-        KeyHit{"99999999-2222-3333-4444-555555555555", RequestState::Pending, std::string(64, 'a')}};
+    rig.backend.key_hit = std::optional<KeyHit>{KeyHit{
+        "99999999-2222-3333-4444-555555555555", RequestState::Pending, std::string(64, 'a')}};
     CHECK(error_of(rig.service.dry_run(rig.request())) == Err::KeyConflict);
 }
 
@@ -636,7 +636,9 @@ TEST_CASE("dry run: a backend that cannot look a key up refuses (the base defaul
     };
     Bare backend;
     const auto catalogue = yuzu::test::request_catalogue();
-    OutboundEnqueueService service{backend, catalogue, [](const SubmitAuditRow&) { return true; }};
+    OutboundEnqueueService service{backend, catalogue, [](const SubmitAuditRow&) {
+                                       return true;
+                                   }};
     Rig sample;
     CHECK(error_of(service.dry_run(sample.request())) == Err::Unavailable);
 }

@@ -168,7 +168,8 @@ public:
     /// audit probe (AuditUnavailable). No audit row, no store write, no refusal metric. The
     /// answer is advisory: the state can change before `submit`, which decides. The approval
     /// ticket of an MCP submit uses it before it is minted and before it is consumed.
-    [[nodiscard]] std::expected<DryRunResult, RequestError> dry_run(const SubmitRequest& request) const;
+    [[nodiscard]] std::expected<DryRunResult, RequestError>
+    dry_run(const SubmitRequest& request) const;
 
 private:
     std::expected<Accepted, RequestError> refuse(RequestError error);
@@ -196,8 +197,8 @@ public:
     enqueue(const NewRequest& request) override;
     [[nodiscard]] std::expected<std::optional<KeyHit>, RequestError>
     find_by_key(const Sha256Digest& namespace_key, std::string_view caller_key) const override;
-    [[nodiscard]] std::expected<bool, RequestError> has_room(std::string_view submitter,
-                                                             std::int32_t body_bytes) const override;
+    [[nodiscard]] std::expected<bool, RequestError>
+    has_room(std::string_view submitter, std::int32_t body_bytes) const override;
     [[nodiscard]] std::expected<bool, RequestError>
     mark_submit_audit_written(std::string_view id) override;
 

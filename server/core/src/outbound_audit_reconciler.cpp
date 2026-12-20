@@ -25,11 +25,12 @@ constexpr std::size_t kDigestPrefixChars = 16; ///< as the enqueue service's own
 
 /// The submit success row of a request whose own row is still owed: the insert sets
 /// `submit_audit_owed` and the enqueue service clears it once its own row is stored, so a request
-/// that still has it set lost the row, whatever state the request is in by the time this runs, once it is no longer sending.
-/// Built from stored columns only: the keys of the live submit row that the store holds, with the
-/// stored submitter named (the live row's principal is the submitting caller; this row's is the
-/// system principal), then `reconciled=true`. The surface and the approval id are not stored, so
-/// they are not in it. The state is the request's state now, not its state at submit.
+/// that still has it set lost the row, whatever state the request is in by the time this runs, once
+/// it is no longer sending. Built from stored columns only: the keys of the live submit row that
+/// the store holds, with the stored submitter named (the live row's principal is the submitting
+/// caller; this row's is the system principal), then `reconciled=true`. The surface and the
+/// approval id are not stored, so they are not in it. The state is the request's state now, not its
+/// state at submit.
 SubmitAuditRow build_submit_row(const RequestRecord& r) {
     SubmitAuditRow row;
     row.principal = kPrincipal;
@@ -43,8 +44,8 @@ SubmitAuditRow build_submit_row(const RequestRecord& r) {
     if (r.token_id)
         row.detail += " token=" + audit_token(*r.token_id);
     row.detail += " submitter=" + audit_token(r.submitter);
-    row.detail += " state=" + std::string{state_name(r.state)} + " existing=false keyed=" +
-                  (r.caller_key ? "true" : "false") + " reconciled=true";
+    row.detail += " state=" + std::string{state_name(r.state)} +
+                  " existing=false keyed=" + (r.caller_key ? "true" : "false") + " reconciled=true";
     return row;
 }
 
@@ -146,10 +147,9 @@ ReconcileCounts OutboundAuditReconciler::pass() {
                     "outbound_reconciler: the audit store did not take a row; the pass stops");
                 return false;
             }
-            const auto marked = submit
-                                    ? deps_.backend.mark_submit_audit_written(request.id)
-                                    : deps_.backend.mark_audit_written(request.id,
-                                                                       request.attempt_no);
+            const auto marked =
+                submit ? deps_.backend.mark_submit_audit_written(request.id)
+                       : deps_.backend.mark_audit_written(request.id, request.attempt_no);
             if (!marked) {
                 // The row is written but the flag stays: the next pass writes it again, marked.
                 ++counts.failed;

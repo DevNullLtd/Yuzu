@@ -45,9 +45,7 @@ struct Reads {
         };
         return reads;
     }
-    V verdict(std::string_view who) const {
-        return OutboundSubmitterAuthority{wire()}.check(who);
-    }
+    V verdict(std::string_view who) const { return OutboundSubmitterAuthority{wire()}.check(who); }
 };
 
 } // namespace

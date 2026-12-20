@@ -467,8 +467,9 @@ struct Harness {
                 out.existing = existing;
                 return out;
             };
-            p.submit = [this](const ob::SubmitRequest& r)
-                -> std::expected<ob::Accepted, ob::RequestError> {
+            p.submit =
+                [this](
+                    const ob::SubmitRequest& r) -> std::expected<ob::Accepted, ob::RequestError> {
                 ++submit_calls;
                 last_submit = r;
                 if (submit_error)
@@ -491,7 +492,8 @@ struct Harness {
                     page.next = ob::ListCursor{1000, kRequestId};
                 return page;
             };
-            p.get = [this](std::string_view id) -> std::expected<ob::RequestRecord, ob::RequestError> {
+            p.get =
+                [this](std::string_view id) -> std::expected<ob::RequestRecord, ob::RequestError> {
                 if (read_error)
                     return std::unexpected(*read_error);
                 for (const auto& r : records)
@@ -591,8 +593,7 @@ TEST_CASE("outbound request tools: classification, annotations and the write set
         CHECK(it->securable == "OutboundRequest");
         CHECK(it->operation == e.operation);
         CHECK(it->service_scope == ServiceScopeClassForTest::kDenied);
-        const bool in_writes =
-            std::find(writes.begin(), writes.end(), e.tool) != writes.end();
+        const bool in_writes = std::find(writes.begin(), writes.end(), e.tool) != writes.end();
         CHECK(in_writes == e.write);
     }
     Harness h;
@@ -610,8 +611,9 @@ TEST_CASE("outbound request tools: classification, annotations and the write set
     }
 }
 
-TEST_CASE("outbound request tools: the submit's input schema bounds the lifetime and requires a key",
-          "[mcp][outbound_request]") {
+TEST_CASE(
+    "outbound request tools: the submit's input schema bounds the lifetime and requires a key",
+    "[mcp][outbound_request]") {
     Harness h;
     const auto tool = h.served_tool(kSubmit);
     const auto& schema = tool["inputSchema"];
@@ -620,13 +622,12 @@ TEST_CASE("outbound request tools: the submit's input schema bounds the lifetime
     CHECK(schema["properties"]["approval_id"]["type"] == "string");
     CHECK(schema["additionalProperties"] == false);
     const auto& required = schema["required"];
-    for (const char* key :
-         {"connection_id", "pack", "definition_id", "variables", "caller_key"})
+    for (const char* key : {"connection_id", "pack", "definition_id", "variables", "caller_key"})
         CHECK(std::find(required.begin(), required.end(), key) != required.end());
     // The description carries the questions an agentic worker asks.
     const std::string description = tool["description"].get<std::string>();
-    for (const char* needle : {"approval_id", "not the send", "queued, not delivered",
-                               "caller_key", "key_conflict", "retry_after_ms", "ttl_seconds"})
+    for (const char* needle : {"approval_id", "not the send", "queued, not delivered", "caller_key",
+                               "key_conflict", "retry_after_ms", "ttl_seconds"})
         CHECK(description.find(needle) != std::string::npos);
     CHECK(description.find("Nothing sends") == std::string::npos);
 }
@@ -679,7 +680,8 @@ TEST_CASE("outbound request tools: the reads work for every tier, with views tha
         const auto listed = structured_of(list_body);
         REQUIRE(listed["requests"].size() == 2);
         CHECK(listed.contains("next_cursor"));
-        CHECK(yuzu::test::schema_violation(h.served_tool("list_outbound_requests")["outputSchema"], listed) == "");
+        CHECK(yuzu::test::schema_violation(h.served_tool("list_outbound_requests")["outputSchema"],
+                                           listed) == "");
         CHECK(listed["requests"][0]["connection_slug"] == "vendor_prod");
         CHECK(listed["requests"][0]["has_ref"] == true);
         CHECK(listed["requests"][0]["outcome_reason"] == "credential_problem");
@@ -687,15 +689,15 @@ TEST_CASE("outbound request tools: the reads work for every tier, with views tha
 
         const auto get_body = h.call(kGet, {{"id", kRequestId}});
         const auto got = structured_of(get_body);
-        CHECK(yuzu::test::schema_violation(h.served_tool("get_outbound_request")["outputSchema"], got) == "");
+        CHECK(yuzu::test::schema_violation(h.served_tool("get_outbound_request")["outputSchema"],
+                                           got) == "");
         CHECK(got["external_ref"] == "VENDOR-REF-MARKER");
         CHECK(got["audit_pending"] == true);
         CHECK(got["has_caller_key"] == true);
 
         // Neither answer holds the variables, the caller key, the attempt token or a list-level
         // vendor reference.
-        for (const auto* needle :
-             {"VARIABLE-MARKER", "CALLER-KEY-MARKER", "TOKEN-MARKER"}) {
+        for (const auto* needle : {"VARIABLE-MARKER", "CALLER-KEY-MARKER", "TOKEN-MARKER"}) {
             INFO(needle);
             CHECK(list_body.dump().find(needle) == std::string::npos);
             CHECK(get_body.dump().find(needle) == std::string::npos);
@@ -731,7 +733,8 @@ TEST_CASE("outbound request tools: the list arguments are strict and reach the s
     }
 }
 
-TEST_CASE("outbound request tools: get refuses a malformed id and answers an unknown one as invalid params",
+TEST_CASE("outbound request tools: get refuses a malformed id and answers an unknown one as "
+          "invalid params",
           "[mcp][outbound_request]") {
     Harness h;
     for (const json& args : {json::object(), json{{"id", 5}}, json{{"id", ""}},
@@ -748,19 +751,20 @@ TEST_CASE("outbound request tools: a store fault on a read carries the fixed wai
           "[mcp][outbound_request]") {
     Harness h;
     h.records = {make_record(kRequestId, ob::RequestState::Pending)};
-    for (const auto error : {ob::RequestError::DbError, ob::RequestError::Unavailable,
-                             ob::RequestError::Busy}) {
+    for (const auto error :
+         {ob::RequestError::DbError, ob::RequestError::Unavailable, ob::RequestError::Busy}) {
         h.read_error = error;
         for (const char* tool : {kList, kGet}) {
-            const auto e = error_of(h.call(tool, tool == kGet ? json{{"id", kRequestId}}
-                                                              : json::object()));
+            const auto e =
+                error_of(h.call(tool, tool == kGet ? json{{"id", kRequestId}} : json::object()));
             CHECK(e["code"] == kInternalError);
             CHECK(e["data"]["retry_after_ms"] == 5000);
         }
     }
 }
 
-TEST_CASE("outbound request tools: the permission gate decides, and unwired ports answer an internal error",
+TEST_CASE("outbound request tools: the permission gate decides, and unwired ports answer an "
+          "internal error",
           "[mcp][outbound_request]") {
     {
         Harness h;
@@ -768,13 +772,13 @@ TEST_CASE("outbound request tools: the permission gate decides, and unwired port
         h.perm_result = false;
         h.records = {make_record(kRequestId, ob::RequestState::Pending)};
         for (const char* tool : {kList, kGet}) {
-            const auto res = h.rpc({{"jsonrpc", "2.0"},
-                                    {"id", 1},
-                                    {"method", "tools/call"},
-                                    {"params", {{"name", tool},
-                                                {"arguments", tool == kGet
-                                                                  ? json{{"id", kRequestId}}
-                                                                  : json::object()}}}});
+            const auto res = h.rpc(
+                {{"jsonrpc", "2.0"},
+                 {"id", 1},
+                 {"method", "tools/call"},
+                 {"params",
+                  {{"name", tool},
+                   {"arguments", tool == kGet ? json{{"id", kRequestId}} : json::object()}}}});
             CHECK(res->status == 403);
             CHECK(res->body.find("vendor_prod") == std::string::npos);
         }
@@ -784,8 +788,8 @@ TEST_CASE("outbound request tools: the permission gate decides, and unwired port
         h.tier = "readonly";
         h.wire_ports = false;
         for (const char* tool : {kList, kGet}) {
-            const auto e = error_of(h.call(tool, tool == kGet ? json{{"id", kRequestId}}
-                                                              : json::object()));
+            const auto e =
+                error_of(h.call(tool, tool == kGet ? json{{"id", kRequestId}} : json::object()));
             CHECK(e["code"] == kInternalError);
             CHECK(h.audit_rows_of(tool) == std::vector<std::string>{"failure"});
         }
@@ -852,7 +856,8 @@ struct Supervised {
 
 } // namespace
 
-TEST_CASE("outbound submit ticket[pg]: the ticket's subject names lengths only, and the mint says who approves",
+TEST_CASE("outbound submit ticket[pg]: the ticket's subject names lengths only, and the mint says "
+          "who approves",
           "[pg][mcp][outbound_request]") {
     Supervised s;
     const auto first = s.h.call(kSubmit, submit_args());
@@ -880,7 +885,8 @@ TEST_CASE("outbound submit ticket[pg]: the ticket's subject names lengths only, 
     CHECK(s.pending() == 1);
 }
 
-TEST_CASE("outbound submit ticket[pg]: the approved ticket queues the request with what is left of the lifetime",
+TEST_CASE("outbound submit ticket[pg]: the approved ticket queues the request with what is left of "
+          "the lifetime",
           "[pg][mcp][outbound_request]") {
     Supervised s;
     const auto id = s.mint(submit_args());
@@ -896,7 +902,8 @@ TEST_CASE("outbound submit ticket[pg]: the approved ticket queues the request wi
     CHECK(out["request_id"] == kRequestId);
     CHECK(out["state"] == "pending");
     CHECK(out["existing"] == false);
-    CHECK(yuzu::test::schema_violation(s.h.served_tool("submit_outbound_request")["outputSchema"], out) == "");
+    CHECK(yuzu::test::schema_violation(s.h.served_tool("submit_outbound_request")["outputSchema"],
+                                       out) == "");
 
     REQUIRE(s.h.submit_calls == 1);
     const auto& sent = s.h.last_submit;
@@ -919,7 +926,8 @@ TEST_CASE("outbound submit ticket[pg]: the approved ticket queues the request wi
     CHECK(s.h.submit_calls == 1);
 }
 
-TEST_CASE("outbound submit ticket[pg]: an approval that outlived the lifetime asked for is refused before it is consumed",
+TEST_CASE("outbound submit ticket[pg]: an approval that outlived the lifetime asked for is refused "
+          "before it is consumed",
           "[pg][mcp][outbound_request]") {
     Supervised s;
     auto args = submit_args();
@@ -962,9 +970,9 @@ TEST_CASE("outbound submit ticket[pg]: a refusal that is already certain mints n
         std::int64_t retry_ms; // -1: null
     };
     const Row rows[] = {
-        {E::UnknownDefinition, kInvalidParams, -1}, {E::BadVariables, kInvalidParams, -1},
-        {E::ConnectionPaused, kInvalidParams, -1},  {E::DefinitionNotAllowed, kInvalidParams, -1},
-        {E::KeyConflict, kInvalidParams, -1},       {E::QueueFull, kInternalError, 30000},
+        {E::UnknownDefinition, kInvalidParams, -1},  {E::BadVariables, kInvalidParams, -1},
+        {E::ConnectionPaused, kInvalidParams, -1},   {E::DefinitionNotAllowed, kInvalidParams, -1},
+        {E::KeyConflict, kInvalidParams, -1},        {E::QueueFull, kInternalError, 30000},
         {E::AuditUnavailable, kInternalError, 5000}, {E::Unavailable, kInternalError, 5000},
     };
     for (const auto& row : rows) {
@@ -1043,7 +1051,8 @@ TEST_CASE("outbound submit ticket[pg]: changed arguments get their own answer an
     CHECK(structured_of(s.h.call(kSubmit, args))["request_id"] == kRequestId);
 }
 
-TEST_CASE("outbound submit ticket[pg]: a stored request under the same key and payload is the answer, with no ticket",
+TEST_CASE("outbound submit ticket[pg]: a stored request under the same key and payload is the "
+          "answer, with no ticket",
           "[pg][mcp][outbound_request]") {
     Supervised s;
     s.h.existing = ob::KeyMatch{kRequestId, ob::RequestState::RetryWait};
@@ -1052,7 +1061,8 @@ TEST_CASE("outbound submit ticket[pg]: a stored request under the same key and p
     CHECK(out["request_id"] == kRequestId);
     CHECK(out["state"] == "retry_wait");
     CHECK(out["existing"] == true);
-    CHECK(yuzu::test::schema_violation(s.h.served_tool("submit_outbound_request")["outputSchema"], out) == "");
+    CHECK(yuzu::test::schema_violation(s.h.served_tool("submit_outbound_request")["outputSchema"],
+                                       out) == "");
     CHECK(s.pending() == 0);
     CHECK(s.h.submit_calls == 0);
     CHECK(s.h.audit_rows_of("submit_outbound_request") == std::vector<std::string>{"success"});
@@ -1088,8 +1098,9 @@ TEST_CASE("outbound submit ticket[pg]: the permission is checked before the stor
     CHECK(s.h.perm_calls.front() == "OutboundRequest:Execute");
 }
 
-TEST_CASE("outbound submit ticket[pg]: a store refusal after the approval is answered and counted once",
-          "[pg][mcp][outbound_request]") {
+TEST_CASE(
+    "outbound submit ticket[pg]: a store refusal after the approval is answered and counted once",
+    "[pg][mcp][outbound_request]") {
     Supervised s;
     const auto id = s.mint(submit_args());
     REQUIRE_FALSE(id.empty());

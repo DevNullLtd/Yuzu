@@ -40,9 +40,9 @@
 #include "mcp_tool_deps.hpp"    // ToolDeps (provider closures)
 #include "mcp_tool_helpers.hpp" // answer, answer_unwired, dump_replace
 #include "outbound_connection_admin.hpp" // connection_projection, refusal_of
-#include "outbound_request_routes.hpp"    // request_item_view, request_view
-#include "outbound_submit_common.hpp"     // is_federated_principal, submit_refusal_of
-#include "outbound_submit_ticket.hpp"     // parse_submit_arguments, OutboundRequestPorts
+#include "outbound_request_routes.hpp"   // request_item_view, request_view
+#include "outbound_submit_common.hpp"    // is_federated_principal, submit_refusal_of
+#include "outbound_submit_ticket.hpp"    // parse_submit_arguments, OutboundRequestPorts
 
 namespace yuzu::server::mcp {
 namespace {
@@ -213,8 +213,7 @@ void refuse_request(const ToolCallContext& ctx, outbound::RequestError error) {
 
 /// A federated principal cannot submit: terminal, whatever the caller does.
 void refuse_federated(const ToolCallContext& ctx) {
-    const bool audit_ok =
-        ctx.audit("denied", "reason=" + std::string{outbound::kFederatedReason});
+    const bool audit_ok = ctx.audit("denied", "reason=" + std::string{outbound::kFederatedReason});
     answer(ctx, ctx.a4_error(kPermissionDenied, outbound::kFederatedMessage,
                              outbound::kFederatedRemediation, -1, {},
                              audit_ok)); // retry-hint-exempt: the principal's kind never changes
@@ -263,9 +262,9 @@ void handle_submit_outbound_request(const ToolCallContext& ctx) {
     const std::chrono::seconds ttl =
         ctx.submit_remaining_ttl.value_or(outbound::requested_ttl(*args));
 
-    const auto request = outbound::make_submit_request(
-        *args, session->username, ctx.res.get_header_value("X-Correlation-Id"),
-        session->api_token_id, ttl);
+    const auto request = outbound::make_submit_request(*args, session->username,
+                                                       ctx.res.get_header_value("X-Correlation-Id"),
+                                                       session->api_token_id, ttl);
     const auto accepted = ports.submit(request);
     if (!accepted) {
         refuse_request(ctx, accepted.error());
@@ -403,11 +402,11 @@ void handle_get_outbound_request(const ToolCallContext& ctx) {
         return;
     }
     const std::string& id = it->get_ref<const std::string&>();
-    const bool shaped = !id.empty() && id.size() <= 64 &&
-                        std::all_of(id.begin(), id.end(), [](unsigned char c) {
-                            return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
-                                   (c >= 'a' && c <= 'z') || c == '-';
-                        });
+    const bool shaped =
+        !id.empty() && id.size() <= 64 && std::all_of(id.begin(), id.end(), [](unsigned char c) {
+            return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                   c == '-';
+        });
     if (!shaped) {
         refuse_arguments(ctx, "id must be a request id, and the only argument");
         return;
@@ -453,7 +452,8 @@ constexpr ToolRecord kToolRecords[] = {
      "first call returns approval_required with an approval_id; a second administrator with MFA "
      "approves it (the caller cannot, and the approver needs OutboundRequest:Execute); then call "
      "again with the SAME arguments plus approval_id. The approval covers the submit, not the "
-     "send, and a call without approval_id returns the pending approval for the same arguments, or mints a new one. Success means queued, not "
+     "send, and a call without approval_id returns the pending approval for the same arguments, or "
+     "mints a new one. Success means queued, not "
      "delivered: poll get_outbound_request with the returned request_id. A request waits at most "
      "ttl_seconds counted from the approval's creation (at most 86400; larger is refused; an "
      "approval older than ttl_seconds is refused before it is used). Not "

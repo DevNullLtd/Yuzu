@@ -175,22 +175,22 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                                     deps.probe_perm_fn(req, "Approval", "Approve");
 
             // A ticket of some definitions needs one more permission of its approver
-            // (`approver_permission_for`, the table the decision route reads too). The probe runs at
-            // most once per distinct permission per render and is cached; an unwired probe says no.
-            // A render hint only: the decision route refuses either way.
+            // (`approver_permission_for`, the table the decision route reads too). The probe runs
+            // at most once per distinct permission per render and is cached; an unwired probe says
+            // no. A render hint only: the decision route refuses either way.
             std::map<std::string, bool> extra_permission_probe;
             const auto row_decidable = [&](const std::string& definition_id) {
                 const auto* extra = outbound::approver_permission_for(definition_id);
                 if (extra == nullptr)
                     return true;
-                const std::string key = std::string{extra->securable} + ":" +
-                                        std::string{extra->operation};
+                const std::string key =
+                    std::string{extra->securable} + ":" + std::string{extra->operation};
                 const auto it = extra_permission_probe.find(key);
                 if (it != extra_permission_probe.end())
                     return it->second;
-                const bool held = deps.probe_perm_fn &&
-                                  deps.probe_perm_fn(req, std::string{extra->securable},
-                                                     std::string{extra->operation});
+                const bool held =
+                    deps.probe_perm_fn && deps.probe_perm_fn(req, std::string{extra->securable},
+                                                             std::string{extra->operation});
                 extra_permission_probe.emplace(key, held);
                 return held;
             };

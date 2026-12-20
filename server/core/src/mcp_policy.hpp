@@ -203,7 +203,8 @@ inline bool requires_approval(std::string_view mcp_tier,
         // it: tier_allows() admits only Read there. DELIBERATELY ABSENT: OutboundRequest:Write
         // (the cancel and resolve of a later release, which decides how those are gated), and
         // OutboundRequest:Read (a read needs no ticket).
-        if (securable_type == "OutboundRequest" && operation == "Execute") return true;
+        if (securable_type == "OutboundRequest" && operation == "Execute")
+            return true;
 
         // ApiToken:Write (create_api_token / POST /api/v1/tokens) gates here too
         // (gov security-guardian finding, #2146 B4 fix round): minting a NEW

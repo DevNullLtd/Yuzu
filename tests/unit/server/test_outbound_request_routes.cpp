@@ -141,7 +141,9 @@ struct Harness {
             submitted.push_back(request);
             return submit_answer;
         };
-        deps.get_fn = [this](std::string_view) { return get_answer; };
+        deps.get_fn = [this](std::string_view) {
+            return get_answer;
+        };
         deps.list_fn = [this](const ListFilter& filter, const std::optional<ListCursor>& after,
                               std::size_t limit) {
             ++list_calls;
@@ -156,7 +158,9 @@ struct Harness {
                 return std::nullopt;
             return it->second;
         };
-        deps.ready_fn = [this] { return ready; };
+        deps.ready_fn = [this] {
+            return ready;
+        };
         deps.metrics = &metrics;
         routes.register_routes(sink, std::move(deps));
     }
@@ -248,10 +252,10 @@ TEST_CASE("submit_refusal_of: every error has a fixed answer and the hints are t
     CHECK(submit_refusal_of(RequestError::KeyConflict).status == 409);
     CHECK(submit_refusal_of(RequestError::ConnectionPaused).status == 409);
     CHECK(submit_refusal_of(RequestError::DefinitionNotAllowed).status == 409);
-    for (const auto e : {RequestError::BadSubmitter, RequestError::BadCallerKey,
-                         RequestError::BadTtl, RequestError::UnknownDefinition,
-                         RequestError::UnknownConnection, RequestError::BadVariables,
-                         RequestError::BodyTooLarge})
+    for (const auto e :
+         {RequestError::BadSubmitter, RequestError::BadCallerKey, RequestError::BadTtl,
+          RequestError::UnknownDefinition, RequestError::UnknownConnection,
+          RequestError::BadVariables, RequestError::BodyTooLarge})
         CHECK(submit_refusal_of(e).status == 400);
 }
 
@@ -387,7 +391,8 @@ TEST_CASE("submit: a federated principal is refused 403, once audited, never sub
         // The audit detail names the reason, never the principal's id or any body value.
         CHECK(has(h.audit[0].detail, "reason=federated_principal"));
         CHECK_FALSE(has(h.audit[0].detail, "idp.example"));
-        CHECK(has(h.counters(), "yuzu_server_outbound_submit_refused_total{reason=\"forbidden\"} 1"));
+        CHECK(
+            has(h.counters(), "yuzu_server_outbound_submit_refused_total{reason=\"forbidden\"} 1"));
     }
 }
 
@@ -502,12 +507,14 @@ TEST_CASE("parse_submit_body: every shape fault is refused with fixed text",
 
 TEST_CASE("parse_submit_body: a duplicate key is refused at any depth",
           "[outbound_request_routes][parser]") {
-    CHECK_FALSE(parse_submit_body(
-                    R"({"connection_id":7,"connection_id":8,"pack":"p","definition_id":"d","variables":{}})")
-                    .has_value());
-    CHECK_FALSE(parse_submit_body(
-                    R"({"connection_id":7,"pack":"p","definition_id":"d","variables":{"a":"1","a":"2"}})")
-                    .has_value());
+    CHECK_FALSE(
+        parse_submit_body(
+            R"({"connection_id":7,"connection_id":8,"pack":"p","definition_id":"d","variables":{}})")
+            .has_value());
+    CHECK_FALSE(
+        parse_submit_body(
+            R"({"connection_id":7,"pack":"p","definition_id":"d","variables":{"a":"1","a":"2"}})")
+            .has_value());
 }
 
 TEST_CASE("parse_submit_body: more variables than a definition can declare is refused",
@@ -559,7 +566,8 @@ TEST_CASE("submit: a bad body is refused 400 with one denied row and nothing is 
     CHECK(has(h.counters(), "yuzu_server_outbound_submit_refused_total{reason=\"bad_request\"} 1"));
 }
 
-TEST_CASE("submit: a body over the cap is 413 and is not parsed", "[outbound_request_routes][parser]") {
+TEST_CASE("submit: a body over the cap is 413 and is not parsed",
+          "[outbound_request_routes][parser]") {
     Harness h;
     h.start();
     const auto res = h.post(std::string(kSubmitBodyMaxBytes + 1, 'a'));
@@ -674,13 +682,20 @@ TEST_CASE("submit: each refusal of the service answers its status, reason and hi
 
 TEST_CASE("submit: the named statuses of the answers", "[outbound_request_routes][submit]") {
     const std::vector<std::pair<RequestError, int>> expected = {
-        {RequestError::KeyConflict, 409},     {RequestError::ConnectionPaused, 409},
-        {RequestError::DefinitionNotAllowed, 409}, {RequestError::QueueFull, 429},
-        {RequestError::AuditUnavailable, 503}, {RequestError::Unavailable, 503},
-        {RequestError::Busy, 503},            {RequestError::OutcomeUnknown, 503},
-        {RequestError::UnknownDefinition, 400}, {RequestError::UnknownConnection, 400},
-        {RequestError::BadVariables, 400},    {RequestError::BadCallerKey, 400},
-        {RequestError::BadTtl, 400},          {RequestError::BodyTooLarge, 400},
+        {RequestError::KeyConflict, 409},
+        {RequestError::ConnectionPaused, 409},
+        {RequestError::DefinitionNotAllowed, 409},
+        {RequestError::QueueFull, 429},
+        {RequestError::AuditUnavailable, 503},
+        {RequestError::Unavailable, 503},
+        {RequestError::Busy, 503},
+        {RequestError::OutcomeUnknown, 503},
+        {RequestError::UnknownDefinition, 400},
+        {RequestError::UnknownConnection, 400},
+        {RequestError::BadVariables, 400},
+        {RequestError::BadCallerKey, 400},
+        {RequestError::BadTtl, 400},
+        {RequestError::BodyTooLarge, 400},
         {RequestError::BadSubmitter, 400},
     };
     for (const auto& [error, status] : expected) {
@@ -708,8 +723,9 @@ TEST_CASE("list: filters, cursor and limit reach the store; a page names its nex
     page.next = ListCursor{1700000001000, "0b9b1f0e-6f0a-4c36-9f55-0f2f6f3a1111"};
     h.list_answer = page;
     h.start();
-    const auto res = h.call("GET", std::string{kBase} + "?state=dead&connection_id=7&limit=5&cursor=" +
-                                        encode_list_cursor(*page.next));
+    const auto res =
+        h.call("GET", std::string{kBase} + "?state=dead&connection_id=7&limit=5&cursor=" +
+                          encode_list_cursor(*page.next));
     REQUIRE(res->status == 200);
     REQUIRE(h.last_filter.has_value());
     CHECK(h.last_filter->state == RequestState::Dead);
@@ -783,7 +799,8 @@ TEST_CASE("get: an unknown or malformed id is the same 404; a store fault is 503
     CHECK(h.call("GET", std::string{kBase} + "/abc")->status == 503);
 }
 
-TEST_CASE("views: no variable, token, claim, namespace key or caller key ever; the vendor ref on get only",
+TEST_CASE("views: no variable, token, claim, namespace key or caller key ever; the vendor ref on "
+          "get only",
           "[outbound_request_routes][views]") {
     Harness h;
     ListPage page;
@@ -801,8 +818,8 @@ TEST_CASE("views: no variable, token, claim, namespace key or caller key ever; t
             INFO(marker);
             CHECK_FALSE(has(res->body, marker));
         }
-        for (const char* key : {"\"variables\"", "\"attempt_token\"", "\"claim_expires_at", "\"namespace",
-                                "\"caller_key\"", "\"token_id\"", "\"pack_digest\""})
+        for (const char* key : {"\"variables\"", "\"attempt_token\"", "\"claim_expires_at",
+                                "\"namespace", "\"caller_key\"", "\"token_id\"", "\"pack_digest\""})
             CHECK_FALSE(has(res->body, key));
     }
     // external_ref: get only; the list says only that one exists.
@@ -859,14 +876,16 @@ TEST_CASE("views: the fields, in milliseconds, with the slug and the advisory au
 
     // A connection that is gone has no slug field, not a made-up one.
     h.slugs.clear();
-    CHECK_FALSE(body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"].contains(
-        "connection_slug"));
+    CHECK_FALSE(
+        body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"].contains("connection_slug"));
 }
 
-TEST_CASE("views: the credential reasons are one neutral reason", "[outbound_request_routes][views]") {
+TEST_CASE("views: the credential reasons are one neutral reason",
+          "[outbound_request_routes][views]") {
     Harness h;
     h.start();
-    for (const char* reason : {"credential_unavailable", "credential_mismatch", "credential_missing"}) {
+    for (const char* reason :
+         {"credential_unavailable", "credential_mismatch", "credential_missing"}) {
         auto r = sample_record();
         r.outcome_reason = reason;
         h.get_answer = r;
@@ -878,7 +897,8 @@ TEST_CASE("views: the credential reasons are one neutral reason", "[outbound_req
     // The same through the list view builder.
     auto r = sample_record();
     r.outcome_reason = "credential_mismatch";
-    CHECK(request_item_view(r, "records")["outcome_reason"] == std::string{kNeutralCredentialReason});
+    CHECK(request_item_view(r, "records")["outcome_reason"] ==
+          std::string{kNeutralCredentialReason});
 }
 
 TEST_CASE("views: a hostile vendor reference is data, escaped in the body",
@@ -901,7 +921,7 @@ TEST_CASE("the routes seed the three surface refusal reasons at zero",
     const auto text = h.counters();
     for (const char* reason : {"forbidden", "bad_request", "unavailable"}) {
         INFO(reason);
-        CHECK(has(text, std::string{"yuzu_server_outbound_submit_refused_total{reason=\""} + reason +
-                            "\"} 0"));
+        CHECK(has(text, std::string{"yuzu_server_outbound_submit_refused_total{reason=\""} +
+                            reason + "\"} 0"));
     }
 }

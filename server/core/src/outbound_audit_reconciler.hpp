@@ -26,15 +26,15 @@
 /// A request whose stored columns cannot be built into a row (a state with no outcome, no
 /// reason) is counted and skipped: it is never deleted and its flag is never cleared.
 ///
-/// For the outcome row, a request holds one flag, not one per attempt. If an attempt ends in `retry_wait` and its audit
-/// write fails, the next claim can be held (`paced`, `audit_unavailable`, claim lost) before a
-/// pass runs. A give-back to `retry_wait`, a reclaim of an expired claim that sent nothing and the
-/// expiry of the request keep the stored reason while the flag is set, so the reconciler writes
-/// ONE row, from the stored columns, with the earlier attempt's reason; its attempt number is the
-/// later claim's, and the earlier attempt gets no row of its own. A later claim that ends `dead` or
-/// `needs_resolution` writes its own reason, and the row describes that outcome. Delivered, dead
-/// and needs-resolution rows are never claimed again, so their rows are exact. No send and no state
-/// change follows from the reconciler.
+/// For the outcome row, a request holds one flag, not one per attempt. If an attempt ends in
+/// `retry_wait` and its audit write fails, the next claim can be held (`paced`,
+/// `audit_unavailable`, claim lost) before a pass runs. A give-back to `retry_wait`, a reclaim of
+/// an expired claim that sent nothing and the expiry of the request keep the stored reason while
+/// the flag is set, so the reconciler writes ONE row, from the stored columns, with the earlier
+/// attempt's reason; its attempt number is the later claim's, and the earlier attempt gets no row
+/// of its own. A later claim that ends `dead` or `needs_resolution` writes its own reason, and the
+/// row describes that outcome. Delivered, dead and needs-resolution rows are never claimed again,
+/// so their rows are exact. No send and no state change follows from the reconciler.
 ///
 /// The job runs on the leader only (background_jobs.hpp). The row is built only from stored
 /// columns: ids, names, state, reason, attempt number and whether a reference is held, never the
@@ -66,7 +66,8 @@ inline constexpr std::chrono::seconds kReconcileMinAge{10};
 
 /// What one pass did.
 struct ReconcileCounts {
-    std::size_t written = 0;  ///< rows stored, outcome or submit (the flag was cleared or already clear)
+    std::size_t written =
+        0; ///< rows stored, outcome or submit (the flag was cleared or already clear)
     std::size_t skipped = 0;  ///< could not be built into a row; flag kept
     std::size_t failed = 0;   ///< audit write failed (the pass stopped), or the flag stayed set
     bool store_error = false; ///< the owed list could not be read

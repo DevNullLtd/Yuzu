@@ -462,9 +462,9 @@ TEST_CASE("RbacStore: seed data — Administrator has all permissions", "[rbac_s
     // (Periodic Access Reviews, CC6.2, = 207), plus a single ApiToken:Rotate
     // grant (P2 #11, SOC 2 CC6.3) = 208 permissions total. Push, Attest, and
     // Rotate are deliberately NOT cross-seeded on other securables — see the
-    // rationale in rbac_store.cpp seed_defaults(). (41st: OutboundRequest, PR 1.8; 40th: OutboundConnection; 39th: RevocationSource,
-    // ADR-0070 R1, slice 2b-1a; 38th: Decommission, Wave 7
-    // PR7.2; 37th: Forensics, Wave 7 forensics class; 36th-34th: Directory/
+    // rationale in rbac_store.cpp seed_defaults(). (41st: OutboundRequest, PR 1.8; 40th:
+    // OutboundConnection; 39th: RevocationSource, ADR-0070 R1, slice 2b-1a; 38th: Decommission,
+    // Wave 7 PR7.2; 37th: Forensics, Wave 7 forensics class; 36th-34th: Directory/
     // Enrollment/OidcConfig, #4031; 33rd-30th: TlsConfig/PluginSigning/
     // ServerConfig/AnalyticsConfig, #4028 Settings read-twins; 29th:
     // ProductPack, #4029 prerequisite fix; 28th: Workflow, #4030/#4032 —

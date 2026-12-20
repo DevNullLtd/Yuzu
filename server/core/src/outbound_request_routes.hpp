@@ -81,8 +81,8 @@ static_assert(kSubmitBodyMaxBytes >=
                   kSubmitEnvelopeBytes + kMaxVariablesPerDefinition * kSubmitVariableWorstBytes,
               "the body cap must admit the largest legal submit: every variable of a definition at "
               "its longest, every byte escaped");
-static_assert(kSubmitBodyMaxBytes <= 2 * (kSubmitEnvelopeBytes + kMaxVariablesPerDefinition *
-                                                                      kSubmitVariableWorstBytes),
+static_assert(kSubmitBodyMaxBytes <= 2 * (kSubmitEnvelopeBytes +
+                                          kMaxVariablesPerDefinition * kSubmitVariableWorstBytes),
               "the body cap is derived from the variable limits, not a round guess above them");
 /// Most structural JSON values a submit body may hold (body_cap_policy.hpp carries the same
 /// figure). A legal body holds about 40: one object, six keys, one object of at most 32 variables.
@@ -148,7 +148,8 @@ public:
     using GetFn = std::function<std::expected<outbound::RequestRecord, outbound::RequestError>(
         std::string_view id)>;
     using ListFn = std::function<std::expected<outbound::ListPage, outbound::RequestError>(
-        const outbound::ListFilter&, const std::optional<outbound::ListCursor>&, std::size_t limit)>;
+        const outbound::ListFilter&, const std::optional<outbound::ListCursor>&,
+        std::size_t limit)>;
     /// The slug of a connection id, or nullopt when it is gone or could not be read. Opens no
     /// credential.
     using SlugFn = std::function<std::optional<std::string>(std::int64_t connection_id)>;

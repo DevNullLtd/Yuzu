@@ -14,8 +14,8 @@ namespace {
 using Json = nlohmann::json;
 
 constexpr std::array<std::string_view, 7> kArgumentKeys = {
-    "connection_id", "pack", "definition_id", "variables", "caller_key", "ttl_seconds",
-    "approval_id"};
+    "connection_id", "pack",        "definition_id", "variables",
+    "caller_key",    "ttl_seconds", "approval_id"};
 
 [[nodiscard]] bool known_key(std::string_view key) {
     for (const auto k : kArgumentKeys)
@@ -196,8 +196,8 @@ std::optional<std::string> build_ticket_subject(const SubmitArguments& args,
                                                 const Sha256Digest& payload_digest) {
     const std::string payload_hex = to_hex(payload_digest);
     const std::string ttl_text = std::to_string(requested_ttl(args).count());
-    const auto binding = digest_fields(
-        {kSubjectHeader, payload_hex, std::string_view{args.caller_key}, ttl_text});
+    const auto binding =
+        digest_fields({kSubjectHeader, payload_hex, std::string_view{args.caller_key}, ttl_text});
     if (!binding)
         return std::nullopt;
 
@@ -244,9 +244,8 @@ GateResult evaluate_submit_gate(const Json& arguments, std::string_view principa
             return refusal_for(args.error());
 
         // 3. The enqueue service's dry run: every refusal a submit makes before it writes.
-        const SubmitRequest request =
-            make_submit_request(*args, principal, std::string_view{}, std::string_view{},
-                                requested_ttl(*args));
+        const SubmitRequest request = make_submit_request(*args, principal, std::string_view{},
+                                                          std::string_view{}, requested_ttl(*args));
         const auto dry = ports.dry_run(request);
         if (!dry)
             return refusal_for(dry.error());
