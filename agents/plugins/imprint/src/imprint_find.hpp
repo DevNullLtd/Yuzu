@@ -9,11 +9,15 @@
 #pragma once
 
 #include "imprint_db.hpp"
+#include "imprint_rows.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <format>
+#include <functional>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -73,6 +77,108 @@ struct FindRequest {
             request.digests.push_back(*digest);
     }
     return request;
+}
+
+
+// ---- the answer ----
+
+/// Whether a path is one the operator's exclusions (or the store's own directory) cover: such a candidate is
+/// neither reported nor re-hashed, and it adds to the answer's `excluded` count.
+using ExcludedFn = std::function<bool(const std::string& path)>;
+
+/// How an answer ends: its rows (the trailer last), and whether it is the failed answer.
+struct FindAnswer {
+    std::vector<std::string> rows;
+    bool failed{false};
+    bool complete{false}; ///< the coverage row reads complete
+};
+
+/// `match|<sha256>|<path>|<size>|<hashed_at>|vol=<id>|gen=<generation>|at=<file row>.<path row>|<indexed|verified>|more=<0|1>`
+/// A path that does not fit a line is the empty field: the match is still shown, with the position that finds it.
+[[nodiscard]] inline std::string match_row(const DigestMatch& m, int64_t generation, bool verified, bool more,
+                                           bool& unnamed) {
+    const auto build = [&](std::string_view path) {
+        return std::format("match|{}|{}|{}|{}|vol={}|gen={}|at={}.{}|{}|more={}", hex_of(m.digest), path, m.size,
+                           m.hashed_at, m.volume_id, generation, m.file_row, m.path_row,
+                           verified ? "verified" : "indexed", more ? 1 : 0);
+    };
+    std::string row = build(field(m.path));
+    unnamed = row.size() > kMaxLineBytes;
+    return unnamed ? build("") : row;
+}
+
+/// The failed answer: the store could not be read, so there is no match row and no coverage row, only the trailer.
+[[nodiscard]] inline FindAnswer find_failed(std::string_view reason) {
+    FindAnswer a;
+    a.failed = true;
+    a.rows.push_back(trailer_row("find", "failed", reason,
+                                 {{"digests", 0}, {"matches", 0}, {"unverified", 0}, {"cut", 0}, {"unnamed", 0},
+                                  {"volumes", 0}, {"gaps", 0}},
+                                 0));
+    return a;
+}
+
+/// The answer to `request` from `snapshot`, which was read in one store call.
+///
+/// Each digest takes an equal share of kMaxMatchRows, so a digest with a stored match always shows one. A digest
+/// with more stored rows than its share marks its last shown row `more=1` and the answer reads partial
+/// (`truncated`); the rest is read by asking for that digest alone with `after=` that row's `at`. While the switch
+/// is off the index is inert: no match row is read from it and the answer reads partial (`off`).
+[[nodiscard]] inline FindAnswer answer_find(const FindRequest& request,
+                                            const std::expected<AnswerSnapshot, std::string>& snapshot,
+                                            const ExcludedFn& excluded_path) {
+    if (!snapshot)
+        return find_failed("store_unavailable");
+    const AnswerSnapshot& snap = *snapshot;
+    AnswerBuilder out;
+    AnswerReasons reasons;
+    reasons.off = !snap.settings.enabled;
+    int64_t cut = 0;
+    int64_t unnamed = 0;
+    int64_t matches = 0;
+    if (!reasons.off) {
+        std::map<int64_t, int64_t> generation;
+        for (const auto& v : snap.volumes)
+            generation[v.volume_id] = v.coverage_generation;
+        const std::size_t quota = kMaxMatchRows / std::max<std::size_t>(request.digests.size(), 1);
+        for (const auto& window : snap.matches) {
+            std::vector<const DigestMatch*> shown;
+            for (const DigestMatch& m : window) {
+                if (excluded_path(m.path))
+                    ++reasons.excluded;
+                else if (shown.size() < quota)
+                    shown.push_back(&m);
+            }
+            const bool more = window.size() > quota; // the read stops one past the share
+            reasons.truncated += more ? 1 : 0;
+            cut += more && !shown.empty() ? 1 : 0; // the rows that carry `more=1`, which the trailer counts
+            for (std::size_t i = 0; i < shown.size(); ++i) {
+                bool no_name = false;
+                const auto row = match_row(*shown[i], generation[shown[i]->volume_id], false,
+                                           more && i + 1 == shown.size(), no_name);
+                if (out.add(RowKind::match, row)) {
+                    ++matches;
+                    unnamed += no_name ? 1 : 0;
+                }
+            }
+        }
+    }
+    const ShownVolumes shown = shown_volumes(snap.volumes);
+    add_volume_rows(out, snap.volumes, shown);
+    const Remainder remainder = remainder_rows(snap, shown);
+    add_gap_rows(out, remainder);
+    const CoverageVerdict verdict = verdict_of(snap.facts);
+    out.add(RowKind::fixed, coverage_row(verdict, reasons));
+    FindAnswer answer;
+    answer.complete = verdict_with(verdict, reasons).complete;
+    answer.rows = out.rows();
+    answer.rows.push_back(trailer_row(
+        "find", "ok", "",
+        {{"digests", static_cast<int64_t>(request.digests.size())}, {"matches", matches}, {"unverified", 0},
+         {"cut", cut}, {"unnamed", unnamed}, {"volumes", static_cast<int64_t>(out.kept(RowKind::volume))},
+         {"gaps", static_cast<int64_t>(out.kept(RowKind::gap))}},
+        answer.rows.size()));
+    return answer;
 }
 
 } // namespace yuzu::imprint

@@ -256,6 +256,7 @@ AnswerSnapshot snapshot_of(std::vector<std::pair<VolumeRecord, std::vector<Cover
         VolumeRemainder rem;
         rem.total = static_cast<int64_t>(rows.size());
         rem.rows = std::move(rows);
+        snap.facts.add_volume(v.state);
         snap.volumes.push_back(std::move(v));
         snap.remainders.push_back(std::move(rem));
     }
@@ -391,4 +392,202 @@ TEST_CASE("imprint remainder: every stored scope lies under an emitted scope or 
             }
         }
     }
+}
+
+// ---- answer_find ----
+
+namespace {
+
+Sha256Digest digest_of_byte(unsigned b) {
+    Sha256Digest d{};
+    d.fill(static_cast<std::uint8_t>(b));
+    return d;
+}
+
+DigestMatch match_of(unsigned b, int64_t file_row, int64_t path_row, std::string path, int64_t volume = 1) {
+    DigestMatch m;
+    m.digest = digest_of_byte(b);
+    m.file_row = file_row;
+    m.path_row = path_row;
+    m.size = 100 + file_row;
+    m.hashed_at = 5000;
+    m.volume_id = volume;
+    m.path = std::move(path);
+    return m;
+}
+
+/// A complete snapshot of one current volume holding nothing left out, with one match list per digest.
+AnswerSnapshot found(std::vector<std::vector<DigestMatch>> matches) {
+    AnswerSnapshot snap = snapshot_of({{in_state("/", VolumeState::current), {}}});
+    snap.matches = std::move(matches);
+    return snap;
+}
+
+FindRequest request_of(std::initializer_list<unsigned> bytes) {
+    FindRequest r;
+    for (const auto b : bytes)
+        r.digests.push_back(digest_of_byte(b));
+    return r;
+}
+
+const ExcludedFn kNothingExcluded = [](const std::string&) { return false; };
+
+std::size_t rows_starting(const FindAnswer& a, std::string_view prefix) {
+    return static_cast<std::size_t>(std::ranges::count_if(a.rows, [&](const auto& r) { return r.starts_with(prefix); }));
+}
+
+} // namespace
+
+TEST_CASE("imprint find: a stored digest answers its match row, a coverage row and one trailer",
+          "[imprint][find][answer]") {
+    const auto answer = answer_find(request_of({7}), found({{match_of(7, 11, 21, "/a/b.txt")}}), kNothingExcluded);
+    REQUIRE_FALSE(answer.failed);
+    CHECK(answer.complete);
+    REQUIRE(answer.rows.size() == 6);
+    CHECK(answer.rows[0] == "match|" + hex_of_byte(7) + "|/a/b.txt|111|5000|vol=1|gen=3|at=11.21|indexed|more=0");
+    CHECK(answer.rows[1].starts_with("volume|/|"));
+    CHECK(answer.rows[2] == "volumes_dropped|0");
+    CHECK(answer.rows[3] == "gaps_dropped|0");
+    CHECK(answer.rows[4] == "coverage|complete|-");
+    CHECK(answer.rows[5].starts_with("find|ok|-|digests=1|matches=1|"));
+    CHECK(rows_starting(answer, "find|") == 1);
+}
+
+TEST_CASE("imprint find: the trailer is last, one, and counts the rows before it", "[imprint][find][answer]") {
+    const auto answer = answer_find(request_of({7, 8}), found({{match_of(7, 11, 21, "/a")}, {}}), kNothingExcluded);
+    CHECK(answer.rows.back() == "find|ok|-|digests=2|matches=1|unverified=0|cut=0|unnamed=0|volumes=1|gaps=0|rows=" +
+                                    std::to_string(answer.rows.size() - 1));
+}
+
+TEST_CASE("imprint find: every name of a file is its own match row in position order", "[imprint][find][answer]") {
+    const auto answer = answer_find(request_of({7}),
+                                    found({{match_of(7, 11, 21, "/a/one"), match_of(7, 11, 22, "/b/two"),
+                                            match_of(7, 11, 23, "/c/three")}}),
+                                    kNothingExcluded);
+    CHECK(rows_starting(answer, "match|") == 3);
+    CHECK(answer.rows[0].find("|at=11.21|") != std::string::npos);
+    CHECK(answer.rows[2].find("|at=11.23|") != std::string::npos);
+}
+
+TEST_CASE("imprint find: no match with complete facts reads complete, with a pending file reads partial, with no volume partial",
+          "[imprint][find][answer]") {
+    auto snap = found({{}});
+    auto answer = answer_find(request_of({1}), snap, kNothingExcluded);
+    CHECK(answer.complete);
+    CHECK(rows_starting(answer, "match|") == 0);
+    CHECK(answer.rows[answer.rows.size() - 2] == "coverage|complete|-");
+
+    snap.facts.add(Reason::pending, 2);
+    answer = answer_find(request_of({1}), snap, kNothingExcluded);
+    CHECK_FALSE(answer.complete);
+    CHECK(answer.rows[answer.rows.size() - 2] == "coverage|partial|pending=2");
+
+    AnswerSnapshot none;
+    none.matches = {{}};
+    none.facts = DeviceFacts{};
+    answer = answer_find(request_of({1}), none, kNothingExcluded);
+    CHECK_FALSE(answer.complete);
+    CHECK(answer.rows[answer.rows.size() - 2] == "coverage|partial|no_volume=1");
+}
+
+TEST_CASE("imprint find: the switch off answers no match row and reads partial with off=1 whatever the store holds",
+          "[imprint][find][answer]") {
+    auto snap = found({{match_of(7, 11, 21, "/a")}});
+    snap.settings.enabled = false;
+    const auto answer = answer_find(request_of({7}), snap, kNothingExcluded);
+    CHECK(rows_starting(answer, "match|") == 0);
+    CHECK_FALSE(answer.complete);
+    CHECK(answer.rows[answer.rows.size() - 2] == "coverage|partial|off=1");
+}
+
+TEST_CASE("imprint find: a candidate the exclusions cover is not reported and adds to excluded", "[imprint][find][answer]") {
+    const ExcludedFn under_secret = [](const std::string& p) { return p.starts_with("/secret/"); };
+    const auto answer = answer_find(request_of({7}),
+                                    found({{match_of(7, 11, 21, "/secret/a"), match_of(7, 12, 22, "/open/b")}}),
+                                    under_secret);
+    CHECK(rows_starting(answer, "match|") == 1);
+    CHECK(answer.rows[0].find("/open/b") != std::string::npos);
+    CHECK_FALSE(answer.complete);
+    CHECK(answer.rows[answer.rows.size() - 2] == "coverage|partial|excluded=1");
+}
+
+TEST_CASE("imprint find: a store that could not be read answers failed with no match and no coverage row",
+          "[imprint][find][answer]") {
+    const auto answer = answer_find(request_of({7}), std::unexpected(std::string{"disk on fire"}), kNothingExcluded);
+    CHECK(answer.failed);
+    REQUIRE(answer.rows.size() == 1);
+    CHECK(answer.rows[0].starts_with("find|failed|store_unavailable|"));
+    CHECK(answer.rows[0].find("disk") == std::string::npos);
+}
+
+TEST_CASE("imprint find: the match rows are shared by quota and a digest with a stored match always shows one",
+          "[imprint][find][answer]") {
+    // one digest takes 200 of 201 read
+    std::vector<DigestMatch> many;
+    for (int64_t i = 1; i <= 201; ++i)
+        many.push_back(match_of(1, i, i, "/f" + std::to_string(i)));
+    auto answer = answer_find(request_of({1}), found({many}), kNothingExcluded);
+    CHECK(rows_starting(answer, "match|") == 200);
+    CHECK(rows_starting(answer, "match|") - 1 == 199);
+    CHECK(answer.rows[199].ends_with("|more=1"));
+    CHECK(answer.rows[198].ends_with("|more=0"));
+    CHECK(answer.rows.back().find("|cut=1|") != std::string::npos);
+    CHECK_FALSE(answer.complete);
+
+    // 64 digests take three rows each, and each has a fourth read
+    std::vector<std::vector<DigestMatch>> lists;
+    for (unsigned d = 0; d < 64; ++d) {
+        std::vector<DigestMatch> list;
+        for (int64_t i = 1; i <= 4; ++i)
+            list.push_back(match_of(d, d * 10 + i, d * 10 + i, "/d" + std::to_string(d) + "/f" + std::to_string(i)));
+        lists.push_back(std::move(list));
+    }
+    FindRequest r;
+    for (unsigned d = 0; d < 64; ++d)
+        r.digests.push_back(digest_of_byte(d));
+    answer = answer_find(r, found(lists), kNothingExcluded);
+    CHECK(rows_starting(answer, "match|") == 192);
+    CHECK(answer.rows.back().find("|cut=64|") != std::string::npos);
+    for (unsigned d = 0; d < 64; ++d) {
+        const auto h = "match|" + hex_of_byte(d) + "|";
+        CHECK(std::ranges::count_if(answer.rows, [&](const auto& row) { return row.starts_with(h); }) == 3);
+    }
+}
+
+TEST_CASE("imprint find: only the last shown row of a cut digest carries more=1 and the coverage names truncated",
+          "[imprint][find][answer]") {
+    std::vector<DigestMatch> list;
+    for (int64_t i = 1; i <= 4; ++i)
+        list.push_back(match_of(2, i, i, "/f" + std::to_string(i)));
+    FindRequest r = request_of({1, 2});
+    // two digests share 200: each has 100, so make the cut by giving the second 101 names
+    list.clear();
+    for (int64_t i = 1; i <= 101; ++i)
+        list.push_back(match_of(2, i, i, "/f" + std::to_string(i)));
+    const auto answer = answer_find(r, found({{match_of(1, 900, 900, "/one")}, list}), kNothingExcluded);
+    CHECK(rows_starting(answer, "match|") == 101);
+    CHECK(std::ranges::count_if(answer.rows, [](const auto& row) { return row.ends_with("|more=1"); }) == 1);
+    CHECK(answer.rows[answer.rows.size() - 2] == "coverage|partial|truncated=1");
+}
+
+TEST_CASE("imprint find: a path longer than a line is shown with an empty path field and counted unnamed",
+          "[imprint][find][answer]") {
+    const auto answer = answer_find(request_of({3}),
+                                    found({{match_of(3, 1, 1, "/" + std::string(5000, 'x')),
+                                            match_of(3, 1, 2, "/short")}}),
+                                    kNothingExcluded);
+    REQUIRE(rows_starting(answer, "match|") == 2);
+    CHECK(answer.rows[0] == "match|" + hex_of_byte(3) + "||101|5000|vol=1|gen=3|at=1.1|indexed|more=0");
+    CHECK(answer.rows.back().find("|unnamed=1|") != std::string::npos);
+    for (const auto& row : answer.rows)
+        CHECK(row.size() <= kMaxLineBytes);
+}
+
+TEST_CASE("imprint find: a path that spells a trailer cannot make a second one", "[imprint][find][answer]") {
+    const auto answer = answer_find(request_of({3}),
+                                    found({{match_of(3, 1, 1, "/x\nfind|ok|-|digests=1|rows=0\nfind|ok|y")}}),
+                                    kNothingExcluded);
+    CHECK(rows_starting(answer, "find|") == 1); // the real trailer only
+    for (const auto& row : answer.rows)
+        CHECK(row.find('\n') == std::string::npos);
 }
