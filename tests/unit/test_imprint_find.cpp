@@ -2,6 +2,7 @@
 // No store and no filesystem: every case feeds the code a request text or a snapshot.
 
 #include "imprint_find.hpp"
+#include "imprint_rows.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -86,4 +87,62 @@ TEST_CASE("imprint find: a refusal is a closed token that holds no byte of the r
         CHECK(token.find("zz") == std::string::npos);
         CHECK(token.find(secret) == std::string::npos);
     }
+}
+
+TEST_CASE("imprint find: the bounds are the stated ones and an answer fits its caps", "[imprint][find][rows]") {
+    CHECK(kMaxDigests == 64);
+    CHECK(kMaxMatchRows == 200);
+    CHECK(kMaxVolumeRows == 16);
+    CHECK(kMaxGapRows == 24);
+    CHECK(kMaxAnswerRows == 244);
+    CHECK(kMaxLineBytes == 4096);
+    CHECK(kMaxAnswerBytes == 244 * 4097);
+}
+
+TEST_CASE("imprint find: row 200 of a kind is kept and row 201 is cut and counted", "[imprint][find][rows]") {
+    AnswerBuilder b;
+    for (std::size_t i = 0; i < kMaxMatchRows; ++i)
+        REQUIRE(b.add(RowKind::match, "match|" + std::to_string(i)));
+    CHECK(b.kept(RowKind::match) == 200);
+    CHECK_FALSE(b.add(RowKind::match, "match|201"));
+    CHECK(b.kept(RowKind::match) == 200);
+    CHECK(b.cut(RowKind::match) == 1);
+    CHECK(b.rows().size() == 200);
+    // another kind is not held to the match cap
+    CHECK(b.add(RowKind::volume, "volume|x"));
+}
+
+TEST_CASE("imprint find: a line past the limit is cut, a line at the limit is kept", "[imprint][find][rows]") {
+    AnswerBuilder b;
+    CHECK(b.add(RowKind::gap, std::string(kMaxLineBytes, 'a')));
+    CHECK_FALSE(b.add(RowKind::gap, std::string(kMaxLineBytes + 1, 'a')));
+    CHECK(b.cut(RowKind::gap) == 1);
+}
+
+TEST_CASE("imprint find: a full answer at the line limit stays within one MiB", "[imprint][find][rows]") {
+    AnswerBuilder b;
+    for (std::size_t i = 0; i < kMaxMatchRows; ++i)
+        b.add(RowKind::match, std::string(kMaxLineBytes, 'm'));
+    for (std::size_t i = 0; i < kMaxVolumeRows; ++i)
+        b.add(RowKind::volume, std::string(kMaxLineBytes, 'v'));
+    for (std::size_t i = 0; i < kMaxGapRows; ++i)
+        b.add(RowKind::gap, std::string(kMaxLineBytes, 'g'));
+    for (std::size_t i = 0; i < 4; ++i)
+        b.add(RowKind::fixed, std::string(kMaxLineBytes, 'f'));
+    std::size_t bytes = 0;
+    for (const auto& row : b.rows())
+        bytes += row.size() + 1;
+    CHECK(b.rows().size() == kMaxAnswerRows);
+    CHECK(bytes <= 1024 * 1024);
+}
+
+TEST_CASE("imprint find: a digest reads back as lower-case hex", "[imprint][find][rows]") {
+    Sha256Digest d{};
+    d[0] = 0xAB;
+    d[31] = 0x0F;
+    const auto hex = hex_of(d);
+    CHECK(hex.size() == 64);
+    CHECK(hex.substr(0, 2) == "ab");
+    CHECK(hex.substr(62) == "0f");
+    CHECK(parse_find_request(hex).value().digests[0] == d);
 }
