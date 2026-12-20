@@ -257,7 +257,7 @@ public:
     };
     /// The request-bound authorisation of the FIX instruction, asked once per remediation. It is
     /// invoked after the dispatch gate (so a refusal by the gate keeps its 409 and `blocked` rows)
-    /// and before the snapshot compare (so a caller who may not run the fix never causes a status
+    /// and before the snapshot refusal (so a caller who may not run the fix never causes a status
     /// write). `nullopt` = authorised.
     ///
     /// It is given the (plugin, action) the evaluator has RESOLVED and is about to dispatch, not

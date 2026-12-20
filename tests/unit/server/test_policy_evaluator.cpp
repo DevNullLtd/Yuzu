@@ -4881,3 +4881,25 @@ TEST_CASE("policy remediate (four-eyes P2, Gate 8): a repointed fix is counted e
         CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
     }
 }
+
+TEST_CASE("policy remediate (four-eyes P2, Gate 8): an operator caller with no authoriser wired "
+          "fails closed, not retryable, on the dispatch path too",
+          "[pg][policy][evaluator][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    PolicyEvaluator ev(h.deps()); // no four_eyes_refusal: the request reaches dispatch_instruction
+    make_non_compliant(h, ev, f.pid);
+    PolicyEvaluator::RemediateCaller caller;
+    caller.visible = std::nullopt; // authorize left empty
+
+    const auto rr = ev.remediate(f.pid, {"agentA"}, caller);
+    CHECK_FALSE(rr.ok);
+    REQUIRE(rr.caller_refusal.has_value());
+    CHECK(rr.caller_refusal->status == 503);
+    CHECK_FALSE(rr.caller_refusal->retryable);
+    CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
+}
