@@ -132,6 +132,7 @@ inline constexpr std::string_view kMacosPerDimmAbsent = "macos:per_dimm_api:abse
         r.rows.emplace_back("dimm|total|unknown|unknown|0|-|-|-");
         return r;
     }
+    r.expected = cause.empty(); // every Mac's clean read
     r.token = cause.empty() ? std::string{kMacosPerDimmAbsent}
                             : std::format("macos:system_profiler_memory:{}", cause);
     r.rows.push_back(format_dimm_row("total", *memsize_bytes / (1024 * 1024), type, 0, manufacturer,

@@ -60,6 +60,20 @@ std::vector<std::string> split_unescaped(const std::string& row) {
 
 } // namespace
 
+namespace {
+
+yuzu::agent::SubprocessResult run_of(yuzu::agent::TerminationReason why, int exit_code = -1,
+                                     bool truncated = false, std::string output = {}) {
+    yuzu::agent::SubprocessResult r;
+    r.termination_reason = why;
+    r.exit_code = exit_code;
+    r.output_truncated = truncated;
+    r.output = std::move(output);
+    return r;
+}
+
+} // namespace
+
 TEST_CASE("macos cpu: one package is the single sampled row with no status", "[hardware][macos_estate]") {
     const auto r = cpu_report_macos("Apple M5", 1, 10, 10, 0.0);
     CHECK(r.outcome == Outcome::ok);
@@ -132,8 +146,22 @@ TEST_CASE("macos memory: the Apple Silicon shape gives one total row", "[hardwar
     const auto r = memory_report_macos(kThirtyTwoGiB, "", kAppleSiliconJson);
     CHECK(r.outcome == Outcome::constrained);
     CHECK(r.token == "macos:per_dimm_api:absent");
+    CHECK(r.expected);
     REQUIRE(r.rows.size() == 1);
     CHECK(r.rows[0] == "dimm|total|32768|LPDDR5|0|Micron|-|-");
+}
+
+TEST_CASE("macos memory: only the clean per-DIMM-absent answer is expected",
+          "[hardware][macos_estate]") {
+    using yuzu::agent::TerminationReason;
+    for (const auto& r : {memory_report_macos(kThirtyTwoGiB, run_of(TerminationReason::deadline)),
+                          memory_report_macos(kThirtyTwoGiB, run_of(TerminationReason::exited, 2)),
+                          memory_report_macos(std::nullopt, run_of(TerminationReason::exited, 0)),
+                          memory_report_macos(kThirtyTwoGiB, "", "{"),
+                          memory_report_macos(kThirtyTwoGiB, "", kPerDimmOnlyJson)}) {
+        CAPTURE(r.token);
+        CHECK_FALSE(r.expected);
+    }
 }
 
 TEST_CASE("macos memory: size_mb is hw.memsize whatever the tool run did",
@@ -213,20 +241,6 @@ TEST_CASE("macos memory: tool strings are escaped once and capped", "[hardware][
     const auto capped = memory_report_macos(kThirtyTwoGiB, "", longJson);
     CHECK(split_unescaped(capped.rows[0])[5] == std::string(256, 'm'));
 }
-
-namespace {
-
-yuzu::agent::SubprocessResult run_of(yuzu::agent::TerminationReason why, int exit_code = -1,
-                                     bool truncated = false, std::string output = {}) {
-    yuzu::agent::SubprocessResult r;
-    r.termination_reason = why;
-    r.exit_code = exit_code;
-    r.output_truncated = truncated;
-    r.output = std::move(output);
-    return r;
-}
-
-} // namespace
 
 TEST_CASE("macos memory: a run that did not complete is the bounded cause, the total kept",
           "[hardware][macos_estate]") {

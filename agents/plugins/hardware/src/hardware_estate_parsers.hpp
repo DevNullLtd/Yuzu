@@ -63,6 +63,7 @@ struct Report {
     std::vector<std::string> rows; ///< data rows only; the status row is formatted separately
     Outcome outcome = Outcome::ok;
     std::string token; ///< failure / reason token; empty when outcome == ok
+    bool expected = false; ///< a degraded outcome that is the normal answer: declared, not logged
 
     [[nodiscard]] static Report failure(Outcome o, std::string t) {
         Report r;

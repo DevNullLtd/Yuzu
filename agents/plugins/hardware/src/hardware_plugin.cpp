@@ -170,7 +170,7 @@ int emit_rows_with_status(yuzu::CommandContext& ctx, std::string_view action,
     if (r.outcome != estate::Outcome::ok) {
         const auto code = estate::result_code_for(r.outcome);
         ctx.set_result_status(code.status, code.completeness, r.token);
-        if (r.token != estate::kMacosPerDimmAbsent) // every Mac's clean `memory` read
+        if (!r.expected)
             spdlog::warn("hardware: {} degraded read ({})", action, r.token);
     }
     for (const auto& row : r.rows)
