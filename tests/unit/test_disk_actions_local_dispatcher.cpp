@@ -522,19 +522,28 @@ TEST_CASE("disk_actions plugin: Linux partitions and topology lead with one stat
 #if defined(__APPLE__)
 namespace {
 
-/// The data rows of a live macOS answer, split into fields. nullopt when the read hit its
-/// deadline (a loaded host): that is the one tolerated failure, WARNed. Every other failure token
-/// FAILS here.
+/// True for `<prefix><digits>`.
+bool is_prefixed_number(std::string_view s, std::string_view prefix) {
+    return s.starts_with(prefix) && s.size() > prefix.size() &&
+           s.find_first_not_of("0123456789", prefix.size()) == std::string_view::npos;
+}
+
+/// `disk<N>s<M>`.
+bool is_slice_id(std::string_view s) {
+    const auto at = s.find('s', 4);
+    return s.starts_with("disk") && at != std::string_view::npos && at > 4 &&
+           is_prefixed_number(s.substr(0, at), "disk") && is_prefixed_number(s.substr(at), "s");
+}
+
+/// The data rows of a live macOS answer, split into fields. These cases run only on a real host
+/// (`yuzu_agent_tests "[.live_tools]"`), so any failure token FAILS here, a deadline included.
 std::optional<std::vector<std::vector<std::string>>>
 live_macos_rows(const YuzuPluginDescriptor* d, const char* action, std::size_t fields) {
     yuzu::agent::LocalDispatcher dispatcher;
     const auto result = dispatcher.run(d, action);
     CHECK(result.rc == 0);
     INFO("provenance: " << result.result_provenance);
-    if (yuzu::agent::carries_bounded_cause(result.result_provenance)) {
-        WARN("diskutil hit its deadline on this host: " << result.result_provenance);
-        return std::nullopt;
-    }
+    CHECK_FALSE(yuzu::agent::carries_bounded_cause(result.result_provenance));
     const auto rows = captured_rows(result.captured);
     REQUIRE_FALSE(rows.empty());
     REQUIRE(rows[0] == std::string{"status|"} + action + "|supported|-");
@@ -553,23 +562,27 @@ live_macos_rows(const YuzuPluginDescriptor* d, const char* action, std::size_t f
 
 } // namespace
 
-TEST_CASE("disk_actions plugin: macOS partitions lists the boot disk",
-          "[disk_actions][actions][macos_partitions]") {
+TEST_CASE("disk_actions plugin: macOS partitions lists partitions of internal disks",
+          "[.live_tools][disk_actions][actions][macos_partitions]") {
     auto plugin = load_disk_actions_plugin();
     if (!plugin) {
         require_plugin_or_skip();
         return;
     }
     const auto rows = live_macos_rows(plugin->descriptor, "partitions", 7);
-    if (!rows)
-        return;
+    REQUIRE(rows.has_value());
     REQUIRE_FALSE(rows->empty());
-    CHECK(std::any_of(rows->begin(), rows->end(),
-                      [](const auto& f) { return f[0] == "partition" && f[1] == "disk0"; }));
+    for (const auto& f : *rows) {
+        INFO("row: " << f[0] << "|" << f[1] << "|" << f[2]);
+        CHECK(f[0] == "partition");
+        CHECK(is_prefixed_number(f[1], "disk"));
+        CHECK(is_slice_id(f[2]));
+        CHECK(f[2].starts_with(f[1] + "s")); // the slice belongs to the disk named beside it
+    }
 }
 
 TEST_CASE("disk_actions plugin: macOS topology names stores that partitions lists",
-          "[disk_actions][actions][macos_topology]") {
+          "[.live_tools][disk_actions][actions][macos_topology]") {
     auto plugin = load_disk_actions_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -577,8 +590,8 @@ TEST_CASE("disk_actions plugin: macOS topology names stores that partitions list
     }
     const auto parts = live_macos_rows(plugin->descriptor, "partitions", 7);
     const auto topo = live_macos_rows(plugin->descriptor, "topology", 6);
-    if (!parts || !topo)
-        return;
+    REQUIRE(parts.has_value());
+    REQUIRE(topo.has_value());
     std::set<std::string> listed;
     for (const auto& f : *parts)
         listed.insert(f[2]);
