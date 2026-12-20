@@ -1846,6 +1846,23 @@ struct Located {
     return out;
 }
 
+namespace detail {
+
+/// The one place a cursor is mapped to a plan index: the index of the source a resumed cursor stands in, or nullopt when
+/// the plan is not the one the cursor was issued over.
+[[nodiscard]] inline std::optional<std::size_t> locate(const CursorState& cur, std::span<const Source> plan) {
+    if (cur.plan != plan_hash(plan) || cur.source_index > plan.size())
+        return std::nullopt;
+    return cur.source_index;
+}
+
+/// The one place a plan index is written into a cursor: `next` will stand in `plan[index]`.
+inline void stand_in(CursorState& next, std::span<const Source> /*plan*/, std::size_t index) {
+    next.source_index = static_cast<std::uint32_t>(index);
+}
+
+} // namespace detail
+
 // ---- one slice ----
 
 /// The decode of one delivered object under the budget the driver built for it (one budget per object, carrying the
@@ -1953,6 +1970,7 @@ struct SliceRun {
     std::string unanswered;
     bool ended = false;
     CursorState next; // the state the cursor row will carry when the slice ends inside the plan
+    std::size_t next_index = 0; ///< the plan index of the source the slice ended in; stand_in writes it into `next`
     bool failed = false;
 
     SliceRun(const SliceEnv& e, const RowWriter& w) : env(e), write(w) { budget.max_bytes = e.slice_bytes - e.tail_reserve; }
@@ -1967,7 +1985,7 @@ struct SourceCursor {
 
 /// Ends the slice inside source `si`: the cursor will name it, `position` and the group `at` holds.
 inline void end_in_source(SliceRun& s, SourceRun& run, std::size_t si, std::string position, const SourceCursor& at) {
-    s.next.source_index = static_cast<std::uint32_t>(si);
+    s.next_index = si;
     s.next.position = std::move(position);
     s.next.pending_occ = at.pending;
     s.next.pending_row = at.pending_row;
@@ -2201,7 +2219,7 @@ inline void count_source(SliceRun& s, const SourceRun& run, std::size_t si) {
         ++(state == CoverageState::not_attempted ? s.not_attempted : s.gaps);
     if (gap)
         s.slice_gap = true;
-    if (s.ended && s.next.source_index == si)
+    if (s.ended && s.next_index == si)
         s.next.source_counted = run.counted_before || gap;
 }
 
@@ -2234,14 +2252,14 @@ inline void park_before_stage(SliceRun& s, std::size_t sg) {
 
 /// Reads the sources of one stage's plan from `first`, until the slice ends. `resumed_stage`: the slice resumes inside this
 /// stage at `first`, with the position `cur` holds. A throw out of a source ends the slice as failed.
-inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std::uint32_t first, bool resumed_stage,
+inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std::size_t first, bool resumed_stage,
                                const CursorState& cur) {
     try {
         for (std::size_t si = first; si < plan.size() && !s.ended; ++si) {
             const Source& src = plan[si];
             const bool resumed = resumed_stage && si == first;
             if (!s.budget.charge(sc::kCoverageRowBytes, 0)) { // cannot reserve the coverage row: end before it
-                s.next.source_index = static_cast<std::uint32_t>(si);
+                s.next_index = si;
                 s.next.position = resumed ? cur.position : std::string{};
                 s.next.source_counted = resumed && cur.source_counted;
                 s.next.missed = resumed && cur.missed; // the source was not reached: its owed retry stays owed
@@ -2345,26 +2363,33 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
         s.plan_sources += plan.size();
         const auto plan_h = plan_hash(plan);
         const bool resumed_stage = first_stage && stages[sg].bound && !req.cursor.empty() && cur.plan_set;
-        if (resumed_stage && (cur.plan != plan_h || cur.source_index > plan.size())) {
-            if (cur.plan != plan_h && !plan_unanswered.empty()) { // the read behind the difference did not answer: ask again
-                write(sc::cursor_row(req.cursor));
-                ans.trailer("busy", plan_unanswered, cur.sequence, ans.carried(cur)); // nothing was read
-                return ans.result;
+        std::size_t first = 0;
+        if (resumed_stage) {
+            const auto at = detail::locate(cur, plan);
+            if (!at) {
+                if (cur.plan != plan_h && !plan_unanswered.empty()) { // the read behind the difference did not answer: ask again
+                    write(sc::cursor_row(req.cursor));
+                    ans.trailer("busy", plan_unanswered, cur.sequence, ans.carried(cur)); // nothing was read
+                    return ans.result;
+                }
+                return ans.invalid("bad_cursor");
             }
-            return ans.invalid("bad_cursor");
+            first = *at;
         }
         s.next.stage = static_cast<std::uint8_t>(sg);
         s.next.plan = plan_h;
         s.next.plan_set = true;
         if (!resumed_stage) {
-            s.next.source_index = 0;
+            s.next_index = 0;
             s.next.position.clear();
             s.next.pending_occ = {};
             s.next.pending_row = 0;
             s.next.source_counted = false;
         }
 
-        detail::read_stage_sources(s, plan, resumed_stage ? cur.source_index : 0, resumed_stage, cur);
+        detail::read_stage_sources(s, plan, first, resumed_stage, cur);
+        if (s.ended) // the slice ended inside this plan: the cursor stands in the source it ended in
+            detail::stand_in(s.next, plan, s.next_index);
     }
     return detail::finish_slice(s, ans, cur);
 }
