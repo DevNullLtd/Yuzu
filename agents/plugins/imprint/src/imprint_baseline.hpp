@@ -458,6 +458,8 @@ enum class BaselineNote : std::uint8_t {
     return "store_error";
 }
 
+class LookupQueue; // imprint_find.hpp: the lookups waiting for the worker
+
 /// What every baseline step reads and writes through: the store, the boundary, the settings fence it holds, the
 /// clock reading it began at and its stop test. It lives for one step and owns nothing.
 struct StepCtx {
@@ -467,6 +469,7 @@ struct StepCtx {
     int64_t now;
     const std::function<bool()>& stop;
     BaselineNote* note{nullptr}; ///< where a step that cannot go on says why (diagnostic only); null records nothing
+    LookupQueue* lookups{nullptr}; ///< the lookups this step serves ahead of its own work; null serves none
 };
 
 /// Records why a step could not go on, when the step has somewhere to record it.
@@ -615,6 +618,7 @@ struct StepState {
     bool entries_since_pass{true};
     std::optional<yuzu::shared::file_search::Clock::time_point> pass_ended_at;
     BaselineNote note{BaselineNote::starting};
+    LookupQueue* lookups{nullptr}; ///< set by the owner of the queue; the step only reads from it
 };
 
 /// One step of the baseline, run after the budget's own maintenance: reads the settings (off means nothing

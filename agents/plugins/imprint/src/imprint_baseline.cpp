@@ -1,5 +1,7 @@
 #include "imprint_baseline.hpp"
 
+#include "imprint_find.hpp"
+
 #include <file_search_cursor.hpp>
 
 #include <spdlog/spdlog.h>
@@ -346,7 +348,7 @@ using DigestVolumes = std::map<int64_t, DigestVolume>;
 /// transaction. Answers the batch's outcome when it ends here, and nothing when the next file is to be taken.
 std::optional<BatchOutcome> digest_one(const StepCtx& ctx, const std::vector<SyncedUnit>& synced,
                                        const ExclusionPolicy& policy, const fsr::GovernorLimits& paced_limits,
-                                       DigestVolumes& volumes, const PendingFile& file) {
+                                       DigestVolumes& volumes, const PendingFile& file, const DigestPosition& next) {
     auto at = volumes.find(file.volume_id);
     if (at == volumes.end()) {
         DigestVolume found;
@@ -360,7 +362,6 @@ std::optional<BatchOutcome> digest_one(const StepCtx& ctx, const std::vector<Syn
         }
         at = volumes.emplace(file.volume_id, std::move(found)).first;
     }
-    const DigestPosition next{file.size, file.file_row};
     const std::string& path = file.path; // in the walk's own spelling: the volume's mount and the names under it
 
     HashAnswer answer;
@@ -434,6 +435,80 @@ std::optional<BatchOutcome> digest_one(const StepCtx& ctx, const std::vector<Syn
     return std::nullopt;
 }
 
+/// Hashes `files` one after another under one governor, for at most kDigestBatchWindow: each file's result is stored
+/// with the position `position_of` answers for it, and `done` is told of each file once it is. Answers the batch's
+/// outcome when it ends before the files do, and nothing when every file was taken.
+std::optional<BatchOutcome> digest_files(const StepCtx& ctx, const std::vector<SyncedUnit>& synced,
+                                         const ExclusionPolicy& policy, const fsr::GovernorLimits& limits,
+                                         fsr::LoadTracker* load, const std::vector<PendingFile>& files,
+                                         const std::function<DigestPosition(const PendingFile&)>& position_of,
+                                         const std::function<void(const PendingFile&)>& done) {
+    fsr::GovernorLimits paced_limits = limits;
+    paced_limits.slice = fsr::kMaxSlice; // a batch can outlast a listing slice, and pace() does nothing past its deadline
+    fsr::SliceGovernor governor(paced_limits, {ctx.boundary.now, ctx.boundary.nap}, load);
+    const auto begun = ctx.boundary.now();
+
+    DigestVolumes volumes;
+    for (const PendingFile& file : files) {
+        governor.pace();
+        if (ctx.stop())
+            return BatchOutcome::more;
+        if (governor.yield_due())
+            return BatchOutcome::yielded;
+        if (ctx.boundary.now() - begun >= kDigestBatchWindow)
+            return BatchOutcome::more;
+        if (const auto ended = digest_one(ctx, synced, policy, paced_limits, volumes, file, position_of(file)))
+            return ended;
+        done(file);
+    }
+    return std::nullopt;
+}
+
+/// The head lookup ticket, when there is one: hashes a batch of the pending files of the sizes it names, past the
+/// position it has reached, and finishes it when none are left. The digest position stays where it was, so a
+/// lookup never moves the pass. Answers the tick's outcome when this step is spent on the ticket, and nothing when
+/// the step is free to go on with the baseline.
+std::optional<TickOutcome> serve_lookup(const StepCtx& ctx, const std::vector<SyncedUnit>& synced,
+                                        const ExclusionPolicy& policy, const fsr::GovernorLimits& limits,
+                                        fsr::LoadTracker* load) {
+    if (ctx.lookups == nullptr)
+        return std::nullopt;
+    const auto work = ctx.lookups->next();
+    if (!work)
+        return std::nullopt;
+    const auto cursor = ctx.db.digest_cursor();
+    if (!cursor) {
+        spdlog::warn("Imprint: the digest position could not be read: {}", cursor.error());
+        return TickOutcome::store_error;
+    }
+    const auto pending = ctx.db.pending_of_sizes(work->sizes, work->after_size, work->after_row, kDigestBatchFiles);
+    if (!pending) {
+        spdlog::warn("Imprint: the pending files of a lookup could not be read: {}", pending.error());
+        return TickOutcome::store_error;
+    }
+    if (pending->empty()) {
+        ctx.lookups->finish(work->ticket);
+        return std::nullopt;
+    }
+    const auto ended = digest_files(
+        ctx, synced, policy, limits, load, *pending,
+        [&](const PendingFile&) { return DigestPosition{cursor->after_size, cursor->after_row}; },
+        [&](const PendingFile& file) { ctx.lookups->report(work->ticket, file.size, file.file_row, {}); });
+    if (!ended)
+        return TickOutcome::more; // a batch of the ticket's files was taken; the next step reads on
+    switch (*ended) {
+    case BatchOutcome::more:
+    case BatchOutcome::stale:
+        return TickOutcome::more;
+    case BatchOutcome::yielded:
+    case BatchOutcome::pass_done:
+        return TickOutcome::idle;
+    case BatchOutcome::store_error:
+        return TickOutcome::store_error;
+    }
+    return TickOutcome::store_error;
+}
+
 } // namespace
 
 BatchOutcome digest_batch(const StepCtx& ctx, const std::vector<SyncedUnit>& synced, const ExclusionPolicy& policy,
@@ -493,24 +568,10 @@ BatchOutcome digest_batch(const StepCtx& ctx, const std::vector<SyncedUnit>& syn
     if (pending->empty())
         return finish_pass();
 
-    fsr::GovernorLimits paced_limits = limits;
-    paced_limits.slice = fsr::kMaxSlice; // a batch can outlast a listing slice, and pace() does nothing past its deadline
-    fsr::SliceGovernor governor(paced_limits, {ctx.boundary.now, ctx.boundary.nap}, load);
-    const auto begun = ctx.boundary.now();
-
-    DigestVolumes volumes;
-    for (const PendingFile& file : *pending) {
-        governor.pace();
-        if (ctx.stop())
-            return BatchOutcome::more;
-        if (governor.yield_due())
-            return BatchOutcome::yielded;
-        if (ctx.boundary.now() - begun >= kDigestBatchWindow)
-            return BatchOutcome::more;
-
-        if (const auto ended = digest_one(ctx, synced, policy, paced_limits, volumes, file))
-            return *ended;
-    }
+    if (const auto ended = digest_files(
+            ctx, synced, policy, limits, load, *pending,
+            [](const PendingFile& file) { return DigestPosition{file.size, file.file_row}; }, [](const PendingFile&) {}))
+        return *ended;
     // Fewer files than the batch holds: the pass has run off the end of the pending files.
     if (static_cast<int64_t>(pending->size()) < kDigestBatchFiles)
         return finish_pass();
@@ -984,10 +1045,14 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
     if (**decision != IndexingState::active)
         return TickOutcome::idle;
 
+    // A lookup waiting for hashes is served before the walk and the pass: it is an operator holding a request open.
+    const fsr::GovernorLimits limits = pace_limits();
+    if (const auto served = serve_lookup(ctx, synced.units, policy, limits, &load))
+        return *served;
+
     // Walk first: a walking volume that answers takes the whole step, and the digests wait for it. A volume whose
     // read does not answer is passed over for this step, so it holds back no other volume; with no answering
     // volume left to walk the step goes on to the digests, so it holds back not the digest pass either.
-    const fsr::GovernorLimits limits = pace_limits();
     for (const SyncedUnit* unit : walking) {
         if (ctx.stop())
             return TickOutcome::more;
@@ -1058,7 +1123,7 @@ TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary, StepState& st
     fsr::LoadTracker load(limits.load, boundary.load, state.latched);
     TickOutcome outcome = TickOutcome::idle;
     if (!load.precheck(boundary.nap))
-        outcome = step_with_load(StepCtx{db, boundary, read->fence, now, stop, &state.note}, state, load, *settings);
+        outcome = step_with_load(StepCtx{db, boundary, read->fence, now, stop, &state.note, state.lookups}, state, load, *settings);
     if (outcome == TickOutcome::store_error && state.note == BaselineNote::running)
         state.note = BaselineNote::store_error; // a scope or plan note says more than the store's failure does
     state.latched = load.report().latched;

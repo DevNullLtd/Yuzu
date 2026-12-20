@@ -7,10 +7,12 @@
 
 #include "fs_walk_fixture_tree.hpp"
 #include "imprint_baseline.hpp"
+#include "imprint_find.hpp"
 #include "test_helpers.hpp"
 
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <filesystem>
@@ -3003,4 +3005,84 @@ TEST_CASE("imprint baseline: a store that cannot be read is noted as a store err
     CHECK(r.step() == TickOutcome::store_error);
     CHECK(r.step_state.note == BaselineNote::store_error);
     CHECK(std::string{to_string(BaselineNote::store_dir_unnamed)} == "store_dir_unnamed");
+}
+
+// ---- a lookup's files are hashed ahead of the pass ----
+
+/// Steps until the walk has stored every entry and no file is hashed yet.
+void walk_by_steps(Rig& r) {
+    r.listing_ids["/r"] = 77;
+    for (int i = 0; i < 50 && (i == 0 || r.progress().phase == BaselinePhase::enumerating); ++i)
+        (void)r.step();
+    REQUIRE(r.progress().phase == BaselinePhase::enumerated);
+    REQUIRE(r.hashed_paths.empty());
+}
+
+TEST_CASE("imprint baseline: a named size is hashed ahead of a smaller queued file and finishes its ticket",
+          "[imprint][baseline][lookup]") {
+    Rig r;
+    r.add_file("/r/small", 1, 5);
+    r.add_file("/r/big", 2, 300);
+    r.add_file("/r/also-big", 3, 300);
+    walk_by_steps(r);
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({300}, {});
+    CHECK(r.step() == TickOutcome::more);
+    // only the files of the size asked for were read, the pass's smaller file was not, and its position is unmoved
+    auto hashed = r.hashed_paths;
+    std::ranges::sort(hashed);
+    CHECK(hashed == std::vector<std::string>{"/r/also-big", "/r/big"});
+    CHECK(file_state(r, "small") == "pending//1");
+    CHECK(*r.db->digest_cursor() == DigestCursor{0, 0, 0, 0});
+    // the next step finds none left, ends the ticket, and goes on to the pass
+    (void)r.step();
+    const auto answer = queue.wait(ticket, std::chrono::steady_clock::now());
+    CHECK(answer.end == TicketEnd::finished);
+    CHECK(file_state(r, "small") == "hashed//0");
+}
+
+TEST_CASE("imprint baseline: a ticket naming a size with nothing pending finishes at once", "[imprint][baseline][lookup]") {
+    Rig r;
+    r.add_file("/r/a", 1, 5);
+    walk_by_steps(r);
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({9999}, {});
+    (void)r.step();
+    CHECK(queue.wait(ticket, std::chrono::steady_clock::now()).end == TicketEnd::finished);
+    CHECK(file_state(r, "a") == "hashed//0"); // the step went on to its own work
+}
+
+TEST_CASE("imprint baseline: a ticket is not served while the store takes no more", "[imprint][baseline][lookup]") {
+    Rig r;
+    r.add_file("/r/a", 1, 5);
+    walk_by_steps(r);
+    r.free_bytes = 0; // below the floor: paused_low_disk
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({5}, {});
+    CHECK(r.step() == TickOutcome::idle);
+    CHECK(r.hashed_paths.empty());
+    queue.release_through(ticket); // the tick that owns it ends it
+    CHECK(queue.wait(ticket, std::chrono::steady_clock::now()).end == TicketEnd::released);
+}
+
+TEST_CASE("imprint baseline: a lookup that cannot be hashed for lack of a scope ends the step and keeps its place",
+          "[imprint][baseline][lookup]") {
+    Rig r;
+    r.add_file("/r/a", 1, 5);
+    walk_by_steps(r);
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({5}, {});
+    r.scope_refused = true;
+    CHECK(r.step() == TickOutcome::idle);
+    CHECK(r.step_state.note == BaselineNote::fs_scope_unavailable);
+    CHECK(r.hashed_paths.empty());
+    r.scope_refused = false;
+    (void)r.step();
+    CHECK(r.hashed_paths == std::vector<std::string>{"/r/a"});
+    queue.close();
+    (void)queue.wait(ticket, std::chrono::steady_clock::now());
 }
