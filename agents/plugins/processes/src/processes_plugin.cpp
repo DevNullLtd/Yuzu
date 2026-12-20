@@ -33,6 +33,7 @@
 #include <bounded_file_hash.hpp> // yuzu::shared::hash_fd_regular (Linux image hash)
 #include <helper_budget.hpp>      // HelperBudget + the hash_unavailable markers
 #include <proc_stat.hpp>           // parse_stat_start_ticks / same_process: detect a recycled pid
+#include <proc_status_parsers.hpp> // status_name: the comm of a Name: line, byte for byte
 #include <bounded_wait.hpp>      // bounded_call_ex: a stalled filesystem cannot hold the command worker
 #ifndef _WIN32
 #include <image_hash_cache.hpp>   // identity-keyed (dev, inode, size, mtime) hash cache
@@ -150,10 +151,8 @@ std::vector<ProcessInfo> enumerate_processes() {
         std::string line;
         bool have_name = false, have_ppid = false;
         while (std::getline(ifs, line)) {
-            if (!have_name && line.starts_with("Name:")) {
-                auto pos = line.find_first_not_of(" \t", 5);
-                if (pos != std::string::npos)
-                    pi.name = line.substr(pos);
+            if (const auto name = yuzu::shared::status_name(line); !have_name && name) {
+                pi.name = *name;
                 have_name = true;
             } else if (!have_ppid && line.starts_with("PPid:")) {
                 auto pos = line.find_first_not_of(" \t", 5);
