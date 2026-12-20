@@ -102,7 +102,7 @@ TEST_CASE("protocols ipsec: swanctl proposals, esp_proposals and certificate fil
                                    st, out, nullptr));
     });
     finish_swanctl_conf(st, r.end);
-    CHECK(r.end.state == CoverageState::complete);
+    CHECK(r.end.state() == CoverageState::complete);
     REQUIRE(r.rows.size() == 6);
     CHECK(S(r.rows[0]).key == "version");
     CHECK(S(r.rows[0]).scope == "connection=corp");
@@ -143,7 +143,7 @@ TEST_CASE("protocols ipsec: a trailing # comment after a swanctl brace or value 
     CHECK(S(r.rows[1]).value == "aes256#sha256");
     CHECK(B(r.rows[2]).scope == "connection=home");
     CHECK(B(r.rows[2]).ref == "/etc/swanctl/x509/host.pem");
-    CHECK(r.end.state == CoverageState::complete);
+    CHECK(r.end.state() == CoverageState::complete);
     CHECK(everything(r).find(kSecret) == std::string::npos);
 }
 
@@ -160,7 +160,7 @@ TEST_CASE("protocols ipsec: swanctl follows include and an unclosed block is mal
     finish_swanctl_conf(st, r.end);
     REQUIRE(r.rows.size() == 1);
     CHECK(S(r.rows[0]).locator == "/etc/swanctl/conf.d/x.conf:3");
-    CHECK(r.end.reason == reason::malformed_config);
+    CHECK(r.end.reason() == reason::malformed_config);
 }
 
 TEST_CASE("protocols ipsec: ipsec.conf conn sections with ike, esp and leftcert", "[protocols][ipsec]") {
@@ -249,18 +249,18 @@ TEST_CASE("protocols ipsec: an OpenVPN block that never closes, or a line with a
     const auto open_block = run([&](Emitter& out) {
         REQUIRE(parse_openvpn_conf("client\ntls-version-min 1.2\n<ca>\n-----BEGIN CERTIFICATE-----\ncipher AES-256-GCM\n", f, out));
     });
-    CHECK(open_block.end.state == CoverageState::partial);
-    CHECK(open_block.end.reason == reason::malformed_config);
+    CHECK(open_block.end.state() == CoverageState::partial);
+    CHECK(open_block.end.reason() == reason::malformed_config);
     REQUIRE(open_block.rows.size() == 1);
     CHECK(S(open_block.rows[0]).key == "tls-version-min");
 
     const auto no_min = run([&](Emitter& out) { REQUIRE(parse_openvpn_conf("client\n<key>\nsecret\n", f, out)); });
     CHECK(no_min.rows.empty()); // no default row: what the skipped part set is unknown
-    CHECK(no_min.end.reason == reason::malformed_config);
+    CHECK(no_min.end.reason() == reason::malformed_config);
 
     // A closed block is complete and keeps its default row.
     const auto closed = run([&](Emitter& out) { REQUIRE(parse_openvpn_conf("client\n<ca>\nx\n</ca>\n", f, out)); });
-    CHECK(closed.end.state == CoverageState::complete);
+    CHECK(closed.end.state() == CoverageState::complete);
     REQUIRE(closed.rows.size() == 1);
     CHECK(S(closed.rows[0]).origin == Origin::default_);
 
@@ -268,8 +268,8 @@ TEST_CASE("protocols ipsec: an OpenVPN block that never closes, or a line with a
     const auto quote = run([&](Emitter& out) {
         REQUIRE(parse_openvpn_conf("tls-version-min 1.2\ncipher \"AES-256\ndata-ciphers AES-256-GCM\n", f, out));
     });
-    CHECK(quote.end.state == CoverageState::partial);
-    CHECK(quote.end.reason == reason::malformed_config);
+    CHECK(quote.end.state() == CoverageState::partial);
+    CHECK(quote.end.reason() == reason::malformed_config);
     REQUIRE(quote.rows.size() == 2);
     CHECK(S(quote.rows[1]).key == "data-ciphers");
 }
@@ -449,8 +449,8 @@ TEST_CASE("protocols ipsec: a PKCS#11 PIN reaches no row, whichever parser or sp
         });
         check(r, std::string("swanctl ") + key + " with a comma in the PIN");
         // The comma may have split a list the cut hides: the source says so.
-        CHECK(r.end.state == CoverageState::partial);
-        CHECK(r.end.reason == reason::unsupported_layout);
+        CHECK(r.end.state() == CoverageState::partial);
+        CHECK(r.end.reason() == reason::unsupported_layout);
     }
 
     // A URI behind other text has no scheme to cut at: the reference that names a PIN, folded to ASCII lower
@@ -488,8 +488,8 @@ TEST_CASE("protocols ipsec: a cut certificate value that holds a comma ends the 
         REQUIRE(r.rows.size() == 1);
         CHECK(B(r.rows[0]).ref == ref);
         CHECK(B(r.rows[0]).resolve == Resolve::unsupported_ref);
-        CHECK(r.end.state == CoverageState::partial);
-        CHECK(r.end.reason == reason::unsupported_layout);
+        CHECK(r.end.state() == CoverageState::partial);
+        CHECK(r.end.reason() == reason::unsupported_layout);
         const auto all = everything(r);
         for (const auto* needle : {"pin-value", "pin-source", "S3CRET", "?"})
             CHECK(all.find(needle) == std::string::npos);
@@ -503,11 +503,11 @@ TEST_CASE("protocols ipsec: a cut certificate value that holds a comma ends the 
         REQUIRE(plain.rows.size() == 2);
         CHECK(B(plain.rows[0]).ref == "/etc/swanctl/" + std::string(k == "certs" ? "x509" : "x509ca") + "/a.pem");
         CHECK(B(plain.rows[1]).ref == "/etc/other/b.pem");
-        CHECK(plain.end.state == CoverageState::complete);
+        CHECK(plain.end.state() == CoverageState::complete);
         const auto single = swanctl(key, "pkcs11:token=x;pin-value=S3CRET");
         REQUIRE(single.rows.size() == 1);
         CHECK(B(single.rows[0]).ref == "pkcs11:");
-        CHECK(single.end.state == CoverageState::complete);
+        CHECK(single.end.state() == CoverageState::complete);
     }
     // ipsec.conf leftcert is never split, but the same cut holding a comma is the same gap, on both its branches:
     // a `.pem` or `/` makes it a file reference, anything else a nickname.
@@ -517,11 +517,11 @@ TEST_CASE("protocols ipsec: a cut certificate value that holds a comma ends the 
     const auto host = leftcert("host.pem");
     REQUIRE(host.rows.size() == 1);
     CHECK(B(host.rows[0]).ref == "/etc/ipsec.d/certs/host.pem");
-    CHECK(host.end.state == CoverageState::complete);
+    CHECK(host.end.state() == CoverageState::complete);
     const auto nick = leftcert("Corp-Cert");
     REQUIRE(nick.rows.size() == 1);
     CHECK(B(nick.rows[0]).ref == "Corp-Cert");
-    CHECK(nick.end.state == CoverageState::complete);
+    CHECK(nick.end.state() == CoverageState::complete);
 }
 
 TEST_CASE("protocols ipsec: a reference that names no secret is shown as written", "[protocols][ipsec]") {
@@ -664,9 +664,9 @@ TEST_CASE("protocols ipsec: a WLAN profile gives its EAP type and TrustedRootCA 
     const auto bad = run([&](Emitter& out) {
         REQUIRE(parse_eap_profile_xml("<WLANProfile><name>x", ctx("win.wlan", "wlansvc", Family::tls, "p"), out));
     });
-    CHECK(bad.end.reason == reason::malformed_xml);
+    CHECK(bad.end.reason() == reason::malformed_xml);
     const auto wrong = run([&](Emitter& out) { REQUIRE(parse_eap_profile_xml("<Other/>", ctx("win.dot3", "dot3svc", Family::tls, "p"), out)); });
-    CHECK(wrong.end.reason == reason::malformed_xml);
+    CHECK(wrong.end.reason() == reason::malformed_xml);
 }
 
 TEST_CASE("protocols ipsec: a WLAN profile nested past the walk depth ends partial and walks on",
@@ -686,8 +686,8 @@ TEST_CASE("protocols ipsec: a WLAN profile nested past the walk depth ends parti
     const auto w = run([&](Emitter& out) {
         REQUIRE(parse_eap_profile_xml(wlan, ctx("win.wlan", "wlansvc", Family::tls, "p.xml"), out));
     });
-    CHECK(w.end.state == CoverageState::partial);
-    CHECK(w.end.reason == reason::config_over_parse_bound);
+    CHECK(w.end.state() == CoverageState::partial);
+    CHECK(w.end.reason() == reason::config_over_parse_bound);
     REQUIRE(w.rows.size() == 1);
     CHECK(S(w.rows[0]).value == "13"); // the sibling beyond the deep branch; the cut branch's own Type is not read
 
@@ -697,13 +697,13 @@ TEST_CASE("protocols ipsec: a WLAN profile nested past the walk depth ends parti
         REQUIRE(parse_eap_profile_xml("<WLANProfile>" + wo2 + "<EapMethod><Type>7</Type></EapMethod>" + wc2 + "</WLANProfile>",
                                       ctx("win.wlan", "wlansvc", Family::tls, "p.xml"), out));
     });
-    CHECK(at.end.state == CoverageState::complete);
+    CHECK(at.end.state() == CoverageState::complete);
     CHECK(at.rows.size() == 1);
 }
 
 TEST_CASE("protocols ipsec: an include a parser has no function for is a coverage reason, never silence", "[protocols][ipsec]") {
     const auto partial_include = [](const Run& r) {
-        return r.end.state == CoverageState::partial && r.end.reason == reason::include_unsupported;
+        return r.end.state() == CoverageState::partial && r.end.reason() == reason::include_unsupported;
     };
     // Every parser that follows an include, handed none.
     SshState ssh;
@@ -742,13 +742,13 @@ TEST_CASE("protocols ipsec: an include a parser has no function for is a coverag
     SshState plain;
     CHECK(run([&](Emitter& out) {
               REQUIRE(parse_ssh_config("Ciphers aes256-ctr\n", ctx("linux.sshd", "sshd", Family::ssh, "/etc/ssh/sshd_config"), plain, out, nullptr));
-          }).end.state == CoverageState::complete);
+          }).end.state() == CoverageState::complete);
 }
 
 TEST_CASE("protocols ipsec: swanctl, openssl.cnf and keyfile state is bounded when captured, and one more ends the source",
           "[protocols][ipsec]") {
     const auto ends_partial = [](const Run& r) {
-        return r.end.state == CoverageState::partial && r.end.reason == reason::config_over_parse_bound;
+        return r.end.state() == CoverageState::partial && r.end.reason() == reason::config_over_parse_bound;
     };
     // swanctl: a path deeper than the cap ends the source at the cap; a block name too long does too.
     std::string deep;
@@ -782,7 +782,7 @@ TEST_CASE("protocols ipsec: swanctl, openssl.cnf and keyfile state is bounded wh
     OpensslState os_ok;
     CHECK(run([&](Emitter& out) {
               REQUIRE(parse_openssl_cnf(exact, ctx("linux.openssl", "openssl", Family::tls, "/etc/ssl/openssl.cnf"), os_ok, out, nullptr));
-          }).end.state == CoverageState::complete);
+          }).end.state() == CoverageState::complete);
     OpensslState os_name;
     CHECK(ends_partial(run([&](Emitter& out) {
         CHECK_FALSE(parse_openssl_cnf("[" + std::string(kMaxProtoMetaBytes + 1, 's') + "]\n", ctx("a", "b", Family::tls, "p"), os_name, out, nullptr));
@@ -795,7 +795,7 @@ TEST_CASE("protocols ipsec: swanctl, openssl.cnf and keyfile state is bounded wh
     const auto nm_ok = run([&](Emitter& out) {
         REQUIRE(parse_nm_keyfile(headers, ctx("linux.networkmanager", "networkmanager", Family::tls, "/etc/NM/#1"), out));
     });
-    CHECK(nm_ok.end.state == CoverageState::complete);
+    CHECK(nm_ok.end.state() == CoverageState::complete);
     CHECK(nm_ok.rows.size() == 2);
     headers += "[one_too_many]\n";
     const auto nm = run([&](Emitter& out) {
@@ -835,7 +835,7 @@ TEST_CASE("protocols ipsec: an ipsec.conf include is lexical, so the conn in for
         REQUIRE(parse_ipsec_conf("conn a\ninclude /etc/ipsec.d/more.conf\ninclude /etc/ipsec.d/open.conf\n    ike=aes128-sha1\n",
                                  f, out, inc));
     });
-    CHECK(r.end.state == CoverageState::complete);
+    CHECK(r.end.state() == CoverageState::complete);
     REQUIRE(r.rows.size() == 4);
     CHECK(S(r.rows[0]).scope == "conn:a");
     CHECK(S(r.rows[0]).key == "ike");
@@ -861,15 +861,15 @@ TEST_CASE("protocols ipsec: a wpa_supplicant network block left open at the end 
         REQUIRE(parse_wpa_supplicant("network={\n    key_mgmt=WPA-EAP\n    eap=TLS\n", f, out)); // no closing brace
     });
     CHECK(open.rows.size() == 2); // what was read is kept
-    CHECK(open.end.state == CoverageState::partial);
-    CHECK(open.end.reason == reason::malformed_config);
+    CHECK(open.end.state() == CoverageState::partial);
+    CHECK(open.end.reason() == reason::malformed_config);
 
     // the control: the same block closed ends complete
     const auto closed = run([&](Emitter& out) {
         REQUIRE(parse_wpa_supplicant("network={\n    key_mgmt=WPA-EAP\n    eap=TLS\n}\n", f, out));
     });
     CHECK(closed.rows.size() == 2);
-    CHECK(closed.end.state == CoverageState::complete);
+    CHECK(closed.end.state() == CoverageState::complete);
 }
 
 TEST_CASE("protocols ipsec: a WLAN or wired profile with a DOCTYPE or an entity is refused, never expanded",
@@ -899,8 +899,8 @@ TEST_CASE("protocols ipsec: a WLAN or wired profile with a DOCTYPE or an entity 
                 REQUIRE(parse_eap_profile_xml(xml, ctx(p.id, p.impl, Family::tls, "C:\\ProgramData\\p.xml"), out));
             });
             CHECK(r.rows.empty()); // nothing of a document with a DTD is read
-            CHECK(r.end.state == CoverageState::partial);
-            CHECK(r.end.reason == reason::malformed_xml);
+            CHECK(r.end.state() == CoverageState::partial);
+            CHECK(r.end.reason() == reason::malformed_xml);
             CHECK(everything(r).find("EXPANDED-IN-A-ROW") == std::string::npos);
             CHECK(everything(r).find("root:") == std::string::npos);
         }
@@ -911,5 +911,5 @@ TEST_CASE("protocols ipsec: a WLAN or wired profile with a DOCTYPE or an entity 
                                       ctx("win.wlan", "wlansvc", Family::tls, "p.xml"), out));
     });
     CHECK(ok.rows.size() == 1);
-    CHECK(ok.end.state == CoverageState::complete);
+    CHECK(ok.end.state() == CoverageState::complete);
 }

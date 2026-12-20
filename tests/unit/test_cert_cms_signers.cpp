@@ -764,7 +764,7 @@ TEST_CASE("cert_cms: signer_roles reports at most kMaxCertsPerSource and says so
     CHECK(over_roles.certs.size() == yuzu::shared::cert::kMaxCertsPerSource);
     CHECK(over_roles.stop == Stop::budget);
     {
-        auto budget = yuzu::shared::cert::production_budget({}, {});
+        auto budget = yuzu::shared::cert::production_budget({});
         (void)signer_roles(sp(over_der), budget);
         CHECK(budget.stopped() == yuzu::shared::cert::BudgetStop::objects); // the cap, not the steps or the octets
     }
@@ -806,7 +806,7 @@ TEST_CASE("cert_cms: a deep chain of indefinite-length signatures stops on the s
     const Der der = ber_chain(0, 3);
     std::uint64_t whole_walk = 0;
     {
-        auto budget = bud::production_budget({}, {});
+        auto budget = bud::production_budget({});
         const auto roles = signer_roles(sp(der), budget);
         CHECK(roles.stop == Stop::none);
         CHECK(roles.certs.size() == 4);
@@ -844,7 +844,7 @@ TEST_CASE("cert_cms: the action's stop raised in the middle of a walk ends it wi
     SdSpec spec;
     spec.certs = tiny_certs(10);
     const Der der = signed_data(spec);
-    bud::Budget budget = bud::production_budget({}, [&budget] { return budget.objects() >= 3; });
+    bud::Budget budget = bud::production_budget([&budget] { return budget.objects() >= 3; });
     const auto roles = signer_roles(sp(der), budget);
     CHECK(roles.stop == Stop::budget);
     CHECK(budget.stopped() == bud::BudgetStop::stop);
@@ -852,7 +852,7 @@ TEST_CASE("cert_cms: the action's stop raised in the middle of a walk ends it wi
     for (const auto& r : roles.certs)
         CHECK(inside(r.der, der));
     // the strict reader reads nothing from the same stop
-    bud::Budget strict_budget = bud::production_budget({}, [&strict_budget] { return strict_budget.objects() >= 3; });
+    bud::Budget strict_budget = bud::production_budget([&strict_budget] { return strict_budget.objects() >= 3; });
     CHECK_FALSE(read_signed_data(sp(der), strict_budget).has_value());
     CHECK(strict_budget.stopped() == bud::BudgetStop::stop);
 }

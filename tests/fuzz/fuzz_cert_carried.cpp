@@ -58,7 +58,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     const std::string_view text(reinterpret_cast<const char*>(data + 1), size - 1);
     switch (data[0] % 4) {
     case 0: {
-        auto read_budget = yuzu::shared::cert::production_budget({}, {});
+        auto read_budget = yuzu::shared::cert::production_budget({});
         if (const auto sd = cms::read_signed_data(body, read_budget)) {
             require(inside(body, sd->econtent));
             for (const auto& c : sd->certificates)
@@ -69,7 +69,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         break;
     }
     case 1: {
-        auto budget = yuzu::shared::cert::production_budget({}, {});
+        auto budget = yuzu::shared::cert::production_budget({});
         const auto roles = cms::signer_roles(body, budget);
         require(roles.certs.size() <= yuzu::shared::cert::kMaxCertsPerSource);
         for (const auto& rc : roles.certs)
@@ -77,7 +77,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         break;
     }
     case 2: {
-        auto jwk_budget = yuzu::shared::cert::production_budget({}, {});
+        auto jwk_budget = yuzu::shared::cert::production_budget({});
         const auto file = jwk::parse_jwk_file(text, jwk_budget);
         // a private member anywhere refuses the whole file
         require(!file.private_seen || file.keys.empty());

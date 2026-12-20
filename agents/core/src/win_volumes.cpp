@@ -9,7 +9,7 @@
 
 #include <yuzu/agent/win_volumes.hpp>
 
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 
 #ifdef _WIN32
 
@@ -34,8 +34,8 @@ namespace {
 
 // Process-wide: one walk in flight, and one names-only listing in flight (its own slot: a hung volume read of
 // the walk must not stop a listing, and the listing opens no volume).
-SingleFlightSlot& g_volumes_slot = detail::new_slot();
-SingleFlightSlot& g_names_slot = detail::new_slot();
+SingleFlightSlot& g_volumes_slot = bounded_run::new_slot();
+SingleFlightSlot& g_names_slot = bounded_run::new_slot();
 
 #ifdef _WIN32
 
@@ -246,7 +246,7 @@ Volumes read_each(const std::function<Volumes()>& list,
 Volumes run(SingleFlightSlot& slot, std::string_view what, std::chrono::milliseconds deadline,
             std::function<Volumes()> list, std::function<VolumeFacts(const std::string&)> read) {
     // The worker owns its own copies: it can outlive this call.
-    auto out = detail::run_bounded_read<Volumes>(
+    auto out = bounded_run::run_bounded_read<Volumes>(
         slot, deadline, what,
         [list = std::move(list), read = std::move(read)] { return read_each(list, read); });
     if (out.status != BoundedStatus::Completed)

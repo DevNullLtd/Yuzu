@@ -255,8 +255,8 @@ TEST_CASE("protocols ssh: a PKCS#11 URI named by HostKey, HostCertificate or Tru
 
 TEST_CASE("protocols ssh: an unterminated quote is a coverage reason and the line is skipped", "[protocols][ssh]") {
     const auto r = run_ssh("Ciphers \"aes256-ctr\nMACs hmac-sha2-256\n", SshDialect::server);
-    CHECK(r.end.state == CoverageState::partial);
-    CHECK(r.end.reason == reason::malformed_config);
+    CHECK(r.end.state() == CoverageState::partial);
+    CHECK(r.end.reason() == reason::malformed_config);
     CHECK(S(r.rows[0]).key == "macs");
 }
 
