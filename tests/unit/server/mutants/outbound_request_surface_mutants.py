@@ -12,8 +12,9 @@ real files are only ever read: their SHA-256 is checked before and after.
   * The unmodified copy (baseline) must pass, run at least one case and skip none.
   * A mutant is KILLED when the build succeeds, the run reports the baseline's case count and at
     least one case fails. Two other outcomes also count as a kill, and are reported as such: a
-    compile failure of a test translation unit whose error is a static assertion in the patched
-    header ("KILLED (compile: static_assert in <header>)"), and a run that aborts (negative
+    compile failure of a test translation unit whose error is a static assertion in a header the
+    compile names (the patched one, or one that cross-checks it)
+    ("KILLED (compile: static_assert in <header>)"), and a run that aborts (negative
     return code) after printing a failed Catch2 assertion or the nlohmann json index assertion
     ("KILLED (run, aborted after a failed assertion)"). Any other build failure, a timeout, a
     crash with no failed assertion in its output or a patch whose anchor is not found exactly
