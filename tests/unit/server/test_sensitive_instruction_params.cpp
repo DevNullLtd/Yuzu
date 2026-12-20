@@ -414,7 +414,7 @@ TEST_CASE("cursor is an unretained key and NOT a secret key", "[server][sensitiv
 
 // `imprint.find` takes the digests it is asked for as `digests` and its `after` position beside them. The digests
 // are an indicator list: no execution record, approval subject or schedule keeps one, and so one approval covers a
-// lookup of any digests. The position is an ordinary parameter and is kept.
+// lookup of any digests. The position, the sizes and the rehash flag are ordinary parameters and are kept.
 TEST_CASE("imprint.find: digests are erased from the execution record and the approval subject, and refused in a schedule",
           "[server][sensitive_params]") {
     const std::string digests(64, 'a');
@@ -423,10 +423,13 @@ TEST_CASE("imprint.find: digests are erased from the execution record and the ap
     CHECK_FALSE(is_unretained_instruction_param_key("Digests"));
     CHECK_FALSE(is_redacted_instruction_param_key("digests")); // not a secret: a form must not mask its field
 
-    std::unordered_map<std::string, std::string> params{{"digests", digests}, {"after", "412.3"}};
+    std::unordered_map<std::string, std::string> params{
+        {"digests", digests}, {"after", "412.3"}, {"sizes", "48213"}, {"rehash", "true"}};
     const auto kept = redact_sensitive_instruction_params(params);
     CHECK(kept.count("digests") == 0);
     CHECK(kept.at("after") == "412.3");
+    CHECK(kept.at("sizes") == "48213"); // a size is an ordinary parameter, kept in the record
+    CHECK(kept.at("rehash") == "true");
     CHECK(params.count("digests") == 1); // the live dispatch still uses the raw map
 
     const auto holds_digests = [&](const nlohmann::json& j) { return j.dump().find(digests) != std::string::npos; };
