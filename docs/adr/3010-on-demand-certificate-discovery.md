@@ -387,13 +387,23 @@ Streaming delivery of objects over 4 MiB and of properties over 64 KiB is a foll
 
 ### D8. Paging is replayable, not a snapshot
 
-A cursor is valid only in the agent process that issued it. A keyed source (a store, a keychain)
+A cursor is valid only in the agent process that issued it. It is bound to its request (the source kinds, the
+filters and `as_of`) and to the source it stands in, never to the list of sources: a token the agent did not issue,
+one from before an agent restart and one carried to a changed request answer `bad_cursor` before any read, and a
+changed list of sources is reported and the run goes on. The stage's sources are read in the order of their keys. A
+source the list does not hold when the cursor comes back ends with its own coverage row, `partial` with `plan_changed`,
+and the stage goes on at the first source above its key; sources before the cursor's that are not the ones it was issued
+over (a digest of their keys differs) are one coverage row of their own, `plan`, `partial` with `plan_changed`, counted
+once; a source added before the cursor's is read by the next call of the action, not this one. A source that three slices
+in a row leave where they found it (`kMaxSliceStalls`) is closed `partial` with `no_progress` by the next call before any
+read, and the call goes on at the next source; a slice the device's load cut before it moved anything is answered `busy`
+with the cursor it was given and counts none of the three. A keyed source (a store, a keychain)
 resumes strictly above the floor identity it last delivered, so a certificate added below the floor
 between two slices is missed and one added above it is seen. Inside a run of identical certificates
 the position carries the run's identity and length with the count already delivered; the count is
 used only while the run is still that run at that length, and otherwise the whole run is delivered
-again (a duplicate, never a skip). The console user's login keychain resumes by object identity and
-restarts from its first certificate when the recorded one is gone. A firmware source (D5) reads its variables whole on
+again (a duplicate, never a skip). The console user's login keychain, like a firmware source (D5), is positioned by
+`<index>@<occurrence id>` and restarts from its first certificate when that occurrence is gone. A firmware source (D5) reads its variables whole on
 every slice and positions by `<index>@<occurrence id>`, the index and the occurrence id of the entry about to be
 delivered: a resume starts at the recorded index when that occurrence is still there, at the place that occurrence is
 when the list shifted, and at the first entry when it is gone (a duplicate, never a skip). An entry that is added, or
@@ -557,8 +567,8 @@ genuine.
 the same plugin and under the same tier: every `scan` row is `StoredRowTier::ForensicsRead` (D2). The plan is a
 list of fixed roots, each one walk of one tree to a fixed depth, source kind `file` (a second `source_kinds`
 vocabulary: `discover` refuses `file` and `scan` refuses discover's seven, both with `bad_source_kinds`, so neither
-silently reads nothing). A cursor of one action is refused by the other because the plan it names differs; on
-Linux a changed list of local users is a changed plan (`bad_cursor`), except a change a read that did not answer made (D10c).
+silently reads nothing). A cursor of one action is refused by the other because the request it names differs; on
+Linux a changed list of local users is reported as `plan_changed` and the scan goes on (D8), except a change a read that did not answer made, which answers `busy` (D10c).
 
 **Gate.** `scan` is `ReadOnly` at `Security:Read` with risk `Medium` and `ExecuteGate::AdminOrApproval`,
 `StoredRowTier::ForensicsRead`, no continuation parameter (an approval covers one dispatch, a resumed slice is
@@ -598,7 +608,7 @@ file counts and times per root go in the pull request and any change is recorded
 overlay store under `/var/lib/containers/storage`), source kind `file`. **Files on disk only:** a store is read from its own
 metadata files, no runtime socket is opened or named (`tests/test_certificates_no_key_material.py` fails on a spelling of
 one) and no layer is mounted. There is one source per store and its id never depends on what the store holds, because the
-cursor binds the plan: a container that starts or stops between two slices must not end a run with `bad_cursor`. A store is
+cursor names its source by id: a container that starts or stops between two slices must not make the source the cursor stands in read as gone. A store is
 resolved once per slice, and the layers it names are read in key order, each as a walk of the layer's root to depth 6 under
 the rules of a machine root (the candidate rule, the sniff and the key-directory rule above) and never with the delivered
 secret (D10c). **Store metadata is used only when root owns every path it comes from:** the store root, each metadata
@@ -802,8 +812,9 @@ bytes in memory: the claim is that none is parsed or returned, not that none is 
 the ProfileList, the certificate store names, the keychain search list) are bounded; one that did not answer
 (`deadline_exceeded`, `call_in_progress` or `abandoned_call_pending`) can change the list. A resumed stage whose
 plan such a read changed is answered `busy` with that cause and the cursor it was given, reading nothing, never
-`bad_cursor`. The residual: a cursor made while such a read was unanswered is refused with `bad_cursor` once the
-read answers. A caller whose `busy` persists starts the run again with no cursor.
+`bad_cursor`. The residual: a cursor made while such a read was unanswered is read against the list the answered read
+gives, and the difference is reported as `plan_changed` (D8). A caller whose `busy` persists starts the run again with no
+cursor.
 
 **OpenPGP and keybox files.** A packet stream (a binary file, or each decoded public key block) is framed from its first
 byte to its last before any certificate is emitted, and an OpenPGP object is delivered only from a file the read covered
@@ -953,10 +964,11 @@ that is wiped, and no block labelled as a key is decoded), spawns nothing and fo
 `StoredRowTier::ForensicsRead`, D2). One slice reads, in order, **four stages under one cursor**: `discover`'s plan, `scan`'s
 plan, the notes (a mount the walk refuses, the user directories it leaves, a disk list it could not read) and one `disk`
 unit per local mount, or per fixed drive on Windows. A stage's plan is built only when a slice reaches it. The cursor names the
-stage and carries the plan hash of that stage only: a changed list in a stage already finished, or in the notes (which are
-read again from their first source, never refused), does not refuse the cursor, and a changed list in the current bound stage
-answers `bad_cursor`, except a change made by a plan read that did not answer, which is answered `busy` with that read's
-cause and the cursor it was given and reads nothing (D10c); a ProfileList read that did not answer leaves no unit, and
+stage and the source it stands in: a changed list in a stage already finished, or in the notes (which are
+read again from their first source), does not refuse the cursor, and a changed list in the current bound stage (the
+`discover` and `scan` stages and the disk units are read in key order) is reported as `plan_changed` and the stage goes on at
+the first source above the cursor's key (D8), except a change made by a plan read that did not answer, which is answered
+`busy` with that read's cause and the cursor it was given and reads nothing (D10c); a ProfileList read that did not answer leaves no unit, and
 the disk stage says so in a `walk:disks` row that carries the cause. A slice that ends between two stages, or whose next stage's plan throws, leaves a cursor at that stage
 marked *plan not set*: it carries no hash, index or position, and the next slice builds that plan and starts the stage from its
 first source. A plan that throws again answers `internal_error` with `plan_failed`, and the cursor that was sent stays the one to
