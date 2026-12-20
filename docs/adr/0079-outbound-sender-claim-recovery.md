@@ -43,7 +43,8 @@ may already have started to be sent again.
    later attempt's stored audit row clears an earlier attempt's debt. It is therefore **advisory**
    in 1.6 (owner approval given, no schema change): `attempt.result` keeps every outcome. Part 2's
    reconciler works from the stored request columns and keeps the one-flag limit stated in
-   Decision 13: while the flag is set, a give-back to `retry_wait` keeps the stored reason.
+   Decision 13: while the flag is set, both the give-back to `retry_wait` and the reclaim of an
+   expired claim that sent nothing keep the stored reason.
 6. **The sender has its own job thread** (`outbound_request.deliver`, `FencedLeaderOnly`) so a send
    does not stall the schedule thread. Part 1 ran one worker on it; part 2 runs four (Decision 9).
 7. **Part 1's result table was one conservative table for every guarantee class.** Part 2 replaces
@@ -121,11 +122,12 @@ Each is recorded in `docs/outbound-sender.md`, "Known limits".
     `reconciled=true`. Decision 5's one-flag-per-request limit stands: if an earlier attempt ended
     `retry_wait` and its audit write failed, the next claim can be held (`paced`,
     `audit_unavailable`, claim lost) before a pass runs. A give-back to `retry_wait` and a reclaim
-    of an expired claim that sent nothing keep the stored reason while the flag is set, so the reconciler writes one row from the stored columns
-    with the earlier attempt's reason; the attempt number is the later claim's and the earlier
-    attempt gets no row of its own. A later claim that ends `dead` or `needs_resolution` writes its
-    own reason, and the row describes that outcome. Delivered, dead and needs-resolution rows are
-    never claimed again, so their rows are exact, and no send and no state change follows.
+    of an expired claim that sent nothing keep the stored reason while the flag is set, so the
+    reconciler writes one row from the stored columns with the earlier attempt's reason; the
+    attempt number is the later claim's and the earlier attempt gets no row of its own. A later
+    claim that ends `dead` or `needs_resolution` writes its own reason, and the row describes that
+    outcome. Delivered, dead and needs-resolution rows are never claimed again, so their rows are
+    exact, and no send and no state change follows.
 14. **The settle stores the vendor's reference** (`external_ref`, at most 256 bytes) on a delivery.
     The audit row says whether a reference is held, never its value.
 

@@ -24,10 +24,10 @@
 /// pass runs. A give-back to `retry_wait` and a reclaim of an expired claim that sent nothing keep
 /// the stored reason while the flag is set, so the reconciler writes ONE row, from the stored
 /// columns, with the earlier attempt's reason; its attempt number is the later claim's, and the
-/// earlier attempt gets no row of its own. A later
-/// claim that ends `dead` or `needs_resolution` writes its own reason, and the row describes that
-/// outcome. Delivered, dead and needs-resolution rows are never claimed again, so their rows are
-/// exact. No send and no state change follows from the reconciler.
+/// earlier attempt gets no row of its own. A later claim that ends `dead` or `needs_resolution`
+/// writes its own reason, and the row describes that outcome. Delivered, dead and
+/// needs-resolution rows are never claimed again, so their rows are exact. No send and no state
+/// change follows from the reconciler.
 ///
 /// The job runs on the leader only (background_jobs.hpp). The row is built only from stored
 /// columns: ids, names, state, reason, attempt number and whether a reference is held, never the

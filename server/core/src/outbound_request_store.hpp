@@ -124,7 +124,8 @@ public:
     /// Takes back up to `limit` claims that have expired. With an attempt row for the token the
     /// request goes to `needs_resolution` (reason claim_lost_after_intent, `audit_owed` set, the
     /// attempt result left NULL); without one it goes to `retry_wait`, due now (reason
-    /// claim_lost_before_intent). Never to `pending`.
+    /// claim_lost_before_intent). Never to `pending`. As for `release_unsent`, the retry_wait
+    /// reason stored is kept while `audit_owed` is set.
     [[nodiscard]] Result<ReclaimCounts> reclaim_expired(std::size_t limit,
                                                         const LeaderFence& fence);
     /// Clears `audit_owed` of the attempt `attempt_no` once its audit row is stored. false when it
