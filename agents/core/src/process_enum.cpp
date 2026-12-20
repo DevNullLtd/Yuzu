@@ -8,6 +8,7 @@
 
 #include <yuzu/agent/process_enum.hpp>
 
+#include <proc_status_parsers.hpp> // yuzu::shared::status_name: the comm of a Name: line
 #include <wire_utf8.hpp> // yuzu::shared::utf8_scalar_len: the cap must not split a scalar
 
 #include <charconv>
@@ -201,10 +202,8 @@ void parse_proc_status(std::istream& in, ProcessInfo& pi) noexcept {
         bool got_name = false, got_ppid = false, got_uid = false;
         while (std::getline(in, line)) {
             // The first occurrence of each field wins; a repeated line never overwrites.
-            if (!got_name && line.starts_with("Name:")) {
-                const auto pos = line.find_first_not_of(" \t", 5);
-                if (pos != std::string::npos)
-                    pi.name = line.substr(pos);
+            if (const auto name = yuzu::shared::status_name(line); !got_name && name) {
+                pi.name = *name;
                 // F16: the name is attacker-chosen bytes (prctl(PR_SET_NAME), the
                 // exe file name; the kernel escapes only '\n' and '\\'). Scrub to
                 // well-formed UTF-8 at collection so no downstream JSON/proto

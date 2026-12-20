@@ -78,6 +78,8 @@ YUZU_EXPORT void trim_incomplete_utf8_tail(std::string& s) noexcept;
 /// name. The whole stream is read (it is no longer cut after the three fields, so later fields
 /// are reachable); the first occurrence of each field wins. Never throws: a malformed PPid or
 /// Uid leaves that field at its default, and a stream that fails mid-read keeps what parsed.
+/// The name is what follows `Name:` and its one tab, leading whitespace kept, then scrubbed to
+/// well-formed UTF-8 (scrub_wire_bytes).
 /// Exposed for the unit test.
 YUZU_EXPORT void parse_proc_status(std::istream& in, ProcessInfo& pi) noexcept;
 #endif // __linux__ || __APPLE__
