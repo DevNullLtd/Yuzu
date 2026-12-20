@@ -35481,6 +35481,137 @@ TEST_CASE("Registry chain (real mechanism): a permanent partial Target chain is 
     h.engine.stop();
 }
 
+// A complete chain ENDS a partial episode (#9604): the ChainPartial warn flag is cleared only when
+// a complete (or root) chain installs (install_chain_locked), so the NEXT partial episode stages
+// and claims its warn again. Episode one: a Target watch whose level-2 ancestor open is refused
+// (`denied`); its first periodic verification repairs once and the warn is claimed (1). The
+// refusal is lifted and a target fire re-arms a complete chain (partial gauge 0). Episode two: the
+// refusal returns and a second target fire re-arms a partial chain; with the hold-off injected to
+// 0 that install's warn is claimed at once (2) and, being claimed, no periodic verification
+// repairs it. A re-arm's own install is the episode's one repair, so unlike establishment (whose
+// staged warn is destroyed unread) there is no first-check repair to count here: the claim count
+// is the witness.
+// Mutation pinned: the flag reset on a complete install deleted -> the episode-two install stages
+// nothing, the second claim never happens (the REQUIRE below times out).
+TEST_CASE("Registry chain (real mechanism): a complete chain ends a partial episode and the next "
+          "episode warns again (#9604)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    ChainRig rig("chain_9604_episode_end");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    st->inject_code(RegistryChainStage::open, 2, ERROR_ACCESS_DENIED);
+    const auto ctl = [&](std::chrono::milliseconds verify) {
+        auto c = chain_controls(verify, st);
+        c.warn_holdoff = 0ms; // the second episode's claim is not held off
+        return c;
+    };
+    RegVerifyHarness h({rig.path}, ctl(60s));
+    REQUIRE(quiesced(h));
+    const auto c00 = h.counters();
+    CHECK(c00.chain_partial_now == 1);
+    CHECK(c00.warns_claimed_chain_partial == 0); // the establishment's warn was never logged
+    // Episode one: the first periodic verification repairs once and the warn is claimed.
+    h.apply(ctl(20ms));
+    REQUIRE(eventually([&] { return h.counters().warns_claimed_chain_partial >= 1; }, kDeafBound));
+    h.apply(ctl(60s));
+    REQUIRE(quiesced(h));
+    const auto c1 = h.counters();
+    CHECK(c1.warns_claimed_chain_partial == 1);
+    CHECK(c1.chain_partial_now == 1);
+    // The refusal lifted and a target fire: the re-arm installs a complete chain, which ends the
+    // episode.
+    st->clear_injections();
+    REQUIRE(rig.write_target(1));
+    REQUIRE(eventually([&] { return h.counters().chain_partial_now == 0; }, kDeafBound));
+    REQUIRE(quiesced(h));
+    const auto c2 = h.counters();
+    CHECK(c2.chain_partial_now == 0);
+    CHECK(c2.chain_nodes_live == ChainRig::kNodes);
+    CHECK(chain_partial_of(c2, registry_chain::ChainCause::complete) >= 1);
+    CHECK(c2.warns_claimed_chain_partial == 1);
+    // Episode two: the refusal returns; the re-arm's partial install claims its warn again.
+    st->inject_code(RegistryChainStage::open, 2, ERROR_ACCESS_DENIED);
+    REQUIRE(rig.write_target(2));
+    REQUIRE(eventually([&] { return h.counters().warns_claimed_chain_partial >= 2; }, kDeafBound));
+    REQUIRE(quiesced(h));
+    const auto c3 = h.counters();
+    CHECK(c3.warns_claimed_chain_partial == 2);
+    CHECK(c3.chain_partial_now == 1);
+    CHECK(chain_partial_of(c3, registry_chain::ChainCause::denied) >= 2);
+    // The claimed warn means no periodic verification repairs the second episode's chain.
+    const auto launched = h.counters().verify_launched;
+    h.apply(ctl(20ms));
+    REQUIRE(eventually([&] { return h.counters().verify_launched >= launched + 3; }, kDeafBound));
+    h.apply(ctl(60s));
+    REQUIRE(quiesced(h));
+    const auto c4 = h.counters();
+    CHECK(c4.warns_claimed_chain_partial == 2);
+    CHECK(c4.chain_partial_now == 1);
+    if (chain_quiet_since_creation(c4)) {
+        CHECK(c4.chain_installed_total == c3.chain_installed_total);
+    } else {
+        chain_exact_counts_skipped("episode end: a shared-node signal arrived");
+    }
+    CHECK(faulted_events(h) == 0);
+    h.engine.stop();
+}
+
+// The documented corner of "once per partial episode" (#9604): a second partial episode inside the
+// per-watch warn hold-off (one hour by default) has its claim REFUSED, which leaves the warn flag
+// clear, so every periodic verification repairs the chain again (the cost the fix removed, bounded
+// by the hold-off). Same flap as the episode-end case, with the default hold-off left in place.
+// Positive control: the first episode's claim is not refused (warns_claimed 1, none held off).
+// Mutation pinned: a refused claim that still set the flag -> periodic verifications stop
+// repairing after the second episode (the install count below does not advance).
+TEST_CASE(
+    "Registry chain (real mechanism): a second partial episode inside the warn hold-off keeps "
+    "repairing at every check (#9604)",
+    "[spark][mechanism][windows][5719][7877][r3chain]") {
+    ChainRig rig("chain_9604_holdoff_flap");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    st->inject_code(RegistryChainStage::open, 2, ERROR_ACCESS_DENIED);
+    RegVerifyHarness h({rig.path}, chain_controls(60s, st)); // the default hold-off
+    REQUIRE(quiesced(h));
+    CHECK(h.counters().chain_partial_now == 1);
+    // Episode one: the claim is the first of its kind on this watch, so it is not held off.
+    h.apply(chain_controls(20ms, st));
+    REQUIRE(eventually([&] { return h.counters().warns_claimed_chain_partial >= 1; }, kDeafBound));
+    h.apply(chain_controls(60s, st));
+    REQUIRE(quiesced(h));
+    const auto c1 = h.counters();
+    CHECK(c1.warns_claimed_chain_partial == 1);
+    CHECK(c1.warns_suppressed_holdoff == 0);
+    // A complete chain ends the episode.
+    st->clear_injections();
+    REQUIRE(rig.write_target(1));
+    REQUIRE(eventually([&] { return h.counters().chain_partial_now == 0; }, kDeafBound));
+    REQUIRE(quiesced(h));
+    // Episode two, seconds after the claim: staged, refused by the hold-off, flag left clear.
+    st->inject_code(RegistryChainStage::open, 2, ERROR_ACCESS_DENIED);
+    REQUIRE(rig.write_target(2));
+    REQUIRE(eventually([&] { return h.counters().warns_suppressed_holdoff >= 1; }, kDeafBound));
+    REQUIRE(quiesced(h));
+    const auto c2 = h.counters();
+    CHECK(c2.warns_claimed_chain_partial == 1); // no second line inside the hold-off
+    CHECK(c2.chain_partial_now == 1);
+    // With the flag clear every periodic verification wants the chain: at least three more repairs
+    // over at least three checks, each staging and having its claim refused.
+    const auto before = h.counters();
+    h.apply(chain_controls(20ms, st));
+    REQUIRE(eventually([&] { return h.counters().verify_launched >= before.verify_launched + 3; },
+                       kDeafBound));
+    h.apply(chain_controls(60s, st));
+    REQUIRE(quiesced(h));
+    const auto c3 = h.counters();
+    CHECK(c3.warns_claimed_chain_partial == 1);
+    CHECK(c3.chain_partial_now == 1);
+    CHECK(c3.chain_installed_total >= before.chain_installed_total + 3);
+    CHECK(c3.warns_suppressed_holdoff >= before.warns_suppressed_holdoff + 3);
+    CHECK(faulted_events(h) == 0);
+    h.engine.stop();
+}
+
 // Row 10, the periodic half: a PERIODIC verification converted into the re-arm by a fire owed
 // nothing, so it must leave the watch's chain debt alone. A real chain signal (a child created
 // under a chain node) makes the debt owed first; a periodic verification is parked at its fresh
