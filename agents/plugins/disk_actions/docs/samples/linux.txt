@@ -1,4 +1,4 @@
-captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-12 · euid 0; whole-disk filesystems only, so partitions and topology list no rows · leg-hash 5b6db5aeda83
+captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-12 · euid 0; whole-disk filesystems only, so partitions and topology list no rows · leg-hash d1679b0ee3e2
 == action=smart
 smart|-|-|unknown|unknown|unsupported|-|-|drive health is not implemented on Linux in this release; no mechanism was bound against real hardware
 [result_status] UNAVAILABLE / PARTIAL / linux:smart
