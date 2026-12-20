@@ -985,3 +985,43 @@ TEST_CASE("linux topology: a group's row name is the smallest name its volumes c
     REQUIRE(rep.data_rows.size() == 3);
     CHECK(rep.data_rows.back() == "topology|lvm_vg|alpha|" + kVgUuid + "|sda1,sda2|-");
 }
+
+TEST_CASE("linux partitions: a device-mapper partition map is a partition of its one slave",
+          "[disk_actions_linux]") {
+    ll::Snapshot s;
+    s.devs.push_back(disk("sda", "8:0", "20971520"));
+    s.devs.push_back(dm("dm-0", "253:0", "20971520", "mpatha", "mpath-3600a0980", {"sda"}));
+    s.devs.push_back(dm("dm-1", "253:1", "2048", "mpatha1", "part1-mpath-3600a0980", {"dm-0"}));
+    s.devs.push_back(dm("dm-2", "253:2", "4096", "mpatha2", "part2-mpath-3600a0980", {"dm-0"}));
+    s.mounts = yuzu::shared::mount_entries("30 1 253:1 / /boot rw - xfs /dev/mapper/mpatha1 rw\n");
+    const auto rep = ll::build_partitions(s);
+    REQUIRE(rep.data_rows.size() == 2);
+    CHECK(rep.data_rows[0] == "partition|dm-0|dm-1|1048576|xfs|/boot|sysfs");
+    CHECK(rep.data_rows[1] == "partition|dm-0|dm-2|2097152|-|-|sysfs");
+    CHECK(rep.level == dp::Level::Ok);
+}
+
+TEST_CASE("linux partitions: a partition map without exactly one slave constrains",
+          "[disk_actions_linux]") {
+    for (const auto& slaves : std::vector<std::vector<std::string>>{{}, {"sda", "sdb"}, {"gone"}}) {
+        CAPTURE(slaves.size());
+        ll::Snapshot s;
+        s.devs.push_back(disk("sda", "8:0", "20971520"));
+        s.devs.push_back(disk("sdb", "8:16", "20971520"));
+        s.devs.push_back(dm("dm-1", "253:1", "2048", "p1", "part1-mpath-x", slaves));
+        const auto rep = ll::build_partitions(s);
+        REQUIRE(rep.data_rows.size() == 1);
+        CHECK(rep.data_rows[0] == "partition|-|dm-1|1048576|-|-|sysfs");
+        CHECK(rep.level == dp::Level::Constrained);
+        CHECK(rep.reason == "linux:partitions:unresolved_member");
+    }
+}
+
+TEST_CASE("linux partitions: only a part<N>- uuid makes a device-mapper device a partition",
+          "[disk_actions_linux]") {
+    ll::Snapshot s;
+    s.devs.push_back(disk("sda", "8:0", "20971520"));
+    for (const char* uuid : {"partx-mpath-x", "part-mpath-x", "part1", "mpath-part1-x", "LVM-part1-"})
+        s.devs.push_back(dm("dm-0", "253:0", "2048", "n", uuid, {"sda"}));
+    CHECK(ll::build_partitions(s).data_rows.empty());
+}

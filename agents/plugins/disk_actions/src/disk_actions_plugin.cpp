@@ -121,8 +121,10 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .action      = */ "partitions",
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1, "/proc/self/mountinfo + /sys/class/block/<name>/{dev,size,partition}",
-         "one row per block device that has a partition number, with its disk, size, the mounted "
-         "filesystem type and mount points; the partition type is the mounted filesystem or '-' "
+         "one row per block device that has a partition number, and per device-mapper partition map "
+         "(uuid part<N>-, listed under its one underlying device; one with none or several "
+         "underlying devices has disk '-' and constrains the answer), with its disk, size, the "
+         "mounted filesystem type and mount points; the partition type is the mounted filesystem or '-' "
          "(no partition table is read); the partitions of a loop device are not listed. A source or attribute that cannot be read answers a "
          "constrained or unsupported status row, never an empty success"},
         /* .macos_leg   = */

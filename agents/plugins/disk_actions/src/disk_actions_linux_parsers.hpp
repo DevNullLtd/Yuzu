@@ -48,9 +48,10 @@
  * read fault.
  *
  * NOT LISTED, by design: network mounts, pseudo filesystems (no block device), loop-backed image
- * mounts (name loop*) and the partitions of a loop device, device-mapper targets other than LVM and
- * multipath, the internal layers of an LVM thin pool, snapshot or cache (their uuid carries a layer
- * suffix; they constrain topology instead), zfs datasets, and a physical volume with no active
+ * mounts (name loop*) and the partitions of a loop device, device-mapper targets other than LVM,
+ * multipath and partition maps (a map is listed by `partitions` only), the internal layers of an
+ * LVM thin pool, snapshot or cache (their uuid carries a layer suffix; they constrain topology
+ * instead), zfs datasets, and a physical volume with no active
  * logical volume (sysfs has no volume-group object). A loop device is never listed, so an attribute
  * of its own that cannot be read does not constrain any action.
  *
@@ -180,6 +181,22 @@ using DevNo = std::pair<std::uint32_t, std::uint32_t>;
 
 [[nodiscard]] inline bool is_partition(const BlockDev& d) noexcept {
     return number(d.partition).has_value();
+}
+
+/// The partition number of a device-mapper partition map (kpartx and multipath name its uuid
+/// `part<N>-<parent uuid>`), nullopt for any other device. Sysfs has no `partition` file for it.
+[[nodiscard]] inline std::optional<std::uint64_t> dm_partition_number(const BlockDev& d) noexcept {
+    if (d.dm_uuid.read != Read::ok)
+        return std::nullopt;
+    std::string_view u = trim(d.dm_uuid.text);
+    constexpr std::string_view kPart = "part";
+    if (!u.starts_with(kPart))
+        return std::nullopt;
+    u.remove_prefix(kPart.size());
+    const auto dash = u.find('-');
+    if (dash == std::string_view::npos || dash == 0)
+        return std::nullopt;
+    return partitions::impl::parse_u64(u.substr(0, dash));
 }
 
 /// True when any attribute the builders rely on is unread, or dev/size/partition does not parse.
@@ -517,7 +534,10 @@ inline void conclude(partitions::Report& rep, const yuzu::shared::ConstraintAccu
     return rep;
 }
 
-/// One `partition|...` row per block device that carries a partition number.
+/// One `partition|...` row per block device that carries a partition number: a sysfs `partition`
+/// attribute, or a device-mapper partition map (uuid `part<N>-`), which lists its one slave as the
+/// disk. A partition map with no slave, several slaves or a slave outside the snapshot has disk
+/// '-' and constrains the answer. Both columns are kernel names (`dm-N` for a map).
 [[nodiscard]] inline partitions::Report build_partitions(const Snapshot& s) {
     partitions::Report rep;
     yuzu::shared::ConstraintAccumulator acc;
@@ -530,9 +550,11 @@ inline void conclude(partitions::Report& rep, const yuzu::shared::ConstraintAccu
         bool unresolved = false;
         for (const BlockDev& d : s.devs) {
             const auto bytes = impl::size_bytes(d);
-            if (impl::is_loop(d) || !impl::is_partition(d) || !bytes || !impl::devno(d))
+            const bool dm_map = impl::dm_partition_number(d).has_value();
+            if (impl::is_loop(d) || !(impl::is_partition(d) || dm_map) || !bytes || !impl::devno(d))
                 continue;
-            std::string disk{impl::trim(d.parent.text)};
+            std::string disk = dm_map ? (d.slaves.size() == 1 ? d.slaves.front() : std::string{})
+                                      : std::string{impl::trim(d.parent.text)};
             if (ix.find(disk) == nullptr) {
                 unresolved = true;
                 disk.clear();
