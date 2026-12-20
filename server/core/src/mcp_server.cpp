@@ -11602,7 +11602,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
 
                     // submit_outbound_request (PR 1.8): the checks that make a refusal free, then the
-                    // ticket's own subject. RBAC FIRST (the sg-b1 order): the checks read the stores
+                    // ticket's own subject. RBAC FIRST, because the checks read the stores
                     // (a key lookup, the queue size, the connection), so a token without
                     // OutboundRequest:Execute learns nothing. Then, before any ticket is minted
                     // or consumed: a federated principal, the arguments, the enqueue service's dry
@@ -11750,7 +11750,7 @@ McpServer::HandlerFn McpServer::build_handler(
                         // instruction, reevaluate_* from the instruction the stored set was
                         // minted from (an echo-query set is the fixed echo.sql). Resolve it here,
                         // on the mint AND the recall, with the same read the handler makes, and
-                        // bind it exactly as above. RBAC FIRST (the sg-b1 order): this reads
+                        // bind it exactly as above. RBAC FIRST, because this reads
                         // stored rows, so a token without Execution:Execute learns nothing.
                         // Read-only and side-effect free: no audit of its own, no heal. Anything
                         // the handler will itself refuse (empty or oversize id, absent or
@@ -12225,7 +12225,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
 
                     // #2146 batch C: the instruction authoring tools that carry a ticket. Three
-                    // checks run HERE, before a ticket is minted or consumed (the sg-b1 order:
+                    // checks run HERE, before a ticket is minted or consumed (in this order:
                     // schema above, then RBAC, then the call's own preconditions), so a call that
                     // is going to be refused creates no approval row and burns no approval.
                     {

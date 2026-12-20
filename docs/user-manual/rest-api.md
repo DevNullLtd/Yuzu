@@ -14773,8 +14773,8 @@ service-scoped token are refused.
 
 Queue one request. **Permission:** `OutboundRequest:Execute`, MFA step-up on a browser session. An
 API token skips MFA and needs no approval: protect it like an administrator credential. A token of
-the supervised tier or lower is refused with `403` `approval_required`; the message names
-`submit_outbound_request` and the caller key. The body (at most 1 MiB, strict JSON, every value a
+the supervised tier is refused with `403` `approval_required`; the message names
+`submit_outbound_request` and the caller key. Operator and readonly tier tokens are refused by the tier policy. The body (at most 1 MiB, strict JSON, every value a
 string; an unknown or repeated key is refused):
 
 | Field | Required | Notes |

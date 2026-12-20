@@ -118,7 +118,7 @@ inline constexpr std::string_view kSubjectHeader = "outbound_submit v1";
 }
 
 /// The subject text for `args` with the payload digest the dry run returned. One value per line;
-/// control bytes in any shown name are folded to '_', a name over kSubjectNameClip bytes is cut
+/// control and non-ASCII bytes in any shown name are folded to '_', a name over kSubjectNameClip bytes is cut
 /// and ends in "..."; no value of a variable and no caller key appears. Deterministic: the same
 /// arguments and digest give the same text, which is what the re-call is matched against.
 /// nullopt when the binding digest cannot be computed (the digest provider failed).
@@ -232,6 +232,6 @@ approver_permission_for(std::string_view definition_id) noexcept {
 inline constexpr std::string_view kApproverRemediation =
     "a second administrator must approve this approval_id (see status_url), with MFA; the approver needs "
     "OutboundRequest:Execute, and the person who made the call cannot approve it. The approval "
-    "approves the submit, not the send. A call without approval_id mints a new approval";
+    "approves the submit, not the send. A call without approval_id returns the pending approval for the same arguments, or mints a new one";
 
 } // namespace yuzu::server::outbound

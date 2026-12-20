@@ -453,7 +453,7 @@ constexpr ToolRecord kToolRecords[] = {
      "first call returns approval_required with an approval_id; a second administrator with MFA "
      "approves it (the caller cannot, and the approver needs OutboundRequest:Execute); then call "
      "again with the SAME arguments plus approval_id. The approval covers the submit, not the "
-     "send, and a call without approval_id mints a new approval. Success means queued, not "
+     "send, and a call without approval_id returns the pending approval for the same arguments, or mints a new one. Success means queued, not "
      "delivered: poll get_outbound_request with the returned request_id. A request waits at most "
      "ttl_seconds counted from the approval's creation (at most 86400; larger is refused; an "
      "approval older than ttl_seconds is refused before it is used). Not "

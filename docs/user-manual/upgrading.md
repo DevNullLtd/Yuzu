@@ -71,7 +71,7 @@ and `get_outbound_request`. See [outbound requests](outbound-requests.md). What 
   role only. The RBAC securable count rises by one. With RBAC enforcement off, the topology floor
   lets only administrators read requests.
 - **The request store migrates to schema version 2** at the first start: a nullable column for the
-  id of the API token that submitted a request, and an index for the list. The migration is
+  id of the API token that submitted a request, a `submit_audit_owed` column, and indexes for the list and the per-submitter queue. The migration is
   additive.
 - **The sender's submitter check changes.** It no longer asks for the Administrator role: a queued
   request is sent only while its submitter still holds `OutboundRequest:Execute` and, for a local

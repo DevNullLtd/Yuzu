@@ -25,7 +25,7 @@ constexpr std::size_t kDigestPrefixChars = 16; ///< as the enqueue service's own
 
 /// The submit success row of a request whose own row is still owed: the insert sets
 /// `submit_audit_owed` and the enqueue service clears it once its own row is stored, so a request
-/// that still has it set lost the row, whatever state the request is in by the time this runs.
+/// that still has it set lost the row, whatever state the request is in by the time this runs, once it is no longer sending.
 /// Built from stored columns only: the keys of the live submit row that the store holds, with the
 /// stored submitter named (the live row's principal is the submitting caller; this row's is the
 /// system principal), then `reconciled=true`. The surface and the approval id are not stored, so

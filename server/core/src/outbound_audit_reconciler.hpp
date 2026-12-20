@@ -7,7 +7,7 @@
 ///
 /// A new request carries a second flag, `submit_audit_owed`, set by its insert and cleared once its
 /// submit success row is stored; one still set was lost (or the process stopped before the clear),
-/// whatever the request's state is. It is independent of `audit_owed`:
+/// whatever the request's state is once it is no longer sending. It is independent of `audit_owed`:
 /// this writes the `outbound.request.submit` success row (`reconciled=true`) for it and clears only
 /// that flag, so a request that is sent, held or settled in the meantime still gets its submit row
 /// and the sender's own flag and attempt guard are untouched.

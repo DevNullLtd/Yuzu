@@ -58,7 +58,7 @@ without MFA and without an approval, as for connections: protect an API token th
 
 **MCP.** `submit_outbound_request` takes the same fields plus a mandatory `caller_key`, and the
 call is held for an approval ticket (supervised tier). The ticket approves the submit, not the
-send; a re-call without the approval id mints a new ticket. The ticket names the connection, pack,
+send; a re-call without the approval id returns the pending ticket for the same arguments, or mints a new one. The ticket names the connection, pack,
 definition, the lifetime, that a caller key was given, and the name and length of each variable,
 never a value. The lifetime of an MCP submit defaults to, and is at most, 24 hours, counted from the creation of the
 ticket; a larger value is refused, not shortened. The approver must hold
@@ -72,8 +72,8 @@ key was taken by a concurrent request, the connection was paused, the audit stor
 the approval up; retry with the same caller key, which answers the stored request if one was made.
 A lost commit (`outcome_unknown`) writes a `failure` audit row although the request may exist; the
 same caller key answers it. Operator-tier
-tokens cannot submit; a supervised or lower tier token that calls the REST submit is refused with
-a `403` that names the MCP tool.
+tokens cannot submit; a supervised tier token that calls the REST submit is refused with
+a `403` that names the MCP tool; operator and readonly tier tokens are refused by the tier policy.
 
 **Reading.** `GET /api/v1/outbound/requests` lists newest first, 100 at most per page, with the
 filters `state` and `connection_id`, a `limit` (default 50) and a cursor made of the creation
@@ -113,7 +113,7 @@ A queue held by stuck rows (requests waiting for an operator) needs an operator,
 submit whose success audit row could not be stored still answers `202` or `200`, with
 `audit_persisted: false`; the request is queued and the missing row is repaired later: the
 reconciler writes an `outbound.request.submit` `success` row for it (`reconciled=true`, with the
-submitter named), whatever state the request has reached by then. This repair is for a new request
+submitter named), whatever state the request has reached by then, once it is no longer sending. This repair is for a new request
 only: the lost row of an `existing: true` re-post is not repaired, and the first submit's own row
 stands for that request.
 
