@@ -105,6 +105,7 @@ changes on upgrade:
 - **New metrics** show the backlog: `yuzu_server_outbound_needs_resolution`,
   `yuzu_server_outbound_needs_resolution_oldest_age_seconds` and the counter
   `yuzu_server_outbound_operator_actions_total`.
+- **Two new OpenAPI operations.** The document gains `postOutboundRequestsByIdCancel` and `postOutboundRequestsByIdResolve`, both typed. No existing `operationId` changed, so a generated client only gains two methods.
 
 ## Behaviour change: new `outbound_request_store` schema
 
