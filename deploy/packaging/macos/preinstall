@@ -110,8 +110,8 @@ carries_acl() {
 # See postinstall: the /usr/local chain is checked, never repaired (sec-2).
 code_directory_chain_trusted() {
     local lane="${1:-bundle}" path owner mode
-    local paths="/usr/local /usr/local/lib /usr/local/lib/yuzu"
-    [[ "$lane" != loose ]] || paths="$paths $LOOSE_BIN $LAUNCH_AGENT_DIR"
+    local paths="/usr/local /usr/local/lib /usr/local/lib/yuzu $LAUNCH_AGENT_DIR"
+    [[ "$lane" != loose ]] || paths="$paths $LOOSE_BIN"
     for path in $paths; do
         [[ -e "$path" || -L "$path" ]] || continue
         [[ -d "$path" && ! -L "$path" ]] || return 1
@@ -164,7 +164,7 @@ reject_untrusted_code_entries() {
 
 # Both checks run and report before either refuses (G8-S1). $1 is the lane.
 require_trusted_code_tree() {
-    local lane="$1" failed=0 directories="/usr/local, /usr/local/lib and /usr/local/lib/yuzu"
+    local lane="$1" failed=0 directories="/usr/local, /usr/local/lib, /usr/local/lib/yuzu and $LAUNCH_AGENT_DIR"
     [[ "$lane" != loose ]] || directories="/usr/local, /usr/local/lib, /usr/local/lib/yuzu, $LAUNCH_AGENT_DIR and /usr/local/bin"
     if ! code_directory_chain_trusted "$lane"; then
         echo "ERROR: $directories must be root-owned and not group/world writable; the active service was left unchanged" >&2

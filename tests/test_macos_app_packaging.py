@@ -1657,6 +1657,48 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
                     self.assertEqual(f"{ul}/bin must be" in result.stderr, chain_refused and lane == "loose")
                     self.assertIn(str(ul / "lib/yuzu/plugins/..evil.dylib"), result.stderr)
 
+    @macos_userland
+    def test_launch_agents_directory_is_in_the_trusted_chain_on_both_lanes(self) -> None:
+        # The helper's LaunchAgent plist is installed into /Library/LaunchAgents whatever the package's lane,
+        # so an untrusted directory there refuses a bundle install as it refuses a loose one.
+        for script in ("preinstall", "postinstall"):
+            for lane in ("bundle", "loose"):
+                for fault in ("group-writable", "symlink"):
+                    with self.subTest(script=script, lane=lane, fault=fault), \
+                            tempfile.TemporaryDirectory(prefix="yuzu_test_launchagents_") as temporary:
+                        root = Path(temporary)
+                        ul = root / "ul"
+                        for level in (ul, ul / "lib", ul / "lib/yuzu", ul / "lib/yuzu/plugins", ul / "bin"):
+                            level.mkdir(parents=True, exist_ok=True)
+                            level.chmod(0o755)
+                        agents = root / "LaunchAgents"
+                        if fault == "group-writable":
+                            agents.mkdir()
+                            agents.chmod(0o775)
+                        else:
+                            (root / "elsewhere").mkdir()
+                            agents.symlink_to(root / "elsewhere")
+                        names = ("acl_grants_write", "code_directory_chain_trusted",
+                                 "reject_untrusted_code_entries", "require_trusted_code_tree")
+                        result = self._installer_harness(root, script, names,
+                                                         f"require_trusted_code_tree {lane}\necho ACCEPTED\n",
+                                                         real_modes=True)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertNotIn("ACCEPTED", result.stdout)
+                        self.assertIn(str(agents), result.stderr)
+                        self.assertIn("must be root-owned and not group/world writable", result.stderr)
+                        # The same tree with a trusted LaunchAgents directory is accepted, so the refusal
+                        # above is the directory's and nothing else's.
+                        if agents.is_symlink():
+                            agents.unlink()
+                            agents.mkdir()
+                        agents.chmod(0o755)
+                        clean = self._installer_harness(root, script, names,
+                                                        f"require_trusted_code_tree {lane}\necho ACCEPTED\n",
+                                                        real_modes=True)
+                        self.assertEqual(clean.returncode, 0, clean.stderr)
+                        self.assertIn("ACCEPTED", clean.stdout)
+
     @unittest.skipUnless(sys.platform == "darwin", "native macOS archive/plist integration")
     def test_two_stage_final_output_cms_policy_is_verified_before_publication(self) -> None:
         # Orchestration fixture, not a cryptographic claim: the verifier double
