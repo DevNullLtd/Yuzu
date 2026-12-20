@@ -29,8 +29,9 @@
  *                                     table with a line that does not parse is unread; topology
  *                                     does not use the mount table and never emits mountinfo_unread.
  *   enumeration_incomplete            the listing was cut short: rows read are kept, CONSTRAINED.
- *   attr_unread                       a device attribute is unread (or dev/size does not parse):
- *                                     CONSTRAINED; a device without a usable dev and size has no row.
+ *   attr_unread                       a device attribute is unread, or its dev or size is absent or
+ *                                     does not parse: CONSTRAINED; a device without a usable dev and
+ *                                     size has no row.
  *   unresolved_member                 a parent or slave name names no device in the snapshot (the
  *                                     layout changed between the listing and the reads), the layer
  *                                     graph holds a cycle, or a path runs past kMaxLayerDepth
@@ -352,7 +353,7 @@ void walk_layers(const BlockDev& d, const Index& ix, Children& children,
         return std::nullopt;
     };
     walk_layers(d, ix, children, out, st);
-    return st.unresolved;
+    return st.unresolved || out.empty(); // a walk that reaches no disk never reads as a clean answer
 }
 
 [[nodiscard]] inline bool is_lvm_layer(const BlockDev& d) noexcept {

@@ -536,13 +536,17 @@ TEST_CASE("linux volumes: a logical volume on an md array on partitions resolves
     CHECK(rep.level == dp::Level::Ok);
 }
 
-TEST_CASE("linux volumes: a slaves cycle ends the walk", "[disk_actions_linux]") {
+TEST_CASE("linux volumes: a slaves cycle with no disk keeps the row and constrains",
+          "[disk_actions_linux]") {
     auto s = plain();
     s.devs.push_back(dm("dm-0", "253:0", "512", "a", "x", {"dm-1"}));
     s.devs.push_back(dm("dm-1", "253:1", "512", "b", "x", {"dm-0"}));
     s.mounts = yuzu::shared::mount_entries("30 1 253:0 / /lv rw - ext4 /dev/mapper/a rw\n");
     const auto rep = ll::build_volumes(s);
-    CHECK(rep.data_rows.size() == 1);
+    REQUIRE(rep.data_rows.size() == 1);
+    CHECK(rep.data_rows[0] == "volume|dm-0|/lv|-|ext4|262144|sysfs");
+    CHECK(rep.level == dp::Level::Constrained);
+    CHECK(rep.reason == "linux:volumes:unresolved_member");
 }
 
 TEST_CASE("linux topology: an md array with an unresolved member keeps the row and constrains",
