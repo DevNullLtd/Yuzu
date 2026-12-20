@@ -22,6 +22,7 @@
 #include <format>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -358,6 +359,9 @@ struct LookupAnswer {
  */
 class LookupQueue {
 public:
+    /// An open queue, or one that was closed before anything held it (`closed`).
+    explicit LookupQueue(bool closed = false) : closed_{closed} {}
+
     /// The ticket's sequence, or nothing when kMaxLookupTickets are waiting or the queue is closed.
     [[nodiscard]] std::optional<std::uint64_t> post(std::vector<int64_t> sizes, std::vector<RehashRow> rows) {
         const std::scoped_lock lock{mu_};
@@ -466,7 +470,33 @@ private:
     std::condition_variable ended_;
     std::deque<Slot> slots_;
     std::uint64_t last_{0};
-    bool closed_{false};
+    bool closed_;
+};
+
+/**
+ * The end of one load's lookup queue. The plugin holds this and nothing else does: dropping or replacing it closes
+ * the queue, so every waiter is woken with `closed` and no later post is admitted. The lookups and the worker hold the
+ * queue itself (`queue()`), which lives as long as they need it.
+ */
+class LookupQueueOwner {
+public:
+    /// A queue that takes tickets until its owner goes.
+    [[nodiscard]] static std::unique_ptr<LookupQueueOwner> open() {
+        return std::unique_ptr<LookupQueueOwner>{new LookupQueueOwner{false}};
+    }
+    /// A queue that takes none: what a plugin that was shut down or released holds.
+    [[nodiscard]] static std::unique_ptr<LookupQueueOwner> ended() {
+        return std::unique_ptr<LookupQueueOwner>{new LookupQueueOwner{true}};
+    }
+    ~LookupQueueOwner() { queue_->close(); }
+    LookupQueueOwner(const LookupQueueOwner&) = delete;
+    LookupQueueOwner& operator=(const LookupQueueOwner&) = delete;
+
+    [[nodiscard]] const std::shared_ptr<LookupQueue>& queue() const noexcept { return queue_; }
+
+private:
+    explicit LookupQueueOwner(bool closed) : queue_{std::make_shared<LookupQueue>(closed)} {}
+    std::shared_ptr<LookupQueue> queue_;
 };
 
 /// One lookup's whole budget, from its first call to its last. The wait for the worker ends one store call

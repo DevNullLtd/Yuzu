@@ -982,6 +982,29 @@ TEST_CASE("imprint lookup queue: at most four tickets wait and the fifth is refu
     CHECK_FALSE(q.post({10}, {}).has_value());
 }
 
+TEST_CASE("imprint lookup queue: dropping its owner wakes a waiter with closed and refuses a later post",
+          "[imprint][find][queue]") {
+    auto owner = LookupQueueOwner::open();
+    const auto queue = owner->queue();
+    const auto id = queue->post({7}, {});
+    REQUIRE(id.has_value());
+    Waiter waiter{*queue, *id, {}};
+    owner.reset();
+    CHECK(waiter.take().end == TicketEnd::closed);
+    CHECK_FALSE(queue->post({8}, {}).has_value());
+}
+
+TEST_CASE("imprint lookup queue: replacing its owner closes the queue it held, and an ended owner holds one that takes none",
+          "[imprint][find][queue]") {
+    auto owner = LookupQueueOwner::open();
+    const auto held = owner->queue();
+    CHECK(held->post({1}, {}).has_value());
+    owner = LookupQueueOwner::ended(); // what a plugin does at shutdown and at release
+    CHECK_FALSE(held->post({2}, {}).has_value());
+    CHECK_FALSE(owner->queue()->post({3}, {}).has_value());
+    CHECK(LookupQueueOwner::open()->queue()->post({4}, {}).has_value());
+}
+
 TEST_CASE("imprint lookup queue: the worker takes tickets in order and a tick releases only what preceded it",
           "[imprint][find][queue]") {
     LookupQueue q;

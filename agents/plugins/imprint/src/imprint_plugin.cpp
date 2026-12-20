@@ -277,7 +277,8 @@ public:
             worker = std::move(worker_);
             db = std::move(db_);
             steps_->latch(); // a hash in flight ends at its next read, before the stop request; no later step starts
-            lookups_->close(); // a lookup waiting for the worker is answered with what the store holds
+            // a lookup waiting for the worker is answered with what the store holds: the old owner closes its queue
+            lookups_ = imprint::LookupQueueOwner::ended();
         }
         if (db)
             db->request_stop(); // the store's statements and lock waits end before the join
@@ -323,8 +324,7 @@ private:
         std::lock_guard lock(mu_);
         steps_->latch();
         steps_ = make_steps(); // the steps of this load are not the latched ones
-        lookups_->close();
-        lookups_ = std::make_shared<imprint::LookupQueue>();
+        lookups_ = imprint::LookupQueueOwner::open(); // the old load's queue closes with its owner
         note_ = std::make_shared<NoteCell>();
         if (db_)
             db_->request_stop();
@@ -339,7 +339,7 @@ private:
         }
         db_ = std::shared_ptr<imprint::ImprintDb>{std::move(*opened)};
         worker_ = std::make_unique<imprint::MaintenanceWorker>(
-            [db = db_, steps = steps_, note = note_, lookups = lookups_, run = std::make_shared<BaselineRun>()](
+            [db = db_, steps = steps_, note = note_, lookups = lookups_->queue(), run = std::make_shared<BaselineRun>()](
                 const imprint::TickEnv& env) {
                 return run_baseline_tick(*db, *run, *steps, note->value, *lookups, env);
             },
@@ -350,7 +350,7 @@ private:
     void release() {
         std::lock_guard lock(mu_);
         steps_->latch();
-        lookups_->close();
+        lookups_ = imprint::LookupQueueOwner::ended();
         if (db_)
             db_->request_stop();
         worker_.reset();
@@ -465,7 +465,7 @@ private:
         {
             std::lock_guard lock(mu_);
             db = db_;
-            lookups = lookups_;
+            lookups = lookups_->queue();
         }
         if (!db)
             return finish_answer(ctx, imprint::find_failed("store_unavailable"), "store_unavailable");
@@ -564,8 +564,8 @@ private:
     std::shared_ptr<imprint::StepFlags> steps_{make_steps()}; // the steps' cancel flags
     /// Why the latest baseline step could not go on, copied here after each tick (diagnostic only: `status` reads it).
     std::shared_ptr<NoteCell> note_{std::make_shared<NoteCell>()};
-    /// The lookups waiting for the worker; one queue to a load, closed when the load ends.
-    std::shared_ptr<imprint::LookupQueue> lookups_{std::make_shared<imprint::LookupQueue>()};
+    /// The lookups waiting for the worker; one queue to a load, closed when the load ends (its owner goes).
+    std::unique_ptr<imprint::LookupQueueOwner> lookups_{imprint::LookupQueueOwner::open()};
     std::unique_ptr<imprint::MaintenanceWorker> worker_;
     std::string open_error_;
 };
