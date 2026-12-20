@@ -742,7 +742,9 @@ yuzu_server_core_lib = static_library(
     'src/outbound_outcome_rules.cpp', # outbound REST engine (PR 1.1c-2): response evaluator and extraction (pure leaf, no caller yet)
     'src/outbound_pack.cpp', # outbound REST engine (PR 1.2): pack format v1 parser and loader (pure; server.cpp calls it at boot)
     'src/outbound_connection.cpp', # outbound REST engine (PR 1.3): connection types and write validation (pure; caller: the connection store)
+    'src/outbound_request.cpp', # outbound REST engine (PR 1.5): request state table, refusals, digests (pure; callers: the request store and the enqueue service)
     'src/outbound_connection_admin.cpp', # outbound REST engine (PR 1.4): connection administration shared by REST and MCP (body, views, destination check, audit detail)
+    'src/outbound_backoff.cpp', # outbound REST engine (PR 1.7): retry delay, capped exponential with full jitter (pure; caller: the sender)
     'src/app_shell.cpp',
     'src/enrolment_render.cpp', # Groups and enrolment page: pure enrolment fragment renderers
     'src/groups_render.cpp', # Groups and enrolment page: pure group tree / detail / members renderers
@@ -992,6 +994,11 @@ yuzu_server_core_lib = static_library(
     'src/webhook_store.cpp',
     'src/outbound_transport.cpp',   # #9380: outbound HTTP transport (no caller yet; the sender lands later)
     'src/offload_target_store.cpp',
+    'src/outbound_request_store.cpp', # outbound REST engine (PR 1.5): request store (Postgres)
+    'src/outbound_sender.cpp', # outbound REST engine (PR 1.6): claim, send intent, settle, recovery, send-time checks; PR 1.7: result table, worker pool
+    'src/outbound_send_pacer.cpp', # outbound REST engine (PR 1.7): in-memory spacing of sends per connection
+    'src/outbound_audit_reconciler.cpp', # outbound REST engine (PR 1.7): writes the outcome audit rows that are still owed
+    'src/outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service (no production caller until PR 1.8)
     'src/outbound_connection_store.cpp', # outbound REST engine (PR 1.3): connection store (Postgres, SecretCodec)
     'src/directory_sync.cpp',
     'src/patch_manager.cpp',

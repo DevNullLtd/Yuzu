@@ -1,0 +1,150 @@
+#pragma once
+
+/// @file outbound_request_store.hpp
+/// The Postgres store of queued outbound requests (PR 1.5): schema `outbound_request_store`,
+/// tables `request` and `attempt`. It follows the server store contract (ADR-0012): the constructor
+/// fails closed (is_open() false) and every read reports a database error as an error, never as
+/// "not found" or an empty list (ADR-0036). Its own decisions are in
+/// docs/adr/0078-outbound-request-store.md.
+///
+/// Every timestamp is authored by Postgres (`now()`); no process clock value is bound into any
+/// statement, and the interface has no parameter that could carry one.
+///
+/// Writes here: enqueue (a new `pending` request, deduplicated by caller key, under a global queue
+/// cap), expire_due (an unsent request past its time becomes `expired`) and, for the sender (PR
+/// 1.6), claim_next, record_send_intent, settle, release_unsent, record_late_result,
+/// reclaim_expired and mark_audit_written. Each of those but record_late_result and
+/// mark_audit_written embeds the leader epoch fence (LeaderElector::epoch_fence_sql) in its write,
+/// so a former leader changes nothing; a zero-row answer there means "fenced out or stale", never
+/// an error. The `attempt` table holds one row per send intent and is written by the sender only.
+///
+/// Logs hold the first line of the database's error text and fault names; never a variable, a
+/// caller key or a body.
+
+#include <cstddef>
+#include <cstdint>
+#include <chrono>
+#include <expected>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "outbound_request.hpp"
+
+namespace yuzu {
+class MetricsRegistry;
+}
+
+namespace yuzu::server::pg {
+class PgPool;
+}
+
+namespace yuzu::server::outbound {
+
+/// Most requests one list_by_state or expire_due call returns.
+inline constexpr std::size_t kMaxRequestPage = 1000;
+
+class OutboundRequestStore {
+public:
+    template <class T> using Result = std::expected<T, RequestError>;
+
+    /// Migrates the schema and probes it. is_open() is false when the pool gives no connection, the
+    /// migration fails or the probe finds a table, column, type, default or index missing.
+    explicit OutboundRequestStore(pg::PgPool& pool);
+
+    OutboundRequestStore(const OutboundRequestStore&) = delete;
+    OutboundRequestStore& operator=(const OutboundRequestStore&) = delete;
+    OutboundRequestStore(OutboundRequestStore&&) = delete;
+    OutboundRequestStore& operator=(OutboundRequestStore&&) = delete;
+    ~OutboundRequestStore() = default;
+
+    [[nodiscard]] bool is_open() const noexcept { return open_; }
+
+    /// Wire the request counter and the queue gauges. Call before any write.
+    void set_metrics(yuzu::MetricsRegistry* metrics);
+
+    /// One transaction: when the caller key was used before, the first request is returned with
+    /// `existing` (same payload digest, even when the queue is full) or KeyConflict (another one);
+    /// otherwise a new `pending` request is inserted unless the queue is over its cap (QueueFull).
+    /// Busy when the enqueue lock or a statement waited past its bound; DbError when a statement
+    /// failed or the answer of the insert or the COMMIT is not known (read the request to see
+    /// whether it was stored).
+    [[nodiscard]] Result<EnqueueOutcome> enqueue(const NewRequest& request);
+
+    /// The request with `id` (a uuid), or NotFound. `with_variables` also reads the canonical
+    /// variable bytes, which can hold Personal-class values.
+    [[nodiscard]] Result<RequestRecord> get(std::string_view id, bool with_variables = false) const;
+    /// Up to `limit` (at most kMaxRequestPage) requests in `state`, oldest first. Never variables.
+    [[nodiscard]] Result<std::vector<RequestRecord>> list_by_state(RequestState state,
+                                                                   std::size_t limit) const;
+    [[nodiscard]] Result<QueueCounts> count_queue() const;
+
+    /// Moves up to `limit` pending or retry_wait requests whose `expires_at` has passed to
+    /// `expired` (reason `expired_unsent`, or the stored reason while `audit_owed` is set) and
+    /// returns their ids. A `sending` request is never touched. The clock is the database's.
+    [[nodiscard]] Result<std::vector<std::string>> expire_due(std::size_t limit);
+
+    // --- the sender's writes (PR 1.6). Every timestamp is the database's; `ttl` and the delays
+    // --- are durations the database adds to its own `now()`.
+
+    /// Claims the oldest due `pending` or `retry_wait` request that has not expired, of a
+    /// connection that has no request `sending`: state `sending`, a new attempt token, `attempt_no`
+    /// plus one, a claim that ends `ttl` from now. Returns it WITH its variables (the sender is
+    /// their only reader), or nullopt when none is due or the fence is lost. At most one request
+    /// per connection is ever `sending`: the claim takes a short transaction under a claim lock
+    /// (Busy when that wait or a statement passes its bound). A `sending` row whose claim has
+    /// expired still counts, because its sender may still be sending: the connection is used
+    /// again only after `reclaim_expired` has resolved it.
+    [[nodiscard]] Result<std::optional<RequestRecord>>
+    claim_next(const LeaderFence& fence, std::chrono::seconds ttl = kClaimTtl);
+    /// Makes the send intent durable: inserts the `attempt` row of this claim. true means the row
+    /// was inserted and the send may follow; false means the token is not current, the claim has
+    /// expired or the fence is lost, so nothing may be sent. This insert is the authoritative
+    /// check.
+    [[nodiscard]] Result<bool> record_send_intent(std::string_view id, std::string_view token,
+                                                  const LeaderFence& fence);
+    /// Ends the claim after a send: the new state, `audit_owed` set, the attempt's result stored,
+    /// and for a delivery the vendor's reference (never empty, at most kMaxExternalRefBytes; a
+    /// reference on any other state is refused), in one transaction. false means stale (the token
+    /// is not current, the request is not `sending`, or the fence is lost): nothing changed, and
+    /// the caller records the result with record_late_result.
+    [[nodiscard]] Result<bool> settle(std::string_view id, std::string_view token,
+                                      const SettleSpec& spec, const LeaderFence& fence);
+    /// Ends a claim that sent nothing (no attempt row): `sending` to retry_wait or dead. A
+    /// give-back to retry_wait keeps the stored reason while `audit_owed` is set; dead writes its
+    /// own. false as for settle.
+    [[nodiscard]] Result<bool> release_unsent(std::string_view id, std::string_view token,
+                                              const ReleaseSpec& spec, const LeaderFence& fence);
+    /// Stores the result of an attempt whose settle was refused as stale. Evidence only: it
+    /// changes no request, is not fenced (it must record a former leader's result) and never
+    /// overwrites a result. false when the attempt row has a result already or does not exist.
+    [[nodiscard]] Result<bool> record_late_result(std::string_view id, std::string_view token,
+                                                  std::string_view result);
+    /// Takes back up to `limit` claims that have expired. With an attempt row for the token the
+    /// request goes to `needs_resolution` (reason claim_lost_after_intent, `audit_owed` set, the
+    /// attempt result left NULL); without one it goes to `retry_wait`, due now (reason
+    /// claim_lost_before_intent). Never to `pending`. As for `release_unsent`, the retry_wait
+    /// reason stored is kept while `audit_owed` is set.
+    [[nodiscard]] Result<ReclaimCounts> reclaim_expired(std::size_t limit,
+                                                        const LeaderFence& fence);
+    /// Clears `audit_owed` of the attempt `attempt_no` once its audit row is stored. false when it
+    /// was not set or is another attempt's. Not fenced: it only lowers a flag.
+    [[nodiscard]] Result<bool> mark_audit_written(std::string_view id, std::int32_t attempt_no);
+    /// Requests whose outcome audit row is still owed (the `audit_owed` flag is set).
+    [[nodiscard]] Result<std::int64_t> count_audit_owed() const;
+    /// Up to `limit` (at most kMaxRequestPage) requests whose outcome audit row is owed, oldest
+    /// first: not `sending`, and last changed at least `min_age` ago by the database's clock.
+    /// Never with variables. A row the checked parser refuses is counted, not returned.
+    [[nodiscard]] Result<AuditOwedPage> list_audit_owed(std::size_t limit,
+                                                        std::chrono::seconds min_age) const;
+
+private:
+    void refresh_gauges() const;
+
+    pg::PgPool& pool_;
+    yuzu::MetricsRegistry* metrics_{nullptr};
+    bool open_{false};
+};
+
+} // namespace yuzu::server::outbound

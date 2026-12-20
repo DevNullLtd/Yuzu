@@ -161,7 +161,7 @@ member, the other fields of a profile and a payload password reach no row (D9, D
 
 | OS | Read | Not attempted, and its coverage reason |
 |---|---|---|
-| Windows | Every system store of every location the system enumerates (`CertEnumSystemStore`), opened read-only and existing-only | A profile whose hive is not loaded is one row, `win:profile:<sid>`: `not_attempted: profile_hive_not_loaded`, for its hive-backed stores and its file-backed `My` store alike. No hive is ever mounted and no file of a profile is read. A profile HKEY_USERS calls loaded that the Users location did not carry (a logon between the two reads) is one row, `partial: store_changed_during_read`, and nothing of it is read. A profile list that cannot be read says why (a cut list, an unreadable list): never a silent skip. |
+| Windows | Every system store of every location the system enumerates (`CertEnumSystemStore`), opened read-only and existing-only | A profile whose hive is not loaded is one row, `win:profile:<sid>`: `not_attempted: profile_hive_not_loaded`, for its hive-backed stores and its file-backed `My` store alike. No hive is ever mounted and no file of a profile is read. A profile HKEY_USERS calls loaded that the Users location did not carry (a logon between the two reads) is one row, `partial: user_stores_absent`, and nothing of it is read. A profile list that cannot be read says why (a cut list, an unreadable list): never a silent skip. |
 | Linux | The trust roots of `docs/crypto-slice2-certificate-design.md` and the p11-kit source directories, depth 2, links never followed, network mounts refused | A root that is a link: `not_attempted: root_is_link`. An absent root: complete, reason `absent`. |
 | macOS | The keychains on the system and common domain search lists, and every `*.keychain`, `*.keychain-db` under `/Library/Keychains`; the console user's login keychain through the existing helper hop; trust settings of the system and admin domains | Other users' login keychains and the user trust domain: `not_attempted: needs_user_session`. |
 
@@ -215,10 +215,9 @@ A variable that was not read is never reported as absent: `absent` is only what 
 absent; a source in which no variable was read or is absent gives no answer, and its coverage row carries the state and
 reason of its first variable; otherwise each variable not read is a gap that makes the source `partial`, and the
 certificates of the variables that were read are still delivered. A hash in a signature list is counted and gives no
-row, so a `dbx` of hashes alone is `complete` with no rows. An answer that reads the `firmware` kind is
-`coverage=partial` on every OS, because the TPM source is unsupported on every OS and the trailer of `discover` counts
-every source that is not complete (D11); `coverage=complete` is reachable only for a request whose `source_kinds` leaves
-`firmware` out.
+row, so a `dbx` of hashes alone is `complete` with no rows. A source this OS does not have is `unsupported` and is not
+a gap (the row contract below), so an answer that reads the `firmware` kind says `coverage=complete` on every OS when no
+other source of the call ended with a gap.
 
 A firmware certificate is an `x509` object whose place is the variable. Its `store_id` and `store_or_path` are
 `efi:<variable>` (`efi:PK`, `efi:KEK`, `efi:db`, `efi:dbx`, `efi:MokListRT` or `efi:MokListXRT`) and its discriminator is
@@ -237,6 +236,43 @@ The first build of this decision also read the `My` store of an unloaded profile
 disk. The owner ruled on 2026-12-04 that this change does not read an unloaded profile's `My` store from
 disk: the content reader's behaviour on user directories is not yet measured (#9317). The leg is deferred to #9440 and
 returns only after that is measured.
+
+**The row contract (all four actions).** `discover`, `scan`, `walk` and `protocols` write one kind of coverage row, one
+kind of gap row and one trailer, from one model (`agents/shared/cert_coverage.hpp`) through one driver
+(`run_slice`).
+
+- **State.** A source ends in one of six states: `complete`, `partial`, `inaccessible`, `unsupported` (a source this OS
+  does not have), `not_attempted` (a source the action chose not to read) and `continuing` (the slice ended inside the
+  source and nothing in it is unread). `partial`, `inaccessible` and `not_attempted` are gaps; `complete`,
+  `unsupported` and `continuing` are not. One function (`is_gap`) decides this from the state alone, with no exception
+  by reason, and every action uses it.
+- **Reasons.** The reason of a source is a token of one closed table; a token that is not in the table is never written.
+  The coverage row `coverage|<source id>|<source kind>|<state>|<reasons>|<unit>=<n>` carries `-` or the distinct reasons
+  the source met in the slice, in the order met, comma-joined, each followed by `*<count>` when it met that reason more
+  than once, at most eight, every reason past them standing for itself as the reserved token `more_reasons`. The unit is
+  `objects` for `discover`, `scan` and `walk` and `rows` for `protocols`. The state of the row is that of the first gap
+  the source met, else of the first other state that is not `complete`, else `complete`. A source id a slice meets twice
+  is one row with the reasons of both.
+- **Gap row.** `gap|<source id>|<reason>|<at>` names one place a source could not read: the path of the unread file,
+  directory or link, at most 1,024 bytes long (a link is named, never its target). A status that names no place has no
+  gap row; a source writes at most 32 in a slice; a row the slice has no room for is left out, and the coverage row's
+  reasons and counts are the authority for what went unnamed. A gap row is never logged.
+- **Trailer.** `<discover or protocols>|<status>|<reason>|seq=<n>|q=<8 hex>|as_of=<RFC 3339 or ->|coverage=<complete or
+  partial>|gaps=<n>|not_attempted=<n>`. `gaps` counts the sources of the whole call that ended `partial` or
+  `inaccessible`, `not_attempted` those left unattempted, each source once however many slices it spans.
+  `coverage=complete` is written only by the slice that finishes the plan with both counts zero, so a slice that leaves
+  a cursor says `partial`, and a paged and an unpaged run of one plan end with the same counts.
+- **Slice status.** A slice is counted `ok` by the governor when no coverage row it wrote is a gap and every read
+  answered, and `gapped` otherwise; a read that did not answer ends the slice at its source (`continuing`, no gap) and is
+  logged as `unanswered|<cause>`.
+- **An object this build recognises and cannot decode.** A `cert` row whose decode column is `unsupported` is
+  delivered with its exact bytes and no decoded field, and is no gap: nothing in its source is unread. The contract is
+  stated for the kinds this build recognises (the `kind` column of D9); a certificate of a kind it does not recognise
+  (WTLS and V2X certificates are two) is no object, has no row and no bytes, and the source that read it reports the gap
+  (`partial` with `unreadable_file` or `format_unsupported`). Three reads give no object and no gap: a name the scan does
+  not take as a candidate (never opened), a PEM block whose label is not a certificate label (counted, never decoded),
+  and a file of a trust directory with no PEM marker whose bytes do not frame as one DER object that opens as a
+  certificate.
 
 ### D6. Windows certificate properties
 
@@ -418,13 +454,15 @@ user attribute with every signature that follows it up to the next user id, subk
 The text of an SSH line (a comment, an option value, a host field, a salt, a hash) never reaches a `bytes`, `field` or
 `prop` row.
 
-A decoder is total. It refuses a trailing byte, a key type or algorithm it does not know (the signature algorithm of an
-SSH certificate and the hash algorithm of an OpenPGP signature included), an OpenPGP key or signature version other than
-4, an OpenPGP MPI whose bit count is not the count its leading octet gives, a partial or indeterminate packet length, and
-any length that runs past its container. A line or
-packet it refuses is never an object: it is counted, and its source is `partial` with `unreadable_file` (malformed) or
-`format_unsupported` (a type, version or algorithm this build does not read). A `webauthn-sk` certificate signature is
-refused (#6263).
+A decoder is total. It refuses a trailing byte, an SSH key type or signature algorithm it does not know, an OpenPGP MPI
+whose bit count is not the count its leading octet gives, a partial or indeterminate packet length, and any length that
+runs past its container. A line or packet it refuses is never an object: it is counted, and its source is `partial`
+with `unreadable_file` (malformed) or `format_unsupported` (an SSH key type this build does not read, a lead of an
+OpenPGP stream that is not a public key, a packet of another kind, an X.509 blob of a keybox). An OpenPGP certificate of
+a key or signature version other than 4, or of a public-key or signature hash algorithm the decoder does not know, is
+not refused: its stream framed whole with no secret packet, so it is a public certificate this build recognises, and
+it is delivered as a `cert` row with decode `unsupported`, its exact bytes and no decoded field, with no gap (D5, the
+row contract). A `webauthn-sk` certificate signature is refused (#6263).
 
 OpenPGP expiry, usage and revocation are what the signatures claim, chosen by fixed rules so that packet order never
 decides by accident: a signature's creation time, key expiration and key flags are read from its hashed area only; its
@@ -482,10 +520,11 @@ refusal is decided on the member name by one scan that runs before any value is 
 never lexed, copied or measured, and a file with one private key and two public ones yields none of the three; its source is
 `partial` with `format_unsupported`. A member name that one object repeats refuses the file as well (`unsupported` with
 `format_unsupported`, no object). An entry of kty `oct` that holds `k` refuses the file (the name is private, above); an `oct`
-entry without it and an entry of an unknown kty yield no key and leave the rest of the file read. An entry that is not an
-object or names no kty, an RSA, EC or OKP entry with a missing or malformed member, and an `x5c` that is not an array or
-holds an entry that is malformed or over its bound are left out, and the file is `partial` with `format_unsupported`: the keys
-and certificates that did read are still objects. The `id` of a key is the SHA-256 of its RFC 7638 thumbprint input (the required
+entry without it and an entry of an unknown kty yield no key and leave the rest of the file read. An entry that yields
+no key (those two, an entry that is not an object or names no kty, an RSA, EC or OKP entry with a missing or malformed
+member) is left out and the file is `partial` with `format_unsupported`; the certificates of its `x5c` are public and are
+read all the same, as is an `x5c` that is not an array or holds an entry that is malformed or over its bound (that entry
+is left out the same way). The keys and certificates that did read are objects. The `id` of a key is the SHA-256 of its RFC 7638 thumbprint input (the required
 members in lexicographic order, no whitespace), so two entries with one thumbprint are two occurrences of one object. The
 `kid`, `use` and `alg` of an entry are properties of the occurrence, copied when printable ASCII text of at most 64 KiB
 (`kMaxPropBytes`); a value over that bound is a `-` property row with its real length, the note `prop_over_bound` and the
@@ -528,7 +567,7 @@ the gate answers. It is on by default; the plugin-config kill switch turns it of
 
 **Locations (D10a).** Linux: `/etc` 4 levels, `/etc/pki/ca-trust/extracted/java` 1, `/opt` 4, `/srv` 4,
 `/usr/local/etc` 3, `/usr/lib/jvm` 4, `/usr/java` 4, and for each local user (uid 0 and from 1000, at most 64,
-read from `/etc/passwd` through the bounded content read: size-capped, whole or not at all, under one deadline; a read that did not answer is `inaccessible` with the cause it gave, any other failure `read_failed`) the NSS, Firefox, snap Firefox and Thunderbird profile
+read from `/etc/passwd` through the bounded content read: size-capped, whole or not at all, under one deadline and the action's stop (a cut read is one that did not answer, `deadline_exceeded`); a read that did not answer is `inaccessible` with the cause it gave, any other failure `read_failed`) the NSS, Firefox, snap Firefox and Thunderbird profile
 directories and the user's `~/.ssh` and `~/.gnupg` (one level each, read by file name only: `authorized_keys`,
 `authorized_keys2`, `known_hosts` and `*.pub` in `~/.ssh`, `pubring.gpg`, `trustedkeys.gpg`, `pubring.kbx` and
 `trustedkeys.kbx` in `~/.gnupg`; every other name, a private key file included, is skipped and not opened by name; names compare in ASCII lower case). A file of
@@ -878,23 +917,23 @@ that is wiped, and no block labelled as a key is decoded), spawns nothing and fo
   block order, so a chain file names its leaf. A certificate file can hold a private key block: it is read into a
   buffer zeroed on every exit (its whole capacity, and each block a growing read gave up) and no block
   labelled as a key is decoded.
-- **Coverage.** The trailer says `coverage=complete` only when every source ended without a gap. An unsupported
-  source, a host with no system crypto-policies, and a binding unresolved by a host fact or a fixed rule are not
-  gaps; a read that was tried and could not find out is (`binding_unresolved`). This differs from `discover`'s
-  trailer on purpose: with permanent unsupported sources, and certbot-style bindings that are links on every such
-  host, a rule that counted them would make `complete` unreachable. The exemption is for BINDINGS only: a link met
+- **Coverage.** The trailer says `coverage=complete` only when every source ended without a gap, by the one rule of
+  D5 (`is_gap`). An unsupported source, a host with no system crypto-policies, and a binding unresolved by a host fact
+  or a fixed rule are not gaps; a read that was tried and could not find out is (`binding_unresolved`). Certbot-style
+  bindings are links on every such host, so a rule that counted them would make `complete` unreachable. The exemption is
+  for BINDINGS only: a link met
   while reading a SOURCE (a link entry in a listing, a link as a configuration file or on its path) ends that source
   with a gap (`inaccessible`, or `partial` for a link entry in a listing) on purpose, so a Debian or Ubuntu host with
   nginx or Apache installed (`sites-enabled`), a Red Hat host (the crypto-policies back-ends), a host with a packaged
   JDK and a stock Mac (`/etc/ssh/crypto.conf`; measured on one macOS 27 host) answer `coverage=partial` on every call
-  until a safe link-target read exists (#9495). One line (`is_gap`) reverses the binding rule. Stock Ubuntu's own
+  until a safe link-target read exists (#9495). Stock Ubuntu's own
   `openssl.cnf` is a further host that stays partial, for a reason that is not a link: it names two include
   directories a stock host lacks (`/var/lib/crypto-config/profiles/current/openssl.conf.d` and
   `/etc/ssl/openssl.conf.d`), and an include of an absent path ends `linux.openssl` `partial` with `named_file_absent`
   (measured on one Ubuntu 26.04 host). An OpenSSL include of a directory is read as a single file, so the drop-in
   files inside a directory that does exist are not read; both stand until #9591 is fixed, which reads an include
   directory as a listing and treats an absent target as not installed.
-- **Paging.** One source at a time under a `cp1` cursor sealed under the key `discover` draws; a resumed source
+- **Paging.** One source at a time under the driver's cursor, sealed under the key `discover` draws; a resumed source
   validates a digest of the rows already delivered, taken before certificates are resolved, and is never complete
   without it. A slice that cannot reach its cursor row in 30 seconds closes the source (`source_work_budget`).
 - **Unsupported sources.** `win.winrm`, `win.ipsec`, `mac.profiles` and `mac.managed_prefs` ship unsupported with
@@ -944,7 +983,9 @@ one filesystem, a mount beneath a network mount and the macOS data volume each a
 volume) with the reason `network_mount`, `fstype_not_allowed`, `private_namespace`, `duplicate_mount`, `behind_network_mount` or
 `firmlinks_only`; a walk from `/` therefore reads `partial` wherever a mount is refused. On Windows a fixed drive is a unit
 `X:/`, a drive that is not fixed a note, and a reparse point the walk skips is `partial` with `reparse_point_not_read`. A volume
-reached by two drive letters is walked twice. A disk unit opens the files `scan`'s candidate rule admits (D10b) and no others, except in a directory named `.ssh` or
+reached by two drive letters is one unit: it is walked from its first letter, each later letter is a note with
+`duplicate_mount`, and a fixed letter that no listed volume names is a note with `volume_unidentified` and is not walked
+(a substituted letter is one such: the system's volume listing does not report it). A disk unit opens the files `scan`'s candidate rule admits (D10b) and no others, except in a directory named `.ssh` or
 `.gnupg`, compared without regard to case, or a directory inside one, the unit's root included when it is or lies in such a
 directory, where it opens only the names D4 admits there, by file name and never by the candidate rule
 or the sniff, and parses a file only when the stamp of the read that delivered its bytes says root or the owner of the file's
@@ -963,7 +1004,7 @@ unit that holds a store and can read it reaches them again as it reaches any fil
 reported by each);
 only the store source's rows carry the `image.*` properties and only its read reports a link in a layer.
 
-**D10a holds for the walk, with one Windows exception: a profile on a volume that has two drive letters is read under the letter its path does not name (Residuals, #9681).** Windows and macOS user profile directories are not read by `certificates` and are named in one note, `not_attempted` with
+**D10a holds for the walk.** Windows and macOS user profile directories are not read by `certificates` and are named in one note, `not_attempted` with
 `user_dir_unmeasured` (#9317, #9311); Linux homes are read. On macOS the rule is a path rule: `/Users/<name>` (not
 `/Users/Shared`), `/private/var/root`, and the same paths below a volume mounted at `/Volumes/<name>`; a macOS home kept anywhere
 else is read. The rule is applied to every entry of a
@@ -971,15 +1012,17 @@ listing (a pruned entry is retyped, never erased, so a page that ends in them st
 unit root and to every refused mount: a volume mounted at or beneath a user directory is neither a unit nor a note. On Windows the
 profile list is read whole before any record is dropped; a list that could not be read in full, is cut, or names a profile
 directory that is, or is reached through, a link or a mount point (its label does not name where it is, so another drive would
-walk it) walks no drive and says so in the note `walk:profiles`.
+walk it) walks no drive and says so in the note `walk:profiles`. A profile directory is excluded under the first letter
+of its volume whichever letter its path names, and a profile on a fixed letter no listed volume names, or a volume
+listing that did not answer, reads the profile list as failed: no drive is walked and `walk:profiles` carries the reason.
 
 **Busy before any plan, for every action.** `discover`, `scan`, `walk` and `protocols` are admitted by one rule
 (`certificates_governor::admit`), ahead of any plan, boundary or read. The action's own slot comes first: agent-core's
 `action_slot.hpp` keeps one slot per action for the process, held for the whole call by a guard whose destructor
 releases it, and the four slots are independent, so a held `scan` does not refuse a `discover`. A call that finds its
-slot held is answered `busy` with the reason `call_in_progress`, is never queued, and reads no load. The device-load
+slot held is answered `busy` with the reason `action_in_progress`, is never queued, and reads no load. The device-load
 check comes second, only for a call the slot admitted: a device it reads busy answers `busy` with the reason
-`device_busy`. The check is baselined, because a processor or disk rate needs two readings: a call that gets past the
+`device_busy`, as it does for a device whose load reading did not finish (an unknown load is not a clear one). The check is baselined, because a processor or disk rate needs two readings: a call that gets past the
 slot waits about one second (the precheck window) before it reads anything. Either answer carries the cursor the call
 was given, builds no plan and reads nothing. The file search's slice governor paces every listing and read of a walk
 at a half duty cycle and ends the slice when the device stays busy; a slice ends after 60 seconds, and `discover`,
@@ -1012,8 +1055,8 @@ whole (up to 256 MiB, a line up to 1 MiB) on Linux, the kernel's cached table (`
 16,384 distinct mount points, a row that does not parse, or one the reader cannot take in full is no plan: it reads `inaccessible` with
 `read_failed` and no disk is walked, the bound the file search and the component inventory hold. On Windows the
 plan makes the same kind of call on the command thread, with no deadline and no pacing: `GetLogicalDrives`, `GetDriveTypeW` once
-per letter (and again inside each root-state open) and one root-state open per profile record; the ProfileList is the bounded agent-core read of `read_profile_list`. The Windows plan prunes a profile directory only under the drive letter its path names and does not de-duplicate volumes, so a profile at `D:\Profiles\x` is excluded under D and read under E when E names the same volume; this is the profile half of the volume walked twice (D10), and #9681 tracks the root fix, which prunes and de-duplicates by directory or volume identity. A read
-the bounded content reader does not answer ends the file sweep of the call with the cause it gave (`inaccessible` with `deadline_exceeded`, `call_in_progress` or `abandoned_call_pending`), never a clean miss, and every later file source of the call answers the same cause without asking the reader again; a container-layer store's metadata read that does not answer is reported differently, the store is `partial` with `read_failed`; a file that cannot be read or parsed is `partial` with `unreadable_file` and the next file is read; a file reached by two stages is
+per letter (and again inside each root-state open) and one root-state open per profile record; the ProfileList is the bounded agent-core read of `read_profile_list`. The volume of each drive letter comes from one bounded agent-core listing of volume names (`read_volume_names`, ADR-3008), which opens no volume. A read
+the bounded content reader does not answer ends the slice at its source (the rows read before it are written, the source's coverage row is `continuing` and names no gap), and the next slice asks the same read again; a second miss makes the source `inaccessible` with the cause it gave (`deadline_exceeded`, `call_in_progress` or `abandoned_call_pending`), never a clean miss, and the cursor moves one source on, while a read that answers leaves the source `complete`; the slice is counted `gapped` and logs `unanswered|<cause>`; a container-layer store's metadata read that does not answer is reported differently, the store is `partial` with `read_failed`; a file that cannot be read or parsed is `partial` with `unreadable_file` and the next file is read; a file reached by two stages is
 reported by each; a slice is not a snapshot (D8). Antivirus cost, with Defender real-time protection on, was measured on two Windows hosts: a local Windows host, 0.07 of one core over a walk
 of 452 seconds (the host excludes the Yuzu and build paths from Defender, so the figure covers only paths outside them); and a Windows 11 ARM64
 virtual machine with the x64 agent under emulation and no exclusions, 0.159 of one core over the first walk after boot (the whole small `C:`

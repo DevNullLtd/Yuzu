@@ -1,8 +1,8 @@
 # Outbound connections
 
 An outbound connection is one HTTPS destination the server may send requests to, with the
-authentication it uses and the request definitions that may be sent through it. **Nothing sends a
-request yet.** This page covers administering connections. There is no dashboard page.
+authentication it uses and the request definitions that may be sent through it. **Nothing can submit a
+request yet, so nothing is sent.** This page covers administering connections. There is no dashboard page.
 
 ## Permissions
 
@@ -138,7 +138,7 @@ call writes its `mcp.<tool>` row.
 - Public HTTPS destinations only; no private-network approval and no proxy.
 - The host check at write time is advisory, as above.
 - No MCP create or replace, and API tokens skip MFA.
-- No test call, and nothing sends a request.
+- No test call, and nothing can submit a request, so nothing is sent.
 - **The plaintext credential stays in memory after a write.** A create or replace body arrives as
   the HTTP library's request buffer, which the server does not wipe, and the JSON parser may have
   copied it while reading. The server copies the user name and secret into wiping buffers and zeroes

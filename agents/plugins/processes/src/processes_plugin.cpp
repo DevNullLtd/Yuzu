@@ -2,27 +2,37 @@
  * processes_plugin.cpp — Process listing plugin for Yuzu
  *
  * Actions:
- *   "list"        — List running processes: PID, name.
+ *   "list"        — List running processes: PID, name. Filters: pid, name.
  *   "list_hashed" — List running processes with the SHA-256 of the on-disk
  *                   executable image + its path: proc|pid|name|sha256|path.
+ *                   Filters: pid, name, path, sha256.
  *   "list_tree"   — List running processes with parent PID + image hash for
  *                   tree reconstruction: proc|pid|ppid|name|sha256|path.
+ *                   Filters: pid, name, path, sha256.
  *   "query"       — Filter process list by case-insensitive name match.
+ *   "detail"      — One row per process with its owner, times, memory, I/O and state, then
+ *                   one summary row. Filters: pid, name, user, min_age.
  *
  * Output is pipe-delimited via write_output():
  *   proc|pid|name                  (list / query)
  *   proc|pid|name|sha256|path      (list_hashed; sha256/path empty if unresolved)
  *   proc|pid|ppid|name|sha256|path (list_tree; ppid 0 = root; sha256/path empty if unresolved)
+ *   process|... and summary|...    (detail; the columns are kDetailColumns)
  */
 
-#include <yuzu/agent/plugin_loader.hpp> // yuzu::agent::sha256_file
+#include <yuzu/agent/account_name_read.hpp>   // yuzu::agent::read_account_names
+#include <yuzu/agent/plugin_loader.hpp>
+#include <yuzu/agent/process_detail_read.hpp> // yuzu::agent::read_process_details
 #include <yuzu/plugin.hpp>
 #include <proc_access.hpp> // WP13 UP14: /proc refusal tally
 
+#include "processes_detail_answer.hpp"
+#include "processes_filters.hpp"
 #include "processes_rows.hpp"
 
-#include <bounded_file_hash.hpp> // yuzu::shared::hash_fd_regular (Linux image hash)
-#include <helper_budget.hpp>      // HelperBudget + the hash_unavailable markers
+#include <bounded_file_hash.hpp> // yuzu::shared::ScopedFile (the image descriptor)
+#include <helper_budget.hpp>      // HelperBudget + the hash_unavailable markers + stable_hash_field
+#include <open_descriptors_hash.hpp> // yuzu::shared::hash_fd_stable (image hash: refuses what it cannot vouch for)
 #include <proc_stat.hpp>           // parse_stat_start_ticks / same_process: detect a recycled pid
 #include <bounded_wait.hpp>      // bounded_call_ex: a stalled filesystem cannot hold the command worker
 #ifndef _WIN32
@@ -33,6 +43,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <array>
 #include <cctype>
 #include <chrono>
@@ -52,6 +63,8 @@
 #endif
 #include <windows.h>
 #include <tlhelp32.h>
+#include <fs_walk_win.hpp>          // content_stamp(HANDLE): the stamp of the open image, before and after the read
+#include <win_no_reparse_open.hpp> // handle-relative OBJ_DONT_REPARSE open of the judged image path
 #include <win_str.hpp> // shared yuzu::win wide<->UTF-8 helpers (#1681)
 #endif
 
@@ -64,6 +77,7 @@
 #endif
 
 #ifdef __APPLE__
+#include <fs_walk_posix.hpp> // PosixFs::open_checked: the one POSIX open of a judged path
 #include <libproc.h> // proc_pidpath
 #include <yuzu/agent/process_enum.hpp> // yuzu::agent::enumerate_processes (sysctl KERN_PROC_ALL)
 #endif
@@ -76,13 +90,6 @@ struct ProcessInfo {
     std::string name;
     std::optional<std::uint64_t> start_ticks; // Linux: /proc/<pid>/stat starttime at enumeration
 };
-
-std::string to_lower(std::string_view sv) {
-    std::string result{sv};
-    std::transform(result.begin(), result.end(), result.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return result;
-}
 
 #ifdef _WIN32
 std::vector<ProcessInfo> enumerate_processes() {
@@ -265,9 +272,12 @@ std::string resolve_exe_path(unsigned long, yuzu::shared::ProcAccessTally&) {
 }
 #endif
 
-// SHA-256 of a process's on-disk image, "" when it cannot be hashed honestly (on Linux an image over
-// the cap reads `hash_unavailable:too_large` instead; Windows and macOS give ""). `cache` maps an
-// image identity to its hash (many PIDs share one executable).
+// SHA-256 of a process's on-disk image, "" when it cannot be hashed honestly (unreadable, not a
+// regular file, or refused by the path guard). An image over the cap reads `hash_unavailable:too_large`
+// on Linux, Windows and macOS, and Linux and macOS also give `changed` and `unverifiable_filesystem`
+// for an image they opened and would not vouch for; Windows gives `changed` for one whose stamp moved
+// during the read. `cache` maps an image identity to its hash (many PIDs
+// share one executable).
 //
 // The path came from QueryFullProcessImageNameW / readlink / proc_pidpath for a process ANY user
 // can start, so it is attacker-influenced:
@@ -277,7 +287,13 @@ std::string resolve_exe_path(unsigned long, yuzu::shared::ProcAccessTally&) {
 //             The cache is keyed by (dev, ino), not by path text.
 //   Windows/macOS - refuse a network / device / non-fixed-drive path (agents/shared/
 //             local_path_policy.hpp) before anything opens it: a UNC image path would make the
-//             LocalSystem agent authenticate to the share's host.
+//             LocalSystem agent authenticate to the share's host. On Windows the judged path is then
+//             opened handle-relative with no reparse point followed (win_no_reparse_open.hpp), its
+//             stamp taken from that handle, hashed with a byte cap and a deadline, and its stamp taken
+//             again: a moved stamp or a short count is `changed`. No trusted-volume rule applies on
+//             this leg. On macOS the judged path is then opened with PosixFs::open_checked (no link
+//             followed at any hop, the opened file's filesystem judged) and hashed by hash_fd_stable,
+//             the Linux leg's rule.
 constexpr std::size_t kMaxImageHashBytes = 512ull * 1024 * 1024; // 512 MiB cap
 using HashCache = std::unordered_map<std::string, std::string>;
 
@@ -325,18 +341,14 @@ ImageHash hash_linux_image(unsigned long pid, std::chrono::steady_clock::time_po
         out.hash = std::move(*hit);
         return out;
     }
-    auto r = yuzu::shared::hash_fd_regular(fd.fd(), kMaxImageHashBytes, deadline);
-    if (r.status == yuzu::shared::HashStatus::ok) {
-        out.hash = std::move(r.hex);
+    // The hash of the opened image: refused before its first read when the filesystem's stamp does not move
+    // with every write or the image is over the cap (never truncated), and given only when the stamp after
+    // the read is the stamp before it. Each refusal has its marker (stable_hash_field), never an empty hash
+    // (which means unreadable or not a regular file); only a digest is cached.
+    const auto r = yuzu::shared::hash_fd_stable(fd.fd(), kMaxImageHashBytes, deadline);
+    out.hash = yuzu::shared::stable_hash_field(r);
+    if (r.outcome == yuzu::shared::DescriptorHashOutcome::ok)
         cache->put(out.key, out.hash);
-    } else if (r.status == yuzu::shared::HashStatus::timeout) {
-        // The cooperative per-image deadline: the same marker a helper that did not finish reads,
-        // never an empty hash (which means unreadable or not a regular file).
-        out.hash = yuzu::shared::kHashUnavailableTimeout;
-    } else if (r.status == yuzu::shared::HashStatus::oversize) {
-        // Over the 512 MiB cap: refused, never truncated, and said so (not an empty hash). Not cached.
-        out.hash = yuzu::shared::kHashUnavailableTooLarge;
-    }
     return out;
 }
 
@@ -378,6 +390,54 @@ using ImageGuard = yuzu::shared::local_path::LocalPathGuard;
 using ActionCache = HashCache; // Windows/macOS: path text within one action (judged local paths)
 ActionCache make_action_cache() { return {}; }
 
+// The hash of an image whose path text is to be judged: "" when the guard refuses the path, the file
+// will not open, is not a disk file or fails to read. The caller runs it on a bounded helper, which
+// owns the handle.
+std::string hash_judged_image(const std::string& path, const ImageGuard& guard,
+                              std::chrono::steady_clock::time_point deadline) {
+    if (yuzu::shared::local_path::refused(guard.refusal(path)))
+        return {};
+#ifdef _WIN32
+    const auto opened = yuzu::win::open_file_no_reparse(yuzu::win::to_wide(path));
+    if (opened.status != yuzu::win::NoReparseOpen::ok)
+        return {};
+    const HANDLE file = opened.file.get(); // owned by `opened`; closed on every exit path
+    if (::GetFileType(file) != FILE_TYPE_DISK)
+        return {};
+    const auto before = yuzu::shared::fs_walk::content_stamp(file);
+    if (!before)
+        return {};
+    if (before->size > kMaxImageHashBytes)
+        return yuzu::shared::kHashUnavailableTooLarge;
+    std::uint64_t bytes = 0;
+    const auto hashed = yuzu::shared::hash_stream_bounded(
+        [&](unsigned char* buf, std::size_t len) -> long long {
+            DWORD got = 0;
+            if (!::ReadFile(file, buf, static_cast<DWORD>(len), &got, nullptr))
+                return -1;
+            bytes += got;
+            return static_cast<long long>(got);
+        },
+        kMaxImageHashBytes, deadline);
+    switch (hashed.status) {
+    case yuzu::shared::HashStatus::ok: break;
+    case yuzu::shared::HashStatus::oversize: return yuzu::shared::kHashUnavailableTooLarge; // grew past the cap
+    case yuzu::shared::HashStatus::timeout: return yuzu::shared::kHashUnavailableTimeout;
+    default: return {};
+    }
+    const auto after = yuzu::shared::fs_walk::content_stamp(file);
+    if (!after || !yuzu::shared::read_was_stable(*after == *before, bytes, before->size))
+        return yuzu::shared::kHashUnavailableChanged;
+    return hashed.hex;
+#else
+    const auto opened = yuzu::shared::fs_walk::PosixFs{}.open_checked(path);
+    if (!opened)
+        return {};
+    return yuzu::shared::stable_hash_field(
+        yuzu::shared::hash_fd_stable(opened->file.fd(), kMaxImageHashBytes, deadline));
+#endif
+}
+
 // Windows and macOS: the image path text is judged (UNC/device/non-fixed drive, or on/symlinked into
 // a listed network mount) before anything opens it, and judge + hash run on a bounded helper.
 std::string hash_process_image(unsigned long, const std::string& path, ActionCache& cache,
@@ -395,12 +455,10 @@ std::string hash_process_image(unsigned long, const std::string& path, ActionCac
     } else {
         const auto allowed =
             std::min<std::chrono::steady_clock::duration>(kPerImageBudget, action_deadline - now);
+        const auto deadline = now + allowed;
         auto result = yuzu::shared::bounded_call_ex(
-            std::chrono::duration_cast<std::chrono::milliseconds>(allowed), [path, guard]() -> std::string {
-                if (yuzu::shared::local_path::refused(guard.refusal(path)))
-                    return {};
-                return yuzu::agent::sha256_file(path, kMaxImageHashBytes);
-            });
+            std::chrono::duration_cast<std::chrono::milliseconds>(allowed),
+            [path, guard, deadline]() -> std::string { return hash_judged_image(path, guard, deadline); });
         budget.note(result.status);
         hash = yuzu::shared::hash_field_for(result.status, result.value ? std::move(*result.value) : std::string{});
     }
@@ -415,17 +473,56 @@ void report_exe_gaps(yuzu::CommandContext& ctx, const yuzu::shared::ProcAccessTa
                               "processes:exe_unreadable");
 }
 
-// ABI4 capability declarations (#2204). All four actions call the same
-// enumerate_processes() (and, for the hashed/tree variants, resolve_exe_path
-// + sha256_file) — Linux (/proc), Windows (CreateToolhelp32Snapshot +
-// QueryFullProcessImageNameW), and macOS (yuzu::agent::enumerate_processes,
-// sysctl KERN_PROC_ALL) are all native in-process enumerations. Rung 1
-// everywhere.
+// Called after report_exe_gaps: the one status carries both causes when both apply.
+void report_unevaluated(yuzu::CommandContext& ctx, const yuzu::shared::ProcAccessTally& tally,
+                        std::size_t unevaluated) {
+    if (unevaluated == 0)
+        return;
+    ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                          yuzu::processes::listing_provenance(tally.constrained(), unevaluated));
+}
+
+// The filters in the parameters, or nothing after the one row that refuses them was written.
+std::optional<yuzu::processes::Filters> filters_or_refuse(yuzu::CommandContext& ctx,
+                                                          const yuzu::Params& params,
+                                                          std::span<const std::string_view> taken) {
+    auto filters = yuzu::processes::parse_filters(
+        [&params](std::string_view key) { return params.get(key); }, taken);
+    if (!filters) {
+        ctx.write_output(filters.error());
+        return std::nullopt;
+    }
+    return *std::move(filters);
+}
+
+// What the filters see of a process as enumerate_processes() listed it.
+yuzu::processes::Subject listed_subject(const ProcessInfo& p) {
+    yuzu::processes::Subject subject;
+    subject.pid = static_cast<std::uint32_t>(p.pid);
+    subject.name = p.name;
+    subject.name_may_be_cut =
+        yuzu::processes::may_be_cut(p.name, yuzu::processes::kHostListingNames);
+    return subject;
+}
+
+// ABI4 capability declarations (#2204). `list`, `list_hashed`, `list_tree` and
+// `query` call the same enumerate_processes() (and, for the hashed/tree variants,
+// resolve_exe_path + hash_process_image): Linux (/proc), Windows (CreateToolhelp32Snapshot
+// + QueryFullProcessImageNameW) and macOS (yuzu::agent::enumerate_processes, sysctl
+// KERN_PROC_ALL). `detail` reads through agent core's bounded
+// read_process_details and read_account_names. All are native in-process reads.
+// Rung 1 everywhere.
 const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "list",
-        /* .linux_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "/proc enumeration", nullptr},
-        /* .macos_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "sysctl(KERN_PROC_ALL)", nullptr},
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "/proc enumeration",
+         "CONSTRAINED/PARTIAL when a name filter cannot be checked against a process: "
+         "processes:filter_unevaluated"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "sysctl(KERN_PROC_ALL)",
+         "CONSTRAINED/PARTIAL when a name filter cannot be checked against a process: "
+         "processes:filter_unevaluated"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1, "CreateToolhelp32Snapshot", nullptr},
     },
@@ -434,31 +531,65 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1, "/proc enumeration + readlink(/proc/<pid>/exe) + SHA-256",
          "CONSTRAINED/PARTIAL when another user's /proc/<pid>/exe is unreadable (no "
-         "CAP_SYS_PTRACE): processes:exe_unreadable"},
+         "CAP_SYS_PTRACE): processes:exe_unreadable; when a filter cannot be checked against a "
+         "process: processes:filter_unevaluated"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 1, "sysctl(KERN_PROC_ALL) + proc_pidpath + SHA-256", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "sysctl(KERN_PROC_ALL) + proc_pidpath + SHA-256",
+         "CONSTRAINED/PARTIAL when a filter cannot be checked against a process: "
+         "processes:filter_unevaluated"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1,
-         "CreateToolhelp32Snapshot + QueryFullProcessImageNameW + SHA-256", nullptr},
+         "CreateToolhelp32Snapshot + QueryFullProcessImageNameW + SHA-256",
+         "CONSTRAINED/PARTIAL when a filter cannot be checked against a process: "
+         "processes:filter_unevaluated"},
     },
     {
         /* .action      = */ "list_tree",
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1, "/proc enumeration + readlink(/proc/<pid>/exe) + SHA-256",
          "CONSTRAINED/PARTIAL when another user's /proc/<pid>/exe is unreadable (no "
-         "CAP_SYS_PTRACE): processes:exe_unreadable"},
+         "CAP_SYS_PTRACE): processes:exe_unreadable; when a filter cannot be checked against a "
+         "process: processes:filter_unevaluated"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 1, "sysctl(KERN_PROC_ALL) + proc_pidpath + SHA-256", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "sysctl(KERN_PROC_ALL) + proc_pidpath + SHA-256",
+         "CONSTRAINED/PARTIAL when a filter cannot be checked against a process: "
+         "processes:filter_unevaluated"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1,
-         "CreateToolhelp32Snapshot + QueryFullProcessImageNameW + SHA-256", nullptr},
+         "CreateToolhelp32Snapshot + QueryFullProcessImageNameW + SHA-256",
+         "CONSTRAINED/PARTIAL when a filter cannot be checked against a process: "
+         "processes:filter_unevaluated"},
     },
     {
         /* .action      = */ "query",
-        /* .linux_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "/proc enumeration", nullptr},
-        /* .macos_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "sysctl(KERN_PROC_ALL)", nullptr},
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "/proc enumeration",
+         "when the name filter cannot be checked against a process: CONSTRAINED/PARTIAL beside a "
+         "match, error|filter_unevaluated|name with none: processes:filter_unevaluated"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "sysctl(KERN_PROC_ALL)",
+         "when the name filter cannot be checked against a process: CONSTRAINED/PARTIAL beside a "
+         "match, error|filter_unevaluated|name with none: processes:filter_unevaluated"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1, "CreateToolhelp32Snapshot", nullptr},
+    },
+    {
+        /* .action      = */ "detail",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "/proc/<pid>/stat, status, io and fd + getpwuid_r",
+         "arch, integrity_rid and elevated are unsupported; io and handles of another user's "
+         "process need CAP_SYS_PTRACE; CONSTRAINED/PARTIAL when a field is refused: "
+         "processes:detail:permission_denied"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "libproc + getsid + getpwuid_r",
+         "integrity_rid and elevated are unsupported; a non-root agent is refused fields of other "
+         "users' processes: processes:detail:permission_denied; cpu_time_100ns is unsupported in a "
+         "translated agent"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "NtQuerySystemInformation + limited process and token queries + LookupAccountSidW",
+         "owner_id is the token user's SID; real_uid and controlling_tty are unsupported; "
+         "CONSTRAINED/PARTIAL when a process refuses a query: processes:detail:permission_denied"},
     },
 };
 
@@ -473,7 +604,8 @@ public:
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"list", "list_hashed", "list_tree", "query", nullptr};
+        static const char* acts[] = {"list", "list_hashed", "list_tree", "query", "detail",
+                                     nullptr};
         return acts;
     }
 
@@ -491,16 +623,19 @@ public:
 
     int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {
         if (action == "list") {
-            return do_list(ctx);
+            return do_list(ctx, params);
         }
         if (action == "list_hashed") {
-            return do_list_hashed(ctx);
+            return do_list_hashed(ctx, params);
         }
         if (action == "list_tree") {
-            return do_list_tree(ctx);
+            return do_list_tree(ctx, params);
         }
         if (action == "query") {
             return do_query(ctx, params);
+        }
+        if (action == "detail") {
+            return do_detail(ctx, params);
         }
 
         ctx.write_output(std::format("unknown action: {}", action));
@@ -508,11 +643,20 @@ public:
     }
 
 private:
-    int do_list(yuzu::CommandContext& ctx) {
+    int do_list(yuzu::CommandContext& ctx, yuzu::Params params) {
+        const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kListFilters);
+        if (!filters)
+            return 1;
         auto procs = enumerate_processes();
+        std::size_t unevaluated = 0;
         for (const auto& p : procs) {
-            ctx.write_output(yuzu::processes::format_query_row(p.pid, p.name));
+            const auto verdict = yuzu::processes::matches(*filters, listed_subject(p));
+            if (verdict == yuzu::processes::FilterVerdict::unevaluated)
+                ++unevaluated;
+            else if (verdict == yuzu::processes::FilterVerdict::yes)
+                ctx.write_output(yuzu::processes::format_query_row(p.pid, p.name));
         }
+        report_unevaluated(ctx, {}, unevaluated); // `list` reads no image path
         return 0;
     }
 
@@ -521,7 +665,7 @@ private:
     // on-disk image + its resolved path on each node (so the tree is the single
     // process view — no separate flat hashed list). ppid is 0 for a root / unresolved
     // parent; sha256/path are empty when the path can't be resolved or the image is
-    // gone (too large reads `hash_unavailable:too_large` on Linux, empty on Windows and macOS).
+    // gone (too large reads `hash_unavailable:too_large` on Linux, Windows and macOS).
     // Hashing mirrors do_list_hashed (per-action cache, bounded read).
     // The name, the path and the hash of one row are three separate reads of a pid that can be
     // recycled in between. A row is kept only when the process start time read before the name and
@@ -546,20 +690,33 @@ private:
 #endif
     }
 
-    int do_list_tree(yuzu::CommandContext& ctx) {
+    int do_list_tree(yuzu::CommandContext& ctx, yuzu::Params params) {
+        const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kHashedFilters);
+        if (!filters)
+            return 1;
         auto procs = enumerate_processes();
         auto hash_cache = make_action_cache(); // one action only
         const ImageGuard guard;
         yuzu::shared::ProcAccessTally tally; // WP13 UP14
         const auto action_deadline = std::chrono::steady_clock::now() + kActionBudget;
         yuzu::shared::HelperBudget budget{kMaxStuckHelpers};
+        std::size_t unevaluated = 0;
         for (const auto& p : procs) {
-            std::string path = resolve_exe_path(p.pid, tally);
-            std::string hash = hash_process_image(p.pid, path, hash_cache, guard, action_deadline, budget);
-            settle_row(p, path, hash);
-            ctx.write_output(yuzu::processes::format_tree_row(p.pid, p.ppid, p.name, hash, path));
+            const auto row = yuzu::processes::judge_hashed_row(
+                *filters, listed_subject(p), [&] { return resolve_exe_path(p.pid, tally); },
+                [&](const std::string& path) {
+                    return hash_process_image(p.pid, path, hash_cache, guard, action_deadline,
+                                              budget);
+                },
+                [&p](std::string& path, std::string& hash) { settle_row(p, path, hash); });
+            if (row.verdict == yuzu::processes::FilterVerdict::unevaluated)
+                ++unevaluated;
+            else if (row.verdict == yuzu::processes::FilterVerdict::yes)
+                ctx.write_output(
+                    yuzu::processes::format_tree_row(p.pid, p.ppid, p.name, row.hash, row.path));
         }
         report_exe_gaps(ctx, tally);
+        report_unevaluated(ctx, tally, unevaluated);
         return 0;
     }
 
@@ -568,46 +725,90 @@ private:
     // bounded (kMaxImageHashBytes) so an oversized image can't turn a live query into a
     // multi-GB read. sha256/path are empty when the path can't be resolved (kernel
     // threads, access-denied) or the file is gone; an image over the cap reads
-    // `hash_unavailable:too_large` on Linux and is empty on Windows and macOS.
-    int do_list_hashed(yuzu::CommandContext& ctx) {
+    // `hash_unavailable:too_large` on Linux, Windows and macOS.
+    int do_list_hashed(yuzu::CommandContext& ctx, yuzu::Params params) {
+        const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kHashedFilters);
+        if (!filters)
+            return 1;
         auto procs = enumerate_processes();
         auto hash_cache = make_action_cache(); // one action only
         const ImageGuard guard;
         yuzu::shared::ProcAccessTally tally; // WP13 UP14
         const auto action_deadline = std::chrono::steady_clock::now() + kActionBudget;
         yuzu::shared::HelperBudget budget{kMaxStuckHelpers};
+        std::size_t unevaluated = 0;
         for (const auto& p : procs) {
-            std::string path = resolve_exe_path(p.pid, tally);
-            std::string hash = hash_process_image(p.pid, path, hash_cache, guard, action_deadline, budget);
-            settle_row(p, path, hash);
-            ctx.write_output(yuzu::processes::format_hashed_row(p.pid, p.name, hash, path));
+            const auto row = yuzu::processes::judge_hashed_row(
+                *filters, listed_subject(p), [&] { return resolve_exe_path(p.pid, tally); },
+                [&](const std::string& path) {
+                    return hash_process_image(p.pid, path, hash_cache, guard, action_deadline,
+                                              budget);
+                },
+                [&p](std::string& path, std::string& hash) { settle_row(p, path, hash); });
+            if (row.verdict == yuzu::processes::FilterVerdict::unevaluated)
+                ++unevaluated;
+            else if (row.verdict == yuzu::processes::FilterVerdict::yes)
+                ctx.write_output(
+                    yuzu::processes::format_hashed_row(p.pid, p.name, row.hash, row.path));
         }
         report_exe_gaps(ctx, tally);
+        report_unevaluated(ctx, tally, unevaluated);
+        return 0;
+    }
+
+    // Two bounded agent-core reads, the listing and then the names behind its owner ids. What is
+    // written and what the answer says about itself is processes_detail_answer.hpp.
+    int do_detail(yuzu::CommandContext& ctx, yuzu::Params params) {
+        const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kDetailFilters);
+        if (!filters)
+            return 1;
+        const auto read = yuzu::agent::read_process_details(yuzu::agent::kProcessDetailDeadline);
+        const std::int64_t now_unix_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count();
+        const auto ids = yuzu::processes::owner_ids_to_look_up(read.list, *filters, now_unix_ms);
+        yuzu::agent::AccountNameRead names;
+        if (!ids.empty())
+            names = yuzu::agent::read_account_names(ids, yuzu::agent::kAccountNameDeadline);
+        const auto answer = yuzu::processes::build_detail_answer(
+            read.status, read.list, ids, names.status, names.list, *filters, now_unix_ms,
+            yuzu::processes::kDetailMaxBytes);
+        for (const std::string& row : answer.rows)
+            ctx.write_output(row);
+        if (!answer.provenance.empty())
+            ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                  answer.provenance);
         return 0;
     }
 
     int do_query(yuzu::CommandContext& ctx, yuzu::Params params) {
-        auto name_filter = params.get("name");
-        if (name_filter.empty()) {
+        const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kQueryFilters);
+        if (!filters)
+            return 1;
+        if (!filters->name) {
             ctx.write_output("error|missing required parameter: name");
             return 1;
         }
 
-        auto filter_lower = to_lower(name_filter);
         auto procs = enumerate_processes();
-        std::vector<const ProcessInfo*> matches;
-
+        std::vector<const ProcessInfo*> matched;
+        std::size_t unevaluated = 0;
         for (const auto& p : procs) {
-            auto name_lower = to_lower(p.name);
-            if (name_lower.find(filter_lower) != std::string::npos) {
-                matches.push_back(&p);
-            }
+            const auto verdict = yuzu::processes::matches(*filters, listed_subject(p));
+            if (verdict == yuzu::processes::FilterVerdict::unevaluated)
+                ++unevaluated;
+            else if (verdict == yuzu::processes::FilterVerdict::yes)
+                matched.push_back(&p);
         }
 
-        ctx.write_output(std::format("found|{}", matches.empty() ? "false" : "true"));
-        for (const auto* p : matches) {
+        const auto answer = yuzu::processes::query_answer(matched.size(), unevaluated);
+        ctx.write_output(answer.row);
+        if (answer.rc != 0)
+            return answer.rc;
+        for (const auto* p : matched)
             ctx.write_output(yuzu::processes::format_query_row(p->pid, p->name));
-        }
+        report_unevaluated(ctx, {}, unevaluated); // `query` reads no image path
         return 0;
     }
 };

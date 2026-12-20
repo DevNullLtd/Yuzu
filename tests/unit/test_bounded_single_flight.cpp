@@ -1,7 +1,7 @@
 /**
  * test_bounded_single_flight.cpp -- yuzu::agent::SingleFlightSlot, detail::bounded_single_flight,
  * the BoundedStatus mapping (bounded_status.hpp) and the Net* page loop
- * yuzu::agent::win::detail::drain_net_pages and contained_setup (win_bounded_run.hpp).
+ * bounded_run::drain_net_pages and contained_setup (bounded_run.hpp).
  *
  * The driver is instantiated in THIS image with test-owned static slots (a slot must outlive any
  * abandoned worker). Ordering comes from promises and the slot's waiter count, every gate is
@@ -21,7 +21,7 @@
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
 #include "thread_pool.hpp"
-#include "win_bounded_run.hpp" // agents/core/src
+#include "bounded_run.hpp" // agents/core/src
 
 #include <spdlog/sinks/base_sink.h>
 #include <spdlog/spdlog.h>
@@ -52,12 +52,12 @@ using yuzu::agent::BoundedStatus;
 using yuzu::agent::SingleFlightSlot;
 using yuzu::agent::SlotWait;
 using yuzu::agent::detail::bounded_single_flight;
-using yuzu::agent::win::detail::contained_setup;
-using yuzu::agent::win::detail::drain_net_pages;
-using yuzu::agent::win::detail::Drained;
-using yuzu::agent::win::detail::kMaxNetPages;
-using yuzu::agent::win::detail::NetPage;
-using yuzu::agent::win::detail::run_bounded_read;
+using yuzu::agent::bounded_run::contained_setup;
+using yuzu::agent::bounded_run::drain_net_pages;
+using yuzu::agent::bounded_run::Drained;
+using yuzu::agent::bounded_run::kMaxNetPages;
+using yuzu::agent::bounded_run::NetPage;
+using yuzu::agent::bounded_run::run_bounded_read;
 
 namespace {
 
@@ -246,6 +246,61 @@ TEST_CASE("a spent budget releases the slot, starts nothing and answers TimedOut
         slot.release();
     }
     CHECK(calls->load() == 0);
+}
+
+TEST_CASE("a negative deadline reads as spent and a huge one is clamped before it becomes a time point",
+          "[bounded_os_call][agent]") {
+    static SingleFlightSlot slot;
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    for (const auto wait : {SlotWait::none, SlotWait::within_deadline}) {
+        const auto spent = bounded_single_flight(slot, -5s, wait, [calls] { return ++*calls; });
+        CHECK(spent.status == BoundedStatus::TimedOut);
+        CHECK_FALSE(spent.value.has_value());
+        CHECK(slot.try_acquire().result == SingleFlightSlot::Acquire::acquired);
+        slot.release();
+    }
+    CHECK(calls->load() == 0);
+
+    // milliseconds::max() added to now() would overflow the clock's rep; clamped, the call runs.
+    for (const auto wait : {SlotWait::none, SlotWait::within_deadline}) {
+        const auto r =
+            bounded_single_flight(slot, std::chrono::milliseconds::max(), wait, [] { return 7; });
+        CHECK(r.status == BoundedStatus::Completed);
+        REQUIRE(r.value.has_value());
+        CHECK(*r.value == 7);
+    }
+}
+
+TEST_CASE("a call that throws answers TimedOut with threw set; a call that stalls answers it clear",
+          "[bounded_os_call][agent]") {
+    static SingleFlightSlot slot;
+    BoundedFlight<int> thrown;
+    // An hour of deadline inside a ten-second bound: the answer comes from the exception.
+    yuzu::test::must_return_within(10s, "bounded call that throws", [&] {
+        thrown = bounded_single_flight(slot, 1h, SlotWait::within_deadline,
+                                       []() -> int { throw std::runtime_error("read"); });
+    });
+    CHECK(thrown.status == BoundedStatus::TimedOut);
+    CHECK(thrown.threw);
+    CHECK_FALSE(thrown.value.has_value());
+    // The worker released the slot while it unwound, before the caller was told.
+    CHECK(slot.try_acquire().result == SingleFlightSlot::Acquire::acquired);
+    slot.release();
+
+    Gate gate;
+    yuzu::test::ScopeExit opener{[&gate] { gate.open(); }};
+    BoundedFlight<int> stalled;
+    yuzu::test::must_return_within(10s, "bounded call that stalls", [&] {
+        stalled = bounded_single_flight(slot, 50ms, SlotWait::within_deadline,
+                                        [opened = gate.opened] {
+                                            opened.wait();
+                                            return 1;
+                                        });
+    });
+    CHECK(stalled.status == BoundedStatus::TimedOut);
+    CHECK_FALSE(stalled.threw);
+    gate.open();
+    CHECK(recovers(slot));
 }
 
 TEST_CASE("a never-returning call times out, then the slot answers Abandoned until it returns",

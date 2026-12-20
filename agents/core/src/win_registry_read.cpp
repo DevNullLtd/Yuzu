@@ -3,7 +3,7 @@
 
 #include <yuzu/agent/win_registry_read.hpp>
 
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 #include "win_registry_walk.hpp"
 
 #ifdef _WIN32
@@ -26,7 +26,7 @@ namespace yuzu::agent::win {
 namespace {
 
 // Process-wide: one read in flight.
-SingleFlightSlot& g_registry_slot = detail::new_slot();
+SingleFlightSlot& g_registry_slot = bounded_run::new_slot();
 
 #ifdef _WIN32
 
@@ -97,13 +97,13 @@ RegRead read_raw(const RegRequest&) {
 
 RegRead read_hklm_values(const RegRequest& request, std::chrono::milliseconds deadline) {
     // The worker owns a copy of the request: it can outlive this call.
-    return detail::run_bounded_read<RegRead>(g_registry_slot, deadline, "registry_read",
+    return bounded_run::run_bounded_read<RegRead>(g_registry_slot, deadline, "registry_read",
                                              [owned = request] { return read_raw(owned); });
 }
 
 RegRead read_hklm_values_for_test(std::chrono::milliseconds deadline,
                                   const std::function<RegRead()>& reader) {
-    return detail::run_bounded_read<RegRead>(g_registry_slot, deadline, "registry_read", reader);
+    return bounded_run::run_bounded_read<RegRead>(g_registry_slot, deadline, "registry_read", reader);
 }
 
 } // namespace yuzu::agent::win

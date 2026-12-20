@@ -171,6 +171,7 @@ template <typename Fn>
 struct BoundedCallResult {
     std::optional<std::invoke_result_t<Fn>> value;
     BoundedCallStatus status{BoundedCallStatus::Rejected};
+    bool threw{false}; ///< with TimedOut: fn() ended in an exception, so no deadline was waited out
 };
 
 /// bounded_call() with the outcome distinguished. bounded_call() below is a
@@ -257,7 +258,7 @@ auto bounded_call_ex(std::chrono::milliseconds timeout, Fn fn, const std::atomic
     }
     if (finished) {
         if (state->threw)
-            return {std::nullopt, BoundedCallStatus::TimedOut}; // threw: ended at once, no value
+            return {std::nullopt, BoundedCallStatus::TimedOut, true}; // ended at once, no value
         return {std::move(state->value), BoundedCallStatus::Completed};
     }
     return {std::nullopt, BoundedCallStatus::TimedOut}; // the detached thread finishes on its own time
@@ -267,6 +268,17 @@ template <typename Fn>
 auto bounded_call(std::chrono::milliseconds timeout, Fn fn)
     -> std::optional<std::invoke_result_t<Fn>> {
     return bounded_call_ex(timeout, std::move(fn)).value;
+}
+
+/// True once three quarters of `deadline`, counted from `started`, have elapsed: the point after
+/// which a reader takes no new item, so the partial answer returns inside the caller's wait instead
+/// of being thrown away as TimedOut. Written as `elapsed >= deadline - deadline / 4`, so it
+/// multiplies nothing and converts nothing to a finer period: no deadline overflows it.
+[[nodiscard]] constexpr bool time_budget_spent(std::chrono::steady_clock::time_point started,
+                                               std::chrono::milliseconds deadline,
+                                               std::chrono::steady_clock::time_point now) noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(now - started) >=
+           deadline - deadline / 4;
 }
 
 } // namespace yuzu::shared
