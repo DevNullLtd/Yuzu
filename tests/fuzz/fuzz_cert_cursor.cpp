@@ -1,0 +1,75 @@
+// libFuzzer harness for the sealed cursor of the certificates actions: the body codec and the seal around it
+// (agents/plugins/certificates/src/certificates_cursor.hpp). The token is wholly caller controlled, so the decoder
+// must be total, and everything it accepts must be the canonical spelling of what it decodes to (the harness aborts
+// otherwise).
+//
+// THE MAC. A mutation of a token almost never carries a valid mac, so it would die at the mac check and the body
+// decoder would never be reached. Each input is therefore used three ways: as a token under the harness key (it is
+// refused unless it is a token this harness issued), as a body, and as a body the harness seals and opens again, so
+// a mutation of any field reaches the field checks.
+//
+// Seeds (tests/fuzz/corpus/fuzz_cert_cursor): two tokens this harness's key issued (a source cursor and a parked
+// one, for the first way) and the two bodies they seal (for the other two). The key is the one below.
+//
+// It includes sealed_token.hpp and the standard library only: the container build (.clusterfuzzlite/build.sh)
+// compiles in-tree sources with no dependency manager.
+//
+// Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh - keep the two in sync when adding sources. A
+// source outside agents/shared/sealed_token* needs the path filter of both cflite workflows (cflite-pr.yml,
+// cflite-batch.yml); the .clusterfuzzlite/README.md targets table carries this target's row.
+
+#include "../../agents/plugins/certificates/src/certificates_cursor.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <string>
+#include <string_view>
+
+namespace cd = yuzu::certificates_discover;
+namespace st = yuzu::shared::sealed_token;
+
+namespace {
+
+void require(bool ok) {
+    if (!ok)
+        std::abort();
+}
+
+st::Key key_of(unsigned char fill) {
+    st::Key k{};
+    for (std::size_t i = 0; i < k.size(); ++i)
+        k[i] = static_cast<unsigned char>(fill + i);
+    return k;
+}
+
+} // namespace
+
+extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
+    static const st::Key kKey = key_of(0x5a);
+    static const st::Key kOtherKey = key_of(0xa5);
+    static constexpr cd::CursorShape kOtherShape{.label = "yuzu.certificates.walk.cursor"};
+
+    const std::string_view raw(reinterpret_cast<const char*>(data), size);
+
+    // As a token: total, and an accepted token is the one canonical spelling of its state.
+    if (const auto state = cd::decode_cursor(raw, kKey))
+        require(cd::encode_cursor(*state, kKey) == raw);
+
+    // As a body: total, and an accepted body is the one canonical encoding of its state.
+    const auto body = cd::decode_cursor_body(raw);
+    if (body)
+        require(cd::encode_cursor_body(*body) == raw);
+
+    // As a body the harness seals: a token opens exactly when its body decodes (and the token fits its bound), to the
+    // state the body decodes to, and under no other key and no other label.
+    const std::string token = st::seal(cd::kCursorPrefix, cd::kCursorLabel, raw, kKey);
+    require(!token.empty()); // the key is set and the prefix has no dot
+    const auto sealed = cd::decode_cursor(token, kKey);
+    require(sealed.has_value() == (body.has_value() && token.size() <= cd::kMaxCursorBytes));
+    if (sealed)
+        require(cd::encode_cursor_body(*sealed) == raw);
+    require(!cd::decode_cursor(token, kOtherKey));
+    require(!cd::decode_cursor(token, kKey, kOtherShape));
+    return 0;
+}

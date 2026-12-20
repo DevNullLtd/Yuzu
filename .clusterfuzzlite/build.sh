@@ -86,6 +86,12 @@ build_target fuzz_file_search_volume_cursor \
   "-I$SRC_DIR/agents/plugins/files/src" \
   "$SRC_DIR/tests/fuzz/fuzz_file_search_volume_cursor.cpp"
 
+# The sealed cursor of the certificates actions: certificates_cursor.hpp over the sealed token (agents/shared, already
+# on the include path above), so this harness needs the include path tests/fuzz/meson.build gives it.
+build_target fuzz_cert_cursor \
+  "-I$SRC_DIR/agents/plugins/certificates/src" \
+  "$SRC_DIR/tests/fuzz/fuzz_cert_cursor.cpp"
+
 build_target fuzz_ntfs_usn \
   "$SRC_DIR/tests/fuzz/fuzz_ntfs_usn.cpp"
 
