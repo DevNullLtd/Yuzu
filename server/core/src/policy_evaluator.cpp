@@ -361,13 +361,15 @@ PolicyEvaluator::PolicyEvaluator(Deps deps) : d_(std::move(deps)) {
         d_.metrics->describe("yuzu_server_policy_instruction_pair_mismatch_total",
                              "Policy dispatches whose instruction definition resolves to a different "
                              "(plugin, action) than the pair the fragment's author was authorised "
-                             "for. One increment per dispatch call, counted even when the dispatch "
-                             "gate refuses the pair first.",
+                             "for. One increment per dispatch call (or per manual remediation that "
+                             "four-eyes stopped first), counted even when the dispatch gate refuses "
+                             "the pair first.",
                              "counter");
         d_.metrics->describe("yuzu_server_policy_snapshot_missing_total",
                              "Policy dispatches of a fragment that holds no authorised-pair snapshot "
                              "(no record of the actions its instructions were approved for). One "
-                             "increment per dispatch call.",
+                             "increment per dispatch call (or per manual remediation that four-eyes "
+                             "stopped first).",
                              "counter");
         d_.metrics->describe("yuzu_server_policy_instruction_missing_total",
                              "Policy dispatches whose instruction does not exist (deleted after the "
@@ -856,7 +858,8 @@ PolicyEvaluator::dispatch_instruction(const std::string& instruction_id,
         DispatchInstructionResult caller_result;
         if (!*caller_authorize) {
             caller_result.caller_refusal =
-                CallerRefusal{503, "operator authorization is not available"}; // unwired: fail closed
+                CallerRefusal{503, "operator authorization is not available",
+                              false}; // unwired: fail closed, not retryable
             return caller_result;
         }
         if (auto refusal = (*caller_authorize)(instruction_id, def.plugin, def.action)) {
@@ -1412,6 +1415,21 @@ std::optional<PolicyEvaluator::RemediateResult> PolicyEvaluator::refuse_fix_for_
     const auto four_eyes = d_.four_eyes_refusal(def.plugin, def.action);
     if (!four_eyes)
         return std::nullopt;
+    // WP06 F4: the authorised-pair snapshot is compared and COUNTED here, before every return
+    // below, as dispatch_instruction counts it before the gate and the operator: every exit of
+    // this function returns, so the dispatch seam's own count is never reached for the same
+    // request, and a repointed fix is counted once whether four-eyes is enforcing or not.
+    std::string approved_plugin;
+    std::string approved_action;
+    const auto snapshot_state = compare_snapshot(snapshot, fix_instruction, def.plugin, def.action,
+                                                 &approved_plugin, &approved_action);
+    if (d_.metrics && snapshot_state != SnapshotState::Match)
+        d_.metrics
+            ->counter(snapshot_state == SnapshotState::Mismatch
+                          ? "yuzu_server_policy_instruction_pair_mismatch_total"
+                          : "yuzu_server_policy_snapshot_missing_total",
+                      {{"phase", std::string(kFourEyesFixPhase)}})
+            .increment();
 
     RemediateResult out;
     out.four_eyes = *four_eyes;
@@ -1425,7 +1443,8 @@ std::optional<PolicyEvaluator::RemediateResult> PolicyEvaluator::refuse_fix_for_
     // The operator first: a refusal for any other reason keeps its own answer, and an operator
     // who may not run the fix causes no status write. While four-eyes is enforcing the dry run
     // itself answers `second_person_required` for an operator who holds the grant. An operator
-    // caller with no authoriser wired fails closed, as dispatch_instruction does.
+    // caller with no authoriser wired fails closed (503, not retryable), as dispatch_instruction
+    // does.
     if (caller && !caller->authorize) {
         out.four_eyes.reset();
         out.caller_refusal = CallerRefusal{503, "operator authorization is not available", false};
@@ -1445,24 +1464,12 @@ std::optional<PolicyEvaluator::RemediateResult> PolicyEvaluator::refuse_fix_for_
     // WP06 F4: the authorised-pair snapshot outranks four-eyes (owner ruling 2026-12-20). A fix
     // whose definition no longer matches the pair the author was authorised for (or whose
     // fragment has no snapshot) would not run once four-eyes allows it either, so it is refused
-    // under the snapshot reason, counted, and its audit row names the approved pair, exactly as
-    // dispatch_instruction does. Counted only here: this path returns, so the dispatch seam's
-    // own count is never reached for the same request.
-    std::string approved_plugin;
-    std::string approved_action;
-    const auto snapshot_state = compare_snapshot(snapshot, fix_instruction, def.plugin, def.action,
-                                                 &approved_plugin, &approved_action);
+    // under the snapshot reason (counted above) and its audit row names the approved pair,
+    // exactly as dispatch_instruction does.
     DispatchInstructionResult r;
     r.denied_plugin = def.plugin;
     r.denied_action = def.action;
     if (snapshot_state != SnapshotState::Match) {
-        if (d_.metrics)
-            d_.metrics
-                ->counter(snapshot_state == SnapshotState::Mismatch
-                              ? "yuzu_server_policy_instruction_pair_mismatch_total"
-                              : "yuzu_server_policy_snapshot_missing_total",
-                          {{"phase", std::string(kFourEyesFixPhase)}})
-                .increment();
         r.denial = PolicyDispatchDenial{snapshot_state == SnapshotState::Mismatch
                                             ? PolicyDispatchDenialReason::InstructionPairMismatch
                                             : PolicyDispatchDenialReason::SnapshotMissing};

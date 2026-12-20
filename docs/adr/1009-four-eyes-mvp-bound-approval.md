@@ -179,7 +179,7 @@ These are written here so a reader of this ADR is not told more than the build d
   at send time.
 * **No read of the state yet.** There is no REST route or MCP tool that reads the four-eyes state.
   ADR-1005's headless rule asks for one; it was deferred to P2, and P2 did not add it. Owner ruling
-  2026-12-20: the recorded exception continues until P7, where the read is deferred.
+  2026-12-20: the recorded exception continues until P7, to which the read is now deferred.
 * **MCP approved-ticket spend.** In MCP, recalling a tool with an approved one-time ticket spends the
   ticket and then the dispatch is refused while four-eyes is enforcing. That ticket could never have
   succeeded while enforcing, but it is lost for use after four-eyes is turned off. Owner ruling

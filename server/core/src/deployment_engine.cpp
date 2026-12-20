@@ -39,7 +39,9 @@ std::int64_t now_ms() {
 // `revert_step` is where a CLAIMED-but-not-individually-evaluated row goes
 // back to so a LATER tick's own candidate scan reclaims it — 'pending' for
 // the stage claim, 'staged' for the exec claim — never 'failed': the gate
-// degradation says nothing about these specific devices.
+// degradation says nothing about these specific devices. (The function this comment documents,
+// settle_claimed_batch, follows the four-eyes helper below.)
+
 // Four-eyes P2: the reason when the send-time chokepoint refused the batch for four-eyes and
 // nothing was sent. dispatch_confined returns that refusal before any targeting or
 // record_send_time (server.cpp), so `sent == 0` holds by construction; it is checked anyway.

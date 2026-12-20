@@ -8228,7 +8228,7 @@ targeting pre-check, which runs after the per-step approval check and only when 
 store is wired and open and the capability registry is set; a step whose instruction no longer
 exists is skipped here, not refused. When four-eyes refuses a step, the caller's own dispatch
 answer for it is asked first: a caller who may not run the step gets that refusal instead (for
-example `403` `forbidden`), with the same body and audit row. Every refusal here is counted in
+example `403` `forbidden`), with the same body and audit row. Every such refusal is counted in
 `yuzu_server_dispatch_denied_total{reason}`.
 The send-time refusal below still applies to a run that passed it.
 

@@ -4839,3 +4839,45 @@ TEST_CASE("policy remediate (four-eyes P2): an operator caller with no authorise
     CHECK(h.status_of(f.pid, "agentA") == "non_compliant");
     CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
 }
+
+TEST_CASE("policy remediate (four-eyes P2, Gate 8): a repointed fix is counted even when the "
+          "operator is refused or the four-eyes state is unknown",
+          "[pg][policy][evaluator][four_eyes][snapshot]") {
+    for (const bool state_unknown : {false, true}) {
+        YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        Harness h(pool);
+        h.capability_registry = &full_registry();
+        yuzu::MetricsRegistry metrics;
+        can_non_compliant(h, "echo");
+        INFO((state_unknown ? "state unknown" : "operator refused"));
+        const auto f = author_fix_flow(h, "tags", "set", "tags", "delete_tag");
+        const yuzu::server::FourEyesMode mode = state_unknown
+                                                    ? yuzu::server::FourEyesMode::StateUnknown
+                                                    : yuzu::server::FourEyesMode::Enforcing;
+        auto deps = h.deps();
+        deps.metrics = &metrics;
+        deps.four_eyes_refusal = four_eyes_seam_pe(mode);
+        PolicyEvaluator ev(deps);
+        make_non_compliant(h, ev, f.pid);
+        PolicyEvaluator::RemediateCaller caller;
+        caller.visible = std::nullopt;
+        caller.authorize = [](const std::string&, const std::string&,
+                              const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+            return PolicyEvaluator::CallerRefusal{403, "forbidden"};
+        };
+
+        const auto rr = ev.remediate(f.pid, {"agentA"}, caller);
+        CHECK_FALSE(rr.ok);
+        if (state_unknown) {
+            CHECK(rr.degraded);
+        } else {
+            REQUIRE(rr.caller_refusal.has_value());
+            CHECK(rr.caller_refusal->status == 403);
+        }
+        CHECK(phase_count(metrics, kPairMismatchTotal, "fix") == 1);
+        CHECK(phase_count(metrics, kSnapshotMissingTotal, "fix") == 0);
+        CHECK(h.status_of(f.pid, "agentA") == "non_compliant"); // nothing written on either exit
+        CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
+    }
+}
