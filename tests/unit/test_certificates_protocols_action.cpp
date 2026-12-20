@@ -1747,7 +1747,7 @@ TEST_CASE("protocols driver: a read cut by the clock writes no row and the curso
 // The cursor codec
 // ---------------------------------------------------------------------------
 
-TEST_CASE("protocols cursor: a sealed state that does not fit the call is bad_cursor, one that fits is believed",
+TEST_CASE("protocols cursor: a sealed state of another query or stage is bad_cursor, a changed plan is reported, one that fits is believed",
           "[protocols][action]") {
     World w;
     w.plan = {scripted("t.a", Family::tls, "a", rows_script(2))};
@@ -1779,12 +1779,6 @@ TEST_CASE("protocols cursor: a sealed state that does not fit the call is bad_cu
         bool before_any_build; ///< refused before the plan, so before any boundary
     };
     std::vector<Case> bad;
-    cd::CursorState other_plan = good;
-    other_plan.done_digest[0] ^= 1;
-    bad.push_back({"other sources before it", other_plan, false});
-    cd::CursorState absent = good;
-    absent.key = "t.z";
-    bad.push_back({"a source the plan does not hold", absent, false});
     cd::CursorState other_query = good;
     other_query.query[0] ^= 1;
     bad.push_back({"another query", other_query, true});
@@ -1800,6 +1794,18 @@ TEST_CASE("protocols cursor: a sealed state that does not fit the call is bad_cu
         if (c.before_any_build)
             CHECK(boundary_builds == 0);
     }
+
+    // other sources before the cursor's, and a source the plan does not hold: the plan changed, which is reported, not refused
+    cd::CursorState other_plan = good;
+    other_plan.done_digest[0] ^= 1;
+    const auto changed = answer(other_plan);
+    CHECK(changed.exit_code == 0);
+    CHECK(changed.with("coverage|plan|plan|partial|plan_changed|").size() == 1);
+    cd::CursorState absent = good;
+    absent.key = "t.z";
+    const auto gone = answer(absent);
+    CHECK(gone.exit_code == 0);
+    CHECK(gone.with("coverage|t.z|").size() == 1);
 }
 
 // ---------------------------------------------------------------------------

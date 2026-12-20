@@ -2450,8 +2450,9 @@ yuzu::certificates_discover::SliceResult run_walk(const ActionCall& call) {
     // The walker leg kept between slices is touched only by the call that holds the walk slot. The guard drops it at its
     // construction when this call starts a new pass or finds it expired, and at the end of the call unless the slice
     // left a pass to continue: a refused cursor, a failed slice and a throw drop it. A call refused the slot touches
-    // nothing. On POSIX a plan change (the key it was built for) releases it too; the Windows legs are one set under one
-    // key, so there a changed plan is a refused cursor, which ends the call with `invalid`.
+    // nothing. On POSIX a leg asked for under another key (the unit's root and refused mounts) replaces it; the Windows
+    // legs are one set under one key, which a changed plan leaves alone: a plan that changed is reported as rows and
+    // the call reads on.
     cd::HeldLeg& held = cd::walk_held_leg();
     cd::HeldLegRelease release(held, static_cast<bool>(hold),
                                cd::release_before_slice(!hold, req.cursor.empty(),

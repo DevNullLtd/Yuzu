@@ -2380,7 +2380,7 @@ TEST_CASE("scan rows: a truncated keystore is a partial coverage row through the
     CHECK(slice.trailer.find("coverage=partial") != std::string::npos);
 }
 
-TEST_CASE("scan rows: a user added after the cursor's root is read, and one added before it refuses the cursor",
+TEST_CASE("scan rows: a user added after the cursor's root is read, and one added before it is reported once",
           "[certificates_scan][rows][roots]") {
     const std::string leaf = pem_of(raw_of(corpus::kRsaLeafHex));
     const auto make_tree = [&] {
@@ -2417,12 +2417,14 @@ TEST_CASE("scan rows: a user added after the cursor's root is read, and one adde
     const Slice after = run_slice_rows(plan_for(homes_b, *after_tree), resume_req);
     CHECK(after.exit_code == 0);
     CHECK(any_row_has(after, "coverage|scan:/home/bob/"));
-    // the negative: a user whose roots sort before it changes the sources the cursor saw before its own
+    // a user whose roots sort before it changes the sources the cursor saw before its own: one counted row for the plan,
+    // and the source the cursor stands in is read on
     const std::vector<scan::LocalUser> homes_c = {{"zed", "/aaa"}, {"alice", "/home/alice"}};
     auto before_tree = make_tree();
     const Slice before = run_slice_rows(plan_for(homes_c, *before_tree), resume_req, 24u << 10, 8u << 10);
-    CHECK(before.exit_code == 1);
-    CHECK(before.trailer.starts_with("discover|invalid|bad_cursor|"));
+    CHECK(before.exit_code == 0);
+    CHECK(any_row_has(before, "coverage|plan|plan|partial|plan_changed|"));
+    CHECK(before.trailer.find("coverage=partial") != std::string::npos);
 }
 
 TEST_CASE("scan roots: the per-user profiles row is one definition, in the closed table", "[certificates_scan][roots]") {

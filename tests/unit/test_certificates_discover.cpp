@@ -1117,7 +1117,7 @@ TEST_CASE("discover slices: 500 empty sources each deliver a coverage row and no
     CHECK(whole[0].cursor().empty());
 }
 
-TEST_CASE("discover slices: a cursor from another query, plan or key is refused before any source is read",
+TEST_CASE("discover slices: a cursor from another query or key is refused before any source is read",
           "[certificates_discover]") {
     FakeStore a;
     for (int i = 0; i < 200; ++i)
@@ -1148,11 +1148,6 @@ TEST_CASE("discover slices: a cursor from another query, plan or key is refused 
     refused(request_of({{"subject", "cert"}, {"cursor", good}}), other_key);
     // another query
     refused(request_of({{"subject", "other"}, {"cursor", good}}), env);
-    // another plan: a source before the one the cursor stands in
-    FakeStore b;
-    std::vector<cd::Source> other_plan = {keyed("win:0", "user", b), keyed("win:A", "machine", a)};
-    auto env_other_plan = env_for(req, &other_plan, 64u << 10, 8u << 10);
-    refused(request_of({{"subject", "cert"}, {"cursor", good}}), env_other_plan);
     // a flipped byte, a truncation, garbage
     std::string flipped = good;
     flipped[flipped.size() / 2] = flipped[flipped.size() / 2] == 'A' ? 'B' : 'A';
@@ -1452,10 +1447,12 @@ TEST_CASE("discover slices: a resumed stage whose plan an unanswered read change
     REQUIRE_FALSE(first.cursor().empty());
     const auto next_req = request_of({{"cursor", first.cursor()}});
     CHECK(run(env(next_req, &degraded), next_req).trailer().starts_with("discover|ok|-|seq=2|"));
-    // unanswered when the cursor was made and answered afterwards: the plan changed under a settled read
+    // unanswered when the cursor was made and answered afterwards: the plan changed under a settled read, and is reported
     const Answer stale = run(env(next_req, &settled), next_req);
-    CHECK(stale.trailer().starts_with("discover|invalid|bad_cursor|"));
-    CHECK(stale.result.exit_code == 1);
+    CHECK(stale.result.exit_code == 0);
+    CHECK(stale.trailer().starts_with("discover|ok|"));
+    CHECK(coverage_by_source(stale).at("plan")[2] == "plan_changed");
+    CHECK(stale.count("cert") > 0);
 }
 
 TEST_CASE("discover slices: an empty store and a filter that matches nothing still return coverage and a trailer",
@@ -2235,8 +2232,12 @@ TEST_CASE("discover slices: a source the cursor stands in leaving the plan ends 
     d.page_calls = e.page_calls = 0;
     const Answer after = run(env(next, &logged_off), next);
     CHECK(after.result.exit_code == 0);
-    CHECK(coverage_ids(after) == std::vector<std::string>{"win:C", "win:D", "win:E"});
+    // the sources before C changed too (A and B went with it): that is one row of its own, ahead of C's
+    CHECK(coverage_ids(after) == std::vector<std::string>{"plan", "win:C", "win:D", "win:E"});
     const auto cov = coverage_by_source(after);
+    CHECK(cov.at("plan")[0] == "plan");
+    CHECK(cov.at("plan")[1] == "partial");
+    CHECK(cov.at("plan")[2] == "plan_changed");
     CHECK(cov.at("win:C")[0] == "machine");
     CHECK(cov.at("win:C")[1] == "partial");
     CHECK(cov.at("win:C")[2] == "plan_changed");
@@ -2246,7 +2247,7 @@ TEST_CASE("discover slices: a source the cursor stands in leaving the plan ends 
     CHECK(after.count("cert") == 10); // D and E whole, none read twice
     CHECK(after.cursor().empty());
     CHECK(after.result.slice_gap);
-    CHECK(after.trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0")); // the vanished source is counted once
+    CHECK(after.trailer().ends_with("|coverage=partial|gaps=2|not_attempted=0")); // the vanished source and the plan, once each
 
     // the same cursor over the same plan answers the same rows and counts
     CHECK(run(env(next, &logged_off), next).rows == after.rows);

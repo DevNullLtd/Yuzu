@@ -20,10 +20,11 @@ namespace yuzu::certificates_discover {
 /// on Windows (a directory pass a slice cut stays in it, with the descriptor or handle it reads). One per process,
 /// touched only by the call that holds the walk slot and by shutdown (certificates_plugin.cpp). The next walk call that
 /// finds it unused for kWalkHeldIdleLimit drops it, as do a call that starts a new pass, a pass that does not continue
-/// and shutdown, and on POSIX a plan change (the key a leg is taken under is the unit's root and refused mounts; the
-/// Windows set is one leg under one key, so a changed plan there is a refused cursor and ends the call): ADR-3008
-/// forbids a timer thread that would release it sooner, and until then the directory it holds open cannot be unmounted
-/// (POSIX) or renamed (Windows).
+/// and shutdown, and on POSIX a leg asked for under another key (the key is the unit's root and refused mounts, so a
+/// plan that gained or lost a mount under the unit builds a new leg and the cut pass is listed again from the cursor's
+/// position; the Windows set is one leg under one key, which a changed plan leaves alone): ADR-3008 forbids a timer
+/// thread that would release it sooner, and until then the directory it holds open cannot be unmounted (POSIX) or
+/// renamed (Windows).
 using HeldLeg = ::yuzu::shared::fs_walk::KeptLeg<std::shared_ptr<void>>;
 inline constexpr std::chrono::minutes kWalkHeldIdleLimit{5};
 

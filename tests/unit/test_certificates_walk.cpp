@@ -1933,36 +1933,44 @@ TEST_CASE("walk stages: discover, then scan, then the notes, then the units, eac
             CHECK(columns(row)[2] == "disk");
 }
 
-TEST_CASE("walk stages: a changed note list never refuses the cursor, a unit before the current one does, an unchanged one resumes",
+namespace {
+
+/// The walk stages over `units` and `notes`, read through `rig`: with `park_on_read` the stop turns true as a file is read,
+/// so a slice ends inside the first unit it reads.
+std::vector<cd::Stage> parked_stages(Rig& rig, bool& park, std::vector<cw::WalkUnit> units, std::vector<cw::WalkNote> notes = {},
+                                     bool park_on_read = true) {
+    cw::WalkCtx ctx;
+    ctx.platform.stop = [&park] { return park; };
+    return cw::walk_stages(ctx, no_sources(), no_sources(),
+                           [units, notes] {
+                               cw::WalkVolumes v;
+                               v.units = units;
+                               v.notes = notes;
+                               return v;
+                           },
+                           [&rig, &park, park_on_read](const cw::WalkUnit&, const std::function<bool()>& stop) {
+                               cd::FileLeg l = rig.leg();
+                               const auto read = l.read_chunk;
+                               l.read_chunk = [&park, park_on_read, read](const std::string& p, std::uint64_t o, std::size_t n) {
+                                   auto c = read(p, o, n);
+                                   park = park || park_on_read;
+                                   return c;
+                               };
+                               l.stop = stop;
+                               return l;
+                           });
+}
+
+} // namespace
+
+TEST_CASE("walk stages: a changed note list never refuses the cursor, a unit before the current one is reported once, an unchanged one resumes",
           "[certificates_walk][stages]") {
     Rig rig;
     rig.add("/r/a.pem", leaf_pem());
     rig.add("/r/b.pem", leaf_pem());
     bool park = false;
-    cd::FileLeg unused;
-    const auto make = [&](std::vector<cw::WalkUnit> units, std::vector<cw::WalkNote> notes, int* plans = nullptr) {
-        cw::WalkCtx ctx;
-        ctx.platform.stop = [&] { return park; };
-        return cw::walk_stages(ctx, no_sources(), no_sources(),
-                               [units, notes, plans] {
-                                   if (plans)
-                                       ++*plans;
-                                   cw::WalkVolumes v;
-                                   v.units = units;
-                                   v.notes = notes;
-                                   return v;
-                               },
-                               [&](const cw::WalkUnit&, const std::function<bool()>& stop) {
-                                   cd::FileLeg l = rig.leg();
-                                   const auto read = l.read_chunk;
-                                   l.read_chunk = [&, read](const std::string& p, std::uint64_t o, std::size_t n) {
-                                       auto c = read(p, o, n);
-                                       park = true; // the stop turns true as the first file is read: the slice ends there
-                                       return c;
-                                   };
-                                   l.stop = stop;
-                                   return l;
-                               });
+    const auto make = [&](std::vector<cw::WalkUnit> units, std::vector<cw::WalkNote> notes) {
+        return parked_stages(rig, park, std::move(units), std::move(notes));
     };
     const cw::WalkUnit unit{"/r", "/r", {}};
     const std::vector<cw::WalkNote> notes = {{"walk:/proc", {cd::CoverageState::not_attempted, "fstype_not_allowed"}}};
@@ -1978,12 +1986,14 @@ TEST_CASE("walk stages: a changed note list never refuses the cursor, a unit bef
                                             [&] { return park; }),
                                    resume);
     CHECK(other_notes.result.exit_code == 0);
-    // a unit now before the current one: refused before any read
+    // a unit that sorts before the current one is not one the cursor saw: one counted row for the plan, and the unit
+    // the cursor stands in is read on
     park = false;
-    rig.reads_from_zero = 0;
     const Answer other_units = run(walk_env(resume, make({{"/a", "/a", {}}, unit}, notes), [&] { return park; }), resume);
-    CHECK(other_units.trailer().starts_with("discover|invalid|bad_cursor|"));
-    CHECK(rig.reads_from_zero == 0);
+    CHECK(other_units.result.exit_code == 0);
+    CHECK(other_units.count("coverage") >= 1);
+    const auto reported = coverage_ids(other_units);
+    CHECK(std::ranges::find(reported, "plan") != reported.end());
     // the control: unchanged resumes
     park = false;
     const Answer same = run(walk_env(resume, make({unit}, notes), [&] { return park; }), resume);
