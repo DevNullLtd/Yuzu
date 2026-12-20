@@ -877,7 +877,9 @@ metadata:
     device being the vm.swapfileprefix path; an unread value names
     macos:sysctl_vm_swapusage:unread. It is dispatched by the daily
     device-record sync: its status is recorded as the swap section, and its rows
-    land in that section (used size is live telemetry and is not recorded).
+    land in that section (used size is live telemetry and is not recorded, and a
+    macOS row's total is stored as '-' and reads as null, because macOS grows and
+    shrinks swap by itself).
   tags: [hardware, inventory, swap]
 
 spec:
