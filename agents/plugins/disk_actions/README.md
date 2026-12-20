@@ -206,11 +206,11 @@ Surfaced as `plugin_result_status` on the command response.
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-12 · interactive user (elevated) · leg-hash d1679b0ee3e2
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-20 · interactive user (elevated) · leg-hash d1679b0ee3e2
 
 ```
 == action=smart
-smart|PhysicalDrive0|YMTC PC41Q-1TB-B|nvme|ssd|ok|5|100|-
+smart|PhysicalDrive0|YMTC PC41Q-1TB-B|nvme|ssd|ok|6|100|-
 [result_status] UNDECLARED / UNKNOWN
 
 == action=volumes

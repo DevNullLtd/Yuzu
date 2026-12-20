@@ -793,7 +793,7 @@
           },
           "row_count": 1,
           "rows": [
-            "smart|PhysicalDrive0|YMTC PC41Q-1TB-B|nvme|ssd|ok|5|100|-"
+            "smart|PhysicalDrive0|YMTC PC41Q-1TB-B|nvme|ssd|ok|6|100|-"
           ],
           "truncated": false
         },
@@ -852,7 +852,7 @@
         }
       ],
       "stamp": {
-        "date": "2026-12-12",
+        "date": "2026-12-20",
         "host_class": "bare-metal",
         "leg_hash": "d1679b0ee3e2",
         "os": "windows",
