@@ -645,7 +645,7 @@
           "row_count": 2,
           "rows": [
             "volume|sdb|/usr/src/linux-headers-6.18.58.1-microsoft-standard-WSL2|sdb|ext4|102121472|sysfs",
-            "volume|sdd|/,/mnt/wslg/distro,/tmp,/var/lib/docker|sdd|ext4|1099511627776|sysfs"
+            "volume|sdd|/,/mnt/wslg/distro,/var/lib/docker|sdd|ext4|1099511627776|sysfs"
           ],
           "truncated": false
         },
@@ -683,7 +683,7 @@
         }
       ],
       "stamp": {
-        "date": "2026-12-12",
+        "date": "2026-12-20",
         "host_class": "vm",
         "leg_hash": "d1679b0ee3e2",
         "os": "linux",

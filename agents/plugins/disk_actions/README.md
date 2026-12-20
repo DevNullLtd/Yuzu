@@ -271,7 +271,7 @@ topology|apfs_container|disk3|00000000-0000-4000-8000-000000000003|disk0s2|disku
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-12 · euid 0; whole-disk filesystems only, so partitions and topology list no rows · leg-hash d1679b0ee3e2
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-20 · euid 0; whole-disk filesystems only, so partitions and topology list no rows · leg-hash d1679b0ee3e2
 
 ```
 == action=smart
@@ -280,7 +280,7 @@ smart|-|-|unknown|unknown|unsupported|-|-|drive health is not implemented on Lin
 
 == action=volumes
 volume|sdb|/usr/src/linux-headers-6.18.58.1-microsoft-standard-WSL2|sdb|ext4|102121472|sysfs
-volume|sdd|/,/mnt/wslg/distro,/tmp,/var/lib/docker|sdd|ext4|1099511627776|sysfs
+volume|sdd|/,/mnt/wslg/distro,/var/lib/docker|sdd|ext4|1099511627776|sysfs
 [result_status] UNDECLARED / UNKNOWN
 
 == action=partitions
