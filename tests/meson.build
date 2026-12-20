@@ -4937,6 +4937,15 @@ test('disk_actions definition columns',
   timeout: 30,
 )
 
+# The gateway registry-cost EUnit suite registers an agent with every plugin directory of
+# agents/plugins: its plugin list and the directories must agree.
+test('gateway registry-cost plugin list',
+  _python3_test,
+  args: [files('test_gateway_registry_cost_plugins.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # san_inventory's definition-column contract (content/definitions/san_inventory.yaml): the two
 # on-demand definitions (no gather block, row_kind first, the action row in wire order; the test
 # holds the expected literals; it does not read the C++).
