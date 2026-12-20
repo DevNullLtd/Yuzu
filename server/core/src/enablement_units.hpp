@@ -324,9 +324,10 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     // san_inventory: planned on every leg (applicable).
     {"san_inventory", "fc_hba", kWin | kLin | kMac},
     {"san_inventory", "iscsi", kWin | kLin | kMac},
-    // imprint: configure and find are supported on every leg (the store, the switch and the stored answer).
+    // imprint: configure, find and status are supported on every leg (the store, the switch and the stored answer).
     {"imprint", "configure", kWin | kLin | kMac},
     {"imprint", "find", kWin | kLin | kMac},
+    {"imprint", "status", kWin | kLin | kMac},
     {"sccm", "client_version", kWin},
     {"sccm", "site", kWin},
     {"script_exec", "exec", kWin | kLin | kMac},

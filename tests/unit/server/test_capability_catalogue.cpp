@@ -1501,8 +1501,8 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
             CHECK(std::ranges::binary_search(set->names(), lower));
         }
     }
-    // The seven certificates rows, the seven interaction rows and the two imprint rows (the tier is per plugin).
-    CHECK(flagged_rows == 16);
+    // The seven certificates rows, the seven interaction rows and the three imprint rows (the tier is per plugin).
+    CHECK(flagged_rows == 17);
 }
 
 // #4990: the unresolved-provenance sentinel "~unverified" is safe as a stored plugin label only
@@ -1600,7 +1600,7 @@ TEST_CASE("capability catalogue: san_inventory.fc_hba and san_inventory.iscsi pi
 TEST_CASE("capability catalogue: imprint.configure pins its exact classification and gate",
           "[server][dispatch][capability]") {
     const auto rows = capdecls::plugin_action_catalogue_imprint();
-    REQUIRE(rows.size() == 2);
+    REQUIRE(rows.size() == 3);
     const auto& r = rows[0];
     CHECK(r.plugin == "imprint");
     CHECK(r.action == "configure");
@@ -1620,7 +1620,7 @@ TEST_CASE("capability catalogue: imprint.configure pins its exact classification
 TEST_CASE("capability catalogue: imprint.find pins its exact classification, gate and tier",
           "[server][dispatch][capability]") {
     const auto rows = capdecls::plugin_action_catalogue_imprint();
-    REQUIRE(rows.size() == 2);
+    REQUIRE(rows.size() == 3);
     const auto& r = rows[1];
     CHECK(r.plugin == "imprint");
     CHECK(r.action == "find");
@@ -1631,6 +1631,26 @@ TEST_CASE("capability catalogue: imprint.find pins its exact classification, gat
     CHECK(r.risk_tier == authz::RiskTier::High);
     CHECK_FALSE(r.system_reserved);
     CHECK(r.execute_gate == ExecuteGate::AdminOrApproval);
+    CHECK(r.stored_rows == StoredRowTier::ForensicsRead);
+    CHECK(r.continuation_param.empty());
+}
+
+/// Exact-row pin for `imprint.status`: it reads the store's own state and coverage, so it is ReadOnly/None on
+/// `FileRetrieval:Read` at Low risk with no gate, and its rows are as Forensics-tier as every other imprint row.
+TEST_CASE("capability catalogue: imprint.status pins its exact classification, gate and tier",
+          "[server][dispatch][capability]") {
+    const auto rows = capdecls::plugin_action_catalogue_imprint();
+    REQUIRE(rows.size() == 3);
+    const auto& r = rows[2];
+    CHECK(r.plugin == "imprint");
+    CHECK(r.action == "status");
+    CHECK(r.dispatch_class == DispatchClass::ReadOnly);
+    CHECK(r.mutability == Mutability::None);
+    CHECK(r.securable == "FileRetrieval");
+    CHECK(r.operation == authz::Operation::Read);
+    CHECK(r.risk_tier == authz::RiskTier::Low);
+    CHECK_FALSE(r.system_reserved);
+    CHECK(r.execute_gate == ExecuteGate::None);
     CHECK(r.stored_rows == StoredRowTier::ForensicsRead);
     CHECK(r.continuation_param.empty());
 }

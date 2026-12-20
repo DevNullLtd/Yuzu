@@ -24,6 +24,7 @@ BUDGET = REPO_ROOT / "agents" / "plugins" / "imprint" / "src" / "imprint_budget.
 ALL_OSES = ["windows", "linux", "darwin"]
 DEFINITION_ID = "crossplatform.imprint.configure"
 FIND_ID = "crossplatform.imprint.find"
+STATUS_ID = "crossplatform.imprint.status"
 PARAMETERS = ["enabled", "tags_enabled", "budget_bytes", "free_disk_floor_bytes", "excluded_dirs"]
 LIST_PATTERN = r"^\s*\[[\s\S]*\]\s*$"
 BOOL_PATTERN = "^(true|false)$"
@@ -45,7 +46,7 @@ def _spec() -> dict:
 
 class ImprintDefinition(unittest.TestCase):
     def test_one_definition_naming_the_plugin_and_action(self):
-        self.assertEqual(sorted(_definitions()), [DEFINITION_ID, FIND_ID])
+        self.assertEqual(sorted(_definitions()), [DEFINITION_ID, FIND_ID, STATUS_ID])
         spec = _spec()
         self.assertEqual(spec["execution"]["plugin"], "imprint")
         self.assertEqual(spec["execution"]["action"], "configure")
@@ -123,6 +124,39 @@ class ImprintDefinition(unittest.TestCase):
         for column in columns:
             with self.subTest(column=column["name"]):
                 self.assertEqual(column["platforms"], ALL_OSES)
+
+    def test_status_takes_no_parameter_and_needs_no_approval(self):
+        spec = _definitions()[STATUS_ID]["spec"]
+        self.assertEqual(spec["execution"]["plugin"], "imprint")
+        self.assertEqual(spec["execution"]["action"], "status")
+        self.assertEqual(spec["platforms"], ALL_OSES)
+        self.assertEqual(spec["type"], "question")
+        self.assertNotIn("parameters", spec)
+        # auto <-> ExecuteGate::None: the catalogue row for status is the one with no gate
+        self.assertEqual(spec["approval"]["mode"], "auto")
+        fragment = FRAGMENT.read_text(encoding="utf-8")
+        status_row = fragment[fragment.index('.action = "status"'):]
+        self.assertIn("ExecuteGate::None", status_row.split("},")[0])
+
+    def test_status_result_columns_cover_every_row_the_plugin_writes(self):
+        columns = _definitions()[STATUS_ID]["spec"]["result"]["columns"]
+        self.assertEqual([c["name"] for c in columns], ["row_kind"] + [f"field_{n}" for n in range(1, 7)])
+        self.assertEqual(
+            columns[0]["values"],
+            ["indexing", "store", "baseline", "exclusion", "exclusions_dropped", "volume", "volumes_dropped", "gap",
+             "gaps_dropped", "coverage", "status"],
+        )
+        rows = (REPO_ROOT / "agents" / "plugins" / "imprint" / "src" / "imprint_rows.hpp").read_text(encoding="utf-8")
+        for kind in columns[0]["values"][:5]:
+            self.assertIn(kind + "|", rows)
+        # every baseline note the agent can report is named in the definition
+        notes = re.findall(r"return \"(\\w+)\";", (REPO_ROOT / "agents" / "plugins" / "imprint" / "src" /
+                                                    "imprint_baseline.hpp").read_text(encoding="utf-8"))
+        text = DEFINITION.read_text(encoding="utf-8")
+        for note in notes:
+            if note in {"starting", "running", "off", "store_dir_unnamed", "fs_scope_unavailable",
+                        "plan_unreadable", "plan_partial", "store_error"}:
+                self.assertIn(note, text)
 
     def test_no_text_names_an_earlier_build(self):
         raw = DEFINITION.read_text(encoding="utf-8").lower()

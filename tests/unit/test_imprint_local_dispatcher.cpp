@@ -181,6 +181,10 @@ struct Running {
         yuzu::agent::LocalDispatcher dispatcher;
         return dispatcher.run(plugin->descriptor(), "find", params);
     }
+    Result status() {
+        yuzu::agent::LocalDispatcher dispatcher;
+        return dispatcher.run(plugin->descriptor(), "status", {});
+    }
     /// The same call with values built at run time: the strings outlive the call.
     Result run_text(const std::vector<std::pair<std::string, std::string>>& named) {
         std::vector<YuzuParam> params;
@@ -651,13 +655,13 @@ TEST_CASE("imprint plugin: an unknown action is refused with its name escaped", 
     CHECK(rows[0] == "unknown action: " + yuzu::util::safe_output_field("no|such\naction"));
 }
 
-TEST_CASE("imprint plugin: the descriptors declare configure and find supported on every OS", "[imprint][actions]") {
+TEST_CASE("imprint plugin: the descriptors declare configure, find and status supported on every OS", "[imprint][actions]") {
     auto plugin = load_plugin();
     REQUIRE(plugin.has_value());
     const YuzuPluginDescriptor* d = plugin->descriptor();
-    REQUIRE(d->action_descriptor_count == 2);
+    REQUIRE(d->action_descriptor_count == 3);
     std::size_t at = 0;
-    for (const char* action : {"configure", "find"}) {
+    for (const char* action : {"configure", "find", "status"}) {
         const auto& a = d->action_descriptors[at++];
         CHECK(std::string{a.action} == action);
         CHECK(a.linux_leg.support == YUZU_SUPPORT_SUPPORTED);
@@ -1010,4 +1014,69 @@ TEST_CASE("imprint plugin: find with no store answers a failed trailer", "[impri
     const auto rows = captured_rows(result.captured);
     REQUIRE(rows.size() == 1);
     CHECK(rows[0].rfind("find|failed|store_unavailable|", 0) == 0);
+}
+
+TEST_CASE("imprint plugin: status answers the state, the store and the volumes with its trailer last",
+          "[imprint][actions][status]") {
+    Running r;
+    r.seed_roots = false;
+    exclude_host_roots(r.store());
+    seed_hashed_file(r.store(), "vol/status", "report.pdf", "07");
+    r.start();
+    const auto result = r.status();
+    CHECK(result.rc == 0);
+    CHECK(result.result_status == YUZU_RESULT_STATUS_OK);
+    const auto rows = captured_rows(result.captured);
+    REQUIRE(rows.size() >= 6);
+    CHECK(rows.front().rfind("indexing|state|", 0) == 0);
+    CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("store|", 0) == 0; }) == 3);
+    CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("baseline|", 0) == 0; }) == 1);
+    CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("coverage|", 0) == 0; }) == 1);
+    CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("volume|", 0) == 0; }) >= 1);
+    CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("status|", 0) == 0; }) == 1);
+    CHECK(rows.back().rfind("status|ok|-|volumes=", 0) == 0);
+    CHECK(rows.back().ends_with("|rows=" + std::to_string(rows.size() - 1)));
+}
+
+TEST_CASE("imprint plugin: status names each excluded directory no walk has reached", "[imprint][actions][status]") {
+    Running r;
+    r.seed_roots = false;
+    exclude_host_roots(r.store());
+    r.start();
+    const auto rows = captured_rows(r.status().captured);
+    const auto roots = host_roots();
+    const auto named = std::ranges::count_if(rows, [](const std::string& row) {
+        return row.rfind("exclusion|", 0) == 0 && row.ends_with("|not_seen");
+    });
+    CHECK(static_cast<std::size_t>(named) == roots.size());
+    CHECK(rows.back().find("|exclusions=" + std::to_string(roots.size()) + "|") != std::string::npos);
+}
+
+TEST_CASE("imprint plugin: status while the switch is off reads partial and says why", "[imprint][actions][status]") {
+    Running r;
+    r.seed_roots = false;
+    exclude_host_roots(r.store());
+    r.start();
+    REQUIRE(r.run({{"enabled", "false"}}).rc == 0);
+    const auto result = r.status();
+    CHECK(result.rc == 0);
+    CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    const auto rows = captured_rows(result.captured);
+    CHECK(rows.front() == "indexing|state|off");
+    CHECK(std::ranges::any_of(rows, [](const std::string& row) { return row == "baseline|off"; }));
+    CHECK(std::ranges::any_of(rows, [](const std::string& row) { return row.rfind("coverage|partial|", 0) == 0 && row.find("off=1") != std::string::npos; }));
+}
+
+TEST_CASE("imprint plugin: status with no store answers a failed trailer", "[imprint][actions][status]") {
+    Running r;
+    r.seed_roots = false;
+    REQUIRE(fs::create_directory(r.store()));
+    r.start();
+    const auto result = r.status();
+    CHECK(result.rc == 1);
+    CHECK(result.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    CHECK(result.result_provenance == "imprint:store_unavailable");
+    const auto rows = captured_rows(result.captured);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].rfind("status|failed|store_unavailable|", 0) == 0);
 }

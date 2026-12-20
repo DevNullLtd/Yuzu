@@ -283,7 +283,9 @@ FRAGMENT_FILES = [
 # processes.detail: +1 on top of 273 = 274, re-derived by running this test.
 # imprint.find (ReadOnly/None, FileRetrieval:Read, High, gate AdminOrApproval, ForensicsRead): +1 on top of 274 = 275,
 # re-derived by running this test. Ships enabled: no kill-switch seed.
-EXPECTED_TOTAL_ROWS = 275
+# imprint.status (ReadOnly/None, FileRetrieval:Read, Low, gate None, ForensicsRead): +1 on top of 275 = 276,
+# re-derived by running this test. Ships enabled: no kill-switch seed.
+EXPECTED_TOTAL_ROWS = 276
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
 # with no catalogue row may carry — server-side handlers with no

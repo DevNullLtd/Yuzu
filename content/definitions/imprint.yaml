@@ -1,6 +1,6 @@
 ## Imprint Definitions
-## Reads or sets Imprint's local switch, byte budget and excluded directories, and finds files by SHA-256 (ADR-3019).
-## Plugin: imprint | Actions: configure, find
+## Reads or sets Imprint's local switch, byte budget and excluded directories, finds files by SHA-256, and reports the state of the index (ADR-3019).
+## Plugin: imprint | Actions: configure, find, status
 ##
 ## Imprint keeps a retained file identity index on each device. It is on by default and has its
 ## own switch; this action reads or sets that switch, the byte budget and the excluded
@@ -18,6 +18,10 @@
 ## answer is exactly as complete as the index, and says how complete that is. Dispatched under the
 ## FileRetrieval securable with AdminOrApproval, and its stored rows are read at Forensics:Read
 ## like every Imprint row.
+##
+## status reports what the store says about the index itself, with no parameter and no approval:
+## the indexing state, the store's size, why the baseline is not indexing, the excluded directories
+## no walk has reached, and each volume's state and coverage. It reads the store and starts no walk.
 
 ---
 apiVersion: yuzu.io/v1alpha1
@@ -305,6 +309,102 @@ spec:
 
   approval:
     mode: role-gated
+
+  permissions:
+    executeRoles: [endpoint-admin]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.1.0
+    requiredPlugins: [imprint]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.imprint.status
+  displayName: Imprint Index Status
+  version: 1.0.0
+  description: >
+    Reports the state of the retained file identity index on a device, from the store, in place: the
+    indexing state, the store's size and entry count (unknown when a figure could not be read), why the
+    baseline is not indexing (the switch off, a volume list the device could not give or gave in part, a
+    filesystem scope the agent could not make, a store failure), each excluded directory no walk has yet
+    reached, and each volume with its state and the scopes it does not cover. It reads the store and starts
+    no walk and hashes nothing. Every answer ends with one status row, the trailer, which counts the rows
+    before it, so a reader can tell a whole answer from a cut one. The coverage row reads partial while
+    anything is left out, and always while Imprint is switched off (off=1). On by default (an operator can
+    switch it off with the plugin kill switch); it needs no approval. Stored results are read at
+    Forensics:Read.
+  tags: [filesystem, inventory, file-identity]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: imprint
+    action: status
+    concurrency: per-device
+
+  result:
+    # indexing|state|<state>
+    # store|data_bytes|<n|unknown>   store|physical_bytes|<n|unknown>   store|entries|<n|unknown>
+    # baseline|<starting|running|off|store_dir_unnamed|fs_scope_unavailable|plan_unreadable|plan_partial|store_error>
+    # exclusion|<dir>|not_seen       exclusions_dropped|<n>
+    # volume|<mount>|<fstype>|<state>|gen=<n>|reconciled=<time>|changed=<time>   volumes_dropped|<n>
+    # gap|<scope>|<reason>|entries=<n|unknown>   gaps_dropped|<n>
+    # coverage|<complete|partial>|<reason>=<n>,...
+    # status|<ok|failed>|<reason>|volumes=|gaps=|exclusions=|rows=
+    columns:
+      - name: row_kind
+        type: string
+        discriminator: true
+        values: [indexing, store, baseline, exclusion, exclusions_dropped, volume, volumes_dropped, gap, gaps_dropped, coverage, status]
+        description: 'Row shape discriminator (field 0). The status row is the last row of every answer and there is exactly one.'
+        example: indexing
+        platforms: [windows, linux, darwin]
+      - name: field_1
+        type: string
+        description: 'indexing: the word state. store: data_bytes, physical_bytes or entries. baseline: why the baseline is not indexing, or running. exclusion: the excluded directory, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX. exclusions_dropped, volumes_dropped and gaps_dropped: how many rows were left out. volume: the mount point. gap: the scope not covered. coverage: complete or partial. status: ok or failed.'
+        example: state
+        platforms: [windows, linux, darwin]
+      - name: field_2
+        type: string
+        description: 'indexing: off, disabled_budget_too_small, measurement_failed, budget_reduction_pending, capped, paused_low_disk or active. store: the figure in whole bytes or entries, or unknown. exclusion: not_seen. volume: the filesystem type. gap: the reason. coverage: the reasons with their counts, or "-". status: the reason, a closed token, or "-".'
+        example: active
+        platforms: [windows, linux, darwin]
+      - name: field_3
+        type: string
+        description: 'volume: the volume state. gap: entries=<n> or entries=unknown. status: volumes=<n>.'
+        example: current
+        platforms: [windows, linux, darwin]
+      - name: field_4
+        type: string
+        description: 'volume: gen=<n>, the volume coverage generation. status: gaps=<n>.'
+        example: gen=3
+        platforms: [windows, linux, darwin]
+      - name: field_5
+        type: string
+        description: 'volume: reconciled=<time>, seconds since the epoch. status: exclusions=<n>, the exclusion rows.'
+        example: reconciled=1763251200
+        platforms: [windows, linux, darwin]
+      - name: field_6
+        type: string
+        description: 'volume: changed=<time>, seconds since the epoch. status: rows=<n>, the number of rows before this one.'
+        example: changed=1763251200
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "Report the state of the Imprint index"
+
+  gather:
+    ttlSeconds: 600
+
+  approval:
+    mode: auto
 
   permissions:
     executeRoles: [endpoint-admin]
