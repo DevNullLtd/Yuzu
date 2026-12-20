@@ -26,12 +26,19 @@ struct NotifyDecision {
     std::string output_line;
     int rc = 0;
     bool unavailable = false; ///< also report the typed status UNAVAILABLE
+    std::string_view provenance; ///< the typed result's provenance when `unavailable` and the leg has no reason of its own
 };
 
 [[nodiscard]] inline NotifyDecision classify_notify_add(bool added) {
     if (added)
         return {"status|ok", 0, false};
     return {"status|error|notification could not be shown", 1, true};
+}
+
+/// What a notification leg answers when the call has no time left to show one (the wait is under
+/// kFormMinShow): nothing is shown, and the answer says why.
+[[nodiscard]] inline NotifyDecision classify_notify_no_time() {
+    return {"status|error|no time left to show the notification", 1, true, "interaction:notify_no_time"};
 }
 
 /// The one storage key that holds do-not-disturb: the flag and its expiry in a single value.
