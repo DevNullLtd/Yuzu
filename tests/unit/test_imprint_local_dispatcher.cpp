@@ -174,10 +174,12 @@ struct Running {
         return dispatcher.run(plugin->descriptor(), "configure", params);
     }
     /// `find` for the digests named: the text outlives the call.
-    Result find(const std::string& digests, const char* after = nullptr) {
+    Result find(const std::string& digests, const char* after = nullptr, const char* sizes = nullptr) {
         std::vector<YuzuParam> params{{"digests", digests.c_str()}};
         if (after != nullptr)
             params.push_back({"after", after});
+        if (sizes != nullptr)
+            params.push_back({"sizes", sizes});
         yuzu::agent::LocalDispatcher dispatcher;
         return dispatcher.run(plugin->descriptor(), "find", params);
     }
@@ -1079,4 +1081,51 @@ TEST_CASE("imprint plugin: status with no store answers a failed trailer", "[imp
     const auto rows = captured_rows(result.captured);
     REQUIRE(rows.size() == 1);
     CHECK(rows[0].rfind("status|failed|store_unavailable|", 0) == 0);
+}
+
+TEST_CASE("imprint plugin: find refuses sizes it cannot read with the trailer alone", "[imprint][actions][find]") {
+    Running r;
+    r.start();
+    std::string many;
+    for (int i = 0; i < 65; ++i)
+        many += (many.empty() ? "" : ",") + std::to_string(i);
+    for (const auto& [sizes, token] : std::vector<std::pair<std::string, const char*>>{
+             {"12,,13", "bad_sizes"}, {"-1", "bad_sizes"}, {"abc", "bad_sizes"}, {many, "too_many_sizes"}}) {
+        INFO(token);
+        const auto result = r.find(repeated_digest("07"), nullptr, sizes.c_str());
+        CHECK(result.rc == 1);
+        CHECK(result.result_provenance == std::string{"imprint:"} + token);
+        const auto rows = captured_rows(result.captured);
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].rfind(std::string{"find|invalid|"} + token + "|digests=0|", 0) == 0);
+    }
+}
+
+TEST_CASE("imprint plugin: find reports a stored match whatever size it names", "[imprint][actions][find]") {
+    Running r;
+    r.seed_roots = false;
+    exclude_host_roots(r.store());
+    seed_hashed_file(r.store(), "vol/find", "report.pdf", "07");
+    r.start();
+    const auto result = r.find(repeated_digest("07"), nullptr, "1");
+    CHECK(result.rc == 0);
+    const auto rows = captured_rows(result.captured);
+    CHECK(rows.front().rfind("match|" + repeated_digest("07") + "|vol/find/report.pdf|", 0) == 0);
+    CHECK(rows.back().rfind("find|ok|-|digests=1|matches=1|", 0) == 0);
+}
+
+TEST_CASE("imprint plugin: a lookup naming sizes while the switch is off is answered at once, not after its wait",
+          "[imprint][actions][find]") {
+    Running r;
+    r.seed_roots = false;
+    exclude_host_roots(r.store());
+    seed_hashed_file(r.store(), "vol/find", "report.pdf", "07");
+    r.start();
+    REQUIRE(r.run({{"enabled", "false"}}).rc == 0);
+    // the worker's tick ends without going on, which ends the ticket; a lookup that waited on it would take 30 s
+    const auto begun = std::chrono::steady_clock::now();
+    const auto result = r.find(repeated_digest("07"), nullptr, "48213");
+    CHECK(std::chrono::steady_clock::now() - begun < std::chrono::seconds{20});
+    CHECK(result.rc == 0);
+    CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
 }

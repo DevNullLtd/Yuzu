@@ -169,9 +169,9 @@ std::expected<std::vector<std::string>, std::string> store_dirs_of(const imprint
     return store_dirs;
 }
 
-/// One tick: the byte budget's own maintenance, then one step of the baseline. A budget that still has
+/// The tick's own work: the byte budget's maintenance, then one step of the baseline. A budget that still has
 /// batches to run, or a store error, ends the tick before the baseline starts.
-imprint::TickOutcome run_baseline_tick(imprint::ImprintDb& db, BaselineRun& run, imprint::StepFlags& flags,
+imprint::TickOutcome run_baseline_step(imprint::ImprintDb& db, BaselineRun& run, imprint::StepFlags& flags,
                                        std::atomic<imprint::BaselineNote>& note, const imprint::TickEnv& env) {
     // The step's flag is published before anything reads the settings: a configure that commits after that read
     // finds it and ends the step. The agent core makes it: a hash worker can outlive this plugin.
@@ -197,6 +197,28 @@ imprint::TickOutcome run_baseline_tick(imprint::ImprintDb& db, BaselineRun& run,
     const auto stepped = imprint::baseline_step(db, boundary, run.step, stop, now);
     note = run.step.note;
     return stepped;
+}
+
+/// Ends the lookups posted before a tick began unless the tick goes on: a lookup waiting on a worker that stopped,
+/// is idle or failed would otherwise wait out its deadline. One posted after the tick began is left for the next.
+struct TicketRelease {
+    imprint::LookupQueue& queue;
+    std::uint64_t mark;
+    imprint::TickOutcome outcome{imprint::TickOutcome::store_error}; // what a tick that threw ends as
+    ~TicketRelease() {
+        if (outcome != imprint::TickOutcome::more)
+            queue.release_through(mark);
+    }
+};
+
+/// One tick, and the end of the lookups it leaves behind.
+imprint::TickOutcome run_baseline_tick(imprint::ImprintDb& db, BaselineRun& run, imprint::StepFlags& flags,
+                                       std::atomic<imprint::BaselineNote>& note, imprint::LookupQueue& lookups,
+                                       const imprint::TickEnv& env) {
+    TicketRelease release{lookups, lookups.posted()};
+    run.step.lookups = &lookups;
+    release.outcome = run_baseline_step(db, run, flags, note, env);
+    return release.outcome;
 }
 
 } // namespace
@@ -249,6 +271,7 @@ public:
             worker = std::move(worker_);
             db = std::move(db_);
             steps_->latch(); // a hash in flight ends at its next read, before the stop request; no later step starts
+            lookups_->close(); // a lookup waiting for the worker is answered with what the store holds
         }
         if (db)
             db->request_stop(); // the store's statements and lock waits end before the join
@@ -294,6 +317,8 @@ private:
         std::lock_guard lock(mu_);
         steps_->latch();
         steps_ = make_steps(); // the steps of this load are not the latched ones
+        lookups_->close();
+        lookups_ = std::make_shared<imprint::LookupQueue>();
         note_ = std::make_shared<std::atomic<imprint::BaselineNote>>(imprint::BaselineNote::starting);
         if (db_)
             db_->request_stop();
@@ -308,9 +333,9 @@ private:
         }
         db_ = std::shared_ptr<imprint::ImprintDb>{std::move(*opened)};
         worker_ = std::make_unique<imprint::MaintenanceWorker>(
-            [db = db_, steps = steps_, note = note_, run = std::make_shared<BaselineRun>()](
+            [db = db_, steps = steps_, note = note_, lookups = lookups_, run = std::make_shared<BaselineRun>()](
                 const imprint::TickEnv& env) {
-                return run_baseline_tick(*db, *run, *steps, *note, env);
+                return run_baseline_tick(*db, *run, *steps, *note, *lookups, env);
             },
             imprint::kTickInterval);
     }
@@ -319,6 +344,7 @@ private:
     void release() {
         std::lock_guard lock(mu_);
         steps_->latch();
+        lookups_->close();
         if (db_)
             db_->request_stop();
         worker_.reset();
@@ -420,23 +446,42 @@ private:
 
     /// `find`: the stored answer to the digests asked for. It reads the store in one call and never starts a walk.
     int do_find(yuzu::CommandContext& ctx, yuzu::Params params) {
-        const auto request = imprint::parse_find_request(params.get("digests"), params.has("after") ? params.get("after") : std::string_view{});
+        const auto request =
+            imprint::parse_find_request(params.get("digests"), params.has("after") ? params.get("after") : std::string_view{},
+                                        params.has("sizes") ? params.get("sizes") : std::string_view{});
         if (!request) {
             const auto answer = imprint::find_invalid(request.error());
             return finish_answer(ctx, answer, imprint::to_string(request.error()));
         }
         std::shared_ptr<imprint::ImprintDb> db;
+        std::shared_ptr<imprint::LookupQueue> lookups;
         {
             std::lock_guard lock(mu_);
             db = db_;
+            lookups = lookups_;
         }
         if (!db)
             return finish_answer(ctx, imprint::find_failed("store_unavailable"), "store_unavailable");
         const auto store_dirs = store_dirs_of(*db);
         if (!store_dirs)
             return finish_answer(ctx, imprint::find_failed("store_dir_unnamed"), "store_dir_unnamed");
-        const auto snapshot =
-            db->answer_snapshot(request->digests, imprint::answer_read_of(*request));
+        imprint::LookupOps ops;
+        ops.now = [] { return std::chrono::steady_clock::now(); };
+        ops.read = [&](const imprint::AnswerRead& read) { return db->answer_snapshot(request->digests, read); };
+        ops.post = [&](std::vector<int64_t> sizes, std::vector<int64_t> rows) {
+            const auto ticket = lookups->post(std::move(sizes), std::move(rows));
+            if (ticket) {
+                std::lock_guard lock(mu_);
+                if (worker_)
+                    worker_->wake();
+            }
+            return ticket;
+        };
+        ops.wait = [&](std::uint64_t ticket, std::chrono::steady_clock::time_point deadline) {
+            return lookups->wait(ticket, deadline);
+        };
+        const auto looked = imprint::run_lookup(*request, request->sizes, ops);
+        const auto& snapshot = looked.snapshot;
         std::optional<imprint::ExclusionPolicy> policy;
         if (snapshot)
             policy.emplace(snapshot->settings.excluded_dirs, *store_dirs, imprint::fold_for(imprint::kHostOs));
@@ -512,6 +557,8 @@ private:
     /// Why the latest baseline step could not go on, copied here after each tick (diagnostic only: `status` reads it).
     std::shared_ptr<std::atomic<imprint::BaselineNote>> note_{
         std::make_shared<std::atomic<imprint::BaselineNote>>(imprint::BaselineNote::starting)};
+    /// The lookups waiting for the worker; one queue to a load, closed when the load ends.
+    std::shared_ptr<imprint::LookupQueue> lookups_{std::make_shared<imprint::LookupQueue>()};
     std::unique_ptr<imprint::MaintenanceWorker> worker_;
     std::string open_error_;
 };

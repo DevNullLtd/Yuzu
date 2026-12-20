@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -32,11 +33,13 @@ namespace yuzu::imprint {
 
 /// Digests one request may name (4,096 characters of hex, the definition's maxLength).
 inline constexpr std::size_t kMaxDigests = 64;
+/// File sizes one request may name for the worker to hash the pending files of (a size is a decimal number).
+inline constexpr std::size_t kMaxSizes = 64;
 /// Characters of one digest's hex.
 inline constexpr std::size_t kDigestChars = 2 * std::tuple_size_v<Sha256Digest>;
 
 /// Why a request is refused: one closed token, never a word of the request.
-enum class FindFault : std::uint8_t { no_digests, bad_digests, too_many_digests, bad_after };
+enum class FindFault : std::uint8_t { no_digests, bad_digests, too_many_digests, bad_after, bad_sizes, too_many_sizes };
 
 [[nodiscard]] constexpr const char* to_string(FindFault f) noexcept {
     switch (f) {
@@ -48,6 +51,10 @@ enum class FindFault : std::uint8_t { no_digests, bad_digests, too_many_digests,
         return "too_many_digests";
     case FindFault::bad_after:
         return "bad_after";
+    case FindFault::bad_sizes:
+        return "bad_sizes";
+    case FindFault::too_many_sizes:
+        return "too_many_sizes";
     }
     return "bad_digests";
 }
@@ -57,6 +64,7 @@ struct FindRequest {
     std::vector<Sha256Digest> digests; ///< 1..kMaxDigests, in request order, each once
     int64_t after_file{0};             ///< with one digest: read on after the name at this position, 0 and 0 from the start
     int64_t after_path{0};
+    std::vector<int64_t> sizes; ///< sizes whose pending files are hashed before the answer, ascending, each once
 };
 
 /// The position `<file row>.<path row>` of a match row's `at=`: two whole numbers of at least one, nothing else.
@@ -71,11 +79,39 @@ struct FindRequest {
     return std::pair{*file, *path};
 }
 
+/// The sizes of `text`, a comma-separated list of whole numbers (no sign, space or empty element): ascending, each once,
+/// at most kMaxSizes.
+[[nodiscard]] inline std::expected<std::vector<int64_t>, FindFault> parse_sizes(std::string_view text) {
+    std::vector<int64_t> sizes;
+    std::size_t at = 0;
+    while (true) {
+        const auto comma = text.find(',', at);
+        const std::string_view one = text.substr(at, comma == std::string_view::npos ? comma : comma - at);
+        int64_t value = 0;
+        const auto [end, ec] = std::from_chars(one.data(), one.data() + one.size(), value);
+        if (one.empty() || ec != std::errc{} || end != one.data() + one.size() || value < 0 ||
+            !std::ranges::all_of(one, [](char c) { return c >= '0' && c <= '9'; }))
+            return std::unexpected(FindFault::bad_sizes);
+        if (std::ranges::find(sizes, value) == sizes.end()) {
+            if (sizes.size() == kMaxSizes)
+                return std::unexpected(FindFault::too_many_sizes);
+            sizes.push_back(value);
+        }
+        if (comma == std::string_view::npos)
+            break;
+        at = comma + 1;
+    }
+    std::ranges::sort(sizes);
+    return sizes;
+}
+
 /// The digests of `text`: concatenated SHA-256 hex, no separator, either case. Every character is checked as hex
 /// before anything is decoded; a repeated digest is read once. `after` (empty for none) resumes one digest's names
-/// after the position of the last one read, so it is refused with more than one digest.
+/// after the position of the last one read, so it is refused with more than one digest. `sizes` (empty for none) is
+/// a comma-separated list of whole numbers.
 [[nodiscard]] inline std::expected<FindRequest, FindFault> parse_find_request(std::string_view text,
-                                                                              std::string_view after = {}) {
+                                                                              std::string_view after = {},
+                                                                              std::string_view sizes = {}) {
     if (text.empty())
         return std::unexpected(FindFault::no_digests);
     if (text.size() % kDigestChars != 0)
@@ -106,6 +142,12 @@ struct FindRequest {
             return std::unexpected(FindFault::bad_after);
         request.after_file = at->first;
         request.after_path = at->second;
+    }
+    if (!sizes.empty()) {
+        auto named = parse_sizes(sizes);
+        if (!named)
+            return std::unexpected(named.error());
+        request.sizes = std::move(*named);
     }
     return request;
 }

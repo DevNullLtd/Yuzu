@@ -1074,3 +1074,27 @@ TEST_CASE("imprint lookup: a store that cannot be read is carried to the caller"
     REQUIRE_FALSE(out.snapshot.has_value());
     CHECK(out.snapshot.error() == "store_unavailable");
 }
+
+TEST_CASE("imprint find: the sizes of a request are whole numbers, ascending and each once", "[imprint][find][parse]") {
+    const auto digest = hex_of_byte(0x11);
+    const auto ok = parse_find_request(digest, {}, "4096,12,4096,0");
+    REQUIRE(ok.has_value());
+    CHECK(ok->sizes == std::vector<int64_t>{0, 12, 4096});
+    CHECK(parse_find_request(digest)->sizes.empty());
+    CHECK(parse_find_request(digest, {}, "9223372036854775807")->sizes == std::vector<int64_t>{INT64_MAX});
+    for (const char* bad : {"9223372036854775808", "-1", "+1", "1,,2", ",1", "1,", "1 ", " 1", "0x10", "1.5", "abc", "1;2"}) {
+        INFO(bad);
+        const auto refused = parse_find_request(digest, {}, bad);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error() == FindFault::bad_sizes);
+    }
+    std::string many;
+    for (std::size_t i = 0; i < kMaxSizes; ++i)
+        many += (many.empty() ? "" : ",") + std::to_string(i);
+    CHECK(parse_find_request(digest, {}, many)->sizes.size() == kMaxSizes);
+    CHECK(parse_find_request(digest, {}, many + ",64").error() == FindFault::too_many_sizes);
+    // a size repeated does not count twice against the cap
+    CHECK(parse_find_request(digest, {}, many + ",0")->sizes.size() == kMaxSizes);
+    CHECK(std::string{to_string(FindFault::bad_sizes)} == "bad_sizes");
+    CHECK(std::string{to_string(FindFault::too_many_sizes)} == "too_many_sizes");
+}

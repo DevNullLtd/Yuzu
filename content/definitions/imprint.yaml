@@ -236,6 +236,20 @@ spec:
         validation:
           maxLength: 40
           pattern: '^[0-9]+\.[0-9]+$'
+      sizes:
+        type: string
+        displayName: File Sizes To Hash First
+        description: >
+          Optional. Up to 64 file sizes in bytes, whole numbers separated by commas, for example
+          "48213,1048576". Before the answer is read, the device hashes the files of exactly these sizes
+          that are still waiting for a hash, then reads the index, so a file of the size of the one sought
+          that was not yet hashed can still be found. It waits for that work at most about 30 seconds of the
+          60 a lookup may take, and does not wait when no size is named. A value that is not such a list,
+          or names more than 64 sizes, is refused with a find row reading invalid, before the store is read.
+          Unlike the digests, the sizes are kept in the execution record.
+        validation:
+          maxLength: 1280
+          pattern: '^[0-9]+(,[0-9]+)*$'
 
   result:
     # match|<sha256>|<path>|<size>|<hashed_at>|vol=<id>|gen=<n>|at=<file row>.<path row>|indexed|more=<0|1>

@@ -24,6 +24,7 @@ BUDGET = REPO_ROOT / "agents" / "plugins" / "imprint" / "src" / "imprint_budget.
 ALL_OSES = ["windows", "linux", "darwin"]
 DEFINITION_ID = "crossplatform.imprint.configure"
 FIND_ID = "crossplatform.imprint.find"
+MAX_SIZES = 64
 STATUS_ID = "crossplatform.imprint.status"
 PARAMETERS = ["enabled", "tags_enabled", "budget_bytes", "free_disk_floor_bytes", "excluded_dirs"]
 LIST_PATTERN = r"^\s*\[[\s\S]*\]\s*$"
@@ -106,7 +107,7 @@ class ImprintDefinition(unittest.TestCase):
         spec = _definitions()[FIND_ID]["spec"]
         self.assertEqual(spec["parameters"]["required"], ["digests"])
         props = spec["parameters"]["properties"]
-        self.assertEqual(list(props), ["digests", "after"])
+        self.assertEqual(list(props), ["digests", "after", "sizes"])
         header = (REPO_ROOT / "agents" / "plugins" / "imprint" / "src" / "imprint_find.hpp").read_text(encoding="utf-8")
         self.assertRegex(header, rf"kMaxDigests\s*=\s*{MAX_DIGESTS}\b")
         validation = props["digests"]["validation"]
@@ -115,6 +116,11 @@ class ImprintDefinition(unittest.TestCase):
         after = props["after"]["validation"]
         self.assertEqual(after["pattern"], r"^[0-9]+\.[0-9]+$")
         self.assertNotIn("after", spec["parameters"]["required"])
+        sizes = props["sizes"]["validation"]
+        self.assertRegex(header, rf"kMaxSizes\s*=\s*{MAX_SIZES}\b")
+        self.assertEqual(sizes["pattern"], r"^[0-9]+(,[0-9]+)*$")
+        self.assertGreaterEqual(sizes["maxLength"], MAX_SIZES * 20 - 1)  # 64 numbers of up to 19 digits
+        self.assertNotIn("sizes", spec["parameters"]["required"])
 
     def test_find_result_columns_cover_every_row_the_plugin_writes(self):
         columns = _definitions()[FIND_ID]["spec"]["result"]["columns"]
