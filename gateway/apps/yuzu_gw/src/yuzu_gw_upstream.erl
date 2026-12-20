@@ -4851,7 +4851,7 @@ entry_origin(Seq) ->
 %%% The owed rows (yuzu_gw_guardian_store) follow the same disposition: only monotonic readings
 %%% are compared, in this VM, nothing is persisted (a node restart empties the rows and their
 %%% stamps together), and a pass is bounded by the number of agents (one row per agent), so no
-%%% cap on a pass is needed. Three clocks act on a row, each recorded in
+%%% cap on a pass is needed. Three things act on a row, each recorded in
 %%% docs/clock-guarded-retention.md:
 %%%   - every 30 s from the tick, sweep_owed/1 deletes a `settled' row whose last round began 30
 %%%     minutes ago (backoff memory; no other state is swept);

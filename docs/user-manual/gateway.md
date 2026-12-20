@@ -2845,9 +2845,12 @@ read "What can still be lost" below before you rely on it.
   and never `INVALID_ARGUMENT`, so `rejected` stays at 0. The server change (PR 3) is not to send
   the status until a mass-rejection rule has shipped and a rig run has shown that a server that
   rejects everything for an hour and is then fixed loses nothing (design doc 7.4, "The PR 3 gate").
-  Until then, if `rejected` rises, look at the server's log and its Guardian store first: the
-  cause is the server's, and the gateway cannot tell it from a bad report. A restart of the gateway
-  does not help and discards every held report and owed row (see "What can still be lost").
+  Today a rise of `rejected` can only be a request the gateway could not encode: look at the
+  `Upstream RPC <Method> raised` row of the log table (`code="encode"`). Once the server change
+  sends the status, a rise is the server's statement about a report, and the gateway cannot tell a
+  bad report from a server that rejects good ones: look at the server's log and its Guardian store
+  first. A restart of the gateway does not help and discards every held report and owed row (see
+  "What can still be lost").
 - **Limits on retrying.** Only the 10 minute TTL limits a retry after a failure that says nothing
   about the event (a refused or lost connection, a stream limit). After 8 tries that ended in a
   timeout, an `acknowledged=false` answer, or an error status other than `INVALID_ARGUMENT`, `UNAVAILABLE` and

@@ -1265,11 +1265,11 @@ sends INVALID_ARGUMENT on this call and no released agent keeps a copy to send a
   has shipped and a rig run has shown "the server rejects everything for an hour, then is fixed:
   nothing lost".** A distinct status alone is not enough: a server with a validator bug cannot label
   its own fault.
-- Until that rule has shipped, an `INVALID_ARGUMENT` the gateway receives ends the report as
-  `lost{rejected}` and nothing else does (the classifier of this change, pinned by
+- Until that rule has shipped, an `INVALID_ARGUMENT` answer or a local encode error ends the report
+  as `lost{rejected}`, and nothing else ends a report early (the classifier of this change, pinned by
   `classification_of_every_status`). That is why the status must stay unsent until the rule exists.
 - PR 3 must also carry: `INVALID_ARGUMENT` only from a closed list of stateless checks on the frame
-  (no stored state, so a server fault cannot produce it for a valid frame); a server counter per
+  (no stored state, so a store fault cannot produce it); a server counter per
   reason on that list; an acceptance test that feeds the server frames from every released agent
   build (version skew is the likeliest cause of a mass rejection); and a counter of its own for the
   id-collision row, the one refusal in the table that depends on stored state.
@@ -1281,8 +1281,9 @@ sends INVALID_ARGUMENT on this call and no released agent keeps a copy to send a
   terminal for a truly bad report (a current verdict that is rejected would cycle until superseded,
   pinning its owed row and showing in `replay_stuck`; this design accepts that only for reports the
   server does not refuse); in a lasting fault the agents with full tails replay about every 10
-  minutes, a load estimated, not measured, at about a third of what the gate measured for 384-frame
-  tails; and it changes the R4 clause "a single device's is still lost". The rule is decided in PR 3,
+  minutes, a load estimated, not measured: for 5,000 agents about 8 agents a second, against the 21 to 31
+  agents a second the replay path was measured to serve with 384-frame tails (`docs/user-manual/gateway.md`,
+  "What was measured"); and it changes the R4 clause "a single device's is still lost". The rule is decided in PR 3,
   with PR 4 built and measured; any rule should keep its state in the per-agent owed row, not in the
   upstream client process.
 
