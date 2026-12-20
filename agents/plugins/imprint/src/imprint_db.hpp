@@ -35,6 +35,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <vector>
 
 struct sqlite3;
@@ -228,6 +229,19 @@ enum class MakeRoom { evicted, nothing_to_evict, not_capped, checkpointed, stale
 
 /// A SHA-256 digest: 32 raw bytes.
 using Sha256Digest = std::array<std::uint8_t, 32>;
+
+/// The 32 bytes a 64-character hex digest names; nullopt when the text is not 64 characters long. The characters
+/// themselves are not checked and are taken as lower case: the bounded hasher's own text is, and a caller's text
+/// is checked before it gets here.
+[[nodiscard]] inline std::optional<Sha256Digest> digest_of_hex(const std::string& hex) noexcept {
+    if (hex.size() != 2 * std::tuple_size_v<Sha256Digest>)
+        return std::nullopt;
+    const auto nibble = [](char c) { return c >= 'a' ? c - 'a' + 10 : c - '0'; };
+    Sha256Digest out{};
+    for (std::size_t i = 0; i < out.size(); ++i)
+        out[i] = static_cast<std::uint8_t>(nibble(hex[2 * i]) << 4 | nibble(hex[2 * i + 1]));
+    return out;
+}
 
 /// Where the digest pass stands: the next pending file is the first after (after_size, after_row).
 struct DigestPosition {
