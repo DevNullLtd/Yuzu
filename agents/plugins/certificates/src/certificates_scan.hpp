@@ -222,6 +222,12 @@ enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh, pe,
     return m != Magic::none && m != Magic::pe && m != Magic::macho;
 }
 
+// ---- the scan's cursor ----
+
+/// A scan seals its cursor under its own label, so a token of `discover` is refused by `scan` and a token of `scan` by
+/// `discover` before any plan is built. The bounds are discover's.
+inline constexpr cd::CursorShape kScanCursor{.label = "yuzu.certificates.scan.cursor"};
+
 // ---- the keystore password a scan names ----
 
 /// The request parameter that names the ONE keystore password of a scan: the KEY of a secret the operator configured

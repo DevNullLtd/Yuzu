@@ -13,13 +13,20 @@
  *    walk and protocols cursor bounds that are built on it.
  *  - seal: a token that opens under a body the codec does not read, or an encode that skips the shape's bounds,
  *    fails the seal case.
+ *  - labels: two actions that seal under one label, or a label or body layout that changes, fails the golden case:
+ *    the exact token of a fixed state under a fixed key, per action, and the refusal of each token by the others.
  */
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <certificates_cursor.hpp>
+#include <certificates_scan.hpp>
+#include <certificates_walk.hpp>
+#include <protocols_action.hpp>
 
+#include <array>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace cd = yuzu::certificates_discover;
@@ -201,4 +208,36 @@ TEST_CASE("cursor codec: the seal wraps exactly the body and a token opens under
     CHECK(cd::encode_cursor_body(too_long).empty());
     CHECK(cd::encode_cursor(too_long, fixed_key()).empty());
     CHECK(cd::encode_cursor(c, st::Key{}).empty()); // an unset key seals nothing
+}
+
+TEST_CASE("cursor codec: each action seals under its own label, and the token of a fixed state is pinned", "[certificates_discover]") {
+    struct Action {
+        const char* name;
+        cd::CursorShape shape;
+        std::string_view golden;
+    };
+    // the same state and key under four labels: the mac names no label, the sealed body differs by it
+    const std::array<Action, 4> actions = {{
+        {"discover", cd::CursorShape{},
+        "cd1.1lVInVFemm4Tj31eb5LcHGCMnP4SGbbcKoX7lQ/D9fA0bDg+H269tgerwexkgcCect9zOdCO7zk3Ff9sjB16"
+        "LLFjPuVP4VdpXF6e0OtDCO8u/lSnbsnLdEiBsdofVnvPH+FjA0Nc.21cdde29458d3ee1f7a7bf15b155b077"},
+        {"scan", yuzu::certificates_scan::kScanCursor,
+        "cd1.g3dZ/fTPvm9O4xA8QKkRuMUkrTh8pb0nwwf1hWoiWiBbMsqMlg9UhDj1H+KsM01oNPLmD+TFlqwCVFHkqXcp"
+        "/uvVX+Y/5O07Ha+msvKGKbH1k7ipY243YLpHALawruT3HgDMFn82.21cdde29458d3ee1f7a7bf15b155b077"},
+        {"walk", yuzu::certificates_walk::kWalkCursor,
+        "cd1.EQirhlZZfrJJ6XH55ZMjVUS4EvzJ0kNH+GA2A6KEwynpdtHmITg9nrgIgQg2yq4FPrmJp0mWXtiztAeUTFQD"
+        "3EZws/eUZyl4sf0LdIOuamhmr1HdHbxV48CBiXJQ3DvpDro7oZT7.21cdde29458d3ee1f7a7bf15b155b077"},
+        {"protocols", cd::CursorShape{.label = yuzu::certificates_protocols::kProtocolsCursorLabel},
+        "cd1.gDYQuRdcRGalpdOzStJDcmxyeCShYso84DAJW3hi7y8ZYc2WG3C2Ipz/tZPxBEzuSSYbMIOIAmyE2vTVjVRk"
+        "nAPMHHNWXc6auGzuY1k0B18f46ryFOsN/W8pJPpgv6bK2jRUnpcs.21cdde29458d3ee1f7a7bf15b155b077"},
+    }};
+    for (std::size_t i = 0; i < actions.size(); ++i) {
+        INFO(actions[i].name);
+        const std::string token = cd::encode_cursor(populated(), fixed_key(), actions[i].shape);
+        CHECK(token == actions[i].golden);
+        REQUIRE(cd::decode_cursor(token, fixed_key(), actions[i].shape).has_value());
+        for (std::size_t j = 0; j < actions.size(); ++j)
+            if (j != i)
+                CHECK_FALSE(cd::decode_cursor(token, fixed_key(), actions[j].shape).has_value());
+    }
 }

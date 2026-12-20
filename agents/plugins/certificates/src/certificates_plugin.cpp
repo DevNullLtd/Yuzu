@@ -2391,10 +2391,11 @@ struct ActionCall {
 };
 
 /// One slice of `discover` or of `scan`: the same driver, cursor key, load check, decode and rows, over the plan `make_plan`
-/// builds from the platform context. A cursor of one action is refused by the other (its query and its plan differ).
+/// builds from the platform context. A cursor of one action is refused by the other: each seals under its own label.
 template <class MakePlan>
 yuzu::certificates_discover::SliceResult run_plan_slice(const ActionCall& call, const yuzu::certificates_discover::Request& req,
-                                                        std::string_view action, MakePlan make_plan) {
+                                                        std::string_view action, const yuzu::certificates_discover::CursorShape& cursor,
+                                                        MakePlan make_plan) {
     namespace cd = yuzu::certificates_discover;
     const auto deadline = std::chrono::steady_clock::now() + kDiscoverActionBudget;
     const cd::PlatformCtx platform = slice_platform(deadline);
@@ -2402,6 +2403,7 @@ yuzu::certificates_discover::SliceResult run_plan_slice(const ActionCall& call, 
     env.request = &req;
     env.make_plan = [platform, make_plan] { return make_plan(platform); };
     env.key = discover_key(); // a draw that failed at init is tried again here
+    env.cursor = cursor;
     env.busy_reason = [&hold = call.hold, action] {
         return yuzu::certificates_governor::admit(static_cast<bool>(hold), [action] { return device_refuses_call(action); });
     };
@@ -2413,7 +2415,8 @@ yuzu::certificates_discover::SliceResult run_plan_slice(const ActionCall& call, 
 yuzu::certificates_discover::SliceResult run_discover(const ActionCall& call) {
     namespace cd = yuzu::certificates_discover;
     const cd::Request req = cd::parse_request(call.param(), std::span<const std::string_view>(cd::kSourceKinds));
-    return run_plan_slice(call, req, "discover", [](const cd::PlatformCtx& platform) { return cd::build_platform_plan(platform); });
+    return run_plan_slice(call, req, "discover", cd::CursorShape{},
+                          [](const cd::PlatformCtx& platform) { return cd::build_platform_plan(platform); });
 }
 
 yuzu::certificates_discover::SliceResult run_scan(const ActionCall& call) {
@@ -2429,7 +2432,7 @@ yuzu::certificates_discover::SliceResult run_scan(const ActionCall& call) {
     const auto make_plan = [operator_password](const cd::PlatformCtx& platform) {
         return yuzu::certificates_scan::build_scan_plan(platform, operator_password);
     };
-    return run_plan_slice(call, req, "scan", make_plan);
+    return run_plan_slice(call, req, "scan", yuzu::certificates_scan::kScanCursor, make_plan);
 }
 
 /// One slice of `walk` (ADR-3010 D12): the same driver, cursor key and rows, over the stages of certificates_walk.hpp

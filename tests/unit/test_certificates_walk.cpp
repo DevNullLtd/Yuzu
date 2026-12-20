@@ -2292,9 +2292,10 @@ TEST_CASE("walk cursor: a cursor of another action or another source_kinds is ba
         };
         return s;
     };
-    const auto plain_env = [&](const cd::Request& req, const std::string& id, const std::string& kind) {
+    const auto plain_env = [&](const cd::Request& req, const std::string& id, const std::string& kind, const cd::CursorShape& shape) {
         cd::SliceEnv e;
         e.request = &req;
+        e.cursor = shape;
         e.key.value = test_key();
         e.decode = real_decode;
         e.make_plan = [&, id, kind] { return std::vector<cd::Source>{cutting(id, kind)}; };
@@ -2311,21 +2312,21 @@ TEST_CASE("walk cursor: a cursor of another action or another source_kinds is ba
 
     // Each pair is issued for the SAME request (one query hash) over the same one-source plan (one plan hash, one stage):
     // the seal label is the only thing that tells a walk cursor from a discover or a scan cursor, so a refusal here is the
-    // label's and nothing else's. Scan seals under discover's label, so the scan pair names the one thing scan adds, its
-    // own vocabulary and plan.
+    // label's and nothing else's. Each pair names the plain action's own label and vocabulary.
     struct Pair {
         std::string kinds, id, kind;
         std::span<const std::string_view> vocabulary;
+        cd::CursorShape shape;
     };
-    for (const Pair& pair : {Pair{"machine", "discover:x", "machine", cd::kSourceKinds},
-                             Pair{"file", "scan:x", "file", cd::kScanSourceKinds}}) {
+    for (const Pair& pair : {Pair{"machine", "discover:x", "machine", cd::kSourceKinds, cd::CursorShape{}},
+                             Pair{"file", "scan:x", "file", cd::kScanSourceKinds, yuzu::certificates_scan::kScanCursor}}) {
         INFO(pair.id);
         const auto plain_req = request_of({{"source_kinds", pair.kinds}}, pair.vocabulary);
         const auto walk_req = request_of({{"source_kinds", pair.kinds}});
         REQUIRE(plain_req.error.empty());
         REQUIRE(walk_req.error.empty());
         REQUIRE(plain_req.query_hash == walk_req.query_hash); // the request is the same: only the label can differ
-        const Answer plain_issued = run(plain_env(plain_req, pair.id, pair.kind), plain_req);
+        const Answer plain_issued = run(plain_env(plain_req, pair.id, pair.kind, pair.shape), plain_req);
         const Answer walk_issued = run(walk_stages_env(walk_req, pair.id, pair.kind), walk_req);
         REQUIRE_FALSE(plain_issued.cursor().empty());
         REQUIRE_FALSE(walk_issued.cursor().empty());
@@ -2334,14 +2335,14 @@ TEST_CASE("walk cursor: a cursor of another action or another source_kinds is ba
         const auto into_walk = request_of({{"source_kinds", pair.kinds}, {"cursor", plain_issued.cursor()}});
         CHECK(is_bad_cursor(run(walk_stages_env(into_walk, pair.id, pair.kind), into_walk)));
         const auto into_plain = request_of({{"source_kinds", pair.kinds}, {"cursor", walk_issued.cursor()}}, pair.vocabulary);
-        CHECK(is_bad_cursor(run(plain_env(into_plain, pair.id, pair.kind), into_plain)));
+        CHECK(is_bad_cursor(run(plain_env(into_plain, pair.id, pair.kind, pair.shape), into_plain)));
         CHECK(reads == 0); // no source was read by either refusal
 
         // the controls: each action resumes the cursor it issued, with the same request and plan
         const auto walk_again = request_of({{"source_kinds", pair.kinds}, {"cursor", walk_issued.cursor()}});
         CHECK_FALSE(is_bad_cursor(run(walk_stages_env(walk_again, pair.id, pair.kind), walk_again)));
         const auto plain_again = request_of({{"source_kinds", pair.kinds}, {"cursor", plain_issued.cursor()}}, pair.vocabulary);
-        CHECK_FALSE(is_bad_cursor(run(plain_env(plain_again, pair.id, pair.kind), plain_again)));
+        CHECK_FALSE(is_bad_cursor(run(plain_env(plain_again, pair.id, pair.kind, pair.shape), plain_again)));
         CHECK(reads > 0);
     }
 

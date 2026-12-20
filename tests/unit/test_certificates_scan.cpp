@@ -2008,9 +2008,10 @@ struct Slice {
 };
 
 Slice run_slice_rows(std::vector<cd::Source> plan, const cd::Request& req, std::size_t slice_bytes = sc::kSliceBytes,
-                     std::size_t tail_reserve = sc::kTailReserve) {
+                     std::size_t tail_reserve = sc::kTailReserve, const cd::CursorShape& shape = {}) {
     cd::SliceEnv env;
     env.request = &req;
+    env.cursor = shape;
     env.make_plan = [&plan] { return std::move(plan); };
     env.key.value.fill(0x42);
     env.slice_bytes = slice_bytes;
@@ -2176,7 +2177,7 @@ TEST_CASE("scan rows: a scan cursor is refused by discover and a discover cursor
         tree.files["/r/c" + std::to_string(i) + ".pem"] = pem_of(der);
     // a slice small enough to hold one certificate: the first slice ends with a cursor row
     const cd::Request scan_req = request_with({}, cd::kScanSourceKinds);
-    const Slice first = run_slice_rows(one_root(tree), scan_req, 24u << 10, 8u << 10);
+    const Slice first = run_slice_rows(one_root(tree), scan_req, 24u << 10, 8u << 10, scan::kScanCursor);
     std::string cursor;
     for (const std::string& row : first.rows)
         if (row.starts_with("cursor|"))
@@ -2201,7 +2202,7 @@ TEST_CASE("scan rows: a scan cursor is refused by discover and a discover cursor
     for (int i = 0; i < 3; ++i)
         again.files["/r/c" + std::to_string(i) + ".pem"] = pem_of(der);
     const cd::Request resume_req = request_with({{"cursor", cursor}}, cd::kScanSourceKinds);
-    const Slice resumed = run_slice_rows(one_root(again), resume_req, 24u << 10, 8u << 10);
+    const Slice resumed = run_slice_rows(one_root(again), resume_req, 24u << 10, 8u << 10, scan::kScanCursor);
     CHECK(resumed.exit_code == 0);
     CHECK(resumed.trailer.starts_with("discover|ok|"));
     // and scan refuses a discover cursor the same way: take one from a one-object discover slice
@@ -2228,9 +2229,63 @@ TEST_CASE("scan rows: a scan cursor is refused by discover and a discover cursor
         if (row.starts_with("cursor|"))
             d_cursor = row.substr(7, row.find('|', 7) - 7);
     REQUIRE_FALSE(d_cursor.empty());
-    const Slice back = run_slice_rows(one_root(tree), request_with({{"cursor", d_cursor}}, cd::kScanSourceKinds));
+    const Slice back = run_slice_rows(one_root(tree), request_with({{"cursor", d_cursor}}, cd::kScanSourceKinds), sc::kSliceBytes,
+                                      sc::kTailReserve, scan::kScanCursor);
     CHECK(back.exit_code == 1);
     CHECK(back.trailer.starts_with("discover|invalid|bad_cursor|"));
+}
+
+TEST_CASE("scan cursor: the same request and plan under the discover and scan labels refuse each other's token before any read",
+          "[certificates_scan][rows]") {
+    int reads = 0;
+    // one source whose first read is cut: each slice ends with a cursor that names it
+    const auto cutting_plan = [&reads] {
+        cd::Source s;
+        s.id = "scan:/r";
+        s.kind = "file";
+        s.read = [&reads](const std::string& position, std::size_t, std::size_t) {
+            ++reads;
+            cd::Chunk c;
+            if (position.empty()) {
+                c.finished = false;
+                c.interrupted = true;
+                c.end_position = "p1";
+            }
+            return c;
+        };
+        std::vector<cd::Source> plan;
+        plan.push_back(std::move(s));
+        return plan;
+    };
+    const auto cursor_of = [](const Slice& s) {
+        for (const std::string& row : s.rows)
+            if (row.starts_with("cursor|"))
+                return row.substr(7, row.find('|', 7) - 7);
+        return std::string{};
+    };
+    const auto run_under = [&](const cd::CursorShape& shape, const std::string& cursor) {
+        const cd::Request req = cursor.empty() ? request_with({}, cd::kScanSourceKinds)
+                                               : request_with({{"cursor", cursor}}, cd::kScanSourceKinds);
+        return run_slice_rows(cutting_plan(), req, sc::kSliceBytes, sc::kTailReserve, shape);
+    };
+    const std::string scan_cursor = cursor_of(run_under(scan::kScanCursor, ""));
+    const std::string discover_cursor = cursor_of(run_under(cd::CursorShape{}, ""));
+    REQUIRE_FALSE(scan_cursor.empty());
+    REQUIRE_FALSE(discover_cursor.empty());
+
+    reads = 0;
+    const Slice into_discover = run_under(cd::CursorShape{}, scan_cursor);
+    CHECK(into_discover.exit_code == 1);
+    CHECK(into_discover.trailer.starts_with("discover|invalid|bad_cursor|"));
+    const Slice into_scan = run_under(scan::kScanCursor, discover_cursor);
+    CHECK(into_scan.exit_code == 1);
+    CHECK(into_scan.trailer.starts_with("discover|invalid|bad_cursor|"));
+    CHECK(reads == 0); // neither refusal read a source
+
+    // the controls: each action resumes the cursor it issued, over the same plan
+    CHECK(run_under(scan::kScanCursor, scan_cursor).exit_code == 0);
+    CHECK(run_under(cd::CursorShape{}, discover_cursor).exit_code == 0);
+    CHECK(reads > 0);
 }
 
 namespace {
