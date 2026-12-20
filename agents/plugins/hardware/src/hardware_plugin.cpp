@@ -965,9 +965,10 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "-json)",
          "one aggregate row, no per-DIMM breakdown (macOS has no public per-DIMM API); type and "
          "manufacturer are read where system_profiler reports its two top-level fields (measured "
-         "on one Apple Silicon host), else unknown and - with "
-         "macos:system_profiler_memory:aggregate_fields_absent; a system_profiler run that fails "
-         "keeps the total and answers macos:system_profiler_memory:<cause>"},
+         "on one Apple Silicon host); when only one is reported, that field is kept, the other is "
+         "unknown or - and the answer is macos:system_profiler_memory:aggregate_fields_absent; a "
+         "system_profiler run that fails or whose output does not parse keeps the total, shows "
+         "unknown and -, and answers macos:system_profiler_memory:<cause>"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1, "WMI Win32_PhysicalMemory", nullptr},
     },
