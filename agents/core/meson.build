@@ -74,7 +74,7 @@ elif host_machine.system() == 'darwin'
                                      include_type: 'system')
   # SystemConfiguration: mac_gui_sessions.cpp reads State:/Users/ConsoleUser from the dynamic store # personal-data-ok: a SystemConfiguration key name, not a home path
   # (the signed-in sessions the user-session bridge may reach). Hard dependency, like IOKit above.
-  agent_platform_deps += dependency('appleframeworks', modules: ['SystemConfiguration', 'CoreFoundation'],
+  agent_platform_deps += dependency('appleframeworks', modules: ['SystemConfiguration'],
                                      include_type: 'system')
   # Endpoint Security (A0): shared top-level probe (meson.build), consumed
   # here for agent-core's pure ES helpers (es_client.hpp). Both the Command
