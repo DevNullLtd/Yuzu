@@ -248,11 +248,14 @@ struct BaselineRecord {
 
 /// What guardian_persist_baseline did (#4045). Refused is NOT a failure: the #4021 overwrite
 /// guard kept an existing same-target record (first capture wins), so a caller that retries
-/// failures must not retry it. Failed covers a null store, a kv->set failure and (#9077) a failed
-/// re-check read of the existing record: the write is refused and the capture is NOT consumed, so
-/// the Spark persister keeps it staged and retries (a new value here would be treated as done and
-/// erased by the persister).
-enum class BaselinePersistOutcome { Written, Refused, Failed };
+/// failures must not retry it. Failed covers a null store and a kv->set failure.
+/// RecheckReadFailed (#9077, split out of Failed by #10553) is a failed re-check read of the
+/// existing record: nothing was written. Like Failed, the capture is NOT consumed, so the Spark
+/// persister keeps it staged and retries; unlike Failed it is counted against the pass's
+/// max_read_refusals, not its max_failures, so one unreadable key does not end a Stop pass ahead
+/// of the healthy captures behind it. Any other new value here would be treated as done and erased
+/// by the persister.
+enum class BaselinePersistOutcome { Written, Refused, Failed, RecheckReadFailed };
 
 /// Gate 2 governance (security-guardian): NOT `_locked` despite the name every
 /// other `*_locked` helper in this file uses for "called under mtx_" - this one
@@ -372,11 +375,11 @@ std::optional<std::string> guardian_seed_baseline(IJournalStore& kv, const std::
 /// drift. A genuinely ABSENT record, a malformed one (self-heals — it was
 /// already unrecoverable), or one for a DIFFERENT fingerprint (a genuine
 /// retarget) all still write normally. A read failure on THIS (persist-side) re-
-/// read REFUSES the write and returns Failed (#9077, owner ruling 2026-12-15, reversing the
+/// read REFUSES the write and returns RecheckReadFailed (#9077, owner ruling 2026-12-15, reversing the
 /// earlier "write anyway" decision of #8019): the seed read and this re-check both failing is
 /// exactly the case the guard exists for, and the write that would follow is the
 /// one that can permanently replace a good record with drifted content. On Spark
-/// nothing is lost by refusing: the persister keeps a Failed capture staged and
+/// nothing is lost by refusing: the persister keeps a RecheckReadFailed capture staged and
 /// retries it once the store reads again (an intact record then Refuses it, an
 /// absent one is written). On the legacy path the capture itself is dropped (the
 /// FileGuard fires on_baseline once and discards the outcome): the next arm seeds
@@ -409,7 +412,7 @@ BaselinePersistOutcome guardian_persist_baseline(IJournalStore* kv, const std::s
                     "writing (KV read error) - NOT writing the fresh capture, keeping whatever "
                     "record is on disk (#9077)",
                     log_id_token(rule_id));
-        return BaselinePersistOutcome::Failed;
+        return BaselinePersistOutcome::RecheckReadFailed;
     }
     nlohmann::json j;
     j["schema"] = kBaselineSchemaVersion;
@@ -859,8 +862,12 @@ GuardianBaselinePersister::persist_staged(GuardianSparkRuntime& rt, Trigger trig
     std::size_t last_idx = start;
     bool stopped = false;
     bool logged_throw = false;
-    bool slow_failure = false; // some failed write took at least the trouble threshold
+    bool slow_failure = false; // some failed write or refused read took at least the trouble threshold
     Clock::rep slow_failure_at = 0;
+    // out.failed counts BOTH kinds of failed tuple (it drives the failed-pass bookkeeping below);
+    // the budget is checked against these two, each with its own limit (#10553).
+    std::size_t write_failures = 0; // a failed write or a throw: budget.max_failures
+    std::size_t read_refusals = 0;  // a refused re-check read: budget.max_read_refusals
     for (std::size_t k = 0; k < n; ++k) {
         if (should_stop && should_stop()) { // a joined worker pass yields to stop()'s own pass
             stopped = true;
@@ -872,8 +879,8 @@ GuardianBaselinePersister::persist_staged(GuardianSparkRuntime& rt, Trigger trig
             out.yielded = true; // a fence / Forced / Stop caller is waiting for persist_mu_
             break;
         }
-        if (k > 0 && (attempted >= budget.max_tuples || out.failed >= budget.max_failures ||
-                      now() - t0 >= budget.max_wall))
+        if (k > 0 && (attempted >= budget.max_tuples || write_failures >= budget.max_failures ||
+                      read_refusals >= budget.max_read_refusals || now() - t0 >= budget.max_wall))
             break; // budget reached: the rest stay staged, untried
         const std::size_t idx = (start + k) % n;
         const auto& t = snap[idx];
@@ -902,8 +909,12 @@ GuardianBaselinePersister::persist_staged(GuardianSparkRuntime& rt, Trigger trig
         }
         if (post_write_hook_)
             post_write_hook_();
-        if (r == BaselinePersistOutcome::Failed) {
+        if (r == BaselinePersistOutcome::Failed || r == BaselinePersistOutcome::RecheckReadFailed) {
             ++out.failed;
+            if (r == BaselinePersistOutcome::RecheckReadFailed)
+                ++read_refusals; // skipped: the pass goes on to the tuples behind it
+            else
+                ++write_failures;
             const auto write_ended = now();
             // Compared against the trouble threshold, not the pass's 1 s wall: a BUSY write now
             // costs the 1 s stop busy budget, and one that measures a little under the wall (a
@@ -943,7 +954,7 @@ GuardianBaselinePersister::persist_staged(GuardianSparkRuntime& rt, Trigger trig
         persist_failures_.fetch_add(1, std::memory_order_relaxed); // one per FAILED PASS
 
     // Bookkeeping BEFORE the erase, so a throwing erase cannot skip it. "Stalled" = some failed
-    // write in the pass took at least kBaselineStopTroubleThreshold: a SLOW failure (a BUSY store
+    // write (or refused re-check read, #10553) in the pass took at least kBaselineStopTroubleThreshold: a SLOW failure (a BUSY store
     // burns a busy budget per write) is the evidence a LATE Stop pass reads, whether or not an
     // earlier tuple of the pass succeeded; a fast one (a dropped table, a read-only file) costs
     // nothing to retry, so stop still tries. `stalled_at_` is when the slow failure ended (see
@@ -975,7 +986,7 @@ GuardianBaselinePersister::persist_staged(GuardianSparkRuntime& rt, Trigger trig
     // skipped meets them again. The overwrite guard Refuses one only if it can read a valid
     // record with the same fingerprint (it is erased then); with the record absent or malformed
     // the capture is written again; after a read error nothing is written and it stays staged
-    // (Failed, #9077): a persistent per-key read fault keeps it staged, retried under the
+    // (RecheckReadFailed, #9077): a persistent per-key read fault keeps it staged, retried under the
     // worker back-off and counted in persist_failures_.
     rt.erase_staged_baselines_if_unchanged(std::span<const GuardianSparkRuntime::CapturedBaseline>{
         snap.data(), persisted});
@@ -1498,10 +1509,11 @@ void GuardianEngine::stop() {
     // is deliberately not gated on stopping_ for exactly this call. First the committed-but-
     // unstaged captures are staged (a stop withdraws no rule, so nothing else would; one that
     // cannot be staged again is logged, its count would die with the process), then a
-    // Stop-trigger pass: no tuple cap, ONE failure and 1 s of wall between tuples (so at most
-    // that plus one in-flight write). Each later stop() call runs another pass under the same
-    // rule, which MAY reach a capture still unpersisted (one failure or 1 s of wall ends a
-    // pass, so a later call need not try every capture). A capture that no pass saves is lost to
+    // Stop-trigger pass: no tuple cap, ONE failed write, three refused re-check reads (#10553: a
+    // refused read skips its tuple and the pass goes on) and 1 s of wall between tuples (so at
+    // most that plus one in-flight write). Each later stop() call runs another pass under the
+    // same rule, which MAY reach a capture still unpersisted (a failed write, three refused
+    // reads or 1 s of wall ends a pass, so a later call need not try every capture). A capture that no pass saves is lost to
     // this process (next boot recaptures): the engine logs the shortfall and the persister
     // counts each failed pass. A pass is SKIPPED, with its own line (logged once per reason),
     // only when BOTH hold:
@@ -4580,6 +4592,7 @@ std::string guardian_persist_baseline_outcome_for_test(IJournalStore& kv,
     case BaselinePersistOutcome::Refused:
         return "refused";
     case BaselinePersistOutcome::Failed:
+    case BaselinePersistOutcome::RecheckReadFailed:
         break;
     }
     return "failed";

@@ -12473,6 +12473,240 @@ TEST_CASE("#5641 stop(): a capture that fails every time does not starve the oth
     heal_baseline_writes_4045(f.db_.path);
 }
 
+// ---------------------------------------------------------------------------------------------
+// #10553: a refused re-check read (#9077: the guard reads the existing record before it writes
+// and, when that read fails, writes nothing and returns a failed outcome) has its own budget in
+// a pass (max_read_refusals) and no longer spends the Stop pass's single write-failure budget.
+// The key-specific read refusal needs no production seam: the kv_store table is dropped, so the
+// first tuple's re-check read fails, and recreated from the post-write hook (which runs after
+// each tuple, persist_mu_ held), so the tuples behind it read Absent and write.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+/// Drop the KV table now and recreate it after the FIRST tuple of the pass, so exactly one
+/// re-check read is refused and the rest of the pass finds a working store.
+void refuse_first_recheck_read_10553(SparkReconcileFixture& f, GuardianBaselinePersister& persister,
+                                     bool& healed) {
+    healed = false;
+    drop_kv_store_table_for_test(f.db_.path);
+    persister.set_post_write_hook_for_test([&f, &healed] {
+        if (healed)
+            return;
+        healed = true;
+        recreate_kv_store_table_for_test(f.db_.path);
+    });
+}
+} // namespace
+
+TEST_CASE("#10553 T1: a refused re-check read does not end the Stop pass: the healthy captures "
+          "behind it are written in ONE pass",
+          "[spark][guardian][baseline][reconcile]") {
+    using Trig = GuardianBaselinePersister::Trigger;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister};
+    HookGuard4045 hooks{*f.engine};
+    stage_n_4045(*rt, 4, "10553t1");
+    bool healed = false;
+    refuse_first_recheck_read_10553(f, *persister, healed);
+
+    const auto out = persister->persist_staged(*rt, Trig::Stop);
+    CHECK(healed);
+    CHECK(out.written == 3);
+    CHECK(out.failed == 1);
+    CHECK(rt->staged_baseline_count_for_test() == 1); // only the refused r0 stays staged
+    CHECK_FALSE(baseline_record_4045(*f.kv, "r0").has_value());
+    for (const char* id : {"r1", "r2", "r3"})
+        CHECK(baseline_record_4045(*f.kv, id).has_value());
+    CHECK(persister->persist_failures() == 1); // still a failed pass, counted once
+}
+
+TEST_CASE("#10553 T2: a store-wide read fault ends a pass after max_read_refusals attempts, not "
+          "after every staged capture",
+          "[spark][guardian][baseline][reconcile]") {
+    using Trig = GuardianBaselinePersister::Trigger;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister};
+    HookGuard4045 hooks{*f.engine};
+    stage_n_4045(*rt, 5, "10553t2");
+    drop_kv_store_table_for_test(f.db_.path); // never recreated: every read is refused
+
+    CHECK(yuzu::agent::kBaselineStopBudget.max_read_refusals == 3);
+    CHECK(yuzu::agent::kBaselinePassBudget.max_read_refusals == 3);
+    const auto stop = persister->persist_staged(*rt, Trig::Stop);
+    CHECK(stop.written == 0);
+    CHECK(stop.failed == 3); // the cap, not 1 (the old Stop budget) and not 5 (every tuple)
+    CHECK(rt->staged_baseline_count_for_test() == 5);
+    CHECK(persister->persist_failures() == 1);
+    // The Worker and Forced passes share the rule: three refused reads, then the pass gives up.
+    const auto forced = persister->persist_staged(*rt, Trig::Forced);
+    CHECK(forced.failed == 3);
+    CHECK(persister->persist_failures() == 2);
+    recreate_kv_store_table_for_test(f.db_.path);
+}
+
+TEST_CASE("#10553 T3: a pass that skipped a refused read is still a FAILED pass (back-off, "
+          "failure count, the stop incomplete line)",
+          "[spark][guardian][baseline][reconcile]") {
+    using namespace std::chrono_literals;
+    using Trig = GuardianBaselinePersister::Trigger;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister};
+    HookGuard4045 hooks{*f.engine};
+
+    SECTION("the worker back-off and the failure count") {
+        stage_n_4045(*rt, 3, "10553t3a");
+        bool healed = false;
+        refuse_first_recheck_read_10553(f, *persister, healed);
+        const auto out = persister->persist_staged(*rt, Trig::Stop);
+        CHECK(out.written == 2);
+        CHECK(out.failed == 1);
+        CHECK_FALSE(out.budget_exhausted); // a failure, not a spent budget
+        CHECK(persister->persist_failures() == 1);
+        CHECK(persister->backoff_for_test() == 5s);
+        const auto worker = persister->persist_staged(*rt, Trig::Worker);
+        CHECK(worker.backoff_deferred); // the worker waits out the back-off the refusal set
+    }
+    SECTION("the engine's stop() logs the incomplete line once") {
+        stage_n_4045(*rt, 3, "10553t3b");
+        bool healed = false;
+        refuse_first_recheck_read_10553(f, *persister, healed);
+        REQUIRE(f.engine->baseline_stop_incomplete_logs_for_test() == 0);
+        f.engine->stop();
+        CHECK(healed);
+        CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == 1);
+        CHECK(persister->persist_failures() >= 1);
+    }
+}
+
+TEST_CASE("#10553 T4: the refused tuple stays staged and the next Stop pass writes it once the "
+          "store reads again",
+          "[spark][guardian][baseline][reconcile]") {
+    using Trig = GuardianBaselinePersister::Trigger;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister};
+    HookGuard4045 hooks{*f.engine};
+    stage_n_4045(*rt, 3, "10553t4");
+    bool healed = false;
+    refuse_first_recheck_read_10553(f, *persister, healed);
+
+    const auto first = persister->persist_staged(*rt, Trig::Stop);
+    CHECK(first.written == 2);
+    CHECK(first.failed == 1);
+    REQUIRE(rt->staged_baseline_count_for_test() == 1);
+    const auto second = persister->persist_staged(*rt, Trig::Stop); // the table reads now
+    CHECK(second.written == 1);
+    CHECK(second.failed == 0);
+    CHECK(rt->staged_baseline_count_for_test() == 0);
+    CHECK(baseline_record_4045(*f.kv, "r0").has_value());
+}
+
+TEST_CASE("#10553 T5: the wall still ends a Stop pass whose refused read was slow",
+          "[spark][guardian][baseline][reconcile][busy]") {
+    using Trig = GuardianBaselinePersister::Trigger;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister};
+    HookGuard4045 hooks{*f.engine};
+    stage_n_4045(*rt, 5, "10553t5");
+    drop_kv_store_table_for_test(f.db_.path);
+    // A BUSY read burns the whole stop busy budget (1 s), which is the whole pass wall.
+    persister->set_post_write_hook_for_test(
+        [&] { clock.advance(yuzu::agent::kBaselineStopBudget.max_wall.count()); });
+
+    const auto stop = persister->persist_staged(*rt, Trig::Stop);
+    CHECK(stop.failed == 1); // ended by the wall after ONE refusal, although the cap is 3
+    CHECK(rt->staged_baseline_count_for_test() == 5);
+    recreate_kv_store_table_for_test(f.db_.path);
+}
+
+TEST_CASE("#10553 T6: a slow refused read is still stall evidence for a late Stop pass",
+          "[spark][guardian][baseline][reconcile][busy]") {
+    using Trig = GuardianBaselinePersister::Trigger;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister};
+    HookGuard4045 hooks{*f.engine};
+    stage_n_4045(*rt, 2, "10553t6");
+    drop_kv_store_table_for_test(f.db_.path);
+    persister->begin_stop();
+    const auto threshold = yuzu::agent::kBaselineStopTroubleThreshold.count();
+
+    SECTION("one millisecond under the threshold is not a stall") {
+        persister->set_post_write_hook_for_test([&] { clock.advance(threshold - 1); });
+        CHECK(persister->persist_staged(*rt, Trig::Forced).failed == 2);
+        persister->set_post_write_hook_for_test(nullptr);
+        clock.advance(yuzu::agent::kBaselineStopLatestStart.count());
+        CHECK_FALSE(persister->persist_staged(*rt, Trig::Stop).skipped_after_stall);
+    }
+    SECTION("a refused read that took the threshold is a stall: a late Stop pass skips") {
+        persister->set_post_write_hook_for_test([&] { clock.advance(threshold); });
+        CHECK(persister->persist_staged(*rt, Trig::Forced).failed == 2);
+        persister->set_post_write_hook_for_test(nullptr);
+        clock.advance(yuzu::agent::kBaselineStopLatestStart.count());
+        CHECK(persister->persist_staged(*rt, Trig::Stop).skipped_after_stall);
+    }
+    recreate_kv_store_table_for_test(f.db_.path);
+}
+
+TEST_CASE("#10553 T8: a refused read and a failed write have SEPARATE budgets: the Stop pass "
+          "skips the read and ends on the write",
+          "[spark][guardian][baseline][reconcile]") {
+    using Trig = GuardianBaselinePersister::Trigger;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister};
+    HookGuard4045 hooks{*f.engine};
+    stage_n_4045(*rt, 5, "10553t8");
+    drop_kv_store_table_for_test(f.db_.path);
+    // r0's re-check read is refused; the table then returns with r1's write failing for real.
+    bool healed = false;
+    persister->set_post_write_hook_for_test([&] {
+        if (healed)
+            return;
+        healed = true;
+        recreate_kv_store_table_for_test(f.db_.path);
+        fail_baseline_writes_4045(f.db_.path, "baseline:r1");
+    });
+
+    const auto out = persister->persist_staged(*rt, Trig::Stop);
+    CHECK(out.written == 0);
+    CHECK(out.failed == 2); // r0 (read, skipped) then r1 (write: the Stop budget's ONE failure)
+    CHECK(rt->staged_baseline_count_for_test() == 5);
+    heal_baseline_writes_4045(f.db_.path);
+}
+
 TEST_CASE("#5641 ~GuardianEngine: the destructor's stop() saves a capture an earlier stop() could "
           "not write",
           "[spark][guardian][baseline][reconcile]") {

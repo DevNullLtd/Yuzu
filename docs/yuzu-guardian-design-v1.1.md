@@ -2936,7 +2936,7 @@ Guardian ladder must check these.
   one budget of allowance for sleep overshoot and a queued caller. The six are journal flush
   1, the loss ledger, journal flush 2, the Stop pass (its wall is checked only from the
   second tuple on, so it can make two 1 s writes, a slow success followed by a failing one,
-  because the stop budget allows one failure) and an in-flight worker write; the
+  because the stop budget allows one failed write; a refused re-check read is skipped, up to three per pass, #10553) and an in-flight worker write; the
   enumeration (3 + 2 + 1) is not enforced by code and assumes WAL, the mode `open()` always
   requests (in the rollback-journal fallback `del_keys`, `insert_if_absent` and `rename_key`
   can each cost two waits: 1.81 s measured against a 1.0 s budget). A `static_assert` keeps

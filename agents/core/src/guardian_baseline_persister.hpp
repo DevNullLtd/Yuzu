@@ -19,7 +19,10 @@
  * pass, and the persist-before-seed handoff in attach_core keeps seeing it until it is durable.
  *
  * BOUNDED PASSES: every pass runs under a BUDGET (kBaselinePassBudget, kBaselineStopBudget
- * below): at most `max_tuples` writes, at most `max_failures` failed writes and at most
+ * below): at most `max_tuples` writes, at most `max_failures` failed writes, at most
+ * `max_read_refusals` refused re-check reads (#10553: a refused read skips its tuple and the pass
+ * goes on, so one unreadable key cannot end a Stop pass ahead of the healthy captures behind it;
+ * a failed write still spends `max_failures`) and at most
  * `max_wall` of wall clock between tuples; whatever it did not attempt stays staged. A pass is
  * therefore bounded by its wall budget plus ONE in-flight write, NOT by "one busy timeout": the
  * wall is checked between tuples, so the last write may start just before it expires and run
@@ -139,8 +142,9 @@
  * bound while the KV write keeps failing, and one tuple that fails every time keeps the worker
  * at its 60 s backoff cap (see BOUNDED PASSES).
  *
- * FAILURE POSTURE: a Failed outcome (a failed write: kv->set false or a throw; or, since #9077, a
- * failed re-check read, which writes nothing) is DELIBERATE fail-OPEN: the rule
+ * FAILURE POSTURE: a failed tuple (a failed write: kv->set false or a throw; or, since #9077, a
+ * failed re-check read, which writes nothing and is counted apart, #10553) is DELIBERATE
+ * fail-OPEN: the rule
  * keeps running on its in-memory baseline, but never silent: the tuple stays staged for the
  * next pass, persist_failures() counts the failed pass, it is logged (error for a write, warning
  * for a re-check read), and the heartbeat
@@ -177,31 +181,40 @@ class GuardianSparkRuntime;
 /// as any limit is reached; the rest stays staged.
 struct GuardianBaselinePassBudget {
     std::size_t max_tuples;             ///< writes attempted (Written, Refused or Failed)
-    std::size_t max_failures;           ///< Failed outcomes (write or re-check read) before the pass gives up
+    std::size_t max_failures;           ///< failed WRITES (or a throw) before the pass gives up
     std::chrono::milliseconds max_wall; ///< wall clock, checked BETWEEN tuples
+    /// Refused re-check READS (#9077: the guard could not read the existing record, so it wrote
+    /// nothing) before the pass gives up (#10553). Counted apart from `max_failures`: a read
+    /// refusal skips that tuple and the pass goes on, so one unreadable key cannot end a Stop
+    /// pass ahead of the healthy captures behind it. Default 3 so a test's three-member brace
+    /// initialiser keeps the production figure; both constants below write all four members.
+    std::size_t max_read_refusals{3};
 };
 
 /// Worker and apply_rules passes.
 ///  - 64 tuples: a healthy write is on the order of a millisecond (WAL, synchronous=FULL), so a
 ///    full pass holds persist_mu_ for well under a second; a larger rule set simply drains over
 ///    several back-to-back passes.
-///  - 3 failures: tolerates a couple of per-key faults at the head of the order. At the normal
+///  - 3 failures and 3 refused re-check reads (each counted on its own, #10553): tolerates a
+///    couple of per-key faults at the head of the order. At the normal
 ///    5 s busy budget a BUSY store ends a pass after one write, because that budget alone
 ///    exceeds the wall budget. At the 1 s stop budget (GuardianEngine::stop() lowers it) a pass
 ///    already in flight can make two failed writes: the wall is checked only from the second
-///    tuple on, and 1 s is under 2 s. A fast global fault (full disk, read-only file) ends it
-///    after three cheap failures.
+///    tuple on, and 1 s is under 2 s. A fast global fault (full disk, read-only file, a store
+///    that cannot be read) ends it after three cheap failures of its kind.
 ///  - 2000 ms: apply_rules already pays one synchronous KV write per rule under mtx_
 ///    (put_rule_locked), so a pass capped at 2 s of wall adds a stall of the same order, not an
 ///    unbounded one.
 inline constexpr GuardianBaselinePassBudget kBaselinePassBudget{64, 3,
-                                                                std::chrono::milliseconds{2000}};
+                                                                std::chrono::milliseconds{2000}, 3};
 
 /// The budget of one Stop pass; every stop() call runs one (#5641). On the external stop path
 /// stop() shares ONE 20 s deadline (agent.cpp's kShutdownDeadlineGrace) with the worker join,
 /// the legacy-sink loss-ledger write and two journal flushes, each of which can spend a busy
 /// budget on a locked store. stop() lowers that budget from 5 s to kKvStoreStopBusyTimeout
-/// (1 s) first (#5604), so the pass gets ONE failure and 1 s of wall between tuples, and is
+/// (1 s) first (#5604), so the pass gets ONE failed write, three refused re-check reads (#10553:
+/// a refused read skips its tuple, so an unreadable key does not end the pass before the healthy
+/// captures behind it are written) and 1 s of wall between tuples, and is
 /// skipped only when it could not start in time AND there is evidence that the store is slow
 /// (see BOUNDED PASSES and kBaselineStopLatestStart). It has NO tuple cap:
 /// a healthy store persists a staged capture in well under a millisecond, and a cap would
@@ -209,7 +222,7 @@ inline constexpr GuardianBaselinePassBudget kBaselinePassBudget{64, 3,
 /// 2,000 to 3,000 staged captures the pass ends on it with the remainder left for a later stop
 /// pass (logged as incomplete, once), even on a healthy store.
 inline constexpr GuardianBaselinePassBudget kBaselineStopBudget{
-    (std::numeric_limits<std::size_t>::max)(), 1, std::chrono::milliseconds{1000}};
+    (std::numeric_limits<std::size_t>::max)(), 1, std::chrono::milliseconds{1000}, 3};
 
 /// The shutdown deadline AgentImpl::stop() arms (agent.cpp kShutdownDeadlineGrace, file-local
 /// there, so mirrored here) before it calls GuardianEngine::stop(): when it expires the
@@ -311,8 +324,9 @@ public:
     struct Outcome {
         std::size_t written{0};
         std::size_t refused{0};
-        std::size_t failed{0};        ///< failed WRITES this pass (0..max_failures); the pass
-                                      ///< counts once in persist_failures() however many
+        std::size_t failed{0};        ///< failed tuples this pass: failed writes (0..max_failures)
+                                      ///< plus refused re-check reads (0..max_read_refusals); the
+                                      ///< pass counts once in persist_failures() however many
         bool backoff_deferred{false}; ///< a Worker pass skipped because a retry is not yet due
         /// The pass stopped on its tuple or wall limit with captures still staged and NO
         /// failure: not a failure (no backoff), and the worker should run again at once.
@@ -445,7 +459,8 @@ public:
     Outcome persist_staged(GuardianSparkRuntime& rt, Trigger trigger,
                            const std::function<bool()>& should_stop = {});
 
-    /// Cumulative count of FAILED PASSES: one per pass that had a failed write, however many
+    /// Cumulative count of FAILED PASSES: one per pass that had a failed write or a refused
+    /// re-check read, however many
     /// tuples of it failed, so a tuple that keeps failing adds one per attempt-pass.
     [[nodiscard]] std::uint64_t persist_failures() const noexcept {
         return persist_failures_.load(std::memory_order_relaxed);
