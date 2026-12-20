@@ -379,8 +379,10 @@ metadata:
     characters). On macOS it is one native AppKit panel shown in the
     console user's session through the same bridge (text fields, check boxes
     and pop-up lists, with the same limits; it needs the session helper and
-    its LaunchAgent that the package installs); a survey reaches only a user
-    on the console, whatever session_user names. On Linux it is one zenity
+    its LaunchAgent that the package installs); a survey is shown only to the
+    console user, whatever session_user names: asked now, a named user who is not
+    on the console answers not_reachable, and with answer_window_minutes the call
+    answers pending and that user stays pending until the window ends. On Linux it is one zenity
     dialog per question, in turn, in each signed-in user's active graphical
     session (x11 or wayland, root's excepted) through the same bridge, with
     the same limits; it needs the session helper and its systemd user units
@@ -656,9 +658,9 @@ metadata:
   description: >
     Reads what a device holds for an answer-later survey (device.interaction.survey
     sent with answer_window_minutes): the state of the survey (pending, complete,
-    expired or cancelled), and for each user the survey was shown to, whether that
+    expired or cancelled), and for each user the survey was sent to, whether that
     user answered, declined or was suppressed (Do Not Disturb), the answers, and a
-    short trail of when the form was shown, shown again or closed. Select the survey
+    short trail of when the form was requested, requested again or closed. Select the survey
     by stream_id (the handle the survey call returned, one per device) or by
     survey_command_id (the command id of the survey dispatch, which reaches every
     device it was sent to, so one read covers a fleet); give exactly one. A device
@@ -756,7 +758,7 @@ spec:
       - name: trail
         type: string
         description: >-
-          When the form was shown, shown again or closed for this user and why, newest events last, each with a UTC time; the count is capped, and an elided count says how many older events were dropped. Values: <event> [<reason>] <time>, or elided <count>.
+          When the form was requested of the helper, requested again or closed for this user and why, newest events last, each with a UTC time; the count is capped, and an elided count says how many older events were dropped. Values: <event> [<reason>] <time>, or elided <count>.
         example: "-"
         platforms: [windows, darwin]
 

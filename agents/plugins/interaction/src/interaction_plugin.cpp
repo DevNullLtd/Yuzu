@@ -494,9 +494,11 @@ constexpr const char* kMacSessionNote =
     "not signed in, when the session helper is not installed, or when this build carries no "
     "signing identity for it";
 constexpr const char* kMacSurveyNote =
-    "runs in the console user's session, whatever session_user names; not_reachable when nobody is "
-    "signed in on the console, when session_user names a user who is not the console user, when "
-    "the session helper is not installed, or when this build carries no signing identity for it";
+    "runs in the console user's session, whatever session_user names; asked now, not_reachable when "
+    "nobody is signed in on the console, when session_user names a user who is not the console user, "
+    "when the session helper is not installed, or when this build carries no signing identity for it; "
+    "with answer_window_minutes the call answers pending, and a named user who is not on the console, "
+    "or whose helper cannot start, stays pending until the window ends";
 constexpr const char* kLinuxSessionNote =
     "runs in the signed-in user's graphical session; not_reachable when nobody is signed in to one, "
     "on a kernel without SO_PEERPIDFD, or when the session helper units are not installed; "
