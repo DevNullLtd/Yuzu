@@ -207,9 +207,9 @@ std::vector<int> wait_for_blocked_backends(const std::string& dsn, int own_pid, 
         std::this_thread::sleep_for(yuzu::test::kLockWaitPoll);
     }
     UNSCOPED_INFO("wait_for_blocked_backends: wanted " << n << ", peak seen " << peak
-                  << ", last successful poll saw " << pids.size() << ", " << polls << " poll(s) completed, " << failed
-                  << " probe failure(s)" << (last_error.empty() ? "" : "; last error: ")
-                  << last_error);
+                  << ", last successful poll saw " << pids.size() << ", " << polls
+                  << " poll(s) completed, " << failed << " probe failure(s)"
+                  << (last_error.empty() ? "" : "; last error: ") << last_error);
     return pids;
 }
 
@@ -233,7 +233,10 @@ static_assert(kParkedLockTimeout <= kMaxLifecycleLockTimeout,
 // The parked wait is ALSO cut by the pool's statement_timeout (`PgPool::Options`' default, 30 s;
 // restated here because that default is not a constant expression). The worst case a worker must
 // stay parked is two polls back to back (wait for the first worker, then for both), so both
-// bounds must exceed 2 * kLockWaitDeadline: raising the shared poll deadline past 15 s trips this.
+// bounds must exceed 2 * kLockWaitDeadline: raising the shared poll deadline to 15 s or more
+// trips this.
+// The restated value is checked against the fixture pool's live session setting at run time (the
+// parked-fixture regression case below), so a change to the pool default cannot drift silently.
 constexpr std::chrono::milliseconds kPoolStatementTimeout{30000};
 static_assert(2 * yuzu::test::kLockWaitDeadline < kPoolStatementTimeout,
               "a parked worker must outlive two polls under the pool's statement_timeout");
@@ -433,6 +436,14 @@ TEST_CASE("lifecycle guard: a parked worker outlives the production lock bound u
     // poll first SAW it parked (so a slow start cannot eat the margin), and then complete
     // normally once the lock is released.
     LIFECYCLE_FIXTURE_PARKED(store, auth_db);
+    // `kPoolStatementTimeout` restates the pool's statement_timeout for the static_asserts above;
+    // pin it to what a pooled session actually runs with.
+    const auto live_statement_ms = query_col(
+        auth_db.pool(),
+        "SELECT (EXTRACT(EPOCH FROM current_setting('statement_timeout')::interval) * 1000)"
+        "::bigint::text");
+    REQUIRE(live_statement_ms.size() == 1);
+    CHECK(live_statement_ms.front() == std::to_string(kPoolStatementTimeout.count()));
     build_world(auth_db, store, /*rbac_on=*/false, {{"pk_a", Role::admin}, {"pk_b", Role::admin}});
 
     HeldLocks hold(auth_db.pool());
