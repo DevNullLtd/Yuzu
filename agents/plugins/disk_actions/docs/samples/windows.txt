@@ -1,4 +1,4 @@
-captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-12 · interactive user (elevated) · leg-hash e114e11a912c
+captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-12 · interactive user (elevated) · leg-hash 5b6db5aeda83
 == action=smart
 smart|PhysicalDrive0|YMTC PC41Q-1TB-B|nvme|ssd|ok|5|100|-
 [result_status] UNDECLARED / UNKNOWN / 

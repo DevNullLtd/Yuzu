@@ -6,7 +6,7 @@
 | **What it does** | Reports physical drive health and the mapping between drives and the logical volumes they back |
 | **Version** | 1.0.0 |
 | **Kind** | Collector · read-only · on-demand |
-| **Platforms** | Windows ✅ · macOS ✅ · Linux ✅ |
+| **Platforms** | Windows ✅ · macOS 🟡 constrained · Linux ✅ |
 | **Actions** | `partitions` (definition `crossplatform.storage.partitions`) · `smart` (definition `crossplatform.storage.smart`) · `topology` (definition `crossplatform.storage.topology`) · `volumes` (definition `crossplatform.storage.volumes`) |
 | **Security** | securable `Inventory` · operation Read · risk Low · dispatch ReadOnly · approval gate None |
 | **Roles** | execute: endpoint-admin, endpoint-operator · author: content-author |
@@ -90,25 +90,25 @@ On Windows the physical drive comes from the volume's disk extents, so a spanned
 <!-- BEGIN GENERATED: plugin-doc-gen capability -->
 | Action | Windows | macOS | Linux |
 |---|---|---|---|
-| `partitions` | 🟡 constrained · rung 1 · WMI Win32_DiskPartition + Win32_LogicalDiskToPartition + Win32_LogicalDisk (bounded) | ✅ supported · rung 2 · run_bounded_subprocess(diskutil list -plist internal physical) | ✅ supported · rung 1 · /proc/self/mountinfo + /sys/class/block/<name>/{dev,size,partition} |
+| `partitions` | 🟡 constrained · rung 1 · WMI Win32_DiskPartition + Win32_LogicalDiskToPartition + Win32_LogicalDisk (bounded) | 🟡 constrained · rung 2 · run_bounded_subprocess(diskutil list -plist internal physical) | ✅ supported · rung 1 · /proc/self/mountinfo + /sys/class/block/<name>/{dev,size,partition} |
 | `smart` | ✅ supported · rung 1 · IOCTL_STORAGE_QUERY_PROPERTY (StorageDeviceProperty + StorageDeviceSeekPenaltyProperty + StorageDeviceProtocolSpecificProperty, NVMe log page 0x02) | 🟡 constrained · rung 1 · IOKit IOBlockStorageDevice device characteristics | ⛔ unsupported |
-| `topology` | 🟡 planned · rung 1 · no source ruled; stays planned | ✅ supported · rung 2 · run_bounded_subprocess(diskutil apfs list -plist; diskutil list -plist internal physical) | 🟡 constrained · rung 1 · /sys/class/block/dm-*/dm/{name,uuid}, md*/md/{level,uuid}, slaves |
+| `topology` | 🟡 planned · rung 1 · no source ruled; stays planned | 🟡 constrained · rung 2 · run_bounded_subprocess(diskutil apfs list -plist; diskutil list -plist internal physical) | 🟡 constrained · rung 1 · /sys/class/block/dm-*/dm/{name,uuid}, md*/md/{level,uuid}, slaves |
 | `volumes` | 🟡 constrained · rung 1 · FindFirstVolumeW + IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS + GetVolumePathNamesForVolumeNameW | 🟡 constrained · rung 1 · IOKit IOMedia provider walk + getmntinfo_r_np(3) MNT_NOWAIT | ✅ supported · rung 1 · /proc/self/mountinfo + /sys/class/block/<name>/{dev,size,partition,slaves,dm/name} |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
 
 - **`partitions` / Windows** — one row per partition Windows exposes through Win32_DiskPartition, with its drive letters; the 16 MiB Microsoft Reserved partition is not listed by that class, and a volume mounted on a folder rather than a drive letter shows no mount point
 - **`partitions` / macOS** — one row per partition of an internal physical disk; external disks and disk images are not listed, and a partition that backs an APFS container shows no mount point (the volumes inside it are mounted from the synthesized disk, which `volumes` reports). Measured on one Apple Silicon host; Intel and Fusion Drive layouts are unmeasured
-- **`partitions` / Linux** — one row per block device that has a partition number, with its disk, size, the mounted filesystem type and mount points; the partition type is the mounted filesystem or '-' (no partition table is read); the partitions of a loop device are not listed. A source or attribute that cannot be read answers a constrained or unsupported status row, never an empty success
+- **`partitions` / Linux** — one row per block device that has a partition number, and per device-mapper partition map (uuid part<N>-, listed under its one underlying device; one with none or several underlying devices has disk '-' and constrains the answer), with its disk, size, the mounted filesystem type and mount points, at most 32 (more answers constrained, mount_points_capped); the partition type is the mounted filesystem or '-' (no partition table is read); the partitions of a loop device are not listed. A source or attribute that cannot be read answers a constrained or unsupported status row, never an empty success
 - **`smart` / Windows** — the device handle is opened with zero access rights, which an unprivileged service account may do; wear and spare figures come from the NVMe SMART/Health log and are therefore reported only for NVMe devices, with SATA and USB drives reporting identity and media type but 'unknown' health
 - **`smart` / macOS** — reports device identity (model, medium type) and whether the device advertises NVMe SMART, but NOT the health attributes themselves: wear, available spare and the critical-warning flag are reachable only through Apple's private IONVMeSMARTUserClient selector interface, which is undocumented and version-fragile, so health reports 'unknown' on this platform rather than a guess
 - **`smart` / Linux** — not implemented in this change: no mechanism could be bound, because every Linux host available for the spike exposed virtualised disks only (WSL2 reports four 'Virtual Disk' SCSI nodes and no /dev/nvme* character devices), and shipping an NVME_IOCTL_ADMIN_CMD path written from documentation but never exercised is exactly how a dead leg reaches production. Binding it needs a Linux host with real storage, or a VM with disk passthrough; neither was reachable when this shipped
 - **`topology` / Windows** — not read yet: one unsupported status row, windows:planned
 - **`topology` / macOS** — one row per APFS container on internal physical disks; containers on external disks or disk images are omitted. An APFS partition with no listed container, or a container on a whole disk, makes the answer constrained (macos:topology:apfs_store_uncovered), as does an AppleRAID or CoreStorage partition (macos:topology:non_apfs_set_unread), whose set is not read. Measured on one Apple Silicon host; Intel and Fusion Drive layouts are unmeasured
-- **`topology` / Linux** — LVM logical volumes and volume groups, md arrays and multipath maps, from sysfs only; constrained because no LVM, md or multipath layout has been captured on real hardware. Other device-mapper targets are not listed, and a physical volume with no active logical volume is not listed (sysfs has no volume-group object)
+- **`topology` / Linux** — LVM logical volumes and volume groups, md arrays and multipath maps, from sysfs only; the members of a logical volume are the physical volumes under its hidden device-mapper layers, and a cycle in the layer graph or a path of more than 32 devices constrains the answer (linux:topology:unresolved_member). Constrained because no LVM, md or multipath layout has been captured on real hardware. Other device-mapper targets are not listed, and a physical volume with no active logical volume is not listed (sysfs has no volume-group object)
 - **`volumes` / Windows** — maps volumes to the physical drives backing them; a volume spanning several drives (a spanned or striped dynamic volume) reports every drive it touches, and a volume with no assigned drive letter or mount point reports '-' for mount points rather than being omitted
 - **`volumes` / macOS** — one row per IOMedia object, keyed on that object's BSD name, carrying the physical whole disk that backs it and any mount points it serves; the physical disk is resolved by walking the IOKit provider chain, so a volume inside a synthesized APFS container correctly reports the underlying drive rather than the container; a media object that maps nothing -- a whole disk serving no mount point -- is omitted, because this action carries only the physical-to-logical join and such a row has no join to carry
-- **`volumes` / Linux** — one row per mounted block device, with the whole disks under it (a partition's disk; the disks under a logical volume or md array, walked through slaves) and every mount point; total_bytes is the raw media size from sysfs. Network mounts, pseudo filesystems, loop-backed image mounts and zfs datasets are not listed, and nothing under a mount point is opened. A source or attribute that cannot be read answers a constrained or unavailable status, never an empty success
+- **`volumes` / Linux** — one row per mounted block device, with the whole disks under it (a partition's disk; the disks under a logical volume or md array, walked through slaves) and its mount points, at most 32 (more answers constrained, mount_points_capped); total_bytes is the raw media size from sysfs. Network mounts, pseudo filesystems, loop-backed image mounts and zfs datasets are not listed, and nothing under a mount point is opened. A source or attribute that cannot be read answers a constrained or unavailable status, never an empty success
 <!-- END GENERATED -->
 
 ## Privileges and prerequisites
@@ -206,7 +206,7 @@ Surfaced as `plugin_result_status` on the command response.
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-12 · interactive user (elevated) · leg-hash e114e11a912c
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-12 · interactive user (elevated) · leg-hash 5b6db5aeda83
 
 ```
 == action=smart
@@ -231,7 +231,7 @@ status|topology|unsupported|windows:planned
 [result_status] UNAVAILABLE / UNKNOWN / windows:planned
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-10 · euid 501; volume labels and container UUIDs replaced with synthetic values · leg-hash e114e11a912c
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-10 · euid 501; volume labels and container UUIDs replaced with synthetic values · leg-hash 5b6db5aeda83
 
 ```
 == action=smart
@@ -270,7 +270,7 @@ topology|apfs_container|disk3|00000000-0000-4000-8000-000000000003|disk0s2|disku
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-12 · euid 0; whole-disk filesystems only, so partitions and topology list no rows · leg-hash e114e11a912c
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-12 · euid 0; whole-disk filesystems only, so partitions and topology list no rows · leg-hash 5b6db5aeda83
 
 ```
 == action=smart
