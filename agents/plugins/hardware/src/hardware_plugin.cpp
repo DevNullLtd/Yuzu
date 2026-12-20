@@ -606,14 +606,8 @@ int do_memory(yuzu::CommandContext& ctx, [[maybe_unused]] std::string_view data_
     const auto res = yuzu::agent::run_bounded_subprocess(
         {"/usr/sbin/system_profiler", "SPMemoryDataType", "-json"},
         yuzu::agent::SubprocessOptions{.deadline = kSpMemoryDeadline});
-    using yuzu::agent::TerminationReason;
-    const auto why = res.termination_reason;
-    const auto cause = yuzu::shared::subprocess_failure_cause(
-        why == TerminationReason::spawn_error,
-        why == TerminationReason::deadline || why == TerminationReason::cancelled,
-        why == TerminationReason::exited, res.exit_code, res.output_truncated);
     return emit_rows_with_status(ctx, "memory",
-                                 yuzu::hardware::estate::memory_report_macos(mem, cause, res.output));
+                                 yuzu::hardware::estate::memory_report_macos(mem, res));
 
 #elif defined(_WIN32)
     bool found = false;
@@ -983,7 +977,8 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "one aggregate row, no per-DIMM breakdown (macOS has no public per-DIMM API); type and "
          "manufacturer are read where system_profiler reports its two top-level fields (measured "
          "on one Apple Silicon host), else unknown and - with "
-         "macos:system_profiler_memory:aggregate_fields_absent"},
+         "macos:system_profiler_memory:aggregate_fields_absent; a system_profiler run that fails "
+         "keeps the total and answers macos:system_profiler_memory:<cause>"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1, "WMI Win32_PhysicalMemory", nullptr},
     },

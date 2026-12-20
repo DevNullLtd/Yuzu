@@ -5,6 +5,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <yuzu/agent/bounded_status.hpp>
+#include <yuzu/agent/subprocess_runner.hpp>
 
 #include "hardware_estate_emit.hpp" // result_code_for
 #include "hardware_macos_estate.hpp"
@@ -12,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace yuzu::hardware::estate;
@@ -212,14 +214,95 @@ TEST_CASE("macos memory: tool strings are escaped once and capped", "[hardware][
     CHECK(split_unescaped(capped.rows[0])[5] == std::string(256, 'm'));
 }
 
-TEST_CASE("macos memory: no token is a bounded cause", "[hardware][macos_estate]") {
+namespace {
+
+yuzu::agent::SubprocessResult run_of(yuzu::agent::TerminationReason why, int exit_code = -1,
+                                     bool truncated = false, std::string output = {}) {
+    yuzu::agent::SubprocessResult r;
+    r.termination_reason = why;
+    r.exit_code = exit_code;
+    r.output_truncated = truncated;
+    r.output = std::move(output);
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("macos memory: a run that did not complete is the bounded cause, the total kept",
+          "[hardware][macos_estate]") {
     using yuzu::agent::carries_bounded_cause;
-    for (const auto& r : {memory_report_macos(kThirtyTwoGiB, "timed_out", ""),
-                          memory_report_macos(kThirtyTwoGiB, "", kAppleSiliconJson),
-                          memory_report_macos(std::nullopt, "", "")}) {
-        CAPTURE(r.token);
-        CHECK_FALSE(carries_bounded_cause(r.token));
+    using yuzu::agent::TerminationReason;
+    for (const auto why : {TerminationReason::deadline, TerminationReason::cancelled}) {
+        const auto r = memory_report_macos(kThirtyTwoGiB, run_of(why));
+        CHECK(r.outcome == Outcome::constrained);
+        CHECK(r.token == "macos:system_profiler_memory:deadline_exceeded");
+        CHECK(carries_bounded_cause(r.token));
+        REQUIRE(r.rows.size() == 1);
+        CHECK(r.rows[0] == "dimm|total|32768|unknown|0|-|-|-");
     }
+}
+
+TEST_CASE("macos memory: an unread hw.memsize does not hide a run that did not complete",
+          "[hardware][macos_estate]") {
+    using yuzu::agent::carries_bounded_cause;
+    using yuzu::agent::TerminationReason;
+    for (const auto why : {TerminationReason::deadline, TerminationReason::cancelled}) {
+        const auto r = memory_report_macos(std::nullopt, run_of(why));
+        CHECK(r.token == "macos:system_profiler_memory:deadline_exceeded");
+        CHECK(carries_bounded_cause(r.token));
+        REQUIRE(r.rows.size() == 1);
+        CHECK(r.rows[0] == "dimm|total|unknown|unknown|0|-|-|-");
+    }
+}
+
+TEST_CASE("macos memory: an unread hw.memsize stays the token of a run that completed",
+          "[hardware][macos_estate]") {
+    using yuzu::agent::carries_bounded_cause;
+    using yuzu::agent::TerminationReason;
+    for (const auto& run : {run_of(TerminationReason::exited, 2),
+                            run_of(TerminationReason::exited, 0, false, kAppleSiliconJson)}) {
+        const auto r = memory_report_macos(std::nullopt, run);
+        CHECK(r.token == "macos:sysctl_hw_memsize:unread");
+        CHECK_FALSE(carries_bounded_cause(r.token));
+        REQUIRE(r.rows.size() == 1);
+        CHECK(r.rows[0] == "dimm|total|unknown|unknown|0|-|-|-");
+    }
+}
+
+TEST_CASE("macos memory: every other failed run gives its own token, never a bounded cause",
+          "[hardware][macos_estate]") {
+    using yuzu::agent::carries_bounded_cause;
+    using yuzu::agent::TerminationReason;
+    struct Case {
+        yuzu::agent::SubprocessResult run;
+        const char* token;
+    };
+    for (const auto& c : {
+             Case{run_of(TerminationReason::spawn_error), "macos:system_profiler_memory:spawn_error"},
+             Case{run_of(TerminationReason::exited, 2), "macos:system_profiler_memory:exit_2"},
+             Case{run_of(TerminationReason::signaled), "macos:system_profiler_memory:terminated"},
+             Case{run_of(TerminationReason::exited, 0, true),
+                  "macos:system_profiler_memory:output_truncated"},
+         }) {
+        CAPTURE(c.token);
+        const auto r = memory_report_macos(kThirtyTwoGiB, c.run);
+        CHECK(r.token == c.token);
+        CHECK_FALSE(carries_bounded_cause(r.token));
+        REQUIRE(r.rows.size() == 1);
+        CHECK(r.rows[0] == "dimm|total|32768|unknown|0|-|-|-");
+    }
+}
+
+TEST_CASE("macos memory: a clean run with both fields is the per-DIMM-absent answer",
+          "[hardware][macos_estate]") {
+    using yuzu::agent::carries_bounded_cause;
+    const auto r = memory_report_macos(
+        kThirtyTwoGiB,
+        run_of(yuzu::agent::TerminationReason::exited, 0, false, kAppleSiliconJson));
+    CHECK(r.token == "macos:per_dimm_api:absent");
+    CHECK_FALSE(carries_bounded_cause(r.token));
+    REQUIRE(r.rows.size() == 1);
+    CHECK(r.rows[0] == "dimm|total|32768|LPDDR5|0|Micron|-|-");
 }
 
 TEST_CASE("macos absent sources: one unsupported status row naming the source",
