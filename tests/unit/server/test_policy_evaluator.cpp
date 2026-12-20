@@ -4790,7 +4790,7 @@ TEST_CASE("policy evaluator (four-eyes P2, CA-M1): an unreadable four-eyes state
               .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
                        {{"automation", "policy_check"}, {"reason", "four_eyes_state_unknown"}})
               .value() == 1.0);
-    // The next check asks again: once the state reads, the check runs.
+    // A retried /evaluate asks at once: once the state reads, the check runs.
     mode = yuzu::server::FourEyesMode::NotEnforcing;
     REQUIRE_FALSE(exec_id_of(ev.evaluate_now(pid)).empty());
     CHECK(h.dispatch_calls == calls_before + 1);
