@@ -1,0 +1,1 @@
+- On macOS the swap action always answers one row, including a zero total, and the daily device record carries no swap total for a macOS source (`-`), so a changing swap size no longer changes the record's hash.
