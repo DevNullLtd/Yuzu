@@ -972,3 +972,105 @@ TEST_CASE("imprint lookup queue: the worker takes tickets in order and a tick re
     REQUIRE(answer.results.size() == 1);
     CHECK(answer.results[0].outcome == "mismatch");
 }
+
+// ---- one lookup, one budget ----------------------------------------------------------------------------------
+
+namespace {
+/// A lookup's calls against a clock the test steps: each call is logged with the time it began.
+struct SteppedOps {
+    Clock::time_point t = Clock::now();
+    Clock::time_point start = t;
+    std::vector<std::string> calls;
+    std::optional<std::uint64_t> ticket{1};
+    std::chrono::milliseconds worker_takes{0};
+    std::chrono::milliseconds read_takes{0};
+    std::vector<std::chrono::milliseconds> began;
+
+    LookupOps ops() {
+        LookupOps o;
+        o.now = [this] { return t; };
+        o.read = [this](const AnswerRead&) -> std::expected<AnswerSnapshot, std::string> {
+            calls.push_back("read");
+            began.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(t - start));
+            t += read_takes;
+            return AnswerSnapshot{};
+        };
+        o.post = [this](std::vector<int64_t>, std::vector<int64_t>) {
+            calls.push_back("post");
+            began.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(t - start));
+            return ticket;
+        };
+        o.wait = [this](std::uint64_t, Clock::time_point deadline) {
+            calls.push_back("wait");
+            began.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(t - start));
+            LookupAnswer answer;
+            if (t + worker_takes >= deadline) {
+                t = std::max(t, deadline);
+                answer.end = TicketEnd::timed_out;
+            } else {
+                t += worker_takes;
+                answer.end = TicketEnd::finished;
+            }
+            return answer;
+        };
+        return o;
+    }
+};
+
+FindRequest one_digest_request() {
+    FindRequest r;
+    r.digests.push_back(Sha256Digest{});
+    return r;
+}
+} // namespace
+
+TEST_CASE("imprint lookup: with no sizes it is one read and the worker is not asked", "[imprint][find][lookup]") {
+    SteppedOps stepped;
+    const auto out = run_lookup(one_digest_request(), {}, stepped.ops());
+    CHECK(stepped.calls == std::vector<std::string>{"read"});
+    CHECK(out.snapshot.has_value());
+    CHECK_FALSE(out.refused);
+}
+
+TEST_CASE("imprint lookup: a worker that is quick leaves the read to start at once", "[imprint][find][lookup]") {
+    SteppedOps stepped;
+    stepped.worker_takes = std::chrono::seconds{2};
+    const auto out = run_lookup(one_digest_request(), {5}, stepped.ops());
+    CHECK(stepped.calls == std::vector<std::string>{"post", "wait", "read"});
+    CHECK(stepped.began[2] == std::chrono::seconds{2});
+    CHECK(out.worker.end == TicketEnd::finished);
+}
+
+TEST_CASE("imprint lookup: a worker that is slow is waited for one store call short of the budget",
+          "[imprint][find][lookup]") {
+    SteppedOps stepped;
+    stepped.worker_takes = std::chrono::hours{1};
+    stepped.read_takes = kStoreCallDeadline;
+    const auto out = run_lookup(one_digest_request(), {5}, stepped.ops());
+    CHECK(out.worker.end == TicketEnd::timed_out);
+    // no call began after budget - one store call, and the last call ends within the budget
+    CHECK(stepped.began.back() == kFindBudget - kStoreCallDeadline);
+    CHECK(std::ranges::all_of(stepped.began, [](auto b) { return b <= kFindBudget - kStoreCallDeadline; }));
+    CHECK(stepped.t - stepped.start <= kFindBudget);
+}
+
+TEST_CASE("imprint lookup: a full queue is reported, not waited on, and the answer is still read",
+          "[imprint][find][lookup]") {
+    SteppedOps stepped;
+    stepped.ticket = std::nullopt;
+    const auto out = run_lookup(one_digest_request(), {5}, stepped.ops());
+    CHECK(stepped.calls == std::vector<std::string>{"post", "read"});
+    CHECK(out.refused);
+    CHECK(out.snapshot.has_value());
+}
+
+TEST_CASE("imprint lookup: a store that cannot be read is carried to the caller", "[imprint][find][lookup]") {
+    SteppedOps stepped;
+    auto ops = stepped.ops();
+    ops.read = [](const AnswerRead&) -> std::expected<AnswerSnapshot, std::string> {
+        return std::unexpected(std::string{"store_unavailable"});
+    };
+    const auto out = run_lookup(one_digest_request(), {}, ops);
+    REQUIRE_FALSE(out.snapshot.has_value());
+    CHECK(out.snapshot.error() == "store_unavailable");
+}

@@ -383,4 +383,40 @@ private:
     bool closed_{false};
 };
 
+/// One lookup's whole budget, from its first call to its last. The wait for the worker ends one store call
+/// before it, so the read that follows starts inside the budget and ends within it.
+inline constexpr std::chrono::milliseconds kFindBudget{60'000};
+static_assert(kFindBudget >= 2 * kStoreCallDeadline, "a read after the wait must fit in the budget");
+
+/// What a lookup calls, injected so the time it takes is a number the tests set.
+struct LookupOps {
+    std::function<std::expected<AnswerSnapshot, std::string>(const AnswerRead&)> read;
+    std::function<std::optional<std::uint64_t>(std::vector<int64_t>, std::vector<int64_t>)> post;
+    std::function<LookupAnswer(std::uint64_t, std::chrono::steady_clock::time_point)> wait;
+    std::function<std::chrono::steady_clock::time_point()> now;
+};
+
+/// What a lookup found out.
+struct LookupOutcome {
+    std::expected<AnswerSnapshot, std::string> snapshot{std::unexpected(std::string{"not_read"})};
+    bool refused{false};           ///< the worker's queue was full: nothing was asked of it
+    LookupAnswer worker;           ///< how the worker's ticket ended, when one was posted
+};
+
+/// Asks the worker to hash the pending files of `sizes` (when any are named) within the budget, then reads the
+/// answer's snapshot. With no sizes the worker is not asked and the lookup is one read.
+[[nodiscard]] inline LookupOutcome run_lookup(const FindRequest& request, const std::vector<int64_t>& sizes,
+                                              const LookupOps& ops) {
+    const auto last_wait = ops.now() + kFindBudget - kStoreCallDeadline;
+    LookupOutcome out;
+    if (!sizes.empty()) {
+        if (const auto ticket = ops.post(sizes, {}))
+            out.worker = ops.wait(*ticket, last_wait);
+        else
+            out.refused = true;
+    }
+    out.snapshot = ops.read(answer_read_of(request));
+    return out;
+}
+
 } // namespace yuzu::imprint
