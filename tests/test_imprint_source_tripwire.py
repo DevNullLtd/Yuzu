@@ -42,6 +42,12 @@ home file, named below; a call anywhere else is a finding.
       worker that outlives its caller keeps that flag, so a `store(false` or `exchange(false` on an atomic in
       plugin text is a finding;
 
+  (i) a lookup reads only the store: imprint_find.hpp, imprint_rows.hpp and the bodies of `do_find` and `do_status`
+      make no log call (a lookup's digests are never written to a log, and a refusal names a closed token only), no
+      call that makes a filesystem, a scope or a plan (make_unit_fs, plan_of_host, make_fs_scope), no hash and no
+      digest step (hash, digest_one, digest_files), and no sleep: the waiting is the queue's own condition
+      variable. A file is read again only by the worker, on the lookup's behalf (ADR-3019 D12).
+
 Stated limits: lexical only. A call through a wrapper with another name is not seen; (d) does not
 see sqlite's own opens. The self-tests plant each violation in memory and require it flagged, and
 require comments and literals not to be sites.
@@ -89,6 +95,12 @@ PERMISSIONS_HOME = "imprint_db.cpp"
 # A cancel flag is set and never cleared (ADR-3008: a worker that outlives its caller keeps the flag it was started under).
 NULL_FLAG_PROBE = re.compile(r"\bfree_disk_bytes\s*\([^;]*\b(?:nullptr|NULL|0)\s*\)")
 FLAG_CLEARED = re.compile(r"(?:\.|->)\s*(?:store|exchange)\s*\(\s*(?:false|0)\b")
+# A lookup (`find`, `status`) reads the store and nothing else: no log line, no filesystem, no hash, no sleep.
+LOOKUP_FILES = ("imprint_find.hpp", "imprint_rows.hpp")
+LOOKUP_ENTRIES = (r"\bint\s+do_find\s*\(", r"\bint\s+do_status\s*\(")
+LOOKUP_FORBIDDEN = re.compile(
+    r"\b(spdlog|make_unit_fs|plan_of_host|make_fs_scope|digest_one|digest_files|sleep_for|sleep_until)\b"
+    r"|\b(?:log_(?:info|warn|error|debug)|hash|hash_file)\s*\(")
 # Names with one home file each. A name is a site wherever it is spelled in code, other than its home.
 HOMES = (
     ("walk_ordered", "imprint_baseline.cpp"),
@@ -183,6 +195,16 @@ def problems(srcs):
             if pattern.search(code):
                 found.append(f"{name}: names {ident}, which no plugin text may name")
     plugin = blank(srcs.get(PLUGIN_HOME, ""))
+    lookups = [(name, blank(srcs.get(name, ""))) for name in LOOKUP_FILES]
+    for entry in LOOKUP_ENTRIES:
+        m = re.search(entry, plugin)
+        if not m:
+            found.append(f"{PLUGIN_HOME}: no {entry} body found: the lookup pin cannot see it")
+            continue
+        lookups.append((f"{PLUGIN_HOME} {m[0].split()[1].rstrip('(')}", body_after(plugin, m.end())))
+    for where, code in lookups:
+        for m in LOOKUP_FORBIDDEN.finditer(code):
+            found.append(f"{where}: names {m[0].strip()}: a lookup reads the store and nothing else (no log, filesystem, hash or sleep)")
     for entry, signature, containment in ENTRIES:
         m = signature.search(plugin)
         if not m:
@@ -336,6 +358,31 @@ class ImprintSourceTripwire(unittest.TestCase):
                 self.assertTrue(any(f"{entry} runs outside" in h for h in hits), hits)
         missing = self.run_gate(edits={PLUGIN_HOME: "// nothing here\n"})
         self.assertTrue(any("no init(" in h for h in missing))
+
+    def test_selftest_a_lookup_that_logs_hashes_or_touches_the_filesystem_is_caught(self):
+        plugin = self.srcs[PLUGIN_HOME]
+        for name in ("imprint_find.hpp", "imprint_rows.hpp"):
+            for text, needle in (("void f(){ spdlog::info(\"x\"); }", "spdlog"),
+                                 ("void f(){ auto fs = make_unit_fs(u); }", "make_unit_fs"),
+                                 ("void f(){ auto p = plan_of_host(); }", "plan_of_host"),
+                                 ("void f(){ auto g = make_fs_scope(); }", "make_fs_scope"),
+                                 ("void f(){ auto a = unit.hash(path, d); }", "hash"),
+                                 ("void f(){ digest_one(c, s, p, l, v, f, n, nullptr); }", "digest_one"),
+                                 ("void f(){ std::this_thread::sleep_for(s); }", "sleep_for")):
+                with self.subTest(file=name, plant=needle):
+                    self.assert_flagged(name, text, f"names {needle}")
+        for entry in ("do_find", "do_status"):
+            self.assertRegex(plugin, rf"\bint\s+{entry}\s*\(")
+            for text, needle in (("spdlog::warn(\"x\");", "spdlog"), ("auto h = file.hash(p, d);", "hash"),
+                                 ("auto s = make_unit_fs(u);", "make_unit_fs")):
+                with self.subTest(entry=entry, plant=needle):
+                    planted = re.sub(rf"(\bint\s+{entry}\s*\([^)]*\)\s*\{{)", lambda m: m[1] + "\n" + text, plugin, count=1)
+                    self.assertNotEqual(planted, plugin)
+                    self.assertTrue(any(f"names {needle}" in h for h in self.run_gate(edits={PLUGIN_HOME: planted})))
+        # `hash` as a plain word, a name that merely contains it, a comment and a literal are no site
+        clean = ("// hash( spdlog digest_one\nauto a = \"hash( spdlog::info\";\n"
+                 "void f(){ auto hashed_at = 1; auto rehash = true; request.rehash = rehash; x.hashing(); }\n")
+        self.assertEqual(self.run_gate(edits={"imprint_find.hpp": self.srcs["imprint_find.hpp"] + "\n" + clean}), [])
 
     def test_selftest_a_shutdown_that_does_not_stop_the_store_is_caught(self):
         edit = {PLUGIN_HOME: self.srcs[PLUGIN_HOME].replace("db->request_stop();", "")}
