@@ -28,7 +28,7 @@ pre-staged/queryable-empty, not hard-unsupported).
 
 _Last re-verified against code: 2026-07-21 (all rows re-checked against the cited
 sources on the consolidated macOS-parity branch; see [Verification](#verification))._
-_Last hand-updated: 2026-12-11 (Echo mapdrive Windows cell); before that 2026-12-08 (endpoint clock offset row); before that 2026-10-03 (network_config `routes` action; before that 2026-08-24,
+_Last hand-updated: 2026-12-19 (network_config adapter kind and Windows tunnel adapters); before that 2026-12-11 (Echo mapdrive Windows cell); before that 2026-12-08 (endpoint clock offset row); before that 2026-10-03 (network_config `routes` action; before that 2026-08-24,
 the network_config native-leg migration). Scope note: only the `network_config` rows
 were re-verified against source on those dates — the full-matrix re-verification stamp
 above deliberately still reads 2026-07-21, because no other row was re-checked._
@@ -135,7 +135,7 @@ duplicates.
 | netprobe | ✅ | ✅ | ✅ | `_WIN32` vs POSIX portable sockets |
 | netstat | ✅ | ✅ | ✅ | linux/apple/win branches. `attribution` action additionally resolves the owning process's name/path (folds the retired sockwho plugin in, #3403) |
 | network_actions | ✅ | ✅ | ✅ | win/linux/apple branches. macOS `flush_dns` runs both `dscacheutil -flushcache` **and** `killall -HUP mDNSResponder` (the load-bearing reset), honest status from real exit codes (`network_actions_plugin.cpp`) |
-| network_config | ✅ | ✅ | ✅ | win/linux/apple throughout, no `/bin/sh` on any leg. Linux rtnetlink + `/proc/net/arp`; macOS getifaddrs + `SIOCGIFMEDIA` link speed + PF_ROUTE + SCDynamicStore. `arp` is now live on Linux and macOS; `routes` reports the full routing table on all three OSes at rung 1 (constrained on each, see the routing-table row); `dns_cache` stays an honest `unsupported` sentinel on macOS (`network_config_plugin.cpp`) |
+| network_config | ✅ | ✅ | ✅ | win/linux/apple throughout, no `/bin/sh` on any leg. Linux rtnetlink + `/proc/net/arp`; macOS getifaddrs + `SIOCGIFMEDIA` link speed + PF_ROUTE + SCDynamicStore. `arp` is live on Linux and macOS; `routes` reports the full routing table on all three OSes at rung 1 (constrained on each, see the routing-table row); `dns_cache` stays an honest `unsupported` sentinel on macOS (`network_config_plugin.cpp`). `adapters` rows end with a `kind` column from what the OS declares (Windows ifType, Linux rtnetlink driver kind then link type, macOS interface type); Windows lists tunnel adapters in `adapters`, `ip_addresses` and `dns_servers` and never answers `vpn`; a failed Windows `dns_cache` read and an OS-refused Windows adapter-list read declare `UNAVAILABLE` |
 | network_diag | ✅ | ✅ | ✅ | win/linux/apple all implemented |
 | os_info | ✅ | ✅ | ✅ | linux/apple/win branches |
 | peripherals | ✅ | ✅ | ✅ | USB/PCI/Thunderbolt bus inventory. macOS + Linux full (IOKit / sysfs, both rung 1). Windows: usb/pci full via SetupAPI (`SetupDiGetClassDevsW` + `SPDRP_HARDWAREID`/`COMPATIBLEIDS`), rung 1; thunderbolt constrained — string-heuristic identification (DEVICEDESC contains Thunderbolt/USB4), no dedicated Thunderbolt device class in SetupAPI, same constrained shape as the Linux leg |

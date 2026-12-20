@@ -692,8 +692,10 @@ sync, defeating the hash-skip protocol.
   memory slot as `\|` and a backslash as `/`, on every OS, so the record's cores, threads and RAM are
   summed from the right columns whatever the firmware text holds (#7040). A pipe, backslash or line
   break in those fields changes the device's record once: it re-uploads with the corrected figures.
-  Known limit: a pipe in a disk model, adapter or the scalar fields of the record is still
-  split on every pipe, so a disk model with one reads wrongly (#7957).
+  Known limit: a pipe in a disk model or the scalar fields of the record is split on every
+  pipe, so a disk model with one reads wrongly (#7957). The `network_config` adapter rows write a
+  pipe in an adapter name as `\|` and the record reads them on an unescaped pipe, so a pipe in an
+  adapter name does not move the MAC column (#8152).
 - **What the agent sends.** The agent always sends the versioned
   record; there is no flag that selects another format, and `--inventory-disable`
   still stops the collection. Each section reports one of four levels:

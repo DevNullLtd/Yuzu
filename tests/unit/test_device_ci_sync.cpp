@@ -1322,8 +1322,8 @@ TEST_CASE("build_device_ci_record tolerates appended cpu/dimm columns", "[sync][
 
 TEST_CASE("build_device_ci_record keeps the raw pipe split of the frozen v1 positions",
           "[sync][device_ci][pipe]") {
-    // The v2 projections split on an UNESCAPED pipe, and since #7040 so do the v1 cpu and dimm
-    // aggregations. The other v1 positions deliberately do not, because their bytes (and so the hash
+    // The v2 projections split on an UNESCAPED pipe, and so do the v1 cpu, dimm and adapter
+    // aggregations (#7040, #8152). The disk position deliberately does not, because its bytes (and so the hash
     // of every fielded device) are frozen. A disk model holding an escaped pipe is therefore still
     // cut at it here. Switching the disk loop to the unescaped split would change disks_summary for
     // such a device and must be a coordinated, versioned change.
@@ -1375,6 +1375,24 @@ TEST_CASE("build_device_ci_record: a pipe inside a CPU model or DIMM locator shi
         CHECK(r.cpu_model == "Odd\\Model");
         CHECK(r.cpu_cores == "2");
     }
+}
+
+TEST_CASE("build_device_ci_record: an adapter name holding an escaped pipe shifts no MAC column (#8152)",
+          "[sync][device_ci][pipe]") {
+    using yuzu::agent::build_device_ci_record;
+    using yuzu::agent::CiPluginOutputs;
+    CiPluginOutputs o;
+    o.adapters = "adapter|Eth \\| 1|aa:bb:cc:dd:ee:01|1000|up|ethernet\nadapter|eth1|aa:bb:cc:dd:ee:02|0|down|ethernet";
+    auto r = build_device_ci_record(o);
+    CHECK(r.nic_count == "2");
+    CHECK(r.primary_mac == "aa:bb:cc:dd:ee:01");
+    CHECK(r.macs_summary == "aa:bb:cc:dd:ee:01,aa:bb:cc:dd:ee:02");
+    // a six-field row yields the same MAC set as its five-field form
+    CiPluginOutputs five;
+    five.adapters = "adapter|eth0|aa:bb:cc:dd:ee:01|1000|up\nadapter|eth1|aa:bb:cc:dd:ee:02|0|down";
+    CiPluginOutputs six;
+    six.adapters = "adapter|eth0|aa:bb:cc:dd:ee:01|1000|up|ethernet\nadapter|eth1|aa:bb:cc:dd:ee:02|0|down|tunnel";
+    CHECK(build_device_ci_record(five).macs_summary == build_device_ci_record(six).macs_summary);
 }
 
 TEST_CASE("build_device_ci_record: a pipe-free device still hashes to the frozen cross-pin (#7040)",

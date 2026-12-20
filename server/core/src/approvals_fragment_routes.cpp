@@ -8,6 +8,7 @@
 #include "http_route_sink.hpp"
 #include "refusal_log_throttle.hpp"
 #include "instruction_store.hpp"
+#include "outbound_submit_ticket.hpp" // approver_permission_for (the extra approver permission table)
 #include "reserved_definition_id.hpp"
 #include "web_utils.hpp" // html_escape
 
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <ctime>
 #include <expected>
+#include <map>
 #include <optional>
 #include <string>
 
@@ -172,6 +174,27 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
             const bool can_decide = approver_class_ok && decidable_row && deps.probe_perm_fn &&
                                     deps.probe_perm_fn(req, "Approval", "Approve");
 
+            // A ticket of some definitions needs one more permission of its approver
+            // (`approver_permission_for`, the table the decision route reads too). The probe runs
+            // at most once per distinct permission per render and is cached; an unwired probe says
+            // no. A render hint only: the decision route refuses either way.
+            std::map<std::string, bool> extra_permission_probe;
+            const auto row_decidable = [&](const std::string& definition_id) {
+                const auto* extra = outbound::approver_permission_for(definition_id);
+                if (extra == nullptr)
+                    return true;
+                const std::string key =
+                    std::string{extra->securable} + ":" + std::string{extra->operation};
+                const auto it = extra_permission_probe.find(key);
+                if (it != extra_permission_probe.end())
+                    return it->second;
+                const bool held =
+                    deps.probe_perm_fn && deps.probe_perm_fn(req, std::string{extra->securable},
+                                                             std::string{extra->operation});
+                extra_permission_probe.emplace(key, held);
+                return held;
+            };
+
             if (view_page) {
                 operate_pages::NameLookupMemo names(operate_pages::instruction_name_resolver(deps.instruction_store));
                 operate_pages::ApprovalListView view;
@@ -198,6 +221,7 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                     row.mcp = is_mcp_definition_id(a.definition_id);
                     row.request_digest = a.request_digest;
                     row.unapprovable = state_unapprovable(a);
+                    row.can_decide = !can_decide || row_decidable(a.definition_id);
                     // A reduced row is built WITHOUT the four withheld fields (the renderer
                     // also ignores them on a redacted row), and `excluded` is one of them in
                     // effect: it would tell the reader whether they are named in the roots.
@@ -280,7 +304,7 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                             html += "<span class=\"hint\">"
                                     "You submitted this — another reviewer must "
                                     "approve</span>";
-                        } else if (can_decide && !reduced) {
+                        } else if (can_decide && !reduced && row_decidable(a.definition_id)) {
                             // Approve is withheld when the store would refuse it: the
                             // viewer is an excluded root, or the stored state cannot be
                             // approved (state_unapprovable). Reject stays in both cases.

@@ -1,0 +1,940 @@
+/**
+ * test_outbound_request_routes.cpp -- PR 1.8: /api/v1/outbound/requests over an in-process
+ * TestRouteSink (no socket, no database): the gate order, the strict body parser, the answer of
+ * each refusal, the views and the shared refusal table (outbound_submit_common.hpp). The service
+ * and the stores are fakes behind the routes' closures; the service itself is tested in
+ * test_outbound_enqueue_service.cpp.
+ */
+#include "outbound_request_routes.hpp"
+
+#include "body_cap_policy.hpp"
+#include "step_up_policy.hpp"
+#include "test_route_sink.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <nlohmann/json.hpp>
+#include <yuzu/metrics.hpp>
+
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using namespace yuzu::server;
+using namespace yuzu::server::outbound;
+using yuzu::server::test::TestRouteSink;
+using json = nlohmann::json;
+
+namespace {
+
+constexpr const char* kBase = "/api/v1/outbound/requests";
+
+struct AuditRow {
+    std::string action, result, target_type, target_id, detail;
+};
+
+[[nodiscard]] RequestRecord sample_record() {
+    RequestRecord r;
+    r.id = "0b9b1f0e-6f0a-4c36-9f55-0f2f6f3a1111";
+    r.connection_id = 7;
+    r.pack = "example_api";
+    r.pack_version = 3;
+    r.definition_id = "create_record";
+    r.submitter = "alice";
+    r.namespace_key_hex = "NSKEYHEXMARKER";
+    r.caller_key = "CALLERKEYMARKER";
+    r.payload_digest_hex = "0123456789abcdef0123456789abcdef0123456789abcdef";
+    r.variables = "VARIABLESMARKER";
+    r.state = RequestState::Dead;
+    r.generation = 2;
+    r.attempt_no = 4;
+    r.attempt_token = "ATTEMPTTOKENMARKER";
+    r.claim_expires_at_ms = 7351946280;
+    r.next_attempt_at_ms = 1700000003000;
+    r.expires_at_ms = 1700000009000;
+    r.created_at_ms = 1700000001000;
+    r.updated_at_ms = 1700000002000;
+    r.outcome = "rejected";
+    r.outcome_reason = "rejected_by_vendor";
+    r.external_ref = "REF-123";
+    r.audit_owed = true;
+    r.token_id = "TOKENIDMARKER";
+    return r;
+}
+
+struct Harness {
+    // The session and the gates.
+    std::string username{"alice"};
+    std::string auth_source{"api_token"}; // a token write needs no same-site Origin
+    std::string principal_kind{"human"};
+    std::string mcp_tier;
+    std::string api_token_id;
+    bool authenticated{true};
+    std::optional<std::string> denied_op; // perm_fn refuses this operation
+    bool step_up_ok{true};
+    bool ready{true};
+    bool wire_auth{true};
+    std::vector<std::string> perm_calls;
+    std::vector<std::string> step_up_labels;
+    std::vector<AuditRow> audit;
+
+    // The service and the stores.
+    std::vector<SubmitRequest> submitted;
+    std::expected<Accepted, RequestError> submit_answer{
+        Accepted{"11111111-2222-3333-4444-555555555555", RequestState::Pending, false, true}};
+    std::expected<RequestRecord, RequestError> get_answer{sample_record()};
+    std::expected<ListPage, RequestError> list_answer{ListPage{}};
+    std::optional<ListFilter> last_filter;
+    std::optional<ListCursor> last_after;
+    std::size_t last_limit{0};
+    int list_calls{0};
+    std::map<std::int64_t, std::string> slugs{{7, "records"}};
+
+    yuzu::MetricsRegistry metrics;
+    OutboundRequestRoutes routes;
+    TestRouteSink sink; // after the route owner
+
+    void start() {
+        OutboundRequestRoutes::Deps deps;
+        if (wire_auth) {
+            deps.auth_fn = [this](const httplib::Request&,
+                                  httplib::Response& res) -> std::optional<auth::Session> {
+                if (!authenticated) {
+                    res.status = 401;
+                    return std::nullopt;
+                }
+                return session();
+            };
+            deps.perm_fn = [this](const httplib::Request&, httplib::Response& res,
+                                  const std::string& type, const std::string& op) {
+                perm_calls.push_back(type + ":" + op);
+                if (denied_op && *denied_op == op) {
+                    res.status = 403;
+                    res.set_content(R"({"error":{"code":403,"message":"no"}})", "application/json");
+                    return false;
+                }
+                return true;
+            };
+        }
+        deps.audit_fn = [this](const httplib::Request&, const std::string& action,
+                               const std::string& result, const std::string& type,
+                               const std::string& id, const std::string& detail) {
+            audit.push_back({action, result, type, id, detail});
+            return true;
+        };
+        deps.write_gate = WriteGate{
+            [this](const httplib::Request&) -> std::optional<auth::Session> { return session(); },
+            {}};
+        deps.step_up_fn = [this](const httplib::Request&, httplib::Response& res,
+                                 const auth::Session&, const std::string& label) {
+            step_up_labels.push_back(label);
+            if (!step_up_ok) {
+                res.status = 401;
+                return false;
+            }
+            return true;
+        };
+        deps.attribution_fn = [](const httplib::Request&) {
+            return SubmitAttribution{"agent", "203.0.113.9", "test-agent", "sess-digest", "admin"};
+        };
+        deps.submit_fn = [this](const SubmitRequest& request) {
+            submitted.push_back(request);
+            return submit_answer;
+        };
+        deps.get_fn = [this](std::string_view) {
+            return get_answer;
+        };
+        deps.list_fn = [this](const ListFilter& filter, const std::optional<ListCursor>& after,
+                              std::size_t limit) {
+            ++list_calls;
+            last_filter = filter;
+            last_after = after;
+            last_limit = limit;
+            return list_answer;
+        };
+        deps.slug_fn = [this](std::int64_t id) -> std::optional<std::string> {
+            const auto it = slugs.find(id);
+            if (it == slugs.end())
+                return std::nullopt;
+            return it->second;
+        };
+        deps.ready_fn = [this] {
+            return ready;
+        };
+        deps.metrics = &metrics;
+        routes.register_routes(sink, std::move(deps));
+    }
+
+    [[nodiscard]] auth::Session session() const {
+        auth::Session s;
+        s.username = username;
+        s.role = auth::Role::admin;
+        s.auth_source = auth_source;
+        s.principal_kind = principal_kind;
+        s.mcp_tier = mcp_tier;
+        s.api_token_id = api_token_id;
+        return s;
+    }
+
+    std::unique_ptr<httplib::Response> call(const std::string& method, const std::string& path,
+                                            const std::string& body = {}) {
+        auto res = sink.dispatch(method, path, body);
+        REQUIRE(res);
+        return res;
+    }
+    std::unique_ptr<httplib::Response> post(const std::string& body) {
+        return call("POST", kBase, body);
+    }
+    [[nodiscard]] std::string counters() { return metrics.serialize(); }
+};
+
+json valid_body() {
+    return {{"connection_id", 7},
+            {"pack", "example_api"},
+            {"definition_id", "create_record"},
+            {"variables", {{"title", "hello"}}},
+            {"caller_key", "key-1"},
+            {"ttl_seconds", 600}};
+}
+
+json body_of(const httplib::Response& res) {
+    return json::parse(res.body);
+}
+
+bool has(const std::string& text, std::string_view needle) {
+    return text.find(needle) != std::string::npos;
+}
+
+} // namespace
+
+// --- the shared predicate and refusal table ---------------------------------------------------
+
+TEST_CASE("is_federated_principal: an id with a colon is federated, a local login is not",
+          "[outbound_request_routes][common]") {
+    CHECK(is_federated_principal("oidc:https://idp.example#sub-1"));
+    CHECK(is_federated_principal("saml:alice@example.com"));
+    CHECK(is_federated_principal("ad:CORP\\alice"));
+    CHECK(is_federated_principal(":"));
+    CHECK_FALSE(is_federated_principal("alice"));
+    CHECK_FALSE(is_federated_principal("a.b-c_d"));
+    CHECK_FALSE(is_federated_principal(""));
+}
+
+TEST_CASE("submit_refusal_of: every error has a fixed answer and the hints are the named ones",
+          "[outbound_request_routes][common]") {
+    for (std::size_t i = 0; i < static_cast<std::size_t>(RequestError::kCount); ++i) {
+        const auto error = static_cast<RequestError>(i);
+        INFO(request_error_name(error));
+        const auto r = submit_refusal_of(error);
+        CHECK(r.reason == request_error_name(error));
+        CHECK(r.message == request_error_message(error));
+        CHECK(r.retry_after_seconds == retry_after_seconds(error));
+        CHECK(r.status >= 400);
+        CHECK(r.status < 600);
+        // A caller fault is a 4xx with no hint; a hint is only ever on a 429 or 503.
+        if (r.retry_after_seconds > 0)
+            CHECK((r.status == 429 || r.status == 503));
+        if (r.caller_fault)
+            CHECK(r.retry_after_seconds == 0);
+    }
+    CHECK(submit_refusal_of(RequestError::QueueFull).status == 429);
+    CHECK(submit_refusal_of(RequestError::QueueFull).retry_after_seconds == 30);
+    for (const auto e : {RequestError::AuditUnavailable, RequestError::Unavailable,
+                         RequestError::Busy, RequestError::DbError}) {
+        CHECK(submit_refusal_of(e).status == 503);
+        CHECK(submit_refusal_of(e).retry_after_seconds == 5);
+    }
+    // A lost commit: 503 with no hint, whose remediation names the key.
+    const auto lost = submit_refusal_of(RequestError::OutcomeUnknown);
+    CHECK(lost.status == 503);
+    CHECK(lost.retry_after_seconds == 0);
+    CHECK(has(std::string{lost.remediation}, "caller key"));
+    CHECK(submit_refusal_of(RequestError::KeyConflict).status == 409);
+    CHECK(submit_refusal_of(RequestError::ConnectionPaused).status == 409);
+    CHECK(submit_refusal_of(RequestError::DefinitionNotAllowed).status == 409);
+    for (const auto e :
+         {RequestError::BadSubmitter, RequestError::BadCallerKey, RequestError::BadTtl,
+          RequestError::UnknownDefinition, RequestError::UnknownConnection,
+          RequestError::BadVariables, RequestError::BodyTooLarge})
+        CHECK(submit_refusal_of(e).status == 400);
+}
+
+TEST_CASE("neutral_outcome_reason: the three credential reasons become one, others stay",
+          "[outbound_request_routes][common]") {
+    for (const auto* r : {"credential_unavailable", "credential_mismatch", "credential_missing"})
+        CHECK(neutral_outcome_reason(r) == kNeutralCredentialReason);
+    CHECK(neutral_outcome_reason("rejected_by_vendor") == "rejected_by_vendor");
+    CHECK(neutral_outcome_reason("connection_paused") == "connection_paused");
+}
+
+// --- the pinned limits ------------------------------------------------------------------------
+
+TEST_CASE("the submit body cap is 1 MiB, derived from the variable limits, and in both tables",
+          "[outbound_request_routes][caps]") {
+    CHECK(kSubmitBodyMaxBytes == 1024u * 1024);
+    CHECK(kSubmitBodyMaxBytes >=
+          kSubmitEnvelopeBytes + kMaxVariablesPerDefinition * kSubmitVariableWorstBytes);
+    for (const char* method : {"POST", "GET"}) {
+        for (const char* path : {"/api/v1/outbound/requests", "/api/v1/outbound/requests/abc"}) {
+            const auto cap = resolve_body_cap(method, path);
+            INFO(method << " " << path);
+            CHECK(cap.max_body_bytes == kSubmitBodyMaxBytes);
+            CHECK(cap.max_json_values == kSubmitBodyMaxJsonValues);
+            CHECK(cap.requires_measurable);
+            CHECK(cap.path_class == "outbound_requests");
+        }
+    }
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/requestsevil").path_class == "default");
+    // The connection routes keep their own, smaller row.
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections").max_body_bytes == 96u * 1024);
+}
+
+TEST_CASE("the submit route has a kRequired step-up row and no read has one",
+          "[outbound_request_routes][stepup]") {
+    const auto* row = step_up_policy_for("POST", R"(/api/v1/outbound/requests)");
+    REQUIRE(row != nullptr);
+    CHECK(row->cls == StepUpClass::kRequired);
+    CHECK(step_up_policy_for_label("POST /api/v1/outbound/requests") == row);
+}
+
+// --- the gate order ---------------------------------------------------------------------------
+
+TEST_CASE("submit: an unwired gate answers 503 and nothing is submitted",
+          "[outbound_request_routes][auth]") {
+    Harness h;
+    h.wire_auth = false;
+    h.start();
+    CHECK(h.post(valid_body().dump())->status == 503);
+    CHECK(h.call("GET", kBase)->status == 503);
+    CHECK(h.submitted.empty());
+}
+
+TEST_CASE("submit: no session answers 401 and the service is not asked",
+          "[outbound_request_routes][auth]") {
+    Harness h;
+    h.authenticated = false;
+    h.start();
+    CHECK(h.post(valid_body().dump())->status == 401);
+    CHECK(h.call("GET", kBase)->status == 401);
+    CHECK(h.submitted.empty());
+    CHECK(h.perm_calls.empty());
+}
+
+TEST_CASE("submit asks OutboundRequest:Execute and a read asks OutboundRequest:Read",
+          "[outbound_request_routes][auth]") {
+    Harness h;
+    h.start();
+    CHECK(h.post(valid_body().dump())->status == 202);
+    (void)h.call("GET", kBase);
+    (void)h.call("GET", std::string{kBase} + "/abc");
+    REQUIRE(h.perm_calls.size() == 3);
+    CHECK(h.perm_calls[0] == "OutboundRequest:Execute");
+    CHECK(h.perm_calls[1] == "OutboundRequest:Read");
+    CHECK(h.perm_calls[2] == "OutboundRequest:Read");
+}
+
+TEST_CASE("submit: a caller holding Read only is refused 403 and nothing is submitted",
+          "[outbound_request_routes][auth]") {
+    Harness h;
+    h.denied_op = "Execute";
+    h.start();
+    CHECK(h.post(valid_body().dump())->status == 403);
+    CHECK(h.submitted.empty());
+    CHECK(h.step_up_labels.empty());
+    // The read still passes.
+    CHECK(h.call("GET", kBase)->status == 200);
+    CHECK(has(h.counters(), "yuzu_server_outbound_submit_refused_total{reason=\"forbidden\"} 1"));
+}
+
+TEST_CASE("submit: a caller holding Execute only cannot read", "[outbound_request_routes][auth]") {
+    Harness h;
+    h.denied_op = "Read";
+    h.start();
+    CHECK(h.call("GET", kBase)->status == 403);
+    CHECK(h.call("GET", std::string{kBase} + "/abc")->status == 403);
+    CHECK(h.list_calls == 0);
+    CHECK(h.post(valid_body().dump())->status == 202);
+}
+
+TEST_CASE("submit: an engine principal is refused 403 with one denied row",
+          "[outbound_request_routes][auth]") {
+    Harness h;
+    h.principal_kind = "engine";
+    h.auth_source = "engine_token";
+    h.start();
+    const auto res = h.post(valid_body().dump());
+    CHECK(res->status == 403);
+    CHECK(h.submitted.empty());
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].action == "outbound.request.submit");
+    CHECK(h.audit[0].result == "denied");
+}
+
+TEST_CASE("submit: a federated principal is refused 403, once audited, never submitted",
+          "[outbound_request_routes][auth]") {
+    for (const char* who : {"oidc:https://idp.example#sub-1", "saml:alice@example.com"}) {
+        Harness h;
+        h.username = who;
+        h.auth_source = "api_token"; // a token owned by a federated user is refused too
+        h.start();
+        const auto res = h.post(valid_body().dump());
+        INFO(who);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(h.submitted.empty());
+        CHECK(h.step_up_labels.empty());
+        const auto j = body_of(*res);
+        REQUIRE(j.contains("error"));
+        REQUIRE(j["error"].contains("reason"));
+        REQUIRE(j["error"].contains("remediation"));
+        CHECK(j["error"]["reason"] == "federated_principal");
+        CHECK(has(j["error"]["remediation"].get<std::string>(), "local administrator"));
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].result == "denied");
+        CHECK(h.audit[0].target_type == "OutboundRequest");
+        // The audit detail names the reason, never the principal's id or any body value.
+        CHECK(has(h.audit[0].detail, "reason=federated_principal"));
+        CHECK_FALSE(has(h.audit[0].detail, "idp.example"));
+        CHECK(
+            has(h.counters(), "yuzu_server_outbound_submit_refused_total{reason=\"forbidden\"} 1"));
+    }
+}
+
+TEST_CASE("submit: step-up runs with the pinned label and a stale proof stops the submit",
+          "[outbound_request_routes][stepup]") {
+    Harness h;
+    h.start();
+    CHECK(h.post(valid_body().dump())->status == 202);
+    REQUIRE(h.step_up_labels.size() == 1);
+    CHECK(h.step_up_labels[0] == "POST /api/v1/outbound/requests");
+
+    Harness stale;
+    stale.step_up_ok = false;
+    stale.start();
+    CHECK(stale.post(valid_body().dump())->status == 401);
+    CHECK(stale.submitted.empty());
+    // Reads need no step-up.
+    CHECK(stale.call("GET", kBase)->status == 200);
+    CHECK(stale.step_up_labels.size() == 1);
+}
+
+TEST_CASE("submit: a service that is not open answers 503 with the 5 second hint",
+          "[outbound_request_routes][auth]") {
+    Harness h;
+    h.ready = false;
+    h.start();
+    const auto res = h.post(valid_body().dump());
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Retry-After") == "5");
+    CHECK(body_of(*res)["error"]["retry_after_ms"] == 5000);
+    CHECK(h.submitted.empty());
+    CHECK(h.call("GET", kBase)->status == 503);
+    CHECK(has(h.counters(), "yuzu_server_outbound_submit_refused_total{reason=\"unavailable\"} 2"));
+}
+
+// --- the strict parser ------------------------------------------------------------------------
+
+TEST_CASE("parse_submit_body: the happy path", "[outbound_request_routes][parser]") {
+    const auto body = parse_submit_body(valid_body().dump());
+    REQUIRE(body.has_value());
+    CHECK(body->connection_id == 7);
+    CHECK(body->pack == "example_api");
+    CHECK(body->definition_id == "create_record");
+    CHECK(body->variables.at("title") == "hello");
+    CHECK(body->caller_key == "key-1");
+    CHECK(body->ttl_seconds == 600);
+
+    auto minimal = valid_body();
+    minimal.erase("caller_key");
+    minimal.erase("ttl_seconds");
+    const auto m = parse_submit_body(minimal.dump());
+    REQUIRE(m.has_value());
+    CHECK_FALSE(m->caller_key.has_value());
+    CHECK_FALSE(m->ttl_seconds.has_value());
+}
+
+TEST_CASE("parse_submit_body: every shape fault is refused with fixed text",
+          "[outbound_request_routes][parser]") {
+    const auto with = [](const char* key, json value) {
+        auto b = valid_body();
+        b[key] = std::move(value);
+        return b.dump();
+    };
+    const auto without = [](const char* key) {
+        auto b = valid_body();
+        b.erase(key);
+        return b.dump();
+    };
+    const std::vector<std::string> bad = {
+        "",
+        "[]",
+        "7",
+        R"({"connection_id":7,)",
+        // An unknown key.
+        with("extra", 1),
+        // Missing required keys.
+        without("connection_id"),
+        without("pack"),
+        without("definition_id"),
+        without("variables"),
+        // Wrong types.
+        with("connection_id", "7"),
+        with("connection_id", 0),
+        with("connection_id", -1),
+        with("connection_id", 7.5),
+        with("pack", 1),
+        with("definition_id", json::array()),
+        with("variables", json::array()),
+        with("variables", "x"),
+        with("variables", json{{"title", 1}}),
+        with("variables", json{{"title", true}}),
+        with("variables", json{{"title", nullptr}}),
+        with("variables", json{{"title", json::object()}}),
+        with("caller_key", 5),
+        with("ttl_seconds", "600"),
+        with("ttl_seconds", 1.5),
+        // A raw NUL and an escaped NUL.
+        std::string{"{\"connection_id\":7,\"pack\":\"a"} + '\0' + "b\"}",
+        R"({"connection_id":7,"pack":"a","definition_id":"b","variables":{"t":"a\u0000b"}})",
+        // Not UTF-8.
+        std::string("{\"connection_id\":7,\"pack\":\"\xff\"}"),
+    };
+    for (const auto& text : bad) {
+        INFO(text);
+        const auto r = parse_submit_body(text);
+        REQUIRE_FALSE(r.has_value());
+        CHECK_FALSE(r.error().message.empty());
+        // The text names a field at most, never a value.
+        CHECK_FALSE(has(std::string{r.error().message}, "hello"));
+    }
+}
+
+TEST_CASE("parse_submit_body: a duplicate key is refused at any depth",
+          "[outbound_request_routes][parser]") {
+    CHECK_FALSE(
+        parse_submit_body(
+            R"({"connection_id":7,"connection_id":8,"pack":"p","definition_id":"d","variables":{}})")
+            .has_value());
+    CHECK_FALSE(
+        parse_submit_body(
+            R"({"connection_id":7,"pack":"p","definition_id":"d","variables":{"a":"1","a":"2"}})")
+            .has_value());
+}
+
+TEST_CASE("parse_submit_body: more variables than a definition can declare is refused",
+          "[outbound_request_routes][parser]") {
+    json vars = json::object();
+    for (std::size_t i = 0; i <= kMaxVariablesPerDefinition; ++i)
+        vars["v" + std::to_string(i)] = "x";
+    auto b = valid_body();
+    b["variables"] = vars;
+    CHECK_FALSE(parse_submit_body(b.dump()).has_value());
+    json at_limit = json::object();
+    for (std::size_t i = 0; i < kMaxVariablesPerDefinition; ++i)
+        at_limit["v" + std::to_string(i)] = "x";
+    b["variables"] = at_limit;
+    CHECK(parse_submit_body(b.dump()).has_value());
+}
+
+TEST_CASE("parse_submit_body: a body of exactly the cap parses its shape, one more is refused",
+          "[outbound_request_routes][parser]") {
+    auto b = valid_body();
+    b["caller_key"] = "";
+    const std::string base = b.dump();
+    // Pad the pack so the document is exactly kSubmitBodyMaxBytes (the shape check passes; the
+    // service judges the values).
+    std::string text = base;
+    const std::size_t pad = kSubmitBodyMaxBytes - text.size();
+    b["pack"] = std::string(std::string{"example_api"}.size() + pad, 'p');
+    text = b.dump();
+    REQUIRE(text.size() == kSubmitBodyMaxBytes);
+    CHECK(parse_submit_body(text).has_value());
+    b["pack"] = b["pack"].get<std::string>() + "p";
+    CHECK_FALSE(parse_submit_body(b.dump()).has_value());
+}
+
+TEST_CASE("submit: a bad body is refused 400 with one denied row and nothing is submitted",
+          "[outbound_request_routes][parser]") {
+    Harness h;
+    h.start();
+    auto b = valid_body();
+    b["extra"] = "SECRETVALUE";
+    const auto res = h.post(b.dump());
+    CHECK(res->status == 400);
+    CHECK(body_of(*res)["error"]["reason"] == "bad_body");
+    CHECK_FALSE(has(res->body, "SECRETVALUE"));
+    CHECK(h.submitted.empty());
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].result == "denied");
+    CHECK_FALSE(has(h.audit[0].detail, "SECRETVALUE"));
+    CHECK(has(h.counters(), "yuzu_server_outbound_submit_refused_total{reason=\"bad_request\"} 1"));
+}
+
+TEST_CASE("submit: a body over the cap is 413 and is not parsed",
+          "[outbound_request_routes][parser]") {
+    Harness h;
+    h.start();
+    const auto res = h.post(std::string(kSubmitBodyMaxBytes + 1, 'a'));
+    CHECK(res->status == 413);
+    CHECK(h.submitted.empty());
+    CHECK(has(h.counters(), "yuzu_server_outbound_submit_refused_total{reason=\"bad_request\"} 1"));
+}
+
+// --- the answers of a submit ------------------------------------------------------------------
+
+TEST_CASE("submit: a new request is 202 with its id, state and Location",
+          "[outbound_request_routes][submit]") {
+    Harness h;
+    h.api_token_id = "tok-abc";
+    h.start();
+    const auto res = h.post(valid_body().dump());
+    REQUIRE(res->status == 202);
+    const auto j = body_of(*res);
+    CHECK(j["data"]["request_id"] == "11111111-2222-3333-4444-555555555555");
+    CHECK(j["data"]["state"] == "pending");
+    CHECK(j["data"]["existing"] == false);
+    CHECK_FALSE(j["data"].contains("audit_persisted"));
+    CHECK(res->get_header_value("Location") ==
+          "/api/v1/outbound/requests/11111111-2222-3333-4444-555555555555");
+    CHECK(res->get_header_value("Cache-Control") == "no-store, private");
+
+    REQUIRE(h.submitted.size() == 1);
+    const auto& s = h.submitted[0];
+    CHECK(s.submitter == "alice");
+    CHECK(s.audit_principal == "alice");
+    // The request attribution the service puts on every submit audit row.
+    CHECK(s.attribution.principal_class == "agent");
+    CHECK(s.attribution.source_ip == "203.0.113.9");
+    CHECK(s.attribution.user_agent == "test-agent");
+    CHECK(s.attribution.session_id == "sess-digest");
+    CHECK(s.attribution.principal_role == "admin");
+    CHECK_FALSE(s.correlation_id.empty());
+    CHECK(s.connection_id == 7);
+    CHECK(s.pack == "example_api");
+    CHECK(s.definition_id == "create_record");
+    CHECK(s.variables.at("title") == "hello");
+    CHECK(s.caller_key == "key-1");
+    REQUIRE(s.ttl.has_value());
+    CHECK(s.ttl->count() == 600);
+    CHECK(s.surface == SubmitSurface::Rest);
+    CHECK(s.token_id == "tok-abc");
+    CHECK_FALSE(s.approval_id.has_value());
+}
+
+TEST_CASE("submit: without a key, a lifetime or a token id none is passed",
+          "[outbound_request_routes][submit]") {
+    Harness h;
+    h.start();
+    auto b = valid_body();
+    b.erase("caller_key");
+    b.erase("ttl_seconds");
+    REQUIRE(h.post(b.dump())->status == 202);
+    REQUIRE(h.submitted.size() == 1);
+    CHECK_FALSE(h.submitted[0].caller_key.has_value());
+    CHECK_FALSE(h.submitted[0].ttl.has_value());
+    CHECK_FALSE(h.submitted[0].token_id.has_value());
+}
+
+TEST_CASE("submit: the same key and payload again is 200 with existing true",
+          "[outbound_request_routes][submit]") {
+    Harness h;
+    h.submit_answer = Accepted{"first-id", RequestState::Delivered, true, true};
+    h.start();
+    const auto res = h.post(valid_body().dump());
+    CHECK(res->status == 200);
+    const auto j = body_of(*res);
+    CHECK(j["data"]["existing"] == true);
+    CHECK(j["data"]["request_id"] == "first-id");
+    CHECK(j["data"]["state"] == "delivered");
+}
+
+TEST_CASE("submit: a lost success audit row keeps the 2xx and says so",
+          "[outbound_request_routes][submit]") {
+    Harness h;
+    h.submit_answer = Accepted{"id-9", RequestState::Pending, false, false};
+    h.start();
+    const auto res = h.post(valid_body().dump());
+    CHECK(res->status == 202);
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(body_of(*res)["data"]["audit_persisted"] == false);
+}
+
+TEST_CASE("submit: each refusal of the service answers its status, reason and hint",
+          "[outbound_request_routes][submit]") {
+    for (std::size_t i = 0; i < static_cast<std::size_t>(RequestError::kCount); ++i) {
+        const auto error = static_cast<RequestError>(i);
+        // A read of a missing request is a 404 elsewhere; for a submit every code has its row.
+        Harness h;
+        h.submit_answer = std::unexpected(error);
+        h.start();
+        const auto res = h.post(valid_body().dump());
+        const auto expected = submit_refusal_of(error);
+        INFO(request_error_name(error));
+        CHECK(res->status == expected.status);
+        const auto j = body_of(*res);
+        REQUIRE(j.contains("error"));
+        REQUIRE(j["error"].contains("reason"));
+        REQUIRE(j["error"].contains("message"));
+        REQUIRE(j["error"].contains("retry_after_ms"));
+        CHECK(j["error"]["reason"] == std::string{request_error_name(error)});
+        CHECK(j["error"]["message"] == std::string{request_error_message(error)});
+        if (expected.retry_after_seconds > 0) {
+            CHECK(res->get_header_value("Retry-After") ==
+                  std::to_string(expected.retry_after_seconds));
+            CHECK(j["error"]["retry_after_ms"] ==
+                  static_cast<std::int64_t>(expected.retry_after_seconds) * 1000);
+        } else {
+            CHECK_FALSE(res->has_header("Retry-After"));
+            CHECK(j["error"]["retry_after_ms"].is_null());
+        }
+    }
+}
+
+TEST_CASE("submit: the named statuses of the answers", "[outbound_request_routes][submit]") {
+    const std::vector<std::pair<RequestError, int>> expected = {
+        {RequestError::KeyConflict, 409},
+        {RequestError::ConnectionPaused, 409},
+        {RequestError::DefinitionNotAllowed, 409},
+        {RequestError::QueueFull, 429},
+        {RequestError::AuditUnavailable, 503},
+        {RequestError::Unavailable, 503},
+        {RequestError::Busy, 503},
+        {RequestError::OutcomeUnknown, 503},
+        {RequestError::UnknownDefinition, 400},
+        {RequestError::UnknownConnection, 400},
+        {RequestError::BadVariables, 400},
+        {RequestError::BadCallerKey, 400},
+        {RequestError::BadTtl, 400},
+        {RequestError::BodyTooLarge, 400},
+        {RequestError::BadSubmitter, 400},
+    };
+    for (const auto& [error, status] : expected) {
+        Harness h;
+        h.submit_answer = std::unexpected(error);
+        h.start();
+        INFO(request_error_name(error));
+        CHECK(h.post(valid_body().dump())->status == status);
+    }
+    Harness lost;
+    lost.submit_answer = std::unexpected(RequestError::OutcomeUnknown);
+    lost.start();
+    const auto res = lost.post(valid_body().dump());
+    CHECK_FALSE(res->has_header("Retry-After"));
+    CHECK(has(body_of(*res)["error"]["remediation"].get<std::string>(), "same caller key"));
+}
+
+// --- the reads --------------------------------------------------------------------------------
+
+TEST_CASE("list: filters, cursor and limit reach the store; a page names its next cursor",
+          "[outbound_request_routes][list]") {
+    Harness h;
+    ListPage page;
+    page.rows.push_back(sample_record());
+    page.next = ListCursor{1700000001000, "0b9b1f0e-6f0a-4c36-9f55-0f2f6f3a1111"};
+    h.list_answer = page;
+    h.start();
+    const auto res =
+        h.call("GET", std::string{kBase} + "?state=dead&connection_id=7&limit=5&cursor=" +
+                          encode_list_cursor(*page.next));
+    REQUIRE(res->status == 200);
+    REQUIRE(h.last_filter.has_value());
+    CHECK(h.last_filter->state == RequestState::Dead);
+    CHECK(h.last_filter->connection_id == 7);
+    CHECK(h.last_limit == 5);
+    REQUIRE(h.last_after.has_value());
+    CHECK(h.last_after->created_at_ms == 1700000001000);
+    const auto j = body_of(*res);
+    CHECK(j["data"]["requests"].size() == 1);
+    CHECK(j["data"]["next_cursor"] == encode_list_cursor(*page.next));
+    CHECK(res->get_header_value("Cache-Control") == "no-store, private");
+}
+
+TEST_CASE("list: no parameters is the first page of the default size; the last page has no cursor",
+          "[outbound_request_routes][list]") {
+    Harness h;
+    h.start();
+    const auto res = h.call("GET", kBase);
+    REQUIRE(res->status == 200);
+    CHECK(h.last_limit == 50);
+    CHECK_FALSE(h.last_filter->state.has_value());
+    CHECK_FALSE(h.last_filter->connection_id.has_value());
+    CHECK_FALSE(h.last_after.has_value());
+    const auto j = body_of(*res);
+    CHECK(j["data"]["requests"].empty());
+    CHECK(j["data"]["next_cursor"].is_null());
+}
+
+TEST_CASE("list: a bad query is 400 and never reaches the store, never the first page",
+          "[outbound_request_routes][list]") {
+    // httplib drops an exactly repeated name=value pair while parsing the query, so the route
+    // sees one parameter for ?state=dead&state=dead; a repeat with another value is the case.
+    Harness h;
+    h.start();
+    for (const char* q : {"?state=bogus", "?state=", "?connection_id=0", "?connection_id=x",
+                          "?connection_id=-1", "?limit=0", "?limit=101", "?limit=x",
+                          "?cursor=garbage", "?cursor=", "?cursor=01.0b9b1f0e", "?unknown=1",
+                          "?limit=1&limit=2", "?state=dead&state=pending"}) {
+        INFO(q);
+        CHECK(h.call("GET", std::string{kBase} + q)->status == 400);
+    }
+    CHECK(h.list_calls == 0);
+    // The page cap is 100.
+    CHECK(h.call("GET", std::string{kBase} + "?limit=100")->status == 200);
+    CHECK(h.last_limit == 100);
+}
+
+TEST_CASE("list: a store fault is 503 with the 5 second hint", "[outbound_request_routes][list]") {
+    Harness h;
+    h.list_answer = std::unexpected(RequestError::DbError);
+    h.start();
+    const auto res = h.call("GET", kBase);
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Retry-After") == "5");
+    CHECK(body_of(*res)["error"]["retry_after_ms"] == 5000);
+}
+
+TEST_CASE("get: an unknown or malformed id is the same 404; a store fault is 503",
+          "[outbound_request_routes][get]") {
+    Harness h;
+    h.get_answer = std::unexpected(RequestError::NotFound);
+    h.start();
+    const auto a = h.call("GET", std::string{kBase} + "/0b9b1f0e-6f0a-4c36-9f55-0f2f6f3a1111");
+    CHECK(a->status == 404);
+    h.get_answer = std::unexpected(RequestError::BadId);
+    const auto b = h.call("GET", std::string{kBase} + "/not-an-id");
+    CHECK(b->status == 404);
+    CHECK(body_of(*a)["error"]["message"] == body_of(*b)["error"]["message"]);
+    CHECK(body_of(*a)["error"]["reason"] == body_of(*b)["error"]["reason"]);
+    h.get_answer = std::unexpected(RequestError::DbError);
+    CHECK(h.call("GET", std::string{kBase} + "/abc")->status == 503);
+}
+
+TEST_CASE("views: no variable, token, claim, namespace key or caller key ever; the vendor ref on "
+          "get only",
+          "[outbound_request_routes][views]") {
+    Harness h;
+    ListPage page;
+    page.rows.push_back(sample_record());
+    h.list_answer = page;
+    h.start();
+
+    const auto list = h.call("GET", kBase);
+    const auto one = h.call("GET", std::string{kBase} + "/0b9b1f0e-6f0a-4c36-9f55-0f2f6f3a1111");
+    REQUIRE(list->status == 200);
+    REQUIRE(one->status == 200);
+    for (const auto* res : {list.get(), one.get()}) {
+        for (const char* marker : {"VARIABLESMARKER", "ATTEMPTTOKENMARKER", "NSKEYHEXMARKER",
+                                   "CALLERKEYMARKER", "TOKENIDMARKER", "7351946280"}) {
+            INFO(marker);
+            CHECK_FALSE(has(res->body, marker));
+        }
+        for (const char* key : {"\"variables\"", "\"attempt_token\"", "\"claim_expires_at",
+                                "\"namespace", "\"caller_key\"", "\"token_id\"", "\"pack_digest\""})
+            CHECK_FALSE(has(res->body, key));
+    }
+    // external_ref: get only; the list says only that one exists.
+    CHECK_FALSE(has(list->body, "REF-123"));
+    CHECK_FALSE(has(list->body, "external_ref"));
+    CHECK(has(one->body, "REF-123"));
+    const auto item = body_of(*list)["data"]["requests"][0];
+    CHECK(item["has_ref"] == true);
+    CHECK_FALSE(item.contains("submitter"));
+    CHECK_FALSE(item.contains("audit_pending"));
+}
+
+TEST_CASE("views: the fields, in milliseconds, with the slug and the advisory audit flag",
+          "[outbound_request_routes][views]") {
+    Harness h;
+    h.start();
+    const auto j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    CHECK(j["id"] == "0b9b1f0e-6f0a-4c36-9f55-0f2f6f3a1111");
+    CHECK(j["connection_id"] == 7);
+    CHECK(j["connection_slug"] == "records");
+    CHECK(j["pack"] == "example_api");
+    CHECK(j["pack_version"] == 3);
+    CHECK(j["definition_id"] == "create_record");
+    CHECK(j["state"] == "dead");
+    CHECK(j["outcome"] == "rejected");
+    CHECK(j["outcome_reason"] == "rejected_by_vendor");
+    CHECK(j["attempt_no"] == 4);
+    CHECK(j["generation"] == 2);
+    CHECK(j["submitter"] == "alice");
+    CHECK(j["has_caller_key"] == true);
+    CHECK(j["payload_digest"] == "0123456789abcdef");
+    CHECK(j["audit_pending"] == true);
+    CHECK(j["created_at_ms"] == 1700000001000);
+    CHECK(j["updated_at_ms"] == 1700000002000);
+    CHECK(j["expires_at_ms"] == 1700000009000);
+    CHECK(j["next_attempt_at_ms"] == 1700000003000);
+    CHECK(j["external_ref"] == "REF-123");
+
+    // audit_pending mirrors the flag; a request with no key, no outcome and no ref omits them.
+    auto bare = sample_record();
+    bare.audit_owed = false;
+    bare.caller_key.reset();
+    bare.outcome.reset();
+    bare.outcome_reason.reset();
+    bare.external_ref.reset();
+    h.get_answer = bare;
+    const auto k = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    CHECK(k["audit_pending"] == false);
+    CHECK(k["has_caller_key"] == false);
+    CHECK(k["has_ref"] == false);
+    CHECK_FALSE(k.contains("external_ref"));
+    CHECK_FALSE(k.contains("outcome"));
+    CHECK_FALSE(k.contains("outcome_reason"));
+
+    // A connection that is gone has no slug field, not a made-up one.
+    h.slugs.clear();
+    CHECK_FALSE(
+        body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"].contains("connection_slug"));
+}
+
+TEST_CASE("views: the credential reasons are one neutral reason",
+          "[outbound_request_routes][views]") {
+    Harness h;
+    h.start();
+    for (const char* reason :
+         {"credential_unavailable", "credential_mismatch", "credential_missing"}) {
+        auto r = sample_record();
+        r.outcome_reason = reason;
+        h.get_answer = r;
+        const auto res = h.call("GET", std::string{kBase} + "/abc");
+        INFO(reason);
+        CHECK(body_of(*res)["data"]["outcome_reason"] == std::string{kNeutralCredentialReason});
+        CHECK_FALSE(has(res->body, reason));
+    }
+    // The same through the list view builder.
+    auto r = sample_record();
+    r.outcome_reason = "credential_mismatch";
+    CHECK(request_item_view(r, "records")["outcome_reason"] ==
+          std::string{kNeutralCredentialReason});
+}
+
+TEST_CASE("views: a hostile vendor reference is data, escaped in the body",
+          "[outbound_request_routes][views]") {
+    Harness h;
+    auto r = sample_record();
+    r.external_ref = std::string("<script>\"x\"\n\xff");
+    h.get_answer = r;
+    h.start();
+    const auto res = h.call("GET", std::string{kBase} + "/abc");
+    REQUIRE(res->status == 200);
+    const auto parsed = json::parse(res->body);
+    CHECK(parsed["data"]["external_ref"].is_string());
+}
+
+TEST_CASE("the routes seed the three surface refusal reasons at zero",
+          "[outbound_request_routes][metrics]") {
+    Harness h;
+    h.start();
+    const auto text = h.counters();
+    for (const char* reason : {"forbidden", "bad_request", "unavailable"}) {
+        INFO(reason);
+        CHECK(has(text, std::string{"yuzu_server_outbound_submit_refused_total{reason=\""} +
+                            reason + "\"} 0"));
+    }
+}

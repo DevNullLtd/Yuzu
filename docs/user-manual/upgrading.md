@@ -61,20 +61,43 @@ of waiting for another write, so it cannot hold that up), and a connection crede
 refused while a rotation or re-wrap runs. See
 [outbound connections](../outbound-connections.md).
 
+## Behaviour change: outbound requests can be submitted and read (REST and MCP)
+
+Administrators can now submit and read outbound requests: `POST`, `GET` list and `GET` one on
+`/api/v1/outbound/requests`, and the MCP tools `submit_outbound_request`, `list_outbound_requests`
+and `get_outbound_request`. See [outbound requests](outbound-requests.md). What changes on upgrade:
+
+- **A new securable, `OutboundRequest`** (`Read`, `Execute`, `Write`), seeded to the Administrator
+  role only. The RBAC securable count rises by one. With RBAC enforcement off, the topology floor
+  lets only administrators read requests.
+- **The request store migrates to schema version 2** at the first start: a nullable column for the
+  id of the API token that submitted a request, a `submit_audit_owed` column, and three indexes (the list order, the per-submitter queue count and
+  the pending submit-audit repair). The migration is additive.
+- **The sender's submitter check changes.** It no longer asks for the Administrator role: a queued
+  request is sent only while its submitter still holds `OutboundRequest:Execute` and, for a local
+  user, an active account. A request whose submitter is a federated principal (an id with a colon)
+  ends `dead` with `submitter_not_permitted`. Only local administrators can submit.
+- **A request submit needs MFA step-up on a browser session**, and the REST body cap for
+  `/api/v1/outbound/requests` is 1 MiB.
+- **An API token that holds `OutboundRequest:Execute` can submit without MFA or an approval.**
+  Protect it like an administrator credential. Revoking a token does not recall requests it already
+  queued.
+- **Three new OpenAPI operations.** The document gains `postOutboundRequests`, `getOutboundRequests` and `getOutboundRequestsById`, all typed. No existing `operationId` changed, so a generated client only gains three methods.
+- No outbound pack ships in this release, so there is nothing to submit until one is installed.
+
 ## Behaviour change: new `outbound_request_store` schema
 
 The server creates the `outbound_request_store` schema (tables `request` and `attempt`) at its first
 start and refuses to start if the store cannot be opened. There is nothing to configure. `pg_dump`
-covers the new tables. Nothing submits a request and nothing sends one yet, so the tables stay empty
-in this release. `/health` and `/readyz` report the store as `outbound_request_store`. See
+covers the new tables. The tables stay empty until a request is submitted. `/health` and `/readyz` report the store as `outbound_request_store`. See
 [outbound requests](../outbound-requests.md).
 
 ## Behaviour change: the outbound sender starts (leader only)
 
 The server now runs two extra background threads, on the leader only: the outbound sender
 (`outbound_request.deliver`, which runs four workers) and the outbound audit reconciler
-(`outbound_request.audit_reconcile`). Nothing can submit a request yet, so a running server sends
-nothing and the queue stays empty. What changes on upgrade:
+(`outbound_request.audit_reconcile`). The sender sends only what an administrator submitted
+([outbound requests](outbound-requests.md)). What changes on upgrade:
 
 - **Metrics:** new `yuzu_server_outbound_*` series are created at 0: refusals by reason, stale
   settlements, reclaims by kind, send status classes, the `audit_owed` gauge, and the two credential
@@ -84,7 +107,7 @@ nothing and the queue stays empty. What changes on upgrade:
   and the reconciler's results (see [metrics](metrics.md)). There is no alert rule for them yet.
 - **Audit:** four new audit actions (`outbound.request.send_intent`, `outbound.request.outcome`,
   `outbound.request.authorization_revoked`, `outbound_connection.credential.binding_mismatch`) for a
-  SIEM mapping. Nothing writes them until a request can be submitted. See
+  SIEM mapping. They are written once requests are submitted. See
   [audit log](audit-log.md).
 - **Behaviour:** a request that was not sent now waits a backoff (5 seconds growing to 15 minutes,
   with jitter) and a vendor's `Retry-After`; at most one request per connection is sent at a time; a
@@ -993,7 +1016,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 **What to do.**
 
 - Treat an `enabled` value of `unknown` as neither enabled nor disabled.
-- Do not count an `error` row (`local_user|error|...`, `admin|error|...`, `group_member|error|...`) as an account or a member, or the `adapter|Error enumerating adapters|-|0|unknown` row as an adapter.
+- Do not count an `error` row (`local_user|error|...`, `admin|error|...`, `group_member|error|...`) as an account or a member, or the `adapter|Error enumerating adapters|-|0|unknown|-` row as an adapter.
 - A result or agent log line that names `abandoned_call_pending` means an earlier call is still blocked, and it names the read. Restore the Windows service behind that read: Volume Shadow Copy for `vss`, the Server service for shares and SMB sessions, the session manager for `wts_sessions`, the account database for accounts and members. If `abandoned_call_pending` persists once the service is healthy, restart the agent service: only a process restart frees a call that never returns (ADR-3008, "Consequences").
 
 **Scope of this note.** A supported deployment starts from a fresh database (see "Deployment contract (hard cutover)" in the Forensics section of this page); a development or UAT database seeded by an earlier build keeps `enabled` typed bool in its stored `device.users.local_users` definition, and this is not an upgrade procedure.
@@ -3602,7 +3625,7 @@ the session store it uses to end the account's sessions the same way.
 
 ## ⚠️ Breaking: the OpenAPI document is larger and typed, every operation has an `operationId`, and there is a `/swagger` page
 
-**What changed.** `GET /api/v1/openapi.json` now gives 326 of its 328 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 83 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 83 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 49 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
+**What changed.** `GET /api/v1/openapi.json` now gives 329 of its 331 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 83 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 83 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
 
 **Who is affected.** Anyone who generates a client from the document (typed return types, renamed methods and a changed security-scheme model can break generated code), anyone who compares or hash-pins the document byte for byte, and any agentic worker that reads `yuzu://openapi` into its context.
 
