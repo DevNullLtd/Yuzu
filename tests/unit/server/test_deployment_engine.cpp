@@ -87,6 +87,13 @@ struct Harness {
             // engine must settle the claim on ANY zero-sent outcome.
             if (gate_unreadable)
                 return {.sent = 0, .command_id = "cmd", .containment_unreadable = true};
+            if (send_denial) {
+                yuzu::server::ConfinedDispatchOutcome refused;
+                refused.command_id = "cmd";
+                refused.denied = yuzu::server::detail::DispatchDenial{
+                    *send_denial, {}, yuzu::server::authz::Operation::Execute};
+                return refused;
+            }
             // #5294: refused before targeting -- sent == 0, no per-id sets.
             if (os_gate_unreadable) {
                 yuzu::server::ConfinedDispatchOutcome refused;
@@ -151,6 +158,9 @@ struct Harness {
 
     bool deny_dispatch{false};
     bool gate_unreadable{false};
+    // Four-eyes P2: the send-time chokepoint refuses with this reason (dispatch_confined returns
+    // {command_id, denied} before any targeting, so nothing is sent).
+    std::optional<yuzu::server::detail::DispatchDenialReason> send_denial;
     bool route_unreadable{false};
     bool os_gate_unreadable{false};
     std::unordered_set<std::string> kill_switched_os_agents;
@@ -998,4 +1008,94 @@ TEST_CASE("deployment engine: four-eyes P2 is not asked when nothing is left to 
     CHECK_FALSE(r.four_eyes.has_value());
     CHECK(asked == 0);
     CHECK(step_of(store, id, "a1") == "skipped");
+}
+
+// Four-eyes P2 adversarial review (C2/K8): four-eyes passes advance()'s hold check but the
+// send-time chokepoint refuses (the state went unreadable, or enforcing began, in between). The
+// unsent claim is undone, the run is held for this poll, and it resumes later; a refusal for any
+// other reason still fails the devices as before.
+TEST_CASE("deployment engine: a four-eyes refusal at send time undoes the unsent claim and holds "
+          "the run; other send-time refusals still fail the devices",
+          "[pg][deployment][engine][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, deprun_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    const std::string id = "e-4eyes-late";
+    REQUIRE(store.create_deployment(make_dep(id), {tgt("a1"), tgt("a2")}));
+    Harness h{store};
+    yuzu::MetricsRegistry metrics;
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    deps.four_eyes_refusal = [](const std::string&, const std::string&) {
+        return std::optional<Reason>{};
+    };
+    DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
+    const std::unordered_set<std::string> authorized{"a1", "a2"};
+    const auto refused_count = [&](const char* reason) {
+        return metrics
+            .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                     {{"automation", "deployment"}, {"reason", reason}})
+            .value();
+    };
+
+    // Stage refused at send time: back to pending, held, counted once.
+    h.send_denial = Reason::FourEyesStateUnknown;
+    auto r = advance(deps, id, cfg, authorized, test_caller());
+    REQUIRE(r.four_eyes.has_value());
+    CHECK(*r.four_eyes == Reason::FourEyesStateUnknown);
+    CHECK(step_of(store, id, "a1") == "pending");
+    CHECK(step_of(store, id, "a2") == "pending");
+    CHECK(refused_count("four_eyes_state_unknown") == 1.0);
+    CHECK(h.dispatch_count("execute_staged", "a1") == 0);
+
+    // Stage goes out, then execute is refused at send time: back to staged, not failed.
+    h.send_denial.reset();
+    advance(deps, id, cfg, authorized, test_caller());
+    h.poll[stage_execution_id(id)] = {{"a1", {1, "status|ok\nstaged_path|/p"}},
+                                      {"a2", {1, "status|ok\nstaged_path|/p"}}};
+    h.send_denial = Reason::SecondPersonRequired;
+    r = advance(deps, id, cfg, authorized, test_caller());
+    REQUIRE(r.four_eyes.has_value());
+    CHECK(*r.four_eyes == Reason::SecondPersonRequired);
+    CHECK(step_of(store, id, "a1") == "staged");
+    CHECK(step_of(store, id, "a2") == "staged");
+    CHECK(refused_count("second_person_required") == 1.0);
+    auto dep = store.get_deployment(id);
+    REQUIRE(dep);
+    CHECK(dep->status == "running");
+
+    // Resumed: the execute-once claim takes each staged row once more (the refused call above
+    // reached the recorder but sent nothing).
+    const int a1_before = h.dispatch_count("execute_staged", "a1");
+    const int a2_before = h.dispatch_count("execute_staged", "a2");
+    h.send_denial.reset();
+    r = advance(deps, id, cfg, authorized, test_caller());
+    CHECK_FALSE(r.four_eyes.has_value());
+    CHECK(h.dispatch_count("execute_staged", "a1") == a1_before + 1);
+    CHECK(h.dispatch_count("execute_staged", "a2") == a2_before + 1);
+    CHECK(step_of(store, id, "a1") == "executing");
+}
+
+TEST_CASE("deployment engine: a send-time refusal for a reason other than four-eyes still fails "
+          "the unsent devices",
+          "[pg][deployment][engine][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, deprun_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    const std::string id = "e-4eyes-late-other";
+    REQUIRE(store.create_deployment(make_dep(id), {tgt("b1")}));
+    Harness h{store};
+    auto deps = h.deps();
+    deps.four_eyes_refusal = [](const std::string&, const std::string&) {
+        return std::optional<Reason>{};
+    };
+    DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
+    h.send_denial = Reason::Forbidden;
+    const auto r = advance(deps, id, cfg, {"b1"}, test_caller());
+    CHECK_FALSE(r.four_eyes.has_value());
+    CHECK(step_of(store, id, "b1") == "failed");
 }

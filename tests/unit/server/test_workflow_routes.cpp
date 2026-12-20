@@ -181,6 +181,9 @@ struct ExecHarness {
     CommandCapabilityRegistry capability_registry{std::span<const CommandCapability>(kBr001Fixture)};
     /// Four-eyes P2: what the legacy execute route's pre-check seam answers; unset = not refused.
     yuzu::server::FourEyesRefusalFn four_eyes_hook;
+    /// The shared dispatch dry run (`Deps::authorize_dispatch`), wired only when the constructor
+    /// is asked to (`wire_authorize_dispatch`); a test sets it before its request.
+    yuzu::server::WorkflowAuthorizeFn authorize_hook;
     yuzu::server::test::TestRouteSink sink;
 
     /// Optional shared admission budget (ADR-0034). Default nullptr keeps every
@@ -418,7 +421,9 @@ struct ExecHarness {
                          bool with_approval_manager = false,
                          // WP06 F4: hand the route the authorise-an-instruction closure (the
                          // member `authorize_instruction_fn`, which a test sets).
-                         bool wire_authorize_instruction = false)
+                         bool wire_authorize_instruction = false,
+                         // Four-eyes P2: hand the route the dispatch dry run (`authorize_hook`).
+                         bool wire_authorize_dispatch = false)
         : stream_budget(budget),
           instr_db(uniq("wf-routes-inst")),
           wf_db(uniq("wf-routes-wf")) {
@@ -668,6 +673,11 @@ struct ExecHarness {
                                   : std::optional<yuzu::server::detail::DispatchDenialReason>{};
         };
         wf_deps.param_validators = std::move(param_validators_override);
+        if (wire_authorize_dispatch)
+            wf_deps.authorize_dispatch = [this](const yuzu::server::DispatchCaller& caller,
+                                                std::string_view plugin, std::string_view action) {
+                return authorize_hook(caller, plugin, action);
+            };
         if (wire_authorize_instruction) {
             wf_deps.authorize_instruction_fn =
                 [this](const httplib::Request& req,
@@ -10106,4 +10116,60 @@ TEST_CASE("workflow execute (four-eyes P2): with the pre-check not refusing, the
     CHECK(res->status == 202);
     CHECK(asked == 2);
     CHECK(h.dispatch_calls == 2);
+}
+
+// Four-eyes P2 adversarial review (C4/K3): the legacy pre-check asks the caller's own dispatch
+// answer for a step four-eyes refuses, so a caller who may not run the step is told that (and it
+// is counted), as the shared chokepoint and the v1/MCP pre-check order it.
+TEST_CASE("workflow execute (four-eyes P2, C4): a step the caller may not run is refused for the "
+          "caller, not for four-eyes, and the refusal is counted",
+          "[pg][workflow][executions][execute][four_eyes]") {
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    for (const bool caller_refused : {true, false}) {
+        INFO((caller_refused ? "caller lacks the grant" : "caller holds the grant"));
+        YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        ExecHarness h(pool, /*with_bus=*/true, /*budget=*/nullptr, /*wire_exec_visible=*/true,
+                      /*with_workflow_engine=*/true, true, false, {}, {}, false, {}, {}, {}, {}, {},
+                      nullptr, false, /*wire_authorize_instruction=*/false,
+                      /*wire_authorize_dispatch=*/true);
+        h.make_def("def-S1", "Step one", "test", "change");
+        const std::string yaml = "kind: Workflow\nmetadata:\n  displayName: wf-one\nspec:\n"
+                                 "  steps:\n"
+                                 "    - instruction: def-S1\n";
+        auto wf = h.workflows->create_workflow(yaml);
+        REQUIRE(wf.has_value());
+        h.four_eyes_hook = [](const std::string&, const std::string&) {
+            return std::optional<Reason>{Reason::SecondPersonRequired};
+        };
+        int asked = 0;
+        h.authorize_hook = [&](const yuzu::server::DispatchCaller&, std::string_view,
+                               std::string_view)
+            -> std::expected<CommandCapability, yuzu::server::detail::DispatchDenial> {
+            ++asked;
+            // Production order: permission first, then four-eyes.
+            return std::unexpected(yuzu::server::detail::DispatchDenial{
+                caller_refused ? Reason::Forbidden : Reason::SecondPersonRequired, "Test",
+                yuzu::server::authz::Operation::Execute});
+        };
+        auto res =
+            h.sink.Post("/api/workflows/" + *wf + "/execute", R"({"agent_ids":["agent-A"]})");
+        REQUIRE(res);
+        CHECK(asked == 1);
+        CHECK(res->status == 403);
+        CHECK(h.dispatch_calls == 0);
+        const std::string token = caller_refused ? "forbidden" : "second_person_required";
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body["error"]["reason"] == token);
+        CHECK(body["error"]["retry_after_ms"].is_null());
+        CHECK(h.metrics.counter("yuzu_server_dispatch_denied_total", {{"reason", token}}).value() ==
+              1.0);
+        int denied_rows = 0;
+        for (const auto& call : h.audit_calls)
+            if (call.action == "workflow.execute" && call.result == "denied") {
+                ++denied_rows;
+                CHECK(call.detail.find("reason=" + token) != std::string::npos);
+            }
+        CHECK(denied_rows == 1);
+    }
 }

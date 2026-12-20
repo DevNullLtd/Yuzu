@@ -4739,3 +4739,103 @@ TEST_CASE("policy remediate (four-eyes P2): a fix the dispatch seam refuses keep
     CHECK_FALSE(pair_was_dispatched(h, "power_health.set_power_plan"));
     CHECK(row_json(h, f.pid, "agentA")["reason"] == "gated");
 }
+
+// ── Four-eyes P2 adversarial review (C1/K1): the authorised-pair snapshot outranks four-eyes ───
+TEST_CASE("policy remediate (four-eyes P2, C1): a repointed or snapshotless fix is refused under "
+          "the snapshot reason while enforcing, counted, with the approved pair audited",
+          "[pg][policy][evaluator][four_eyes][snapshot]") {
+    for (const bool missing : {false, true}) {
+        YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        Harness h(pool);
+        h.capability_registry = &full_registry();
+        AuditStore audit{pool};
+        REQUIRE(audit.is_open());
+        yuzu::MetricsRegistry metrics;
+        can_non_compliant(h, "echo");
+        INFO("snapshot " << (missing ? "missing" : "mismatched"));
+        // The fix is tags.set today; the snapshot approved tags.delete_tag for it.
+        const auto f = author_fix_flow(h, "tags", "set", "tags", "delete_tag");
+        const yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
+        auto deps = h.deps();
+        deps.metrics = &metrics;
+        deps.audit_store = &audit;
+        deps.four_eyes_refusal = four_eyes_seam_pe(mode);
+        PolicyEvaluator ev(deps);
+        make_non_compliant(h, ev, f.pid);
+        if (missing) {
+            auto pol = h.ps.get_policy(f.pid);
+            REQUIRE(pol.has_value());
+            REQUIRE(pol->has_value());
+            exec_policy_sql(db.dsn(),
+                            "UPDATE policy_store.policy_fragments SET instruction_pairs = '' "
+                            "WHERE id = $1",
+                            {(*pol)->fragment_id});
+        }
+        PolicyEvaluator::RemediateCaller caller;
+        caller.visible = std::nullopt;
+        caller.authorize = [](const std::string&, const std::string&,
+                              const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+            return std::nullopt;
+        };
+
+        auto rr = ev.remediate(f.pid, {}, caller);
+        CHECK_FALSE(rr.ok);
+        CHECK_FALSE(rr.four_eyes.has_value()); // the route answers its 409, not the four-eyes 403
+        REQUIRE(rr.denial.has_value());
+        const std::string reason = missing ? "snapshot_missing" : "instruction_pair_mismatch";
+        CHECK(to_string(rr.denial->reason) == reason);
+        CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
+        check_blocked(h, f.pid, "fix", reason, "tags", "set");
+        CHECK(phase_count(metrics, missing ? kSnapshotMissingTotal : kPairMismatchTotal, "fix") ==
+              1);
+        CHECK(phase_count(metrics, missing ? kPairMismatchTotal : kSnapshotMissingTotal, "fix") ==
+              0);
+        CHECK(metrics
+                  .counter(
+                      std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                      {{"automation", "policy_remediation"}, {"reason", "second_person_required"}})
+                  .value() == 0.0);
+        const auto rows = audit_rows(audit, "policy.dispatch");
+        bool found = false;
+        for (const auto& row : rows) {
+            if (row.detail.find("reason=" + reason) == std::string::npos)
+                continue;
+            found = true;
+            CHECK(row.detail.find("phase=fix") != std::string::npos);
+            CHECK(row.detail.find("fragment=") != std::string::npos);
+            if (!missing) {
+                CHECK(row.detail.find("approved_plugin=tags") != std::string::npos);
+                CHECK(row.detail.find("approved_action=delete_tag") != std::string::npos);
+            }
+        }
+        CHECK(found);
+    }
+}
+
+TEST_CASE("policy remediate (four-eyes P2): an operator caller with no authoriser wired fails "
+          "closed before any status is written",
+          "[pg][policy][evaluator][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    const yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
+    auto deps = h.deps();
+    deps.four_eyes_refusal = four_eyes_seam_pe(mode);
+    PolicyEvaluator ev(deps);
+    make_non_compliant(h, ev, f.pid);
+    PolicyEvaluator::RemediateCaller caller;
+    caller.visible = std::nullopt; // authorize left empty: an operator route that forgot to wire it
+
+    const auto rr = ev.remediate(f.pid, {"agentA"}, caller);
+    CHECK_FALSE(rr.ok);
+    CHECK_FALSE(rr.four_eyes.has_value());
+    REQUIRE(rr.caller_refusal.has_value());
+    CHECK(rr.caller_refusal->status == 503);
+    CHECK_FALSE(rr.caller_refusal->retryable);
+    CHECK(h.status_of(f.pid, "agentA") == "non_compliant");
+    CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
+}

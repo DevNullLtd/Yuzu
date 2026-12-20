@@ -534,11 +534,14 @@ private:
     /// Four-eyes P2: the refusal of a remediation whose fix four-eyes refuses, decided before any
     /// claim is taken, or `nullopt` to go on as before P2. An operator `caller` is asked first,
     /// so a refusal for any other reason (no grant, a kill switch) keeps its own answer and an
-    /// operator who may not run the fix causes no status write.
+    /// operator who may not run the fix causes no status write. A fix whose authorised-pair
+    /// `snapshot` does not match (or is missing) is refused under that snapshot reason instead,
+    /// counted and carrying the approved pair, since four-eyes allowing it would not make it run.
     std::optional<RemediateResult> refuse_fix_for_four_eyes(const std::string& policy_id,
                                                             const std::string& fix_instruction,
                                                             const std::vector<std::string>& targets,
-                                                            const RemediateCaller* caller);
+                                                            const RemediateCaller* caller,
+                                                            const std::string& snapshot);
 
     /// The shared body of both `remediate` overloads. A null `caller` is the system caller.
     RemediateResult remediate_impl(const std::string& policy_id,

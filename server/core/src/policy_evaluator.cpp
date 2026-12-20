@@ -1392,7 +1392,8 @@ constexpr std::string_view kFourEyesFixPhase = "fix";
 
 std::optional<PolicyEvaluator::RemediateResult> PolicyEvaluator::refuse_fix_for_four_eyes(
     const std::string& policy_id, const std::string& fix_instruction,
-    const std::vector<std::string>& targets, const RemediateCaller* caller) {
+    const std::vector<std::string>& targets, const RemediateCaller* caller,
+    const std::string& snapshot) {
     if (!d_.four_eyes_refusal || !d_.instruction_store)
         return std::nullopt;
     // A failed read or a deleted instruction is left to the dispatch path, which reports both
@@ -1423,8 +1424,15 @@ std::optional<PolicyEvaluator::RemediateResult> PolicyEvaluator::refuse_fix_for_
     }
     // The operator first: a refusal for any other reason keeps its own answer, and an operator
     // who may not run the fix causes no status write. While four-eyes is enforcing the dry run
-    // itself answers `second_person_required` for an operator who holds the grant.
-    if (caller && caller->authorize) {
+    // itself answers `second_person_required` for an operator who holds the grant. An operator
+    // caller with no authoriser wired fails closed, as dispatch_instruction does.
+    if (caller && !caller->authorize) {
+        out.four_eyes.reset();
+        out.caller_refusal = CallerRefusal{503, "operator authorization is not available", false};
+        out.error = "operator not authorized for the fix instruction";
+        return out;
+    }
+    if (caller) {
         if (auto refusal = caller->authorize(fix_instruction, def.plugin, def.action);
             refusal && refusal->denial_reason !=
                            detail::to_string(detail::DispatchDenialReason::SecondPersonRequired)) {
@@ -1434,7 +1442,37 @@ std::optional<PolicyEvaluator::RemediateResult> PolicyEvaluator::refuse_fix_for_
             return out;
         }
     }
-    count_four_eyes_automation_refusal(d_.metrics, "policy_remediation", *four_eyes);
+    // WP06 F4: the authorised-pair snapshot outranks four-eyes (owner ruling 2026-12-20). A fix
+    // whose definition no longer matches the pair the author was authorised for (or whose
+    // fragment has no snapshot) would not run once four-eyes allows it either, so it is refused
+    // under the snapshot reason, counted, and its audit row names the approved pair, exactly as
+    // dispatch_instruction does. Counted only here: this path returns, so the dispatch seam's
+    // own count is never reached for the same request.
+    std::string approved_plugin;
+    std::string approved_action;
+    const auto snapshot_state = compare_snapshot(snapshot, fix_instruction, def.plugin, def.action,
+                                                 &approved_plugin, &approved_action);
+    DispatchInstructionResult r;
+    r.denied_plugin = def.plugin;
+    r.denied_action = def.action;
+    if (snapshot_state != SnapshotState::Match) {
+        if (d_.metrics)
+            d_.metrics
+                ->counter(snapshot_state == SnapshotState::Mismatch
+                              ? "yuzu_server_policy_instruction_pair_mismatch_total"
+                              : "yuzu_server_policy_snapshot_missing_total",
+                          {{"phase", std::string(kFourEyesFixPhase)}})
+                .increment();
+        r.denial = PolicyDispatchDenial{snapshot_state == SnapshotState::Mismatch
+                                            ? PolicyDispatchDenialReason::InstructionPairMismatch
+                                            : PolicyDispatchDenialReason::SnapshotMissing};
+        r.approved_plugin = approved_plugin;
+        r.approved_action = approved_action;
+        out.four_eyes.reset();
+    } else {
+        count_four_eyes_automation_refusal(d_.metrics, "policy_remediation", *four_eyes);
+        r.denial = PolicyDispatchDenial{PolicyDispatchDenialReason::FixBlockedFourEyes};
+    }
 
     // No claim is taken, so the `blocked` write is mark_blocked's UNCLAIMED-ONLY mode: its own
     // statement leaves alone a row whose status is `fixing`, whose remediation claim is live
@@ -1443,10 +1481,6 @@ std::optional<PolicyEvaluator::RemediateResult> PolicyEvaluator::refuse_fix_for_
     // allowing the fix would not make it run again). Such a row keeps the answer of the
     // remediation that owns it. The guard is in the write, so a claim taken after this point is
     // never overwritten either.
-    DispatchInstructionResult r;
-    r.denial = PolicyDispatchDenial{PolicyDispatchDenialReason::FixBlockedFourEyes};
-    r.denied_plugin = def.plugin;
-    r.denied_action = def.action;
     // record_denial writes the status rows and then the policy.dispatch audit row; no claim is
     // held here, so there is nothing to release in between. The phase is the named constant so
     // that the G01 gate's own fix refusal (below, in remediate_impl) stays the one literal site
@@ -1566,7 +1600,8 @@ PolicyEvaluator::remediate_impl(const std::string& policy_id,
     // a device is refused HERE, before `claim_remediation`, so no claim is taken and nothing is
     // sent. The chokepoint would refuse the send anyway; this keeps the claim untouched and writes
     // the typed `fix_blocked_four_eyes` status. The check phases and `collect_ready` are untouched.
-    if (auto refused = refuse_fix_for_four_eyes(policy_id, frag->fix_instruction, targets, caller))
+    if (auto refused = refuse_fix_for_four_eyes(policy_id, frag->fix_instruction, targets, caller,
+                                                frag->instruction_pairs))
         return std::move(*refused);
 
     // HA WS-3 3.4: claim BEFORE dispatch via a durable per-(policy,agent) CAS

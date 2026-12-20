@@ -99,7 +99,9 @@ struct EngineDeps {
 /// What one `advance` tick did that a caller must show.
 struct AdvanceResult {
     /// Set when four-eyes held back a stage or execute claim this tick (`second_person_required`,
-    /// or `four_eyes_state_unknown` when the state could not be read). Nothing was claimed or sent.
+    /// or `four_eyes_state_unknown` when the state could not be read). Nothing was sent: either no
+    /// claim was taken, or the send-time chokepoint refused a claimed batch and the claim was
+    /// undone (the devices are back in `pending` or `staged` for a later tick).
     std::optional<yuzu::server::detail::DispatchDenialReason> four_eyes;
 };
 

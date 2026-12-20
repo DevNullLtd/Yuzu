@@ -2670,6 +2670,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                                     caller_fn, approval_manager,
                                                     capability_registry, metrics,
                                                     four_eyes_precheck = deps.four_eyes_refusal,
+                                                    authorize_step = deps.authorize_dispatch,
                                                     stream_budget = deps.stream_budget,
                                                     draining = deps.draining,
                                                     run_budget = deps.workflow_run_budget](  // BR2-001/BR3-001
@@ -2893,15 +2894,37 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     // and MCP twins' pre-check (`prepare_workflow_execute`) refuses it.
                     // Without this, the steps ahead of the refused one were sent first (the
                     // send-time answer below).
-                    if (const auto refused = yuzu::server::ask_four_eyes(
+                    if (const auto four_eyes_refused = yuzu::server::ask_four_eyes(
                         four_eyes_precheck, step_def.plugin, step_def.action)) {
-                        const yuzu::server::detail::DispatchDenial denial{
-                            *refused, {}, yuzu::server::authz::Operation::Execute};
+                        // The caller's own answer for the step first, as the shared chokepoint
+                        // orders it (permission before four-eyes): a caller who may not run the
+                        // step is told that, not that a second person is needed. Asked only when
+                        // four-eyes refuses, so the cascade below is untouched otherwise.
+                        yuzu::server::detail::DispatchDenial denial{
+                            *four_eyes_refused, {}, yuzu::server::authz::Operation::Execute};
+                        if (authorize_step) {
+                            if (auto decision =
+                                    authorize_step(caller, step_def.plugin, step_def.action);
+                                !decision)
+                                denial = decision.error();
+                        }
+                        const auto refused = std::optional{denial.reason};
                         const auto text =
                             describe_dispatch_denial(*refused, step_def.plugin, step_def.action,
                                                      denial, DenialSurface::kRest);
                         const bool retryable = yuzu::server::zero_reach_denial(*refused).retryable;
                         const std::string token(yuzu::server::detail::to_string(*refused));
+                        // Counted as the chokepoint and the v1/MCP pre-check count a refusal.
+                        if (metrics) {
+                            try {
+                                metrics
+                                    ->counter("yuzu_server_dispatch_denied_total",
+                                              {{"reason", token}})
+                                    .increment();
+                            } catch (...) { // NOLINT(bugprone-empty-catch)
+                                // observability must never fail the request
+                            }
+                        }
                         audit_fn(req, "workflow.execute", "denied", "workflow", workflow_id,
                                  "reason=" + token + " step=" + audit_token(step.instruction_id) +
                                      " action=" + audit_token(step_def.plugin) + "." +

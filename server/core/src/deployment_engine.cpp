@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 #include <unordered_set>
 
@@ -39,6 +40,23 @@ std::int64_t now_ms() {
 // back to so a LATER tick's own candidate scan reclaims it — 'pending' for
 // the stage claim, 'staged' for the exec claim — never 'failed': the gate
 // degradation says nothing about these specific devices.
+// Four-eyes P2: the reason when the send-time chokepoint refused the batch for four-eyes and
+// nothing was sent. dispatch_confined returns that refusal before any targeting or
+// record_send_time (server.cpp), so `sent == 0` holds by construction; it is checked anyway.
+// Only the two four-eyes reasons: every other chokepoint denial (a lost grant, a secret
+// refusal) may be permanent and keeps the residual `failed` settlement below.
+std::optional<yuzu::server::detail::DispatchDenialReason>
+four_eyes_send_denial(const yuzu::server::ConfinedDispatchOutcome& outcome) {
+    using yuzu::server::detail::DispatchDenialReason;
+    if (!outcome.denied || outcome.sent != 0)
+        return std::nullopt;
+    const auto reason = outcome.denied->reason;
+    if (reason != DispatchDenialReason::SecondPersonRequired &&
+        reason != DispatchDenialReason::FourEyesStateUnknown)
+        return std::nullopt;
+    return reason;
+}
+
 void settle_claimed_batch(const EngineDeps& deps, const std::string& deployment_id,
                           std::string_view phase_label, const std::vector<std::string>& claimed,
                           const yuzu::server::ConfinedDispatchOutcome& outcome,
@@ -51,7 +69,11 @@ void settle_claimed_batch(const EngineDeps& deps, const std::string& deployment_
     // #5294: `os_gate_unreadable` (presence unreadable while a per-OS kill
     // switch is OFF) has the identical shape -- the dispatch is refused before
     // targeting, so `sent == 0` and no per-id set names these ids.
-    if (outcome.containment_unreadable || outcome.os_gate_unreadable) {
+    // Four-eyes P2: a four-eyes refusal at send time (the state became unreadable, or four-eyes
+    // began enforcing, after advance()'s hold check) sent nothing, so the claim is undone exactly
+    // as for an unreadable gate: a second CLAIM on a later tick, never a second execution.
+    if (outcome.containment_unreadable || outcome.os_gate_unreadable ||
+        four_eyes_send_denial(outcome)) {
         // The gate itself failed closed: EVERY id was withheld by the
         // `contained()` lambda BEFORE its `send_to`, so `sent == 0` and none
         // of them appear in `sent`, `not_sent`, or the named-permanent sets --
@@ -361,7 +383,16 @@ AdvanceResult advance(const EngineDeps& deps, const std::string& deployment_id,
             }
         }
     }
-    const bool held = result.four_eyes.has_value();
+    bool held = result.four_eyes.has_value();
+    // A four-eyes refusal at send time holds the run for this poll, as the check above would
+    // have: reported and counted once, and the execute step is not tried after a refused stage.
+    const auto hold_on_send_refusal = [&](const yuzu::server::ConfinedDispatchOutcome& outcome) {
+        if (const auto refused = four_eyes_send_denial(outcome)) {
+            yuzu::server::count_four_eyes_automation_refusal(deps.metrics, "deployment", *refused);
+            result.four_eyes = *refused;
+            held = true;
+        }
+    };
 
     // ── 5. CAS-claim + dispatch STAGE to authorized 'pending' devices ────────
     if (deps.dispatch_fn && !held) {
@@ -379,6 +410,7 @@ AdvanceResult advance(const EngineDeps& deps, const std::string& deployment_id,
             settle_claimed_batch(deps, deployment_id, "stage", claimed, outcome,
                                  step_token(Step::kStaging), step_token(Step::kPending),
                                  step_token(Step::kFailed), pipeline_caller.exec_visible);
+            hold_on_send_refusal(outcome);
         }
     }
 
@@ -409,6 +441,7 @@ AdvanceResult advance(const EngineDeps& deps, const std::string& deployment_id,
             settle_claimed_batch(deps, deployment_id, "execute", claimed, outcome,
                                  step_token(Step::kExecuting), step_token(Step::kStaged),
                                  step_token(Step::kFailed), pipeline_caller.exec_visible);
+            hold_on_send_refusal(outcome);
         }
     }
 
