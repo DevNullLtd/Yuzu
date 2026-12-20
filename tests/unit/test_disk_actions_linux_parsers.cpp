@@ -7,6 +7,8 @@
 
 #include "disk_actions_linux_parsers.hpp"
 
+#include <algorithm>
+#include <cstdio>
 #include <map>
 #include <string>
 #include <string_view>
@@ -1028,4 +1030,52 @@ TEST_CASE("linux partitions: only a part<N>- uuid makes a device-mapper device a
     for (const char* uuid : {"partx-mpath-x", "part-mpath-x", "part1", "mpath-part1-x", "LVM-part1-"})
         s.devs.push_back(dm("dm-0", "253:0", "2048", "n", uuid, {"sda"}));
     CHECK(ll::build_partitions(s).data_rows.empty());
+}
+
+namespace {
+
+/// sda1 mounted at `n` places, /m00 up to /m<n-1>.
+ll::Snapshot sda1_mounted(std::size_t n) {
+    ll::Snapshot s = sda_with_two_partitions();
+    std::string table;
+    for (std::size_t i = 0; i < n; ++i) {
+        char point[8];
+        std::snprintf(point, sizeof point, "/m%02zu", i);
+        table += std::to_string(30 + i) + " 1 8:1 / " + point + " rw - ext4 /dev/sda1 rw\n";
+    }
+    s.mounts = yuzu::shared::mount_entries(table);
+    return s;
+}
+
+std::string first_points(std::size_t n) {
+    std::string out;
+    for (std::size_t i = 0; i < n; ++i) {
+        char point[8];
+        std::snprintf(point, sizeof point, "/m%02zu", i);
+        out += (i ? "," : "") + std::string{point};
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("linux volumes and partitions: the mount_points field holds at most 32 entries",
+          "[disk_actions_linux]") {
+    for (const std::size_t n : {31u, 32u, 33u}) {
+        CAPTURE(n);
+        const bool capped = n > 32;
+        const auto s = sda1_mounted(n);
+        const auto vol = ll::build_volumes(s);
+        REQUIRE(vol.data_rows.size() == 1);
+        CHECK(vol.data_rows[0] == "volume|sda1|" + first_points(std::min<std::size_t>(n, 32)) +
+                                      "|sda|ext4|1048576|sysfs");
+        const auto part = ll::build_partitions(s);
+        REQUIRE(part.data_rows.size() == 2);
+        CHECK(part.data_rows[0] == "partition|sda|sda1|1048576|ext4|" +
+                                       first_points(std::min<std::size_t>(n, 32)) + "|sysfs");
+        CHECK(vol.level == (capped ? dp::Level::Constrained : dp::Level::Ok));
+        CHECK(part.level == (capped ? dp::Level::Constrained : dp::Level::Ok));
+        CHECK(vol.reason == (capped ? "linux:volumes:mount_points_capped" : ""));
+        CHECK(part.reason == (capped ? "linux:partitions:mount_points_capped" : ""));
+    }
 }

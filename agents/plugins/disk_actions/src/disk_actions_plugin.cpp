@@ -95,8 +95,8 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1,
          "/proc/self/mountinfo + /sys/class/block/<name>/{dev,size,partition,slaves,dm/name}",
          "one row per mounted block device, with the whole disks under it (a partition's disk; "
-         "the disks under a logical volume or md array, walked through slaves) and every mount "
-         "point; total_bytes is the raw media size from sysfs. Network mounts, pseudo "
+         "the disks under a logical volume or md array, walked through slaves) and its mount "
+         "points, at most 32 (more answers constrained, mount_points_capped); total_bytes is the raw media size from sysfs. Network mounts, pseudo "
          "filesystems, loop-backed image mounts and zfs datasets are not listed, and nothing "
          "under a mount point is opened. A source or attribute that cannot be read answers a "
          "constrained or unavailable status, never an empty success"},
@@ -124,7 +124,8 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "one row per block device that has a partition number, and per device-mapper partition map "
          "(uuid part<N>-, listed under its one underlying device; one with none or several "
          "underlying devices has disk '-' and constrains the answer), with its disk, size, the "
-         "mounted filesystem type and mount points; the partition type is the mounted filesystem or '-' "
+         "mounted filesystem type and mount points, at most 32 (more answers constrained, "
+         "mount_points_capped); the partition type is the mounted filesystem or '-' "
          "(no partition table is read); the partitions of a loop device are not listed. A source or attribute that cannot be read answers a "
          "constrained or unsupported status row, never an empty success"},
         /* .macos_leg   = */

@@ -40,6 +40,8 @@
  *                                     paths (a shared descendant) is not a cycle.
  *   unresolved_device (volumes,       a mounted /dev source matches no block device: no row, and a
  *     partitions)                     partition's mount join is incomplete; CONSTRAINED.
+ *   mount_points_capped (volumes,     a device is mounted at more than kMaxMountPointsPerRow places:
+ *     partitions)                     its row lists the first 32 in sort order; CONSTRAINED.
  *   zfs_unlisted (volumes)            a zfs mount is present and is not listed; CONSTRAINED.
  *   uncaptured_layout (topology)      at least one row, or an LVM layer that is not listed (a
  *                                     device-mapper uuid `LVM-` that is not the plain two-uuid
@@ -71,6 +73,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <initializer_list>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <set>
@@ -128,6 +131,9 @@ inline constexpr std::size_t kMaxBlockDevices = 4096;
 /// Most devices on one path of the layer graph, the starting device included; a deeper path is
 /// unresolved.
 inline constexpr std::size_t kMaxLayerDepth = 32;
+/// Most mount points in one volume or partition row; the rest are dropped in sort order and the
+/// answer is constrained (`mount_points_capped`).
+inline constexpr std::size_t kMaxMountPointsPerRow = 32;
 
 struct Snapshot {
     yuzu::shared::MountTable mounts;
@@ -226,6 +232,19 @@ using DevNo = std::pair<std::uint32_t, std::uint32_t>;
         out += n;
     }
     return out.empty() ? std::string{"-"} : out;
+}
+
+/// The mount points of `entries` in sort order, at most kMaxMountPointsPerRow of them; `capped`
+/// is set when any was dropped, so a field never grows with the host's mount table.
+template <typename Entries>
+[[nodiscard]] std::set<std::string> capped_mount_points(const Entries& entries, bool& capped) {
+    std::set<std::string> all;
+    for (const auto* e : entries)
+        all.insert(e->mount_point);
+    if (all.size() <= kMaxMountPointsPerRow)
+        return all;
+    capped = true;
+    return {all.begin(), std::next(all.begin(), static_cast<std::ptrdiff_t>(kMaxMountPointsPerRow))};
 }
 
 [[nodiscard]] inline std::string row(std::string_view kind,
@@ -514,14 +533,13 @@ inline void conclude(partitions::Report& rep, const yuzu::shared::ConstraintAccu
         if (mounted.unresolved_device)
             acc.add_failure(impl::token("volumes", "unresolved_device"));
         bool unresolved = false;
+        bool capped = false;
         for (const auto& [name, entries] : mounted.by_dev) {
             const BlockDev* dev = ix.find(name);
             const auto bytes = impl::size_bytes(*dev);
             if (!bytes || !impl::devno(*dev))
                 continue; // no capacity or device number, no row (attr_unread already says so)
-            std::set<std::string> mount_points;
-            for (const auto* e : entries)
-                mount_points.insert(e->mount_point);
+            const std::set<std::string> mount_points = impl::capped_mount_points(entries, capped);
             std::set<std::string> disks;
             unresolved = impl::whole_disks(*dev, ix, disks) || unresolved;
             rep.data_rows.push_back(format_volume_row(name, impl::join(mount_points),
@@ -530,6 +548,8 @@ inline void conclude(partitions::Report& rep, const yuzu::shared::ConstraintAccu
         }
         if (unresolved)
             acc.add_failure(impl::token("volumes", "unresolved_member"));
+        if (capped)
+            acc.add_failure(impl::token("volumes", "mount_points_capped"));
     }
     impl::conclude(rep, acc, "volumes", unavailable);
     return rep;
@@ -549,6 +569,7 @@ inline void conclude(partitions::Report& rep, const yuzu::shared::ConstraintAccu
         if (mounted.unresolved_device)
             acc.add_failure(impl::token("partitions", "unresolved_device"));
         bool unresolved = false;
+        bool capped = false;
         for (const BlockDev& d : s.devs) {
             const auto bytes = impl::size_bytes(d);
             const bool dm_map = impl::dm_partition_number(d).has_value();
@@ -564,8 +585,7 @@ inline void conclude(partitions::Report& rep, const yuzu::shared::ConstraintAccu
             std::string type;
             if (const auto it = mounted.by_dev.find(d.name); it != mounted.by_dev.end()) {
                 type = it->second.front()->fstype;
-                for (const auto* e : it->second)
-                    mount_points.insert(e->mount_point);
+                mount_points = impl::capped_mount_points(it->second, capped);
             }
             rep.data_rows.push_back(impl::row("partition", {disk, d.name, std::to_string(*bytes), type,
                                                             impl::join(mount_points), "sysfs"}));
@@ -573,6 +593,8 @@ inline void conclude(partitions::Report& rep, const yuzu::shared::ConstraintAccu
         std::sort(rep.data_rows.begin(), rep.data_rows.end());
         if (unresolved)
             acc.add_failure(impl::token("partitions", "unresolved_member"));
+        if (capped)
+            acc.add_failure(impl::token("partitions", "mount_points_capped"));
     }
     impl::conclude(rep, acc, "partitions", unavailable);
     return rep;
