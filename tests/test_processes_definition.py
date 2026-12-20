@@ -75,6 +75,21 @@ class ProcessDetailDefinition(unittest.TestCase):
                 result = _definition(definition_id)["spec"]["result"]
                 self.assertIs(result.get("partialWhenConstrained"), True)
 
+    def test_the_not_listed_answer_is_spelled_by_the_plugin_and_stated_in_the_docs(self):
+        filters = (ROOT / "agents" / "plugins" / "processes" / "src" / "processes_filters.hpp")
+        header = filters.read_text(encoding="utf-8")
+        self.assertIn('"error|not_listed|"', header)
+        self.assertIn('"processes:not_listed:"', header)
+        listed = _definition("crossplatform.process.list")["metadata"]["description"]
+        self.assertIn("error|not_listed|", listed)
+        query = _definition("crossplatform.process.query")["spec"]["result"]["columns"]
+        found = next(c for c in query if c["name"] == "found")
+        self.assertIn("error|not_listed|", found["description"])
+        readme = (ROOT / "agents" / "plugins" / "processes" / "README.md").read_text(encoding="utf-8")
+        status = readme[readme.index("### Result status"):readme.index("### Where the data goes")]
+        self.assertIn("processes:not_listed:", status)
+        self.assertIn("not_listed", status)
+
     def test_parameters_are_the_filters_each_action_takes(self):
         def parameters(definition_id):
             return sorted(_definition(definition_id)["spec"]["parameters"]["properties"])
