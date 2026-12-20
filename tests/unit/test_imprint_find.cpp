@@ -627,6 +627,21 @@ TEST_CASE("imprint find: a path longer than a line is shown with an empty path f
         CHECK(row.size() <= kMaxLineBytes);
 }
 
+TEST_CASE("imprint answer state: a rehash answer with an overlong path on an unverified row is known",
+          "[imprint][find][answer]") {
+    const RehashStatus status{{1, ""}, {2, "mismatch"}};
+    const auto answer = answer_find(request_of({3}),
+                                    found({{match_of(3, 1, 1, "/" + std::string(5000, 'x')),
+                                            match_of(3, 2, 1, "/" + std::string(5000, 'y'))}}),
+                                    kNothingExcluded, &status);
+    REQUIRE(rows_starting(answer, "match|") == 1);
+    REQUIRE(rows_starting(answer, "unverified|") == 1);
+    CHECK(answer.rows.back().find("|unnamed=2|") != std::string::npos); // the writer counts both
+    const auto state = answer_state(answer.rows);
+    CHECK(state.known); // and the reader reads the same two
+    CHECK_FALSE(state.absent_is_certain()); // an unverified row leaves the answer partial
+}
+
 TEST_CASE("imprint find: a path that spells a trailer cannot make a second one", "[imprint][find][answer]") {
     const auto answer = answer_find(request_of({3}),
                                     found({{match_of(3, 1, 1, "/x\nfind|ok|-|digests=1|rows=0\nfind|ok|y")}}),

@@ -415,7 +415,7 @@ namespace detail {
         } else if (f[0] == "match" || f[0] == "unverified") {
             (f[0] == "match" ? matches : unverified) += 1;
             cut += line.ends_with("|more=1") ? 1 : 0;
-            unnamed += f[0] == "match" && f.size() > 2 && f[2].empty() ? 1 : 0;
+            unnamed += f.size() > 2 && f[2].empty() ? 1 : 0; // the path of a match and of an unverified row is field 2
         } else if (f[0] == "volume") {
             ++volumes;
         } else if (f[0] == "gap") {
