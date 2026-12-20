@@ -462,8 +462,9 @@ handle_event([yuzu, gw, guardian, signal_not_sent], #{count := N}, Meta, _Config
 handle_event([yuzu, gw, guardian, signal_reply_dropped], #{count := N}, _Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_signal_replies_dropped_total, [], N);
 
-%% An owed agent that did not answer three replays, whose row the gateway then deleted;
-%% and the agents holding a replay reservation, once a second.
+%% A replay that got no answer within the timeout (one count per replay, never a count of
+%% agents): the row goes back to `owed' with Unanswered + 1, a backoff and a hold, and is never
+%% deleted for it (yuzu_gw_guardian_signal:timeout_one/4).
 handle_event([yuzu, gw, guardian, signal_unanswered], #{count := N}, _Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_signal_unanswered_total, [], N);
 
