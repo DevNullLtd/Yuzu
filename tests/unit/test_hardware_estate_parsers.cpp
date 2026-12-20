@@ -466,7 +466,8 @@ TEST_CASE("estate: the Linux and macOS cpu rows are written through format_cpu_r
           "(lexical pin, #7040)",
           "[hardware_estate]") {
     // LEXICAL, not behavioural: /proc/cpuinfo is not injectable, so the Linux call site is pinned
-    // by reading hardware_plugin.cpp and the macOS one by reading hardware_macos_estate.hpp
+    // by reading hardware_linux_estate.hpp and hardware_plugin.cpp (cpu_rows_linux calls build_cpu_rows
+    // and the plugin calls cpu_rows_linux) and the macOS one by reading hardware_macos_estate.hpp
     // (comments dropped). Reverting either leg to an inline std::format drops the escape again with
     // every other test green on a host that does not compile that block. The Linux leg's rows come
     // from the pure build_cpu_rows, whose escape is format_cpu_row's (tested above).
@@ -475,7 +476,8 @@ TEST_CASE("estate: the Linux and macOS cpu rows are written through format_cpu_r
         const char* file;
         const char* call;
     };
-    for (const Pin pin : {Pin{"hardware_plugin.cpp", "build_cpu_rows("},
+    for (const Pin pin : {Pin{"hardware_linux_estate.hpp", "build_cpu_rows("},
+                          Pin{"hardware_plugin.cpp", "cpu_rows_linux("},
                           Pin{"hardware_macos_estate.hpp", "format_cpu_row_sampled("}}) {
         CAPTURE(pin.file);
         std::ifstream in(src / pin.file);
