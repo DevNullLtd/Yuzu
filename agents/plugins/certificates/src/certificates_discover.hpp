@@ -1060,8 +1060,9 @@ struct FilePos {
     std::size_t skip = 0;
     std::optional<rd::FileStamp> stamp;
     std::size_t count = 0; ///< the objects the file gave when its blocks were delivered; set exactly when `stamp` is
-    /// Reads of this position the action's stop cut, listings of it that stalled, and walks that threw outside a
-    /// listing (a listing's own throw is that directory's gap, not a try).
+    /// Reads of this position the action's stop cut before anything else of the slice was read, and listings of it that
+    /// stalled. A read cut after other files of the slice were read, and a walk that threw outside a listing, spend no
+    /// try: the next slice walks to the same position again (a listing's own throw is that directory's gap, not a try).
     std::uint32_t tries = 0;
 };
 
@@ -1385,6 +1386,8 @@ struct Located {
         std::optional<Found> found;
         bool stop_seen = false; // the walker's own check of the stop answered true
         bool retry = false; // the action's stop cut the read of the file at this position: the next slice reads it again
+        bool progressed = false; // a file of this slice before the one at hand was read and gave nothing: the cut had less than the slice
+        bool walk_threw = false; // the walk ended with an exception outside a listing
         std::string unanswered_cause; // the cause of a read the content reader did not answer, when it is one of the closed reasons
         fsw::WalkLimits limits;
         limits.max_depth = root.depth;
@@ -1408,9 +1411,10 @@ struct Located {
             found = std::move(g);
             return true;
         };
-        // The stop predicate cut a read of the file at this position: the next slice starts at the same position with the
-        // count raised, and the third cut consumes the file as a gap. True: the walk stops at this file.
-        const auto tries_remain = [&] { return resume->tries + 1 < kMaxReadTries; };
+        // The stop predicate cut a read of the file at this position: the next slice starts at the same position. A cut that
+        // had the slice's whole start raises the count, and the third such cut consumes the file as a gap; a cut after other
+        // files of the slice were read raises nothing. True: the walk stops at this file.
+        const auto tries_remain = [&] { return progressed || resume->tries + 1 < kMaxReadTries; };
         // A read the content reader did not answer (a bounded call that timed out, was rejected, found the slot busy or
         // abandoned) is no verdict on the file: the chunk reports its cause and the driver asks this read again (below).
         const auto note_unanswered = [&](rd::ReadStatus status, std::string_view cause) {
@@ -1684,7 +1688,9 @@ struct Located {
             // ONE file's failure is that file's gap: a throw from the reader or the parser must not end the slice with
             // the cursor it was given (every retry would fail the same way and spend an approval)
             try {
-                return process(entry.name, path, admit, rule);
+                const bool stops_here = process(entry.name, path, admit, rule);
+                progressed = progressed || !stops_here;
+                return stops_here;
             } catch (...) { // fixed text: what() of a reader or a parser can carry a path or a certificate subject
                 spdlog::warn("certificates: a file's read or parse ended with an exception");
             }
@@ -1701,14 +1707,12 @@ struct Located {
                                         return stop_seen;
                                     });
         } catch (...) { // a throw outside a listing (the stop hook, an allocation; a listing's own throw is a gap above).
-                        // Fixed text: what() can carry a path. A throw that repeats would hold the walk at this position for
-                        // good (the same cursor goes back every time), so it is a stall: a try at the position this read
-                        // started from, counted below, and what the walk had found is read again by the retry
+                        // Fixed text: what() can carry a path. It is no verdict on the position, so it spends no try: the
+                        // next slice walks from the position this read started from, and what the walk had found is read again
             spdlog::warn("certificates: a walk ended with an exception outside a listing");
             found.reset();
-            res = {};
-            res.stop = fsw::Stop::budget_time;
-            res.position = resume->pos;
+            retry = true;
+            walk_threw = true;
         }
         if (found && !unanswered_cause.empty()) { // nothing from this walk is kept: the same read is asked again, at the same position
             chunk.finished = false;
@@ -1719,8 +1723,8 @@ struct Located {
         if (retry) { // nothing from this walk is kept: the next slice walks to the same file from the same position
             chunk.interrupted = true;
             chunk.finished = false;
-            chunk.end_position =
-                detail::encode_file_pos({resume->pos, resume->skip, resume->stamp, resume->count, resume->tries + 1});
+            chunk.end_position = detail::encode_file_pos(
+                {resume->pos, resume->skip, resume->stamp, resume->count, resume->tries + (progressed || walk_threw ? 0 : 1)});
             return chunk;
         }
         // A stall: the walk was cut inside a listing before it entered a directory, completed an entry or restarted, so

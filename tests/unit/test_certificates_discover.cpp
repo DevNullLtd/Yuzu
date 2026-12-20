@@ -2227,6 +2227,132 @@ TEST_CASE("discover file source: a read the stop cut, whose parse answers deadli
     CHECK(yuzu::test::WipeProbe::every_record_zero());
 }
 
+namespace {
+
+/// A file leg over `names`, and a root whose parser finds an object only in `b.pem`. A read of `b.pem` answers a first chunk,
+/// raises `stop_up` and says the file goes on: the slice's time ends while it is read.
+struct CutRig {
+    std::vector<std::string> names;
+    bool stop_up = false;
+    bool throwing_stop = false;
+    bool b_cut = true; ///< `b.pem` is the file the stop cuts
+
+    [[nodiscard]] cd::FileRoot root() const {
+        return cd::FileRoot{"test:/certs", "trust", "/certs", "/certs",
+                            [](const std::string& name, std::string_view, yuzu::shared::cert::Budget&) {
+                                cd::ParsedFile parsed;
+                                if (name == "b.pem") {
+                                    cd::FileObject o;
+                                    const std::vector<unsigned char> der(8, 0x5a);
+                                    o.der.assign(der);
+                                    parsed.objects.push_back(std::move(o));
+                                }
+                                return parsed;
+                            }};
+    }
+
+    [[nodiscard]] cd::FileLeg leg() {
+        cd::FileLeg l;
+        l.fs.list = [this](const std::string&, std::size_t) {
+            cd::fsw::ListResult r;
+            for (const std::string& name : names) {
+                cd::fsw::DirEntry e;
+                e.name = name;
+                e.type = cd::fsw::DirEntry::Type::file;
+                r.entries.push_back(std::move(e));
+            }
+            return r;
+        };
+        l.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
+        l.read_chunk = [this](const std::string& path, std::uint64_t, std::size_t) {
+            cd::rd::Chunk c;
+            c.status = cd::rd::ReadStatus::ok;
+            c.bytes = yuzu::shared::SecretBytes(std::string_view("0123456789"));
+            c.stamp.size = 1024;
+            c.eof = !(b_cut && path.ends_with("/b.pem"));
+            if (!c.eof)
+                stop_up = true; // the slice's time ends while this file is read
+            return c;
+        };
+        l.fs.now = [] { return std::chrono::steady_clock::now(); };
+        l.stop = [this] {
+            if (throwing_stop)
+                throw std::runtime_error("stop hook");
+            return stop_up;
+        };
+        return l;
+    }
+
+    /// One slice's read from `position`, with the stop down at its start.
+    cd::Chunk slice(const std::string& position) {
+        stop_up = false;
+        return cd::file_reader(root(), leg())(position, 256, 1u << 24);
+    }
+};
+
+[[nodiscard]] std::uint32_t tries_at(const cd::Chunk& chunk) {
+    const auto pos = cd::detail::decode_file_pos(chunk.end_position);
+    REQUIRE(pos.has_value());
+    return pos->tries;
+}
+
+} // namespace
+
+TEST_CASE("discover file source: a file cut as the slice's first read spends a try, and the third cut consumes it",
+          "[certificates_discover]") {
+    CutRig rig;
+    rig.names = {"b.pem"};
+    std::string position;
+    for (std::uint32_t expected = 1; expected < cd::kMaxReadTries; ++expected) {
+        const cd::Chunk cut = rig.slice(position);
+        CHECK(cut.interrupted);
+        CHECK(cut.gaps.empty());
+        CHECK(tries_at(cut) == expected);
+        position = cut.end_position;
+    }
+    const cd::Chunk third = rig.slice(position);
+    REQUIRE(third.gaps.size() == 1);
+    CHECK(third.gaps[0].reason == "deadline_exceeded");
+}
+
+TEST_CASE("discover file source: a file cut after another file of the slice was read spends no try, however often it is cut",
+          "[certificates_discover]") {
+    CutRig rig;
+    rig.names = {"a.pem", "b.pem"};
+    std::string position;
+    for (std::uint32_t slice = 0; slice < 2 * cd::kMaxReadTries; ++slice) { // fails without the fix: the third cut is a gap
+        const cd::Chunk cut = rig.slice(position);
+        CHECK(cut.interrupted);
+        CHECK_FALSE(cut.finished);
+        CHECK(cut.gaps.empty());
+        CHECK(cut.items.empty());
+        CHECK(tries_at(cut) == 0);
+        position = cut.end_position;
+    }
+    rig.b_cut = false; // the next slice has the time: the file is read whole
+    const cd::Chunk whole = rig.slice(position);
+    CHECK(whole.items.size() == 1);
+    CHECK(whole.gaps.empty());
+}
+
+TEST_CASE("discover file source: a stop hook that throws every call skips no directory and spends no try",
+          "[certificates_discover]") {
+    CutRig rig;
+    rig.names = {"b.pem"};
+    rig.throwing_stop = true;
+    std::string position;
+    for (std::uint32_t slice = 0; slice < 2 * cd::kMaxReadTries; ++slice) { // fails without the fix: the third throw gives the root up
+        const cd::Chunk threw = rig.slice(position);
+        CHECK(threw.interrupted);
+        CHECK_FALSE(threw.finished);
+        CHECK(threw.gaps.empty());
+        CHECK(threw.items.empty());
+        CHECK(tries_at(threw) == 0);
+        position = threw.end_position;
+    }
+    CHECK(position.empty()); // every slice began where the first did
+}
+
 // ---- stages, the cursor shape and the busy hook ----
 
 namespace {
