@@ -250,9 +250,24 @@ spec:
         validation:
           maxLength: 1280
           pattern: '^[0-9]+(,[0-9]+)*$'
+      rehash:
+        type: string
+        displayName: Read Matches Again
+        description: >
+          Optional, "true" or "false" (default "false"). With "true" the device reads each file the index
+          holds under a digest asked for again before it reports the file, under the same bounds, the
+          same exclusions and the same load rules as the index's own hashing, within the same 30 seconds of
+          the lookup's 60. A file read again to the digest it was found under is a match row marked
+          verified; any other is an unverified row naming why, with no size, and the coverage row reads
+          partial. A file that is read again returns to waiting for a hash until the device has hashed it
+          and, if the lookup is cut short, until the device's own pass does. Any other value is refused
+          with a find row reading invalid and bad_rehash, before the store is read.
+        validation:
+          pattern: '^(true|false)$'
 
   result:
-    # match|<sha256>|<path>|<size>|<hashed_at>|vol=<id>|gen=<n>|at=<file row>.<path row>|indexed|more=<0|1>
+    # match|<sha256>|<path>|<size>|<hashed_at>|vol=<id>|gen=<n>|at=<file row>.<path row>|<indexed|verified>|more=<0|1>
+    # unverified|<sha256>|<path>|-|-|vol=<id>|gen=<n>|at=<file row>.<path row>|<reason>|more=<0|1>
     # volume|<mount>|<fstype>|<state>|gen=<n>|reconciled=<time>|changed=<time>
     # gap|<scope>|<reason>|entries=<n|unknown>
     # coverage|<complete|partial>|<reason>=<n>,...
@@ -261,53 +276,53 @@ spec:
       - name: row_kind
         type: string
         discriminator: true
-        values: [match, volume, gap, volumes_dropped, gaps_dropped, coverage, find]
+        values: [match, unverified, volume, gap, volumes_dropped, gaps_dropped, coverage, find]
         description: 'Row shape discriminator (field 0). The find row is the last row of every answer and there is exactly one.'
         example: match
         platforms: [windows, linux, darwin]
       - name: field_1
         type: string
-        description: 'match: the SHA-256 of the file, 64 lower-case hex digits. volume: the mount point. gap: the scope not covered. volumes_dropped and gaps_dropped: how many rows were left out. coverage: complete or partial. find: ok, invalid or failed.'
+        description: 'match and unverified: the SHA-256 of the file, 64 lower-case hex digits. volume: the mount point. gap: the scope not covered. volumes_dropped and gaps_dropped: how many rows were left out. coverage: complete or partial. find: ok, invalid or failed.'
         example: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'match: the path of the file, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX; empty when the path does not fit a row, in which case at= finds it. volume: the filesystem type. gap: the reason. coverage: the reasons with their counts, or "-". find: the reason, a closed token, or "-".'
+        description: 'match and unverified: the path of the file, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX; empty when the path does not fit a row, in which case at= finds it. volume: the filesystem type. gap: the reason. coverage: the reasons with their counts, or "-". find: the reason, a closed token, or "-".'
         example: /srv/data/report-2026.pdf
         platforms: [windows, linux, darwin]
       - name: field_3
         type: string
-        description: 'match: the size in bytes as stored. volume: the volume state. gap: entries=<n> or entries=unknown. find: digests=<n>.'
+        description: 'match: the size in bytes as stored. unverified: -. volume: the volume state. gap: entries=<n> or entries=unknown. find: digests=<n>.'
         example: '48213'
         platforms: [windows, linux, darwin]
       - name: field_4
         type: string
-        description: 'match: the time the file was hashed, in seconds since the epoch. volume: gen=<n>, the volume coverage generation. find: matches=<n>.'
+        description: 'match: the time the file was hashed, in seconds since the epoch. unverified: -. volume: gen=<n>, the volume coverage generation. find: matches=<n>.'
         example: '1763251200'
         platforms: [windows, linux, darwin]
       - name: field_5
         type: string
-        description: 'match: vol=<id>, the volume the file is on. volume: reconciled=<time>. find: unverified=<n>.'
+        description: 'match and unverified: vol=<id>, the volume the file is on. volume: reconciled=<time>. find: unverified=<n>.'
         example: vol=1
         platforms: [windows, linux, darwin]
       - name: field_6
         type: string
-        description: 'match: gen=<n>, the generation of that volume when the answer was read. volume: changed=<time>. find: cut=<n>, the digests whose last shown row carries more=1.'
+        description: 'match and unverified: gen=<n>, the generation of that volume when the answer was read. volume: changed=<time>. find: cut=<n>, the digests whose last shown row carries more=1.'
         example: gen=3
         platforms: [windows, linux, darwin]
       - name: field_7
         type: string
-        description: 'match: at=<file row>.<path row>, the position of this name in the index, passed back as after= with that digest alone to read the names that follow it. find: unnamed=<n>, the match rows whose path is empty.'
+        description: 'match and unverified: at=<file row>.<path row>, the position of this name in the index, passed back as after= with that digest alone to read the names that follow it. find: unnamed=<n>, the match rows whose path is empty.'
         example: at=412.1
         platforms: [windows, linux, darwin]
       - name: field_8
         type: string
-        description: 'match: indexed, the digest is the one the index stored. find: volumes=<n>, the volume rows.'
+        description: 'match: indexed, the digest is the one the index stored, or verified, the device read the file again to that digest. unverified: why it could not (mismatch, unstable, unreadable, busy, timeout, volume_not_attached, scope_unavailable, excluded, budget, interrupted or not_running). find: volumes=<n>, the volume rows.'
         example: indexed
         platforms: [windows, linux, darwin]
       - name: field_9
         type: string
-        description: 'match: more=1 on the last shown row of a digest that has further stored names, else more=0. find: gaps=<n>, the gap rows.'
+        description: 'match and unverified: more=1 on the last shown row of a digest that has further stored names, else more=0. find: gaps=<n>, the gap rows.'
         example: more=0
         platforms: [windows, linux, darwin]
       - name: field_10

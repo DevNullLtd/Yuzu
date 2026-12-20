@@ -39,7 +39,15 @@ inline constexpr std::size_t kMaxSizes = 64;
 inline constexpr std::size_t kDigestChars = 2 * std::tuple_size_v<Sha256Digest>;
 
 /// Why a request is refused: one closed token, never a word of the request.
-enum class FindFault : std::uint8_t { no_digests, bad_digests, too_many_digests, bad_after, bad_sizes, too_many_sizes };
+enum class FindFault : std::uint8_t {
+    no_digests,
+    bad_digests,
+    too_many_digests,
+    bad_after,
+    bad_sizes,
+    too_many_sizes,
+    bad_rehash,
+};
 
 [[nodiscard]] constexpr const char* to_string(FindFault f) noexcept {
     switch (f) {
@@ -55,6 +63,8 @@ enum class FindFault : std::uint8_t { no_digests, bad_digests, too_many_digests,
         return "bad_sizes";
     case FindFault::too_many_sizes:
         return "too_many_sizes";
+    case FindFault::bad_rehash:
+        return "bad_rehash";
     }
     return "bad_digests";
 }
@@ -65,6 +75,7 @@ struct FindRequest {
     int64_t after_file{0};             ///< with one digest: read on after the name at this position, 0 and 0 from the start
     int64_t after_path{0};
     std::vector<int64_t> sizes; ///< sizes whose pending files are hashed before the answer, ascending, each once
+    bool rehash{false};         ///< read each match's file again before it is reported (ADR-3019 D12)
 };
 
 /// The position `<file row>.<path row>` of a match row's `at=`: two whole numbers of at least one, nothing else.
@@ -111,7 +122,8 @@ struct FindRequest {
 /// a comma-separated list of whole numbers.
 [[nodiscard]] inline std::expected<FindRequest, FindFault> parse_find_request(std::string_view text,
                                                                               std::string_view after = {},
-                                                                              std::string_view sizes = {}) {
+                                                                              std::string_view sizes = {},
+                                                                              std::string_view rehash = {}) {
     if (text.empty())
         return std::unexpected(FindFault::no_digests);
     if (text.size() % kDigestChars != 0)
@@ -149,6 +161,11 @@ struct FindRequest {
             return std::unexpected(named.error());
         request.sizes = std::move(*named);
     }
+    if (!rehash.empty()) {
+        if (rehash != "true" && rehash != "false")
+            return std::unexpected(FindFault::bad_rehash);
+        request.rehash = rehash == "true";
+    }
     return request;
 }
 
@@ -182,6 +199,24 @@ using FindAnswer = Answer;
     return unnamed ? build("") : row;
 }
 
+/// `unverified|<sha256>|<path>|-|-|vol=<id>|gen=<generation>|at=<file row>.<path row>|<reason>|more=<0|1>`: a stored
+/// match the worker could not read again, with the closed reason, in the columns of a match row and without its size
+/// or hash time, which no longer describe a file nothing confirmed.
+[[nodiscard]] inline std::string unverified_row(const DigestMatch& m, int64_t generation, std::string_view reason,
+                                                bool more, bool& unnamed) {
+    const auto build = [&](std::string_view path) {
+        return std::format("unverified|{}|{}|-|-|vol={}|gen={}|at={}.{}|{}|more={}", hex_of(m.digest), path,
+                           m.volume_id, generation, m.file_row, m.path_row, reason, more ? 1 : 0);
+    };
+    std::string row = build(field(m.path));
+    unnamed = row.size() > kMaxLineBytes;
+    return unnamed ? build("") : row;
+}
+
+/// What a rehash found for each file asked about: empty is a file the worker read again to the same digest, anything
+/// else is the closed reason it was not confirmed.
+using RehashStatus = std::map<int64_t, std::string>;
+
 /// The failed answer: the store could not be read, so there is no match row and no coverage row, only the trailer.
 [[nodiscard]] inline FindAnswer find_failed(std::string_view reason) {
     FindAnswer a;
@@ -212,7 +247,7 @@ using FindAnswer = Answer;
 /// is off the index is inert: no match row is read from it and the answer reads partial (`off`).
 [[nodiscard]] inline FindAnswer answer_find(const FindRequest& request,
                                             const std::expected<AnswerSnapshot, std::string>& snapshot,
-                                            const ExcludedFn& excluded_path) {
+                                            const ExcludedFn& excluded_path, const RehashStatus* rehash = nullptr) {
     if (!snapshot)
         return find_failed("store_unavailable");
     const AnswerSnapshot& snap = *snapshot;
@@ -222,6 +257,7 @@ using FindAnswer = Answer;
     int64_t cut = 0;
     int64_t unnamed = 0;
     int64_t matches = 0;
+    int64_t unverified = 0;
     if (!reasons.off) {
         std::map<int64_t, int64_t> generation;
         for (const auto& v : snap.volumes)
@@ -240,10 +276,20 @@ using FindAnswer = Answer;
             cut += more && !shown.empty() ? 1 : 0; // the rows that carry `more=1`, which the trailer counts
             for (std::size_t i = 0; i < shown.size(); ++i) {
                 bool no_name = false;
-                const auto row = match_row(*shown[i], generation[shown[i]->volume_id], false,
-                                           more && i + 1 == shown.size(), no_name);
+                const DigestMatch& m = *shown[i];
+                const bool last_of_window = more && i + 1 == shown.size();
+                const std::string* reason = nullptr;
+                if (rehash != nullptr) {
+                    if (const auto at = rehash->find(m.file_row); at != rehash->end())
+                        reason = &at->second;
+                }
+                const bool not_confirmed = reason != nullptr && !reason->empty();
+                const bool confirmed = reason != nullptr && reason->empty();
+                const auto row = not_confirmed
+                                     ? unverified_row(m, generation[m.volume_id], *reason, last_of_window, no_name)
+                                     : match_row(m, generation[m.volume_id], confirmed, last_of_window, no_name);
                 if (out.add(RowKind::match, row)) {
-                    ++matches;
+                    (not_confirmed ? unverified : matches) += 1;
                     unnamed += no_name ? 1 : 0;
                 }
             }
@@ -253,6 +299,7 @@ using FindAnswer = Answer;
     add_volume_rows(out, snap.volumes, shown);
     const Remainder remainder = remainder_rows(snap, shown);
     add_gap_rows(out, remainder);
+    reasons.unverified = unverified;
     const CoverageVerdict verdict = verdict_of(snap.facts);
     out.add(RowKind::fixed, coverage_row(verdict, reasons));
     FindAnswer answer;
@@ -260,7 +307,7 @@ using FindAnswer = Answer;
     answer.rows = out.rows();
     answer.rows.push_back(trailer_row(
         "find", "ok", "",
-        {{"digests", static_cast<int64_t>(request.digests.size())}, {"matches", matches}, {"unverified", 0},
+        {{"digests", static_cast<int64_t>(request.digests.size())}, {"matches", matches}, {"unverified", unverified},
          {"cut", cut}, {"unnamed", unnamed}, {"volumes", static_cast<int64_t>(out.kept(RowKind::volume))},
          {"gaps", static_cast<int64_t>(out.kept(RowKind::gap))}},
         answer.rows.size()));
@@ -285,12 +332,19 @@ struct TicketRowResult {
     std::string outcome;
 };
 
+/// One file a lookup asks the worker to read again: the row, and the digest the lookup found it under.
+struct RehashRow {
+    int64_t file_row{0};
+    Sha256Digest digest{};
+};
+
 /// The work of the head ticket: the sizes whose pending files are to be hashed past the position, and the rows to
 /// be re-hashed. A copy: the ticket may end, or its waiter leave, while the worker holds it.
 struct LookupWork {
     std::uint64_t ticket{0};
     std::vector<int64_t> sizes;
-    std::vector<int64_t> rows;
+    std::vector<RehashRow> rows;
+    std::vector<TicketRowResult> results; ///< what the worker has reported for the rows so far
     int64_t after_size{-1};
     int64_t after_row{0};
 };
@@ -310,7 +364,7 @@ struct LookupAnswer {
 class LookupQueue {
 public:
     /// The ticket's sequence, or nothing when kMaxLookupTickets are waiting or the queue is closed.
-    [[nodiscard]] std::optional<std::uint64_t> post(std::vector<int64_t> sizes, std::vector<int64_t> rows) {
+    [[nodiscard]] std::optional<std::uint64_t> post(std::vector<int64_t> sizes, std::vector<RehashRow> rows) {
         const std::scoped_lock lock{mu_};
         if (closed_ || slots_.size() >= kMaxLookupTickets)
             return std::nullopt;
@@ -344,8 +398,10 @@ public:
         if (Slot* slot = find(ticket); slot != nullptr && slot->end == TicketEnd::open) {
             slot->work.after_size = after_size;
             slot->work.after_row = after_row;
-            for (auto& r : results)
+            for (auto& r : results) {
+                slot->work.results.push_back(r);
                 slot->results.push_back(std::move(r));
+            }
         }
     }
 
@@ -433,7 +489,7 @@ static_assert(kFindBudget >= 2 * kStoreCallDeadline, "a read after the wait must
 /// What a lookup calls, injected so the time it takes is a number the tests set.
 struct LookupOps {
     std::function<std::expected<AnswerSnapshot, std::string>(const AnswerRead&)> read;
-    std::function<std::optional<std::uint64_t>(std::vector<int64_t>, std::vector<int64_t>)> post;
+    std::function<std::optional<std::uint64_t>(std::vector<int64_t>, std::vector<RehashRow>)> post;
     std::function<LookupAnswer(std::uint64_t, std::chrono::steady_clock::time_point)> wait;
     std::function<std::chrono::steady_clock::time_point()> now;
 };
@@ -441,23 +497,166 @@ struct LookupOps {
 /// What a lookup found out.
 struct LookupOutcome {
     std::expected<AnswerSnapshot, std::string> snapshot{std::unexpected(std::string{"not_read"})};
+    RehashStatus rehash;           ///< with a rehash: what became of each file asked about
     bool refused{false};           ///< the worker's queue was full: nothing was asked of it
     LookupAnswer worker;           ///< how the worker's ticket ended, when one was posted
 };
 
-/// Asks the worker to hash the pending files of `sizes` (when any are named) within the budget, then reads the
-/// answer's snapshot. With no sizes the worker is not asked and the lookup is one read.
-[[nodiscard]] inline LookupOutcome run_lookup(const FindRequest& request, const std::vector<int64_t>& sizes,
-                                              const LookupOps& ops) {
+/// The closed reasons a match is not confirmed by a rehash. `excluded` and `scope_unavailable` are the worker's own;
+/// the lookup adds the ones it can tell from how the ticket ended.
+[[nodiscard]] inline bool is_rehash_reason(std::string_view reason) noexcept {
+    for (const std::string_view known : {"mismatch", "unstable", "unreadable", "busy", "timeout", "volume_not_attached",
+                                         "scope_unavailable", "excluded", "budget", "interrupted", "not_running"}) {
+        if (reason == known)
+            return true;
+    }
+    return false;
+}
+
+/// What one file's turn answers the rehash: empty when the file was read to the digest it was found under, else the
+/// closed reason. A turn that ended before a verdict is the scope the shell could not make.
+[[nodiscard]] inline std::string rehash_token(const DigestOutcome& turn, const Sha256Digest& sought) {
+    using Kind = Verdict::Kind;
+    if (!turn.judged)
+        return "scope_unavailable";
+    switch (turn.kind) {
+    case Kind::hashed:
+        return turn.sha256 == sought ? std::string{} : std::string{"mismatch"};
+    case Kind::refresh:
+        return "mismatch";
+    case Kind::skipped:
+    case Kind::unreadable:
+        return "unreadable";
+    case Kind::interrupted:
+        return "interrupted";
+    case Kind::busy:
+        return "busy";
+    case Kind::pending:
+        break;
+    }
+    if (turn.reason == "changed")
+        return "unstable";
+    if (turn.reason == "timeout")
+        return "timeout";
+    if (turn.reason == "sharing_violation")
+        return "busy";
+    if (turn.reason == "volume_not_walked")
+        return "volume_not_attached";
+    if (turn.reason == "excluded")
+        return "excluded";
+    if (turn.reason == "volume_mismatch" || turn.reason == "identity_mismatch")
+        return "mismatch";
+    return "unreadable";
+}
+
+/// The files of the matches a snapshot holds, each once, with the digest it was found under.
+[[nodiscard]] inline std::vector<RehashRow> rehash_rows_of(const AnswerSnapshot& snap, const FindRequest& request) {
+    std::vector<RehashRow> rows;
+    for (std::size_t d = 0; d < snap.matches.size() && d < request.digests.size(); ++d) {
+        for (const DigestMatch& m : snap.matches[d]) {
+            if (std::ranges::none_of(rows, [&](const RehashRow& r) { return r.file_row == m.file_row; }))
+                rows.push_back({m.file_row, request.digests[d]});
+        }
+    }
+    return rows;
+}
+
+/// What became of each file asked about: the worker's answer for it, else why the ticket ended without one. A file
+/// the worker read to the digest it was found under is confirmed only while the answer's own snapshot still holds it
+/// under that digest.
+[[nodiscard]] inline RehashStatus rehash_status_of(const std::vector<RehashRow>& rows, bool refused,
+                                                   const LookupAnswer& worker, const AnswerSnapshot& answered,
+                                                   const FindRequest& request) {
+    RehashStatus status;
+    for (const RehashRow& row : rows) {
+        std::string reason;
+        const auto done = std::ranges::find(worker.results, row.file_row, &TicketRowResult::file_row);
+        if (refused) {
+            reason = "busy";
+        } else if (done != worker.results.end()) {
+            reason = done->outcome;
+        } else {
+            switch (worker.end) {
+            case TicketEnd::timed_out:
+                reason = "timeout";
+                break;
+            case TicketEnd::released:
+                reason = "not_running";
+                break;
+            case TicketEnd::closed:
+            case TicketEnd::open:
+                reason = "interrupted";
+                break;
+            case TicketEnd::finished:
+                reason = "budget";
+                break;
+            }
+        }
+        if (reason.empty()) {
+            bool held = false;
+            for (std::size_t d = 0; d < answered.matches.size() && d < request.digests.size(); ++d) {
+                if (request.digests[d] == row.digest)
+                    held = held || std::ranges::any_of(answered.matches[d], [&](const DigestMatch& m) {
+                        return m.file_row == row.file_row;
+                    });
+            }
+            if (!held)
+                reason = "mismatch";
+        }
+        status[row.file_row] = reason;
+    }
+    return status;
+}
+
+/// The answer's snapshot with the names the first read found: a name of a file confirmed is the answered read's own
+/// (its hash time is the fresh one), any other is the first read's.
+[[nodiscard]] inline AnswerSnapshot merge_rehash(const AnswerSnapshot& first, AnswerSnapshot answered,
+                                                 const RehashStatus& status) {
+    for (std::size_t d = 0; d < first.matches.size() && d < answered.matches.size(); ++d) {
+        std::vector<DigestMatch> window;
+        for (const DigestMatch& m : first.matches[d]) {
+            const auto confirmed = status.find(m.file_row);
+            const auto own = std::ranges::find_if(answered.matches[d], [&](const DigestMatch& a) {
+                return a.file_row == m.file_row && a.path_row == m.path_row;
+            });
+            const bool use_answered = confirmed != status.end() && confirmed->second.empty() && own != answered.matches[d].end();
+            window.push_back(use_answered ? *own : m);
+        }
+        answered.matches[d] = std::move(window);
+    }
+    return answered;
+}
+
+/// Asks the worker, within the budget, to hash the pending files of the request's sizes and, with a rehash, to read
+/// again each file the index holds under a digest asked for; then reads the answer's snapshot. A rehash reads the
+/// candidates first, so the wait for the worker begins after that read and still ends one store call short of the
+/// budget. With nothing to ask the worker is not asked and the lookup is one read.
+[[nodiscard]] inline LookupOutcome run_lookup(const FindRequest& request, const LookupOps& ops) {
     const auto last_wait = ops.now() + kFindBudget - kStoreCallDeadline;
     LookupOutcome out;
-    if (!sizes.empty()) {
-        if (const auto ticket = ops.post(sizes, {}))
+    std::optional<AnswerSnapshot> candidates;
+    std::vector<RehashRow> rows;
+    if (request.rehash) {
+        auto read = ops.read(answer_read_of(request));
+        if (!read) {
+            out.snapshot = std::unexpected(std::move(read.error()));
+            return out;
+        }
+        if (read->settings.enabled)
+            rows = rehash_rows_of(*read, request);
+        candidates = std::move(*read);
+    }
+    if (!request.sizes.empty() || !rows.empty()) {
+        if (const auto ticket = ops.post(request.sizes, rows))
             out.worker = ops.wait(*ticket, last_wait);
         else
             out.refused = true;
     }
     out.snapshot = ops.read(answer_read_of(request));
+    if (out.snapshot && !rows.empty()) {
+        out.rehash = rehash_status_of(rows, out.refused, out.worker, *out.snapshot, request);
+        out.snapshot = merge_rehash(*candidates, std::move(*out.snapshot), out.rehash);
+    }
     return out;
 }
 

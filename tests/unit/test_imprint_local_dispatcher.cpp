@@ -174,12 +174,15 @@ struct Running {
         return dispatcher.run(plugin->descriptor(), "configure", params);
     }
     /// `find` for the digests named: the text outlives the call.
-    Result find(const std::string& digests, const char* after = nullptr, const char* sizes = nullptr) {
+    Result find(const std::string& digests, const char* after = nullptr, const char* sizes = nullptr,
+                const char* rehash = nullptr) {
         std::vector<YuzuParam> params{{"digests", digests.c_str()}};
         if (after != nullptr)
             params.push_back({"after", after});
         if (sizes != nullptr)
             params.push_back({"sizes", sizes});
+        if (rehash != nullptr)
+            params.push_back({"rehash", rehash});
         yuzu::agent::LocalDispatcher dispatcher;
         return dispatcher.run(plugin->descriptor(), "find", params);
     }
@@ -1128,4 +1131,35 @@ TEST_CASE("imprint plugin: a lookup naming sizes while the switch is off is answ
     CHECK(std::chrono::steady_clock::now() - begun < std::chrono::seconds{20});
     CHECK(result.rc == 0);
     CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+}
+
+TEST_CASE("imprint plugin: find refuses a rehash value it cannot read with the trailer alone", "[imprint][actions][find]") {
+    Running r;
+    r.start();
+    const auto result = r.find(repeated_digest("07"), nullptr, nullptr, "yes");
+    CHECK(result.rc == 1);
+    CHECK(result.result_provenance == "imprint:bad_rehash");
+    const auto rows = captured_rows(result.captured);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].rfind("find|invalid|bad_rehash|digests=0|", 0) == 0);
+}
+
+TEST_CASE("imprint plugin: a rehash of a file the device cannot read again reports it unverified and reads partial",
+          "[imprint][actions][find]") {
+    Running r;
+    r.seed_roots = false;
+    exclude_host_roots(r.store());
+    seed_hashed_file(r.store(), "vol/find", "report.pdf", "07");
+    r.start();
+    // the seeded file is on no volume of this device: the worker cannot read it, and says why
+    const auto result = r.find(repeated_digest("07"), nullptr, nullptr, "true");
+    CHECK(result.rc == 0);
+    CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    const auto rows = captured_rows(result.captured);
+    CHECK(std::ranges::none_of(rows, [](const std::string& row) { return row.rfind("match|", 0) == 0; }));
+    REQUIRE(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("unverified|", 0) == 0; }) == 1);
+    const auto& unverified = *std::ranges::find_if(rows, [](const std::string& row) { return row.rfind("unverified|", 0) == 0; });
+    CHECK(unverified.rfind("unverified|" + repeated_digest("07") + "|vol/find/report.pdf|-|-|vol=", 0) == 0);
+    CHECK(rows.back().rfind("find|ok|-|digests=1|matches=0|unverified=1|", 0) == 0);
+    CHECK(std::ranges::any_of(rows, [](const std::string& row) { return row.rfind("coverage|partial|", 0) == 0 && row.find("unverified=1") != std::string::npos; }));
 }

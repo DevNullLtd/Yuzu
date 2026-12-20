@@ -32,7 +32,7 @@ BOOL_PATTERN = "^(true|false)$"
 BYTES_PATTERN = "^[0-9]+$"
 COLUMNS = ["row_kind", "name", "value"]
 FIND_COLUMNS = ["row_kind"] + [f"field_{n}" for n in range(1, 11)]
-FIND_ROW_KINDS = ["match", "volume", "gap", "volumes_dropped", "gaps_dropped", "coverage", "find"]
+FIND_ROW_KINDS = ["match", "unverified", "volume", "gap", "volumes_dropped", "gaps_dropped", "coverage", "find"]
 MAX_DIGESTS = 64
 
 
@@ -107,7 +107,7 @@ class ImprintDefinition(unittest.TestCase):
         spec = _definitions()[FIND_ID]["spec"]
         self.assertEqual(spec["parameters"]["required"], ["digests"])
         props = spec["parameters"]["properties"]
-        self.assertEqual(list(props), ["digests", "after", "sizes"])
+        self.assertEqual(list(props), ["digests", "after", "sizes", "rehash"])
         header = (REPO_ROOT / "agents" / "plugins" / "imprint" / "src" / "imprint_find.hpp").read_text(encoding="utf-8")
         self.assertRegex(header, rf"kMaxDigests\s*=\s*{MAX_DIGESTS}\b")
         validation = props["digests"]["validation"]
@@ -121,6 +121,8 @@ class ImprintDefinition(unittest.TestCase):
         self.assertEqual(sizes["pattern"], r"^[0-9]+(,[0-9]+)*$")
         self.assertGreaterEqual(sizes["maxLength"], MAX_SIZES * 20 - 1)  # 64 numbers of up to 19 digits
         self.assertNotIn("sizes", spec["parameters"]["required"])
+        self.assertEqual(props["rehash"]["validation"]["pattern"], "^(true|false)$")
+        self.assertNotIn("rehash", spec["parameters"]["required"])
 
     def test_find_result_columns_cover_every_row_the_plugin_writes(self):
         columns = _definitions()[FIND_ID]["spec"]["result"]["columns"]

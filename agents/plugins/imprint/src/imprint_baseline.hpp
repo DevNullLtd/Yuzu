@@ -251,6 +251,17 @@ struct Verdict {
     yuzu::shared::fs_read::FileStamp stamp; // refresh
 };
 
+/// What one file's turn in a digest step found out, for a caller that reports it (a lookup's rehash): the verdict, and
+/// the digest the file hashed to when it was read to the end. `judged` is false when the turn ended before a verdict
+/// (the filesystem scope could not be made).
+struct DigestOutcome {
+    int64_t file_row{0};
+    bool judged{false};
+    Verdict::Kind kind{Verdict::Kind::interrupted};
+    std::string reason;
+    Sha256Digest sha256{};
+};
+
 /// The one decision of whether `stamp`, a file's stamp taken now, is the file the pending `row` describes: the row's
 /// stored evidence against the stamp's, by `judge_unchanged`, so the stamp before a hash and the answer after it can
 /// not disagree. `expected_dev` is the device the volume's root listing named in the step that hashes (0: the

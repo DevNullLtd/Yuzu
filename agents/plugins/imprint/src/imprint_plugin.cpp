@@ -448,7 +448,8 @@ private:
     int do_find(yuzu::CommandContext& ctx, yuzu::Params params) {
         const auto request =
             imprint::parse_find_request(params.get("digests"), params.has("after") ? params.get("after") : std::string_view{},
-                                        params.has("sizes") ? params.get("sizes") : std::string_view{});
+                                        params.has("sizes") ? params.get("sizes") : std::string_view{},
+                                        params.has("rehash") ? params.get("rehash") : std::string_view{});
         if (!request) {
             const auto answer = imprint::find_invalid(request.error());
             return finish_answer(ctx, answer, imprint::to_string(request.error()));
@@ -468,7 +469,7 @@ private:
         imprint::LookupOps ops;
         ops.now = [] { return std::chrono::steady_clock::now(); };
         ops.read = [&](const imprint::AnswerRead& read) { return db->answer_snapshot(request->digests, read); };
-        ops.post = [&](std::vector<int64_t> sizes, std::vector<int64_t> rows) {
+        ops.post = [&](std::vector<int64_t> sizes, std::vector<imprint::RehashRow> rows) {
             const auto ticket = lookups->post(std::move(sizes), std::move(rows));
             if (ticket) {
                 std::lock_guard lock(mu_);
@@ -480,13 +481,14 @@ private:
         ops.wait = [&](std::uint64_t ticket, std::chrono::steady_clock::time_point deadline) {
             return lookups->wait(ticket, deadline);
         };
-        const auto looked = imprint::run_lookup(*request, request->sizes, ops);
+        const auto looked = imprint::run_lookup(*request, ops);
         const auto& snapshot = looked.snapshot;
         std::optional<imprint::ExclusionPolicy> policy;
         if (snapshot)
             policy.emplace(snapshot->settings.excluded_dirs, *store_dirs, imprint::fold_for(imprint::kHostOs));
         const auto answer = imprint::answer_find(
-            *request, snapshot, [&policy](const std::string& path) { return policy && policy->reason_for(path); });
+            *request, snapshot, [&policy](const std::string& path) { return policy && policy->reason_for(path); },
+            request->rehash ? &looked.rehash : nullptr);
         return finish_answer(ctx, answer, "store_unavailable");
     }
 

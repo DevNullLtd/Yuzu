@@ -921,7 +921,7 @@ TEST_CASE("imprint lookup queue: finish, release and close each end a waiting ti
 
 TEST_CASE("imprint lookup queue: a past deadline answers at once and the ticket is gone", "[imprint][find][queue]") {
     LookupQueue q;
-    const auto id = q.post({}, {4, 5});
+    const auto id = q.post({}, {RehashRow{4, {}}, RehashRow{5, {}}});
     REQUIRE(id.has_value());
     const auto answer = q.wait(*id, Clock::now() - std::chrono::seconds{1});
     CHECK(answer.end == TicketEnd::timed_out);
@@ -954,14 +954,15 @@ TEST_CASE("imprint lookup queue: the worker takes tickets in order and a tick re
     const auto first = *q.post({1}, {});
     const auto mark = q.posted();
     CHECK(mark == first);
-    const auto later = *q.post({2}, {8});
+    const auto later = *q.post({2}, {RehashRow{8, {}}});
     q.release_through(mark);
     CHECK(q.wait(first, kFar()).end == TicketEnd::released);
     const auto head = q.next();
     REQUIRE(head.has_value());
     CHECK(head->ticket == later);
     CHECK(head->sizes == std::vector<int64_t>{2});
-    CHECK(head->rows == std::vector<int64_t>{8});
+    CHECK(head->rows.size() == 1);
+    CHECK(head->rows[0].file_row == 8);
     CHECK(head->after_size == -1);
     q.report(later, 2, 11, {{8, "mismatch"}});
     CHECK(q.next()->after_row == 11);
@@ -995,7 +996,7 @@ struct SteppedOps {
             t += read_takes;
             return AnswerSnapshot{};
         };
-        o.post = [this](std::vector<int64_t>, std::vector<int64_t>) {
+        o.post = [this](std::vector<int64_t>, std::vector<RehashRow>) {
             calls.push_back("post");
             began.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(t - start));
             return ticket;
@@ -1022,11 +1023,16 @@ FindRequest one_digest_request() {
     r.digests.push_back(Sha256Digest{});
     return r;
 }
+FindRequest sized_request() {
+    auto r = one_digest_request();
+    r.sizes = {5};
+    return r;
+}
 } // namespace
 
 TEST_CASE("imprint lookup: with no sizes it is one read and the worker is not asked", "[imprint][find][lookup]") {
     SteppedOps stepped;
-    const auto out = run_lookup(one_digest_request(), {}, stepped.ops());
+    const auto out = run_lookup(one_digest_request(), stepped.ops());
     CHECK(stepped.calls == std::vector<std::string>{"read"});
     CHECK(out.snapshot.has_value());
     CHECK_FALSE(out.refused);
@@ -1035,7 +1041,7 @@ TEST_CASE("imprint lookup: with no sizes it is one read and the worker is not as
 TEST_CASE("imprint lookup: a worker that is quick leaves the read to start at once", "[imprint][find][lookup]") {
     SteppedOps stepped;
     stepped.worker_takes = std::chrono::seconds{2};
-    const auto out = run_lookup(one_digest_request(), {5}, stepped.ops());
+    const auto out = run_lookup(sized_request(), stepped.ops());
     CHECK(stepped.calls == std::vector<std::string>{"post", "wait", "read"});
     CHECK(stepped.began[2] == std::chrono::seconds{2});
     CHECK(out.worker.end == TicketEnd::finished);
@@ -1046,7 +1052,7 @@ TEST_CASE("imprint lookup: a worker that is slow is waited for one store call sh
     SteppedOps stepped;
     stepped.worker_takes = std::chrono::hours{1};
     stepped.read_takes = kStoreCallDeadline;
-    const auto out = run_lookup(one_digest_request(), {5}, stepped.ops());
+    const auto out = run_lookup(sized_request(), stepped.ops());
     CHECK(out.worker.end == TicketEnd::timed_out);
     // no call began after budget - one store call, and the last call ends within the budget
     CHECK(stepped.began.back() == kFindBudget - kStoreCallDeadline);
@@ -1058,7 +1064,7 @@ TEST_CASE("imprint lookup: a full queue is reported, not waited on, and the answ
           "[imprint][find][lookup]") {
     SteppedOps stepped;
     stepped.ticket = std::nullopt;
-    const auto out = run_lookup(one_digest_request(), {5}, stepped.ops());
+    const auto out = run_lookup(sized_request(), stepped.ops());
     CHECK(stepped.calls == std::vector<std::string>{"post", "read"});
     CHECK(out.refused);
     CHECK(out.snapshot.has_value());
@@ -1070,7 +1076,7 @@ TEST_CASE("imprint lookup: a store that cannot be read is carried to the caller"
     ops.read = [](const AnswerRead&) -> std::expected<AnswerSnapshot, std::string> {
         return std::unexpected(std::string{"store_unavailable"});
     };
-    const auto out = run_lookup(one_digest_request(), {}, ops);
+    const auto out = run_lookup(one_digest_request(), ops);
     REQUIRE_FALSE(out.snapshot.has_value());
     CHECK(out.snapshot.error() == "store_unavailable");
 }
@@ -1097,4 +1103,167 @@ TEST_CASE("imprint find: the sizes of a request are whole numbers, ascending and
     CHECK(parse_find_request(digest, {}, many + ",0")->sizes.size() == kMaxSizes);
     CHECK(std::string{to_string(FindFault::bad_sizes)} == "bad_sizes");
     CHECK(std::string{to_string(FindFault::too_many_sizes)} == "too_many_sizes");
+}
+
+// ---- rehash ----
+
+TEST_CASE("imprint find: rehash is true or false and nothing else", "[imprint][find][parse]") {
+    const auto digest = hex_of_byte(0x11);
+    CHECK_FALSE(parse_find_request(digest)->rehash);
+    CHECK(parse_find_request(digest, {}, {}, "true")->rehash);
+    CHECK_FALSE(parse_find_request(digest, {}, {}, "false")->rehash);
+    for (const char* bad : {"True", "1", "yes", " true", "true "})
+        CHECK(parse_find_request(digest, {}, {}, bad).error() == FindFault::bad_rehash);
+    CHECK(std::string{to_string(FindFault::bad_rehash)} == "bad_rehash");
+}
+
+TEST_CASE("imprint find: a rehash turn is classified to one closed reason", "[imprint][find][rehash]") {
+    using Kind = Verdict::Kind;
+    const auto sought = digest_of_byte(7);
+    const auto turn = [&](Kind kind, std::string reason = {}, Sha256Digest got = digest_of_byte(7), bool judged = true) {
+        DigestOutcome o;
+        o.judged = judged;
+        o.kind = kind;
+        o.reason = std::move(reason);
+        o.sha256 = got;
+        return rehash_token(o, sought);
+    };
+    CHECK(turn(Kind::hashed) == ""); // read to the digest it was found under
+    CHECK(turn(Kind::hashed, {}, digest_of_byte(8)) == "mismatch");
+    CHECK(turn(Kind::refresh) == "mismatch");
+    CHECK(turn(Kind::skipped, "placeholder") == "unreadable");
+    CHECK(turn(Kind::unreadable, "access_denied") == "unreadable");
+    CHECK(turn(Kind::interrupted) == "interrupted");
+    CHECK(turn(Kind::busy) == "busy");
+    CHECK(turn(Kind::pending, "changed") == "unstable");
+    CHECK(turn(Kind::pending, "timeout") == "timeout");
+    CHECK(turn(Kind::pending, "sharing_violation") == "busy");
+    CHECK(turn(Kind::pending, "volume_not_walked") == "volume_not_attached");
+    CHECK(turn(Kind::pending, "excluded") == "excluded");
+    CHECK(turn(Kind::pending, "volume_mismatch") == "mismatch");
+    CHECK(turn(Kind::pending, "identity_mismatch") == "mismatch");
+    CHECK(turn(Kind::pending, "something_new") == "unreadable");
+    CHECK(turn(Kind::hashed, {}, {}, false) == "scope_unavailable");
+    for (const char* reason : {"mismatch", "unstable", "unreadable", "busy", "timeout", "volume_not_attached",
+                               "scope_unavailable", "excluded", "budget", "interrupted", "not_running"})
+        CHECK(is_rehash_reason(reason));
+    CHECK_FALSE(is_rehash_reason("verified"));
+    CHECK_FALSE(is_rehash_reason(""));
+}
+
+TEST_CASE("imprint find: an unverified match carries its reason and no size, and the answer reads partial",
+          "[imprint][find][rehash]") {
+    const auto snap = found({{match_of(7, 11, 21, "/a"), match_of(7, 12, 22, "/b"), match_of(7, 13, 23, "/c")}});
+    const RehashStatus status{{11, ""}, {12, "mismatch"}};
+    const auto answer = answer_find(request_of({7}), snap, kNothingExcluded, &status);
+    REQUIRE(answer.rows.size() >= 3);
+    CHECK(answer.rows[0] == "match|" + hex_of_byte(7) + "|/a|111|5000|vol=1|gen=3|at=11.21|verified|more=0");
+    CHECK(answer.rows[1] == "unverified|" + hex_of_byte(7) + "|/b|-|-|vol=1|gen=3|at=12.22|mismatch|more=0");
+    // a file the rehash did not name is neither confirmed nor refused: it keeps the indexed state
+    CHECK(answer.rows[2] == "match|" + hex_of_byte(7) + "|/c|113|5000|vol=1|gen=3|at=13.23|indexed|more=0");
+    CHECK_FALSE(answer.complete);
+    CHECK(answer.rows.back().starts_with("find|ok|-|digests=1|matches=2|unverified=1|"));
+    CHECK(rows_starting(answer, "coverage|partial|") == 1);
+    CHECK(answer_state(answer.rows).known);
+}
+
+TEST_CASE("imprint find: a rehash confirms a file only while the answer still holds it under that digest",
+          "[imprint][find][rehash]") {
+    const auto request = [] {
+        auto r = request_of({7});
+        r.rehash = true;
+        return r;
+    }();
+    const std::vector<RehashRow> rows{{11, digest_of_byte(7)}, {12, digest_of_byte(7)}, {13, digest_of_byte(7)}};
+    LookupAnswer worker;
+    worker.end = TicketEnd::finished;
+    worker.results = {{11, ""}, {12, ""}, {13, "unstable"}};
+    const auto answered = found({{match_of(7, 11, 21, "/a")}}); // file 12 now holds another digest
+    const auto status = rehash_status_of(rows, false, worker, answered, request);
+    CHECK(status.at(11) == "");
+    CHECK(status.at(12) == "mismatch");
+    CHECK(status.at(13) == "unstable");
+    // no answer from the worker: the way the ticket ended names why
+    LookupAnswer none;
+    for (const auto& [end, reason] : std::vector<std::pair<TicketEnd, const char*>>{{TicketEnd::timed_out, "timeout"},
+                                                                                     {TicketEnd::released, "not_running"},
+                                                                                     {TicketEnd::closed, "interrupted"},
+                                                                                     {TicketEnd::finished, "budget"}}) {
+        none.end = end;
+        CHECK(rehash_status_of(rows, false, none, answered, request).at(11) == reason);
+    }
+    CHECK(rehash_status_of(rows, true, none, answered, request).at(11) == "busy"); // the queue was full
+}
+
+TEST_CASE("imprint lookup: a rehash reads the candidates, asks the worker for them, and answers from a second read",
+          "[imprint][find][lookup]") {
+    SteppedOps stepped;
+    stepped.worker_takes = std::chrono::seconds{1};
+    auto first = found({{match_of(7, 11, 21, "/a"), match_of(7, 11, 22, "/b")}});
+    std::vector<RehashRow> asked;
+    int reads = 0;
+    auto ops = stepped.ops();
+    ops.read = [&](const AnswerRead&) -> std::expected<AnswerSnapshot, std::string> {
+        stepped.calls.push_back("read");
+        stepped.began.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(stepped.t - stepped.start));
+        return reads++ == 0 ? first : found({{match_of(7, 11, 21, "/a")}}); // the second name is gone from the answer
+    };
+    ops.post = [&](std::vector<int64_t>, std::vector<RehashRow> rows) {
+        asked = rows;
+        stepped.calls.push_back("post");
+        return std::optional<std::uint64_t>{1};
+    };
+    ops.wait = [&](std::uint64_t, Clock::time_point) {
+        stepped.calls.push_back("wait");
+        LookupAnswer a;
+        a.end = TicketEnd::finished;
+        a.results = {{11, ""}};
+        return a;
+    };
+    auto request = request_of({7});
+    request.rehash = true;
+    const auto out = run_lookup(request, ops);
+    CHECK(stepped.calls == std::vector<std::string>{"read", "post", "wait", "read"});
+    REQUIRE(asked.size() == 1); // two names of one file are one file
+    CHECK(asked[0].file_row == 11);
+    REQUIRE(out.snapshot.has_value());
+    CHECK(out.rehash.at(11) == "");
+    CHECK(out.snapshot->matches[0].size() == 2); // the names the first read found are the ones answered
+}
+
+TEST_CASE("imprint lookup: a rehash with the switch off asks nothing of the worker", "[imprint][find][lookup]") {
+    SteppedOps stepped;
+    auto off = found({{match_of(7, 11, 21, "/a")}});
+    off.settings.enabled = false;
+    auto ops = stepped.ops();
+    ops.read = [&](const AnswerRead&) -> std::expected<AnswerSnapshot, std::string> {
+        stepped.calls.push_back("read");
+        return off;
+    };
+    auto request = request_of({7});
+    request.rehash = true;
+    const auto out = run_lookup(request, ops);
+    CHECK(stepped.calls == std::vector<std::string>{"read", "read"});
+    CHECK(out.rehash.empty());
+}
+
+TEST_CASE("imprint lookup: a first read that takes its whole wait leaves the worker none", "[imprint][find][lookup]") {
+    SteppedOps stepped;
+    stepped.read_takes = kStoreCallDeadline;
+    stepped.worker_takes = std::chrono::hours{1};
+    auto ops = stepped.ops();
+    ops.read = [&](const AnswerRead&) -> std::expected<AnswerSnapshot, std::string> {
+        stepped.began.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(stepped.t - stepped.start));
+        stepped.t += stepped.read_takes;
+        return found({{match_of(7, 11, 21, "/a")}});
+    };
+    auto request = request_of({7});
+    request.rehash = true;
+    const auto out = run_lookup(request, ops);
+    // the first read ended at the last moment the wait may end: the wait is over before it starts
+    CHECK(out.worker.end == TicketEnd::timed_out);
+    CHECK(out.rehash.at(11) == "timeout");
+    // and the second read begins when the wait ended, one store call short of the budget
+    CHECK(stepped.began.back() == kStoreCallDeadline);
+    CHECK(stepped.t - stepped.start <= kFindBudget);
 }
