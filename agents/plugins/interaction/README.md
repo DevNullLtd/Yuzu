@@ -59,7 +59,7 @@ flowchart LR
 - **`notify` / macOS** — runs in the console user's session, or in the session of the user session_user names when that user is signed in off the console (a form there is not seen until the user switches back to it); not_reachable when nobody is signed in on the console, when the named user is not signed in, when the session helper is not installed, or when this build carries no signing identity for it
 - **`notify` / Linux** — runs in the signed-in user's graphical session; not_reachable when nobody is signed in to one, on a kernel without SO_PEERPIDFD, or when the session helper units are not installed; unavailable when the dialog tool is not installed or the display cannot be reached
 - **`survey` / Windows** — runs in the signed-in user's session; not_reachable when nobody is signed in or the installer task is absent
-- **`survey` / macOS** — runs in the console user's session, whatever session_user names; not_reachable when nobody is signed in on the console, when session_user names a user who is not the console user, when the session helper is not installed, or when this build carries no signing identity for it
+- **`survey` / macOS** — runs in the console user's session, whatever session_user names; asked now, not_reachable when nobody is signed in on the console, when session_user names a user who is not the console user, when the session helper is not installed, or when this build carries no signing identity for it; with answer_window_minutes the call answers pending, and a named user who is not on the console, or whose helper cannot start, stays pending until the window ends
 - **`survey` / Linux** — runs in the signed-in user's graphical session; not_reachable when nobody is signed in to one, on a kernel without SO_PEERPIDFD, or when the session helper units are not installed; unavailable when the dialog tool is not installed or the display cannot be reached
 <!-- END GENERATED -->
 
@@ -183,7 +183,7 @@ Each action writes one or more `key|value` lines via `write_output()`. The dashb
 | `question_count` | int32 | - | Windows, macOS | `3` | The number of questions answered by this user. Only present for a submitted survey. Values: integer. |
 | `answer_0` | string | - | Windows, macOS | `-` | This user's answer to question 0 (0-indexed), in the form the survey call documents; the later questions follow as answer_1, answer_2 and so on, up to the survey's question_count. Values: free text, or yes/no for a yesno question. |
 | `gap` | string | - | Windows, macOS | `-` | A stretch of the user's collection that was not kept, as <from>/<to> <reason> (epoch seconds), so a missing answer is never silent; its presence makes the answer partial. Values: <from>/<to> <reason>. |
-| `trail` | string | - | Windows, macOS | `-` | When the form was shown, shown again or closed for this user and why, newest events last, each with a UTC time; the count is capped, and an elided count says how many older events were dropped. Values: <event> [<reason>] <time>, or elided <count>. |
+| `trail` | string | - | Windows, macOS | `-` | When the form was requested of the helper, requested again or closed for this user and why, newest events last, each with a UTC time; the count is capped, and an elided count says how many older events were dropped. Values: <event> [<reason>] <time>, or elided <count>. |
 <!-- END GENERATED -->
 
 ### Result status

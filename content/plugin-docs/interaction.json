@@ -117,7 +117,7 @@
           "support": "supported"
         },
         "macos": {
-          "fallback": "runs in the console user's session, whatever session_user names; not_reachable when nobody is signed in on the console, when session_user names a user who is not the console user, when the session helper is not installed, or when this build carries no signing identity for it",
+          "fallback": "runs in the console user's session, whatever session_user names; asked now, not_reachable when nobody is signed in on the console, when session_user names a user who is not the console user, when the session helper is not installed, or when this build carries no signing identity for it; with answer_window_minutes the call answers pending, and a named user who is not on the console, or whose helper cannot start, stays pending until the window ends",
           "mechanism": "user_session_bridge+native_form",
           "rung": "1",
           "support": "supported"
@@ -278,7 +278,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Shows a multi-question survey form on the endpoint desktop. On Windows it is one native form shown in each signed-in user's session through the agent's user-session bridge (text inputs, check boxes and drop-down lists; it needs the installer-registered task and helper; at most 20 questions, 32 choices per question, and an answer is cut at 500 characters). On macOS it is one native AppKit panel shown in the console user's session through the same bridge (text fields, check boxes and pop-up lists, with the same limits; it needs the session helper and its LaunchAgent that the package installs); a survey reaches only a user on the console, whatever session_user names. On Linux it is one zenity dialog per question, in turn, in each signed-in user's active graphical session (x11 or wayland, root's excepted) through the same bridge, with the same limits; it needs the session helper and its systemd user units that the packages install, a kernel of 6.5 or later and zenity. Supports three question types: text (free-form input), yesno (boolean checkbox/question), and choice (pick from a list). Returns numbered answer fields and a question_count. If the user cancels at any point, cancelled=true is returned; on Linux closing a yes/no question answers no, because zenity cannot tell a close from No. Respects Do Not Disturb mode — if DND is active, the survey is suppressed. On Windows and macOS, answer_window_minutes makes the call return status|pending at once with a stream_id: the form stays on screen for each user signed in at that moment (and a named user at next sign-in; on macOS a user who signs in is reached within five minutes), is shown again after a sign-out, a crash or a restart until the window ends, and the answers are read with device.interaction.survey_result and withdrawn with device.interaction.survey_cancel. Reading the answers needs Forensics:Read. Linux does not take answer_window_minutes: a call that carries it is answered status|error and nothing is shown.",
+      "description": "Shows a multi-question survey form on the endpoint desktop. On Windows it is one native form shown in each signed-in user's session through the agent's user-session bridge (text inputs, check boxes and drop-down lists; it needs the installer-registered task and helper; at most 20 questions, 32 choices per question, and an answer is cut at 500 characters). On macOS it is one native AppKit panel shown in the console user's session through the same bridge (text fields, check boxes and pop-up lists, with the same limits; it needs the session helper and its LaunchAgent that the package installs); a survey is shown only to the console user, whatever session_user names: asked now, a named user who is not on the console answers not_reachable, and with answer_window_minutes the call answers pending and that user stays pending until the window ends. On Linux it is one zenity dialog per question, in turn, in each signed-in user's active graphical session (x11 or wayland, root's excepted) through the same bridge, with the same limits; it needs the session helper and its systemd user units that the packages install, a kernel of 6.5 or later and zenity. Supports three question types: text (free-form input), yesno (boolean checkbox/question), and choice (pick from a list). Returns numbered answer fields and a question_count. If the user cancels at any point, cancelled=true is returned; on Linux closing a yes/no question answers no, because zenity cannot tell a close from No. Respects Do Not Disturb mode — if DND is active, the survey is suppressed. On Windows and macOS, answer_window_minutes makes the call return status|pending at once with a stream_id: the form stays on screen for each user signed in at that moment (and a named user at next sign-in; on macOS a user who signs in is reached within five minutes), is shown again after a sign-out, a crash or a restart until the window ends, and the answers are read with device.interaction.survey_result and withdrawn with device.interaction.survey_cancel. Reading the answers needs Forensics:Read. Linux does not take answer_window_minutes: a call that carries it is answered status|error and nothing is shown.",
       "display_name": "User Survey",
       "execute_roles": [
         "endpoint-admin"
@@ -319,7 +319,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Reads what a device holds for an answer-later survey (device.interaction.survey sent with answer_window_minutes): the state of the survey (pending, complete, expired or cancelled), and for each user the survey was shown to, whether that user answered, declined or was suppressed (Do Not Disturb), the answers, and a short trail of when the form was shown, shown again or closed. Select the survey by stream_id (the handle the survey call returned, one per device) or by survey_command_id (the command id of the survey dispatch, which reaches every device it was sent to, so one read covers a fleet); give exactly one. A device that holds no such survey answers state|not_found and succeeds, so a fleet read is not a wall of failures. Answers name the account that gave them and are personal data: the stored result is readable only with Forensics:Read. Windows and macOS only; Linux answers status|error|answer-later surveys are not available on this OS.",
+      "description": "Reads what a device holds for an answer-later survey (device.interaction.survey sent with answer_window_minutes): the state of the survey (pending, complete, expired or cancelled), and for each user the survey was sent to, whether that user answered, declined or was suppressed (Do Not Disturb), the answers, and a short trail of when the form was requested, requested again or closed. Select the survey by stream_id (the handle the survey call returned, one per device) or by survey_command_id (the command id of the survey dispatch, which reaches every device it was sent to, so one read covers a fleet); give exactly one. A device that holds no such survey answers state|not_found and succeeds, so a fleet read is not a wall of failures. Answers name the account that gave them and are personal data: the stored result is readable only with Forensics:Read. Windows and macOS only; Linux answers status|error|answer-later surveys are not available on this OS.",
       "display_name": "User Survey Result",
       "execute_roles": [
         "endpoint-admin",
@@ -1057,7 +1057,7 @@
           "values": null
         },
         {
-          "description": "When the form was shown, shown again or closed for this user and why, newest events last, each with a UTC time; the count is capped, and an elided count says how many older events were dropped. Values: <event> [<reason>] <time>, or elided <count>.",
+          "description": "When the form was requested of the helper, requested again or closed for this user and why, newest events last, each with a UTC time; the count is capped, and an elided count says how many older events were dropped. Values: <event> [<reason>] <time>, or elided <count>.",
           "example": "-",
           "name": "trail",
           "platforms": [
@@ -1119,6 +1119,12 @@
       "provenance": "`interaction:notify_icon_failed`",
       "status": "`UNAVAILABLE`",
       "when": "The shell did not accept the tray balloon (Windows `notify`): nothing was shown."
+    },
+    {
+      "completeness": "`PARTIAL`",
+      "provenance": "`interaction:notify_no_time`",
+      "status": "`UNAVAILABLE`",
+      "when": "macOS `notify`: the call had less than 2 s to show the notification after its 5 s return margin, so nothing was shown: `status|error|no time left to show the notification`."
     },
     {
       "completeness": "`PARTIAL`",
