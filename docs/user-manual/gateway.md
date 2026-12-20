@@ -4401,7 +4401,7 @@ verdict appends: a full replay walks the registry in chunks of 500 and is not
 capped (it is bounded by the number of agents the node holds), and while a chunk
 of the walk drains, every verdict id for an agent not already queued may count
 as `queue_full` once the queue is at its cap. The circuit breaker policy is unchanged, but replay
-failures now count toward the shared breaker (see below).
+failures count toward the breaker of the upstream endpoint that answered (one breaker per endpoint; see below).
 
 **What it does not promise.**
 
