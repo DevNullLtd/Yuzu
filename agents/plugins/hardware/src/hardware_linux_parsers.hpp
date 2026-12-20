@@ -44,13 +44,6 @@
 
 namespace yuzu::hardware::linuxutil {
 
-// Parses `dmidecode -t memory` text into 8-field
-// "dimm|slot|size_mb|type|speed_mhz|manufacturer|part_number|serial" rows (the last three are
-// always "-" until a leg reads them). Returns {} both when dmi is unusable (empty, or no
-// "Size:" field -- the same gate do_memory() used inline pre-Wave-3 to decide whether to fall
-// back to /proc/meminfo) and when it parses to zero installed-module rows;
-// callers distinguish those the same way the original code did (an empty
-// result triggers the /proc/meminfo fallback).
 // The text after the first ':' of a "Label: value" line, leading blanks dropped; empty when
 // nothing follows the colon (a bare "Locator:" line must read as no value, never throw: #7958).
 inline std::string value_after_colon(const std::string& line) {
@@ -61,6 +54,13 @@ inline std::string value_after_colon(const std::string& line) {
     return start == std::string::npos ? std::string{} : line.substr(start);
 }
 
+// Parses `dmidecode -t memory` text into 8-field
+// "dimm|slot|size_mb|type|speed_mhz|manufacturer|part_number|serial" rows (the last three are
+// always "-" until a leg reads them). Returns {} both when dmi is unusable (empty, or no
+// "Size:" field -- the same gate do_memory() used inline pre-Wave-3 to decide whether to fall
+// back to /proc/meminfo) and when it parses to zero installed-module rows;
+// callers distinguish those the same way the original code did (an empty
+// result triggers the /proc/meminfo fallback).
 inline std::vector<std::string> parse_dmidecode_memory(const std::string& dmi) {
     std::vector<std::string> rows;
     if (dmi.empty() || dmi.find("Size:") == std::string::npos)

@@ -464,7 +464,7 @@ TEST_CASE("linux estate: a malformed swap line is counted, the valid rows are ke
 
 TEST_CASE("linux estate: a /proc/swaps that is not recognised is unavailable, never an empty ok",
           "[hardware_linux_estate]") {
-    for (const std::string text : {std::string{}, std::string{"\n"}, std::string{"/dev/sda2 partition 1 0 -2\n"},
+    for (const std::string& text : {std::string{}, std::string{"\n"}, std::string{"/dev/sda2 partition 1 0 -2\n"},
                                    std::string{"hello world\n"}}) {
         const auto r = lx::swap_report_linux(ok(text));
         INFO("text: " << text);
