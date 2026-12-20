@@ -509,6 +509,19 @@ metrics_scrape_renders_test_() ->
             || Part <- [<<"queue_full = the replay queue is at its cap, or the upstream ">>,
                         <<"process already holds more than 100 unhandled messages">>]]
        end}
+      ,
+      %% COD-R04: `stale' is counted for three causes, not one, and a dropped signal is not
+      %% promised a replacement (a duplicate current hold and a state that wants no signal get none).
+      {"signal_not_sent HELP names every cause of stale and promises no later send",
+       fun() ->
+           Out = prometheus_text_format:format(),
+           [Line] = [L || L <- binary:split(Out, <<"\n">>, [global]),
+                          binary:match(L, <<"# HELP yuzu_gw_guardian_signal_not_sent_total ">>) =/= nomatch],
+           [?assertNotEqual(nomatch, binary:match(Line, Part))
+            || Part <- [<<"no longer names that hold or ask">>, <<"already been written">>,
+                        <<"wants no signal">>]],
+           ?assertEqual(nomatch, binary:match(Line, <<"later tick sends">>))
+       end}
      ]}.
 
 %% #5177 review: yuzu_gw_mgmt_auth_rejected_total's series used to appear only

@@ -441,7 +441,8 @@ handle_event([yuzu, gw, guardian, owed],
 %% The signals. `signal_sent' counts a command written to an agent's
 %% stream, by signal (hold, replay), and counts it again in signal_resent when the
 %% gateway had sent that signal before; `signal_not_sent' a signal that was not written
-%% (no live session for the agent, or the session was not streaming), by reason;
+%% (no live session for the agent, the session was not streaming, or `stale': the session no
+%% longer wanted exactly that signal), by reason;
 %% `signal_reply_dropped' an agent's answer to a signal that changed nothing (an answer to a
 %% signal the row has replaced, a success with another word, a failure that does not say
 %% the agent keeps no copy); such an answer is never forwarded. The label values are
@@ -1212,9 +1213,10 @@ metric_specs() ->
                    "process is restarting), which the gateway sends again, no_session (this "
                    "node holds no live session for the agent), which it does not: the row is kept "
                    "and deleted only after 120 seconds without a session, and stale (the signal "
-                   "reached a streaming session after its row had moved on: the row no longer "
-                   "names that hold or ask), which is dropped: a later tick sends the row's "
-                   "current signal, if the row still exists"}]},
+                   "reached a streaming session and its row no longer wanted exactly that signal: "
+                   "the row had moved on and no longer names that hold or ask, that hold had "
+                   "already been written by this session, or the row is in a state that wants no "
+                   "signal), which is dropped and not sent again by this count"}]},
         {counter, [
             {name, yuzu_gw_guardian_signal_replies_dropped_total},
             {labels, []},
