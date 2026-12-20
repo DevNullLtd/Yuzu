@@ -1226,8 +1226,11 @@ reregister_session(RegisterReq, SessionId, Opts) when is_binary(SessionId), Sess
 %% (plugin="__guard__") upstream to the C++ control plane via the
 %% GatewayUpstream.ForwardGuardianMessage RPC.
 %%
-%% Invoked from the agent gen_statem's stream_data handler and MUST NOT block
-%% it: the frame is admitted to the hold table (yuzu_gw_guardian_store, owned by
+%% Invoked from the agent gen_statem's stream_data handler. It makes no call to the upstream
+%% process (a cast wakes it) and in normal operation the admit never waits. The one wait is for a
+%% repair of the hold's counters (see yuzu_gw_guardian_store, "The counters"), which follows a
+%% kill or an exception in the middle of an admit or delete: new admits and deletes wait at its
+%% gate for the recount (164 to 252 ms at 250,000 rows). A clean tick takes no gate. The frame is admitted to the hold table (yuzu_gw_guardian_store, owned by
 %% the supervisor, in the CALLING process) and the upstream is woken with a cast
 %% that carries the sequence number, never the frame. An admitted frame is counted
 %% accepted and stays held until it is delivered or given up (see "Guardian

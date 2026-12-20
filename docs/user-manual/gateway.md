@@ -2915,11 +2915,12 @@ read "What can still be lost" below before you rely on it.
   The limits are kept as counters beside the held events, and admitting and deleting events take no
   lock: they run side by side, and when many admissions arrive together a refusal can come marginally
   early (an admission that is itself about to be refused briefly counts). A session that is killed in
-  the middle of admitting or deleting an event is found by the gateway's own once-a-second check and
-  at its start: the check sets every counter from the held events, so the counters never stay above
+  the middle of admitting or deleting an event, or that raises an error there, is found by the
+  gateway's own once-a-second check and at its start: the check sets every counter from the held events, so the counters never stay above
   the events actually held and an agent with nothing held is not refused as `agent_full` for long.
-  The repair makes new admissions and deletes wait while it runs (146 ms at 250,000 held events,
-  measured, and only after such a kill; at most 100 ms more if a live admission has not ended, in
+  Admitting and deleting never wait in normal operation, and a check that finds nothing to repair
+  takes no gate. After such a kill or error the repair makes new admissions and deletes wait while
+  it runs (164 to 252 ms at 250,000 held events, measured; at most 100 ms more if a live admission has not ended, in
   which case the check tries again a second later).
 - **Per-address share.** One source address may hold at most `guardian_hold_peer_divisor` (default
   4) parts of the hold: 1/4 of the byte budget and of the entry cap, and never less than two replay

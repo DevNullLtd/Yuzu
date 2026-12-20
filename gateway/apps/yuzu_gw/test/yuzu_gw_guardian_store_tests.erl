@@ -1930,6 +1930,44 @@ killed_at(Point) ->
     ?assertMatch({ok, _}, yuzu_gw_guardian_store:admit(<<"a">>, frame(4), Origin, 0)),
     assert_counters_match_rows().
 
+%% An exception (not a kill) at a step runs the operation's `after', which removes its own
+%% reservation: the counters it left half changed must still be found and repaired.
+an_exception_at_every_step_is_repaired_test_() ->
+    [{lists:flatten(io_lib:format("an exception at ~p", [P])),
+      fun() -> with_store([], fun() -> raised_at(P) end) end} || P <- fault_points()].
+
+raised_at(Point) ->
+    Origin = #{peer => <<"10.0.0.1">>},
+    {ok, S1} = yuzu_gw_guardian_store:admit(<<"a">>, frame(1), Origin, 0),
+    {ok, _S2} = yuzu_gw_guardian_store:admit(<<"b">>, frame(2), Origin, 0),
+    Op = case Point of
+             delete_reserved -> fun() -> yuzu_gw_guardian_store:delete(S1) end;
+             delete_taken -> fun() -> yuzu_gw_guardian_store:delete(S1) end;
+             delete_bytes -> fun() -> yuzu_gw_guardian_store:delete(S1) end;
+             delete_count -> fun() -> yuzu_gw_guardian_store:delete(S1) end;
+             delete_peer -> fun() -> yuzu_gw_guardian_store:delete(S1) end;
+             delete_agent -> fun() -> yuzu_gw_guardian_store:delete(S1) end;
+             _ -> fun() -> yuzu_gw_guardian_store:admit(<<"a">>, frame(3), Origin, 0) end
+         end,
+    ?assertEqual({raised, {injected, Point}}, raise_at(Point, Op)),
+    %% the span's own reservation is gone, and a marker is left for the repair
+    ?assertEqual([], [P || P <- reservations(), is_pid(P)]),
+    ?assertMatch([{failed, _}], [P || P <- reservations(), not is_pid(P)]),
+    ?assertEqual(repaired, yuzu_gw_guardian_store:settle()),
+    assert_counters_match_rows(),
+    ?assertEqual(clean, yuzu_gw_guardian_store:settle()),
+    ?assertEqual([], ets:tab2list(?RESV)),
+    [ok = yuzu_gw_guardian_store:delete(maps:get(seq, E)) || E <- yuzu_gw_guardian_store:scan()],
+    ?assertEqual(#{count => 0, bytes => 0}, yuzu_gw_guardian_store:counts()),
+    assert_counters_match_rows().
+
+%% Run Op in a process that raises an error at Point; what it raised.
+raise_at(Point, Op) ->
+    {_Pid, Ref} = spawn_monitor(fun() -> put({yuzu_gw_guardian_store, raise_at}, Point), _ = Op() end),
+    receive {'DOWN', Ref, process, _, {Reason, _Stack}} -> {raised, Reason};
+            {'DOWN', Ref, process, _, Reason} -> Reason
+    after 5000 -> timeout end.
+
 %% A refusal gives back what it reserved; a kill in the middle of that leaves the same wrong
 %% counters as a kill in the middle of an admit that is kept.
 a_kill_in_the_middle_of_a_refusal_is_repaired_test() ->

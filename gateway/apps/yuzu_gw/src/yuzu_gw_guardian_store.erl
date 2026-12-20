@@ -141,11 +141,15 @@
 %%% The counters (K4). The node's count and bytes, and every `{agent, _}' and `{peer, _}' row, are
 %%% changed in several steps by the process that admits or deletes. Each admit and delete writes a
 %%% reservation row `{{resv, Pid}}' before its first step and removes it after its last: the row
-%%% says "this process may have a counter half changed" and costs two ETS operations, no lock and
-%%% no waiting. The reservation rows and the gate row live in a second public named table,
+%%% says "this process may have a counter half changed" and costs two ETS operations and no lock.
+%%% In normal operation an admit or a delete never waits. It waits only while a repair has the gate
+%%% up (below), which follows a kill in the middle of an operation or an exception in one: the
+%%% repair is a recount of every row, measured at 164 to 252 ms at 250,000 rows, and an admit or
+%%% a delete that arrives meanwhile waits for it. A clean `settle/0' takes no gate. The reservation rows and the gate row live in a second public named table,
 %%% `yuzu_gw_guardian_resv' (a `set', created beside the hold table by the same owner): in the
 %%% hold table's own tree their churn (one insert and one delete per operation, every process
-%%% on the same key range) cost a third of the throughput at 5,000 concurrent admitters. A reservation whose process is dead is a kill inside that span. `settle/0' (the
+%%% on the same key range) cost a third of the throughput at 5,000 concurrent admitters. A reservation whose process is dead is a kill inside that span; an exception inside it leaves
+%%% a reservation under a marker key that is never alive, which a repair treats the same way. `settle/0' (the
 %%% upstream process calls it at start and on its tick) finds such a row, puts a gate row
 %%% `{gate, Pid}' up (an admit or a delete that finds the gate takes its reservation back and
 %%% waits until it is gone), waits for the live reservations to end, sets the node, agent and peer
@@ -1382,7 +1386,9 @@ peer_unreserve(Key, Bytes) ->
 %% other (the upstream process's deletes stopped at 6,000 admits a second), so none is taken:
 %% each admit and delete writes a reservation row `{{resv, Pid}}' first and removes it last (in an
 %% `after', so only a death, which runs nothing, leaves it), and looks that no repair has put up
-%% the gate. A repair is `settle/0'.
+%% the gate. An exception between two steps runs the `after', so it first leaves a reservation
+%% under a marker key that is never alive (`{{resv, {failed, Ref}}}'), and raises again: the next
+%% repair recounts for it as for a kill. A repair is `settle/0'.
 %% @doc Make the counters exact if a process died in the middle of changing them. `clean': no
 %% reservation names a dead process, nothing was touched. `repaired': one did; the counters were
 %% set from the rows and the dead reservations removed. `deferred': one did, but a live
@@ -1400,7 +1406,7 @@ settle() ->
 
 %% The pids of the reservations whose process is dead.
 dead_reservations() ->
-    [P || [P] <- ets:match(?RESV, {{resv, '$1'}}), not is_process_alive(P)].
+    [P || [P] <- ets:match(?RESV, {{resv, '$1'}}), not reservation_alive(P)].
 
 repair(_Seen) ->
     case meta_atomics() of
@@ -1428,7 +1434,7 @@ repair_gated(A) ->
     end.
 
 drain(Deadline) ->
-    {Live, Dead} = lists:partition(fun is_process_alive/1,
+    {Live, Dead} = lists:partition(fun reservation_alive/1,
                                    [P || [P] <- ets:match(?RESV, {{resv, '$1'}})]),
     case Live of
         [] ->
@@ -1477,6 +1483,12 @@ section(Point, Fun) ->
             try
                 fault(Point),
                 Fun()
+            catch
+                Class:Reason:Stack ->
+                    %% An exception between two counter steps: the reservation is removed
+                    %% below, so mark the span for repair first, then raise it again.
+                    mark_for_repair(),
+                    erlang:raise(Class, Reason, Stack)
             after
                 release(Key)
             end;
@@ -1485,6 +1497,18 @@ section(Point, Fun) ->
             wait_for_gate(0),
             section(Point, Fun)
     end.
+
+%% A reservation under a key no process can be alive for: the next settle/0 counts it as a dead
+%% one and recounts, as it does after a kill. Inserted before the operation's own reservation is
+%% removed, so no instant exists at which the counters are wrong and nothing says so.
+mark_for_repair() ->
+    try ets:insert(?RESV, {{resv, {failed, make_ref()}}})
+    catch error:badarg -> true
+    end.
+
+%% A reservation key that is not a pid (see mark_for_repair/0) never names a live process.
+reservation_alive(P) when is_pid(P) -> is_process_alive(P);
+reservation_alive(_Marker)          -> false.
 
 release(Key) ->
     try ets:delete(?RESV, Key)
@@ -1556,11 +1580,15 @@ reset_counters(Kind, Shares) ->
 
 -ifdef(TEST).
 %% A test seam: the process whose dictionary names Point in `die_at' dies there, untrappably, as
-%% a kill would (no `after' runs); one that names it in `{pause_at, Tester}' tells Tester and
+%% a kill would (no `after' runs); one that names it in `raise_at' raises an error there; one that names it in `{pause_at, Tester}' tells Tester and
 %% waits there for `resume'. Production builds compile it to nothing.
 fault(Point) ->
     case erlang:get({?MODULE, die_at}) of
         Point -> exit(self(), kill), receive never -> ok end;
+        _     -> ok
+    end,
+    case erlang:get({?MODULE, raise_at}) of
+        Point -> erlang:error({injected, Point});
         _     -> ok
     end,
     case erlang:get({?MODULE, pause_at}) of
