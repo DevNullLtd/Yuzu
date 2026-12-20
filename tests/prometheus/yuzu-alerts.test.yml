@@ -15271,7 +15271,7 @@ tests:
               reason: second_person_required
             exp_annotations:
               summary: "Four-eyes stopped a schedule automation on s1"
-              description: "On s1 four-eyes refused a schedule run with second_person_required in the last 15 minutes, before anything was sent. While four-eyes is enforcing, schedules, policy remediation and /auto Deploy runs that change a device do not run. schedule: disable the schedule the audit row names. deployment: close its deploy page, or delete it. schedule_delivery and policy_remediation: nothing to disable, it clears 15 minutes after the last refusal. With four_eyes_state_unknown the state could not be read: see YuzuFourEyesStateUnknown."
+              description: "On s1 four-eyes refused a schedule run with second_person_required in the last 15 minutes, before anything was sent. While four-eyes is enforcing, schedules, policy remediation and /auto Deploy runs that change a device do not run. schedule with second_person_required: disable the schedule its audit row names. deployment: close its deploy page, or delete it. schedule_delivery and policy_remediation: nothing to disable, it clears 15 minutes after the last refusal. With four_eyes_state_unknown the state could not be read: see YuzuFourEyesStateUnknown."
               runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing"
 
   # FOUR-EYES CASE G2 -- a held deployment with an unreadable state fires under its own labels,
@@ -15292,7 +15292,7 @@ tests:
               reason: four_eyes_state_unknown
             exp_annotations:
               summary: "Four-eyes stopped a deployment automation on s2"
-              description: "On s2 four-eyes refused a deployment run with four_eyes_state_unknown in the last 15 minutes, before anything was sent. While four-eyes is enforcing, schedules, policy remediation and /auto Deploy runs that change a device do not run. schedule: disable the schedule the audit row names. deployment: close its deploy page, or delete it. schedule_delivery and policy_remediation: nothing to disable, it clears 15 minutes after the last refusal. With four_eyes_state_unknown the state could not be read: see YuzuFourEyesStateUnknown."
+              description: "On s2 four-eyes refused a deployment run with four_eyes_state_unknown in the last 15 minutes, before anything was sent. While four-eyes is enforcing, schedules, policy remediation and /auto Deploy runs that change a device do not run. schedule with second_person_required: disable the schedule its audit row names. deployment: close its deploy page, or delete it. schedule_delivery and policy_remediation: nothing to disable, it clears 15 minutes after the last refusal. With four_eyes_state_unknown the state could not be read: see YuzuFourEyesStateUnknown."
               runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing"
       - eval_time: 25m
         alertname: YuzuFourEyesAutomationRefused

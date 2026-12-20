@@ -8221,9 +8221,10 @@ before anything is created or sent, as the v1 twin and MCP `execute_workflow` re
 (`retry_after_ms` `5000`), an A4 error with `error.reason`, `error.message`, `error.remediation`
 and `error.correlation_id`, and an error toast. No execution row exists yet, so this answer carries
 **no** `execution_id`. The route writes one `workflow.execute` `denied` row,
-`reason=<token> step=<instruction id> action=<plugin>.<action> sent=none`. This check runs in the
-same pass as the unknown-instruction `400`, so only when the instruction store is wired and open
-and the capability registry is set; a step whose instruction no longer exists is not judged here.
+`reason=<token> step=<instruction id> action=<plugin>.<action> sent=none`. This check is part of the
+targeting pre-check, which runs after the per-step approval check and only when the instruction
+store is wired and open and the capability registry is set; a step whose instruction no longer
+exists is skipped here, not refused.
 The send-time refusal below still applies to a run that passed it.
 
 A step refused at send time by the targeting gate is recorded failed at once, with no retry and no

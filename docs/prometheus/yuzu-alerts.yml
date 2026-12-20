@@ -10489,8 +10489,8 @@ groups:
             On {{ $labels.instance }} four-eyes refused a {{ $labels.automation }} run with
             {{ $labels.reason }} in the last 15 minutes, before anything was sent. While four-eyes is
             enforcing, schedules, policy remediation and /auto Deploy runs that change a device do not
-            run. schedule: disable the schedule the audit row names. deployment: close its deploy
-            page, or delete it. schedule_delivery and policy_remediation: nothing to disable, it
+            run. schedule with second_person_required: disable the schedule its audit row names.
+            deployment: close its deploy page, or delete it. schedule_delivery and policy_remediation: nothing to disable, it
             clears 15 minutes after the last refusal. With four_eyes_state_unknown the state could not
             be read: see YuzuFourEyesStateUnknown.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing"
