@@ -106,7 +106,7 @@ class Stub:
                 body = self.rfile.read(n)
                 with stub.lock:
                     stub.seen.append({"path": self.path, "headers": dict(self.headers.items()),
-                                      "body": body, "ts": time.time()})
+                                      "body": body, "ts": time.monotonic()})
                     stub.active += 1
                     stub.max_active = max(stub.max_active, stub.active)
                 released = []
@@ -562,7 +562,9 @@ def main() -> int:
         p = run_adapter(node, stub.url, lines([dict(PING, id=1), cancel]),
                         {"YUZU_MCP_MAX_INFLIGHT": "1", "YUZU_MCP_TIMEOUT_MS": "3000"}, timeout=30)
         seen = list(stub.seen)
-        check(len(seen) == 2 and b"notifications/cancelled" in seen[1]["body"]
+        # The two HTTP handlers can record these concurrent exchanges in either order.
+        bodies = [json.loads(s["body"]) for s in seen]
+        check(len(seen) == 2 and dict(PING, id=1) in bodies and cancel in bodies
               and seen[1]["ts"] - seen[0]["ts"] < 1.5,
               "cancel: the stub saw %r" % [(round(s["ts"] - seen[0]["ts"], 2), s["body"][:60]) for s in seen])
         o = out_objs(p)
