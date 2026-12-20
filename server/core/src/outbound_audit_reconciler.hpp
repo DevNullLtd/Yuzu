@@ -114,7 +114,8 @@ public:
     /// Describes and pre-seeds the counter. Call before the first pass.
     void seed_metrics();
 
-    /// One pass. Catches nothing: a caller that must not die on an exception wraps it.
+    /// One pass. Catches only an exception from the audit sink (the row then counts as not stored).
+    /// Anything else a pass calls that throws propagates: a caller that must not die wraps it.
     ReconcileCounts pass();
 
     /// Runs a pass every kReconcileInterval until the stop flag is set (checked every 100 ms).

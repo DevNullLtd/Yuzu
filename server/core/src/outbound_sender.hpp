@@ -18,11 +18,12 @@
 ///
 /// THE RESULT TABLE (outbound_sender.cpp, `map_result`; docs/outbound-sender.md has it row by
 /// row): delivered and a success whose reference could not be read end `delivered`; a definite
-/// refusal ends `dead`; a refused credential, a throttle, a send that did not reach the vendor and
-/// a vendor answer of no effect wait in retry_wait (backoff, a vendor's Retry-After as a floor);
-/// every ambiguous answer waits in needs_resolution for an operator and is never repeated. There
-/// is no re-send of a class A request in this release: an ambiguous answer is handled as for every
-/// other class.
+/// refusal ends `dead`; a refused credential, a throttle, a send that did not reach the vendor, a
+/// vendor answer of no effect and a failed read of the answer wait in retry_wait (backoff, a
+/// vendor's Retry-After as a floor; a throttle that ends the request, see `throttle_ends_request`,
+/// goes to `dead`); only an answer classed ambiguous, or a value outside the table, waits in
+/// needs_resolution for an operator and is never repeated. There is no re-send of a class A
+/// request in this release: an ambiguous answer is handled as for every other class.
 ///
 /// Vendor response text never reaches an audit row, a log line, a metric label or an error string:
 /// only fixed reason names and the numeric status class. A request's variables, its caller key,
