@@ -921,7 +921,7 @@ GuardianBaselinePersister::persist_staged(GuardianSparkRuntime& rt, Trigger trig
             // clock read, scheduler delay) would slip under an exact-equality test (#5604); the
             // threshold's measurement slack covers it (guardian_baseline_persister.hpp).
             if (write_ended - write_began >= kBaselineStopTroubleThreshold) {
-                slow_failure = true; // timed per failing write, whatever succeeded before it
+                slow_failure = true; // timed per failing tuple (write or read), whatever succeeded before it
                 slow_failure_at = write_ended.time_since_epoch().count();
             }
             continue;
@@ -1566,10 +1566,10 @@ void GuardianEngine::stop() {
     // enforced bound: at most seven stop budgets (7 s), which is six enumerated waits plus one
     // budget of allowance for sleep overshoot and a queued caller. The six are journal flush 1,
     // the loss ledger, journal flush 2, the Stop pass (its wall is checked only from the
-    // second tuple on, so it can make two 1 s writes: a slow success then a failing one) and
-    // an in-flight worker write. The enumeration (3 + 2 + 1) assumes WAL, the mode open()
-    // always requests: in the rollback-journal fallback a journal flush (insert_if_absent) can
-    // cost two budgets (kv_store.hpp). guardian_baseline_persister.hpp
+    // second tuple on, so it can make two 1 s operations: a slow success or refused read, then
+    // a failing write) and an in-flight worker write. The enumeration (3 + 2 + 1) assumes WAL,
+    // the mode open() always requests: in the rollback-journal fallback a journal flush
+    // (insert_if_absent) can cost two budgets (kv_store.hpp). guardian_baseline_persister.hpp
     // asserts that seven stop budgets fit in half the grace; that assertion, not the
     // enumeration, is the enforced margin. A Worker baseline pass in flight when stop() begins
     // can itself make two failed 1 s writes (its 2 s wall is checked from the second tuple on),

@@ -180,7 +180,7 @@ class GuardianSparkRuntime;
 /// least one tuple (unless its stop predicate or a waiter beats the first), then stops as soon
 /// as any limit is reached; the rest stays staged.
 struct GuardianBaselinePassBudget {
-    std::size_t max_tuples;             ///< writes attempted (Written, Refused or Failed)
+    std::size_t max_tuples;             ///< writes attempted (any outcome)
     std::size_t max_failures;           ///< failed WRITES (or a throw) before the pass gives up
     std::chrono::milliseconds max_wall; ///< wall clock, checked BETWEEN tuples
     /// Refused re-check READS (#9077: the guard could not read the existing record, so it wrote
@@ -254,7 +254,7 @@ inline constexpr std::chrono::milliseconds kBaselineShutdownGrace{20'000};
 inline constexpr std::chrono::milliseconds kBaselineStopLatestStart =
     kBaselineShutdownGrace - (kBaselineStopBudget.max_wall + kKvStoreStopBusyTimeout);
 
-/// How long a stop() stage (or a failed persist-pass write) must take to count as store
+/// How long a stop() stage (or a failed persist-pass write or refused re-check read) must take to count as store
 /// trouble (GuardianEngine::stop()'s two journal flushes and loss-ledger write feed it through
 /// stop_stage_end(); the worker join does not, it is a thread join and not a store stage). A
 /// BUSY stage lasts the whole kKvStoreStopBusyTimeout. The handler's wait never undershoots its
@@ -276,7 +276,8 @@ static_assert(kBaselineStopTroubleThreshold > std::chrono::milliseconds{0} &&
               "budget");
 // stop()'s serial KV waits are enumerated as six busy budgets: journal flush 1, the loss
 // ledger, journal flush 2, the Stop pass (its wall is checked only from the second tuple on, so
-// it can make two 1 s writes: a slow success then a failing one) and an in-flight worker write.
+// it can make two 1 s operations: a slow success or refused read, then a failing write) and
+// an in-flight worker write.
 // That enumeration is NOT enforced by any code. What is enforced is this margin: seven stop
 // budgets, one more than the six, must fit in half the grace, so the rest of
 // AgentImpl::stop() (DEX observer, Spark engine, updater) keeps the other half. It is a margin
@@ -333,7 +334,7 @@ public:
         bool budget_exhausted{false};
         /// A Stop pass skipped because it could not start inside kBaselineStopLatestStart of
         /// the begin_stop() mark AND the slow-store evidence was a persist pass's slow failed
-        /// write (see begin_stop()).
+        /// write or refused re-check read (see begin_stop()).
         bool skipped_after_stall{false};
         /// A Stop pass skipped because it could not start inside kBaselineStopLatestStart of
         /// the begin_stop() mark AND an earlier stop stage had run slow (see there), with no

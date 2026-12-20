@@ -12706,6 +12706,46 @@ TEST_CASE("#10553 T8: a refused read and a failed write have SEPARATE budgets: t
     heal_baseline_writes_4045(f.db_.path);
 }
 
+TEST_CASE("#10553 T9: a normal pass keeps the two ceilings separate: two refused reads plus two "
+          "failed writes do not end it before the healthy capture behind them",
+          "[spark][guardian][baseline][reconcile]") {
+    using Trig = GuardianBaselinePersister::Trigger;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister};
+    int tuples_done = 0; // declared BEFORE hooks: the hook captures it, so hooks must die first
+    HookGuard4045 hooks{*f.engine};
+    stage_n_4045(*rt, 5, "10553t9");
+    drop_kv_store_table_for_test(f.db_.path);
+    // r0 and r1 find no table (two refused reads); it returns after r1 with r2 and r3 failing
+    // for real (two failed writes); r4 is healthy. Each ceiling (3) is reached by neither kind.
+    persister->set_post_write_hook_for_test([&] {
+        if (++tuples_done != 2)
+            return;
+        recreate_kv_store_table_for_test(f.db_.path);
+        exec_sql_4045(f.db_.path,
+                      "CREATE TRIGGER yuzu_test_4045_fail BEFORE INSERT ON kv_store WHEN NEW.key IN "
+                      "('baseline:r2','baseline:r3') BEGIN SELECT RAISE(ABORT,'injected baseline "
+                      "write failure'); END;");
+    });
+
+    // A single failed-error ceiling of 3 over both kinds would stop this pass at r2 and leave r4.
+    const auto out = persister->persist_staged(*rt, Trig::Forced);
+    CHECK(tuples_done == 5);
+    CHECK(out.written == 1);
+    CHECK(out.failed == 4);
+    CHECK(rt->staged_baseline_count_for_test() == 4); // r0..r3 stay staged
+    CHECK(baseline_record_4045(*f.kv, "r4").has_value());
+    for (const char* id : {"r0", "r1", "r2", "r3"})
+        CHECK_FALSE(baseline_record_4045(*f.kv, id).has_value());
+    CHECK(persister->persist_failures() == 1); // four failed tuples, ONE failed pass
+    heal_baseline_writes_4045(f.db_.path);
+}
+
 TEST_CASE("#5641 ~GuardianEngine: the destructor's stop() saves a capture an earlier stop() could "
           "not write",
           "[spark][guardian][baseline][reconcile]") {
