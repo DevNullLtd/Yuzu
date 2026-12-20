@@ -22807,8 +22807,12 @@ TEST_CASE("MCP get_execution_targets: a lost audit row serves no rows",
     McpTargetsRig rig;
     const std::string lost =
         GENERATE(std::string("execution.targets.fetch"), std::string("mcp.get_execution_targets"));
-    rig.ts.audit_succeeds_for_action_ = [lost](const std::string& action) {
-        return action != lost;
+    std::vector<std::string> persisted; // the rows whose write the fixture answered as saved
+    rig.ts.audit_succeeds_for_action_ = [lost, &persisted](const std::string& action) {
+        if (action == lost)
+            return false;
+        persisted.push_back(action);
+        return true;
     };
     rig.ts.start("operator");
     const auto id = rig.make_run(
@@ -22821,6 +22825,12 @@ TEST_CASE("MCP get_execution_targets: a lost audit row serves no rows",
     CHECK(envelope.at("error").at("data").at("retry_after_ms") == 5000);
     CHECK_FALSE(envelope.at("error").at("data").contains("audit_persisted"));
     CHECK(envelope.dump().find("agent-secret") == std::string::npos);
+    // Both rows are attempted before the page is withheld, so the one that was not lost is saved
+    // and stays: the audit trail says a read was refused after it began.
+    CHECK(rig.ts.audit_log.size() == 2);
+    const std::string other = lost == "execution.targets.fetch" ? "mcp.get_execution_targets"
+                                                                : "execution.targets.fetch";
+    CHECK(persisted == std::vector<std::string>{other});
 }
 
 TEST_CASE("MCP get_execution_targets: a confined caller sees exactly its visible agents, never-"
@@ -67020,6 +67030,60 @@ TEST_CASE("MCP execution tools: get_execution_children serves exact sets and hon
             if (ts.audit_log[i] == "execution.read|denied")
                 ++denied;
         CHECK(denied == 1);
+    }
+}
+
+TEST_CASE("MCP execution tools: get_execution_targets serves a service-scoped credential only its "
+          "in-scope devices",
+          "[pg][mcp][execution][owner_rig][owner_key][targets][10562]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    OwnerRig r{db.dsn()};
+    using yuzu::server::TargetDisposition;
+    // The rig seeds status rows and no target rows. a1 is in service A; z1 is in no service. The
+    // run mina dispatched to z1 alone is the minter-keyed row a service credential must not reach.
+    REQUIRE(r.tracker.record_dispatch_targets(
+        r.ids.in_a, {{"a1", TargetDisposition::Offline}, {"z1", TargetDisposition::Offline}},
+        /*connected_only=*/false));
+    REQUIRE(r.tracker.record_dispatch_targets(
+        r.ids.minter_out, {{"z1", TargetDisposition::Offline}}, /*connected_only=*/false));
+    McpTestServer ts;
+    r.wire_mcp(ts);
+    ts.start("readonly");
+    const auto targets_as = [&](const std::string& token, const std::string& id) {
+        return mcp_tool_as(ts, token, "get_execution_targets",
+                           R"({"execution_id":")" + id + R"("})");
+    };
+    const auto target_ids = [](const std::unique_ptr<httplib::Response>& res) {
+        std::vector<std::string> ids;
+        for (const auto& t : mcp_structured(res)["targets"])
+            ids.push_back(t["agent_id"].get<std::string>());
+        return ids;
+    };
+
+    SECTION("a service-scoped credential sees its own devices, and a run it cannot see is not found") {
+        const auto in = targets_as(r.creds.mcp_svc_a, r.ids.in_a);
+        REQUIRE_FALSE(mcp_is_error(in));
+        CHECK(target_ids(in) == std::vector<std::string>{"a1"});
+        CHECK(in->body.find("z1") == std::string::npos);
+
+        const auto hidden = targets_as(r.creds.mcp_svc_a, r.ids.minter_out);
+        const auto absent = targets_as(r.creds.mcp_svc_a, "exec-never-existed");
+        REQUIRE(mcp_is_error(hidden));
+        REQUIRE(mcp_is_error(absent));
+        CHECK(replace_all(mcp_error_message(hidden), r.ids.minter_out, "<ID>") ==
+              replace_all(mcp_error_message(absent), "exec-never-existed", "<ID>"));
+
+        CHECK(mcp_is_error(targets_as(r.creds.mcp_svc_b, r.ids.in_a)));
+        CHECK(mcp_is_error(targets_as(r.creds.mcp_svc_none, r.ids.in_a)));
+    }
+
+    SECTION("an unconfined caller sees every device of both runs") {
+        const auto in = targets_as(r.creds.mcp_mina, r.ids.in_a);
+        REQUIRE_FALSE(mcp_is_error(in));
+        CHECK(target_ids(in) == std::vector<std::string>{"a1", "z1"});
+        const auto out = targets_as(r.creds.mcp_mina, r.ids.minter_out);
+        REQUIRE_FALSE(mcp_is_error(out));
+        CHECK(target_ids(out) == std::vector<std::string>{"z1"});
     }
 }
 
