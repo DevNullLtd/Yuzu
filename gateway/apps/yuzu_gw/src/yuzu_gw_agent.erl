@@ -167,7 +167,12 @@
     stream_home_id :: binary(),
     %% The key of this owner's row in the owner table (yuzu_gw_agent_sup), or
     %% undefined for an owner started without the supervisor (start_link/1).
-    owner_key = undefined :: reference() | undefined
+    owner_key = undefined :: reference() | undefined,
+    %% The id of the last hold this session wrote to the stream (COD-05), or undefined. A
+    %% replay is written only after the hold of the row it belongs to, so a hold whose cast
+    %% from another process is still on its way (it is then fenced out: the row is `asked',
+    %% not `owed') cannot come after the replay it should precede.
+    hold_id_sent = undefined :: binary() | undefined
 }).
 
 %%%===================================================================
@@ -737,7 +742,7 @@ connecting(cast, {upstream_reannounced, _OtherSessionId}, _Data) ->
 %%--------------------------------------------------------------------
 
 streaming(enter, _OldState, #data{agent_id = AgentId, session_id = SessionId,
-                                  stream_pid = StreamPid}) ->
+                                  stream_pid = StreamPid} = Data) ->
     %% A row of this agent that names an older session is not this session's to keep (plan
     %% v3 row 15a): an upstream give-up of an old session's entry can land after this
     %% session registered. Compare-delete it. Then, if the agent is owed and has not answered
@@ -746,14 +751,14 @@ streaming(enter, _OldState, #data{agent_id = AgentId, session_id = SessionId,
     %% write it).
     drop_row_of_other_session(AgentId, SessionId),
     case is_pid(StreamPid) andalso yuzu_gw_guardian_signal:hold_on_entry(AgentId, SessionId) of
-        {send, Command, Resent} ->
+        {send, #{command_id := HoldId} = Command, Resent} ->
             StreamPid ! {send_command, Command},
             telemetry:execute([yuzu, gw, guardian, signal_sent], #{count => 1},
-                              #{signal => hold, resent => Resent});
+                              #{signal => hold, resent => Resent}),
+            {keep_state, Data#data{hold_id_sent = HoldId}};
         _NothingToSend ->
-            ok
-    end,
-    keep_state_and_data;
+            keep_state_and_data
+    end;
 
 streaming(cast, {dispatch, CommandReq, {ReplyTo, FanoutRef}}, Data) ->
     #data{stream_pid = StreamPid, agent_id = AgentId, pending = Pending} = Data,
@@ -795,17 +800,35 @@ streaming(cast, {guardian_signal, Signal, _Id, _Resent, RowSession},
     end,
     keep_state_and_data;
 
-streaming(cast, {guardian_signal, Signal, Id, Resent, _RowSession}, #data{stream_pid = StreamPid})
+streaming(cast, {guardian_signal, Signal, Id, Resent, _RowSession},
+          #data{stream_pid = StreamPid, agent_id = AgentId} = Data)
   when Signal =:= hold orelse Signal =:= replay, is_pid(StreamPid) ->
     %% The gateway's own command to its agent: built from the closed atom
     %% (yuzu_gw_guardian_signal:command/2), written like any command but with NO pending
     %% entry (nobody waits for a reply: the answer, held, done, busy or a failure, is read by
     %% handle_stream_response/2 by its id and applied to the row by guardian_reply/2; an agent
     %% build that keeps no copy answers "unknown __guard__ action", which ends all asking).
-    StreamPid ! {send_command, yuzu_gw_guardian_signal:command(Signal, Id)},
-    telemetry:execute([yuzu, gw, guardian, signal_sent], #{count => 1},
-                      #{signal => Signal, resent => Resent}),
-    keep_state_and_data;
+    %%
+    %% A signal is a cast from another process (the one that gave the entry up, or the upstream
+    %% process's tick), so it can arrive after the row has moved on: a delayed first hold that
+    %% reaches this session after the tick has already asked for a replay would be written AFTER
+    %% the replay (COD-05). It is written only if the row still wants exactly this signal: a
+    %% hold while the row is `owed' and names this hold id and this session has not written it,
+    %% a replay while the row is `asked' and names this ask id. Anything else is counted
+    %% (signal_not_sent, reason `stale') and dropped; the replay writes the row's own hold first
+    %% (hold_before_replay/2), so the first hold still precedes the first replay.
+    case signal_wanted(AgentId, Signal, Id, Data) of
+        {ok, Row} ->
+            Data1 = hold_before_replay(Signal, Row, Data),
+            StreamPid ! {send_command, yuzu_gw_guardian_signal:command(Signal, Id)},
+            telemetry:execute([yuzu, gw, guardian, signal_sent], #{count => 1},
+                              #{signal => Signal, resent => Resent}),
+            {keep_state, remember_hold(Signal, Id, Data1)};
+        stale ->
+            telemetry:execute([yuzu, gw, guardian, signal_not_sent], #{count => 1},
+                              #{reason => stale}),
+            keep_state_and_data
+    end;
 
 streaming(cast, {guardian_signal, Signal, Id, _Resent, _RowSession}, Data) ->
     signal_not_sent(Data, Signal, Id),
@@ -950,6 +973,11 @@ owner_key_of(_Data)                    -> undefined.
 
 code_change(_OldVsn, State, Data0, Extra) when is_tuple(Data0), element(1, Data0) =:= data,
                                                 tuple_size(Data0) =:= tuple_size(#data{}) - 1 ->
+    %% A record from before COD-05: no hold_id_sent (this session has written no hold it knows of;
+    %% the next replay writes the row's hold first, which at worst repeats one).
+    code_change(_OldVsn, State, erlang:append_element(Data0, undefined), Extra);
+code_change(_OldVsn, State, Data0, Extra) when is_tuple(Data0), element(1, Data0) =:= data,
+                                                tuple_size(Data0) =:= tuple_size(#data{}) - 2 ->
     %% A record from before OWNER-RESTART: no owner_key (never restarted).
     code_change(_OldVsn, State, erlang:append_element(Data0, undefined), Extra);
 code_change(_OldVsn, State, Data0, Extra) when is_tuple(Data0), element(1, Data0) =:= data,
@@ -1077,23 +1105,29 @@ handle_stream_response(ResponseFrame, #data{agent_id = AgentId, pending = Pendin
                     %% row by guardian_reply/2 (anything else is counted and dropped: a reply
                     %% to a signal the row has since replaced, a success with another word,
                     %% any other failure). Never forwarded upstream and never a pending entry.
-                    guardian_reply(yuzu_gw_guardian_signal:reply(ResponseFrame), Data);
+                    {keep_state, guardian_reply(yuzu_gw_guardian_signal:reply(ResponseFrame), Data)};
                 false ->
                     logger:debug("Orphaned response from ~s for cmd ~s",
-                                 [yuzu_gw_env:log_text(AgentId), yuzu_gw_env:log_text(CmdId)])
-            end,
-            keep_state_and_data
+                                 [yuzu_gw_env:log_text(AgentId), yuzu_gw_env:log_text(CmdId)]),
+                    keep_state_and_data
+            end
     end.
 
 %% What the agent's answer to a signal does (plan v3 2.2 rows 4 to 7). Every change is a swap
 %% of the whole row read, against the id the row names, so an answer to an older signal, a
 %% round that is over or a row that has gone changes nothing and is counted as dropped.
-guardian_reply({held, HoldId}, #data{agent_id = AgentId}) ->
+guardian_reply(Reply, Data) ->
+    case guardian_reply_(Reply, Data) of
+        {hold_sent, HoldId} -> Data#data{hold_id_sent = HoldId};
+        _Nothing            -> Data
+    end.
+
+guardian_reply_({held, HoldId}, #data{agent_id = AgentId}) ->
     case yuzu_gw_guardian_store:ack_hold(AgentId, HoldId) of
         {ok, _}   -> telemetry:execute([yuzu, gw, guardian, hold_acked], #{count => 1}, #{});
         _NotCurrent -> reply_dropped(AgentId)
     end;
-guardian_reply({done, AskId}, #data{agent_id = AgentId, stream_pid = StreamPid}) ->
+guardian_reply_({done, AskId}, #data{agent_id = AgentId, stream_pid = StreamPid}) ->
     HoldId = yuzu_gw_guardian_signal:new_id(),
     Now = erlang:monotonic_time(millisecond),
     case yuzu_gw_guardian_store:done(AgentId, AskId, Now, HoldId) of
@@ -1109,14 +1143,14 @@ guardian_reply({done, AskId}, #data{agent_id = AgentId, stream_pid = StreamPid})
         _NotThisRound ->
             reply_dropped(AgentId)
     end;
-guardian_reply({busy, AskId}, #data{agent_id = AgentId}) ->
+guardian_reply_({busy, AskId}, #data{agent_id = AgentId}) ->
     NotBefore = erlang:monotonic_time(millisecond) + ?BUSY_RETRY_MS,
     case yuzu_gw_guardian_store:release_ask(AgentId, AskId, NotBefore) of
         {ok, _} -> telemetry:execute([yuzu, gw, guardian, replay_answered], #{count => 1},
                                      #{answer => busy});
         _NotThisRound -> reply_dropped(AgentId)
     end;
-guardian_reply({no_copy, Id}, #data{agent_id = AgentId, session_id = SessionId}) ->
+guardian_reply_({no_copy, Id}, #data{agent_id = AgentId, session_id = SessionId}) ->
     %% The agent does not know the signal or has no engine (the two texts of
     %% yuzu_gw_guardian_signal:reply/1): it keeps no copy of its reports for the gateway to ask
     %% for. Its row stops all asking and holding, for this session, but only if the answer names
@@ -1133,22 +1167,23 @@ guardian_reply({no_copy, Id}, #data{agent_id = AgentId, session_id = SessionId})
         _NotCurrentOrAlready ->
             reply_dropped(AgentId)
     end;
-guardian_reply({failure, _Id}, #data{agent_id = AgentId}) ->
+guardian_reply_({failure, _Id}, #data{agent_id = AgentId}) ->
     %% Any other failure (a passing fault of the agent, "guardian dispatch threw (firewalled)"):
     %% it proves nothing about a copy, so the row is left as it is; counted and logged.
     yuzu_gw_safe_call:warn_limited(guardian_signal_failure,
         "Agent ~s answered a guardian signal with a failure that does not say it keeps no copy; "
         "its row is unchanged", [yuzu_gw_env:log_text(AgentId)]),
     reply_dropped(AgentId);
-guardian_reply(other, #data{agent_id = AgentId}) ->
+guardian_reply_(other, #data{agent_id = AgentId}) ->
     reply_dropped(AgentId).
 
 %% Write a hold the session was asked to send now (the answer `done' to a round that did not
-%% cover everything).
+%% cover everything). Returns {hold_sent, HoldId} when it was written (the caller remembers it).
 send_hold(StreamPid, HoldId, Resent) when is_pid(StreamPid) ->
     StreamPid ! {send_command, yuzu_gw_guardian_signal:command(hold, HoldId)},
     telemetry:execute([yuzu, gw, guardian, signal_sent], #{count => 1},
-                      #{signal => hold, resent => Resent});
+                      #{signal => hold, resent => Resent}),
+    {hold_sent, HoldId};
 send_hold(_StreamPid, _HoldId, _Resent) ->
     ok.
 
@@ -1156,6 +1191,34 @@ send_hold(_StreamPid, _HoldId, _Resent) ->
 reply_dropped(AgentId) ->
     telemetry:execute([yuzu, gw, guardian, signal_reply_dropped], #{count => 1}, #{}),
     logger:debug("Agent ~s answered a guardian signal; dropped", [yuzu_gw_env:log_text(AgentId)]).
+
+%% The row a signal is still wanted for (COD-05): `{ok, Row}' when the row is `owed' and names
+%% this hold (a hold this session has not already written), or `asked' and names this ask (a
+%% replay); `stale' for anything else, including no row.
+signal_wanted(AgentId, hold, Id, #data{hold_id_sent = Sent}) ->
+    case yuzu_gw_guardian_store:owed(AgentId) of
+        #{state := owed, hold_id := Id} = Row when Id =/= Sent -> {ok, Row};
+        _Else -> stale
+    end;
+signal_wanted(AgentId, replay, Id, _Data) ->
+    case yuzu_gw_guardian_store:owed(AgentId) of
+        #{state := asked, ask_id := Id} = Row -> {ok, Row};
+        _Else -> stale
+    end.
+
+%% A replay goes after the hold of its row: if the row's hold has not been acknowledged and
+%% this session has not written it (its own cast is still on the way, or was dropped), it is
+%% written now, so the agent holds before it replays.
+hold_before_replay(replay, #{hold_id := HoldId, hold_acked := false},
+                   #data{stream_pid = StreamPid, hold_id_sent = Sent} = Data)
+  when is_binary(HoldId), HoldId =/= Sent ->
+    _ = send_hold(StreamPid, HoldId, false),
+    Data#data{hold_id_sent = HoldId};
+hold_before_replay(_Signal, _Row, Data) ->
+    Data.
+
+remember_hold(hold, Id, Data) -> Data#data{hold_id_sent = Id};
+remember_hold(replay, _Id, Data) -> Data.
 
 %% A signal the session could not write because it is not streaming (plan v3 row 9): a replay
 %% was asked, so its row goes back to `owed' and is not asked again for 5 s (a hold needs

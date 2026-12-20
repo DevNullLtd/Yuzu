@@ -514,7 +514,10 @@ absent(Now, Agent, Row, #sig{absent = Absent} = Sig) ->
 %% or returned it to `owed' with a hold id on it): sent now, in the caller's call, so no first
 %% hold waits behind a renewal at any fleet size (plan v3 row 1). A cast to no session or to a
 %% session that is not streaming sends nothing; the session sends the hold when it starts
-%% streaming (hold_on_entry/2) and the tick renews it.
+%% streaming (hold_on_entry/2) and the tick renews it. The cast is a second step after the mark
+%% and can be handled after the tick has asked for a replay (a different process): the session
+%% then drops it (the row is no longer `owed') and writes the row's own hold before the replay,
+%% so the first hold still precedes the first replay (COD-05).
 -spec first_hold(yuzu_gw_guardian_store:owed_row()) -> ok.
 first_hold(#{agent := Agent, session := RowSession, hold_id := Id}) when is_binary(Id) ->
     _ = yuzu_gw_agent:guardian_signal(Agent, hold, Id, false, RowSession),

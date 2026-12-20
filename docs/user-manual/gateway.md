@@ -2805,7 +2805,11 @@ read "What can still be lost" below before you rely on it.
     (reason `not_streaming`): a `hold` is then sent again after 60 s, and a `replay` returns its row to
     owed, not to be asked for 5 s. (A session whose owner process is restarting counts the signal as
     `not_streaming` too, and the held reports and the row survive the restart; a replay it never
-    received times out as above.)
+    received times out as above.) A signal is written only while its row still wants it: a `hold`
+    while the row is `owed` and names that hold, a `replay` while the row is `asked` and names that
+    ask. A hold that reaches the session after the replay has been asked is dropped and counted
+    (reason `stale`), and the replay is written after the row's own hold, so the agent always
+    holds before it replays.
 - **Held, not dropped.** A forward waits while the Guardian lane has no free slot, while the
   breaker does not allow it, and while its own agent has a forward in flight. The gate allows a send
   when the breaker is closed or half open, and never while it is open. With several upstream
@@ -6707,7 +6711,7 @@ that are actually emitted are listed.
 | `yuzu_gw_guardian_owed_oldest_age_seconds` | gauge | How long the longest-owed agent has been owed |
 | `yuzu_gw_guardian_signal_sent_total{signal}` | counter | `hold` and `replay` commands written to an agent's session, by `signal` (`hold`, `replay`; created at 0) |
 | `yuzu_gw_guardian_signal_resent_total{signal}` | counter | The signals above that were repeats: a `hold` every 60 s after the first until the agent answers `held`, a `replay` asked again after an earlier one went unanswered or was answered `busy` (created at 0) |
-| `yuzu_gw_guardian_signal_not_sent_total{reason}` | counter | A signal that could not be sent, by `reason` (`no_session`: the row is kept and deleted only after 120 s without a session; `not_streaming`: the gateway sends again; created at 0) |
+| `yuzu_gw_guardian_signal_not_sent_total{reason}` | counter | A signal that could not be sent, by `reason` (`no_session`: the row is kept and deleted only after 120 s without a session; `not_streaming`: the gateway sends again; `stale`: the signal reached a streaming session after its row had moved on, and is dropped; created at 0) |
 | `yuzu_gw_guardian_signal_replies_dropped_total` | counter | Replies to a gateway-sent signal that changed nothing, not forwarded and not counted as orphans: an answer to a signal the row has since replaced, a success with another word, a failure that does not say the agent keeps no copy |
 | `yuzu_gw_guardian_holds_acked_total` | counter | Holds an agent answered with `held`, for the hold its row names (created at 0) |
 | `yuzu_gw_guardian_signal_unanswered_total` | counter | Replays that got no answer within the timeout; the row goes back to owed and the agent is asked again later (a row is never deleted for it) |

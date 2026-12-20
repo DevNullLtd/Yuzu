@@ -893,7 +893,7 @@ guardian_retry_reasons() -> [transport, timeout, status, unacknowledged, stream_
 guardian_returned_reasons() -> yuzu_gw_guardian:returned_reasons().
 guardian_lost_reasons() -> yuzu_gw_guardian:lost_reasons().
 guardian_signals() -> yuzu_gw_guardian_signal:signals().
-guardian_signal_not_sent_reasons() -> [no_session, not_streaming].
+guardian_signal_not_sent_reasons() -> [no_session, not_streaming, stale].
 guardian_owed_dropped_reasons() -> [absent, stale_session, session_ended].
 guardian_replay_answers() -> [done, unclean, busy].
 
@@ -1208,9 +1208,12 @@ metric_specs() ->
             {labels, [reason]},
             {help, "Signals that were not written to an agent's stream, by reason: "
                    "not_streaming (the session was not yet or no longer streaming, or its owner "
-                   "process is restarting), which the gateway sends again, and no_session (this "
+                   "process is restarting), which the gateway sends again, no_session (this "
                    "node holds no live session for the agent), which it does not: the row is kept "
-                   "and deleted only after 120 seconds without a session"}]},
+                   "and deleted only after 120 seconds without a session, and stale (the signal "
+                   "reached a streaming session after its row had moved on: the row no longer "
+                   "names that hold or ask), which is dropped because the row's current signal "
+                   "is sent in its place"}]},
         {counter, [
             {name, yuzu_gw_guardian_signal_replies_dropped_total},
             {labels, []},
