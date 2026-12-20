@@ -586,6 +586,10 @@ TEST_CASE("request store[pg]: an operator-resolved request still gets the sender
     CHECK(f.column(id, "state") == "delivered");
     CHECK(f.column(id, "audit_owed") == "false");
 
+    // The enqueue left the submit success row owed (its own flag); the enqueue service clears it
+    // once that row is stored. Clear it here so the pass below sees only the outcome debt.
+    REQUIRE(f.column(id, "submit_audit_owed") == "true");
+    REQUIRE(f.store->mark_submit_audit_written(id).value());
     // The reconciler's pass, with the row old enough to be listed, has nothing left to write.
     f.sql("UPDATE outbound_request_store.request SET updated_at = now() - interval '1 hour' "
           "WHERE id = '" + id + "'");
