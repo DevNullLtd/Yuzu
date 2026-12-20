@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 
 #include <yuzu/agent/open_descriptor_read.hpp>
@@ -19,10 +20,22 @@ YUZU_EXPORT OpenDescriptorRead read_open_descriptors_for_test(
     std::chrono::milliseconds deadline,
     const std::function<yuzu::shared::OpenDescriptorList()>& reader);
 
+#if defined(__linux__)
+/// The real Linux binding over the directory `pid_dirfd` instead of /proc/<pid>: its `stat` file and
+/// `fd` directory are read exactly as production reads them. `after_open` (may be null) runs between
+/// the open of the `fd` directory and its walk, so a test can change the directory under the reader.
+YUZU_EXPORT yuzu::shared::ProcessDescriptors read_linux_descriptors_at_for_test(
+    int pid_dirfd, std::uint32_t pid, void (*after_open)());
+#endif
+
 #ifdef _WIN32
-/// Waits up to `wait` for no probe thread, live or parked, and returns how many remain. A parked
-/// one holds a duplicated handle, so the real-listing test counts handles only at zero.
-YUZU_EXPORT std::size_t parked_descriptor_probes_for_test(std::chrono::milliseconds wait);
+/// Waits up to `wait` for at most `baseline` probe threads, live or parked, and returns how many
+/// exist then. A case samples its baseline once, at its start, with the count it finds after the
+/// first listing's threads have ended: threads a host already has (objects that never answer) are
+/// then never counted against the case. A parked thread holds a duplicated handle, so handles are
+/// compared only when the count is back at the baseline.
+YUZU_EXPORT std::size_t parked_descriptor_probes_for_test(std::chrono::milliseconds wait,
+                                                          std::size_t baseline);
 #endif
 
 } // namespace yuzu::agent

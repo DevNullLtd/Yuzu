@@ -21,6 +21,7 @@
 
 #include <yuzu/agent/win_ntfs_enum.hpp>
 
+#include <bounded_wait.hpp> // time_budget_spent (agents/shared)
 #include "test_helpers.hpp"
 #include "win_ntfs_names_loop.hpp" // agents/core/src
 
@@ -418,9 +419,9 @@ TEST_CASE("names loop: a 1 ms deadline still attempts the first id", "[bounded_o
     // The old budget was deadline * 3 / 4 in integer milliseconds: 0 for 1 ms, spent before the
     // first id on every retry.
     const auto started = std::chrono::steady_clock::now();
-    CHECK_FALSE(win::detail::names_budget_spent(started, 1ms, started));
+    CHECK_FALSE(yuzu::shared::time_budget_spent(started, 1ms, started));
     const auto r = win::detail::resolve_names(
-        ids_of(2), [&] { return win::detail::names_budget_spent(started, 1ms, started + 1h); },
+        ids_of(2), [&] { return yuzu::shared::time_budget_spent(started, 1ms, started + 1h); },
         [](const NtfsFileId& id) { return entry_for(id); }, kNoCap);
     CHECK(r.processed == 1);
     REQUIRE(r.entries.size() == 2);
@@ -439,26 +440,26 @@ TEST_CASE("names loop: an empty id list gives no entries", "[bounded_os_call][ag
 TEST_CASE("names loop: the time budget is spent at exactly three quarters of the deadline",
           "[bounded_os_call][agent]") {
     const auto started = std::chrono::steady_clock::now();
-    CHECK_FALSE(win::detail::names_budget_spent(started, 4000ms, started));
-    CHECK_FALSE(win::detail::names_budget_spent(started, 4000ms, started + 3000ms - 1ns));
-    CHECK(win::detail::names_budget_spent(started, 4000ms, started + 3000ms));
-    CHECK(win::detail::names_budget_spent(started, 4000ms, started + 4000ms));
-    CHECK_FALSE(win::detail::names_budget_spent(started, 5000ms, started + 3750ms - 1ns));
-    CHECK(win::detail::names_budget_spent(started, 5000ms, started + 3750ms));
+    CHECK_FALSE(yuzu::shared::time_budget_spent(started, 4000ms, started));
+    CHECK_FALSE(yuzu::shared::time_budget_spent(started, 4000ms, started + 3000ms - 1ns));
+    CHECK(yuzu::shared::time_budget_spent(started, 4000ms, started + 3000ms));
+    CHECK(yuzu::shared::time_budget_spent(started, 4000ms, started + 4000ms));
+    CHECK_FALSE(yuzu::shared::time_budget_spent(started, 5000ms, started + 3750ms - 1ns));
+    CHECK(yuzu::shared::time_budget_spent(started, 5000ms, started + 3750ms));
 }
 
 // The largest deadline overflowed deadline * 3 / 4. The rule multiplies nothing and converts nothing
 // to a finer period, and constant evaluation refuses an overflow, so these compile only if it holds.
-static_assert(!win::detail::names_budget_spent(std::chrono::steady_clock::time_point{},
+static_assert(!yuzu::shared::time_budget_spent(std::chrono::steady_clock::time_point{},
                                                std::chrono::milliseconds::max(),
                                                std::chrono::steady_clock::time_point{}));
-static_assert(!win::detail::names_budget_spent(std::chrono::steady_clock::time_point{},
+static_assert(!yuzu::shared::time_budget_spent(std::chrono::steady_clock::time_point{},
                                                std::chrono::milliseconds::max(),
                                                std::chrono::steady_clock::time_point::max()));
 
 TEST_CASE("names loop: the largest deadline never spends the budget", "[bounded_os_call][agent]") {
     const auto started = std::chrono::steady_clock::now();
-    CHECK_FALSE(win::detail::names_budget_spent(started, std::chrono::milliseconds::max(),
+    CHECK_FALSE(yuzu::shared::time_budget_spent(started, std::chrono::milliseconds::max(),
                                                 started + 24h * 365 * 100));
 }
 
@@ -468,7 +469,7 @@ TEST_CASE("names loop: the budget rule stops the loop after three quarters of th
     const auto started = std::chrono::steady_clock::now();
     auto now = started;
     const auto r = win::detail::resolve_names(
-        ids_of(6), [&] { return win::detail::names_budget_spent(started, 4000ms, now); },
+        ids_of(6), [&] { return yuzu::shared::time_budget_spent(started, 4000ms, now); },
         [&](const NtfsFileId& id) {
             now += 1000ms;
             return entry_for(id);
