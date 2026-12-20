@@ -5,7 +5,7 @@
  * processors/memory column helpers.
  *
  * Portable: runs on every OS and never reads real hardware. The SMBIOS cases use the scrubbed
- * real capture (tests/unit/fixtures/hardware-estate/smbios/kingsley-rsmb.bin) plus hand-built
+ * real capture (tests/unit/fixtures/hardware-estate/smbios/win11-minipc-rsmb.bin) plus hand-built
  * tables for the shapes a capture cannot hold (placeholder strings, malformed structures).
  */
 #include <catch2/catch_test_macros.hpp>
@@ -32,7 +32,7 @@ namespace {
 
 std::vector<std::uint8_t> read_fixture() {
     std::ifstream f(fs::path{YUZU_TEST_FIXTURE_DIR} / "hardware-estate" / "smbios" /
-                        "kingsley-rsmb.bin",
+                        "win11-minipc-rsmb.bin",
                     std::ios::binary);
     std::vector<std::uint8_t> b((std::istreambuf_iterator<char>(f)), {});
     REQUIRE_FALSE(b.empty()); // an unreadable fixture must fail, not feed the tests empty input
@@ -134,7 +134,7 @@ TEST_CASE("estate: an identity string is capped on a UTF-8 boundary", "[hardware
 
 // -- chassis / baseboard from SMBIOS ---------------------------------------------------------
 
-TEST_CASE("estate: chassis from the real kingsley capture", "[hardware_estate]") {
+TEST_CASE("estate: chassis from the real Windows capture", "[hardware_estate]") {
     const auto bytes = read_fixture();
     const auto table = smbios::parse_rsmb(bytes);
     const est::Report r = est::chassis_report(table);
@@ -145,7 +145,7 @@ TEST_CASE("estate: chassis from the real kingsley capture", "[hardware_estate]")
     CHECK(est::status_row_for("chassis", r) == "status|chassis|supported|-");
 }
 
-TEST_CASE("estate: baseboard from the real kingsley capture", "[hardware_estate]") {
+TEST_CASE("estate: baseboard from the real Windows capture", "[hardware_estate]") {
     const auto bytes = read_fixture();
     const auto table = smbios::parse_rsmb(bytes);
     const est::Report r = est::baseboard_report(table);

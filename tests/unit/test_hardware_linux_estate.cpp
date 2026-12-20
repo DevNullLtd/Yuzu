@@ -70,7 +70,7 @@ std::optional<lx::TableRead> table_read(smbios::SmbiosTable t, std::string_view 
 }
 
 std::string read_fixture_body() {
-    std::ifstream f(fs::path{YUZU_TEST_FIXTURE_DIR} / "hardware-estate" / "smbios" / "kingsley-rsmb.bin",
+    std::ifstream f(fs::path{YUZU_TEST_FIXTURE_DIR} / "hardware-estate" / "smbios" / "win11-minipc-rsmb.bin",
                     std::ios::binary);
     std::string raw((std::istreambuf_iterator<char>(f)), {});
     REQUIRE(raw.size() > smbios::kRsmbHeader); // an unreadable fixture must fail, not feed empty input

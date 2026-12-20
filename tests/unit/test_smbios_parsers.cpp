@@ -5,7 +5,7 @@
  * two committed fixtures: runs on every OS.
  * Input provenance:
  *   - synthetic tables: RECONSTRUCTIONS built by S/cat()/rsmb() from the DMTF DSP0134 layouts.
- *   - hardware-estate/smbios/kingsley-rsmb.bin: REAL CAPTURE (kingsley, SMBIOS 3.5), identifier
+ *   - hardware-estate/smbios/win11-minipc-rsmb.bin: REAL CAPTURE (a local Windows host, SMBIOS 3.5), identifier
  *     slots overwritten in place (see its .provenance.txt).
  *   - wave8/firmware_posture/windows/rsmb.bin: REAL CAPTURE (the-rig), trimmed to type 0 + 127.
  *   - legacy_parse_smbios_type0: the pre-hoist firmware_posture parser frozen VERBATIM from commit
@@ -350,8 +350,8 @@ Bytes read_file(const fs::path& p) {
     REQUIRE_FALSE(out.empty()); // an unreadable fixture must fail, not feed the sweeps empty input
     return out;
 }
-Bytes kingsley() {
-    return read_file(fs::path{YUZU_TEST_FIXTURE_DIR} / "hardware-estate" / "smbios" / "kingsley-rsmb.bin");
+Bytes win11_minipc() {
+    return read_file(fs::path{YUZU_TEST_FIXTURE_DIR} / "hardware-estate" / "smbios" / "win11-minipc-rsmb.bin");
 }
 Bytes the_rig() {
     return read_file(fs::path{YUZU_TEST_FIXTURE_DIR} / "wave8" / "firmware_posture" / "windows" / "rsmb.bin");
@@ -376,7 +376,7 @@ void require_no_entries(const sm::SmbiosTable& r) {
     CHECK(r.memory_devices.empty());
 }
 
-// A scrubbed identifier slot of the kingsley capture: only the SCRUB pattern, never the original.
+// A scrubbed identifier slot of the Windows mini PC capture: only the SCRUB pattern, never the original.
 bool is_scrub(const std::optional<std::string>& s) {
     if (!s || s->empty()) return false;
     for (std::size_t i = 0; i < s->size(); ++i)
@@ -896,8 +896,8 @@ TEST_CASE("smbios is_placeholder: exact case-insensitive table plus empty", "[sm
     }
 }
 
-TEST_CASE("smbios kingsley REAL CAPTURE: decoded facts and headerless equivalence", "[smbios]") {
-    const Bytes raw = kingsley();
+TEST_CASE("smbios win11-minipc REAL CAPTURE: decoded facts and headerless equivalence", "[smbios]") {
+    const Bytes raw = win11_minipc();
     REQUIRE(raw.size() == 2307);
     const auto r = sm::parse_rsmb(raw);
     REQUIRE_FALSE(r.error);
@@ -1035,7 +1035,7 @@ TEST_CASE("firmware_posture adapter: single-byte mutation sweep matches the froz
 TEST_CASE("firmware_posture adapter matches the frozen parser on both real captures",
           "[smbios][firmware_posture]") {
     sweep(the_rig(), "the-rig");
-    sweep(kingsley(), "kingsley");
+    sweep(win11_minipc(), "win11-minipc");
 }
 
 TEST_CASE("firmware_posture adapter: the former early-return is preserved", "[smbios][firmware_posture]") {
