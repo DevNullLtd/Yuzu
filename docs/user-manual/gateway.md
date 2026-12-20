@@ -2943,8 +2943,10 @@ read "What can still be lost" below before you rely on it.
   repairs, and it is sent when the usual rules for sending allow (the breaker, the in-flight limit). It joins
   the tail of its agent's queue, so it can be sent after events of the same agent that were admitted later.
   An event already queued, or whose wake-up is still on its way, is not queued twice. The scan that finds
-  the unqueued events runs in the upstream process after the repair's own recount; its time at 250,000
-  held events has not been measured. The
+  the unqueued events runs in the upstream process after the repair's own recount; at 250,000
+  held events it took 76 to 109 ms and about 58 MB of transient heap in a benchmark (not on a
+  fleet). A session admitting while the scan runs can have its event counted as recovered although
+  nothing was lost. The
   event was counted accepted only if the session got that far: if it was killed before counting, the event
   is delivered or given up and counted when it ends but was never counted accepted, so the balance below
   reads above `accepted` by one for each such kill.
