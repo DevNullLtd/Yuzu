@@ -80,9 +80,22 @@ def launchctl_stub(root: Path) -> str:
     is logged. `bootout` unloads (print then answers 113) until the next
     `bootstrap`, as launchd does once the job has gone; a test that needs a
     slow unload drives `print` itself. `sleep` is a no-op so the real
-    require_started and stop_service run instantly."""
+    require_started and stop_service run instantly.
+
+    A `gui/<uid>/<label>` target is a signed-in user's job, not the daemon: `print` answers from
+    helper-job.<uid> (absent: not loaded), `bootout` removes that file and `bootstrap` creates it. The
+    daemon's state files are never touched by one."""
     return f'''launchctl() {{
     echo "$*" >> "{root}/launchctl.log"
+    case "$2" in
+        gui/*) local uid="${{2#gui/}}"; uid="${{uid%%/*}}"
+               case "$1" in
+                   print) [[ -f "{root}/helper-job.$uid" ]] || return 113; cat "{root}/helper-job.$uid" ;;
+                   bootout) rm -f "{root}/helper-job.$uid" ;;
+                   bootstrap) : > "{root}/helper-job.$uid" ;;
+               esac
+               return 0 ;;
+    esac
     case "$1" in
         print) [[ ! -e "{root}/launchctl.unloaded" && -f "{root}/launchctl.state" ]] || return 113
                cat "{root}/launchctl.state" ;;
@@ -681,6 +694,8 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
                           if sys.platform != "darwin" and name in names)
         harness = (PREAMBLE + stat_stub(owners, modes, real_modes) + launchctl_stub(root)
                    + "chown() { :; }\n"
+                   # No signed-in session by default; a test that needs one defines its own `ps` in stubs.
+                   + "ps() { :; }\n"
                    + 'ditto() { if [[ -d "$1" ]]; then mkdir -p "$2"; cp -R "$1/." "$2/"; '
                      'else mkdir -p "$(dirname "$2")"; cp "$1" "$2"; fi; }\n'
                    + f"plist_buddy() {{ {plist_buddy}; }}\n" + variables + stubs + program + "\n"
@@ -1596,7 +1611,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
     def test_loose_promotion_is_refused_before_the_active_service_is_touched(self) -> None:
         post = (BUILD_PKG.parent / "postinstall").read_text()
         pre = (BUILD_PKG.parent / "preinstall").read_text()
-        stop = post.index("require_stopped\nremove_managed_plugins")
+        stop = post.index("require_stopped\nboot_out_session_helpers\nremove_managed_plugins")
         promoting = post.index("printf 'promoting\\n'")
         for check in ('require_trusted_log_directory || exit 1', 'require_trusted_code_tree "$MODE" || exit 1',
                       "reject_unmanaged_plugin_collisions || exit 1",
@@ -1963,7 +1978,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
         self.assertNotIn("unmanaged third-party plugin", preinstall + postinstall)
         self.assertIn('reject_unmanaged_plugin_collisions()', postinstall)
         self.assertLess(postinstall.index('reject_unmanaged_plugin_collisions || exit 1'),
-                        postinstall.index('require_stopped\nremove_managed_plugins'))
+                        postinstall.index('require_stopped\nboot_out_session_helpers\nremove_managed_plugins'))
         self.assertEqual(postinstall.count(collision), 1)
         self.assertIn('remove_managed_plugins "$INCOMING_MANIFEST"', postinstall)
         self.assertIn('LEGACY_APP="$DATA_DIR/YuzuAgent.app"', preinstall)
@@ -4160,6 +4175,70 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual([path.exists() for path in plists], [False, False])
             self.assertTrue(kept.exists())
+
+    # ── A lane switch reaches the signed-in users' helper jobs (#10081) ────────
+    LOGINWINDOW = "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"
+
+    def _two_sessions(self) -> str:
+        # uid 0 and another program are in the table: neither is a GUI session.
+        return ("ps() { printf '%s\\n' "
+                f"'  501 {self.LOGINWINDOW}' '    0 {self.LOGINWINDOW}' ' 1234 {self.LOGINWINDOW}' "
+                "'  502 /usr/bin/not-a-loginwindow-process'; }\n")
+
+    @posix_shell
+    def test_postinstall_boots_the_helper_job_out_of_every_gui_session_it_finds(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_post_boot_") as temporary:
+            root = Path(temporary)
+            result = self._installer_harness(root, "postinstall", ("boot_out_session_helpers",),
+                                             "boot_out_session_helpers\necho DONE\n",
+                                             stubs=self._two_sessions() + "HELPER_LABEL=com.yuzu.session-helper\n")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self._launchctl_log(root).splitlines(),
+                             ["bootout gui/501/com.yuzu.session-helper", "bootout gui/1234/com.yuzu.session-helper"])
+        post = (BUILD_PKG.parent / "postinstall").read_text()
+        self.assertIn(f'HELPER_LABEL="{self._rules_constant("kMacHelperLabel")}"', post)
+        # After the daemon has stopped and before any file the old job points at changes.
+        self.assertIn("\nrequire_stopped\nboot_out_session_helpers\nremove_managed_plugins", post)
+
+    @posix_shell
+    def test_a_lane_switch_leaves_one_plist_and_unloads_the_old_job(self) -> None:
+        post = (BUILD_PKG.parent / "postinstall").read_text()
+        start = post.index("require_stopped\nboot_out_session_helpers\n")
+        end = post.index('mv "$INCOMING_HELPER_PLIST" "$HELPER_PLIST"\n', start) + len('mv "$INCOMING_HELPER_PLIST" "$HELPER_PLIST"\n')
+        block = post[start:end]
+        bundle = "/Library/Application Support/YuzuAgent/YuzuAgent.app/Contents/MacOS/yuzu-session-helper"
+        loose = "/usr/local/bin/yuzu-session-helper"
+        for previous, incoming in (("loose", "bundle"), ("bundle", "loose"), ("bundle", "bundle"), ("loose", "loose")):
+            with self.subTest(previous=previous, incoming=incoming), \
+                    tempfile.TemporaryDirectory(prefix="yuzu_test_lane_switch_") as temporary:
+                root = Path(temporary)
+                for folder in ("ul/bin", "LaunchAgents", "app/.YuzuAgent.incoming.app", "ul/lib/yuzu", "ul/lib/yuzu/plugins"):
+                    (root / folder).mkdir(parents=True)
+                paths = {"bundle": bundle, "loose": loose.replace("/usr/local", str(root / "ul"))}
+                live = root / "LaunchAgents/com.yuzu.session-helper.plist"
+                live.write_bytes(plistlib.dumps({"Label": "com.yuzu.session-helper",
+                                                 "ProgramArguments": [paths[previous]]}))
+                (root / "LaunchAgents/.com.yuzu.session-helper.incoming.plist").write_bytes(
+                    plistlib.dumps({"Label": "com.yuzu.session-helper", "ProgramArguments": [paths[incoming]]}))
+                if previous == "loose":
+                    (root / "ul/bin/yuzu-session-helper").write_text("previous helper")
+                (root / "ul/bin/.yuzu-agent.incoming").write_text("agent")
+                (root / "ul/bin/.yuzu-session-helper.incoming").write_text("incoming helper")
+                (root / "ul/lib/yuzu/.bundle-contents.incoming.zip").write_text("archive")
+                # Both lanes' jobs are loaded for uid 501 from the previous plist; uid 0 has none.
+                (root / "helper-job.501").write_text(paths[previous])
+                stubs = (self._two_sessions() + f"MODE={incoming}\nHELPER_LABEL=com.yuzu.session-helper\n"
+                         'require_stopped() { :; }\nremove_managed_plugins() { :; }\n')
+                result = self._installer_harness(root, "postinstall", ("boot_out_session_helpers",),
+                                                 block + "echo SWITCHED\n", stubs=stubs)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                log = self._launchctl_log(root).splitlines()
+                self.assertEqual(log, ["bootout gui/501/com.yuzu.session-helper",
+                                       "bootout gui/1234/com.yuzu.session-helper"])
+                self.assertFalse((root / "helper-job.501").exists())
+                self.assertEqual([path.name for path in (root / "LaunchAgents").iterdir()],
+                                 ["com.yuzu.session-helper.plist"])
+                self.assertEqual(plistlib.loads(live.read_bytes())["ProgramArguments"], [paths[incoming]])
 
     # ── Governance con8-1: the signature setting read as CLI11 2.6 reads it ────
     CLI11_ON = ("1", "9", "t", "y", "+", "true", "TRUE", "True", "on", "yes", "enable", "42", "+3",

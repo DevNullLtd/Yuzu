@@ -67,6 +67,7 @@ CERT_DIR="$CONFIG_DIR/certs"
 PLIST="/Library/LaunchDaemons/com.yuzu.agent.plist"
 INCOMING_PLIST="/Library/LaunchDaemons/.com.yuzu.agent.incoming.plist"
 LAUNCH_AGENT_DIR="/Library/LaunchAgents"
+HELPER_LABEL="com.yuzu.session-helper"
 HELPER_PLIST="$LAUNCH_AGENT_DIR/com.yuzu.session-helper.plist"
 INCOMING_HELPER_PLIST="$LAUNCH_AGENT_DIR/.com.yuzu.session-helper.incoming.plist"
 STATE_DIR="/var/db/yuzu-agent"
@@ -518,6 +519,20 @@ require_stopped() {
     stop_service || {
         echo "ERROR: Yuzu Agent did not unload within 30 seconds; refusing package transition" >&2
         return 1; }
+}
+
+# The session helper's job is loaded in the gui domain of every signed-in user, and launchd keeps a
+# loaded definition: a job loaded from the previous lane's plist would go on starting the previous
+# helper path after the files change. Booting it out lets the agent's next call load the new plist. One
+# bootout per uid that owns a loginwindow process: the process table lists a directory account's
+# session exactly as a local account's, and uid 0 is no GUI session. Best effort: a user who is not
+# signed in has no job loaded.
+boot_out_session_helpers() {
+    local uid command
+    while read -r uid command; do
+        [[ "$uid" =~ ^[1-9][0-9]*$ && "$command" == */loginwindow ]] || continue
+        launchctl bootout "gui/$uid/$HELPER_LABEL" >/dev/null 2>&1 || true
+    done < <(/bin/ps -axo uid=,comm=)
 }
 
 require_started() {
@@ -1002,6 +1017,7 @@ sync
 # snapshot (see on_exit).
 PROMOTION_ARMED=1
 require_stopped
+boot_out_session_helpers
 remove_managed_plugins "$MANIFEST" "$HASHES"
 rm -rf "$APP"
 # An updater rollback file belongs to the code being replaced (ch-4, rd-5).
