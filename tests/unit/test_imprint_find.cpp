@@ -6,7 +6,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <string>
+#include <vector>
 
 using namespace yuzu::imprint;
 
@@ -145,4 +147,92 @@ TEST_CASE("imprint find: a digest reads back as lower-case hex", "[imprint][find
     CHECK(hex.substr(0, 2) == "ab");
     CHECK(hex.substr(62) == "0f");
     CHECK(parse_find_request(hex).value().digests[0] == d);
+}
+
+namespace {
+
+VolumeRecord volume_at(std::string mount, int64_t id = 1) {
+    VolumeRecord v;
+    v.volume_id = id;
+    v.mount_path = std::move(mount);
+    v.fs_type = "apfs";
+    v.state = VolumeState::current;
+    v.coverage_generation = 3;
+    v.last_reconcile_at = 1000;
+    v.state_changed_at = 900;
+    return v;
+}
+
+std::size_t count_of(const std::string& line, char c) { return static_cast<std::size_t>(std::ranges::count(line, c)); }
+
+} // namespace
+
+TEST_CASE("imprint rows: a volume row holds its state, generation and times in seven columns", "[imprint][find][rows]") {
+    CHECK(volume_row(volume_at("/Volumes/data")) == "volume|/Volumes/data|apfs|current|gen=3|reconciled=1000|changed=900");
+}
+
+TEST_CASE("imprint rows: a mount holding | newline control bytes or invalid UTF-8 makes one line of seven columns",
+          "[imprint][find][rows]") {
+    using yuzu::shared::file_search::decode_name;
+    for (const std::string& raw : {std::string{"/a|b"}, std::string{"/a\nb"}, std::string{"/a\r\nb"},
+                                   std::string{"/a\x01\x1f" "b"}, std::string{"/a%41b"}, std::string{"/a\xff\xfe" "b"},
+                                   std::string{"/a\\b"}, std::string{"/find|ok|x"}}) {
+        const auto row = volume_row(volume_at(raw));
+        INFO(row);
+        CHECK(row.find('\n') == std::string::npos);
+        CHECK(row.find('\r') == std::string::npos);
+        CHECK(count_of(row, '|') == 6);
+        const auto mount = row.substr(7, row.find('|', 7) - 7);
+        REQUIRE(decode_name(mount));
+        CHECK(*decode_name(mount) == raw);
+    }
+}
+
+TEST_CASE("imprint rows: seventeen volumes show sixteen and drop one; a mount too long for a line is dropped",
+          "[imprint][find][rows]") {
+    std::vector<VolumeRecord> volumes;
+    for (int64_t i = 1; i <= 17; ++i)
+        volumes.push_back(volume_at("/v" + std::to_string(i), i));
+    auto shown = shown_volumes(volumes);
+    CHECK(shown.shown.size() == 16);
+    CHECK(shown.dropped == 1);
+
+    volumes.resize(2);
+    volumes[0] = volume_at(std::string(kMaxLineBytes, 'x'), 1);
+    shown = shown_volumes(volumes);
+    REQUIRE(shown.shown.size() == 1);
+    CHECK(shown.shown[0] == 1);
+    CHECK(shown.dropped == 1);
+
+    AnswerBuilder b;
+    add_volume_rows(b, volumes, shown);
+    REQUIRE(b.rows().size() == 2);
+    CHECK(b.rows()[1] == "volumes_dropped|1");
+}
+
+TEST_CASE("imprint rows: coverage reads complete only with nothing left out and names every reason it holds",
+          "[imprint][find][rows]") {
+    CoverageVerdict v;
+    v.complete = true;
+    CHECK(coverage_row(v, {}) == "coverage|complete|-");
+
+    for (std::size_t i = 0; i < kReasonCount; ++i) {
+        CoverageVerdict one;
+        one.counts[i] = 4;
+        one.complete = false;
+        const auto row = coverage_row(one, {});
+        CHECK(row == std::string{"coverage|partial|"} + to_string(static_cast<Reason>(i)) + "=4");
+    }
+    // the answer's own reasons make a complete verdict partial, each under its own name
+    CHECK(coverage_row(v, {.truncated = 2}) == "coverage|partial|truncated=2");
+    CHECK(coverage_row(v, {.unverified = 1}) == "coverage|partial|unverified=1");
+    CHECK(coverage_row(v, {.off = true}) == "coverage|partial|off=1");
+    CHECK(coverage_row(v, {.excluded = 3}) == "coverage|partial|excluded=3");
+    CHECK(coverage_row(v, {.truncated = 1, .unverified = 2, .off = true}) ==
+          "coverage|partial|truncated=1,unverified=2,off=1");
+}
+
+TEST_CASE("imprint rows: a trailer carries its counts and the rows before it", "[imprint][find][rows]") {
+    CHECK(trailer_row("find", "ok", "", {{"digests", 2}, {"matches", 5}}, 9) == "find|ok|-|digests=2|matches=5|rows=9");
+    CHECK(trailer_row("status", "failed", "store_unavailable", {}, 0) == "status|failed|store_unavailable|rows=0");
 }
