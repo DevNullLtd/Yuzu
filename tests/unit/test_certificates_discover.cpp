@@ -32,6 +32,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <base64.hpp>
 #include <certificates_contained.hpp>
 #include <certificates_discover.hpp>
 #include <certificates_discover_linux_plan.hpp>
@@ -1704,6 +1705,44 @@ TEST_CASE("discover list positions: a resume finds its object by identity, and n
     CHECK(cd::indexed_resume("x@id-c", list) == 0);
     CHECK(cd::indexed_resume("9@id-b", list) == 1);            // an index past the end: found by identity
     CHECK(cd::indexed_resume("1@id-b", {}) == 0);
+}
+
+namespace {
+
+/// The chunk of a PEM list that holds `ders` in order (one certificate block each), read from `position`.
+cd::Chunk pem_list_from(const std::vector<std::string>& ders, std::string_view position) {
+    std::string text;
+    for (const std::string& der : ders)
+        text += "-----BEGIN CERTIFICATE-----\n" + yuzu::shared::base64_encode(der) + "\n-----END CERTIFICATE-----\n";
+    sc::Budget budget = sc::production_budget([] { return false; });
+    const sc::PemScan scan = sc::scan_pem(text, budget);
+    cd::Chunk chunk;
+    cd::pem_list_chunk(chunk, scan, position, {"user", "mac:login", "/Users/u/login.keychain-db", "u"});
+    return chunk;
+}
+
+} // namespace
+
+TEST_CASE("discover list positions: two equal objects of a PEM list are two occurrences, each found again after a removal",
+          "[certificates_discover]") {
+    const auto all = pem_list_from({"cert-A", "cert-X", "cert-X"}, "");
+    REQUIRE(all.items.size() == 3);
+    CHECK(all.items[1].id == all.items[2].id);
+    CHECK(sc::occ_id(all.items[1].id, all.items[1].occ) != sc::occ_id(all.items[2].id, all.items[2].occ));
+    CHECK(all.items[1].position_before != all.items[2].position_before);
+
+    // the slice ended before the first X; A was removed before the next one: both X are delivered, none skipped
+    const auto after_a = pem_list_from({"cert-X", "cert-X"}, all.items[1].position_before);
+    REQUIRE(after_a.items.size() == 2);
+    CHECK(after_a.items[0].id == all.items[1].id);
+
+    // the slice ended before the second X: only it is delivered, whatever moved before it
+    const auto second = pem_list_from({"cert-X", "cert-X"}, all.items[2].position_before);
+    REQUIRE(second.items.size() == 1);
+    CHECK(second.items[0].occ.ordinal == 1);
+
+    // the position of an occurrence that left the list starts the list over
+    CHECK(pem_list_from({"cert-A", "cert-X"}, all.items[2].position_before).items.size() == 2);
 }
 
 TEST_CASE("discover keyed adapter: positions resume strictly above the floor, and inside a run of identical certificates",

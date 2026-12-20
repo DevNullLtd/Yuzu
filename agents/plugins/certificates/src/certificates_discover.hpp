@@ -83,6 +83,7 @@
 #include <cstdlib>
 #include <expected>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -560,8 +561,9 @@ template <class OsItem>
 // ---- a list with no floor ----
 //
 // A source that hands over its whole list in one read (the console user's login keychain, through the argv
-// hop) positions by `<index>@<object id>`: a resume finds the recorded object by identity, so a certificate
-// added or removed between two slices moves the index and not the answer.
+// hop) positions by `<index>@<occurrence id>`: a resume finds the recorded occurrence by identity, so a certificate
+// added or removed between two slices moves the index and not the answer. Two equal objects are two occurrences:
+// each one's discriminator is its ordinal among the equal ones.
 
 [[nodiscard]] inline std::string indexed_position(std::size_t index, std::string_view id) {
     return std::to_string(index) + "@" + std::string(id);
@@ -583,6 +585,68 @@ template <class OsItem>
         return static_cast<std::size_t>(*index);
     const auto found = std::ranges::find(ids, id);
     return found == ids.end() ? 0 : static_cast<std::size_t>(found - ids.begin());
+}
+
+/// Where the items of a list handed over whole sit: the source and the store path they were read from, and the user whose
+/// list it is.
+struct ListPlace {
+    std::string kind;
+    std::string source_id;
+    std::string path;
+    std::string user;
+};
+
+/// The items of a list of PEM blocks (`scan`, in the source's order) from `position` on, appended to `chunk`: a block
+/// that frames no object is a gap, and the others are items whose position is `indexed_position` of their occurrence
+/// id. Equal objects are told apart by their ordinal among the equal ones, which another object's removal does not move.
+inline void pem_list_chunk(Chunk& chunk, const sc::PemScan& scan, std::string_view position, const ListPlace& at) {
+    struct Block {
+        const sc::PemBlock* block;
+        std::string id;
+        std::string occ;
+        sc::Occurrence place;
+    };
+    std::vector<Block> blocks;
+    std::map<std::string, std::size_t, std::less<>> equal; // the objects met so far, by id
+    for (const sc::PemBlock& block : scan.blocks) {
+        if (!block.der && !block.oversize) {
+            chunk.gaps.push_back({CoverageState::partial, "unreadable_file"});
+            continue;
+        }
+        Block b{&block,
+                block.oversize ? block.oversize->id
+                               : sc::object_id({reinterpret_cast<const unsigned char*>(block.der->data()), block.der->size()}),
+                {},
+                {}};
+        place_occurrence(b.place, at.kind, at.source_id, at.path, at.path);
+        b.place.user = at.user;
+        b.place.ordinal = blocks.size();
+        b.place.offset = block.offset;
+        b.place.discriminator = std::to_string(equal[b.id]++);
+        b.occ = sc::occ_id(b.id, b.place);
+        blocks.push_back(std::move(b));
+    }
+    std::vector<std::string> occs;
+    for (const Block& b : blocks)
+        occs.push_back(b.occ);
+    for (std::size_t index = indexed_resume(position, occs); index < blocks.size(); ++index) {
+        Block& b = blocks[index];
+        Item item;
+        item.id = b.id;
+        item.over_object_bound = b.block->oversize.has_value();
+        if (b.block->der) {
+            item.bytes.assign(std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(b.block->der->data()),
+                                                             b.block->der->size()));
+            item.der_len = item.bytes.size();
+        } else {
+            item.der_len = b.block->oversize->octets; // never held: named by its id and length
+        }
+        item.occ = std::move(b.place);
+        for (auto& p : key_answer("unknown")) // the PEM output carries no key information
+            item.occ.props.push_back(std::move(p));
+        item.position_before = indexed_position(index, b.occ);
+        chunk.items.push_back(std::move(item));
+    }
 }
 
 // ---- the file source ----
