@@ -16,6 +16,7 @@
 
 #include "test_helpers.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -26,6 +27,8 @@
 
 #ifdef __APPLE__
 #include <yuzu/agent/scoped_cfref.hpp>
+
+#include <sys/stat.h>
 #endif
 
 using namespace std::chrono_literals;
@@ -198,16 +201,61 @@ TEST_CASE("parse_gui_sessions_for_test answers unknown off macOS", "[bounded_os_
 #ifdef __APPLE__
 // The one automated run of the Core Foundation path: the real SystemConfiguration read and the row parse,
 // on the real driver and the real slot, with the production deadline (ADR-3008 D3: the worker owns and
-// frees every value it takes). It answers in microseconds and spawns no process. A host with nobody on
-// the console answers a well-formed empty list; any row it does return carries a user name.
-TEST_CASE("read_gui_sessions completes against the real dynamic store on macOS",
+// frees every value it takes). It answers in microseconds and spawns no process.
+//
+// The reader cannot say why a list is unknown: a missing store and malformed data both answer the default
+// struct, which the driver stamps Completed. So the condition for "someone is signed in" comes from
+// outside it: /dev/console is owned by the console user, or by root at the login window. With a console
+// user the read must be well formed and name that user on the console; with root the case skips by name.
+namespace {
+
+/// The bar a live read meets when `console_uid` is on the console.
+bool live_read_meets_the_bar(const GuiSessionsRead& r, std::uint32_t console_uid) {
+    if (r.status != BoundedStatus::Completed || !r.well_formed)
+        return false;
+    return std::ranges::any_of(r.sessions, [&](const GuiSession& session) {
+        return session.uid == console_uid && session.on_console && !session.user.empty();
+    });
+}
+
+} // namespace
+
+TEST_CASE("read_gui_sessions against the real dynamic store names the console user on macOS",
           "[bounded_os_call][agent][mac_gui]") {
+    struct stat console{};
+    if (::stat("/dev/console", &console) != 0)
+        SKIP("/dev/console cannot be read");
+    if (console.st_uid == 0)
+        SKIP("no console user: /dev/console is owned by root");
     const auto r = read_gui_sessions(kGuiSessionsDeadline);
-    REQUIRE(r.status == BoundedStatus::Completed);
-    if (r.well_formed) {
-        for (const auto& session : r.sessions)
-            CHECK_FALSE(session.user.empty());
-    }
+    CHECK(r.status == BoundedStatus::Completed);
+    CHECK(r.well_formed);
+    CHECK(live_read_meets_the_bar(r, console.st_uid));
+}
+
+TEST_CASE("the live-read bar refuses an unknown answer and a list without the console user",
+          "[bounded_os_call][agent][mac_gui]") {
+    // The answer of a reader that could not read: the default struct, stamped Completed by the driver.
+    const auto unknown = read_gui_sessions_for_test(5000ms, [] { return GuiSessionsRead{}; });
+    REQUIRE(unknown.status == BoundedStatus::Completed);
+    CHECK_FALSE(live_read_meets_the_bar(unknown, 501));
+
+    const auto other_user = read_gui_sessions_for_test(5000ms, [] {
+        GuiSessionsRead out;
+        out.well_formed = true;
+        out.sessions.push_back(GuiSession{502, 100016, "lee", false, true});
+        return out;
+    });
+    REQUIRE(other_user.status == BoundedStatus::Completed);
+    CHECK_FALSE(live_read_meets_the_bar(other_user, 501)); // well formed, but not the console user
+
+    const auto console_user = read_gui_sessions_for_test(5000ms, [] {
+        GuiSessionsRead out;
+        out.well_formed = true;
+        out.sessions.push_back(GuiSession{501, 100015, "kim", true, true});
+        return out;
+    });
+    CHECK(live_read_meets_the_bar(console_user, 501));
 }
 #endif
 
