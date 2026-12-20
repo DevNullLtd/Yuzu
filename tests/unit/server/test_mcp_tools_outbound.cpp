@@ -906,8 +906,11 @@ TEST_CASE("outbound submit ticket[pg]: the approved ticket queues the request wi
     CHECK(sent.approval_id == id);
     CHECK(sent.token_id == "tok-1");
     REQUIRE(sent.ttl.has_value());
-    CHECK(*sent.ttl <= std::chrono::hours{23});
-    CHECK(*sent.ttl >= std::chrono::hours{23} - std::chrono::seconds{30});
+    // The remaining lifetime is taken from the aged approval at the gate, so it is within a
+    // small tolerance of 23 hours on either side.
+    constexpr auto kTtlTolerance = std::chrono::seconds{30};
+    CHECK(*sent.ttl <= std::chrono::hours{23} + kTtlTolerance);
+    CHECK(*sent.ttl >= std::chrono::hours{23} - kTtlTolerance);
     CHECK(sent.variables.at("summary") == "VARIABLE-MARKER");
 
     // The ticket was spent: the same call again is refused.

@@ -806,6 +806,9 @@ struct E2e {
         r.body_bytes = 10;
         const auto out = f.store->enqueue(r);
         REQUIRE(out.has_value());
+        // The enqueue service clears the submit flag after it writes its own success row;
+        // these tests go straight to the store, so model that step here.
+        REQUIRE(f.store->mark_submit_audit_written(out->id).value());
         return out->id;
     }
 };
@@ -1158,7 +1161,9 @@ TEST_CASE("request store[pg]: list_audit_owed is oldest first, bounded, settled 
     CHECK(
         std::ranges::none_of(during->rows, [&](const RequestRecord& r) { return r.id == ids[2]; }));
     // A cleared flag is gone from the list.
+    // Both flags were set (the submit flag at enqueue), so both are cleared.
     REQUIRE(f.store->mark_audit_written(ids[3], 1).value());
+    REQUIRE(f.store->mark_submit_audit_written(ids[3]).value());
     const auto after = f.store->list_audit_owed(100, std::chrono::seconds{10});
     REQUIRE(after.has_value());
     CHECK(
