@@ -4,7 +4,7 @@
 // everything they hand over is judged here, on every OS.
 //
 // THE STAGES, in this order, one cursor, one sealed token under its own label:
-//   1. `discover`'s plan, 2. `scan`'s plan (both bound: the cursor carries their plan hash), 3. the notes (unbound: a
+//   1. `discover`'s plan, 2. `scan`'s plan (both bound: read in key order, the cursor names the source it stands in), 3. the notes (unbound: a
 //   mount the walk refuses, a user directory it leaves, a disk list it could not read), 4. one `disk` unit per local
 //   mount, or per fixed drive on Windows (bound). A stage's plan is built when a slice reaches it.
 //

@@ -2396,7 +2396,7 @@ inline void fold_run(SliceRun& s, SourceRun& into, SourceRun&& from, std::size_t
     count_source(s, into, si);
 }
 
-/// Ends the slice between two stages: the cursor will name stage `sg` with no plan hash to bind, and nothing of a source.
+/// Ends the slice between two stages: the cursor will name stage `sg` and no source it stands in.
 inline void park_before_stage(SliceRun& s, std::size_t sg) {
     s.next.stage = static_cast<std::uint8_t>(sg);
     s.next.plan_set = false;
