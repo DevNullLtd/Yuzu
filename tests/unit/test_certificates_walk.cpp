@@ -442,6 +442,51 @@ TEST_CASE("walk held leg: slices that share one leg finish a directory whose pas
     CHECK(walk_state(rebuilt) == "partial/no_progress"); // every slice began again: the third gave the directory up
 }
 
+TEST_CASE("walk held leg: a leg dropped between two slices gives the same rows as one kept, because the walk resumes from the "
+          "cursor alone",
+          "[certificates_walk][kept]") {
+    const auto walk = [](bool keep) {
+        Rig rig;
+        for (int i = 0; i < 6; ++i)
+            rig.add("/r/f" + std::to_string(i) + ".pem", leaf_pem());
+        std::size_t read_before = 0;
+        const auto stop = [&] { return rig.reads_from_zero - read_before >= 2; }; // two files a slice
+        std::optional<cd::FileLeg> held;
+        std::vector<std::vector<std::string>> slices;
+        std::string cursor;
+        for (int slice = 0; slice < 10; ++slice) {
+            read_before = rig.reads_from_zero;
+            const cd::Request req = request_of(cursor.empty() ? std::map<std::string, std::string>{}
+                                                              : std::map<std::string, std::string>{{"cursor", cursor}});
+            cw::WalkCtx ctx;
+            ctx.platform.stop = stop;
+            auto stages = cw::walk_stages(ctx, no_sources(), no_sources(),
+                                          [] {
+                                              cw::WalkVolumes v;
+                                              v.units.push_back({"/r", "/r", {}});
+                                              return v;
+                                          },
+                                          [&](const cw::WalkUnit&, const std::function<bool()>& unit_stop) {
+                                              if (!keep || !held)
+                                                  held = rig.leg(); // the dropped leg is built anew for the slice
+                                              cd::FileLeg l = *held;
+                                              l.stop = unit_stop;
+                                              return l;
+                                          });
+            const Answer a = run(walk_env(req, std::move(stages), stop), req);
+            slices.push_back(a.rows);
+            cursor = a.cursor();
+            if (cursor.empty())
+                break;
+        }
+        return slices;
+    };
+    const auto kept = walk(true);
+    const auto dropped = walk(false);
+    CHECK(kept.size() >= 3); // several slices: the leg was dropped or kept between them
+    CHECK(kept == dropped);
+}
+
 // ---- vocabulary ----
 
 TEST_CASE("walk kinds: the walk's vocabulary is discover's seven, file and disk; the other actions refuse disk",

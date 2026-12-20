@@ -38,6 +38,8 @@
 #include <certificates_discover_linux_plan.hpp>
 #include <certificates_firmware.hpp>
 #include <certificates_governor.hpp>
+#include <certificates_scan.hpp>
+#include <certificates_walk.hpp>
 #include <protocols_action.hpp>
 
 #include "secret_wipe_probe.hpp"
@@ -1171,6 +1173,46 @@ TEST_CASE("discover slices: a cursor from another query or key is refused before
     auto no_key = env;
     no_key.key.value = st::Key{};
     CHECK(run(no_key, req).trailer().starts_with("discover|internal_error|key_unavailable|"));
+}
+
+TEST_CASE("discover slices: a token another process's key sealed is bad_cursor for each of the four shapes, with no plan built and no read",
+          "[certificates_discover]") {
+    struct Shape {
+        const char* name;
+        cd::CursorShape shape;
+    };
+    const std::array<Shape, 4> shapes = {{{"discover", cd::CursorShape{}},
+                                          {"scan", yuzu::certificates_scan::kScanCursor},
+                                          {"walk", yuzu::certificates_walk::kWalkCursor},
+                                          {"protocols", cd::CursorShape{.label = yuzu::certificates_protocols::kProtocolsCursorLabel}}}};
+    FakeStore a;
+    a.certs = {"a-cert-0", "a-cert-1", "a-cert-2"};
+    int plans = 0;
+    const auto req = request_of();
+    for (const Shape& s : shapes) {
+        INFO(s.name);
+        cd::CursorState state;
+        state.query = req.query_hash;
+        const std::string foreign = cd::encode_cursor(state, test_key(0x11), s.shape); // another process drew another key
+        REQUIRE_FALSE(foreign.empty());
+        auto env = env_for(req, nullptr);
+        env.cursor = s.shape;
+        env.make_plan = [&] {
+            ++plans;
+            return std::vector<cd::Source>{keyed("win:A", "machine", a)};
+        };
+        plans = 0;
+        const int before = a.page_calls;
+        const Answer refused = run(env, request_of({{"cursor", foreign}}));
+        CHECK(refused.result.exit_code == 1);
+        CHECK(refused.trailer().starts_with("discover|invalid|bad_cursor|"));
+        CHECK(refused.rows.size() == 1);
+        CHECK(plans == 0);
+        CHECK(a.page_calls == before);
+        // the control: the key that sealed it is believed
+        env.key.value = test_key(0x11);
+        CHECK(run(env, request_of({{"cursor", foreign}})).result.exit_code == 0);
+    }
 }
 
 TEST_CASE("discover slices: a replayed cursor repeats its slice exactly and skips nothing", "[certificates_discover]") {
