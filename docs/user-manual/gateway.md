@@ -2681,7 +2681,9 @@ read "What can still be lost" below before you rely on it.
   session process dying and its replacement registering the registry has none, although the stream
   is alive and the agent will not send again by itself. A report of an older session of the agent
   that is given up after the agent reconnected leaves the row alone while the registry names a live
-  session that is not that entry's. A report of the session the registry names that is given up over
+  session that is not that entry's; this holds whether the give-up is the upstream process's (an
+  entry it held) or the session's own refusal at admission, because a session that a newer one has
+  superseded can still stream for a while and still refuses reports. A report of the session the registry names that is given up over
   an OLDER session's row takes the row for its own session (a swap of exactly the row that was read,
   read again up to three times if the row changed meanwhile), so the older session's late hold
   cannot delete it with nothing owed. When the registry names NO session (the owner is restarting, or

@@ -228,7 +228,8 @@
 %% held by the session that is giving up), and which side makes the give-up: `session' (the
 %% agent's own session process, at an admission refusal) or `upstream' (the upstream process
 %% later, for an entry it held). Missing keys read as `undefined' (an entry admitted without
-%% a session, as the tests do) and `upstream'.
+%% a session, as the tests do) and `upstream'. `from' is for the log and the tests: no decision
+%% reads it, because the registry decides a row of another session for both sides.
 -type origin() :: #{session => term(), peer => term(), from => session | upstream}.
 -type owed_state() :: owed | asked | settled | no_custody.
 %% The owed row of an agent, as owed/1 reads it (stored as the tuple of the module doc).
@@ -544,12 +545,13 @@ mark_owed(AgentId, NowMs) when is_integer(NowMs) ->
     mark_owed(AgentId, #{}, NowMs).
 
 %% @doc mark_owed/2 for a give-up that comes from Origin (see origin()). A row of ANOTHER
-%% session than Origin's (both known and different) is not the give-up's to raise: from the
-%% upstream process this call leaves the row as it is (the entry belonged to an older session, and the
-%% newer one resent it by reconnecting; the marker yuzu_gw_guardian reads the registry and may then
-%% replace or keep it, replace_row/4 and adopt_row/3); from the agent's own session, which is by
-%% definition the live one, the old row is replaced by a fresh row of this session. A row or
-%% an origin without a session id matches any.
+%% session than Origin's (both known and different) is not the give-up's to raise, whichever side
+%% makes it: this call leaves the row as it is. From the upstream process the entry belonged to an
+%% older session and the newer one resent it by reconnecting; from the agent's own session (an
+%% admission refusal) the session may be one a newer session has superseded and that still
+%% streams, so it is not necessarily the live one (COD-04). The marker, yuzu_gw_guardian, reads
+%% the registry for both and may then replace the row or keep it, replace_row/4 and adopt_row/3. A
+%% row or an origin without a session id matches any.
 -spec mark_owed(term(), origin(), integer()) -> ok.
 mark_owed(AgentId, Origin, NowMs) when is_map(Origin), is_integer(NowMs) ->
     _ = mark(AgentId, Origin, NowMs, undefined),
@@ -561,14 +563,14 @@ mark_owed(AgentId, Origin, NowMs) when is_map(Origin), is_integer(NowMs) ->
 %% HoldId `undefined' the row records no hold sent (mark_owed/2,3: the tick sends the first
 %% one). Returns which change was made and the row as written: `created' (a new row),
 %% `raised' (Gen + 1 of a row already `owed'), `returned' (an `asked' or `settled' row back to
-%% `owed'), `replaced' (the session's own refusal over another session's row), `no_custody' (the
+%% `owed'), `no_custody' (the
 %% row of the agent's own session says it keeps no copy: the caller counts the report lost,
 %% plan v3 decision 3), `other_session' (see mark_owed/3) or `ignored' (no table); the last
 %% three write nothing: `no_custody' and `ignored' return `none', and `other_session' returns the
 %% other session's row AS IT WAS READ, so that a caller that decides the row should be replaced
 %% can do it with replace_row/4 on exactly that row.
 -spec mark(term(), origin(), integer(), undefined | binary()) ->
-    {ok, created | raised | returned | replaced | other_session | no_custody | ignored,
+    {ok, created | raised | returned | other_session | no_custody | ignored,
      owed_row() | none}.
 mark(AgentId, Origin, NowMs, HoldId) ->
     Key = {owed, AgentId},
@@ -662,15 +664,17 @@ same_session(A, B)         -> A =:= B.
 
 %% What a mark from Origin makes of the row as it was read: the change, `no_custody' (a row
 %% that keeps no custody), or `other_session' (see mark_owed/3).
-marked(#{agent := AgentId, session := RowSession} = Row, Origin, NowMs, HoldId) ->
+marked(#{session := RowSession} = Row, Origin, NowMs, HoldId) ->
     case same_session(RowSession, maps:get(session, Origin, undefined)) of
         true ->
             marked(Row, NowMs, HoldId);
         false ->
-            case maps:get(from, Origin, upstream) of
-                session  -> {fresh(AgentId, Origin, NowMs, HoldId), replaced};
-                upstream -> other_session
-            end
+            %% Whichever side makes the give-up, another session's row is not this call's to
+            %% replace: a session that a newer one superseded still streams and still admits
+            %% reports, so "the refusing session is the live one" is not true of every
+            %% session-origin give-up (COD-04). The registry decides it for both
+            %% (yuzu_gw_guardian:owe_other_session/5), through replace_row/4 and adopt_row/3.
+            other_session
     end.
 
 %% What a mark makes of the row as it was read (the same session). A row that goes back to

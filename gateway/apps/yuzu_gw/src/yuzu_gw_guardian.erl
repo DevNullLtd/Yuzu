@@ -224,8 +224,12 @@ custody_reason(false) -> no_custody_refused.
 %% reconnect resent that entry). The reverse is the race of plan v3 R3: the row is an OLDER
 %% session's (made by an earlier give-up, its hold cast to the live session's process and not yet
 %% handled, which will delete it) and this entry is the LIVE session's: it is owed under the live
-%% session, exactly as that session's own refusal would owe it (the row is replaced, a first hold
-%% goes to the live session). The replacement is a compare-and-swap on the EXACT row that was read
+%% session (the row is replaced, a first hold goes to the live session). This holds for a give-up
+%% from either side, the upstream process for a held entry or the agent's own session for a refusal
+%% at admission: the registry, not the side, says whether the session is the live one, because a
+%% session that a newer one has superseded still streams for a while and still admits reports
+%% (COD-04). A refusal of such a superseded session leaves the live row, is counted like any
+%% refusal and sends nobody a hold. The replacement is a compare-and-swap on the EXACT row that was read
 %% (yuzu_gw_guardian_store:replace_row/4), never a write over whatever is there by then: a newer
 %% session that marked its own row since keeps it, and the decision is taken again from a fresh
 %% read (at most ?OWE_TRIES times, then the row is left). A registry that names ANOTHER live session
@@ -247,8 +251,7 @@ owe(AgentId, Origin, HoldId) ->
 
 owe(AgentId, Origin, HoldId, Tries) ->
     case yuzu_gw_guardian_store:mark(AgentId, Origin, erlang:monotonic_time(millisecond), HoldId) of
-        {ok, Event, #{hold_id := HoldId} = Row} when Event =:= created; Event =:= returned;
-                                                      Event =:= replaced ->
+        {ok, Event, #{hold_id := HoldId} = Row} when Event =:= created; Event =:= returned ->
             yuzu_gw_guardian_signal:first_hold(Row);
         {ok, no_custody, none} ->
             no_custody;

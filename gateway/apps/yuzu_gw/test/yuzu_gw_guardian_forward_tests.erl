@@ -1959,8 +1959,10 @@ no_custody_ttl_end_balances() ->
 %% Rows 1 and 1a of the plan: a give-up of an entry of the row's own session raises the row; an
 %% entry of ANOTHER session, given up by the upstream process while the registry names a live
 %% session that is not the entry's, leaves the row (it is counted returned all the same: the newer
-%% session's reconnect resent it); the session's own refusal replaces the row of an older session by
-%% one of its own. Where the registry names NO session (an owner mid-restart, UP-15) the row is kept
+%% session's reconnect resent it); the same holds for the refusal at admission of a session the
+%% registry does not name (COD-04: it may be one a newer session superseded), while the refusal of the
+%% session the registry names replaces the row of an older session by one of its own
+%% (yuzu_gw_agent_tests). Where the registry names NO session (an owner mid-restart, UP-15) the row is kept
 %% owed for whichever session returns (it takes no session), so that no session's stale clause can
 %% delete it with nothing owed (yuzu_gw_agent_tests, R3).
 give_up_names_the_session_of_the_entry() ->
@@ -1979,10 +1981,11 @@ give_up_names_the_session_of_the_entry() ->
         ?assertEqual(3, c(forward_returned, ttl)),
         ok = yuzu_gw_guardian:give_up(agent(1), agent_full, 1, #{session => <<"s-B">>, peer => <<"q">>,
                                                                  from => session}),
-        ?assertMatch(#{session := <<"s-B">>, peer := <<"q">>, gen := 1, state := owed}, owed(agent(1))),
+        ?assertEqual(Before, owed(agent(1))),
+        ?assertEqual(1, c(forward_returned, agent_full)),
         %% an entry that names no session (admitted without one) matches any row
         ok = yuzu_gw_guardian:give_up(agent(1), ttl),
-        ?assertMatch(#{session := <<"s-B">>, gen := 2}, owed(agent(1)))
+        ?assertMatch(#{session := <<"s-A">>, gen := 3}, owed(agent(1)))
     after
         ok = yuzu_gw_registry:deregister_agent(agent(1)),
         Live ! stop
@@ -1992,7 +1995,7 @@ give_up_names_the_session_of_the_entry() ->
     %% the registry names no session: it cannot say which session is the older, so the row is kept
     %% owed for whichever returns (no session, one report more on it)
     ok = yuzu_gw_guardian:give_up(agent(1), ttl, 1, Up(<<"s-C">>)),
-    ?assertMatch(#{session := undefined, gen := 3, state := owed}, owed(agent(1))).
+    ?assertMatch(#{session := undefined, gen := 4, state := owed}, owed(agent(1))).
 
 %% The entry carries the session and peer its session stamped at admission, and the upstream
 %% process's give-up of it (here a TTL at dequeue) marks the row with them.

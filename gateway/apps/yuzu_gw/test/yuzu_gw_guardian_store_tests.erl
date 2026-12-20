@@ -1552,8 +1552,9 @@ an_entry_carries_its_sessions_origin_test() ->
     end).
 
 %% A row is made for the session of the give-up; a give-up of the same session raises it; of
-%% another session, from the upstream process, it leaves the row; of another session, from that
-%% session's own admission refusal, it replaces the row. A side without a session id matches any.
+%% another session it leaves the row, from the upstream process and from that session's own
+%% admission refusal alike (COD-04: the refusing session is not necessarily the live one; the
+%% registry decides, in yuzu_gw_guardian). A side without a session id matches any.
 a_mark_names_its_session_and_another_sessions_upstream_mark_is_refused_test() ->
     with_store([], fun() ->
         Up = fun(S) -> #{session => S, peer => <<"p">>, from => upstream} end,
@@ -1566,14 +1567,16 @@ a_mark_names_its_session_and_another_sessions_upstream_mark_is_refused_test() ->
         %% an entry of an older session, given up later by the upstream process
         ok = yuzu_gw_guardian_store:mark_owed(a, Up(<<"s-OLD">>), 300),
         ?assertEqual(Row, yuzu_gw_guardian_store:owed(a)),
-        %% the session's own refusal: the live session, the row is its own now
+        %% another session's own refusal: the row is not the refusal's to replace either, and
+        %% mark/4 hands the row back as it was read, for the caller that asks the registry
+        ?assertEqual({ok, other_session, Row},
+                     yuzu_gw_guardian_store:mark(a, #{session => <<"s-B">>, peer => <<"q">>,
+                                                      from => session}, 400, undefined)),
         ok = yuzu_gw_guardian_store:mark_owed(a, #{session => <<"s-B">>, peer => <<"q">>, from => session}, 400),
-        ?assertMatch(#{session := <<"s-B">>, peer := <<"q">>, gen := 1, since_ms := 400, rounds := 0,
-                       state := owed},
-                     yuzu_gw_guardian_store:owed(a)),
+        ?assertEqual(Row, yuzu_gw_guardian_store:owed(a)),
         %% without a session on either side the rows match
         ok = yuzu_gw_guardian_store:mark_owed(a, 500),
-        ?assertMatch(#{session := <<"s-B">>, gen := 2}, yuzu_gw_guardian_store:owed(a)),
+        ?assertMatch(#{session := <<"s-A">>, gen := 3}, yuzu_gw_guardian_store:owed(a)),
         ok = yuzu_gw_guardian_store:mark_owed(c, 600),
         ok = yuzu_gw_guardian_store:mark_owed(c, Up(<<"s-C">>), 700),
         ?assertMatch(#{session := undefined, gen := 2}, yuzu_gw_guardian_store:owed(c)),
@@ -1660,8 +1663,10 @@ adopting_a_row_clears_the_hold_acknowledgement_test() ->
         ?assertMatch({send, _, _}, yuzu_gw_guardian_signal:hold_on_entry(a, <<"s-2">>))
     end).
 
-%% A row that keeps no custody is not touched by an upstream give-up of its own session, and is
-%% replaced by a live session's own refusal of another one (the new session may hold custody).
+%% A row that keeps no custody is not touched by an upstream give-up of its own session. Another
+%% session's refusal does not replace it by itself either (the refusing session is not necessarily
+%% the live one); when the registry names that session, replace_row/4 does (the new session may
+%% hold custody).
 a_no_custody_row_is_replaced_only_by_a_newer_session_test() ->
     with_store([], fun() ->
         ok = yuzu_gw_guardian_store:mark_owed(a, #{session => <<"s-A">>, from => upstream}, 1),
@@ -1671,6 +1676,10 @@ a_no_custody_row_is_replaced_only_by_a_newer_session_test() ->
         ok = yuzu_gw_guardian_store:mark_owed(a, #{session => <<"s-A">>, from => upstream}, 5),
         ?assertMatch(#{state := no_custody, gen := 1}, yuzu_gw_guardian_store:owed(a)),
         ok = yuzu_gw_guardian_store:mark_owed(a, #{session => <<"s-B">>, from => session}, 9),
+        ?assertMatch(#{state := no_custody, session := <<"s-A">>}, yuzu_gw_guardian_store:owed(a)),
+        {ok, other_session, Stale} = yuzu_gw_guardian_store:mark(a, #{session => <<"s-B">>,
+                                                                      from => session}, 9, <<"h">>),
+        {ok, replaced, _} = yuzu_gw_guardian_store:replace_row(Stale, #{session => <<"s-B">>}, 9, <<"h">>),
         ?assertMatch(#{state := owed, session := <<"s-B">>}, yuzu_gw_guardian_store:owed(a))
     end).
 
