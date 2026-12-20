@@ -498,7 +498,29 @@ def adhoc_problems(options_text: str, others: dict[str, str]) -> list[tuple[str,
     return found
 
 
+_ROOT_MESON = "meson.build"
+_ADHOC_GUARD = re.compile(
+    r"ifhost_machine\.system\(\)=='darwin'andget_option\('macos_session_peer_identity'\)=='adhoc'and"
+    r"not\(get_option\('buildtype'\)in\['debug','debugoptimized'\]\)error\(")
+
+
+def root_adhoc_guard_problems(meson_text: str) -> list[tuple[str, str]]:
+    """The root meson.build refuses the development peer identity outside a debug build: an allow-list of
+    the two buildtypes, so a new buildtype is refused until someone adds it."""
+    flat = re.sub(r"\s+", "", re.sub(r"\\\n", "", re.sub(r"#[^\n]*", "", meson_text)))
+    if not _ADHOC_GUARD.search(flat):
+        return [("adhoc-release-refused", f"{_ROOT_MESON} must call error() when {PEER_OPTION} is the "
+                 f"development value and the buildtype is neither debug nor debugoptimized: a release "
+                 f"build that accepts any signed helper is the defect{HINT}")]
+    return []
+
+
 _ADHOC_DIRS = (".github/workflows", "scripts", "deploy/packaging")
+
+
+def load_root_meson(root: str = REPO_ROOT) -> str:
+    with open(os.path.join(root, _ROOT_MESON), encoding="utf-8") as fh:
+        return fh.read()
 
 
 def load_adhoc(root: str = REPO_ROOT) -> tuple[str, dict[str, str]]:
@@ -964,6 +986,16 @@ def selftest() -> int:
     expect("adhoc-peer-off" not in adhoc_ids(options, dict(others, **{"scripts/x.sh": "# an ad hoc check, adhocracy"})),
            "adhoc-peer-off: 'ad hoc' and a longer word must not count")
 
+    root_meson = load_root_meson()
+    expect(root_adhoc_guard_problems(root_meson) == [], "the real root meson.build must refuse the development peer identity")
+    expect(root_adhoc_guard_problems(root_meson.replace("get_option('buildtype') in ['debug', 'debugoptimized']", "true", 1)) != [],
+           "adhoc-release-refused: a guard that no longer tests the buildtype was NOT detected")
+    expect(root_adhoc_guard_problems(root_meson.replace("== 'adhoc'", "== 'other'", 1)) != [],
+           "adhoc-release-refused: a guard on another value was NOT detected")
+    expect(root_adhoc_guard_problems(root_meson.replace("error('-Dmacos_session_peer_identity=adhoc", "message('-Dmacos_session_peer_identity=adhoc", 1)) != [],
+           "adhoc-release-refused: a guard that only messages was NOT detected")
+    expect(root_adhoc_guard_problems("") != [], "adhoc-release-refused: no guard (stale pin) was NOT detected")
+
     # ── the release requirement ──
     rules, release = load_release()
     expect(release_problems(rules, release) == [],
@@ -995,7 +1027,8 @@ def selftest() -> int:
 def main() -> int:
     if "--selftest" in sys.argv[1:]:
         return selftest()
-    found = problems(load()) + adhoc_problems(*load_adhoc()) + release_problems(*load_release())
+    found = (problems(load()) + adhoc_problems(*load_adhoc()) + root_adhoc_guard_problems(load_root_meson())
+             + release_problems(*load_release()))
     for rid, msg in found:
         print(f"FAIL [{rid}]: {msg}", file=sys.stderr)
     if found:
