@@ -1305,6 +1305,47 @@ TEST_CASE("sender over the store[pg]: a request reclaimed as ambiguous gets its 
     CHECK(e.transport.sends == 0);
 }
 
+TEST_CASE("sender over the store[pg]: a request that expires while its audit row is owed is "
+          "reconciled with the attempt's own reason",
+          "[pg][outbound_request][outbound_claim][outbound_sender][outbound_reconciler]") {
+    E2e e;
+    const auto id = e.enqueue("k1");
+    e.transport.result = {};
+    e.transport.result.core.outcome = SendOutcome::NotSent;
+    e.transport.result.core.reason = OutcomeReason::DestinationRefused;
+    e.audit_up = false; // the outcome row of the attempt cannot be stored
+    CHECK(e.sender.tick() == 1);
+    CHECK(e.f.column(id, "state") == "retry_wait");
+    CHECK(e.f.column(id, "outcome_reason") == "not_sent");
+    CHECK(e.f.column(id, "audit_owed") == "true");
+    e.f.sql("UPDATE outbound_request_store.request SET created_at = now() - interval '2 hours', "
+            "expires_at = now() - interval '1 hour', updated_at = now() - interval '1 minute' "
+            "WHERE id = '" +
+            id + "'");
+    CHECK(e.f.store->expire_due(10).value().size() == 1);
+    CHECK(e.f.column(id, "state") == "expired");
+    CHECK(e.f.column(id, "outcome_reason") == "not_sent");
+    CHECK(e.f.column(id, "audit_owed") == "true");
+    e.f.sql("UPDATE outbound_request_store.request SET updated_at = now() - interval '1 minute'");
+
+    StoreReconcilerBackend backend{*e.f.store};
+    std::vector<SubmitAuditRow> rows;
+    OutboundAuditReconciler reconciler{ReconcilerDeps{backend,
+                                                      [&](const SubmitAuditRow& row) {
+                                                          rows.push_back(row);
+                                                          return true;
+                                                      },
+                                                      [] { return false; }, [] { return true; },
+                                                      nullptr}};
+    CHECK(reconciler.pass().written == 1);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].detail.find("state=expired") != std::string::npos);
+    CHECK(rows[0].detail.find("reason=not_sent") != std::string::npos);
+    CHECK(rows[0].detail.find("expired_unsent") == std::string::npos);
+    CHECK(e.f.column(id, "audit_owed") == "false");
+    CHECK(e.transport.sends == 1);
+}
+
 TEST_CASE("sender over the store[pg]: with four workers two connections run side by side and one "
           "connection never has two in flight",
           "[pg][outbound_request][outbound_claim][outbound_sender]") {

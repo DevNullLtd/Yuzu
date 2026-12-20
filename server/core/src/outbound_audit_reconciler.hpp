@@ -21,12 +21,12 @@
 ///
 /// A request holds one flag, not one per attempt. If an attempt ends in `retry_wait` and its audit
 /// write fails, the next claim can be held (`paced`, `audit_unavailable`, claim lost) before a
-/// pass runs. A give-back to `retry_wait` and a reclaim of an expired claim that sent nothing keep
-/// the stored reason while the flag is set, so the reconciler writes ONE row, from the stored
-/// columns, with the earlier attempt's reason; its attempt number is the later claim's, and the
-/// earlier attempt gets no row of its own. A later claim that ends `dead` or `needs_resolution`
-/// writes its own reason, and the row describes that outcome. Delivered, dead and
-/// needs-resolution rows are never claimed again, so their rows are exact. No send and no state
+/// pass runs. A give-back to `retry_wait`, a reclaim of an expired claim that sent nothing and the
+/// expiry of the request keep the stored reason while the flag is set, so the reconciler writes
+/// ONE row, from the stored columns, with the earlier attempt's reason; its attempt number is the
+/// later claim's, and the earlier attempt gets no row of its own. A later claim that ends `dead` or
+/// `needs_resolution` writes its own reason, and the row describes that outcome. Delivered, dead
+/// and needs-resolution rows are never claimed again, so their rows are exact. No send and no state
 /// change follows from the reconciler.
 ///
 /// The job runs on the leader only (background_jobs.hpp). The row is built only from stored

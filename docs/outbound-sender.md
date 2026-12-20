@@ -189,8 +189,8 @@ row through the same path, so its row reads `outbound.request.outcome` with the 
 
 The flag is one boolean per request. If an attempt settles to `retry_wait` and its audit write
 fails, the next claim can be held (`paced`, `audit_unavailable`, claim lost) before a reconciler
-pass runs. A give-back to `retry_wait` and a reclaim of an expired claim that sent nothing keep the
-stored reason while the flag is set, so the reconciler writes one row, from the stored columns, with
+pass runs. A give-back to `retry_wait`, a reclaim of an expired claim that sent nothing and the
+expiry of the request (it becomes `expired`) keep the stored reason while the flag is set, so the reconciler writes one row, from the stored columns, with
 the earlier attempt's reason; the attempt number on it is the later claim's, and the earlier attempt
 gets no row of its own. A later claim that ends `dead` or `needs_resolution` writes its own reason,
 and the row describes that outcome.
@@ -244,8 +244,8 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
 - **Spacing and holds are memory only.** After a restart or a handover a queued request can get one
   more throttle answer; see "Spacing".
 - **The reconciler can write a second row** (at least once), and a request holds one flag, not one
-  per attempt: while the flag is set, a later claim that goes back to `retry_wait` keeps the
-  earlier attempt's reason, the one row carries the later claim's attempt number, and the earlier
+  per attempt: while the flag is set, a later claim that goes back to `retry_wait`, or a request
+  that expires, keeps the earlier attempt's reason, the one row carries the later claim's attempt number, and the earlier
   attempt gets no row of its own; see "The audit reconciler".
 - **The attempt counter counts every claim.** A claim given back for spacing or held by a send-time
   check counts, so the counter can run ahead of the number of sends; see "Backoff and Retry-After".
@@ -322,8 +322,8 @@ What the sender and its wiring borrow, and what is cleared or joined before the 
   to failover only: it lowers the chance that a standby lacks the last commits, and does nothing for
   a restore. Nothing can submit a
   request before PR 1.8, so this matters from that release; it is a prerequisite to settle there.
-- **Upgrading a fleet**: until PR 1.8, upgrade all replicas together or drain the queue
-  first. A replica whose pack digest or definition set differs becomes the leader, ends every queued
+- **Upgrading a fleet**: the deployment contract is a hard cutover (a fresh deployment; no
+  in-place, rolling or mixed-version upgrade), so no drain procedure is given. A replica whose pack digest or definition set differs becomes the leader, ends every queued
   request of that pack `dead` (a changed digest or a definition change is a denial), and the caller
   key of a dead request stays bound.
 - **Key trouble**: a credential that cannot be decrypted holds its requests (they are retried every

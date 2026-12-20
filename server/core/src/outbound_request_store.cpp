@@ -722,11 +722,14 @@ OutboundRequestStore::expire_due(std::size_t limit) {
     if (!lease)
         return std::unexpected(Error::Unavailable);
     // The clock is now(): no process time is bound. SKIP LOCKED leaves a row another transaction
-    // holds (a claim, in 1.6) for the next call.
+    // holds (a claim, in 1.6) for the next call. A row whose audit flag is set keeps its stored
+    // reason (the earlier attempt's outcome, which the reconciler still owes a row for); the
+    // state still becomes `expired`.
     const pg::PgResult res = pg::exec_params(
         lease.get(),
         "UPDATE outbound_request_store.request SET state = 'expired', "
-        "outcome_reason = 'expired_unsent', updated_at = now() WHERE id IN ("
+        "outcome_reason = CASE WHEN audit_owed AND outcome_reason IS NOT NULL THEN outcome_reason "
+        "ELSE 'expired_unsent' END, updated_at = now() WHERE id IN ("
         "SELECT id FROM outbound_request_store.request WHERE state IN ('pending','retry_wait') "
         "AND expires_at <= now() ORDER BY expires_at, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED) "
         "AND state IN ('pending','retry_wait') RETURNING id::text",

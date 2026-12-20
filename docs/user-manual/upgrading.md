@@ -95,8 +95,8 @@ nothing and the queue stays empty. What changes on upgrade:
 - **Network:** once requests can be sent, the leader makes outbound HTTPS connections to each
   connection's host and port. Allow the egress from every replica: only the current leader sends, so
   the source address changes on a failover.
-- **Rolling upgrade:** until the release that adds the submit surface (see the outbound sender page), upgrade all replicas together or drain the queue first.
-  A changed pack digest or definition ends queued requests `dead`.
+- **Deployment:** this describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every replica runs this build, and this page gives no procedure for an in-place, rolling or mixed-version upgrade.
+- **Pack changes:** a changed pack digest or definition ends queued requests `dead`.
 
 See [outbound sender](../outbound-sender.md).
 

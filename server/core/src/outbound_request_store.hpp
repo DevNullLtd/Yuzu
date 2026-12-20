@@ -81,8 +81,8 @@ public:
     [[nodiscard]] Result<QueueCounts> count_queue() const;
 
     /// Moves up to `limit` pending or retry_wait requests whose `expires_at` has passed to
-    /// `expired` (reason `expired_unsent`) and returns their ids. A `sending` request is never
-    /// touched. The clock is the database's.
+    /// `expired` (reason `expired_unsent`, or the stored reason while `audit_owed` is set) and
+    /// returns their ids. A `sending` request is never touched. The clock is the database's.
     [[nodiscard]] Result<std::vector<std::string>> expire_due(std::size_t limit);
 
     // --- the sender's writes (PR 1.6). Every timestamp is the database's; `ttl` and the delays

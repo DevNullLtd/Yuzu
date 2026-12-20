@@ -431,6 +431,31 @@ TEST_CASE("request store[pg]: expire_due expires only unsent due requests",
     CHECK(f.value("SELECT count(*) FROM outbound_request_store.attempt") == "0");
 }
 
+TEST_CASE("request store[pg]: expire_due keeps the reason of an owed audit row",
+          "[pg][outbound_request]") {
+    Fixture f;
+    std::vector<std::string> ids;
+    for (int i = 0; i < 3; ++i)
+        ids.push_back(f.store->enqueue(make("o" + std::to_string(i))).value().id);
+    const std::string past =
+        "created_at = now() - interval '2 hours', expires_at = now() - interval '1 hour'";
+    const auto set = [&](const std::string& id, const std::string& assign) {
+        f.sql("UPDATE outbound_request_store.request SET " + assign + " WHERE id = '" + id + "'");
+    };
+    set(ids[0], past + ", state = 'retry_wait', outcome_reason = 'http_503', audit_owed = true");
+    set(ids[1], past + ", state = 'retry_wait', outcome_reason = 'http_503'");
+    set(ids[2], past + ", audit_owed = true"); // pending: no stored reason
+    REQUIRE(f.store->expire_due(100).value().size() == 3);
+    const auto owed = f.store->get(ids[0]).value();
+    CHECK(owed.state == S::Expired);
+    CHECK(owed.outcome_reason == "http_503"); // kept: the flag is set
+    CHECK(owed.audit_owed);
+    CHECK(f.store->get(ids[1]).value().state == S::Expired);
+    CHECK(f.store->get(ids[1]).value().outcome_reason == "expired_unsent"); // replaced
+    CHECK(f.store->get(ids[2]).value().state == S::Expired);
+    CHECK(f.store->get(ids[2]).value().outcome_reason == "expired_unsent");
+}
+
 TEST_CASE("request store[pg]: expire_due honours its limit and runs again",
           "[pg][outbound_request]") {
     Fixture f;

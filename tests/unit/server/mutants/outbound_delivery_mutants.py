@@ -160,6 +160,9 @@ MUTANTS = [
     ("43-reclaim-replaces-the-reason-of-an-owed-row", "outbound_request_store.cpp", [
         ('" THEN \'claim_lost_after_intent\' WHEN r.audit_owed THEN r.outcome_reason ELSE "\n            "\'claim_lost_before_intent\' END, next_attempt_at',
          '" THEN \'claim_lost_after_intent\' ELSE \'claim_lost_before_intent\' END, "\n            "next_attempt_at')]),
+    ("44-expiry-replaces-the-reason-of-an-owed-row", "outbound_request_store.cpp", [
+        ('"outcome_reason = CASE WHEN audit_owed AND outcome_reason IS NOT NULL THEN outcome_reason "\n        "ELSE \'expired_unsent\' END, updated_at = now() WHERE id IN ("',
+         '"outcome_reason = \'expired_unsent\', updated_at = now() WHERE id IN ("')]),
 ]
 # name, file, old, new, check (16 or 17 of tests/test_outbound_seam_lexical.py)
 WIRING_MUTANTS = [
