@@ -30,8 +30,6 @@ static_assert(resolve_body_cap("POST", "/api/v1/outbound/requests/abc/resolve").
                   ob::kResolutionBodyMaxBytes,
               "the pre-routing body cap must not be tighter than the resolve handler's");
 
-constexpr const char* kCancelLabel = "POST /api/v1/outbound/requests/{id}/cancel";
-constexpr const char* kResolveLabel = "POST /api/v1/outbound/requests/{id}/resolve";
 const std::string kTargetType{ob::kRequestTargetType};
 
 std::string ok_json(json data) {
@@ -213,8 +211,7 @@ void OutboundResolutionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     // The gates both routes share, in the order of the file comment. Returns the session, or
     // nullopt when a gate wrote the answer.
     const auto gate = [this](const httplib::Request& req, httplib::Response& res,
-                                             const char* verb, const char* label,
-                                             const std::string& id) -> std::optional<auth::Session> {
+                                             const char* verb, const std::string& id) -> std::optional<auth::Session> {
         prepare(res);
         if (!deps_.auth_fn || !deps_.perm_fn) {
             rest_error(res, 503, "service unavailable"); // a wiring fault lasts until a restart
@@ -233,19 +230,23 @@ void OutboundResolutionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             return std::nullopt;
         if (deps_.write_gate.refuse_cross_site(deps_.audit_fn, req, res, verb))
             return std::nullopt;
-        if (deps_.step_up_fn && !deps_.step_up_fn(req, res, *session, label))
-            return std::nullopt;
+        return session;
+    };
+
+    // The gates after step-up, in the order of the file comment: store readiness, then body size.
+    // Each handler calls step_up_fn itself, with its own literal label, between gate and this.
+    const auto gate_tail = [this](const httplib::Request& req, httplib::Response& res) {
         if (!deps_.ready_fn || !deps_.ready_fn()) {
             rest_error(res, 503, ob::resolution_error_message(ob::ResolutionError::Unavailable),
                        ob::resolution_error_name(ob::ResolutionError::Unavailable), {},
                        ob::kStoreUnavailableRetrySeconds);
-            return std::nullopt;
+            return false;
         }
         if (req.body.size() > ob::kResolutionBodyMaxBytes) {
             rest_error(res, 413, "request body too large", "body_too_large");
-            return std::nullopt;
+            return false;
         }
-        return session;
+        return true;
     };
 
     const auto actor_of = [](const auth::Session& session, httplib::Response& res) {
@@ -283,11 +284,17 @@ void OutboundResolutionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     };
 
     sink.Post(R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/cancel)",
-              [this, gate, refuse_audited, actor_of, answer](const httplib::Request& req,
+              [this, gate, gate_tail, refuse_audited, actor_of, answer](const httplib::Request& req,
                                                              httplib::Response& res) {
                   const std::string id = req.matches[1].str();
-                  const auto session = gate(req, res, "outbound.request.cancel", kCancelLabel, id);
+                  const auto session = gate(req, res, "outbound.request.cancel", id);
                   if (!session)
+                      return;
+                  if (deps_.step_up_fn &&
+                      !deps_.step_up_fn(req, res, *session,
+                                        "POST /api/v1/outbound/requests/{id}/cancel"))
+                      return;
+                  if (!gate_tail(req, res))
                       return;
                   const auto note = ob::parse_cancel_body(req.body);
                   if (!note) {
@@ -303,12 +310,18 @@ void OutboundResolutionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
               });
 
     sink.Post(R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/resolve)",
-              [this, gate, refuse_audited, actor_of, answer](const httplib::Request& req,
+              [this, gate, gate_tail, refuse_audited, actor_of, answer](const httplib::Request& req,
                                                              httplib::Response& res) {
                   const std::string id = req.matches[1].str();
                   const auto session =
-                      gate(req, res, "outbound.request.resolve", kResolveLabel, id);
+                      gate(req, res, "outbound.request.resolve", id);
                   if (!session)
+                      return;
+                  if (deps_.step_up_fn &&
+                      !deps_.step_up_fn(req, res, *session,
+                                        "POST /api/v1/outbound/requests/{id}/resolve"))
+                      return;
+                  if (!gate_tail(req, res))
                       return;
                   auto body = ob::parse_resolve_body(req.body);
                   if (!body) {

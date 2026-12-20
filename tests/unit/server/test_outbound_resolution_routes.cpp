@@ -189,7 +189,8 @@ TEST_CASE("the body cap of a cancel or resolve is 4 KiB and holds the longest no
 TEST_CASE("both routes have a kRequired step-up row with the label the handler passes",
           "[outbound_resolution_routes][stepup]") {
     for (const char* tail : {"cancel", "resolve"}) {
-        const auto* row = step_up_policy_for("POST", path_of(std::string{"/"} + tail));
+        const auto* row = step_up_policy_for(
+            "POST", std::string{"/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/"} + tail);
         INFO(tail);
         REQUIRE(row != nullptr);
         CHECK(row->cls == StepUpClass::kRequired);

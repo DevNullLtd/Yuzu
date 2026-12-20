@@ -311,8 +311,10 @@ TEST_CASE("the submit route has a kRequired step-up row and no read has one",
 TEST_CASE("the cancel and resolve routes have kRequired step-up rows and fall under the request "
           "body-cap row",
           "[outbound_request_routes][stepup][resolution]") {
-    const auto* cancel = step_up_policy_for("POST", R"(/api/v1/outbound/requests/0b9b1f0e-6f0a/cancel)");
-    const auto* resolve = step_up_policy_for("POST", R"(/api/v1/outbound/requests/0b9b1f0e-6f0a/resolve)");
+    const auto* cancel = step_up_policy_for(
+        "POST", R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/cancel)");
+    const auto* resolve = step_up_policy_for(
+        "POST", R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/resolve)");
     REQUIRE(cancel != nullptr);
     REQUIRE(resolve != nullptr);
     CHECK(cancel->cls == StepUpClass::kRequired);

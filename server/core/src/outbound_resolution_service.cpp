@@ -65,11 +65,6 @@ std::string clip_utf8(std::string text, std::size_t max) {
     return text;
 }
 
-/// Every store or audit fault is Unavailable to the caller: it cannot act on which one it was.
-ResolutionFailure unavailable() {
-    return ResolutionFailure{ResolutionError::Unavailable, std::nullopt};
-}
-
 } // namespace
 
 bool valid_note(std::string_view note) noexcept {
