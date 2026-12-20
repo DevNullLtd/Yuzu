@@ -18,6 +18,8 @@
  *   proc|pid|name|sha256|path      (list_hashed; sha256/path empty if unresolved)
  *   proc|pid|ppid|name|sha256|path (list_tree; ppid 0 = root; sha256/path empty if unresolved)
  *   process|... and summary|...    (detail; the columns are kDetailColumns)
+ *   error|not_listed|<cause>       (list / list_hashed / list_tree / query, when the OS gave no
+ *                                   listing: <cause> is os_error_<code> or empty; the command fails)
  */
 
 #include <yuzu/agent/account_name_read.hpp>   // yuzu::agent::read_account_names
@@ -67,6 +69,7 @@
 #endif
 
 #ifdef __linux__
+#include <cerrno>
 #include <dirent.h>
 #include <fcntl.h>    // open (O_NONBLOCK on the exe link)
 #include <fstream>
@@ -76,7 +79,7 @@
 
 #ifdef __APPLE__
 #include <libproc.h> // proc_pidpath
-#include <yuzu/agent/process_enum.hpp> // yuzu::agent::enumerate_processes (sysctl KERN_PROC_ALL)
+#include <yuzu/agent/process_enum.hpp> // yuzu::agent::enumerate_processes_checked (sysctl KERN_PROC_ALL)
 #endif
 
 namespace {
@@ -88,12 +91,22 @@ struct ProcessInfo {
     std::optional<std::uint64_t> start_ticks; // Linux: /proc/<pid>/stat starttime at enumeration
 };
 
-#ifdef _WIN32
-std::vector<ProcessInfo> enumerate_processes() {
+// One enumeration. A non-zero `error` is the code of the call that starts it (errno, or
+// GetLastError on Windows) and `procs` is then empty.
+struct Listing {
     std::vector<ProcessInfo> procs;
+    int error = 0;
+};
+
+#ifdef _WIN32
+Listing enumerate_processes() {
+    Listing out;
+    std::vector<ProcessInfo>& procs = out.procs;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE)
-        return procs;
+    if (snap == INVALID_HANDLE_VALUE) {
+        out.error = static_cast<int>(GetLastError());
+        return out;
+    }
 
     PROCESSENTRY32W pe{};
     pe.dwSize = sizeof(pe);
@@ -108,7 +121,7 @@ std::vector<ProcessInfo> enumerate_processes() {
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
-    return procs;
+    return out;
 }
 #elif defined(__linux__)
 std::optional<std::uint64_t> read_start_ticks(unsigned long pid) {
@@ -118,11 +131,14 @@ std::optional<std::uint64_t> read_start_ticks(unsigned long pid) {
     return yuzu::shared::read_stat_start_ticks(ifs); // the whole stream: see the helper
 }
 
-std::vector<ProcessInfo> enumerate_processes() {
-    std::vector<ProcessInfo> procs;
+Listing enumerate_processes() {
+    Listing out;
+    std::vector<ProcessInfo>& procs = out.procs;
     DIR* proc_dir = opendir("/proc");
-    if (!proc_dir)
-        return procs;
+    if (!proc_dir) {
+        out.error = errno;
+        return out;
+    }
 
     struct dirent* entry = nullptr;
     while ((entry = readdir(proc_dir)) != nullptr) {
@@ -171,7 +187,7 @@ std::vector<ProcessInfo> enumerate_processes() {
         procs.push_back(std::move(pi));
     }
     closedir(proc_dir);
-    return procs;
+    return out;
 }
 #elif defined(__APPLE__)
 // Wraps the agent-core sysctl(KERN_PROC_ALL) enumerator (already linked via
@@ -186,9 +202,12 @@ std::vector<ProcessInfo> enumerate_processes() {
 //   - output is sorted ascending by pid -- `ps`'s natural order, whereas
 //     KERN_PROC_ALL is unordered; list_hashed/list_tree feed the server's
 //     device-page "Get live info" surface, which relies on this ordering.
-std::vector<ProcessInfo> enumerate_processes() {
-    std::vector<ProcessInfo> procs;
-    for (auto& p : yuzu::agent::enumerate_processes()) {
+Listing enumerate_processes() {
+    Listing out;
+    std::vector<ProcessInfo>& procs = out.procs;
+    auto listed = yuzu::agent::enumerate_processes_checked();
+    out.error = listed.error;
+    for (auto& p : listed.processes) {
         if (p.pid == 0)
             continue;
         ProcessInfo pi;
@@ -200,10 +219,10 @@ std::vector<ProcessInfo> enumerate_processes() {
     }
     std::sort(procs.begin(), procs.end(),
              [](const ProcessInfo& a, const ProcessInfo& b) { return a.pid < b.pid; });
-    return procs;
+    return out;
 }
 #else
-std::vector<ProcessInfo> enumerate_processes() {
+Listing enumerate_processes() {
     return {};
 }
 #endif
@@ -439,6 +458,19 @@ std::optional<yuzu::processes::Filters> filters_or_refuse(yuzu::CommandContext& 
     return *std::move(filters);
 }
 
+// The processes of one listing, or nothing after the one row (and the typed status) that says the
+// OS gave no listing to judge was written.
+std::optional<std::vector<ProcessInfo>> listing_or_refuse(yuzu::CommandContext& ctx) {
+    auto listing = enumerate_processes();
+    if (const auto none = yuzu::processes::not_listed(listing.error, listing.procs.size())) {
+        ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              none->provenance);
+        ctx.write_output(none->row);
+        return std::nullopt;
+    }
+    return std::move(listing.procs);
+}
+
 // What the filters see of a process as enumerate_processes() listed it.
 yuzu::processes::Subject listed_subject(const ProcessInfo& p) {
     yuzu::processes::Subject subject;
@@ -591,9 +623,11 @@ private:
         const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kListFilters);
         if (!filters)
             return 1;
-        auto procs = enumerate_processes();
+        const auto procs = listing_or_refuse(ctx);
+        if (!procs)
+            return 1;
         std::size_t unevaluated = 0;
-        for (const auto& p : procs) {
+        for (const auto& p : *procs) {
             const auto verdict = yuzu::processes::matches(*filters, listed_subject(p));
             if (verdict == yuzu::processes::FilterVerdict::unevaluated)
                 ++unevaluated;
@@ -638,14 +672,16 @@ private:
         const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kHashedFilters);
         if (!filters)
             return 1;
-        auto procs = enumerate_processes();
+        const auto procs = listing_or_refuse(ctx);
+        if (!procs)
+            return 1;
         auto hash_cache = make_action_cache(); // one action only
         const ImageGuard guard;
         yuzu::shared::ProcAccessTally tally; // WP13 UP14
         const auto action_deadline = std::chrono::steady_clock::now() + kActionBudget;
         yuzu::shared::HelperBudget budget{kMaxStuckHelpers};
         std::size_t unevaluated = 0;
-        for (const auto& p : procs) {
+        for (const auto& p : *procs) {
             const auto row = yuzu::processes::judge_hashed_row(
                 *filters, listed_subject(p), [&] { return resolve_exe_path(p.pid, tally); },
                 [&](const std::string& path) {
@@ -674,14 +710,16 @@ private:
         const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kHashedFilters);
         if (!filters)
             return 1;
-        auto procs = enumerate_processes();
+        const auto procs = listing_or_refuse(ctx);
+        if (!procs)
+            return 1;
         auto hash_cache = make_action_cache(); // one action only
         const ImageGuard guard;
         yuzu::shared::ProcAccessTally tally; // WP13 UP14
         const auto action_deadline = std::chrono::steady_clock::now() + kActionBudget;
         yuzu::shared::HelperBudget budget{kMaxStuckHelpers};
         std::size_t unevaluated = 0;
-        for (const auto& p : procs) {
+        for (const auto& p : *procs) {
             const auto row = yuzu::processes::judge_hashed_row(
                 *filters, listed_subject(p), [&] { return resolve_exe_path(p.pid, tally); },
                 [&](const std::string& path) {
@@ -735,10 +773,12 @@ private:
             return 1;
         }
 
-        auto procs = enumerate_processes();
+        const auto procs = listing_or_refuse(ctx);
+        if (!procs)
+            return 1;
         std::vector<const ProcessInfo*> matched;
         std::size_t unevaluated = 0;
-        for (const auto& p : procs) {
+        for (const auto& p : *procs) {
             const auto verdict = yuzu::processes::matches(*filters, listed_subject(p));
             if (verdict == yuzu::processes::FilterVerdict::unevaluated)
                 ++unevaluated;

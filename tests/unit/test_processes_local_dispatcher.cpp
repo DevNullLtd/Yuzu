@@ -158,6 +158,25 @@ TEST_CASE("processes plugin: list with a pid filter answers that one process", "
     CHECK(captured_rows(none.captured).empty());
 }
 
+TEST_CASE("processes plugin: query over a real listing is never answered as not listed",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto result = run(*plugin, "query", {{"name", "|no process has this|"}});
+    const auto rows = captured_rows(result.captured);
+    REQUIRE_FALSE(rows.empty());
+    // A cut 15-byte name on a shared Linux runner can leave the name filter unjudged, so both
+    // answers are allowed; neither is a listing the OS did not give.
+    const bool judged = result.rc == 0 && rows[0] == "found|false";
+    const bool unjudged = result.rc == 1 && rows[0] == "error|filter_unevaluated|name";
+    CHECK((judged || unjudged));
+    for (const auto& row : rows)
+        CHECK_FALSE(row.starts_with("error|not_listed|"));
+}
+
 TEST_CASE("processes plugin: a filter an action does not take, or cannot parse, is refused",
           "[processes]") {
     auto plugin = load_plugin();
