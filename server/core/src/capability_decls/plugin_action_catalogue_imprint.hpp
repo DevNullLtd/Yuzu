@@ -8,8 +8,8 @@
 #include "../command_capability.hpp"
 
 /// @file plugin_action_catalogue_imprint.hpp
-/// One fragment of the command capability catalogue: `imprint`'s one action
-/// (`agents/plugins/imprint/src/imprint_plugin.cpp`, ADR-3019). Classified by READING the
+/// One fragment of the command capability catalogue: `imprint`'s actions
+/// `configure`, `find` and `status` (`agents/plugins/imprint/src/imprint_plugin.cpp`, ADR-3019). Classified by READING the
 /// implementation, not the name. `securable`/`operation` reuse an EXISTING `RbacStore`
 /// `types[]`/`ops[]` entry; none is minted here.
 ///
