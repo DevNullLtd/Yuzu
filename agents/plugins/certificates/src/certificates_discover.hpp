@@ -1021,18 +1021,29 @@ inline constexpr fsr::QueryHash kZeroQuery{};
 [[nodiscard]] inline std::optional<rd::FileStamp> parse_stamp(std::string_view t) {
     if (t.empty())
         return std::nullopt;
-    std::int64_t f[7];
+    // The device, id and size are unsigned (a volume serial can use all 64 bits); the four times are signed.
+    std::uint64_t u[3];
+    std::int64_t s[4];
     std::size_t at = 0;
     for (int i = 0; i < 7; ++i) {
         const std::size_t colon = t.find(':', at);
-        const auto v = sc::detail::parse_i64(t.substr(at, (i == 6 ? t.size() : colon) - at));
-        if (!v || (i < 6 && colon == std::string_view::npos))
+        const auto field = t.substr(at, (i == 6 ? t.size() : colon) - at);
+        if (i < 6 && colon == std::string_view::npos)
             return std::nullopt;
-        f[i] = *v;
+        if (i < 3) {
+            const auto v = sc::detail::parse_u64(field);
+            if (!v)
+                return std::nullopt;
+            u[i] = *v;
+        } else {
+            const auto v = sc::detail::parse_i64(field);
+            if (!v)
+                return std::nullopt;
+            s[i - 3] = *v;
+        }
         at = colon + 1;
     }
-    return rd::FileStamp{static_cast<std::uint64_t>(f[0]), static_cast<std::uint64_t>(f[1]),
-                         static_cast<std::uint64_t>(f[2]), f[3], f[4], f[5], f[6]};
+    return rd::FileStamp{u[0], u[1], u[2], s[0], s[1], s[2], s[3]};
 }
 
 [[nodiscard]] inline std::string encode_file_pos(const FilePos& p) {

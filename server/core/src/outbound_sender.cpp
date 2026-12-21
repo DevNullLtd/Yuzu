@@ -17,6 +17,7 @@
 #include "outbound_pack.hpp"
 #include "outbound_render.hpp"
 #include "outbound_request_store.hpp"
+#include "outbound_submit_common.hpp"
 #include "outbound_transport.hpp"
 #include "web_utils.hpp"
 
@@ -322,7 +323,14 @@ private:
             release_paced(wait);
             return BeforeSend::Stop;
         }
-        // 3. Reauthorise on one snapshot of the connection.
+        // 3. Reauthorise on one snapshot of the connection. A federated submitter (its id contains
+        // a colon) cannot submit: the first release is local administrators only. A stored one is
+        // a request the authority is not asked about: it ends dead with the usual denial row.
+        if (is_federated_principal(rec_.submitter)) {
+            finish_unsent(SendRefusal::SubmitterNotPermitted,
+                          std::string{send_refusal_name(SendRefusal::SubmitterNotPermitted)});
+            return BeforeSend::Stop;
+        }
         switch (deps_.authority.check(rec_.submitter)) {
         case AuthorityVerdict::Permitted:
             break;

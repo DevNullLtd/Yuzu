@@ -182,7 +182,7 @@ struct Pacing {
     fsr::GovernorLimits limits;
     std::unique_ptr<fsr::LoadTracker> load;
     std::unique_ptr<fsr::SliceGovernor> gov;
-    bool judge{true};
+    bool time_listings{true};
 
     Pacing() { tree.add_dir("/r/a"); }
     std::function<fsr::Clock::time_point()> now() {
@@ -207,7 +207,7 @@ TEST_CASE("imprint baseline: a listing naps once the work quantum has passed, a 
     Pacing p;
     p.tree.list_step = 60ms; // each listing takes longer than the 50 ms work quantum
     p.start();
-    const fsw::FsOps ops = paced(p.tree.ops(), *p.gov, p.now(), p.judge);
+    const fsw::FsOps ops = paced(p.tree.ops(), *p.gov, p.now(), p.time_listings);
     (void)ops.list("/r", 100);
     CHECK(p.naps.empty()); // no work had passed before the first listing
     (void)ops.list("/r", 100);
@@ -218,17 +218,17 @@ TEST_CASE("imprint baseline: a listing naps once the work quantum has passed, a 
 
 TEST_CASE("imprint baseline: a slow listing lengthens the next nap only while listings are judged",
           "[imprint][baseline][pacing]") {
-    for (const bool judge : {true, false}) {
+    for (const bool timed : {true, false}) {
         Pacing p;
-        p.judge = judge;
+        p.time_listings = timed;
         p.tree.list_step = 300ms; // over the 250 ms hard bound: slow by itself
         p.start();
-        const fsw::FsOps ops = paced(p.tree.ops(), *p.gov, p.now(), p.judge);
+        const fsw::FsOps ops = paced(p.tree.ops(), *p.gov, p.now(), p.time_listings);
         (void)ops.list("/r", 100);
         (void)ops.list("/r", 100);
         REQUIRE(p.naps.size() == 1);
-        INFO(judge);
-        CHECK(p.naps[0] == (judge ? 350ms : 300ms));
+        INFO(timed);
+        CHECK(p.naps[0] == (timed ? 350ms : 300ms));
     }
 }
 
@@ -250,7 +250,7 @@ TEST_CASE("imprint baseline: the device load is read after work has started, and
         0);
     p.tree.list_step = 150ms;
     p.start();
-    const fsw::FsOps ops = paced(p.tree.ops(), *p.gov, p.now(), p.judge);
+    const fsw::FsOps ops = paced(p.tree.ops(), *p.gov, p.now(), p.time_listings);
     (void)ops.list("/r", 100);
     CHECK(reads == 0);
     CHECK_FALSE(p.gov->yield_due());
@@ -275,7 +275,7 @@ TEST_CASE("imprint baseline: a page is paced too, with the stop hook and an inte
             return fsw::interrupted_page();
         return inner_page(d, f, cap, stop);
     };
-    const fsw::FsOps ops = paced(std::move(base), *p.gov, p.now(), p.judge);
+    const fsw::FsOps ops = paced(std::move(base), *p.gov, p.now(), p.time_listings);
     const std::function<bool()> stop = [] { return false; };
     (void)ops.list_page("/r", {}, 10, stop);
     CHECK(seen == &stop);
@@ -293,7 +293,7 @@ TEST_CASE("imprint baseline: a leg without paging stays without", "[imprint][bas
     p.start();
     fsw::FsOps base = p.tree.ops();
     base.list_page = nullptr;
-    const fsw::FsOps ops = paced(std::move(base), *p.gov, p.now(), p.judge);
+    const fsw::FsOps ops = paced(std::move(base), *p.gov, p.now(), p.time_listings);
     CHECK_FALSE(ops.list_page);
 }
 
@@ -332,8 +332,11 @@ struct Rig {
     fsw::fixture::MemTree tree;
     std::map<std::string, fsd::FileStamp> stamps;      // path -> what a stamp answers
     std::set<std::string> placeholders;                 // paths a stamp answers as a placeholder
+    std::set<std::string> links;                        // paths a stamp finds to be a link
     std::map<std::string, std::uint64_t> listing_ids;   // path -> the file id its listing reports
     std::map<std::string, std::uint64_t> listing_births; // path -> the creation time its listing reports
+    std::uint64_t listing_dev{1};                         // the device every listing reports: the one the stamps carry
+    std::map<std::string, std::uint64_t> listing_devs;   // path -> the device its listing reports, where it is not listing_dev
     std::vector<std::string> excluded;                   // the operator's list, as the settings hold it
     int opened_units{0};
     std::function<void()> on_stamp;                      // runs inside every stamp
@@ -353,7 +356,8 @@ struct Rig {
     int calls_outside_scope{0};
     int releases{0};
     int64_t volume_id{0};
-    ImprintUnit unit{"ext4\x1f/\x1f/r", "/r", "ext4", "/r", {}};
+    std::string root; // the volume's root in the tree's spelling: `/r`, or `C:/r` where a stored list must name it
+    ImprintUnit unit;
     ImprintPlan plan;
     WriteFence fence{canonical_text({})};
     ExclusionPolicy policy{{}, {}, fold_for(Os::linux_os)};
@@ -361,14 +365,18 @@ struct Rig {
     int64_t now{1'000};
     Boundary boundary;
 
-    Rig() {
+    /// The tree's directory `/skip` below the root, and so on: `at("")` is the root.
+    [[nodiscard]] std::string at(std::string_view tail) const { return root + std::string{tail}; }
+
+    explicit Rig(std::string root_dir = "/r")
+        : root{std::move(root_dir)}, unit{"ext4\x1f/\x1f" + root, root, "ext4", root, {}} {
         open();
         SettingsChange on;
         on.enabled = true;
         REQUIRE(db->update_settings(on).has_value());
         fence = db->fenced_settings()->fence;
         volume_id = *db->upsert_volume(unit.volume_key, unit.mount_path, unit.fs_type, false, now);
-        REQUIRE(db->reset_progress(fence, volume_id, "", now).value() == FencedWrite::stored);
+        REQUIRE(db->begin_pass(fence, volume_id, "", now).value() == FencedWrite::stored);
         boundary.open_unit = [this](const ImprintUnit&) { return open_unit(); };
         boundary.now = [this] { return tree.clock; };
         boundary.fs_scope = [this] { return scope(); };
@@ -411,6 +419,15 @@ struct Rig {
         st.ctime_s = 1'700'000'100;
         stamps[path] = st;
     }
+    /// Removes a file or an emptied directory's listing entry, as a delete on the volume would.
+    void remove(const std::string& path) {
+        const auto cut = path.rfind('/');
+        std::erase_if(tree.dirs[path.substr(0, cut)], [&](const fsw::DirEntry& e) { return e.name == path.substr(cut + 1); });
+        tree.files.erase(path);
+        stamps.erase(path);
+    }
+    /// Starts the volume's walk over from its root, as another pass over the volume does.
+    void rewalk() { REQUIRE(db->begin_pass(fence, volume_id, "", now).value() == FencedWrite::stored); }
     void add_placeholder(const std::string& path, std::uint64_t listing_id) {
         tree.add_file(path, "");
         placeholders.insert(path);
@@ -447,6 +464,7 @@ struct Rig {
                 r.file_id = it->second;
             if (const auto it = listing_births.find(dir); it != listing_births.end())
                 r.birth = it->second;
+            r.dev = listing_devs.contains(dir) ? listing_devs.at(dir) : listing_dev;
             for (auto& e : r.entries)
                 if (const auto it = listing_ids.find(fsw::walk_detail::join(dir, e.name)); it != listing_ids.end())
                     e.file_id = it->second;
@@ -469,6 +487,8 @@ struct Rig {
             StampAnswer a;
             if (placeholders.contains(path)) {
                 a.kind = StampAnswer::Kind::placeholder;
+            } else if (links.contains(path)) {
+                a.kind = StampAnswer::Kind::link;
             } else if (const auto it = stamps.find(path); it != stamps.end()) {
                 a.kind = StampAnswer::Kind::stamped;
                 a.stamp = it->second;
@@ -520,13 +540,12 @@ struct Rig {
                                                    }},
                                   nullptr);
     }
+    StepCtx ctx() const { return StepCtx{*db, boundary, fence, now, stop}; }
     SliceOutcome slice() {
         auto gov = governor();
-        return enumerate_slice(*db, fence, volume_id, unit, policy, boundary, gov, stop, now);
+        return enumerate_slice(ctx(), volume_id, unit, policy, gov, false);
     }
-    SyncResult sync() {
-        return sync_volumes(*db, fence, plan, excluded, fold_for(Os::linux_os), boundary, stop, now);
-    }
+    SyncResult sync() { return sync_volumes(ctx(), plan, excluded, fold_for(Os::linux_os)); }
     std::string volume_state(const std::string& key) {
         for (const auto& v : *db->volumes())
             if (v.volume_key == key)
@@ -535,14 +554,26 @@ struct Rig {
     }
     StepState step_state;
     TickOutcome step() { return baseline_step(*db, boundary, step_state, stop, now); }
+    /// A removal an exclusion change marked and the steps have not finished.
+    bool removal_marked() { return text("SELECT count(*) FROM dirs WHERE doomed = 1") != "0"; }
+    /// Runs the removal under `with` until nothing is marked (bounded).
+    void drain(const WriteFence& with) {
+        for (int i = 0; i < 200 && removal_marked(); ++i)
+            REQUIRE(db->purge_doomed(with, volume_id, kPurgeBatchRows, 1).has_value());
+    }
+    /// Steps until the removal is finished (bounded).
+    void finish_removal() {
+        for (int i = 0; i < 200 && removal_marked(); ++i)
+            (void)step();
+    }
     std::set<int64_t> unsynced; // volumes a step did not confirm; the rest count as synced
     BatchOutcome batch() {
         std::vector<SyncedUnit> synced;
         for (const auto& v : *db->volumes())
             for (const ImprintUnit& u : plan.units)
                 if (u.volume_key == v.volume_key && !unsynced.contains(v.volume_id))
-                    synced.push_back({&u, v.volume_id});
-        return digest_batch(*db, fence, synced, policy, boundary, limits, load.get(), stop, now);
+                    synced.push_back({&u, v.volume_id, listing_dev});
+        return digest_batch(ctx(), synced, policy, limits, load.get());
     }
     /// Walks the whole volume, so every file is a pending row.
     void enumerate_all() {
@@ -574,7 +605,313 @@ std::string host_dir(std::string posix) {
 #endif
 }
 
+/// The root of a tree a stored exclusion list names: the host's own spelling, so the list the store keeps and the
+/// directories the walk lists are one spelling on every host.
+std::string rig_root() { return host_dir("/r"); }
+
 } // namespace
+
+TEST_CASE("imprint baseline: a directory listed over several slices counts its unreadable entries once each",
+          "[imprint][baseline]") {
+    Rig r;
+    for (int i = 0; i < 6; ++i)
+        r.tree.add_file(std::format("/r/d/u{}", i), ""); // listed, and a stamp has no answer for them
+    bool halt = false;
+    int stamped = 0;
+    r.stop = [&halt] { return halt; };
+    r.on_stamp = [&] {
+        if (++stamped % 2 == 0)
+            halt = true; // every slice ends after two entries
+    };
+    int slices = 0;
+    for (; slices < 20 && r.progress().phase == BaselinePhase::enumerating; ++slices) {
+        halt = false;
+        (void)r.slice();
+    }
+    CHECK(slices >= 3);
+    CHECK(r.text("SELECT entries FROM coverage WHERE reason = 'entry_unreadable'") == "6");
+}
+
+TEST_CASE("imprint baseline: a walk that lost its position counts the same totals as one walk",
+          "[imprint][baseline]") {
+    Rig r;
+    for (int i = 0; i < 6; ++i)
+        r.tree.add_file(std::format("/r/d/u{}", i), "");
+    bool halt = false;
+    int stamped = 0;
+    r.stop = [&halt] { return halt; };
+    r.on_stamp = [&] {
+        if (++stamped % 2 == 0)
+            halt = true;
+    };
+    (void)r.slice(); // two entries counted, the position stored
+    REQUIRE(r.text("SELECT entries FROM coverage WHERE reason = 'entry_unreadable'") == "2");
+    {
+        sqlite3* raw = nullptr;
+        REQUIRE(sqlite3_open_v2(r.db_path().string().c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(raw, "UPDATE baseline_progress SET walk_cursor = 'not-a-cursor'", nullptr, nullptr,
+                             nullptr) == SQLITE_OK);
+        sqlite3_close(raw);
+    }
+    for (int i = 0; i < 20 && r.progress().phase == BaselinePhase::enumerating; ++i) {
+        halt = false;
+        (void)r.slice();
+    }
+    CHECK(r.progress().phase == BaselinePhase::enumerated);
+    CHECK(r.text("SELECT entries FROM coverage WHERE reason = 'entry_unreadable'") == "6");
+}
+
+TEST_CASE("imprint baseline: a volume whose pass ended an interval ago begins the next pass", "[imprint][baseline]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 11);
+    r.add_file("/r/b", 12);
+    const auto walk_to_end = [&] {
+        (void)r.step();
+        for (int i = 0; i < 50 && r.progress().phase == BaselinePhase::enumerating; ++i)
+            (void)r.step();
+        REQUIRE(r.progress().phase == BaselinePhase::enumerated);
+    };
+    walk_to_end();
+    CHECK(r.progress().pass == 1);
+    const int64_t ended = r.now;
+    CHECK(r.text("SELECT last_reconcile_at FROM volumes") == std::to_string(ended));
+
+    // Inside the interval nothing starts.
+    r.now = ended + kReconcileIntervalSeconds - 1;
+    (void)r.step();
+    CHECK(r.progress().pass == 1);
+
+    // At the interval the next pass starts and walks.
+    r.now = ended + kReconcileIntervalSeconds;
+    walk_to_end();
+    CHECK(r.progress().pass == 2);
+
+    // A clock set back from the pass end starts the next pass at once.
+    const int64_t second_end = r.now;
+    r.now = second_end - 5;
+    walk_to_end();
+    CHECK(r.progress().pass == 3);
+}
+
+TEST_CASE("imprint baseline: a restart in the middle of a pass resumes the same pass", "[imprint][baseline]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 11);
+    r.add_file("/r/b", 12);
+    r.add_file("/r/c", 13);
+    r.enumerate_all();
+    r.now += kReconcileIntervalSeconds;
+    bool halt = false;
+    r.stop = [&halt] { return halt; };
+    r.on_stamp = [&halt] { halt = true; }; // the slice ends after its first file
+    (void)r.step();
+    REQUIRE(r.progress().phase == BaselinePhase::enumerating);
+    CHECK(r.progress().pass == 2);
+    r.reopen();
+    halt = false;
+    r.on_stamp = nullptr;
+    for (int i = 0; i < 50 && r.progress().phase == BaselinePhase::enumerating; ++i)
+        (void)r.step();
+    CHECK(r.progress().phase == BaselinePhase::enumerated);
+    CHECK(r.progress().pass == 2);
+}
+
+TEST_CASE("imprint baseline: a volume reads building through its baseline and current only after a clean pass",
+          "[imprint][baseline]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 11);
+    r.add_file("/r/b", 12);
+    const auto state = [&] { return r.text("SELECT state FROM volumes"); };
+    const auto generation = [&] { return r.text("SELECT coverage_generation FROM volumes"); };
+    r.enumerate_all();
+    REQUIRE(r.progress().phase == BaselinePhase::enumerated);
+    CHECK(state() == "building"); // the baseline ended clean and the volume still reads building
+    CHECK(generation() == "0");
+
+    // The next pass walks: not current while it does, current when it ends with nothing left out.
+    r.rewalk();
+    CHECK(r.progress().pass == 2);
+    CHECK(state() == "reconciling");
+    bool halt = false;
+    r.stop = [&halt] { return halt; };
+    r.on_stamp = [&halt] { halt = true; };
+    (void)r.slice();
+    REQUIRE(r.progress().phase == BaselinePhase::enumerating);
+    CHECK(state() == "reconciling");
+    halt = false;
+    r.on_stamp = nullptr;
+    r.enumerate_all();
+    REQUIRE(r.progress().phase == BaselinePhase::enumerated);
+    CHECK(state() == "current");
+    CHECK(generation() == "2");
+
+    // A later pass starts: current ends the moment it begins, and returns when it ends clean.
+    r.rewalk();
+    CHECK(state() == "reconciling");
+    CHECK(generation() == "2");
+    r.enumerate_all();
+    CHECK(state() == "current");
+    CHECK(generation() == "3");
+}
+
+TEST_CASE("imprint baseline: a pass that ended with a gap stays out of current until a pass ends clean",
+          "[imprint][baseline]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 11);
+    r.enumerate_all();
+    r.rewalk();
+    r.enumerate_all();
+    REQUIRE(r.text("SELECT state FROM volumes") == "current"); // the same fixture reaches current without the row
+    r.rewalk();
+    REQUIRE(r.db->record_coverage(r.volume_id, "/r", CoverageKind::gap, "plan_partial", 0, r.now).has_value());
+    r.enumerate_all();
+    REQUIRE(r.progress().phase == BaselinePhase::enumerated);
+    CHECK(r.text("SELECT state FROM volumes") == "reconciling");
+    CHECK(r.text("SELECT coverage_generation FROM volumes") == "2"); // the last clean pass stays where it was
+}
+
+TEST_CASE("imprint baseline: a pass whose last slice doomed a vanished directory reads current when the purge ends",
+          "[imprint][baseline]") {
+    Rig r;
+    r.add_file("/r/a/x", 11);
+    r.add_file("/r/b/z", 12);
+    r.enumerate_all();
+    r.rewalk();
+    r.remove("/r/b/z");
+    r.remove("/r/b");
+    r.tree.dirs.erase("/r/b");
+    r.enumerate_all();
+    REQUIRE(r.progress().phase == BaselinePhase::enumerated);
+    REQUIRE(r.removal_marked());
+    CHECK(r.text("SELECT state FROM volumes") == "reconciling"); // the pass ended with a removal still to finish
+    r.drain(r.fence);
+    CHECK(r.text("SELECT state FROM volumes") == "current");
+    CHECK(r.text("SELECT coverage_generation FROM volumes") == "2");
+    CHECK(r.progress().pass == 2); // no further pass was needed
+}
+
+TEST_CASE("imprint baseline: a clean pass with files still pending reads current, and the answer is partial until they are hashed",
+          "[imprint][baseline][digest]") {
+    Rig r;
+    r.add_file("/r/a", 11);
+    r.add_file("/r/b", 12);
+    r.enumerate_all();
+    r.rewalk();
+    r.enumerate_all();
+    CHECK(r.text("SELECT state FROM volumes") == "current");
+    const auto before = verdict_of(*r.db->device_facts());
+    CHECK_FALSE(before.complete);
+    CHECK(before.count(Reason::pending) == 2);
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    const auto after = verdict_of(*r.db->device_facts());
+    CHECK(after.count(Reason::pending) == 0);
+    CHECK(after.complete);
+    CHECK(r.text("SELECT state FROM volumes") == "current");
+}
+
+TEST_CASE("imprint baseline: a walk over a volume removes the names it does not list", "[imprint][baseline]") {
+    Rig r;
+    r.add_file("/r/a/x", 11);
+    r.add_file("/r/a/y", 12);
+    r.add_file("/r/b/z", 13);
+    r.enumerate_all();
+    REQUIRE(*r.db->entry_count() == 3);
+
+    // A deleted file: its name and the file go, the others stay.
+    r.remove("/r/a/y");
+    r.rewalk();
+    CHECK(r.slice() == SliceOutcome::finished);
+    CHECK(*r.db->entry_count() == 2);
+    CHECK(r.text("SELECT count(*) FROM files") == "2");
+
+    // A file replaced by a link: the name holds a link, not a file.
+    r.remove("/r/a/x");
+    r.tree.add_link("/r/a/x");
+    r.rewalk();
+    CHECK(r.slice() == SliceOutcome::finished);
+    CHECK(*r.db->entry_count() == 1);
+
+    // A deleted subdirectory: its directory is marked, and its rows go in batches.
+    r.remove("/r/b");
+    r.tree.dirs.erase("/r/b");
+    r.rewalk();
+    CHECK(r.slice() == SliceOutcome::finished);
+    CHECK(r.removal_marked());
+    r.drain(r.fence);
+    CHECK(*r.db->entry_count() == 0);
+}
+
+TEST_CASE("imprint baseline: a name deleted before a directory the slice ended inside is removed in that slice",
+          "[imprint][baseline]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 11);
+    r.add_file("/r/b", 12);
+    r.add_file("/r/d/x", 13);
+    r.add_file("/r/d/y", 14);
+    r.add_file("/r/z", 15);
+    r.enumerate_all();
+    REQUIRE(*r.db->entry_count() == 5);
+
+    r.remove("/r/a");
+    r.rewalk();
+    bool halt = false;
+    int stamped = 0;
+    r.stop = [&halt] { return halt; };
+    r.on_stamp = [&] {
+        if (++stamped == 2)
+            halt = true; // b, then x: the slice ends inside /r/d
+    };
+    CHECK(r.slice() == SliceOutcome::more);
+    CHECK(r.progress().phase == BaselinePhase::enumerating);
+    // The page of /r was seen through d: a is gone though the pass has not reached z.
+    CHECK(*r.db->entry_count() == 4);
+
+    halt = false;
+    r.enumerate_all();
+    CHECK(r.progress().phase == BaselinePhase::enumerated);
+    CHECK(*r.db->entry_count() == 4);
+}
+
+TEST_CASE("imprint baseline: an unreadable directory keeps its rows and gets its failed row", "[imprint][baseline]") {
+    Rig r;
+    r.add_file("/r/a/x", 11);
+    r.add_file("/r/a/y", 12);
+    r.enumerate_all();
+    r.tree.dirs.erase("/r/a"); // the listing of /r/a now fails
+    r.rewalk();
+    CHECK(r.slice() == SliceOutcome::finished);
+    CHECK(*r.db->entry_count() == 2);
+    CHECK(has(r.coverage_of_volume(), "failed dir_unreadable /r/a"));
+}
+
+TEST_CASE("imprint baseline: a directory that held more than a batch of names is emptied over several slices",
+          "[imprint][baseline]") {
+    Rig r;
+    const int total = 3 * static_cast<int>(kPurgeBatchRows) + 1;
+    for (int i = 0; i < total; ++i)
+        r.add_file(std::format("/r/big/f{:05}", i), static_cast<std::uint64_t>(100 + i));
+    r.enumerate_all();
+    REQUIRE(*r.db->entry_count() == total);
+    for (int i = 0; i < total; ++i)
+        r.remove(std::format("/r/big/f{:05}", i));
+    r.rewalk();
+    const std::string cursor_before = r.progress().walk_cursor;
+    for (int slice = 1; slice <= 3; ++slice) {
+        INFO("slice " << slice);
+        CHECK(r.slice() == SliceOutcome::removing);
+        CHECK(*r.db->entry_count() == total - slice * static_cast<int>(kPurgeBatchRows));
+        CHECK(r.progress().walk_cursor == cursor_before); // the position stands
+        CHECK(r.progress().stalls == 0);
+        if (slice == 2)
+            r.reopen(); // a stop between batches resumes where it was
+    }
+    CHECK(r.slice() == SliceOutcome::finished);
+    CHECK(*r.db->entry_count() == 0);
+}
 
 TEST_CASE("imprint baseline: a slice stores every name, a hard link as two names of one file", "[imprint][baseline]") {
     Rig r;
@@ -615,6 +952,26 @@ TEST_CASE("imprint baseline: a slice with a read that did not answer stores noth
     CHECK(r.progress().stalls == 0);
     r.unanswered = Unanswered::none;
     CHECK(r.slice() == SliceOutcome::finished);
+    CHECK(*r.db->entry_count() == 1);
+}
+
+TEST_CASE("imprint baseline: a read that never starts is reported as a failed row after three slices",
+          "[imprint][baseline]") {
+    Rig r;
+    r.add_file("/r/a", 1, 5);
+    r.unanswered = Unanswered::not_asked;
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        CHECK(r.slice() == SliceOutcome::unanswered);
+        CHECK(r.progress().idle_slices == attempt);
+        CHECK(r.coverage_of_volume().empty());
+    }
+    CHECK(r.slice() == SliceOutcome::unanswered);
+    CHECK(has(r.coverage_of_volume(), "failed read_not_started /r"));
+    CHECK(r.progress().stalls == 0);
+    CHECK(r.progress().phase == BaselinePhase::enumerating); // the walk is not ended: it never started
+    r.unanswered = Unanswered::none;
+    CHECK(r.slice() == SliceOutcome::finished);
+    CHECK(r.progress().idle_slices == 0);
     CHECK(*r.db->entry_count() == 1);
 }
 
@@ -755,14 +1112,59 @@ TEST_CASE("imprint baseline: a walk that cannot move is ended with a gap row aft
     for (int attempt = 1; attempt <= 3; ++attempt) {
         auto gov = r.governor();
         r.tree.clock += 10ms; // the slice's whole time is gone before the first listing
-        const SliceOutcome out = enumerate_slice(*r.db, r.fence, r.volume_id, r.unit, r.policy, r.boundary, gov,
-                                                 r.stop, r.now);
+        const SliceOutcome out = enumerate_slice(r.ctx(), r.volume_id, r.unit, r.policy, gov, false);
         INFO(attempt);
         CHECK(out == (attempt < 3 ? SliceOutcome::more : SliceOutcome::stalled));
-        CHECK(r.progress().stalls == (attempt < 3 ? attempt : 3));
+        CHECK(r.progress().idle_slices == attempt); // slices that moved nothing, apart from deadline stalls
+        CHECK(r.progress().stalls == 0);
     }
     CHECK(r.progress().phase == BaselinePhase::enumerated);
     CHECK(has(r.coverage_of_volume(), "gap walk_stalled /r"));
+}
+
+TEST_CASE("imprint baseline: two deadline stalls and one idle slice do not end the walk", "[imprint][baseline]") {
+    Rig r;
+    r.add_file("/r/a", 1);
+    r.add_file("/r/slow/x", 2);
+    r.silent_dirs = {"/r/slow"};
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        CHECK(r.slice() == SliceOutcome::unanswered);
+        CHECK(r.progress().stalls == attempt);
+    }
+    // the volume answers again; one slice then runs out of time before it moves
+    r.silent_dirs.clear();
+    r.limits.slice = 1ms;
+    auto gov = r.governor();
+    r.tree.clock += 10ms;
+    CHECK(enumerate_slice(r.ctx(), r.volume_id, r.unit, r.policy, gov, false) == SliceOutcome::more);
+    CHECK(r.progress().stalls == 2);
+    CHECK(r.progress().idle_slices == 1);
+    CHECK(r.progress().phase == BaselinePhase::enumerating);
+    CHECK_FALSE(has(r.coverage_of_volume(), "gap walk_stalled /r"));
+    // a slice that moves clears both counts
+    r.limits.slice = 1000ms;
+    CHECK(r.slice() == SliceOutcome::finished);
+    CHECK(r.progress().stalls == 0);
+    CHECK(r.progress().idle_slices == 0);
+}
+
+TEST_CASE("imprint baseline: a store that refuses the stall count ends the slice as full, not unanswered",
+          "[imprint][baseline]") {
+    Rig r;
+    r.add_file("/r/slow/x", 2);
+    r.silent_dirs = {"/r/slow"};
+    {
+        sqlite3* raw = nullptr;
+        REQUIRE(sqlite3_open_v2(r.db_path().string().c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(raw,
+                             "CREATE TRIGGER yuzu_test_full BEFORE UPDATE ON baseline_progress WHEN "
+                             "NEW.stalls <> OLD.stalls BEGIN "
+                             "SELECT RAISE(ABORT, 'database or disk is full'); END",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(raw);
+    }
+    CHECK(r.slice() == SliceOutcome::no_space);
+    CHECK(r.progress().stalls == 0);
 }
 
 TEST_CASE("imprint baseline: a stop that ends a slice before it moves is not a stall", "[imprint][baseline]") {
@@ -841,6 +1243,17 @@ TEST_CASE("imprint baseline: the cloud files of a directory add up over the slic
     CHECK(has(r.coverage_of_volume(), "excluded placeholder /r"));
 }
 
+TEST_CASE("imprint baseline: an entry the stamp finds to be a link is no row and no unreadable count",
+          "[imprint][baseline]") {
+    Rig r;
+    r.add_file("/r/real", 1);
+    r.add_file("/r/swapped", 2);
+    r.links.insert("/r/swapped");
+    CHECK(r.slice() == SliceOutcome::finished);
+    CHECK(*r.db->entry_count() == 1);
+    CHECK(r.coverage_of_volume().empty());
+}
+
 TEST_CASE("imprint baseline: an entry that cannot be stamped is counted once per directory", "[imprint][baseline]") {
     Rig r;
     r.add_file("/r/ok", 1);
@@ -910,6 +1323,7 @@ PendingFile row_of(const fsd::FileStamp& st) {
     row.incarnation_known = info.incarnation_known;
     row.size = info.size;
     row.mtime_ns = info.mtime_ns;
+    row.continuity = continuity_of(st);
     return row;
 }
 
@@ -927,44 +1341,50 @@ TEST_CASE("imprint baseline: only an unchanged file that is the row's own file i
     using Kind = Verdict::Kind;
     const fsd::FileStamp st = stamp_of(42, 100, 1'700'000'000, 1'600'000'000);
     const PendingFile row = row_of(st);
-    CHECK(classify(row, answer_of(HashKind::ok, st, st)).kind == Kind::hashed);
+    CHECK(classify(row, answer_of(HashKind::ok, st, st), 1).kind == Kind::hashed);
 
     // the file moved under the read
     fsd::FileStamp moved = st;
     moved.mtime_s += 1;
-    const Verdict changed = classify(row, answer_of(HashKind::ok, st, moved));
+    const Verdict changed = classify(row, answer_of(HashKind::ok, st, moved), 1);
     CHECK(changed.kind == Kind::pending);
     CHECK(changed.reason == "changed");
     fsd::FileStamp grown = st;
     grown.size += 1;
-    CHECK(classify(row, answer_of(HashKind::ok, st, grown)).reason == "changed");
+    CHECK(classify(row, answer_of(HashKind::ok, st, grown), 1).reason == "changed");
     fsd::FileStamp touched = st;
     touched.ctime_s += 1;
-    CHECK(classify(row, answer_of(HashKind::ok, st, touched)).reason == "changed");
+    CHECK(classify(row, answer_of(HashKind::ok, st, touched), 1).reason == "changed");
 
     // another file at the path: its id, or its creation time, is not the row's
     const fsd::FileStamp other = stamp_of(43, 100, 1'700'000'000, 1'600'000'000);
-    CHECK(classify(row, answer_of(HashKind::ok, other, other)).reason == "identity_mismatch");
+    CHECK(classify(row, answer_of(HashKind::ok, other, other), 1).reason == "identity_mismatch");
     const fsd::FileStamp reborn = stamp_of(42, 100, 1'700'000'000, 1'650'000'000);
-    CHECK(classify(row, answer_of(HashKind::ok, reborn, reborn)).reason == "identity_mismatch");
+    CHECK(classify(row, answer_of(HashKind::ok, reborn, reborn), 1).reason == "identity_mismatch");
 }
 
 TEST_CASE("imprint baseline: a row that differs from what was hashed is refreshed, not recorded",
           "[imprint][baseline][classify]") {
     using Kind = Verdict::Kind;
     const fsd::FileStamp st = stamp_of(42, 100, 1'700'000'000, 1'600'000'000);
-    PendingFile row = row_of(st);
-    row.size = 99; // the row was stored for fewer bytes
-    const Verdict size = classify(row, answer_of(HashKind::ok, st, st));
+    fsd::FileStamp fewer = st; // the row was stored for fewer bytes
+    fewer.size = 99;
+    PendingFile row = row_of(fewer);
+    const Verdict size = classify(row, answer_of(HashKind::ok, st, st), 1);
     CHECK(size.kind == Kind::refresh);
     CHECK(size.stamp == st);
-    row = row_of(st);
-    row.mtime_ns += 1;
-    CHECK(classify(row, answer_of(HashKind::ok, st, st)).kind == Kind::refresh);
+    fsd::FileStamp older = st;
+    older.mtime_s -= 1;
+    CHECK(classify(row_of(older), answer_of(HashKind::ok, st, st), 1).kind == Kind::refresh);
+    // only the change time differs from what the row stored, and the read did not move it: the same decision as the
+    // stamp before the hash makes (`judge_unchanged`), so the row is refreshed, not recorded
+    fsd::FileStamp earlier_change = st;
+    earlier_change.ctime_s -= 1;
+    CHECK(classify(row_of(earlier_change), answer_of(HashKind::ok, st, st), 1).kind == Kind::refresh);
     // a row stored with no creation time learns it from the stamp
     row = row_of(stamp_of(42, 100, 1'700'000'000));
     CHECK_FALSE(row.incarnation_known);
-    CHECK(classify(row, answer_of(HashKind::ok, st, st)).kind == Kind::refresh);
+    CHECK(classify(row, answer_of(HashKind::ok, st, st), 1).kind == Kind::refresh);
 }
 
 TEST_CASE("imprint baseline: two unknown creation times claim no match beyond id, size and time",
@@ -973,17 +1393,17 @@ TEST_CASE("imprint baseline: two unknown creation times claim no match beyond id
     const fsd::FileStamp st = stamp_of(42, 100, 1'700'000'000);
     const PendingFile row = row_of(st);
     CHECK_FALSE(row.incarnation_known);
-    CHECK(classify(row, answer_of(HashKind::ok, st, st)).kind == Kind::hashed);
+    CHECK(classify(row, answer_of(HashKind::ok, st, st), 1).kind == Kind::hashed);
     // the same id with other bytes' metadata is a refresh, never a hash
     fsd::FileStamp bigger = st;
     bigger.size = 101;
-    CHECK(classify(row, answer_of(HashKind::ok, bigger, bigger)).kind == Kind::refresh);
+    CHECK(classify(row, answer_of(HashKind::ok, bigger, bigger), 1).kind == Kind::refresh);
     // another id is a mismatch even with no creation times at all
     const fsd::FileStamp other = stamp_of(7, 100, 1'700'000'000);
-    CHECK(classify(row, answer_of(HashKind::ok, other, other)).reason == "identity_mismatch");
+    CHECK(classify(row, answer_of(HashKind::ok, other, other), 1).reason == "identity_mismatch");
     // a zero-byte file is an ordinary file
     const fsd::FileStamp empty = stamp_of(9, 0, 1'700'000'000);
-    CHECK(classify(row_of(empty), answer_of(HashKind::ok, empty, empty)).kind == Kind::hashed);
+    CHECK(classify(row_of(empty), answer_of(HashKind::ok, empty, empty), 1).kind == Kind::hashed);
 }
 
 TEST_CASE("imprint baseline: every way a hash can end has its own verdict", "[imprint][baseline][classify]") {
@@ -998,7 +1418,7 @@ TEST_CASE("imprint baseline: every way a hash can end has its own verdict", "[im
     for (const Case& c : {Case{HashKind::interrupted, Kind::interrupted, ""},
                           Case{HashKind::changed, Kind::pending, "changed"},
                           Case{HashKind::timeout, Kind::pending, "timeout"},
-                          Case{HashKind::busy, Kind::pending, "busy"},
+                          Case{HashKind::busy, Kind::busy, ""},
                           Case{HashKind::sharing_violation, Kind::pending, "sharing_violation"},
                           Case{HashKind::placeholder, Kind::skipped, "placeholder"},
                           Case{HashKind::link, Kind::skipped, "link"},
@@ -1008,11 +1428,21 @@ TEST_CASE("imprint baseline: every way a hash can end has its own verdict", "[im
                           Case{HashKind::read_failure, Kind::unreadable, "read_failure"}}) {
         INFO(c.reason);
         // whatever the stamps say, a refused or failed read is its own verdict
-        const Verdict v = classify(row, answer_of(c.kind, st, stamp_of(1, 1, 1)));
+        const Verdict v = classify(row, answer_of(c.kind, st, stamp_of(1, 1, 1)), 1);
         CHECK(v.kind == c.verdict);
         CHECK(v.reason == c.reason);
     }
 }
+
+namespace {
+/// The pacing value of a hash at one duty and one busy pause.
+fsr::GovernorLimits paced_at(unsigned duty, std::chrono::milliseconds busy_pause) {
+    fsr::GovernorLimits limits;
+    limits.duty_percent = duty;
+    limits.load.busy_pause = busy_pause;
+    return limits;
+}
+} // namespace
 
 TEST_CASE("imprint baseline: a paced hash gets the unscaled deadline at full duty and a stretched one below it",
           "[imprint][baseline][classify]") {
@@ -1020,17 +1450,37 @@ TEST_CASE("imprint baseline: a paced hash gets the unscaled deadline at full dut
     namespace win = yuzu::agent::win;
     for (const std::uint64_t size : {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{64} << 20}) {
         INFO(size);
-        CHECK(paced_hash_deadline(size, 100) == win::handle_hash_deadline(size));
-        CHECK(paced_hash_deadline(size, 50) == win::handle_hash_deadline(size) * 2);
+        CHECK(paced_hash_deadline(size, paced_at(100, 0ms)) == win::handle_hash_deadline(size));
+        CHECK(paced_hash_deadline(size, paced_at(50, 0ms)) == win::handle_hash_deadline(size) * 2);
     }
-    CHECK(paced_hash_deadline(0, 100) == milliseconds{2000});
+    CHECK(paced_hash_deadline(0, paced_at(100, 0ms)) == milliseconds{2000});
     // a huge file is clamped to what one batch's governor can pace
     const auto cap = fsr::kMaxSlice - kDigestBatchWindow;
-    CHECK(paced_hash_deadline(~0ull, 50) == cap);
-    CHECK(paced_hash_deadline(~0ull, 100) <= cap);
-    CHECK(paced_hash_deadline(1ull << 40, 1) == cap);
+    CHECK(paced_hash_deadline(~0ull, paced_at(50, 0ms)) == cap);
+    CHECK(paced_hash_deadline(~0ull, paced_at(100, 0ms)) <= cap);
+    CHECK(paced_hash_deadline(1ull << 40, paced_at(1, 0ms)) == cap);
     // a duty of zero is read as the gentlest setting, never divided by
-    CHECK(paced_hash_deadline(1, 0) == paced_hash_deadline(1, 1));
+    CHECK(paced_hash_deadline(1, paced_at(0, 0ms)) == paced_hash_deadline(1, paced_at(1, 0ms)));
+}
+
+TEST_CASE("imprint baseline: a hash's deadline allows the busy pause the pacer adds before each read",
+          "[imprint][baseline][classify]") {
+    using std::chrono::milliseconds;
+    // one read for a file below the pace block, one more for each full block
+    CHECK(paced_hash_deadline(0, paced_at(100, 1000ms)) == milliseconds{2000 + 1000});
+    CHECK(paced_hash_deadline(kHashPaceBytes, paced_at(100, 1000ms)) ==
+          paced_hash_deadline(kHashPaceBytes, paced_at(100, 0ms)) + 2000ms);
+    // the pause stretches the duty-scaled budget, and a later pace setting reaches both
+    CHECK(paced_hash_deadline(0, paced_at(50, 500ms)) == milliseconds{4000 + 500});
+    // a zero or negative pause adds nothing
+    CHECK(paced_hash_deadline(5 * kHashPaceBytes, paced_at(100, 0ms)) ==
+          paced_hash_deadline(5 * kHashPaceBytes, paced_at(100, -3000ms)));
+    CHECK(paced_hash_deadline(0, paced_at(100, -1ms)) == milliseconds{2000});
+    // a pause the file's reads would multiply past the batch's room ends at the cap, never past it or wrapped
+    const auto cap = fsr::kMaxSlice - kDigestBatchWindow;
+    CHECK(paced_hash_deadline(1ull << 40, paced_at(100, 1000ms)) == cap);
+    CHECK(paced_hash_deadline(~0ull, paced_at(100, fsr::kMaxSlice)) == cap);
+    CHECK(paced_hash_deadline(64 * 1024 * 1024, paced_at(100, 1000ms)) <= cap);
 }
 
 // ---- digesting what was enumerated ----
@@ -1064,9 +1514,54 @@ TEST_CASE("imprint baseline: a batch hashes pending files smallest first and rec
     CHECK(*r.db->digest_cursor() == DigestCursor{0, 0, 1000, 1000});
     // a hash is paced by its own size, at the governor's duty, and runs under the scope guard
     REQUIRE(r.deadlines.size() == 3);
-    CHECK(r.deadlines[0] == paced_hash_deadline(5, r.limits.duty_percent));
-    CHECK(r.deadlines[2] == paced_hash_deadline(300, r.limits.duty_percent));
+    CHECK(r.deadlines[0] == paced_hash_deadline(5, r.limits));
+    CHECK(r.deadlines[2] == paced_hash_deadline(300, r.limits));
     CHECK(r.calls_outside_scope == 0);
+}
+
+TEST_CASE("imprint baseline: a file read from another device than the volume's root is not hashed to a digest",
+          "[imprint][baseline][digest]") {
+    Rig r;
+    r.add_file("/r/a", 1);
+    r.enumerate_all();
+    r.stamps.at("/r/a").dev = 2; // only the device differs: the id, size and times are all the row's own
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(file_state(r, "a") == "pending/volume_mismatch/1");
+    CHECK(r.text("SELECT count(*) FROM files WHERE sha256 IS NOT NULL") == "0");
+    CHECK(r.hashed_paths.empty()); // the stamp told it: no byte was asked for
+    r.stamps.at("/r/a").dev = 1; // read from the root's own device again
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(r.hashed_paths.size() == 1);
+}
+
+TEST_CASE("imprint baseline: a path that names another file at hash time is told by its stamp and never read",
+          "[imprint][baseline][digest]") {
+    Rig r;
+    r.add_file("/r/a", 1);
+    r.enumerate_all();
+    r.stamps.at("/r/a").id = 2; // another file took the name
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(file_state(r, "a") == "pending/identity_mismatch/1");
+    CHECK(r.hashed_paths.empty());
+    CHECK(r.batch() == BatchOutcome::pass_done); // each pass finds the same answer without a read
+    CHECK(file_state(r, "a") == "pending/identity_mismatch/1");
+    CHECK(r.hashed_paths.empty());
+    CHECK(r.text("SELECT count(*) FROM files WHERE sha256 IS NOT NULL") == "0");
+}
+
+TEST_CASE("imprint baseline: a digest pass that ends settles each volume from its facts", "[imprint][baseline][digest]") {
+    Rig r;
+    r.add_file("/r/a", 11);
+    r.enumerate_all();
+    {
+        sqlite3* raw = nullptr;
+        REQUIRE(sqlite3_open_v2(r.db_path().string().c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(raw, "UPDATE volumes SET state = 'current'", nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(raw);
+    }
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(r.text("SELECT state FROM volumes") == "building"); // only the baseline has run: never current
 }
 
 TEST_CASE("imprint baseline: a pass over nothing pending still begins and ends", "[imprint][baseline][digest]") {
@@ -1116,8 +1611,9 @@ TEST_CASE("imprint baseline: a row re-armed between the hash and the record is n
     r.add_file("/r/a", 1, 10);
     r.enumerate_all();
     r.hasher = [&r](const std::string& path, std::chrono::milliseconds) {
-        FileInfo moved = file_info_of(r.volume_id, r.stamps.at(path));
-        moved.size += 1; // another sighting stored other bytes' metadata for the row
+        auto other = r.stamps.at(path);
+        other.size += 1; // another sighting stored other bytes' metadata for the row
+        const FileInfo moved = file_info_of(r.volume_id, other);
         REQUIRE(r.db->put_file(moved).has_value());
         HashAnswer a;
         a.kind = HashKind::ok;
@@ -1139,9 +1635,49 @@ TEST_CASE("imprint baseline: a row whose metadata differs from the file is refre
     CHECK(r.text("SELECT size FROM files") == "11");
     CHECK(file_state(r, "a") == "pending//1");
     CHECK(r.db->digest_cursor()->after_size == 0); // the pass ended, but the file was not hashed
+    CHECK(r.hashed_paths.empty());                 // a row refreshed in this step is not read in it
     CHECK(r.batch() == BatchOutcome::pass_done);
     CHECK(file_state(r, "a") == "hashed//0");
-    CHECK(r.hashed_paths.size() == 2);
+    CHECK(r.hashed_paths.size() == 1);
+}
+
+TEST_CASE("imprint baseline: a volume restored with the same identity rehashes the files that differ and writes nothing for the rest",
+          "[imprint][baseline][restore]") {
+    Rig r;
+    r.add_file("/r/same", 1, 10);
+    r.add_file("/r/grown", 2, 20);
+    r.add_file("/r/touched", 3, 30);
+    r.enumerate_all();
+    REQUIRE(r.batch() == BatchOutcome::pass_done);
+    for (const char* name : {"same", "grown", "touched"})
+        REQUIRE(file_state(r, name) == "hashed//0");
+    const auto row_of_same = [&] {
+        return r.text("SELECT hash_state || '/' || hashed_at || '/' || changed_at || '/' || size || '/' || "
+                      "hex(sha256) FROM files f JOIN paths p ON p.file_row = f.file_row WHERE p.name = 'same'");
+    };
+    const std::string kept = row_of_same();
+
+    // The volume comes back from a copy: the same device, the same file ids, the same names; two of the files
+    // hold other sizes and times than the rows were read at.
+    r.stamps["/r/grown"].size = 21;
+    r.stamps["/r/touched"].mtime_s += 5;
+    r.rewalk();
+    r.enumerate_all();
+    REQUIRE(r.progress().phase == BaselinePhase::enumerated);
+
+    // The rows the evidence says differ are armed again with no digest; the one it says is unchanged is not
+    // rewritten.
+    CHECK(file_state(r, "grown") == "pending//1");
+    CHECK(file_state(r, "touched") == "pending//1");
+    CHECK(row_of_same() == kept);
+    CHECK(file_state(r, "same") == "hashed//0");
+
+    r.hashed_paths.clear();
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(r.hashed_paths == std::vector<std::string>{"/r/grown", "/r/touched"}); // only what differs is read again
+    CHECK(file_state(r, "grown") == "hashed//0");
+    CHECK(file_state(r, "touched") == "hashed//0");
+    CHECK(row_of_same() == kept);
 }
 
 TEST_CASE("imprint baseline: a refused, skipped or failed read is stored with its reason and no digest",
@@ -1269,6 +1805,34 @@ TEST_CASE("imprint baseline: a device that turns busy during a hash is read then
     CHECK(file_state(r, "b") == "pending//1");
 }
 
+TEST_CASE("imprint baseline: a busy answer ends the batch and rewrites no row", "[imprint][baseline][digest]") {
+    Rig r;
+    r.add_file("/r/a", 1, 10);
+    r.add_file("/r/b", 2, 20);
+    r.enumerate_all();
+    {
+        sqlite3* raw = nullptr;
+        REQUIRE(sqlite3_open_v2(r.db_path().string().c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(raw,
+                             "CREATE TABLE yuzu_test_writes(n); CREATE TRIGGER yuzu_test_files_written AFTER UPDATE ON "
+                             "files BEGIN INSERT INTO yuzu_test_writes VALUES (1); END;",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(raw);
+    }
+    r.hasher = [](const std::string&, std::chrono::milliseconds) {
+        HashAnswer a;
+        a.kind = HashKind::busy;
+        return a;
+    };
+    CHECK(r.batch() == BatchOutcome::yielded);
+    CHECK(r.hashed_paths.size() == 1); // the second file was not tried
+    CHECK(r.text("SELECT count(*) FROM yuzu_test_writes") == "0");
+    CHECK(file_state(r, "a") == "pending//1");
+    CHECK(file_state(r, "b") == "pending//1");
+    CHECK(r.db->digest_cursor()->after_size == 0);
+    CHECK(r.db->digest_cursor()->after_row == 0);
+}
+
 TEST_CASE("imprint baseline: an interrupted hash stores nothing and leaves the position",
           "[imprint][baseline][digest][pacing]") {
     Rig r;
@@ -1301,9 +1865,9 @@ TEST_CASE("imprint baseline: a batch of fast files ends at the ten second window
     CHECK(r.batch() == BatchOutcome::more);
     CHECK(r.hashed_paths == std::vector<std::string>{"/r/f1", "/r/f2", "/r/f3"}); // 0 s, 4 s, 8 s; not 12 s
     CHECK(r.db->digest_cursor()->after_size == 3);
-    // at full duty the deadline of a hash is the unscaled rule
-    CHECK(r.deadlines.front() == paced_hash_deadline(1, 100));
-    CHECK(r.deadlines.front() == yuzu::agent::win::handle_hash_deadline(1));
+    // at full duty the deadline of a hash is the unscaled rule and one busy pause (one read)
+    CHECK(r.deadlines.front() == paced_hash_deadline(1, r.limits));
+    CHECK(r.deadlines.front() == yuzu::agent::win::handle_hash_deadline(1) + r.limits.load.busy_pause);
 }
 
 TEST_CASE("imprint baseline: the scope guard is released before the digest is stored", "[imprint][baseline][digest]") {
@@ -1465,6 +2029,57 @@ TEST_CASE("imprint baseline: an unsupported volume, a refused mount and a partia
     CHECK(has(r.coverage_of_volume(), "excluded network_mount /r/net"));
 }
 
+TEST_CASE("imprint baseline: a directory of the operator's list below a volume is a row from the volume's first sync",
+          "[imprint][baseline][volumes]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    const ImprintUnit fresh{"ext4\x1f/\x1f/r/new", "/r/new", "ext4", "/r/new", {}};
+    r.plan.units.push_back(fresh);
+    r.tree.add_dir("/r/new/skip");
+    r.listing_ids["/r/new"] = 78;
+    r.excluded = {"/r/new/skip", "/elsewhere"};
+    REQUIRE(r.sync().units.size() == 2);
+    std::vector<std::string> rows;
+    for (const auto& v : *r.db->volumes())
+        if (v.volume_key == fresh.volume_key)
+            for (const auto& c : *r.db->coverage(v.volume_id))
+                rows.push_back(c.kind + " " + c.reason + " " + c.scope_path);
+    // The unit that holds the directory records it; the volume that was already walking is not rewritten, and a
+    // directory on no unit of the plan is no row.
+    CHECK(rows == std::vector<std::string>{"excluded operator_excluded /r/new/skip"});
+}
+
+TEST_CASE("imprint baseline: a root that cannot be read still records what the plan says about the unit",
+          "[imprint][baseline][volumes]") {
+    Rig r;
+    r.tree.add_dir("/r/x"); // the root answers with no file id: unreadable
+    r.plan.partial = true;
+    r.plan.refusals.push_back({"/r/net", "network_mount"});
+    const auto result = r.sync();
+    CHECK(result.units.empty());
+    const auto rows = r.coverage_of_volume();
+    CHECK(has(rows, "failed root_unreadable /r"));
+    CHECK(has(rows, "excluded network_mount /r/net"));
+    CHECK(has(rows, "gap plan_partial /r"));
+    // A whole plan retracts the partial row on an unreadable root as well.
+    r.plan.partial = false;
+    (void)r.sync();
+    CHECK_FALSE(has(r.coverage_of_volume(), "gap plan_partial /r"));
+    CHECK(has(r.coverage_of_volume(), "excluded network_mount /r/net"));
+}
+
+TEST_CASE("imprint baseline: a list that covers a volume whole retracts its unreadable-root row",
+          "[imprint][baseline][volumes]") {
+    Rig r;
+    r.tree.add_dir("/r/x");
+    (void)r.sync(); // no file id for the root
+    REQUIRE(has(r.coverage_of_volume(), "failed root_unreadable /r"));
+    r.excluded = {"/r"};
+    CHECK(r.sync().outcome == SyncOutcome::synced);
+    CHECK_FALSE(has(r.coverage_of_volume(), "failed root_unreadable /r"));
+    CHECK(has(r.coverage_of_volume(), "excluded operator_excluded /r"));
+}
+
 TEST_CASE("imprint baseline: a unit the operator's list covers whole reads enumerated with nothing to list",
           "[imprint][baseline][volumes]") {
     Rig r;
@@ -1487,34 +2102,65 @@ TEST_CASE("imprint baseline: a unit the operator's list covers whole reads enume
     CHECK(walking.progress().walk_cursor.empty());
 }
 
-TEST_CASE("imprint baseline: a root that is another volume is emptied by row, restarted and recorded as replaced",
+TEST_CASE("imprint baseline: a root that is another volume is recorded as replaced in one write and emptied by row across steps",
           "[imprint][baseline][volumes]") {
     Rig r;
     for (int i = 0; i < 1100; ++i)
         r.add_file("/r/d/f" + std::to_string(i), 1000 + static_cast<std::uint64_t>(i));
     r.enumerate_all();
     REQUIRE(*r.db->entry_count() == 1100);
-    REQUIRE(r.db->reset_progress(r.fence, r.volume_id, "99:0", r.now).value() == FencedWrite::stored); // the old volume
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "99:0", r.now).value() == FencedWrite::stored); // the old volume
     r.listing_ids["/r"] = 77; // the volume the device shows now
 
-    // a stop between purge batches leaves the old identity, so the next sync empties the rest
-    r.stop = [&r] {
-        const auto left = *r.db->entry_count();
-        return left > 0 && left < 1100;
-    };
-    CHECK(r.sync().outcome == SyncOutcome::more);
-    CHECK(*r.db->entry_count() > 0);
-    CHECK(*r.db->entry_count() < 1100);
-    CHECK(r.progress().volume_identity == "99:0");
-
-    r.stop = [] { return false; };
-    const auto result = r.sync();
-    CHECK(result.outcome == SyncOutcome::synced);
-    CHECK(*r.db->entry_count() == 0);
+    // One write: the new identity, the gap row and the mark on the old tree. Nothing is removed by the sync.
+    CHECK(r.sync().outcome == SyncOutcome::synced);
     CHECK(r.progress().volume_identity == "77:0");
     CHECK(r.progress().phase == BaselinePhase::enumerating);
     CHECK(r.progress().walk_cursor.empty());
     CHECK(has(r.coverage_of_volume(), "gap volume_replaced /r"));
+    CHECK(r.removal_marked());
+    CHECK(*r.db->entry_count() == 1100);
+
+    // A stop between batches, and a restart: the mark is durable, so the removal resumes before the walk.
+    r.stop = [&r] {
+        const auto left = *r.db->entry_count();
+        return left > 0 && left < 1100;
+    };
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(*r.db->entry_count() > 0);
+    CHECK(*r.db->entry_count() < 1100);
+    r.reopen();
+    r.stop = [] { return false; };
+    r.finish_removal();
+    CHECK_FALSE(r.removal_marked());
+    for (int i = 0; i < 200 && r.progress().phase != BaselinePhase::enumerated; ++i)
+        (void)r.step();
+    CHECK(*r.db->entry_count() == 1100); // the volume now answering is walked from its root
+}
+
+TEST_CASE("imprint baseline: the step that marks a replaced volume walks nothing and the next steps empty it first",
+          "[imprint][baseline][volumes]") {
+    Rig r;
+    for (int i = 0; i < 5; ++i)
+        r.add_file("/r/d/f" + std::to_string(i), 1000 + static_cast<std::uint64_t>(i));
+    r.enumerate_all();
+    REQUIRE(*r.db->entry_count() == 5);
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "99:0", r.now).value() == FencedWrite::stored); // the old volume
+    r.listing_ids["/r"] = 77; // the volume the device shows now
+
+    const int stamped = r.stamp_calls;
+    CHECK(r.step() == TickOutcome::more); // through the step, so the order of purge, sync and walk is the production one
+    CHECK(r.removal_marked());
+    CHECK(r.stamp_calls == stamped); // none of the new volume was walked in the step that marked the old tree
+    CHECK(r.progress().walk_cursor.empty());
+    CHECK(*r.db->entry_count() == 5); // the old rows are still there, for the next steps to remove
+
+    r.finish_removal();
+    CHECK_FALSE(r.removal_marked());
+    for (int i = 0; i < 50 && r.progress().phase != BaselinePhase::enumerated; ++i)
+        (void)r.step();
+    CHECK(r.progress().phase == BaselinePhase::enumerated);
+    CHECK(*r.db->entry_count() == 5); // walked from its root after the removal
 }
 
 TEST_CASE("imprint baseline: a root with no creation time on either side is the same volume",
@@ -1522,7 +2168,7 @@ TEST_CASE("imprint baseline: a root with no creation time on either side is the 
     Rig r;
     r.add_file("/r/a", 1);
     r.enumerate_all();
-    REQUIRE(r.db->reset_progress(r.fence, r.volume_id, "77:1600000000000000", r.now).value() == FencedWrite::stored);
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "77:1600000000000000", r.now).value() == FencedWrite::stored);
     r.listing_ids["/r"] = 77; // no birth reported: no evidence of change
     CHECK(r.sync().outcome == SyncOutcome::synced);
     CHECK(*r.db->entry_count() == 1);
@@ -1610,13 +2256,29 @@ TEST_CASE("imprint baseline: a step walks the first volume, then digests it, the
     CHECK(r.hashed_paths.size() == 2);
     CHECK(file_state(r, "a") == "hashed//0");
     CHECK(r.volume_state(r.unit.volume_key) == "building");
-    // A volume is walked once: a later step lists nothing more, and a walked and hashed volume still reads
-    // building, since no code path sets current.
+    // A volume is walked once: a later step lists nothing more, and a volume in its first pass reads building.
     const auto pages = r.tree.page_calls.size();
     CHECK(r.step() == TickOutcome::idle);
     CHECK(r.tree.page_calls.size() == pages);
     CHECK(r.progress().phase == BaselinePhase::enumerated);
     CHECK(r.volume_state(r.unit.volume_key) == "building");
+}
+
+TEST_CASE("imprint baseline: the digests run in a step whose only walking volume does not answer",
+          "[imprint][baseline][step]") {
+    Rig r;
+    const ImprintUnit second{"ext4\x1f/\x1f/s", "/s", "ext4", "/s", {}};
+    r.plan.units.push_back(second);
+    r.listing_ids["/r"] = 77;
+    r.listing_ids["/s"] = 88;
+    r.add_file("/r/a", 1, 10);
+    r.add_file("/s/b", 2, 20);
+    r.mute_pages = {"/s"};
+    CHECK(r.step() == TickOutcome::more); // a walking volume that answers takes the step
+    CHECK(r.hashed_paths.empty());
+    CHECK(r.step() == TickOutcome::idle); // the other one does not answer: the digest pass runs
+    CHECK(has(r.hashed_paths, "/r/a"));
+    CHECK(file_state(r, "a") == "hashed//0");
 }
 
 TEST_CASE("imprint baseline: with the switch off a step opens nothing and writes nothing", "[imprint][baseline][step]") {
@@ -1787,6 +2449,20 @@ TEST_CASE("imprint baseline: a step leaves out the store's directory the boundar
     CHECK(has(r.coverage_of_volume(), "excluded own_store /r/data"));
 }
 
+TEST_CASE("imprint baseline: a volume the store's directory covers is named and never opened", "[imprint][baseline][step]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.boundary.store_dirs = {"/r"};
+    r.add_file("/r/kv_store.db", 21);
+    r.add_file("/r/keep/a", 24);
+    CHECK(r.step() != TickOutcome::store_error);
+    CHECK(r.volume_state(r.unit.volume_key) == "unsupported");
+    CHECK(*r.db->entry_count() == 0);
+    CHECK(r.opened_units == 0);
+    CHECK(r.stamp_calls == 0);
+    CHECK(r.coverage_of_volume() == std::vector<std::string>{"excluded own_store /r"});
+}
+
 TEST_CASE("imprint baseline: a switch turned off mid-slice commits nothing and keeps the position",
           "[imprint][baseline][step]") {
     Rig r;
@@ -1826,14 +2502,9 @@ TEST_CASE("imprint baseline: a list changed mid-hash records no digest and leave
 
 namespace {
 
-/// Sets the stored list. The Rig's tree is spelt in POSIX paths ("/r/..."), and the store keeps only the host's own
-/// spelling of a directory (Windows: X:/dir), so a case that stores a list naming that tree runs where the tree's
-/// spelling is the host's and is a visible skip on Windows. The rules it proves are host-independent; the Windows
-/// spelling is proved by test_imprint_exclusions.cpp and by the shell's own cases.
+/// Sets the stored list. The store keeps only the host's own spelling of a directory (Windows: X:/dir), so a case that
+/// stores a list naming the Rig's tree builds that Rig as `Rig r{rig_root()}` and names the tree through `r.at(...)`.
 void set_excluded(Rig& r, std::vector<std::string> dirs) {
-#ifdef _WIN32
-    SKIP("this case names the Rig's POSIX-spelt tree in the stored list, which Windows refuses");
-#endif
     SettingsChange list;
     list.excluded_dirs = std::move(dirs);
     REQUIRE(r.db->update_settings(list).has_value());
@@ -1845,40 +2516,41 @@ std::string names_in(Rig& r) { return r.text("SELECT group_concat(name, ',') FRO
 
 TEST_CASE("imprint baseline: adding a directory removes its entries when the new list takes effect, and removing it indexes it again",
           "[imprint][baseline][policy]") {
-    Rig r;
-    r.listing_ids["/r"] = 77;
-    r.add_file("/r/keep/a", 1);
-    r.add_file("/r/skip/b", 2);
+    Rig r{rig_root()};
+    r.listing_ids[r.root] = 77;
+    r.add_file(r.at("/keep/a"), 1);
+    r.add_file(r.at("/skip/b"), 2);
     r.enumerate_all();
     REQUIRE(r.batch() == BatchOutcome::pass_done); // both files hashed
     REQUIRE(names_in(r) == "a,b");
 
-    set_excluded(r, {"/r/skip"});
+    set_excluded(r, {r.at("/skip")});
     CHECK(r.step() == TickOutcome::more);
     CHECK(names_in(r) == "a");                                       // the directory's entries are gone
-    CHECK(r.progress().policy == canonical_text({"/r/skip"}));       // and the new list is the position's
-    CHECK(has(r.coverage_of_volume(), "excluded operator_excluded /r/skip"));
+    CHECK(r.progress().policy == canonical_text({r.at("/skip")}));       // and the new list is the position's
+    CHECK(has(r.coverage_of_volume(), "excluded operator_excluded " + r.at("/skip")));
     CHECK(file_state(r, "a") == "hashed//0");                         // a file the list does not touch keeps its digest
 
     set_excluded(r, {});
     CHECK(r.step() == TickOutcome::more);
     CHECK(names_in(r) == "a,b");                                     // the next slice indexed it again
-    CHECK_FALSE(has(r.coverage_of_volume(), "excluded operator_excluded /r/skip"));
+    CHECK_FALSE(has(r.coverage_of_volume(), "excluded operator_excluded " + r.at("/skip")));
     CHECK(file_state(r, "a") == "hashed//0");
 }
 
 TEST_CASE("imprint baseline: an entry that holds the whole volume empties it when the new list takes effect",
           "[imprint][baseline][policy]") {
-    for (const char* entry : {"/r", "/"}) { // the volume's own root, and an ancestor of it
-        Rig r;
-        r.listing_ids["/r"] = 77;
-        r.add_file("/r/a", 1);
-        r.add_file("/r/d/b", 2);
+    for (const std::string& entry : {rig_root(), host_dir("/")}) { // the volume's own root, and an ancestor of it
+        Rig r{rig_root()};
+        r.listing_ids[r.root] = 77;
+        r.add_file(r.at("/a"), 1);
+        r.add_file(r.at("/d/b"), 2);
         r.enumerate_all();
         REQUIRE(*r.db->entry_count() == 2);
         set_excluded(r, {entry});
         INFO(entry);
         (void)r.step();
+        r.finish_removal();
         CHECK(*r.db->entry_count() == 0);
         CHECK(r.progress().phase == BaselinePhase::enumerated);
         CHECK(r.progress().policy == canonical_text({entry}));
@@ -1888,93 +2560,181 @@ TEST_CASE("imprint baseline: an entry that holds the whole volume empties it whe
 
 TEST_CASE("imprint baseline: under a folding rule an entry in another case purges every stored spelling",
           "[imprint][baseline][policy]") {
-    Rig r;
-    r.listing_ids["/r"] = 77;
-    r.add_file("/r/Skip/x", 1);
-    r.add_file("/r/skip/y", 2);
-    r.add_file("/r/keep/z", 3);
+    Rig r{rig_root()};
+    r.listing_ids[r.root] = 77;
+    r.add_file(r.at("/Skip/x"), 1);
+    r.add_file(r.at("/skip/y"), 2);
+    r.add_file(r.at("/keep/z"), 3);
     r.enumerate_all();
     REQUIRE(names_in(r) == "x,y,z");
-    set_excluded(r, {"/r/SKIP"});
-    const WriteFence fence{canonical_text({"/r/SKIP"}), r.db->fenced_settings()->fence.generation};
+    set_excluded(r, {r.at("/SKIP")});
+    const WriteFence fence{canonical_text({r.at("/SKIP")}), r.db->fenced_settings()->fence.generation};
     const SyncedUnit volume{&r.unit, r.volume_id};
     const BaselineProgress held = r.progress();
 
     // a byte-exact rule finds no directory of that spelling
-    CHECK(apply_policy_change(*r.db, fence, volume, held, {"/r/SKIP"}, fold_for(Os::linux_os), r.stop, 5) ==
+    CHECK(apply_policy_change(StepCtx{*r.db, r.boundary, fence, 5, r.stop}, volume, held, {r.at("/SKIP")},
+                             fold_for(Os::linux_os)) ==
           PolicyChange::applied);
+    r.drain(fence);
     CHECK(names_in(r) == "x,y,z");
 
     // the folding rule finds both
-    REQUIRE(r.db->reset_progress(WriteFence{r.fence}, r.volume_id, "", 6).value() == FencedWrite::stale); // old fence is gone
-    CHECK(apply_policy_change(*r.db, fence, volume, held, {"/r/SKIP"}, fold_for(Os::macos), r.stop, 7) ==
+    REQUIRE(r.db->begin_pass(WriteFence{r.fence}, r.volume_id, "", 6).value() == FencedWrite::stale); // old fence is gone
+    CHECK(apply_policy_change(StepCtx{*r.db, r.boundary, fence, 7, r.stop}, volume, held, {r.at("/SKIP")},
+                             fold_for(Os::macos)) ==
           PolicyChange::applied);
+    r.drain(fence);
     CHECK(names_in(r) == "z");
 }
 
 TEST_CASE("imprint baseline: an entry under a mount nested after its rows were stored purges them and is reported by the nested unit",
           "[imprint][baseline][policy]") {
     // The entry names a directory below the mount (a), or the mount point itself (b).
-    for (const char* entry : {"/r/data/secret", "/r/data"}) {
-        Rig r;
-        r.listing_ids["/r"] = 77;
-        r.add_file("/r/data/secret/x", 1);
-        r.add_file("/r/data/y", 2);
-        r.add_file("/r/keep/z", 3);
+    for (const char* tail : {"/data/secret", "/data"}) {
+        Rig r{rig_root()};
+        const std::string entry = r.at(tail);
+        r.listing_ids[r.root] = 77;
+        r.add_file(r.at("/data/secret/x"), 1);
+        r.add_file(r.at("/data/y"), 2);
+        r.add_file(r.at("/keep/z"), 3);
         r.enumerate_all();
         INFO(entry);
         REQUIRE(names_in(r) == "x,y,z");
         set_excluded(r, {entry});
         const WriteFence fence{canonical_text({entry}), r.db->fenced_settings()->fence.generation};
         ImprintUnit nested = r.unit; // a plan that holds /r/data as a unit of its own
-        nested.prune = {"/r/data"};
+        nested.prune = {r.at("/data")};
         const SyncedUnit volume{&nested, r.volume_id};
         const BaselineProgress held = r.progress();
 
-        CHECK(apply_policy_change(*r.db, fence, volume, held, {entry}, fold_for(Os::linux_os), r.stop, 5) ==
-              PolicyChange::applied);
-        CHECK(names_in(r) == (std::string{entry} == "/r/data" ? "z" : "y,z")); // the stored rows are gone
+        CHECK(apply_policy_change(StepCtx{*r.db, r.boundary, fence, 5, r.stop}, volume, held, {entry},
+                                  fold_for(Os::linux_os)) == PolicyChange::applied);
+        r.drain(fence);
+        CHECK(names_in(r) == (entry == r.at("/data") ? "z" : "y,z")); // the stored rows are gone
         CHECK(r.progress().policy == canonical_text({entry}));                  // and the new list is the position's
         const auto rows = r.coverage_of_volume(); // the nested unit reports the entry, not this volume
         CHECK(std::ranges::none_of(rows, [](const std::string& row) { return row.starts_with("excluded operator_excluded "); }));
     }
 }
 
-TEST_CASE("imprint baseline: a stop between purge batches leaves the old list on the position and the next step resumes",
+TEST_CASE("imprint baseline: an exclusion change reaches each stored volume through its own unit and leaves the other volume's rows",
+          "[imprint][baseline][policy][volumes]") {
+    // A parent volume holds /r and a second volume holds the mount nested at /r/data. The entry names a
+    // directory of the parent (a), a directory below the nested mount (b), or the mount point itself (c).
+    struct Expected {
+        const char* tail;   // the excluded directory, below the tree's root
+        const char* parent; // the names the parent volume keeps
+        const char* nested; // the names the nested volume keeps
+    };
+    for (const Expected& expected : {Expected{"/skip", "z", "w,x"}, Expected{"/data/secret", "y,z", "w"},
+                                     Expected{"/data", "y,z", ""}}) {
+        Rig r{rig_root()};
+        const std::string entry = r.at(expected.tail);
+        r.plan.units[0].prune = {r.at("/data")};
+        const ImprintUnit nested{"ext4\x1f/\x1f" + r.at("/data"), r.at("/data"), "ext4", r.at("/data"), {}};
+        r.plan.units.push_back(nested);
+        r.listing_ids[r.root] = 77;
+        r.listing_ids[r.at("/data")] = 88;
+        r.listing_devs = {{r.at("/data"), 2}, {r.at("/data/secret"), 2}}; // the mount's own device: the parent's walk stops at it
+        r.add_file(r.at("/keep/z"), 1);
+        r.add_file(r.at("/skip/y"), 2);
+        r.add_file(r.at("/data/w"), 3);
+        r.add_file(r.at("/data/secret/x"), 4);
+        r.stamps[r.at("/data/w")].dev = r.stamps[r.at("/data/secret/x")].dev = 2;
+        for (int i = 0; i < 20; ++i)
+            (void)r.step();
+        const auto nested_id = [&] {
+            for (const auto& v : *r.db->volumes())
+                if (v.volume_key == nested.volume_key)
+                    return v.volume_id;
+            return int64_t{0};
+        }();
+        const auto names_of = [&](int64_t volume) {
+            const std::string sql = "SELECT coalesce(group_concat(name, ','), '') FROM (SELECT p.name FROM paths p JOIN dirs d "
+                                    "ON d.dir_row = p.dir_row WHERE d.volume_id = " +
+                                    std::to_string(volume) + " ORDER BY p.name)";
+            return r.text(sql.c_str());
+        };
+        INFO(entry);
+        REQUIRE(nested_id != 0);
+        REQUIRE(names_of(r.volume_id) == "y,z");
+        REQUIRE(names_of(nested_id) == "w,x");
+
+        set_excluded(r, {entry});
+        const WriteFence fence{canonical_text({entry}), r.db->fenced_settings()->fence.generation};
+        CHECK(apply_policy_changes(StepCtx{*r.db, r.boundary, fence, 5, r.stop}, r.plan, {entry},
+                                   fold_for(Os::linux_os)) == PolicyChange::applied);
+        for (int i = 0; i < 200 && r.removal_marked(); ++i)
+            for (const auto& v : *r.db->volumes())
+                REQUIRE(r.db->purge_doomed(fence, v.volume_id, kPurgeBatchRows, 6).has_value());
+        CHECK(names_of(r.volume_id) == expected.parent);
+        CHECK(names_of(nested_id) == expected.nested);
+        CHECK(r.progress().policy == canonical_text({entry}));
+        CHECK((*r.db->progress(nested_id))->policy == canonical_text({entry}));
+    }
+}
+
+TEST_CASE("imprint baseline: the new list is stored before the first purge batch, so a stop and the list put back return the names",
           "[imprint][baseline][policy]") {
-    Rig r;
-    r.listing_ids["/r"] = 77;
-    for (int i = 0; i < 1100; ++i)
-        r.add_file("/r/skip/f" + std::to_string(i), 1000 + static_cast<std::uint64_t>(i));
-    r.add_file("/r/keep", 1);
-    r.enumerate_all();
-    REQUIRE(*r.db->entry_count() == 1101);
-    set_excluded(r, {"/r/skip"});
+    const auto fixture = [](Rig& r) {
+        r.listing_ids[r.root] = 77;
+        for (int i = 0; i < 1100; ++i)
+            r.add_file(r.at("/skip/f") + std::to_string(i), 1000 + static_cast<std::uint64_t>(i));
+        r.add_file(r.at("/keep"), 1);
+        r.enumerate_all();
+        REQUIRE(*r.db->entry_count() == 1101);
+    };
+    const auto walked_again = [](Rig& r) {
+        (void)r.step(); // the change is stored and marked by the first step
+        for (int i = 0; i < 200 && (r.removal_marked() || r.progress().phase != BaselinePhase::enumerated); ++i)
+            (void)r.step();
+        return r.progress().phase == BaselinePhase::enumerated && !r.removal_marked();
+    };
+    {
+        // The fixture reaches enumerated with no stop: the removal runs, the list is lifted, the walk returns the names.
+        Rig clean{rig_root()};
+        fixture(clean);
+        set_excluded(clean, {clean.at("/skip")});
+        REQUIRE(walked_again(clean));
+        REQUIRE(names_in(clean) == "keep");
+        set_excluded(clean, {});
+        REQUIRE(walked_again(clean));
+        REQUIRE(*clean.db->entry_count() == 1101);
+    }
+    Rig r{rig_root()};
+    fixture(r);
+    set_excluded(r, {r.at("/skip")});
     r.stop = [&r] {
         const auto left = *r.db->entry_count();
         return left > 1 && left < 1101;
     };
     CHECK(r.step() == TickOutcome::more);
     CHECK(*r.db->entry_count() > 1);
-    CHECK(r.progress().policy == canonical_text({})); // still the old list
+    CHECK(*r.db->entry_count() < 1101);
+    CHECK(r.progress().policy == canonical_text({r.at("/skip")})); // stored before the first batch
+    CHECK(r.removal_marked());
 
+    // The list is put back while the removal is half done: it differs from the stored one, so the volume is walked again.
     r.stop = [] { return false; };
-    CHECK(r.step() == TickOutcome::more);
-    CHECK(names_in(r) == "keep");
-    CHECK(r.progress().policy == canonical_text({"/r/skip"}));
+    set_excluded(r, {});
+    REQUIRE(walked_again(r));
+    CHECK(*r.db->entry_count() == 1101);
+    CHECK(r.progress().policy == canonical_text({}));
 }
 
 TEST_CASE("imprint baseline: a switch turned off during a purge ends it with nothing more removed",
           "[imprint][baseline][policy]") {
-    Rig r;
-    r.listing_ids["/r"] = 77;
+    Rig r{rig_root()};
+    r.listing_ids[r.root] = 77;
     for (int i = 0; i < 1100; ++i)
-        r.add_file("/r/skip/f" + std::to_string(i), 1000 + static_cast<std::uint64_t>(i));
+        r.add_file(r.at("/skip/f") + std::to_string(i), 1000 + static_cast<std::uint64_t>(i));
     r.enumerate_all();
-    set_excluded(r, {"/r/skip"});
-    int asked = 0;
+    set_excluded(r, {r.at("/skip")});
+    bool off_done = false;
     r.stop = [&] {
-        if (++asked == 5) { // after the first purge batch
+        if (!off_done && *r.db->entry_count() < 1100) { // after the first purge batch
+            off_done = true;
             SettingsChange off;
             off.enabled = false;
             REQUIRE(r.db->update_settings(off).has_value());
@@ -1985,16 +2745,16 @@ TEST_CASE("imprint baseline: a switch turned off during a purge ends it with not
     const auto left = *r.db->entry_count();
     CHECK(left > 0);
     CHECK(left < 1100);
-    CHECK(r.progress().policy == canonical_text({})); // the new list was never stored
-    CHECK(r.step() == TickOutcome::idle);             // off: nothing at all
+    CHECK(r.progress().policy == canonical_text({r.at("/skip")})); // stored before the first batch
+    CHECK(r.step() == TickOutcome::idle);                      // off: nothing at all
     CHECK(*r.db->entry_count() == left);
 }
 
 TEST_CASE("imprint baseline: a unit the list holds whole is recorded from the plan, with nothing opened or listed",
           "[imprint][baseline][policy]") {
-    Rig r;
-    r.listing_ids["/r"] = 77;
-    r.add_file("/r/a", 1);
+    Rig r{rig_root()};
+    r.listing_ids[r.root] = 77;
+    r.add_file(r.at("/a"), 1);
     r.enumerate_all();
     REQUIRE(*r.db->entry_count() == 1);
     r.tree.listed.clear();
@@ -2003,15 +2763,15 @@ TEST_CASE("imprint baseline: a unit the list holds whole is recorded from the pl
         FAIL("a unit the operator's list holds whole was opened");
         return {};
     };
-    set_excluded(r, {"/r"});
+    set_excluded(r, {r.root});
     (void)r.step();
-    (void)r.step();
+    r.finish_removal();
     CHECK(r.tree.listed.empty());
     CHECK(r.opened_units == 0);
     CHECK(*r.db->entry_count() == 0); // what the list covers is still removed, by row
     CHECK(r.progress().phase == BaselinePhase::enumerated);
-    CHECK(r.progress().policy == canonical_text({"/r"}));
-    CHECK(has(r.coverage_of_volume(), "excluded operator_excluded /r"));
+    CHECK(r.progress().policy == canonical_text({r.root}));
+    CHECK(has(r.coverage_of_volume(), "excluded operator_excluded " + r.root));
     // The list is lifted: the volume's identity, never read while it was covered, is read, and it is walked again.
     r.boundary.open_unit = [&r](const ImprintUnit&) { return r.open_unit(); };
     set_excluded(r, {});
@@ -2020,25 +2780,59 @@ TEST_CASE("imprint baseline: a unit the list holds whole is recorded from the pl
     CHECK(*r.db->entry_count() == 1);
 }
 
+TEST_CASE("imprint baseline: a unit the list holds whole is not opened, listed or stamped when its pass falls due",
+          "[imprint][baseline][policy]") {
+    Rig r{rig_root()};
+    r.listing_ids[r.root] = 77;
+    r.add_file(r.at("/a"), 1); // a regular file directly in the root, which the list covers
+    r.boundary.open_unit = [](const ImprintUnit&) -> UnitFs {
+        FAIL("a unit the operator's list holds whole was opened");
+        return {};
+    };
+    set_excluded(r, {r.root});
+    const auto holds_nothing = [&] {
+        CHECK(r.tree.listed.empty());
+        CHECK(r.opened_units == 0);
+        CHECK(r.stamp_calls == 0);
+        CHECK(*r.db->entry_count() == 0);
+        CHECK(r.progress().phase == BaselinePhase::enumerated);
+        CHECK(has(r.coverage_of_volume(), "excluded operator_excluded " + r.root));
+    };
+    (void)r.step();
+    holds_nothing();
+    const int64_t first_pass = r.progress().pass;
+    // The interval passes: the pass is begun and ended over an empty walk, is on the volume's record, and the volume
+    // reads as one whose pass ended.
+    r.now += kReconcileIntervalSeconds;
+    (void)r.step();
+    holds_nothing();
+    CHECK(r.progress().pass == first_pass + 1);
+    CHECK(r.text("SELECT last_reconcile_at FROM volumes") == std::to_string(r.now));
+    CHECK(r.volume_state(r.unit.volume_key) == "current");
+    // It is not due again until another interval has passed.
+    (void)r.step();
+    CHECK(r.progress().pass == first_pass + 1);
+}
+
 TEST_CASE("imprint baseline: an exclusion added while a volume is detached removes what it covers by row",
           "[imprint][baseline][policy]") {
     for (const bool plan_ok : {true, false}) { // a plan that does not name the volume, and no plan at all
-        Rig r;
-        r.listing_ids["/r"] = 77;
-        r.add_file("/r/keep/a", 1);
-        r.add_file("/r/skip/b", 2);
+        Rig r{rig_root()};
+        r.listing_ids[r.root] = 77;
+        r.add_file(r.at("/keep/a"), 1);
+        r.add_file(r.at("/skip/b"), 2);
         r.enumerate_all();
         REQUIRE(names_in(r) == "a,b");
         r.plan.units.clear();
         r.plan.ok = plan_ok;
         r.tree.listed.clear();
         r.opened_units = 0;
-        set_excluded(r, {"/r/skip"});
+        set_excluded(r, {r.at("/skip")});
         INFO(plan_ok);
         (void)r.step();
         CHECK(names_in(r) == "a");
-        CHECK(r.progress().policy == canonical_text({"/r/skip"}));
-        CHECK(has(r.coverage_of_volume(), "excluded operator_excluded /r/skip"));
+        CHECK(r.progress().policy == canonical_text({r.at("/skip")}));
+        CHECK(has(r.coverage_of_volume(), "excluded operator_excluded " + r.at("/skip")));
         CHECK(r.tree.listed.empty()); // by row: nothing of the device was read
         CHECK(r.opened_units == 0);
     }
@@ -2046,17 +2840,17 @@ TEST_CASE("imprint baseline: an exclusion added while a volume is detached remov
 
 TEST_CASE("imprint baseline: an exclusion added while a volume's root cannot be listed removes what it covers",
           "[imprint][baseline][policy]") {
-    Rig r;
-    r.listing_ids["/r"] = 77;
-    r.add_file("/r/keep/a", 1);
-    r.add_file("/r/skip/b", 2);
+    Rig r{rig_root()};
+    r.listing_ids[r.root] = 77;
+    r.add_file(r.at("/keep/a"), 1);
+    r.add_file(r.at("/skip/b"), 2);
     r.enumerate_all();
     REQUIRE(names_in(r) == "a,b");
-    r.listing_ids.erase("/r"); // from here the root answers with no file id: the volume cannot be told
-    set_excluded(r, {"/r/skip"});
+    r.listing_ids.erase(r.root); // from here the root answers with no file id: the volume cannot be told
+    set_excluded(r, {r.at("/skip")});
     (void)r.step();
     CHECK(names_in(r) == "a");
-    CHECK(r.progress().policy == canonical_text({"/r/skip"}));
+    CHECK(r.progress().policy == canonical_text({r.at("/skip")}));
 }
 
 // ---- yielding to the device ----
@@ -2144,7 +2938,7 @@ TEST_CASE("imprint baseline: a digest pass is not begun again inside the hour un
     CHECK(r.hashed_paths.size() == 2);
 
     // a slice that stores entries makes the next pass due at once
-    set_excluded(r, {"/r/none"});
+    set_excluded(r, {host_dir("/r/none")});
     REQUIRE(r.step() == TickOutcome::more); // the walk starts again under the new list
     CHECK(r.step() == TickOutcome::idle);
     CHECK(r.hashed_paths.size() == 3);

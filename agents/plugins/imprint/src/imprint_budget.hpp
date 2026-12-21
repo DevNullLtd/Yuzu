@@ -136,6 +136,12 @@ struct BudgetInputs {
     return bytes.ok && bytes.page_count > hard_ceiling_pages(budget_bytes, bytes.page_size);
 }
 
+/// The used pages alone have reached the admission target. Only then can evicting names make room: a log that has
+/// outgrown the budget while the pages fit is cleared by a checkpoint.
+[[nodiscard]] constexpr bool pages_at_target(int64_t budget_bytes, const StorageBytes& bytes) noexcept {
+    return bytes.used_pages() >= admission_target_pages(budget_bytes, bytes.page_size);
+}
+
 /// The one decision both admission and the answer to `imprint.configure` read. Only `active`
 /// admits; the free-disk floor pauses admission and nothing else (eviction and trim never ask it).
 /// The budget covers the database and its log (ADR-3019 D8 item 2), so a store whose file and log
@@ -150,8 +156,7 @@ struct BudgetInputs {
         return IndexingState::measurement_failed;
     if (reduction_pending(in.budget_bytes, in.bytes))
         return IndexingState::budget_reduction_pending;
-    if (in.bytes.used_pages() >= admission_target_pages(in.budget_bytes, in.bytes.page_size) ||
-        in.bytes.physical_bytes() > in.budget_bytes)
+    if (pages_at_target(in.budget_bytes, in.bytes) || in.bytes.physical_bytes() > in.budget_bytes)
         return IndexingState::capped;
     if (!in.free_disk_bytes || *in.free_disk_bytes < in.free_disk_floor_bytes)
         return IndexingState::paused_low_disk;
