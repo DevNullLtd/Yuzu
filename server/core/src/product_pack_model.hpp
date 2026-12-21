@@ -25,6 +25,7 @@
 #include <nlohmann/json.hpp>
 
 #include <string>
+#include <string_view>
 
 namespace yuzu::server {
 
@@ -58,5 +59,13 @@ int product_pack_error_status(const std::string& err);
 /// is operator-authored request feedback and safe to echo verbatim. Hoisted
 /// from workflow_routes.cpp's file-local `product_pack_client_message`.
 std::string product_pack_client_message(const char* op, const std::string& err);
+
+/// The trailing " (compensated N/M item(s))" an install error carries when its undo ran, or an
+/// empty view. Views `err`.
+std::string_view product_pack_compensation_suffix(std::string_view err);
+
+/// The text a database error becomes in a response body or an audit row: "service unavailable",
+/// plus the undo count when the install tried to remove what it stored. The raw error is logged.
+std::string product_pack_db_error_text(const char* op, const std::string& err);
 
 } // namespace yuzu::server

@@ -890,8 +890,8 @@ ProductPackStore::install(const std::string& yaml_bundle, ItemInstallFn install_
                 ++attempted;
                 if (db_down) {
                     spdlog::error("ProductPackStore: install compensation NOT TRIED for {} '{}' "
-                                  "after {} for pack '{}' (an earlier undo met a database error) "
-                                  "— orphaned sibling content requires manual/operator cleanup",
+                                  "after {} for pack '{}' (an earlier undo met a database error): "
+                                  "stored and left in place, requires manual/operator cleanup",
                                   it->kind, sanitize_for_log(it->item_id), log_context,
                                   sanitize_for_log(pack_name));
                     continue;
@@ -900,6 +900,8 @@ ProductPackStore::install(const std::string& yaml_bundle, ItemInstallFn install_
                 try {
                     const auto undone = compensate_fn(it->kind, it->item_id);
                     ok = undone.has_value();
+                    // Only a database error returned as a value stops the walk; a throw (caught
+                    // below) is counted as a failed undo and the walk goes on.
                     if (!ok && is_generic_db_error(undone.error()))
                         db_down = true;
                 } catch (const std::exception& e) {

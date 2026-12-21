@@ -5162,9 +5162,10 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 yuzu::server::is_generic_db_error(result.error()) ||
                 std::string_view(result.error()).starts_with(kProductPackAuthzUnavailablePrefix) ||
                 std::string_view(result.error()).starts_with(kProductPackAuthzMisconfiguredPrefix);
-            audit_fn(req, "product_pack.install", outage ? "error" : "denied",
-                     "ProductPack", "",
-                     yuzu::server::genericize_db_error("product_pack.install", result.error()));
+            audit_fn(req, "product_pack.install", outage ? "error" : "denied", "ProductPack", "",
+                     yuzu::server::is_generic_db_error(result.error())
+                         ? product_pack_db_error_text("product_pack.install", result.error())
+                         : result.error());
             res.status = product_pack_error_status(result.error());
             detail::A4ErrorOpts opts;
             if (std::string_view(result.error()).starts_with(kProductPackAuthzUnavailablePrefix)) {
