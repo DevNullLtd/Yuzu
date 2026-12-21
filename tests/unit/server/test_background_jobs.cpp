@@ -48,7 +48,7 @@ TEST_CASE("background-job table classifies every audited pass correctly",
     // Count tripwire — forces a conscious table update when a pass is added or
     // removed (a silent count change is exactly what WS-10 exists to prevent).
     // Update this number ONLY alongside a real classification change.
-    CHECK(kBackgroundJobs.size() == 62);
+    CHECK(kBackgroundJobs.size() == 63);
 
     // The load-bearing per-pass calls — a regression here is the WS-10 hazard.
     SECTION("MUST-run-per-replica passes are ReplicaSafe, never leader-gated") {
@@ -105,6 +105,12 @@ TEST_CASE("background-job table classifies every audited pass correctly",
     }
     SECTION("the file search job prune is ReplicaSafe on preflight_runner_thread_") {
         auto* j = find("file_search_job_store.run_retention_prune");
+        REQUIRE(j != nullptr);
+        CHECK(j->cls == BackgroundJobClass::ReplicaSafe);
+        CHECK(j->owning_thread == "preflight_runner_thread_");
+    }
+    SECTION("the outbound request retention prune is ReplicaSafe on preflight_runner_thread_") {
+        auto* j = find("outbound_request_store.run_retention_prune");
         REQUIRE(j != nullptr);
         CHECK(j->cls == BackgroundJobClass::ReplicaSafe);
         CHECK(j->owning_thread == "preflight_runner_thread_");

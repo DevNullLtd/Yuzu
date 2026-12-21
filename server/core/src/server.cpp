@@ -366,6 +366,7 @@
 #include "outbound_connection_routes.hpp" // /api/v1/outbound/connections (PR 1.4)
 #include "outbound_connection_store.hpp"
 #include "outbound_enqueue_service.hpp"
+#include "outbound_request_retention.hpp" // PR 1.10: row and tombstone retention
 #include "outbound_request_routes.hpp" // /api/v1/outbound/requests (PR 1.8)
 #include "outbound_request_store.hpp"
 #include "outbound_submitter_authority.hpp" // PR 1.8: the sender's OutboundRequest:Execute check
@@ -9596,6 +9597,12 @@ public:
                 startup_failed_ = true;
             } else {
                 outbound_request_store_->set_metrics(&metrics_);
+                // Retention of ended requests and dedup tombstones (PR 1.10). It borrows the pool
+                // and the request store; the preflight thread runs it, and stop() resets it after
+                // that thread is joined and before the request store.
+                outbound_request_retention_ = std::make_unique<outbound::OutboundRequestRetention>(
+                    *pg_pool_, *outbound_request_store_);
+                outbound_request_retention_->set_metrics(&metrics_);
                 outbound_submit_backend_ = std::make_unique<outbound::StoreSubmitBackend>(
                     *outbound_request_store_, *outbound_connection_store_);
                 // The sink reads `audit_store_` at call time; stop() resets the service first.
@@ -14236,6 +14243,9 @@ public:
         // auth_key_provider_: store, hook, codec, before the provider below.
         // The enqueue service reads the request and connection stores through the backend: it
         // goes first, then the backend, then the request store, then the connection store.
+        // The retention object borrows the request store and runs on the preflight thread, which
+        // is joined above; it goes before the enqueue service and the store.
+        outbound_request_retention_.reset();
         outbound_enqueue_service_.reset();
         outbound_submit_backend_.reset();
         outbound_request_store_.reset();
@@ -21469,6 +21479,47 @@ private:
                                       e.what());
                     } catch (...) {
                         spdlog::error("file search job prune threw unknown exception; "
+                                      "continuing");
+                    }
+                }
+                // Outbound request retention (PR 1.10): ended requests 30 days after they ended,
+                // then their dedup tombstones 30 days after the row went. Hourly, on its own tick
+                // constant. Each drain repeats a pass that deleted a full cap, at most
+                // kPruneDrainPasses times; any other result (under the cap, a decline, an error)
+                // ends it until the next hour. ReplicaSafe, no leader_gate call: the guard's
+                // advisory lock lets one replica win a tick. stop() joins this thread before it
+                // resets the retention object, and a stop request ends a drain.
+                constexpr int kOutboundRetentionPruneEveryNTicks = 60; // ~1h at 60s/tick
+                if (outbound_request_retention_ &&
+                    !stop_requested_.load(std::memory_order_acquire) &&
+                    tick % kOutboundRetentionPruneEveryNTicks == 1) {
+                    try {
+                        YUZU_ASSERT_BACKGROUND_JOB("outbound_request_store.run_retention_prune");
+                        for (int drain = 0; drain < outbound::kPruneDrainPasses &&
+                                            !stop_requested_.load(std::memory_order_acquire);
+                             ++drain) {
+                            const int pruned = outbound_request_retention_->run_request_pass();
+                            if (pruned < 0)
+                                spdlog::warn("outbound request prune did not run (store not open "
+                                             "or the pass failed); retrying next hour");
+                            if (pruned != outbound::kRowPruneCapPerPass)
+                                break;
+                        }
+                        for (int drain = 0; drain < outbound::kPruneDrainPasses &&
+                                            !stop_requested_.load(std::memory_order_acquire);
+                             ++drain) {
+                            const int pruned = outbound_request_retention_->run_tombstone_pass();
+                            if (pruned < 0)
+                                spdlog::warn("outbound tombstone prune did not run (store not "
+                                             "open or the pass failed); retrying next hour");
+                            if (pruned != outbound::kTombstonePruneCapPerPass)
+                                break;
+                        }
+                    } catch (const std::exception& e) {
+                        spdlog::error("outbound retention prune threw ({}); thread continuing",
+                                      e.what());
+                    } catch (...) {
+                        spdlog::error("outbound retention prune threw unknown exception; "
                                       "continuing");
                     }
                 }
@@ -29388,6 +29439,9 @@ private:
     // Outbound requests (ADR-0078). Declared after the connection store they read, so they are
     // destroyed before it: the service, then the backend, then the request store.
     std::unique_ptr<outbound::OutboundRequestStore> outbound_request_store_;
+    // Retention of the request store (PR 1.10): borrows the pool and the request store, so it is
+    // declared after the store and reset before it. The preflight thread runs it.
+    std::unique_ptr<outbound::OutboundRequestRetention> outbound_request_retention_;
     std::unique_ptr<outbound::StoreSubmitBackend> outbound_submit_backend_;
     std::unique_ptr<outbound::OutboundEnqueueService> outbound_enqueue_service_;
     // The outbound sender (ADR-0079): borrows the two stores, the transport and the authority, so

@@ -42,7 +42,9 @@ carry `Retry-After`; a queue held by stuck requests needs an operator, not a ret
   if it cannot open it.
 - `/metrics` shows `yuzu_server_outbound_requests_total{state}`,
   `yuzu_server_outbound_queue_depth{state}`, `yuzu_server_outbound_queue_bytes` and
-  `yuzu_server_outbound_submit_refused_total{reason}` (see [metrics](metrics.md)).
+  `yuzu_server_outbound_submit_refused_total{reason}` (see [metrics](metrics.md)), and the retention
+  series `yuzu_server_outbound_retention_passes_total{target,result}`,
+  `yuzu_server_outbound_retention_deleted_total{target}` and `yuzu_server_outbound_tombstones`.
 - The audit action `outbound.request.submit` is written for each submit (see [audit log](audit-log.md)).
 - A read shows `audit_pending`: the audit row for the latest finished attempt is not yet confirmed.
   It is advisory, not a delivery state.
@@ -52,11 +54,25 @@ carry `Retry-After`; a queue held by stuck requests needs an operator, not a ret
 - Requests waiting for an operator hold queue slots until a later release adds cancel and resolve.
 - Revoking a token does not recall requests it already queued.
 - A pack change after a request is queued ends the request `dead`; resubmitting with the same
-  caller key then conflicts, so use a new key. A `dead` or `expired` request keeps its caller key.
+  caller key then conflicts, so use a new key. A `dead` or `expired` request keeps its caller key
+  for 60 days after it ended (see "Data kept").
 - No outbound pack ships in this release, so there is nothing to submit until one is installed.
 
 ## Data kept
 
-A queued request keeps its variable values in Postgres in clear text until a later retention
-release removes finished requests. Credentials are never stored in a request. Reads never return the
-variables.
+A request keeps its variable values in Postgres in clear text until it is deleted. A request that has
+ended (delivered, dead, cancelled, expired or abandoned) is deleted 30 days after it ended, with its
+variable values and its attempt records. A request that has not ended is never deleted, however
+old. For a request submitted with a caller key, a small record (the key, the payload digest, the
+final state and reason, the vendor reference and the request id) is kept for another 30 days, so a
+repeat of the same key and payload within 60 days of the request ending still returns the original
+answer. A request id read after deletion answers not found. After the 60 days the same caller key is
+free again.
+
+Deleted rows remain in database backups and write-ahead log until those expire, so your backup policy
+applies. A caller key is stored in the clear; do not put personal data in one. Credentials are never
+stored in a request. Reads never return the variables.
+
+The prune runs every hour on every replica. After an upgrade, or after the server was stopped for a
+day or more, the first pass can decline once with a warning in the log and delete nothing; the next
+pass deletes. There is nothing to configure and no switch.

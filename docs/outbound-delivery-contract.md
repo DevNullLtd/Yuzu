@@ -502,7 +502,8 @@ secret; this is the one place a credential is put into a request.
   the request body.
 - The evaluator reports facts. It does not retry, wait, probe or give up, and it does not check a
   request's expiry itself.
-- No retention rule and no queue cap exist in this code.
+- The evaluator and the renderer hold no retention rule and no queue cap. The request store keeps
+  both ([outbound requests](outbound-requests.md#retention)).
 
 ## Neutrality floor
 

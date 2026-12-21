@@ -2274,6 +2274,7 @@ if build_server
       'unit/server/test_outbound_audit_reconciler.cpp', # outbound REST engine (PR 1.7): audit_owed reconciler over a fake store (no PG)
       'unit/server/test_outbound_request_store_claim.cpp', # outbound REST engine (PR 1.6): claim, intent, settle, reclaim, [pg][outbound_claim]
       'unit/server/test_outbound_request_store.cpp', # outbound REST engine (PR 1.5): request store, [pg][outbound_request] (some cases need no PG)
+      'unit/server/test_outbound_request_retention.cpp', # outbound REST engine (PR 1.10): row and tombstone retention, [pg][outbound_retention] (some cases need no PG)
       'unit/server/test_outbound_connection_admin.cpp', # outbound REST engine (PR 1.4): body reading, views, destination check, audit detail (pure, no PG)
       'unit/server/test_outbound_connection_routes.cpp', # outbound REST engine (PR 1.4): /api/v1/outbound/connections, [pg][outbound_connection_routes]
       'unit/server/test_outbound_request_routes.cpp', # outbound REST engine (PR 1.8): /api/v1/outbound/requests over fakes (no PG)
@@ -5541,6 +5542,22 @@ test('agent outbound destination guard wiring lexical gate (#8277)',
 test('outbound REST engine seam lexical gate (PR 1.1a)',
   _python3_test,
   args: [files('test_outbound_seam_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# Outbound REST engine (PR 1.10): the retention gate. Rows of the request, attempt and dedup tombstone
+# tables leave only through the two shared clock-guarded passes, the attempt cascade and the store's
+# tombstone trigger (no hand-written DELETE); both passes keep the pinned windows, caps, Decline policy,
+# distinct advisory and meta keys and no process clock; the prunable-at expression and the migration
+# index share one text and list exactly the five ended states and both audit flags; the tombstone
+# window covers the longest dedup window a pack may declare; the key lookup is one statement; and
+# server.cpp runs the passes only under the background-job assertion with a stop check, and resets
+# the retention object after the preflight thread is joined and before the request store. Lexical;
+# carries its own mutation self-tests.
+test('outbound REST engine retention lexical gate (PR 1.10)',
+  _python3_test,
+  args: [files('test_outbound_retention_lexical.py')],
   suite: 'docs',
   timeout: 60,
 )

@@ -112,7 +112,8 @@ struct BackgroundJobDecl {
 /// addition of `device_inventory_store.run_retention_prune_removals`, and the addition of
 /// `file_search_job.tick`, and the file search job rows' retention prune
 /// `file_search_job_store.run_retention_prune`, and the four-eyes state refresh
-/// `four_eyes_state.refresh`); keep the count
+/// `four_eyes_state.refresh`, and the outbound request store's retention prune
+/// `outbound_request_store.run_retention_prune`); keep the count
 /// tripwire in `test_background_jobs.cpp` in step with any add/remove here.
 inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
     // ---- result_set_maint_thread_ (2s tick) ----
@@ -227,6 +228,10 @@ inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
      "clock-guarded + pg_try_advisory_xact_lock, PG now() in-SQL (file search job rows, 90 days); "
      "the stamped column is the runner's wall clock, a recorded split of clock domains like the "
      "software change ledger prune; piggybacks the preflight thread"},
+    {"outbound_request_store.run_retention_prune", "preflight_runner_thread_",
+     BackgroundJobClass::ReplicaSafe,
+     "clock-guarded + pg_try_advisory_xact_lock, PG now() in-SQL (ended outbound requests and "
+     "their dedup tombstones, 30 days each); piggybacks the preflight thread"},
 
     // ---- policy_eval_thread_ (10s tick) — tick() SPLITS into two passes (PR #4134) ----
     {"policy_evaluator.collect_ready", "policy_eval_thread_", BackgroundJobClass::ReplicaSafe,

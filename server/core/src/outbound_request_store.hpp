@@ -2,10 +2,10 @@
 
 /// @file outbound_request_store.hpp
 /// The Postgres store of queued outbound requests (PR 1.5): schema `outbound_request_store`,
-/// tables `request` and `attempt`. It follows the server store contract (ADR-0012): the constructor
-/// fails closed (is_open() false) and every read reports a database error as an error, never as
-/// "not found" or an empty list (ADR-0036). Its own decisions are in
-/// docs/adr/0078-outbound-request-store.md.
+/// tables `request`, `attempt`, `dedup_tombstone` and `retention_meta`. It follows the server
+/// store contract (ADR-0012): the constructor fails closed (is_open() false) and every read
+/// reports a database error as an error, never as "not found" or an empty list (ADR-0036). Its own
+/// decisions are in docs/adr/0078-outbound-request-store.md.
 ///
 /// Every timestamp is authored by Postgres (`now()`); no process clock value is bound into any
 /// statement, and the interface has no parameter that could carry one.
@@ -17,6 +17,15 @@
 /// mark_audit_written embeds the leader epoch fence (LeaderElector::epoch_fence_sql) in its write,
 /// so a former leader changes nothing; a zero-row answer there means "fenced out or stale", never
 /// an error. The `attempt` table holds one row per send intent and is written by the sender only.
+///
+/// Deleting a request: a row trigger (`request_keep_tombstone`, BEFORE DELETE, one row at a time)
+/// copies the caller key, payload digest, request id, final state, outcome, reason and vendor
+/// reference of a keyed request in a terminal state into `dedup_tombstone`, in the same statement
+/// and transaction as the delete, and the `attempt` rows of the request go with it (ON DELETE
+/// CASCADE). The tombstone keeps no variables, submitter, token id or connection id. The store
+/// itself never deletes a request: the retention pass (outbound_request_retention.hpp) does.
+/// `enqueue` and `find_by_key` answer a key from the live request first and from its tombstone
+/// second, in one statement.
 ///
 /// Logs hold the first line of the database's error text and fault names; never a variable, a
 /// caller key or a body.
@@ -43,6 +52,20 @@ class PgPool;
 
 namespace yuzu::server::outbound {
 
+/// The retention timestamp of a `request` row, as SQL over its own columns, in milliseconds since
+/// the epoch of the database's clock: the last change (`updated_at`, authored by the database) of
+/// a row that has ended and owes no audit row, and NULL for every other row, so a request that has
+/// not ended, or whose audit row is still owed, is never selected, counted or deleted by the
+/// retention pass. The pass takes it as the guarded delete's timestamp; migration 3 builds the
+/// `request_prune_idx` partial index from the same text, so the index serves the pass's probe.
+/// The text is part of migration 3, whose hash the migration runner records: a later change (for
+/// example a rule for a blocking `dead` head) needs a new migration that recreates the index and
+/// leaves migration 3's text as it was applied.
+inline constexpr const char* kPrunableAtSql =
+    "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
+    "AND NOT audit_owed AND NOT submit_audit_owed "
+    "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
+
 class OutboundRequestStore {
 public:
     template <class T> using Result = std::expected<T, RequestError>;
@@ -64,7 +87,9 @@ public:
 
     /// One transaction: when the caller key was used before, the first request is returned with
     /// `existing` (same payload digest, even when the queue is full) or KeyConflict (another one);
-    /// otherwise a new `pending` request is inserted unless the queue is over its cap (QueueFull).
+    /// the first request is the live one, or, once it has been deleted, its tombstone (its id and
+    /// final state, read in the same statement); otherwise a new `pending` request is inserted
+    /// unless the queue is over its cap (QueueFull).
     /// Busy when the enqueue lock or a statement waited past its bound; DbError when a statement
     /// failed or the answer of the insert or the COMMIT is not known (read the request to see
     /// whether it was stored).
@@ -85,8 +110,11 @@ public:
     [[nodiscard]] Result<ListPage>
     list(const ListFilter& filter, const std::optional<ListCursor>& after, std::size_t limit) const;
 
-    /// Read-only: the request stored under (`namespace_key`, `caller_key`), or nullopt. Takes no
-    /// lock and writes nothing; the answer can be out of date by the time the caller acts on it.
+    /// Read-only: the request stored under (`namespace_key`, `caller_key`), or nullopt. A request
+    /// that has been deleted answers from its tombstone (its id, final state and payload digest),
+    /// read in the same statement as the live row, so a deletion between two reads can never make
+    /// both miss. Takes no lock and writes nothing; the answer can be out of date by the time the
+    /// caller acts on it.
     [[nodiscard]] Result<std::optional<KeyHit>> find_by_key(const Sha256Digest& namespace_key,
                                                             std::string_view caller_key) const;
 
@@ -166,9 +194,13 @@ public:
     [[nodiscard]] Result<AuditOwedPage> list_audit_owed(std::size_t limit,
                                                         std::chrono::seconds min_age) const;
 
-private:
-    void refresh_gauges() const;
+    /// Re-reads the queue counts and sets the depth and byte gauges. The store does this itself
+    /// after the writes that change a request's state; the retention pass calls it after it has
+    /// deleted rows, because the gauges of the ended states fall then. Does nothing without metrics, and keeps the old values
+    /// when the read fails.
+    void refresh_depth_gauges() const;
 
+private:
     pg::PgPool& pool_;
     yuzu::MetricsRegistry* metrics_{nullptr};
     bool open_{false};

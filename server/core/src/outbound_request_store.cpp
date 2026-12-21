@@ -61,6 +61,71 @@ void count_degrade(yuzu::MetricsRegistry* metrics, const char* reason) {
         metrics->counter(kDegradeMetric, {{"reason", reason}}).increment();
 }
 
+/// The body of the trigger function (migration 3). The function runs with a pinned search_path, so
+/// every name in it is schema-qualified. It copies a keyed request in a terminal state into the
+/// tombstone table and lets the delete go on; a tombstone already there for the same key is kept.
+/// A request that has no key, or that has not ended, leaves nothing and is not refused. A failed
+/// insert raises one fixed message with no row value in its message, detail or hint (the
+/// database's own error would quote the failing row, key included, and callers log the text); the
+/// error still aborts the delete.
+constexpr std::string_view kKeepTombstoneBody =
+    "\n"
+    "BEGIN\n"
+    "  IF OLD.caller_key IS NOT NULL AND OLD.state IN "
+    "('delivered','dead','cancelled','expired','abandoned') THEN\n"
+    "    BEGIN\n"
+    "      INSERT INTO outbound_request_store.dedup_tombstone (namespace_key, caller_key, "
+    "payload_digest, request_id, state, outcome, outcome_reason, external_ref)\n"
+    "      VALUES (OLD.namespace_key, OLD.caller_key, OLD.payload_digest, OLD.id, OLD.state, "
+    "OLD.outcome, OLD.outcome_reason, OLD.external_ref)\n"
+    "      ON CONFLICT (namespace_key, caller_key) DO NOTHING;\n"
+    "    EXCEPTION WHEN OTHERS THEN\n"
+    "      RAISE EXCEPTION 'outbound request tombstone write failed' "
+    "USING ERRCODE = 'P0001', DETAIL = '';\n"
+    "    END;\n"
+    "  END IF;\n"
+    "  RETURN OLD;\n"
+    "END\n";
+
+/// Migration 3, unqualified DDL like the others. `kPrunableAtSql` is spelled once, in the header,
+/// and read here for the index, so the pass and its index cannot drift apart.
+std::string migration_v3_sql() {
+    const std::string prunable{kPrunableAtSql};
+    std::string sql;
+    sql += "ALTER TABLE attempt DROP CONSTRAINT attempt_request_id_fkey;"
+           "ALTER TABLE attempt ADD CONSTRAINT attempt_request_id_fkey "
+           "  FOREIGN KEY (request_id) REFERENCES request(id) ON DELETE CASCADE;"
+           // The retention guard's anchor, settled marker and fact set (the shape of the siblings).
+           "CREATE TABLE retention_meta ("
+           "  key   TEXT PRIMARY KEY,"
+           "  value TEXT NOT NULL);"
+           // One row per (namespace, key) of a request that was deleted. No foreign key: the
+           // request is gone by design. No variables, submitter, token id or connection id.
+           "CREATE TABLE dedup_tombstone ("
+           "  namespace_key  BYTEA   NOT NULL CHECK (octet_length(namespace_key) = 32),"
+           "  caller_key     TEXT    NOT NULL CHECK (caller_key ~ '^[A-Za-z0-9._:-]{1,128}$'),"
+           "  payload_digest BYTEA   NOT NULL CHECK (octet_length(payload_digest) = 32),"
+           "  request_id     UUID    NOT NULL,"
+           "  state          TEXT    NOT NULL CHECK (state IN ('delivered','dead','cancelled',"
+           "                 'expired','abandoned')),"
+           "  outcome        TEXT    CHECK (length(outcome) <= 64),"
+           "  outcome_reason TEXT    CHECK (length(outcome_reason) <= 128),"
+           "  external_ref   TEXT    CHECK (length(external_ref) <= 256),"
+           // The database's clock, in milliseconds: the tombstone's own retention timestamp.
+           "  pruned_at_ms   BIGINT  NOT NULL DEFAULT (EXTRACT(EPOCH FROM now()) * 1000)::bigint,"
+           "  PRIMARY KEY (namespace_key, caller_key));"
+           "CREATE INDEX dedup_tombstone_pruned_idx ON dedup_tombstone (pruned_at_ms);"
+           "CREATE FUNCTION request_keep_tombstone() RETURNS trigger LANGUAGE plpgsql "
+           "SET search_path = pg_catalog, pg_temp AS $$";
+    sql += kKeepTombstoneBody;
+    sql += "$$;"
+           "CREATE TRIGGER request_keep_tombstone BEFORE DELETE ON request "
+           "FOR EACH ROW EXECUTE FUNCTION request_keep_tombstone();";
+    sql += "CREATE INDEX request_prune_idx ON request ((" + prunable + ")) WHERE (" + prunable +
+           ") IS NOT NULL;";
+    return sql;
+}
+
 const std::vector<pg::PgMigration>& migrations() {
     // Unqualified DDL: the runner sets search_path to the store schema for the migration txn.
     static const std::vector<pg::PgMigration> kMigrations = {
@@ -131,6 +196,11 @@ const std::vector<pg::PgMigration>& migrations() {
             "(date_trunc('milliseconds', created_at AT TIME ZONE 'UTC') DESC, id DESC);"
             "CREATE INDEX request_submitter_queue_idx ON request (submitter) "
             "WHERE state IN ('pending','sending','retry_wait','needs_resolution');"},
+        // v3 (PR 1.10, retention): deleting a request now works with attempts (the foreign key
+        // cascades), the retention pass's bookkeeping table, the dedup tombstone table, the row
+        // trigger that writes a tombstone inside every delete of a keyed ended request, and the
+        // partial index the pass's probe reads.
+        {3, migration_v3_sql()},
     };
     return kMigrations;
 }
@@ -303,7 +373,7 @@ struct ColumnSpec {
     const char* column;
     const char* type;
 };
-constexpr std::array<ColumnSpec, 34> kColumns{{
+constexpr std::array<ColumnSpec, 45> kColumns{{
     {"request", "id", "uuid"},
     {"request", "connection_id", "bigint"},
     {"request", "pack", "text"},
@@ -338,6 +408,17 @@ constexpr std::array<ColumnSpec, 34> kColumns{{
     {"attempt", "result", "text"},
     {"attempt", "settled_at", "timestamp with time zone"},
     {"attempt", "late_result", "boolean"},
+    {"dedup_tombstone", "namespace_key", "bytea"},
+    {"dedup_tombstone", "caller_key", "text"},
+    {"dedup_tombstone", "payload_digest", "bytea"},
+    {"dedup_tombstone", "request_id", "uuid"},
+    {"dedup_tombstone", "state", "text"},
+    {"dedup_tombstone", "outcome", "text"},
+    {"dedup_tombstone", "outcome_reason", "text"},
+    {"dedup_tombstone", "external_ref", "text"},
+    {"dedup_tombstone", "pruned_at_ms", "bigint"},
+    {"retention_meta", "key", "text"},
+    {"retention_meta", "value", "text"},
 }};
 
 bool probe_columns(PGconn* conn) {
@@ -404,7 +485,39 @@ bool schema_sound(PGconn* conn) {
            probe_one(conn, "the audit_owed partial index is missing",
                      "SELECT count(*) FROM pg_indexes WHERE schemaname = "
                      "'outbound_request_store' AND tablename = 'request' AND indexname = "
-                     "'request_audit_owed_idx' AND indexdef LIKE '%WHERE audit_owed%'");
+                     "'request_audit_owed_idx' AND indexdef LIKE '%WHERE audit_owed%'") &&
+           // The runner skips a version at or below the stored one, so a store that lost the
+           // retention objects would open, and a later delete of a request would leave no
+           // tombstone or fail on its attempts. These four questions refuse such a store.
+           probe_one(conn, "the primary key of dedup_tombstone is missing",
+                     "SELECT count(*) FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid "
+                     "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                     "WHERE n.nspname = 'outbound_request_store' AND t.relname = "
+                     "'dedup_tombstone' AND i.indisprimary AND i.indisvalid AND i.indnatts = 2 "
+                     "AND pg_get_indexdef(i.indexrelid) LIKE '%(namespace_key, caller_key)%'") &&
+           probe_one(conn, "the request prune index is missing",
+                     "SELECT count(*) FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid "
+                     "JOIN pg_class t ON t.oid = i.indrelid "
+                     "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                     "WHERE n.nspname = 'outbound_request_store' AND t.relname = 'request' "
+                     "AND x.relname = 'request_prune_idx' AND i.indisvalid "
+                     "AND i.indpred IS NOT NULL") &&
+           probe_one(conn, "the attempt foreign key does not cascade",
+                     "SELECT count(*) FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid "
+                     "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                     "WHERE n.nspname = 'outbound_request_store' AND t.relname = 'attempt' "
+                     "AND c.contype = 'f' AND c.convalidated AND c.confdeltype = 'c' "
+                     "AND c.confrelid = 'outbound_request_store.request'::regclass") &&
+           // tgtype bits: ROW 1, BEFORE 2, DELETE 8, so 11 is exactly BEFORE DELETE FOR EACH ROW;
+           // tgenabled 'O' fires in the normal session mode; no WHEN clause may skip a row.
+           probe_one(conn, "the tombstone trigger on request is missing, disabled or altered",
+                     "SELECT count(*) FROM pg_trigger g JOIN pg_class t ON t.oid = g.tgrelid "
+                     "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                     "JOIN pg_proc p ON p.oid = g.tgfoid "
+                     "WHERE n.nspname = 'outbound_request_store' AND t.relname = 'request' "
+                     "AND g.tgname = 'request_keep_tombstone' AND NOT g.tgisinternal "
+                     "AND g.tgenabled = 'O' AND (g.tgtype & 127) = 11 AND g.tgqual IS NULL "
+                     "AND p.proname = 'request_keep_tombstone'");
 }
 
 /// The three bounds of one write transaction, each the stricter of the connection's own setting
@@ -447,6 +560,24 @@ constexpr const char* kCapSql =
     "SELECT count(*), COALESCE(sum(body_bytes), 0), "
     "count(*) FILTER (WHERE submitter = $1) FROM outbound_request_store.request "
     "WHERE state IN ('pending','sending','retry_wait','needs_resolution')";
+
+/// The first request of a caller key ($1 the namespace key as hex, $2 the caller key): the live
+/// request, or, once it has been deleted, its tombstone. ONE statement, so both tables are read in
+/// one snapshot: the retention pass deletes a request and writes its tombstone in one transaction,
+/// so this statement sees the request or the tombstone, never neither. Two statements in READ
+/// COMMITTED could read the tombstone table just before that transaction commits and the request
+/// table just after it. The live row sorts first; a key has at most one of the two in practice.
+/// Columns: the request id, the state, the payload digest in hex.
+constexpr const char* kKeyLookupSql =
+    "SELECT id, state, payload_digest FROM ("
+    "SELECT 0 AS source, id::text AS id, state, encode(payload_digest, 'hex') AS payload_digest "
+    "FROM outbound_request_store.request "
+    "WHERE namespace_key = decode($1, 'hex') AND caller_key = $2 "
+    "UNION ALL "
+    "SELECT 1, request_id::text, state, encode(payload_digest, 'hex') "
+    "FROM outbound_request_store.dedup_tombstone "
+    "WHERE namespace_key = decode($1, 'hex') AND caller_key = $2"
+    ") first_request ORDER BY source LIMIT 1";
 
 struct Existing {
     std::string id;
@@ -494,7 +625,7 @@ void OutboundRequestStore::set_metrics(yuzu::MetricsRegistry* metrics) {
     metrics_->gauge(kBytesMetric);
 }
 
-void OutboundRequestStore::refresh_gauges() const {
+void OutboundRequestStore::refresh_depth_gauges() const {
     if (!metrics_)
         return;
     const auto counts = count_queue();
@@ -540,17 +671,13 @@ OutboundRequestStore::Result<EnqueueOutcome> OutboundRequestStore::enqueue(const
         if (lock.status() != PGRES_TUPLES_OK)
             return statement_failed(lock, "enqueue lock failed", fault);
 
-        // The first request of this key, if any.
+        // The first request of this key, if any: the live one, or its tombstone.
         const auto lookup = [&](std::optional<Existing>& found) {
             found.reset();
             if (!req.caller_key)
                 return true;
             const pg::PgResult res = pg::exec_params(
-                conn,
-                "SELECT id::text, state, encode(payload_digest, 'hex') FROM "
-                "outbound_request_store.request WHERE namespace_key = decode($1, 'hex') AND "
-                "caller_key = $2",
-                std::vector<std::string>{ns_hex, *req.caller_key});
+                conn, kKeyLookupSql, std::vector<std::string>{ns_hex, *req.caller_key});
             if (res.status() != PGRES_TUPLES_OK)
                 return statement_failed(res, "key lookup failed", fault);
             if (PQntuples(res.get()) == 0)
@@ -637,7 +764,7 @@ OutboundRequestStore::Result<EnqueueOutcome> OutboundRequestStore::enqueue(const
         if (metrics_)
             metrics_->counter(kRequestsMetric, {{"state", std::string{state_name(outcome.state)}}})
                 .increment();
-        refresh_gauges();
+        refresh_depth_gauges();
     }
     return outcome;
 }
@@ -787,7 +914,7 @@ OutboundRequestStore::expire_due(std::size_t limit) {
         if (metrics_)
             metrics_->counter(kRequestsMetric, {{"state", "expired"}})
                 .increment(static_cast<double>(ids.size()));
-        refresh_gauges();
+        refresh_depth_gauges();
     }
     return ids;
 }
@@ -890,7 +1017,7 @@ OutboundRequestStore::claim_next(const LeaderFence& fence, std::chrono::seconds 
     if (claimed) {
         if (metrics_)
             metrics_->counter(kRequestsMetric, {{"state", "sending"}}).increment();
-        refresh_gauges();
+        refresh_depth_gauges();
     }
     return claimed;
 }
@@ -992,7 +1119,7 @@ OutboundRequestStore::Result<bool> OutboundRequestStore::settle(std::string_view
         if (metrics_)
             metrics_->counter(kRequestsMetric, {{"state", std::string{state_name(spec.to)}}})
                 .increment();
-        refresh_gauges();
+        refresh_depth_gauges();
     }
     return settled;
 }
@@ -1043,7 +1170,7 @@ OutboundRequestStore::Result<bool> OutboundRequestStore::release_unsent(std::str
         if (metrics_)
             metrics_->counter(kRequestsMetric, {{"state", std::string{state_name(spec.to)}}})
                 .increment();
-        refresh_gauges();
+        refresh_depth_gauges();
     }
     return released;
 }
@@ -1146,7 +1273,7 @@ OutboundRequestStore::reclaim_expired(std::size_t limit, const LeaderFence& fenc
                 metrics_->counter(kRequestsMetric, {{"state", "needs_resolution"}})
                     .increment(static_cast<double>(counts.ambiguous));
         }
-        refresh_gauges();
+        refresh_depth_gauges();
     }
     return counts;
 }
@@ -1173,7 +1300,7 @@ OutboundRequestStore::mark_audit_written(std::string_view id, std::int32_t attem
     if (!done)
         return std::unexpected(done.error());
     if (cleared)
-        refresh_gauges();
+        refresh_depth_gauges();
     return cleared;
 }
 
@@ -1199,7 +1326,7 @@ OutboundRequestStore::mark_submit_audit_written(std::string_view id) {
     if (!done)
         return std::unexpected(done.error());
     if (cleared)
-        refresh_gauges();
+        refresh_depth_gauges();
     return cleared;
 }
 
@@ -1348,10 +1475,7 @@ OutboundRequestStore::find_by_key(const Sha256Digest& namespace_key,
         return std::unexpected(Error::Unavailable);
     }
     const pg::PgResult res = pg::exec_params(
-        lease.get(),
-        "SELECT id::text, state, encode(payload_digest, 'hex') FROM "
-        "outbound_request_store.request WHERE namespace_key = decode($1, 'hex') AND "
-        "caller_key = $2",
+        lease.get(), kKeyLookupSql,
         std::vector<std::string>{to_hex(namespace_key), std::string{caller_key}});
     if (res.status() != PGRES_TUPLES_OK) {
         spdlog::error("outbound_request_store: {}", failure(res, "key lookup failed"));
@@ -1422,7 +1546,7 @@ OutboundRequestStore::Result<bool> OutboundRequestStore::mark_audit_owed(std::st
     if (!done)
         return std::unexpected(done.error());
     if (raised)
-        refresh_gauges();
+        refresh_depth_gauges();
     return raised;
 }
 

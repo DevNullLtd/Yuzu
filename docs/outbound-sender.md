@@ -271,8 +271,9 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
   have started).
 - **Audit rows per attempt are not throttled.** Each send writes a `send_intent` and an outcome
   row. Only the pre-send holds are throttled. A vendor that keeps failing therefore gets two audit
-  rows and an `attempt` row per request for each retry until the request expires. No retention
-  applies to attempt rows until PR 1.10.
+  rows and an `attempt` row per request for each retry until the request expires. The `attempt`
+  rows are deleted with their request, 30 days after it ended (see [outbound
+  requests](outbound-requests.md#retention)); the audit rows stay on the audit store's retention.
 - **No alert rule and no operator action or inspection query ship with this release.** The
   metrics and the audit rows are the only signals. The cancel and resolve actions for a stuck or
   `needs_resolution` request are planned for a later release. Until then a request waiting for an operator holds queue slots.
@@ -282,9 +283,10 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
   it from changing any state; they cannot stop a request it already sent.
 - A request that ends `dead` or `expired` keeps its caller key: to try again the submitter uses a new
   key.
-- Request variables are kept in plain text in the queue until retention arrives. The `attempt`
-  rows (one per send intent, including each retry of a not-sent answer) are kept too: they have no
-  retention until PR 1.10.
+- Request variables are kept in plain text in the queue until the request is deleted. A request that
+  has ended is deleted 30 days after it ended, with its variable values and its `attempt` rows (one
+  per send intent, including each retry of a not-sent answer); a request that has not ended is never
+  deleted ([outbound requests](outbound-requests.md#retention)).
 - **Real-socket cases beyond the transport tests are not covered.** The sender's tests run it over a
   scripted transport and the real request store; the transport's own tests use a fake vendor.
 

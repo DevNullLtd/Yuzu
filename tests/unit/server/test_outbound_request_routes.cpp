@@ -651,6 +651,28 @@ TEST_CASE("submit: the same key and payload again is 200 with existing true",
     CHECK(j["data"]["state"] == "delivered");
 }
 
+TEST_CASE("submit: a key answered from a dedup record of a deleted request is 200 with the old "
+          "id, and a read of that id is 404",
+          "[outbound_request_routes][submit][outbound_retention]") {
+    const std::string old_id = "0b9b1f0e-6f0a-4c36-9f55-0f2f6f3a2222";
+    for (const auto state : {RequestState::Delivered, RequestState::Dead, RequestState::Cancelled,
+                             RequestState::Expired, RequestState::Abandoned}) {
+        INFO(state_name(state));
+        Harness h;
+        h.submit_answer = Accepted{old_id, state, true, true};
+        h.get_answer = std::unexpected(RequestError::NotFound);
+        h.start();
+        const auto res = h.post(valid_body().dump());
+        REQUIRE(res->status == 200);
+        const auto j = body_of(*res);
+        CHECK(j["data"]["existing"] == true);
+        CHECK(j["data"]["request_id"] == old_id);
+        CHECK(j["data"]["state"] == std::string{state_name(state)});
+        CHECK(res->get_header_value("Location") == "/api/v1/outbound/requests/" + old_id);
+        CHECK(h.call("GET", std::string{kBase} + "/" + old_id)->status == 404);
+    }
+}
+
 TEST_CASE("submit: a lost success audit row keeps the 2xx and says so",
           "[outbound_request_routes][submit]") {
     Harness h;

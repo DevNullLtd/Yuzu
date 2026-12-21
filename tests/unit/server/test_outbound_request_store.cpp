@@ -2,7 +2,9 @@
  * test_outbound_request_store.cpp -- PR 1.5 (outbound REST engine): the Postgres request store
  * (outbound_request_store.hpp): schema and its constraints, the schema probe, enqueue (dedup, the
  * global cap under concurrency, bounded waits), expire_due, reads, metrics and a scan for leaked
- * request values in the log.
+ * request values in the log. PR 1.10 adds migration 3 (the dedup tombstone, the trigger that
+ * writes it inside a delete, the cascade of attempts, the prune index), the key answer from a
+ * tombstone and the schema probe's refusals for each of those.
  *
  * The [pg] cases skip when YUZU_TEST_POSTGRES_DSN is unset and fail when it is set but broken
  * (docs/postgres-store-playbook.md section 7). The case without that tag needs no database.
@@ -180,9 +182,12 @@ TEST_CASE("request store[pg]: a fresh database is migrated", "[pg][outbound_requ
           "4");
     CHECK(f.count() == "0");
     CHECK(f.value("SELECT count(*) FROM outbound_request_store.attempt") == "0");
-    // No tombstone table: nothing writes one before retention.
+    // The retention tables exist and are empty.
     CHECK(f.value("SELECT count(*) FROM information_schema.tables WHERE table_schema = "
-                  "'outbound_request_store' AND table_name = 'dedup_tombstone'") == "0");
+                  "'outbound_request_store' AND table_type = 'BASE TABLE' AND table_name IN "
+                  "('dedup_tombstone','retention_meta')") == "2");
+    CHECK(f.value("SELECT count(*) FROM outbound_request_store.dedup_tombstone") == "0");
+    CHECK(f.value("SELECT count(*) FROM outbound_request_store.retention_meta") == "0");
 }
 
 TEST_CASE("request store[pg]: enqueue stores one pending request the database timestamps",
@@ -643,6 +648,36 @@ TEST_CASE("request store[pg]: a damaged schema leaves the store closed", "[pg][o
          "CREATE VIEW outbound_request_store.attempt AS SELECT * FROM "
          "outbound_request_store.attempt_t"},
         {"a missing table", "DROP TABLE outbound_request_store.attempt"},
+        {"a dropped tombstone column",
+         "ALTER TABLE outbound_request_store.dedup_tombstone DROP COLUMN pruned_at_ms"},
+        {"a tombstone column of another type",
+         "ALTER TABLE outbound_request_store.dedup_tombstone ALTER COLUMN request_id TYPE text"},
+        {"a missing retention_meta table", "DROP TABLE outbound_request_store.retention_meta"},
+        {"a dropped tombstone primary key",
+         "ALTER TABLE outbound_request_store.dedup_tombstone DROP CONSTRAINT "
+         "dedup_tombstone_pkey"},
+        {"a dropped prune index", "DROP INDEX outbound_request_store.request_prune_idx"},
+        {"an attempt foreign key that does not cascade",
+         "ALTER TABLE outbound_request_store.attempt DROP CONSTRAINT attempt_request_id_fkey;"
+         "ALTER TABLE outbound_request_store.attempt ADD CONSTRAINT attempt_request_id_fkey "
+         "FOREIGN KEY (request_id) REFERENCES outbound_request_store.request(id)"},
+        {"a dropped tombstone trigger",
+         "DROP TRIGGER request_keep_tombstone ON outbound_request_store.request"},
+        {"a disabled tombstone trigger",
+         "ALTER TABLE outbound_request_store.request DISABLE TRIGGER request_keep_tombstone"},
+        {"a tombstone trigger that runs after the delete",
+         "DROP TRIGGER request_keep_tombstone ON outbound_request_store.request;"
+         "CREATE TRIGGER request_keep_tombstone AFTER DELETE ON outbound_request_store.request "
+         "FOR EACH ROW EXECUTE FUNCTION outbound_request_store.request_keep_tombstone()"},
+        {"a tombstone trigger that skips rows by a WHEN clause",
+         "DROP TRIGGER request_keep_tombstone ON outbound_request_store.request;"
+         "CREATE TRIGGER request_keep_tombstone BEFORE DELETE ON outbound_request_store.request "
+         "FOR EACH ROW WHEN (OLD.state = 'delivered') EXECUTE FUNCTION "
+         "outbound_request_store.request_keep_tombstone()"},
+        {"a tombstone trigger that fires once for the statement",
+         "DROP TRIGGER request_keep_tombstone ON outbound_request_store.request;"
+         "CREATE TRIGGER request_keep_tombstone BEFORE DELETE ON outbound_request_store.request "
+         "FOR EACH STATEMENT EXECUTE FUNCTION outbound_request_store.request_keep_tombstone()"},
     };
     for (const auto& damage : damages) {
         INFO(damage.name);
@@ -754,8 +789,6 @@ TEST_CASE("request store[pg]: migration v2 adds the token id column and the two 
                   "'token_id' AND is_nullable = 'YES' AND data_type = 'text'") == "1");
     CHECK(f.value("SELECT count(*) FROM pg_indexes WHERE schemaname = 'outbound_request_store' "
                   "AND indexname IN ('request_list_idx','request_submitter_queue_idx')") == "2");
-    CHECK(f.value("SELECT version FROM public.schema_meta WHERE store = "
-                  "'outbound_request_store'") == "2");
 }
 
 TEST_CASE("request store[pg]: the token id is stored and read back, NULL when there is none",
@@ -1037,4 +1070,482 @@ TEST_CASE("request store[pg]: enqueue sets submit_audit_owed, mark_audit_owed ra
     REQUIRE(again.has_value());
     CHECK(again->existing);
     CHECK(col(a->id, "submit_audit_owed") == "false");
+}
+
+// --- PR 1.10: retention support in the store (migration 3, the tombstone, the key answer) --------
+
+namespace {
+
+constexpr const char* kEndedStates[] = {"delivered", "dead", "cancelled", "expired", "abandoned"};
+
+/// Ends request `id` as the sender or the expiry would: `state` and the reason a finished request
+/// needs, plus an outcome and a reference so a tombstone has a value in every field to copy.
+void end_request(const Fixture& f, const std::string& id, const std::string& state) {
+    f.sql("UPDATE outbound_request_store.request SET state = '" + state + "', outcome = 'out-" +
+          state + "', outcome_reason = 'why-" + state + "', external_ref = 'ref-" + state +
+          "' WHERE id = '" + id + "'");
+}
+
+void delete_request(const Fixture& f, const std::string& id) {
+    f.sql("DELETE FROM outbound_request_store.request WHERE id = '" + id + "'");
+}
+
+std::string tombstone_count(const Fixture& f, const std::string& where = "true") {
+    return f.value("SELECT count(*) FROM outbound_request_store.dedup_tombstone WHERE " + where);
+}
+
+/// The plan text of `sql` with sequential scans switched off, so an index that can serve the
+/// statement is the one the plan names.
+std::string plan_without_seqscan(const std::string& dsn, const std::string& sql) {
+    PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    PgResult off{PQexec(conn.get(), "SET enable_seqscan = off")};
+    REQUIRE(off.ok());
+    PgResult plan{PQexec(conn.get(), ("EXPLAIN " + sql).c_str())};
+    INFO(sql << " -> " << PQerrorMessage(conn.get()));
+    REQUIRE(plan.ok());
+    std::string out;
+    for (int i = 0; i < PQntuples(plan.get()); ++i)
+        out += std::string{PQgetvalue(plan.get(), i, 0)} + "\n";
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("request store[pg]: migration v3 adds the tombstone, the trigger, the cascade and the "
+          "prune index",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    CHECK(f.value("SELECT version FROM public.schema_meta WHERE store = "
+                  "'outbound_request_store'") == "3");
+    CHECK(f.value("SELECT count(*) FROM pg_indexes WHERE schemaname = 'outbound_request_store' "
+                  "AND indexname IN ('request_prune_idx','dedup_tombstone_pruned_idx')") == "2");
+    // The prune index is partial: a request that has not ended has no entry in it.
+    CHECK(f.value("SELECT indexdef LIKE '% WHERE %' FROM pg_indexes WHERE schemaname = "
+                  "'outbound_request_store' AND indexname = 'request_prune_idx'") == "t");
+    // Before delete, once per row, enabled for ordinary sessions, on `request`.
+    CHECK(f.value("SELECT g.tgenabled || ':' || (g.tgtype & 127)::text FROM pg_trigger g WHERE "
+                  "g.tgrelid = 'outbound_request_store.request'::regclass AND g.tgname = "
+                  "'request_keep_tombstone' AND NOT g.tgisinternal") == "O:11");
+    // The function's names resolve in pg_catalog and never in the caller's schemas.
+    CHECK(f.value("SELECT array_to_string(p.proconfig, ',') FROM pg_proc p JOIN pg_namespace n ON "
+                  "n.oid = p.pronamespace WHERE n.nspname = 'outbound_request_store' AND "
+                  "p.proname = 'request_keep_tombstone'") == "search_path=pg_catalog, pg_temp");
+    CHECK(f.value("SELECT confdeltype FROM pg_constraint WHERE conname = "
+                  "'attempt_request_id_fkey' AND conrelid = "
+                  "'outbound_request_store.attempt'::regclass") == "c");
+    // The tombstone holds the key, the digest and the answer, and nothing about who asked.
+    CHECK(f.value("SELECT string_agg(column_name, ',' ORDER BY column_name) FROM "
+                  "information_schema.columns WHERE table_schema = 'outbound_request_store' AND "
+                  "table_name = 'dedup_tombstone'") ==
+          "caller_key,external_ref,namespace_key,outcome,outcome_reason,payload_digest,"
+          "pruned_at_ms,request_id,state");
+    // Its constraints refuse a row that could not have come from an ended keyed request.
+    const auto tombstone = [](const std::string& cols, const std::string& vals) {
+        return "INSERT INTO outbound_request_store.dedup_tombstone (namespace_key, caller_key, "
+               "payload_digest, request_id, state" +
+               cols + ") VALUES (decode(repeat('01', 32), 'hex'), 'k', decode(repeat('02', 32), "
+               "'hex'), gen_random_uuid(), 'delivered'" +
+               vals + ")";
+    };
+    CHECK_FALSE(sql_refused(f.dsn(), tombstone("", "")));
+    CHECK(sql_refused(f.dsn(), tombstone("", ""))); // one tombstone per (namespace, key)
+    f.sql("DELETE FROM outbound_request_store.dedup_tombstone");
+    CHECK(sql_refused(f.dsn(), "INSERT INTO outbound_request_store.dedup_tombstone (namespace_key, "
+                               "caller_key, payload_digest, request_id, state) VALUES "
+                               "(decode(repeat('01', 32), 'hex'), 'k', decode(repeat('02', 32), "
+                               "'hex'), gen_random_uuid(), 'pending')"));
+    CHECK(sql_refused(f.dsn(), "INSERT INTO outbound_request_store.dedup_tombstone (namespace_key, "
+                               "caller_key, payload_digest, request_id, state) VALUES "
+                               "(decode(repeat('01', 32), 'hex'), 'has space', "
+                               "decode(repeat('02', 32), 'hex'), gen_random_uuid(), 'dead')"));
+    CHECK(sql_refused(f.dsn(), "INSERT INTO outbound_request_store.dedup_tombstone (namespace_key, "
+                               "caller_key, payload_digest, request_id, state) VALUES "
+                               "(decode('01', 'hex'), 'k', decode(repeat('02', 32), 'hex'), "
+                               "gen_random_uuid(), 'dead')"));
+}
+
+TEST_CASE("request store[pg]: the prune expression selects exactly the ended requests that owe no "
+          "audit row",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    const std::string expr = kPrunableAtSql;
+    for (const char* state : {"pending", "sending", "retry_wait", "needs_resolution"})
+        f.sql(bulk_insert(1, state, 1, state));
+    for (const char* state : kEndedStates)
+        f.sql(bulk_insert(1, state, 1, state));
+    f.sql(bulk_insert(1, "delivered", 1, "owed-sender"));
+    f.sql(bulk_insert(1, "dead", 1, "owed-submit"));
+    f.sql("UPDATE outbound_request_store.request SET audit_owed = true WHERE submitter = "
+          "'owed-sender'");
+    f.sql("UPDATE outbound_request_store.request SET submit_audit_owed = true WHERE submitter = "
+          "'owed-submit'");
+    // Long past, so only the state and the two flags decide.
+    f.sql("UPDATE outbound_request_store.request SET updated_at = now() - interval '400 days'");
+    REQUIRE(f.count() == "11");
+    // The five ended states, and nothing in a queued state and no row with an audit row owed.
+    CHECK(f.count("(" + expr + ") IS NOT NULL") == "5");
+    for (const char* state : {"pending", "sending", "retry_wait", "needs_resolution", "owed-sender",
+                              "owed-submit"})
+        CHECK(f.count("(" + expr + ") IS NOT NULL AND submitter = '" + state + "'") == "0");
+    // The value is the last change in whole milliseconds since the epoch, on the database's clock.
+    f.sql("UPDATE outbound_request_store.request SET updated_at = '2026-12-01 10:00:05.250+00' "
+          "WHERE submitter = 'delivered'");
+    CHECK(f.value("SELECT " + expr + " FROM outbound_request_store.request WHERE submitter = "
+                  "'delivered'") == "1796119205250");
+    // Clearing the flags makes the two held rows eligible, and nothing else changes.
+    f.sql("UPDATE outbound_request_store.request SET audit_owed = false, "
+          "submit_audit_owed = false");
+    CHECK(f.count("(" + expr + ") IS NOT NULL") == "7");
+}
+
+TEST_CASE("request store[pg]: the prune index serves a range on the prune expression",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    const std::string expr = kPrunableAtSql;
+    const std::string plan = plan_without_seqscan(
+        f.dsn(), "SELECT id FROM outbound_request_store.request WHERE (" + expr +
+                     ") IS NOT NULL AND (" + expr + ") < 1000");
+    INFO(plan);
+    CHECK(plan.find("request_prune_idx") != std::string::npos);
+    const std::string tombstone_plan = plan_without_seqscan(
+        f.dsn(), "SELECT 1 FROM outbound_request_store.dedup_tombstone WHERE pruned_at_ms < 1000");
+    INFO(tombstone_plan);
+    CHECK(tombstone_plan.find("dedup_tombstone_pruned_idx") != std::string::npos);
+}
+
+TEST_CASE("request store[pg]: deleting an ended keyed request writes one tombstone with every "
+          "field",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    for (const char* state : kEndedStates) {
+        INFO(state);
+        const std::string key = std::string{"t-"} + state;
+        const auto req = make(key);
+        const auto out = f.store->enqueue(req);
+        REQUIRE(out.has_value());
+        end_request(f, out->id, state);
+        delete_request(f, out->id);
+        const std::string s = state;
+        CHECK(f.value("SELECT encode(namespace_key, 'hex') || '|' || caller_key || '|' || "
+                      "encode(payload_digest, 'hex') || '|' || request_id::text || '|' || state || "
+                      "'|' || coalesce(outcome, '-') || '|' || coalesce(outcome_reason, '-') || "
+                      "'|' || coalesce(external_ref, '-') FROM "
+                      "outbound_request_store.dedup_tombstone WHERE caller_key = '" +
+                      key + "'") == to_hex(req.namespace_key) + "|" + key + "|" +
+                                        to_hex(req.payload_digest) + "|" + out->id + "|" + s +
+                                        "|out-" + s + "|why-" + s + "|ref-" + s);
+        // The time is the database's own, in milliseconds.
+        CHECK(f.value("SELECT abs(pruned_at_ms - (EXTRACT(EPOCH FROM now()) * 1000)::bigint) < "
+                      "10000 FROM outbound_request_store.dedup_tombstone WHERE caller_key = '" +
+                      key + "'") == "t");
+    }
+    CHECK(f.count() == "0");
+    CHECK(tombstone_count(f) == "5");
+    // A request with no outcome or reference leaves NULLs, never a default.
+    const auto bare = make("t-bare");
+    const auto out = f.store->enqueue(bare);
+    REQUIRE(out.has_value());
+    f.sql("UPDATE outbound_request_store.request SET state = 'expired', outcome_reason = 'x' "
+          "WHERE id = '" +
+          out->id + "'");
+    delete_request(f, out->id);
+    CHECK(f.value("SELECT (outcome IS NULL)::text || (external_ref IS NULL)::text FROM "
+                  "outbound_request_store.dedup_tombstone WHERE caller_key = 't-bare'") ==
+          "truetrue");
+}
+
+TEST_CASE("request store[pg]: a delete that writes no tombstone is not refused",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    // A request with no caller key can never be deduplicated against: no tombstone.
+    const auto keyless = f.store->enqueue(make(std::nullopt));
+    REQUIRE(keyless.has_value());
+    end_request(f, keyless->id, "delivered");
+    delete_request(f, keyless->id);
+    // A request that has not ended, deleted by hand: no tombstone, and the delete goes through.
+    for (const char* state : {"pending", "retry_wait", "needs_resolution", "sending"}) {
+        INFO(state);
+        const std::string key = std::string{"live-"} + state;
+        const auto out = f.store->enqueue(make(key));
+        REQUIRE(out.has_value());
+        if (std::string{state} != "pending") {
+            std::string assign = std::string{"state = '"} + state + "'";
+            if (std::string{state} == "sending")
+                assign += ", attempt_token = gen_random_uuid(), claim_expires_at = now() + "
+                          "interval '1 minute'";
+            f.sql("UPDATE outbound_request_store.request SET " + assign + " WHERE id = '" +
+                  out->id + "'");
+        }
+        delete_request(f, out->id);
+    }
+    CHECK(f.count() == "0");
+    CHECK(tombstone_count(f) == "0");
+    // A tombstone already there for the same key stays as it is and does not fail the delete.
+    const auto req = make("twice");
+    const auto out = f.store->enqueue(req);
+    REQUIRE(out.has_value());
+    end_request(f, out->id, "delivered");
+    f.sql("INSERT INTO outbound_request_store.dedup_tombstone (namespace_key, caller_key, "
+          "payload_digest, request_id, state) SELECT namespace_key, caller_key, payload_digest, "
+          "'00000000-0000-0000-0000-0000000000aa'::uuid, 'dead' FROM "
+          "outbound_request_store.request WHERE id = '" +
+          out->id + "'");
+    delete_request(f, out->id);
+    CHECK(f.count() == "0");
+    CHECK(tombstone_count(f) == "1");
+    CHECK(f.value("SELECT request_id::text || state FROM "
+                  "outbound_request_store.dedup_tombstone") ==
+          "00000000-0000-0000-0000-0000000000aadead");
+}
+
+TEST_CASE("request store[pg]: a tombstone insert that fails fails the delete and keeps the "
+          "request",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    const auto out = f.store->enqueue(make("kept"));
+    REQUIRE(out.has_value());
+    end_request(f, out->id, "delivered");
+    f.sql("INSERT INTO outbound_request_store.attempt (request_id, attempt_token, attempt_no) "
+          "VALUES ('" +
+          out->id + "', '00000000-0000-0000-0000-000000000001', 1)");
+    // Every new tombstone row is refused, as a broken table would refuse it.
+    f.sql("ALTER TABLE outbound_request_store.dedup_tombstone ADD CONSTRAINT refuse_all "
+          "CHECK (false) NOT VALID");
+    PgConn conn{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    PgResult refused{PQexec(conn.get(), ("DELETE FROM outbound_request_store.request WHERE id = '" +
+                                         out->id + "'")
+                                            .c_str())};
+    REQUIRE_FALSE(refused.ok());
+    // The error is the trigger's own fixed one: it quotes no value of the row (the database's
+    // error for a failed insert would name the failing row), in any field a log line may carry.
+    std::string text = PQresultErrorMessage(refused.get());
+    for (const int field : {PG_DIAG_MESSAGE_PRIMARY, PG_DIAG_MESSAGE_DETAIL, PG_DIAG_MESSAGE_HINT,
+                            PG_DIAG_CONTEXT}) {
+        if (const char* part = PQresultErrorField(refused.get(), field))
+            text += std::string{"\n"} + part;
+    }
+    INFO(text);
+    CHECK(text.find("outbound request tombstone write failed") != std::string::npos);
+    CHECK(text.find("kept") == std::string::npos);        // the caller key
+    CHECK(text.find(out->id) == std::string::npos);       // the request id
+    CHECK(text.find(to_hex(make("kept").payload_digest)) == std::string::npos);
+    CHECK(text.find("Failing row") == std::string::npos);
+    // Nothing is half done: the request and its attempt are still there, and no tombstone exists.
+    CHECK(f.count() == "1");
+    CHECK(f.value("SELECT count(*) FROM outbound_request_store.attempt") == "1");
+    CHECK(tombstone_count(f) == "0");
+}
+
+TEST_CASE("request store[pg]: the attempts of a deleted request go with it",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    const auto a = f.store->enqueue(make("with-attempts"));
+    const auto b = f.store->enqueue(make("other"));
+    REQUIRE((a && b));
+    for (const std::string& id : {a->id, b->id})
+        for (int n = 1; n <= 2; ++n)
+            f.sql("INSERT INTO outbound_request_store.attempt (request_id, attempt_token, "
+                  "attempt_no) VALUES ('" +
+                  id + "', gen_random_uuid(), " + std::to_string(n) + ")");
+    end_request(f, a->id, "delivered");
+    delete_request(f, a->id);
+    CHECK(f.value("SELECT count(*) FROM outbound_request_store.attempt WHERE request_id = '" +
+                  a->id + "'") == "0");
+    // Another request's attempts are not touched.
+    CHECK(f.value("SELECT count(*) FROM outbound_request_store.attempt WHERE request_id = '" +
+                  b->id + "'") == "2");
+}
+
+TEST_CASE("request store[pg]: a deleted request's key answers from its tombstone in every ended "
+          "state",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    for (const char* state : kEndedStates) {
+        INFO(state);
+        const std::string key = std::string{"gone-"} + state;
+        const auto req = make(key);
+        const auto first = f.store->enqueue(req);
+        REQUIRE(first.has_value());
+        end_request(f, first->id, state);
+        delete_request(f, first->id);
+        REQUIRE(f.count("caller_key = '" + key + "'") == "0");
+        // Same key, same payload: the first request's id and final state, and nothing is stored.
+        const auto again = f.store->enqueue(req);
+        REQUIRE(again.has_value());
+        CHECK(again->existing);
+        CHECK(again->id == first->id);
+        CHECK(again->state == state_from_name(state));
+        CHECK(f.count() == "0");
+        // Same key, another payload: a conflict, as for a live request.
+        CHECK(error_of(f.store->enqueue(make(key, "alice", "another payload"))) ==
+              Err::KeyConflict);
+        CHECK(f.count() == "0");
+        // The read-only lookup answers the same.
+        const auto hit = f.store->find_by_key(req.namespace_key, key);
+        REQUIRE(hit.has_value());
+        REQUIRE(hit->has_value());
+        CHECK((*hit)->id == first->id);
+        CHECK((*hit)->state == state_from_name(state));
+        CHECK((*hit)->payload_digest_hex == to_hex(req.payload_digest));
+        CHECK(f.count() == "0");
+    }
+    // Another submitter's namespace does not see the key, and an unknown key is still unknown.
+    const auto bob = f.store->enqueue(make("gone-delivered", "bob"));
+    REQUIRE(bob.has_value());
+    CHECK_FALSE(bob->existing);
+    CHECK_FALSE(f.store->find_by_key(*namespace_key("alice", 7, "create_record"), "never-used")
+                    .value()
+                    .has_value());
+    CHECK(tombstone_count(f) == "5");
+}
+
+TEST_CASE("request store[pg]: a tombstone answers even when the queue is full",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    const auto req = make("full-queue");
+    const auto first = f.store->enqueue(req);
+    REQUIRE(first.has_value());
+    end_request(f, first->id, "delivered");
+    delete_request(f, first->id);
+    f.sql(bulk_insert(kMaxQueuedRequests, "pending", 1));
+    const auto again = f.store->enqueue(req);
+    REQUIRE(again.has_value());
+    CHECK(again->existing);
+    CHECK(again->id == first->id);
+    CHECK(error_of(f.store->enqueue(make("a-new-key"))) == Err::QueueFull);
+}
+
+TEST_CASE("request store[pg]: once its tombstone is gone the key makes a new request",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    const auto req = make("reused");
+    const auto first = f.store->enqueue(req);
+    REQUIRE(first.has_value());
+    end_request(f, first->id, "delivered");
+    delete_request(f, first->id);
+    REQUIRE(f.store->enqueue(req).value().existing);
+    f.sql("DELETE FROM outbound_request_store.dedup_tombstone");
+    CHECK_FALSE(f.store->find_by_key(req.namespace_key, "reused").value().has_value());
+    const auto second = f.store->enqueue(req);
+    REQUIRE(second.has_value());
+    CHECK_FALSE(second->existing);
+    CHECK(second->id != first->id);
+    CHECK(second->state == S::Pending);
+    CHECK(f.count() == "1");
+}
+
+TEST_CASE("request store[pg]: a live request answers before a tombstone of the same key",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    const auto req = make("both");
+    const auto first = f.store->enqueue(req);
+    REQUIRE(first.has_value());
+    f.sql("INSERT INTO outbound_request_store.dedup_tombstone (namespace_key, caller_key, "
+          "payload_digest, request_id, state) SELECT namespace_key, caller_key, payload_digest, "
+          "'00000000-0000-0000-0000-0000000000bb'::uuid, 'dead' FROM "
+          "outbound_request_store.request");
+    const auto again = f.store->enqueue(req);
+    REQUIRE(again.has_value());
+    CHECK(again->existing);
+    CHECK(again->id == first->id);
+    CHECK(again->state == S::Pending);
+    const auto hit = f.store->find_by_key(req.namespace_key, "both");
+    REQUIRE((hit.has_value() && hit->has_value()));
+    CHECK((*hit)->id == first->id);
+}
+
+TEST_CASE("request store[pg]: a key lookup never misses a request while it is being deleted",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    const auto req = make("race");
+    const auto first = f.store->enqueue(req);
+    REQUIRE(first.has_value());
+    end_request(f, first->id, "delivered");
+    PgConn holder{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+    const auto held = [&](const std::string& sql) {
+        PgResult res{PQexec(holder.get(), sql.c_str())};
+        INFO(sql << " -> " << PQerrorMessage(holder.get()));
+        REQUIRE(res.ok());
+    };
+    // The delete, as the prune makes it, is open and uncommitted: the request is still the answer.
+    held("BEGIN");
+    held("DELETE FROM outbound_request_store.request WHERE id = '" + first->id + "'");
+    const auto before = f.store->enqueue(req);
+    REQUIRE(before.has_value());
+    CHECK(before->existing);
+    CHECK(before->id == first->id);
+    CHECK(f.count() == "1"); // the delete is not visible to other sessions yet
+    // Committed: the tombstone is the answer, and nothing was inserted in between.
+    held("COMMIT");
+    const auto after = f.store->enqueue(req);
+    REQUIRE(after.has_value());
+    CHECK(after->existing);
+    CHECK(after->id == first->id);
+    CHECK(f.count() == "0");
+    CHECK(tombstone_count(f) == "1");
+}
+
+TEST_CASE("request store[pg]: a key lookup that waits across the commit of a delete still finds "
+          "the request",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    const auto req = make("race-wait");
+    const auto first = f.store->enqueue(req);
+    REQUIRE(first.has_value());
+    end_request(f, first->id, "delivered");
+    PgConn holder{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+    const auto held = [&](const std::string& sql) {
+        PgResult res{PQexec(holder.get(), sql.c_str())};
+        INFO(sql << " -> " << PQerrorMessage(holder.get()));
+        REQUIRE(res.ok());
+    };
+    // The delete and its tombstone are uncommitted, and the tombstone table is locked against
+    // readers, so the lookup's read of it waits. The enqueue bounds a wait at two seconds.
+    held("BEGIN");
+    held("DELETE FROM outbound_request_store.request WHERE id = '" + first->id + "'");
+    held("LOCK TABLE outbound_request_store.dedup_tombstone IN ACCESS EXCLUSIVE MODE");
+    std::optional<OutboundRequestStore::Result<EnqueueOutcome>> answer;
+    std::thread asker([&] { answer = f.store->enqueue(req); });
+    std::this_thread::sleep_for(std::chrono::milliseconds{300});
+    held("COMMIT");
+    asker.join();
+    // One statement reads both tables in one snapshot: the answer is the first request, whichever
+    // side of the commit the snapshot fell on. Two reads could each miss it and queue a second.
+    REQUIRE(answer.has_value());
+    REQUIRE(answer->has_value());
+    CHECK((*answer)->existing);
+    CHECK((*answer)->id == first->id);
+    CHECK(f.count() == "0");
+    CHECK(tombstone_count(f) == "1");
+}
+
+TEST_CASE("request store[pg]: refresh_depth_gauges sets the depth gauges from the table",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    const auto a = f.store->enqueue(make("g1", "alice", "p", 25));
+    const auto b = f.store->enqueue(make("g2", "alice", "p", 25));
+    REQUIRE((a && b));
+    const auto depth = [&](const char* state) {
+        return f.metrics.gauge("yuzu_server_outbound_queue_depth", {{"state", state}}).value();
+    };
+    CHECK(depth("pending") == 2);
+    // Two requests end behind the store's back; the gauges follow when asked.
+    end_request(f, a->id, "delivered");
+    end_request(f, b->id, "dead");
+    CHECK(depth("pending") == 2);
+    f.store->refresh_depth_gauges();
+    CHECK(depth("pending") == 0);
+    CHECK(depth("delivered") == 1);
+    CHECK(depth("dead") == 1);
+    CHECK(f.metrics.gauge("yuzu_server_outbound_queue_bytes").value() == 0);
+    // Deleted rows leave the gauges.
+    delete_request(f, a->id);
+    delete_request(f, b->id);
+    f.store->refresh_depth_gauges();
+    CHECK(depth("delivered") == 0);
+    CHECK(depth("dead") == 0);
 }

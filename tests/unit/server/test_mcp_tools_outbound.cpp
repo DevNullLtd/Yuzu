@@ -633,6 +633,13 @@ TEST_CASE(
                                "key_conflict", "retry_after_ms", "ttl_seconds"})
         CHECK(description.find(needle) != std::string::npos);
     CHECK(description.find("Nothing sends") == std::string::npos);
+    // The retention rule: a repeat of the key after the request was deleted still answers the
+    // original request, and a read by that id does not.
+    CHECK(description.find("after the request was deleted (30 days after it ended) still returns "
+                           "the original request id and final state for another 30 days; a read "
+                           "by that id answers not found") != std::string::npos);
+    const std::string read_description = h.served_tool(kGet)["description"].get<std::string>();
+    CHECK(read_description.find("a read by that id answers not found") != std::string::npos);
 }
 
 TEST_CASE("outbound request tools: operator and readonly tokens are refused a submit",
@@ -1079,6 +1086,24 @@ TEST_CASE("outbound submit ticket[pg]: a stored request under the same key and p
     CHECK(s.pending() == 0);
     CHECK(s.h.submit_calls == 0);
     CHECK(s.h.audit_rows_of("submit_outbound_request") == std::vector<std::string>{"success"});
+}
+
+TEST_CASE("outbound submit ticket[pg]: a key answered from a dedup record of a deleted request is "
+          "the answer, with the old id and its final state",
+          "[pg][mcp][outbound_request][outbound_retention]") {
+    for (const auto state :
+         {ob::RequestState::Delivered, ob::RequestState::Dead, ob::RequestState::Cancelled,
+          ob::RequestState::Expired, ob::RequestState::Abandoned}) {
+        INFO(ob::state_name(state));
+        Supervised s;
+        s.h.existing = ob::KeyMatch{kRequestId, state};
+        const auto out = structured_of(s.h.call(kSubmit, submit_args()));
+        CHECK(out["request_id"] == kRequestId);
+        CHECK(out["state"] == std::string{ob::state_name(state)});
+        CHECK(out["existing"] == true);
+        CHECK(s.pending() == 0);
+        CHECK(s.h.submit_calls == 0);
+    }
 }
 
 TEST_CASE("outbound submit ticket[pg]: a federated principal is refused before any ticket",
