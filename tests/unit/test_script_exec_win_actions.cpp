@@ -30,6 +30,7 @@
  * genuinely compile and run there, not merely exist in the tree.
  */
 #include <catch2/catch_test_macros.hpp>
+#include "test_getenv.hpp"
 
 #ifdef _WIN32
 
@@ -55,7 +56,7 @@ fs::path find_script_exec_plugin() {
     const std::string lib_name = "script_exec.dll";
 
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT")) {
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT")) {
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "script_exec" /
                                 lib_name);
     }

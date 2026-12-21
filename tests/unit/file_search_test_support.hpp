@@ -10,6 +10,7 @@
 
 #include "device_load_read.hpp"
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <file_search_volume_plan.hpp>
 #include <network_fstype.hpp>
@@ -158,7 +159,7 @@ struct QuietDeviceLoad {
 /// The canonical build root (MESON_BUILD_ROOT) or, with none, the canonical temp directory.
 inline std::filesystem::path default_fixture_base() {
     namespace fs = std::filesystem;
-    if (const char* b = std::getenv("MESON_BUILD_ROOT"); b != nullptr && *b != '\0')
+    if (const char* b = yuzu::test::get_env("MESON_BUILD_ROOT"); b != nullptr && *b != '\0')
         return fs::canonical(fs::path{b});
     return fs::canonical(fs::temp_directory_path());
 }

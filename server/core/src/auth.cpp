@@ -2815,6 +2815,28 @@ AuthManager::holds_active_administrator_grant(const std::string& username) const
     return *active;
 }
 
+std::optional<bool> AuthManager::account_is_active(const std::string& username) const {
+    if (!auth_db_)
+        return std::nullopt;
+    const auto active = auth_db_->user_exists(username);
+    if (!active) {
+        spdlog::warn("AuthManager::account_is_active('{}'): account state read failed "
+                     "(AuthDB error {})",
+                     username, static_cast<int>(active.error()));
+        return std::nullopt;
+    }
+    return *active;
+}
+
+std::optional<bool> AuthManager::holds_local_admin_role(const std::string& username) const {
+    const auto role = get_user_role(username);
+    if (role)
+        return *role == Role::admin;
+    if (role.error() == GetUserRoleError::NotFound)
+        return false;
+    return std::nullopt;
+}
+
 bool AuthManager::remove_user(const std::string& username) {
     return remove_user_checked(username) == RemoveUserOutcome::Removed;
 }

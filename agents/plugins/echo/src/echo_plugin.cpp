@@ -33,6 +33,7 @@
 #include "echo_fold.hpp" // EchoFold::gc_dictionary
 #include "echo_fold_schema.hpp"
 #include "echo_usage.hpp"
+#include <utf8_path.hpp>
 #include "echo_fleet_snapshot.hpp"
 #include "echo_open_retry.hpp"
 #include "echo_source_health.hpp"
@@ -584,7 +585,7 @@ public:
 
         // Determine data directory
         auto data_dir = ctx.get_config("agent.data_dir");
-        std::string db_dir;
+        std::filesystem::path db_dir;
         if (data_dir.empty()) {
 #ifdef _WIN32
             db_dir = "C:\\ProgramData\\yuzu\\agent";
@@ -592,10 +593,10 @@ public:
             db_dir = "/var/lib/yuzu/agent";
 #endif
         } else {
-            db_dir = std::string{data_dir};
+            db_dir = yuzu::shared::path_from_utf8(data_dir);
         }
 
-        db_path_ = std::filesystem::path{db_dir} / "echo.db";
+        db_path_ = db_dir / "echo.db";
         // The first attempt is synchronous, so the agent registers only after the migration (the
         // documented contract); it is bounded by the migration's own deadline. A failure that is
         // not one of the retried kinds fails the plugin as it always did.
