@@ -184,6 +184,13 @@ jobs:
           fuzz-seconds: 1800
           parallel-fuzzing: true
 
+      # run_fuzzers only logs a failed corpus upload, so the run would stay
+      # green with nothing stored. One named lookup per target.
+      - name: Check every corpus was uploaded
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 cflite-tools/scripts/ci/cflite_fetch_corpora.py --verify-uploads
+
   coverage:
     name: Coverage report (for PR-side pruning)
     needs: batch

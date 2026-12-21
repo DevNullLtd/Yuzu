@@ -151,7 +151,9 @@ class FetchCorpora(unittest.TestCase):
                    GH_TOKEN=TOKEN, CFLITE_RETRY_DELAY="0", CFLITE_STEP_BUDGET=budget,
                    GITHUB_API_URL=f"http://127.0.0.1:{self.github.api.server_port}",
                    no_proxy="127.0.0.1")
-        done = subprocess.run([sys.executable, str(SCRIPT), "--on-error", on_error], env=env,
+        env["GITHUB_RUN_ID"] = "77"
+        mode = ["--verify-uploads"] if on_error == "verify" else ["--on-error", on_error]
+        done = subprocess.run([sys.executable, str(SCRIPT), *mode], env=env,
                               capture_output=True, text=True, timeout=50)
         self.assertNotIn("Traceback", done.stderr)
         self.assertNotIn(TOKEN, done.stdout + done.stderr)
@@ -408,6 +410,44 @@ class FetchCorpora(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertIn("::warning", out)
 
+    def test_verify_passes_when_this_run_uploaded_every_corpus(self):
+        for number, name in enumerate(("fuzz_a", "fuzz_b"), 1):
+            self.target(name)
+            self.github.add(name, number, b"", created="2026-12-02T00:00:00Z",
+                            size_in_bytes=900, run={"id": 77})
+            self.github.add(name, number + 10, b"", size_in_bytes=1000, run={"id": 5})
+        code, out = self.run_script("verify")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("::", out)
+        self.assertEqual(len(self.github.requests), 2)  # one named lookup per target
+
+    def test_verify_fails_when_a_target_has_no_upload_from_this_run(self):
+        self.target("fuzz_a")
+        self.target("fuzz_b")
+        self.github.add("fuzz_a", 1, b"", size_in_bytes=900, run={"id": 77})
+        self.github.add("fuzz_b", 2, b"", size_in_bytes=900, run={"id": 5})
+        self.github.add("fuzz_b", 3, b"", size_in_bytes=900, run={"id": 77}, expired=True)
+        code, out = self.run_script("verify")
+        self.assertEqual(code, 1)
+        self.assertIn("::error title=cflite corpus::fuzz_b: this run uploaded no corpus", out)
+        self.assertNotIn("fuzz_a: this run", out)
+
+    def test_verify_warns_on_a_corpus_under_half_the_copy_before_it(self):
+        self.target("fuzz_a")
+        self.github.add("fuzz_a", 1, b"", created="2026-12-02T00:00:00Z",
+                        size_in_bytes=400, run={"id": 77})
+        self.github.add("fuzz_a", 2, b"", size_in_bytes=1000, run={"id": 5})
+        code, out = self.run_script("verify")
+        self.assertEqual(code, 0, out)
+        self.assertIn("::warning title=cflite corpus::fuzz_a: the uploaded corpus is 400 bytes", out)
+
+    def test_verify_fails_when_github_refuses_the_lookup(self):
+        self.target("fuzz_a")
+        self.github.status["/repos"] = [403]
+        code, out = self.run_script("verify")
+        self.assertEqual(code, 1)
+        self.assertIn("::error title=cflite corpus::could not check the uploaded corpora", out)
+
     def test_no_targets(self):
         self.target("llvm-symbolizer", b"\x7fELF")
         self.target("fuzz_a.options", b"LLVMFuzzerTestOneInput")
@@ -446,10 +486,18 @@ class Wiring(unittest.TestCase):
                 at = {key: [i for i, s in enumerate(steps) if key in s.get("uses", "")
                             or key in s.get("run", "")]
                       for key in ("build_fuzzers@", "actions/checkout@",
-                                  "cflite_fetch_corpora.py", "run_fuzzers@")}
-                self.assertEqual([len(v) for v in at.values()], [1, 1, 1, 1])
-                build, checkout, fetch, run = (v[0] for v in at.values())
+                                  "cflite_fetch_corpora.py --on-error", "run_fuzzers@",
+                                  "cflite_fetch_corpora.py --verify-uploads")}
+                self.assertEqual([len(v) for v in at.values()],
+                                 [1, 1, 1, 1, 1 if job == "batch" else 0])
+                build, checkout, fetch, run = (v[0] for v in list(at.values())[:4])
                 self.assertTrue(build < checkout < fetch < run)
+                if job == "batch":  # the upload check follows the run, unconditionally
+                    verify = steps[at["cflite_fetch_corpora.py --verify-uploads"][0]]
+                    self.assertTrue(run < steps.index(verify))
+                    self.assertEqual(verify["env"], {"GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}"})
+                    self.assertNotIn("if", verify)
+                    self.assertNotIn("continue-on-error", verify)
                 self.assertEqual(
                     steps[fetch]["run"].strip(),
                     "python3 cflite-tools/scripts/ci/cflite_fetch_corpora.py "

@@ -21,6 +21,12 @@ request, and it fuzzes from the files already in that directory.
 A target that has NO stored corpus is not an error in either mode: that is a new
 target, and its first batch run creates the corpus.
 
+  --verify-uploads   After the batch run. run_fuzzers only logs a failed corpus
+                     upload, so the run would stay green with nothing stored.
+                     Exit 1 unless every built target has a corpus uploaded by
+                     THIS run; warn when one is under half the size of the
+                     copy before it.
+
 Only artifacts uploaded by this repository's own runs on dev are used.
 """
 
@@ -207,6 +213,47 @@ def fetch(api, repo, token, target, corpora, give_up_at):
     return None
 
 
+def verify_uploads(api, repo, token, targets, run_id, give_up_at):
+    """Return the targets with no corpus uploaded by run `run_id`.
+
+    One named request per target in the usual case: the newest artifacts come
+    first, so this run's upload is on the first page.
+    """
+    missing = []
+    for target in targets:
+        name = f"cifuzz-corpus-{target}"
+        ours, earlier = None, []
+        for page in range(1, MAX_PAGES + 1):
+            paging = urllib.parse.urlencode({"per_page": 100, "page": page})
+            with tempfile.TemporaryFile() as body:
+                get(f"{api}/repos/{repo}/actions/artifacts?name={urllib.parse.quote(name)}&{paging}",
+                    token, body, give_up_at)
+                try:
+                    records = json.load(body)["artifacts"]
+                    for artifact in records:
+                        run = artifact["workflow_run"] or {}
+                        if artifact["expired"] or artifact["name"] != name:
+                            continue
+                        entry = (artifact["created_at"], int(artifact["size_in_bytes"]))
+                        if str(run.get("id")) == run_id:
+                            ours = max(ours, entry) if ours else entry
+                        elif run.get("head_branch") == CORPUS_BRANCH:
+                            earlier.append(entry)
+                except (ValueError, KeyError, TypeError, AttributeError) as error:
+                    raise FetchError(f"unexpected artifact list ({type(error).__name__})") from None
+            if ours or not records:
+                break
+        if ours is None:
+            missing.append(target)
+            annotate("error", f"{target}: this run uploaded no corpus")
+            continue
+        print(f"{target}: uploaded {ours[1]} bytes", flush=True)
+        if earlier and ours[1] * 2 < max(earlier)[1]:
+            annotate("warning", f"{target}: the uploaded corpus is {ours[1]} bytes, under half of "
+                                f"the copy before it ({max(earlier)[1]} bytes)")
+    return missing
+
+
 def built_targets(build_out):
     names = []
     for entry in sorted(os.scandir(build_out), key=lambda item: item.name):
@@ -223,8 +270,11 @@ def built_targets(build_out):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--on-error", choices=("seeds", "fail"), required=True)
-    strict = parser.parse_args().on_error == "fail"
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--on-error", choices=("seeds", "fail"))
+    mode.add_argument("--verify-uploads", action="store_true")
+    args = parser.parse_args()
+    strict = args.verify_uploads or args.on_error == "fail"
 
     workspace = os.environ["GITHUB_WORKSPACE"]
     repo = os.environ["GITHUB_REPOSITORY"]
@@ -241,6 +291,16 @@ def main():
     if not targets:
         annotate("error" if strict else "warning", reason)
         return 1 if strict else 0
+
+    if args.verify_uploads:
+        give_up_at = time.monotonic() + float(os.environ.get("CFLITE_STEP_BUDGET", "300"))
+        try:
+            missing = verify_uploads(api, repo, token, targets, os.environ["GITHUB_RUN_ID"],
+                                     give_up_at)
+        except (FetchError, OSError) as error:
+            annotate("error", f"could not check the uploaded corpora ({error})")
+            return 1
+        return 1 if missing else 0
 
     os.makedirs(corpora, exist_ok=True)
     failed = []
