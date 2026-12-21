@@ -87,6 +87,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -188,15 +189,15 @@ struct HandleHashFacts {
     yuzu::shared::fs_read::FileStamp stamp;
 };
 
-/// The OS calls the worker makes, injected by a test. Each answers its failure as an OS error code. The
-/// closures own everything they touch: they run on a worker that can outlive the call.
+/// The OS calls the worker makes, injected by a test. Each answers its failure as an OS error code, in a
+/// std::expected. The closures own everything they touch: they run on a worker that can outlive the call.
 struct HandleHashOps {
-    using Facts = std::function<std::optional<HandleHashFacts>(std::uint32_t& os_error)>;
+    using Facts = std::function<std::expected<HandleHashFacts, std::uint32_t>()>;
     Facts held_facts;                       ///< of the caller's file, through the duplicate
     std::function<std::uint32_t()> reopen;  ///< the ONE data-right open: 0, or the OS error
     Facts data_facts;                       ///< of the data handle, once it is open
     /// One sequential read of at most `len` bytes at offset `at` of the data handle: the count read (0 at the end of the file).
-    std::function<std::optional<std::size_t>(std::uint64_t at, char* buf, std::size_t len, std::uint32_t& os_error)> read;
+    std::function<std::expected<std::size_t, std::uint32_t>(std::uint64_t at, char* buf, std::size_t len)> read;
 };
 
 /// Test seam: the same driver, flow and result as hash_file_handle_bounded, over injected ops (non-null,

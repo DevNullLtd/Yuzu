@@ -52,10 +52,9 @@ HandleHashResult hash_open_file(const HandleHashOps& ops, std::uint64_t max_byte
     if (cancelled())
         return stop(Outcome::cancelled);
 
-    std::uint32_t err = 0;
-    const auto held = ops.held_facts(err);
+    const auto held = ops.held_facts();
     if (!held)
-        return stop(outcome_of(err, Outcome::unknown), err);
+        return stop(outcome_of(held.error(), Outcome::unknown), held.error());
     // Judged on the held handle's attributes BEFORE any data-right open.
     if (const auto why = refusal_of<Outcome>(*held))
         return stop(*why);
@@ -70,12 +69,11 @@ HandleHashResult hash_open_file(const HandleHashOps& ops, std::uint64_t max_byte
 
     // The ONE data-right open, then the same judgment on the handle the reads will use: a file can gain
     // a recall attribute between the first judgment and the open.
-    err = ops.reopen();
-    if (err != 0)
+    if (const auto err = ops.reopen(); err != 0)
         return stop(outcome_of(err, Outcome::reopen_failed), err);
-    const auto data = ops.data_facts(err);
+    const auto data = ops.data_facts();
     if (!data)
-        return stop(outcome_of(err, Outcome::unknown), err);
+        return stop(outcome_of(data.error(), Outcome::unknown), data.error());
     if (const auto why = refusal_of<Outcome>(*data))
         return stop(*why);
     // The reopened handle must be the file the caller holds.
@@ -112,11 +110,10 @@ HandleHashResult hash_open_file(const HandleHashOps& ops, std::uint64_t max_byte
         }
         const std::uint64_t left = size - at;
         const std::size_t want = left < len ? static_cast<std::size_t>(left) + 1 : len;
-        std::uint32_t read_error = 0;
-        const auto got = ops.read(at, reinterpret_cast<char*>(buf), want, read_error);
+        const auto got = ops.read(at, reinterpret_cast<char*>(buf), want);
         if (!got) {
-            cause = outcome_of(read_error, Outcome::read_failed);
-            cause_error = read_error;
+            cause = outcome_of(got.error(), Outcome::read_failed);
+            cause_error = got.error();
             return -1;
         }
         const std::size_t n = (std::min)(*got, want);
@@ -144,9 +141,9 @@ HandleHashResult hash_open_file(const HandleHashOps& ops, std::uint64_t max_byte
     if (at != size) // the file ended short of its stamp
         return stop(Outcome::changed);
     // The stamp again after the last read: any difference means the bytes read are not one version of the file.
-    const auto after = ops.data_facts(err);
+    const auto after = ops.data_facts();
     if (!after)
-        return stop(outcome_of(err, Outcome::unknown), err);
+        return stop(outcome_of(after.error(), Outcome::unknown), after.error());
     if (after->stamp != data->stamp)
         return stop(Outcome::changed);
     out.outcome = Outcome::ok;
@@ -177,7 +174,7 @@ struct OsFile {
 /// The OS calls of one hash, over the file `os->held` names. The closures are the only references to `os`.
 std::unique_ptr<HandleHashOps> ops_over(const std::shared_ptr<OsFile>& os) {
     auto ops = std::make_unique<HandleHashOps>();
-    ops->held_facts = [os](std::uint32_t& os_error) { return detail::facts_of(os->held, os_error); };
+    ops->held_facts = [os] { return detail::facts_of(os->held); };
     ops->reopen = [os]() -> std::uint32_t {
         // The one data-right open. ReOpenFile makes a new file object on the same file, so the caller's file
         // position cannot move; no backup semantics, no privilege.
@@ -189,15 +186,14 @@ std::unique_ptr<HandleHashOps> ops_over(const std::shared_ptr<OsFile>& os) {
         os->data = std::move(data);
         return 0;
     };
-    ops->data_facts = [os](std::uint32_t& os_error) { return detail::facts_of(os->data.get(), os_error); };
-    ops->read = [os](std::uint64_t at, char* buf, std::size_t len,
-                    std::uint32_t& os_error) -> std::optional<std::size_t> {
+    ops->data_facts = [os] { return detail::facts_of(os->data.get()); };
+    ops->read = [os](std::uint64_t at, char* buf, std::size_t len) -> std::expected<std::size_t, std::uint32_t> {
         if (void (*hook)() = g_read_hook.load(); hook != nullptr)
             hook();
         const auto got = fsw::read_file_once(os->data.get())(at, buf, len);
         if (!got)
-            os_error = GetLastError();
-        return got;
+            return std::unexpected(static_cast<std::uint32_t>(GetLastError()));
+        return *got;
     };
     return ops;
 }

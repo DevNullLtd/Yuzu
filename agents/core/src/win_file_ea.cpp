@@ -350,14 +350,6 @@ struct OsFile {
     yuzu::win::NoReparseHandle ea;   ///< the ReOpenFile handle: a file object of its own, with its own rights
 };
 
-/// What `handle` says about its file, or the OS error of the query that failed.
-std::expected<HandleHashFacts, std::uint32_t> facts_or_error(const yuzu::win::NoReparseHandle& handle) {
-    std::uint32_t os_error = 0;
-    if (auto facts = detail::facts_of(handle.get(), os_error))
-        return *facts;
-    return std::unexpected(os_error);
-}
-
 /// The OS calls of one attribute call, over the duplicate `held_in` of the caller's handle. The handle is
 /// move-only and is emptied into the one owner at once: a by-value parameter can outlive the call on some
 /// ABIs, and a second owner would close it on the calling thread after the worker is done. A throw here
@@ -372,7 +364,7 @@ std::unique_ptr<FileEaOps> os_ops(yuzu::win::NoReparseHandle held_in, EaAccess a
     os->get_list_bytes = static_cast<ULONG>(list.size());
 
     auto ops = std::make_unique<FileEaOps>();
-    ops->held_facts = [os] { return facts_or_error(os->held); };
+    ops->held_facts = [os] { return detail::facts_of(os->held.get()); };
     ops->reopen = [os, access]() -> std::uint32_t {
         // The one attribute-right open. ReOpenFile makes a new file object on the same file, so the caller's
         // handle and position are never used; attribute rights only (no data right), no backup semantics, no
@@ -388,7 +380,7 @@ std::unique_ptr<FileEaOps> os_ops(yuzu::win::NoReparseHandle held_in, EaAccess a
         os->ea = std::move(opened);
         return 0;
     };
-    ops->ea_facts = [os] { return facts_or_error(os->ea); };
+    ops->ea_facts = [os] { return detail::facts_of(os->ea.get()); };
     ops->query = [os]() -> EaQueryReply {
         const NtEaApi& nt = nt_ea_api();
         if (nt.NtQueryEaFile == nullptr)

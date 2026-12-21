@@ -115,18 +115,14 @@ namespace yuzu::agent::win::detail {
 }
 
 /// What `h` says about its file: the attribute query, then the stamp query. The OS error of whichever failed.
-inline std::optional<HandleHashFacts> facts_of(HANDLE h, std::uint32_t& os_error) {
+inline std::expected<HandleHashFacts, std::uint32_t> facts_of(HANDLE h) {
     namespace fsw = yuzu::shared::fs_walk;
     const auto attributes = fsw::win_detail::stamp_of(h);
-    if (!attributes) {
-        os_error = GetLastError();
-        return std::nullopt;
-    }
+    if (!attributes)
+        return std::unexpected(static_cast<std::uint32_t>(GetLastError()));
     const auto stamp = fsw::content_stamp(h);
-    if (!stamp) {
-        os_error = GetLastError();
-        return std::nullopt;
-    }
+    if (!stamp)
+        return std::unexpected(static_cast<std::uint32_t>(GetLastError()));
     return HandleHashFacts{static_cast<std::uint32_t>(attributes->attributes), GetFileType(h) == FILE_TYPE_DISK,
                            *stamp};
 }
