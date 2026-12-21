@@ -8,6 +8,17 @@
  * is unit-tested on every host. Nothing under a mount point is opened, stat'ed or statvfs'ed:
  * sizes come from sysfs only.
  *
+ * READER. The shell supplies a Reader (disk_actions_linux.cpp: SysfsReader) and assemble_device
+ * turns what it answers into a BlockDev, so which read fault means what is decided here and tested
+ * with a fake. A Reader answers:
+ *   RawRead attr(name, rel)             /sys/class/block/<name>/<rel>, at most the shell's byte cap
+ *   RawRead link(name)                  the target of /sys/class/block/<name>
+ *   Listing slaves(name, limit)         the entry names of <name>/slaves, at most `limit` of them
+ *   Listing blocks(limit)               the entry names of /sys/class/block, at most `limit` of them
+ *   RawRead mountinfo()                 /proc/self/mountinfo, at most the shell's byte cap
+ * A device name is a directory entry, never a path, and `rel` is one of the fixed attribute names
+ * below.
+ *
  * PARTIAL READS. A failed read is never an empty or a reduced success (the contract at
  * disk_actions_partitions.hpp). Each block-device attribute is `absent` (ENOENT: the attribute
  * does not exist for this device, such as `partition` on a whole disk) or `unread` (any other
@@ -18,13 +29,19 @@
  *                                     table with a line that does not parse is unread; topology
  *                                     does not use the mount table and never emits mountinfo_unread.
  *   enumeration_incomplete            the listing was cut short: rows read are kept, CONSTRAINED.
- *   attr_unread                       a device attribute is unread (or dev/size does not parse):
- *                                     CONSTRAINED; a device without a usable dev and size has no row.
+ *   attr_unread                       a device attribute is unread, or its dev or size is absent or
+ *                                     does not parse: CONSTRAINED; a device without a usable dev and
+ *                                     size has no row.
  *   unresolved_member                 a parent or slave name names no device in the snapshot (the
- *                                     layout changed between the listing and the reads): the row
- *                                     keeps the members that resolved, '-' when none; CONSTRAINED.
+ *                                     layout changed between the listing and the reads), the layer
+ *                                     graph holds a cycle, or a path runs past kMaxLayerDepth
+ *                                     devices: the row keeps the members that resolved, '-' when
+ *                                     none; CONSTRAINED. A device reached twice by different
+ *                                     paths (a shared descendant) is not a cycle.
  *   unresolved_device (volumes,       a mounted /dev source matches no block device: no row, and a
  *     partitions)                     partition's mount join is incomplete; CONSTRAINED.
+ *   mount_points_capped (volumes,     a device is mounted at more than kMaxMountPointsPerRow places:
+ *     partitions)                     its row lists the first 32 in sort order; CONSTRAINED.
  *   zfs_unlisted (volumes)            a zfs mount is present and is not listed; CONSTRAINED.
  *   uncaptured_layout (topology)      at least one row, or an LVM layer that is not listed (a
  *                                     device-mapper uuid `LVM-` that is not the plain two-uuid
@@ -34,9 +51,10 @@
  * read fault.
  *
  * NOT LISTED, by design: network mounts, pseudo filesystems (no block device), loop-backed image
- * mounts (name loop*) and the partitions of a loop device, device-mapper targets other than LVM and
- * multipath, the internal layers of an LVM thin pool, snapshot or cache (their uuid carries a layer
- * suffix; they constrain topology instead), zfs datasets, and a physical volume with no active
+ * mounts (name loop*) and the partitions of a loop device, device-mapper targets other than LVM,
+ * multipath and partition maps (a map is listed by `partitions` only), the internal layers of an
+ * LVM thin pool, snapshot or cache (their uuid carries a layer suffix; they constrain topology
+ * instead), zfs datasets, and a physical volume with no active
  * logical volume (sysfs has no volume-group object). A loop device is never listed, so an attribute
  * of its own that cannot be read does not constrain any action.
  *
@@ -49,10 +67,14 @@
 #include "disk_actions_partitions.hpp"
 
 #include <network_fstype.hpp>
+#include <wire_utf8.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <initializer_list>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <set>
@@ -86,6 +108,33 @@ struct BlockDev {
     Read slaves_read = Read::absent;
     std::vector<std::string> slaves;
 };
+
+/// The outcome of one raw read: `missing` is ENOENT, `failed` any other error, `over_cap` a value
+/// past the read's byte cap. Only `ok` carries text.
+struct RawRead {
+    enum class Kind { ok, missing, failed, over_cap };
+    Kind kind = Kind::missing;
+    std::string text;
+};
+
+/// A directory listing: `read` as for an attribute, `incomplete` when the iteration failed part-way.
+/// `names` holds at most the limit the caller asked for.
+struct Listing {
+    Read read = Read::absent;
+    std::vector<std::string> names;
+    bool incomplete = false;
+};
+
+/// Most entries read from a device's slaves/ directory; one past it is `unread`, never a partial list.
+inline constexpr std::size_t kMaxSlaves = 256;
+/// Most devices read from /sys/class/block; one past it keeps these and sets enumeration_incomplete.
+inline constexpr std::size_t kMaxBlockDevices = 4096;
+/// Most devices on one path of the layer graph, the starting device included; a deeper path is
+/// unresolved.
+inline constexpr std::size_t kMaxLayerDepth = 32;
+/// Most mount points in one volume or partition row; the rest are dropped in sort order and the
+/// answer is constrained (`mount_points_capped`).
+inline constexpr std::size_t kMaxMountPointsPerRow = 32;
 
 struct Snapshot {
     yuzu::shared::MountTable mounts;
@@ -142,6 +191,22 @@ using DevNo = std::pair<std::uint32_t, std::uint32_t>;
     return number(d.partition).has_value();
 }
 
+/// The partition number of a device-mapper partition map (kpartx and multipath name its uuid
+/// `part<N>-<parent uuid>`), nullopt for any other device. Sysfs has no `partition` file for it.
+[[nodiscard]] inline std::optional<std::uint64_t> dm_partition_number(const BlockDev& d) noexcept {
+    if (d.dm_uuid.read != Read::ok)
+        return std::nullopt;
+    std::string_view u = trim(d.dm_uuid.text);
+    constexpr std::string_view kPart = "part";
+    if (!u.starts_with(kPart))
+        return std::nullopt;
+    u.remove_prefix(kPart.size());
+    const auto dash = u.find('-');
+    if (dash == std::string_view::npos || dash == 0)
+        return std::nullopt;
+    return partitions::impl::parse_u64(u.substr(0, dash));
+}
+
 /// True when any attribute the builders rely on is unread, or dev/size/partition does not parse.
 /// An absent attribute is not a fault, except dev and size, which every block device has.
 [[nodiscard]] inline bool has_fault(const BlockDev& d) noexcept {
@@ -170,12 +235,38 @@ using DevNo = std::pair<std::uint32_t, std::uint32_t>;
     return out.empty() ? std::string{"-"} : out;
 }
 
+/// The mount points of `entries` in sort order, at most kMaxMountPointsPerRow of them; `capped`
+/// is set when any was dropped, so a field never grows with the host's mount table.
+template <typename Entries>
+[[nodiscard]] std::set<std::string> capped_mount_points(const Entries& entries, bool& capped) {
+    std::set<std::string> all;
+    for (const auto* e : entries)
+        all.insert(e->mount_point);
+    if (all.size() <= kMaxMountPointsPerRow)
+        return all;
+    capped = true;
+    return {all.begin(), std::next(all.begin(), static_cast<std::ptrdiff_t>(kMaxMountPointsPerRow))};
+}
+
+/// A field as it may reach the wire: bytes that are not well-formed UTF-8 (a device-mapper name or a
+/// mount point is whatever the kernel holds) and control bytes (C0 and DEL) read as '?'. CR and LF
+/// stay for safe_output_field, which folds them to a space.
+[[nodiscard]] inline std::string clean(std::string_view f) {
+    std::string out{f};
+    yuzu::shared::scrub_wire_bytes(out);
+    for (char& c : out)
+        if (c != '\r' && c != '\n' &&
+            (static_cast<unsigned char>(c) < 0x20 || static_cast<unsigned char>(c) == 0x7F))
+            c = '?';
+    return out;
+}
+
 [[nodiscard]] inline std::string row(std::string_view kind,
                                      std::initializer_list<std::string_view> fields) {
     std::string out{kind};
     for (const std::string_view f : fields) {
         out += '|';
-        out += f.empty() ? std::string{"-"} : yuzu::util::safe_output_field(f);
+        out += f.empty() ? std::string{"-"} : yuzu::util::safe_output_field(clean(f));
     }
     return out;
 }
@@ -244,28 +335,200 @@ struct Mounted {
     return out;
 }
 
-/// The whole disks under `d`: the parent of a partition, the slaves of a dm or md device, walked
-/// transitively; a plain disk is its own. `unresolved` is set when a parent or slave names no
-/// device in the snapshot.
-inline void whole_disks(const BlockDev& d, const Index& ix, std::set<std::string>& out,
-                        std::set<std::string>& seen, bool& unresolved) {
-    if (!seen.insert(d.name).second)
-        return;
-    const auto follow = [&](std::string_view name) {
-        if (const BlockDev* next = ix.find(name))
-            whole_disks(*next, ix, out, seen, unresolved);
-        else
-            unresolved = true;
+/// What a finished walk of one device found below it.
+struct Reach {
+    std::size_t height = 0; ///< devices on the longest path below, the device included
+    bool cut = false;       ///< the depth cap stopped a path in this subtree
+};
+
+struct WalkState {
+    struct Walked {
+        std::size_t depth; ///< the depth the device was last walked at
+        Reach reach;
     };
-    if (is_partition(d)) {
-        follow(trim(d.parent.text));
-    } else if (!d.slaves.empty()) {
-        for (const std::string& s : d.slaves)
-            follow(s);
+    std::set<std::string> active;
+    std::map<std::string, Walked> done;
+    bool unresolved = false;
+};
+
+/// Layer graph walk, the ONE walker behind the whole-disk resolution and the LVM member walk.
+/// `children(d)` gives the names to follow from `d`, or nullopt when `d` ends this walk (a leaf,
+/// added to `out`). A cycle, a name that is not in the snapshot and a path deeper than the cap
+/// (kMaxLayerDepth, in devices from `d`, which is depth 1) set `unresolved`, even when another
+/// branch resolved a leaf, and the answer does not depend on the order `children` lists names in.
+/// State: the ACTIVE path (a device met again while on it is a cycle) and, for each COMPLETED
+/// device, the depth it was walked at and the Reach of its subtree. A completed device met again is
+/// a shared descendant: its leaves are already in `out`, so it is not walked again. Two cases
+/// differ. A subtree that was walked whole is checked against the depth it is met at, because a
+/// path to its deepest device that runs past the cap constrains however the device was first
+/// reached. A subtree that the cap cut is walked again only at a strictly smaller depth, where it
+/// may reach further, so a device is walked at most kMaxLayerDepth times.
+template <class Children>
+Reach walk_layers(const BlockDev& d, const Index& ix, Children& children,
+                  std::set<std::string>& out, WalkState& st, std::size_t depth = 1) {
+    if (st.active.contains(d.name)) {
+        st.unresolved = true;
+        return {};
+    }
+    if (depth > kMaxLayerDepth) {
+        st.unresolved = true;
+        return {0, true};
+    }
+    if (const auto it = st.done.find(d.name); it != st.done.end()) {
+        const WalkState::Walked& seen = it->second;
+        if (!seen.reach.cut) {
+            const bool too_deep = depth + seen.reach.height - 1 > kMaxLayerDepth;
+            st.unresolved = st.unresolved || too_deep;
+            return {seen.reach.height, too_deep};
+        }
+        if (depth >= seen.depth)
+            return seen.reach; // cut at this depth or a shallower one: `unresolved` is already set
+    }
+    st.active.insert(d.name);
+    Reach reach{1, false};
+    if (const std::optional<std::vector<std::string>> next = children(d)) {
+        for (const std::string& name : *next) {
+            if (const BlockDev* n = ix.find(name)) {
+                const Reach below = walk_layers(*n, ix, children, out, st, depth + 1);
+                reach.height = std::max(reach.height, below.height + 1);
+                reach.cut = reach.cut || below.cut;
+            } else {
+                st.unresolved = true;
+            }
+        }
     } else {
         out.insert(d.name);
     }
+    st.active.erase(d.name);
+    st.done.insert_or_assign(d.name, WalkState::Walked{depth, reach});
+    return reach;
 }
+
+/// The whole disks under `d`: the parent of a partition, the slaves of a dm or md device, walked
+/// transitively; a plain disk is its own. True when the walk is not whole: a cycle, a parent or
+/// slave that names no device in the snapshot, or too many layers.
+[[nodiscard]] inline bool whole_disks(const BlockDev& d, const Index& ix,
+                                      std::set<std::string>& out) {
+    WalkState st;
+    auto children = [](const BlockDev& x) -> std::optional<std::vector<std::string>> {
+        if (is_partition(x))
+            return std::vector<std::string>{std::string{trim(x.parent.text)}};
+        if (!x.slaves.empty())
+            return x.slaves;
+        return std::nullopt;
+    };
+    (void)walk_layers(d, ix, children, out, st);
+    return st.unresolved || out.empty(); // a walk that reaches no disk never reads as a clean answer
+}
+
+[[nodiscard]] inline bool is_lvm_layer(const BlockDev& d) noexcept {
+    return d.dm_uuid.read == Read::ok && trim(d.dm_uuid.text).starts_with("LVM-");
+}
+
+/// The members of a logical volume: the devices its slaves lead to, descending through every
+/// `LVM-` device-mapper layer (the hidden pool, data, metadata, cache and snapshot devices) and
+/// stopping at the first device that is not one. `lv` itself is never a member. True when the walk
+/// is not whole, as for whole_disks.
+[[nodiscard]] inline bool lvm_members(const BlockDev& lv, const Index& ix,
+                                      std::set<std::string>& out) {
+    WalkState st;
+    auto children = [](const BlockDev& x) -> std::optional<std::vector<std::string>> {
+        if (is_lvm_layer(x) && !x.slaves.empty())
+            return x.slaves;
+        return std::nullopt;
+    };
+    (void)walk_layers(lv, ix, children, out, st);
+    out.erase(lv.name);
+    return st.unresolved;
+}
+
+[[nodiscard]] inline Attr to_attr(const RawRead& r) {
+    switch (r.kind) {
+    case RawRead::Kind::ok:
+        return {Read::ok, r.text};
+    case RawRead::Kind::missing:
+        return {Read::absent, {}};
+    case RawRead::Kind::failed:
+    case RawRead::Kind::over_cap:
+        break;
+    }
+    return {Read::unread, {}};
+}
+
+/// The whole disk a partition sits under: the second-to-last component of its /sys/class/block link
+/// target (.../block/<disk>/<partition>). A failed read, or a target with no such component, is
+/// `unread`.
+[[nodiscard]] inline Attr parent_of(const RawRead& link) {
+    if (link.kind != RawRead::Kind::ok)
+        return {Read::unread, {}};
+    const std::string parent =
+        std::filesystem::path{link.text}.parent_path().filename().string();
+    return parent.empty() ? Attr{Read::unread, {}} : Attr{Read::ok, parent};
+}
+
+} // namespace impl
+
+/// One /sys/class/block entry read through `rd`. `dm/` and `md/` exist only on those device kinds,
+/// so they are read for those names alone; the md uuid only when the level was read. A slaves/
+/// listing that fails part-way or holds more than kMaxSlaves entries is `unread`.
+template <class Reader>
+[[nodiscard]] BlockDev assemble_device(Reader& rd, const std::string& name) {
+    BlockDev d;
+    d.name = name;
+    d.dev = impl::to_attr(rd.attr(name, "dev"));
+    d.size = impl::to_attr(rd.attr(name, "size"));
+    d.partition = impl::to_attr(rd.attr(name, "partition"));
+    if (d.partition.read == Read::ok)
+        d.parent = impl::parent_of(rd.link(name));
+    if (name.compare(0, 3, "dm-") == 0) {
+        d.dm_name = impl::to_attr(rd.attr(name, "dm/name"));
+        d.dm_uuid = impl::to_attr(rd.attr(name, "dm/uuid"));
+    }
+    if (name.compare(0, 2, "md") == 0) {
+        d.md_level = impl::to_attr(rd.attr(name, "md/level"));
+        if (d.md_level.read == Read::ok)
+            d.md_uuid = impl::to_attr(rd.attr(name, "md/uuid"));
+    }
+    Listing slaves = rd.slaves(name, kMaxSlaves + 1);
+    d.slaves_read = slaves.read;
+    if (slaves.read == Read::ok) {
+        if (slaves.incomplete || slaves.names.size() > kMaxSlaves)
+            d.slaves_read = Read::unread;
+        if (slaves.names.size() > kMaxSlaves)
+            slaves.names.resize(kMaxSlaves);
+        d.slaves = std::move(slaves.names);
+    }
+    return d;
+}
+
+/// The snapshot through `rd`: the mount table once, the device listing once, then each device. An
+/// unreadable mount table sets mountinfo_unread; a block directory that cannot be listed sets
+/// sysfs_unread and reads no device; a listing that fails part-way or holds more than
+/// kMaxBlockDevices names sets enumeration_incomplete and keeps the first kMaxBlockDevices.
+template <class Reader>
+[[nodiscard]] Snapshot assemble_snapshot(Reader& rd) {
+    Snapshot s;
+    const RawRead mountinfo = rd.mountinfo();
+    if (mountinfo.kind == RawRead::Kind::ok)
+        s.mounts = yuzu::shared::mount_entries(mountinfo.text);
+    else
+        s.mountinfo_unread = true;
+
+    Listing blocks = rd.blocks(kMaxBlockDevices + 1);
+    if (blocks.read != Read::ok) {
+        s.sysfs_unread = true;
+        return s;
+    }
+    if (blocks.incomplete || blocks.names.size() > kMaxBlockDevices)
+        s.enumeration_incomplete = true;
+    if (blocks.names.size() > kMaxBlockDevices)
+        blocks.names.resize(kMaxBlockDevices);
+    for (const std::string& name : blocks.names)
+        s.devs.push_back(assemble_device(rd, name));
+    return s;
+}
+
+namespace impl {
 
 /// Opens the report: the source tokens, then the per-device read faults. True when the action
 /// cannot answer at all (a source is unreadable).
@@ -316,29 +579,34 @@ inline void conclude(partitions::Report& rep, const yuzu::shared::ConstraintAccu
         if (mounted.unresolved_device)
             acc.add_failure(impl::token("volumes", "unresolved_device"));
         bool unresolved = false;
+        bool capped = false;
         for (const auto& [name, entries] : mounted.by_dev) {
             const BlockDev* dev = ix.find(name);
             const auto bytes = impl::size_bytes(*dev);
             if (!bytes || !impl::devno(*dev))
                 continue; // no capacity or device number, no row (attr_unread already says so)
-            std::set<std::string> mount_points;
-            for (const auto* e : entries)
-                mount_points.insert(e->mount_point);
+            const std::set<std::string> mount_points = impl::capped_mount_points(entries, capped);
             std::set<std::string> disks;
-            std::set<std::string> seen;
-            impl::whole_disks(*dev, ix, disks, seen, unresolved);
-            rep.data_rows.push_back(format_volume_row(name, impl::join(mount_points),
-                                                      impl::join(disks), entries.front()->fstype,
+            unresolved = impl::whole_disks(*dev, ix, disks) || unresolved;
+            rep.data_rows.push_back(format_volume_row(impl::clean(name),
+                                                      impl::clean(impl::join(mount_points)),
+                                                      impl::clean(impl::join(disks)),
+                                                      impl::clean(entries.front()->fstype),
                                                       bytes, "sysfs"));
         }
         if (unresolved)
             acc.add_failure(impl::token("volumes", "unresolved_member"));
+        if (capped)
+            acc.add_failure(impl::token("volumes", "mount_points_capped"));
     }
     impl::conclude(rep, acc, "volumes", unavailable);
     return rep;
 }
 
-/// One `partition|...` row per block device that carries a partition number.
+/// One `partition|...` row per block device that carries a partition number: a sysfs `partition`
+/// attribute, or a device-mapper partition map (uuid `part<N>-`), which lists its one slave as the
+/// disk. A partition map with no slave, several slaves or a slave outside the snapshot has disk
+/// '-' and constrains the answer. Both columns are kernel names (`dm-N` for a map).
 [[nodiscard]] inline partitions::Report build_partitions(const Snapshot& s) {
     partitions::Report rep;
     yuzu::shared::ConstraintAccumulator acc;
@@ -349,11 +617,14 @@ inline void conclude(partitions::Report& rep, const yuzu::shared::ConstraintAccu
         if (mounted.unresolved_device)
             acc.add_failure(impl::token("partitions", "unresolved_device"));
         bool unresolved = false;
+        bool capped = false;
         for (const BlockDev& d : s.devs) {
             const auto bytes = impl::size_bytes(d);
-            if (impl::is_loop(d) || !impl::is_partition(d) || !bytes || !impl::devno(d))
+            const bool dm_map = impl::dm_partition_number(d).has_value();
+            if (impl::is_loop(d) || !(impl::is_partition(d) || dm_map) || !bytes || !impl::devno(d))
                 continue;
-            std::string disk{impl::trim(d.parent.text)};
+            std::string disk = dm_map ? (d.slaves.size() == 1 ? d.slaves.front() : std::string{})
+                                      : std::string{impl::trim(d.parent.text)};
             if (ix.find(disk) == nullptr) {
                 unresolved = true;
                 disk.clear();
@@ -362,8 +633,7 @@ inline void conclude(partitions::Report& rep, const yuzu::shared::ConstraintAccu
             std::string type;
             if (const auto it = mounted.by_dev.find(d.name); it != mounted.by_dev.end()) {
                 type = it->second.front()->fstype;
-                for (const auto* e : it->second)
-                    mount_points.insert(e->mount_point);
+                mount_points = impl::capped_mount_points(it->second, capped);
             }
             rep.data_rows.push_back(impl::row("partition", {disk, d.name, std::to_string(*bytes), type,
                                                             impl::join(mount_points), "sysfs"}));
@@ -371,6 +641,8 @@ inline void conclude(partitions::Report& rep, const yuzu::shared::ConstraintAccu
         std::sort(rep.data_rows.begin(), rep.data_rows.end());
         if (unresolved)
             acc.add_failure(impl::token("partitions", "unresolved_member"));
+        if (capped)
+            acc.add_failure(impl::token("partitions", "mount_points_capped"));
     }
     impl::conclude(rep, acc, "partitions", unavailable);
     return rep;
@@ -431,10 +703,10 @@ split_lvm_name(std::string_view dm_name) {
         constexpr std::size_t kLvmUuid = 32; // each half of an LVM- uuid
         const impl::Index ix{s.devs};
         struct Group {
-            std::string uuid;
+            std::set<std::string> names; // every parsed vg name the group's volumes carry
             std::set<std::string> members;
         };
-        std::map<std::string, Group> groups; // vg name -> group
+        std::map<std::string, Group> groups; // 32-character vg uuid -> group
         bool unresolved = false;
         bool unlisted_layer = false;
         for (const BlockDev& d : s.devs) {
@@ -449,12 +721,14 @@ split_lvm_name(std::string_view dm_name) {
                 const auto names = d.dm_name.read == Read::ok ? impl::split_lvm_name(name)
                                                               : std::nullopt;
                 const std::string vg = names ? names->first : "-";
-                const auto members = impl::resolved_slaves(d, ix, unresolved);
+                std::set<std::string> members;
+                unresolved = impl::lvm_members(d, ix, members) || unresolved;
                 rep.data_rows.push_back(impl::row(
                     "topology", {"lvm_lv", names ? names->second : std::string{name}, lv_uuid,
                                  impl::join(members), "vg=" + vg}));
-                Group& g = groups[vg];
-                g.uuid = std::string{vg_uuid};
+                Group& g = groups[std::string{vg_uuid}];
+                if (names)
+                    g.names.insert(names->first);
                 g.members.insert(members.begin(), members.end());
             } else if (d.dm_uuid.read == Read::ok && uuid.substr(0, kMpath.size()) == kMpath &&
                        uuid.size() > kMpath.size() && d.dm_name.read == Read::ok) {
@@ -469,8 +743,10 @@ split_lvm_name(std::string_view dm_name) {
                      "level=" + std::string{impl::trim(d.md_level.text)}}));
             }
         }
-        for (const auto& [vg, g] : groups)
-            rep.data_rows.push_back(impl::row("topology", {"lvm_vg", vg, g.uuid, impl::join(g.members), "-"}));
+        for (const auto& [vg_uuid, g] : groups)
+            rep.data_rows.push_back(impl::row(
+                "topology", {"lvm_vg", g.names.empty() ? "-" : *g.names.begin(), vg_uuid,
+                             impl::join(g.members), "-"}));
         std::sort(rep.data_rows.begin(), rep.data_rows.end());
         if (unresolved)
             acc.add_failure(impl::token("topology", "unresolved_member"));

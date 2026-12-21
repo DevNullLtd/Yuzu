@@ -1010,7 +1010,7 @@ inventory: `.clusterfuzzlite/README.md`). Not a required status check, and
 deliberately path-gated to the fuzzed compile closure — the parser families under
 `server/core/src/` and `agents/shared/` (the ordered walker is `agents/shared/fs_walk*.hpp`, the mount-table parser `agents/shared/network_fstype*.hpp` and its reader `agents/shared/mount_table_read*.hpp` with `agents/shared/posix_secure_read*.hpp`), the components
 ZIP reader and native-library adapter under `agents/plugins/components/src/`, and the `files` search sources under
-`agents/plugins/files/src/`, plus `tests/fuzz/` and `.clusterfuzzlite/` — so
+`agents/plugins/files/src/`, plus `tests/fuzz/`, `.clusterfuzzlite/` and `scripts/ci/cflite_fetch_corpora.py` — so
 "why did the fuzz check not run on my PR" is almost always "the PR touches
 nothing a harness compiles". The two workflows share one paths list;
 KEEP-IN-SYNC banners in both plus `.clusterfuzzlite/build.sh` bind them.
@@ -1049,6 +1049,32 @@ a `cflite-batch-broken` issue (the `nightly-broken` pattern, minus the
 merge discipline — it is a repair prompt, not a gate); while it is open,
 coverage staleness silently degrades PR-time pruning **within** the 30-day
 window the age gate above doesn't cover, so treat it as same-week work.
+
+After the batch job's fuzz run, a step checks by name that the run uploaded a
+corpus for every built target (`--verify-uploads`): a missing upload fails the
+job, and an upload under half the size of the copy before it is a warning.
+
+Both workflows fetch corpora themselves, by name, with
+`scripts/ci/cflite_fetch_corpora.py` (#10137), and give `run_fuzzers` a
+placeholder instead of a token. Upstream's own lookup pages through every
+artifact in the repo and, when the one it wants does not exist, can loop until
+the repo's shared `GITHUB_TOKEN` API quota is used up, which fails unrelated
+workflows. A target with no stored corpus is new: it is fuzzed from its seeds,
+with a notice, and its first batch run creates the corpus. If a corpus may exist
+but cannot be fetched, a PR run warns and fuzzes that target from seeds, while
+a batch, coverage or prune run **fails before fuzzing**. That is deliberate:
+continuing would upload a corpus grown from seeds as the newest one. To
+recover, read the annotations of the "Fetch stored corpora" step. If it names
+damaged artifacts, a re-run cannot help: someone with write access deletes each
+with `gh api -X DELETE repos/DevNullLtd/Yuzu/actions/artifacts/<id>`, then
+re-runs. If the time budget
+is spent on every run, the corpora have outgrown it: raise it in the script.
+For anything else (HTTP 403 is usually the API quota, which resets hourly), use
+"Re-run failed jobs" later, unless a newer run is already green, and
+investigate if it fails again. Only corpora from this repo's own `dev` runs are
+used. When the quota is what failed, the alert job's own API call can fail too,
+so the red run may be the only sign. `build_fuzzers` still pages for the
+coverage report, but only when a live one exists, so that walk ends.
 
 ### Capability matrix drift gate (`check-capability-matrix.sh`, #2204)
 
@@ -4723,7 +4749,8 @@ silently turning its required jobs into successful skips. The control interface 
 runner drift from authentication, API/transport, and malformed-response
 failures; missing evidence is a failure, never an inferred healthy state.
 The query requires the `RUNNER_INVENTORY_TOKEN` PAT secret (fine-grained,
-Administration:read on Tr3kkR/Yuzu). Expected failures publish a typed
+Administration:read on DevNullLtd/Yuzu; rotation: `docs/ci-troubleshooting.md`
+§9). Expected failures publish a typed
 `failure_kind` and `failure_report`; an unexpected crash before those outputs
 still takes the sentinel's fallback issue path.
 

@@ -7,10 +7,12 @@
 
 #include "fs_walk_fixture_tree.hpp"
 #include "imprint_baseline.hpp"
+#include "imprint_find.hpp"
 #include "test_helpers.hpp"
 
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <filesystem>
@@ -1086,6 +1088,33 @@ TEST_CASE("imprint baseline: a stop commits the position and the next slice resu
     CHECK(*r.db->entry_count() == 5); // no name stored twice
     CHECK(r.progress().phase == BaselinePhase::enumerated);
     CHECK(r.cursors_at_release.back() == cursor);
+}
+
+TEST_CASE("imprint baseline: a baseline stopped part way reads building, and no answer built from it is complete",
+          "[imprint][baseline][verdict]") {
+    Rig r;
+    for (int i = 0; i < 5; ++i)
+        r.add_file("/r/f" + std::to_string(i), 100 + static_cast<std::uint64_t>(i));
+    r.stop = [&r] { return r.stamp_calls >= 2; };
+    REQUIRE(r.slice() == SliceOutcome::more); // stopped between two files: the baseline has not reached its end
+    CHECK(r.text("SELECT state FROM volumes") == "building");
+    const auto verdict = verdict_of(*r.db->device_facts());
+    CHECK_FALSE(verdict.complete);
+    CHECK(verdict.count(Reason::reconciling) == 1);
+
+    // The answer a lookup builds from the same store says so, and a digest it does not hold is not read as absent.
+    FindRequest request;
+    request.digests.push_back(Sha256Digest{});
+    const auto answer = answer_find(request, r.db->answer_snapshot(request.digests, AnswerRead{.quota = 3}),
+                                    [](const std::string&) { return false; });
+    CHECK_FALSE(answer.complete);
+    REQUIRE(answer.rows.size() >= 2);
+    const auto& coverage = answer.rows[answer.rows.size() - 2];
+    CHECK(coverage.starts_with("coverage|partial|"));
+    CHECK(coverage.find("reconciling=1") != std::string::npos);
+    const auto state = answer_state(answer.rows);
+    CHECK(state.known);
+    CHECK_FALSE(state.absent_is_certain());
 }
 
 TEST_CASE("imprint baseline: a full store keeps the earlier position and is no stall",
@@ -2942,4 +2971,350 @@ TEST_CASE("imprint baseline: a digest pass is not begun again inside the hour un
     REQUIRE(r.step() == TickOutcome::more); // the walk starts again under the new list
     CHECK(r.step() == TickOutcome::idle);
     CHECK(r.hashed_paths.size() == 3);
+}
+
+// ---- why the baseline is not indexing: a diagnostic `imprint.status` reports, an input to no verdict ----
+
+TEST_CASE("imprint baseline: a step records that it is running, and the switch off", "[imprint][baseline][note]") {
+    Rig r;
+    CHECK(r.step_state.note == BaselineNote::starting); // before any step
+    r.add_file("/r/a", 1);
+    (void)r.step();
+    CHECK(r.step_state.note == BaselineNote::running);
+    SettingsChange off;
+    off.enabled = false;
+    REQUIRE(r.db->update_settings(off).has_value());
+    CHECK(r.step() == TickOutcome::idle);
+    CHECK(r.step_state.note == BaselineNote::off);
+    SettingsChange on;
+    on.enabled = true;
+    REQUIRE(r.db->update_settings(on).has_value());
+    (void)r.step();
+    CHECK(r.step_state.note == BaselineNote::running); // the next step clears it
+}
+
+TEST_CASE("imprint baseline: an unreadable plan and a partial plan are noted apart", "[imprint][baseline][note]") {
+    Rig r;
+    r.add_file("/r/a", 1);
+    r.plan.ok = false;
+    (void)r.step();
+    CHECK(r.step_state.note == BaselineNote::plan_unreadable);
+    r.plan.ok = true;
+    r.plan.partial = true;
+    (void)r.step();
+    CHECK(r.step_state.note == BaselineNote::plan_partial);
+    r.plan.partial = false;
+    (void)r.step();
+    CHECK(r.step_state.note == BaselineNote::running);
+}
+
+TEST_CASE("imprint baseline: a filesystem scope the shell cannot make is noted, and is not a store error",
+          "[imprint][baseline][note]") {
+    Rig r;
+    r.add_file("/r/a", 1, 5);
+    r.scope_refused = true;
+    (void)r.step();
+    CHECK(r.step_state.note == BaselineNote::fs_scope_unavailable);
+    CHECK(r.step_state.note != BaselineNote::store_error);
+    r.scope_refused = false;
+    r.enumerate_all();
+    r.scope_refused = true;
+    (void)r.step(); // the hash batch is refused its scope too
+    CHECK(r.step_state.note == BaselineNote::fs_scope_unavailable);
+    r.scope_refused = false;
+    (void)r.step();
+    CHECK(r.step_state.note == BaselineNote::running);
+}
+
+TEST_CASE("imprint baseline: a store that cannot be read is noted as a store error", "[imprint][baseline][note]") {
+    Rig r;
+    r.db->request_stop(); // every later store call is refused
+    CHECK(r.step() == TickOutcome::store_error);
+    CHECK(r.step_state.note == BaselineNote::store_error);
+    CHECK(std::string{to_string(BaselineNote::store_dir_unnamed)} == "store_dir_unnamed");
+}
+
+// ---- a lookup's files are hashed ahead of the pass ----
+
+/// Steps until the walk has stored every entry and no file is hashed yet.
+void walk_by_steps(Rig& r) {
+    r.listing_ids["/r"] = 77;
+    for (int i = 0; i < 50 && (i == 0 || r.progress().phase == BaselinePhase::enumerating); ++i)
+        (void)r.step();
+    REQUIRE(r.progress().phase == BaselinePhase::enumerated);
+    REQUIRE(r.hashed_paths.empty());
+}
+
+TEST_CASE("imprint baseline: a named size is hashed ahead of a smaller queued file and finishes its ticket",
+          "[imprint][baseline][lookup]") {
+    Rig r;
+    r.add_file("/r/small", 1, 5);
+    r.add_file("/r/big", 2, 300);
+    r.add_file("/r/also-big", 3, 300);
+    walk_by_steps(r);
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({300}, {});
+    CHECK(r.step() == TickOutcome::more);
+    // only the files of the size asked for were read, the pass's smaller file was not, and its position is unmoved
+    auto hashed = r.hashed_paths;
+    std::ranges::sort(hashed);
+    CHECK(hashed == std::vector<std::string>{"/r/also-big", "/r/big"});
+    CHECK(file_state(r, "small") == "pending//1");
+    CHECK(*r.db->digest_cursor() == DigestCursor{0, 0, 0, 0});
+    // the next step finds none left, ends the ticket, and goes on to the pass
+    (void)r.step();
+    const auto answer = queue.wait(ticket, std::chrono::steady_clock::now());
+    CHECK(answer.end == TicketEnd::finished);
+    CHECK(file_state(r, "small") == "hashed//0");
+}
+
+TEST_CASE("imprint baseline: a ticket naming a size with nothing pending finishes at once", "[imprint][baseline][lookup]") {
+    Rig r;
+    r.add_file("/r/a", 1, 5);
+    walk_by_steps(r);
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({9999}, {});
+    (void)r.step();
+    CHECK(queue.wait(ticket, std::chrono::steady_clock::now()).end == TicketEnd::finished);
+    CHECK(file_state(r, "a") == "hashed//0"); // the step went on to its own work
+}
+
+TEST_CASE("imprint baseline: a ticket is not served while the store takes no more", "[imprint][baseline][lookup]") {
+    Rig r;
+    r.add_file("/r/a", 1, 5);
+    walk_by_steps(r);
+    r.free_bytes = 0; // below the floor: paused_low_disk
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({5}, {});
+    CHECK(r.step() == TickOutcome::idle);
+    CHECK(r.hashed_paths.empty());
+    queue.release_through(ticket); // the tick that owns it ends it
+    CHECK(queue.wait(ticket, std::chrono::steady_clock::now()).end == TicketEnd::released);
+}
+
+TEST_CASE("imprint baseline: a lookup that cannot be hashed for lack of a scope ends the step and keeps its place",
+          "[imprint][baseline][lookup]") {
+    Rig r;
+    r.add_file("/r/a", 1, 5);
+    walk_by_steps(r);
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({5}, {});
+    r.scope_refused = true;
+    CHECK(r.step() == TickOutcome::idle);
+    CHECK(r.step_state.note == BaselineNote::fs_scope_unavailable);
+    CHECK(r.hashed_paths.empty());
+    r.scope_refused = false;
+    (void)r.step();
+    CHECK(r.hashed_paths == std::vector<std::string>{"/r/a"});
+    queue.close();
+    (void)queue.wait(ticket, std::chrono::steady_clock::now());
+}
+
+// ---- a lookup's rehash ----
+
+namespace {
+
+/// Walks one file and lets the pass hash it, so the store holds it as hashed under 0x11.
+Rig& one_hashed_file(Rig& r) {
+    r.add_file("/r/a", 1, 5);
+    walk_by_steps(r);
+    for (int i = 0; i < 5 && file_state(r, "a") != "hashed//0"; ++i)
+        (void)r.step();
+    REQUIRE(file_state(r, "a") == "hashed//0");
+    r.hashed_paths.clear();
+    return r;
+}
+
+int64_t row_of(Rig& r, const char* name) {
+    return std::stoll(r.text(("SELECT file_row FROM paths WHERE name = '" + std::string{name} + "'").c_str()));
+}
+
+RehashRow sought(int64_t file_row, std::uint8_t byte) {
+    RehashRow row{file_row, {}};
+    row.digest.fill(byte);
+    return row;
+}
+
+} // namespace
+
+TEST_CASE("imprint baseline: a rehash reads the file again and confirms the digest it was found under",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    one_hashed_file(r);
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({}, {sought(row_of(r, "a"), 0x11)});
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(r.hashed_paths == std::vector<std::string>{"/r/a"});
+    CHECK(file_state(r, "a") == "hashed//0");
+    (void)r.step(); // nothing is left to read: the ticket ends
+    const auto answer = queue.wait(ticket, std::chrono::steady_clock::now());
+    CHECK(answer.end == TicketEnd::finished);
+    REQUIRE(answer.results.size() == 1);
+    CHECK(answer.results[0].outcome.empty());
+}
+
+TEST_CASE("imprint baseline: a rehash of a file whose bytes changed stores the fresh digest and answers mismatch",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    one_hashed_file(r);
+    r.hasher = [&r](const std::string& path, std::chrono::milliseconds) {
+        HashAnswer a;
+        a.kind = HashKind::ok;
+        a.sha256.fill(0x22);
+        a.before = a.after = r.stamps.at(path);
+        return a;
+    };
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({}, {sought(row_of(r, "a"), 0x11)});
+    (void)r.step();
+    (void)r.step();
+    const auto answer = queue.wait(ticket, std::chrono::steady_clock::now());
+    REQUIRE(answer.results.size() == 1);
+    CHECK(answer.results[0].outcome == "mismatch");
+    CHECK(r.text("SELECT hex(sha256) FROM files") == std::string(64, '2'));
+}
+
+TEST_CASE("imprint baseline: a rehash of a row that holds another digest is answered without a read",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    one_hashed_file(r);
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({}, {sought(row_of(r, "a"), 0x33), sought(99999, 0x11)});
+    (void)r.step();
+    CHECK(r.hashed_paths.empty());
+    const auto answer = queue.wait(ticket, std::chrono::steady_clock::now());
+    REQUIRE(answer.results.size() == 2);
+    CHECK(answer.results[0].outcome == "mismatch");
+    CHECK(answer.results[1].outcome == "mismatch");
+    CHECK(r.text("SELECT hex(sha256) FROM files") == std::string(64, '1')); // the row was not re-armed
+}
+
+TEST_CASE("imprint baseline: a stop in the middle of a rehash hash ends the step, stores nothing and answers interrupted",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    one_hashed_file(r);
+    r.hasher = [&r](const std::string&, std::chrono::milliseconds) {
+        r.stop = [] { return true; }; // what a committed configure's flag does to a hash in flight
+        HashAnswer a;
+        a.kind = HashKind::interrupted;
+        return a;
+    };
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({}, {sought(row_of(r, "a"), 0x11)});
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(file_state(r, "a") == "pending//1"); // re-armed, nothing stored from the interrupted read
+    r.stop = [] { return false; };
+    queue.release_through(ticket);
+    const auto answer = queue.wait(ticket, std::chrono::steady_clock::now());
+    REQUIRE(answer.results.size() == 1);
+    CHECK(answer.results[0].outcome == "interrupted");
+}
+
+TEST_CASE("imprint baseline: a rehash that cannot make its filesystem scope answers scope_unavailable",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    one_hashed_file(r);
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({}, {sought(row_of(r, "a"), 0x11)});
+    // the volumes are synced before the store is asked to admit: the scope is lost between the two
+    r.boundary.free_disk = [&r] {
+        r.scope_refused = true;
+        return r.free_bytes;
+    };
+    CHECK(r.step() == TickOutcome::more);
+    const auto answer = queue.wait(ticket, std::chrono::steady_clock::now());
+    REQUIRE(answer.results.size() == 1);
+    CHECK(answer.results[0].outcome == "scope_unavailable");
+    CHECK(r.hashed_paths.empty());
+}
+
+TEST_CASE("imprint baseline: a settings change committed inside a rehash hash is refused by the fence, not by a stop",
+          "[imprint][baseline][lookup][rehash][fence]") {
+    Rig r;
+    one_hashed_file(r);
+    const auto plain = r.hasher;
+    r.hasher = [&r, plain](const std::string& path, std::chrono::milliseconds d) {
+        SettingsChange list;
+        list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
+        REQUIRE(r.db->update_settings(list).has_value());
+        return plain(path, d); // the read itself answers a whole, unchanged file
+    };
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({}, {sought(row_of(r, "a"), 0x11)});
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(file_state(r, "a") == "pending//1"); // the digest was not stored: the settings it was read under are gone
+    CHECK(queue.next().has_value());           // and the ticket holds no answer for the row
+    CHECK(queue.next()->results.empty());
+    r.hasher = plain;
+    for (int i = 0; i < 6 && queue.next().has_value() && queue.next()->results.empty(); ++i)
+        (void)r.step(); // the list change is applied first, then the row is read again
+    const auto answer = queue.wait(ticket, std::chrono::steady_clock::now());
+    REQUIRE(answer.results.size() == 1);
+    CHECK(answer.results[0].outcome.empty()); // read again under the settings in force, the digest held
+    CHECK(file_state(r, "a") == "hashed//0");
+}
+
+TEST_CASE("imprint baseline: a rehash of a row under a directory excluded after it was hashed reads no file",
+          "[imprint][baseline][lookup][rehash][policy]") {
+    Rig r{rig_root()};
+    r.listing_ids[r.root] = 77;
+    r.add_file(r.at("/keep/a"), 1);
+    r.add_file(r.at("/skip/b"), 2);
+    r.enumerate_all();
+    REQUIRE(r.batch() == BatchOutcome::pass_done);
+    REQUIRE(file_state(r, "b") == "hashed//0");
+    r.hashed_paths.clear();
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({}, {sought(row_of(r, "b"), 0x11)});
+    set_excluded(r, {r.at("/skip")});
+    for (int i = 0; i < 6 && queue.next().has_value() && queue.next()->results.empty(); ++i)
+        (void)r.step(); // the list change takes effect first, then the ticket is served
+    CHECK(r.hashed_paths.empty()); // the excluded file is never opened for the lookup
+    const auto answer = queue.wait(ticket, std::chrono::steady_clock::now());
+    REQUIRE(answer.results.size() == 1);
+    CHECK(answer.results[0].outcome == "mismatch"); // the row is gone with its directory: nothing confirms the digest
+    CHECK(names_in(r) == "a");
+}
+
+TEST_CASE("imprint baseline: a stop during a rehash ticket leaves the files it did not reach holding their digests",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    r.add_file("/r/a", 1, 5);
+    r.add_file("/r/b", 2, 6);
+    r.add_file("/r/c", 3, 7);
+    walk_by_steps(r);
+    for (int i = 0; i < 12 && r.text("SELECT count(*) FROM files WHERE hash_state = 'hashed'") != "3"; ++i)
+        (void)r.step();
+    REQUIRE(r.text("SELECT count(*) FROM files WHERE hash_state = 'hashed'") == "3");
+    r.hashed_paths.clear();
+    r.hasher = [&r](const std::string&, std::chrono::milliseconds) {
+        r.stop = [] { return true; }; // the plugin's shutdown, or a committed configure, in the first hash
+        HashAnswer a;
+        a.kind = HashKind::interrupted;
+        return a;
+    };
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({}, {sought(row_of(r, "a"), 0x11), sought(row_of(r, "b"), 0x11), sought(row_of(r, "c"), 0x11)});
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(r.hashed_paths == std::vector<std::string>{"/r/a"}); // the batch ended on the first file
+    CHECK(file_state(r, "a") == "pending//1");                 // the one in flight is left waiting
+    CHECK(file_state(r, "b") == "hashed//0");                  // the others keep the digest they were found under
+    CHECK(file_state(r, "c") == "hashed//0");
+    queue.close(); // the shutdown that ends the plugin's lookups
+    const auto answer = queue.wait(ticket, std::chrono::steady_clock::now());
+    CHECK(answer.end == TicketEnd::closed);
+    REQUIRE(answer.results.size() == 1);
+    CHECK(answer.results[0].outcome == "interrupted");
 }

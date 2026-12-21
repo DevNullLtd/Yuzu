@@ -32,7 +32,7 @@ A stored destination for the outbound REST engine: one public `https` host, how 
 
 ## Outbound request
 
-One queued call of the outbound REST engine: a request definition, a connection and variable values, held in Postgres with a state, an expiry and an optional caller key that deduplicates it (`docs/outbound-requests.md`). Nothing sends or submits one yet.
+One queued call of the outbound REST engine: a request definition, a connection and variable values, held in Postgres with a state, an expiry and an optional caller key that deduplicates it (`docs/outbound-requests.md`). A request is queued only when a local account holding `OutboundRequest:Execute` submits it, and the sender delivers it only through a connection that allows its definition.
 
 ## Scope
 

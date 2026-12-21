@@ -261,6 +261,22 @@ inline FilterVerdict owner_is(const std::string& user, const Subject& subject, N
                           : "processes:filter_unevaluated";
 }
 
+/// The answer of `list`, `list_hashed`, `list_tree` and `query` when the OS gave no listing to
+/// judge, and the provenance that says so. The cause is `os_error_<code>` when the call that starts
+/// the enumeration failed, else `empty`: an enumeration that held no process is no listing, since a
+/// real one holds the agent itself. `processes` counts the listed processes, before any filter.
+struct NotListed {
+    std::string row;
+    std::string provenance;
+};
+
+[[nodiscard]] inline std::optional<NotListed> not_listed(int os_error, std::size_t processes) {
+    if (os_error == 0 && processes != 0)
+        return std::nullopt;
+    const std::string cause = os_error != 0 ? "os_error_" + std::to_string(os_error) : "empty";
+    return NotListed{"error|not_listed|" + cause, "processes:not_listed:" + cause};
+}
+
 /// How `query` opens its answer and what it returns: true when a process matched, false when every
 /// process was judged and none did, and a failure when none matched and the name filter could not
 /// be checked against at least one.
