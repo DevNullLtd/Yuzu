@@ -61,8 +61,9 @@ ob::EvalContext ctx() {
 
 std::string lower(std::string s) {
     for (char& c : s) {
-        if (c >= 'A' && c <= 'Z')
+        if (c >= 'A' && c <= 'Z') {
             c = static_cast<char>(c - 'A' + 'a');
+        }
     }
     return s;
 }
@@ -75,8 +76,9 @@ ob::Pack load_pack(const Subject& s) {
     REQUIRE(bytes.has_value());
     auto parsed = ob::parse_pack(*bytes);
     std::string why;
-    if (!parsed.has_value())
+    if (!parsed.has_value()) {
         why = std::string{ob::pack_fault_name(parsed.error().code)} + " at " + parsed.error().where;
+    }
     INFO(s.label << " refused: " << why);
     REQUIRE(parsed.has_value());
     return std::move(*parsed);
@@ -85,8 +87,9 @@ ob::Pack load_pack(const Subject& s) {
 /// The definition `id` of `pack`. Fails the test when there is none.
 const ob::RequestDefinition& find_def(const ob::Pack& pack, std::string_view id) {
     for (const auto& d : pack.definitions()) {
-        if (d.id == id)
+        if (d.id == id) {
             return d;
+        }
     }
     INFO("no definition " << id);
     REQUIRE(false);
@@ -95,8 +98,9 @@ const ob::RequestDefinition& find_def(const ob::Pack& pack, std::string_view id)
 
 ob::VariableValues values_of(const DefinitionData& d) {
     ob::VariableValues out;
-    for (const auto& v : d.variables)
+    for (const auto& v : d.variables) {
         out[v.name] = v.value;
+    }
     return out;
 }
 
@@ -147,16 +151,19 @@ std::vector<std::string> header_values(const std::string& head, std::string_view
     while (end != std::string::npos) {
         const std::size_t start = end + 2;
         end = head.find("\r\n", start);
-        if (end == std::string::npos || end == start)
+        if (end == std::string::npos || end == start) {
             break;
+        }
         const std::string_view line{head.data() + start, end - start};
         const auto colon = line.find(':');
         if (colon == std::string_view::npos ||
-            lower(std::string{line.substr(0, colon)}) != lower(std::string{name}))
+            lower(std::string{line.substr(0, colon)}) != lower(std::string{name})) {
             continue;
+        }
         auto value = line.substr(colon + 1);
-        if (!value.empty() && value.front() == ' ')
+        if (!value.empty() && value.front() == ' ') {
             value.remove_prefix(1);
+        }
         out.emplace_back(value);
     }
     return out;
@@ -297,8 +304,9 @@ TEST_CASE("T-CON class D sends no key; class A sends the wire key", "[outbound_c
             REQUIRE(r.has_value());
             std::size_t key_headers = 0;
             for (const auto& [name, value] : r->headers) {
-                if (lower(name) == "idempotency-key")
+                if (lower(name) == "idempotency-key") {
                     ++key_headers;
+                }
             }
             if (s.wire_key_header.empty()) {
                 // Class D: the key given to the renderer is written nowhere.
@@ -306,8 +314,9 @@ TEST_CASE("T-CON class D sends no key; class A sends the wire key", "[outbound_c
                 CHECK(r->headers == d.headers);
                 CHECK(r->path_and_query.find(kProbeKeyText) == std::string::npos);
                 CHECK(r->body.find(kProbeKeyText) == std::string::npos);
-                for (const auto& h : r->headers)
+                for (const auto& h : r->headers) {
                     CHECK(h.second.find(kProbeKeyText) == std::string::npos);
+                }
             } else {
                 // Class A: the key is in its declared header exactly once, with the key's value.
                 std::size_t declared = 0;
@@ -335,8 +344,9 @@ TEST_CASE("T-CON outcome: each declared rule", "[outbound_contract]") {
         for (const auto& d : s.definitions) {
             const auto& def = find_def(pack, d.id);
             check_row(def, s, s.success);
-            for (const auto& row : s.declared)
+            for (const auto& row : s.declared) {
                 check_row(def, s, row);
+            }
         }
     }
 }
@@ -363,8 +373,9 @@ TEST_CASE("T-CON outcome: a success that cannot be read is assumed, not rejected
         const auto pack = load_pack(s);
         for (const auto& d : s.definitions) {
             const auto& def = find_def(pack, d.id);
-            for (const auto& row : s.unreadable)
+            for (const auto& row : s.unreadable) {
                 check_row(def, s, row);
+            }
         }
     }
 }
@@ -378,8 +389,9 @@ TEST_CASE("T-CON extraction: reference only from the declared place", "[outbound
             REQUIRE(def.extraction.size() == 1);
             CHECK(def.extraction[0].name == s.reference_name);
             CHECK(def.extraction[0].is_reference);
-            for (const auto& row : s.extraction)
+            for (const auto& row : s.extraction) {
                 check_row(def, s, row);
+            }
         }
     }
 }

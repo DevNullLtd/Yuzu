@@ -134,7 +134,9 @@ struct Subject {
 namespace detail {
 
 inline std::string repeat(char c, std::size_t n) {
-    return std::string(n, c);
+    // Parentheses on purpose: braces would pick the initializer_list<char> constructor.
+    std::string out(n, c);
+    return out;
 }
 
 inline ResponseRow row(int status, std::string body, ob::ContractOutcome outcome) {
@@ -181,24 +183,27 @@ inline ResponseRow undecidable(ResponseRow r) {
 /// reads Ambiguous, by no rule.
 inline std::vector<ResponseRow> maybe_effect_rows() {
     std::vector<ResponseRow> out;
-    for (const int status : {408, 409, 500, 502, 503, 504})
+    for (const int status : {408, 409, 500, 502, 503, 504}) {
         out.push_back(row(status, R"json({"error":{"message":"not settled"}})json",
                           ob::ContractOutcome::Ambiguous));
+    }
     return out;
 }
 
 inline std::optional<std::string> read_file(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
-    if (!in.is_open())
+    if (!in.is_open()) {
         return std::nullopt;
+    }
     return std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
 }
 
 /// The bytes of the shipped pack file `name`, as the server embeds them.
 inline std::optional<std::string> bundled_pack(std::string_view name) {
     for (const auto& [file, bytes] : yuzu::server::kBundledOutboundPacks) {
-        if (file == name)
+        if (file == name) {
             return bytes;
+        }
     }
     return std::nullopt;
 }
@@ -434,9 +439,9 @@ inline Subject fixture_subject() {
 
 /// Both subjects, built once.
 inline const std::vector<Subject>& subjects() {
-    static const std::vector<Subject> all = {detail::servicenow_subject(),
-                                             detail::fixture_subject()};
-    return all;
+    static const std::vector<Subject> kAll = {detail::servicenow_subject(),
+                                              detail::fixture_subject()};
+    return kAll;
 }
 
 } // namespace yuzu::test::outbound_contract

@@ -144,7 +144,9 @@ def compile_unit(args, work, unit, out, extra):
 def link_and_run(args, name, objects, out):
     vcpkg = Path(args.vcpkg)
     cmd = [args.cxx, "-pthread", *map(str, objects), str(vcpkg / "lib/manual-link/libCatch2Main.a"),
-           str(vcpkg / "lib/libCatch2.a"), "-o", str(out)]
+           str(vcpkg / "lib/libCatch2.a"),
+           # outbound_pack.cpp hashes with OpenSSL EVP; libcrypto goes last so it resolves them
+           str(vcpkg / "lib/libcrypto.a"), "-ldl", "-o", str(out)]
     done = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
     if done.returncode != 0:
         raise RuntimeError(f"{name}: link failed:\n{done.stderr[:3000]}")
