@@ -2418,200 +2418,163 @@ void AuthRoutes::emit_event(const std::string& event_type, const httplib::Reques
     analytics_store_->emit(std::move(ae));
 }
 
-// Pick the striped login mutex for a username (account-lockout race close).
-// Same-stripe collisions across distinct usernames serialize harmlessly, but an attacker who can
-// COMPUTE a collision could keep a victim's stripe hot through another name, so the index is
-// salted with a per-process random value (stripe_salt_) that never leaves the process (salted, not
-// keyed: std::hash is not a keyed hash, so this raises the bar rather than promising secrecy).
-std::size_t AuthRoutes::login_stripe_index(const std::string& username) const {
-    return std::hash<std::string>{}(stripe_salt_ + username) % login_locks_.size();
-}
-std::timed_mutex& AuthRoutes::login_lock_for(const std::string& username) {
-    return login_locks_[login_stripe_index(username)];
-}
-
 // ---------------------------------------------------------------------------
-// Lockout-accounted password check (#5342)
+// Lockout-accounted password check (#5342, #8215)
 // ---------------------------------------------------------------------------
-// Extracted from POST /login's lockout-critical section, behaviour-preserving
-// (the one addition is the #5342 over-max short-circuit), so the self-service
-// password change's current-password proof runs through the same striped lock,
-// pre-check, accounting and evidence — there is no second copy of this section
-// anywhere. See the header for the contract.
+// Extracted from POST /login's lockout-critical section so the self-service password change's
+// current-password proof runs through the same reservation, accounting and evidence - there is no
+// second copy of this section anywhere. See the header for the contract.
 PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& username,
                                                              const std::string& password,
                                                              const httplib::Request& req,
                                                              const PasswordCheckOptions& opts) {
     const bool lockout_active = cfg_.auth_lockout_threshold > 0 && !opts.lockout_exempt;
 
-    // 1. The caller's pre-verify gate (the sso-only local-login gate) runs FIRST, before any
-    // stripe or slot: a refused attempt never hashes, so it must never consume (or be refused
-    // for lack of) shared capacity. Under sso-only every name except the armed break-glass
-    // account is rejected here with the one generic 401. The gate's only database read (the
-    // break-glass arm state) is cached and single-flight (see the gate), so this position
-    // cannot park workers.
+    // 1. The caller's pre-verify gate (the sso-only local-login gate) runs FIRST, before any slot:
+    // a refused attempt never hashes, so it must never consume (or be refused for lack of) shared
+    // capacity. Under sso-only every name except the armed break-glass account is rejected here
+    // with the one generic 401. The gate's only database read (the break-glass arm state) is
+    // cached and single-flight (see the gate), so this position cannot park workers.
     if (opts.pre_verify_gate && !opts.pre_verify_gate())
         return {PasswordCheckOutcome::kGateRejected, std::nullopt, {}};
 
-    // 2. The armed break-glass account (lockout-exempt on /login) keeps no lockout counter, so it
-    // takes no stripe; its CONCURRENT guesses are bounded by its budget lane: a NON-blocking
-    // slot, ONE per TCP peer address, in a lane of min(4, cap/4) slots (1 on pools of 10-15).
-    // The slot is taken for EVERY attempt, including an over-length password whose hash is
-    // skipped (that request still does database and audit work). A refusal is answered with
-    // the generic 401 by the /login handler (never a distinguishable 429), so the busy lane
-    // does not tell a caller which name is the break-glass user.
+    // 2. PBKDF2 slot (WP03 perf-F1): bound the concurrent hashing process-wide, by class and per
+    // source. NON-blocking, so a full lane answers 429 at once and never pins a worker. The armed
+    // break-glass account (lockout-exempt on /login) keeps no lockout counter and takes its own
+    // capped lane: ONE per TCP peer address, in a lane of min(4, cap/4) slots (1 on pools of
+    // 10-15); a refusal is answered with the generic 401 by the /login handler (never a
+    // distinguishable 429), so the busy lane does not tell a caller which name is the break-glass
+    // user. Every other attempt takes its ordinary lane slot BEFORE the reservation below, so a
+    // full budget answers 429 the same for a locked and an unlocked account (no lock-state
+    // oracle) and the slot is held across the reservation's one statement and the hash, the work
+    // it bounds. Full => no hash, no strike. The slot is taken even when the password is
+    // over-length (its hash is skipped): the request still does a database statement, so it
+    // counts against the lane (a flood of unique unknown names with over-length passwords must
+    // not escape the cap).
     const bool break_glass_attempt = opts.lockout_exempt && opts.metric_route == "login";
+    const bool login_route = opts.metric_route == "login";
     std::optional<Pbkdf2Budget::Slot> pbkdf2_slot;
     if (break_glass_attempt) {
         pbkdf2_slot.emplace(acquire_pbkdf2(Pbkdf2Class::kBreakGlass, req, opts.metric_route));
-        if (!pbkdf2_slot->ok())
-            return {PasswordCheckOutcome::kBusy, std::nullopt, {}};
-    }
-
-    // Serialize concurrent attempts for THIS username across the whole
-    // lockout-critical section below (pre-check → verify_password →
-    // record/clear), so a synchronized burst cannot all pass the stale
-    // pre-check and verify more than `threshold` passwords before the lock
-    // arms (adversarial C1). Held only when lockout accounting applies to THIS attempt
-    // (threshold above 0 and the name is not lockout-exempt), and released when this function
-    // returns. The hash cannot move out of the stripe without a DB-atomic reservation of the
-    // attempt (the HA-correct follow-up noted at the stripe's declaration): the pre-check and the
-    // failure record must see each other. A lockout-exempt name (the break-glass account under
-    // sso-only) keeps NO lockout counter, so the stripe protects nothing for it and it never
-    // takes it: a flood of its name, or of a name that collides onto its stripe, cannot deny it.
-    // For an ordinary KNOWN name, hammering it with wrong passwords arms the lockout after
-    // `threshold` hashes, after which each request holds the stripe only for the cheap
-    // pre-check, so a targeted denial is bounded by the existing time-boxed lockout, not new.
-    // The wait is BOUNDED (kLoginStripeWait) and the number of WAITERS is capped
-    // (stripe_waiter_cap_, a fraction of the worker pool): a waiter pins an httplib worker, and
-    // a flood of logins for ONE unknown name (which never locks) would otherwise queue and
-    // starve the pool, invisibly to the slot budget. The lock is tried FIRST, so only a request
-    // that would actually WAIT counts against the cap and an unrelated name is never refused
-    // because of someone else's flood. A refusal (cap or timeout) is the existing 429 (kBusy),
-    // uniform for any name. A flood from many addresses can still occupy that many workers for
-    // up to kLoginStripeWait each; the database-atomic reservation (#8215) removes the stripe.
-    std::unique_lock<std::timed_mutex> login_lk;
-    if (lockout_active) {
-        login_lk = std::unique_lock<std::timed_mutex>(login_lock_for(username), std::defer_lock);
-        if (!login_lk.try_lock()) {
-            // Per-stripe first (a flood on one stripe cannot use up the global ceiling), then the
-            // global ceiling (the pinned-worker bound across all stripes).
-            StripeWaiterGuard stripe_waiter(stripe_waiters_per_[login_stripe_index(username)]);
-            const bool login_route = opts.metric_route == "login";
-            const char* cls = !login_route ? "authenticated" : "unauthenticated";
-            if (stripe_waiter.prior() >= kStripeWaitersPerStripe) {
-                count_budget_refusal(opts.metric_route, cls, "stripe_cap");
-                return {PasswordCheckOutcome::kBusy, std::nullopt, {}};
-            }
-            BoundedWaiterGuard waiter(stripe_waiters_,
-                                      stripe_waiter_cap_.load(std::memory_order_relaxed));
-            if (!waiter.admitted()) {
-                count_budget_refusal(opts.metric_route, cls, "stripe_cap");
-                return {PasswordCheckOutcome::kBusy, std::nullopt, {}};
-            }
-            if (!login_lk.try_lock_for(kLoginStripeWait)) {
-                count_budget_refusal(opts.metric_route, cls, "stripe_busy");
-                return {PasswordCheckOutcome::kBusy, std::nullopt, {}};
-            }
-        }
-    }
-
-    // WP03 perf-F1: verify_password spends a PBKDF2 even for an unknown username (F38), so bound
-    // the concurrent hashing process-wide, by class and per source. Taken AFTER the stripe (so a
-    // slot is never held while only waiting on another request for the same name) but BEFORE the
-    // lockout pre-check, so a full budget answers 429 the same for a locked and an unlocked
-    // account (no lock-state oracle). The slot IS then held across the pre-check's one DB read
-    // and the hash, which is the work it bounds. Full => no hash, no strike. The break-glass
-    // account (lockout_exempt under sso-only) has its own capped lane that may use the reserved
-    // slots, so an unauthenticated flood on the ordinary lane cannot lock the escape hatch out.
-    // The slot is taken even when the password is over-length (its hash is skipped): the request
-    // still takes a stripe, a database read and, for a known name, a failure write, so it counts
-    // against the lane (a flood of unique unknown names with over-length passwords must not
-    // escape the cap).
-    if (!break_glass_attempt) {
-        const bool login_route = opts.metric_route == "login";
+    } else {
         pbkdf2_slot.emplace(acquire_pbkdf2(!login_route         ? Pbkdf2Class::kAuthenticated
                                                                  : Pbkdf2Class::kUnauthenticated,
                                            req, opts.metric_route,
                                            login_route ? std::string{} : "u:" + username));
-        if (!pbkdf2_slot->ok())
-            return {PasswordCheckOutcome::kBusy, std::nullopt, {}};
     }
+    if (!pbkdf2_slot->ok())
+        return {PasswordCheckOutcome::kBusy, std::nullopt, {}};
 
-    // ── Account-lockout pre-check (SOC 2 CC6.3) ──────────────────────
-    // Brute-force / credential-stuffing guard. When the account is currently
-    // locked the caller rejects with the SAME generic response as a bad
-    // password (no Retry-After, no "locked" wording) so the response is not a
-    // username-enumeration / lock-state oracle, and verify_password is skipped
-    // entirely — the ~100 ms PBKDF2 is never burned on a locked account (a
-    // free anti-DoS win). The lock is observable only server-side via the
-    // audit row + metric below. Fail-open on a read error: lockout protects
-    // against *wrong* passwords, so a transient auth.db read failure must not
-    // wedge logins — verify_password is still the real credential gate.
-    // prior_failed_count is captured so the success path knows whether to emit
-    // a "cleared" audit.
-    int prior_failed_count = 0;
-    // Set when the lockout pre-check read itself fails (fail-open path): we
-    // then cannot know the user's prior failure count, so on a subsequent
-    // successful login we clear defensively rather than leave a stale counter
-    // that could lock a legitimate user on their very next slip (Hermes
-    // cyber-review F4).
-    bool lockout_read_failed = false;
-    if (lockout_active) {
-        if (auto* db = auth_mgr_.auth_db_ptr()) {
-            if (auto st = db->lockout_status(username)) {
-                prior_failed_count = st->failed_count;
-                if (st->locked) {
-                    // Metric + a rate-limited log line ONLY — deliberately no
-                    // audit row AND no analytics event per blocked attempt.
-                    // Under a sustained brute-force against a locked account,
-                    // an `emit_event` per attempt would amplify the
-                    // analytics/SSE pipeline exactly the way a per-attempt
-                    // audit row would amplify the audit log (governance
-                    // UP-15). The aggregate signal is the counter; the
-                    // once-per-lock `auth.lockout.applied` audit row is the
-                    // durable evidence; the source IP for forensics is in the
-                    // spdlog line below (bounded by the 10/s/IP login
-                    // rate-limiter).
-                    if (auto* m = auth_mgr_.metrics_registry()) {
-                        m->counter("yuzu_auth_lockout_blocked_total").increment();
-                    }
-                    spdlog::warn("Login blocked: account '{}' is locked (source {})",
-                                 ::yuzu::log_key_token(username), req.remote_addr);
-                    return {PasswordCheckOutcome::kLocked, std::nullopt, {}};
-                }
-            } else {
-                // Fail-open: lockout protects against *wrong* passwords, so a
-                // transient auth.db read error must not wedge logins —
-                // verify_password remains the real credential gate. Make the
-                // degradation observable (was silent) and remember it so the
-                // success path below clears the counter defensively.
-                lockout_read_failed = true;
-                spdlog::warn("lockout_status read failed for '{}' (error={}) — pre-check "
-                             "fail-open; brute-force throttle degraded for this attempt",
-                             ::yuzu::log_key_token(username), static_cast<int>(st.error()));
-            }
+    // 3. RESERVE the attempt in the database BEFORE verifying (#8215; the MFA failure budget's
+    // design). One row-locked statement checks the lock, counts this attempt and arms the lock at
+    // the threshold, on the database clock, so it is correct across replicas: at most
+    // `threshold` attempts per account ever reach the hash before the lock arms, however many
+    // requests race. `reserved == false` (the account is locked) answers the same generic
+    // rejection as a bad password with NO hash and NO strike, so a locked account is not a
+    // lock-state oracle and burns no PBKDF2. An unknown or inactive name returns zero rows
+    // (reserved, count 0): it goes on to the dummy-hash verify, so it costs the same as a known
+    // one and creates no row. FAIL CLOSED: any error means the attempt could not be counted, so
+    // nothing is verified and the caller answers a retryable 503 (an uncounted attempt would be a
+    // free guess while the store is degraded). The row-lock wait is bounded (AuthDB maps a
+    // lock_timeout to StoreBusy); there is no per-process lock and no wait path here.
+    // Skipped for a lockout-exempt attempt (the break-glass account) and when lockout is off.
+    int reserved_count = 0;  // the count THIS reservation returned (0: nothing reserved)
+    bool armed_the_lock = false;
+    // With no auth store wired at all there is no lockout state to consult (the unwired shape of
+    // a test or a store-less boot; the MFA step fail-closes on its own): nothing is reserved.
+    if (lockout_active && auth_mgr_.auth_db_ptr()) {
+        auto* db = auth_mgr_.auth_db_ptr();
+        std::expected<AuthDB::PasswordReservation, AuthDBError> rsv =
+            db->reserve_password_attempt(username, cfg_.auth_lockout_threshold,
+                                         cfg_.auth_lockout_window_secs);
+        // A name the store cannot hold (malformed) has no row and can never be locked: it takes
+        // the same path as an unknown name (nothing reserved, dummy-hash verify), never a 503.
+        if (!rsv && rsv.error() == AuthDBError::InvalidUsername) {
+            spdlog::warn("reserve_password_attempt: '{}' is not a name the store can hold - no row, "
+                         "nothing reserved (source {})",
+                         ::yuzu::log_key_token(username), req.remote_addr);
+            rsv = AuthDB::PasswordReservation{};
         }
+        if (!rsv) {
+            spdlog::warn("reserve_password_attempt failed for '{}': error={} - refusing "
+                         "fail-closed (503), nothing verified (source {})",
+                         ::yuzu::log_key_token(username), static_cast<int>(rsv.error()),
+                         req.remote_addr);
+            if (auto* m = auth_mgr_.metrics_registry()) {
+                // Both counters, as every other store-unavailable 503 on this path: the coarse
+                // route-level total AND the reason split (#2396 adv-review CDX-P1-01).
+                m->counter("yuzu_auth_secret_unavailable_total", {{"route", opts.metric_route}})
+                    .increment();
+                m->counter("yuzu_auth_read_degrade_total",
+                           {{"route", opts.metric_route},
+                            {"reason", degrade_reason(rsv.error())}})
+                    .increment();
+            }
+            return {PasswordCheckOutcome::kStoreUnavailable, std::nullopt, {}};
+        }
+        if (!rsv->reserved) {
+            // Metric + a rate-limited log line ONLY - deliberately no audit row AND no analytics
+            // event per blocked attempt (a per-attempt row would amplify the audit and
+            // analytics/SSE pipelines under a sustained brute force, governance UP-15). The
+            // aggregate signal is the counter; the once-per-lock `auth.lockout.applied` audit
+            // row is the durable evidence; the source IP is in the log line below (bounded by
+            // the per-address login rate limiter).
+            if (auto* m = auth_mgr_.metrics_registry())
+                m->counter("yuzu_auth_lockout_blocked_total").increment();
+            spdlog::warn("Login blocked: account '{}' is locked (source {})",
+                         ::yuzu::log_key_token(username), req.remote_addr);
+            return {PasswordCheckOutcome::kLocked, std::nullopt, {}};
+        }
+        reserved_count = rsv->failed_count;
+        armed_the_lock = rsv->just_locked;
     }
 
+    // Give this attempt's reservation back (success, or a fault that proved nothing). A failed
+    // refund leaves the attempt counted (errs toward counting): see the docs' honest limits.
+    const auto refund = [&](int count) -> bool {
+        if (reserved_count <= 0)
+            return true;
+        auto* db = auth_mgr_.auth_db_ptr();
+        if (!db)
+            return false;
+        if (auto r = db->refund_password_attempt(username, count, cfg_.auth_lockout_threshold);
+            !r) {
+            spdlog::warn("refund_password_attempt failed for '{}': error={} - the attempt stays "
+                         "counted toward lockout",
+                         ::yuzu::log_key_token(username), static_cast<int>(r.error()));
+            if (auto* m = auth_mgr_.metrics_registry())
+                m->counter("yuzu_auth_read_degrade_total",
+                           {{"route", opts.metric_route}, {"reason", degrade_reason(r.error())}})
+                    .increment();
+            return false;
+        }
+        return true;
+    };
 
     // #5342: an over-max password can never match a stored hash (no setting
-    // site accepts one), so it is answered exactly like a wrong password — same
-    // evidence, same lockout accounting — without running PBKDF2 over it.
+    // site accepts one), so it is answered exactly like a wrong password - same
+    // evidence, same lockout accounting - without running PBKDF2 over it.
     std::expected<auth::VerifiedCredential, auth::VerifyFailure> verified =
         std::unexpected(auth::VerifyFailure::kBadCredential);
     if (!auth::password_exceeds_max(password))
         verified = auth_mgr_.verify_password(username, password);
     if (!verified && auth::is_transient(verified.error())) {
-        // #5342 Gate 7 (sec-3): the password was never VERIFIED — an AuthDB
-        // read failed, or the stored credential changed under the row lock (a
-        // concurrent password change). Not a guess: no on_bad_credential (no
-        // "login failed" evidence row), no record_failed_login strike. The
-        // caller answers a retryable 503. A store read failure moves the same
-        // two degrade series the record-failure 503 below does, so an alert on
-        // the coarse series sees every store-driven 503 on this path; a
-        // credential change is counted by AuthManager's own
-        // yuzu_auth_credential_changed_during_verify_total.
+        // #5342 Gate 7 (sec-3): the password was never VERIFIED against the CURRENT credential
+        // - an AuthDB read failed, or the stored credential changed under the row lock (a
+        // concurrent password change). Not a guess: no on_bad_credential (no "login failed"
+        // evidence row). The caller answers a retryable 503. A store read failure moves the
+        // same two degrade series the reserve 503 above does, so an alert on the coarse series
+        // sees every store-driven 503 on this path; a credential change is counted by
+        // AuthManager's own yuzu_auth_credential_changed_during_verify_total.
+        //
+        // The reservation: both transient kinds give back exactly ONE (this attempt's own);
+        // the older failures stay counted. A transient can arise AFTER the hash comparison
+        // (`AuthManager::verify_password` rechecks the row after a match), but only for a
+        // password that MATCHED the credential stored at compare time, which is the attempt
+        // class a success refunds anyway; no wrong guess reaches the recheck. The 503 itself
+        // is the same for every transient, so it adds no oracle a brownout did not already
+        // give.
+        (void)refund(1);
         if (verified.error() == auth::VerifyFailure::kStoreUnavailable) {
             if (auto* m = auth_mgr_.metrics_registry()) {
                 m->counter("yuzu_auth_secret_unavailable_total", {{"route", opts.metric_route}})
@@ -2624,8 +2587,8 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
                     .increment();
             }
         }
-        spdlog::warn("password verification for '{}' could not complete ({}) - transient, not "
-                     "counted toward lockout (source {})",
+        spdlog::warn("password verification for '{}' could not complete ({}) - transient, "
+                     "attempt refunded (source {})",
                      ::yuzu::log_key_token(username),
                      verified.error() == auth::VerifyFailure::kStoreUnavailable
                          ? "auth store unavailable"
@@ -2636,95 +2599,55 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
     if (!verified) {
         if (opts.on_bad_credential)
             opts.on_bad_credential();
-        // Record the failed attempt for lockout accounting. Only the
-        // threshold-crossing failure emits an audit row — subsequent blocked
+        // The failure is ALREADY counted (the reservation above): nothing more to write. Only
+        // the attempt that ARMED the lock emits the lock evidence, and only now that its
+        // verify failed - never at reserve time, so a correct password on the threshold-th
+        // attempt (refunded below) does not write a false CC6.3 lock row. Subsequent blocked
         // attempts are counted via the metric above, NOT audited.
-        // record_failed_login is a no-op for unknown / malformed usernames, so
-        // it never creates a row for a non-existent account (anti-enumeration
-        // + no storage growth). Skipped for a lockout-exempt attempt (the
-        // caller's own failure evidence is kept — evidence kept, lock dropped).
-        if (lockout_active) {
-            if (auto* db = auth_mgr_.auth_db_ptr()) {
-                auto rec = db->record_failed_login(username, cfg_.auth_lockout_threshold,
-                                                   cfg_.auth_lockout_window_secs);
-                if (rec && rec->just_locked) {
-                    // result uses the canonical ok|denied|error envelope
-                    // vocabulary (the lock was applied successfully); the
-                    // warning *severity* is carried by the emit_event + metric,
-                    // not the audit result token. The applied row is the
-                    // primary CC6.3 lock evidence, so a lost write is surfaced
-                    // (governance UP-14 / compliance SHOULD-1).
-                    if (!audit_log_for_principal(
-                            req, "auth.lockout.applied", "ok", username, "", "User", username,
-                            "threshold=" + std::to_string(cfg_.auth_lockout_threshold) +
-                                " window_secs=" + std::to_string(cfg_.auth_lockout_window_secs))) {
-                        spdlog::error("audit emission FAILED for auth.lockout.applied user='{}' "
-                                      "— CC6.3 lock-event evidence lost",
-                                      ::yuzu::log_key_token(username));
-                    }
-                    emit_event("auth.lockout.applied", req,
-                               {{"source_ip", req.remote_addr}, {"username", username}}, {},
-                               Severity::kWarn);
-                    if (auto* m = auth_mgr_.metrics_registry()) {
-                        m->counter("yuzu_auth_lockout_applied_total").increment();
-                    }
-                    spdlog::warn("Account '{}' locked after {} failed login attempts",
-                                 ::yuzu::log_key_token(username), cfg_.auth_lockout_threshold);
-                } else if (!rec) {
-                    spdlog::warn("record_failed_login failed for '{}': error={}",
-                                 ::yuzu::log_key_token(username), static_cast<int>(rec.error()));
-                    if (is_store_unavailable(rec.error())) {
-                        // ★ Hermes p2 MEDIUM: the counter could not be
-                        // persisted — the caller must refuse fail-closed (503),
-                        // never the ordinary rejection (an UNcounted attempt).
-                        if (auto* m = auth_mgr_.metrics_registry()) {
-                            // Both counters, matching the mfa_status / mfa_init
-                            // sites: the coarse route-level total (every
-                            // store-unavailable 503) AND the reason split.
-                            // #2396 adv-review CDX-P1-01 — the coarse series must
-                            // move at every such 503 so an alert on it does not
-                            // undercount an outage.
-                            m->counter("yuzu_auth_secret_unavailable_total",
-                                       {{"route", opts.metric_route}})
-                                .increment();
-                            m->counter("yuzu_auth_read_degrade_total",
-                                       {{"route", opts.metric_route},
-                                        {"reason", degrade_reason(rec.error())}})
-                                .increment();
-                        }
-                        return {PasswordCheckOutcome::kStoreUnavailable, std::nullopt, {}};
-                    }
-                }
+        if (armed_the_lock) {
+            // result uses the canonical ok|denied|error envelope vocabulary (the lock was
+            // applied successfully); the warning *severity* is carried by the emit_event +
+            // metric, not the audit result token. The applied row is the primary CC6.3 lock
+            // evidence, so a lost write is surfaced (governance UP-14 / compliance SHOULD-1).
+            if (!audit_log_for_principal(
+                    req, "auth.lockout.applied", "ok", username, "", "User", username,
+                    "threshold=" + std::to_string(cfg_.auth_lockout_threshold) +
+                        " window_secs=" + std::to_string(cfg_.auth_lockout_window_secs))) {
+                spdlog::error("audit emission FAILED for auth.lockout.applied user='{}' "
+                              "- CC6.3 lock-event evidence lost",
+                              ::yuzu::log_key_token(username));
             }
+            emit_event("auth.lockout.applied", req,
+                       {{"source_ip", req.remote_addr}, {"username", username}}, {},
+                       Severity::kWarn);
+            if (auto* m = auth_mgr_.metrics_registry())
+                m->counter("yuzu_auth_lockout_applied_total").increment();
+            spdlog::warn("Account '{}' locked after {} failed login attempts",
+                         ::yuzu::log_key_token(username), cfg_.auth_lockout_threshold);
         }
         return {PasswordCheckOutcome::kBadCredential, std::nullopt, {}};
     }
 
-    // Password verified — reset the lockout counter (the brute-force window is
-    // per-consecutive-failure, so any success clears it). Done before the
-    // caller's MFA branching, so it covers every success exit. Clear when there
-    // was a known non-zero counter, OR when the pre-check read failed and the
-    // count is unknown (F4 — never leave a stale counter behind a success). Only
-    // routine successes with a known zero counter skip the write, so they don't
-    // spam the audit log.
-    if (cfg_.auth_lockout_threshold > 0 && (prior_failed_count > 0 || lockout_read_failed)) {
-        if (auto* db = auth_mgr_.auth_db_ptr()) {
-            if (auto cl = db->clear_failed_logins(username); !cl) {
-                spdlog::warn("clear_failed_logins failed for '{}': error={}", ::yuzu::log_key_token(username),
-                             static_cast<int>(cl.error()));
-            } else {
-                if (!audit_log_for_principal(req, "auth.lockout.cleared", "ok", username,
-                                             auth::role_to_string(verified->role), "User",
-                                             username, opts.cleared_detail)) {
-                    spdlog::warn("audit emission failed for auth.lockout.cleared user='{}'",
-                                 ::yuzu::log_key_token(username));
-                }
-                emit_event("auth.lockout.cleared", req,
-                           {{"source_ip", req.remote_addr}, {"username", username}});
+    // Password verified - give back the reservation: subtract the count it returned (this
+    // attempt and the failures before it, which a success clears), never reset, so failures
+    // reserved by concurrent attempts AFTER this one stay counted; the lock lifts only if the
+    // result is under the threshold. Done before the caller's MFA branching, so it covers every
+    // success exit. `auth.lockout.cleared` is evidenced only when there WAS a failure to clear
+    // (the returned count includes this attempt, so more than 1); routine successes at a zero
+    // counter write nothing, so they do not spam the audit log. A failed refund does not fail
+    // the login (the password is right); the attempt stays counted.
+    if (lockout_active && reserved_count > 0) {
+        if (refund(reserved_count) && reserved_count > 1) {
+            if (!audit_log_for_principal(req, "auth.lockout.cleared", "ok", username,
+                                         auth::role_to_string(verified->role), "User", username,
+                                         opts.cleared_detail)) {
+                spdlog::warn("audit emission failed for auth.lockout.cleared user='{}'",
+                             ::yuzu::log_key_token(username));
             }
+            emit_event("auth.lockout.cleared", req,
+                       {{"source_ip", req.remote_addr}, {"username", username}});
         }
     }
-    // Lockout-critical section complete; the stripe releases on return.
     return {PasswordCheckOutcome::kVerified, verified->role, std::move(verified->hash_hex)};
 }
 
@@ -3208,9 +3131,8 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
                                                 !cfg_.break_glass_user.empty() &&
                                                 username == cfg_.break_glass_user;
 
-        // #5342: the lockout-critical section (striped per-username lock →
-        // lockout pre-check → [sso-only gate] → verify_password →
-        // record/clear) lives in verify_password_with_lockout, shared with the
+        // #5342: the lockout-critical section ([sso-only gate] → PBKDF2 slot →
+        // reserve → verify_password → refund) lives in verify_password_with_lockout, shared with the
         // self-service password change so the two can never drift. This route
         // keeps every response shape: the gate and failure-evidence callbacks
         // below run INSIDE the helper at exactly the points they always ran.

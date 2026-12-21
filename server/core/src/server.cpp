@@ -1179,7 +1179,7 @@ public:
                           "reserved in the auth store (nothing was verified)",
                           "counter");
         metrics_.describe("yuzu_auth_pbkdf2_budget_rejected_total",
-                          "Password-hash requests refused 429 by the concurrency budget, stripe or "
+                          "Password-hash requests refused 429 by the concurrency budget or "
                           "break-glass lane (labels: route, class, reason)",
                           "counter");
         // Pre-seed so the first lock / refusal reads as an increase from 0, not a new series.
@@ -1190,19 +1190,11 @@ public:
         for (const char* route : {"login", "password_change", "mfa_recovery"})
             for (const char* cls : {"unauthenticated", "authenticated", "break_glass"})
                 for (const char* reason : {"per_source", "per_principal", "class_full",
-                                           "global_full", "stripe_busy", "stripe_cap"})
+                                           "global_full"})
                     metrics_.counter("yuzu_auth_pbkdf2_budget_rejected_total",
                                      {{"route", route}, {"class", cls}, {"reason", reason}});
         metrics_.describe("yuzu_auth_pbkdf2_budget_in_flight_peak",
                           "Peak password-hash (PBKDF2) slots in use since the previous periodic sweep",
-                          "gauge");
-        metrics_.describe("yuzu_auth_login_stripe_waiters",
-                          "Login requests now waiting (at most 150 ms each) for their username's "
-                          "serialisation stripe",
-                          "gauge");
-        metrics_.describe("yuzu_auth_login_stripe_waiter_cap",
-                          "Most login requests that may wait for a username stripe at once (and "
-                          "at most 2 per stripe)",
                           "gauge");
         metrics_.describe("yuzu_auth_pbkdf2_budget_break_glass_lane",
                           "Concurrent break-glass password attempts allowed (one per source "
@@ -11743,8 +11735,6 @@ public:
                         // 50-150 ms hash.
                         metrics_.gauge("yuzu_auth_pbkdf2_budget_in_flight_peak")
                             .set(static_cast<double>(auth_routes_->pbkdf2_budget().take_peak()));
-                        metrics_.gauge("yuzu_auth_login_stripe_waiters")
-                            .set(static_cast<double>(auth_routes_->stripe_waiters()));
                     }
                 } catch (const std::exception& e) {
                     spdlog::warn("mfa binding gauge publish failed: {}", e.what());
@@ -18502,26 +18492,21 @@ private:
             const auto sz = yuzu::server::login_sizing(pool_max, cfg_.auth_pbkdf2_per_source_cap);
             auth_routes_->set_pbkdf2_cap(sz.cap);
             auth_routes_->pbkdf2_budget().set_per_source_cap(cfg_.auth_pbkdf2_per_source_cap);
-            auth_routes_->set_stripe_waiter_cap(sz.stripe_waiters);
             metrics_.gauge("yuzu_auth_pbkdf2_budget_capacity").set(static_cast<double>(sz.cap));
-            metrics_.gauge("yuzu_auth_login_stripe_waiter_cap")
-                .set(static_cast<double>(sz.stripe_waiters));
             metrics_.gauge("yuzu_auth_pbkdf2_budget_break_glass_lane")
                 .set(static_cast<double>(sz.break_glass_lane));
-            metrics_.gauge("yuzu_auth_login_stripe_waiters").set(0.0);
             metrics_.gauge("yuzu_auth_pbkdf2_budget_in_flight_peak").set(0.0);
             spdlog::info("login concurrency limits: worker pool {}, hashing cap {} (unauthenticated "
-                         "lane {}, authenticated lane {}), stripe waiter cap {} (2 per stripe), "
-                         "break-glass lane {}, per-address cap {}",
+                         "lane {}, authenticated lane {}), break-glass lane {}, per-address cap {}",
                          pool_max, sz.cap, sz.unauthenticated_lane, sz.authenticated_lane,
-                         sz.stripe_waiters, sz.break_glass_lane, cfg_.auth_pbkdf2_per_source_cap);
+                         sz.break_glass_lane, cfg_.auth_pbkdf2_per_source_cap);
             if (sz.small_pool || sz.pool_crowded) {
                 spdlog::warn("login concurrency limits are reduced by the small HTTP worker pool "
-                             "({} workers): hashing cap {}, stripe waiter cap {}, break-glass lane {} "
+                             "({} workers): hashing cap {}, break-glass lane {} "
                              "(full size {} from a pool of 64). A modest flood of logins can occupy "
                              "most of the pool and a few addresses can keep the break-glass lane "
                              "busy; raise --http-worker-threads",
-                             pool_max, sz.cap, sz.stripe_waiters, sz.break_glass_lane,
+                             pool_max, sz.cap, sz.break_glass_lane,
                              yuzu::server::kBreakGlassLaneMax);
             }
             if (sz.per_source_covers_lane) {

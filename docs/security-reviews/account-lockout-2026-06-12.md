@@ -107,15 +107,17 @@ adjudicated and folded the proportionate fixes into the commit:
   operator's direction before merge. A synchronized burst could verify more than
   `threshold` passwords before the lock armed (the per-IP rate-limit does not
   bound a 1-request-per-IP botnet). Fix: the whole `lockout_status` →
-  `verify_password` → `record/clear` sequence is held under a **striped
+  `verify_password` → `record/clear` sequence was held under a **striped
   per-username login lock** (`AuthRoutes::login_lock_for` / `login_locks_`), so
   concurrent attempts for one account serialize and at most `threshold` reach
-  verification — Codex's own falsifier ("a route-level synchronization … that
+  verification. **Superseded by #8215 (PR A):** the lock is removed; the attempt
+  is reserved in the database before it is verified
+  (`AuthDB::reserve_password_attempt`, one row-locked statement), which closes
+  the same race across replicas — Codex's own falsifier ("a route-level synchronization … that
   prevents more than threshold concurrent requests … from reaching successful
   password verification"). Covered by a 16-thread barrier-style concurrent route
-  test (`failed_count` ends exactly at `threshold`). Single-process scope
-  (adequate for single-node SQLite `auth.db`); the HA/multi-replica form is a
-  DB-atomic reservation at the Postgres migration (follow-up).
+  test (`failed_count` ends exactly at `threshold`). The reservation form holds
+  across replicas (the second-pool concurrent test in `test_auth_routes_mfa.cpp`).
 - **C2 — unlock route absent from OpenAPI discovery (A2).** Fixed: added
   `POST /api/v1/users/{username}/unlock` to `openapi_spec()` + a discovery test.
 - **C4 — lockout inert in config-file-only mode but boot log claimed "active".**
@@ -157,9 +159,9 @@ anti-enumeration design. Findings:
 
 ## Deferred follow-ups (filed, non-blocking)
 
-- **DB-atomic attempt-reservation** to replace the single-process striped login
-  lock with an HA/multi-replica-correct primitive, landing with the auth store's
-  Postgres migration (C1 is closed for single-node; this is the multi-node form).
+- **DB-atomic attempt-reservation** (DONE, #8215 PR A): replaced the
+  single-process striped login lock. Still open under #8215: the `(user, source)`
+  tier that would bound lockout denial from any address.
 - **systemd unit ships no `--data-dir`** (`deploy/systemd/yuzu-server.service`),
   so AuthDB — and therefore lockout, MFA persistence, and cross-restart
   sessions — is unwired in a bare systemd deployment. Pre-existing, broader than

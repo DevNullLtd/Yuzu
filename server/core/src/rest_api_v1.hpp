@@ -905,7 +905,7 @@ public:
     ///   * `verify_current_fn` — `AuthRoutes::password_change_verify_fn()`: the
     ///     ONE lockout-accounted password check `/login` also uses (incl. the
     ///     sso-only gate), so this file never carries a second copy of the
-    ///     striped-lock section.
+    ///     reservation section.
     ///   * `audit_principal_fn` — `AuthRoutes::audit_log_for_principal` (see
     ///     `AuditPrincipalFn`): every REFUSAL row these routes write goes
     ///     through it.

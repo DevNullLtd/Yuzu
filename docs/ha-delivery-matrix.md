@@ -162,6 +162,8 @@ column — distinct from Prio).
 
 **Guardian reconcile back-off is per replica (#5612).** The count of delivered pushes that have not brought an agent up to date is held in each replica's memory. An agent whose heartbeats move between replicas is counted by each separately, so it is slowed less than on one replica; a restarted replica starts at 25 s, and `yuzu_server_guardian_agents_persistently_behind` summed over replicas can count one agent twice.
 
+**Local-password lockout is database-atomic; the login lane budgets are per replica (#8215, PR A).** `AuthDB::reserve_password_attempt` counts each password attempt under the account's row lock before it is verified, on the database clock, so the lockout threshold holds across replicas (the per-process login stripe is gone). `Pbkdf2Budget` (the PBKDF2 cap, the per-source cap, the break-glass lane) is still counted in each replica's memory: with N replicas the effective lane limits are N times larger. Lockout denial of an account from any address is unchanged; the `(user, source)` tier is PR B.
+
 ## Delivery phases (dependency-ordered)
 
 Prio is build-effort; the **safe-to-scale gate** above is the real constraint. Phases:

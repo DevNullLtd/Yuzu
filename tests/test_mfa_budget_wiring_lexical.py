@@ -10,7 +10,10 @@ deliberately not budgeted and must call neither) must, in this order and inside 
   2. `mfa_budget_reserve(`,
   3. only then call a verifier (exactly two verifier calls per handler),
   4. settle the reservation (`mfa_budget_note_failure(` and `mfa_budget_refund(`).
-It also pins the break-glass arm state at `/login/mfa` and the tri-state gate (WP03):
+It also pins the PASSWORD side (#8215, `verify_password_with_lockout`): sso-only gate, PBKDF2 slots,
+then the database reservation BEFORE `verify_password(` (fail closed on a reserve error, no hash for
+a locked account), the refund shape, `auth.lockout.applied` only after a failed verify, and no
+per-process stripe. And it pins the break-glass arm state at `/login/mfa` and the tri-state gate (WP03):
   a. the pending token records `break_glass`; exactly two gate calls, each first in its own
      `if (entry.break_glass) {`;
   b. re-check #1 precedes the reservation and every verifier, records `arm1` from an armed
@@ -85,60 +88,82 @@ def check_routes(t):
 
 
 def check_gate_order(t, hpp="", server=""):
-    """verify_password_with_lockout shape (token/regex level, see LIMITS): the sso-only gate FIRST;
-    the break-glass slot (every attempt, no over-length shortcut) before the stripe; the ordinary
-    slot likewise; the stripe only for lockout_active, with defer_lock, try_lock first and the
-    bounded kLoginStripeWait; the per-stripe and global waiter comparisons present as written."""
+    """verify_password_with_lockout shape (token/regex level, see LIMITS), #8215: the sso-only gate
+    FIRST; the break-glass slot (every attempt, no over-length shortcut) and the ordinary slot
+    BEFORE the reservation; the reservation (`reserve_password_attempt(`) only when lockout_active
+    and BEFORE `verify_password(`; a failed reservation returns kStoreUnavailable (fail CLOSED) and
+    an unreserved (locked) one returns kLocked, both before any hash; the refund subtracts the
+    count the reserve returned and `auth.lockout.cleared` needs a count above 1; the lock evidence
+    (`auth.lockout.applied`) is emitted only after the verify, never at reserve time; and no
+    per-process lock, stripe or waiter survives."""
     a = t.find("AuthRoutes::verify_password_with_lockout(")
     if a < 0:
         return ["verify_password_with_lockout not found"]
     body = t[a:]
-    fn_end = body.find("PasswordVerifyFn AuthRoutes::password_change_verify_fn")
+    fn_end = body.find("void AuthRoutes::count_budget_refusal")
     fn = body if fn_end < 0 else body[:fn_end]
     gate = fn.find("opts.pre_verify_gate()")
     bg_slot = fn.find("acquire_pbkdf2(Pbkdf2Class::kBreakGlass")
-    stripe = fn.find("try_lock_for(kLoginStripeWait)")
     slot = fn.find("acquire_pbkdf2(!login_route")
-    anchors = {"pre_verify_gate": gate, "break-glass slot": bg_slot,
-               "stripe try_lock_for": stripe, "ordinary slot": slot}
+    reserve = fn.find("db->reserve_password_attempt(")
+    verify = fn.find("auth_mgr_.verify_password(")
+    refund_def = fn.find("db->refund_password_attempt(")
+    anchors = {"pre_verify_gate": gate, "break-glass slot": bg_slot, "ordinary slot": slot,
+               "reserve_password_attempt(": reserve, "verify_password(": verify,
+               "refund_password_attempt(": refund_def}
     missing = [k for k, v in anchors.items() if v < 0]
     if missing:
         return [f"anchors missing: {missing}"]
     bad = []
-    if not gate < bg_slot:
-        bad.append("the sso-only pre_verify_gate must run BEFORE the break-glass slot (its arm-state "
-                   "read is cached and single-flight, so this position cannot park workers)")
-    if not gate < stripe or not gate < slot:
-        bad.append("the sso-only pre_verify_gate must run before the stripe and the ordinary slot")
+    if not gate < bg_slot or not gate < slot:
+        bad.append("the sso-only pre_verify_gate must run BEFORE every slot (its arm-state read is "
+                   "cached and single-flight, so this position cannot park workers)")
+    if not bg_slot < reserve or not slot < reserve:
+        bad.append("both PBKDF2 slots must be taken BEFORE the reservation (a full budget answers "
+                   "the same 429 for a locked and an unlocked account)")
+    if not reserve < verify:
+        bad.append("the attempt must be RESERVED before verify_password( (reserve-before-verify)")
     if not re.search(r"if \(break_glass_attempt\) \{\s*pbkdf2_slot\.emplace\(acquire_pbkdf2\(Pbkdf2Class::kBreakGlass", fn):
         bad.append("the break-glass slot must be taken for EVERY break-glass attempt "
                    "(`if (break_glass_attempt) {`, no over-length shortcut)")
-    if not re.search(r"if \(!break_glass_attempt\) \{\s*const bool login_route", fn):
-        bad.append("the ordinary slot must be taken for EVERY attempt "
-                   "(`if (!break_glass_attempt) {`, no over-length shortcut)")
+    if not re.search(r"\} else \{\s*pbkdf2_slot\.emplace\(acquire_pbkdf2\(!login_route", fn):
+        bad.append("the ordinary slot must be taken for EVERY other attempt "
+                   "(`} else {`, no over-length shortcut)")
     if re.search(r"password_exceeds_max\(password\)\)?\s*\{\s*(?:const bool login_route|pbkdf2_slot)", fn):
         bad.append("a slot must not be skipped for an over-length password")
-    if "if (lockout_active)" not in fn[:stripe][-1500:]:
-        bad.append("the login stripe must be taken only when lockout_active")
-    if not re.search(r"login_lk\s*=\s*std::unique_lock<std::timed_mutex>\(login_lock_for\(username\),\s*std::defer_lock\)", fn):
-        bad.append("the login stripe unique_lock must be constructed with std::defer_lock")
-    if re.search(r"login_lock_for\([^)]*\)\s*\.\s*lock\(\)|login_lk\.lock\(\)", fn):
-        bad.append("the login stripe must never be locked unboundedly")
-    if re.search(r"(?:lock_guard|scoped_lock)<std::timed_mutex>", fn):
-        bad.append("no lock_guard/scoped_lock on a login stripe (unbounded wait)")
-    if "try_lock_for(std::chrono" in fn:
-        bad.append("the stripe wait must be kLoginStripeWait, not an ad-hoc duration")
-    if not re.search(r"if \(!login_lk\.try_lock\(\)\) \{", fn):
-        bad.append("the stripe lock must be TRIED first (only a would-be waiter counts)")
-    if not re.search(r"if \(stripe_waiter\.prior\(\) >= kStripeWaitersPerStripe\) \{[^}]*return \{PasswordCheckOutcome::kBusy", fn):
-        bad.append("the per-stripe waiter comparison must be present and return kBusy")
-    if not re.search(r"BoundedWaiterGuard waiter\(stripe_waiters_,\s*stripe_waiter_cap_\.load\(std::memory_order_relaxed\)\);\s*if \(!waiter\.admitted\(\)\) \{[^}]*return \{PasswordCheckOutcome::kBusy", fn):
-        bad.append("the global waiter ceiling comparison must be present and return kBusy")
+    if not re.search(r"if \(!pbkdf2_slot->ok\(\)\)\s*return \{PasswordCheckOutcome::kBusy", fn):
+        bad.append("a refused slot must answer kBusy before the reservation")
+    if "if (lockout_active && auth_mgr_.auth_db_ptr()) {" not in fn[:reserve][-800:]:
+        bad.append("the reservation must be taken only when lockout_active (the break-glass "
+                   "account and threshold 0 keep no counter)")
+    no_rsv = fn.find("if (!rsv) {")
+    not_reserved = fn.find("if (!rsv->reserved) {")
+    stor = fn.find("PasswordCheckOutcome::kStoreUnavailable", no_rsv if no_rsv >= 0 else 0)
+    locked = fn.find("PasswordCheckOutcome::kLocked", not_reserved if not_reserved >= 0 else 0)
+    if no_rsv < 0 or not_reserved < 0 or not (reserve < no_rsv < stor < not_reserved < locked < verify):
+        bad.append("a failed reservation must return kStoreUnavailable (fail CLOSED) and a locked one "
+                   "kLocked, in that order, BEFORE verify_password(")
+    for tok in ("login_lock_for", "stripe", "Stripe", "timed_mutex", "try_lock_for", "lock_guard",
+                "scoped_lock", "unique_lock", "record_failed_login(", "lockout_status(",
+                "clear_failed_logins("):
+        if tok in fn:
+            bad.append(f"no per-process lock and no pre-reservation recorder may return: {tok}")
+    applied = fn.find('"auth.lockout.applied"')
+    if applied < 0 or applied < verify:
+        bad.append("auth.lockout.applied must be emitted only AFTER verify_password( failed, never "
+                   "at reserve time")
+    if not re.search(r"if \(armed_the_lock\) \{", fn[verify:]):
+        bad.append("auth.lockout.applied must be gated on the reservation that armed the lock")
+    if "refund(reserved_count)" not in fn:
+        bad.append("a verified password must refund the count the reserve returned (refund(reserved_count))")
+    if "reserved_count > 1" not in fn:
+        bad.append("auth.lockout.cleared must need a returned count above 1")
+    if not re.search(r"if \(!verified && auth::is_transient\(verified\.error\(\)\)\) \{[^}]*?\(void\)refund\(1\);", fn, re.S):
+        bad.append("a transient verify failure must refund exactly 1")
     if hpp:
-        if not re.search(r"kLoginStripeWait\{150\}", hpp):
-            bad.append("kLoginStripeWait must be 150 ms (auth_routes.hpp)")
-        if not re.search(r"kStripeWaitersPerStripe\s*=\s*2\b", hpp):
-            bad.append("kStripeWaitersPerStripe must be 2 (auth_routes.hpp)")
+        for tok in ("kLoginStripeWait", "kStripeWaitersPerStripe", "stripe_waiter", "login_locks_"):
+            if tok in hpp:
+                bad.append(f"auth_routes.hpp must no longer declare {tok}")
     if server:
         # Line-anchored statements: a commented-out call, a token inside a string literal and an
         # altered argument all fail these (the sizing helper is the single source, unit-tested).
@@ -146,13 +171,13 @@ def check_gate_order(t, hpp="", server=""):
             (r"(?m)^\s*const auto sz = yuzu::server::login_sizing\(pool_max, cfg_\.auth_pbkdf2_per_source_cap\);",
              "const auto sz = login_sizing(pool_max, cfg_.auth_pbkdf2_per_source_cap)"),
             (r"(?m)^\s*auth_routes_->set_pbkdf2_cap\(sz\.cap\);", "auth_routes_->set_pbkdf2_cap(sz.cap)"),
-            (r"(?m)^\s*auth_routes_->set_stripe_waiter_cap\(sz\.stripe_waiters\);",
-             "auth_routes_->set_stripe_waiter_cap(sz.stripe_waiters)"),
             (r"(?m)^\s*auth_routes_->pbkdf2_budget\(\)\.set_per_source_cap\(cfg_\.auth_pbkdf2_per_source_cap\);",
              "set_per_source_cap(cfg_.auth_pbkdf2_per_source_cap)"),
         ):
             if not re.search(pat, server):
                 bad.append(f"server.cpp must contain the statement {what} (production sizing)")
+        if "stripe" in server.lower():
+            bad.append("server.cpp must no longer mention the login stripe (series, gauges, log lines)")
     return bad
 
 
@@ -494,35 +519,18 @@ def selftest(files):
             m["auth_routes.cpp"] = mutated
             if not check(m):
                 failures.append(f"MUTATION NOT DETECTED: {tok} removed from {name}")
-    # Moving the gate after the slot, or an unbounded stripe lock, must be caught.
+    # Moving the gate after the slot must be caught.
     gate_stmt = re.search(
         r"if \(opts\.pre_verify_gate && !opts\.pre_verify_gate\(\)\)\s*return \{[^;]*\};", base)
-    if gate_stmt and "int prior_failed_count = 0;" in base:
+    if gate_stmt and "int reserved_count = 0;" in base:
         mutated = base.replace(gate_stmt.group(0), "", 1).replace(
-            "int prior_failed_count = 0;", gate_stmt.group(0) + " int prior_failed_count = 0;", 1)
+            "int reserved_count = 0;", gate_stmt.group(0) + " int reserved_count = 0;", 1)
         m = dict(files)
         m["auth_routes.cpp"] = mutated
         if not check(m):
             failures.append("MUTATION NOT DETECTED: gate moved after the slot")
     else:
         failures.append("selftest cannot find the gate statement")
-    if "try_lock_for(kLoginStripeWait)" in base:
-        m = dict(files)
-        m["auth_routes.cpp"] = base.replace("try_lock_for(kLoginStripeWait)", "lock()", 1)
-        if not check(m):
-            failures.append("MUTATION NOT DETECTED: unbounded stripe lock")
-    else:
-        failures.append("selftest cannot find the bounded stripe wait")
-    if "if (lockout_active) {\n        login_lk" in base or "if (lockout_active) { login_lk" in base:
-        pass
-    m = dict(files)
-    mutated = re.sub(r"if \(lockout_active\)\s*\{(\s*login_lk)", r"if (true) {\1", base, count=1)
-    if mutated != base:
-        m["auth_routes.cpp"] = mutated
-        if not check(m):
-            failures.append("MUTATION NOT DETECTED: stripe taken for lockout-exempt names")
-    else:
-        failures.append("selftest cannot find the lockout_active stripe condition")
     def mut(label, fn_):
         m = dict(files)
         try:
@@ -543,18 +551,33 @@ def selftest(files):
             return True
         return f
 
-    mut("stripe without defer_lock", sub_cpp("login_lock_for(username), std::defer_lock)", "login_lock_for(username))"))
-    mut("ad-hoc stripe wait", sub_cpp("try_lock_for(kLoginStripeWait)", "try_lock_for(std::chrono::hours(1))"))
-    mut("extra lock_guard", sub_cpp("std::unique_lock<std::timed_mutex> login_lk;", "std::lock_guard<std::timed_mutex> extra(login_lock_for(username)); std::unique_lock<std::timed_mutex> login_lk;"))
-    mut("blocking login_lock_for(...).lock()", sub_cpp("std::unique_lock<std::timed_mutex> login_lk;", "login_lock_for(username).lock(); std::unique_lock<std::timed_mutex> login_lk;"))
-    mut("per-stripe comparison neutralised", sub_cpp("if (stripe_waiter.prior() >= kStripeWaitersPerStripe) {", "if (false && stripe_waiter.prior() >= kStripeWaitersPerStripe) {"))
-    mut("global comparison neutralised", sub_cpp("if (!waiter.admitted()) {", "if (false && !waiter.admitted()) {"))
-    mut("both caps deleted, tokens kept in a string", lambda m: m.__setitem__("auth_routes.cpp", re.sub(r"if \((?:false && )?(?:stripe_waiter|waiter)\.prior\(\)[^{]*\{", 'const char* x = "kStripeWaitersPerStripe stripe_waiter_cap_"; if (false) {', m["auth_routes.cpp"])) or True)
-    mut("kLoginStripeWait 150 -> 3600000", sub_cpp("kLoginStripeWait{150}", "kLoginStripeWait{3600000}", key="auth_routes.hpp"))
-    mut("kStripeWaitersPerStripe 2 -> 1000", sub_cpp("kStripeWaitersPerStripe = 2", "kStripeWaitersPerStripe = 1000", key="auth_routes.hpp"))
-    mut("try_lock() first dropped", sub_cpp("if (!login_lk.try_lock()) {", "if (true) {"))
-    mut("over-length shortcut back on the ordinary slot", sub_cpp("if (!break_glass_attempt) {\n        const bool login_route", "if (!break_glass_attempt && !auth::password_exceeds_max(password)) {\n        const bool login_route"))
+    # #8215: the reserve-before-verify password shape. Every pin has a mutant.
+    mut("reserve call removed", sub_cpp("db->reserve_password_attempt(", "db->removed_by_selftest("))
+    mut("reservation not guarded by lockout_active", sub_cpp("if (lockout_active && auth_mgr_.auth_db_ptr()) {", "if (auth_mgr_.auth_db_ptr()) {"))
+    mut("verify before reserve", lambda m: m.__setitem__("auth_routes.cpp", m["auth_routes.cpp"].replace("    int reserved_count = 0;", "    (void)auth_mgr_.verify_password(username, password);\n    int reserved_count = 0;", 1)) or True)
+    mut("a locked account is still verified", sub_cpp("if (!rsv->reserved) {", "if (false && !rsv->reserved) {"))
+    mut("reserve error not fail-closed", sub_cpp("if (!rsv) {", "if (false) {"))
+    def err_to_bad(m):
+        t = m["auth_routes.cpp"]
+        i = t.find("if (!rsv) {")
+        j = t.find("PasswordCheckOutcome::kStoreUnavailable", i)
+        if i < 0 or j < 0:
+            return False
+        m["auth_routes.cpp"] = t[:j] + "PasswordCheckOutcome::kBadCredential" + t[j + len("PasswordCheckOutcome::kStoreUnavailable"):]
+        return True
+    mut("reserve error answers kBadCredential", err_to_bad)
+    mut("applied emitted at reserve time", sub_cpp("    int reserved_count = 0;", "    (void)audit_log_for_principal(req, \"auth.lockout.applied\", \"ok\", username, \"\", \"User\", username, \"\");\n    int reserved_count = 0;"))
+    mut("applied not gated on the arming reservation", sub_cpp("if (armed_the_lock) {", "if (true) {"))
+    mut("refund resets instead of subtracting", sub_cpp("if (refund(reserved_count) && reserved_count > 1) {", "if (refund(1) && reserved_count > 1) {"))
+    mut("cleared written for every success", sub_cpp("reserved_count > 1", "reserved_count > 0"))
+    mut("transient not refunded", sub_cpp("(void)refund(1);", "(void)0;"))
+    mut("a stripe lock comes back", sub_cpp("    int reserved_count = 0;", "    std::timed_mutex login_lk; login_lk.try_lock_for(std::chrono::milliseconds(150));\n    int reserved_count = 0;"))
+    mut("the old pre-check comes back", sub_cpp("    int reserved_count = 0;", "    (void)auth_mgr_.auth_db_ptr()->lockout_status(username);\n    int reserved_count = 0;"))
+    mut("stripe waiter state back in the header", sub_cpp("    void count_budget_refusal(", "    std::atomic<int> stripe_waiters_{0};\n    void count_budget_refusal(", key="auth_routes.hpp"))
+    mut("server.cpp: a stripe series comes back", sub_cpp('"global_full"})', '"global_full", "stripe_busy"})', key="server.cpp"))
+    mut("over-length shortcut back on the ordinary slot", sub_cpp("} else {\n        pbkdf2_slot.emplace(acquire_pbkdf2(!login_route", "} else if (!auth::password_exceeds_max(password)) {\n        pbkdf2_slot.emplace(acquire_pbkdf2(!login_route"))
     mut("over-length shortcut back on the break-glass slot", sub_cpp("if (break_glass_attempt) {\n        pbkdf2_slot.emplace", "if (break_glass_attempt && !auth::password_exceeds_max(password)) {\n        pbkdf2_slot.emplace"))
+    mut("a full lane no longer refuses", sub_cpp("if (!pbkdf2_slot->ok())\n        return {PasswordCheckOutcome::kBusy", "if (false)\n        return {PasswordCheckOutcome::kBusy"))
     # WP03 arm re-check and tri-state gate: each pin has a mutant.
     def move_text(m, text, before, key="auth_routes.cpp"):
         """Cut the first occurrence of `text` and paste it just before `before`."""
@@ -741,11 +764,9 @@ def selftest(files):
     mut("the cap records a not-armed observation",
         sub_cpp("out.cause = SsoOnlyTransientCause::kStaleRead;",
                 "out.cause = SsoOnlyTransientCause::kStaleRead; bg_last_not_armed_at_ = started;"))
-    mut("server.cpp: set_stripe_waiter_cap commented out", sub_cpp("    auth_routes_->set_stripe_waiter_cap(sz.stripe_waiters);", "    // auth_routes_->set_stripe_waiter_cap(sz.stripe_waiters);", key="server.cpp"))
     mut("server.cpp: set_pbkdf2_cap only inside a string literal", sub_cpp("    auth_routes_->set_pbkdf2_cap(sz.cap);", '    const char* x = "auth_routes_->set_pbkdf2_cap(sz.cap);";', key="server.cpp"))
     mut("server.cpp: set_pbkdf2_cap altered argument", sub_cpp("auth_routes_->set_pbkdf2_cap(sz.cap);", "auth_routes_->set_pbkdf2_cap(4);", key="server.cpp"))
     mut("server.cpp: sizing computed with a constant per-source cap", sub_cpp("login_sizing(pool_max, cfg_.auth_pbkdf2_per_source_cap)", "login_sizing(pool_max, 1)", key="server.cpp"))
-    mut("break-glass slot moved before the sso-only gate", lambda m: m.__setitem__("auth_routes.cpp", m["auth_routes.cpp"].replace("if (break_glass_attempt) {\n        pbkdf2_slot.emplace(acquire_pbkdf2(Pbkdf2Class::kBreakGlass", "if (false) {\n        pbkdf2_slot.emplace(acquire_pbkdf2(Pbkdf2Class::kBreakGlass", 1).replace("    // Serialize concurrent attempts for THIS username across the whole", "    if (break_glass_attempt) { pbkdf2_slot.emplace(acquire_pbkdf2(Pbkdf2Class::kBreakGlass, req, opts.metric_route)); }\n    // Serialize concurrent attempts for THIS username across the whole", 1)) or True)
     # A new caller elsewhere must be caught too.
     m = dict(files)
     m["rogue.cpp"] = "void f(){ db->mfa_verify_login_code(u, c); }"

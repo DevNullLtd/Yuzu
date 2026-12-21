@@ -313,35 +313,47 @@ scope here.
     credential). This is an accepted trade-off — adding a constant-time floor to
     the locked path would re-introduce the PBKDF2-cost DoS the skip exists to
     avoid.
-- **Concurrency — per-username serialized (single-node).** The flow is
-  *check-then-act* (`lockout_status` → `verify_password` → `record_failed_login`).
-  Without serialization a **synchronized burst** for one username could all
-  observe `locked=false` and each verify a password before any sibling recorded
-  its failure, so the effective single-burst guess budget would be the in-flight
+- **Concurrency — the attempt is reserved in the database before it is verified
+  (#8215, PR A).** A *check-then-act* flow (read the lock, verify, record the
+  failure) would let a **synchronized burst** for one username all observe
+  `locked=false` and each verify a password before any sibling recorded its
+  failure, so the effective single-burst guess budget would be the in-flight
   concurrency rather than `auth_lockout_threshold` (the per-IP `login_rate_limit`
-  does **not** bound a distributed botnet firing one request per IP). The whole
-  sequence is therefore held under a **striped per-username login lock**
-  (`AuthRoutes::login_lock_for` / `login_locks_`): concurrent attempts for one
-  account serialize, so at most `threshold` reach password verification before
-  the lock arms (covered by a barrier-style concurrent route test). Different
-  usernames hash to different stripes and log in fully in parallel — only a burst
-  against one account is throttled, which is the intended effect. This is
-  **still single-process (in-memory) scope** — the auth store's ADR-0006
-  Postgres migration (Wave 3, shipped) moved the underlying `users` table
-  substrate but did **not** change this algorithm: the striped lock lives in
-  `AuthRoutes`, not the database, so it still only serializes attempts within
-  one server process. A DB-atomic attempt-reservation (now straightforward on
-  Postgres — e.g. `UPDATE ... WHERE failed_login_count < threshold RETURNING`)
-  is the multi-replica-correct form and remains a tracked follow-up (#8215), not
-  something this migration delivered incidentally. The stripe wait is bounded
-  (150 ms) and the number of waiters capped (2 per stripe, `max(2, pool/8)` overall), so a
-  flood of one name cannot queue unboundedly; the stripe is per process (N replicas:
-  about threshold + (N - 1) guesses per window, because each replica can have one
-  attempt in flight per name past its lockout check and the failure counter itself
-  is a database-atomic increment). `login_rate_limit` remains
-  the companion control for the distributed vector.
-  - *On failure*: `record_failed_login` increments the counter and arms
-    `locked_until` on the threshold-th failure. A window that has **fully
+  does **not** bound a distributed botnet firing one request per IP). The
+  attempt is therefore **reserved first**: `AuthDB::reserve_password_attempt`
+  (`kReservePasswordAttemptSql`, the password twin of the MFA budget's
+  `kReserveMfaAttemptSql`) is ONE row-locked statement on `auth.users` that
+  reads the PRE-update lock state (`reserved = NOT was_locked`, never a
+  timestamp comparison), leaves a live lock untouched, otherwise counts the
+  attempt (restarting at 1 when a lock that was set has expired) and arms
+  `locked_until` at the threshold, every time from the database `now()`
+  (#3715). Correct across replicas: at most `threshold` attempts per account
+  reach the hash before the lock arms (covered by a concurrent route test over
+  two connection pools). `verify_password_with_lockout` order is: sso-only gate,
+  PBKDF2 lane slot, reserve, verify, refund. A locked account answers the
+  uniform `401` with no hash and no strike; an unknown or inactive name returns
+  zero rows and takes the dummy-hash path; **a reserve error is fail CLOSED
+  (`503`, nothing verified)**, where the pre-reservation code failed open on a
+  lockout read error. The reserve's row-lock wait is bounded by a
+  transaction-scoped `lock_timeout` (500 ms, mapped to `StoreBusy`), because the
+  pool's own 10 s `lock_timeout` would pin a PBKDF2 slot and a worker. There is
+  no per-process lock, so nothing waits on another request for the same name.
+  **Refund:** a verified password subtracts the count the reserve returned
+  (never resets, so failures reserved afterwards stay counted), clamped at 0,
+  lifting the lock only when the result is under the threshold; a transient
+  verify failure refunds exactly 1. `auth.lockout.applied` (audit, event,
+  metric) is emitted only after the verify of the attempt that armed the lock
+  has FAILED, so a correct password on the threshold-th attempt writes no lock
+  row; `auth.lockout.cleared` only when the returned count was above 1.
+  **Residuals:** a failed refund, or a crash between reserve and refund, leaves a
+  correct-password attempt counted, so a database brownout can lock an account
+  with no wrong password sent; a success racing the arming failure lifts the lock
+  its failure armed. Per-source lane budgets (`Pbkdf2Budget`) stay per process.
+  Denial of an account from any address still works (the counter is per account;
+  the `(user, source)` tier is PR B of #8215). `login_rate_limit` remains the
+  companion control for the distributed vector.
+  - *On failure*: the reservation (above) already incremented the counter and
+    armed `locked_until` on the threshold-th attempt. A window that has **fully
     expired** starts a fresh attempt budget (the waited-out user gets their
     attempts back).
   - *On success*: `clear_failed_logins` resets the counter (covers all three
@@ -561,10 +573,10 @@ write their row after revoking the caller's own session, with an empty
 principal — #5358.)
 
 **Lockout.** The self route's current-password check runs through
-`AuthRoutes::verify_password_with_lockout` — the striped `login_lock_for`
+`AuthRoutes::verify_password_with_lockout` — the database-reservation
 lockout section extracted from `/login`, behaviour-preserving, and the ONE copy
-(no second striped-lock section). A wrong current password records a failed
-login exactly like `/login`; a locked account answers the SAME `403` "current
+(no second reservation section). A wrong current password is counted at its
+reservation exactly like `/login`; a locked account answers the SAME `403` "current
 password is incorrect" as a wrong password (audit detail `account_locked` vs
 `wrong_current` records the truth). Its store-unavailable branches count under
 `yuzu_auth_secret_unavailable_total{route="password_change"}` /
@@ -6496,16 +6508,14 @@ exhaustion the call still returns a store-unavailable error
 (`AuthDBError::StoreBusy`, which `is_store_unavailable()` treats as unavailable)
 → `503`, no session.
 
-The retry is **deliberately not applied to the lockout-section acquires**
-(`lockout_status`, `record_failed_login`, `clear_failed_logins`), which run
-under the `/login` per-username stripe mutex: sleeping under that mutex during
-an outage would extend the per-username hold and let a same-username login
-pile-up pin one HTTP worker per attempt, starving unrelated routes
-(worker-pool starvation, closed in governance review). Those reads lose nothing
-by not retrying — `lockout_status`/`clear_failed_logins` fail **open** (a blip
-degrades the brute-force throttle for that attempt but never denies a valid
-login), and `record_failed_login` only gates a wrong-password attempt. So no
-`acquire_with_retry` call ever sleeps under the login stripe.
+The retry is **deliberately not applied to the lockout reserve / refund**
+(`reserve_password_attempt`, `refund_password_attempt`), which run while the
+request holds a PBKDF2 slot and a worker: sleeping there during an outage would
+let a login pile-up pin one HTTP worker per attempt, starving unrelated routes
+(worker-pool starvation, closed in governance review). A failed reserve is
+itself the fail-closed `503` and the client retries; a failed refund only leaves
+the attempt counted. So no `acquire_with_retry` call ever sleeps while a PBKDF2
+slot is held.
 
 The remaining `503`s are made honest and observable: they carry a
 `Retry-After` header and a `retry_after_ms` body field, and each fail-closed

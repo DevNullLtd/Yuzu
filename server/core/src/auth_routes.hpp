@@ -128,7 +128,7 @@ using TierPolicyFn =
 enum class PasswordCheckOutcome : std::uint8_t {
     /// Password matched (`PasswordCheckResult::role` engaged, DB-confirmed by
     /// `AuthManager::verify_password`'s row-locked recheck). A non-zero (or
-    /// unknown) failure counter was cleared and audited.
+    /// unknown) failure counter was given back (and audited when it was non-zero).
     kVerified,
     /// The account is currently locked: PBKDF2 skipped, nothing audited (the
     /// metric + rate-limited log line are the per-attempt signal; the
@@ -139,13 +139,12 @@ enum class PasswordCheckOutcome : std::uint8_t {
     kGateRejected,
     /// Wrong password, unknown user, or an over-max password (#5342 — refused
     /// without PBKDF2, indistinguishable from a wrong one). The failure was
-    /// recorded for lockout accounting (and `auth.lockout.applied` audited on
-    /// the threshold-crossing attempt).
+    /// counted at reservation (and `auth.lockout.applied` audited on the
+    /// threshold-crossing attempt, after its verify failed).
     kBadCredential,
-    /// A wrong-password failure could NOT be recorded because the auth store
-    /// is unavailable. Fail CLOSED (503 + retry hint): answering the ordinary
-    /// rejection would be an UNcounted attempt — a free guess while the store
-    /// is degraded (Hermes p2 MEDIUM).
+    /// The attempt could NOT be reserved (counted) because the auth store is unavailable or its
+    /// row lock was too contended (#8215): nothing was verified. Fail CLOSED (503 + retry hint):
+    /// verifying anyway would be an UNcounted attempt - a free guess while the store is degraded.
     kStoreUnavailable,
     /// WP03 perf-F1: the process-wide PBKDF2 concurrency budget was full, so no hash ran and
     /// nothing was counted. Answer 429 + Retry-After (uniform: reveals nothing about the name).
@@ -179,7 +178,7 @@ struct PasswordCheckOptions {
     /// break-glass exemption — see `POST /login`). The attempt is still
     /// verified; a failure is still the caller's to audit.
     bool lockout_exempt{false};
-    /// Runs FIRST: before any stripe, PBKDF2 slot or lockout pre-check.
+    /// Runs FIRST: before any PBKDF2 slot or lockout reservation.
     /// Return false to refuse (having written the
     /// response) → `kGateRejected`. `/login` uses this for its sso-only gate.
     std::function<bool()> pre_verify_gate;
@@ -197,7 +196,7 @@ struct PasswordCheckOptions {
 /// The current-password proof handed to `RestApiV1` (#5342): bound by
 /// `AuthRoutes::password_change_verify_fn()` to `verify_password_with_lockout`
 /// with the self-change route's options, so RestApiV1 never re-implements the
-/// striped-lock section.
+/// reservation section.
 using PasswordVerifyFn = std::function<PasswordCheckResult(
     const std::string& username, const std::string& password, const httplib::Request& req)>;
 
@@ -341,13 +340,6 @@ public:
     /// least 4 (the budget's own minimum).
     void set_pbkdf2_cap(int cap) { pbkdf2_budget_.set_cap(cap); }
     Pbkdf2Budget& pbkdf2_budget() { return pbkdf2_budget_; }
-    /// Requests now waiting for a per-username login stripe (a gauge source; bounded by
-    /// `kLoginStripeWait` each).
-    int stripe_waiters() const { return stripe_waiters_.load(std::memory_order_relaxed); }
-    /// Cap on requests that may wait for a username stripe at once (server.cpp: max(2, pool/8)).
-    void set_stripe_waiter_cap(int cap) {
-        stripe_waiter_cap_.store(cap < 1 ? 1 : cap, std::memory_order_relaxed);
-    }
     /// Test seam: forget the cached break-glass arm state (a test that arms or disarms through
     /// the database wants the next gate call to read it).
     void reset_break_glass_arm_cache_for_test() {
@@ -390,16 +382,6 @@ public:
         while (t >= 0 && !arm_wall_clock_test_ms_.compare_exchange_weak(t, t + ms)) {
         }
     }
-    /// Test seams: the stripe a name maps to (so a test can hold it) and its index.
-    std::size_t login_stripe_index_for_test(const std::string& username) const {
-        return login_stripe_index(username);
-    }
-    std::timed_mutex& login_lock_for_test(const std::string& username) {
-        return login_lock_for(username);
-    }
-    /// How long a request may wait for its username's stripe before answering 429.
-    static constexpr std::chrono::milliseconds kLoginStripeWait{150};
-
     // -- Auth helpers (called by server.cpp to create callbacks for other modules) --
 
     /// Validate session cookie, Bearer token, or X-Yuzu-Token header.
@@ -1007,20 +989,19 @@ public:
     /// The ONE lockout-accounted password check (#5342; extracted,
     /// behaviour-preserving, from `POST /login`'s lockout-critical section so
     /// the self-service current-password proof can never drift from it).
-    /// Order: `opts.pre_verify_gate` FIRST (before any stripe, slot or gate); for the armed
-    /// break-glass account its non-blocking per-source lane slot (no stripe); otherwise,
-    /// under the per-username login stripe (`login_lock_for`, held only when lockout
-    /// accounting applies; waited for at most `kLoginStripeWait`, waiters capped): the PBKDF2
-    /// slot → lockout pre-check (fail-OPEN on a read error, remembered so a
-    /// later success clears defensively) → the
-    /// over-max short-circuit (`password_policy.hpp`) → `verify_password` →
-    /// on failure `opts.on_bad_credential` then `record_failed_login` (+ the
-    /// threshold-crossing `auth.lockout.applied` audit/event/metric; a store
-    /// outage → `kStoreUnavailable` with the degrade counters bumped) → on
-    /// success `clear_failed_logins` + `auth.lockout.cleared` audit when the
-    /// counter was non-zero or unknown. Writes NO response itself (except
-    /// whatever `pre_verify_gate` writes) — every outcome's wire shape stays
-    /// the caller's. Returns with the stripe released.
+    /// Order: `opts.pre_verify_gate` FIRST (before any slot); the PBKDF2 slot (the armed
+    /// break-glass account its non-blocking per-source lane slot, no reservation; every other
+    /// attempt its lane slot); then, when lockout accounting applies, the DATABASE RESERVATION
+    /// (`AuthDB::reserve_password_attempt`, #8215): a locked account answers `kLocked` with no
+    /// hash and no strike, a reservation error answers `kStoreUnavailable` (fail CLOSED, nothing
+    /// verified); then the over-max short-circuit (`password_policy.hpp`) → `verify_password`.
+    /// A wrong password has nothing more to write (it is already counted) beyond the
+    /// threshold-arming attempt's `auth.lockout.applied` audit/event/metric, emitted only AFTER
+    /// its verify failed. A verified password refunds the reservation (subtract the count the
+    /// reserve returned, lift the lock iff under the threshold) and audits
+    /// `auth.lockout.cleared` when there was a failure to clear; a transient store failure
+    /// refunds exactly one. Writes NO response itself (except whatever `pre_verify_gate` writes)
+    /// - every outcome's wire shape stays the caller's. No per-process lock is held or waited on.
     [[nodiscard]] PasswordCheckResult
     verify_password_with_lockout(const std::string& username, const std::string& password,
                                  const httplib::Request& req,
@@ -1604,37 +1585,15 @@ private:
     /// empty map and bounded by the configured rate limit.
     void reap_mfa_pending_locked();
 
-    // ── Per-username login serialization (account-lockout race close) ──────
+    // ── Password attempt reservation (#8215) ──────────────────────────────
     //
-    // Closes the check-then-act lockout race (adversarial C1): without it a
-    // synchronized burst of requests for ONE username could all pass the
-    // stale `lockout_status` pre-check and all reach `verify_password` before
-    // any failure was recorded, so the effective guess budget was the in-flight
-    // concurrency rather than `auth_lockout_threshold`. Holding the per-username
-    // lock across the pre-check → verify_password → record/clear sequence
-    // serializes attempts for that username, so at most `threshold` reach
-    // password verification before the lock arms.
-    //
-    // Striped (fixed array; `hash(username) % N` picks the lock) so there is no
-    // per-username allocation or cleanup and memory is bounded. Distinct
-    // usernames that collide on a stripe serialize harmlessly and rarely
-    // (N=256). Other usernames (different stripes) log in fully in parallel —
-    // only an attacker bursting one account is serialized, which is the intended
-    // throttle. Scope is single-process; the HA-replica-correct form is a
-    // DB-atomic attempt reservation, landing with the auth store's Postgres
-    // migration (see docs/security-reviews/account-lockout-2026-06-12.md).
-    static constexpr std::size_t kLoginLockStripes = 256;
-    // A std::timed_mutex, never a plain mutex: a waiter holds an httplib worker, and a plain
-    // mutex gave every waiter an unbounded, invisible wait (a flood of one name, which never
-    // locks, pinned the whole pool). `kLoginStripeWait` bounds it; a timeout is the 429 `kBusy`.
-    std::array<std::timed_mutex, kLoginLockStripes> login_locks_;
-    std::timed_mutex& login_lock_for(const std::string& username);
-    std::size_t login_stripe_index(const std::string& username) const;
-    /// Per-process random salt for the stripe index, so a name that collides onto a victim's
-    /// stripe is not predictable from outside (salted, not keyed).
-    std::string stripe_salt_{std::to_string((static_cast<std::uint64_t>(std::random_device{}()) << 32) ^
-                                            std::random_device{}())};
-    std::atomic<int> stripe_waiters_{0};
+    // There is NO per-process lock in the login path. The check-then-act lockout race (a
+    // synchronized burst for ONE username all passing a stale pre-check) is closed in the
+    // database: `AuthDB::reserve_password_attempt` counts the attempt under the account's row
+    // lock BEFORE the hash runs, so at most `threshold` attempts per account ever verify, across
+    // replicas. The only waits left are the non-blocking PBKDF2 lane slots and one bounded
+    // row-lock wait (`AuthDB`'s lock_timeout, mapped to a 503). The per-source lane budgets are
+    // still per process.
     /// The break-glass arm state, cached (single flight, fail closed, a local monotonic arm
     /// deadline from the database clock) so the sso-only gate that runs before every slot never
     /// parks workers on a slow database read.
@@ -1660,51 +1619,6 @@ private:
     std::function<void()> bg_arm_after_cache_miss_hook_for_test_;  ///< guarded by bg_arm_mu_
     std::atomic<std::int64_t> arm_clock_test_ms_{-1};
     std::atomic<std::int64_t> arm_wall_clock_test_ms_{-1}; ///< -1: the real wall clock
-    /// Most requests allowed to WAIT for a stripe at once (server.cpp: max(2, pool/8)).
-    std::atomic<int> stripe_waiter_cap_{4};
-    /// Most requests that may wait for ONE stripe at once, so a flood on one stripe cannot use
-    /// up the global ceiling and refuse contended requests on other stripes.
-    static constexpr int kStripeWaitersPerStripe = 2;
-    std::array<std::atomic<int>, kLoginLockStripes> stripe_waiters_per_{};
-    /// RAII: counts one waiter in `c` for its scope; `prior()` is the count before it joined.
-    class StripeWaiterGuard {
-    public:
-        explicit StripeWaiterGuard(std::atomic<int>& c)
-            : c_(c), prior_(c.fetch_add(1, std::memory_order_relaxed)) {}
-        ~StripeWaiterGuard() { c_.fetch_sub(1, std::memory_order_relaxed); }
-        StripeWaiterGuard(const StripeWaiterGuard&) = delete;
-        StripeWaiterGuard& operator=(const StripeWaiterGuard&) = delete;
-        int prior() const { return prior_; }
-
-    private:
-        std::atomic<int>& c_;
-        int prior_;
-    };
-    /// RAII admission: joins the counter only while it is BELOW `cap` (a CAS loop), so the count
-    /// never exceeds the cap, not even transiently (the gauge and a sampler never read cap + 1).
-    class BoundedWaiterGuard {
-    public:
-        BoundedWaiterGuard(std::atomic<int>& c, int cap) : c_(c) {
-            int cur = c.load(std::memory_order_relaxed);
-            while (cur < cap) {
-                if (c.compare_exchange_weak(cur, cur + 1, std::memory_order_relaxed)) {
-                    admitted_ = true;
-                    break;
-                }
-            }
-        }
-        ~BoundedWaiterGuard() {
-            if (admitted_)
-                c_.fetch_sub(1, std::memory_order_relaxed);
-        }
-        BoundedWaiterGuard(const BoundedWaiterGuard&) = delete;
-        BoundedWaiterGuard& operator=(const BoundedWaiterGuard&) = delete;
-        bool admitted() const { return admitted_; }
-
-    private:
-        std::atomic<int>& c_;
-        bool admitted_{false};
-    };
     void count_budget_refusal(const std::string& route, const char* cls, const char* reason);
     Pbkdf2Budget pbkdf2_budget_{static_cast<int>(
         std::max(2u, std::thread::hardware_concurrency() / 4))};

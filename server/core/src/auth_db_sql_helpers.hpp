@@ -241,4 +241,43 @@ inline constexpr const char* kReserveMfaAttemptSql =
     "RETURNING u.mfa_failed_count, (NOT pre.was_locked) AS reserved, "
     "(u.mfa_locked_until IS NOT NULL AND u.mfa_locked_until > now()) AS locked";
 
+/// #8215 (PR A): the ONE statement behind `AuthDB::reserve_password_attempt` - the password twin
+/// of `kReserveMfaAttemptSql`, on the existing `failed_login_count` / `last_failed_login_at` /
+/// `locked_until` columns. $1 threshold, $2 window secs, $3 username. The CTE reads the PRE-update
+/// lock state under the row lock (FOR UPDATE); `reserved` is `NOT pre.was_locked`, never a
+/// timestamp comparison, so it stays correct when several reservations share one transaction
+/// timestamp. A live lock changes nothing. Otherwise the count restarts at 1 when a lock that was
+/// set has EXPIRED (the same restart rule `record_failed_login` had), else increments; the lock
+/// arms (DB `now()`, #3715) when the count reaches the threshold. No row (unknown/inactive user)
+/// returns zero rows. The caller verifies only when `reserved`, and gives the reservation back
+/// with `kRefundPasswordAttemptSql` when the password turns out right.
+inline constexpr const char* kReservePasswordAttemptSql =
+    "WITH pre AS (SELECT id, (locked_until IS NOT NULL AND locked_until > now()) AS was_locked, "
+    "             (locked_until IS NOT NULL AND locked_until <= now()) AS lock_expired "
+    "             FROM auth.users WHERE username = $3 AND is_active = TRUE FOR UPDATE) "
+    "UPDATE auth.users u SET "
+    "failed_login_count = CASE WHEN pre.was_locked THEN u.failed_login_count "
+    "    WHEN pre.lock_expired THEN 1 ELSE u.failed_login_count + 1 END, "
+    "last_failed_login_at = CASE WHEN pre.was_locked THEN u.last_failed_login_at "
+    "    ELSE now() END, "
+    "locked_until = CASE WHEN pre.was_locked THEN u.locked_until "
+    "    WHEN (CASE WHEN pre.lock_expired THEN 1 ELSE u.failed_login_count + 1 END) >= $1::int "
+    "    THEN now() + make_interval(secs => $2::int) ELSE NULL END "
+    "FROM pre WHERE u.id = pre.id "
+    "RETURNING u.failed_login_count, (NOT pre.was_locked) AS reserved, "
+    "(u.locked_until IS NOT NULL AND u.locked_until > now()) AS locked";
+
+/// #8215 (PR A): give back a password reservation after the password verified. $1 = the count the
+/// reserve returned (everything this attempt and the failures before it had accumulated, which a
+/// success clears), $2 threshold, $3 username. SUBTRACTS, never resets: failures reserved AFTER
+/// this attempt stay counted. Clamped at 0 (an admin clear between reserve and refund leaves 0).
+/// Lifts the lock only when the result is back under the threshold.
+inline constexpr const char* kRefundPasswordAttemptSql =
+    "UPDATE auth.users SET failed_login_count = GREATEST(failed_login_count - $1::int, 0), "
+    "locked_until = CASE WHEN GREATEST(failed_login_count - $1::int, 0) < $2::int "
+    "    THEN NULL ELSE locked_until END, "
+    "last_failed_login_at = CASE WHEN GREATEST(failed_login_count - $1::int, 0) = 0 "
+    "    THEN NULL ELSE last_failed_login_at END "
+    "WHERE username = $3 AND is_active = TRUE";
+
 } // namespace yuzu::server::auth_sql

@@ -219,19 +219,16 @@ constexpr std::chrono::milliseconds kWriteTimeout{kAuthRecheckLockTimeout};
 //
 // SCOPE (deliberately narrow — governance Gate 4, worker-pool starvation).
 // Applied ONLY to the login-DECISION reads `mfa_status` and `load_mfa_row`,
-// which run AFTER the /login handler releases its per-username stripe mutex
-// (and, on the elevate / enrollment paths, outside that mutex entirely). It is
-// deliberately NOT applied to the stripe-held lockout-section acquires
-// (`lockout_status`, `record_failed_login`, `clear_failed_logins`), which keep
-// their plain single `try_acquire_for`: sleeping under the stripe would extend
-// the per-username hold from ~PBKDF2-time to ~PBKDF2+budget during an outage,
-// so a same-username login pile-up would pin one httplib worker per attempt and
-// starve unrelated routes (/metrics, SSE). `mfa_status` is also the exact call
-// #2396 names as denying ALL logins — it 503s a legitimate, correct-password
-// login on a blip — whereas the lockout-section reads either fail OPEN
-// (`lockout_status` / `clear_failed_logins`) or only gate a wrong-password
-// attempt (`record_failed_login`), so they lose nothing by not retrying. NO
-// `acquire_with_retry` call therefore ever sleeps under the login stripe.
+// which run after the password step has released its PBKDF2 slot. It is
+// deliberately NOT applied to the lockout reserve / refund
+// (`reserve_password_attempt`, `refund_password_attempt`), which keep their
+// plain single bounded acquire and run while the request holds a PBKDF2 slot:
+// sleeping there would hold the slot and an httplib worker through an outage,
+// so a login pile-up would starve unrelated routes (/metrics, SSE). `mfa_status`
+// is also the exact call #2396 names as denying ALL logins - it 503s a
+// legitimate, correct-password login on a blip. A failed reserve is itself a
+// fail-CLOSED 503 and the client retries. NO `acquire_with_retry` call
+// therefore ever sleeps while a PBKDF2 slot is held.
 // Worst-case added latency past the first attempt:
 // kAcquireRetries * (kAcquireRetryBackoff + kAcquireRetryTimeout) =
 // 2 * (150 + 150) = 600ms.
@@ -1376,21 +1373,17 @@ AuthDB::recheck_role_locked(const std::string& username,
     // mfa_verify_login_code's replay guard above. kWriteTimeout (not
     // kReadTimeout) because FOR UPDATE takes a write-class lock, matching
     // that precedent. with_txn_for does a SINGLE bounded try_acquire_for (no
-    // #2396 retry loop), matching the acquire-shape discipline this file's
-    // stripe-held call sites already use.
+    // #2396 retry loop), matching the acquire-shape discipline of this
+    // file's lockout reserve / refund.
     //
-    // Safety argument (security-guardian Gate 8 re-review correction: an
-    // earlier draft of this comment leaned on the /login stripe mutex -
-    // auth_routes.cpp's login_lock_for - as if it universally guarded this
-    // call; it doesn't, since the stripe is only taken when
-    // `auth_lockout_threshold > 0`, an operator-configurable setting that
-    // can be 0). The actual safety argument doesn't need the stripe: this
-    // critical section (one SELECT, one fast/uncontended mu_ map write, one
-    // COMMIT) is microseconds, not anywhere near kWriteTimeout's ceiling, so
-    // N concurrent same-username rechecks drain in roughly N x low-single-
-    // digit-ms regardless of whether the stripe happens to be serializing
-    // them too - the row lock's own bounded hold time is what keeps this
-    // safe on the shared connection pool, with or without the stripe.
+    // Safety argument: this critical section (one SELECT, one fast/uncontended
+    // mu_ map write, one COMMIT) is microseconds, not anywhere near
+    // kWriteTimeout's ceiling, so N concurrent same-username rechecks drain in
+    // roughly N x low-single-digit-ms. The row lock's own bounded hold time is
+    // what keeps this safe on the shared connection pool. The password
+    // lockout's reserve (`reserve_password_attempt`) takes the same row lock
+    // for one statement, so a same-name flood queues behind these short
+    // holds, each wait bounded by that statement's own lock_timeout.
     //
     // authdb Gate 8 finding: kWriteTimeout only bounds the connection
     // ACQUIRE (with_txn_for's try_acquire_for). Once inside the txn, the
@@ -1626,10 +1619,10 @@ AuthDB::lockout_status(const std::string& username) {
         return std::unexpected(AuthDBError::InvalidUsername);
     }
     // Plain single acquire: #2396's bounded RETRY is deliberately NOT applied
-    // here (nor in record_failed_login / clear_failed_logins) — this read runs
-    // under the /login per-username stripe mutex, and retrying (sleeping) under
-    // it would amplify an outage into worker-pool starvation (see
-    // acquire_with_retry). An empty lease still reports StoreBusy (empty lease
+    // here (nor in the lockout reserve / refund): a retry would sleep while the
+    // request holds a PBKDF2 slot and a worker, amplifying an outage into
+    // worker-pool starvation (see acquire_with_retry). This read has no route
+    // caller since #8215 (the reserve replaced it); it remains for tests. An empty lease still reports StoreBusy (empty lease
     // == StoreBusy, retry or not), so a pool-acquire timeout stays correctly
     // labelled; lockout_status fails OPEN at the caller regardless.
     auto lease = impl_->pool.try_acquire_for(kReadTimeout);
@@ -1669,9 +1662,10 @@ AuthDB::record_failed_login(const std::string& username, int threshold, int wind
     // correctly (a past `locked_until`). Production callers always pass a
     // positive operator-configured window; there is nothing to defend here.
 
-    // Plain single acquire: stripe-held write, no #2396 retry (see
-    // acquire_with_retry SCOPE). A blip here only 503s a wrong-password
-    // attempt, and retrying under the login stripe is the starvation vector.
+    // Plain single acquire: no #2396 retry (see acquire_with_retry SCOPE).
+    // No route calls this since #8215 (`reserve_password_attempt` counts the
+    // attempt BEFORE the verify); it remains as the pre-reservation recorder
+    // the lockout tests drive directly.
     // An empty lease reports StoreBusy so this fail-closed 503's degrade metric
     // labels a pool-acquire timeout as pool_acquire_timeout, not query_error.
     auto lease = impl_->pool.try_acquire_for(kWriteTimeout);
@@ -1707,11 +1701,99 @@ AuthDB::record_failed_login(const std::string& username, int threshold, int wind
     return out;
 }
 
+// ── Password attempt reservation (#8215, PR A) ───────────────────────────────
+
+namespace {
+/// The row-lock wait of the password reserve / refund. SHORT on purpose: the pool's per-connection
+/// `lock_timeout` is 10 s, and a long wait on a contended `auth.users` row pins a PBKDF2 slot AND
+/// an httplib worker for that long. Healthy holders keep the row for microseconds (one SELECT FOR
+/// UPDATE, one UPDATE), so this only fires behind a stalled writer.
+constexpr std::chrono::milliseconds kPasswordAttemptLockWait{500};
+} // namespace
+
+std::expected<AuthDB::PasswordReservation, AuthDBError>
+AuthDB::reserve_password_attempt(const std::string& username, int threshold, int window_secs) {
+    if (threshold <= 0 || window_secs <= 0)
+        return std::unexpected(AuthDBError::WriteFailed); // misconfigured: refuse, never fail open
+    if (!is_valid_username(username))
+        return std::unexpected(AuthDBError::InvalidUsername);
+    // ONE statement is the authority (kReservePasswordAttemptSql): the row lock serialises
+    // concurrent reservations (across replicas too) and `reserved` comes from the PRE-update
+    // state read under that lock. It runs in a one-statement transaction only so the row-lock
+    // wait can be bounded by a transaction-scoped lock_timeout (set_config, bound parameter, as
+    // recheck_role_locked does); a single un-retried bounded acquire, so nothing here retries.
+    // StoreBusy covers an empty lease AND a lock_timeout expiry (SQLSTATE 55P03): both are the
+    // store being too busy to count the attempt, and both fail the login CLOSED (503).
+    AuthDBError err = AuthDBError::StoreBusy;
+    std::optional<PasswordReservation> got;
+    const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+        pg::PgResult set_lt = pg::exec_params(
+            conn, "SELECT set_config('lock_timeout', $1, true)",
+            std::vector<std::string>{std::to_string(kPasswordAttemptLockWait.count()) + "ms"});
+        if (set_lt.status() != PGRES_TUPLES_OK) {
+            err = AuthDBError::WriteFailed;
+            return false;
+        }
+        pg::PgResult res = pg::exec_params(
+            conn, auth_sql::kReservePasswordAttemptSql,
+            std::vector<std::string>{std::to_string(threshold), std::to_string(window_secs),
+                                     username});
+        if (res.status() != PGRES_TUPLES_OK) {
+            err = sqlstate_of(res) == "55P03" ? AuthDBError::StoreBusy : AuthDBError::WriteFailed;
+            return false;
+        }
+        PasswordReservation r;
+        if (PQntuples(res.get()) > 0) { // zero rows: no such active user, nothing to spend
+            r.failed_count = static_cast<int>(to_i64(col(res.get(), 0, 0)));
+            r.reserved = to_bool(col(res.get(), 0, 1));
+            r.locked = to_bool(col(res.get(), 0, 2));
+            r.just_locked = r.reserved && r.locked && r.failed_count == threshold;
+        }
+        got = r;
+        return true;
+    });
+    if (!committed || !got) {
+        // A lost COMMIT acknowledgement is indeterminate: the count may or may not have been
+        // taken. The caller fails closed either way.
+        return std::unexpected(committed ? AuthDBError::WriteFailed : err);
+    }
+    return *got;
+}
+
+std::expected<void, AuthDBError>
+AuthDB::refund_password_attempt(const std::string& username, int count, int threshold) {
+    if (!is_valid_username(username))
+        return std::unexpected(AuthDBError::InvalidUsername);
+    if (count <= 0 || threshold <= 0)
+        return {}; // nothing was reserved (unknown name) or lockout is off
+    AuthDBError err = AuthDBError::StoreBusy;
+    const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+        pg::PgResult set_lt = pg::exec_params(
+            conn, "SELECT set_config('lock_timeout', $1, true)",
+            std::vector<std::string>{std::to_string(kPasswordAttemptLockWait.count()) + "ms"});
+        if (set_lt.status() != PGRES_TUPLES_OK) {
+            err = AuthDBError::WriteFailed;
+            return false;
+        }
+        pg::PgResult res = pg::exec_params(
+            conn, auth_sql::kRefundPasswordAttemptSql,
+            std::vector<std::string>{std::to_string(count), std::to_string(threshold), username});
+        if (res.status() != PGRES_COMMAND_OK) {
+            err = sqlstate_of(res) == "55P03" ? AuthDBError::StoreBusy : AuthDBError::WriteFailed;
+            return false;
+        }
+        return true;
+    });
+    if (!committed)
+        return std::unexpected(err);
+    return {};
+}
+
 std::expected<void, AuthDBError> AuthDB::clear_failed_logins(const std::string& username) {
     if (!is_valid_username(username)) {
         return std::unexpected(AuthDBError::InvalidUsername);
     }
-    // Plain single acquire: stripe-held write, no #2396 retry (see
+    // Plain single acquire: no #2396 retry (see
     // acquire_with_retry SCOPE). clear_failed_logins fails OPEN at the caller,
     // so a blip here is logged and the login proceeds — nothing to ride out.
     // An empty lease still reports StoreBusy (empty lease == StoreBusy).

@@ -16,7 +16,7 @@
 ///     `bg_cap = min(4, max(1, max(1, C/2)/2))` slots (4 at C = 66) that no other class can
 ///     consume: the other two classes together are bounded at `main_cap = C - bg_cap` (62). The
 ///     lane is exactly that size and is held to ONE slot per source address whatever the
-///     configured per-source cap; it takes no per-username stripe.
+///     configured per-source cap; it takes no lockout reservation.
 ///   - kUnauthenticated (POST /login, the recovery-code check behind a pending login token) may
 ///     hold at most `main_cap - max(1, main_cap/2)` slots (31) and at most `per_source_cap` per
 ///     source address.
@@ -220,25 +220,22 @@ struct LoginSizing {
     int break_glass_lane;       // min(4, cap/4), one per source address
     int unauthenticated_lane;
     int authenticated_lane;
-    int stripe_waiters;         // global ceiling on requests waiting for a username stripe
-    bool small_pool;            // pool < 64: lanes or waiter ceilings are reduced
+    bool small_pool;            // pool < 64: the lanes are reduced
     bool per_source_covers_lane; // per-source cap >= unauthenticated lane: one address can fill it
-    bool pool_crowded;          // cap + waiters >= pool: logins alone can occupy every worker
+    bool pool_crowded;          // cap >= pool: logins alone can occupy every worker
 };
 
 inline LoginSizing login_sizing(std::size_t pool, int per_source_cap) {
     const std::size_t cap_want = std::max<std::size_t>(8, pool / 4);
     const int cap = static_cast<int>(std::min(cap_want, std::max<std::size_t>(4, pool / 2)));
     const auto ln = Pbkdf2Budget::lanes_for_cap(cap);
-    const int waiters = static_cast<int>(std::max<std::size_t>(2, pool / 8));
     return {cap,
             ln.break_glass,
             ln.unauthenticated,
             ln.authenticated,
-            waiters,
             pool < 64 || ln.break_glass < kBreakGlassLaneMax,
             per_source_cap >= ln.unauthenticated,
-            static_cast<std::size_t>(cap + waiters) >= pool};
+            static_cast<std::size_t>(cap) >= pool};
 }
 
 inline const char* to_string(Pbkdf2Refusal r) {
