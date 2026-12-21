@@ -27,10 +27,15 @@ token (the PR fuzz job additionally holds `security-events: write`, so a
 poisoned run there could also tamper with code-scanning alerts); the
 routine-case ceiling is misdirected pruning and crash noise on a
 non-required check. Revisit if the check ever becomes required (tracked on
-#3773/#3775). And every artifact download FAILS OPEN
-(missing/expired corpus → seeds, missing coverage → keep-all), so a
-degraded run is distinguishable from a corpus-fed one only by the
-download-miss warnings in the job logs.
+#3773/#3775). The PR job asks for each built target's corpus by name (a lookup and a download
+per target; the "Fetch fuzz corpora by name" step), unpacks only
+regular files with relative member names, and runs the fuzzers with the no-op
+ClusterFuzz deployment, so the run step makes no artifact request of its own;
+because that deployment skips the crash upload, a failed run uploads
+`out/artifacts` as the `cflite-pr-crashes` workflow artifact. Every artifact
+download FAILS OPEN (missing/expired corpus → seeds, missing coverage →
+keep-all), so a degraded run is distinguishable from a corpus-fed one only by
+the `cflite corpus` notices in the job logs.
 
 ## Current targets (tests/fuzz/)
 
@@ -46,6 +51,7 @@ download-miss warnings in the job logs.
 | `fuzz_cert_keystore` | the JKS, JCEKS and BKS layout readers of the certificate scan (entry walk, certificate views, the ranges an integrity value covers) | the bytes of a keystore found on disk decide every length, count and string length the reader follows; each must be judged against the bytes that remain, nothing may be allocated from a stated count, and no view may leave the input |
 | `fuzz_cert_carried` | the CMS SignedData reader with its signer roles, and the JWK and JWKS reader with the decoder of a key's canonical form | a signed binary's signature, a catalogue file or a key-set file found on disk decides every length, count and nesting depth these readers follow; each must be judged against the bytes that remain, no span may leave the input, and a file with a private key member must yield no key and no certificate |
 | `fuzz_cert_relatives` | the pure decoders of revocation lists, OCSP responses, certificate requests, attribute certificates, card verifiable certificates, trust lists and timestamp tokens (with the SignedData content walk under them) and EFI signature lists | a planted file or a firmware variable supplies every tag, length and count these decoders follow; each must be judged against the bytes that remain, nothing may be allocated from a stated count, and the content and certificate spans handed back must stay inside the input |
+| `fuzz_cert_cursor` | the sealed cursor of the certificates actions: the seal around the body, the body codec and its bounds | the token is wholly caller controlled, so the decoder must be total and everything it accepts must be the canonical spelling of what it decodes to; a count or length must be judged against the bytes that remain |
 | `fuzz_mount_entries` | the host's mountinfo table (`mount_entries`), the lenient network-mount reading, the strict rule (`StrictNetworkMounts`) and the strict stream reader (`read_strict_network_mounts_stream`), including a table read in two batches cut at a line end and a stream read cut at any byte | the table is a host file, so each reading must be total on any bytes, count every line as an entry or as malformed, answer a batched read as it answers the whole, and refuse a table with a row the parser cannot take |
 | `fuzz_ntfs_usn` | the NTFS enumeration output (`FSCTL_ENUM_USN_DATA` records), the hard-link information buffer and the volume-name grammar | lengths, offsets and file names come from the volume and from whoever created a file; each decoder must be total, all-or-nothing and inside its limits |
 | `fuzz_deployment_parse` | deployment config fields + content_dist output | operator strings + agent bytes gate the mutating deploy step |

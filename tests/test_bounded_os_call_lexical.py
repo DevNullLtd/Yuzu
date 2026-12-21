@@ -18,7 +18,7 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
   (d) each WIRED site keeps the text that handles a bounded answer, in shells no unit test reaches:
       shares' unanswered page; users' "did not complete" returns, its declaration of a failed or
       cut read, its return on a refused session listing, and the tool budget's deadline, settlement
-      and end-of-run status on the per-account tools; the status device_identity and network_config
+      and end-of-run status on the per-account tools; the status device_identity, network_config and os_info
       forward; the cause filesystem_posture puts on its VSS marks; and disk_actions' volumes leg,
       which hands read_volumes' answer to its portable half;
   (e) no `.detach(`: a thread detached by plugin code can outlive the plugin;
@@ -233,6 +233,11 @@ WIRED = (
      r"[^;]*;\s*yuzu::agent::forward_bounded_failure\s*\(\s*ctx\s*,\s*list\.status\s*,\s*\)\s*;"
      r"\s*if\s*\(\s*yuzu::network_config::emit_adapter_list_failure\s*\(\s*ctx\s*,\s*list\s*\)\s*\)",
      1),
+    # os_info's one registry read forwards a call that did not answer; os_name and os_build return 1 without a row,
+    # and the three Windows fact actions write a `-` row and return 0.
+    ("os_info/src/os_info_plugin.cpp", r"\bread_hklm_values\s*\(",
+     r"[^;]*;\s*return\s*!\s*yuzu::agent::forward_bounded_failure\s*\(\s*ctx\s*,\s*out\.status\s*,"
+     r"\s*\)\s*;", 1),
     ("filesystem_posture/src/filesystem_posture_win.cpp", r"\bread_vss_snapshots\s*\(",
      r"[\s\S]*?\bprovenance\.append\s*\(\s*\)\s*\.append\s*\(\s*mark\.cause\s*\)\s*;", 1),
     # The ETW session read is the pure report's only input.
@@ -774,6 +779,7 @@ class BoundedOsCall(unittest.TestCase):
         identity = "device_identity/src/device_identity_plugin.cpp"
         network = "network_config/src/network_config_plugin.cpp"
         posture = "filesystem_posture/src/filesystem_posture_win.cpp"
+        osinfo = "os_info/src/os_info_plugin.cpp"
         hardening = "system_hardening/src/system_hardening_win.cpp"
         disks = "disk_actions/src/disk_actions_win.cpp"
         certs_discover = "certificates/src/certificates_discover_win.cpp"
@@ -799,6 +805,7 @@ class BoundedOsCall(unittest.TestCase):
             (users, r"if \(!read\.enumerated\)\s+return 1;", "", 2),
             (identity, r"yuzu::agent::forward_bounded_failure\([^;]*;", "", 1),
             (network, r"yuzu::agent::forward_bounded_failure\([^;]*;", "", 1),
+            (osinfo, r"yuzu::agent::forward_bounded_failure\([^;]*;", "", 1),
             (network, r"if \(yuzu::network_config::emit_adapter_list_failure\(ctx, list\)\)", "if (false)", 1),
             (posture, r"provenance\.append\([^;]*mark\.cause\);", "", 1),
             (hardening, r"trace::build_trace_report\(read\)", "trace::build_trace_report(other)", 1),
