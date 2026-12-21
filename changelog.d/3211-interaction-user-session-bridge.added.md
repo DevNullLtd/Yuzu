@@ -9,8 +9,8 @@
   (at most 16 open, 500 kept and 32 MiB in all, refused rather than evicted), starts the collector in
   each signed-in user's session, shows it again after a sign-out, a helper crash or an agent restart
   until the window ends, and answers by `stream_id` or by the request's command id. The record keeps
-  a delivery trail (shown, shown again, closed and why) that is written before a form is shown, and
-  is purged 30 days after the window ends behind a clock guard.
+  a delivery trail (requested, requested again, closed and why) that is written before the helper is
+  asked to show a form, and is purged 30 days after the window ends behind a clock guard.
 - **Windows backend of the user-session bridge (agent).** The agent reaches a signed-in user through a
   helper program, `yuzu-session-helper.exe`, that a scheduled task the installer registers starts in
   that user's session (`yuzu-agent --register-session-task` and `--unregister-session-task` do the
