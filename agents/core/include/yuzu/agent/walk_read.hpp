@@ -115,33 +115,6 @@ struct WalkPageRead {
     yuzu::shared::fs_walk::ListResult list; ///< meaningful only when Completed
 };
 
-/// What a stamp found at the entry the listing named a file: `placeholder` a cloud file (known from the listing or
-/// first seen on the opened handle), `link` a link (the entry was swapped after the listing, or the open
-/// refused it as one), `unreadable` anything that could not be opened or is not a regular file.
-enum class WalkStampKind { stamped, placeholder, link, unreadable };
-
-struct WalkStampRead {
-    BoundedStatus status{BoundedStatus::Rejected};
-    WalkStampKind kind{WalkStampKind::unreadable};
-    yuzu::shared::fs_read::FileStamp stamp;
-};
-
-/// How a hash ended. `interrupted`: the stop flag was seen, nothing was hashed to the end.
-enum class WalkHashKind {
-    ok,
-    interrupted,
-    changed,
-    timeout,
-    busy,
-    sharing_violation,
-    placeholder,
-    link,
-    not_regular,
-    mount_refused,
-    access_denied,
-    read_failure,
-};
-
 /// How a file's tag call ended, on either side. A write (after a hash): `written` (the tag was set), `kept` (the
 /// attribute already held the right bytes, no set), `changed` (the file moved under the call), `interrupted`
 /// (the stop flag was seen before the set), `timeout`, `busy`, `access_denied`, `read_only`, `ea_limit`,
@@ -165,6 +138,38 @@ enum class WalkTagKind {
     lead,
     absent,
     mismatch,
+};
+
+/// What a stamp found at the entry the listing named a file: `placeholder` a cloud file (known from the listing or
+/// first seen on the opened handle), `link` a link (the entry was swapped after the listing, or the open
+/// refused it as one), `unreadable` anything that could not be opened or is not a regular file.
+enum class WalkStampKind { stamped, placeholder, link, unreadable };
+
+struct WalkStampRead {
+    BoundedStatus status{BoundedStatus::Rejected};
+    WalkStampKind kind{WalkStampKind::unreadable};
+    yuzu::shared::fs_read::FileStamp stamp;
+    /// With a key and `read_tags`, how the read of the file's tag ended: `lead`, `absent`, `mismatch` or `failed`
+    /// (`WalkTagKind`, below); `none` when no tag call was made. A tag is a lead and never a proof: `lead` carries
+    /// the digest a tag whose MAC verifies for this file names, and the file is still hashed.
+    WalkTagKind tag{WalkTagKind::none};
+    std::string lead; ///< lower-case SHA-256 of a `lead` tag
+};
+
+/// How a hash ended. `interrupted`: the stop flag was seen, nothing was hashed to the end.
+enum class WalkHashKind {
+    ok,
+    interrupted,
+    changed,
+    timeout,
+    busy,
+    sharing_violation,
+    placeholder,
+    link,
+    not_regular,
+    mount_refused,
+    access_denied,
+    read_failure,
 };
 
 struct WalkHashRead {

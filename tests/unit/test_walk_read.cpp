@@ -740,6 +740,100 @@ TEST_CASE("walk read: a stop flag seen before the confirming hash answers interr
     CHECK(next.tag == yuzu::agent::WalkTagKind::kept);
     CHECK(g_reads.load() == pass);
 }
+
+namespace {
+
+/// The stamp read of the fixture's file, as a walk's listing does it.
+yuzu::agent::WalkStampRead stamp_read_of(const yuzu::agent::WalkVolume& volume, const std::string& path) {
+    const std::size_t slash = path.rfind('/');
+    return yuzu::agent::read_walk_stamp(volume, path.substr(0, slash == 2 ? 3 : slash), path.substr(slash + 1), nullptr, 30s);
+}
+
+/// The volume of `f` that also reads tags under `key`.
+yuzu::agent::WalkVolume reading(const TagFixture& f, const std::shared_ptr<const yuzu::agent::TagKey>& key) {
+    auto v = f.volume;
+    v.tag_key = key;
+    v.read_tags = true;
+    return v;
+}
+
+/// Sets the file's attribute to `bytes` through a handle of its own, as another process would.
+void set_tag_bytes(const std::filesystem::path& file, const std::string& bytes) {
+    const auto handle = open_rights(file, GENERIC_READ);
+    REQUIRE(handle.h != INVALID_HANDLE_VALUE);
+    const auto seen = yuzu::agent::win::read_tag_ea_bounded(handle.h, 5s);
+    const auto wrote = yuzu::agent::win::write_tag_ea_bounded(handle.h, bytes, seen.stamp, nullptr, 5s);
+    REQUIRE(wrote.status == yuzu::agent::BoundedStatus::Completed);
+    REQUIRE(wrote.outcome == yuzu::agent::win::FileEaOutcome::ok);
+}
+
+} // namespace
+
+TEST_CASE("walk read: a stamp reads and verifies the tag the hash wrote, and a lead is the digest and nothing more",
+          "[walk_read][win_file_ea][agent]") {
+    TagFixture f;
+    const auto hashed = yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, nullptr, 30s);
+    REQUIRE(hashed.tag == yuzu::agent::WalkTagKind::written);
+    const auto r = stamp_read_of(reading(f, f.key), f.path);
+    REQUIRE(r.kind == yuzu::agent::WalkStampKind::stamped);
+    CHECK(r.tag == yuzu::agent::WalkTagKind::lead);
+    CHECK(r.lead == hashed.hex);
+    CHECK(r.stamp == hashed.after);
+}
+
+TEST_CASE("walk read: a stamp with reads off makes no tag call", "[walk_read][win_file_ea][agent]") {
+    TagFixture f;
+    REQUIRE(yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, nullptr, 30s).tag == yuzu::agent::WalkTagKind::written);
+    auto volume = f.tagged();
+    volume.read_tags = false;
+    const auto r = stamp_read_of(volume, f.path);
+    REQUIRE(r.kind == yuzu::agent::WalkStampKind::stamped);
+    CHECK(r.tag == yuzu::agent::WalkTagKind::none);
+    CHECK(r.lead.empty());
+}
+
+TEST_CASE("walk read: a file with no attribute is absent", "[walk_read][win_file_ea][agent]") {
+    TagFixture f;
+    const auto r = stamp_read_of(reading(f, f.key), f.path);
+    REQUIRE(r.kind == yuzu::agent::WalkStampKind::stamped);
+    CHECK(r.tag == yuzu::agent::WalkTagKind::absent);
+    CHECK(r.lead.empty());
+}
+
+TEST_CASE("walk read: a copied, damaged or foreign tag is a mismatch and never a lead", "[walk_read][win_file_ea][agent]") {
+    TagFixture f;
+    REQUIRE(yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, nullptr, 30s).tag == yuzu::agent::WalkTagKind::written);
+    const std::string tag = read_tag_now(f.file).value;
+    REQUIRE_FALSE(tag.empty());
+
+    // the same tag on another file of the same bytes
+    const auto other = f.file.parent_path() / "copy";
+    std::ofstream(other, std::ios::binary) << "abc";
+    set_tag_bytes(other, tag);
+    const std::string other_path = yuzu::shared::fs_walk::walk_path_from_native(other.string());
+    const auto copied = stamp_read_of(reading(f, f.key), other_path);
+    REQUIRE(copied.kind == yuzu::agent::WalkStampKind::stamped);
+    CHECK(copied.tag == yuzu::agent::WalkTagKind::mismatch);
+    CHECK(copied.lead.empty());
+
+    // a flipped byte of the digest
+    std::string flipped = tag;
+    flipped[5] = static_cast<char>(flipped[5] ^ 0x01);
+    set_tag_bytes(f.file, flipped);
+    const auto damaged = stamp_read_of(reading(f, f.key), f.path);
+    CHECK(damaged.tag == yuzu::agent::WalkTagKind::mismatch);
+    CHECK(damaged.lead.empty());
+
+    // a tag sealed under another key: the file is tagged afresh under the first key, and read under a second
+    set_tag_bytes(f.file, tag);
+    yuzu::test::TempDir other_dir{"yuzu_test_walk_tag_other_key_"};
+    std::filesystem::create_directories(other_dir.path);
+    const auto second = yuzu::agent::open_walk_tag_key(other_dir.path, nullptr, 30s);
+    REQUIRE(second.key);
+    const auto foreign = stamp_read_of(reading(f, second.key), f.path);
+    CHECK(foreign.tag == yuzu::agent::WalkTagKind::mismatch);
+    CHECK(foreign.lead.empty());
+}
 #endif
 
 #if defined(__APPLE__)

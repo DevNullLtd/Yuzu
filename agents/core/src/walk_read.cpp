@@ -423,6 +423,13 @@ WalkStampRead stamp_os(const WalkVolume& volume, const std::string& dir, const s
     if (const auto stamp = fsw::content_stamp(opened.h.get())) {
         out.kind = WalkStampKind::stamped;
         out.stamp = *stamp;
+        if (volume.tag_key && volume.read_tags) {
+            // The attribute read re-opens the duplicate of this attribute-only handle: no data right, no name.
+            const win::FileEaResult read = win::read_tag_ea_bounded(opened.h.get(), win::kFileEaDeadline);
+            WalkTagLead lead = walk_tag_lead_of(read, out.stamp, *volume.tag_key);
+            out.tag = lead.kind;
+            out.lead = std::move(lead.hex);
+        }
     }
     return out;
 }
@@ -691,7 +698,13 @@ WalkStampRead read_walk_stamp(const WalkVolume& volume, const std::string& dir, 
     SingleFlightSlot* const slot = volume_slot(Kind::stamp, volume.walk_root);
     if (slot == nullptr)
         return {};
-    return bounded<WalkStampRead>(*slot, deadline, cancel,
+#if defined(_WIN32)
+    // A stamp that also reads the tag waits for that call too.
+    const auto tag_read_time = volume.tag_key && volume.read_tags ? win::kFileEaDeadline : std::chrono::milliseconds{0};
+#else
+    const auto tag_read_time = std::chrono::milliseconds{0}; // no tag is read on this build
+#endif
+    return bounded<WalkStampRead>(*slot, deadline + tag_read_time, cancel,
                                   [volume = volume, dir = dir, name = name] { return stamp_os(volume, dir, name); });
 }
 
