@@ -1053,8 +1053,11 @@ workflows. A target with no stored corpus is new: it is fuzzed from its seeds,
 with a notice, and its first batch run creates the corpus. If a corpus may exist
 but cannot be fetched, a PR run warns and fuzzes that target from seeds, while
 a batch, coverage or prune run **fails before fuzzing**. That is deliberate:
-continuing would upload a corpus grown from seeds as the newest one. Re-run the
-failed job once the cause (usually the API quota) has cleared.
+continuing would upload a corpus grown from seeds as the newest one. To
+recover, read the annotations of the "Fetch stored corpora" step. HTTP 403 (API
+quota) or 5xx clears by itself: re-run the job later. If it says the newest
+copies are unusable, a re-run cannot help: delete the artifacts it names, then
+re-run. Only corpora from this repo's own `dev` runs are used.
 
 ### Capability matrix drift gate (`check-capability-matrix.sh`, #2204)
 

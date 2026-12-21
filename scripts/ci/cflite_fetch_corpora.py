@@ -9,8 +9,7 @@ workflows (run 50813967458 died at page 4850). Batch mode had a second problem: 
 download is only logged, so batch fuzzed from seeds and uploaded that small
 result as the target's newest corpus.
 
-So the workflows run this script first. It asks for each corpus BY NAME (one
-request) and unpacks it into <workspace>/cifuzz-corpus/<target>. run_fuzzers is
+So the workflows run this script first. It asks for each corpus BY NAME and unpacks it into <workspace>/cifuzz-corpus/<target>. run_fuzzers is
 then given a token GitHub refuses at once: its own lookup ends after one
 request, and it fuzzes from the files already in that directory.
 
@@ -45,6 +44,7 @@ import zlib
 TARGET_NAME = re.compile(r"[A-Za-z0-9_-]+")
 FUZZ_ENTRY_POINT = b"LLVMFuzzerTestOneInput"  # how upstream recognises a target
 CORPUS_BRANCH = "dev"
+MAX_PAGES = 5  # of 100 artifacts with one target's name
 MAX_CANDIDATES = 3  # newest first; an older one is used only if a newer is damaged
 ATTEMPTS = 3
 SOCKET_TIMEOUT = 20  # seconds without any data
@@ -59,6 +59,10 @@ class FetchError(Exception):
 
 class DamagedArtifact(Exception):
     """The artifact was downloaded but does not hold a usable corpus."""
+
+
+class EmptyArtifact(DamagedArtifact):
+    """A sound archive with no files in it."""
 
 
 class DropAuthOnRedirect(urllib.request.HTTPRedirectHandler):
@@ -108,7 +112,7 @@ def get(url, token, out, give_up_at):
             error.close()
             if error.code < 500:  # 401, 403 (quota), 404: asking again cannot help
                 raise FetchError(fault) from None
-        except (OSError, http.client.HTTPException) as error:
+        except (OSError, ValueError, http.client.HTTPException) as error:
             fault = f"{type(error).__name__}: {error}"
         if attempt < ATTEMPTS:
             time.sleep(RETRY_DELAY * attempt)
@@ -116,23 +120,39 @@ def get(url, token, out, give_up_at):
 
 
 def find_artifacts(api, repo, token, target, give_up_at):
-    """Live corpora of `target` from this repository's dev runs, newest first."""
-    query = urllib.parse.urlencode({"name": f"cifuzz-corpus-{target}", "per_page": 100})
-    with tempfile.TemporaryFile() as body:
-        get(f"{api}/repos/{repo}/actions/artifacts?{query}", token, body, give_up_at)
-        try:
-            usable = []
-            for artifact in json.load(body)["artifacts"]:
-                run = artifact["workflow_run"] or {}
-                if (not artifact["expired"]
-                        and artifact["name"] == f"cifuzz-corpus-{target}"
-                        and run.get("head_branch") == CORPUS_BRANCH
-                        and run.get("repository_id") is not None
-                        and run.get("head_repository_id") == run.get("repository_id")):
-                    usable.append((artifact["created_at"], int(artifact["id"])))
-        except (ValueError, KeyError, TypeError, AttributeError) as error:
-            raise FetchError(f"unexpected artifact list ({type(error).__name__})") from None
-    return [artifact_id for _, artifact_id in sorted(usable, reverse=True)]
+    """Live corpora of `target` from this repository's dev runs, newest first.
+
+    Empty only once every record of that name has been seen: "none on this page"
+    is not "no stored corpus", and batch overwrites on the second.
+    """
+    seen = 0
+    for page in range(1, MAX_PAGES + 1):
+        query = urllib.parse.urlencode(
+            {"name": f"cifuzz-corpus-{target}", "per_page": 100, "page": page})
+        usable = []
+        with tempfile.TemporaryFile() as body:
+            get(f"{api}/repos/{repo}/actions/artifacts?{query}", token, body, give_up_at)
+            try:
+                answer = json.load(body)
+                total, records = int(answer["total_count"]), answer["artifacts"]
+                for artifact in records:
+                    run = artifact["workflow_run"] or {}
+                    if (not artifact["expired"]
+                            and artifact["name"] == f"cifuzz-corpus-{target}"
+                            and run.get("head_branch") == CORPUS_BRANCH
+                            and run.get("repository_id") is not None
+                            and run.get("head_repository_id") == run.get("repository_id")):
+                        usable.append((artifact["created_at"], int(artifact["id"])))
+                seen += len(records)
+            except (ValueError, KeyError, TypeError, AttributeError) as error:
+                raise FetchError(f"unexpected artifact list ({type(error).__name__})") from None
+        if usable:
+            return [artifact_id for _, artifact_id in sorted(usable, reverse=True)]
+        if seen >= total:
+            return []
+        if not records:  # upstream's endless case: the count promises more than there is
+            break
+    raise FetchError(f"saw {seen} of {total} artifacts of that name and none was usable")
 
 
 def unpack(archive, target, directory):
@@ -152,10 +172,10 @@ def unpack(archive, target, directory):
             while inner.read(1 << 20):  # zipfile checks the CRC only at the end
                 pass
     except (zipfile.BadZipFile, tarfile.TarError, KeyError, EOFError, ValueError,
-            zlib.error) as error:
+            RuntimeError, zlib.error) as error:
         raise DamagedArtifact(f"{type(error).__name__}: {error}") from None
     if count == 0:
-        raise DamagedArtifact("the archive holds no files")
+        raise EmptyArtifact("the archive holds no files")
     return count
 
 
@@ -164,6 +184,7 @@ def fetch(api, repo, token, target, corpora, give_up_at):
     candidates = find_artifacts(api, repo, token, target, give_up_at)
     if not candidates:
         return None
+    tried, only_empty = [], True
     for artifact_id in candidates[:MAX_CANDIDATES]:
         # Unpack beside the destination, then rename: never a partial corpus.
         staging = tempfile.mkdtemp(prefix=".fetch-", dir=corpora)
@@ -176,10 +197,15 @@ def fetch(api, repo, token, target, corpora, give_up_at):
             os.rename(staging, os.path.join(corpora, target))
             return count
         except DamagedArtifact as error:
-            annotate("warning", f"{target}: artifact {artifact_id} is damaged ({error})")
+            tried.append(str(artifact_id))
+            only_empty = only_empty and isinstance(error, EmptyArtifact)
+            annotate("warning", f"{target}: artifact {artifact_id} is unusable ({error})")
         finally:
             shutil.rmtree(staging, ignore_errors=True)
-    raise FetchError("no undamaged copy among the newest stored corpora")
+    if only_empty and len(candidates) <= MAX_CANDIDATES:
+        return None  # only empty corpora: nothing to lose, and failing would never end
+    raise FetchError(f"the newest stored copies are unusable; delete artifacts {', '.join(tried)} "
+                     "to recover, a re-run cannot help")
 
 
 def built_targets(build_out):
@@ -232,12 +258,14 @@ def main():
                 break
             continue
         if count is None:
-            annotate("notice", f"{target}: no stored corpus yet; fuzzing it from seeds")
+            annotate("notice", f"{target}: no stored corpus from dev (new target, or expired); "
+                               "fuzzing it from seeds")
         else:
             print(f"{target}: {count} files", flush=True)
     if failed and strict:
         annotate("error", "stopping, so that no corpus or coverage report built "
-                          "without the stored corpus replaces a good one (#10137)")
+                          "without the stored corpus replaces a good one. HTTP 403 or 5xx: "
+                          "re-run later. See docs/ci-architecture.md, ClusterFuzzLite.")
         return 1
     return 0
 

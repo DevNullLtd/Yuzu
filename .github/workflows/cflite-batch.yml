@@ -111,6 +111,7 @@ on:
       - 'agents/shared/ntfs_usn_*'
       - 'tests/fuzz/**'
       - '.clusterfuzzlite/**'
+      - 'scripts/ci/cflite_fetch_corpora.py'
       - '.github/workflows/cflite-batch.yml'
   workflow_dispatch:
     inputs:
@@ -317,6 +318,11 @@ jobs:
               `coverage can mis-prune an affected target) until those`,
               `artifacts expire, then falls back to seed corpora + keep-all`,
               `pruning. Not a merge gate.`,
+              ``,
+              `If the "Fetch stored corpora" step failed, it stopped on purpose`,
+              `before a good corpus could be overwritten. Its annotations say why:`,
+              `HTTP 403 (API quota) or 5xx clears by itself, so re-run the job`,
+              `later; for damaged artifacts, delete the ones it names, then re-run.`,
               ``,
               `(auto-posted by .github/workflows/cflite-batch.yml — close after a green run.)`,
             ].join('\n');

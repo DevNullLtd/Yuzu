@@ -18,13 +18,7 @@ artifacts (`cifuzz-corpus-<target>`, `cifuzz-coverage-latest`, 90-day
 retention); a red run auto-files a `cflite-batch-broken` issue. Two accepted
 limits, both candidly load-bearing: the coverage artifact is trusted by NAME
 repository-wide, so any workflow run in this repo (including an approved
-fork-PR run) could upload a shadow `cifuzz-coverage-latest` — and because
-upstream's filestore untars downloads with an unguarded `tarfile.extractall`
-(a standing upstream TODO), a malicious archive member (`../build-out/...`)
-can overwrite a freshly-built fuzzer and execute attacker-controlled code
-inside the fuzz job, bounded by the ephemeral runner and its read-scoped
-token (the PR fuzz job additionally holds `security-events: write`, so a
-poisoned run there could also tamper with code-scanning alerts); the
+fork-PR run) could upload a shadow `cifuzz-coverage-latest`; the
 routine-case ceiling is misdirected pruning and crash noise on a
 non-required check. Revisit if the check ever becomes required (tracked on
 #3773/#3775). Corpora do not share that limit: the workflows fetch them with

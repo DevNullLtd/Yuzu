@@ -86,6 +86,7 @@ on:
       - 'agents/shared/ntfs_usn_*'
       - 'tests/fuzz/**'
       - '.clusterfuzzlite/**'
+      - 'scripts/ci/cflite_fetch_corpora.py'
       - '.github/workflows/cflite-pr.yml'
 
 concurrency:
@@ -104,11 +105,11 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      actions: read            # cifuzz filestore reads cross-workflow artifacts
+      actions: read            # the fetch script and build_fuzzers read artifacts
                                # (cifuzz-corpus-<target>, cifuzz-coverage-latest)
                                # via the REST artifact API; unspecified scopes
-                               # in this block are none, which silently breaks
-                               # both corpus download and target pruning
+                               # in this block are none, which degrades every run
+                               # to seeds + keep-all
       security-events: write   # SARIF upload of crash findings
     steps:
       # #3770: a non-empty-but-STALE cifuzz-coverage-latest actively prunes a
@@ -151,13 +152,13 @@ jobs:
             echo "force_keep_all=true" >> "$GITHUB_OUTPUT"
             exit 0
           }
-          artifact=$(gh api "repos/${{ github.repository }}/actions/artifacts?name=cifuzz-coverage-latest&per_page=1" \
-            --jq '.artifacts[0] // empty') || fail_safe "could not query the GitHub artifacts API (gh api exit $?)"
+          artifact=$(gh api "repos/${{ github.repository }}/actions/artifacts?name=cifuzz-coverage-latest&per_page=100" \
+            --jq '[.artifacts[] | select(.expired == false)][0] // empty') || fail_safe "could not query the GitHub artifacts API (gh api exit $?)"
           # Nothing to prune against. Say keep-all explicitly: build_fuzzers
           # would reach the same answer, but only after paging through every
           # artifact in the repo for one that is not there (#10137).
           if [ -z "$artifact" ]; then
-            echo "::notice title=cflite coverage age::no cifuzz-coverage-latest artifact found - keep-all (nothing to prune against)."
+            echo "::notice title=cflite coverage age::no live cifuzz-coverage-latest artifact found - keep-all (nothing to prune against)."
             echo "force_keep_all=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi

@@ -5163,6 +5163,15 @@ test('workflow step extractor selftest',
   timeout: 30,
 )
 
+# #10137: the cflite workflows fetch corpora by name, and batch stops rather than
+# overwrite a good one. Runs the real script against a local fake GitHub.
+test('cflite corpus fetch',
+  _python3_test,
+  args: [files('test_cflite_fetch_corpora.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
 # #4800: pins scripts/test_gateway.py's summary/deadline guards and CT directory.
 # Platform placement: native Windows process-tree termination and stdout encoding
 # differ from POSIX. Hermetic children exercise both without needing Erlang.
