@@ -1789,6 +1789,8 @@ namespace {
 TEST_CASE("fs_walk_win: a big directory is walked completely across slices (real host)", "[.fs_walk_bigdir]") {
     const std::size_t count = bigdir_entries();
     WinTree t;
+    if (!volume_says(t.root).stable)
+        SKIP("the temporary directory is not on a volume with stable listing ids (not NTFS)");
     REQUIRE(fs::create_directory(t.root / "big"));
     for (std::size_t i = 0; i < count; ++i) {
         char name[16];
