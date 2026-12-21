@@ -24,9 +24,9 @@ AuthorityVerdict decide_submitter_authority(std::string_view submitter,
         granted = reads.holds_execute(username);
         break;
     case RbacEnforcement::Off:
-        if (!reads.holds_administrator)
+        if (!reads.holds_local_admin_role)
             return AuthorityVerdict::Unknown;
-        granted = reads.holds_administrator(username);
+        granted = reads.holds_local_admin_role(username);
         break;
     case RbacEnforcement::Unknown:
         return AuthorityVerdict::Unknown;

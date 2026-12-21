@@ -21,7 +21,7 @@ namespace {
 struct Reads {
     R mode = R::Enforced;
     std::optional<bool> execute = true;
-    std::optional<bool> administrator = false;
+    std::optional<bool> local_admin = false;
     std::optional<bool> active = true;
     mutable std::vector<std::string> calls;
 
@@ -35,9 +35,9 @@ struct Reads {
             calls.push_back("execute:" + who);
             return execute;
         };
-        reads.holds_administrator = [this](const std::string& who) {
-            calls.push_back("administrator:" + who);
-            return administrator;
+        reads.holds_local_admin_role = [this](const std::string& who) {
+            calls.push_back("local_admin:" + who);
+            return local_admin;
         };
         reads.account_active = [this](const std::string& who) {
             calls.push_back("active:" + who);
@@ -77,7 +77,7 @@ TEST_CASE("submitter authority: a grant read that could not be made is a hold, n
     CHECK(r.verdict("alice") == V::Unknown);
     Reads off;
     off.mode = R::Off;
-    off.administrator = std::nullopt;
+    off.local_admin = std::nullopt;
     CHECK(off.verdict("alice") == V::Unknown);
 }
 
@@ -88,7 +88,7 @@ TEST_CASE("submitter authority: a deactivated or removed local account is denied
     CHECK(r.verdict("alice") == V::Denied);
     Reads off;
     off.mode = R::Off;
-    off.administrator = true;
+    off.local_admin = true;
     off.active = false;
     CHECK(off.verdict("alice") == V::Denied);
 }
@@ -112,18 +112,50 @@ TEST_CASE("submitter authority: a grant alone does not answer for a deactivated 
     CHECK(r.calls[2] == "active:alice");
 }
 
-TEST_CASE("submitter authority: with RBAC off the Administrator role decides, not the securable",
+TEST_CASE("submitter authority: with RBAC off the local admin role decides, not the securable",
           "[outbound_submit][outbound_authority]") {
     Reads r;
     r.mode = R::Off;
     r.execute = false; // never consulted
-    r.administrator = true;
+    r.local_admin = true;
     CHECK(r.verdict("alice") == V::Permitted);
+    // The three reads of an RBAC-off check, in order: the state, the role, the account.
+    REQUIRE(r.calls.size() == 3);
+    CHECK(r.calls[0] == "enforcement");
+    CHECK(r.calls[1] == "local_admin:alice");
+    CHECK(r.calls[2] == "active:alice");
     for (const auto& call : r.calls)
         CHECK(call.rfind("execute:", 0) != 0);
-    r.administrator = false;
+    r.local_admin = false;
     r.execute = true; // would permit, but is not read with RBAC off
     CHECK(r.verdict("alice") == V::Denied);
+}
+
+TEST_CASE("submitter authority: with RBAC off a role read that cannot be made is a hold",
+          "[outbound_submit][outbound_authority]") {
+    Reads r;
+    r.mode = R::Off;
+    r.local_admin = std::nullopt;
+    CHECK(r.verdict("alice") == V::Unknown);
+    // The account is not read once the role read failed.
+    CHECK(r.calls.size() == 2);
+}
+
+TEST_CASE("submitter authority: with RBAC off an admin role on a deactivated account is denied, a "
+          "non-admin role on an active account is denied",
+          "[outbound_submit][outbound_authority]") {
+    Reads admin_inactive;
+    admin_inactive.mode = R::Off;
+    admin_inactive.local_admin = true;
+    admin_inactive.active = false;
+    CHECK(admin_inactive.verdict("alice") == V::Denied);
+    Reads user_active;
+    user_active.mode = R::Off;
+    user_active.local_admin = false;
+    user_active.active = true;
+    CHECK(user_active.verdict("alice") == V::Denied);
+    // Denied before the account is read.
+    CHECK(user_active.calls.size() == 2);
 }
 
 TEST_CASE("submitter authority: an enforcement state that cannot be confirmed is a hold",
@@ -143,7 +175,7 @@ TEST_CASE("submitter authority: a federated or empty id is denied without any re
         CHECK(r.calls.empty());
         // Denied even when every read would say yes.
         r.mode = R::Off;
-        r.administrator = true;
+        r.local_admin = true;
         CHECK(r.verdict(who) == V::Denied);
     }
 }
@@ -162,7 +194,7 @@ TEST_CASE("submitter authority: a missing read is a hold, not a pass",
     Reads off;
     off.mode = R::Off;
     auto no_admin = off.wire();
-    no_admin.holds_administrator = {};
+    no_admin.holds_local_admin_role = {};
     CHECK(OutboundSubmitterAuthority{no_admin}.check("alice") == V::Unknown);
 }
 

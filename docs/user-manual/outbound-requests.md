@@ -21,6 +21,13 @@ sends. There is no dashboard page. The rules of the queue are described for deve
   submit makes afterwards (for example the queue filled meanwhile) does, and a retry with the same
   caller key answers the stored request if one was made.
 
+- **The send-time check.** The sender repeats the submitter check just before it sends. With RBAC
+  enforcement on, the submitter must still hold `OutboundRequest:Execute`. With RBAC enforcement
+  off, the account's role must still be admin, the role submit admission reads. Either way
+  the account must be active. A submitter who no longer passes ends the queued request `dead`
+  (`submitter_not_permitted`), so demoting or deactivating an account stops its queued requests.
+  A check that cannot be completed holds the request instead of sending it.
+
 ## Submit and read
 
 | Call | MCP twin | Permission |

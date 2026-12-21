@@ -2827,6 +2827,15 @@ std::optional<bool> AuthManager::account_is_active(const std::string& username) 
     return *active;
 }
 
+std::optional<bool> AuthManager::holds_local_admin_role(const std::string& username) const {
+    const auto role = get_user_role(username);
+    if (role)
+        return *role == Role::admin;
+    if (role.error() == GetUserRoleError::NotFound)
+        return false;
+    return std::nullopt;
+}
+
 bool AuthManager::remove_user(const std::string& username) {
     return remove_user_checked(username) == RemoveUserOutcome::Removed;
 }

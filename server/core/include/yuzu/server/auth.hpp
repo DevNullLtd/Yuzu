@@ -1446,6 +1446,14 @@ public:
     /// yes.
     [[nodiscard]] std::optional<bool> account_is_active(const std::string& username) const;
 
+    /// Is the local account `username`'s role column `admin`? The record submit admission reads
+    /// under RBAC-off (`get_user_role`), not the `Administrator` grant row. Same answer as
+    /// `get_user_role`: with an AuthDB it is read from the database on every call; without one
+    /// (config-file mode) from the in-memory user table. `Role::admin` is true, any other role and
+    /// an unknown or removed account (`NotFound`) are false, and a store error (`DbError`) is
+    /// `nullopt`: a hold, never a yes.
+    [[nodiscard]] std::optional<bool> holds_local_admin_role(const std::string& username) const;
+
     /// Bool wrapper over `remove_user_checked` (GUARDED: it delegates). It has no production
     /// caller (production uses the checked form); it exists for tests. True iff `Removed`. Every refusal, absence and
     /// failure (including `RemovedSessionWipeFailed`, which was `false` before this wrapper

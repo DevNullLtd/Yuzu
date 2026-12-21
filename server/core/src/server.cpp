@@ -369,6 +369,7 @@
 #include "outbound_request_routes.hpp" // /api/v1/outbound/requests (PR 1.8)
 #include "outbound_request_store.hpp"
 #include "outbound_submitter_authority.hpp" // PR 1.8: the sender's OutboundRequest:Execute check
+#include "outbound_submitter_authority_reads.hpp" // the production reads behind that check
 #include "outbound_audit_reconciler.hpp" // PR 1.7: the audit_owed reconciler
 #include "outbound_sender.hpp" // PR 1.6: the sender (its header includes the transport header)
 #include "workflow_engine.hpp"
@@ -9634,45 +9635,29 @@ public:
                     *outbound_request_store_, *outbound_connection_store_);
                 // The sender's check of who submitted a request (PR 1.8): the submitter must still
                 // hold OutboundRequest:Execute (Administrator only by default) and, for a local
-                // account, the account must still be active. A read that cannot be completed is
-                // Unknown, a hold; a federated id is Denied. The first release's "holds the
-                // Administrator role" wiring is gone: this is the only path.
-                {
-                    outbound::SubmitterAuthorityReads reads;
-                    // rbac_enforcement_label() is read-only here: it only chooses which send-time
-                    // check applies (the grant under enforcement, the Administrator role when it
-                    // is off) and grants nothing. The check fails closed: a degraded read is
-                    // Unknown, and Unknown holds the request instead of sending it.
-                    reads.enforcement = [this] {
-                        switch (rbac_enforcement_label(rbac_store_.get())) {
-                        case RbacEnforcementLabel::kEnabled:
-                            return outbound::RbacEnforcement::Enforced;
-                        case RbacEnforcementLabel::kDisabled:
-                            return outbound::RbacEnforcement::Off;
-                        case RbacEnforcementLabel::kDegraded:
-                            break;
-                        }
-                        return outbound::RbacEnforcement::Unknown;
-                    };
-                    reads.holds_execute =
-                        [this](const std::string& username) -> std::optional<bool> {
-                        if (!rbac_store_)
-                            return std::nullopt;
-                        const auto held = rbac_store_->check_permission_checked(
-                            username, "OutboundRequest", "Execute");
-                        if (!held)
-                            return std::nullopt;
-                        return *held;
-                    };
-                    reads.holds_administrator = [this](const std::string& username) {
-                        return auth_mgr_.holds_administrator_grant(username);
-                    };
-                    reads.account_active = [this](const std::string& username) {
-                        return auth_mgr_.account_is_active(username);
-                    };
-                    outbound_submitter_authority_ =
-                        std::make_unique<outbound::OutboundSubmitterAuthority>(std::move(reads));
-                }
+                // account, the account must still be active. With RBAC off the check is the local
+                // account's admin role, the record submit admission reads. A read that cannot be
+                // completed is Unknown, a hold; a federated id is Denied. The first release's
+                // "holds the Administrator role" wiring is gone: this is the only path.
+                outbound_submitter_authority_ =
+                    std::make_unique<outbound::OutboundSubmitterAuthority>(
+                        outbound::make_submitter_authority_reads(
+                            auth_mgr_, rbac_store_.get(), [this] {
+                                // rbac_enforcement_label() is read-only here: it only chooses
+                                // which send-time check applies (the grant under enforcement, the
+                                // local admin role when it is off) and grants nothing. The check
+                                // fails closed: a degraded read is Unknown, and Unknown holds the
+                                // request instead of sending it.
+                                switch (rbac_enforcement_label(rbac_store_.get())) {
+                                case RbacEnforcementLabel::kEnabled:
+                                    return outbound::RbacEnforcement::Enforced;
+                                case RbacEnforcementLabel::kDisabled:
+                                    return outbound::RbacEnforcement::Off;
+                                case RbacEnforcementLabel::kDegraded:
+                                    break;
+                                }
+                                return outbound::RbacEnforcement::Unknown;
+                            }));
                 // The sender and the reconciler write the same kind of row, so they share the sink.
                 const outbound::SubmitAuditSink sender_audit =
                     [this](const outbound::SubmitAuditRow& row) {

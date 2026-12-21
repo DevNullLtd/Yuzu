@@ -91,8 +91,8 @@ MUTANTS = [
     ("11-administrator-check-replaces-execute", "outbound_submitter_authority.cpp", [
         ("        if (!reads.holds_execute)\n            return AuthorityVerdict::Unknown;\n"
          "        granted = reads.holds_execute(username);",
-         "        if (!reads.holds_administrator)\n            return AuthorityVerdict::Unknown;\n"
-         "        granted = reads.holds_administrator(username);")]),
+         "        if (!reads.holds_local_admin_role)\n            return AuthorityVerdict::Unknown;\n"
+         "        granted = reads.holds_local_admin_role(username);")]),
     ("12-unknown-key-accepted", "outbound_request_routes.cpp", [
         ('return fault("the body holds an unknown field");', "continue;")]),
     ("13-federated-predicate-removed", "outbound_submit_common.hpp", [

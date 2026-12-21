@@ -15,12 +15,13 @@
 ///  - Unknown when any needed read could not be completed (the request is held, never sent).
 ///
 /// When RBAC enforcement is on, the grant is the error-aware permission read. When it is off, the
-/// securable is not consulted (nothing grants it) and the check falls back to "holds the
-/// Administrator role", the same rule the seed gives the securable. A view of the enforcement
-/// state that could not be confirmed is Unknown, never the off branch.
+/// securable is not consulted (nothing grants it) and the check falls back to the local account's
+/// admin role, the record submit admission reads under RBAC off (not the `Administrator` grant
+/// row). A view of the enforcement state that could not be confirmed is Unknown, never the off
+/// branch.
 ///
-/// Every read is a function the caller wires (server.cpp), so the logic here is a pure decision a
-/// test drives with fakes.
+/// Every read is a function the caller wires (outbound_submitter_authority_reads.hpp, called from
+/// server.cpp), so the logic here is a pure decision a test drives with fakes.
 
 #include <cstdint>
 #include <functional>
@@ -46,8 +47,9 @@ struct SubmitterAuthorityReads {
     /// `OutboundRequest:Execute` through the error-aware permission read: true granted, false
     /// definitively denied, nullopt the read could not be completed.
     std::function<std::optional<bool>(const std::string& username)> holds_execute;
-    /// The RBAC-off fallback: the Administrator role is held (grant read only).
-    std::function<std::optional<bool>(const std::string& username)> holds_administrator;
+    /// The RBAC-off fallback: the local account's role is admin (the role column submit admission
+    /// reads), true or false, nullopt the read could not be completed.
+    std::function<std::optional<bool>(const std::string& username)> holds_local_admin_role;
     /// The local account exists and is active: true, false (gone or deactivated), nullopt the
     /// account store could not be read.
     std::function<std::optional<bool>(const std::string& username)> account_active;
