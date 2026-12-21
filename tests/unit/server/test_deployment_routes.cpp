@@ -1078,6 +1078,57 @@ TEST_CASE("deployment routes: four-eyes P2: the deploy result page says why a he
     CHECK(sends == 1);
 }
 
+TEST_CASE("deployment routes: four-eyes P2: a tick that throws still leaves an error row, and the "
+          "exception reaches the caller",
+          "[pg][deployment][routes][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(depdb, deprun_routes_tpl);
+    PgPool pool{{.conninfo = depdb.dsn(), .size = 4}};
+    DeploymentRunStore store(pool);
+    REQUIRE(store.is_open());
+    const std::string dep_id = "dep-4eyes-throw";
+    REQUIRE(
+        store.create_deployment(make_dep(dep_id, "run-t", "alice", now_ms()), {tgt("agent-1")}));
+
+    auto okAuth = [](const httplib::Request&, httplib::Response&) {
+        auth::Session s;
+        s.username = "alice";
+        return std::optional<auth::Session>(s);
+    };
+    auto okPerm = [](const httplib::Request&, httplib::Response&, const std::string&,
+                     const std::string&) {
+        return true;
+    };
+    auto devices = [](const std::string&) {
+        DeviceRow d;
+        d.agent_id = "agent-1";
+        return std::vector<DeviceRow>{d};
+    };
+    auto dispatch =
+        [](const std::string&, const std::string&, const std::vector<std::string>&,
+           const std::string&, const std::unordered_map<std::string, std::string>&,
+           const std::string&,
+           const yuzu::server::DispatchCaller&) -> yuzu::server::ConfinedDispatchOutcome {
+        throw std::runtime_error("dispatch fault");
+    };
+    auto poll = [](const std::string&) {
+        return std::unordered_map<std::string, deployment::AgentResponse>{};
+    };
+    std::vector<std::string> audits;
+    auto audit = [&](const httplib::Request&, const std::string& a, const std::string& r,
+                     const std::string&, const std::string&, const std::string& d) {
+        audits.push_back(a + "|" + r + "|" + d);
+        return true;
+    };
+
+    DeploymentRoutes routes;
+    yuzu::server::test::TestRouteSink sink;
+    routes.register_routes(sink, okAuth, okPerm, devices, dispatch, poll, audit, nullptr, &store);
+
+    CHECK_THROWS_AS(sink.Get("/fragments/auto/deploy/result?dep=" + dep_id), std::runtime_error);
+    REQUIRE(audits.size() == 1);
+    CHECK(audits[0] == "deployment.advance|error|reason=advance_failed");
+}
+
 // F2: the read-only detail page shows the same hold the REST and MCP twins report.
 TEST_CASE("deployment routes: four-eyes P2: the deployment detail page names the hold a running "
           "deployment meets, and nothing when no device is waiting or nothing holds it",

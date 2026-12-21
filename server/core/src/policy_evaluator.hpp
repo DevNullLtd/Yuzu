@@ -296,7 +296,8 @@ public:
         std::optional<PolicyDispatchDenial> denial;
         /// Four-eyes P2: set when four-eyes refused the fix before any claim was taken. With
         /// `second_person_required`, `denial` is `fix_blocked_four_eyes` and the unclaimed
-        /// targets were recorded as `blocked` with that reason. With `four_eyes_state_unknown`,
+        /// targets that were `non_compliant` or `blocked` were recorded as `blocked` with that
+        /// reason. With `four_eyes_state_unknown`,
         /// `degraded` is true and nothing was written (a failed read, retryable).
         std::optional<detail::DispatchDenialReason> four_eyes;
         // Governance (2026-08-24): set explicitly by remediate() at each

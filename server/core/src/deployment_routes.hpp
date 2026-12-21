@@ -109,8 +109,9 @@ nlohmann::json deployment_detail_json(const DeploymentRow& d,
 /// or run. Asked at read time: a hold writes nothing to the run, so the cause is computed, never
 /// stored. Shared by REST, MCP and the detail page. `devices` is the grid the read returned; as
 /// `advance` does, it asks only when a row is `pending` or `staged` (the engine also needs
-/// the operator to see that device, and a poll skips the rows the operator no longer sees, so
-/// the two differ only between a visibility change and the next poll). A grid cut short of the
+/// the operator to see that device, and a deploy-page poll skips the rows the operator no longer
+/// sees, so after a visibility change this can report a hold until that page next polls, which
+/// with no page open is until one is opened or the run is deleted). A grid cut short of the
 /// run's `total` cannot show every row, so the hold is then asked anyway.
 std::optional<detail::DispatchDenialReason>
 deployment_four_eyes_hold(const FourEyesRefusalFn& fn, const DeploymentRow& d,

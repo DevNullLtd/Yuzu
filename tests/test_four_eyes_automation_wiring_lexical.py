@@ -18,7 +18,11 @@ Required statements (each is one requirement id below):
   * deployment        `deployment_routes_->set_four_eyes_refusal(four_eyes_refusal_fn(), &metrics_)`;
   * workflow          `wf_deps.four_eyes_refusal = four_eyes_refusal_fn()` (legacy workflow execute);
   * mcp               `mcp_server_->set_four_eyes_refusal_fn(four_eyes_refusal_fn())`;
-  * preseed           the refusal metric is pre-seeded over `kFourEyesAutomations`.
+  * preseed           the refusal metric is pre-seeded over `kFourEyesAutomations`;
+  * dry-run-cause     the shared dry run (`authorize_dispatch`) answers a four-eyes refusal through
+                      `four_eyes_denial_or_kill_switch`, with a reader built on
+                      `kill_switch_decision_checked` (Fable F1: a switched-off pair answers
+                      `kill_switched`, a failed switch read keeps the four-eyes reason).
 
 Comments are stripped (the scanner of tests/test_policy_dispatch_wiring_lexical.py) and all
 whitespace removed before matching. Lexical only: it cannot see a statement in a branch that never
@@ -81,6 +85,10 @@ def check(src: str) -> list[str]:
         failures.append("mcp")
     if "for(constautoautomation:yuzu::server::kFourEyesAutomations)" not in src:
         failures.append("preseed")
+    if ("returnstd::unexpected(yuzu::server::detail::four_eyes_denial_or_kill_switch("
+            "capability_registry_,plugin,action,std::move(decision.error()),read_as_off));"
+            not in src or "plugin_config_store_->kill_switch_decision_checked(p,a);" not in src):
+        failures.append("dry-run-cause")
     return failures
 
 
@@ -93,6 +101,7 @@ MUTATIONS = {
     "workflow": ("wf_deps.four_eyes_refusal=", "wf_deps.noop="),
     "mcp": ("mcp_server_->set_four_eyes_refusal_fn(", "mcp_server_->noop("),
     "preseed": ("yuzu::server::kFourEyesAutomations)", "noop)"),
+    "dry-run-cause": ("detail::four_eyes_denial_or_kill_switch(", "detail::noop("),
 }
 
 

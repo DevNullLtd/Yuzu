@@ -1486,9 +1486,10 @@ std::optional<PolicyEvaluator::RemediateResult> PolicyEvaluator::refuse_fix_for_
     }
     // The operator first: a refusal for any other reason keeps its own answer, and an operator
     // who may not run the fix causes no status write. While four-eyes is enforcing the dry run
-    // itself answers `second_person_required` for an operator who holds the grant. An operator
-    // caller with no authoriser wired fails closed (503, not retryable), as dispatch_instruction
-    // does.
+    // itself answers `second_person_required` for an operator who holds the grant, unless the
+    // kill switch was read as off for the fix on every OS (then it answers `kill_switched`). An
+    // operator caller with no authoriser wired fails closed (503, not retryable), as
+    // dispatch_instruction does.
     if (caller && !caller->authorize) {
         out.four_eyes.reset();
         out.caller_refusal = CallerRefusal{503, "operator authorization is not available", false};

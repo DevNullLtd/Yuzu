@@ -470,7 +470,10 @@ kill_switch_denial(const CommandCapability& cap, const KillSwitchFn& action_allo
 /// pair on every OS, the kill switch's refusal is given instead: four-eyes allowing the pair would
 /// not make it run, so the four-eyes reason would point the operator at the wrong cause. Every
 /// other refusal, an unclassified pair, and a pair the kill switch allows (or withholds on some OS
-/// only) keep `denial`. The result is always a refusal; nothing is admitted here.
+/// only) keep `denial`. The result is always a refusal; nothing is admitted here. `action_allowed`
+/// answers nullopt only for a switch it READ as off: the production caller (server.cpp's dry run)
+/// passes a reader that answers "allowed" for a failed read, so a store outage keeps the four-eyes
+/// reason (the fail-closed `kill_switch_decision` would answer nullopt for both).
 [[nodiscard]] inline DispatchDenial
 four_eyes_denial_or_kill_switch(const CommandCapabilityRegistry& registry, std::string_view plugin,
                                 std::string_view action, DispatchDenial denial,

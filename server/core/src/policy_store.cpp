@@ -1618,9 +1618,12 @@ PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::s
     // when no remediation owns it and it can still be retried. A device that is compliant, unknown,
     // in error or never checked keeps its status (F4): nothing was sent, so a refused request must
     // not move fleet compliance. The status test is in both the row selection and the ON CONFLICT
-    // guard, which reads the locked row, so a verdict written after the "old" read is kept. The guard is the statement's own, so a claim another
-    // remediation takes after any earlier read is never overwritten; the shape matches
-    // claim_remediation's WHERE (the stale window from Postgres NOW(), the same retry cap).
+    // guard, which reads the locked row, so a verdict written after the "old" read is kept and a
+    // claim another remediation takes after any earlier read is never overwritten; the shape
+    // matches claim_remediation's WHERE (the stale window from Postgres NOW(), the same retry
+    // cap). A row deleted between the "old" read and the write is no conflict, so it can come
+    // back as `blocked`; the only deleter of these rows (deleting the policy) makes that insert
+    // fail on the foreign key.
     // First count: rows written (inserted or updated); second: rows that really changed; third:
     // the ids the guard left alone, as a JSON array (the chunk's ids are already distinct).
     const std::string unclaimed_sql =
