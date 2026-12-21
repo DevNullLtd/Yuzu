@@ -46,18 +46,20 @@ body; the workflow pre-check no longer reports them as a plain `dispatch_denied`
 is also switched off for every OS by its kill switch, the shared dry run answers `kill_switched`
 instead: four-eyes allowing the action would not make it run. That dry run is read by
 `POST /api/v1/commands`, the instruction execute routes, MCP `execute_instruction`, bundles,
-the workflow pre-checks and the remediation pre-check, so all of them answer the kill switch for
-such an action; `/api/command` and a refusal at the send itself still answer the four-eyes reason
+the workflow pre-checks, the remediation pre-check, and policy fragment and product pack
+authoring, so all of them answer the kill switch for such an action; `/api/command` and a refusal at the send itself still answer the four-eyes reason
 first. Only a switch the server read as off counts: when the switch cannot be read, the four-eyes
-reason stands. A remediation request while the four-eyes state cannot be read answers
-`four_eyes_state_unknown` (`503`, retryable) before the fix is checked at all.
+reason stands. A remediation request whose fix changes a device answers `four_eyes_state_unknown` (`503`,
+retryable) while the four-eyes state cannot be read, before the operator's permission and the kill
+switch are checked; a fix that is missing, or that the dispatch gate refuses, keeps its own answer.
 
 ### Refusals while you author
 
 Creating or approving a policy fragment, and installing a product pack, that names a Mutating or
 Destructive instruction is refused `403 second_person_required` at that moment, while four-eyes
 is enforcing, not only when the instruction is later sent. The fragment or pack is not stored. The
-token is in `error.reason`. If the server cannot read its four-eyes state at that moment (`four_eyes_state_unknown`), authoring answers `503` with `error.reason` `authorization_unavailable`, which is retryable, and not a `second_person_required`.
+token is in `error.reason`. An instruction whose plugin the kill switch has switched off for every
+OS answers `kill_switched` instead, as the dry run does. If the server cannot read its four-eyes state at that moment (`four_eyes_state_unknown`), authoring answers `503` with `error.reason` `authorization_unavailable`, which is retryable, and not a `second_person_required`.
 
 ### Who sees a refusal
 
