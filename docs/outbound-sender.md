@@ -208,8 +208,7 @@ A claim lasts two minutes. When it expires, the request is taken back:
 
 - **An `attempt` row exists** (the intent was written, so the request may have been sent): the
   request goes to `needs_resolution` with the reason `claim_lost_after_intent` and `audit_owed` set.
-  It waits for an operator, but no operator action to resolve it ships before PR 1.9 (see the known
-  limits). The attempt's result stays empty, so a late result can still be stored.
+  It waits for an operator, who resolves it ([operator runbook](outbound-runbook.md)). The attempt's result stays empty, so a late result can still be stored.
 - **No `attempt` row**: the request goes back to `retry_wait`, due now, with the reason
   `claim_lost_before_intent` (the stored reason is kept when an audit row is still owed). Nothing was
   sent.
@@ -241,7 +240,7 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
   operator, whatever the guarantee class: the class A re-send inside the vendor's dedup window and
   the probes that class B and C need are not built, because the one pack in this release is class D.
   Resending after a lost reply on 404, 410 or 412 (a vendor that answers a repeat with those) is part
-  of that later work. No operator action to resolve a `needs_resolution` request ships before PR 1.9.
+  of that later work. An operator resolves a `needs_resolution` request ([operator runbook](outbound-runbook.md)).
 - **A refused credential holds the connection for 15 minutes.** A request that gets a 401 waits in
   `retry_wait` (its own expiry still bounds it) and the whole connection is held for the same time,
   so a wrong or rotated credential delays every request queued behind it until an operator fixes it
@@ -274,9 +273,9 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
   rows and an `attempt` row per request for each retry until the request expires. The `attempt`
   rows are deleted with their request, 30 days after it ended (see [outbound
   requests](outbound-requests.md#retention)); the audit rows stay on the audit store's retention.
-- **No alert rule and no operator action or inspection query ship with this release.** The
-  metrics and the audit rows are the only signals. The cancel and resolve actions for a stuck or
-  `needs_resolution` request are planned for a later release. Until then a request waiting for an operator holds queue slots.
+- **No alert rule ships with this release.** The metrics and the audit rows are the signals; an
+  operator cancels or resolves a stuck or `needs_resolution` request through the REST routes or MCP
+  tools described in [outbound requests](outbound-requests.md#cancel-and-resolve). A request waiting for an operator holds queue slots until then.
 - **A send in flight is not stopped.** Pausing or deleting a connection lands for the next request,
   not the current one (up to 30 seconds). The transport has no cancel.
 - **A delayed former leader can still finish an HTTP request.** The fence and the attempt token stop

@@ -10,7 +10,9 @@
 
 #include <yuzu/agent/walk_read.hpp>
 
+#include "busy_device_load.hpp"
 #include "device_load_read.hpp" // set_device_load_for_test
+#include "volume_slots.hpp"     // agents/core/src
 
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
@@ -21,6 +23,12 @@
 #include <future>
 #include <filesystem>
 #include <memory>
+#include <set>
+#include <string>
+
+#if defined(_WIN32)
+#include <fs_walk_win.hpp> // walk_path_from_native
+#endif
 
 namespace {
 
@@ -31,16 +39,48 @@ std::shared_future<void>& stall() {
     return gate;
 }
 
-std::atomic<int> g_load_reads{0};
-
-yuzu::shared::DeviceLoadReading counted_busy_reading(yuzu::agent::DeviceLoadBaseline&) {
-    ++g_load_reads;
-    yuzu::shared::DeviceLoadReading r;
-    r.cpu_pct = 99.0;
-    return r;
+/// Set by a test hook when its first call is inside the stalled read: the one signal a test waits on before it
+/// lets the caller give up, so the call that stalls is the one the test means and no other.
+std::promise<void>& inside_read() {
+    static std::promise<void> inside;
+    return inside;
 }
 
 } // namespace
+
+TEST_CASE("walk read: past 384 distinct reads and roots, later roots share their read's one slot",
+          "[walk_read][agent]") {
+    using yuzu::agent::detail::kMaxVolumeSlots;
+    using yuzu::agent::detail::VolumeSlots;
+    // Three reads on Linux and macOS (128 roots fit) and four on Windows, where the handle hash is a read of its
+    // own (96 roots fit): the same table holds the same 384 slots either way.
+    for (const unsigned reads : {3u, 4u}) {
+        CAPTURE(reads);
+        // A local table: the process-wide one is never destroyed, and every later case would share its overflow slot.
+        VolumeSlots table{kMaxVolumeSlots};
+        const std::size_t roots = kMaxVolumeSlots / reads;
+        std::set<yuzu::agent::SingleFlightSlot*> own;
+        auto* const first_root = table.get(0, "/r0");
+        for (unsigned read = 0; read < reads; ++read)
+            for (std::size_t root = 0; root < roots; ++root) {
+                auto* slot = table.get(read, "/r" + std::to_string(root));
+                REQUIRE(slot != nullptr);
+                CHECK(own.insert(slot).second); // never the slot of another read or root
+            }
+        CHECK(own.size() == kMaxVolumeSlots);
+        // A root that has one keeps it; the next root of a read takes that read's overflow slot, every later root
+        // of the read shares it, and two reads never share one.
+        CHECK(table.get(0, "/r0") == first_root);
+        auto* const first = table.get(0, "/past1");
+        CHECK_FALSE(own.contains(first));
+        CHECK(table.get(0, "/past2") == first);
+        CHECK(table.get(0, "") == first);
+        auto* const other = table.get(1, "/past1");
+        CHECK_FALSE(own.contains(other));
+        CHECK(other != first);
+        CHECK(table.get(1, "/past3") == other);
+    }
+}
 
 TEST_CASE("walk read: the free-space probe answers bytes, and a stalled one is left behind", "[walk_read][agent]") {
     const auto here = std::filesystem::temp_directory_path();
@@ -50,13 +90,13 @@ TEST_CASE("walk read: the free-space probe answers bytes, and a stalled one is l
     std::promise<void> release;
     stall() = release.get_future().share();
     yuzu::agent::detail::set_walk_read_hook_for_test(+[] { stall().wait(); });
+    const yuzu::test::ScopeExit unhook{[] { yuzu::agent::detail::set_walk_read_hook_for_test(nullptr); }};
     const auto stop = std::make_shared<std::atomic<bool>>(true);
     yuzu::test::must_return_within(60s, "a stalled free-space probe", [&] {
         CHECK_FALSE(yuzu::agent::read_free_space(here, stop, 10min).bytes);
     });
-    yuzu::agent::detail::set_walk_read_hook_for_test(nullptr);
     release.set_value();
-    CHECK(yuzu::test::spin_until([&] {
+    REQUIRE(yuzu::test::spin_until([&] {
         return yuzu::agent::read_free_space(here, nullptr, 10s).status == yuzu::agent::BoundedStatus::Completed;
     }));
 }
@@ -65,22 +105,36 @@ TEST_CASE("walk read: a second caller waits behind a healthy read", "[walk_read]
     std::promise<void> release;
     stall() = release.get_future().share();
     static std::atomic<int> entered;
+    static std::atomic<bool> first_left;          // the first read has passed its stall
+    static std::atomic<bool> second_saw_first_left; // when the second read entered, the first had passed it
     entered = 0;
+    first_left = false;
+    second_saw_first_left = false;
     yuzu::agent::detail::set_walk_read_hook_for_test(+[] {
-        if (entered.fetch_add(1) == 0)
+        if (entered.fetch_add(1) == 0) {
             stall().wait();
+            first_left = true;
+        } else {
+            second_saw_first_left = first_left.load();
+        }
     });
     const yuzu::test::ScopeExit unhook{[] { yuzu::agent::detail::set_walk_read_hook_for_test(nullptr); }};
     const yuzu::agent::WalkVolume volume{};
     auto read = [&volume] { return yuzu::agent::read_walk_stamp(volume, "/", "x", nullptr, 30s).status; };
     auto first = std::async(std::launch::async, read);
-    CHECK(yuzu::test::spin_until([] { return entered.load() == 1; }));
-    auto second = std::async(std::launch::async, read);
-    // It cannot be answered while the first holds the slot: an immediate answer would be `Busy`.
-    CHECK(second.wait_for(200ms) == std::future_status::timeout);
+    REQUIRE(yuzu::test::spin_until([] { return entered.load() == 1; }));
+    std::atomic<bool> second_started{false};
+    auto second = std::async(std::launch::async, [&] {
+        second_started = true;
+        return read();
+    });
+    REQUIRE(yuzu::test::spin_until([&] { return second_started.load(); }));
     release.set_value();
     CHECK(first.get() == yuzu::agent::BoundedStatus::Completed);
+    // An answer given while the first held the slot would be `Busy`, and a read that ran beside it would have
+    // entered the hook before the first left it.
     CHECK(second.get() == yuzu::agent::BoundedStatus::Completed);
+    CHECK(second_saw_first_left.load());
 }
 
 #if !defined(_WIN32)
@@ -88,16 +142,19 @@ TEST_CASE("walk read: a hash reads the device's load between its reads", "[walk_
     yuzu::test::TempDir tmp{"yuzu_test_walk_read_"};
     std::filesystem::create_directories(tmp.path);
     const auto file = std::filesystem::canonical(tmp.path) / "big";
+    // 4 MiB is 64 reads of 64 KiB: the pace reads the clock and the load only once a 1 ms work quantum has
+    // passed, so the file must take longer than that to hash on any host, hardware SHA-256 included.
     std::ofstream(file, std::ios::binary) << std::string(4 * 1024 * 1024, 'z');
+    yuzu::test::busy_load_reads = 0;
     yuzu::shared::file_search::GovernorLimits pace;
     pace.work_quantum = 1ms;
     pace.load.interval = 1ms;
     pace.load.busy_pause = 1ms;
-    yuzu::agent::detail::set_device_load_for_test(&counted_busy_reading, true);
+    yuzu::agent::detail::set_device_load_for_test(&yuzu::test::counted_busy_reading, true);
     const yuzu::test::ScopeExit restore{[] { yuzu::agent::detail::set_device_load_for_test(nullptr, false); }};
     const auto r = yuzu::agent::hash_walk_file({}, file.string(), pace, nullptr, 60s);
     CHECK(r.kind == yuzu::agent::WalkHashKind::ok);
-    CHECK(g_load_reads.load() > 0);
+    CHECK(yuzu::test::busy_load_reads.load() > 0);
 }
 #endif
 
@@ -107,24 +164,175 @@ TEST_CASE("walk read: a read that never returns holds its own volume's slot and 
     stall() = release.get_future().share();
     static std::atomic<int> entered;
     entered = 0;
+    inside_read() = std::promise<void>{};
+    auto inside = inside_read().get_future();
     yuzu::agent::detail::set_walk_read_hook_for_test(+[] {
-        if (entered.fetch_add(1) == 0)
+        if (entered.fetch_add(1) == 0) {
+            inside_read().set_value();
             stall().wait();
+        }
     });
-    const auto stop = std::make_shared<std::atomic<bool>>(true);
+    const auto stop = std::make_shared<std::atomic<bool>>(false);
     const yuzu::agent::WalkVolume hung{"/yuzu_test_hung", {}, {}};
     const yuzu::agent::WalkVolume healthy{"/yuzu_test_healthy", {}, {}};
+    auto first = std::async(std::launch::async, [&] {
+        return yuzu::agent::read_walk_stamp(hung, "/", "x", stop, 10min);
+    });
+    // Declared after `first`: a failing REQUIRE ends the stalled call before the future waits for it.
+    bool released = false;
+    const auto open_gate = [&] {
+        if (!released) {
+            released = true;
+            release.set_value();
+        }
+    };
+    const yuzu::test::ScopeExit cleanup{[&] {
+        *stop = true;
+        open_gate();
+        yuzu::agent::detail::set_walk_read_hook_for_test(nullptr);
+    }};
+    // The caller gives up only once its worker is inside the read, so the call that stalls is this one.
+    REQUIRE(inside.wait_for(60s) == std::future_status::ready);
+    *stop = true;
     yuzu::test::must_return_within(60s, "a stamp stalled on its worker", [&] {
-        CHECK(yuzu::agent::read_walk_stamp(hung, "/", "x", stop, 10min).status == yuzu::agent::BoundedStatus::TimedOut);
+        CHECK(first.get().status == yuzu::agent::BoundedStatus::TimedOut);
     });
     CHECK(yuzu::agent::read_walk_stamp(healthy, "/", "x", nullptr, 10s).status == yuzu::agent::BoundedStatus::Completed);
     CHECK(yuzu::agent::read_walk_stamp(hung, "/", "x", nullptr, 10s).status == yuzu::agent::BoundedStatus::Abandoned);
-    yuzu::agent::detail::set_walk_read_hook_for_test(nullptr);
-    release.set_value();
-    CHECK(yuzu::test::spin_until([&] {
+    open_gate();
+    REQUIRE(yuzu::test::spin_until([&] {
         return yuzu::agent::read_walk_stamp(hung, "/", "x", nullptr, 10s).status == yuzu::agent::BoundedStatus::Completed;
     }));
 }
+
+#if !defined(_WIN32)
+TEST_CASE("walk read: a hash worker whose caller gave up reads nothing more once it is released",
+          "[walk_read][bounded_os_call][agent]") {
+    yuzu::test::TempDir tmp{"yuzu_test_walk_hash_gone_"};
+    std::filesystem::create_directories(tmp.path);
+    const auto file = std::filesystem::canonical(tmp.path) / "big";
+    std::ofstream(file, std::ios::binary) << std::string(512 * 1024, 'q'); // several 64 KiB reads when nothing stops it
+    std::promise<void> release;
+    stall() = release.get_future().share();
+    static std::atomic<int> reads;
+    reads = 0;
+    yuzu::agent::detail::set_walk_file_read_hook_for_test(+[] {
+        if (reads.fetch_add(1) == 0)
+            stall().wait();
+    });
+    const auto stop = std::make_shared<std::atomic<bool>>(false);
+    const yuzu::agent::WalkVolume volume{"/yuzu_test_hash_gone", {}, {}};
+    bool released = false;
+    const auto open_gate = [&] {
+        if (!released) {
+            released = true;
+            release.set_value();
+        }
+    };
+    auto first = std::async(std::launch::async, [&] {
+        return yuzu::agent::hash_walk_file(volume, file.string(), {}, stop, 10min);
+    });
+    // Declared after `first`: a failing REQUIRE ends the stalled call before the future waits for it.
+    const yuzu::test::ScopeExit cleanup{[&] {
+        *stop = true;
+        open_gate();
+        yuzu::agent::detail::set_walk_file_read_hook_for_test(nullptr);
+    }};
+    REQUIRE(yuzu::test::spin_until([] { return reads.load() == 1; })); // the worker is inside its first read
+    *stop = true;
+    yuzu::test::must_return_within(60s, "a hash whose worker is stalled in a read", [&] {
+        CHECK(first.get().status == yuzu::agent::BoundedStatus::TimedOut);
+    });
+    // a later call finds the slot held by the left-behind worker and ends at once
+    CHECK(yuzu::agent::hash_walk_file(volume, file.string(), {}, nullptr, 10s).status ==
+          yuzu::agent::BoundedStatus::Abandoned);
+    open_gate();
+    int reads_before_recovery = -1;
+    REQUIRE(yuzu::test::spin_until([&] {
+        const int before = reads.load();
+        if (yuzu::agent::hash_walk_file(volume, file.string(), {}, nullptr, 30s).status !=
+            yuzu::agent::BoundedStatus::Completed)
+            return false;
+        reads_before_recovery = before;
+        return true;
+    }));
+    CHECK(reads_before_recovery == 1); // the released worker saw the flag and made no further read
+}
+#else
+namespace {
+
+/// A volume on the drive the temp directory is on, under a root spelling of its own: the slots are keyed by the
+/// spelling, so two spellings of one drive are two volumes to the reads.
+yuzu::agent::WalkVolume volume_of_drive(const std::string& walk_path, char first_letter) {
+    std::string root = walk_path.substr(0, 3);
+    root[0] = first_letter;
+    return yuzu::agent::WalkVolume{root, {}, "NTFS"};
+}
+
+} // namespace
+
+TEST_CASE("walk read: a real file hashes ok through the per-volume slots", "[walk_read][bounded_os_call][agent]") {
+    yuzu::test::TempDir tmp{"yuzu_test_walk_hash_win_"};
+    std::filesystem::create_directories(tmp.path);
+    const auto file = std::filesystem::canonical(tmp.path) / "abc";
+    std::ofstream(file, std::ios::binary) << "abc";
+    const std::string path = yuzu::shared::fs_walk::walk_path_from_native(file.string());
+    const auto r = yuzu::agent::hash_walk_file(volume_of_drive(path, path[0]), path, {}, nullptr, 30s);
+    CHECK(r.status == yuzu::agent::BoundedStatus::Completed);
+    CHECK(r.kind == yuzu::agent::WalkHashKind::ok); // never busy against its own outer slot
+    CHECK(r.hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+}
+
+TEST_CASE("walk read: a handle hash that never returns holds its own volume's slot and no other",
+          "[walk_read][bounded_os_call][agent]") {
+    yuzu::test::TempDir tmp{"yuzu_test_walk_hash_win_"};
+    std::filesystem::create_directories(tmp.path);
+    const auto file = std::filesystem::canonical(tmp.path) / "abc";
+    std::ofstream(file, std::ios::binary) << "abc";
+    const std::string path = yuzu::shared::fs_walk::walk_path_from_native(file.string());
+    const auto hung = volume_of_drive(path, static_cast<char>(path[0] | 0x20));    // "c:/"
+    const auto healthy = volume_of_drive(path, static_cast<char>(path[0] & ~0x20)); // "C:/"
+    std::promise<void> release;
+    stall() = release.get_future().share();
+    static std::atomic<int> reads;
+    reads = 0;
+    inside_read() = std::promise<void>{};
+    auto inside = inside_read().get_future();
+    yuzu::agent::detail::set_walk_file_read_hook_for_test(+[] {
+        if (reads.fetch_add(1) == 0) {
+            inside_read().set_value();
+            stall().wait();
+        }
+    });
+    const auto stop = std::make_shared<std::atomic<bool>>(false);
+    auto first = std::async(std::launch::async, [&] { return yuzu::agent::hash_walk_file(hung, path, {}, stop, 10min); });
+    // Declared after `first`: a failing REQUIRE ends the stalled call before the future waits for it.
+    bool released = false;
+    const auto open_gate = [&] {
+        if (!released) {
+            released = true;
+            release.set_value();
+        }
+    };
+    const yuzu::test::ScopeExit cleanup{[&] {
+        *stop = true;
+        open_gate();
+        yuzu::agent::detail::set_walk_file_read_hook_for_test(nullptr);
+    }};
+    // The caller gives up only once its worker is inside the read, so the call that stalls is the hung volume's.
+    REQUIRE(inside.wait_for(60s) == std::future_status::ready);
+    *stop = true;
+    yuzu::test::must_return_within(60s, "a handle hash stalled on its worker", [&] {
+        CHECK(first.get().kind != yuzu::agent::WalkHashKind::ok);
+    });
+    CHECK(yuzu::agent::hash_walk_file(healthy, path, {}, nullptr, 30s).kind == yuzu::agent::WalkHashKind::ok);
+    CHECK(yuzu::agent::hash_walk_file(hung, path, {}, nullptr, 30s).kind != yuzu::agent::WalkHashKind::ok);
+    open_gate();
+    REQUIRE(yuzu::test::spin_until([&] {
+        return yuzu::agent::hash_walk_file(hung, path, {}, nullptr, 30s).kind == yuzu::agent::WalkHashKind::ok;
+    }));
+}
+#endif
 
 #if defined(__APPLE__)
 TEST_CASE("walk read: nothing is opened or read when cloud files cannot be kept unmaterialised", "[walk_read][agent]") {
@@ -153,11 +361,41 @@ TEST_CASE("walk read: nothing is opened or read when cloud files cannot be kept 
 }
 #endif
 
+#if defined(__APPLE__)
+TEST_CASE("walk read: a dataless file is a placeholder when stamped and is never read", "[walk_read][agent]") {
+    yuzu::test::TempDir tmp{"yuzu_test_walk_dataless_file_"};
+    std::filesystem::create_directories(tmp.path);
+    const auto dir = std::filesystem::canonical(tmp.path);
+    std::ofstream(dir / "a", std::ios::binary) << "abc";
+    static std::atomic<int> reads;
+    reads = 0;
+    yuzu::agent::detail::set_walk_file_read_hook_for_test(+[] { ++reads; });
+    yuzu::agent::detail::set_walk_dataless_file_for_test(true);
+    const yuzu::test::ScopeExit restore{[] {
+        yuzu::agent::detail::set_walk_dataless_file_for_test(false);
+        yuzu::agent::detail::set_walk_file_read_hook_for_test(nullptr);
+    }};
+    const yuzu::agent::WalkVolume volume{dir.string(), {}, "apfs"};
+    const auto stamp = yuzu::agent::read_walk_stamp(volume, dir.string(), "a", nullptr, 30s);
+    CHECK(stamp.status == yuzu::agent::BoundedStatus::Completed);
+    CHECK(stamp.kind == yuzu::agent::WalkStampKind::placeholder);
+    const auto hash = yuzu::agent::hash_walk_file(volume, (dir / "a").string(), {}, nullptr, 30s);
+    CHECK(hash.status == yuzu::agent::BoundedStatus::Completed);
+    CHECK(hash.kind == yuzu::agent::WalkHashKind::placeholder);
+    CHECK(reads.load() == 0); // the read is what would download it
+    // the same file, once it is not dataless, reads
+    yuzu::agent::detail::set_walk_dataless_file_for_test(false);
+    CHECK(yuzu::agent::read_walk_stamp(volume, dir.string(), "a", nullptr, 30s).kind == yuzu::agent::WalkStampKind::stamped);
+    CHECK(yuzu::agent::hash_walk_file(volume, (dir / "a").string(), {}, nullptr, 30s).kind == yuzu::agent::WalkHashKind::ok);
+}
+#endif
+
 TEST_CASE("walk read: a stalled worker holds neither the caller nor the next call once the stop flag is set",
           "[walk_read][bounded_os_call][agent]") {
     std::promise<void> release;
     stall() = release.get_future().share();
     yuzu::agent::detail::set_walk_read_hook_for_test(+[] { stall().wait(); });
+    const yuzu::test::ScopeExit unhook{[] { yuzu::agent::detail::set_walk_read_hook_for_test(nullptr); }};
     const auto stop = std::make_shared<std::atomic<bool>>(true);
     const yuzu::agent::WalkVolume volume{};
 
@@ -168,9 +406,8 @@ TEST_CASE("walk read: a stalled worker holds neither the caller nor the next cal
         CHECK(next.status == yuzu::agent::BoundedStatus::Abandoned);
     });
 
-    yuzu::agent::detail::set_walk_read_hook_for_test(nullptr);
     release.set_value();
-    CHECK(yuzu::test::spin_until([&] {
+    REQUIRE(yuzu::test::spin_until([&] {
         return yuzu::agent::read_walk_stamp(volume, "/", "x", nullptr, 10s).status ==
                yuzu::agent::BoundedStatus::Completed;
     }));

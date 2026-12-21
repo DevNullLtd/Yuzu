@@ -8,6 +8,11 @@
  * `list_outbound_requests` and `get_outbound_request` and the approval ticket of the submit (in
  * `namespace outbound_request_tools`, below): fake ToolDeps closures for the enqueue service and
  * the request store; the cases that mint and consume a real approval ticket run against Postgres.
+ *
+ * And the PR 1.9 cases for the registry tools `cancel_outbound_request` and
+ * `resolve_outbound_request`, the MCP twins of POST /api/v1/outbound/requests/{id}/cancel and
+ * .../resolve (in `namespace outbound_resolution_tools`, below): fake ToolDeps closures for
+ * ResolutionService; the cases that mint, approve and consume a real approval ticket carry [pg].
  */
 #include "mcp_server.hpp"
 #include "mcp_server_testonly.hpp"
@@ -18,7 +23,9 @@
 #include "approval_manager.hpp"
 #include "mcp_jsonrpc.hpp"
 #include "mcp_policy.hpp"
+#include "outbound_resolution_service.hpp"
 #include "outbound_submit_ticket.hpp"
+#include "step_up_mcp_policy.hpp"
 #include "pg/pg_exec.hpp"
 #include "pg/pg_pool.hpp"
 #include "test_approval_manager_pg_helper.hpp"
@@ -660,7 +667,8 @@ TEST_CASE("outbound request tools: the supervised tier needs an approval ticket"
     // The approval policy table, which the generic gate and the REST mirror both read.
     CHECK(requires_approval("supervised", "OutboundRequest", "Execute"));
     CHECK_FALSE(requires_approval("supervised", "OutboundRequest", "Read"));
-    CHECK_FALSE(requires_approval("supervised", "OutboundRequest", "Write"));
+    // PR 1.9: Write (cancel and resolve) is approval-gated at the supervised tier too.
+    CHECK(requires_approval("supervised", "OutboundRequest", "Write"));
     CHECK_FALSE(requires_approval("operator", "OutboundRequest", "Execute"));
     CHECK_FALSE(requires_approval("readonly", "OutboundRequest", "Execute"));
     CHECK_FALSE(tier_allows("operator", "OutboundRequest", "Execute"));
@@ -1168,3 +1176,718 @@ TEST_CASE(
 }
 
 } // namespace outbound_request_tools
+
+namespace outbound_resolution_tools {
+
+using namespace yuzu::server;
+using namespace yuzu::server::mcp;
+namespace ob = yuzu::server::outbound;
+using json = nlohmann::json;
+
+namespace {
+
+constexpr const char* kCancel = "cancel_outbound_request";
+constexpr const char* kResolve = "resolve_outbound_request";
+constexpr const char* kRequestId = "0b0c4f60-1111-4222-8333-000000000001";
+constexpr const char* kNoteMarker = "NOTE-MARKER-person-and-ticket";
+constexpr const char* kRefMarker = "REF-MARKER-INC0012345";
+
+/// Declaration order: the approvals pointer is set before start().
+struct Harness {
+    McpServer mcp;
+    McpServer::HandlerFn handler;
+    ApprovalManager* approvals{nullptr};
+
+    std::string tier{"supervised"};
+    std::string username{"alice"};
+    std::string token_id{"tok-1"};
+    bool engine{false};
+    bool perm_result{true};
+    std::vector<std::string> perm_calls;
+    std::vector<std::string> audit_log; // "action|result|detail"
+    bool audit_succeeds{true};
+
+    // The fake ResolutionService.
+    int cancel_calls{0};
+    int resolve_calls{0};
+    ob::Actor last_actor;
+    std::string last_cancel_id;
+    std::optional<std::string> last_cancel_note;
+    ob::ResolveCommand last_command;
+    std::optional<ob::ResolutionFailure> failure;
+    ob::ResolutionResult result;
+    bool wire_closures{true};
+
+    Harness() {
+        result.request_id = kRequestId;
+        result.state = ob::RequestState::Cancelled;
+        result.generation = 1;
+    }
+
+    void start() {
+        auto auth_fn = [this](const httplib::Request&,
+                              httplib::Response&) -> std::optional<auth::Session> {
+            return session();
+        };
+        auto perm_fn = [this](const httplib::Request&, httplib::Response& res,
+                              const std::string& type, const std::string& op) -> bool {
+            perm_calls.push_back(type + ":" + op);
+            if (!perm_result) {
+                res.status = 403;
+                res.set_content(R"({"error":{"code":403,"message":"gate says no"}})",
+                                "application/json");
+            }
+            return perm_result;
+        };
+        auto audit_fn = [this](const httplib::Request&, const std::string& action,
+                               const std::string& result_text, const std::string&,
+                               const std::string&, const std::string& detail) -> bool {
+            audit_log.push_back(action + "|" + result_text + "|" + detail);
+            return audit_succeeds;
+        };
+        auto agents_fn = []() -> json {
+            return json::array();
+        };
+
+        ToolDeps deps;
+        deps.session_fn = [this](const httplib::Request&) -> std::optional<auth::Session> {
+            return session();
+        };
+        if (wire_closures) {
+            deps.outbound_request_ports.attribution = [](const httplib::Request&) {
+                return ob::SubmitAttribution{"agent", "203.0.113.9", "mcp-client", "", "admin"};
+            };
+            deps.outbound_cancel_fn =
+                [this](const ob::Actor& actor, std::string_view id,
+                       const std::optional<std::string>& note)
+                -> ob::ResolutionService::Result<ob::ResolutionResult> {
+                ++cancel_calls;
+                last_actor = actor;
+                last_cancel_id = std::string{id};
+                last_cancel_note = note;
+                if (failure)
+                    return std::unexpected(*failure);
+                return result;
+            };
+            deps.outbound_resolve_fn =
+                [this](const ob::Actor& actor, const ob::ResolveCommand& command)
+                -> ob::ResolutionService::Result<ob::ResolutionResult> {
+                ++resolve_calls;
+                last_actor = actor;
+                last_command = command;
+                if (failure)
+                    return std::unexpected(*failure);
+                return result;
+            };
+        }
+        mcp.set_tool_deps(std::move(deps));
+
+        handler = mcp.build_handler(
+            std::move(auth_fn), std::move(perm_fn), std::move(audit_fn), std::move(agents_fn),
+            /*rbac_store=*/nullptr, /*instruction_store=*/nullptr, /*execution_tracker=*/nullptr,
+            /*response_store=*/nullptr, /*audit_store=*/nullptr, /*tag_store=*/nullptr,
+            /*inventory_store=*/nullptr, /*policy_store=*/nullptr, /*mgmt_store=*/nullptr,
+            approvals, /*schedule_engine=*/nullptr, /*read_only_mode=*/false_,
+            /*mcp_disabled=*/false_, /*dispatch_fn=*/nullptr);
+    }
+
+    auth::Session session() const {
+        auth::Session s;
+        s.username = username;
+        s.role = auth::Role::admin;
+        s.mcp_tier = tier;
+        s.api_token_id = token_id;
+        if (engine)
+            s.principal_kind = "engine";
+        return s;
+    }
+
+    std::unique_ptr<httplib::Response> rpc(const json& req) {
+        if (!handler)
+            start();
+        httplib::Request r;
+        r.method = "POST";
+        r.path = "/mcp/v1/";
+        r.body = req.dump();
+        r.set_header("Content-Type", "application/json");
+        auto res = std::make_unique<httplib::Response>();
+        res->status = 200;
+        handler(r, *res);
+        return res;
+    }
+
+    json call(const char* tool, const json& args) {
+        const auto res = rpc({{"jsonrpc", "2.0"},
+                              {"id", 1},
+                              {"method", "tools/call"},
+                              {"params", {{"name", tool}, {"arguments", args}}}});
+        return json::parse(res->body);
+    }
+
+    json served_tool(const char* name) {
+        const auto res = rpc({{"jsonrpc", "2.0"}, {"id", 2}, {"method", "tools/list"}});
+        for (const auto& t : json::parse(res->body)["result"]["tools"])
+            if (t["name"] == name)
+                return t;
+        return json{};
+    }
+
+    [[nodiscard]] std::vector<std::string> audit_rows_of(const char* tool) const {
+        std::vector<std::string> out;
+        const std::string prefix = std::string{"mcp."} + tool + "|";
+        for (const auto& a : audit_log)
+            if (a.rfind(prefix, 0) == 0)
+                out.push_back(a.substr(prefix.size()));
+        return out;
+    }
+
+private:
+    bool false_{false};
+};
+
+json structured_of(const json& body) {
+    INFO(body.dump());
+    REQUIRE(body.contains("result"));
+    return body["result"]["structuredContent"];
+}
+
+json error_of(const json& body) {
+    INFO(body.dump());
+    REQUIRE(body.contains("error"));
+    return body["error"];
+}
+
+json cancel_args() {
+    return {{"id", kRequestId}, {"note", kNoteMarker}};
+}
+
+json resolve_args(const char* action) {
+    json args{{"id", kRequestId}, {"action", action}, {"expected_attempt_no", 2}};
+    if (std::string{action} == "send_again")
+        args["confirm_duplicate_risk"] = true;
+    return args;
+}
+
+/// A supervised fixture with the approval manager wired (its own template database).
+struct Supervised {
+    yuzu::test::ApprovalManagerPg appr;
+    Harness h;
+    Supervised() {
+        appr->create_tables();
+        h.approvals = appr.get();
+    }
+
+    /// The first call of a ticketed action: its approval id, or "" when no ticket was minted.
+    std::string mint(const char* tool, const json& args) {
+        const auto first = h.call(tool, args);
+        if (!first.contains("error") || first["error"]["code"] != kApprovalRequired)
+            return {};
+        return first["error"]["data"]["approval_id"].get<std::string>();
+    }
+
+    /// Mint, approve by another administrator, and call again with the approval id.
+    json approved_call(const char* tool, json args) {
+        const std::string id = mint(tool, args);
+        REQUIRE_FALSE(id.empty());
+        REQUIRE(appr->approve(id, "reviewer-bob", "ok"));
+        args["approval_id"] = id;
+        return h.call(tool, args);
+    }
+
+    [[nodiscard]] std::size_t pending() const {
+        const auto count = appr->pending_count_checked();
+        REQUIRE(count.has_value());
+        return static_cast<std::size_t>(*count);
+    }
+};
+
+} // namespace
+
+// ---- classification, policy and served metadata (no database) ---------------------------------
+
+TEST_CASE("outbound resolution tools: classification, annotations and the write set",
+          "[mcp][outbound_resolution]") {
+    const auto rows = tool_security_rows_for_test();
+    const auto writes = write_tool_names_for_test();
+    for (const char* tool : {kCancel, kResolve}) {
+        INFO(tool);
+        const auto it = std::find_if(rows.begin(), rows.end(),
+                                     [&](const ToolSecurityRow& r) { return r.name == tool; });
+        REQUIRE(it != rows.end());
+        CHECK(it->securable == "OutboundRequest");
+        CHECK(it->operation == "Write");
+        CHECK(it->service_scope == ServiceScopeClassForTest::kDenied);
+        CHECK(std::find(writes.begin(), writes.end(), tool) != writes.end());
+    }
+    Harness h;
+    for (const char* tool : {kCancel, kResolve}) {
+        INFO(tool);
+        const auto t = h.served_tool(tool);
+        REQUIRE_FALSE(t.empty());
+        CHECK(t["annotations"]["readOnlyHint"] == false);
+        // Cancel and every resolve action end a request for good, or may allow a second send.
+        CHECK(t["annotations"]["destructiveHint"] == true);
+        // A repeat of an action already applied answers success and changes nothing.
+        CHECK(t["annotations"]["idempotentHint"] == true);
+    }
+}
+
+TEST_CASE("outbound resolution tools: the policy table gates the supervised tier and no other",
+          "[mcp][outbound_resolution]") {
+    CHECK(requires_approval("supervised", "OutboundRequest", "Write"));
+    CHECK_FALSE(requires_approval("operator", "OutboundRequest", "Write"));
+    CHECK_FALSE(requires_approval("readonly", "OutboundRequest", "Write"));
+    CHECK(tier_allows("supervised", "OutboundRequest", "Write"));
+    CHECK_FALSE(tier_allows("operator", "OutboundRequest", "Write"));
+    CHECK_FALSE(tier_allows("readonly", "OutboundRequest", "Write"));
+    // The reads stay open to every tier and need no ticket.
+    CHECK_FALSE(requires_approval("supervised", "OutboundRequest", "Read"));
+    CHECK(tier_allows("operator", "OutboundRequest", "Read"));
+    for (const char* tool : {kCancel, kResolve}) {
+        CHECK_FALSE(tool_exempt_from_approval(tool));
+        CHECK(requires_approval_for_tool("supervised", tool, "OutboundRequest", "Write"));
+        CHECK_FALSE(requires_approval_for_tool("operator", tool, "OutboundRequest", "Write"));
+    }
+}
+
+TEST_CASE("outbound resolution tools: operator and readonly tokens are refused and nothing runs",
+          "[mcp][outbound_resolution]") {
+    for (const std::string tier : {"readonly", "operator"}) {
+        INFO("tier: " << tier);
+        Harness h;
+        h.tier = tier;
+        CHECK(error_of(h.call(kCancel, cancel_args()))["code"] == kTierDenied);
+        CHECK(error_of(h.call(kResolve, resolve_args("abandon")))["code"] == kTierDenied);
+        CHECK(h.cancel_calls == 0);
+        CHECK(h.resolve_calls == 0);
+    }
+}
+
+TEST_CASE("outbound resolution tools: a supervised call with no approval manager runs nothing",
+          "[mcp][outbound_resolution]") {
+    Harness h;
+    CHECK(error_of(h.call(kCancel, cancel_args()))["code"] == kTierDenied);
+    CHECK(error_of(h.call(kResolve, resolve_args("abandon")))["code"] == kTierDenied);
+    CHECK(h.cancel_calls == 0);
+    CHECK(h.resolve_calls == 0);
+}
+
+TEST_CASE("outbound resolution tools: the descriptions and schemas answer the agentic questions",
+          "[mcp][outbound_resolution]") {
+    Harness h;
+    const auto resolve = h.served_tool(kResolve);
+    const std::string description = resolve["description"].get<std::string>();
+    // The duplicate risk is the first thing the description says.
+    CHECK(description.rfind("DUPLICATE RISK", 0) == 0);
+    for (const char* needle :
+         {"send_again", "confirm_duplicate_risk", "needs_resolution", "expected_attempt_no",
+          "attempt_mismatch", "abandon", "approval_id", "retry_after_ms", "repeat true",
+          "caller_key", "cannot verify", "OutboundRequest:Write"})
+        CHECK(description.find(needle) != std::string::npos);
+    const auto& schema = resolve["inputSchema"];
+    CHECK(schema["additionalProperties"] == false);
+    CHECK(schema["properties"]["action"]["enum"] ==
+          json::array({"delivered", "send_again", "abandon"}));
+    CHECK(schema["properties"]["expected_attempt_no"]["minimum"] == 1);
+    CHECK(schema["properties"]["approval_id"]["type"] == "string");
+    CHECK(schema["properties"]["external_ref"]["maxLength"] == 256);
+    CHECK(schema["properties"]["note"]["maxLength"] == 256);
+    const auto& required = schema["required"];
+    for (const char* key : {"id", "action", "expected_attempt_no"})
+        CHECK(std::find(required.begin(), required.end(), key) != required.end());
+    CHECK(std::find(required.begin(), required.end(), "external_ref") == required.end());
+    CHECK(std::find(required.begin(), required.end(), "confirm_duplicate_risk") ==
+          required.end());
+
+    const auto cancel = h.served_tool(kCancel);
+    const std::string cancel_text = cancel["description"].get<std::string>();
+    for (const char* needle : {"pending or retry_wait", "in_flight", "caller_key", "approval_id",
+                               "retry_after_ms", "repeat true", "OutboundRequest:Write"})
+        CHECK(cancel_text.find(needle) != std::string::npos);
+    const auto& cancel_schema = cancel["inputSchema"];
+    CHECK(cancel_schema["additionalProperties"] == false);
+    CHECK(cancel_schema["required"] == json::array({"id"}));
+    CHECK(cancel_schema["properties"]["approval_id"]["type"] == "string");
+    for (const char* tool : {kCancel, kResolve}) {
+        const auto out = h.served_tool(tool)["outputSchema"];
+        for (const char* key : {"request_id", "state", "generation", "repeat"})
+            CHECK(std::find(out["required"].begin(), out["required"].end(), key) !=
+                  out["required"].end());
+    }
+}
+
+TEST_CASE("outbound resolution tools: the step-up rows are data only and name the REST twins",
+          "[mcp][outbound_resolution][stepup]") {
+    for (const char* tool : {kCancel, kResolve}) {
+        INFO(tool);
+        const auto* row = mcp_step_up_policy_for(tool);
+        REQUIRE(row != nullptr);
+        CHECK(row->cls == StepUpClass::kPendingRuling);
+        CHECK(mcp_pending_because_rest_twin_required(tool));
+        CHECK(row->rest_method == "POST");
+    }
+}
+
+// ---- the handlers, behind a real approval ticket ----------------------------------------------
+
+TEST_CASE("outbound resolution[pg]: a cancel mints a ticket first and runs nothing until approved",
+          "[pg][mcp][outbound_resolution]") {
+    Supervised s;
+    const auto first = s.h.call(kCancel, cancel_args());
+    REQUIRE(first.contains("error"));
+    CHECK(first["error"]["code"] == kApprovalRequired);
+    CHECK(s.h.cancel_calls == 0);
+    const std::string remediation = first["error"]["data"]["remediation"].get<std::string>();
+    CHECK(remediation.find("second administrator") != std::string::npos);
+    CHECK(remediation.find("MFA") != std::string::npos);
+    CHECK(remediation.find("SAME arguments") != std::string::npos);
+    // The permission was asked for before the ticket was minted.
+    REQUIRE_FALSE(s.h.perm_calls.empty());
+    CHECK(s.h.perm_calls.front() == "OutboundRequest:Write");
+    CHECK(s.pending() == 1);
+}
+
+TEST_CASE("outbound resolution[pg]: a token without the permission mints no ticket",
+          "[pg][mcp][outbound_resolution]") {
+    for (const char* tool : {kCancel, kResolve}) {
+        INFO(tool);
+        Supervised s;
+        s.h.perm_result = false;
+        const auto reply = s.h.call(
+            tool, std::string{tool} == kCancel ? cancel_args() : resolve_args("abandon"));
+        CHECK(reply.contains("error"));
+        CHECK(s.pending() == 0);
+        CHECK(s.h.cancel_calls == 0);
+        CHECK(s.h.resolve_calls == 0);
+    }
+}
+
+TEST_CASE("outbound resolution[pg]: an approved cancel_outbound_request reaches the service as the MCP actor",
+          "[pg][mcp][outbound_resolution]") {
+    Supervised s;
+    const auto reply = s.approved_call(kCancel, cancel_args());
+    const auto out = structured_of(reply);
+    CHECK(out["request_id"] == kRequestId);
+    CHECK(out["state"] == "cancelled");
+    CHECK(out["generation"] == 1);
+    CHECK(out["repeat"] == false);
+    CHECK_FALSE(out.contains("audit_persisted"));
+    CHECK(yuzu::test::schema_violation(s.h.served_tool("cancel_outbound_request")["outputSchema"],
+                                       out) == "");
+
+    REQUIRE(s.h.cancel_calls == 1);
+    CHECK(s.h.last_cancel_id == kRequestId);
+    REQUIRE(s.h.last_cancel_note.has_value());
+    CHECK(*s.h.last_cancel_note == kNoteMarker);
+    CHECK(s.h.last_actor.principal == "alice");
+    CHECK(s.h.last_actor.surface == ob::SubmitSurface::Mcp);
+    CHECK(s.h.last_actor.token_id == "tok-1");
+    CHECK(s.h.last_actor.approval_id.has_value());
+    CHECK(s.h.last_actor.attribution.principal_class == "agent");
+    CHECK(s.h.last_actor.attribution.source_ip == "203.0.113.9");
+    CHECK(s.h.last_actor.attribution.principal_role == "admin");
+
+    // The generic row names the request and the action, never the note.
+    const auto rows = s.h.audit_rows_of("cancel_outbound_request");
+    REQUIRE_FALSE(s.h.audit_rows_of(kCancel).empty());
+    bool named = false;
+    for (const auto& row : rows) {
+        CHECK(row.find(kNoteMarker) == std::string::npos);
+        named = named || (row.find(std::string{"request_id="} + kRequestId) != std::string::npos &&
+                          row.find("action=cancel") != std::string::npos);
+    }
+    CHECK(named);
+
+    // The ticket was spent: the same call again is refused and the service is not asked again.
+    auto args = cancel_args();
+    args["approval_id"] = s.h.last_actor.approval_id.value();
+    CHECK(s.h.call(kCancel, args).contains("error"));
+    CHECK(s.h.cancel_calls == 1);
+}
+
+TEST_CASE("outbound resolution[pg]: a cancel without a note passes none",
+          "[pg][mcp][outbound_resolution]") {
+    Supervised s;
+    (void)structured_of(s.approved_call(kCancel, {{"id", kRequestId}}));
+    REQUIRE(s.h.cancel_calls == 1);
+    CHECK_FALSE(s.h.last_cancel_note.has_value());
+}
+
+TEST_CASE("outbound resolution[pg]: each resolve_outbound_request action reaches the service with its own arguments",
+          "[pg][mcp][outbound_resolution]") {
+    SECTION("delivered with a reference and a note") {
+        Supervised s;
+        s.h.result.state = ob::RequestState::Delivered;
+        auto args = resolve_args("delivered");
+        args["external_ref"] = kRefMarker;
+        args["note"] = kNoteMarker;
+        const auto out = structured_of(s.approved_call(kResolve, args));
+        CHECK(out["state"] == "delivered");
+        CHECK(yuzu::test::schema_violation(s.h.served_tool("resolve_outbound_request")["outputSchema"],
+                                           out) == "");
+        REQUIRE(s.h.resolve_calls == 1);
+        const auto& c = s.h.last_command;
+        CHECK(c.id == kRequestId);
+        CHECK(c.action == ob::ResolveAction::Delivered);
+        CHECK(c.expected_attempt_no == 2);
+        CHECK(c.external_ref == std::string{kRefMarker});
+        CHECK(c.note == std::string{kNoteMarker});
+        CHECK_FALSE(c.confirm_duplicate_risk);
+        CHECK(s.h.last_actor.surface == ob::SubmitSurface::Mcp);
+        CHECK(s.h.last_actor.attribution.principal_class == "agent");
+        CHECK(s.h.last_actor.attribution.source_ip == "203.0.113.9");
+        CHECK(s.h.last_actor.attribution.principal_role == "admin");
+        // Neither the reference nor the note is in the generic audit row.
+        REQUIRE_FALSE(s.h.audit_rows_of("resolve_outbound_request").empty());
+        for (const auto& row : s.h.audit_rows_of(kResolve)) {
+            CHECK(row.find(kRefMarker) == std::string::npos);
+            CHECK(row.find(kNoteMarker) == std::string::npos);
+        }
+    }
+    SECTION("send_again with the duplicate risk confirmed") {
+        Supervised s;
+        s.h.result.state = ob::RequestState::Pending;
+        s.h.result.generation = 2;
+        const auto out = structured_of(s.approved_call(kResolve, resolve_args("send_again")));
+        CHECK(out["state"] == "pending");
+        CHECK(out["generation"] == 2);
+        REQUIRE(s.h.resolve_calls == 1);
+        CHECK(s.h.last_command.action == ob::ResolveAction::SendAgain);
+        CHECK(s.h.last_command.confirm_duplicate_risk);
+    }
+    SECTION("abandon") {
+        Supervised s;
+        s.h.result.state = ob::RequestState::Abandoned;
+        const auto out = structured_of(s.approved_call(kResolve, resolve_args("abandon")));
+        CHECK(out["state"] == "abandoned");
+        CHECK(yuzu::test::schema_violation(s.h.served_tool(kResolve)["outputSchema"], out) == "");
+        REQUIRE(s.h.resolve_calls == 1);
+        CHECK(s.h.last_command.action == ob::ResolveAction::Abandon);
+        CHECK_FALSE(s.h.last_command.external_ref.has_value());
+        CHECK_FALSE(s.h.last_command.note.has_value());
+    }
+}
+
+TEST_CASE("outbound resolution[pg]: a repeat is success and a lost outcome row is reported",
+          "[pg][mcp][outbound_resolution]") {
+    Supervised s;
+    s.h.result.state = ob::RequestState::Abandoned;
+    s.h.result.repeat = true;
+    s.h.result.audit_persisted = false;
+    const auto out = structured_of(s.approved_call(kResolve, resolve_args("abandon")));
+    CHECK(out["repeat"] == true);
+    CHECK(out["audit_persisted"] == false);
+    CHECK(yuzu::test::schema_violation(s.h.served_tool(kResolve)["outputSchema"], out) == "");
+}
+
+TEST_CASE("outbound resolution[pg]: arguments the service's parsers refuse run nothing",
+          "[pg][mcp][outbound_resolution]") {
+    struct Case {
+        const char* what;
+        json args;
+    };
+    json ref_with_abandon = resolve_args("abandon");
+    ref_with_abandon["external_ref"] = kRefMarker;
+    json confirm_with_delivered = resolve_args("delivered");
+    confirm_with_delivered["confirm_duplicate_risk"] = true;
+    json note_with_control = resolve_args("abandon");
+    note_with_control["note"] = std::string{"a\x01"} + "b";
+    for (const auto& c : {Case{"external_ref with abandon", ref_with_abandon},
+                          Case{"confirm_duplicate_risk with delivered", confirm_with_delivered},
+                          Case{"a control byte in the note", note_with_control}}) {
+        INFO(c.what);
+        Supervised s;
+        const auto reply = s.approved_call(kResolve, c.args);
+        CHECK(error_of(reply)["code"] == kInvalidParams);
+        CHECK(s.h.resolve_calls == 0);
+    }
+}
+
+TEST_CASE("outbound resolution[pg]: schema violations mint no ticket",
+          "[pg][mcp][outbound_resolution]") {
+    Supervised s;
+    const std::vector<json> bad{
+        json{{"id", kRequestId}, {"action", "abandon"}}, // no attempt number
+        json{{"id", kRequestId}, {"action", "replay"}, {"expected_attempt_no", 2}},
+        json{{"id", kRequestId}, {"action", "abandon"}, {"expected_attempt_no", 0}},
+        json{{"id", kRequestId}, {"action", "abandon"}, {"expected_attempt_no", 2}, {"extra", 1}},
+        json{{"action", "abandon"}, {"expected_attempt_no", 2}}}; // no id
+    for (const auto& args : bad) {
+        INFO(args.dump());
+        CHECK(error_of(s.h.call(kResolve, args))["code"] == kInvalidParams);
+    }
+    CHECK(error_of(s.h.call(kCancel, json{{"id", kRequestId}, {"extra", 1}}))["code"] ==
+          kInvalidParams);
+    CHECK(error_of(s.h.call(kCancel, json::object()))["code"] == kInvalidParams);
+    CHECK(s.pending() == 0);
+    CHECK(s.h.cancel_calls == 0);
+    CHECK(s.h.resolve_calls == 0);
+}
+
+TEST_CASE("outbound resolution[pg]: every refusal of the service maps to a fixed answer",
+          "[pg][mcp][outbound_resolution]") {
+    struct Case {
+        ob::ResolutionError error;
+        std::optional<ob::RequestState> current;
+        int code;
+        bool hint;
+    };
+    for (const auto& c :
+         {Case{ob::ResolutionError::BadRequest, std::nullopt, kInvalidParams, false},
+          Case{ob::ResolutionError::NotFound, std::nullopt, kInvalidParams, false},
+          Case{ob::ResolutionError::WrongState, ob::RequestState::Delivered, kInvalidParams,
+               false},
+          Case{ob::ResolutionError::AttemptMismatch, ob::RequestState::NeedsResolution,
+               kInvalidParams, false},
+          Case{ob::ResolutionError::InFlight, ob::RequestState::Sending, kInvalidParams, false},
+          Case{ob::ResolutionError::DuplicateRiskUnconfirmed, std::nullopt, kInvalidParams,
+               false},
+          Case{ob::ResolutionError::Unavailable, std::nullopt, kInternalError, true}}) {
+        INFO(std::string{ob::resolution_error_name(c.error)});
+        Supervised s;
+        s.h.failure = ob::ResolutionFailure{c.error, c.current};
+        const auto e = error_of(s.approved_call(kResolve, resolve_args("abandon")));
+        CHECK(e["code"] == c.code);
+        CHECK(e["message"] == std::string{ob::resolution_error_message(c.error)});
+        const auto& data = e["data"];
+        if (c.hint) {
+            // Nothing was changed and the same call may be repeated after the fixed wait.
+            REQUIRE(data.contains("retry_after_ms"));
+            CHECK(data["retry_after_ms"] == 5000);
+        } else {
+            CHECK((!data.contains("retry_after_ms") || data["retry_after_ms"].is_null() ||
+                   data["retry_after_ms"] == -1));
+        }
+        if (c.current) {
+            const std::string remediation = data["remediation"].get<std::string>();
+            CHECK(remediation.find(std::string{ob::state_name(*c.current)}) != std::string::npos);
+        }
+        // No request value, note or reference in any refusal.
+        CHECK(e.dump().find(kNoteMarker) == std::string::npos);
+        CHECK(e.dump().find(kRefMarker) == std::string::npos);
+    }
+}
+
+TEST_CASE("outbound resolution[pg]: a cancel refusal is mapped the same way and audited",
+          "[pg][mcp][outbound_resolution]") {
+    Supervised s;
+    s.h.failure = ob::ResolutionFailure{ob::ResolutionError::InFlight, ob::RequestState::Sending};
+    const auto e = error_of(s.approved_call(kCancel, cancel_args()));
+    CHECK(e["code"] == kInvalidParams);
+    bool refused = false;
+    for (const auto& row : s.h.audit_rows_of(kCancel))
+        refused = refused || row.find("reason=in_flight") != std::string::npos;
+    CHECK(refused);
+}
+
+TEST_CASE("outbound resolution[pg]: an engine principal is refused after the ticket",
+          "[pg][mcp][outbound_resolution]") {
+    Supervised s;
+    s.h.engine = true;
+    const auto e = error_of(s.approved_call(kCancel, cancel_args()));
+    CHECK(e["code"] == kPermissionDenied);
+    CHECK(s.h.cancel_calls == 0);
+}
+
+TEST_CASE("outbound resolution[pg]: unwired closures answer an internal error and change nothing",
+          "[pg][mcp][outbound_resolution]") {
+    Supervised s;
+    s.h.wire_closures = false;
+    const auto e = error_of(s.approved_call(kResolve, resolve_args("abandon")));
+    CHECK(e["code"] == kInternalError);
+    CHECK(s.h.resolve_calls == 0);
+}
+
+TEST_CASE("outbound resolution[pg]: the permission is checked again by the handler",
+          "[pg][mcp][outbound_resolution]") {
+    Supervised s;
+    const std::string id = s.mint(kCancel, cancel_args());
+    REQUIRE_FALSE(id.empty());
+    REQUIRE(s.appr->approve(id, "reviewer-bob", "ok"));
+    // The grant is gone between the approval and the call.
+    s.h.perm_result = false;
+    auto args = cancel_args();
+    args["approval_id"] = id;
+    CHECK(s.h.call(kCancel, args).contains("error"));
+    CHECK(s.h.cancel_calls == 0);
+}
+
+TEST_CASE("outbound resolution[pg]: the stored ticket subject holds neither the note nor the reference",
+          "[pg][mcp][outbound_resolution]") {
+    Supervised s;
+    const std::string cancel_id = s.mint(kCancel, cancel_args());
+    REQUIRE_FALSE(cancel_id.empty());
+    auto resolve = resolve_args("delivered");
+    resolve["external_ref"] = kRefMarker;
+    resolve["note"] = kNoteMarker;
+    const std::string resolve_id = s.mint(kResolve, resolve);
+    REQUIRE_FALSE(resolve_id.empty());
+    for (const auto& id : {cancel_id, resolve_id}) {
+        const auto stored = s.appr->get(id);
+        REQUIRE(stored.has_value());
+        CHECK(stored->scope_expression.rfind("outbound_operator v1", 0) == 0);
+        CHECK(stored->scope_expression.find(kRequestId) != std::string::npos);
+        CHECK(stored->scope_expression.find("note: present, ") != std::string::npos);
+        CHECK(stored->scope_expression.find(kNoteMarker) == std::string::npos);
+        CHECK(stored->scope_expression.find(kRefMarker) == std::string::npos);
+    }
+    CHECK(s.appr->get(resolve_id)->scope_expression.find("external_ref: present, ") !=
+          std::string::npos);
+}
+
+TEST_CASE("outbound resolution[pg]: a changed note, reference or attempt number does not use the approval",
+          "[pg][mcp][outbound_resolution]") {
+    Supervised s;
+    auto first = resolve_args("delivered");
+    first["external_ref"] = kRefMarker;
+    first["note"] = kNoteMarker;
+    const std::string id = s.mint(kResolve, first);
+    REQUIRE_FALSE(id.empty());
+    REQUIRE(s.appr->approve(id, "reviewer-bob", "ok"));
+    for (const auto& [key, value] : {std::pair<const char*, json>{"note", "other note"},
+                                     {"external_ref", "OTHER-REF"},
+                                     {"expected_attempt_no", 3}}) {
+        INFO(key);
+        auto changed = first;
+        changed[key] = value;
+        changed["approval_id"] = id;
+        CHECK(s.h.call(kResolve, changed).contains("error"));
+        CHECK(s.h.resolve_calls == 0);
+    }
+    auto dropped = first;
+    dropped.erase("note");
+    dropped["approval_id"] = id;
+    CHECK(s.h.call(kResolve, dropped).contains("error"));
+    CHECK(s.h.resolve_calls == 0);
+
+    // The cancel's note is bound the same way.
+    const std::string cancel_id = s.mint(kCancel, cancel_args());
+    REQUIRE_FALSE(cancel_id.empty());
+    REQUIRE(s.appr->approve(cancel_id, "reviewer-bob", "ok"));
+    auto cancel = cancel_args();
+    cancel["note"] = "another note";
+    cancel["approval_id"] = cancel_id;
+    CHECK(s.h.call(kCancel, cancel).contains("error"));
+    CHECK(s.h.cancel_calls == 0);
+}
+
+TEST_CASE("outbound resolution[pg]: changed arguments do not use the approval",
+          "[pg][mcp][outbound_resolution]") {
+    Supervised s;
+    const std::string id = s.mint(kResolve, resolve_args("abandon"));
+    REQUIRE_FALSE(id.empty());
+    REQUIRE(s.appr->approve(id, "reviewer-bob", "ok"));
+    // The same approval, another action: refused, and the service is not asked.
+    auto other = resolve_args("delivered");
+    other["approval_id"] = id;
+    CHECK(s.h.call(kResolve, other).contains("error"));
+    CHECK(s.h.resolve_calls == 0);
+    // Another request id, too.
+    auto moved = resolve_args("abandon");
+    moved["id"] = "0b0c4f60-1111-4222-8333-000000000002";
+    moved["approval_id"] = id;
+    CHECK(s.h.call(kResolve, moved).contains("error"));
+    CHECK(s.h.resolve_calls == 0);
+}
+
+} // namespace outbound_resolution_tools

@@ -43,6 +43,7 @@
 #include <yuzu/agent/win_cert_store_read.hpp>
 
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <sha256.hpp>
 
@@ -779,7 +780,7 @@ namespace {
 /// The same rule as skip_or_fail in test_registry_win_internals.cpp: CI's Windows job sets YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS,
 /// so a store that cannot be created there is a failure, never a silent skip.
 void skip_or_fail(const std::string& why) {
-    const char* req = std::getenv("YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS");
+    const char* req = yuzu::test::get_env("YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS");
     if (req != nullptr && req[0] != '\0' && std::string_view{req} != "0")
         FAIL(why + " (YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS is set)");
     SKIP(why);

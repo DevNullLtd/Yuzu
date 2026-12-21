@@ -284,7 +284,7 @@ class RegistryDefinitionPins(unittest.TestCase):
     def test_the_scope_variable_is_spelt_the_same_by_its_producer_and_consumers(self):
         # Lexical pin: CI sets YUZU_TEST_REGISTRY_SCOPE and the fixtures read it; a rename in one place would leave the
         # leftover check (handed the scope as -Scope) judging a scope no fixture uses.
-        for rel, spelling in (("tests/unit/test_helpers.hpp", 'getenv("YUZU_TEST_REGISTRY_SCOPE")'),
+        for rel, spelling in (("tests/unit/test_helpers.hpp", 'get_env("YUZU_TEST_REGISTRY_SCOPE")'),
                               (".github/workflows/ci.yml", "YUZU_TEST_REGISTRY_SCOPE: ")):
             with self.subTest(file=rel):
                 self.assertIn(spelling, (REPO_ROOT / rel).read_text(encoding="utf-8"))

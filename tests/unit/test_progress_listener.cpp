@@ -41,6 +41,7 @@
 #include <catch2/interfaces/catch_interfaces_reporter.hpp>
 #include <catch2/reporters/catch_reporter_event_listener.hpp>
 #include <catch2/reporters/catch_reporter_registrars.hpp>
+#include "test_getenv.hpp"
 
 #ifdef _WIN32
 #include <process.h> // _getpid
@@ -187,7 +188,7 @@ void install() {
     static bool done_once = false;
     if (!done_once) {
         done_once = true;
-        if (const char* p = std::getenv("MALLOC_PERTURB_")) {
+        if (const char* p = yuzu::test::get_env("MALLOC_PERTURB_")) {
             std::strncpy(g_perturb, p, sizeof(g_perturb) - 1);
             g_perturb[sizeof(g_perturb) - 1] = '\0';
         }
@@ -261,12 +262,12 @@ private:
     // Read once at construction, not per-event: env can't change mid-run and a syscall
     // per TEST_CASE would be needless overhead on the exact suite this is measuring.
     static bool read_enabled() {
-        const char* v = std::getenv("YUZU_TEST_PROGRESS");
+        const char* v = yuzu::test::get_env("YUZU_TEST_PROGRESS");
         return v != nullptr && std::atoi(v) != 0; // atoi(nullptr) is UB - guarded above
     }
 
     static bool read_crash_enabled() {
-        const char* v = std::getenv("YUZU_TEST_CRASH_BACKTRACE");
+        const char* v = yuzu::test::get_env("YUZU_TEST_CRASH_BACKTRACE");
         return v != nullptr && std::atoi(v) != 0;
     }
 
@@ -289,7 +290,7 @@ private:
         // Mirrored to a file when set (e.g. so a live-tailing diagnostic doesn't have to
         // share the runner's stderr pipe); opened/closed per line via an RAII owner, not
         // held open, so a hard kill never leaves a line half-written or a handle leaked.
-        if (const char* path = std::getenv("YUZU_TEST_PROGRESS_FILE")) {
+        if (const char* path = yuzu::test::get_env("YUZU_TEST_PROGRESS_FILE")) {
             std::unique_ptr<std::FILE, FileCloser> f(std::fopen(path, "a"));
             if (f)
                 std::fputs(line.c_str(), f.get());

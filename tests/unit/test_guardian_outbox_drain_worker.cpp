@@ -13,6 +13,7 @@
 
 #include "test_bounded_return.hpp" // must_return_within (#5766 S1: stop() under test must RETURN)
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -4931,7 +4932,7 @@ namespace {
 /// The seed for S1: YUZU_TEST_S1_SEED when set and non-empty, else a fresh random_device value.
 /// Throws std::runtime_error on a malformed value, so a typo cannot silently run a random seed.
 std::uint32_t s1_seed_5766() {
-    const char* v = std::getenv("YUZU_TEST_S1_SEED");
+    const char* v = yuzu::test::get_env("YUZU_TEST_S1_SEED");
     if (v == nullptr || *v == '\0')
         return std::random_device{}();
     const std::string_view text{v};

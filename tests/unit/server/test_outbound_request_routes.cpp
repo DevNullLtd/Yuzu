@@ -92,6 +92,13 @@ struct Harness {
     std::size_t last_limit{0};
     int list_calls{0};
     std::map<std::int64_t, std::string> slugs{{7, "records"}};
+    // PR 1.9: the attempt evidence of a needs_resolution request, and the classifying columns of a
+    // request the checked read refuses (by default they do not read either).
+    std::expected<std::vector<AttemptEvidence>, RequestError> attempts_answer{
+        std::vector<AttemptEvidence>{}};
+    std::expected<RequestHead, RequestError> head_answer{std::unexpected(RequestError::DbError)};
+    int attempts_calls{0};
+    int head_calls{0};
 
     yuzu::MetricsRegistry metrics;
     OutboundRequestRoutes routes;
@@ -163,6 +170,14 @@ struct Harness {
         };
         deps.ready_fn = [this] {
             return ready;
+        };
+        deps.attempts_fn = [this](std::string_view) {
+            ++attempts_calls;
+            return attempts_answer;
+        };
+        deps.head_fn = [this](std::string_view) {
+            ++head_calls;
+            return head_answer;
         };
         deps.metrics = &metrics;
         routes.register_routes(sink, std::move(deps));
@@ -298,6 +313,28 @@ TEST_CASE("the submit route has a kRequired step-up row and no read has one",
     REQUIRE(row != nullptr);
     CHECK(row->cls == StepUpClass::kRequired);
     CHECK(step_up_policy_for_label("POST /api/v1/outbound/requests") == row);
+}
+
+TEST_CASE("the cancel and resolve routes have kRequired step-up rows and fall under the request "
+          "body-cap row",
+          "[outbound_request_routes][stepup][resolution]") {
+    const auto* cancel = step_up_policy_for(
+        "POST", R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/cancel)");
+    const auto* resolve = step_up_policy_for(
+        "POST", R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/resolve)");
+    REQUIRE(cancel != nullptr);
+    REQUIRE(resolve != nullptr);
+    CHECK(cancel->cls == StepUpClass::kRequired);
+    CHECK(resolve->cls == StepUpClass::kRequired);
+    CHECK(step_up_policy_for_label("POST /api/v1/outbound/requests/{id}/cancel") == cancel);
+    CHECK(step_up_policy_for_label("POST /api/v1/outbound/requests/{id}/resolve") == resolve);
+    for (const char* tail : {"/cancel", "/resolve"}) {
+        const auto cap = resolve_body_cap(
+            "POST", std::string{"/api/v1/outbound/requests/0b9b1f0e-6f0a"} + tail);
+        INFO(tail);
+        CHECK(cap.path_class == "outbound_requests");
+        CHECK(cap.requires_measurable);
+    }
 }
 
 // --- the gate order ---------------------------------------------------------------------------
@@ -913,6 +950,144 @@ TEST_CASE("views: the fields, in milliseconds, with the slug and the advisory au
     h.slugs.clear();
     CHECK_FALSE(
         body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"].contains("connection_slug"));
+}
+
+TEST_CASE("get: a request the checked read refuses but whose columns read is 422 unreadable_row",
+          "[outbound_request_routes][get][resolution]") {
+    Harness h;
+    h.get_answer = std::unexpected(RequestError::DbError);
+    h.head_answer = RequestHead{};
+    h.start();
+    const auto res = h.call("GET", std::string{kBase} + "/0b9b1f0e-6f0a-4c36-9f55-0f2f6f3a1111");
+    CHECK(res->status == 422);
+    CHECK(h.head_calls == 1);
+    const auto j = body_of(*res);
+    CHECK(j["error"]["reason"] == std::string{kUnreadableRowReason});
+    CHECK(j["error"]["message"] == std::string{kUnreadableRowMessage});
+    CHECK(j["error"]["retry_after_ms"].is_null());
+    CHECK(res->get_header_value("Retry-After").empty());
+    // Only the fixed text: no row value of any kind.
+    CHECK_FALSE(has(res->body, "VARIABLESMARKER"));
+    CHECK_FALSE(has(res->body, "CALLERKEYMARKER"));
+}
+
+TEST_CASE("get: a store fault whose columns do not read either stays a 503; other faults do not "
+          "ask for the columns",
+          "[outbound_request_routes][get][resolution]") {
+    Harness h;
+    h.get_answer = std::unexpected(RequestError::DbError);
+    h.head_answer = std::unexpected(RequestError::DbError);
+    h.start();
+    const auto a = h.call("GET", std::string{kBase} + "/abc");
+    CHECK(a->status == 503);
+    CHECK(a->get_header_value("Retry-After") == "5");
+    CHECK(h.head_calls == 1);
+    for (const auto e : {RequestError::NotFound, RequestError::Unavailable, RequestError::Busy}) {
+        h.get_answer = std::unexpected(e);
+        (void)h.call("GET", std::string{kBase} + "/abc");
+    }
+    CHECK(h.head_calls == 1);
+}
+
+TEST_CASE("views: accepted actions follow the state, and an operator's reason is marked",
+          "[outbound_request_routes][views][resolution]") {
+    using std::string_view;
+    CHECK(accepted_actions(RequestState::Pending) == std::vector<string_view>{"cancel"});
+    CHECK(accepted_actions(RequestState::RetryWait) == std::vector<string_view>{"cancel"});
+    CHECK(accepted_actions(RequestState::NeedsResolution) ==
+          std::vector<string_view>{"delivered", "send_again", "abandon"});
+    for (const auto s : {RequestState::Sending, RequestState::Delivered, RequestState::Dead,
+                         RequestState::Cancelled, RequestState::Expired, RequestState::Abandoned})
+        CHECK(accepted_actions(s).empty());
+
+    Harness h;
+    h.start();
+    auto r = sample_record();
+    r.state = RequestState::NeedsResolution;
+    r.outcome_reason = "ambiguous_send";
+    h.get_answer = r;
+    auto j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    CHECK(j["accepted_actions"] == json::array({"delivered", "send_again", "abandon"}));
+    CHECK(j["resolved_by_operator"] == false);
+
+    for (const auto* reason : {"operator_delivered", "operator_cancelled", "operator_abandoned",
+                               "operator_resend"}) {
+        r.state = RequestState::Delivered;
+        r.outcome_reason = reason;
+        h.get_answer = r;
+        j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+        INFO(reason);
+        CHECK(j["resolved_by_operator"] == true);
+        CHECK(j["accepted_actions"].empty());
+        CHECK(j["outcome_reason"] == reason);
+    }
+    // The list view carries neither marker.
+    CHECK_FALSE(request_item_view(r, "records").contains("accepted_actions"));
+    CHECK_FALSE(request_item_view(r, "records").contains("resolved_by_operator"));
+}
+
+TEST_CASE("get: a needs_resolution request lists its attempts as evidence, and no other state does",
+          "[outbound_request_routes][views][resolution]") {
+    Harness h;
+    AttemptEvidence settled;
+    settled.attempt_no = 1;
+    settled.send_intent_at_ms = 1700000001500;
+    settled.result = "timeout";
+    settled.settled_at_ms = 1700000002500;
+    AttemptEvidence open;
+    open.attempt_no = 2;
+    open.send_intent_at_ms = 1700000003500;
+    open.late_result = true;
+    h.attempts_answer = std::vector<AttemptEvidence>{settled, open};
+    auto r = sample_record();
+    r.state = RequestState::NeedsResolution;
+    h.get_answer = r;
+    h.start();
+
+    const auto res = h.call("GET", std::string{kBase} + "/abc");
+    REQUIRE(res->status == 200);
+    CHECK(h.attempts_calls == 1);
+    const auto attempts = body_of(*res)["data"]["attempts"];
+    REQUIRE(attempts.size() == 2);
+    CHECK(attempts[0]["attempt_no"] == 1);
+    CHECK(attempts[0]["send_intent_at_ms"] == 1700000001500);
+    CHECK(attempts[0]["result"] == "timeout");
+    CHECK(attempts[0]["settled_at_ms"] == 1700000002500);
+    CHECK(attempts[0]["late_result"] == false);
+    CHECK(attempts[1]["attempt_no"] == 2);
+    CHECK_FALSE(attempts[1].contains("result"));
+    CHECK_FALSE(attempts[1].contains("settled_at_ms"));
+    CHECK(attempts[1]["late_result"] == true);
+    // Still no variable, token, claim or key.
+    for (const char* marker : {"VARIABLESMARKER", "ATTEMPTTOKENMARKER", "NSKEYHEXMARKER",
+                               "CALLERKEYMARKER", "TOKENIDMARKER"})
+        CHECK_FALSE(has(res->body, marker));
+
+    // Another state: the attempts are not read and the field is absent.
+    h.get_answer = sample_record(); // dead
+    const auto other = h.call("GET", std::string{kBase} + "/abc");
+    CHECK(h.attempts_calls == 1);
+    CHECK_FALSE(body_of(*other)["data"].contains("attempts"));
+    // The list never carries them.
+    ListPage page;
+    page.rows.push_back(r);
+    h.list_answer = page;
+    CHECK_FALSE(has(h.call("GET", kBase)->body, "attempts"));
+    CHECK(h.attempts_calls == 1);
+}
+
+TEST_CASE("get: when the attempts cannot be read the answer is the store fault, not a request "
+          "that looks undecidable",
+          "[outbound_request_routes][views][resolution]") {
+    Harness h;
+    auto r = sample_record();
+    r.state = RequestState::NeedsResolution;
+    h.get_answer = r;
+    h.attempts_answer = std::unexpected(RequestError::DbError);
+    h.start();
+    const auto res = h.call("GET", std::string{kBase} + "/abc");
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Retry-After") == "5");
 }
 
 TEST_CASE("views: the credential reasons are one neutral reason",

@@ -369,6 +369,8 @@
 #include "outbound_request_retention.hpp" // PR 1.10: row and tombstone retention
 #include "outbound_request_routes.hpp" // /api/v1/outbound/requests (PR 1.8)
 #include "outbound_request_store.hpp"
+#include "outbound_resolution_routes.hpp" // /api/v1/outbound/requests/{id}/cancel, /resolve (PR 1.9)
+#include "outbound_resolution_service.hpp" // PR 1.9: operator cancel and resolve
 #include "outbound_submitter_authority.hpp" // PR 1.8: the sender's OutboundRequest:Execute check
 #include "outbound_audit_reconciler.hpp" // PR 1.7: the audit_owed reconciler
 #include "outbound_sender.hpp" // PR 1.6: the sender (its header includes the transport header)
@@ -9630,6 +9632,30 @@ public:
                 outbound_enqueue_service_->set_audit_ready_probe(
                     [this] { return audit_store_ && audit_store_->is_open(); });
 
+                // Operator cancel and resolve (PR 1.9). The same audit store, read at call time;
+                // stop() resets the service before the backend and the request store.
+                outbound_resolution_backend_ =
+                    std::make_unique<outbound::StoreResolutionBackend>(*outbound_request_store_);
+                outbound_resolution_service_ = std::make_unique<outbound::ResolutionService>(
+                    *outbound_resolution_backend_, [this](const outbound::SubmitAuditRow& row) {
+                        if (!audit_store_ || !audit_store_->is_open())
+                            return false;
+                        return audit_store_->log(
+                            {.timestamp = std::time(nullptr),
+                             .principal = row.principal,
+                             .principal_role = row.attribution.principal_role,
+                             .action = row.action,
+                             .target_type = "OutboundRequest",
+                             .target_id = row.target_id,
+                             .detail = row.detail + " correlation_id=" + row.correlation_id,
+                             .source_ip = row.attribution.source_ip,
+                             .user_agent = row.attribution.user_agent,
+                             .session_id = row.attribution.session_id,
+                             .result = row.result,
+                             .principal_class = row.attribution.principal_class});
+                    });
+                outbound_resolution_service_->set_metrics(&metrics_);
+
                 // The sender (ADR-0079). Built here, started with the other leader-gated
                 // threads once the elector exists; it sends only what a submit surface (PR 1.8)
                 // queued. The lambdas read the elector, the audit store and the stop flag at call
@@ -14243,6 +14269,8 @@ public:
         // auth_key_provider_: store, hook, codec, before the provider below.
         // The enqueue service reads the request and connection stores through the backend: it
         // goes first, then the backend, then the request store, then the connection store.
+        outbound_resolution_service_.reset();
+        outbound_resolution_backend_.reset();
         // The retention object borrows the request store and runs on the preflight thread, which
         // is joined above; it goes before the enqueue service and the store.
         outbound_request_retention_.reset();
@@ -22843,6 +22871,16 @@ private:
                             }
                         }
 
+                        // 2g2) outbound needs_resolution gauges (PR 1.9): a read-only count and
+                        // oldest age, set on this replica only (a gauge, no write, no claim). Every
+                        // operator action refreshes them too; this keeps the age current while
+                        // nothing changes. ~30 seconds at 2s/tick.
+                        if (outbound_request_store_ && outbound_request_store_->is_open() &&
+                            tick % kDeadlineSweepEveryNTicks == 0) {
+                            YUZU_ASSERT_BACKGROUND_JOB("outbound_request.refresh_resolution_gauges");
+                            outbound_request_store_->refresh_resolution_gauges();
+                        }
+
                         // 2h) HA WS-2a-2 (ADR-2002 §5): cross-replica event
                         // delivery. Runs EVERY tick (~2s) — NOT on the reap's
                         // 60s cadence — so a live SSE subscriber on this replica
@@ -24303,7 +24341,60 @@ private:
                         return outbound_enqueue_service_ && outbound_request_store_ &&
                                outbound_request_store_->is_open();
                     },
+                .attempts_fn =
+                    [this](std::string_view id)
+                    -> std::expected<std::vector<outbound::AttemptEvidence>,
+                                     outbound::RequestError> {
+                    if (!outbound_request_store_)
+                        return std::unexpected(outbound::RequestError::Unavailable);
+                    return outbound_request_store_->attempts_for(id);
+                },
+                .head_fn =
+                    [this](std::string_view id)
+                    -> std::expected<outbound::RequestHead, outbound::RequestError> {
+                    if (!outbound_request_store_)
+                        return std::unexpected(outbound::RequestError::Unavailable);
+                    return outbound_request_store_->head_of(id);
+                },
                 .metrics = &metrics_});
+
+        // OutboundResolutionRoutes - POST /api/v1/outbound/requests/{id}/cancel and /resolve
+        // (PR 1.9). perm_fn gates OutboundRequest:Write (Administrator only by default); both
+        // routes are step-up kRequired. The service writes the audit rows and makes the change;
+        // it is read at call time, so a store that did not open answers 503.
+        outbound_resolution_routes_ = std::make_unique<OutboundResolutionRoutes>();
+        outbound_resolution_routes_->register_routes(
+            *web_server_,
+            OutboundResolutionRoutes::Deps{
+                .auth_fn = auth_fn,
+                .audit_fn = audit_fn,
+                .perm_fn = perm_fn,
+                .write_gate = WriteGate{resolve_session_fn, cfg_.csrf_trusted_origins},
+                .step_up_fn = step_up_fn,
+                .attribution_fn =
+                    [this](const httplib::Request& req) { return outbound_attribution_of(req); },
+                .cancel_fn =
+                    [this](const outbound::Actor& actor, std::string_view id,
+                           const std::optional<std::string>& note)
+                    -> outbound::ResolutionService::Result<outbound::ResolutionResult> {
+                    if (!outbound_resolution_service_)
+                        return std::unexpected(outbound::ResolutionFailure{
+                            outbound::ResolutionError::Unavailable, std::nullopt});
+                    return outbound_resolution_service_->cancel(actor, id, note);
+                },
+                .resolve_fn =
+                    [this](const outbound::Actor& actor, const outbound::ResolveCommand& command)
+                    -> outbound::ResolutionService::Result<outbound::ResolutionResult> {
+                    if (!outbound_resolution_service_)
+                        return std::unexpected(outbound::ResolutionFailure{
+                            outbound::ResolutionError::Unavailable, std::nullopt});
+                    return outbound_resolution_service_->resolve(actor, command);
+                },
+                .ready_fn =
+                    [this] {
+                        return outbound_resolution_service_ && outbound_request_store_ &&
+                               outbound_request_store_->is_open();
+                    }});
 
         // HardwareRoutes — /hardware (ServiceNow-style CI list + record).
         // Software lives at /software; /inventory redirects here.
@@ -27739,6 +27830,25 @@ private:
                     return std::nullopt;
                 return found->spec.slug;
             };
+            // cancel_outbound_request / resolve_outbound_request (PR 1.9): the SAME service the REST
+            // routes use. Read at call time, so a store that did not open answers Unavailable.
+            tool_deps.outbound_cancel_fn =
+                [this](const outbound::Actor& actor, std::string_view id,
+                       const std::optional<std::string>& note)
+                -> outbound::ResolutionService::Result<outbound::ResolutionResult> {
+                if (!outbound_resolution_service_)
+                    return std::unexpected(outbound::ResolutionFailure{
+                        outbound::ResolutionError::Unavailable, std::nullopt});
+                return outbound_resolution_service_->cancel(actor, id, note);
+            };
+            tool_deps.outbound_resolve_fn =
+                [this](const outbound::Actor& actor, const outbound::ResolveCommand& command)
+                -> outbound::ResolutionService::Result<outbound::ResolutionResult> {
+                if (!outbound_resolution_service_)
+                    return std::unexpected(outbound::ResolutionFailure{
+                        outbound::ResolutionError::Unavailable, std::nullopt});
+                return outbound_resolution_service_->resolve(actor, command);
+            };
             // /crypto widgets: list_crypto_widgets' availability, get_crypto_ca_stats' R2
             // withhold and list_issued_certs' filtered form use the SAME callback as the REST
             // routes and the dashboard. One instance feeds both consumers below: the seven
@@ -29444,6 +29554,8 @@ private:
     std::unique_ptr<outbound::OutboundRequestRetention> outbound_request_retention_;
     std::unique_ptr<outbound::StoreSubmitBackend> outbound_submit_backend_;
     std::unique_ptr<outbound::OutboundEnqueueService> outbound_enqueue_service_;
+    std::unique_ptr<outbound::StoreResolutionBackend> outbound_resolution_backend_;
+    std::unique_ptr<outbound::ResolutionService> outbound_resolution_service_;
     // The outbound sender (ADR-0079): borrows the two stores, the transport and the authority, so
     // they are declared before it. Its thread is joined in stop() before any of them is reset.
     std::unique_ptr<outbound::StoreSenderBackend> outbound_sender_backend_;
@@ -29489,6 +29601,7 @@ private:
     std::unique_ptr<RevocationSourceRoutes> revocation_source_routes_;
     std::unique_ptr<OutboundConnectionRoutes> outbound_connection_routes_;
     std::unique_ptr<OutboundRequestRoutes> outbound_request_routes_;
+    std::unique_ptr<OutboundResolutionRoutes> outbound_resolution_routes_;
     // Typed per-device app-perf daily projection — born-on-Postgres (DEX
     // app-perf-over-time B1). Declared after pg_pool_ so it destructs before the pool.
     std::unique_ptr<AppPerfDailyStore> app_perf_daily_store_;

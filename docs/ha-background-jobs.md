@@ -49,7 +49,7 @@ recheck, provisional-MFA
 cleanup, OTA watchdog, MCP projector, the two store-worker delivery pools, and — since HA
 WS-8 — the Postgres reachability probe) each get their own entry too — the 2026-09-07 sweep
 (methodology recorded in the `kBackgroundJobs` header) brought the table to 40 after
-an earlier revision missed eight of these; later additions (63 passes now, including the leader-only `outbound_request.deliver` on `outbound_sender_thread_` and `outbound_request.audit_reconcile` on `outbound_reconcile_thread_` (ADR-0079), the one-shot
+an earlier revision missed eight of these; later additions (64 passes now, including the read-only `outbound_request.refresh_resolution_gauges` on `result_set_maint_thread_` (PR 1.9), the leader-only `outbound_request.deliver` on `outbound_sender_thread_` and `outbound_request.audit_reconcile` on `outbound_reconcile_thread_` (ADR-0079), the one-shot
 `inventory_store.purge_typed_sources` on `typed_purge_thread_`, the hourly
 `software_normalization_job.run_tick` on `SoftwareNormalizationJob::thread_`, and the per-replica
 fleet snapshot refresh on the catalogue rollup thread) are recorded in

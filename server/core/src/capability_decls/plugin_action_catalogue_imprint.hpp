@@ -12,7 +12,8 @@
 /// implementation, not the name. `securable`/`operation` reuse an EXISTING `RbacStore`
 /// `types[]`/`ops[]` entry; none is minted here.
 ///
-///   `configure` - reads, or sets, Imprint's local switch and byte budget. It writes the
+///   `configure` - reads, or sets, Imprint's local switch, byte budget and excluded directories
+///                 (`excluded_dirs`). It writes the
 ///                 plugin's own store (`imprint.db`) and nothing outside the data directory, and
 ///                 a later configure puts every value back, so it is Mutating/Reversible.
 ///                 `Infrastructure:Write` and the same `AdminOrApproval` gate as

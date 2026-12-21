@@ -4,6 +4,7 @@
 /// explicit value. No database needed — these run on every leg (not [pg]).
 
 #include "pg/multi_host_dsn.hpp"
+#include "../test_getenv.hpp"
 
 #include <libpq-fe.h>
 
@@ -58,7 +59,7 @@ auto with_env(const char* name, const char* value, F&& f) {
             else
                 ::unsetenv(name);
         }
-    } restore{name, std::getenv(name) ? std::optional<std::string>(std::getenv(name))
+    } restore{name, yuzu::test::get_env(name) ? std::optional<std::string>(yuzu::test::get_env(name))
                                       : std::nullopt};
     ::setenv(name, value, 1);
     return f();

@@ -10,6 +10,9 @@
 /// Every timestamp is authored by Postgres (`now()`); no process clock value is bound into any
 /// statement, and the interface has no parameter that could carry one.
 ///
+/// Operator writes (PR 1.9): cancel, resolve_delivered, resolve_send_again, resolve_abandon, each
+/// one guarded UPDATE, plus head_of, attempts_for and needs_resolution_stats reads.
+///
 /// Writes here: enqueue (a new `pending` request, deduplicated by caller key, under a global queue
 /// cap), expire_due (an unsent request past its time becomes `expired`) and, for the sender (PR
 /// 1.6), claim_next, record_send_intent, settle, release_unsent, record_late_result,
@@ -194,11 +197,56 @@ public:
     [[nodiscard]] Result<AuditOwedPage> list_audit_owed(std::size_t limit,
                                                         std::chrono::seconds min_age) const;
 
-    /// Re-reads the queue counts and sets the depth and byte gauges. The store does this itself
-    /// after the writes that change a request's state; the retention pass calls it after it has
-    /// deleted rows, because the gauges of the ended states fall then. Does nothing without metrics, and keeps the old values
-    /// when the read fails.
+    /// Re-reads the queue counts and sets the depth and byte gauges, then the resolution gauges
+    /// (refresh_resolution_gauges). The store does this itself after the writes that change a
+    /// request's state; the retention pass calls it after it has deleted rows, because the gauges
+    /// of the ended states fall then. Does nothing without metrics, and keeps the old values when
+    /// the read fails.
     void refresh_depth_gauges() const;
+
+    // --- operator actions (PR 1.9). Each is ONE guarded UPDATE; every timestamp is the database's
+    // --- and `ttl` is a duration it adds to its own now(). None reads, parses or changes the
+    // --- variables, so each works on a row the claimer cannot parse. None is fenced by the leader
+    // --- epoch: an operator write is not a sender settle, and a claimed row never matches.
+    // --- A zero-row answer is `applied = false`, never an error; the caller reads the request
+    // --- again (head_of) to learn which guard it failed.
+
+    /// The columns an operator action classifies a request by, or NotFound. Plain column reads:
+    /// works on a row `get` would refuse as unparsable.
+    [[nodiscard]] Result<RequestHead> head_of(std::string_view id) const;
+
+    /// `pending` or `retry_wait` with no claim token -> `cancelled`, reason operator_cancelled. A
+    /// `sending` row never matches, so a cancel cannot race the sender into a half-sent state.
+    [[nodiscard]] Result<TransitionOutcome> cancel(std::string_view id);
+    /// `needs_resolution` with `attempt_no` -> `delivered`, reason operator_delivered; a non-empty
+    /// `ref` (at most kMaxExternalRefBytes) is stored as the external reference. `audit_owed` is
+    /// left as it is.
+    [[nodiscard]] Result<TransitionOutcome> resolve_delivered(std::string_view id,
+                                                              std::int32_t attempt_no,
+                                                              std::string_view ref);
+    /// `needs_resolution` with `attempt_no` -> `pending`, reason operator_resend: generation plus
+    /// one (so the wire key changes), claim fields cleared, due now, `expires_at` = now + `ttl`
+    /// (1 second to kMaxTtl). `attempt_no` keeps counting. The caller key and payload digest are
+    /// unchanged. This is the one place the engine knowingly allows a second effect.
+    [[nodiscard]] Result<TransitionOutcome> resolve_send_again(std::string_view id,
+                                                               std::int32_t attempt_no,
+                                                               std::chrono::seconds ttl);
+    /// `needs_resolution` with `attempt_no` -> `abandoned`, reason operator_abandoned. Frees the
+    /// request's share of the queue cap. The caller key is kept.
+    [[nodiscard]] Result<TransitionOutcome> resolve_abandon(std::string_view id,
+                                                            std::int32_t attempt_no);
+
+    /// The attempts of a request, oldest first: evidence for an operator, never vendor text. An
+    /// unknown id gives an empty list; the caller reads the request to tell NotFound.
+    [[nodiscard]] Result<std::vector<AttemptEvidence>> attempts_for(std::string_view id) const;
+
+    /// How many requests wait in `needs_resolution` and how long the oldest has waited.
+    [[nodiscard]] Result<NeedsResolutionStats> needs_resolution_stats() const;
+    /// Sets yuzu_server_outbound_needs_resolution and
+    /// yuzu_server_outbound_needs_resolution_oldest_age_seconds from needs_resolution_stats (left
+    /// as they were when the read fails). Every state change here calls it; a periodic caller
+    /// keeps the age current while nothing changes. No-op without set_metrics.
+    void refresh_resolution_gauges() const;
 
 private:
     pg::PgPool& pool_;

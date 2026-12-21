@@ -14768,6 +14768,8 @@ service-scoped token are refused.
 | `POST /api/v1/outbound/requests` | `submit_outbound_request` | `OutboundRequest:Execute` |
 | `GET /api/v1/outbound/requests` | `list_outbound_requests` | `OutboundRequest:Read` |
 | `GET /api/v1/outbound/requests/{id}` | `get_outbound_request` | `OutboundRequest:Read` |
+| `POST /api/v1/outbound/requests/{id}/cancel` | `cancel_outbound_request` | `OutboundRequest:Write` |
+| `POST /api/v1/outbound/requests/{id}/resolve` | `resolve_outbound_request` | `OutboundRequest:Write` |
 
 #### `POST /api/v1/outbound/requests`
 
@@ -14834,6 +14836,65 @@ one neutral `outcome_reason`. `attempt_no` counts every claim, including claims 
 `audit_pending` means the audit row for the latest finished attempt is not yet confirmed; rows for
 earlier attempts may be missing. It does not cover a lost submit row, which the reconciler repairs
 separately.
+
+A single get also returns `accepted_actions` (`["cancel"]` for `pending` and `retry_wait`; `["delivered",
+"send_again", "abandon"]` for `needs_resolution`; empty otherwise) and `resolved_by_operator` (true when
+an operator ended or moved the request). For a request in `needs_resolution` it returns `attempts`:
+each with `attempt_no`, `send_intent_at_ms`, `late_result` and, when set, `result` and `settled_at_ms`,
+so the operator can decide. A stored row the server cannot read answers `422` with the reason
+`unreadable_row`, not a server fault. Cancel and abandon read only the row's classifying columns and work on such a row, except when it still owes its sender audit row: the server must then read the whole record to write that row and answers `503` with a retry hint until the row is readable or the audit debt is cleared (a known limit; contact the administrator of the platform).
+
+#### `POST /api/v1/outbound/requests/{id}/cancel`
+
+End a `pending` or `retry_wait` request as `cancelled`. **Permission:** `OutboundRequest:Write`
+(Administrator by default), MFA step-up on a browser session. The body is empty or one JSON object `{note?}` (`note`: at most 256 bytes, audit row only). `data` is
+`{request_id, state, generation, repeat}`, with `audit_persisted: false` (and the header
+`Sec-Audit-Failed: true`) when the change committed and its outcome audit row could not be stored. A token of the
+supervised tier or lower is refused with `403`; use `cancel_outbound_request`. Audited as
+`outbound.request.cancel`.
+
+| Status | When |
+|---|---|
+| `200` | cancelled, or the request was already cancelled (nothing changed) |
+| `400` | a malformed body (`bad_body`), id or note (`bad_request`) |
+| `403` | no `OutboundRequest:Write`, an engine principal, a service-scoped token or a lower-tier token |
+| `404` | no such request (`not_found`) |
+| `409` `in_flight` | the request is `sending`: its attempt finishes first |
+| `409` `wrong_state` | any other state; the answer names the current state |
+| `503` | the audit store or request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000` |
+
+#### `POST /api/v1/outbound/requests/{id}/resolve`
+
+Settle a request in `needs_resolution`. **Permission:** `OutboundRequest:Write`, MFA step-up on a
+browser session. **Sending again can deliver the request twice**: if the first attempt reached the
+vendor, the vendor may already have acted on it. The body (at most 4 KiB, strict JSON; an unknown or
+repeated key is refused):
+
+| Field | Required | Notes |
+|---|---|---|
+| `action` | yes | `delivered`, `send_again` or `abandon` |
+| `expected_attempt_no` | yes | the attempt number read from the get view, an integer from 1 to 2147483647 |
+| `external_ref` | no | `delivered` only; at most 256 bytes |
+| `confirm_duplicate_risk` | `send_again` | must be `true`; refused with any other action |
+| `note` | no | at most 256 bytes; audit row only |
+
+`data` is `{request_id, state, generation, repeat}` (and `audit_persisted: false` as for cancel). `delivered` ends the request `delivered`, `abandon` ends it
+`abandoned`, `send_again` returns it to `pending` with the generation raised by one. A repeat of an
+action that already took effect is `200` and changes nothing.
+
+| Status | When |
+|---|---|
+| `200` | resolved, or the same action had already taken effect |
+| `400` | a malformed body (`bad_body`), or a bad `action`, id or field (`bad_request`) |
+| `403` | no `OutboundRequest:Write`, an engine principal, a service-scoped token or a lower-tier token |
+| `404` | no such request (`not_found`) |
+| `413` | the body is over 4 KiB |
+| `409` `wrong_state` | the request is not in `needs_resolution` (and is not already in the requested end state) |
+| `409` `attempt_mismatch` | `expected_attempt_no` is not the request's current attempt number |
+| `422` `duplicate_risk_unconfirmed` | `send_again` without `confirm_duplicate_risk: true` |
+| `503` | the audit store or request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000` |
+
+Audited as `outbound.request.resolve`. See the [operator runbook](../outbound-runbook.md).
 
 ## Legacy API Endpoints
 
@@ -17506,11 +17567,11 @@ curl -s -X POST https://yuzu.example.com/login/mfa/stepup \
 
 #### Step-up envelope on high-risk endpoints
 
-A fresh MFA proof is required on 49 named high-risk routes (listed below; 47 ordinary rows and the 2 factor-credential rows, `POST /api/settings/mfa/recovery-codes` and `/disable`) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`; un-enrolled accounts and API-token and MCP-token callers pass (the two factor-credential rows accept only a local session, see the bullet below), and engine principals are denied. The three JIT-elevation routes, whose handlers apply their own stricter check, are separate. Other mutating routes and all MCP tools are not MFA-step-up gated in this release. The 49 are checked by one central step-up check that runs after the session is resolved and after the server-wide same-site check (a cross-site or header-less cookie write is answered `403` `cross-site request refused` before it), and **before** the route's own authorization, own same-site copy and body checks. These routes return `401` with an MFA step-up envelope when the calling session's `mfa_verified_at` is older than `mfa_step_up_window_secs` (the JIT-elevation routes at the end of this list use a 300s window instead when that flag is `0` or less; a positive value is used as it is).
+A fresh MFA proof is required on 51 named high-risk routes (listed below; 49 ordinary rows and the 2 factor-credential rows, `POST /api/settings/mfa/recovery-codes` and `/disable`) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`; un-enrolled accounts and API-token and MCP-token callers pass (the two factor-credential rows accept only a local session, see the bullet below), and engine principals are denied. The three JIT-elevation routes, whose handlers apply their own stricter check, are separate. Other mutating routes and all MCP tools are not MFA-step-up gated in this release. The 51 are checked by one central step-up check that runs after the session is resolved and after the server-wide same-site check (a cross-site or header-less cookie write is answered `403` `cross-site request refused` before it), and **before** the route's own authorization, own same-site copy and body checks. These routes return `401` with an MFA step-up envelope when the calling session's `mfa_verified_at` is older than `mfa_step_up_window_secs` (the JIT-elevation routes at the end of this list use a 300s window instead when that flag is `0` or less; a positive value is used as it is).
 
 Other outcomes of that check:
 
-- `403` for a SAML session (no SAML MFA attestation in this release; the remediation says SAML sessions cannot satisfy step-up, re-authenticating does not help, and to use an existing untiered, unscoped API token where the route accepts one, or ask an administrator). The escape hatch precedes this denial, so with `--mfa-step-up-window-secs` at `0` or less SAML sessions pass the 46 ordinary routes (the two factor-credential rows ignore the hatch). Also `403` for an engine principal on every one of the 48 routes, regardless of its grants (audited as `mfa.step_up.required` with `result=error` and `reason=engine_principal_denied`; the body carries `meta.mfa_step_up_required: false` and no `challenge_url`). Once its credential resolves, an engine principal is refused before any role grant is consulted and without any MFA store read, even when `--mfa-step-up-window-secs` is `0`; it can never satisfy a TOTP challenge. During a database outage the pre-routing authentication cannot resolve the credential (an engine token reads the store on every request; a cookie session is served from the validation cache for about 30 seconds of a stall and is in the same position only once that cache lapses), so the request is answered as an unauthenticated one: `401` `unauthorized` (a JSON body on `/api`, `/events` and `/mcp` and the paths under `/api/` and `/mcp/`; other paths, such as `/fragments/`, get a redirect or `HX-Redirect`) without the step-up envelope, the engine quota or a step-up audit row. The checks that precede the denial are the pre-routing gates (on-behalf rejection, the rate limit, the `401` for no session and the engine quota `429`) and the unwired-store `503` below, which answers every caller class. On these 48 routes this replaces the per-route handler denial (a `result=denied` audit row with detail `engine_session_denied` and the body text `engine principals cannot access this endpoint`), which is no longer produced there; update SIEM rules keyed on it.
+- `403` for a SAML session (no SAML MFA attestation in this release; the remediation says SAML sessions cannot satisfy step-up, re-authenticating does not help, and to use an existing untiered, unscoped API token where the route accepts one, or ask an administrator). The escape hatch precedes this denial, so with `--mfa-step-up-window-secs` at `0` or less SAML sessions pass the 49 ordinary routes (the two factor-credential rows ignore the hatch). Also `403` for an engine principal on every one of the 48 routes, regardless of its grants (audited as `mfa.step_up.required` with `result=error` and `reason=engine_principal_denied`; the body carries `meta.mfa_step_up_required: false` and no `challenge_url`). Once its credential resolves, an engine principal is refused before any role grant is consulted and without any MFA store read, even when `--mfa-step-up-window-secs` is `0`; it can never satisfy a TOTP challenge. During a database outage the pre-routing authentication cannot resolve the credential (an engine token reads the store on every request; a cookie session is served from the validation cache for about 30 seconds of a stall and is in the same position only once that cache lapses), so the request is answered as an unauthenticated one: `401` `unauthorized` (a JSON body on `/api`, `/events` and `/mcp` and the paths under `/api/` and `/mcp/`; other paths, such as `/fragments/`, get a redirect or `HX-Redirect`) without the step-up envelope, the engine quota or a step-up audit row. The checks that precede the denial are the pre-routing gates (on-behalf rejection, the rate limit, the `401` for no session and the engine quota `429`) and the unwired-store `503` below, which answers every caller class. On these 48 routes this replaces the per-route handler denial (a `result=denied` audit row with detail `engine_session_denied` and the body text `engine principals cannot access this endpoint`), which is no longer produced there; update SIEM rules keyed on it.
 - **Binding (#6079).** For an MFA-enrolled local session the check also reads the proof stored with the session and requires it to belong to the factor enrolled now. A session with no stored proof, a proof with no factor generation, and a proof of a factor that has since been replaced (MFA disabled and enrolled again) each get the `401` step-up envelope; the `mfa.step_up.required` audit detail carries `reason=mfa_proof_missing`, `reason=proof_factor_unbound` or `reason=proof_factor_mismatch`. The window is also applied on the database clock to the millisecond, for a local session. This check is skipped while `--mfa-step-up-window-secs` is `0` or less (except on the two factor-credential rows). See [Authentication](authentication.md).
 - **Factor-credential rows (#6079).** `POST /api/settings/mfa/recovery-codes` and `POST /api/settings/mfa/disable` accept only a local session: an API-token or MCP-token session, an OIDC session and a SAML session are refused `403` (message `managing an account's second factor requires a local interactive session`, audit `reason=factor_credential_requires_local_session`, no `challenge_url`). They use the approver window, `min(--mfa-step-up-window-secs, 300)` seconds and 300 when that is `0` or less, and are never switched off by the hatch. The factor generation the check admitted is compared again, inside the mutation's own transaction under the account's row lock, so a factor change between the check and the write is refused `409` with nothing written (below).
 - `503` when the server has no wired authentication store (for any caller, including a token caller and a disabled window), or when the store cannot be read or the stored second factor cannot be decrypted (for a local session; API-token and MCP-token callers pass before any store read, and an OIDC session is judged on its identity-provider assertion), or, for an enrolled local session, when its stored proof cannot be read (`reason=mfa_proof_unavailable`: a read fault, the session store's rebind guard not in force, or an account whose factor generation is not positive) or the binding trigger is not observed in force (`reason=mfa_binding_unenforced`). The plain `503` (message "authentication store is temporarily unavailable") still carries `meta.mfa_step_up_required: true`, with no `challenge_url`; the binding `503` that carries a `reason` (message "this account's second-factor state cannot be verified") carries `meta.mfa_step_up_required: false`. Proving again cannot clear either, so a client prompts for a code only on a `401` and treats a `503` as "retry shortly" only when `error.retry_after_ms` is `5000` (a failed read of the enrolment status or of the stored proof). `retry_after_ms: null` means no retry hint, and a client must stop retrying and follow the runbook rather than loop. It is what the refusals an operator must repair carry: an account whose factor generation is not positive (only `yuzu-server --mfa-reset` clears it), and a stored-proof binding the session store reports untrusted. It is also what the unenforced trigger carries, because the gate cannot tell a trigger seen not in force (restart the server per the runbook) from a validation that could not run (which clears by itself); `--mfa-reset` does not repair either. The unwired-store, unsupported-class and internal-fault `503`s carry `null` too, and their remediation reads `contact an administrator`, with no retry advice. Every refusal of the central check carries the `retry_after_ms` key (`null` when it has no hint). Any other failure to read the enrollment state of a local session is a `401` whose remediation names the store.
@@ -17536,6 +17597,8 @@ The server refuses to start (exit status `1`) if a mutating route is registered 
 - `POST /api/v1/guaranteed-state/policy-generation/raise` (raise the Guardian policy generation)
 - `POST /api/v1/inventory/removals/epoch-bump` (bump the removals feed epoch)
 - `POST /api/v1/outbound/requests` (queue an outbound request)
+- `POST /api/v1/outbound/requests/{id}/cancel` (cancel a queued outbound request)
+- `POST /api/v1/outbound/requests/{id}/resolve` (settle an outbound request whose send outcome is unknown)
 - `PUT /api/v1/config/{key}` (write a runtime-configuration override; its legacy twin `PUT /api/config/{key}` is not step-up gated)
 - `POST /api/v1/crypto/revocation-sources` (register a CRL source)
 - `PUT /api/v1/crypto/revocation-sources/{id}` (replace a CRL source)

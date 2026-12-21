@@ -11,6 +11,7 @@
 
 #include "../test_helpers.hpp"
 #include "../test_log_capture.hpp"
+#include "../test_getenv.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -3296,7 +3297,7 @@ std::string lowfd_status_name(int rc) {
 // Runs ONLY in the process the cases below spawn (the SPARE variable is the real gate; the hidden
 // tag alone is not trusted under a non-empty filter). In a normal sweep it does nothing.
 TEST_CASE(YUZU_OIDC_LOWFD_HELPER_CASE, "[.][oidc_lowfd_helper]") {
-    const char* spare_env = std::getenv("YUZU_TEST_OIDC_LOWFD_SPARE");
+    const char* spare_env = yuzu::test::get_env("YUZU_TEST_OIDC_LOWFD_SPARE");
     if (spare_env == nullptr) {
         SUCCEED("not spawned by a low-descriptor case: nothing to run");
         return;
@@ -3311,9 +3312,9 @@ TEST_CASE(YUZU_OIDC_LOWFD_HELPER_CASE, "[.][oidc_lowfd_helper]") {
     }
     ::alarm(8); // a hung fetch dies here; the parent sees a signal, not an exit code
     const int spare = std::atoi(spare_env);
-    const char* base = std::getenv("YUZU_TEST_OIDC_LOWFD_BASE");
-    const char* limit = std::getenv("YUZU_TEST_OIDC_LOWFD_LIMIT_MS");
-    const char* error = std::getenv("YUZU_TEST_OIDC_LOWFD_ERROR");
+    const char* base = yuzu::test::get_env("YUZU_TEST_OIDC_LOWFD_BASE");
+    const char* limit = yuzu::test::get_env("YUZU_TEST_OIDC_LOWFD_LIMIT_MS");
+    const char* error = yuzu::test::get_env("YUZU_TEST_OIDC_LOWFD_ERROR");
     if (base == nullptr || limit == nullptr || error == nullptr)
         ::_exit(kLowFdSetupFailed);
 

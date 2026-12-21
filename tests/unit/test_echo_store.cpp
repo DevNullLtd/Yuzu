@@ -107,6 +107,19 @@ TEST_CASE("EchoDatabase: open creates database file", "[echo][store][lifecycle]"
     CHECK(fs::exists(path));
 }
 
+TEST_CASE("EchoDatabase: open names a directory outside ASCII the way SQLite is given it",
+          "[echo][store][lifecycle]") {
+    yuzu::test::TempDir dir{"yuzu_test_echo_utf8_dir_"};
+    const fs::path data = dir.path / fs::path{u8"d\u00e9-\u4e2d"};
+    const fs::path path = data / "echo.db";
+    auto opened = EchoDatabase::open(path); // creates the directory
+    REQUIRE(opened.has_value());
+    CHECK(fs::exists(path)); // the file SQLite opened is the one the checks named
+    CHECK(opened->set_config("probe", "1"));
+    // the log measurement names the same sidecar the connection wrote
+    CHECK(wal_file_bytes(path).has_value());
+}
+
 TEST_CASE("EchoDatabase: warehouse tables created on open", "[echo][store][lifecycle]") {
     auto t = make_test_db();
     // Verify by inserting a process event -- would fail if table doesn't exist
@@ -2328,6 +2341,124 @@ TEST_CASE("EchoDatabase: open() sets echo.db and its WAL sidecars owner-only (06
         CHECK((fs::status(p).permissions() & fs::perms::mask) == kOwnerOnly);
     }
 }
+
+// The owner-only pass refuses on a failure (#10399), at two points: before SQLite opens anything,
+// for the files that exist, and at the end of open, for the files SQLite made.
+namespace {
+
+// Every entry of a directory with its bytes: a refusal that leaves a store alone leaves this equal.
+std::map<std::string, std::string> directory_bytes(const fs::path& dir) {
+    std::map<std::string, std::string> entries;
+    for (const auto& e : fs::directory_iterator(dir)) {
+        std::ifstream in(e.path(), std::ios::binary);
+        entries[e.path().filename().string()].assign(std::istreambuf_iterator<char>(in), {});
+    }
+    return entries;
+}
+
+std::error_code denied() {
+    return std::make_error_code(std::errc::permission_denied);
+}
+
+} // namespace
+
+TEST_CASE("EchoDatabase: an owner-only failure before the open leaves echo.db byte-identical "
+          "and unopened",
+          "[echo][store][lifecycle][hardening]") {
+    yuzu::test::TempDir dir{"yuzu_test_echo_mode_refuse_"};
+    fs::create_directories(dir.path);
+    const fs::path db = dir.path / "echo.db";
+    {
+        auto created = EchoDatabase::open(db);
+        REQUIRE(created.has_value());
+        REQUIRE(created->set_config("marker", "kept"));
+    } // closed
+    const auto before = directory_bytes(dir.path);
+    REQUIRE(before.contains("echo.db"));
+
+    int calls = 0;
+    bool sqlite_asked = false;
+    OpenSeams seams;
+    seams.before_sqlite_open = [&] { sqlite_asked = true; };
+    seams.set_owner_only = [&](const fs::path& p) -> std::error_code {
+        ++calls;
+        return p.filename() == "echo.db" ? denied() : std::error_code{};
+    };
+    auto refused = EchoDatabase::open(db, seams);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("echo.db could not be made owner-only") != std::string::npos);
+    CHECK(refused.error().find("echo.db was not opened") != std::string::npos);
+    CHECK(calls == 1); // it stopped at the first file
+    CHECK_FALSE(sqlite_asked);
+    CHECK(directory_bytes(dir.path) == before);
+
+    auto again = EchoDatabase::open(db); // the fault removed
+    REQUIRE(again.has_value());
+    CHECK(again->get_config("marker", "") == "kept");
+}
+
+TEST_CASE("EchoDatabase: an owner-only failure at the end of open closes the store and moves "
+          "nothing",
+          "[echo][store][lifecycle][hardening]") {
+    yuzu::test::TempDir dir{"yuzu_test_echo_mode_end_"};
+    fs::create_directories(dir.path);
+    const fs::path db = dir.path / "echo.db";
+    {
+        auto created = EchoDatabase::open(db);
+        REQUIRE(created.has_value());
+        REQUIRE(created->set_config("marker", "kept"));
+    } // closed
+
+    bool sqlite_asked = false;
+    OpenSeams seams;
+    seams.before_sqlite_open = [&] { sqlite_asked = true; };
+    seams.set_owner_only = [&](const fs::path& p) -> std::error_code {
+        return sqlite_asked && p.filename() == "echo.db" ? denied() : std::error_code{};
+    };
+    auto refused = EchoDatabase::open(db, seams);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("echo.db could not be made owner-only") != std::string::npos);
+    CHECK(refused.error().find("the connection to echo.db was closed") != std::string::npos);
+    REQUIRE(fs::exists(db));
+    for (const auto& e : fs::directory_iterator(dir.path)) {
+        const std::string name = e.path().filename().string();
+        CHECK(name.find(".corrupt-") == std::string::npos); // nothing was quarantined
+        CHECK(name.find(".planted-") == std::string::npos);
+    }
+
+    auto again = EchoDatabase::open(db); // the fault removed: the stored rows are read
+    REQUIRE(again.has_value());
+    CHECK(again->get_config("marker", "") == "kept");
+}
+
+TEST_CASE("EchoDatabase: an absent file does not refuse the open, and an absent echo.db at the "
+          "end of open does",
+          "[echo][store][lifecycle][hardening]") {
+    yuzu::test::TempDir dir{"yuzu_test_echo_mode_absent_"};
+    fs::create_directories(dir.path);
+    const auto missing = [] { return std::make_error_code(std::errc::no_such_file_or_directory); };
+
+    int calls = 0;
+    OpenSeams absent_ok;
+    absent_ok.set_owner_only = [&](const fs::path& p) -> std::error_code {
+        ++calls;
+        std::error_code ec;
+        return fs::exists(p, ec) ? std::error_code{} : missing();
+    };
+    auto opened = EchoDatabase::open(dir.path / "echo.db", absent_ok);
+    REQUIRE(opened.has_value()); // echo.db absent at the first pass, sidecars absent at both
+    CHECK(calls == 8); // four files at each of the two passes
+
+    bool sqlite_asked = false;
+    OpenSeams gone_at_end;
+    gone_at_end.before_sqlite_open = [&] { sqlite_asked = true; };
+    gone_at_end.set_owner_only = [&](const fs::path&) -> std::error_code {
+        return sqlite_asked ? missing() : std::error_code{};
+    };
+    auto refused = EchoDatabase::open(dir.path / "second" / "echo.db", gone_at_end);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("could not be made owner-only") != std::string::npos);
+}
 #else // _WIN32
 // ── Windows: protected owner-only DACL on echo.db and its sidecars ─────────────────────
 // The directory carries an INHERITABLE BUILTIN\Users read ACE (as C:\ProgramData does), so a
@@ -2432,12 +2563,88 @@ TEST_CASE("EchoDatabase (Windows): a foreign-owned echo.db refuses the open",
     CHECK(EchoDatabase::open(d.db).has_value());
 }
 
+// The refusals of the DACL and hardening passes (#10399). A store that cannot be shown to be
+// owner-only is not opened, and each refusal says what it leaves.
+TEST_CASE("EchoDatabase (Windows): an owner-only DACL that was not built refuses before anything "
+          "is touched",
+          "[echo][store][lifecycle][hardening]") {
+    AclDir d;
+    { REQUIRE(EchoDatabase::open(d.db).has_value()); } // created, then closed
+    const auto listing = [&] {
+        std::map<std::string, std::uintmax_t> entries;
+        for (const auto& e : fs::directory_iterator(d.dir.path))
+            entries[e.path().filename().string()] = e.is_regular_file() ? e.file_size() : 0;
+        return entries;
+    };
+    const auto before_listing = listing();
+    const auto before_bytes = read_file(d.db);
+    REQUIRE(before_listing.contains("echo.db"));
+
+    OpenSeams seams;
+    seams.dacl_build_error = ERROR_ACCESS_DENIED;
+    auto refused = EchoDatabase::open(d.db, seams);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("owner-only DACL for echo.db was not built (error 5)") !=
+          std::string::npos);
+    CHECK(refused.error().find("echo.db was not opened") != std::string::npos);
+    CHECK(listing() == before_listing); // no sidecar created, nothing moved
+    CHECK(read_file(d.db) == before_bytes);
+    CHECK(EchoDatabase::open(d.db).has_value()); // the fault removed, the next open works
+}
+
+TEST_CASE("EchoDatabase (Windows): an echo.db that withholds WRITE_DAC is refused and stays in "
+          "place",
+          "[echo][store][lifecycle][hardening]") {
+    AclDir d;
+    ShutOutGuard guard{d.dir.path};
+    { REQUIRE(EchoDatabase::open(d.db).has_value()); } // created, then closed
+    set_only_dacl(d.db, FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                  {kSystem, token_user_sid(), "S-1-3-4"});
+    REQUIRE(open_error(d.db, READ_CONTROL) == ERROR_SUCCESS);
+    REQUIRE(open_error(d.db, WRITE_DAC) == ERROR_ACCESS_DENIED);
+    const auto bytes = read_file(d.db);
+
+    auto refused = EchoDatabase::open(d.db);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("could not be shown to be owner-only") != std::string::npos);
+    CHECK(refused.error().find("keeps its current ACL") != std::string::npos); // the cause
+    CHECK(refused.error().find("echo.db was not opened") != std::string::npos);
+    CHECK(read_file(d.db) == bytes);
+    for (const auto& e : fs::directory_iterator(d.dir.path)) {
+        const std::string name = e.path().filename().string();
+        CHECK_FALSE(name.starts_with("echo.db.corrupt-")); // nothing was quarantined
+        CHECK_FALSE(name.starts_with("echo.db.planted-"));
+    }
+    CHECK(open_error(d.db, WRITE_DAC) == ERROR_ACCESS_DENIED); // it kept its ACL
+}
+
+TEST_CASE("EchoDatabase (Windows): a sidecar replaced before a refusal is named in it",
+          "[echo][store][lifecycle][hardening]") {
+    if (!enable_restore_privilege())
+        SKIP("SeRestorePrivilege unavailable");
+    AclDir d;
+    ShutOutGuard guard{d.dir.path};
+    { REQUIRE(EchoDatabase::open(d.db).has_value()); } // created, then closed
+    set_only_dacl(d.db, FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                  {kSystem, token_user_sid(), "S-1-3-4"});
+    const fs::path wal = d.file("-wal");
+    { std::ofstream plant(wal, std::ios::binary | std::ios::trunc); }
+    set_owner(wal, kUsers); // foreign: the pass replaces it, then the main file's refusal stands
+
+    auto refused = EchoDatabase::open(d.db);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("keeps its current ACL") != std::string::npos);
+    CHECK(refused.error().find("replaced ") != std::string::npos);
+    CHECK(refused.error().find("echo.db-wal") != std::string::npos);
+}
+
 // The counterpart of the mode-000 case (#7470): KvStore moves aside a kv_store.db that denies the
 // agent account all access, but EchoDatabase::open does not move such an echo.db (the
 // corrupt-database quarantine and the tar.db adoption step are separate). The shared pass reports
-// it as `main_access_denied`, echo ignores that, and the open fails at SQLite as before.
+// it as `main_access_denied` and as incomplete hardening, and the open refuses before SQLite is
+// asked for the file.
 TEST_CASE("EchoDatabase (Windows): an echo.db that denies the agent account all access is not "
-          "moved and fails the open as before",
+          "moved and is refused unopened",
           "[echo][store][lifecycle][hardening]") {
     AclDir d;
     const BackupRestoreOff privileges_off; // the cases above leave SeRestorePrivilege on
@@ -2455,10 +2662,10 @@ TEST_CASE("EchoDatabase (Windows): an echo.db that denies the agent account all 
         SKIP("SeRestorePrivilege unavailable");
     REQUIRE(open_error(d.db, READ_CONTROL) == ERROR_ACCESS_DENIED); // premise
 
-    // Slow by SQLite's own Windows open retry.
     auto refused = EchoDatabase::open(d.db);
     REQUIRE_FALSE(refused.has_value());
-    CHECK(refused.error().find("failed to open echo.db") != std::string::npos);
+    CHECK(refused.error().find("could not be shown to be owner-only") != std::string::npos);
+    CHECK(refused.error().find("echo.db was not opened") != std::string::npos);
 
     // Still at its name, the same size (read from the listing: a shut-out file refuses an open),
     // nothing was moved aside, and no -wal or -shm was created beside it.
@@ -4884,10 +5091,11 @@ namespace {
 // (docs/testing/echo-test-standard.md, rule 4), which also prints its real elapsed seconds to the
 // test log on every run. A refusal slower than the bound ends the test process naming the call;
 // a slower one under it shows in the log and does not fail.
-std::expected<EchoDatabase, std::string> open_bounded(const char* what, const fs::path& db) {
+std::expected<EchoDatabase, std::string> open_bounded(const char* what, const fs::path& db,
+                                                      const OpenSeams& seams = {}) {
     std::optional<std::expected<EchoDatabase, std::string>> result;
     yuzu::test::must_return_within(yuzu::test::kReturnBound, what,
-                                   [&] { result.emplace(EchoDatabase::open(db)); });
+                                   [&] { result.emplace(EchoDatabase::open(db, seams)); });
     return std::move(*result);
 }
 } // namespace
@@ -4947,10 +5155,11 @@ TEST_CASE("EchoDatabase: a corrupt echo.db held exclusively is refused as busy, 
     CHECK(recovered->get_config("process_enabled", "true") == "true");
 }
 
-// #7470. A file the agent's account cannot read at all (mode 000) is neither corrupt nor busy:
-// the open refuses (SQLite cannot open it) and quarantines nothing, and once the mode is back the
-// next open reads it.
-TEST_CASE("EchoDatabase: an echo.db with mode 000 is refused and opens once the mode is restored (#7470)",
+// #7470. A file the agent's account cannot read at all (mode 000) is neither corrupt nor busy: when
+// nothing re-modes it the open refuses (SQLite cannot open it) and quarantines nothing. The first
+// owner-only pass does re-mode it, since the account owns it, and the next open reads it.
+TEST_CASE("EchoDatabase: an echo.db with mode 000 is refused and left in place when nothing re-modes it, "
+          "and opens once the first pass makes it owner-only (#7470)",
           "[echo][store][lifecycle][corruption]") {
     if (::geteuid() == 0)
         SKIP("root reads a mode-000 file; cannot provoke the refusal");
@@ -4968,7 +5177,9 @@ TEST_CASE("EchoDatabase: an echo.db with mode 000 is refused and opens once the 
     fs::permissions(db, fs::perms::none, fs::perm_options::replace, ec);
     REQUIRE_FALSE(ec);
 
-    auto refused = open_bounded("EchoDatabase::open of an echo.db with mode 000", db);
+    OpenSeams leaves_mode;
+    leaves_mode.set_owner_only = [](const fs::path&) { return std::error_code{}; };
+    auto refused = open_bounded("EchoDatabase::open of an echo.db with mode 000", db, leaves_mode);
     REQUIRE_FALSE(refused.has_value());
     // Observed: the failure is at SQLite's open, so the text is `failed to open echo.db: unable to
     // open database file` (no path, no "could not be checked").
@@ -4976,13 +5187,12 @@ TEST_CASE("EchoDatabase: an echo.db with mode 000 is refused and opens once the 
           std::string::npos);
     CHECK(names_with_prefix(dir.path, "echo.db.corrupt-").empty());
 
-    fs::permissions(db, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace,
-                    ec);
-    REQUIRE_FALSE(ec);
-    auto reopened = EchoDatabase::open(db);
+    auto reopened = EchoDatabase::open(db); // the real first pass sets the mode
     REQUIRE(reopened.has_value());
     CHECK_FALSE(reopened->quarantined_this_open().has_value());
     CHECK(reopened->get_config("process_enabled", "true") == "false"); // its data, intact
+    CHECK((fs::status(db).permissions() & fs::perms::mask) ==
+          (fs::perms::owner_read | fs::perms::owner_write));
 }
 
 // #7470. A data directory the account cannot write to: SQLite cannot create the WAL, so the open
