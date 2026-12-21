@@ -82,6 +82,7 @@ using yuzu::agent::win::FileEaSetup;
 using yuzu::agent::win::HandleHashFacts;
 using yuzu::agent::win::read_tag_ea_bounded;
 using yuzu::agent::win::read_tag_ea_for_test;
+using yuzu::agent::win::read_tag_ea_unexposed_for_test;
 using yuzu::agent::win::write_tag_ea_bounded;
 using yuzu::agent::win::write_tag_ea_for_test;
 using yuzu::shared::fs_read::FileStamp;
@@ -462,6 +463,17 @@ TEST_CASE("read: a setup that throws std::bad_alloc is Rejected, runs no op and 
     // Ops that are not there are a setup that failed too.
     const auto none = read_tag_ea_for_test(slot, [] { return std::unique_ptr<FileEaOps>{}; }, kNeverHit);
     CHECK(none.status == BoundedStatus::Rejected);
+}
+
+TEST_CASE("read: a worker whose thread cannot be given the exposed cloud-files view answers unsupported and asks the "
+          "OS nothing",
+          "[win_file_ea][bounded_os_call][agent]") {
+    auto& slot = fresh_slot();
+    auto calls = std::make_shared<Calls>();
+    const auto r = read_tag_ea_unexposed_for_test(slot, setup_of(calls, regular_file()), kNeverHit);
+    check_ended(r, FileEaOutcome::unsupported);
+    CHECK(calls->held + calls->attribute_calls() == 0);
+    CHECK(slot_recovered(slot)); // the worker returned and freed its slot
 }
 
 TEST_CASE("read and write: a setup that outlasts the call's deadline is TimedOut, with no worker and no op call",

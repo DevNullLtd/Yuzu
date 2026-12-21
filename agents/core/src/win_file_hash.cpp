@@ -12,7 +12,6 @@
 #include <fs_walk_win.hpp> // content_read_refusal: pure above its Windows guard
 #ifdef _WIN32
 #include <win_no_reparse_open.hpp> // NoReparseHandle: the owner of each handle
-#include <win_placeholder_view.hpp> // the hash worker's own cloud-files view (Windows only)
 #endif
 
 #include <algorithm>
@@ -235,20 +234,7 @@ struct BackgroundIo { // no thread mode off Windows
 
 #endif // _WIN32
 
-/// What the worker does first, on its own thread: expose the cloud-files view for the life of the returned guard,
-/// or return null when the thread could not be given it. Null function: the flow needs no view (a test image).
-using ExposeView = std::function<std::shared_ptr<void>()>;
-
-#ifdef _WIN32
-/// The thread view is per thread and the walk's own is not this worker's: without it a recall-on-open file looks
-/// ordinary on the data handle, so the worker that cannot have it reads nothing.
-std::shared_ptr<void> expose_placeholder_view() {
-    auto view = std::make_shared<yuzu::win::ScopedExposedPlaceholderView>();
-    if (!view->engaged())
-        return nullptr;
-    return view;
-}
-#endif
+using detail::ExposeView;
 
 /// The one flow behind the exported function and the test seam. The driver is instantiated here so every
 /// byte the detached thread runs is agent-core text.
@@ -328,7 +314,7 @@ HandleHashResult hash_file_handle_bounded([[maybe_unused]] SingleFlightSlot& slo
     yuzu::win::NoReparseHandle held = std::move(*duplicate);
     return run_setup(
         slot, [&held] { return os_ops(std::move(held)); }, max_bytes, deadline, std::move(cancel), io_mode,
-        pace, expose_placeholder_view);
+        pace, detail::expose_placeholder_view);
 #else
     // This build has no handle to hash: answered before any worker starts.
     out.outcome = Outcome::unsupported;

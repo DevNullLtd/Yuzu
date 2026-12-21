@@ -33,6 +33,9 @@
  *
  * WHAT IT REFUSES, BEFORE ANY ATTRIBUTE-RIGHT OPEN
  * ------------------------------------------------
+ * The worker exposes its own thread's cloud-files view first, as the handle hash's worker does, so a file's
+ * recall attributes are judged as they are; a worker that cannot have the view answers `unsupported` and asks
+ * the OS nothing.
  * The attributes of the held handle are judged first (content_read_refusal, fs_walk_win.hpp): a directory, a
  * device or a handle that answers its queries and is not a disk file is `not_regular`; a handle whose attribute
  * or stamp query fails (a pipe, a console) is `unknown` with the OS code, because those queries run before the
@@ -170,7 +173,7 @@ enum class FileEaOutcome {
     truncated,         ///< read: the attribute is larger than kFileTagEaMaxValueBytes or than the query buffer; no bytes are returned
     ea_limit,          ///< write: the file's attribute space cannot take the record; nothing was removed to make room
     invalid_value,     ///< write: the value is empty or longer than kFileTagEaMaxValueBytes; no OS call was made
-    unsupported,       ///< this build or this volume keeps no extended attributes
+    unsupported,       ///< this build or this volume keeps no extended attributes, or the worker could not be given the exposed cloud-files view (nothing was asked of the OS)
     read_only,         ///< write: the set answered media-write-protected; a write-protected volume refused at the open is `reopen_failed` (ERROR_WRITE_PROTECT in `os_error`)
     access_denied,     ///< refused for the account's rights, at an open or at the set
     sharing_violation, ///< refused because another handle holds the file
@@ -230,6 +233,10 @@ YUZU_EXPORT FileEaResult write_tag_ea_bounded(void* file_handle, std::string_vie
 /// binaries only. No default arguments (see keychain_read.hpp).
 YUZU_EXPORT FileEaResult read_tag_ea_for_test(SingleFlightSlot& slot, const FileEaSetup& setup,
                                               std::chrono::milliseconds deadline);
+/// The same call as read_tag_ea_for_test on a worker whose thread cannot be given the exposed cloud-files view:
+/// the answer is `unsupported` and not one op ran.
+YUZU_EXPORT FileEaResult read_tag_ea_unexposed_for_test(SingleFlightSlot& slot, const FileEaSetup& setup,
+                                                        std::chrono::milliseconds deadline);
 YUZU_EXPORT FileEaResult write_tag_ea_for_test(SingleFlightSlot& slot, const FileEaSetup& setup,
                                                std::string_view value,
                                                const yuzu::shared::fs_read::FileStamp& expected,

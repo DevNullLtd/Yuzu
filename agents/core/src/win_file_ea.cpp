@@ -248,7 +248,8 @@ struct WriteView {
 /// write request (if any) is copied there too: a setup that throws (std::bad_alloc) or builds no ops answers
 /// Rejected with no worker started (ADR-3008 D2).
 template <typename Make>
-FileEaResult run(SingleFlightSlot& slot, Make&& make, const WriteView* write, std::chrono::milliseconds deadline) {
+FileEaResult run(SingleFlightSlot& slot, Make&& make, const WriteView* write, std::chrono::milliseconds deadline,
+                 detail::ExposeView expose) {
     // Both ends: a huge budget would overflow the clock below, and so would the most negative one.
     deadline = (std::clamp)(deadline, std::chrono::milliseconds::zero(), kFileEaDeadline);
     // Taken before the driver's own, so the worker's checks end no later than the driver gives up.
@@ -267,12 +268,17 @@ FileEaResult run(SingleFlightSlot& slot, Make&& make, const WriteView* write, st
                                  std::chrono::milliseconds::zero());
     // One call in flight; a second waits inside its own deadline. The worker owns everything it touches.
     auto flight = ::yuzu::agent::detail::bounded_single_flight(
-        slot, left, SlotWait::within_deadline, [call = std::move(*call), stop_at]() mutable {
+        slot, left, SlotWait::within_deadline, [call = std::move(*call), stop_at, expose = std::move(expose)]() mutable {
             // Moved into a local: the ops (and with them both handles) end with this body, before the driver
             // frees the slot, however late the OS returns. A moved-from unique_ptr is empty, so no other copy
             // of the closures is left to close them later or elsewhere.
             const Call mine = std::move(call);
             try {
+                // The cloud-files view of this thread, held for the whole call: a file's recall attributes are
+                // judged under it, as the handle hash judges them. A worker that cannot have it judges nothing.
+                const std::shared_ptr<void> view = expose ? expose() : nullptr;
+                if (expose && !view)
+                    return answer(Outcome::unsupported);
                 return run_flow(mine, stop_at);
             } catch (...) {
                 return answer(Outcome::unknown); // a throw in the worker is never read as a timeout
@@ -424,7 +430,8 @@ FileEaResult run_on_handle(void* file_handle, EaAccess access, const WriteView* 
     }
     yuzu::win::NoReparseHandle held = std::move(*duplicate);
     return run(
-        g_file_ea_slot, [&held, access] { return os_ops(std::move(held), access); }, write, deadline);
+        g_file_ea_slot, [&held, access] { return os_ops(std::move(held), access); }, write, deadline,
+        detail::expose_placeholder_view);
 }
 
 #else
@@ -464,7 +471,12 @@ FileEaResult write_tag_ea_bounded([[maybe_unused]] void* file_handle, std::strin
 
 FileEaResult read_tag_ea_for_test(SingleFlightSlot& slot, const FileEaSetup& setup,
                                   std::chrono::milliseconds deadline) {
-    return run(slot, setup, nullptr, deadline);
+    return run(slot, setup, nullptr, deadline, nullptr);
+}
+
+FileEaResult read_tag_ea_unexposed_for_test(SingleFlightSlot& slot, const FileEaSetup& setup,
+                                            std::chrono::milliseconds deadline) {
+    return run(slot, setup, nullptr, deadline, [] { return std::shared_ptr<void>{}; });
 }
 
 FileEaResult write_tag_ea_for_test(SingleFlightSlot& slot, const FileEaSetup& setup, std::string_view value,
@@ -472,7 +484,7 @@ FileEaResult write_tag_ea_for_test(SingleFlightSlot& slot, const FileEaSetup& se
     if (auto refused = refuse_value(value))
         return *refused;
     const WriteView write{value, expected};
-    return run(slot, setup, &write, deadline);
+    return run(slot, setup, &write, deadline, nullptr);
 }
 
 } // namespace yuzu::agent::win

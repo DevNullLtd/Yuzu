@@ -73,6 +73,10 @@ template <class Outcome>
     }
 }
 
+/// What a worker does first, on its own thread: expose the cloud-files view for the life of the returned guard,
+/// or return null when the thread could not be given it. Null function: the flow needs no view (a test image).
+using ExposeView = std::function<std::shared_ptr<void>()>;
+
 /// Test seam: hash_file_handle_for_test over the same flow, with `cache` handed to it (copied to the worker).
 /// For test binaries only. No default arguments.
 YUZU_EXPORT HandleHashResult hash_file_handle_with_cache_for_test(
@@ -86,6 +90,7 @@ YUZU_EXPORT HandleHashResult hash_file_handle_with_cache_for_test(
 
 #include <fs_walk_win.hpp>
 #include <win_no_reparse_open.hpp> // NoReparseHandle: the owner of the duplicate
+#include <win_placeholder_view.hpp> // the worker's own cloud-files view
 
 #include <expected>
 
@@ -112,6 +117,15 @@ namespace yuzu::agent::win::detail {
     if (DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &raw, 0, FALSE, DUPLICATE_SAME_ACCESS) == FALSE)
         return std::unexpected(static_cast<std::uint32_t>(GetLastError()));
     return yuzu::win::NoReparseHandle{raw};
+}
+
+/// The thread view is per thread and the walk's own is not a worker's: without it a recall-on-open file looks
+/// ordinary on the handle, so a worker that cannot have it judges and reads nothing (null).
+inline std::shared_ptr<void> expose_placeholder_view() {
+    auto view = std::make_shared<yuzu::win::ScopedExposedPlaceholderView>();
+    if (!view->engaged())
+        return nullptr;
+    return view;
 }
 
 /// What `h` says about its file: the attribute query, then the stamp query. The OS error of whichever failed.
