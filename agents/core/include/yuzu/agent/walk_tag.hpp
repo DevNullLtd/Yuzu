@@ -101,6 +101,31 @@ seal_walk_tag(const TagKey& key, std::string_view digest_hex, const yuzu::shared
     }
 }
 
+/// The closed state token of the device tag key, for `imprint.status`: `ready`, `unsupported`,
+/// `unavailable:<reason>` (a refused key file, never repaired), `timeout` (the open outlived its deadline) or
+/// `busy` (another open is in flight, its worker has not returned, or none could start).
+[[nodiscard]] inline std::string walk_tag_key_state_of(const WalkTagKeyRead& read) {
+    switch (read.status) {
+    case BoundedStatus::Completed:
+        break;
+    case BoundedStatus::TimedOut:
+        return "timeout";
+    case BoundedStatus::Busy:
+    case BoundedStatus::Abandoned:
+    case BoundedStatus::Rejected:
+        return "busy";
+    }
+    switch (read.key_status) {
+    case TagKeyStatus::ready:
+        return read.key ? "ready" : "unavailable:io_error";
+    case TagKeyStatus::unsupported:
+        return "unsupported";
+    case TagKeyStatus::unavailable:
+        break;
+    }
+    return "unavailable:" + std::string(to_string(read.reason));
+}
+
 /// What a read of a file's tag gave: `kind` is lead, absent, mismatch or failed, and `hex` is the digest the tag
 /// carries only for `lead`.
 struct WalkTagLead {

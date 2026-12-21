@@ -45,8 +45,13 @@ MACOS_TU = "agents/core/src/tag_key_store_mac.cpp"
 KEY_FILES = (HEADER, FORMAT, RANDOM, COMMON_TU, WINDOWS_TU, MACOS_TU)
 # Files that name the key store without being a consumer of it: the key's own files and the build list.
 OWNING = set(KEY_FILES) | {"agents/core/meson.build"}
-# Files that may read the key, each added on purpose with its own review: the walk's pure tag rules.
-CONSUMERS: set[str] = {"agents/core/include/yuzu/agent/walk_tag.hpp"}
+# Files that may read the key, each added on purpose with its own review: the walk's pure tag rules and the
+# agent-core reads that open the key and hold it for the walk.
+CONSUMERS: set[str] = {
+    "agents/core/include/yuzu/agent/walk_tag.hpp",
+    "agents/core/include/yuzu/agent/walk_read.hpp",
+    "agents/core/src/walk_read.cpp",
+}
 CONSUMER_ROOTS = ("agents", "server", "common", "sdk")
 SKIPPED_DIRS = {".git", "vcpkg_installed", "subprojects", "node_modules", "__pycache__"}
 

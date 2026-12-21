@@ -17,6 +17,7 @@
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <fstream>
@@ -135,6 +136,80 @@ TEST_CASE("walk read: a second caller waits behind a healthy read", "[walk_read]
     // entered the hook before the first left it.
     CHECK(second.get() == yuzu::agent::BoundedStatus::Completed);
     CHECK(second_saw_first_left.load());
+}
+
+#if !defined(_WIN32)
+TEST_CASE("walk read: the tag key is unsupported here and no file is named or made", "[walk_read][agent]") {
+    yuzu::test::TempDir tmp{"yuzu_test_walk_tag_key_"};
+    std::filesystem::create_directories(tmp.path);
+    const auto r = yuzu::agent::open_walk_tag_key(tmp.path, nullptr, 10s);
+    CHECK(r.status == yuzu::agent::BoundedStatus::Completed);
+    CHECK(r.key_status == yuzu::agent::TagKeyStatus::unsupported);
+    CHECK(r.reason == yuzu::agent::TagKeyReason::none);
+    CHECK_FALSE(r.key);
+    CHECK(std::filesystem::is_empty(tmp.path));
+}
+#endif
+
+#if defined(_WIN32)
+TEST_CASE("walk read: the tag key of a data directory is created once and a second open reads the same key",
+          "[walk_read][agent]") {
+    yuzu::test::TempDir tmp{"yuzu_test_walk_tag_key_"};
+    std::filesystem::create_directories(tmp.path);
+    const auto first = yuzu::agent::open_walk_tag_key(tmp.path, nullptr, 30s);
+    REQUIRE(first.status == yuzu::agent::BoundedStatus::Completed);
+    REQUIRE(first.key_status == yuzu::agent::TagKeyStatus::ready);
+    REQUIRE(first.key);
+    const auto second = yuzu::agent::open_walk_tag_key(tmp.path, nullptr, 30s);
+    REQUIRE(second.key_status == yuzu::agent::TagKeyStatus::ready);
+    REQUIRE(second.key);
+    CHECK(first.key.get() != second.key.get());
+    const std::array<std::byte, 3> message{std::byte{1}, std::byte{2}, std::byte{3}};
+    const auto mac = first.key->mac(message);
+    CHECK(second.key->verify(message, mac) == yuzu::agent::TagMacCheck::authentic_needs_continuity);
+}
+#endif
+
+TEST_CASE("walk read: a tag key open that never returns is left behind, then reads Abandoned",
+          "[walk_read][bounded_os_call][agent]") {
+    std::promise<void> release;
+    stall() = release.get_future().share();
+    static std::atomic<int> entered;
+    entered = 0;
+    inside_read() = std::promise<void>{};
+    auto inside = inside_read().get_future();
+    yuzu::agent::detail::set_walk_read_hook_for_test(+[] {
+        if (entered.fetch_add(1) == 0) {
+            inside_read().set_value();
+            stall().wait();
+        }
+    });
+    const auto stop = std::make_shared<std::atomic<bool>>(false);
+    yuzu::test::TempDir tmp{"yuzu_test_walk_tag_key_hung_"};
+    std::filesystem::create_directories(tmp.path);
+    auto first = std::async(std::launch::async, [&] { return yuzu::agent::open_walk_tag_key(tmp.path, stop, 10min); });
+    bool released = false;
+    const auto open_gate = [&] {
+        if (!released) {
+            released = true;
+            release.set_value();
+        }
+    };
+    const yuzu::test::ScopeExit cleanup{[&] {
+        *stop = true;
+        open_gate();
+        yuzu::agent::detail::set_walk_read_hook_for_test(nullptr);
+    }};
+    REQUIRE(inside.wait_for(60s) == std::future_status::ready);
+    *stop = true;
+    yuzu::test::must_return_within(60s, "a tag key open stalled on its worker", [&] {
+        CHECK(first.get().status == yuzu::agent::BoundedStatus::TimedOut);
+    });
+    CHECK(yuzu::agent::open_walk_tag_key(tmp.path, nullptr, 10s).status == yuzu::agent::BoundedStatus::Abandoned);
+    open_gate();
+    REQUIRE(yuzu::test::spin_until([&] {
+        return yuzu::agent::open_walk_tag_key(tmp.path, nullptr, 10s).status == yuzu::agent::BoundedStatus::Completed;
+    }));
 }
 
 #if !defined(_WIN32)

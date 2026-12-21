@@ -24,6 +24,7 @@
 #include <array>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -292,4 +293,30 @@ TEST_CASE("walk tag: a confirming hash is ok only for the same digest and the st
         // the confirming hash's own kind, even when its digest and stamp match
         CHECK(ag::walk_confirm_kind_of(kHex, stamp, k, kHex, stamp) == k);
     }
+}
+
+TEST_CASE("walk tag: the key's state token is one closed word for every answer", "[walk_tag][agent]") {
+    using ag::BoundedStatus;
+    using ag::TagKeyReason;
+    using ag::TagKeyStatus;
+    const auto state = [](BoundedStatus status, TagKeyStatus key_status, TagKeyReason reason, bool key) {
+        ag::WalkTagKeyRead r;
+        r.status = status;
+        r.key_status = key_status;
+        r.reason = reason;
+        if (key)
+            r.key = std::make_shared<const ag::TagKey>(make_key(0, 1));
+        return ag::walk_tag_key_state_of(r);
+    };
+    CHECK(state(BoundedStatus::Completed, TagKeyStatus::ready, TagKeyReason::none, true) == "ready");
+    // `ready` without a key is a defect of the caller's, never reported as ready
+    CHECK(state(BoundedStatus::Completed, TagKeyStatus::ready, TagKeyReason::none, false) == "unavailable:io_error");
+    CHECK(state(BoundedStatus::Completed, TagKeyStatus::unsupported, TagKeyReason::none, false) == "unsupported");
+    CHECK(state(BoundedStatus::Completed, TagKeyStatus::unavailable, TagKeyReason::insecure_mode, false) ==
+          "unavailable:insecure_mode");
+    CHECK(state(BoundedStatus::Completed, TagKeyStatus::unavailable, TagKeyReason::acl_unsupported_volume, false) ==
+          "unavailable:acl_unsupported_volume");
+    CHECK(state(BoundedStatus::TimedOut, TagKeyStatus::ready, TagKeyReason::none, true) == "timeout");
+    for (const auto status : {BoundedStatus::Busy, BoundedStatus::Abandoned, BoundedStatus::Rejected})
+        CHECK(state(status, TagKeyStatus::ready, TagKeyReason::none, true) == "busy");
 }

@@ -20,6 +20,7 @@
  */
 
 #include <yuzu/agent/bounded_status.hpp>
+#include <yuzu/agent/tag_key_store.hpp> // TagKey, TagKeyStatus, TagKeyReason
 #include <yuzu/plugin.h> // YUZU_EXPORT
 
 #include <fs_read.hpp> // FileStamp (agents/shared)
@@ -77,6 +78,26 @@ struct FreeSpaceRead {
 [[nodiscard]] YUZU_EXPORT FreeSpaceRead read_free_space(const std::filesystem::path& dir,
                                                         std::shared_ptr<std::atomic<bool>> cancel,
                                                         std::chrono::milliseconds deadline);
+
+/// The longest the device tag key's open waits.
+inline constexpr std::chrono::milliseconds kWalkTagKeyDeadline{10'000};
+
+/// The device tag key, opened on an agent-core worker. `key` is engaged only when `key_status` is `ready`; its
+/// control block is made in agent core, so the last reference may be dropped on any thread. `unsupported`: this
+/// build keeps no tag key (every build but Windows), and no file was touched. `unavailable`: the key file was
+/// refused, for `reason`, and nothing was created or repaired.
+struct WalkTagKeyRead {
+    BoundedStatus status{BoundedStatus::Rejected};
+    TagKeyStatus key_status{TagKeyStatus::unavailable};
+    TagKeyReason reason{TagKeyReason::io_error};
+    std::shared_ptr<const TagKey> key;
+};
+
+/// Opens the tag key of `data_dir` (TagKey::open_or_create), creating it when the file is absent. One call in
+/// flight at a time; a call that does not return is left behind when `cancel` is set, like every walk read.
+[[nodiscard]] YUZU_EXPORT WalkTagKeyRead open_walk_tag_key(const std::filesystem::path& data_dir,
+                                                           std::shared_ptr<std::atomic<bool>> cancel,
+                                                           std::chrono::milliseconds deadline);
 
 /// The volume a read is made on.
 struct WalkVolume {

@@ -101,6 +101,7 @@ static_assert(detail::kMaxVolumeSlots == kReadsPerRoot * kRootsBeforeSharing);
 }
 
 SingleFlightSlot& g_space_slot = bounded_run::new_slot();
+SingleFlightSlot& g_tag_key_slot = bounded_run::new_slot();
 #if !defined(_WIN32)
 SingleFlightSlot& g_mounts_slot = bounded_run::new_slot();
 #endif
@@ -567,6 +568,25 @@ FreeSpaceRead read_free_space(const std::filesystem::path& dir, std::shared_ptr<
         const auto info = std::filesystem::space(dir, ec);
         if (!ec)
             out.bytes = static_cast<std::int64_t>(info.available);
+        return out;
+    });
+}
+
+WalkTagKeyRead open_walk_tag_key(const std::filesystem::path& data_dir, std::shared_ptr<std::atomic<bool>> cancel,
+                                 std::chrono::milliseconds deadline) {
+    return bounded<WalkTagKeyRead>(g_tag_key_slot, deadline, cancel, [dir = data_dir] {
+        WalkTagKeyRead out;
+#if defined(_WIN32)
+        auto opened = TagKey::open_or_create(dir);
+        out.key_status = opened.status;
+        out.reason = opened.reason;
+        if (opened.key)
+            out.key = std::make_shared<const TagKey>(std::move(*opened.key));
+#else
+        (void)dir; // no key on this build: no file is named, opened or made
+        out.key_status = TagKeyStatus::unsupported;
+        out.reason = TagKeyReason::none;
+#endif
         return out;
     });
 }
