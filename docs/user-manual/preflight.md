@@ -215,7 +215,9 @@ gap — see `docs/security-reviews/1398-dispatch-approval-gate-design.md`, Decis
 **Four-eyes.** While four-eyes is enforcing, staging and running an installer are actions that change
 a device, so the engine claims and sends nothing: devices waiting to be staged or run keep their step,
 an installer already sent still reports its result, and the deployment stays running. The deploy panel
-shows a note, and `GET /api/v1/deployments/{id}` and MCP `get_deployment` carry `four_eyes_hold`. The
+and the deployment's detail on the Deployments tab show a note, `GET /api/v1/deployments/{id}` and
+MCP `get_deployment` carry `four_eyes_hold`, and each deploy-page tick is audited
+`deployment.advance` `held`. The
 run continues from where it stopped once four-eyes no longer refuses it; creating a deployment is not
 refused. See [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing).
 

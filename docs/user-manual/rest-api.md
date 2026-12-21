@@ -6481,9 +6481,12 @@ device status is written and the claims are released. It is decided after the di
 (a gated or destructive fix is still the `409` below) and before the stored-pair check below.
 **Response (403), four-eyes:** four-eyes is enforcing on this server and the fix instruction changes
 a device (`error.reason` `fix_blocked_four_eyes`). It is decided before any target is claimed and
-nothing is sent. The targeted devices that no other remediation owns and that are below the retry
-cap show `blocked`, phase `fix`, reason `fix_blocked_four_eyes`; a device with a remediation in
-flight, or at its retry cap, keeps its status. A fix the dispatch gate refuses for another reason
+nothing is sent. The targeted devices that are `non_compliant` (or already `blocked`), that no
+other remediation owns and that are below the retry cap show `blocked`, phase `fix`, reason
+`fix_blocked_four_eyes`; a device with a remediation in flight, at its retry cap, or named in
+`agent_ids` while compliant, unknown, in error or never checked, keeps its status. A fix whose
+action is also switched off for every OS by its kill switch answers the kill switch's refusal
+instead. A fix the dispatch gate refuses for another reason
 (the `409` below), an operator refused for another reason (the `401`/`403` above), and a
 fix whose stored pair does not match or is missing (`instruction_pair_mismatch` /
 `snapshot_missing`, the `409` below, still decided before any claim) keep those answers. An
@@ -12154,8 +12157,9 @@ advances the engine and writes no per-poll audit row.
 }
 ```
 
-`four_eyes_hold` is `null` unless the deployment is `running` and four-eyes would refuse staging or
-running the installer now. Then it is `{"reason": "<second_person_required|four_eyes_state_unknown>",
+`four_eyes_hold` is `null` unless the deployment is `running`, a device is still waiting to be
+staged or run (`pending` or `staged`; when the device rows returned are fewer than `total` this
+is assumed), and four-eyes would refuse staging or running the installer now. Then it is `{"reason": "<second_person_required|four_eyes_state_unknown>",
 "message": "<text>"}`: the engine stages and runs nothing while the hold lasts, and devices waiting to be
 staged or run keep their step. It is worked out when you read the deployment and is not stored, so the
 list endpoint does not carry it. See [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing).
