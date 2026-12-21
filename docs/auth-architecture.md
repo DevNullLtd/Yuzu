@@ -2171,7 +2171,7 @@ and `r10-mfa-step-arm-state-observable-and-lockout-parity`). The maintainers' ra
 owner confirmation: counting arm refusals toward the second-factor budget would let a holder of a
 break-glass pending token lock the account's second factor while it is disarmed.
 
-Further residuals of Step A, recorded by governance round 1. (1) A `refresh_busy` refusal is a
+Further residuals of Step A, recorded by governance rounds 1 and 2. (0) A refused break-glass attempt (`refresh_busy` or not armed) leaves a metric and a log line but no audit row; an auditor cannot distinguish an anonymous-flood refusal from an operator locked out. This is the long-standing metric-only denial design; adding a row is a production change and is owner decision (e), pending. (0b) The "arm-state read failed" warning is rate-limited per failure episode: during a flapping database it can repeat (a successful read re-arms it), and two threads that both see the first failure can log twice; both are benign and the counter is the authoritative volume. (1) A `refresh_busy` refusal is a
 slightly faster refusal than a hashing one, so, over many samples, it is a weak probabilistic timing
 signal for the break-glass name too; it needs a refresh in flight, which any sso-only traffic can
 cause. (2) Each server replica has its own cache and single flight, so N replicas read the arm state
@@ -2179,7 +2179,7 @@ up to N times a second, and a disarm can lag by up to one cache window on each. 
 refresh hold the in-flight flag (#8632 UP-4)? The flag is released by RAII (`Done`) when the read
 returns or throws, so it is never held past the read. The read is bounded by the pool acquire
 (`kReadTimeout`, 1.5 s), `lock_timeout` 1 s and `statement_timeout` 1 s, which the SERVER enforces; the
-libpq calls have no client-side timeout. Measured from `pg_pool.hpp`/`pg_pool.cpp` (`Options`
+libpq calls have no client-side timeout. Measured (unless the DSN sets its own `connect_timeout` or `tcp_user_timeout`, in which case `pg_pool.cpp:120-134` skips the injection and the bound is the operator's) from `pg_pool.hpp`/`pg_pool.cpp` (`Options`
 defaults, `connect_one`): `connect_timeout` 10 s, `keepalives_idle` 30 s and `tcp_user_timeout` 10 s,
 and `server.cpp` leaves them at the defaults. So on a DARK path (a dropped socket) the calling thread waits
 at most about `tcp_user_timeout` (10 s on Linux) plus a connect of up to 10 s, then the connection

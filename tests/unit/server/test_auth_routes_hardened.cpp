@@ -2309,6 +2309,10 @@ TEST_CASE("sso-only /login: sequential calls with other names while one read is 
     CHECK(ctl.reads_for_other_names == 0);
 }
 
+// NOTE: this 8-thread case is NOT evidence for single-flight. Its read-count bound is one read per
+// thread, which a missing single flight would also satisfy. What it pins is the answer shape under
+// concurrency (every other name is kNotBreakGlass; the break-glass name is only armed or
+// refresh_busy). The single flight itself is pinned by the sequential held-read case above.
 TEST_CASE("sso-only /login: concurrent callers share one read per cache window and every other name "
           "is refused as not-break-glass",
           "[pg][auth][hardened][routes][wp03][concurrency]") {
@@ -2398,6 +2402,9 @@ TEST_CASE("break-glass gate: a refresh whose read throws still releases the in-f
     CHECK(ctl.reads == before + 1);
 }
 
+// NOTE: the warning count asserted here is the new counter `arm_read_warnings_emitted_for_test`
+// (the rate-limit decision), NOT the spdlog call itself: the counter, not the log call, is what is
+// observed, so a change that logs outside note_arm_read_outcome would not be caught by this case.
 TEST_CASE("break-glass gate: the arm-state read failed warning is rate-limited, the counter is not",
           "[pg][auth][hardened][routes][wp03]") {
     HardenedHarness h("sso-only", "admin");
