@@ -76,5 +76,5 @@ stored in a request. Reads never return the variables.
 
 The prune runs every hour on every replica. After an upgrade, or after the server was stopped for a
 day or more with requests then due, the first pass can decline with a warning in the log and
-delete nothing; the next pass deletes, or the one after it when every stored request is already
-old enough to delete. There is nothing to configure and no switch.
+delete nothing; the next pass deletes, or the one after it when every ended request (one whose
+audit row is written) is already old enough to delete. There is nothing to configure and no switch.

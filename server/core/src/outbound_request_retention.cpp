@@ -96,8 +96,8 @@ pg::ClockGuardedPruneSpec request_spec() {
 
 /// The tombstone prune. Same decisions as the request prune. A tombstone that was lost would let a
 /// late repeat of its key become a second effect, which is the thing it exists to stop, so a
-/// missing anchor declines here too. After a quiet thirty days every tombstone is old, so the pass
-/// declines once as a would-wipe and drains on the next one.
+/// missing anchor declines here too. After a quiet thirty days on a server that kept running, every
+/// tombstone is old, so the pass declines once as a would-wipe and drains on the next one.
 pg::ClockGuardedPruneSpec tombstone_spec() {
     return pg::ClockGuardedPruneSpec{
         .store_label = kTombstoneStoreLabel,
