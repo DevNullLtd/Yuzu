@@ -25392,11 +25392,8 @@ private:
                             ? yuzu::server::detail::KillSwitchFn(
                                   [this](std::string_view p, std::string_view a)
                                       -> std::optional<std::unordered_set<std::string>> {
-                                      auto read =
-                                          plugin_config_store_->kill_switch_decision_checked(p, a);
-                                      if (!read)
-                                          return std::unordered_set<std::string>{};
-                                      return std::move(*read);
+                                      return yuzu::server::detail::kill_switch_read_as_off(
+                                          plugin_config_store_->kill_switch_decision_checked(p, a));
                                   })
                             : yuzu::server::detail::KillSwitchFn{};
                     return std::unexpected(yuzu::server::detail::four_eyes_denial_or_kill_switch(

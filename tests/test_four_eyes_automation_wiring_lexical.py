@@ -20,8 +20,8 @@ Required statements (each is one requirement id below):
   * mcp               `mcp_server_->set_four_eyes_refusal_fn(four_eyes_refusal_fn())`;
   * preseed           the refusal metric is pre-seeded over `kFourEyesAutomations`;
   * dry-run-cause     the shared dry run (`authorize_dispatch`) answers a four-eyes refusal through
-                      `four_eyes_denial_or_kill_switch`, with a reader built on
-                      `kill_switch_decision_checked` (Fable F1: a switched-off pair answers
+                      `four_eyes_denial_or_kill_switch`, with a reader that is
+                      `kill_switch_read_as_off(kill_switch_decision_checked(...))` (Fable F1: a switched-off pair answers
                       `kill_switched`, a failed switch read keeps the four-eyes reason).
 
 Comments are stripped (the scanner of tests/test_policy_dispatch_wiring_lexical.py) and all
@@ -87,7 +87,7 @@ def check(src: str) -> list[str]:
         failures.append("preseed")
     if ("returnstd::unexpected(yuzu::server::detail::four_eyes_denial_or_kill_switch("
             "capability_registry_,plugin,action,std::move(decision.error()),read_as_off));"
-            not in src or "plugin_config_store_->kill_switch_decision_checked(p,a);" not in src):
+            not in src or "returnyuzu::server::detail::kill_switch_read_as_off(plugin_config_store_->kill_switch_decision_checked(p,a));" not in src):
         failures.append("dry-run-cause")
     return failures
 

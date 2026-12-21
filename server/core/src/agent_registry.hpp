@@ -464,6 +464,19 @@ kill_switch_denial(const CommandCapability& cap, const KillSwitchFn& action_allo
     return std::move(*decision);
 }
 
+/// Four-eyes P2 (Gate 8r): the reader `four_eyes_denial_or_kill_switch` takes, built from the
+/// three-state `PluginConfigStore::kill_switch_decision_checked` answer. A switch READ as off
+/// stays nullopt (killed for every OS); a failed read answers "allowed" (an empty set), so a store
+/// outage keeps the four-eyes reason instead of reading as a switched-off action. Never use this
+/// as a dispatch gate: an admitted pair takes the fail-closed `kill_switch_decision`.
+template <class Error>
+[[nodiscard]] std::optional<std::unordered_set<std::string>>
+kill_switch_read_as_off(std::expected<std::optional<std::unordered_set<std::string>>, Error> read) {
+    if (!read)
+        return std::unordered_set<std::string>{};
+    return std::move(*read);
+}
+
 /// Four-eyes P2 (F1): the answer a dispatch dry run gives for a pair
 /// `classify_and_authorize_dispatch` refused. When the refusal is four-eyes'
 /// (`second_person_required` or `four_eyes_state_unknown`) and the kill switch ALSO refuses the

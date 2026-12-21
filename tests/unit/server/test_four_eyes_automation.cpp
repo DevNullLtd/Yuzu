@@ -46,6 +46,24 @@ TEST_CASE("four_eyes_automation_refusal: the mode x pair matrix over the shipped
             four_eyes_automation_refusal(r, "no_such_plugin", "no_such_action", mode).has_value());
 }
 
+TEST_CASE(
+    "kill_switch_read_as_off: only a switch read as off stays off; a failed read answers allowed "
+    "(four-eyes P2, Gate 8r)",
+    "[four_eyes][automation]") {
+    using Read = std::expected<std::optional<std::unordered_set<std::string>>, int>;
+    using yuzu::server::detail::kill_switch_read_as_off;
+    // Read as off for every OS: stays nullopt, so the dry run answers kill_switched.
+    CHECK_FALSE(kill_switch_read_as_off(Read{std::nullopt}).has_value());
+    // Read as on, with per-OS withholds: passed through unchanged.
+    const auto on = kill_switch_read_as_off(Read{std::unordered_set<std::string>{"linux"}});
+    REQUIRE(on.has_value());
+    CHECK(*on == std::unordered_set<std::string>{"linux"});
+    // A failed read: answers allowed (an empty set), so the four-eyes reason stands.
+    const auto failed = kill_switch_read_as_off(Read{std::unexpected(7)});
+    REQUIRE(failed.has_value());
+    CHECK(failed->empty());
+}
+
 TEST_CASE("four_eyes_denial_or_kill_switch: a pair the kill switch refuses on every OS is answered "
           "with the kill switch, every other refusal keeps its reason (four-eyes P2, F1)",
           "[four_eyes][automation]") {
