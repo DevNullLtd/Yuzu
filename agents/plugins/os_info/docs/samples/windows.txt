@@ -1,14 +1,14 @@
-captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM · leg-hash 45e627d9dfa2
+captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-19 · interactive user (elevated) · leg-hash dcc94fce5269
 == action=os_name
 os_name|Windows 11 Pro
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=os_version
-os_version|10.0.26200
+os_version|10.0.26300
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=os_build
-os_build|26200.9278
+os_build|26300.10251
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=os_arch
@@ -16,7 +16,23 @@ os_arch|x86_64
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=uptime
-uptime_seconds|69193
-uptime_display|0d 19h 13m
+uptime_seconds|747487
+uptime_display|8d 15h 38m
 [result_status] UNDECLARED / UNKNOWN / 
+
+== action=os_display_version
+os_display_version|26H2
+[result_status] OK / FULL /
+
+== action=timezone
+timezone|GMT Standard Time
+[result_status] OK / FULL /
+
+== action=last_boot
+last_boot_epoch|1796954448
+[result_status] OK / FULL /
+
+== action=install_date
+install_date_epoch|1777276105
+[result_status] OK / FULL /
 
