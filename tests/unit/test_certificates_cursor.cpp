@@ -242,17 +242,17 @@ TEST_CASE("cursor codec: each action seals under its own label, and the token of
     // the same state and key under four labels: the mac names no label, the sealed body differs by it
     const std::array<Action, 4> actions = {{
         {"discover", cd::CursorShape{},
-        "cd1.1lVInVFemm4Tj31eb5LcHGCMnP4SGbbcKoX7lQ/D9fA0bDg+H269tgerwexkgcCect9zOdCO7zk3Ff9sjB16"
-        "LLFjPuVP4VdpXF6e0OtDCO8u/lSnbsnLdEiBsdofVnvPH+FjA0Nc.21cdde29458d3ee1f7a7bf15b155b077"},
+        "cd1.ZiEZ7fA23lczOWWz6XIwBMfVlU3KKy6xQybUgIOY/SKUQO85o4f6digD7rHVMHdvAovCkTvmW9QrrurlMr7uOYk7"
+        "R3nVQ+YJeWrySlBLKJzmeth1EicaCzwmGW2+qJBrszByEiEbRiWZRFikRks=.f4f6eda0f15bb3ca78be01a8283c6bea"},
         {"scan", yuzu::certificates_scan::kScanCursor,
-        "cd1.g3dZ/fTPvm9O4xA8QKkRuMUkrTh8pb0nwwf1hWoiWiBbMsqMlg9UhDj1H+KsM01oNPLmD+TFlqwCVFHkqXcp"
-        "/uvVX+Y/5O07Ha+msvKGKbH1k7ipY243YLpHALawruT3HgDMFn82.21cdde29458d3ee1f7a7bf15b155b077"},
+        "cd1.e7T6ae35HaP8/A4LMPe89XnnLlQV4HVVDAQtbL6zb/2BCGwR+I/iAxLWOqM/cO5KyUWUorVL63AobHvSzAe+8kaS"
+        "FeV45nwq3bcYv23a3PeAXzmUb6bUWzIwigl+0T06R1ZouuS+zIKA4bzP7QM=.f4f6eda0f15bb3ca78be01a8283c6bea"},
         {"walk", yuzu::certificates_walk::kWalkCursor,
-        "cd1.EQirhlZZfrJJ6XH55ZMjVUS4EvzJ0kNH+GA2A6KEwynpdtHmITg9nrgIgQg2yq4FPrmJp0mWXtiztAeUTFQD"
-        "3EZws/eUZyl4sf0LdIOuamhmr1HdHbxV48CBiXJQ3DvpDro7oZT7.21cdde29458d3ee1f7a7bf15b155b077"},
+        "cd1.6xhYhCVpkhM6Ib77dltWERBRXX3OwLKFD1x4/TRkEp8BSN+49oTGSL7Z98CN2RBRbprMULjqrSR7usnKhHd4nr7s"
+        "RLKTH864pQsBI0WM8fVQxqyG/QCd3w3s4sPZmSomVgGTxK2gO2XRHG8Ila4=.f4f6eda0f15bb3ca78be01a8283c6bea"},
         {"protocols", cd::CursorShape{.label = yuzu::certificates_protocols::kProtocolsCursorLabel},
-        "cd1.gDYQuRdcRGalpdOzStJDcmxyeCShYso84DAJW3hi7y8ZYc2WG3C2Ipz/tZPxBEzuSSYbMIOIAmyE2vTVjVRk"
-        "nAPMHHNWXc6auGzuY1k0B18f46ryFOsN/W8pJPpgv6bK2jRUnpcs.21cdde29458d3ee1f7a7bf15b155b077"},
+        "cd1.UDnzGL9g2t66ETLZosHKly6jk+uV4NrTyLhsUHRmN3VW/XpNVBKB1MFQpBFviZvv/CH5MTA9yAbAsi3MB5HjvUQ4"
+        "bNnmdY525EyNCutKYivT0vf0cp6Jo+Rto1hQD4zngCyLfOE+Szuea4vXFsc=.f4f6eda0f15bb3ca78be01a8283c6bea"},
     }};
     for (std::size_t i = 0; i < actions.size(); ++i) {
         INFO(actions[i].name);
@@ -262,5 +262,52 @@ TEST_CASE("cursor codec: each action seals under its own label, and the token of
         for (std::size_t j = 0; j < actions.size(); ++j)
             if (j != i)
                 CHECK_FALSE(cd::decode_cursor(token, fixed_key(), actions[j].shape).has_value());
+    }
+}
+
+TEST_CASE("cursor codec: the fuzz corpus seeds are the tokens the harness key seals for the two states they were made from",
+          "[certificates_discover]") {
+    // tests/fuzz/corpus/fuzz_cert_cursor/seed-first-source.txt and seed-parked-stage.txt are these tokens, and the .bin of each is
+    // the body it seals (encode_cursor_body of the state); the key is the one of tests/fuzz/fuzz_cert_cursor.cpp. A seed that is
+    // not a token of this build's body only ever reaches the harness's mac check.
+    cd::CursorState first;
+    for (std::size_t i = 0; i < first.query.size(); ++i)
+        first.query[i] = static_cast<unsigned char>(i + 1);
+    first.stage = 1;
+    first.sequence = 7;
+    first.generation = 1;
+    first.prior_gaps = 2;
+    first.prior_not_attempted = 1;
+    first.key = "file:/home/user/.ssh";
+    first.kind = "scan";
+    first.done_digest = {1, 2, 3, 4, 5, 6, 7, 8};
+    first.plan_digest = {8, 7, 6, 5, 4, 3, 2, 1};
+    first.stalls = 1;
+    first.position = "cd1/object-3";
+    for (std::size_t i = 0; i < first.pending_occ.size(); ++i)
+        first.pending_occ[i] = static_cast<unsigned char>(0xa0 + i);
+    first.pending_row = 2;
+    cd::CursorState parked_stage;
+    parked_stage.query = first.query;
+    parked_stage.stage = 2;
+    parked_stage.plan_set = false;
+    parked_stage.sequence = 9;
+    const std::array<std::pair<cd::CursorState, std::string_view>, 2> seeds = {{
+        {first,
+            "cd1.WmujQnbW8wR+LXRd2LBYDKYkp8DS0RUs1gnyCTzKvLBC2PmVV5WCVr/LOSEuQreCX7GLMGhKKT40AcwTpAJ4+e5f"
+            "idhQb4fNgIYtwkCgGvQYtRMyn1O6aFEJglS2S9omw4din8b4tljpDbamoZHkJ44IVJoD.841390c399eda595281e4b6"
+            "b3c4c87d5"},
+        {parked_stage,
+            "cd1.WcpF05r+VvWuX2JfJ22ahSPdB+c+cpQaM+56WudS9oMVUnc2U8XbVuUcS6xyt5QNyhYd7YqnfhDJ5Le5RQzWbL8h"
+            "75Sn1LpsME2QF3iVSv5/.aca3eb7c8245a0dca340422962cc2c0a"},
+    }};
+    for (const auto& [state, token] : seeds) {
+        CHECK(cd::encode_cursor(state, fixed_key(0x5a)) == token);
+        const auto opened = st::open(cd::kCursorPrefix, cd::kCursorLabel, token, fixed_key(0x5a), cd::kMaxCursorBytes);
+        REQUIRE(opened.has_value());
+        CHECK(*opened == cd::encode_cursor_body(state));
+        const auto back = cd::decode_cursor(token, fixed_key(0x5a));
+        REQUIRE(back.has_value());
+        check_same(*back, state);
     }
 }
