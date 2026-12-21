@@ -1297,6 +1297,10 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"os_info.os_build", "OS build identifier"},
         {"os_info.os_arch", "CPU architecture"},
         {"os_info.uptime", "System uptime in seconds and human-readable form"},
+        {"os_info.os_display_version", "Release name the vendor shows for the OS (VERSION_ID, ProductVersion, DisplayVersion)"},
+        {"os_info.timezone", "Operating system time zone name (IANA name on Linux and macOS, Windows zone key name on Windows)"},
+        {"os_info.last_boot", "Time of the last boot as unix seconds; it moves only on a restart or when the system clock is stepped"},
+        {"os_info.install_date", "Operating system install date as unix seconds (Windows InstallDate; the birth time of the root filesystem on Linux; when Setup Assistant last completed on macOS)"},
         // services
         {"services.list", "Installed services with name, status, and startup type"},
         {"services.running", "Only currently running services"},
