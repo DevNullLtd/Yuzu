@@ -142,8 +142,9 @@ to ServiceNow, because a class D definition carries none.
   `Retry-After` on `429`, the field length limits, which account rights are needed and whether an
   incident needs more fields) follows ServiceNow's documented Table API. It has not yet been
   confirmed against a live instance. The pack reads `400`, `401`, `403`, `404` and `429` as
-  "ServiceNow did not act on it". `401` and `429` are sent again after the wait (a `429` whose wait runs past the
-  request's life ends `dead` instead); `400`, `403` and
+  "ServiceNow did not act on it". `401` and `429` are sent again after the wait (a `429` ends `dead` instead when its
+  `Retry-After` is longer than the request's remaining life, at most 72 hours, or when it arrives
+  after the request expired); `400`, `403` and
   `404` end the request `dead`. Whether ServiceNow can send any of these after the record was
   created is not confirmed against a live instance, and an end-to-end run will confirm it.
 - Restoring a backup or promoting a lagging standby can bring back a request that was already sent
