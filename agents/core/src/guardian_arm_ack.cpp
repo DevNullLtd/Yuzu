@@ -604,6 +604,7 @@ GuardianArmAckLedger::RetryDecision GuardianArmAckLedger::decide_retry(
     std::uint64_t generation, const std::string& content_id, bool full_sync,
     const GuardianSparkRuntime& runtime) {
     using S = GuardianSparkRuntime::ReceiptStatus;
+    last_valve_force_.reset(); // #10475: set only by the valve return below
     if (!current_)
         return RetryDecision::Reapply; // nothing open to suppress against
     auto& app = *current_;
@@ -713,9 +714,17 @@ GuardianArmAckLedger::RetryDecision GuardianArmAckLedger::decide_retry(
     // Safety valve (#5459, #10432): a decision-count and an age bound on wedge/compensation
     // suppression. See kWedgeSuppressMaxDecisions for what it does and does not buy.
     // The counter is incremented ONLY here, and reset only by begin_*_application()/retire().
-    if (app.wedge_suppress_count >= kWedgeSuppressMaxDecisions ||
-        clock_() - app.opened_at >= kWedgeSuppressMaxAge)
+    const auto age = clock_() - app.opened_at;
+    const bool by_count = app.wedge_suppress_count >= kWedgeSuppressMaxDecisions;
+    if (by_count || age >= kWedgeSuppressMaxAge) {
+        // #10475: record WHY, so apply_rules() can say a Reapply was valve-forced.
+        last_valve_force_ = ValveForce{
+            by_count ? ValveForce::Cause::Count : ValveForce::Cause::Age,
+            app.wedge_suppress_count,
+            std::chrono::duration_cast<std::chrono::seconds>(age)};
+        ++(by_count ? valve_forced_totals_.by_count : valve_forced_totals_.by_age);
         return RetryDecision::Reapply;
+    }
     ++app.wedge_suppress_count;
     return RetryDecision::Suppress;
 }

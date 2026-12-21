@@ -6845,6 +6845,39 @@ TEST_CASE("#5459 valve spent, then the late success is adopted: the next identic
     CHECK(*r.persisted_generation() == kHeldGeneration5459);
 }
 
+TEST_CASE("#10432/#10476/#10475 valve spent by AGE through the engine: the push 270 s after the "
+          "application opened is a Reapply (a fresh application) and is counted as an age force",
+          "[spark][guardian][reconcile][5459][5459valve][10475]") {
+    using namespace std::chrono;
+    // Declared BEFORE `r` so they outlive the engine's own threads, which read the clock.
+    steady_clock::time_point now{hours{1}};
+    std::mutex now_mu;
+    LateFailureRig5459 r;
+    r.f.engine->set_ack_clock_for_test([&] {
+        std::lock_guard lk(now_mu);
+        return now;
+    });
+    auto advance = [&](seconds d) {
+        std::lock_guard lk(now_mu);
+        now += d;
+    };
+    r.park_and_wedge();
+    r.suppressed_repushes(2); // a few Suppresses, nowhere near the count bound
+    CHECK(r.f.engine->ack_valve_forced_for_test().by_age == 0);
+    CHECK(r.f.engine->ack_valve_forced_for_test().by_count == 0);
+
+    advance(yuzu::agent::kWedgeSuppressMaxAge - seconds{1});
+    r.suppressed_repush(); // one second young: still a Suppress
+    const auto epoch_before = r.runtime().application_fence_for_test();
+
+    advance(seconds{1});
+    r.push(); // at the bound: a forced Reapply
+    CHECK(r.runtime().application_fence_for_test().first == epoch_before.first + 1);
+    CHECK(r.f.engine->ack_valve_forced_for_test().by_age == 1);
+    CHECK(r.f.engine->ack_valve_forced_for_test().by_count == 0);
+    r.require_generation_held(); // forced, never acknowledged
+}
+
 // FU-10 (AC-16, a flip precondition). The per-type mechanism lock is why a Service-type sibling
 // cannot arm while one Service watch() is parked, and it is why the forced Reapply the safety
 // valve buys used to cost a healthy same-type sibling: its teardown and its re-arm queued behind

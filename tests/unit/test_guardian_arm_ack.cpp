@@ -1489,6 +1489,66 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): safety valve - a push kWedgeSup
     CHECK(g.retry() == RD::Suppress);
 }
 
+TEST_CASE("GuardianArmAckLedger: a valve-forced Reapply is recorded by cause; a Suppress and "
+          "every other Reapply leave it clear (#10475)",
+          "[spark][ack][5459][10475]") {
+    std::chrono::steady_clock::time_point now{std::chrono::hours{1}};
+    Rig5459 f; // after `now`: its ledger's clock refers to it
+    f.ledger.set_clock_for_test([&now] { return now; });
+    auto w = f.wedge("r1", "/a");
+    f.open_app();
+    f.ledger.add_pending("r1", w);
+    REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+
+    CHECK(f.retry() == RD::Suppress);
+    CHECK_FALSE(f.ledger.last_valve_force().has_value());
+    CHECK(f.ledger.valve_forced_totals().by_count == 0);
+    CHECK(f.ledger.valve_forced_totals().by_age == 0);
+
+    // Age: one Suppress spent, then the bound passes.
+    now += kWedgeSuppressMaxAge;
+    CHECK(f.retry() == RD::Reapply);
+    REQUIRE(f.ledger.last_valve_force().has_value());
+    CHECK(f.ledger.last_valve_force()->cause == GuardianArmAckLedger::ValveForce::Cause::Age);
+    CHECK(f.ledger.last_valve_force()->suppressed == 1);
+    CHECK(f.ledger.last_valve_force()->age == kWedgeSuppressMaxAge);
+    CHECK(f.ledger.valve_forced_totals().by_age == 1);
+    CHECK(f.ledger.valve_forced_totals().by_count == 0);
+
+    // A different-generation Reapply is not a valve force: the record clears, totals stay.
+    CHECK(f.ledger.decide_retry(999, std::string(64, 'a'), false, *f.rt) == RD::Reapply);
+    CHECK_FALSE(f.ledger.last_valve_force().has_value());
+    CHECK(f.ledger.valve_forced_totals().by_age == 1);
+
+    // Count: a young application, budget spent. Count is tested first, so it takes the credit.
+    Rig5459 g;
+    g.ledger.set_clock_for_test([&now] { return now; });
+    auto gw = g.wedge("r1", "/a");
+    g.open_app();
+    g.ledger.add_pending("r1", gw);
+    REQUIRE(g.ledger.drain_locked(*g.rt, 10) == 1);
+    for (std::size_t i = 0; i < kWedgeSuppressMaxDecisions; ++i)
+        REQUIRE(g.retry() == RD::Suppress);
+    CHECK(g.retry() == RD::Reapply);
+    REQUIRE(g.ledger.last_valve_force().has_value());
+    CHECK(g.ledger.last_valve_force()->cause == GuardianArmAckLedger::ValveForce::Cause::Count);
+    CHECK(g.ledger.last_valve_force()->suppressed == kWedgeSuppressMaxDecisions);
+    CHECK(g.ledger.valve_forced_totals().by_count == 1);
+    CHECK(g.ledger.valve_forced_totals().by_age == 0);
+
+    // Both terms true: attributed to count; one increment, not two.
+    now += kWedgeSuppressMaxAge;
+    CHECK(g.retry() == RD::Reapply);
+    CHECK(g.ledger.last_valve_force()->cause == GuardianArmAckLedger::ValveForce::Cause::Count);
+    CHECK(g.ledger.valve_forced_totals().by_count == 2);
+    CHECK(g.ledger.valve_forced_totals().by_age == 0);
+
+    // Totals survive a new application and retire().
+    g.open_app();
+    g.ledger.retire();
+    CHECK(g.ledger.valve_forced_totals().by_count == 2);
+}
+
 // The operator docs state the valve as 10 suppressions or 270 s. Pin both numbers so a change
 // to either is a decision that has to touch those docs, not an accident (the budget tests below
 // are written in terms of the constants and would follow them silently).
