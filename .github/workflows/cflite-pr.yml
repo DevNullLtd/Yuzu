@@ -111,12 +111,6 @@ jobs:
                                # via the REST artifact API; unspecified scopes
                                # in this block are none, which degrades every run
                                # to seeds + keep-all
-      actions: read            # the corpus step and the coverage lookups read
-                               # cross-workflow artifacts (cifuzz-corpus-<target>,
-                               # cifuzz-coverage-latest) by name via the REST
-                               # artifact API; unspecified scopes in this block
-                               # are none, which silently breaks both corpus
-                               # download and target pruning
       security-events: write   # SARIF upload of crash findings
     steps:
       # #3770: a non-empty-but-STALE cifuzz-coverage-latest actively prunes a
