@@ -3805,6 +3805,56 @@ TEST_CASE("a NON-arming attempt whose refund fails writes no applied row",
     CHECK(r.outcome == PasswordCheckOutcome::kVerified);
     CHECK_FALSE(h.auth_db->lockout_status("alice")->locked);
     CHECK(h.count_audits("auth.lockout.applied", "alice") == 0);
+    // Not vacuous: the trigger really refused the refund (counted once) and the attempt stayed
+    // counted (prior strike + this one). If the fault went inert these would fail.
+    CHECK(h.metrics.counter("yuzu_auth_read_degrade_total",
+                            {{"route", "login"}, {"reason", "lockout_refund_failed"}}).value() == 1.0);
+    CHECK(h.auth_db->lockout_status("alice")->failed_count == 2);
+}
+
+TEST_CASE("an ARMING attempt that hits a TRANSIENT verify failure and cannot refund still writes the "
+          "applied row (marker); a non-arming transient with a failed refund writes none",
+          "[pg][mfa][routes][auth_routes][lockout]") {
+    AuthRoutesHarness h;
+    h.cfg.auth_lockout_window_secs = 900;
+    auto failed_refunds = [&] {
+        return h.metrics.counter("yuzu_auth_read_degrade_total",
+                                 {{"route", "login"}, {"reason", "lockout_refund_failed"}}).value();
+    };
+    // The credential read fails AFTER the reservation (a store fault: kStoreUnavailable), and the
+    // refund of that one reservation fails too.
+    h.auth_routes->set_after_reserve_hook_for_test([&] {
+        exec_sql(h.auth_db.dsn(), "ALTER TABLE auth.users DROP COLUMN identity_source");
+    });
+    h.auth_routes->set_refund_hook_for_test(
+        [](int) -> std::optional<AuthDBError> { return AuthDBError::WriteFailed; });
+    SECTION("arming") {
+        h.cfg.auth_lockout_threshold = 2;
+        REQUIRE(h.auth_db->reserve_password_attempt("alice", 2, 900).has_value()); // strike 1 of 2
+        auto r = check_password(h, "alice", "alicepassword1"); // reserve arms (count 2)
+        CHECK(r.outcome == PasswordCheckOutcome::kTransient);
+        CHECK(h.auth_db->lockout_status("alice")->locked);
+        CHECK(h.count_audits("auth.lockout.applied", "alice") == 1);
+        AuditQuery q;
+        q.action = "auth.lockout.applied";
+        auto rows = h.audit_store->query(q);
+        REQUIRE(rows.has_value());
+        REQUIRE(rows->size() == 1);
+        CHECK((*rows)[0].detail.find("refund failed, lock stands") != std::string::npos);
+        CHECK(failed_refunds() == 1.0);
+    }
+    SECTION("non-arming") {
+        h.cfg.auth_lockout_threshold = 5;
+        REQUIRE(h.auth_db->reserve_password_attempt("alice", 5, 900).has_value());
+        auto r = check_password(h, "alice", "alicepassword1"); // reserve count 2 of 5
+        CHECK(r.outcome == PasswordCheckOutcome::kTransient);
+        CHECK_FALSE(h.auth_db->lockout_status("alice")->locked);
+        CHECK(h.count_audits("auth.lockout.applied", "alice") == 0);
+        CHECK(failed_refunds() == 1.0);
+        CHECK(h.auth_db->lockout_status("alice")->failed_count == 2);
+    }
+    h.auth_routes->set_after_reserve_hook_for_test(nullptr);
+    h.auth_routes->set_refund_hook_for_test(nullptr);
 }
 
 TEST_CASE("refund ordering and the one bounded retry: the guard is resolved before the refund; "

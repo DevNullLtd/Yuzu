@@ -330,7 +330,8 @@ scope here.
   attempt (restarting at 1 when a lock that was set has expired) and arms
   `locked_until` at the threshold, every time from the database `now()`
   (#3715). Correct across replicas: at most `threshold` attempts per account
-  reach the hash before the lock arms (covered by a concurrent route test over
+  reach the hash before the lock arms (for an account with no owner successes in
+  between; see below) (covered by a concurrent route test over
   two connection pools). `verify_password_with_lockout` order is: sso-only gate,
   PBKDF2 lane slot, reserve, verify, refund. A locked account answers the
   uniform `401` with no hash and no strike; an unknown or inactive name returns
@@ -357,8 +358,12 @@ scope here.
   scope guard (`ReservationGuard`); a verified wrong password keeps its strike.
   **Residuals:** a failed refund (reason `lockout_refund_failed`), or a crash
   between reserve and refund, leaves a correct-password attempt counted (and an
-  arming attempt that crashes before writing its `applied` row leaves a lock
-  with no row), so a database brownout can lock an account
+  arming attempt whose refund fails on the success or the transient exit does
+  write its `applied` row with the marker `refund failed, lock stands`; a lock
+  with no `applied` row remains on three exits: (a) a crash or kill between the
+  arming reserve and the write, (b) an exception unwind through the guard
+  destructor whose refund fails (a noexcept destructor cannot emit), (c) a failed
+  audit write, logged at error), so a database brownout can lock an account
   with no wrong password sent; a success racing the arming failure lifts the lock
   its failure armed. Per-source lane budgets (`Pbkdf2Budget`) stay per process.
   The "at most threshold attempts reach the hash" bound holds for an account with

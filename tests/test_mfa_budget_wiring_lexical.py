@@ -177,7 +177,7 @@ def check_gate_order(t, hpp="", server=""):
                    "count the reserve returned, with the one bounded retry (refund(reserved_count, true))")
     if "reserved_count > 1" not in fn:
         bad.append("auth.lockout.cleared must need a returned count above 1")
-    if not re.search(r"reservation_guard\.resolve\(\);\s*\(void\)refund\(1, false\);", fn):
+    if not re.search(r"reservation_guard\.resolve\(\);\s*const bool transient_refunded = refund\(1, false\);\s*(?://[^\n]*\s*)*if \(armed_the_lock && !transient_refunded\)\s*emit_lock_applied\(\" refund failed, lock stands\"\);", fn):
         bad.append("a transient verify failure must resolve the guard BEFORE refunding exactly 1, "
                    "without a retry")
     if "release(1, false)" not in fn:
@@ -592,9 +592,9 @@ def selftest(files):
     mut("applied not gated on the arming reservation", sub_cpp('if (armed_the_lock)\n            emit_lock_applied("");', 'if (true)\n            emit_lock_applied("");'))
     mut("refund resets instead of subtracting", sub_cpp("const bool refunded = refund(reserved_count, true);", "const bool refunded = refund(1, true);"))
     mut("success refund not retried", sub_cpp("const bool refunded = refund(reserved_count, true);", "const bool refunded = refund(reserved_count, false);"))
-    mut("transient refund retried", sub_cpp("(void)refund(1, false);", "(void)refund(1, true);"))
+    mut("transient refund retried", sub_cpp("const bool transient_refunded = refund(1, false);", "const bool transient_refunded = refund(1, true);"))
     mut("guard resolved AFTER the success refund", sub_cpp("reservation_guard.resolve();\n        const bool refunded = refund(reserved_count, true);", "const bool refunded = refund(reserved_count, true);\n        reservation_guard.resolve();"))
-    mut("guard resolved AFTER the transient refund", sub_cpp("reservation_guard.resolve();\n        (void)refund(1, false);", "(void)refund(1, false);\n        reservation_guard.resolve();"))
+    mut("guard resolved AFTER the transient refund", sub_cpp("reservation_guard.resolve();\n        const bool transient_refunded = refund(1, false);", "const bool transient_refunded = refund(1, false);\n        reservation_guard.resolve();"))
     mut("no applied evidence for an arming attempt whose refund failed", sub_cpp("if (armed_the_lock && !refunded)", "if (false && armed_the_lock && !refunded)"))
     mut("the guard's refund retried", sub_cpp("(void)release(1, false);", "(void)release(1, true);"))
     mut("the reservation guard removed", sub_cpp("} reservation_guard{refund, reserved_count > 0};", "} reservation_guard{refund, false};"))
@@ -602,7 +602,8 @@ def selftest(files):
     mut("guard destructor may throw", sub_cpp("            } catch (...) {\n            }", "            } catch (int) {\n            }"))
     mut("record_failed_login comes back", sub_cpp("    int reserved_count = 0;", "    (void)auth_mgr_.auth_db_ptr()->record_failed_login(username, 1, 1);\n    int reserved_count = 0;"))
     mut("cleared written for every success", sub_cpp("reserved_count > 1", "reserved_count > 0"))
-    mut("transient not refunded", sub_cpp("(void)refund(1, false);", "(void)0;"))
+    mut("transient not refunded", sub_cpp("const bool transient_refunded = refund(1, false);", "const bool transient_refunded = true;"))
+    mut("no evidence for an arming transient whose refund failed", sub_cpp("if (armed_the_lock && !transient_refunded)", "if (false && armed_the_lock && !transient_refunded)"))
     mut("a stripe lock comes back", sub_cpp("    int reserved_count = 0;", "    std::timed_mutex login_lk; login_lk.try_lock_for(std::chrono::milliseconds(150));\n    int reserved_count = 0;"))
     mut("the old pre-check comes back", sub_cpp("    int reserved_count = 0;", "    (void)auth_mgr_.auth_db_ptr()->lockout_status(username);\n    int reserved_count = 0;"))
     mut("stripe waiter state back in the header", sub_cpp("    void count_budget_refusal(", "    std::atomic<int> stripe_waiters_{0};\n    void count_budget_refusal(", key="auth_routes.hpp"))

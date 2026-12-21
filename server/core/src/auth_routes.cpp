@@ -2612,6 +2612,31 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
         std::unexpected(auth::VerifyFailure::kBadCredential);
     if (!auth::password_exceeds_max(password))
         verified = auth_mgr_.verify_password(username, password);
+    // The lock evidence (audit row, event, metric). Only ever called AFTER verify_password: by the
+    // attempt that armed the lock when its password failed, or when it succeeded but its refund
+    // failed, on the success AND the transient exits (the lock then really is in force, so the row
+    // is truthful; `note` says so). NOT callable from the guard's noexcept destructor: an
+    // exception unwind whose refund fails leaves a lock with no row (a disclosed residual).
+    const auto emit_lock_applied = [&](const char* note) {
+        // result uses the canonical ok|denied|error envelope vocabulary (the lock was applied
+        // successfully); the warning *severity* is carried by the emit_event + metric, not the
+        // audit result token. The applied row is the primary CC6.3 lock evidence, so a lost
+        // write is surfaced (governance UP-14 / compliance SHOULD-1).
+        if (!audit_log_for_principal(
+                req, "auth.lockout.applied", "ok", username, "", "User", username,
+                "threshold=" + std::to_string(cfg_.auth_lockout_threshold) +
+                    " window_secs=" + std::to_string(cfg_.auth_lockout_window_secs) + note)) {
+            spdlog::error("audit emission FAILED for auth.lockout.applied user='{}' "
+                          "- CC6.3 lock-event evidence lost",
+                          ::yuzu::log_key_token(username));
+        }
+        emit_event("auth.lockout.applied", req,
+                   {{"source_ip", req.remote_addr}, {"username", username}}, {}, Severity::kWarn);
+        if (auto* m = auth_mgr_.metrics_registry())
+            m->counter("yuzu_auth_lockout_applied_total").increment();
+        spdlog::warn("Account '{}' locked after {} failed login attempts",
+                     ::yuzu::log_key_token(username), cfg_.auth_lockout_threshold);
+    };
     if (!verified && auth::is_transient(verified.error())) {
         // #5342 Gate 7 (sec-3): the password was never VERIFIED against the CURRENT credential
         // - an AuthDB read failed (before the compare, `find_user_or_hydrate`, or after a match,
@@ -2632,7 +2657,11 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
         // Resolve BEFORE the refund: a refund that throws after its SQL committed must not be
         // refunded a second time by the guard (it simply loses the refund: the fail-safe way).
         reservation_guard.resolve();
-        (void)refund(1, false);
+        const bool transient_refunded = refund(1, false);
+        // An ARMING attempt that hit a transient fault and could not give its reservation back
+        // leaves the lock in force: write the evidence here too (marker), as the success exit does.
+        if (armed_the_lock && !transient_refunded)
+            emit_lock_applied(" refund failed, lock stands");
         if (verified.error() == auth::VerifyFailure::kStoreUnavailable) {
             if (auto* m = auth_mgr_.metrics_registry()) {
                 m->counter("yuzu_auth_secret_unavailable_total", {{"route", opts.metric_route}})
@@ -2654,29 +2683,6 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
                      req.remote_addr);
         return {PasswordCheckOutcome::kTransient, std::nullopt, {}};
     }
-    // The lock evidence (audit row, event, metric). Only ever called AFTER verify_password: by the
-    // attempt that armed the lock when its password failed, or when it succeeded but its refund
-    // failed (the lock then really is in force, so the row is truthful; `note` says so).
-    const auto emit_lock_applied = [&](const char* note) {
-        // result uses the canonical ok|denied|error envelope vocabulary (the lock was applied
-        // successfully); the warning *severity* is carried by the emit_event + metric, not the
-        // audit result token. The applied row is the primary CC6.3 lock evidence, so a lost
-        // write is surfaced (governance UP-14 / compliance SHOULD-1).
-        if (!audit_log_for_principal(
-                req, "auth.lockout.applied", "ok", username, "", "User", username,
-                "threshold=" + std::to_string(cfg_.auth_lockout_threshold) +
-                    " window_secs=" + std::to_string(cfg_.auth_lockout_window_secs) + note)) {
-            spdlog::error("audit emission FAILED for auth.lockout.applied user='{}' "
-                          "- CC6.3 lock-event evidence lost",
-                          ::yuzu::log_key_token(username));
-        }
-        emit_event("auth.lockout.applied", req,
-                   {{"source_ip", req.remote_addr}, {"username", username}}, {}, Severity::kWarn);
-        if (auto* m = auth_mgr_.metrics_registry())
-            m->counter("yuzu_auth_lockout_applied_total").increment();
-        spdlog::warn("Account '{}' locked after {} failed login attempts",
-                     ::yuzu::log_key_token(username), cfg_.auth_lockout_threshold);
-    };
     if (!verified) {
         // A verdict was reached: the strike stands whatever happens to the evidence below.
         reservation_guard.resolve();
