@@ -12,8 +12,9 @@
  *  - coverage: the reservation of a coverage row per source, and a coverage row per source touched, fail the
  *    500-empty-sources case; a failed source that changes another's rows or the final coverage fails the
  *    failure case.
- *  - cursor: a token with a bad mac, another query, another plan or another key must answer bad_cursor with no
- *    source read; a replay must repeat its slice exactly.
+ *  - cursor: a token with a bad mac, another query or another key must answer bad_cursor with no source read; a
+ *    plan that differs from the one the token was issued over is reported as plan_changed, never refused; a replay
+ *    must repeat its slice exactly.
  *  - keyed adapter: `changed` read once more and then reported, a resume inside a run of identical
  *    certificates that re-reads a delivered copy, and a run longer than the page that loops fail the adapter
  *    cases.
@@ -2425,7 +2426,7 @@ TEST_CASE("discover slices: a file cut after a file that delivered in the same s
     CHECK(one.count("cert") == 1); // a.pem was delivered, b.pem was cut after it
     CHECK(cursor_tries(one) == 0); // fails without the fix: b.pem's cut is charged
     const Answer two = slice(one.cursor());
-    CHECK(cursor_tries(two) == 1); // b.pem is now the slice's first read
+    CHECK(cursor_tries(two) == 1); // b.pem is the slice's first read
     const Answer three = slice(two.cursor());
     CHECK(cursor_tries(three) == 2);
     const Answer four = slice(three.cursor());
@@ -2899,7 +2900,7 @@ TEST_CASE("discover slices: a restart of both twins reads each from its start, w
     auto issued = cd::decode_cursor(first.cursor(), test_key());
     REQUIRE(issued);
     REQUIRE(issued->key == "win:C");
-    issued->stalls = cd::kMaxSliceStalls; // the stalls were counted in the source that is now one of two
+    issued->stalls = cd::kMaxSliceStalls; // the stalls were counted in a source id the plan holds twice
     issued->missed = true;
 
     const auto rest = finish_over(twice, cd::encode_cursor(*issued, test_key()));

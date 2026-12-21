@@ -2509,7 +2509,7 @@ TEST_CASE("walk cursor: a cursor of another action or another source_kinds is ba
     };
     const auto is_bad_cursor = [](const Answer& a) { return a.trailer().starts_with("discover|invalid|bad_cursor|"); };
 
-    // Each pair is issued for the SAME request (one query hash) over the same one-source plan (one plan hash, one stage):
+    // Each pair is issued for the SAME request (one query hash) over the same one-source plan (one plan, one stage):
     // the seal label is the only thing that tells a walk cursor from a discover or a scan cursor, so a refusal here is the
     // label's and nothing else's. Each pair names the plain action's own label and vocabulary.
     struct Pair {
@@ -3048,7 +3048,7 @@ TEST_CASE("walk acceptance: a cursor sealed under another key is bad_cursor befo
     cd::CursorState state;
     state.query = request_of().query_hash;
     state.stage = 3;
-    state.plan_set = false; // a cursor at the start of the units stage: no plan hash to compare
+    state.plan_set = false; // a cursor at the start of the units stage: no plan digest to compare
     st::Key other = test_key();
     other[0] ^= 0xFF;
     const std::string foreign = cd::encode_cursor(state, other, cw::kWalkCursor);
