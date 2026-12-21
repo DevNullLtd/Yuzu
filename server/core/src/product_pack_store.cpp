@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <format>
 #include <random>
+#include <optional>
 #include <unordered_set>
 
 // Ed25519 signature verification — OpenSSL EVP on every platform.
@@ -663,6 +664,8 @@ ProductPackStore::install(const std::string& yaml_bundle, ItemInstallFn install_
     bool authz_misconfigured = false; // no authorizer, or no pair: 503 a retry cannot clear
     std::vector<std::string> errors;
     std::vector<ProductPackItem> items_to_store;
+    // An origin-store database error: ends the loop; set, it carries kProductPackDbErrorPrefix.
+    std::optional<std::string> db_failure;
 
     // The kind of a document: its `kind:`, or InstructionDefinition when it has none but looks
     // like one; "" when it has no kind and none can be inferred.
@@ -750,8 +753,11 @@ ProductPackStore::install(const std::string& yaml_bundle, ItemInstallFn install_
             // in a multi-document bundle where an earlier item already installed, continuing the
             // loop would let the pack persist with this item silently missing. Mirrors
             // uninstall()'s identical origin-store-DB-error-aborts-immediately shape below.
-            return std::unexpected(std::string(kProductPackDbErrorPrefix) + "failed to install " +
-                                   kind + " item: " + result.error());
+            // The items this call already stored are removed below (compensate_and_fail), so a
+            // retry once the database answers starts clean rather than meeting them.
+            db_failure = std::string(kProductPackDbErrorPrefix) + "failed to install " + kind +
+                         " item: " + result.error();
+            break;
         } else {
             // An authorization refusal keeps its HTTP class through the aggregation below (the
             // prefix must sit at byte 0 of the final error): strip it here, remember the class.
@@ -798,6 +804,9 @@ ProductPackStore::install(const std::string& yaml_bundle, ItemInstallFn install_
             partial_result->installed_count = installed_count;
         }
     };
+
+    if (db_failure && installed_count == 0)
+        return std::unexpected(std::move(*db_failure)); // nothing stored, nothing to undo
 
     if (installed_count == 0 && !errors.empty()) {
         // Nothing was ever written to Postgres — no rollback needed.
@@ -905,6 +914,12 @@ ProductPackStore::install(const std::string& yaml_bundle, ItemInstallFn install_
             error_message += std::format(" (compensated {}/{} item(s))", compensated, attempted);
         return std::unexpected(std::move(error_message));
     };
+
+    // A database error after something was stored: remove what this call stored (best effort), and
+    // keep kProductPackDbErrorPrefix at byte 0 so the route still answers a retryable 503.
+    if (db_failure)
+        return compensate_and_fail("origin-store database error after items were stored",
+                                   std::move(*db_failure));
 
     // #10614: an authorization answer after something was stored (it changed after the pre-check,
     // or there was no pre-check) refuses the whole pack: what this call stored is removed, and the

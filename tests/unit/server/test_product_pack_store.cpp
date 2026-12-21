@@ -1814,6 +1814,56 @@ name: frag-b
     CHECK(asked == std::vector<std::string>{"frag-a"});
 }
 
+TEST_CASE(
+    "ProductPackStore::install: a database error after an item was stored removes it and stays "
+    "a database error",
+    "[product_pack_store][pg]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, product_pack_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ProductPackStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_require_signed_packs(false);
+    const std::string db_error{yuzu::server::kProductPackDbErrorPrefix};
+
+    std::vector<std::string> installed;
+    std::vector<std::string> removed;
+    auto install_fn = [&](const std::string&,
+                          const std::string& yaml) -> std::expected<std::string, std::string> {
+        const auto name = ProductPackStore::extract_yaml_value(yaml, "name");
+        installed.push_back(name);
+        if (name == "item-bad-a")
+            return std::unexpected(db_error + "connection lost");
+        return name;
+    };
+    auto compensate = [&removed](const std::string&,
+                                 const std::string& id) -> std::expected<void, std::string> {
+        removed.push_back(id);
+        return {};
+    };
+    auto r = store.install(kThreeItemPartialFailureYaml, install_fn, compensate);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().starts_with(db_error)); // still a retryable 503 at the route
+    CHECK(r.error().find("compensated 1/1") != std::string::npos);
+    CHECK(installed == std::vector<std::string>{"item-ok", "item-bad-a"}); // item-bad-b never tried
+    CHECK(removed == std::vector<std::string>{"item-ok"});
+    auto packs = store.list();
+    REQUIRE(packs.has_value());
+    CHECK(packs->empty());
+
+    // A database error on the first document: nothing stored, nothing to undo, no suffix.
+    installed.clear();
+    removed.clear();
+    auto first_fails = [&](const std::string&,
+                           const std::string&) -> std::expected<std::string, std::string> {
+        return std::unexpected(db_error + "down");
+    };
+    auto r2 = store.install(kThreeItemPartialFailureYaml, first_fails, compensate);
+    REQUIRE_FALSE(r2.has_value());
+    CHECK(r2.error().starts_with(db_error));
+    CHECK(r2.error().find("compensated") == std::string::npos);
+    CHECK(removed.empty());
+}
+
 TEST_CASE("ProductPackStore::install (#10614): a pre-check refusal stores nothing and never calls "
           "install_fn",
           "[product_pack_store][pg][four_eyes]") {
