@@ -538,6 +538,34 @@ struct PosixPassState {
     StopPoll poll;
 };
 
+namespace posix_detail {
+
+// The leaf opened for its existence and size only: no link followed, never waited on, no read right needed
+// where the OS has O_PATH (macOS opens it for reading, as it opens a hop). Size and modification time come from
+// the opened descriptor.
+[[nodiscard]] inline shared::FileOpen open_leaf_path_only(int parent_fd, const std::string& leaf) {
+    shared::FileOpen out;
+    shared::ScopedFile file{::openat(parent_fd, leaf.c_str(),
+                                     local_path::kPathFlag | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY | O_NONBLOCK)};
+    if (!file.valid()) {
+        out.err = errno;
+        out.error = out.err == ELOOP ? shared::ReadError::symlink_refused : shared::ReadError::io;
+        return out;
+    }
+    struct stat st {};
+    if (::fstat(file.fd(), &st) != 0) {
+        out.err = errno;
+        out.error = shared::ReadError::io;
+        return out;
+    }
+    out.size = static_cast<std::uint64_t>(st.st_size);
+    out.mtime = shared::mtime_of(st);
+    out.file = std::move(file);
+    return out;
+}
+
+} // namespace posix_detail
+
 class PosixFs {
 public:
     explicit PosixFs(const std::vector<std::string>& network_mounts = {}, AccessLog log = {},
@@ -687,7 +715,7 @@ public:
             return fail(ReadStatus::link);
         if (!mode.path_only && !S_ISREG(typed.st_mode))
             return fail(ReadStatus::not_regular);
-        shared::FileOpen f = mode.path_only ? open_leaf_path_only(parent.dir.fd(), leaf)
+        shared::FileOpen f = mode.path_only ? posix_detail::open_leaf_path_only(parent.dir.fd(), leaf)
                                             : shared::open_file_no_follow_at(parent.dir.fd(), leaf.c_str());
         if (!f.opened()) {
             if (f.error == shared::ReadError::symlink_refused)
@@ -969,30 +997,6 @@ private:
             }
             out.dir = std::move(cur);
         });
-        return out;
-    }
-
-    // The leaf opened for its existence and size only: no link followed, never waited on, no read right needed
-    // where the OS has O_PATH (macOS opens it for reading, as it opens a hop). Size and modification time come from
-    // the opened descriptor.
-    [[nodiscard]] static shared::FileOpen open_leaf_path_only(int parent_fd, const std::string& leaf) {
-        shared::FileOpen out;
-        shared::ScopedFile file{::openat(parent_fd, leaf.c_str(),
-                                         local_path::kPathFlag | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY | O_NONBLOCK)};
-        if (!file.valid()) {
-            out.err = errno;
-            out.error = out.err == ELOOP ? shared::ReadError::symlink_refused : shared::ReadError::io;
-            return out;
-        }
-        struct stat st {};
-        if (::fstat(file.fd(), &st) != 0) {
-            out.err = errno;
-            out.error = shared::ReadError::io;
-            return out;
-        }
-        out.size = static_cast<std::uint64_t>(st.st_size);
-        out.mtime = shared::mtime_of(st);
-        out.file = std::move(file);
         return out;
     }
 
