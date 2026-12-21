@@ -7221,7 +7221,7 @@ duplicate-handle records (4690), and no 4663; 8.6 before #9604 for a healthy wat
 with Handle Manipulation), and an event verification of the chain 7 (41.3), because both reinstall the chain (a periodic check
 repairs a partial chain at every check for a transient, stale or install-failed chain, and for a permanent cause (an ancestor refused,
 absent or unreadable, a registration error that is not a resource error, a path too deep) only while the
-watch's warning is unclaimed, so once, usually at the first check, and a chain whose armed nodes have no wait at every check whatever its cause: one run of 46 s on the same box measured 6 records at that
+watch's warning is unclaimed, so once, usually at the first check, and a chain whose armed nodes have no wait is repaired at every check whatever its cause: one run of 46 s on the same box measured 6 records at that
 check (repair count inferred) and 0 at every later one with Registry auditing alone, and 38.6 then 7.6 with Handle Manipulation also on, the later figures
 equal to a healthy watch's; the every-check cases are by construction from the code, not measured). After that one repair a
 periodic check does not retry a permanent partial chain: if the cause clears, only an event verification, a fire of the watched key, the retry after a fault, a

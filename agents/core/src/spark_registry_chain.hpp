@@ -366,19 +366,19 @@ static_assert(kChainCauseCount == 14);
 /// an ordinary re-arm, which builds the chain for the new shelter (#9604), so no chain is kept
 /// across a move.
 ///
-/// `wait_missing` (the watch holds armed nodes and no wait: `wait_missing(nodes, has_wait)`) makes
-/// any PARTIAL chain repair at every check, whatever its recorded cause. The recorded cause is one
-/// value, by precedence (`install_cause`), so a permanent cause that arm_chain's observability
-/// refinement recorded over a failed wait creation hides the transient failure: without this term a
-/// warned `top_unreadable` chain whose wait could not be created would keep its registered nodes
-/// deaf until another route re-armed it, which is more than the permanent gap itself costs. The
-/// repair creates the wait (`create_chain_wait` is asked for whenever the watch has none), so the
-/// term goes false after one successful repair and the permanent cause is then treated as above.
-/// It never makes a chain that is not partial repair. The one cutoff case it does not reach is a
-/// transient cutoff (the time budget, a resource error) that arm_chain met AFTER a permanent cause
-/// was already recorded: the first cause is kept, the later one is not recorded, and a chain left
-/// shorter than the permanent cause alone would leave it is repaired only as the paragraph above
-/// says (deferred with the permanent-cause retry).
+/// `wait_is_missing` (the watch holds armed nodes and no wait: `wait_missing(nodes, has_wait)`)
+/// makes any PARTIAL chain repair at every check, whatever its recorded cause. The recorded cause
+/// is one value, by precedence (`install_cause`), so a permanent cause that arm_chain's
+/// observability refinement recorded over a failed wait creation hides the transient failure:
+/// without this term a warned `top_unreadable` chain whose wait could not be created would keep its
+/// registered nodes deaf until another route re-armed it, which is more than the permanent gap
+/// itself costs. The repair creates the wait (`create_chain_wait` is asked for whenever the watch
+/// has none), so the term goes false after one successful repair and the permanent cause is then
+/// treated as above. It never makes a chain that is not partial repair. The one cutoff case it does
+/// not reach is a transient cutoff (the time budget, a resource error) that arm_chain met AFTER a
+/// permanent cause was already recorded: the first cause is kept, the later one is not recorded,
+/// and a chain left shorter than the permanent cause alone would leave it is repaired only as the
+/// paragraph above says (deferred with the permanent-cause retry).
 [[nodiscard]] constexpr bool periodic_wants_chain(ChainCause installed, bool warned,
                                                   bool wait_is_missing) noexcept {
     // `stale` (a kept chain that no longer fits the held depth) and `install_failed` (an install
