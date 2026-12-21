@@ -50,7 +50,11 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       spdlog (a failure is a typed outcome, never a log line per file), and the production signatures
       of hash_file_handle_bounded and hash_held_file_on_worker (the body the descriptor hash shares, declared in
       win_held_file.hpp and defined in win_file_hash.cpp) take no std::function and no default argument
-      (ADR-3008 D5);
+      (ADR-3008 D5); win_file_hash.hpp and win_file_hash.cpp spell no open and no right the gate can name but
+      the FILE_READ_DATA of their one ReOpenFile, and the cpp makes no second owner of a handle from the held
+      handle's get() or the caller's raw handle; the agent-core units are read after the compiler's line splice
+      (a name split by backslash-newline is one token), a list of spellings that does not see a numeric mask
+      or a right reached through a macro or a variable;
   (k) no spelling of `read_tag_ea_bounded` or `write_tag_ea_bounded` (agents/core/include/yuzu/agent/win_file_ea.hpp)
       in a plugin: they read and write one extended attribute of a handle the caller already holds, and no plugin
       consumes them yet, so ALLOWED holds no entry for either; the file that first does adds one here, on purpose,
@@ -346,11 +350,15 @@ FILE_EA_OPEN_AND_RIGHTS = (
     r"SeRestorePrivilege|SE_RESTORE_NAME|CreateFile\w*|GENERIC_\w+|FILE_GENERIC_\w+|STANDARD_RIGHTS_\w+|"
     r"SPECIFIC_RIGHTS_ALL|FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_READ_DATA|FILE_WRITE_ATTRIBUTES|FILE_LIST_DIRECTORY|"
     r"FILE_ADD_FILE|FILE_ADD_SUBDIRECTORY|FILE_EXECUTE|FILE_TRAVERSE|FILE_DELETE_CHILD|FILE_CREATE_PIPE_INSTANCE|"
-    r"WRITE_DAC|WRITE_OWNER|READ_CONTROL|ACCESS_SYSTEM_SECURITY|DELETE|MAXIMUM_ALLOWED|FILE_ALL_ACCESS")
+    r"WRITE_DAC|WRITE_OWNER|READ_CONTROL|ACCESS_SYSTEM_SECURITY|DELETE|MAXIMUM_ALLOWED|FILE_ALL_ACCESS|"
+    r"(?:Nt|Zw)(?:CreateFile|OpenFile|WriteFile|SetInformationFile)|SetFileSecurity\w*|SetSecurityInfo")
 FILE_EA_FORBIDDEN = re.compile(
     r"\b(FILE_FLAG_BACKUP_SEMANTICS|AdjustTokenPrivileges|SeBackupPrivilege|SE_BACKUP_NAME|"
     r"LookupPrivilegeValue[AW]?|RtlAdjustPrivilege|spdlog|" + FILE_EA_OPEN_AND_RIGHTS + r")\b")
 HELD_FILE_FORBIDDEN = re.compile(r"\b(" + FILE_EA_OPEN_AND_RIGHTS + r")\b")
+# The handle hash's one open is ReOpenFile with FILE_READ_DATA, FILE_READ_ATTRIBUTES and SYNCHRONIZE: it spells no
+# other open and no other right the gate can name (win_held_file.hpp is held to the whole list by HELD_FILE_FORBIDDEN).
+HANDLE_HASH_RIGHTS_FORBIDDEN = re.compile(r"\b(" + FILE_EA_OPEN_AND_RIGHTS.replace("FILE_READ_DATA|", "") + r")\b")
 HELD_FILE = "src/win_held_file.hpp"
 # What the two files together spell exactly once: the one set, the one query, the one write right.
 FILE_EA_ONCE = (("NtSetEaFile call", re.compile(r"\bNtSetEaFile\s*\(")),
@@ -385,6 +393,11 @@ TOKEN = re.compile(
 def blank(text):
     """Blank comments and literals in one left-to-right pass; offsets and newlines are kept."""
     return TOKEN.sub(lambda m: m["num"] or re.sub(r"[^\n]", " ", m[0]), text)
+
+
+def blank_core(text):
+    """`blank` after the compiler's line splice: an identifier split by backslash-newline is one token to it."""
+    return blank(re.sub(r"\\\r?\n", "", text))
 
 
 def sources():
@@ -514,7 +527,7 @@ def file_ea_problems(core_srcs):
              for rel in FILE_EA_UNIT if rel not in core_srcs]
     present = [rel for rel in FILE_EA_UNIT if rel in core_srcs]
     for rel in present:
-        code = blank(core_srcs[rel])
+        code = blank_core(core_srcs[rel])
         for m in FILE_EA_FORBIDDEN.finditer(code):
             found.append(f"{rel}: spells {m[1]}: the tag attribute calls enable no privilege, open with no backup "
                          "intent, ask for attribute rights only (the one open is ReOpenFile on the duplicate) and "
@@ -527,13 +540,13 @@ def file_ea_problems(core_srcs):
                          "each handle, on the worker (ADR-3008 D3)")
     if len(present) != len(FILE_EA_UNIT):
         return found
-    both = "\n".join(blank(core_srcs[rel]) for rel in FILE_EA_UNIT)
+    both = "\n".join(blank_core(core_srcs[rel]) for rel in FILE_EA_UNIT)
     for what, pattern in FILE_EA_ONCE:
         n = len(pattern.findall(both))
         if n != 1:
             found.append(f"win_file_ea: {n} {what}s, 1 expected: one set, one query and one write right, each "
                          "behind the one worker (ADR-3008)")
-    source = blank(core_srcs[FILE_EA_UNIT[1]])
+    source = blank_core(core_srcs[FILE_EA_UNIT[1]])
     if not FILE_EA_OPS_OWNER.search(source):
         found.append(f"{FILE_EA_UNIT[1]}: os_ops does not take a move-only handle and empty it into its one owner "
                      "before it builds the closures (ADR-3008 D3)")
@@ -557,11 +570,16 @@ def core_problems(core_srcs):
     for rel in sorted(core_srcs):
         if rel in FILE_EA_UNIT:
             continue
-        code = blank(core_srcs[rel])
+        code = blank_core(core_srcs[rel])
         if rel in HANDLE_HASH_UNIT:
             for m in HANDLE_HASH_FORBIDDEN.finditer(code):
                 found.append(f"{rel}: spells {m[1]}: the handle hash enables no privilege, moves no file pointer "
                              "and logs nothing per file (ADR-3008)")
+            if rel != HELD_FILE:
+                for m in HANDLE_HASH_RIGHTS_FORBIDDEN.finditer(code):
+                    found.append(f"{rel}: spells {m[1]}: the handle hash's one open is ReOpenFile on the duplicate "
+                                 "with FILE_READ_DATA, FILE_READ_ATTRIBUTES and SYNCHRONIZE, no other open and no "
+                                 "other right (ADR-3008)")
             if rel.endswith("win_file_hash.hpp") and not CANCEL_FLAG_FACTORY.search(code):
                 found.append(f"{rel}: does not declare make_hash_cancel_flag(), the cancel flag's one maker (ADR-3008 D3)")
             if rel.endswith("win_file_hash.cpp") and not re.search(
@@ -903,8 +921,15 @@ class BoundedOsCall(unittest.TestCase):
     def test_selftest_the_handle_hash_unit_stays_privilege_free(self):
         header, source, held = HANDLE_HASH_UNIT
         for rel, line, needle in (
-            (source, "HANDLE h = CreateFileW(p, 0, 0, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);",
-             "spells FILE_FLAG_BACKUP_SEMANTICS"),
+            (source, "auto f = FILE_FLAG_BACKUP_SEMANTICS;", "spells FILE_FLAG_BACKUP_SEMANTICS"),
+            (source, "HANDLE h = CreateFileW(p, 0, 0, 0, OPEN_EXISTING, 0, 0);", "spells CreateFileW"),
+            (source, "DWORD r = GENERIC_READ;", "spells GENERIC_READ"),
+            (source, "DWORD r = FILE_WRITE_DATA | FILE_READ_DATA;", "spells FILE_WRITE_DATA"),
+            (source, "DWORD r = FILE_WRITE_ATTRIBUTES;", "spells FILE_WRITE_ATTRIBUTES"),
+            (source, "DWORD r = DELETE;", "spells DELETE"),
+            (source, "NtCreateFile(&h, 0, &oa, &i, 0, 0, 0, 0, 0, 0, 0);", "spells NtCreateFile"),
+            (source, "NtOpenFile(&h, 0, &oa, &i, 0, 0);", "spells NtOpenFile"),
+            (source, "DWORD r = FILE_GENERIC_\\\nWRITE;", "spells FILE_GENERIC_WRITE"),
             (source, "AdjustTokenPrivileges(t, FALSE, &n, 0, 0, 0);", "spells AdjustTokenPrivileges"),
             (source, "auto n = SE_BACKUP_NAME;", "spells SE_BACKUP_NAME"),
             (source, "LookupPrivilegeValueW(0, L\"SeBackupPrivilege\", &l);", "spells LookupPrivilegeValueW"),
@@ -1108,6 +1133,15 @@ class BoundedOsCall(unittest.TestCase):
             (source, "DWORD r = FILE_CREATE_PIPE_INSTANCE;", "spells FILE_CREATE_PIPE_INSTANCE"),
             (source, "DWORD r = READ_CONTROL;", "spells READ_CONTROL"),
             (source, "DWORD r = ACCESS_SYSTEM_SECURITY;", "spells ACCESS_SYSTEM_SECURITY"),
+            (source, "NtCreateFile(&h, 0, &oa, &i, 0, 0, 0, 0, 0, 0, 0);", "spells NtCreateFile"),
+            (source, "ZwCreateFile(&h, 0, &oa, &i, 0, 0, 0, 0, 0, 0, 0);", "spells ZwCreateFile"),
+            (source, "NtOpenFile(&h, 0, &oa, &i, 0, 0);", "spells NtOpenFile"),
+            (source, "ZwOpenFile(&h, 0, &oa, &i, 0, 0);", "spells ZwOpenFile"),
+            (source, "NtWriteFile(h, 0, 0, 0, &i, b, 1, 0, 0);", "spells NtWriteFile"),
+            (source, "NtSetInformationFile(h, &i, b, 1, 4);", "spells NtSetInformationFile"),
+            (source, "SetFileSecurityW(p, 4, sd);", "spells SetFileSecurityW"),
+            (source, "SetSecurityInfo(h, SE_FILE_OBJECT, 4, 0, 0, 0, 0);", "spells SetSecurityInfo"),
+            (source, "DWORD r = FILE_GENERIC_\\\nWRITE;", "spells FILE_GENERIC_WRITE"),
             (header, "constexpr DWORD kRights = FILE_GENERIC_WRITE;", "spells FILE_GENERIC_WRITE"),
             (header, "constexpr DWORD kRights = FILE_LIST_DIRECTORY;", "spells FILE_LIST_DIRECTORY"),
             (source, "NtSetEaFile(h, &i, b, 1);", "2 NtSetEaFile calls"),
@@ -1185,6 +1219,15 @@ class BoundedOsCall(unittest.TestCase):
             ("DWORD r = DELETE | SYNCHRONIZE;", "spells DELETE"),
             ("DWORD r = MAXIMUM_ALLOWED;", "spells MAXIMUM_ALLOWED"),
             ("DWORD r = FILE_ALL_ACCESS;", "spells FILE_ALL_ACCESS"),
+            ("NtCreateFile(&h, 0, &oa, &i, 0, 0, 0, 0, 0, 0, 0);", "spells NtCreateFile"),
+            ("ZwCreateFile(&h, 0, &oa, &i, 0, 0, 0, 0, 0, 0, 0);", "spells ZwCreateFile"),
+            ("NtOpenFile(&h, 0, &oa, &i, 0, 0);", "spells NtOpenFile"),
+            ("ZwOpenFile(&h, 0, &oa, &i, 0, 0);", "spells ZwOpenFile"),
+            ("NtWriteFile(h, 0, 0, 0, &i, b, 1, 0, 0);", "spells NtWriteFile"),
+            ("NtSetInformationFile(h, &i, b, 1, 4);", "spells NtSetInformationFile"),
+            ("SetFileSecurityW(p, 4, sd);", "spells SetFileSecurityW"),
+            ("SetSecurityInfo(h, SE_FILE_OBJECT, 4, 0, 0, 0, 0);", "spells SetSecurityInfo"),
+            ("DWORD r = FILE_GENERIC_\\\nWRITE;", "spells FILE_GENERIC_WRITE"),
         ):
             with self.subTest(line=line):
                 got = core_problems({**self.core, held: self.core[held] + "\n" + line + "\n"})
