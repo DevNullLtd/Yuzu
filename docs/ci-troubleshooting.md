@@ -706,7 +706,7 @@ token's owner can replace it, so the table says who that is.
 | `RUNNER_INVENTORY_TOKEN` | Fine-grained, resource owner `DevNullLtd`, repository access `DevNullLtd/Yuzu` only, `Administration: Read-only`. Held by fjarvis (2026-12-21) | Actions secret **and** Dependabot secret (a Dependabot pull request's run reads only Dependabot secrets) | the runner query of `ci.yml`'s `preflight-gate` job, and the runner checks of `nightly.yml`, `sanitizer-tests.yml`, `trusted-fork-ci.yml` and `runner-inventory-sentinel.yml` (§1.1) | in `ci.yml`, `preflight-gate` fails and with it the required `Preflight (runner health)` check (a docs-only run skips the query); the nightly and the sentinel fail and open their issues |
 | `GHCR_PAT` | Classic, `write:packages` only (GitHub Packages accepts only classic tokens), owned by the account in the variable `GHCR_USERNAME` | Actions secret | image logins in `release.yml`, `pre-release.yml` and `ci-runner-image.yml` | `docker login ghcr.io` fails, so a release or runner-image run publishes nothing and a pre-release check cannot pull. The `\|\| secrets.GITHUB_TOKEN` fallback applies only when the secret is empty |
 | `SCORECARD_READ_TOKEN` | Fine-grained, see `docs/security/scorecard-token.md` | Actions secret | `scorecard.yml` | the Scorecard `analysis` job fails; the `\|\| github.token` fallback applies only when the secret is empty |
-| `CLA_REPO_ACCESS_TOKEN` | Writes the signatures store `Tr3kkR/Yuzu-cla-signatures`, a private repository on that personal account. A fine-grained token can reach it only when created by that account, with resource owner `Tr3kkR`, repository access `Yuzu-cla-signatures` only and `Contents: Read and write`; replace the classic `repo`-scoped token `cla.yml`'s comment describes with one of these | the `cla` environment once it holds it, else an Actions secret (`docs/dependency-updates.md`, "The cla environment") | `cla.yml` | the CLA check fails inside its job on every pull request |
+| `CLA_REPO_ACCESS_TOKEN` | Writes the signatures store `Tr3kkR/Yuzu-cla-signatures`, a private repository on that personal account. A fine-grained token can reach it only when created by that account, with resource owner `Tr3kkR`, repository access `Yuzu-cla-signatures` only and `Contents: Read and write`. On 2026-12-21 the secret still held the token set on 2026-09-18, which `cla.yml`'s comment calls a classic `repo`-scoped token; replace it with a fine-grained one at its next rotation | on 2026-12-21 an Actions secret; the `cla` environment once it holds it (`docs/dependency-updates.md`, "The cla environment") | `cla.yml` | the CLA check fails inside its job on every pull request |
 
 `TRUSTED_FORK_CI_GATE` is a shared guard value, not a token, and does not
 expire (§1.2). The bump App's private key, `VCPKG_BASELINE_APP_PRIVATE_KEY`,
@@ -722,13 +722,13 @@ attestations use no stored secret.
 that reads it has a working value throughout.
 
 1. The owner creates a new token with the permissions in the table and an
-   expiry, and puts the date in its name (for example `Yuzu runner
-   inventory 2026-12`), so the old and new tokens can be told apart.
+   expiry, and puts the full date in its name (for example `Yuzu runner
+   inventory 2026-12-21`), so the old and new tokens can be told apart.
 2. Test it before storing it. Each command prompts for the token, so it stays
    out of the shell history:
 
    ```bash
-   read -rs T
+   read -rs T; [ -n "$T" ] || echo "empty: gh would use your own login, not the token"
    # RUNNER_INVENTORY_TOKEN and SCORECARD_READ_TOKEN (both need Administration: read):
    GH_TOKEN="$T" gh api repos/DevNullLtd/Yuzu/actions/runners --jq .total_count
    # CLA_REPO_ACCESS_TOKEN (proves it can read the store; writing is proven
@@ -751,36 +751,48 @@ that reads it has a working value throughout.
    # If the environment lists it, store it there and never re-create the
    # repository copy (an environment secret wins over a repository secret of
    # the same name, so that copy would not be read, and it would be a second
-   # route to the token). If it does not, store it as a repository secret.
+   # route to the token):
    gh secret set CLA_REPO_ACCESS_TOKEN --env cla --repo DevNullLtd/Yuzu
+   # If the environment does not list it (the case on 2026-12-21), the
+   # repository secret is the one read:
+   gh secret set CLA_REPO_ACCESS_TOKEN --repo DevNullLtd/Yuzu
    ```
 
    Check with `gh secret list` (with `--app dependabot` or `--env cla`) that
    every place shows today's date.
 4. Watch it work: `gh workflow run runner-inventory-sentinel.yml --ref main`
    for `RUNNER_INVENTORY_TOKEN` (the Dependabot copy is used only by the next
-   Dependabot pull request, so step 3's date check is the proof until then);
+   Dependabot pull request; until then step 2 proves the value and step 3's
+   date shows it was stored, nothing more);
    `gh workflow run scorecard.yml --ref main`; the next pull request's CLA run.
    `GHCR_PAT` is next used at a release or runner-image push; step 2 is its
    proof until then. On the owner's token list the new token's "Last used"
    should start moving.
-5. The same day, delete the old token (the one with the old date). If a
-   reader then fails, step 3 missed a place: store the new token there.
+5. Delete the old token (the one with the old date) once every reader has
+   run with the new one, or at the old token's expiry, whichever comes first.
+   Before deleting, check that its "Last used" has stopped moving: if it
+   still moves after every place in step 3 holds the new token, something
+   outside this repository reads it, so find that first. If a reader fails
+   after the delete, step 3 missed a place: store the new token there.
+6. Record it in the CI token expiry tracker, #10769: update the token's row
+   (name, expiry, date rotated) and comment when the old token was deleted.
+   Keep a reminder for a week before the earliest expiry in that table.
 
-If the owner changes, the new owner creates the token on their account. For
-`GHCR_PAT` also set the variable to the new account: `gh variable set
-GHCR_USERNAME --repo DevNullLtd/Yuzu`.
+If a token's owner changes, the new owner creates the token on their own
+account. That does not apply to `CLA_REPO_ACCESS_TOKEN`, which only the
+signatures store's owner can create. For `GHCR_PAT`, the new account also
+needs write access to each `ghcr.io/devnullltd` package the workflows push,
+and the variable must name it: `gh variable set GHCR_USERNAME --repo
+DevNullLtd/Yuzu`.
 
 **Regenerate token** on a token's page keeps its permissions, but the old
 value stops working at once, so everything that reads it fails until every
 place in step 3 holds the new one. Use it only if you can do step 3 straight
 away.
 
-Track each token's expiry where the other maintainers can see it, a week
-ahead: a dated tracking issue, as for the bump App's key. On the token list,
-"Last used" shows only that something used a token: a token read only at
-release time can go weeks unused and still be needed, so match a token to a
-row of the table before deleting it.
+On the token list, "Last used" shows only that something used a token: a
+token read only at release time can go weeks unused and still be needed, so
+match a token to a row of the table before deleting it.
 
 ---
 
