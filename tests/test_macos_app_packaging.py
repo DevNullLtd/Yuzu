@@ -1611,7 +1611,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
     def test_loose_promotion_is_refused_before_the_active_service_is_touched(self) -> None:
         post = (BUILD_PKG.parent / "postinstall").read_text()
         pre = (BUILD_PKG.parent / "preinstall").read_text()
-        stop = post.index("require_stopped\nboot_out_session_helpers\nremove_managed_plugins")
+        stop = post.index("require_stopped\nremove_managed_plugins")
         promoting = post.index("printf 'promoting\\n'")
         for check in ('require_trusted_log_directory || exit 1', 'require_trusted_code_tree "$MODE" || exit 1',
                       "reject_unmanaged_plugin_collisions || exit 1",
@@ -1978,7 +1978,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
         self.assertNotIn("unmanaged third-party plugin", preinstall + postinstall)
         self.assertIn('reject_unmanaged_plugin_collisions()', postinstall)
         self.assertLess(postinstall.index('reject_unmanaged_plugin_collisions || exit 1'),
-                        postinstall.index('require_stopped\nboot_out_session_helpers\nremove_managed_plugins'))
+                        postinstall.index('require_stopped\nremove_managed_plugins'))
         self.assertEqual(postinstall.count(collision), 1)
         self.assertIn('remove_managed_plugins "$INCOMING_MANIFEST"', postinstall)
         self.assertIn('LEGACY_APP="$DATA_DIR/YuzuAgent.app"', preinstall)
