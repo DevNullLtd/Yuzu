@@ -427,7 +427,7 @@ _DEFINITION_PARAM_SEEDS: dict[tuple[str, str], str] = {
 # certificates.walk reads the six of discover, `file` and `disk`; it gets `trust` too, so a runner pass never starts a
 # disk stage (the disk stage walks every local mount: only a source_kinds of `disk` or an empty one reaches it).
 # `digests` (imprint.find) is a run of SHA-256 digests, 64 hex digits each: the plugin refuses any other character
-# with `bad_digests`, which the free-text default ("x") hit; one valid digest is the seeded file's when there is a seed.
+# with `bad_digests`, so the value is one valid digest, the seeded file's when there is a seed.
 
 
 # The same parameter name with another contract in one definition: `scan`'s only source kind is `file`.
