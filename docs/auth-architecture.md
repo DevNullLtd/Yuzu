@@ -1938,7 +1938,8 @@ account policy)"* — this ships **both** halves.
   skipped for the rejected names — same posture as the lockout pre-check, with
   this accepted *timing* residue: during an arm window the armed break-glass name
   hashes (about 100 ms) and every other name does not, so timing can still show
-  that the account is armed. The arm-state READ is not name-dependent (#8632
+  that the account is armed, and while it is armed the same hash identifies WHICH name is the
+  break-glass user (while it is disarmed nothing in timing identifies the name). The arm-state READ is not name-dependent (#8632
   Step A, part of #8632): every sso-only `/login`, whatever name it submits,
   runs the same shared refresh of the configured break-glass user's arm state
   (see "Uniform arm-state read" below). The denial is recorded as a **metric, not a per-attempt audit row**
