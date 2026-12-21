@@ -1,10 +1,14 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace httplib {
 struct Response;
@@ -15,41 +19,82 @@ namespace yuzu::server {
 /**
  * Token bucket rate limiter keyed by client IP.
  *
- * Each IP gets a bucket that refills at `rate` tokens/second up to `rate` max.
- * `purge_stale()` drops buckets idle for 60s; the server's 15 s sweep calls it on the login and
- * API limiters (#8307: the login key space is client-chosen, so it must not grow unbounded).
- * Independently, the map is capped at `kMaxBuckets`: a NEW key arriving at the cap first purges
- * stale entries, and if the map is still full it is refused (fail closed), so a flood of
- * distinct keys cannot grow memory without bound between sweeps.
+ * Each key gets a bucket that refills at `rate` tokens/second up to `rate` max.
+ *
+ * BOUNDED KEY SPACE (#8307). The key is client-influenced (a spread of source addresses), so the
+ * map is bounded in three independent ways, none of which holds the limiter mutex for a scan of
+ * the whole map:
+ *   - `purge_stale()` (called from the server's 15 s sweep) drops buckets idle for 60 s, in
+ *     batches of `kPurgeBatch` visited entries with the mutex RELEASED between batches, so a
+ *     request never waits behind more than one short batch.
+ *   - At `max_buckets` keys, a request from a NEW key first triggers at most ONE batch of the
+ *     same purge, and at most once per `kInlinePurgeInterval`; it never rescans on every miss.
+ *   - If the map is still full, the NEW key is served from ONE shared overflow bucket (this
+ *     limiter's own rate and burst): admitted while it has tokens, answered 429 by the caller
+ *     once spent. Keys already in the map are unaffected. Rotating keys therefore can neither
+ *     stall the limiter nor deny every new client outright on a quiet system; under a flood,
+ *     new clients share `rate` requests/second between them (per replica, in memory only).
+ *     Each overflow request is counted (`take_overflow_count`, the server publishes
+ *     `yuzu_rate_limiter_overflow_total{limiter}`).
+ * The clock is injectable so tests age buckets without sleeping.
  */
 class RateLimiter {
 public:
-    /// Hard ceiling on tracked keys (~100 bytes each).
-    static constexpr std::size_t kMaxBuckets = std::size_t{1} << 20;
+    using Clock = std::chrono::steady_clock;
+    using NowFn = std::function<Clock::time_point()>;
 
-    explicit RateLimiter(int rate_per_second = 100, std::size_t max_buckets = kMaxBuckets);
+    /// Hard ceiling on tracked keys. Memory: about 130-160 bytes per bucket (an IPv6 /64 key
+    /// heap-allocates), so roughly 150 MB per limiter and about 300 MB for the login and API
+    /// limiters together at the ceiling.
+    static constexpr std::size_t kMaxBuckets = std::size_t{1} << 20;
+    /// Map entries visited per mutex hold during a purge (about a millisecond).
+    static constexpr std::size_t kPurgeBatch = 4096;
+    /// A bucket idle this long is dropped by a purge.
+    static constexpr std::chrono::seconds kStaleAfter{60};
+    /// An at-cap miss runs at most one purge batch per this interval.
+    static constexpr std::chrono::seconds kInlinePurgeInterval{1};
+
+    explicit RateLimiter(int rate_per_second = 100, std::size_t max_buckets = kMaxBuckets,
+                         NowFn now = nullptr);
 
     /// Try to consume a token for the given key. Returns true if allowed.
     bool allow(const std::string& key);
 
-    /// Purge stale entries older than 60 seconds.
+    /// Drop buckets idle for `kStaleAfter`: one full pass over the map in batches of
+    /// `kPurgeBatch` entries, releasing the mutex between batches.
     void purge_stale();
 
     /// Number of tracked keys (for monitoring).
     size_t bucket_count() const;
 
+    /// Requests served from the shared overflow bucket since the last call (then reset).
+    std::uint64_t take_overflow_count() { return overflow_count_.exchange(0); }
+
+    /// Purge batches run so far (inline and sweep). A test hook: it pins that an at-cap miss
+    /// does not rescan on every request.
+    std::uint64_t purge_batches_run() const { return purge_batches_.load(); }
+
 private:
     struct Bucket {
         double tokens;
-        std::chrono::steady_clock::time_point last_refill;
-        std::chrono::steady_clock::time_point last_used;
+        Clock::time_point last_refill;
+        Clock::time_point last_used;
     };
+
+    bool consume_locked(Bucket& b, Clock::time_point now);
+    /// One bounded batch from `purge_cursor_`; true when the pass reached the end of the map.
+    bool purge_batch_locked(Clock::time_point now);
 
     int rate_;
     std::size_t max_buckets_;
-    void purge_stale_locked();
+    NowFn now_;
     mutable std::mutex mu_;
     std::unordered_map<std::string, Bucket> buckets_;
+    Bucket overflow_;
+    Clock::time_point last_inline_purge_;
+    std::size_t purge_cursor_{0};
+    std::atomic<std::uint64_t> overflow_count_{0};
+    std::atomic<std::uint64_t> purge_batches_{0};
 };
 
 /// The refusal every pre-routing rate-limit site sends: 429, `Retry-After: 1` and the A4

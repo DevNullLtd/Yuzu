@@ -6,13 +6,17 @@
  */
 
 #include "client_key_http.hpp"
+#include <yuzu/metrics.hpp>
 #include "pbkdf2_budget.hpp"
 #include "rate_limiter.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdio>
+#include <atomic>
+#include <chrono>
 #include <set>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -20,8 +24,8 @@ using namespace yuzu::server;
 using namespace yuzu::server::client_key;
 
 namespace {
-TrustedProxyConfig proxies(std::vector<std::string> cidrs, int hops) {
-    auto c = TrustedProxyConfig::make(cidrs, hops);
+TrustedProxyConfig proxies(std::vector<std::string> cidrs, int count) {
+    auto c = TrustedProxyConfig::make(cidrs, count);
     REQUIRE(c.has_value());
     return *c;
 }
@@ -62,7 +66,7 @@ TEST_CASE("client key: an IPv6 address is keyed on its fixed /64", "[client_key]
 }
 
 TEST_CASE("client key: an unparseable peer is the unattributed bucket", "[client_key][8307]") {
-    for (const char* bad : {"", "not-an-ip", "1.2.3", "300.1.1.1", "1.2.3.4:80", "[::1]", "fe80::1%eth0"}) {
+    for (const char* bad : {"", "not-an-ip", "1.2.3", "300.1.1.1", "1.2.3.4:80", "[::1]", "%eth0"}) {
         INFO(bad);
         const auto r = resolve_client_key(bad, "", kNone);
         CHECK(r.key == kUnattributed);
@@ -80,9 +84,9 @@ TEST_CASE("client key: an untrusted peer's X-Forwarded-For is ignored", "[client
     CHECK(resolve_client_key("10.0.0.1", "198.51.100.1", cfg).note == Note::kOk);
 }
 
-TEST_CASE("client key: a trusted peer is keyed on the entry hops places from the right",
+TEST_CASE("client key: a trusted peer is keyed on the entry count places from the right",
           "[client_key][8307]") {
-    SECTION("one hop: the last entry") {
+    SECTION("count 1: the last entry") {
         const auto cfg = proxies({"10.0.0.0/24"}, 1);
         CHECK(resolve_client_key("10.0.0.1", "198.51.100.1", cfg).key == "198.51.100.1");
         // Entries to the left are the client's: ignored, whatever they say.
@@ -91,12 +95,12 @@ TEST_CASE("client key: a trusted peer is keyed on the entry hops places from the
               "198.51.100.1");
         CHECK(resolve_client_key("10.0.0.1", "  198.51.100.1  ", cfg).key == "198.51.100.1");
     }
-    SECTION("two hops: the second from the right") {
+    SECTION("count 2: the second from the right") {
         const auto cfg = proxies({"10.0.0.0/24"}, 2);
         CHECK(resolve_client_key("10.0.0.1", "198.51.100.1, 10.0.0.77", cfg).key == "198.51.100.1");
         CHECK(resolve_client_key("10.0.0.1", "6.6.6.6, 198.51.100.1, 10.0.0.77", cfg).key ==
               "198.51.100.1");
-        // Fewer entries than hops: unusable, not "the leftmost".
+        // Fewer entries than the count: unusable, not "the leftmost".
         const auto r = resolve_client_key("10.0.0.1", "198.51.100.1", cfg);
         CHECK(r.key == kUnattributed);
         CHECK(r.note == Note::kBadClaim);
@@ -158,7 +162,7 @@ TEST_CASE("client key: boot validation", "[client_key][8307]") {
     CHECK_FALSE(TrustedProxyConfig::make({}, 0)->enabled());
     CHECK(TrustedProxyConfig::make(V{"10.0.0.0/24"}, 1)->enabled());
     CHECK(TrustedProxyConfig::make(V{"10.0.0.0/24", "2001:db8::/32", "192.0.2.1"}, 2)->network_count() == 3);
-    // hops without a CIDR, and a CIDR without hops, are refused.
+    // A count without a CIDR, and a CIDR without a count, are refused.
     CHECK_FALSE(TrustedProxyConfig::make(V{}, 1).has_value());
     CHECK_FALSE(TrustedProxyConfig::make(V{"10.0.0.0/24"}, 0).has_value());
     CHECK_FALSE(TrustedProxyConfig::make(V{"10.0.0.0/24"}, 17).has_value());
@@ -281,57 +285,286 @@ TEST_CASE("unattributed requests from a trusted proxy share one bucket, not the 
     CHECK_FALSE(acquire_for(b, Pbkdf2Class::kBreakGlass, "10.0.0.2", "nonsense", cfg).ok());
 }
 
-// ---- through the limiter, with the key the production site builds ---------------------------
 
-TEST_CASE("login limiter: the resolved key separates clients behind a trusted proxy",
+// ---- zone ids, IPv6 claim forms, boot validation extras (round 1: S1, S4) ----------------------
+
+TEST_CASE("client key: a zone id on the PEER is stripped, never on an X-Forwarded-For entry",
+          "[client_key][8307]") {
+    // getnameinfo() gives a link-local peer as "fe80::1%lo": the zone is local scope.
+    CHECK(resolve_client_key("fe80::1%en0", "", kNone).key == "fe80:0:0:0::/64");
+    CHECK(resolve_client_key("fe80::1%2", "", kNone).key == "fe80:0:0:0::/64");
+    CHECK(resolve_client_key("fe80::1%lo", "", kNone).note == Note::kOk);
+    CHECK(canonical_peer_key("fe80::1%en0") == canonical_peer_key("fe80::2"));
+    const auto cfg = proxies({"fe80::/10"}, 1);
+    CHECK(resolve_client_key("fe80::5%eth0", "198.51.100.1", cfg).key == "198.51.100.1");
+    // Client-written text: a zone id (or brackets) is NOT an address.
+    const auto cfg4 = proxies({"10.0.0.0/24"}, 1);
+    for (const char* xff : {"fe80::1%eth0", "[2001:db8::1]", "[2001:db8::1]:443", "2001:db8::1%2"}) {
+        INFO(xff);
+        const auto r = resolve_client_key("10.0.0.1", xff, cfg4);
+        CHECK(r.key == kUnattributed);
+        CHECK(r.note == Note::kBadClaim);
+    }
+}
+
+TEST_CASE("client key: IPv6 claim forms in X-Forwarded-For", "[client_key][8307]") {
+    const auto cfg = proxies({"10.0.0.0/24"}, 1);
+    CHECK(resolve_client_key("10.0.0.1", "2001:DB8:5:6::9", cfg).key == "2001:db8:5:6::/64");
+    CHECK(resolve_client_key("10.0.0.1", "::ffff:198.51.100.7", cfg).key == "198.51.100.7");
+    CHECK(resolve_client_key("10.0.0.1", "64:ff9b::198.51.100.7", cfg).note == Note::kOk);
+    CHECK(resolve_client_key("10.0.0.1", "   ", cfg).note == Note::kBadClaim);
+    CHECK(resolve_client_key("10.0.0.1", "198.51.100.1, \t", cfg).note == Note::kBadClaim);
+}
+
+TEST_CASE("client key: a bad peer under a trusted configuration is unattributed, not trusted",
+          "[client_key][8307]") {
+    const auto cfg = proxies({"10.0.0.0/24"}, 1);
+    const auto r = resolve_client_key("not-an-ip", "198.51.100.1", cfg);
+    CHECK(r.key == kUnattributed);
+    CHECK(r.note == Note::kBadPeer);
+}
+
+TEST_CASE("client key: CIDR extremes and the largest count", "[client_key][8307]") {
+    using V = std::vector<std::string>;
+    CHECK(TrustedProxyConfig::make(V{"10.0.0.0/1"}, 1).has_value());
+    CHECK(TrustedProxyConfig::make(V{"10.0.0.1/32"}, 16).has_value());
+    CHECK(TrustedProxyConfig::make(V{"2001:db8::1/128"}, 1).has_value());
+    CHECK(TrustedProxyConfig::make(V{"2001:db8::/1"}, 1).has_value());
+    CHECK_FALSE(TrustedProxyConfig::make(V{"10.0.0.0/24"}, 17).has_value());
+    // 16 proxies: the 16th entry from the right.
+    std::string xff;
+    for (int i = 16; i >= 1; --i)
+        xff += (xff.empty() ? "" : ",") + std::string("198.51.100.") + std::to_string(i);
+    const auto cfg = proxies({"10.0.0.0/24"}, 16);
+    CHECK(resolve_client_key("10.0.0.1", xff, cfg).key == "198.51.100.16");
+    // A blank line among repeated lines is an empty entry; the count decides whether it matters.
+    httplib::Request req;
+    req.remote_addr = "10.0.0.1";
+    req.headers.emplace("X-Forwarded-For", "198.51.100.1");
+    req.headers.emplace("X-Forwarded-For", "");
+    CHECK(resolve_login_client_key(req, proxies({"10.0.0.0/24"}, 1)).note == Note::kBadClaim);
+    CHECK(resolve_login_client_key(req, proxies({"10.0.0.0/24"}, 2)).key == "198.51.100.1");
+}
+
+TEST_CASE("client key: very wide trusted ranges are reported for a boot warning",
+          "[client_key][8307]") {
+    using V = std::vector<std::string>;
+    CHECK(TrustedProxyConfig::make(V{"10.0.0.0/16", "2001:db8::/48", "192.0.2.1"}, 1)
+              ->wide_ranges()
+              .empty());
+    const auto w = TrustedProxyConfig::make(V{"10.0.0.0/8", "2001:db8::/32", "192.0.2.0/24"}, 1);
+    REQUIRE(w.has_value());
+    CHECK(w->wide_ranges() == V{"10.0.0.0/8", "2001:db8::/32"});
+}
+
+// ---- the metric (round 1: S3) -----------------------------------------------------------------
+
+TEST_CASE("client key: the closed Note set and the degraded counter", "[client_key][8307][metrics]") {
+    // The label of every Note is distinct, and only kOk is "ok": a new Note cannot ride on "ok".
+    std::set<std::string> labels;
+    for (int i = 0; i < kNoteCount; ++i)
+        labels.insert(to_string(static_cast<Note>(i)));
+    CHECK(labels.size() == static_cast<std::size_t>(kNoteCount));
+    CHECK(labels == std::set<std::string>{"ok", "untrusted_source", "no_claim", "bad_claim",
+                                          "bad_peer"});
+
+    yuzu::MetricsRegistry m;
+    count_degraded(m, Note::kOk); // counts nothing
+    count_degraded(m, Note::kNoClaim);
+    count_degraded(m, Note::kNoClaim);
+    count_degraded(m, Note::kBadClaim);
+    count_degraded(m, Note::kUntrustedSource);
+    count_degraded(m, Note::kBadPeer);
+    const auto v = [&](const char* r) {
+        return m.counter("yuzu_auth_client_key_degraded_total", {{"reason", r}}).value();
+    };
+    CHECK(v("no_claim") == 2.0);
+    CHECK(v("bad_claim") == 1.0);
+    CHECK(v("untrusted_source") == 1.0);
+    CHECK(v("bad_peer") == 1.0);
+    CHECK(v("ok") == 0.0);
+}
+
+// ---- the production limiter-key glue (round 1: B2) ---------------------------------------------
+
+namespace {
+httplib::Request make_req(const char* peer, const char* xff = "") {
+    httplib::Request req;
+    req.remote_addr = peer;
+    if (*xff)
+        req.headers.emplace("X-Forwarded-For", xff);
+    return req;
+}
+/// A frozen, advanceable clock: refill and staleness never depend on real time.
+struct FakeClock {
+    std::atomic<std::int64_t> ns{1'000'000'000'000};
+    RateLimiter::NowFn fn() {
+        return [this] {
+            return RateLimiter::Clock::time_point(std::chrono::nanoseconds(ns.load()));
+        };
+    }
+    void advance(std::chrono::seconds s) {
+        ns += std::chrono::duration_cast<std::chrono::nanoseconds>(s).count();
+    }
+};
+} // namespace
+
+TEST_CASE("limiter_key_for: the LOGIN bucket is trust-resolved, every other bucket is the /64 peer",
           "[client_key][8307][rate_limiter]") {
     const auto cfg = proxies({"10.0.0.0/24"}, 1);
-    const auto key_for = [&](const char* xff) {
-        httplib::Request req;
-        req.remote_addr = "10.0.0.1";
-        if (*xff)
-            req.headers.emplace("X-Forwarded-For", xff);
-        return resolve_login_client_key(req, cfg).key;
+    const auto req = make_req("10.0.0.1", "198.51.100.1");
+    CHECK(limiter_key_for(req, true, cfg).key == "198.51.100.1");
+    // The API / probe bucket never trusts the header, even from a trusted peer.
+    CHECK(limiter_key_for(req, false, cfg).key == "10.0.0.1");
+    CHECK(limiter_key_for(req, false, cfg).note == Note::kOk);
+    // A v6 /64 flood is ONE API key.
+    std::set<std::string> keys;
+    for (unsigned i = 0; i < 4096; ++i) {
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "2001:db8:1:2:%x::%x", i, i);
+        keys.insert(limiter_key_for(make_req(buf), false, kNone).key);
+    }
+    CHECK(keys.size() == 1);
+}
+
+TEST_CASE("login limiter: the production key separates clients behind a trusted proxy",
+          "[client_key][8307][rate_limiter]") {
+    FakeClock clk; // frozen: no refill, so the counts are exact
+    const auto cfg = proxies({"10.0.0.0/24"}, 1);
+    const auto key_for = [&](const char* xff, const TrustedProxyConfig& c) {
+        return limiter_key_for(make_req("10.0.0.1", xff), true, c).key;
     };
-    RateLimiter limiter(3);
+    RateLimiter limiter(3, RateLimiter::kMaxBuckets, clk.fn());
     for (int i = 0; i < 3; ++i)
-        CHECK(limiter.allow(key_for("198.51.100.1")));
-    CHECK_FALSE(limiter.allow(key_for("198.51.100.1"))); // client A is out of tokens
-    CHECK(limiter.allow(key_for("198.51.100.2")));       // client B, same proxy, is not
-    // With no trusted proxy the same two requests share the proxy's key and the second client
-    // inherits A's exhausted bucket.
-    RateLimiter flat(3);
-    const auto peer_key = [&](const char* xff) {
-        httplib::Request req;
-        req.remote_addr = "10.0.0.1";
-        req.headers.emplace("X-Forwarded-For", xff);
-        return resolve_login_client_key(req, kNone).key;
-    };
+        CHECK(limiter.allow(key_for("198.51.100.1", cfg)));
+    CHECK_FALSE(limiter.allow(key_for("198.51.100.1", cfg))); // client A is out of tokens
+    CHECK(limiter.allow(key_for("198.51.100.2", cfg)));       // client B, same proxy, is not
+    RateLimiter flat(3, RateLimiter::kMaxBuckets, clk.fn());  // nothing trusted: one shared key
     for (int i = 0; i < 3; ++i)
-        CHECK(flat.allow(peer_key("198.51.100.1")));
-    CHECK_FALSE(flat.allow(peer_key("198.51.100.2")));
-    // A spoofed header from an untrusted peer buys nothing: 20 forged entries, one key.
-    RateLimiter spoof(5);
+        CHECK(flat.allow(key_for("198.51.100.1", kNone)));
+    CHECK_FALSE(flat.allow(key_for("198.51.100.2", kNone)));
+    // 20 forged headers from a peer outside the range: ONE key, exactly `rate` admitted.
+    RateLimiter spoof(5, RateLimiter::kMaxBuckets, clk.fn());
     int allowed = 0;
     for (int i = 0; i < 20; ++i) {
-        httplib::Request req;
-        req.remote_addr = "203.0.113.9"; // not in the proxy range
-        req.headers.emplace("X-Forwarded-For", "198.51.100." + std::to_string(i + 1));
-        if (spoof.allow(resolve_login_client_key(req, cfg).key))
+        const auto k = limiter_key_for(
+            make_req("203.0.113.9", ("198.51.100." + std::to_string(i + 1)).c_str()), true, cfg);
+        if (spoof.allow(k.key))
             ++allowed;
     }
     CHECK(allowed == 5);
 }
 
-TEST_CASE("rate limiter: the key space is bounded (cap, and purge_stale frees it)",
+// ---- the bounded key space (round 1: B1) -------------------------------------------------------
+
+TEST_CASE("rate limiter at its key cap: no rescan per miss, one shared overflow bucket",
           "[client_key][8307][rate_limiter]") {
-    RateLimiter limiter(10, 4); // at most four keys
+    FakeClock clk;
+    RateLimiter limiter(5, 4, clk.fn()); // at most four keys, rate/burst 5
     for (int i = 0; i < 4; ++i)
         CHECK(limiter.allow("k" + std::to_string(i)));
-    CHECK(limiter.bucket_count() == 4);
-    CHECK_FALSE(limiter.allow("k-new")); // a NEW key at the cap, none stale: refused
-    CHECK(limiter.bucket_count() == 4);
-    CHECK(limiter.allow("k0")); // an existing key is unaffected
-    limiter.purge_stale();      // nothing is 60 s idle yet
-    CHECK(limiter.bucket_count() == 4);
+    REQUIRE(limiter.bucket_count() == 4);
+    // 100 NEW keys inside one interval: no purge batch at all (a scan per miss was the defect),
+    // and they share ONE overflow bucket: its burst of 5 is admitted, the rest refused.
+    int admitted = 0;
+    for (int i = 0; i < 100; ++i)
+        if (limiter.allow("new" + std::to_string(i)))
+            ++admitted;
+    CHECK(admitted == 5);
+    CHECK(limiter.purge_batches_run() == 0);
+    CHECK(limiter.bucket_count() == 4); // overflow never grows the map
+    CHECK(limiter.take_overflow_count() == 100);
+    CHECK(limiter.take_overflow_count() == 0);
+    // An existing key is unaffected by the exhausted overflow bucket.
+    CHECK(limiter.allow("k0"));
+    // After one interval, a miss runs exactly ONE batch, and further misses in that same
+    // interval run none.
+    clk.advance(std::chrono::seconds(2));
+    (void)limiter.allow("again0");
+    CHECK(limiter.purge_batches_run() == 1);
+    for (int i = 1; i < 100; ++i)
+        (void)limiter.allow("again" + std::to_string(i));
+    CHECK(limiter.purge_batches_run() == 1);
+}
+
+TEST_CASE("rate limiter recovers after a flood: purge frees capacity, new keys are tracked again",
+          "[client_key][8307][rate_limiter]") {
+    FakeClock clk;
+    RateLimiter limiter(5, 8, clk.fn());
+    for (int i = 0; i < 8; ++i)
+        CHECK(limiter.allow("flood" + std::to_string(i)));
+    for (int i = 0; i < 20; ++i)
+        (void)limiter.allow("over" + std::to_string(i)); // overflow
+    CHECK(limiter.take_overflow_count() == 20);
+    // Not stale yet: a purge frees nothing.
+    clk.advance(std::chrono::seconds(30));
+    limiter.purge_stale();
+    CHECK(limiter.bucket_count() == 8);
+    // Idle past the 60 s staleness: the sweep frees all of it and the next client is a real key.
+    clk.advance(std::chrono::seconds(40));
+    limiter.purge_stale();
+    CHECK(limiter.bucket_count() == 0);
+    CHECK(limiter.allow("legit"));
+    CHECK(limiter.bucket_count() == 1);
+    CHECK(limiter.take_overflow_count() == 0);
+}
+
+TEST_CASE("rate limiter: an at-cap miss after the interval purges stale keys and is admitted normally",
+          "[client_key][8307][rate_limiter]") {
+    FakeClock clk;
+    RateLimiter limiter(5, 4, clk.fn());
+    for (int i = 0; i < 4; ++i)
+        CHECK(limiter.allow("k" + std::to_string(i)));
+    clk.advance(std::chrono::seconds(120)); // all four are stale now
+    CHECK(limiter.allow("fresh"));          // one inline batch frees room: a real key, no overflow
+    CHECK(limiter.take_overflow_count() == 0);
+    CHECK(limiter.bucket_count() == 1);
+}
+
+TEST_CASE("rate limiter: a sweep over a large map runs in many short batches",
+          "[client_key][8307][rate_limiter]") {
+    FakeClock clk;
+    RateLimiter limiter(5, RateLimiter::kMaxBuckets, clk.fn());
+    constexpr int kKeys = 20000;
+    for (int i = 0; i < kKeys; ++i)
+        (void)limiter.allow("k" + std::to_string(i));
+    REQUIRE(limiter.bucket_count() == static_cast<std::size_t>(kKeys));
+    clk.advance(std::chrono::seconds(120));
+    const auto before = limiter.purge_batches_run();
+    limiter.purge_stale();
+    CHECK(limiter.bucket_count() == 0);
+    // 20000 entries at kPurgeBatch (4096) per mutex hold: several holds, never one long one.
+    CHECK(limiter.purge_batches_run() - before >= kKeys / RateLimiter::kPurgeBatch);
+}
+
+TEST_CASE("rate limiter: allow() racing purge_stale() from other threads is consistent",
+          "[client_key][8307][rate_limiter][concurrency]") {
+    RateLimiter limiter(1000, 256); // real clock; a small cap forces the overflow path too
+    std::atomic<bool> stop{false};
+    std::atomic<int> admitted{0};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t)
+        workers.emplace_back([&, t] {
+            for (int i = 0; i < 1500; ++i)
+                if (limiter.allow("t" + std::to_string(t) + "-" + std::to_string(i % 2000)))
+                    ++admitted;
+        });
+    std::thread sweeper([&] {
+        while (!stop.load()) {
+            limiter.purge_stale();
+            std::this_thread::yield(); // std::mutex is unfair: a tight re-lock loop would starve the workers
+        }
+    });
+    for (auto& w : workers)
+        w.join();
+    stop = true;
+    sweeper.join();
+    CHECK(limiter.bucket_count() <= 256);
+    CHECK(admitted.load() > 0);
+}
+
+TEST_CASE("rate limiter: sizes and bounds are what the docs say", "[client_key][8307][rate_limiter]") {
+    CHECK(RateLimiter::kMaxBuckets == (std::size_t{1} << 20));
+    CHECK(RateLimiter::kStaleAfter == std::chrono::seconds(60));
+    CHECK(RateLimiter::kInlinePurgeInterval == std::chrono::seconds(1));
 }

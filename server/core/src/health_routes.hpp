@@ -138,6 +138,7 @@
 ///                                     in-process)
 
 #include "authz_gates.hpp" // authz::FleetReadGate (Dashboard health panel)
+#include "client_key.hpp" // canonical_peer_key: the /64 collapse for the probe bucket (#8307)
 #include "rate_limiter.hpp"
 #include "security_headers.hpp"
 
@@ -276,8 +277,9 @@ namespace health {
 /// any other path returns true without touching the limiter. On refusal `res` is filled
 /// with the standard 429 (A4 envelope).
 ///
-/// The limiter keeps one entry per source address; the server's 15 s sweep calls
-/// `RateLimiter::purge_stale` on it (#8307) and the map is hard-capped (`kMaxBuckets`).
+/// The limiter keeps one entry per source (the peer, IPv6 collapsed to its /64: #8307); the
+/// server's 15 s sweep calls `RateLimiter::purge_stale` on it, and the map is capped
+/// (`kMaxBuckets`, new keys beyond it share one overflow bucket).
 ///
 /// A new credential source added to `AuthRoutes::resolve_session` must also be added to
 /// `request_carries_credential`, otherwise requests using it are neither charged here nor
@@ -288,7 +290,8 @@ namespace health {
         return true;
     if (!request_carries_credential(req))
         return true;
-    if (limiter.allow("probe:" + req.remote_addr))
+    // The same pure /64 canonicaliser as the API bucket (no trust logic, no header read).
+    if (limiter.allow("probe:" + client_key::canonical_peer_key(req.remote_addr)))
         return true;
     write_rate_limited_response(res);
     return false;

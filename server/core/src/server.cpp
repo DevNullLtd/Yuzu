@@ -1204,6 +1204,14 @@ public:
                           "counter");
         for (const char* reason : {"untrusted_source", "no_claim", "bad_claim", "bad_peer"})
             metrics_.counter("yuzu_auth_client_key_degraded_total", {{"reason", reason}});
+        metrics_.describe("yuzu_rate_limiter_overflow_total",
+                          "Requests from a NEW key that arrived while a per-address rate limiter "
+                          "held its maximum number of keys, so they shared ONE overflow bucket "
+                          "(label limiter: login or api). A sustained rate means a many-address "
+                          "flood on this replica. Never labelled by the key",
+                          "counter");
+        for (const char* limiter : {"login", "api"})
+            metrics_.counter("yuzu_rate_limiter_overflow_total", {{"limiter", limiter}});
         metrics_.describe("yuzu_auth_pbkdf2_budget_in_flight_peak",
                           "Peak password-hash (PBKDF2) slots in use since the previous periodic sweep",
                           "gauge");
@@ -11742,18 +11750,42 @@ public:
                         .set(static_cast<double>(stream_budget_->active_for_surface(
                             yuzu::server::detail::SseSurface::kLiveRead)));
                 }
+                // #8307: the limiters' key space is client-influenced, so drop buckets idle
+                // for 60 s. In its OWN try (a throwing gauge publish below must not starve it).
+                // Bounded: purge_stale() walks the map in short batches, releasing the limiter
+                // mutex between them, so no request waits behind a long scan. It runs on this
+                // thread before the revocation sweep, hence the batch bound.
+                try {
+                    login_rate_limiter_.purge_stale();
+                    api_rate_limiter_.purge_stale();
+                    for (const auto& [name, lim] :
+                         {std::pair<const char*, RateLimiter*>{"login", &login_rate_limiter_},
+                          std::pair<const char*, RateLimiter*>{"api", &api_rate_limiter_}}) {
+                        const auto over = lim->take_overflow_count();
+                        if (over > 0) {
+                            metrics_.counter("yuzu_rate_limiter_overflow_total",
+                                             {{"limiter", name}})
+                                .increment(static_cast<double>(over));
+                            // At most one line per limiter per 15 s tick: the log is rate
+                            // limited by the sweep cadence itself.
+                            spdlog::warn("{} rate limiter is at its key cap ({}): {} request(s) "
+                                         "from new keys shared ONE overflow bucket in the last "
+                                         "tick (429 once it is spent). Likely a many-address "
+                                         "flood; this replica only.",
+                                         name, RateLimiter::kMaxBuckets, over);
+                        }
+                    }
+                } catch (const std::exception& e) {
+                    spdlog::warn("rate limiter sweep failed: {}", e.what());
+                } catch (...) {
+                    spdlog::warn("rate limiter sweep failed: unknown exception");
+                }
                 // #6079: two atomic flag reads. The flags flip only when a request-driven
                 // validation observes the fault (AuthDB::mfa_status, SessionStore::find).
                 // A throw here (an allocation failure in the labelled series) must not end
                 // this thread's loop or terminate the process: the next tick republishes.
                 try {
                     publish_mfa_binding_gauges(metrics_, auth_db_.get(), session_store_.get());
-                    // #8307: the login limiter's key space is client-chosen (a spread of
-                    // addresses, or X-Forwarded-For entries through a trusted proxy), so its
-                    // map must not grow without bound: drop buckets idle for 60 s. The
-                    // limiters also hard-cap their size.
-                    login_rate_limiter_.purge_stale();
-                    api_rate_limiter_.purge_stale();
                     if (auth_routes_)
                     {
                         // Peak since the last sweep: an instantaneous reading is ~0 for a
@@ -18513,24 +18545,27 @@ private:
         metrics_.gauge("yuzu_http_worker_pool_size").set(static_cast<double>(pool_max));
         // WP03 perf-F1: cap concurrent PBKDF2 (login / recovery-code / password-change proof)
         // work at a quarter of the worker pool so hashing can never pin every worker.
+        // #8307: ONE validated trusted-proxy config feeds both the pre-routing login limiter
+        // (client_key_cfg_) and the PBKDF2 budget keys (AuthRoutes). Applied BEFORE and outside
+        // the `auth_routes_` block, so the limiter honours the flags even if auth_routes_ were
+        // null. main.cpp validates earlier for a clean exit; embedders that build a Config
+        // directly are refused here (std::logic_error: run()'s startup catch treats it as a
+        // refusal to start), never silently left on the default.
+        {
+            auto tp = client_key::TrustedProxyConfig::make(cfg_.auth_trusted_proxy_cidrs,
+                                                           cfg_.auth_trusted_proxy_count);
+            if (!tp.has_value())
+                throw std::logic_error("Invalid login client-key configuration: " + tp.error());
+            client_key_cfg_ = *tp;
+            if (auth_routes_)
+                auth_routes_->set_client_key_config(*tp);
+        }
         if (auth_routes_) {
             // One pure sizing function (pbkdf2_budget.hpp, unit-tested at real pool sizes) feeds
             // the setters, the gauges, the boot log and the boot warning.
             const auto sz = yuzu::server::login_sizing(pool_max, cfg_.auth_pbkdf2_per_source_cap);
             auth_routes_->set_pbkdf2_cap(sz.cap);
             auth_routes_->pbkdf2_budget().set_per_source_cap(cfg_.auth_pbkdf2_per_source_cap);
-            // #8307: ONE validated trusted-proxy config feeds both the pre-routing login
-            // limiter (client_key_cfg_) and the PBKDF2 budget keys (AuthRoutes). main.cpp
-            // validates earlier for a clean exit; embedders that build a Config directly are
-            // refused here, never silently left on the default.
-            if (auto tp = client_key::TrustedProxyConfig::make(cfg_.auth_trusted_proxy_cidrs,
-                                                               cfg_.auth_trusted_proxy_hops);
-                tp.has_value()) {
-                client_key_cfg_ = *tp;
-                auth_routes_->set_client_key_config(*tp);
-            } else {
-                throw std::runtime_error("Invalid login client-key configuration: " + tp.error());
-            }
             auth_routes_->set_stripe_waiter_cap(sz.stripe_waiters);
             metrics_.gauge("yuzu_auth_pbkdf2_budget_capacity").set(static_cast<double>(sz.cap));
             metrics_.gauge("yuzu_auth_login_stripe_waiter_cap")
@@ -19139,16 +19174,12 @@ private:
             // #8307: the LOGIN bucket is keyed on the resolved client (the same helper and
             // config as AuthRoutes::acquire_pbkdf2, so the limiter and the PBKDF2 budget agree
             // on who a client is); the API bucket stays the TCP peer.
-            std::string limiter_key = req.remote_addr;
-            if (is_login) {
-                auto client = client_key::resolve_login_client_key(req, client_key_cfg_);
-                if (client.note != client_key::Note::kOk)
-                    metrics_.counter("yuzu_auth_client_key_degraded_total",
-                                     {{"reason", client_key::to_string(client.note)}})
-                        .increment();
-                limiter_key = std::move(client.key);
-            }
-            if (!limiter.allow(limiter_key)) {
+            // ONE function (client_key_http.hpp) decides the key for both buckets, so the unit
+            // tests exercise exactly this glue: the resolved key for the LOGIN bucket, the pure
+            // /64 canonicaliser (no trust logic, no header) for the API bucket.
+            const auto limiter_key = client_key::limiter_key_for(req, is_login, client_key_cfg_);
+            client_key::count_degraded(metrics_, limiter_key.note);
+            if (!limiter.allow(limiter_key.key)) {
                 write_rate_limited_response(res);
                 return httplib::Server::HandlerResponse::Handled;
             }

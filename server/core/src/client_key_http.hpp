@@ -2,15 +2,20 @@
 
 /// @file client_key_http.hpp
 ///
-/// The httplib glue around the pure resolver (client_key.hpp). ONE helper, called from BOTH
-/// sites that key login work on the client (#8307): the pre-routing LOGIN rate-limiter bucket
-/// in server.cpp and `AuthRoutes::acquire_pbkdf2`. Extend it, never fork a second resolution at
-/// a third site, or the limiter and the PBKDF2 budget would disagree about who a client is.
+/// The httplib / metrics glue around the pure resolver (client_key.hpp). ONE helper per
+/// decision, called from the sites that key login work on the client (#8307): the pre-routing
+/// rate limiter in server.cpp (through `limiter_key_for`) and `AuthRoutes::acquire_pbkdf2`
+/// (through `resolve_login_client_key`). Extend them, never fork a second resolution at a third
+/// site, or the limiter and the PBKDF2 budget would disagree about who a client is. The unit
+/// tests call these same functions, so they exercise the production glue.
 ///
-/// Only the LOGIN bucket and the PBKDF2 budget use the resolved key. The API rate-limit bucket,
-/// the probe bucket and every audit `source_ip` stay the TCP peer (`req.remote_addr`).
+/// Only the LOGIN bucket and the PBKDF2 budget use the trust-resolved key. The API and probe
+/// buckets use `canonical_peer_key` (the same /64 collapse, no trust logic, no header read) and
+/// every audit `source_ip` stays the raw TCP peer (`req.remote_addr`).
 
 #include "client_key.hpp"
+
+#include <yuzu/metrics.hpp>
 
 #include <httplib.h>
 
@@ -39,6 +44,24 @@ namespace yuzu::server::client_key {
                                                      const TrustedProxyConfig& cfg) {
     return resolve_client_key_with(req.remote_addr, cfg,
                                    [&] { return joined_forwarded_for(req); });
+}
+
+/// The pre-routing limiter's key: the trust-resolved client for the LOGIN bucket (`is_login`),
+/// the pure /64 canonical peer (no trust logic, no header) for every other bucket.
+[[nodiscard]] inline Result limiter_key_for(const httplib::Request& req, bool is_login,
+                                            const TrustedProxyConfig& cfg) {
+    if (is_login)
+        return resolve_login_client_key(req, cfg);
+    return {canonical_peer_key(req.remote_addr), Note::kOk};
+}
+
+/// Count a degraded outcome in `yuzu_auth_client_key_degraded_total{reason}` (closed label set,
+/// the key is never a label). `kOk` counts nothing.
+inline void count_degraded(yuzu::MetricsRegistry& metrics, Note note) {
+    if (note == Note::kOk)
+        return;
+    metrics.counter("yuzu_auth_client_key_degraded_total", {{"reason", to_string(note)}})
+        .increment();
 }
 
 } // namespace yuzu::server::client_key

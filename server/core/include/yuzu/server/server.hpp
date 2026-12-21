@@ -471,7 +471,7 @@ struct Config {
     // the right. Both set or both unset (validated at boot, client_key.hpp). The API bucket and
     // the audit source_ip are unaffected.
     std::vector<std::string> auth_trusted_proxy_cidrs;
-    int auth_trusted_proxy_hops{0};
+    int auth_trusted_proxy_count{0};
 
     // MFA / TOTP — `/auth-and-authz` skill gap matrix P0 #1, SOC 2 CC6.6.
     // See docs/auth-mfa-design.md. PR1 ships enforcement="optional" (self-

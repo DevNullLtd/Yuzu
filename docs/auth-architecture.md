@@ -2079,19 +2079,24 @@ account policy)"* — this ships **both** halves.
   (`kIpv6PrefixBits`, deliberately not a flag). Trust mirrors the gateway origin rules
   (ADR-0074; `yuzu_grpc_origin.erl`): decided by WHO CONNECTED. With nothing configured
   the header is never read. A peer inside a boot-time `--auth-trusted-proxy-cidr` list is
-  a trusted proxy and its key is the `X-Forwarded-For` entry `--auth-trusted-proxy-hops`
-  places from the right (1 = the last; the gateway's own counter is 0-based); entries to
+  a trusted proxy and its key is the `X-Forwarded-For` entry `--auth-trusted-proxy-count`
+  places from the right (`--auth-trusted-proxy-count`: the number of proxies, 1 = the last entry; the gateway's `trusted_hops` is 0-based, which is why this flag is not called hops); entries to
   its left are never examined. A trusted peer's missing, short, empty-last-entry or
   non-IP claim is the single `unattributed` bucket, NEVER the proxy's own address. A peer
   outside the list is keyed on itself (counted `untrusted_source`) and its claim ignored.
   Boot validation (`TrustedProxyConfig::make`, called in `main.cpp` and again in
-  `server.cpp`): hops and CIDRs come together, no `0.0.0.0/0` or `::/0`, hops at most 16.
+  `server.cpp`): the count and the CIDRs come together, no `0.0.0.0/0` or `::/0`, count at most 16 (a range wider than /16 or /48 is a boot WARN).
   EXTEND the one resolver and the one helper; a third resolution site would let the
-  limiter and the PBKDF2 budget disagree about who a client is. NOT closed: a flood from
+  limiter and the PBKDF2 budget disagree about who a client is. The key for the limiter is
+  built by ONE function (`limiter_key_for`, `client_key_http.hpp`) that the unit tests call and
+  the lexical gate pins; the API and probe buckets use its pure `canonical_peer_key` (the /64
+  collapse, no trust logic, no header read). NOT closed: a flood from
   many distinct keys still fills the unauthenticated lane (#8307 remainder, and #8215).
-  The limiters' key space is client-chosen, so `RateLimiter::purge_stale()` now runs from
-  the 15 s sweep and each limiter is capped at `kMaxBuckets` keys (a new key at the cap,
-  with nothing stale to drop, is refused).
+  The limiters' key space is client-influenced, so `RateLimiter::purge_stale()` runs from the
+  15 s sweep in short batches (the mutex is released between them), and each limiter is capped
+  at `kMaxBuckets` keys: an at-cap miss runs at most one batch per second, and a still-full
+  map serves a NEW key from one shared overflow bucket (never a refusal of every new key, never
+  a scan per miss). Counted in `yuzu_rate_limiter_overflow_total{limiter}`.
 - **The second-factor failure budget is NOT exempted for break-glass (WP03).** The
   lockout exemption above covers failed *passwords* only. Wrong TOTP/recovery codes
   count against the durable per-account MFA budget (`auth.users.mfa_failed_count` /

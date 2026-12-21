@@ -552,6 +552,15 @@ TEST_CASE("break-glass: behind a trusted proxy each client holds its own slot (#
         // A spoofed header from a peer outside the range does not move the key.
         CHECK(attempt("203.0.113.5", "198.51.100.1") == PasswordCheckOutcome::kBadCredential);
     }
+    SECTION("a trusted proxy's unusable claims share ONE break-glass slot (bg:unattributed)") {
+        h.auth_routes->set_client_key_config(*cfg);
+        auto held = budget.try_acquire(Pbkdf2Class::kBreakGlass,
+                                       std::string(yuzu::server::client_key::kUnattributed));
+        REQUIRE(held.ok());
+        CHECK(attempt("10.0.0.1", "") == PasswordCheckOutcome::kBusy);          // no header
+        CHECK(attempt("10.0.0.2", "garbage") == PasswordCheckOutcome::kBusy);   // not an address
+        CHECK(attempt("10.0.0.1", "198.51.100.9") == PasswordCheckOutcome::kBadCredential);
+    }
     SECTION("an IPv6 /64 is ONE source, the next /64 another") {
         auto held = budget.try_acquire(Pbkdf2Class::kBreakGlass, "2001:db8:1:2::/64");
         REQUIRE(held.ok());

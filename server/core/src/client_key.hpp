@@ -14,12 +14,13 @@
 /// header, `docs/user-manual/gateway.md` "Client addresses behind a proxy"):
 ///   - Trust is decided by WHO CONNECTED, never by whether a claim looks right: a peer outside
 ///     the boot-time CIDR list is keyed on itself and its `X-Forwarded-For` is never read.
-///   - A trusted peer's claim is the entry `trusted_hops` places from the RIGHT of the header.
-///     Entries to its left (written by the client or by proxies we were not told about) are
-///     never examined. NOTE the numbering differs from the gateway's 0-based `trusted_hops`:
-///     here `trusted_hops` is the NUMBER of trusted proxies, so 1 = the last entry (the one
-///     the nearest proxy appended). A count larger than the real proxy count lets a client
-///     choose the entry.
+///   - A trusted peer's claim is the entry `--auth-trusted-proxy-count` places from the RIGHT of
+///     the header (the count is the NUMBER of proxies in front of the server, 1 = the last
+///     entry, the one the nearest proxy appended). Entries to its left (written by the client or
+///     by proxies we were not told about) are never examined. The flag is deliberately NOT
+///     called "hops": the gateway's `trusted_hops` is 0-based (0 = the last entry), and the same
+///     word with a different origin is a footgun for operators who set both. A count larger
+///     than the real proxy count lets a client choose the entry.
 ///   - An unusable claim from a trusted peer (no header, too few entries, an empty or
 ///     non-address entry, a trailing comma) is the single `kUnattributed` bucket. It is NEVER
 ///     the proxy's own address: that would vouch for the proxy as the client.
@@ -29,7 +30,9 @@
 /// a flag: a per-address key would give an attacker 2^64 free keys per allocation).
 ///
 /// Scope: this keys the LOGIN bucket of the pre-routing rate limiter and the PBKDF2 budget. The
-/// API rate-limit bucket and the audit `source_ip` stay the TCP peer.
+/// API and probe rate-limit buckets and the audit `source_ip` stay the TCP peer, except that the
+/// API and probe buckets use `canonical_peer_key` (the same /64 collapse, NO trust logic and NO
+/// header read), so one IPv6 /64 cannot mint unbounded limiter keys.
 
 #include <array>
 #include <cstdint>
@@ -44,8 +47,8 @@ namespace yuzu::server::client_key {
 inline constexpr int kIpv6PrefixBits = 64;
 /// The bucket for a trusted proxy's unusable claim (and an unparseable peer).
 inline constexpr std::string_view kUnattributed = "unattributed";
-/// Upper bound accepted for `--auth-trusted-proxy-hops`.
-inline constexpr int kMaxTrustedHops = 16;
+/// Upper bound accepted for `--auth-trusted-proxy-count`.
+inline constexpr int kMaxTrustedProxyCount = 16;
 
 /// Why a key is not simply "the resolved client address". CLOSED set: the metric label.
 enum class Note {
@@ -55,15 +58,24 @@ enum class Note {
     kBadClaim,        // trusted peer, claim unusable (too few entries, not an address): unattributed
     kBadPeer,         // the peer address itself is not an IP literal: unattributed
 };
+/// Number of `Note` values. A new Note must be added to `to_string` (no default arm: the switch
+/// is exhaustive, -Wswitch catches a miss) AND counted here, which a test pins against the
+/// metric's pre-seeded label set.
+inline constexpr int kNoteCount = 5;
+static_assert(static_cast<int>(Note::kBadPeer) + 1 == kNoteCount,
+              "a new Note needs a to_string arm, a metric label and a kNoteCount bump");
 
+/// The metric label of a Note. Exhaustive on purpose (no `default`): a new Note must never be
+/// silently labelled "ok".
 [[nodiscard]] constexpr const char* to_string(Note n) noexcept {
     switch (n) {
+    case Note::kOk: return "ok";
     case Note::kUntrustedSource: return "untrusted_source";
     case Note::kNoClaim: return "no_claim";
     case Note::kBadClaim: return "bad_claim";
     case Note::kBadPeer: return "bad_peer";
-    default: return "ok";
     }
+    return "ok"; // unreachable for a valid enumerator; keeps -Wreturn-type quiet
 }
 
 namespace detail {
@@ -278,11 +290,12 @@ struct Net {
     return s;
 }
 
-/// The entry `hops` places from the right (1 = the last), or nullopt when the header has fewer.
-/// Scans from the right only, so bytes left of the chosen entry are never examined.
-[[nodiscard]] inline bool entry_from_right(std::string_view h, int hops, std::string_view& out) {
+/// The entry `count` places from the right (1 = the last): true and `out` set, or false when the
+/// header has fewer entries. Scans from the right only, so bytes left of the chosen entry are
+/// never examined.
+[[nodiscard]] inline bool entry_from_right(std::string_view h, int count, std::string_view& out) {
     std::size_t end = h.size();
-    for (int n = 1; n < hops; ++n) {
+    for (int n = 1; n < count; ++n) {
         const auto c = h.rfind(',', end == 0 ? 0 : end - 1);
         if (end == 0 || c == std::string_view::npos)
             return false;
@@ -299,8 +312,11 @@ struct Net {
 /// Boot-time trusted-proxy configuration. Default: none trusted (every peer keyed on itself).
 class TrustedProxyConfig {
 public:
-    [[nodiscard]] bool enabled() const noexcept { return hops_ > 0; }
-    [[nodiscard]] int hops() const noexcept { return hops_; }
+    [[nodiscard]] bool enabled() const noexcept { return count_ > 0; }
+    [[nodiscard]] int count() const noexcept { return count_; }
+    /// Configured entries wider than /16 (IPv4) or /48 (IPv6): legal, but a very wide trusted
+    /// range lets any host in it choose its own key. The caller logs a boot WARN for each.
+    [[nodiscard]] const std::vector<std::string>& wide_ranges() const noexcept { return wide_; }
     [[nodiscard]] std::size_t network_count() const noexcept { return nets_.size(); }
     [[nodiscard]] bool is_trusted(const detail::Ip& peer) const {
         for (const auto& n : nets_)
@@ -309,22 +325,22 @@ public:
         return false;
     }
 
-    /// Validate and build from the two boot flags. Rules: both unset is "none trusted"; hops > 0
-    /// needs at least one CIDR and a CIDR needs hops > 0; every entry must be a valid address
+    /// Validate and build from the two boot flags. Rules: both unset is "none trusted"; count > 0
+    /// needs at least one CIDR and a CIDR needs count > 0; every entry must be a valid address
     /// or CIDR; a prefix of 0 (0.0.0.0/0, ::/0) is refused (it would trust the whole internet).
     [[nodiscard]] static std::expected<TrustedProxyConfig, std::string>
-    make(const std::vector<std::string>& cidrs, int hops) {
-        if (hops < 0 || hops > kMaxTrustedHops)
-            return std::unexpected("--auth-trusted-proxy-hops must be 0-" +
-                                   std::to_string(kMaxTrustedHops));
-        if (hops > 0 && cidrs.empty())
-            return std::unexpected("--auth-trusted-proxy-hops " + std::to_string(hops) +
+    make(const std::vector<std::string>& cidrs, int count) {
+        if (count < 0 || count > kMaxTrustedProxyCount)
+            return std::unexpected("--auth-trusted-proxy-count must be 0-" +
+                                   std::to_string(kMaxTrustedProxyCount));
+        if (count > 0 && cidrs.empty())
+            return std::unexpected("--auth-trusted-proxy-count " + std::to_string(count) +
                                    " needs at least one --auth-trusted-proxy-cidr");
-        if (hops == 0 && !cidrs.empty())
-            return std::unexpected("--auth-trusted-proxy-cidr needs --auth-trusted-proxy-hops "
+        if (count == 0 && !cidrs.empty())
+            return std::unexpected("--auth-trusted-proxy-cidr needs --auth-trusted-proxy-count "
                                    "of at least 1 (the number of proxies in front of the server)");
         TrustedProxyConfig c;
-        c.hops_ = hops;
+        c.count_ = count;
         for (const auto& raw : cidrs) {
             std::string_view s = detail::trim(raw);
             std::string_view addr = s;
@@ -364,6 +380,8 @@ public:
             if (bits > full)
                 return std::unexpected("--auth-trusted-proxy-cidr '" + raw +
                                        "' has a prefix longer than the address");
+            if (bits < (ip.v4 ? 16 : 48))
+                c.wide_.push_back(raw);
             c.nets_.push_back({ip, bits});
         }
         return c;
@@ -371,7 +389,8 @@ public:
 
 private:
     std::vector<detail::Net> nets_;
-    int hops_{0};
+    int count_{0};
+    std::vector<std::string> wide_;
 };
 
 struct Result {
@@ -379,13 +398,36 @@ struct Result {
     Note note{Note::kOk};
 };
 
+namespace detail {
+/// The connection's peer text with a trailing `%zone` removed. getnameinfo() on a link-local
+/// peer yields `fe80::1%eth0`; the zone is local scope, not part of the address. Applied to the
+/// PEER only: an `X-Forwarded-For` entry with a `%` is client-written text and stays unusable.
+[[nodiscard]] inline std::string_view strip_peer_zone(std::string_view peer) {
+    peer = trim(peer);
+    if (const auto pct = peer.find('%'); pct != std::string_view::npos)
+        peer = peer.substr(0, pct);
+    return peer;
+}
+} // namespace detail
+
+/// The pure canonicaliser for a CONNECTION's peer text, with no trust logic and no header: the
+/// key of the API and probe rate-limit buckets. The same IPv4-mapped collapse and fixed IPv6
+/// /64 as the login key, so one /64 cannot mint unbounded limiter keys. An unparseable peer
+/// (not expected from a TCP socket) keeps its raw text: it came from the socket, not a client.
+[[nodiscard]] inline std::string canonical_peer_key(std::string_view peer) {
+    detail::Ip p;
+    if (!detail::parse_ip(detail::strip_peer_zone(peer), p))
+        return std::string(peer);
+    return detail::canonical_key(p);
+}
+
 /// Resolve the client key. `xff` is read ONLY when the peer is trusted; pass a callable
 /// returning the (already joined) header text so an untrusted request never copies it.
 template <class XffFn>
 [[nodiscard]] Result resolve_client_key_with(std::string_view peer, const TrustedProxyConfig& cfg,
                                              XffFn&& xff) {
     detail::Ip p;
-    if (!detail::parse_ip(detail::trim(peer), p))
+    if (!detail::parse_ip(detail::strip_peer_zone(peer), p))
         return {std::string(kUnattributed), Note::kBadPeer};
     if (!cfg.enabled())
         return {detail::canonical_key(p), Note::kOk};
@@ -395,7 +437,7 @@ template <class XffFn>
     if (header.empty())
         return {std::string(kUnattributed), Note::kNoClaim};
     std::string_view entry;
-    if (!detail::entry_from_right(header, cfg.hops(), entry))
+    if (!detail::entry_from_right(header, cfg.count(), entry))
         return {std::string(kUnattributed), Note::kBadClaim};
     detail::Ip c;
     if (!detail::parse_ip(detail::trim(entry), c))

@@ -3475,7 +3475,7 @@ ignored. A router that terminates HTTP/2 must also keep each agent on one backen
 connection, because [Heartbeat admission](#heartbeat-admission) binds heartbeats to the
 connection that opened the session: see the next section.
 
-**Count your proxies.** `trusted_hops` is the number of trusted proxies between the client
+**Count your proxies.** (The server's own login limiter has a similar setting, `--auth-trusted-proxy-count`, which counts differently: it is the NUMBER of proxies, 1 = the last entry, whereas `trusted_hops` here is 0-based. See [Authentication](authentication.md) "The client key".) `trusted_hops` is the number of trusted proxies between the client
 and the gateway, minus one: 0 when one proxy appends the client's address, 1 when two do.
 A value **larger** than the real number lets a client choose the entry: behind one proxy,
 `trusted_hops => 1` selects the entry to the left of the proxy's, which is whatever the
