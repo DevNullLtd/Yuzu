@@ -23,16 +23,27 @@
 #include <atomic>
 #include <memory>
 #include <chrono>
+#include <functional>
 #include <future>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 using namespace std::chrono_literals;
 using yuzu::agent::SessionWatchGate;
 #ifdef __APPLE__
 using yuzu::agent::MacSessionWatch;
+#endif
+
+// ADR-3008 D5: the seam takes a plain function pointer, never a std::function, and no default argument. A
+// default argument would make the watch default-constructible. These fail the build if either stops holding.
+static_assert(std::is_same_v<yuzu::agent::SessionWatchFn, void (*)() noexcept>);
+#ifdef __APPLE__
+static_assert(!std::is_default_constructible_v<MacSessionWatch>);
+static_assert(std::is_constructible_v<MacSessionWatch, yuzu::agent::SessionWatchFn>);
+static_assert(!std::is_constructible_v<MacSessionWatch, std::function<void()>>);
 #endif
 
 namespace {
