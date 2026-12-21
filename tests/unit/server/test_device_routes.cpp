@@ -2026,7 +2026,7 @@ TEST_CASE("device live result: every kind renders byte-identically (golden hashe
         {"volumes", "volumes", "disk_actions",
          "volume|C:|C:/|//?/Vol|NTFS|1000000|\n", "", "", 7305030705989273850ULL},
         {"adapters", "adapters", "network_config",
-         "adapter|eth0|aa:bb:cc:dd:ee:ff|1000|up\n", "", "", 4018180594806629998ULL},
+         "adapter|eth0|aa:bb:cc:dd:ee:ff|1000|up|ethernet\n", "", "", 4018180594806629998ULL},
         {"wifi", "wifi", "wifi", "connected|Home<Net>|80|WPA2|aa:bb|6\n", "", "", 11256949046592304492ULL},
         {"generic_empty", "hw_memory", "hardware", "", "", "", 8433749018518019790ULL},
     };

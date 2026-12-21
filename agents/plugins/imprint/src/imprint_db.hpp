@@ -15,6 +15,7 @@
 #pragma once
 
 #include "imprint_budget.hpp"
+#include "imprint_verdict.hpp"
 
 #include <sqlite_progress.hpp> // ScopedProgressHandler, the statement interrupt guard
 
@@ -42,7 +43,7 @@ namespace yuzu::imprint {
 
 /// The store's schema version, in the config table. The store is derived state with one build per
 /// deployment: a file carrying another version is refused, not migrated.
-inline constexpr int kSchemaVersion = 1;
+inline constexpr int kSchemaVersion = 2;
 /// How long a statement waits for another connection to release the file.
 inline constexpr int kBusyTimeoutMs = 2000;
 /// Quarantined copies kept beside the store: the newest three.
@@ -117,6 +118,10 @@ struct OpenSeams {
     std::function<std::optional<int64_t>(const std::filesystem::path&)> wal_bytes;
     /// Coverage rows kept per volume before siblings are coalesced. 0 means kMaxCoverageRows.
     int64_t max_coverage_rows{0};
+    /// Windows: makes the owner-only DACL read as not built, with this Win32 error (the fault point
+    /// of the refusal made before anything is touched). Consulted only on Windows. Production
+    /// never sets it.
+    std::optional<unsigned long> dacl_build_error;
     /// Makes one store file owner-only (POSIX; Windows has its own DACL pass). Empty = mode 0600 by
     /// `fs::permissions`, replacing the mode and refusing to follow a link.
     std::function<std::error_code(const std::filesystem::path&)> set_owner_only;
@@ -133,46 +138,12 @@ struct OpenSeams {
     std::function<void()> between_merge_parts;
 };
 
-/// A volume's state (ADR-3019 D6). `partial` is an answer verdict and is never a volume state.
-enum class VolumeState { building, current, reconciling, capped, unsupported, detached };
-
-[[nodiscard]] constexpr const char* to_string(VolumeState s) noexcept {
-    switch (s) {
-    case VolumeState::building:
-        return "building";
-    case VolumeState::current:
-        return "current";
-    case VolumeState::reconciling:
-        return "reconciling";
-    case VolumeState::capped:
-        return "capped";
-    case VolumeState::unsupported:
-        return "unsupported";
-    case VolumeState::detached:
-        return "detached";
-    }
-    return "building";
-}
 [[nodiscard]] std::optional<VolumeState> parse_volume_state(std::string_view text) noexcept;
 
-/// A scope an answer cannot vouch for (ADR-3019 D13).
-enum class CoverageKind { excluded, evicted, unadmitted, gap, failed };
-
-[[nodiscard]] constexpr const char* to_string(CoverageKind k) noexcept {
-    switch (k) {
-    case CoverageKind::excluded:
-        return "excluded";
-    case CoverageKind::evicted:
-        return "evicted";
-    case CoverageKind::unadmitted:
-        return "unadmitted";
-    case CoverageKind::gap:
-        return "gap";
-    case CoverageKind::failed:
-        return "failed";
-    }
-    return "failed";
-}
+/// The refusal text for the mode `PRAGMA journal_mode=WAL` answered, or nullopt when it answered `wal`.
+/// SQLite answers `delete` or `memory` without an error where WAL cannot be used, and a store that
+/// is not in WAL mode has neither the log the budget measures nor the crash behaviour the open relies on.
+[[nodiscard]] std::optional<std::string> wal_mode_refusal(std::string_view answered);
 
 struct VolumeRecord {
     int64_t volume_id{0};
@@ -196,6 +167,7 @@ struct CoverageRow {
     std::string reason;
     int64_t entries{0};
     int64_t recorded_at{0};
+    int64_t pass{0}; ///< 0 a standing row (policy or plan); N written in reconcile pass N
 };
 
 /// How far one volume's baseline walk has got: walking, or walked to the end.
@@ -203,8 +175,8 @@ enum class BaselinePhase { enumerating, enumerated };
 
 /// One volume's stored walk position. `walk_cursor` is the walker's own resume token (empty before
 /// the first slice), `policy` the canonical excluded_dirs text the walk was planned under and
-/// `volume_identity` the identity the volume had when it began. `stalls` counts slices that moved
-/// nothing, `updated_at` is the store's own stamp: a value passed in is ignored.
+/// `volume_identity` the identity the volume had when it began. `stalls` counts slices whose read ran
+/// past its deadline, `updated_at` is the store's own stamp: a value passed in is ignored.
 struct BaselineProgress {
     BaselinePhase phase{BaselinePhase::enumerating};
     std::string walk_cursor;
@@ -212,6 +184,8 @@ struct BaselineProgress {
     std::string volume_identity;
     int64_t stalls{0};
     int64_t updated_at{0};
+    int64_t pass{1};        ///< 1 is the baseline, N the Nth reconcile pass
+    int64_t idle_slices{0}; ///< slices of this pass that moved nothing without a deadline stall, or never started a read
     bool operator==(const BaselineProgress&) const = default;
 };
 
@@ -247,8 +221,10 @@ enum class FencedWrite { stored, stale };
 /// What make_room did. `nothing_to_evict`: no directory below a volume root holds an entry, or the
 /// coverage ceiling blocks the next eviction (the volume reads capped); `not_capped`: the store is
 /// not at its admission target now (the switch is off, the budget is under the minimum, a size
-/// measurement failed, the disk is under its floor, or room already exists), so nothing was evicted.
-enum class MakeRoom { evicted, nothing_to_evict, not_capped, stale };
+/// measurement failed, the disk is under its floor, or room already exists), so nothing was evicted;
+/// `checkpointed`: the used pages are under the target and only the log has outgrown the budget, so the
+/// log was checkpointed and nothing was evicted.
+enum class MakeRoom { evicted, nothing_to_evict, not_capped, checkpointed, stale };
 
 /// A SHA-256 digest: 32 raw bytes.
 using Sha256Digest = std::array<std::uint8_t, 32>;
@@ -284,6 +260,31 @@ struct FileInfo {
     int64_t size{0};
     int64_t mtime_ns{0};
     int64_t changed_at{0};
+    /// The size and times the stamp carried (`continuity_of`); empty when the sighting has no stamp.
+    std::vector<std::uint8_t> continuity;
+};
+
+/// A name a directory listing holds, for `ImprintDb::absent_in_range`: whether the entry is a file and whether
+/// it is a directory. An entry the walk could not search is both, so its rows stay.
+struct ListedName {
+    std::string name;
+    bool file{false};
+    bool dir{false};
+};
+
+/// The names of a directory a range covers: above `floor` (at it, when `floor_inclusive`) up to `through`,
+/// inclusive; no `through` runs to the end of the directory.
+struct NameRange {
+    std::string floor;
+    bool floor_inclusive{false};
+    std::optional<std::string> through;
+};
+
+/// A stored name (`row` is its path row) or child directory (`row` is its directory row) that a listing lacks.
+struct AbsentName {
+    bool is_dir{false};
+    int64_t row{0};
+    std::string name;
 };
 
 /// A file waiting for its digest, with one name to read it by (`path`, '/'-separated, in the walk's
@@ -296,6 +297,7 @@ struct PendingFile {
     bool incarnation_known{false};
     int64_t size{0};
     int64_t mtime_ns{0};
+    std::vector<std::uint8_t> continuity; ///< what its last sighting stored (`continuity_of`); empty: none
     std::string path;
 };
 
@@ -330,6 +332,9 @@ struct CoverageNote {
     CoverageKind kind{CoverageKind::gap};
     std::string reason;
     int64_t entries{0};
+    /// Written under the pass the volume is in, not standing: a note a sync stores for the plan is standing (pass 0)
+    /// unless it says so. A walk's notes are always of the pass that walked.
+    bool in_pass{false};
 };
 
 /// What a volume is to the baseline: a unit it walks, a volume it cannot follow file by file, or one
@@ -350,6 +355,7 @@ struct VolumeSync {
     bool retract_plan_partial{false};
     bool retract_root_unreadable{false}; ///< the root was read: its failed row goes
     bool recount{false};                 ///< the walk starts again from the root: per-directory counts go
+    std::vector<int64_t> doomed;         ///< directory rows marked as the top of a subtree to remove
 };
 
 /// What apply_volume_sync did: `stale` stored nothing; `volume_id` is 0 for a detached volume the
@@ -396,7 +402,7 @@ inline constexpr const char* kCoalesceNameCountSql =
 /// read by (size, file row). An index scan in order on files_pending_by_size, so it needs no
 /// temporary b-tree. ?1 and ?2 are the position, ?3 the limit.
 inline constexpr const char* kPendingBatchSql =
-    "SELECT file_row, volume_id, file_id, incarnation, incarnation_known, size, mtime_ns FROM files "
+    "SELECT file_row, volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, continuity FROM files "
     "WHERE hash_state = 'pending' AND (size, file_row) > (?1, ?2) ORDER BY size, file_row LIMIT ?3";
 /// One page of a directory's child directories in name order, resumed after the last name read: an
 /// index scan on the dirs table's UNIQUE (volume_id, parent_dir_row, name). ?1 volume, ?2 parent
@@ -436,11 +442,17 @@ public:
     /// folding its log back (the next open reads it).
     void request_stop() noexcept;
 
+    /// The store's file with every link in its directory resolved at open: the one name SQLite was given, so the
+    /// log's size, the store's size and the free-space probe all measure the files that are open, whatever a link
+    /// in the data directory points at later.
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
 
     /// The data directory with every link in it resolved. The store is checked and opened through it, and it is
     /// excluded from the walk: the walk reaches the store's files under this spelling.
-    [[nodiscard]] const std::filesystem::path& resolved_dir() const noexcept { return resolved_dir_; }
+    [[nodiscard]] std::filesystem::path resolved_dir() const { return path_.parent_path(); }
+
+    /// The data directory in the spelling the store was configured under, which the walk may reach it by too.
+    [[nodiscard]] const std::filesystem::path& configured_dir() const noexcept { return configured_dir_; }
 
     /// The stored settings. A missing or unparseable row is an error, never a default.
     [[nodiscard]] std::expected<Settings, std::string> settings();
@@ -454,13 +466,17 @@ public:
 
     /// The number of entries: names (one row per name of a file), the unit coverage rows count.
     [[nodiscard]] std::expected<int64_t, std::string> entry_count();
+    /// How many statements the entry writes have prepared since the store opened: a slice prepares
+    /// each once, however many entries it holds.
+    [[nodiscard]] int64_t slice_prepares() const noexcept { return slice_prepares_.load(); }
     /// The store's page and log figures in one pass. `ok` is false when any could not be read.
     [[nodiscard]] StorageBytes storage_bytes();
     /// Sets the hard page ceiling for `budget_bytes` (`PRAGMA max_page_count`) and answers the limit
     /// SQLite holds: it never goes below the current page count.
     [[nodiscard]] std::expected<int64_t, std::string> apply_budget(int64_t budget_bytes);
-    /// A lower-case pragma of the store's own connection (per-connection pragmas cannot be read
-    /// from another one), for the status answer and the tests.
+    /// One of a short list of lower-case pragmas of the store's own connection (per-connection pragmas
+    /// cannot be read from another one), for the status answer and the tests: auto_vacuum,
+    /// foreign_keys, journal_size_limit, max_page_count, page_count, page_size, temp_store.
     [[nodiscard]] std::expected<int64_t, std::string> pragma_value(std::string_view name);
 
     /// May `volume_id` admit one more entry? The budget decision (imprint_budget.hpp) for the
@@ -526,20 +542,24 @@ public:
     /// The volume's stored walk position, or none when no walk has begun.
     [[nodiscard]] std::expected<std::optional<BaselineProgress>, std::string>
     progress(int64_t volume_id);
-    /// Starts (or restarts) the volume's walk: phase `enumerating`, an empty cursor, no stall, under
-    /// `fence.policy` and `volume_identity`. `stale` stores nothing and leaves the row as it was.
+    /// Starts the volume's next pass in one transaction: pass + 1 (the first is 1), phase `enumerating`, an empty
+    /// cursor, no stall and no idle slice, under `fence.policy` and `volume_identity`, with the coverage rows the
+    /// walk wrote under that pass number deleted. `stale` stores nothing and leaves the row as it was.
     [[nodiscard]] std::expected<FencedWrite, std::string>
-    reset_progress(const WriteFence& fence, int64_t volume_id, std::string_view volume_identity,
-                   int64_t now);
+    begin_pass(const WriteFence& fence, int64_t volume_id, std::string_view volume_identity, int64_t now);
     /// Stores one slice in ONE transaction: the entries (each name a paths row, a hard link has
     /// several, its directories created as needed), the coverage notes and the volume's next walk
-    /// position. `fence` is checked first and `next.policy` must equal it. Every failure keeps
+    /// position. `removals` (from `absent_in_range`) go in the same transaction: each absent name is deleted
+    /// with the file it leaves without a name, and each absent child directory is marked for removal.
+    /// `recount` names scopes (a scope and everything under it) whose count rows of this pass are deleted first,
+    /// because the slice lists them again from their start. `fence` is checked first and `next.policy` must equal it. Every failure keeps
     /// nothing, the earlier position included. A volume that already holds the coverage ceiling
     /// takes a note that would add a row as one `coverage_full` gap row on its mount instead.
     [[nodiscard]] std::expected<EnumerationStore, std::string>
     apply_enumeration(const WriteFence& fence, int64_t volume_id,
                       std::span<const EnumeratedFile> entries, std::span<const CoverageNote> notes,
-                      const BaselineProgress& next, int64_t now);
+                      const BaselineProgress& next, int64_t now, std::span<const AbsentName> removals = {},
+                      std::span<const std::string> recount = {});
     /// Up to `limit` pending files after (`after_size`, `after_row`), smallest first. A file with
     /// several names answers one path. A pending row with no name is passed over.
     [[nodiscard]] std::expected<std::vector<PendingFile>, std::string>
@@ -554,7 +574,9 @@ public:
                   const DigestPosition& next, int64_t now);
     /// Records why a pending file stored no digest and moves the digest position, in one
     /// transaction. `reason` is a token, never empty text for a skipped or unreadable file; sha256
-    /// stays NULL. Only a row that still reads pending changes; a stale fence stores nothing.
+    /// stays NULL. A file that stays pending keeps the evidence its row was stored with (the next
+    /// pass judges it again); a skipped or unreadable one holds none. Only a row that still reads
+    /// pending changes; a stale fence stores nothing.
     [[nodiscard]] std::expected<FencedWrite, std::string>
     set_hash_state(const WriteFence& fence, int64_t file_row, DigestState state,
                    std::string_view reason, const DigestPosition& next);
@@ -569,17 +591,26 @@ public:
     mark_digest_pass(const WriteFence& fence, DigestPass which, int64_t now);
     /// Ends an exclusion change on one volume, in ONE transaction behind the fence: the volume's rows for
     /// directories the operator excluded are replaced by `excluded` (one per entry of the list that falls
-    /// on the volume), and its walk starts again from `fresh`, the position under the new list. A stale
-    /// fence stores nothing and leaves the volume as it was.
+    /// on the volume), its walk starts again from `fresh`, the position under the new list, and each row in
+    /// `doomed` is marked as the top of a subtree still to be removed. A stale fence stores nothing and
+    /// leaves the volume as it was.
     [[nodiscard]] std::expected<FencedWrite, std::string>
     apply_exclusion_change(const WriteFence& fence, int64_t volume_id, const BaselineProgress& fresh,
-                           std::span<const CoverageNote> excluded, int64_t now);
+                           std::span<const CoverageNote> excluded, std::span<const int64_t> doomed, int64_t now);
     /// Up to `limit` stored directories directly below `parent_dir_row` whose names sort after
     /// `after_name`, in name order. Names are stored byte for byte: a caller that matches under a
     /// folding rule pages through them and compares folded names itself.
     [[nodiscard]] std::expected<std::vector<ChildDir>, std::string>
     child_dirs_page(int64_t volume_id, int64_t parent_dir_row, std::string_view after_name,
                     int64_t limit);
+    /// The stored names and child directories of `rel_dir` (the volume's own directories, '/'-separated, empty for
+    /// the root) inside `range` that `listed` (sorted by name bytes) does not hold, in name order within each
+    /// kind, at most `limit + 1` of them: one more than `limit` says the range holds more. A stored name is
+    /// absent when the listing holds no file of that name, a stored child directory when it holds no directory of
+    /// that name; a directory already marked as being removed is not answered. Reads only.
+    [[nodiscard]] std::expected<std::vector<AbsentName>, std::string>
+    absent_in_range(int64_t volume_id, std::string_view rel_dir, const NameRange& range,
+                    std::span<const ListedName> listed, std::size_t limit);
     /// Removes what the store holds in `dir_row` and everything below it, by row, a bounded batch per
     /// call in one transaction: it descends to a directory with no directory below it, removes up to
     /// `batch_rows` of its names (a file goes with its last name, a file with a name outside the scope
@@ -588,13 +619,36 @@ public:
     [[nodiscard]] std::expected<PurgeStep, std::string>
     purge_dir(const WriteFence& fence, int64_t volume_id, int64_t dir_row, bool keep_row,
               int64_t batch_rows);
+    /// Marks each directory row as the top of a removal in progress: one write per row, however large the
+    /// subtree below it. A marked volume is not walked and cannot read `current` until purge_doomed has
+    /// removed every marked subtree; its state is settled in the same transaction.
+    [[nodiscard]] std::expected<FencedWrite, std::string>
+    doom_dirs(const WriteFence& fence, int64_t volume_id, std::span<const int64_t> dir_rows, int64_t now);
+    /// Removes at most `max_rows` names of the volume's first doomed subtree (purge_dir's batch), and the mark
+    /// with it. `done` once the volume holds no doomed directory, and its state is settled in the transaction that
+    /// removed the last mark; a stale fence removes nothing.
+    [[nodiscard]] std::expected<PurgeStep, std::string>
+    purge_doomed(const WriteFence& fence, int64_t volume_id, int64_t max_rows, int64_t now);
     /// The store-wide digest position. A missing or negative key is an error, never a default.
     [[nodiscard]] std::expected<DigestCursor, std::string> digest_cursor();
 
-    /// Records (or refreshes) one uncovered scope. One row per volume, scope and kind.
+    /// The facts that decide the volume's state (imprint_verdict.hpp), counted from the store in one read.
+    /// `capped` is the stored state reading capped.
+    [[nodiscard]] std::expected<VolumeFacts, std::string> volume_facts(int64_t volume_id);
+    /// Reads the volume's facts, writes the state and last clean pass they say wherever those differ from the stored
+    /// ones, in one transaction, and answers what it read. None when the fence is stale: nothing was written.
+    [[nodiscard]] std::expected<std::optional<VolumeFacts>, std::string>
+    settle_volume_state(const WriteFence& fence, int64_t volume_id, int64_t now);
+    /// What the whole device holds, for an answer's verdict (`verdict_of`): every volume by state, and the coverage
+    /// rows and file states of the volumes the index walks, each under its D13 reason.
+    [[nodiscard]] std::expected<DeviceFacts, std::string> device_facts();
+
+    /// Records (or refreshes) one uncovered scope. One row per volume, scope, kind and reason. `pass` stamps the row
+    /// (0 is a standing row, written by the policy or the plan, which a row of a pass never takes over); a count
+    /// reason adds to a row of the same pass and replaces one of another.
     [[nodiscard]] std::expected<void, std::string>
     record_coverage(int64_t volume_id, std::string_view scope_path, CoverageKind kind,
-                    std::string_view reason, int64_t entries, int64_t now);
+                    std::string_view reason, int64_t entries, int64_t now, int64_t pass = 0);
     [[nodiscard]] std::expected<std::vector<CoverageRow>, std::string> coverage(int64_t volume_id);
 
     /// The directory `name` under `parent_dir_row` (none for a volume root), added when absent;
@@ -626,7 +680,7 @@ private:
         std::optional<yuzu::shared::ScopedProgressHandler> progress_; // destroyed before the lock is released
     };
     ImprintDb(std::unique_ptr<sqlite3, DbCloser> db, std::filesystem::path path,
-              std::filesystem::path resolved_dir);
+              std::filesystem::path configured_dir);
 
     /// The connection's busy handler: waits for another connection's lock for up to busy_ms_, and not at all
     /// once a stop is asked. SQLite's own busy timeout does not see a stop.
@@ -641,25 +695,27 @@ private:
                                                             std::string_view scope_path,
                                                             CoverageKind kind,
                                                             std::string_view reason,
-                                                            int64_t entries, int64_t now);
+                                                            int64_t entries, int64_t now, int64_t pass);
     std::expected<int64_t, std::string>
     ensure_dir_locked(int64_t volume_id, std::optional<int64_t> parent_dir_row, std::string_view name,
                       int64_t depth, int64_t newest_change_at);
     /// The row a sighting of `f` is stored under: a sighting with no incarnation of a file that has
     /// exactly one known row takes that row's incarnation, and a known sighting re-keys the unknown
     /// row of the same file.
-    std::expected<FileInfo, std::string> resolve_sighting_locked(const FileInfo& f);
-    std::expected<int64_t, std::string> put_file_locked(const FileInfo& f);
+    struct SliceStmts; ///< the statements the entry helpers use, prepared once per slice
+    std::expected<FileInfo, std::string> resolve_sighting_locked(const FileInfo& f, SliceStmts& stmts);
+    std::expected<int64_t, std::string> put_file_locked(const FileInfo& f, SliceStmts& stmts);
     /// The row of a file the walk met as a cloud placeholder: new, it is stored skipped with
     /// `reason`; pending, it becomes skipped; any other state (a digest included) is left alone.
     std::expected<int64_t, std::string> put_placeholder_locked(const FileInfo& f,
-                                                               std::string_view reason);
+                                                               std::string_view reason,
+                                                               SliceStmts& stmts);
     std::expected<void, std::string> write_digest_position_locked(const DigestPosition& next);
     std::expected<void, std::string> write_progress_locked(int64_t volume_id,
                                                            const BaselineProgress& progress,
                                                            int64_t now);
     std::expected<int64_t, std::string> add_path_locked(int64_t file_row, int64_t dir_row,
-                                                        std::string_view name);
+                                                        std::string_view name, SliceStmts& stmts);
     /// The stored settings when `fence` still describes them (the switch is on and the list spells
     /// the fence's policy), else none. Reads them inside the caller's transaction.
     std::expected<std::optional<Settings>, std::string> fenced_settings_locked(const WriteFence& fence);
@@ -672,6 +728,12 @@ private:
     StorageBytes storage_bytes_locked();
     std::expected<void, std::string> set_volume_state_locked(int64_t volume_id, VolumeState state,
                                                              int64_t now);
+    /// The facts of a volume; `cap_holds` overrides the stored state's reading of the cap.
+    std::expected<VolumeFacts, std::string> volume_facts_locked(int64_t volume_id,
+                                                                std::optional<bool> cap_holds = std::nullopt);
+    /// volume_state_after and coverage_generation_after applied, writing only what differs; answers the facts read.
+    std::expected<VolumeFacts, std::string> settle_volume_locked(int64_t volume_id, int64_t now,
+                                                                 std::optional<bool> cap_holds = std::nullopt);
     std::expected<int64_t, std::string> upsert_volume_locked(std::string_view volume_key,
                                                              std::string_view mount_path,
                                                              std::string_view fs_type, bool tag_capable,
@@ -688,6 +750,9 @@ private:
     std::expected<std::string, std::string> dir_scope_locked(int64_t dir_row,
                                                              const std::string& mount_path);
     std::expected<int64_t, std::string> evict_batch_locked(int64_t dir_row, int64_t batch_rows);
+    std::expected<PurgeStep, std::string> purge_dir_locked(int64_t volume_id, int64_t dir_row, bool keep_row,
+                                                           int64_t batch_rows);
+    std::expected<void, std::string> doom_dirs_locked(int64_t volume_id, std::span<const int64_t> dir_rows);
     std::expected<void, std::string> add_evicted_locked(int64_t volume_id, std::string_view scope,
                                                         int64_t entries, int64_t now);
     std::expected<bool, std::string> make_room_locked(const VolumeRecord& volume,
@@ -706,10 +771,11 @@ private:
     std::function<void()> on_busy_wait_;         // as above
     std::function<void()> between_merge_parts_;
     std::unique_ptr<sqlite3, DbCloser> db_;
-    std::filesystem::path path_;
-    std::filesystem::path resolved_dir_;
+    std::filesystem::path path_;           // resolved at open
+    std::filesystem::path configured_dir_;
     std::function<std::optional<int64_t>(const std::filesystem::path&)> wal_bytes_;
     int64_t max_coverage_rows_{kMaxCoverageRows};
+    std::atomic<int64_t> slice_prepares_{0};
 };
 
 } // namespace yuzu::imprint
