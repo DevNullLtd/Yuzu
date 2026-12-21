@@ -26,7 +26,7 @@ struct NotifyDecision {
     std::string output_line;
     int rc = 0;
     bool unavailable = false; ///< also report the typed status UNAVAILABLE
-    std::string_view provenance; ///< the typed result's provenance when `unavailable` and the leg has no reason of its own
+    std::string_view provenance{}; ///< the typed result's provenance when `unavailable` and the leg has no reason of its own
 };
 
 [[nodiscard]] inline NotifyDecision classify_notify_add(bool added) {
