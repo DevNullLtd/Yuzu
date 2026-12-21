@@ -384,6 +384,7 @@ struct AnswerState {
     bool known{false};         ///< the answer is whole: one trailer, last, and every count equals the rows present
     bool complete{false};      ///< the coverage row reads complete
     bool whole_device{false};  ///< the remainder is the whole device
+    bool other_streams{false}; ///< the answer names other content streams as not indexed
     std::vector<std::string> scopes; ///< the scopes of the gap rows, decoded: the rest of the remainder
 
     /// A digest with no match row is absent only when the answer is whole AND nothing was left out.
@@ -415,15 +416,17 @@ namespace detail {
 } // namespace detail
 
 /// Reads an answer's rows. The answer is unknown when no trailer is last, a second trailer is present, a row holds
-/// a line break (the store's row-cap marker is appended to the newest retained row), or any count the trailer
-/// states differs from the rows present: a row the store dropped is never read as a row that was not there.
+/// a line break (the store's row-cap marker is appended to the newest retained row), a `not_indexed` row is
+/// anything but one `not_indexed|other_streams`, or any count the trailer states differs from the rows present
+/// (the `rows` count included): a row the store dropped is never read as a row that was not there.
 [[nodiscard]] inline AnswerState answer_state(const std::vector<std::string>& lines) {
     AnswerState out;
     const auto is_trailer = [](std::string_view line) { return line.starts_with("find|") || line.starts_with("status|"); };
     if (lines.empty() || !is_trailer(lines.back()))
         return out;
     std::size_t trailers = 0;
-    std::size_t matches = 0, unverified = 0, volumes = 0, gaps = 0, exclusions = 0, cut = 0, unnamed = 0, coverage = 0;
+    std::size_t matches = 0, unverified = 0, volumes = 0, gaps = 0, exclusions = 0, cut = 0, unnamed = 0, coverage = 0,
+                not_indexed = 0;
     for (std::size_t i = 0; i < lines.size(); ++i) {
         const std::string_view line = lines[i];
         if (line.find('\n') != std::string_view::npos || line.find('\r') != std::string_view::npos)
@@ -447,6 +450,10 @@ namespace detail {
             out.scopes.push_back(*scope);
         } else if (f[0] == "exclusion") {
             ++exclusions;
+        } else if (f[0] == "not_indexed") {
+            if (++not_indexed > 1 || f.size() != 2 || f[1] != "other_streams")
+                return out;
+            out.other_streams = true;
         } else if (f[0] == "coverage") {
             ++coverage;
             if (f.size() != 3 || (f[1] != "complete" && f[1] != "partial"))

@@ -1047,6 +1047,65 @@ TEST_CASE("imprint not-indexed: the largest answers keep the row, the coverage r
     CHECK(answer_state(status.rows).known);
 }
 
+namespace {
+
+/// The same rows with the trailer's `rows=` count set to the rows before it, so only the rows themselves can fail.
+std::vector<std::string> recounted(std::vector<std::string> rows) {
+    auto& trailer = rows.back();
+    trailer = trailer.substr(0, trailer.rfind("|rows=")) + "|rows=" + std::to_string(rows.size() - 1);
+    return rows;
+}
+
+} // namespace
+
+TEST_CASE("imprint not-indexed: a reader of a whole answer with the row reads it and the answer stays complete",
+          "[imprint][find][not-indexed][state]") {
+    const auto snap = snapshot_of({{of_kind("NTFS"), {}}});
+    for (const auto& rows : both_answers(snap)) {
+        const auto state = answer_state(rows);
+        CHECK(state.known);
+        CHECK(state.complete);
+        CHECK(state.absent_is_certain());
+        CHECK(state.other_streams);
+        CHECK_FALSE(state.whole_device);
+        CHECK(state.scopes.empty());
+    }
+    // an answer from single-stream volumes reads the same, without it
+    for (const auto& rows : both_answers(snapshot_of({{of_kind("ext4"), {}}}))) {
+        const auto state = answer_state(rows);
+        CHECK(state.known);
+        CHECK(state.absent_is_certain());
+        CHECK_FALSE(state.other_streams);
+    }
+}
+
+TEST_CASE("imprint not-indexed: a row that is not exactly the one row reads unknown", "[imprint][find][not-indexed][state]") {
+    for (const auto& rows : both_answers(snapshot_of({{of_kind("NTFS"), {}}}))) {
+        const auto at = static_cast<std::size_t>(std::ranges::find(rows, kNotIndexed) - rows.begin());
+        REQUIRE(at < rows.size());
+        // a wrong token, a missing token, an extra field, an empty field or another spelling
+        for (const char* bad : {"not_indexed|other", "not_indexed", "not_indexed|", "not_indexed|other_streams|x",
+                                "not_indexed|other_streams|", "not_indexed||other_streams", "not_indexed|Other_Streams"}) {
+            auto edited = rows;
+            edited[at] = bad;
+            CHECK_FALSE(answer_state(edited).known);
+            CHECK_FALSE(answer_state(edited).absent_is_certain());
+        }
+        // a second row, the count of rows made to agree so that only the rule can refuse it
+        auto twice = rows;
+        twice.insert(twice.begin() + static_cast<std::ptrdiff_t>(at), std::string{kNotIndexed});
+        CHECK_FALSE(answer_state(twice).known);
+        CHECK_FALSE(answer_state(recounted(twice)).known);
+        // the row deleted: the trailer's count of rows no longer agrees
+        auto deleted = rows;
+        deleted.erase(deleted.begin() + static_cast<std::ptrdiff_t>(at));
+        CHECK_FALSE(answer_state(deleted).known);
+        CHECK_FALSE(answer_state(deleted).other_streams);
+        // a row the store dropped with the rest of the tail leaves no trailer
+        CHECK_FALSE(answer_state(std::vector<std::string>(rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>(at))).known);
+    }
+}
+
 // ---- the hand-off to the worker ------------------------------------------------------------------------------
 
 namespace {
