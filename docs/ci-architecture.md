@@ -1050,6 +1050,10 @@ merge discipline — it is a repair prompt, not a gate); while it is open,
 coverage staleness silently degrades PR-time pruning **within** the 30-day
 window the age gate above doesn't cover, so treat it as same-week work.
 
+After the batch job's fuzz run, a step checks by name that the run uploaded a
+corpus for every built target (`--verify-uploads`): a missing upload fails the
+job, and an upload under half the size of the copy before it is a warning.
+
 Both workflows fetch corpora themselves, by name, with
 `scripts/ci/cflite_fetch_corpora.py` (#10137), and give `run_fuzzers` a
 placeholder instead of a token. Upstream's own lookup pages through every
