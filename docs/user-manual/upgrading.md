@@ -74,8 +74,12 @@ and `get_outbound_request`. See [outbound requests](outbound-requests.md). What 
   id of the API token that submitted a request, a `submit_audit_owed` column, and three indexes (the list order, the per-submitter queue count and
   the pending submit-audit repair). The migration is additive.
 - **The sender's submitter check changes.** It no longer asks for the Administrator role: a queued
-  request is sent only while its submitter still holds `OutboundRequest:Execute` and, for a local
-  user, an active account. A request whose submitter is a federated principal (an id with a colon)
+  request is sent only while its submitter still holds `OutboundRequest:Execute` (with RBAC
+  enforcement off, while the account's role is still admin, the role submit admission reads) and,
+  for a local user, an active account. With enforcement on, removing the account's grant or
+  deactivating it stops its queued requests, and changing the role alone does not; with
+  enforcement off, demoting or deactivating it does. A request whose submitter is a federated
+  principal (an id with a colon)
   ends `dead` with `submitter_not_permitted`. Only local administrators can submit.
 - **A request submit needs MFA step-up on a browser session**, and the REST body cap for
   `/api/v1/outbound/requests` is 1 MiB.
@@ -83,7 +87,9 @@ and `get_outbound_request`. See [outbound requests](outbound-requests.md). What 
   Protect it like an administrator credential. Revoking a token does not recall requests it already
   queued.
 - **Three new OpenAPI operations.** The document gains `postOutboundRequests`, `getOutboundRequests` and `getOutboundRequestsById`, all typed. No existing `operationId` changed, so a generated client only gains three methods.
-- No outbound pack ships in this release, so there is nothing to submit until one is installed.
+- One outbound pack ships ([ServiceNow](../outbound-servicenow-pack.md)). Data leaves only when an account holding `OutboundConnection:Write`
+  creates a connection that allows one of its definitions and a local account holding
+  `OutboundRequest:Execute` (an Administrator by default) submits a request for it.
 
 ## Behaviour change: operators can cancel and resolve outbound requests (REST and MCP)
 

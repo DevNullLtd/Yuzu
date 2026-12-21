@@ -10,8 +10,10 @@ read that failed, a not-sent, a refused-credential or a throttled answer waits a
 see "What a result does").
 
 Requests reach the queue through the submit surface ([outbound requests](outbound-requests.md)).
-The sender only sends what a local administrator submitted, and no outbound pack ships in this
-release, so a fresh server has nothing to send until a pack is installed.
+The sender only sends what was submitted there. One outbound pack ships
+([ServiceNow](outbound-servicenow-pack.md)), so data leaves only when an account holding `OutboundConnection:Write` creates a
+connection that allows one of its definitions and a local account holding `OutboundRequest:Execute`
+(an Administrator by default) submits a request for it.
 
 Four things build on that claim and recovery: at most one request is in flight per connection and
 a small pool of workers serves the queue, a request that was not sent waits a backoff (and a
@@ -54,7 +56,7 @@ backoff below). A **denial** ends it
 
 | Check | Outcome |
 |---|---|
-| The submitter is no longer permitted (it no longer holds `OutboundRequest:Execute`, its account is deactivated, or it is a federated principal) | denial `submitter_not_permitted` |
+| The submitter is no longer permitted (it no longer holds `OutboundRequest:Execute`, or with RBAC enforcement off its account is no longer admin; its account is deactivated; or it is a federated principal) | denial `submitter_not_permitted` |
 | The submitter check could not be answered | hold `authority_unavailable` |
 | The connection no longer exists | denial `connection_removed` |
 | The connection could not be read | hold `store_unavailable` |
@@ -73,8 +75,8 @@ backoff below). A **denial** ends it
 | The intent audit row could not be stored | hold `audit_unavailable` |
 | An exception before the intent (nothing was sent) | hold `internal_error` |
 
-The submitter check is "the submitter still holds `OutboundRequest:Execute` and, for a local user,
-has an active account". A grant row survives a deactivation, so the local account must also still exist
+The submitter check is "the submitter still holds `OutboundRequest:Execute` (with RBAC enforcement
+off, its account's role is still admin) and, for a local user, has an active account". A grant row survives a deactivation, so the local account must also still exist
 and be active. A submitter whose id contains a colon
 (a federated principal, which has no local account row) is refused without asking: the request ends
 `dead` with `submitter_not_permitted` and one audit row, and the same goes for an empty submitter.
@@ -82,9 +84,11 @@ The submit surface never stores such a row; the rule covers one that reached the
 The check fails closed: when the grant or the account state cannot be read, the request is held
 (`authority_unavailable`), not sent. With RBAC enforcement on, the grant is the error-aware
 permission read of `OutboundRequest:Execute`. With enforcement off, nothing grants the securable, so
-the check falls back to "holds the Administrator role" (the role the securable is seeded to), read
-from the grant row. When the enforcement state itself cannot be confirmed (a degraded view), the
-request is held. Removing the grant while a request is queued stops its send: it ends `dead`. The
+the check falls back to the local account's admin role, the same role record that submit admission
+reads with enforcement off (not the `Administrator` grant row); a role read that fails holds the
+request. When the enforcement state itself cannot be confirmed (a degraded view), the request is
+held. Removing the grant (enforcement on) or demoting the account from admin (enforcement off)
+while a request is queued stops its send: it ends `dead`. The
 principal is looked up byte for byte as a `user` principal id. The decision is in
 `outbound_submitter_authority.hpp`.
 

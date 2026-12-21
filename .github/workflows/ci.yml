@@ -820,6 +820,7 @@ jobs:
           bash tests/shell/test_linux_concurrent_step.sh      # Linux test step: both halves' verdicts, kill switch, cancel/EXIT traps (~45 s)
           bash tests/shell/test_fork_dynamic_review_validate.sh  # quarantine-ref guard on the hosted fork review (#4471)
           bash tests/shell/test_trusted_fork_purge.sh            # trusted-fork cache-scope purge job (#4471)
+          python3 tests/test_cflite_fetch_corpora.py             # cflite corpora fetched by name; batch stops rather than overwrite one (#10137)
           bash tests/shell/test_vcpkg_baseline_bump.sh           # vcpkg bump PR: self-hosted approval gate + bump inventory
           bash tests/shell/test_cla_environment.sh               # CLA_REPO_ACCESS_TOKEN read only by cla.yml's job in the cla environment
           bash tests/shell/test_check_elf_floor.sh               # Linux ELF floor gate, ADR-2003 S0 (builds fixtures with gcc)
