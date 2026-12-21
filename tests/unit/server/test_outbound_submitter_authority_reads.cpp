@@ -7,14 +7,15 @@
  *
  * With RBAC off the send-time check reads the local account's role column (the record submit
  * admission reads), not the `Administrator` grant row. Cases a to c give the two records
- * deliberately disagreeing answers, so a read of the wrong record fails them. Case d pins the
+ * deliberately disagreeing answers; a read of the wrong record fails cases a and b, and case c
+ * (a deactivated admin) is denied by the active-account check either way. Case d pins the
  * RBAC-enforced branch: there the grant decides and the role column is ignored.
  *
  * Every case SKIPs green without YUZU_TEST_POSTGRES_DSN, so a run is only evidence once the PG
  * case count is non-zero.
  *
- * Tags: [pg][auth_db][outbound_authority_reads]. `[auth_db]` keeps these in the catch-all PG
- * shard, like test_rbac_account_lifecycle_guard.cpp.
+ * Tags: [pg][auth_db][outbound_authority_reads]. `[auth_db]` places these in the PG shard that
+ * selects `[pg][auth_db]`.
  */
 
 #include "outbound_submitter_authority_reads.hpp"

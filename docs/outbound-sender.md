@@ -54,7 +54,7 @@ backoff below). A **denial** ends it
 
 | Check | Outcome |
 |---|---|
-| The submitter is no longer permitted (it no longer holds `OutboundRequest:Execute`, its account is deactivated, or it is a federated principal) | denial `submitter_not_permitted` |
+| The submitter is no longer permitted (it no longer holds `OutboundRequest:Execute`, or with RBAC enforcement off its account is no longer admin; its account is deactivated; or it is a federated principal) | denial `submitter_not_permitted` |
 | The submitter check could not be answered | hold `authority_unavailable` |
 | The connection no longer exists | denial `connection_removed` |
 | The connection could not be read | hold `store_unavailable` |
@@ -73,8 +73,8 @@ backoff below). A **denial** ends it
 | The intent audit row could not be stored | hold `audit_unavailable` |
 | An exception before the intent (nothing was sent) | hold `internal_error` |
 
-The submitter check is "the submitter still holds `OutboundRequest:Execute` and, for a local user,
-has an active account". A grant row survives a deactivation, so the local account must also still exist
+The submitter check is "the submitter still holds `OutboundRequest:Execute` (with RBAC enforcement
+off, its account's role is still admin) and, for a local user, has an active account". A grant row survives a deactivation, so the local account must also still exist
 and be active. A submitter whose id contains a colon
 (a federated principal, which has no local account row) is refused without asking: the request ends
 `dead` with `submitter_not_permitted` and one audit row, and the same goes for an empty submitter.
