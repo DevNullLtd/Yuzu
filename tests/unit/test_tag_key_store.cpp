@@ -67,7 +67,9 @@
 #include <latch>
 #include <map>
 #include <memory>
+#include <new>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -770,6 +772,101 @@ TEST_CASE("tag key store: a failed draw, wrap, write or publish is unavailable a
         CHECK(opened.reason == TagKeyReason::io_error);
         CHECK(fs.files.empty()); // the temporary file was removed, nothing was published
         CHECK(fs.removes == 1);
+    }
+}
+
+TEST_CASE("tag key store: an operation that throws is unavailable/io_error and touches no file",
+          "[tag_key][store]") {
+    enum class Throws { check_volume, read_file, random, write_temp, publish, unwrap };
+    for (const Throws where : {Throws::check_volume, Throws::read_file, Throws::random, Throws::write_temp,
+                               Throws::publish, Throws::unwrap}) {
+        INFO(static_cast<int>(where));
+        // `unwrap` is only called for a file that is there, so that row loads a wrapped key.
+        FakeFiles fs;
+        fs.wrapped = where == Throws::unwrap;
+        if (where == Throws::unwrap)
+            fs.put(envelope_text(FakeFiles::xor_all(payload_text(0, key_of(0x22)))));
+        auto ops = fs.ops();
+        switch (where) {
+        case Throws::check_volume:
+            ops.check_volume = [](const std::filesystem::path&) -> TagKeyReason { throw std::runtime_error("volume"); };
+            break;
+        case Throws::read_file:
+            ops.read_file = [](const std::filesystem::path&) -> ag::TagKeyFileRead { throw std::runtime_error("read"); };
+            break;
+        case Throws::random:
+            ops.random = [](unsigned char*, std::size_t) -> bool { throw std::bad_alloc(); };
+            break;
+        case Throws::write_temp:
+            ops.write_temp = [](const std::filesystem::path&, std::string_view) -> ag::TagKeyTempWrite {
+                throw std::runtime_error("write");
+            };
+            break;
+        case Throws::publish:
+            ops.publish = [](const std::filesystem::path&, const std::filesystem::path&, bool) -> ag::TagKeyPublish {
+                throw std::runtime_error("publish");
+            };
+            break;
+        case Throws::unwrap:
+            ops.unwrap = [](std::string_view) -> std::optional<yuzu::shared::SecretBytes> {
+                throw std::runtime_error("unwrap");
+            };
+            break;
+        }
+        const auto before = fs.snapshot();
+        const auto opened = ag::TagKey::open_or_create_for_test(kDir, ops);
+        CHECK(opened.status == ag::TagKeyStatus::unavailable);
+        CHECK(opened.reason == TagKeyReason::io_error);
+        CHECK_FALSE(opened.key.has_value());
+        if (where != Throws::publish) // a throw at the publish leaves the temporary file the removal then takes
+            CHECK(fs.snapshot() == before);
+        else
+            CHECK_FALSE(fs.has_temp());
+        const auto rotated = ag::TagKey::rotate_for_test(kDir, ops);
+        CHECK(rotated.status == ag::TagKeyStatus::unavailable);
+        CHECK(rotated.reason == TagKeyReason::io_error);
+    }
+}
+
+TEST_CASE("tag key store: a remove_temp that throws after a failed publish is io_error and no exception leaves",
+          "[tag_key][store]") {
+    FakeFiles fs;
+    fs.publish_answers_failed = ag::TagKeyPublish::failed;
+    auto ops = fs.ops();
+    ops.remove_temp = [&fs](const std::filesystem::path&) { ++fs.removes; throw std::runtime_error("remove"); };
+    const auto opened = ag::TagKey::open_or_create_for_test(kDir, ops);
+    CHECK(opened.status == ag::TagKeyStatus::unavailable);
+    CHECK(opened.reason == TagKeyReason::io_error);
+    CHECK(fs.removes == 1);
+    CHECK(fs.has_temp()); // the removal failed: the temporary file stays, and the call still ends
+    CHECK_FALSE(fs.files.contains(std::string(ag::kTagKeyFileName)));
+}
+
+TEST_CASE("tag key store: an operation set with an empty field is refused before any call", "[tag_key][store]") {
+    enum class Empty { read_file, random, write_temp, publish, remove_temp, wrap_only, unwrap_only };
+    for (const Empty which : {Empty::read_file, Empty::random, Empty::write_temp, Empty::publish, Empty::remove_temp,
+                              Empty::wrap_only, Empty::unwrap_only}) {
+        INFO(static_cast<int>(which));
+        FakeFiles fs;
+        fs.wrapped = which == Empty::wrap_only || which == Empty::unwrap_only;
+        auto ops = fs.ops();
+        switch (which) {
+        case Empty::read_file: ops.read_file = nullptr; break;
+        case Empty::random: ops.random = nullptr; break;
+        case Empty::write_temp: ops.write_temp = nullptr; break;
+        case Empty::publish: ops.publish = nullptr; break;
+        case Empty::remove_temp: ops.remove_temp = nullptr; break;
+        case Empty::wrap_only: ops.unwrap = nullptr; break;
+        case Empty::unwrap_only: ops.wrap = nullptr; break;
+        }
+        for (const bool rotate : {false, true}) {
+            const auto opened = rotate ? ag::TagKey::rotate_for_test(kDir, ops)
+                                       : ag::TagKey::open_or_create_for_test(kDir, ops);
+            CHECK(opened.status == ag::TagKeyStatus::unavailable);
+            CHECK(opened.reason == TagKeyReason::io_error);
+        }
+        CHECK(fs.volume_checks + fs.reads + fs.writes + fs.publishes + fs.removes == 0);
+        CHECK(fs.files.empty());
     }
 }
 

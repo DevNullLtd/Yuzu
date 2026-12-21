@@ -45,6 +45,24 @@ TagKeyOpen unavailable(TagKeyReason reason) {
     return TagKeyOpen{TagKeyStatus::unavailable, reason, false, std::nullopt};
 }
 
+/// The one barrier of the key's entry points: an operation (an injected one, an OS one, an allocation) that
+/// throws answers unavailable/io_error, with the file as it was; no exception leaves the store.
+template <typename Fn>
+TagKeyOpen contained(Fn&& fn) noexcept {
+    try {
+        return fn();
+    } catch (...) {
+        return unavailable(TagKeyReason::io_error);
+    }
+}
+
+/// Whether every operation a call makes is there: an empty one would throw std::bad_function_call mid-call.
+/// check_volume may be empty (no volume rule); wrap and unwrap are both set or both empty.
+bool complete(const TagKeyOps& ops) noexcept {
+    return ops.read_file && ops.random && ops.write_temp && ops.publish && ops.remove_temp &&
+           static_cast<bool>(ops.wrap) == static_cast<bool>(ops.unwrap);
+}
+
 /// Reads and decodes the key file. Never creates, repairs, moves or deletes: it calls no operation that
 /// could.
 Loaded load(const TagKeyOps& ops, const std::filesystem::path& file) {
@@ -83,8 +101,14 @@ public:
     TempRemover(const TempRemover&) = delete;
     TempRemover& operator=(const TempRemover&) = delete;
     ~TempRemover() {
-        if (armed_)
+        if (!armed_)
+            return;
+        try {
             ops_.remove_temp(temp_);
+        } catch (...) {
+            // A throw that leaves a destructor ends the process, and an outer barrier cannot catch it: the
+            // temporary file stays, holding a key that was never published.
+        }
     }
     void dismiss() noexcept { armed_ = false; }
 
@@ -175,6 +199,8 @@ struct TagKeyOpener {
     }
 
     static TagKeyOpen open_or_create(const std::filesystem::path& data_dir, const TagKeyOps& ops) {
+        if (!complete(ops))
+            return unavailable(TagKeyReason::io_error);
         if (const TagKeyReason reason = volume_reason(ops, data_dir); reason != TagKeyReason::none)
             return unavailable(reason);
         const std::filesystem::path file = data_dir / std::filesystem::path(kTagKeyFileName);
@@ -193,6 +219,8 @@ struct TagKeyOpener {
     }
 
     static TagKeyOpen rotate(const std::filesystem::path& data_dir, const TagKeyOps& ops) {
+        if (!complete(ops))
+            return unavailable(TagKeyReason::io_error);
         if (const TagKeyReason reason = volume_reason(ops, data_dir); reason != TagKeyReason::none)
             return unavailable(reason);
         const std::filesystem::path file = data_dir / std::filesystem::path(kTagKeyFileName);
@@ -222,11 +250,11 @@ private:
 };
 
 TagKeyOpen TagKey::open_or_create_for_test(const std::filesystem::path& data_dir, const TagKeyOps& ops) {
-    return TagKeyOpener::open_or_create(data_dir, ops);
+    return contained([&] { return TagKeyOpener::open_or_create(data_dir, ops); });
 }
 
 TagKeyOpen TagKey::rotate_for_test(const std::filesystem::path& data_dir, const TagKeyOps& ops) {
-    return TagKeyOpener::rotate(data_dir, ops);
+    return contained([&] { return TagKeyOpener::rotate(data_dir, ops); });
 }
 
 namespace {
@@ -261,13 +289,17 @@ TagKeyOpen unsupported() {
 } // namespace
 
 TagKeyOpen TagKey::open_or_create(const std::filesystem::path& data_dir) {
-    const std::optional<TagKeyOps> ops = platform_ops();
-    return ops ? TagKeyOpener::open_or_create(data_dir, *ops) : unsupported();
+    return contained([&]() -> TagKeyOpen {
+        const std::optional<TagKeyOps> ops = platform_ops();
+        return ops ? TagKeyOpener::open_or_create(data_dir, *ops) : unsupported();
+    });
 }
 
 TagKeyOpen TagKey::rotate(const std::filesystem::path& data_dir) {
-    const std::optional<TagKeyOps> ops = platform_ops();
-    return ops ? TagKeyOpener::rotate(data_dir, *ops) : unsupported();
+    return contained([&]() -> TagKeyOpen {
+        const std::optional<TagKeyOps> ops = platform_ops();
+        return ops ? TagKeyOpener::rotate(data_dir, *ops) : unsupported();
+    });
 }
 
 } // namespace yuzu::agent
