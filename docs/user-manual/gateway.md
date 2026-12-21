@@ -3082,7 +3082,8 @@ written by the VM, and whether it contains the held frames has not been checked.
   release: it logs how many events it held and they are lost. Restarting only the upstream client
   process inside the gateway loses nothing: the table survives it.
   **Before a planned restart of a gateway**, wait for `yuzu_gw_guardian_forward_held`
-  to reach 0 (it is sampled once a second), or accept that the held events are lost. During a
+  and `yuzu_gw_guardian_owed_agents` to reach 0 (both are sampled once a second), or accept that the
+  held events, and the replays the owed agents are due, are lost. During a
   server outage `held` does not fall, so a restart to "fix" the outage discards the events the
   gateway was keeping for it. Do not add a restart to a response to `YuzuGatewayUpstreamSlow`.
 - Events the gateway gives up on are counted, not re-sent by the gateway: held past the TTL during a
@@ -6773,7 +6774,7 @@ that are actually emitted are listed.
 | `yuzu_gw_guardian_forward_lost_total` | counter | Guardian forwards the gateway gave up on for good, by `reason` (`rejected`, `too_large` (a report over 128 KiB), `unavailable`, `no_custody`, `no_custody_refused`; all created at 0). `rejected` and `no_custody` end a forward the gateway had accepted; `too_large`, `unavailable` and `no_custody_refused` are refusals at admission (never accepted). The two `no_custody` reasons are the give-ups for an agent that answered a gateway signal with a failure and so keeps no copy (every agent before a later agent release that keeps a copy); keep them off a page until your agents carry it. Any increase means a Guardian event did not reach the server and sending it again cannot work. See "Guardian forward hold" |
 | `yuzu_gw_guardian_forward_recovered_total` | counter | Held forwards indexed again after the upstream process restarted, in flight or not, and held events found without a queue entry after a repair of the hold's counters (a session killed between adding an event and waking the upstream process), so it rises after a repair with no restart. A recovered report may never have been counted accepted, and one whose wake-up was still on its way is counted although nothing was lost. Created at 0 |
 | `yuzu_gw_guardian_forward_dropped_total` | counter | Retired, superseded by `yuzu_gw_guardian_forward_returned_total` and `yuzu_gw_guardian_forward_lost_total`: kept and created at 0 (`reason` `circuit_open`, `at_capacity`) so a dashboard that reads it does not break, but no longer incremented |
-| `yuzu_gw_guardian_forward_held` | gauge | Guardian forwards held now. A restart of the gateway discards them uncounted: wait for 0 before a planned restart |
+| `yuzu_gw_guardian_forward_held` | gauge | Guardian forwards held now. A restart of the gateway discards them uncounted: before a planned restart, wait for 0 here and on `yuzu_gw_guardian_owed_agents` |
 | `yuzu_gw_guardian_forward_held_bytes` | gauge | Bytes held now (the encoded size of each held frame, not resident memory) |
 | `yuzu_gw_guardian_forward_oldest_age_seconds` | gauge | Age of the oldest held forward |
 | `yuzu_gw_guardian_owed_agents` | gauge | Agents the gateway owes a replay of their Guardian reports, not yet asked or with a replay out (see "Owed agents" in the hold section); falls when the agent confirms its replay complete, ends its session, is absent for two minutes or answers a signal with a failure that says it keeps no copy; 0 when none |
