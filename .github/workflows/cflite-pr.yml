@@ -87,6 +87,7 @@ on:
       - 'agents/shared/ntfs_usn_*'
       - 'tests/fuzz/**'
       - '.clusterfuzzlite/**'
+      - 'scripts/ci/cflite_fetch_corpora.py'
       - '.github/workflows/cflite-pr.yml'
 
 concurrency:
@@ -105,20 +106,18 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      actions: read            # the corpus step and the coverage lookups read
-                               # cross-workflow artifacts (cifuzz-corpus-<target>,
-                               # cifuzz-coverage-latest) by name via the REST
-                               # artifact API; unspecified scopes in this block
-                               # are none, which silently breaks both corpus
-                               # download and target pruning
+      actions: read            # the fetch script and build_fuzzers read artifacts
+                               # (cifuzz-corpus-<target>, cifuzz-coverage-latest)
+                               # via the REST artifact API; unspecified scopes
+                               # in this block are none, which degrades every run
+                               # to seeds + keep-all
       security-events: write   # SARIF upload of crash findings
     steps:
       # #3770: a non-empty-but-STALE cifuzz-coverage-latest actively prunes a
       # target that IS affected by this PR (upstream's own fail-open only
       # protects the EMPTY-match case - see docs/ci-architecture.md's
-      # ClusterFuzzLite section). This step re-runs the SAME name-scoped
-      # artifact lookup build_fuzzers itself uses (`actions: read`, already
-      # granted above) and, if the newest match is older than MAX_AGE_DAYS
+      # ClusterFuzzLite section). This step looks the same artifact up by
+      # name (`actions: read`, already granted above) and, if the newest match is older than MAX_AGE_DAYS
       # or its age can't be trusted at all, forces build_fuzzers into
       # keep-all instead of letting it prune off a possibly-stale map. No
       # new permission scope: keep-all only means NOT passing
@@ -154,19 +153,19 @@ jobs:
             echo "force_keep_all=true" >> "$GITHUB_OUTPUT"
             exit 0
           }
-          artifact=$(gh api "repos/${{ github.repository }}/actions/artifacts?name=cifuzz-coverage-latest&per_page=1" \
-            --jq '.artifacts[0] // empty') || fail_safe "could not query the GitHub artifacts API (gh api exit $?)"
+          artifact=$(gh api "repos/${{ github.repository }}/actions/artifacts?name=cifuzz-coverage-latest&per_page=100" \
+            --jq '[.artifacts[] | select(.expired == false)][0] // empty') || fail_safe "could not query the GitHub artifacts API (gh api exit $?)"
+          # Nothing to prune against. Say keep-all explicitly: build_fuzzers
+          # would reach the same answer, but only after paging through every
+          # artifact in the repo for one that is not there (#10137).
           if [ -z "$artifact" ]; then
-            echo "::notice title=cflite coverage age::no cifuzz-coverage-latest artifact found - build_fuzzers will fail open to keep-all on its own (nothing to prune against)."
-            echo "force_keep_all=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=cflite coverage age::no live cifuzz-coverage-latest artifact found - keep-all (nothing to prune against)."
+            echo "force_keep_all=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # A matched-but-malformed artifact record (missing/null created_at)
-          # is NOT the same as no artifact: the "not found" branch above is
-          # safe only because build_fuzzers's own lookup will find nothing
-          # either, whereas here an artifact genuinely exists and we just
-          # can't read its age - defaulting that to "prune normally" would
-          # be the least safe of the two, not the most.
+          # is NOT the same as no artifact: an artifact genuinely exists and
+          # we just can't read its age, so warn as well as keeping all.
           created_at=$(jq -r '.created_at // empty' <<< "$artifact")
           if [ -z "$created_at" ]; then
             fail_safe "found a cifuzz-coverage-latest artifact record with no created_at field"
@@ -216,78 +215,24 @@ jobs:
           keep-unaffected-fuzz-targets: ${{ steps.coverage_age.outputs.force_keep_all }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      # Corpus by name. run_fuzzers' own lookup lists every artifact in the
-      # repository when the named one is missing, so it is not used for the
-      # corpus: this step asks for each built target's corpus by name (one
-      # lookup and one download per target), takes the newest unexpired one, and unpacks it
-      # where run_fuzzers expects it. A missing corpus, an API error or a bad
-      # archive is a notice and an empty directory, never a failed job.
-      - name: Fetch fuzz corpora by name
+      # #10137: run_fuzzers looks a corpus up by paging through EVERY artifact
+      # in the repo and never stops on an empty page, so a target with no
+      # corpus can use up the repo's shared API quota (run 50813967458 died at
+      # page 4850). Fetch each corpus by name here instead, and give
+      # run_fuzzers a token GitHub refuses at once, so that lookup ends after
+      # one request. Full reasoning: the script's header.
+      - name: Get the corpus fetch script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: cflite-tools
+          sparse-checkout: scripts/ci/cflite_fetch_corpora.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Fetch stored corpora
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -uo pipefail
-          python3 - <<'PY'
-          import io, os, re, subprocess, sys, tarfile, zipfile
-          MAX_BYTES = 256 * 1024 * 1024
-          def note(msg):
-              print(f"::notice title=cflite corpus::{msg}")
-          def gh(*args):
-              try:
-                  r = subprocess.run(["gh", "api", *args], capture_output=True, timeout=120)
-              except (subprocess.TimeoutExpired, OSError) as e:
-                  return 1, type(e).__name__.encode()
-              return r.returncode, r.stdout
-          def safe(member):
-              parts = member.name.split("/")
-              return (member.isreg() or member.isdir()) and not member.name.startswith("/") and ".." not in parts
-          def fetch(ws, repo, t):
-              dest = os.path.join(ws, "cifuzz-corpus", t)
-              os.makedirs(dest, exist_ok=True)
-              rc, body = gh(f"repos/{repo}/actions/artifacts?name=cifuzz-corpus-{t}&per_page=10",
-                            "--jq", '[.artifacts[] | select(.expired == false)][0].archive_download_url // empty')
-              url = body.decode(errors="replace").strip()
-              if rc != 0:
-                  note(f"{t}: the corpus lookup failed (exit {rc}); fuzzing from the seed corpora")
-                  return
-              if not url:
-                  note(f"{t}: no unexpired stored corpus; fuzzing from the seed corpora")
-                  return
-              rc, blob = gh(url.replace("https://api.github.com/", ""))
-              if rc != 0 or len(blob) > MAX_BYTES:
-                  note(f"{t}: the corpus download failed or is over {MAX_BYTES} bytes; fuzzing from the seed corpora")
-                  return
-              with zipfile.ZipFile(io.BytesIO(blob)) as z, z.open(f"cifuzz-corpus-{t}.tar") as fh:
-                  tar_bytes = fh.read(MAX_BYTES + 1)
-              if len(tar_bytes) > MAX_BYTES:
-                  note(f"{t}: the corpus archive is over {MAX_BYTES} bytes; fuzzing from the seed corpora")
-                  return
-              with tarfile.open(fileobj=io.BytesIO(tar_bytes)) as tar:
-                  members = tar.getmembers()
-                  if not all(safe(m) for m in members):
-                      note(f"{t}: the corpus archive has an unsafe member; fuzzing from the seed corpora")
-                      return
-                  tar.extractall(dest, members=members)
-              note(f"{t}: corpus restored")
-          def main():
-              ws = os.environ["GITHUB_WORKSPACE"]
-              repo = os.environ["REPO"]
-              out = os.path.join(ws, "build-out")
-              name_ok = re.compile(r"^fuzz_[a-z0-9_]{1,80}$")
-              targets = sorted(f for f in os.listdir(out) if name_ok.match(f) and os.access(os.path.join(out, f), os.X_OK)) if os.path.isdir(out) else []
-              if not targets:
-                  note("no fuzz targets found in build-out; nothing to fetch")
-              for t in targets:
-                  try:
-                      fetch(ws, repo, t)
-                  except Exception as e:
-                      note(f"{t}: the corpus could not be restored ({type(e).__name__}); fuzzing from the seed corpora")
-          try:
-              main()
-          except Exception as e:
-              note(f"the corpus step stopped early ({type(e).__name__}); fuzzing from the seed corpora")
-          PY
+        run: python3 cflite-tools/scripts/ci/cflite_fetch_corpora.py --on-error seeds
 
       - name: Run fuzzers
         uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
@@ -296,11 +241,14 @@ jobs:
           # step above filled and makes no artifact API call of its own.
           NO_CLUSTERFUZZ_DEPLOYMENT: 'true'
         with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+          # Not a credential, on purpose: the corpora are already in place (see
+          # above). It also ends the lookup of stored builds that run_fuzzers
+          # makes after a crash. That lookup can only suppress a crash report,
+          # and this repo stores no builds.
+          github-token: not-a-token-corpora-already-fetched
           # Total wall budget split across the retained targets (sequential).
-          # 180s keeps the whole job under ~5.5 min (measured fixed costs:
-          # ~35s image pull + ~68s build + ~37s run-step overhead) - the
-          # operator ceiling is 6 min. parallel-fuzzing runs libFuzzer with
+          # With all 22 targets kept, the whole job took 9m07s and the build
+          # 196s (run 50824118361). parallel-fuzzing runs libFuzzer with
           # one worker per vCPU inside each target's slice, so total
           # executions EXCEED the old 300s single-worker budget (~720
           # core-seconds vs 300 on the 4-vCPU public runners).
