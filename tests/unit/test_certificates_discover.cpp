@@ -2286,13 +2286,14 @@ struct CutRig {
     bool b_cut = true; ///< `b.pem` is the file the stop cuts
     bool load_cut = false; ///< the device's load makes the cut: the leg reads as yielding from then on
     bool yield_up = false;
+    bool a_delivers = false; ///< `a.pem` holds an object too: a read of it delivers before `b.pem` is reached
     std::function<void()> pace; ///< when set, the leg is paced by it
 
     [[nodiscard]] cd::FileRoot root() const {
         return cd::FileRoot{"test:/certs", "trust", "/certs", "/certs",
-                            [](const std::string& name, std::string_view, yuzu::shared::cert::Budget&) {
+                            [a = a_delivers](const std::string& name, std::string_view, yuzu::shared::cert::Budget&) {
                                 cd::ParsedFile parsed;
-                                if (name == "b.pem") {
+                                if (name == "b.pem" || (a && name == "a.pem")) {
                                     cd::FileObject o;
                                     const std::vector<unsigned char> der(8, 0x5a);
                                     o.der.assign(der);
@@ -2388,6 +2389,73 @@ TEST_CASE("discover file source: a file cut after another file of the slice was 
     const cd::Chunk whole = rig.slice(position);
     CHECK(whole.items.size() == 1);
     CHECK(whole.gaps.empty());
+}
+
+namespace {
+
+/// The tries the file position of an answer's cursor holds.
+[[nodiscard]] std::uint32_t cursor_tries(const Answer& answer) {
+    const auto cursor = cd::decode_cursor(answer.cursor(), test_key());
+    REQUIRE(cursor.has_value());
+    const auto pos = cd::detail::decode_file_pos(cursor->position);
+    REQUIRE(pos.has_value());
+    return pos->tries;
+}
+
+} // namespace
+
+TEST_CASE("discover slices: a file cut after a file that delivered in the same slice spends no try, and the third cut at a slice's "
+          "start consumes it",
+          "[certificates_discover]") {
+    CutRig rig;
+    rig.names = {"a.pem", "b.pem"};
+    rig.a_delivers = true;
+    cd::Source files;
+    files.id = "test:/certs";
+    files.kind = "trust";
+    files.read = cd::file_reader(rig.root(), rig.leg());
+    std::vector<cd::Source> plan = {files};
+    const auto slice = [&](const std::string& cursor) {
+        rig.stop_up = false;
+        const auto req = cursor.empty() ? request_of() : request_of({{"cursor", cursor}});
+        return run(env_for(req, &plan), req);
+    };
+    const Answer one = slice("");
+    REQUIRE_FALSE(one.cursor().empty());
+    CHECK(one.count("cert") == 1); // a.pem was delivered, b.pem was cut after it
+    CHECK(cursor_tries(one) == 0); // fails without the fix: b.pem's cut is charged
+    const Answer two = slice(one.cursor());
+    CHECK(cursor_tries(two) == 1); // b.pem is now the slice's first read
+    const Answer three = slice(two.cursor());
+    CHECK(cursor_tries(three) == 2);
+    const Answer four = slice(three.cursor());
+    CHECK(coverage_by_source(four).at("test:/certs")[2] == "deadline_exceeded"); // the third slice-start cut consumed b.pem
+    CHECK(slice(four.cursor()).cursor().empty());
+}
+
+TEST_CASE("discover slices: a file cut as the first read of a second source, after the first finished in the slice, spends no try",
+          "[certificates_discover]") {
+    FakeStore a;
+    a.certs = {"a-1", "a-2", "a-3"};
+    CutRig rig;
+    rig.names = {"b.pem"};
+    cd::Source files;
+    files.id = "win:F";
+    files.kind = "machine";
+    files.read = cd::file_reader(rig.root(), rig.leg());
+    std::vector<cd::Source> plan = {keyed("win:A", "machine", a), files};
+    const auto slice = [&](const std::string& cursor) {
+        rig.stop_up = false;
+        const auto req = cursor.empty() ? request_of() : request_of({{"cursor", cursor}});
+        return run(env_for(req, &plan), req);
+    };
+    const Answer one = slice("");
+    REQUIRE_FALSE(one.cursor().empty());
+    CHECK(coverage_by_source(one).at("win:A")[2] == "-");
+    CHECK(cd::decode_cursor(one.cursor(), test_key())->key == "win:F");
+    CHECK(cursor_tries(one) == 0); // fails without the fix: win:A was read first and the cut is charged
+    const Answer two = slice(one.cursor());
+    CHECK(cursor_tries(two) == 1); // the slice's first read: it spends a try
 }
 
 TEST_CASE("discover file source: a stop hook that throws every call skips no directory and spends no try",

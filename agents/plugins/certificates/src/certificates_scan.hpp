@@ -1597,6 +1597,7 @@ inline void add_layer_props(cd::Item& item, const layers::LayerRoot& layer) {
     if (!read.ok) { // that layer gave no answer: a gap on the store, and the read goes on with the next layer
         chunk.gaps.push_back({cd::CoverageState::partial, read.failure.reason});
     } else {
+        chunk.charged = read.charged; // the layer's read spent a try: the driver may take it back
         for (cd::SourceStatus& gap : read.gaps)
             chunk.gaps.push_back(std::move(gap));
         if (!read.unanswered.empty()) { // the content reader did not answer: the store's read is asked again at that layer

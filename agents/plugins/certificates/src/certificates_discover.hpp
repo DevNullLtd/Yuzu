@@ -203,6 +203,10 @@ struct Chunk {
     /// The action's stop cut this read: the items it holds are written (a text item is written whatever the stop says),
     /// then the slice ends and `end_position` is where the next slice starts. A source with nothing to deliver returns none.
     bool interrupted = false;
+    /// The cut that ended this read spent one of its position's tries, or, on the last try, consumed the file. A driver whose
+    /// slice read something before this read takes the cut back: it ends the slice at the position it asked this read at and
+    /// keeps nothing of this chunk. false: no try was spent, or the source keeps none.
+    bool charged = false;
     /// The cause (`deadline_exceeded`, `call_in_progress` or `abandoned_call_pending`) of a call this read made and the
     /// bounded call did not answer (a file's content read, a listing, a registry read). `items` are what was read before
     /// it, `finished` is false and `end_position` is where the read asks again. The driver ends the slice at the source;
@@ -1399,8 +1403,9 @@ struct Located {
         std::optional<Found> found;
         bool stop_seen = false; // the walker's own check of the stop answered true
         bool retry = false; // the action's stop cut the read of the file at this position: the next slice reads it again
-        bool progressed = false; // a file of this slice before the one at hand was read and gave nothing: the cut had less than the slice
+        bool progressed = false; // a file of this call before the one at hand was read and gave nothing: the cut had less than the slice
         bool uncharged = false; // the cut at hand spends no try (progress, the device's load, or a throw)
+        bool charged = false;   // the cut at hand spent a try: the driver takes it back when its slice read before this call
         std::string unanswered_cause; // the cause of a read the content reader did not answer, when it is one of the closed reasons
         fsw::WalkLimits limits;
         limits.max_depth = root.depth;
@@ -1426,10 +1431,12 @@ struct Located {
         };
         // The stop predicate cut a read of the file at this position: the next slice starts at the same position. A cut that
         // had the slice's whole start raises the count, and the third such cut consumes the file as a gap; a cut after other
-        // files of the slice were read, or one the device's load made, raises nothing. True: the walk stops at this file.
+        // files of this call were read, or one the device's load made, raises nothing, and one after an earlier read of the
+        // slice is taken back by the driver (Chunk::charged). True: the walk stops at this file.
         const auto yielded = [&] { return leg.yielding && leg.yielding(); };
         const auto tries_remain = [&] {
             uncharged = uncharged || progressed || yielded();
+            charged = !uncharged;
             return uncharged || resume->tries + 1 < kMaxReadTries;
         };
         // A read the content reader did not answer (a bounded call that timed out, was rejected, found the slot busy or
@@ -1652,8 +1659,8 @@ struct Located {
                 // again). With tries left nothing of this parse is kept
                 // and a later slice reads the file whole; on the last try what the parser decoded ahead of the stop is
                 // delivered with its gap, and a parser that needs the whole file to answer (a keyring) delivers none.
-                if (tries_remain() &&
-                    std::ranges::any_of(parsed.gaps, [](const SourceStatus& g) { return g.reason == "deadline_exceeded"; })) {
+                if (std::ranges::any_of(parsed.gaps, [](const SourceStatus& g) { return g.reason == "deadline_exceeded"; }) &&
+                    tries_remain()) {
                     retry = true;
                     return true;
                 }
@@ -1730,6 +1737,7 @@ struct Located {
             found.reset();
             retry = true;
             uncharged = true;
+            charged = false;
         }
         if (found && !unanswered_cause.empty()) { // nothing from this walk is kept: the same read is asked again, at the same position
             chunk.finished = false;
@@ -1737,6 +1745,7 @@ struct Located {
             chunk.end_position = detail::encode_file_pos({resume->pos, resume->skip, resume->stamp, resume->count, resume->tries});
             return chunk;
         }
+        chunk.charged = charged;
         if (retry) { // nothing from this walk is kept: the next slice walks to the same file from the same position
             chunk.interrupted = true;
             chunk.finished = false;
@@ -1752,6 +1761,7 @@ struct Located {
             chunk.finished = false;
             const bool load_cut = yielded(); // the device's load cut the walk before it moved: no verdict on the position
             const std::uint32_t tries = resume->tries + (load_cut ? 0 : 1);
+            chunk.charged = stop_seen && !load_cut; // a stall the driver reads again in the same slice is not taken back
             if (tries < kMaxReadTries) { // the driver reads again while the action's budget lasts
                 chunk.interrupted = stop_seen || load_cut;
                 chunk.end_position = detail::encode_file_pos({res.position, resume->skip, resume->stamp, resume->count, tries});
@@ -2100,6 +2110,7 @@ struct SliceRun {
     std::size_t plan_sources = 0;    ///< sources in the plans of the stages this slice built, after the kind filter
     // The cause of the first read of this slice that did not answer, across every source and stage; empty: none.
     std::string unanswered;
+    bool read_returned = false; ///< a read of this slice, in some source, has returned
     bool ended = false;
     CursorState next; // the state the cursor row will carry when the slice ends inside the plan
     std::size_t next_index = 0; ///< the plan index of the source the slice ended in; stand_in writes it into `next`
@@ -2295,6 +2306,11 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
                 chunk.changed = false;
                 chunk.gaps.push_back({CoverageState::partial, "store_changed_during_read"});
             }
+        }
+        const bool read_before = std::exchange(s.read_returned, true);
+        if (chunk.charged && read_before) { // a cut that is not the slice's first read spends no try: the slice ends where it asked
+            end_in_source(s, run, si, at.position, at);
+            break;
         }
         if (s.unanswered.empty() && !chunk.unanswered.empty())
             s.unanswered = chunk.unanswered;
