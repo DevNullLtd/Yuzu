@@ -3135,6 +3135,14 @@ TEST_CASE("audit-only fragments: an enforce member, a target outside the allow-l
     CHECK(edit->status == 403);
     CHECK(h.baselines->get_members("bl-ok") == std::vector<std::string>{"a1"});
 
+    // An edit replaces the member set, so a baseline that holds an enforce member today is not
+    // editable by the supervised token even when every posted guard is audit-only.
+    auto edit_enf = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl-enf",
+                                    "name=BLEnf&guards=AuditOne", "application/x-www-form-urlencoded");
+    REQUIRE(edit_enf != nullptr);
+    CHECK(edit_enf->status == 403);
+    CHECK(h.baselines->get_members("bl-enf") == std::vector<std::string>{"e1"});
+
     // An audit-only baseline's deploy is refused while ANOTHER deployed baseline holds an enforce
     // rule: the push that follows sends the union.
     h.session_mcp_tier.clear();

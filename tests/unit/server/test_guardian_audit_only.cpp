@@ -181,7 +181,7 @@ TEST_CASE("audit-only: file hashing is never admitted; file-exists and service r
     CHECK(judge_audit_only("audit", file("file-exists", "C:\\Program Files\\Zoom\\bin\\Zoom.exe")).admitted());
     CHECK(judge_audit_only("audit", file("file-exists", "C:/Users/Public/Teams/Update.exe")).admitted());
     CHECK(judge_audit_only("audit", file("file-exists", "/usr/bin/sudo")).admitted());
-    for (const char* bad : {"\\\\host\\c$\\x", "//host/share/x", "\\\\?\\GLOBALROOT\\Device\\x",
+    for (const char* bad : {"\\\\host\\c$\\x", "//host/share/x", "\\/host/share/x", "/\\host\\share\\x", "\\\\?\\GLOBALROOT\\Device\\x",
                             "\\\\.\\PhysicalDrive0", "C:\\x::$DATA", "C:\\PROGRA~1\\x", "C:\\a\\..\\b",
                             "C:\\a\\.\\b", "relative\\path", "C:\\a\\nul", "C:\\a\\COM1.txt", "C:\\a\\b.",
                             "C:\\a\\b ", "%SystemRoot%\\x", "/proc/1/environ", "/sys/kernel/x",

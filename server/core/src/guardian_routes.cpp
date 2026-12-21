@@ -3330,11 +3330,14 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
                                                    "guaranteed_state.baseline.update", id, &who))
                      return;
                  if (deny_cross_origin_(req, res, "guaranteed_state.baseline.update", id)) return;
-                 // Audit-only admission, supervised token only (see the create route above).
+                 // Audit-only admission, supervised token only (see the create route above). An edit
+                 // replaces the member set, so both the posted guards and the members the baseline
+                 // holds now (and any deployed set) must be audit-only: no enforce member is dropped.
                  std::optional<guardian::AuditOnlyAdmissionScope> audit_only_scope;
                  if (who && who->mcp_tier == "supervised")
                      audit_only_scope.emplace(guardian::AuditOnlyRoute::kBaselineEdit,
-                                              posted_guards_are_audit_only(req));
+                                              posted_guards_are_audit_only(req) &&
+                                                  deploy_set_is_audit_only(id));
                  if (!perm_fn_(req, res, "GuaranteedState", "Write")) return;
                  update_baseline_from_form(req, res, id);
              });

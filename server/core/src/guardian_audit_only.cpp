@@ -196,8 +196,9 @@ bool file_exists_path_admitted(std::string_view path) {
         if (c == '%' || c == '~' || c == '*' || c == '?' || c == '<' || c == '>' || c == '|' ||
             c == '"')
             return false;
-    if (path.starts_with("\\\\") || path.starts_with("//"))
-        return false; // UNC, \\?\ and \\.\ device syntax
+    const auto is_sep = [](char c) { return c == '\\' || c == '/'; };
+    if (path.size() >= 2 && is_sep(path[0]) && is_sep(path[1]))
+        return false; // UNC, \\?\ and \\.\ device syntax, in any mix of the two separators
     const bool drive = path.size() >= 3 && std::isalpha(static_cast<unsigned char>(path[0])) &&
                        path[1] == ':' && (path[2] == '\\' || path[2] == '/');
     const bool posix = path.front() == '/';
