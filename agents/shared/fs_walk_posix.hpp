@@ -438,6 +438,8 @@ struct PosixFsOptions {
     // Judge the filesystem of a directory opened for listing (local_path::posix_fd_refusal) and refuse a
     // network, FUSE or pseudo one before a name is read: a mount that appeared after the caller's mount list.
     bool judge_listed_fs{false};
+    // test seam: the refusal a directory opened for listing is judged as; empty = local_path::posix_fd_refusal
+    std::function<local_path::Refusal(int fd)> listed_fs_judge;
     // Mount spellings no hop, listed entry or match may name, compared in the judged spelling (NFC and case folded on
     // macOS), on top of the exact `network_mounts`.
     std::vector<std::string> folded_mounts;
@@ -828,9 +830,16 @@ private:
             return a;
         }
         int fs_err = 0;
-        if (opts_.judge_listed_fs && local_path::posix_fd_refusal(a.fd(), fs_err) != local_path::Refusal::none) {
-            out.error = true;
-            return a;
+        if (opts_.judge_listed_fs) {
+            const auto refusal = opts_.listed_fs_judge ? opts_.listed_fs_judge(a.fd())
+                                                       : local_path::posix_fd_refusal(a.fd(), fs_err);
+            if (refusal != local_path::Refusal::none) {
+                out.error = true;
+                // A network mount is excluded by policy, not a fault; every other refusal reads as unreadable.
+                if (refusal == local_path::Refusal::network_or_device)
+                    out.cause = ListError::network_mount;
+                return a;
+            }
         }
         out.dev = dev;
         out.file_id = static_cast<std::uint64_t>(st.st_ino);

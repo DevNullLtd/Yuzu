@@ -28,7 +28,7 @@ pre-staged/queryable-empty, not hard-unsupported).
 
 _Last re-verified against code: 2026-07-21 (all rows re-checked against the cited
 sources on the consolidated macOS-parity branch; see [Verification](#verification))._
-_Last hand-updated: 2026-12-11 (Echo mapdrive Windows cell); before that 2026-12-08 (endpoint clock offset row); before that 2026-10-03 (network_config `routes` action; before that 2026-08-24,
+_Last hand-updated: 2026-12-19 (network_config adapter kind and Windows tunnel adapters); before that 2026-12-11 (Echo mapdrive Windows cell); before that 2026-12-08 (endpoint clock offset row); before that 2026-10-03 (network_config `routes` action; before that 2026-08-24,
 the network_config native-leg migration). Scope note: only the `network_config` rows
 were re-verified against source on those dates — the full-matrix re-verification stamp
 above deliberately still reads 2026-07-21, because no other row was re-checked._
@@ -135,7 +135,7 @@ duplicates.
 | netprobe | ✅ | ✅ | ✅ | `_WIN32` vs POSIX portable sockets |
 | netstat | ✅ | ✅ | ✅ | linux/apple/win branches. `attribution` action additionally resolves the owning process's name/path (folds the retired sockwho plugin in, #3403) |
 | network_actions | ✅ | ✅ | ✅ | win/linux/apple branches. macOS `flush_dns` runs both `dscacheutil -flushcache` **and** `killall -HUP mDNSResponder` (the load-bearing reset), honest status from real exit codes (`network_actions_plugin.cpp`) |
-| network_config | ✅ | ✅ | ✅ | win/linux/apple throughout, no `/bin/sh` on any leg. Linux rtnetlink + `/proc/net/arp`; macOS getifaddrs + `SIOCGIFMEDIA` link speed + PF_ROUTE + SCDynamicStore. `arp` is now live on Linux and macOS; `routes` reports the full routing table on all three OSes at rung 1 (constrained on each, see the routing-table row); `dns_cache` stays an honest `unsupported` sentinel on macOS (`network_config_plugin.cpp`) |
+| network_config | ✅ | ✅ | ✅ | win/linux/apple throughout, no `/bin/sh` on any leg. Linux rtnetlink + `/proc/net/arp`; macOS getifaddrs + `SIOCGIFMEDIA` link speed + PF_ROUTE + SCDynamicStore. `arp` is live on Linux and macOS; `routes` reports the full routing table on all three OSes at rung 1 (constrained on each, see the routing-table row); `dns_cache` stays an honest `unsupported` sentinel on macOS (`network_config_plugin.cpp`). `adapters` rows end with a `kind` column from what the OS declares (Windows ifType, Linux rtnetlink driver kind then link type, macOS interface type); Windows lists tunnel adapters in `adapters`, `ip_addresses` and `dns_servers` and never answers `vpn`; a failed Windows `dns_cache` read and an OS-refused Windows adapter-list read declare `UNAVAILABLE` |
 | network_diag | ✅ | ✅ | ✅ | win/linux/apple all implemented |
 | os_info | ✅ | ✅ | ✅ | linux/apple/win branches |
 | peripherals | ✅ | ✅ | ✅ | USB/PCI/Thunderbolt bus inventory. macOS + Linux full (IOKit / sysfs, both rung 1). Windows: usb/pci full via SetupAPI (`SetupDiGetClassDevsW` + `SPDRP_HARDWAREID`/`COMPATIBLEIDS`), rung 1; thunderbolt constrained — string-heuristic identification (DEVICEDESC contains Thunderbolt/USB4), no dedicated Thunderbolt device class in SetupAPI, same constrained shape as the Linux leg |
@@ -699,19 +699,31 @@ implementation is.
 | network_diag | connections | windows | supported | 1 | GetExtendedTcpTable | - |
 | os_info | os_name | linux | supported | 1 | /etc/os-release | - |
 | os_info | os_name | macos | supported | 1 | SystemVersion.plist + sysctlbyname | - |
-| os_info | os_name | windows | supported | 1 | Reg*W CurrentVersion\\ProductName + build-number correction | - |
+| os_info | os_name | windows | supported | 1 | bounded registry read: CurrentVersion ProductName + build-number correction | - |
 | os_info | os_version | linux | supported | 1 | uname(2) | - |
 | os_info | os_version | macos | supported | 1 | uname(2) + SystemVersion.plist + sysctlbyname | - |
 | os_info | os_version | windows | supported | 1 | RtlGetVersion (ntdll) | - |
 | os_info | os_build | linux | supported | 1 | /proc/version | - |
 | os_info | os_build | macos | supported | 1 | SystemVersion.plist + sysctlbyname | - |
-| os_info | os_build | windows | supported | 1 | Reg*W CurrentBuildNumber + UBR | - |
+| os_info | os_build | windows | supported | 1 | bounded registry read: CurrentVersion CurrentBuildNumber + UBR | - |
 | os_info | os_arch | linux | supported | 1 | uname(2) | - |
 | os_info | os_arch | macos | supported | 1 | uname(2) | - |
 | os_info | os_arch | windows | supported | 1 | GetNativeSystemInfo | - |
 | os_info | uptime | linux | supported | 1 | /proc/uptime | - |
 | os_info | uptime | macos | supported | 1 | sysctl(2) KERN_BOOTTIME | - |
 | os_info | uptime | windows | supported | 1 | GetTickCount64 | - |
+| os_info | os_display_version | linux | supported | 1 | /etc/os-release VERSION_ID | - |
+| os_info | os_display_version | macos | supported | 1 | SystemVersion.plist + sysctlbyname | - |
+| os_info | os_display_version | windows | supported | 1 | bounded registry read: CurrentVersion DisplayVersion, else ReleaseId | - |
+| os_info | timezone | linux | supported | 1 | readlink /etc/localtime, else /etc/timezone | the name is the operating system's own |
+| os_info | timezone | macos | supported | 1 | readlink /etc/localtime | the name is the operating system's own |
+| os_info | timezone | windows | supported | 1 | bounded registry read: TimeZoneInformation TimeZoneKeyName | the name is the operating system's own; Windows names are not IANA names |
+| os_info | last_boot | linux | supported | 1 | /proc/stat btime | moves only on a restart or when the system clock is stepped |
+| os_info | last_boot | macos | supported | 1 | sysctl(2) KERN_BOOTTIME | moves only on a restart or when the system clock is stepped |
+| os_info | last_boot | windows | supported | 1 | NtQuerySystemInformation SystemTimeOfDayInformation | moves only on a restart or when the system clock is stepped |
+| os_info | install_date | linux | constrained | 1 | statx(2) birth time of / | root filesystem creation time, not an installer record: an image-deployed host reports when the image filesystem was made and a container when its root layer was made; no value where the filesystem keeps no birth time |
+| os_info | install_date | macos | constrained | 1 | stat(2) birth time of /var/db/.AppleSetupDone | when Setup Assistant last completed (first setup or the last erase); an OS update does not move it |
+| os_info | install_date | windows | supported | 1 | bounded registry read: CurrentVersion InstallDate | Windows rewrites the value at each feature update |
 | peripherals | usb | linux | supported | 1 | /sys/bus/usb/devices sysfs attribute reads | - |
 | peripherals | usb | macos | supported | 1 | IOKit IOServiceMatching(IOUSBHostDevice) | - |
 | peripherals | usb | windows | supported | 1 | SetupAPI SetupDiGetClassDevsW(USB enumerator) + SPDRP_HARDWAREID/COMPATIBLEIDS | - |

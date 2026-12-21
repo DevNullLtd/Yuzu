@@ -18,11 +18,10 @@
 #include <yuzu/agent/walk_read.hpp>
 
 #include "bounded_run.hpp" // new_slot, contained_setup
+#include "volume_slots.hpp"
 
 #include <yuzu/agent/bounded_single_flight.hpp>
 
-#include <map>
-#include <mutex>
 #include <utility>
 
 #if defined(_WIN32)
@@ -75,26 +74,30 @@ namespace fsw = yuzu::shared::fs_walk;
 namespace fsr = yuzu::shared::fs_read;
 
 // One page, stamp and hash in flight PER VOLUME, so a read that never returns holds its own volume's slot
-// and no other's. The slots are never destroyed. Past kMaxVolumeSlots distinct (kind, root) pairs the later
-// roots share one slot per kind.
-enum class Kind { page, stamp, hash };
-constexpr std::size_t kMaxVolumeSlots = 384;
+// and no other's. `hash` is held by hash_walk_file around the whole call; `handle_hash` is the slot of the
+// handle hash the call makes inside it (Windows), a second slot of its own, because the inner call would find
+// the outer one held by its own caller. The slots are never destroyed. Past kMaxVolumeSlots distinct
+// (kind, root) pairs the later roots share one slot per kind.
+enum class Kind : unsigned { page, stamp, hash, handle_hash };
+
+// ADR-3008 D6 states how many roots fit before slots are shared: a root holds a slot for each of the reads below.
+#if defined(_WIN32)
+inline constexpr std::size_t kReadsPerRoot = 4; // page, stamp, hash and the handle hash inside it
+inline constexpr std::size_t kRootsBeforeSharing = 96;
+#else
+inline constexpr std::size_t kReadsPerRoot = 3; // page, stamp and hash
+inline constexpr std::size_t kRootsBeforeSharing = 128;
+#endif
+static_assert(detail::kMaxVolumeSlots == kReadsPerRoot * kRootsBeforeSharing);
 
 /// nullptr when the slot could not be made (the caller's read is then Rejected).
 [[nodiscard]] SingleFlightSlot* volume_slot(Kind kind, const std::string& walk_root) noexcept {
-    const auto made = bounded_run::contained_setup([&] {
-        static std::mutex mtx;
-        static auto* const slots = new std::map<std::pair<Kind, std::string>, SingleFlightSlot*>;
-        const std::lock_guard lock{mtx};
-        std::pair<Kind, std::string> key{kind, walk_root};
-        if (!slots->contains(key) && slots->size() >= kMaxVolumeSlots)
-            key.second.clear();
-        SingleFlightSlot*& slot = (*slots)[key];
-        if (slot == nullptr)
-            slot = &bounded_run::new_slot();
-        return slot;
+    // Never destroyed: an abandoned worker can return after the process has begun to exit.
+    const auto table = bounded_run::contained_setup([] {
+        static auto* const slots = new detail::VolumeSlots{detail::kMaxVolumeSlots};
+        return slots;
     });
-    return made.value_or(nullptr);
+    return table ? (*table)->get(static_cast<unsigned>(kind), walk_root) : nullptr;
 }
 
 SingleFlightSlot& g_space_slot = bounded_run::new_slot();
@@ -105,6 +108,7 @@ SingleFlightSlot& g_mounts_slot = bounded_run::new_slot();
 std::atomic<void (*)()> g_test_hook{nullptr};
 std::atomic<void (*)()> g_test_file_read{nullptr};
 std::atomic<bool> g_test_dataless_failure{false};
+std::atomic<bool> g_test_dataless_file{false};
 
 /// One read on a worker that holds the walk's thread scope. `fn` owns everything it touches.
 template <typename Result, typename Fn>
@@ -132,7 +136,7 @@ Result bounded(SingleFlightSlot& slot, std::chrono::milliseconds deadline,
 /// A file whose bytes live in the cloud: macOS marks it dataless, and reading it would download it.
 [[nodiscard]] bool is_dataless(const struct stat& st) noexcept {
 #if defined(__APPLE__)
-    return (st.st_flags & SF_DATALESS) != 0;
+    return (st.st_flags & SF_DATALESS) != 0 || g_test_dataless_file.load();
 #else
     (void)st;
     return false;
@@ -370,6 +374,24 @@ WalkPageRead page_os(const WalkVolume& volume, const std::string& dir, const fsw
     return out;
 }
 
+/// What a refused attribute open of an entry says about it. The open asks for a non-directory, so the kernel
+/// answers a directory (a junction or a directory symbolic link at a file's name included) with the same
+/// access-denied error a refused right gets; the name is then opened as a directory under the refusing
+/// policy, which separates the three: a reparse point is a link, a plain directory is not a regular file,
+/// and a name that opens as neither is what the first open said.
+enum class Refusal { other, access_denied, link, directory };
+
+[[nodiscard]] Refusal refusal_of(HANDLE parent, const std::string& name, const cfs::FileIdentity& identity,
+                                 const cfs::OpenFileResult& opened) {
+    if (wr::list_error_of(opened.reason, static_cast<std::uint32_t>(opened.os_error), opened.reparse_tag) !=
+        fsw::ListError::permission_denied)
+        return Refusal::other;
+    const cfs::OpenDirResult dir = cfs::open_dir_at(parent, name, identity, cfs::ReparseDirs::refuse);
+    if (dir.reason == cfs::Reason::ReparseRejected)
+        return Refusal::link;
+    return dir.h.valid() ? Refusal::directory : Refusal::access_denied;
+}
+
 WalkStampRead stamp_os(const WalkVolume& volume, const std::string& dir, const std::string& name) {
     auto leg = leg_of(volume);
     WalkStampRead out;
@@ -377,8 +399,23 @@ WalkStampRead stamp_os(const WalkVolume& volume, const std::string& dir, const s
     if (held.failure)
         return out;
     const cfs::OpenFileResult opened = cfs::open_file_attributes_at(held.handle, name, leg.identity());
-    if (!opened.h.valid() || judge(opened) != Judgement::file)
+    if (!opened.h.valid()) {
+        if (refusal_of(held.handle, name, leg.identity(), opened) == Refusal::link)
+            out.kind = WalkStampKind::link;
+        return out;
+    }
+    switch (judge(opened)) {
+    case Judgement::file:
+        break;
+    case Judgement::recalled: // first seen on the opened handle: the listing did not say so
+        out.kind = WalkStampKind::placeholder;
+        return out;
+    case Judgement::link:
+        out.kind = WalkStampKind::link;
+        return out;
+    case Judgement::other:
         return out; // unreadable for this slice
+    }
     if (const auto stamp = fsw::content_stamp(opened.h.get())) {
         out.kind = WalkStampKind::stamped;
         out.stamp = *stamp;
@@ -433,7 +470,7 @@ WalkHashKind walk_hash_kind_of(const win::HandleHashResult& r) noexcept {
 namespace {
 
 /// The file at `path`, whose directory is a directory of the volume's drive.
-WalkHashRead hash_os(const WalkVolume& volume, const std::string& path,
+WalkHashRead hash_os(const WalkVolume& volume, const std::string& path, SingleFlightSlot& handle_slot,
                      const yuzu::shared::file_search::GovernorLimits& pace,
                      const std::shared_ptr<std::atomic<bool>>& cancel, std::chrono::milliseconds deadline) {
     WalkHashRead out; // read_failure until something better is known
@@ -452,9 +489,19 @@ WalkHashRead hash_os(const WalkVolume& volume, const std::string& path,
     }
     const cfs::OpenFileResult opened = cfs::open_file_attributes_at(held.handle, path.substr(slash + 1), leg.identity());
     if (!opened.h.valid()) {
-        if (wr::list_error_of(opened.reason, static_cast<std::uint32_t>(opened.os_error), opened.reparse_tag) ==
-            fsw::ListError::permission_denied)
+        switch (refusal_of(held.handle, path.substr(slash + 1), leg.identity(), opened)) {
+        case Refusal::access_denied:
             out.kind = WalkHashKind::access_denied;
+            break;
+        case Refusal::link:
+            out.kind = WalkHashKind::link;
+            break;
+        case Refusal::directory:
+            out.kind = WalkHashKind::not_regular;
+            break;
+        case Refusal::other:
+            break;
+        }
         return out;
     }
     switch (judge(opened)) {
@@ -471,7 +518,8 @@ WalkHashRead hash_os(const WalkVolume& volume, const std::string& path,
         return out;
     }
     const win::HandleHashResult hashed = win::hash_file_handle_bounded(
-        opened.h.get(), (std::numeric_limits<std::uint64_t>::max)(), deadline, cancel, win::HashIoMode::background, pace);
+        handle_slot, opened.h.get(), (std::numeric_limits<std::uint64_t>::max)(), deadline, cancel,
+        win::HashIoMode::background, pace);
     out.kind = walk_hash_kind_of(hashed);
     if (out.kind != WalkHashKind::ok)
         return out;
@@ -498,8 +546,14 @@ std::shared_ptr<void> walk_thread_scope() {
 namespace detail {
 
 void set_walk_read_hook_for_test(void (*hook)()) noexcept { g_test_hook.store(hook); }
-void set_walk_file_read_hook_for_test(void (*hook)()) noexcept { g_test_file_read.store(hook); }
+void set_walk_file_read_hook_for_test(void (*hook)()) noexcept {
+    g_test_file_read.store(hook);
+#if defined(_WIN32)
+    win::set_handle_hash_read_hook_for_test(hook); // the Windows hash reads through the handle hash
+#endif
+}
 void set_walk_dataless_failure_for_test(bool fail) noexcept { g_test_dataless_failure.store(fail); }
+void set_walk_dataless_file_for_test(bool dataless) noexcept { g_test_dataless_file.store(dataless); }
 
 } // namespace detail
 
@@ -554,14 +608,20 @@ WalkHashRead hash_walk_file(const WalkVolume& volume, const std::string& path,
     SingleFlightSlot* const slot = volume_slot(Kind::hash, volume.walk_root);
     if (slot == nullptr)
         return {};
+#if defined(_WIN32)
+    SingleFlightSlot* const handle_slot = volume_slot(Kind::handle_hash, volume.walk_root);
+    if (handle_slot == nullptr)
+        return {};
+    return bounded<WalkHashRead>(*slot, deadline + kWalkStampDeadline, cancel,
+                                 [volume = volume, path = path, pace = pace, cancel = cancel, deadline, handle_slot] {
+                                     return hash_os(volume, path, *handle_slot, pace, cancel, deadline);
+                                 });
+#else
     return bounded<WalkHashRead>(*slot, deadline + kWalkStampDeadline, cancel,
                                  [volume = volume, path = path, pace = pace, cancel = cancel, deadline] {
-#if defined(_WIN32)
-                                     return hash_os(volume, path, pace, cancel, deadline);
-#else
                                      return hash_os(volume, path, pace, cancel.get(), deadline);
-#endif
                                  });
+#endif
 }
 
 } // namespace yuzu::agent

@@ -41,6 +41,8 @@
 #include <thread>
 #include <type_traits>
 
+#include "test_getenv.hpp"
+
 #if defined(_WIN32)
 #include <process.h> // _getpid — part of the process-salt seed (#486 UP-R12)
 #else
@@ -98,7 +100,7 @@ inline std::uint64_t process_random_salt() {
 /// concurrent job's on the same box (two test phases may share one runner machine); the per-process salt the fixtures
 /// append is unchanged. The scope must be registry-name-safe (no backslash). `scope` is a parameter only so a pure
 /// test can feed it (nullptr and "" both mean unset); every caller takes the default, the environment.
-inline std::string registry_scratch_prefix(const char* scope = std::getenv("YUZU_TEST_REGISTRY_SCOPE")) {
+inline std::string registry_scratch_prefix(const char* scope = yuzu::test::get_env("YUZU_TEST_REGISTRY_SCOPE")) {
     if (scope == nullptr || scope[0] == '\0') return "YuzuTest-";
     return std::string{"YuzuTest-"} + scope + "-";
 }
@@ -303,7 +305,7 @@ template <typename F> ScopeExit(F) -> ScopeExit<F>;
 
 /// The operator/CI-provided admin DSN, or nullptr when unset/empty.
 inline const char* pg_admin_dsn_env() {
-    const char* v = std::getenv("YUZU_TEST_POSTGRES_DSN");
+    const char* v = yuzu::test::get_env("YUZU_TEST_POSTGRES_DSN");
     return (v != nullptr && v[0] != '\0') ? v : nullptr;
 }
 
@@ -680,7 +682,7 @@ public:
     /// "0", or when the thread cannot be started (drops stay synchronous).
     static void enable() noexcept {
         try {
-            const char* knob = std::getenv("YUZU_TEST_PG_DEFERRED_DROP");
+            const char* knob = yuzu::test::get_env("YUZU_TEST_PG_DEFERRED_DROP");
             const std::string_view value = knob != nullptr ? knob : "";
             if (value == "0")
                 return;
@@ -1020,7 +1022,7 @@ private:
             create += " TEMPLATE \"" + *tpl_name + "\"";
             // Clone-strategy knob: unset -> no clause, SQL unchanged.
             const PgCloneStrategy strategy =
-                parse_pg_clone_strategy(std::getenv("YUZU_TEST_PG_CLONE_STRATEGY"));
+                parse_pg_clone_strategy(yuzu::test::get_env("YUZU_TEST_PG_CLONE_STRATEGY"));
             if (!strategy.ok) {
                 error_ = strategy.error;
                 return;
@@ -1649,7 +1651,7 @@ inline bool is_migration_ddl_opt_in(const char* env_value) noexcept {
 /// is_migration_ddl_opt_in() above.
 inline bool pg_fresh_db_migration_skipped_here() noexcept {
 #ifdef _WIN32
-    return !is_migration_ddl_opt_in(std::getenv("YUZU_TEST_PG_MIGRATION_DDL"));
+    return !is_migration_ddl_opt_in(yuzu::test::get_env("YUZU_TEST_PG_MIGRATION_DDL"));
 #else
     return false;
 #endif

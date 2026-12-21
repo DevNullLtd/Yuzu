@@ -13,6 +13,7 @@
 #include "session_helper.hpp"
 #include "session_stream_state.hpp"
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <session_bridge_wire.hpp>
 #include <yuzu/agent/command_dedup_store.hpp>
@@ -2734,7 +2735,7 @@ constexpr const char* kPluginExt = ".so";
 
 std::filesystem::path fixture_path(std::string_view base_name) {
     std::filesystem::path directory;
-    if (const auto* build_root = std::getenv("MESON_BUILD_ROOT"))
+    if (const auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT"))
         directory = std::filesystem::path{build_root} / "tests";
     else
         directory = current_executable_path().parent_path();
