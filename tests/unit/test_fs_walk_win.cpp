@@ -1078,6 +1078,20 @@ TEST_CASE("fs_walk_win: the components of a walk path below its drive", "[fs_wal
     }
 }
 
+TEST_CASE("fs_walk_win: the components of a walk path are WTF-8 or there are none", "[fs_walk][fs_win]") {
+    using V = std::vector<std::string>;
+    for (const std::string_view path :
+         {std::string_view{"C:/a/\x80"}, std::string_view{"C:/\xC0\xAF"}, std::string_view{"C:/a\xE2\x82"},
+          std::string_view{"C:/\xF4\x90\x80\x80"}, std::string_view{"C:/\xED\xA0\x80\xED\xB0\x80"},
+          std::string_view{"C:/\xFF"}}) {
+        INFO("path of " << path.size() << " bytes");
+        CHECK_FALSE(walk_components(path).has_value());
+    }
+    CHECK(walk_components("C:/caf\xC3\xA9/x") == V{"caf\xC3\xA9", "x"});
+    CHECK(walk_components("C:/\xF0\x9F\x98\x80/x") == V{"\xF0\x9F\x98\x80", "x"}); // a 4-byte sequence
+    CHECK(walk_components("C:/\xED\xA0\x80") == V{"\xED\xA0\x80"});                  // an unpaired surrogate is WTF-8
+}
+
 TEST_CASE("fs_walk_win: the creation time of a directory is the microseconds its identity carries",
           "[fs_walk][fs_win]") {
     constexpr std::uint64_t kEpoch = 116444736000000000; // 1970-01-01 in FILETIME ticks

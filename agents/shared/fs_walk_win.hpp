@@ -237,8 +237,13 @@ namespace win_detail {
 /// Pure. The components of a walk path below its drive designator: `X:/a/b` gives {a, b} and a bare root gives none.
 /// nullopt for any other spelling (UNC, relative, `X:` alone, an embedded NUL, a data stream). An empty segment, `.` and
 /// `..` are kept as they are: the opener refuses them, a refusal is a refusal there and never a quiet repair here.
+/// Also nullopt for a path that is not WTF-8 (a stray continuation byte, an overlong or cut-short sequence, a value past
+/// U+10FFFF, a surrogate pair spelled as two 3-byte forms): '/' is ASCII, so decoding the whole path decides what decoding
+/// each component would. An unpaired surrogate in its 3-byte form is valid WTF-8 and splits like any other name.
 [[nodiscard]] inline std::optional<std::vector<std::string>> walk_components(std::string_view walk_path) {
     if (!is_drive_root_walk_path(walk_path) && !(win_detail::is_drive_relative_walk_path(walk_path) && !names_data_stream(walk_path)))
+        return std::nullopt;
+    if (!utf16_from_wtf8(walk_path))
         return std::nullopt;
     std::vector<std::string> out;
     for (std::size_t at = 3; at < walk_path.size();) {
