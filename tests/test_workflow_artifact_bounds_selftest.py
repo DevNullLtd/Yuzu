@@ -65,6 +65,13 @@ expect(len(g.check_listings("f", "gh api repos/$R/actions/runs/123/artifacts")) 
 expect(not g.check_listings("f", 'gh api "repos/$R/actions/artifacts?name=x&per_page=1"'), "a listing with name= is accepted")
 expect(not g.check_listings("f", "gh api repos/$R/actions/artifacts/123/zip"), "one artifact by id is not a listing")
 expect(not g.check_listings("f", "echo hello"), "a line with no artifact path is accepted")
+# The step parser: a step ends at the next step or at the next key of its job, and a second job's
+# steps are read on their own.
+two_jobs = ("jobs:\n  a:\n    steps:\n      - name: One\n" + UP + "          retention-days: 7\n"
+            "  b:\n    steps:\n      - name: Two\n" + UP)
+found = g.check_uploads("a.yml", two_jobs)
+expect(len(found) == 1 and "Two" in found[0], "the second job's step is judged on its own lines")
+expect(len(g.check_listings("f", "gh api repos/$R/actions/artifacts/")) == 1, "a trailing slash with no id is a listing")
 expect(not g.run(), "the repository passes the gate")
 
 if FAILURES:
