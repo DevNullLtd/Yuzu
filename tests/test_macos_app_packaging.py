@@ -299,7 +299,7 @@ shasum() { echo 'testdigest fixture'; }
             result = self._build_loose(root, "echo.dylib",
                                        extra_tools={"otool": OTOOL_MINOS.format(minos="26.0")})
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("targets macOS 26.0, expected 13.3", result.stderr)
+            self.assertIn("FAIL: echo.dylib targets macOS 26.0, expected 13.3", result.stderr)
             self.assertFalse((root / "payload.txt").exists())
 
     @posix_shell
@@ -2315,6 +2315,17 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
             scanned = [path.name for path in patched["ensure_no_build_paths"].call_args.args[0]]
             self.assertIn("yuzu-session-helper", scanned)
 
+    def test_check_deployment_target_with_no_file_exits_2(self) -> None:
+        # meson's should_fail accepts any non-zero exit, so only this case tells "nothing named" (2) from
+        # "a file failed" (1).
+        result = subprocess.run([sys.executable, str(HELPER), "--check-deployment-target"],
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("no binary named", result.stderr)
+        missing = subprocess.run([sys.executable, str(HELPER), "--check-deployment-target", "/nonexistent/yuzu"],
+                                 text=True, capture_output=True)
+        self.assertEqual(missing.returncode, 1, missing.stderr)
+
     def test_bundle_build_names_the_missing_helper(self) -> None:
         with tempfile.TemporaryDirectory(prefix="yuzu_test_macos_bundle_no_helper_") as temporary:
             root = Path(temporary)
@@ -4210,12 +4221,16 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
     def test_postinstall_boots_the_helper_job_out_of_every_gui_session_it_finds(self) -> None:
         with tempfile.TemporaryDirectory(prefix="yuzu_test_post_boot_") as temporary:
             root = Path(temporary)
+            (root / "launchctl.state").write_text(RUNNING)
             result = self._installer_harness(root, "postinstall", ("boot_out_session_helpers",),
                                              "boot_out_session_helpers\necho DONE\n",
                                              stubs=self._two_sessions() + "HELPER_LABEL=com.yuzu.session-helper\n")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(self._launchctl_log(root).splitlines(),
                              ["bootout gui/501/com.yuzu.session-helper", "bootout gui/1234/com.yuzu.session-helper"])
+            # A user's job is not the daemon: its bootout leaves the daemon's state as it was.
+            self.assertEqual((root / "launchctl.state").read_text(), RUNNING)
+            self.assertFalse((root / "launchctl.unloaded").exists())
         post = (BUILD_PKG.parent / "postinstall").read_text()
         self.assertIn(f'HELPER_LABEL="{self._rules_constant("kMacHelperLabel")}"', post)
         # The call follows the plist's promotion, as the restore's follows its files: a sign-in before it
@@ -4314,7 +4329,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
     def test_recovery_boots_the_helper_job_out_just_before_the_restart(self) -> None:
         for script in ("preinstall", "postinstall"):
             source = (BUILD_PKG.parent / script).read_text()
-            self.assertIn('HELPER_LABEL="com.yuzu.session-helper"', source)
+            self.assertIn(f'HELPER_LABEL="{self._rules_constant("kMacHelperLabel")}"', source)
             self.assertIn('    boot_out_session_helpers\n    restart_restored_service "$recovery"\n', source)
 
     # ── Governance con8-1: the signature setting read as CLI11 2.6 reads it ────
