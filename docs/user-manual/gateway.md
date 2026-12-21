@@ -3080,7 +3080,7 @@ written by the VM, and whether it contains the held frames has not been checked.
   while the owner is being replaced, up to 5 seconds, is discarded and not counted (#5695). A planned stop does not flush the store in this
   release: it logs how many events it held and they are lost. Restarting only the upstream client
   process inside the gateway loses nothing: the table survives it.
-  **Before a planned restart or upgrade of a gateway**, wait for `yuzu_gw_guardian_forward_held`
+  **Before a planned restart of a gateway**, wait for `yuzu_gw_guardian_forward_held`
   to reach 0 (it is sampled once a second), or accept that the held events are lost. During a
   server outage `held` does not fall, so a restart to "fix" the outage discards the events the
   gateway was keeping for it. Do not add a restart to a response to `YuzuGatewayUpstreamSlow`.
