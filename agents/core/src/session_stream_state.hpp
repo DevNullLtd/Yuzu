@@ -44,7 +44,7 @@ inline constexpr std::size_t kMaxParamsBytes = 16 * 1024; ///< raw key and value
 inline constexpr std::size_t kMaxMembers = 32;
 inline constexpr std::size_t kMaxGaps = 8; ///< the newest are kept; gap_count is the total
 /// Delivery trail per member (G2). At the cap the SECOND entry is folded into trail_elided, so the
-/// first entry (the first time a form was shown) is never lost and the loss is never silent.
+/// first entry (the first time a form was requested) is never lost and the loss is never silent.
 inline constexpr std::size_t kTrailPerMember = 16;
 inline constexpr std::size_t kTrailEntryBytes = 160; ///< worst serialised size of one entry
 /// What one member can add to a record after it was first written: a run's rows (JSON can double
