@@ -429,6 +429,7 @@ struct VolumeSync {
     bool retract_plan_partial{false};
     bool retract_root_unreadable{false}; ///< the root was read: its failed row goes
     bool recount{false};                 ///< the walk starts again from the root: per-directory counts go
+    bool reset_tags{false};              ///< another volume answers to this key: what the tag work proved here goes
     std::vector<int64_t> doomed;         ///< directory rows marked as the top of a subtree to remove
 };
 

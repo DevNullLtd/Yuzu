@@ -791,6 +791,7 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
                     sync.doomed.push_back(**root_row);
             }
             sync.notes.push_back({unit.mount_path, CoverageKind::gap, std::string{kReasonVolumeReplaced}, 0, true});
+            sync.reset_tags = true;
             restart = true;
         }
         if (restart) {

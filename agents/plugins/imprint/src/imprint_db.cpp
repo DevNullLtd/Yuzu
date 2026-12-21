@@ -1746,6 +1746,11 @@ std::expected<void, std::string> rekey_unknown_row(Stmts& stmts, const FileInfo&
     return stmts.write("DELETE FROM files WHERE file_row = ?1", unknown_row);
 }
 
+/// The sighting's lead as the bytes to bind; empty (bound as NULL) when its tag named none.
+std::span<const std::uint8_t> lead_span(const FileInfo& f) noexcept {
+    return f.lead ? std::span<const std::uint8_t>{*f.lead} : std::span<const std::uint8_t>{};
+}
+
 } // namespace
 
 std::expected<int64_t, std::string> ImprintDb::put_file(const FileInfo& f) {
@@ -1812,23 +1817,26 @@ std::expected<int64_t, std::string> ImprintDb::put_file_locked(const FileInfo& f
             return row;
         // Another size, time or object: the stored digest describes bytes the file does not hold,
         // and a row once read as a placeholder has no continuity, so a local sighting lands here too.
+        // The lead is the one the sighting's tag names, or none: a lead stored for the earlier bytes is not kept.
         if (auto r = stmts.write("UPDATE files SET size = ?2, mtime_ns = ?3, continuity = ?4, changed_at = ?5, "
-                                 "hash_state = 'pending', sha256 = NULL, hashed_at = 0, hash_reason = '' "
-                                 "WHERE file_row = ?1",
+                                 "hash_state = 'pending', sha256 = NULL, hashed_at = 0, hash_reason = '', "
+                                 "lead_sha256 = ?6 WHERE file_row = ?1",
                                  row, seen->size, seen->mtime_ns,
-                                 std::span<const std::uint8_t>{seen->continuity}, seen->changed_at);
+                                 std::span<const std::uint8_t>{seen->continuity}, seen->changed_at,
+                                 lead_span(*seen));
             !r)
             return std::unexpected(std::move(r.error()));
         return row;
     }
     auto stmt = stmts.use("INSERT INTO files(volume_id, file_id, incarnation, incarnation_known, stream, size, "
-                          "mtime_ns, continuity, hash_state, changed_at) "
-                          "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9) RETURNING file_row");
+                          "mtime_ns, continuity, hash_state, changed_at, lead_sha256) "
+                          "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?10) RETURNING file_row");
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
     if (!bind_all(*stmt, seen->volume_id, seen->file_id, seen->incarnation,
                   int64_t{seen->incarnation_known ? 1 : 0}, std::string_view{seen->stream}, seen->size,
-                  seen->mtime_ns, std::span<const std::uint8_t>{seen->continuity}, seen->changed_at))
+                  seen->mtime_ns, std::span<const std::uint8_t>{seen->continuity}, seen->changed_at,
+                  lead_span(*seen)))
         return std::unexpected(std::format("put file: bind: {}", sqlite3_errmsg(db_.get())));
     if (sqlite3_step(*stmt) != SQLITE_ROW)
         return std::unexpected(std::format("put file: {}", sqlite3_errmsg(db_.get())));
@@ -2087,6 +2095,14 @@ std::expected<VolumeSynced, std::string> ImprintDb::apply_volume_sync(const Writ
         }
         if (auto r = doom_dirs_locked(id, sync.doomed); !r)
             return std::unexpected(std::move(r.error()));
+        if (sync.reset_tags && id != 0) { // tag work proved on the volume that was here says nothing of this one
+            if (auto r = run_write(db_.get(),
+                                   "UPDATE volumes SET tag_capable = 0, tag_writes = 0, tag_hits = 0, "
+                                   "tag_misses = 0, tag_refusals = 0 WHERE volume_id = ?1",
+                                   id);
+                !r)
+                return std::unexpected(std::move(r.error()));
+        }
         if (sync.recount) { // the walk starts again: the notes below are the new walk's
             if (auto r = drop_walk_state(db_.get(), id); !r)
                 return std::unexpected(std::move(r.error()));

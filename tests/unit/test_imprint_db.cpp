@@ -2741,6 +2741,71 @@ TEST_CASE("imprint db: a digest is recorded only on the row that was hashed", "[
     CHECK(count_of(s, "SELECT hashed_at FROM files WHERE file_row = " + std::to_string(a.file_row)) == "77");
 }
 
+TEST_CASE("imprint db: a lead is stored on a new or re-armed pending row and ignored by a row judged the same",
+          "[imprint][db][digest][tag]") {
+    Store s{"yuzu_test_imprint_lead_put_"};
+    const auto fence = fence_now(*s.db);
+    const auto lead_of = [&](const std::string& name) {
+        return count_of(s, "SELECT CASE WHEN lead_sha256 IS NULL THEN 'NULL' ELSE hex(lead_sha256) END FROM files WHERE file_row = "
+                           "(SELECT file_row FROM paths WHERE name = '" + name + "')");
+    };
+    const auto hex_of = [](std::uint8_t byte) {
+        std::string out;
+        for (int i = 0; i < 32; ++i)
+            out += std::format("{:02X}", byte);
+        return out;
+    };
+    const auto put = [&](EnumeratedFile e, std::optional<std::uint8_t> lead) {
+        if (lead) {
+            e.file.lead = std::array<std::uint8_t, 32>{};
+            e.file.lead->fill(*lead);
+        }
+        REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{std::move(e)}, {}, position(fence, "c"), 1) ==
+                EnumerationStore::stored);
+    };
+
+    put(enumerated("d", "a", 1, 10), 0xA1); // a new row takes the lead
+    CHECK(lead_of("a") == hex_of(0xA1));
+    put(enumerated("d", "a", 1, 10), 0xB2); // the same sighting: the row, and its lead, stand
+    CHECK(lead_of("a") == hex_of(0xA1));
+    put(enumerated("d", "a", 1, 11), 0xC3); // another size re-arms the row, and the lead is the new sighting's
+    CHECK(lead_of("a") == hex_of(0xC3));
+    put(enumerated("d", "a", 1, 12), std::nullopt); // a re-armed row with no lead holds none
+    CHECK(lead_of("a") == "NULL");
+    put(enumerated("d", "b", 2, 5), std::nullopt); // a new row with no lead holds none
+    CHECK(lead_of("b") == "NULL");
+}
+
+TEST_CASE("imprint db: a volume sync that replaces the volume resets what the tag work proved there",
+          "[imprint][db][volumes][tag]") {
+    Store s{"yuzu_test_imprint_reset_tags_"};
+    const auto fence = fence_now(*s.db);
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "UPDATE volumes SET tag_capable = 1, tag_writes = 4, tag_hits = 3, tag_misses = 2, "
+                            "tag_refusals = 1");
+    }
+    VolumeSync unit;
+    unit.volume_key = "vol-a";
+    unit.mount_path = "/vol/a";
+    unit.fs_type = "ext4";
+    REQUIRE(s.db->apply_volume_sync(fence, unit, 5).has_value());
+    const auto kept = *s.db->volume(s.volume);
+    CHECK(kept.tag_capable);
+    CHECK(kept.tag_writes == 4);
+    CHECK(kept.tag_hits == 3);
+    CHECK(kept.tag_misses == 2);
+    CHECK(kept.tag_refusals == 1);
+    unit.reset_tags = true;
+    REQUIRE(s.db->apply_volume_sync(fence, unit, 6).has_value());
+    const auto reset = *s.db->volume(s.volume);
+    CHECK_FALSE(reset.tag_capable);
+    CHECK(reset.tag_writes == 0);
+    CHECK(reset.tag_hits == 0);
+    CHECK(reset.tag_misses == 0);
+    CHECK(reset.tag_refusals == 0);
+}
+
 TEST_CASE("imprint db: a file that stored no digest keeps a reason and sha256 stays NULL",
           "[imprint][db][digest]") {
     Store s{"yuzu_test_imprint_hash_state_"};
