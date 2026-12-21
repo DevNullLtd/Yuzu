@@ -219,7 +219,7 @@ jobs:
       # Corpus by name. run_fuzzers' own lookup lists every artifact in the
       # repository when the named one is missing, so it is not used for the
       # corpus: this step asks for each built target's corpus by name (one
-      # request per target), takes the newest unexpired one, and unpacks it
+      # lookup and one download per target), takes the newest unexpired one, and unpacks it
       # where run_fuzzers expects it. A missing corpus, an API error or a bad
       # archive is a notice and an empty directory, never a failed job.
       - name: Fetch fuzz corpora by name

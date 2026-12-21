@@ -27,8 +27,8 @@ token (the PR fuzz job additionally holds `security-events: write`, so a
 poisoned run there could also tamper with code-scanning alerts); the
 routine-case ceiling is misdirected pruning and crash noise on a
 non-required check. Revisit if the check ever becomes required (tracked on
-#3773/#3775). The PR job asks for each built target's corpus by name (one
-request per target; the "Fetch fuzz corpora by name" step), unpacks only
+#3773/#3775). The PR job asks for each built target's corpus by name (a lookup and a download
+per target; the "Fetch fuzz corpora by name" step), unpacks only
 regular files with relative member names, and runs the fuzzers with the no-op
 ClusterFuzz deployment, so the run step makes no artifact request of its own;
 because that deployment skips the crash upload, a failed run uploads
