@@ -2304,6 +2304,7 @@ if build_server
       'unit/server/test_outbound_outcome_rules.cpp', # outbound REST engine (PR 1.1c-2): response rules, unmatched tables, A3 (pure, no PG)
       'unit/server/test_outbound_extraction.cpp', # outbound REST engine (PR 1.1c-2): value and header extraction (pure, no PG)
       'unit/server/test_outbound_pack.cpp', # outbound REST engine (PR 1.2): pack format v1, caps, evidence, boot-load refusal (pure, no PG)
+      'unit/server/outbound_contract/test_outbound_contract.cpp', # outbound REST engine (PR 1.11): vendor contract suite, pure layer and loopback wire layer (no PG)
       'unit/server/test_outbound_connection.cpp', # outbound REST engine (PR 1.3): connection types and write rules (pure, no PG)
       'unit/server/test_outbound_connection_store.cpp', # outbound REST engine (PR 1.3): connection store, [pg][outbound_connection] (one case needs no PG)
       'unit/server/test_outbound_request.cpp', # outbound REST engine (PR 1.5): request state table, refusals, digests (pure, no PG)
@@ -5585,6 +5586,16 @@ test('agent outbound destination guard wiring lexical gate (#8277)',
 test('outbound REST engine seam lexical gate (PR 1.1a)',
   _python3_test,
   args: [files('test_outbound_seam_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# The shipped outbound packs' content rules (PR 1.11): strict JSON, every mutation declares class
+# none with no repeat_safe, no credential-named key or URL in a pack, plain path segments. Lexical;
+# carries its own self-tests.
+test('outbound REST engine pack content lexical gate (PR 1.11)',
+  _python3_test,
+  args: [files('test_outbound_pack_content_lexical.py')],
   suite: 'docs',
   timeout: 60,
 )

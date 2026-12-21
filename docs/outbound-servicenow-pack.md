@@ -1,0 +1,135 @@
+# ServiceNow outbound pack
+
+The `servicenow_table` pack lets an administrator create an incident in a ServiceNow
+instance through the outbound REST engine. It is a content file, not code:
+`content/packs/servicenow-table.json`, format [`outbound-pack-format.md`](outbound-pack-format.md),
+embedded in the server at build time. It declares **guarantee class D** (`none`): Yuzu has no way to
+look a record up or de-duplicate by key, so every ambiguous send waits for an operator.
+
+Background: [outbound connections](outbound-connections.md), [outbound requests](outbound-requests.md),
+[operator runbook](outbound-runbook.md). The pack is at `version` 1; any later change to its bytes
+raises the version, and a request queued under an older version ends `dead` (`pack_changed`).
+
+## Definitions
+
+The `create_incident` definition sends one `POST` to the Table API and asks for a two-field answer
+(`sysparm_fields=number,sys_id`, sent percent-encoded as `number%2Csys_id`) with
+`Accept: application/json`. The table is fixed in the pack; a variable cannot choose another table or
+reach the path. Every variable is required, and a submit gives every value as a string.
+
+| Definition id | Request | Variables |
+|---|---|---|
+| `create_incident` | `POST /api/now/table/incident` | `short_description`, `description`, `urgency`, `impact` |
+
+| Variable | Type and bound | Data class |
+|---|---|---|
+| `short_description` | text, at most 160 bytes | personal |
+| `description` | text, at most 4000 bytes | personal |
+| `urgency` | whole number 1 to 3 | operational |
+| `impact` | whole number 1 to 3 | operational |
+
+The text must be well-formed UTF-8 with no NUL byte, and is sent as submitted. A whole number is
+written without a plus sign or leading zeros (`2`, not `02`). The values go into the JSON body only; a pack cannot place a `personal` variable in
+the path or query. ServiceNow's usual scale for `urgency` and `impact` is 1 high, 2 medium, 3 low
+(expected, to confirm on the target instance).
+
+An instance whose rules require more fields than these may refuse the incident; a `400`, `403` or
+`404` answer ends the request `dead`.
+
+## Set up a connection
+
+Create the connection as an administrator ([connection fields](outbound-connections.md#fields)):
+
+| Field | Value |
+|---|---|
+| `host` | the instance's DNS name, for example `example.service-now.com` |
+| `port` | 443 |
+| `path_prefix` | empty (the pack's path already starts at `/api/now`) |
+| `auth_scheme` | `basic`, with the service account's user name and password as the credential |
+| `allowed_definitions` | `{"pack": "servicenow_table", "definition_id": "create_incident"}` |
+
+```json
+{
+  "slug": "servicenow",
+  "host": "example.service-now.com",
+  "auth_scheme": "basic",
+  "allowed_definitions": [{"pack": "servicenow_table", "definition_id": "create_incident"}],
+  "credential": {"user": "yuzu_svc", "secret": "..."}
+}
+```
+
+- Use a dedicated service account. The account needs the right to create a record in the table the
+  definition targets; what that takes on your instance is set in ServiceNow.
+- **The allowed list is the Yuzu-side control over what a connection can send.** The credential has
+  whatever rights its ServiceNow account has, and the allowed list decides which definitions may use
+  it. A holder of `OutboundConnection:Write` can widen the list.
+- The destination must be a public HTTPS address (see [destination rules](outbound-connections.md#destination-rules)).
+  An instance that is only reachable on a private network is refused. Only Basic authentication is
+  described here.
+
+Then submit a request ([submit surface](user-manual/outbound-requests.md)):
+
+```json
+{
+  "connection_id": 1,
+  "pack": "servicenow_table",
+  "definition_id": "create_incident",
+  "variables": {
+    "short_description": "Disk full on host app01",
+    "description": "The data volume reached 98 percent.",
+    "urgency": "2",
+    "impact": "2"
+  }
+}
+```
+
+## What comes back
+
+On `201` with a record number in `result.number`, the request is `delivered` and the number (for
+example an incident number) is stored as the request's `external_ref` (at most 256 bytes; a longer
+one is not stored). Use it to find the record in ServiceNow. The text you submitted is not echoed back
+into Yuzu: the pack asks only for `number` and `sys_id`, and only the number is kept.
+
+## Outcomes
+
+The first matching rule wins. Anything no rule matches follows the engine's table for a response that
+no rule matched ([sender: what a result does](outbound-sender.md#what-a-result-does)).
+
+| Answer | Request ends up | Notes |
+|---|---|---|
+| `201` with `result.number` | `delivered`, reference stored | |
+| `401` | `retry_wait`, reason `auth_failed` | the connection is held for 15 minutes; fix the credential |
+| `429` | `retry_wait`, reason `throttled` | waits for the larger of the backoff and `Retry-After` |
+| `400`, `403`, `404` | `dead`, reason `rejected_by_vendor` | the vendor did not act on it |
+| other `2xx` or `3xx`, or a `201` with no number or an unreadable body | `delivered`, reason `delivered_reference_unknown` | the effect is assumed and flagged; no reference is stored |
+| `405`, `406`, `410`, `411`, `412`, `413`, `414`, `415`, `422`, `428`, `431` | `dead`, reason `rejected_by_vendor` | the engine's table for statuses that mean the vendor did not act |
+| any other `4xx` (such as `408` or `409`), any `5xx`, a timeout or reset after the request was written | `needs_resolution`, reason `ambiguous_send` | waits for an operator |
+| not sent (connection refused, name not resolved) | `retry_wait` | sent again after a backoff |
+
+## Class D in plain words
+
+A timeout, a reset or a `5xx` after the request was written means Yuzu cannot know whether ServiceNow
+created the record. The request goes to `needs_resolution` and **nothing sends it again until an
+operator decides**. The operator searches ServiceNow by hand, then resolves the request as delivered
+(giving the number), sends it again (`confirm_duplicate_risk: true`) or abandons it. **A "send again"
+can create a duplicate record** if the first attempt did arrive. The steps are in the
+[runbook](outbound-runbook.md#walk-through-servicenow-guarantee-class-d). No idempotency key is sent
+to ServiceNow, because a class D definition carries none.
+
+## Known limits
+
+- Every ambiguous send waits for an operator, and a "send again" may create a duplicate. Mitigation:
+  the runbook walk-through and the explicit duplicate confirmation.
+- There is no lookup or probe: the operator searches ServiceNow by hand.
+- Basic authentication with a static service-account password. The credential is sealed in the
+  connection store and exists in a request header only while a send runs.
+- The free text is sent to ServiceNow as submitted, and it is kept in Yuzu's database with the
+  request (see the known limits in [outbound requests](outbound-requests.md)). Do not submit text
+  that must not leave Yuzu or be stored there.
+- The instance must have a public address.
+- The pack creates incidents only today, with the fields above. There is no read
+  definition, so Yuzu cannot show a record's current state.
+- The vendor behaviour described here (that `sysparm_fields` is honoured, the `201` answer shape, a
+  `Retry-After` on `429`, the field length limits, which account rights are needed and whether an
+  incident needs more fields) follows ServiceNow's documented Table API. It has not yet been
+  confirmed against a live instance.

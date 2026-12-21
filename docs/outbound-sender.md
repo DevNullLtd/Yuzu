@@ -10,8 +10,9 @@ read that failed, a not-sent, a refused-credential or a throttled answer waits a
 see "What a result does").
 
 Requests reach the queue through the submit surface ([outbound requests](outbound-requests.md)).
-The sender only sends what a local administrator submitted, and no outbound pack ships in this
-release, so a fresh server has nothing to send until a pack is installed.
+The sender only sends what a local administrator submitted. One outbound pack ships
+([ServiceNow](outbound-servicenow-pack.md)), so data leaves only when an administrator creates a
+connection that allows one of its definitions and an administrator submits a request for it.
 
 Four things build on that claim and recovery: at most one request is in flight per connection and
 a small pool of workers serves the queue, a request that was not sent waits a backoff (and a

@@ -5,7 +5,7 @@ can do about it, how to decide when a request is stuck in `needs_resolution`, an
 like for the one pack in this release (ServiceNow, which runs as guarantee class D).
 
 Background: [outbound requests](outbound-requests.md), [outbound sender](outbound-sender.md),
-[connections](outbound-connections.md). The operator actions are
+[connections](outbound-connections.md), [the ServiceNow pack](outbound-servicenow-pack.md). The operator actions are
 `POST /api/v1/outbound/requests/{id}/cancel` and `POST /api/v1/outbound/requests/{id}/resolve`,
 with the MCP tools `cancel_outbound_request` and `resolve_outbound_request`.
 
