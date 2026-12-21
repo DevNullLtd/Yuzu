@@ -4197,14 +4197,17 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                              ["bootout gui/501/com.yuzu.session-helper", "bootout gui/1234/com.yuzu.session-helper"])
         post = (BUILD_PKG.parent / "postinstall").read_text()
         self.assertIn(f'HELPER_LABEL="{self._rules_constant("kMacHelperLabel")}"', post)
-        # The call follows the daemon's stop.
-        self.assertIn("\nrequire_stopped\nboot_out_session_helpers\nremove_managed_plugins", post)
+        # The call follows the plist's promotion, as the restore's follows its files: a sign-in before it
+        # would load the plist that was just replaced.
+        self.assertRegex(post, r'mv "\$INCOMING_HELPER_PLIST" "\$HELPER_PLIST"\n(#[^\n]*\n)*boot_out_session_helpers\n')
+        self.assertNotIn("\nrequire_stopped\nboot_out_session_helpers\n", post)
 
     @posix_shell
     def test_an_install_leaves_one_plist_and_boots_the_helper_job_out(self) -> None:
         post = (BUILD_PKG.parent / "postinstall").read_text()
-        start = post.index("require_stopped\nboot_out_session_helpers\n")
-        end = post.index('mv "$INCOMING_HELPER_PLIST" "$HELPER_PLIST"\n', start) + len('mv "$INCOMING_HELPER_PLIST" "$HELPER_PLIST"\n')
+        start = post.index('rm -f "$LOOSE_BIN/yuzu-session-helper"\nif [[ "$MODE" == "bundle" ]]; then')
+        mv_plist = post.index('mv "$INCOMING_HELPER_PLIST" "$HELPER_PLIST"\n', start)
+        end = post.index("\nboot_out_session_helpers\n", mv_plist) + len("\nboot_out_session_helpers\n")
         block = post[start:end]
         bundle = "/Library/Application Support/YuzuAgent/YuzuAgent.app/Contents/MacOS/yuzu-session-helper"
         loose = "/usr/local/bin/yuzu-session-helper"
@@ -4227,8 +4230,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                 (root / "ul/lib/yuzu/.bundle-contents.incoming.zip").write_text("archive")
                 # The job is loaded for uid 501 from the live plist; uid 0 has none.
                 (root / "helper-job.501").write_text(paths[live_lane])
-                stubs = (self._two_sessions() + f"MODE={incoming}\nHELPER_LABEL=com.yuzu.session-helper\n"
-                         'require_stopped() { :; }\nremove_managed_plugins() { :; }\n')
+                stubs = self._two_sessions() + f"MODE={incoming}\nHELPER_LABEL=com.yuzu.session-helper\n"
                 result = self._installer_harness(root, "postinstall", ("boot_out_session_helpers",),
                                                  block + "echo PROMOTED\n", stubs=stubs)
                 self.assertEqual(result.returncode, 0, result.stderr)

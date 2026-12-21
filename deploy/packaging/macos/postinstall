@@ -1017,7 +1017,6 @@ sync
 # snapshot (see on_exit).
 PROMOTION_ARMED=1
 require_stopped
-boot_out_session_helpers
 remove_managed_plugins "$MANIFEST" "$HASHES"
 rm -rf "$APP"
 # An updater rollback file belongs to the code being replaced (ch-4, rd-5).
@@ -1036,6 +1035,9 @@ else
     mv "$LOOSE_BIN/.yuzu-session-helper.incoming" "$LOOSE_BIN/yuzu-session-helper"
 fi
 mv "$INCOMING_HELPER_PLIST" "$HELPER_PLIST"
+# The job is booted out once the plist it loads is the one now on disk, as a restore does after its files
+# are back: a sign-in before this point would load the plist that was just replaced.
+boot_out_session_helpers
 mkdir -p "$PLUGIN_DIR"
 for incoming_plugin in "$INCOMING_PLUGIN_DIR"/*; do
     [[ -e "$incoming_plugin" ]] || continue
