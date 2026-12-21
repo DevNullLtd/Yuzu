@@ -3234,9 +3234,16 @@ conclude that a report was delivered before step 1 has ruled out a restart**.
 
 What the first deployment of the hold and replay should expect, stated plainly:
 
-- **The replay path has not been run against a real device client.** The agent half does not exist.
-  Everything above about replays is measured against simulated agents (see the table above) and
-  tests, not an agent. Expect the first pilot to find something.
+- **Only the hold half has been run against a real device client.** A real agent of today's
+  build, armed with a systemd service rule in an isolated rig, was sent a hold during a server
+  outage: it answered with a failure, the gateway counted it `no_custody` (`lost{reason="no_custody"}`
+  for the next report), the stream stayed up, nothing with a `gwg-` id reached the server, and
+  reports were delivered again once the server was back. The first replay can go out in the same
+  tick as the first hold, before the agent has answered it; that agent answered both with a
+  failure and the second answer was counted on `signal_replies_dropped_total` and changed nothing.
+  A replay answered `done` or `busy` has not run against an agent, because no agent release keeps
+  a copy yet: everything above about such replays is measured against simulated agents (see the
+  table above) and tests. Expect the first pilot to find something.
 - **An owner restart discards reports, uncounted** (the 5-second window above), and a gateway
   restart discards the hold and the owed rows, uncounted. Neither can be attributed to an agent.
 - **A report the server can never store cycles.** A report that fails on every try is returned
