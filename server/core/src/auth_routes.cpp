@@ -2939,12 +2939,32 @@ SsoOnlyGateResult AuthRoutes::sso_only_local_password_gate(const std::string& us
         out.state = SsoOnlyLocalGate::kOpen;
         return out;
     }
-    if (cfg_.break_glass_user.empty() || username != cfg_.break_glass_user)
-        return out; // kRefused / kNotBreakGlass: every other name, no database read at all
-    if (read_mode == SsoOnlyArmRead::kOwnFreshRead)
+    if (cfg_.break_glass_user.empty())
+        return out; // kRefused / kNotBreakGlass: no break-glass account, so no read at all
+    if (read_mode == SsoOnlyArmRead::kOwnFreshRead) {
+        // Only the MFA step's second re-check, reached with a break-glass pending entry.
+        if (username != cfg_.break_glass_user)
+            return out;
         return break_glass_arm_own_read(username);
-    // The break-glass name: the arm state is a database read, and this gate runs for EVERY
-    // request naming that user, before any slot. So the answer is cached and refreshed by ONE
+    }
+    // #8632 Step A: EVERY sso-only request, whatever name it submitted, runs the same shared
+    // refresh on the CONFIGURED break-glass name, so the work done does not depend on the
+    // submitted name (the first request after each cache expiry pays the read, whichever name it
+    // carries). Any other name is then answered kNotBreakGlass; nothing name-dependent is read
+    // or written for it, and it never gets the transient answer (its wire answer is the same
+    // generic 401 either way). A residual remains: an armed break-glass name then hashes
+    // (PBKDF2, ~100 ms) and other names do not.
+    SsoOnlyGateResult shared = break_glass_arm_shared_gate();
+    if (username != cfg_.break_glass_user)
+        return out;
+    return shared;
+}
+
+SsoOnlyGateResult AuthRoutes::break_glass_arm_shared_gate() {
+    SsoOnlyGateResult out;
+    const std::string& username = cfg_.break_glass_user; // never the submitted name
+    // The arm state is a database read, and this gate runs for EVERY sso-only request, before
+    // any slot. So the answer is cached and refreshed by ONE
     // request at a time (single flight); every other request is answered at once. The gate
     // FAILS CLOSED and says which kind of answer it gives:
     //  - kBreakGlassArmed only from a read that said armed, while the cache is younger than
@@ -3226,22 +3246,24 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         // the SAME generic 401 as a bad password (no "disabled"/"sso-only"
         // wording, no Retry-After), so status, body and headers do not tell them apart. A busy
         // break-glass lane is answered with the same generic 401 (below), so the status does
-        // not depend on the name either. A TIMING difference remains and is NOT closed: the
-        // first request naming the break-glass user after each cache expiry pays the arm-state
-        // read (the cache is 1 s, single flight). verify_password (PBKDF2) is skipped for the rejected names. The one other
-        // residue is response TIMING: an armed break-glass user
-        // runs PBKDF2 (slow) while every other username short-circuits (fast),
-        // so timing can reveal that the break-glass account is currently armed
-        // (and, separately, that the deployment is in sso-only mode) —
-        // identical in kind to the lockout pre-check's accepted timing residue,
-        // and it discloses at most "armed"/"mode", never a credential (the
-        // attacker still needs the password AND a second factor). A constant-time
-        // floor (dummy PBKDF2 / sleep on the reject path) was DELIBERATELY NOT
-        // added: it would re-introduce exactly the PBKDF2-cost amplification DoS
-        // the skip exists to avoid — every sprayed sso-only reject would burn
-        // ~100 ms of server CPU — for a residue that leaks only operational
-        // state, never a secret. Same trade-off the shipped lockout pre-check
-        // already makes (see docs/auth-architecture.md "Account lockout").
+        // not depend on the name either.
+        // #8632 Step A: the arm-state read is no longer name-dependent. EVERY sso-only /login
+        // request, whatever name it submits, goes through the same shared refresh of the
+        // CONFIGURED break-glass user's arm state (1 s cache, single flight): whichever request
+        // arrives first after a cache expiry pays the read, and the name does not predict who
+        // pays. The cost is that any anonymous /login can now trigger that read, and so can see
+        // the refresh_busy refusal without knowing the name (bounded by the single flight and
+        // the cache; the refusal is the same generic 401).
+        // RESIDUAL, NOT closed: during an arm window the armed break-glass name hashes
+        // (PBKDF2, ~100 ms) while every other name is refused without hashing, so timing can
+        // still reveal that the break-glass account is armed (and that the deployment is in
+        // sso-only mode). It discloses at most "armed"/"mode", never a credential (the attacker
+        // still needs the password AND a second factor). A dummy PBKDF2 for the rejected names
+        // was DELIBERATELY NOT added: it cannot reach equal work (the lane/status differences
+        // would create a name oracle of their own), and it would re-introduce the PBKDF2-cost
+        // amplification DoS the skip exists to avoid (and the #8307 slot starvation). Same
+        // trade-off the shipped lockout pre-check already makes (see docs/auth-architecture.md
+        // "Account lockout").
         // Runs inside verify_password_with_lockout BEFORE any PBKDF2 slot is taken and BEFORE
         // the lockout pre-check (a refused attempt never hashes, so it never needs a slot;
         // the 401 is the same generic body either way).

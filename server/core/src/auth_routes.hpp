@@ -1049,6 +1049,10 @@ public:
     /// `yuzu_auth_break_glass_arm_gate_total{result}` and logs a failed read. Each caller keeps
     /// its own response (`/login` its generic 401 + `yuzu_auth_local_disabled_total`; the
     /// password route its 403 `sso_only_local_disabled`).
+    /// #8632 Step A: in the cached mode under sso-only, EVERY call (whatever `username`) runs the
+    /// shared refresh of the CONFIGURED break-glass user's arm state; another name is answered
+    /// `kRefused`/`kNotBreakGlass` after it, never `kTransient`. The no-break-glass-user
+    /// configuration reads nothing.
     /// With `kOwnFreshRead` the call reads the arm state itself and never answers from, or
     /// writes "armed" into, the shared cache (see `break_glass_arm_own_read`).
     [[nodiscard]] SsoOnlyGateResult
@@ -1656,6 +1660,10 @@ private:
     std::function<BreakGlassArmRead()> bg_arm_read_hook_for_test_; ///< guarded by bg_arm_mu_
     /// The MFA step's second re-check: one bounded read of the arm state by THIS request.
     [[nodiscard]] SsoOnlyGateResult break_glass_arm_own_read(const std::string& username);
+    /// The shared (cached, single-flight) arm-state refresh for the CONFIGURED break-glass user.
+    /// Run by every sso-only gate call whatever name was submitted (#8632 Step A); the gate
+    /// discards its answer for any other name.
+    [[nodiscard]] SsoOnlyGateResult break_glass_arm_shared_gate();
     void count_arm_gate(const char* result);
     std::function<void()> bg_arm_after_cache_miss_hook_for_test_;  ///< guarded by bg_arm_mu_
     std::atomic<std::int64_t> arm_clock_test_ms_{-1};
