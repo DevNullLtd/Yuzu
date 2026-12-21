@@ -11344,6 +11344,12 @@ public:
         // checked here) makes AuthRoutes::synthesize_token_session fail closed
         // for every engine-kind token rather than dereference a dangling store.
         auth_routes_->set_engine_principal_store(engine_principal_store_.get());
+        // The remediation text of a supervised-tier refusal names the MCP tools that take the
+        // ticket; the catalogue is in this library, so it is handed to the auth layer.
+        auth_routes_->set_approval_gated_tools_fn(
+            [](std::string_view securable, std::string_view operation) {
+                return mcp::approval_gated_tools_for_pair(securable, operation);
+            });
         // ADR-2001 §2/D2 — link formation + login observation at the OIDC
         // login site are fail-OPEN by design, so a null scim_store_ (no PG
         // configured) is a safe no-op rather than a login-time failure.
@@ -27005,10 +27011,9 @@ private:
                 // while the set sent is exactly that: judged here, on the very rows about to be
                 // sent, so a rule deleted and re-created between the handler's first look and
                 // this read cannot slip through. Nothing is sent on a refusal.
-                if (const auto* admission = guardian::AuditOnlyAdmissionScope::current();
-                    admission != nullptr && admission->require_all_audit()) {
+                {
                     std::string refused_rule;
-                    if (!guardian::rules_are_audit_only(rules, &refused_rule)) {
+                    if (guardian::push_set_refused_by_admission(rules, &refused_rule)) {
                         spdlog::warn("Guardian push: audit-only admission refused the send set "
                                      "(rule={}); nothing sent",
                                      ::yuzu::log_key_token(refused_rule));

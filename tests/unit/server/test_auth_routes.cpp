@@ -59,6 +59,14 @@ namespace pg = yuzu::server::pg;
 
 namespace {
 
+/// The server hands the auth layer the catalogue lookup that names the MCP tools in a
+/// supervised-tier refusal; a test that builds AuthRoutes itself does the same.
+void wire_approval_tools(AuthRoutes& ar) {
+    ar.set_approval_gated_tools_fn([](std::string_view securable, std::string_view op) {
+        return mcp::approval_gated_tools_for_pair(securable, op);
+    });
+}
+
 /// Holds every store + ref AuthRoutes needs so the test body stays compact.
 /// Stores that the methods under test do not dereference (RbacStore,
 /// ManagementGroupStore, TagStore, AuditStore) are passed as nullptr to keep
@@ -101,6 +109,7 @@ struct AuthRoutesFixture {
             /*tag_store=*/nullptr,
             analytics.get(),
             oidc_mu, oidc_provider);
+        wire_approval_tools(*ar);
     }
 
     ~AuthRoutesFixture() {
@@ -185,6 +194,7 @@ struct ServiceScopeFlipRig {
         ar = std::make_unique<AuthRoutes>(cfg, auth_mgr, &rbac, api_tokens.get(),
                                           /*audit_store=*/nullptr, /*mgmt_group_store=*/nullptr,
                                           &tags, /*analytics_store=*/nullptr, oidc_mu, oidc_provider);
+        wire_approval_tools(*ar);
     }
 
     /// Mint a token as "minter" — empty `scope_service` ⇒ a non-service token.
@@ -632,6 +642,7 @@ TEST_CASE("AuthRoutes::require_admin — decision table over every session state
     AuthRoutes ar{fix.cfg, fix.auth_mgr, /*rbac_store=*/nullptr, fix.api_tokens.get(),
                   &audit_store, /*mgmt_group_store=*/nullptr, /*tag_store=*/nullptr,
                   fix.analytics.get(), fix.oidc_mu, fix.oidc_provider};
+    wire_approval_tools(ar);
     REQUIRE(fix.auth_mgr.upsert_user("plain_user", "password1234", auth::Role::user));
 
     const auto now = std::chrono::duration_cast<std::chrono::seconds>(
@@ -3000,6 +3011,7 @@ TEST_CASE("AuthRoutes::audit_as_session_fn stamps the session it is handed, the 
     AuthRoutes ar{fix.cfg, fix.auth_mgr, /*rbac_store=*/nullptr, fix.api_tokens.get(),
                   &audit_store, /*mgmt_group_store=*/nullptr, /*tag_store=*/nullptr,
                   fix.analytics.get(), fix.oidc_mu, fix.oidc_provider};
+    wire_approval_tools(ar);
     // THE production writer: server.cpp hands exactly this closure to RestApiV1, so a
     // transposed argument anywhere on the path shows up in the row asserted below.
     const auto write = ar.audit_as_session_fn();
@@ -3111,6 +3123,7 @@ TEST_CASE("AuthRoutes::audit_event_for_session_fn builds the session-bound row w
     AuthRoutes ar{fix.cfg, fix.auth_mgr, /*rbac_store=*/nullptr, fix.api_tokens.get(),
                   &audit_store, /*mgmt_group_store=*/nullptr, /*tag_store=*/nullptr,
                   fix.analytics.get(), fix.oidc_mu, fix.oidc_provider};
+    wire_approval_tools(ar);
     const auto build = ar.audit_event_for_session_fn();
     httplib::Request req;
     req.remote_addr = "10.1.2.3";
@@ -3270,4 +3283,57 @@ TEST_CASE("AuthRoutes::require_tier_policy - a supervised token's Guardian write
     httplib::Response res;
     CHECK_FALSE(fix.ar->require_tier_policy(req, res, session, "GuaranteedState", "Write", true));
     CHECK(res.body.find("does not allow") != std::string::npos); // refused by tier_allows, not by tickets
+}
+
+TEST_CASE("AuthRoutes::require_scoped_permission_outcome - the second mirror site admits a supervised "
+          "token's audit-only Guardian write only under the scope, and falls through to the "
+          "caller's own permission",
+          "[pg][auth_routes][mcp][tier_policy][audit_only][security]") {
+    AuthRoutesFixture fix;
+    REQUIRE(fix.auth_mgr.upsert_user("plain_user", "password1234", auth::Role::user));
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    const auto bearer = [&](const char* who, const char* tier) {
+        auto raw = fix.api_tokens->create_token("t", who, now + 3600, "", tier);
+        REQUIRE(raw.has_value());
+        return "Bearer " + *raw;
+    };
+    const auto gate = [&](const std::string& auth_header, const char* path) {
+        httplib::Request req;
+        req.method = "POST";
+        req.path = path;
+        req.set_header("Authorization", auth_header);
+        httplib::Response res;
+        const auto out = fix.ar->require_scoped_permission_outcome(req, res, "GuaranteedState",
+                                                                   "Write", "agent-1");
+        return std::pair<ScopedGateOutcome, httplib::Response>{out, std::move(res)};
+    };
+    const auto supervised_admin = bearer("test_user", "supervised");
+
+    // No scope: the ticket denial.
+    auto none = gate(supervised_admin, "/api/v1/guaranteed-state/rules");
+    CHECK(none.first != ScopedGateOutcome::Admitted);
+    CHECK(none.second.status == 403);
+    {
+        yuzu::server::guardian::AuditOnlyAdmissionScope scope(
+            yuzu::server::guardian::AuditOnlyRoute::kRuleCreate, /*audit_only=*/true);
+        CHECK(gate(supervised_admin, "/api/v1/guaranteed-state/rules").first ==
+              ScopedGateOutcome::Admitted);
+        // Another route, and a false fact, keep the ticket denial.
+        CHECK(gate(supervised_admin, "/fragments/guardian/baselines").first !=
+              ScopedGateOutcome::Admitted);
+        yuzu::server::guardian::AuditOnlyAdmissionScope refused(
+            yuzu::server::guardian::AuditOnlyRoute::kRuleCreate, /*audit_only=*/false);
+        CHECK(gate(supervised_admin, "/api/v1/guaranteed-state/rules").first !=
+              ScopedGateOutcome::Admitted);
+    }
+    // The carve-out relaxes only the ticket: a principal the permission check refuses is refused
+    // exactly as an untiered token of the same user is.
+    yuzu::server::guardian::AuditOnlyAdmissionScope scope(
+        yuzu::server::guardian::AuditOnlyRoute::kRuleCreate, true);
+    const auto plain_untiered = gate(bearer("plain_user", ""), "/api/v1/guaranteed-state/rules");
+    const auto plain_supervised =
+        gate(bearer("plain_user", "supervised"), "/api/v1/guaranteed-state/rules");
+    CHECK(plain_supervised.first == plain_untiered.first);
 }

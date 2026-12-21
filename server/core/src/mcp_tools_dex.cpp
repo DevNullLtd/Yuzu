@@ -513,7 +513,7 @@ constexpr ToolRecord kToolRecords[] = {
      "dex.score_policy.update (an attempted row first: if it cannot be written the policy is not "
      "changed) or dex.score_policy.validate, plus the generic mcp.set_dex_score_policy row. "
      "Requires a supervised-tier token with Infrastructure:Write and GuaranteedState:Read, and an "
-     "approval ticket: the first call answers kApprovalRequired with an approval_id and changes "
+     "approval ticket: the first call answers approval_required (-32006) with an approval_id and changes "
      "nothing, and after a human approves it you repeat the SAME call with that approval_id. The "
      "ticket is consumed before the handler runs, so ANY failure after approval (a stale "
      "if_match, an invalid document, a busy writer, an unavailable store or audit log, a write "
@@ -524,7 +524,7 @@ constexpr ToolRecord kToolRecords[] = {
      R"j("document":{"type":"object","description":"The whole policy document in the shape get_dex_score_policy returns (version, tiers.edges, tiers.names, weights, optional model, overrides); it replaces the stored one"},)j"
      R"j("if_match":{"type":"string","maxLength":64,"description":"The revision get_dex_score_policy returned: 16 lower-case hex digits, or 'default' when no policy has been written. Required; a stale value is refused"},)j"
      R"j("dry_run":{"type":"boolean","description":"true validates the document and the revision and answers what would be in force without storing it; default false"},)j"
-     R"j("approval_id":{"type":"string","maxLength":128,"description":"Approval ticket id from a prior kApprovalRequired response; repeat the same call with it once a human has approved"})j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"Approval ticket id from a prior approval_required (-32006) response; repeat the same call with it once a human has approved"})j"
      R"j(},"required":["document","if_match"],"additionalProperties":false})j",
      kWriteOutputSchema,
      "Infrastructure", "Write", ServiceScopeClass::denied, ToolEffect::Destructive, true,
@@ -539,7 +539,7 @@ constexpr ToolRecord kToolRecords[] = {
      "records an attempted and a no_change row and answers the defaults. Idempotent: a second "
      "reset with the current revision changes nothing. Requires a supervised-tier token with "
      "Infrastructure:Delete and GuaranteedState:Read, and an approval ticket: the first call "
-     "answers kApprovalRequired with an approval_id, and after a human approves it you repeat the "
+     "answers approval_required (-32006) with an approval_id, and after a human approves it you repeat the "
      "SAME call with that approval_id. A missing, malformed or over-long if_match or an unknown "
      "argument is refused by the input schema before any ticket is created or consumed. The "
      "ticket is consumed before the handler runs, so ANY failure after approval (a busy writer, "
@@ -561,7 +561,7 @@ constexpr ToolRecord kToolRecords[] = {
      "Mirrors DELETE /api/v1/dex/score-policy.",
      R"j({"type":"object","properties":{)j"
      R"j("if_match":{"type":"string","maxLength":64,"pattern":"^(default|[0-9a-f]{16})$","description":"The revision get_dex_score_policy returned: 16 lower-case hex digits, or 'default' when no policy has been written, sent bare (no quotes; the reset schema refuses the quoted ETag form before any approval ticket is created). Required; a stale value is refused"},)j"
-     R"j("approval_id":{"type":"string","maxLength":128,"description":"Approval ticket id from a prior kApprovalRequired response; repeat the same call with it once a human has approved"})j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"Approval ticket id from a prior approval_required (-32006) response; repeat the same call with it once a human has approved"})j"
      R"j(},"required":["if_match"],"additionalProperties":false})j",
      kWriteOutputSchema,
      "Infrastructure", "Delete", ServiceScopeClass::denied, ToolEffect::Destructive, true,

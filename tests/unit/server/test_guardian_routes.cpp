@@ -48,6 +48,7 @@
 #include <yuzu/server/auth.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <functional>
 
 #include <algorithm>
 
@@ -212,6 +213,9 @@ struct Harness {
     std::string agents_json{"[]"};
 
     std::vector<AuditRecord> audit_log;
+    /// Runs on every audit call before the row is stored: lets a test change state in the window
+    /// between a handler's first look and its write (an `attempted` row is written right there).
+    std::function<void(const std::string& action, const std::string& result)> audit_hook;
     // `audit_ok=false` models an audit store that cannot persist (the row is lost and
     // the seam returns false); `audit_throws` models a sink that throws.
     bool audit_ok{true};
@@ -313,6 +317,8 @@ struct Harness {
                                const std::string& result, const std::string&,
                                const std::string& target_id, const std::string& detail) -> bool {
             ++audit_attempts;
+            if (audit_hook)
+                audit_hook(action, result);
             if (audit_throws)
                 throw std::runtime_error("audit sink down");
             if (!audit_ok)
@@ -3196,4 +3202,168 @@ TEST_CASE("audit-only fragments: an unreadable store is a refusal, never an admi
     REQUIRE(res != nullptr);
     CHECK(res->status == 403);
     CHECK(h.pushes.empty());
+}
+
+// ── the deploy write seam, the audit-before-change rule and the set rules of the admission ───────
+
+TEST_CASE("audit-only fragments: a rule that becomes an enforce rule between the first look and the "
+          "write leaves the Baseline as it was and the audit row says so",
+          "[pg][guardian_routes][baseline][audit_only][security]") {
+    Harness h;
+    h.mirror_supervised_gate = true;
+    h.session_mcp_tier = "supervised";
+    h.seed_rule(make_audit_rule("a1", "AuditOne"));
+    h.seed_baseline("bl-ok", "BLOk", {"a1"});
+    // The admission's `attempted` row is written after the pre-persist judgement and before the
+    // write: flip the rule to enforce exactly there.
+    h.audit_hook = [&](const std::string& action, const std::string& result) {
+        if (action != "guaranteed_state.baseline.deploy" || result != "attempted")
+            return;
+        auto row = h.store->get_rule("a1");
+        REQUIRE(row.has_value());
+        REQUIRE(row->has_value());
+        auto flipped = **row;
+        flipped.enforcement_mode = "enforce";
+        REQUIRE(h.store->update_rule(flipped).has_value());
+    };
+
+    auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl-ok/deploy", "",
+                               "application/x-www-form-urlencoded");
+    REQUIRE(res != nullptr);
+    CHECK(res->body.find("left as it was") != std::string::npos);
+    CHECK(h.baselines->get_baseline("bl-ok")->lifecycle == kBaselineDraft);
+    CHECK(h.baselines->get_baseline("bl-ok")->deployed_snapshot.empty());
+    const auto deployed = h.baselines->deployed_member_rule_ids();
+    REQUIRE(deployed.has_value());
+    CHECK(deployed->empty()); // what the heartbeat reconcile reads
+    CHECK(h.pushes.empty());
+    CHECK(h.audit_count("guaranteed_state.baseline.deploy", "denied") == 1);
+    CHECK(h.audit_count("guaranteed_state.baseline.deploy", "success") == 0);
+}
+
+TEST_CASE("audit-only fragments: a fan-out refusal after the write puts the Baseline back",
+          "[pg][guardian_routes][baseline][audit_only][security]") {
+    Harness h;
+    h.mirror_supervised_gate = true;
+    h.session_mcp_tier = "supervised";
+    h.seed_rule(make_audit_rule("a1", "AuditOne"));
+    h.seed_baseline("bl-ok", "BLOk", {"a1"});
+    h.push_result = yuzu::server::guardian::kPushAuditOnlyRefused;
+
+    auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl-ok/deploy", "",
+                               "application/x-www-form-urlencoded");
+    REQUIRE(res != nullptr);
+    CHECK(res->body.find("left as it was") != std::string::npos);
+    CHECK(h.baselines->get_baseline("bl-ok")->lifecycle == kBaselineDraft);
+    const auto deployed = h.baselines->deployed_member_rule_ids();
+    REQUIRE(deployed.has_value());
+    CHECK(deployed->empty());
+}
+
+TEST_CASE("audit-only fragments: an admitted call whose audit row cannot be stored changes nothing",
+          "[pg][guardian_routes][baseline][audit_only][security]") {
+    Harness h;
+    h.mirror_supervised_gate = true;
+    h.session_mcp_tier = "supervised";
+    h.seed_rule(make_audit_rule("a1", "AuditOne"));
+    h.seed_baseline("bl-ok", "BLOk", {"a1"});
+    h.audit_ok = false;
+
+    auto create = h.sink.dispatch("POST", "/fragments/guardian/baselines", "name=BL2&guards=AuditOne",
+                                  "application/x-www-form-urlencoded");
+    REQUIRE(create != nullptr);
+    CHECK(create->status == 503);
+    CHECK(h.baselines->list_baselines().size() == 1); // only the seeded one
+
+    auto edit = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl-ok",
+                                "name=Renamed&guards=AuditOne", "application/x-www-form-urlencoded");
+    REQUIRE(edit != nullptr);
+    CHECK(edit->status == 503);
+    CHECK(h.baselines->get_baseline("bl-ok")->name == "BLOk");
+
+    auto deploy = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl-ok/deploy", "",
+                                  "application/x-www-form-urlencoded");
+    REQUIRE(deploy != nullptr);
+    CHECK(deploy->status == 503);
+    CHECK(h.baselines->get_baseline("bl-ok")->lifecycle == kBaselineDraft);
+    CHECK(h.pushes.empty());
+
+    // The same calls with the audit store healthy succeed and carry the admission marker.
+    h.audit_ok = true;
+    auto ok = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl-ok/deploy", "",
+                              "application/x-www-form-urlencoded");
+    REQUIRE(ok != nullptr);
+    CHECK(h.baselines->get_baseline("bl-ok")->lifecycle == kBaselineDeployed);
+    bool marked = false;
+    for (const auto& r : h.audit_log)
+        if (r.result == "attempted" && r.detail.find("admission=audit_only_no_ticket") != std::string::npos)
+            marked = true;
+    CHECK(marked);
+}
+
+TEST_CASE("audit-only fragments: an empty or all-dangling set is not admitted, and a deploy of a "
+          "Baseline with no members of its own is not either",
+          "[pg][guardian_routes][baseline][audit_only][security]") {
+    Harness h;
+    h.mirror_supervised_gate = true;
+    h.session_mcp_tier = "supervised";
+    h.seed_rule(make_audit_rule("a1", "AuditOne"));
+    h.seed_baseline("bl-ok", "BLOk", {"a1"});
+    h.seed_baseline("bl-empty", "BLEmpty", {});
+
+    // A create with no guards, and an edit down to no guards.
+    auto create = h.sink.dispatch("POST", "/fragments/guardian/baselines", "name=BL2",
+                                  "application/x-www-form-urlencoded");
+    REQUIRE(create != nullptr);
+    CHECK(create->status == 403);
+    auto edit = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl-ok", "name=BLOk",
+                                "application/x-www-form-urlencoded");
+    REQUIRE(edit != nullptr);
+    CHECK(edit->status == 403);
+    CHECK(h.baselines->get_members("bl-ok") == std::vector<std::string>{"a1"});
+
+    // Another Baseline is already deployed, so the union is not empty; the empty one is still
+    // refused: deploying it would withdraw its (no) guards from the fleet without a ticket.
+    h.session_mcp_tier.clear();
+    auto d1 = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl-ok/deploy", "",
+                              "application/x-www-form-urlencoded");
+    REQUIRE(d1 != nullptr);
+    h.session_mcp_tier = "supervised";
+    auto d2 = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl-empty/deploy", "",
+                              "application/x-www-form-urlencoded");
+    REQUIRE(d2 != nullptr);
+    CHECK(d2->status == 403);
+    CHECK(h.baselines->get_baseline("bl-empty")->lifecycle == kBaselineDraft);
+}
+
+TEST_CASE("audit-only fragments: an edit is judged on the Baseline's own members and the posted "
+          "guards, not on what other Baselines have deployed",
+          "[pg][guardian_routes][baseline][audit_only]") {
+    Harness h;
+    h.mirror_supervised_gate = true;
+    h.session_mcp_tier = "supervised";
+    h.seed_rule(make_audit_rule("a1", "AuditOne"));
+    h.seed_rule(make_audit_rule("e1", "EnforceOne", "SYSTEM\\CurrentControlSet\\Control\\Lsa", "RunAsPPL",
+                                "enforce"));
+    h.seed_baseline("bl-enf", "BLEnf", {"e1"});
+    h.seed_baseline("bl-ok", "BLOk", {"a1"});
+    h.session_mcp_tier.clear();
+    auto d = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl-enf/deploy", "",
+                             "application/x-www-form-urlencoded");
+    REQUIRE(d != nullptr);
+    h.session_mcp_tier = "supervised";
+
+    // bl-enf is deployed and holds an enforce rule: its edit still needs a ticket, since the edit
+    // would drop that rule.
+    auto edit_enf = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl-enf",
+                                    "name=BLEnf&guards=AuditOne", "application/x-www-form-urlencoded");
+    REQUIRE(edit_enf != nullptr);
+    CHECK(edit_enf->status == 403);
+    // An edit of the audit-only Baseline sends nothing, so the deployed enforce rule elsewhere
+    // does not block it (deploy and push judge the union).
+    auto edit_ok = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl-ok",
+                                   "name=BLOk2&guards=AuditOne", "application/x-www-form-urlencoded");
+    REQUIRE(edit_ok != nullptr);
+    CHECK(edit_ok->status == 200);
+    CHECK(h.baselines->get_baseline("bl-ok")->name == "BLOk2");
 }

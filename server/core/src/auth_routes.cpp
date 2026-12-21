@@ -26,7 +26,6 @@
 #include "legacy_self_service_allow.hpp"
 #include "guardian_audit_only.hpp" // rest_audit_only_admits: the one conditional exemption beside the two closed lists
 #include "mcp_policy.hpp"
-#include "mcp_server.hpp" // mcp::approval_gated_tools_for_pair: the remediation text names real tools
 #include "mfa_entropy_signal.hpp" // #6995 — the MFA CSPRNG-failure counter (not a store outage)
 #include "mfa_qr.hpp"
 #include "mfa_step_up.hpp"
@@ -248,7 +247,8 @@ struct AuditProbeScope {
 // definition tools' REST twins from the response-templates routes, which share the pair and have
 // no tool. EXTEND this function when a pair gains a tool, never fork.
 std::string approval_gated_remediation(std::string_view securable_type, std::string_view operation,
-                                       std::string_view method, std::string_view path) {
+                                       std::string_view method, std::string_view path,
+                                       const AuthRoutes::ApprovalGatedToolsFn& tools_for_pair) {
     // The five Guardian routes that admit an audit-only call without a ticket. A refused call on
     // one of them held an enforce rule, or an audit rule outside the allow-list, or something the
     // server could not read; there is no ticket flow on the route for it.
@@ -280,8 +280,12 @@ std::string approval_gated_remediation(std::string_view securable_type, std::str
     // and any pair NO served tool maps to (product pack install and uninstall, the REST-only
     // pairs), derived from the catalogue so a pair that gains a tool, or loses one, needs no edit
     // here.
-    const std::vector<std::string> pair_tools =
-        mcp::approval_gated_tools_for_pair(securable_type, operation);
+    if (!tools_for_pair)
+        return "this operation is approval-gated for the supervised MCP tier; use the matching MCP "
+               "tool (POST /mcp/v1/), where the first call returns an approval_id and, once an "
+               "administrator approves it, the identical call with that approval_id runs, or use a "
+               "credential without an MCP tier or a signed-in browser session";
+    const std::vector<std::string> pair_tools = tools_for_pair(securable_type, operation);
     const bool no_mcp_tool =
         pair_tools.empty() ||
         (securable_type == "InstructionDefinition" && operation == "Write" &&
@@ -1596,7 +1600,8 @@ bool AuthRoutes::require_tier_policy(const httplib::Request& req, httplib::Respo
         // would separately admit the caller).
         // Named local: the A4 options hold views, so the text must outlive the a4_denial call.
         const std::string remediation =
-            approval_gated_remediation(securable_type, operation, req.method, req.path);
+            approval_gated_remediation(securable_type, operation, req.method, req.path,
+                                       approval_gated_tools_fn_);
         res.set_content(
             detail::a4_denial(
                 res, 403, "operation requires approval for this MCP tier on this transport",
@@ -1731,7 +1736,8 @@ ScopedGateOutcome AuthRoutes::require_scoped_permission_outcome(const httplib::R
                           securable_type + ":" + operation + " on a non-MCP transport");
             res.status = 403;
             const std::string remediation =
-                approval_gated_remediation(securable_type, operation, req.method, req.path);
+                approval_gated_remediation(securable_type, operation, req.method, req.path,
+                                       approval_gated_tools_fn_);
             res.set_content(
                 detail::a4_denial(
                     res, 403,

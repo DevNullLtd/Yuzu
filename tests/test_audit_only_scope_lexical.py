@@ -11,17 +11,19 @@ green. This pins, on comment-stripped text:
 
   1. `AuditOnlyAdmissionScope` is CONSTRUCTED (a declaration or an `.emplace(`) only in
      rest_api_v1.cpp (the rule create and the push) and guardian_routes.cpp (Baseline create,
-     edit and deploy), one site per route enumerator, never anywhere else under server/core/src
+     edit and deploy), one site per route enumerator, never on the heap, never anywhere else under server/core/src
      except guardian_audit_only.{hpp,cpp}, which define it;
   2. each construction site is guarded by `mcp_tier == "supervised"` within the 600 characters
      before it (a non-supervised caller never gets a scope, and no pre-authorization parse);
   3. `rest_audit_only_admits(` is called exactly twice, both in auth_routes.cpp (the two mirror
      sites: require_tier_policy and require_scoped_permission_outcome), each directly after a
      `requires_approval(` call in the same condition;
-  4. `AuditOnlyAdmissionScope::current()` is read only in server.cpp (the push fan-out) and
-     guardian_routes.cpp (the deploy's pre-persist judgement);
-  5. the fan-out returns `kPushAuditOnlyRefused` exactly once, in server.cpp, after the
-     `filter_deployed_members(` call that resolves the set it sends.
+  4. `AuditOnlyAdmissionScope::current()` is read only in guardian_routes.cpp (the deploy's two
+     judgements: before it persists and on the stored set); the push fan-out in server.cpp asks
+     `push_set_refused_by_admission(` instead;
+  5. the fan-out returns `kPushAuditOnlyRefused` exactly once, in server.cpp, from the
+     `push_set_refused_by_admission(` check that follows the `filter_deployed_members(` call that
+     resolves the set it sends.
 
 Exit 0 when clean, 1 on any problem (listed).
 """
@@ -91,15 +93,22 @@ def problems() -> list[str]:
         for m in re.finditer(r"(?<![\w:])(?:guardian::)?AuditOnlyAdmissionScope\s+\w+\s*[({]", t):
             out.append(f"{name}: declares an AuditOnlyAdmissionScope directly; the five handlers "
                        "build it through a guarded std::optional emplace")
+        # The scope is a stack-linked chain (each one restores its predecessor on destruction), so a
+        # heap-held or moved scope could be destroyed out of order and leave a dangling pointer in
+        # the thread-local. No construction by make_unique / make_shared / make_optional / new.
+        if re.search(r"make_(?:unique|shared|optional)\s*<\s*(?:guardian::)?AuditOnlyAdmissionScope\b|"
+                     r"\bnew\s+(?:guardian::)?AuditOnlyAdmissionScope\b", t):
+            out.append(f"{name}: builds an AuditOnlyAdmissionScope on the heap; it is a stack-linked "
+                       "RAII chain and must live in a std::optional on the handler frame")
         # (3) the admission call
         calls = len(re.findall(r"rest_audit_only_admits\(", t))
         if calls and name != "auth_routes.cpp":
             out.append(f"{name}: calls rest_audit_only_admits( ({calls}x); only auth_routes.cpp may")
         # (4) reads of the scope
         reads = len(re.findall(r"AuditOnlyAdmissionScope::current\(\)", t))
-        if reads and name not in ("server.cpp", "guardian_routes.cpp"):
-            out.append(f"{name}: reads AuditOnlyAdmissionScope::current() ({reads}x); only the push "
-                       "fan-out (server.cpp) and the deploy (guardian_routes.cpp) may")
+        if reads and name != "guardian_routes.cpp":
+            out.append(f"{name}: reads AuditOnlyAdmissionScope::current() ({reads}x); only the "
+                       "deploy (guardian_routes.cpp) may")
     for route in ("kRuleCreate", "kPush", "kBaselineCreate", "kBaselineEdit", "kBaselineDeploy"):
         if seen_routes.get(route, 0) != 1:
             out.append(f"the {route} scope has {seen_routes.get(route, 0)} construction sites, want exactly 1")
@@ -111,21 +120,23 @@ def problems() -> list[str]:
                    "after a requires_approval( call in the same condition")
 
     srv = read("server.cpp")
-    if len(re.findall(r"AuditOnlyAdmissionScope::current\(\)", srv)) != 1:
-        out.append("server.cpp: the push fan-out must read AuditOnlyAdmissionScope::current() exactly once")
+    if len(re.findall(r"AuditOnlyAdmissionScope::current\(\)", srv)) != 0:
+        out.append("server.cpp: the push fan-out must ask guardian::push_set_refused_by_admission(, "
+                   "not read the scope itself")
+    calls = [m.start() for m in re.finditer(r"guardian::push_set_refused_by_admission\(", srv)]
     refusals = [m.start() for m in re.finditer(r"return guardian::kPushAuditOnlyRefused;", srv)]
-    if len(refusals) != 1:
-        out.append("server.cpp: want exactly one `return guardian::kPushAuditOnlyRefused;`")
+    if len(calls) != 1 or len(refusals) != 1:
+        out.append("server.cpp: want exactly one push_set_refused_by_admission( call and exactly one "
+                   "`return guardian::kPushAuditOnlyRefused;`")
     else:
-        at = refusals[0]
-        scope_at = srv.rfind("AuditOnlyAdmissionScope::current()", 0, at)
-        filter_at = srv.rfind("filter_deployed_members(", 0, scope_at)
-        if scope_at < 0 or filter_at < 0:
+        filter_at = srv.rfind("filter_deployed_members(", 0, calls[0])
+        if filter_at < 0 or not calls[0] < refusals[0]:
             out.append("server.cpp: the audit-only refusal must follow the filter_deployed_members( "
-                       "call that resolves the send set")
+                       "call that resolves the send set, and come from the push_set_refused_by_admission( check")
     gr = read("guardian_routes.cpp")
-    if len(re.findall(r"AuditOnlyAdmissionScope::current\(\)", gr)) != 1:
-        out.append("guardian_routes.cpp: deploy_baseline must read the scope exactly once, before it persists")
+    if len(re.findall(r"AuditOnlyAdmissionScope::current\(\)", gr)) != 2:
+        out.append("guardian_routes.cpp: deploy_baseline must read the scope exactly twice: before it "
+                   "persists, and again on the stored set before the generation moves")
     return out
 
 

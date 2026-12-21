@@ -221,6 +221,9 @@ inline bool requires_approval(std::string_view mcp_tier,
     // Do NOT layer a default under per-pair rules and do NOT add a pair-by-pair list back: a new
     // pair is covered by this rule, and an exemption is a row on `kApprovalExemptPairs` (or a
     // name on `kApprovalExemptTools`), each a security decision recorded where it is declared.
+    // The REST audit-only admission (guardian_audit_only.hpp) is NOT an exemption from this
+    // rule: it is a second, request-scoped decision the REST mirror takes AFTER this one says
+    // "ticket", for five Guardian routes only, and it never changes what this function returns.
     //
     // Record of the per-pair decisions this rule replaced, kept because several carried a
     // reason that still binds the code around them:
@@ -236,15 +239,14 @@ inline bool requires_approval(std::string_view mcp_tier,
     //    caller's own authority, #2146 B4), InstructionDefinition:Write (an unticketed update can
     //    flip approval_mode to `auto`) and ProductPack:Write (a second way to author a
     //    definition): all gated before, all still gated.
-    //  * Reversed by owner ruling 2026-11-17: ApiToken:Rotate (rotation is self-service,
+    //  * Reversed by owner ruling: ApiToken:Rotate (rotation is self-service,
     //    authority-inheriting and lifetime-neutral, which was the reason to leave it unticketed;
     //    the tier now asks for a ticket anyway, and the operator tier keeps ticket-free rotation
     //    in tier_allows()) and InstructionSet:Write (a set carries no authorization consumer,
     //    which was the reason to leave it unticketed; every non-read pair is ticketed now,
     //    including the Infrastructure:Write and Inventory:Write tools).
-    //  * OutboundRequest:Write (cancel and resolve of a later release) was left to the release
-    //    that adds it; under this rule that pair is ticketed unless a row is added above, so
-    //    that release must be told.
+    //  * OutboundRequest:Write (cancel and resolve of a later release) needs no row: this rule
+    //    tickets it, and it stays ticketed unless a row is added to kApprovalExemptPairs.
     if (mcp_tier == "supervised") {
         if (operation == "Read") return false;
         return !approval_exempt_pair(securable_type, operation);

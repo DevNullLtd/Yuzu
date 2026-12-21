@@ -812,7 +812,7 @@ constexpr ToolRecord kToolRecords[] = {
      "without it the save succeeds only when nothing is stored, and a stored layout is the same "
      "non-retryable conflict naming the stored version. Idempotent: the same list twice stores the same layout. Keyed by your session. "
      "Approval-gated at the supervised tier: the first call returns an approval_id (-32006) and "
-     "stores nothing; once an administrator approves it, repeat the identical call with that "
+     "changes nothing; once an administrator approves it, repeat the identical call with that "
      "approval_id. "
      "Input is strict: an unknown or repeated id, more than 64 ids, a non-string id or any other "
      "argument is rejected (approval_id excepted). Audited as crypto.dashboard.layout.update (an attempted row first: if "

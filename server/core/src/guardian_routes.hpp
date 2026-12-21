@@ -285,6 +285,9 @@ private:
     /// The set a deploy of this Baseline would persist and then push: its live members together
     /// with every already-deployed member, all audit rules on allow-listed targets.
     [[nodiscard]] bool deploy_set_is_audit_only(const std::string& baseline_id) const;
+    /// The members this Baseline holds now are all audit rules on allow-listed targets (an empty
+    /// Baseline counts): the precondition for an edit that replaces the member set.
+    [[nodiscard]] bool baseline_members_are_audit_only(const std::string& baseline_id) const;
 
     // -- Dependency pointers (stored by register_routes) -----------------------
     AuthFn auth_fn_;

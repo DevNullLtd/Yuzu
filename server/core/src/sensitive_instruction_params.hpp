@@ -137,6 +137,21 @@ inline constexpr std::string_view kRedactedToolArgKeys[] = {"secret"};
     return false;
 }
 
+/// The credential-bearing top-level argument of a ticket-gated tool whose argument name is not a
+/// key `kRedactedToolArgKeys` can hold globally (`value` is an ordinary argument of other tools).
+/// The ticket subject binds a SHA-256 marker of it instead, exactly like `secret`, so
+/// `approvals.scope_expression` and every approvals read hold no credential (ADR-0010). A NEW
+/// ticket-gated tool that takes a credential adds its row here in the same change.
+struct TicketSecretArg {
+    std::string_view tool;
+    std::string_view key;
+};
+inline constexpr TicketSecretArg kTicketSecretArgs[] = {
+    {"set_plugin_secret", "value"},
+    {"create_offload_target", "auth_credential"},
+    {"activate_platform_license", "license_key"},
+};
+
 inline constexpr int kTicketRedactMaxDepth = 64;
 
 namespace detail {
@@ -226,10 +241,42 @@ namespace detail {
 /// string-typed document arguments are `yaml_source`/`features_json`-style definitions, which hold
 /// no secret keys), and a NEW tool that does must pass the credential as its own key. This is a
 /// documented residual, pinned by tests/unit/server/test_sensitive_instruction_params.cpp.
+[[nodiscard]] inline std::optional<nlohmann::json>
+redact_tool_args_for_ticket(std::string_view tool, nlohmann::json args, bool* over_depth,
+                            std::string_view extra_secret_key);
+
 [[nodiscard]] inline std::optional<nlohmann::json> redact_tool_args_for_ticket(nlohmann::json args,
                                                                                bool* over_depth = nullptr) {
+    return redact_tool_args_for_ticket(std::string_view{}, std::move(args), over_depth,
+                                       std::string_view{});
+}
+
+/// As above for the named tool: its `kTicketSecretArgs` row (and `extra_secret_key`, for a tool
+/// whose credential depends on another argument, e.g. `set_runtime_config` on a secret key) is
+/// replaced by a typed SHA-256 marker first.
+[[nodiscard]] inline std::optional<nlohmann::json>
+redact_tool_args_for_ticket(std::string_view tool, nlohmann::json args, bool* over_depth = nullptr,
+                            std::string_view extra_secret_key = {}) {
     if (over_depth)
         *over_depth = false;
+    if (args.is_object()) {
+        const auto mark = [&](std::string_view key) -> bool {
+            const auto it = args.find(std::string(key));
+            if (it == args.end())
+                return true;
+            const std::string raw = it->dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+            auto h = sha256_hex(std::string("yuzu-ticket-arg-v1\0", 19) + raw);
+            if (!h)
+                return false;
+            *it = "<redacted:sha256:" + *h + ">";
+            return true;
+        };
+        for (const auto& row : kTicketSecretArgs)
+            if (!tool.empty() && row.tool == tool && !mark(row.key))
+                return std::nullopt;
+        if (!extra_secret_key.empty() && !mark(extra_secret_key))
+            return std::nullopt;
+    }
     if (!detail::redact_ticket_node(args, 0)) {
         if (over_depth)
             *over_depth = detail::ticket_depth_exceeded(args);

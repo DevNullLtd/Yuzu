@@ -7,7 +7,10 @@
 #include <nlohmann/json.hpp>
 
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -86,12 +89,18 @@ TEST_CASE("audit-only: every registry target on the allow-list is admitted", "[g
     // The two file-exists rules of the same baseline.
     CHECK(judge_audit_only("audit", R"({"assertion":{"type":"file-exists","params":{"path":"C:\\Program Files\\WindowsApps\\MSTeams\\ms-teams.exe"}}})").admitted());
     CHECK(judge_audit_only("audit", R"({"assertion":{"type":"file-exists","params":{"path":"C:\\Program Files\\Zoom\\bin\\Zoom.exe"}}})").admitted());
-    // The same keys by ControlSet001, with a forward slash, a doubled separator, a trailing one
-    // and another case: the normaliser folds them to the same answer, in both directions.
+    // The same key by ControlSet001 and in another case folds to the same answer.
     CHECK(admitted("SYSTEM\\ControlSet001\\Control\\Lsa", "RunAsPPL"));
-    CHECK(admitted("system/currentcontrolset/control/lsa/", "runasppl"));
-    CHECK(admitted("SYSTEM\\\\CurrentControlSet\\\\Control\\\\Lsa", "RunAsPPL"));
-    CHECK(admitted("SOFTWARE\\WOW6432Node\\Policies\\Microsoft\\Windows Defender", "PUAProtection"));
+    CHECK(admitted("system\\currentcontrolset\\control\\lsa", "runasppl"));
+    // A spelling the server would have to rewrite to judge is refused, never rewritten: a forward
+    // slash (legal inside a key name), a doubled, leading or trailing separator, a Wow6432Node
+    // component and the angle brackets of the ControlSet sentinel.
+    CHECK_FALSE(admitted("system/currentcontrolset/control/lsa/", "runasppl"));
+    CHECK_FALSE(admitted("SYSTEM\\CurrentControlSet\\Control\\Lsa\\", "RunAsPPL"));
+    CHECK_FALSE(admitted("SYSTEM\\\\CurrentControlSet\\\\Control\\\\Lsa", "RunAsPPL"));
+    CHECK_FALSE(admitted("\\SYSTEM\\CurrentControlSet\\Control\\Lsa", "RunAsPPL"));
+    CHECK_FALSE(admitted("SYSTEM\\<cs>\\Control\\Lsa", "RunAsPPL"));
+    CHECK_FALSE(admitted("SOFTWARE\\WOW6432Node\\Policies\\Microsoft\\Windows Defender", "PUAProtection"));
 }
 
 TEST_CASE("audit-only: a registry target outside the allow-list, or spelled to dodge it, is refused",
@@ -346,4 +355,109 @@ TEST_CASE("audit-only: the mirror decision needs a supervised token, the exact p
         CHECK_FALSE(rest_audit_only_admits("supervised", "GuaranteedState", "Push", "POST",
                                            "/fragments/guardian/baseline/b1"));
     }
+}
+
+TEST_CASE("audit-only: the allow-list is exact (key, value) pairs, never a subtree",
+          "[guardian][audit_only][security]") {
+    // A value the list does not name, under a key it does: an audit rule reports the live value on
+    // drift, so the value is the thing admitted.
+    CHECK_FALSE(admitted("SYSTEM\\CurrentControlSet\\Control\\Lsa", "Notification Packages"));
+    CHECK_FALSE(admitted("SYSTEM\\CurrentControlSet\\Control\\Lsa", ""));
+    CHECK_FALSE(admitted("SOFTWARE\\Policies\\Microsoft\\Windows Defender", "DisableAntiSpyware"));
+    // A key beneath an admitted policy area, and a sibling the list does not name.
+    CHECK_FALSE(admitted("SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Policy Manager", "PUAProtection"));
+    CHECK_FALSE(admitted("SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Policy Manager", "DeviceTagOrBlob"));
+    CHECK_FALSE(admitted("SOFTWARE\\Policies\\Microsoft\\Windows\\WinRM\\Service", "AllowUnencryptedTraffic"));
+    CHECK_FALSE(admitted("SOFTWARE\\Microsoft\\Windows Defender\\Windows Defender Advanced Threat Protection\\Status", "OnboardingInfo"));
+    CHECK_FALSE(admitted("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", "legalnoticetext"));
+    CHECK_FALSE(admitted("SYSTEM\\CurrentControlSet\\Services\\Spooler", "Start2"));
+}
+
+TEST_CASE("audit-only: file-exists forms a Windows agent reads differently are refused for a "
+          "'/'-rooted path as well",
+          "[guardian][audit_only][security]") {
+    const auto file = [](const char* type, const std::string& path) {
+        return json{{"assertion", {{"type", type}, {"params", {{"path", path}}}}}}.dump();
+    };
+    for (const char* bad : {"/x::$DATA", "/a/nul", "/a/COM1", "/a/b.", "/a/b ", "/a:b",
+                            "\\/host/share/x", "/\\host\\share", "/proc/1/environ"}) {
+        INFO(bad);
+        CHECK(judge_audit_only("audit", file("file-exists", bad)).why == AuditOnlyRefusal::kFileTarget);
+    }
+    CHECK(judge_audit_only("audit", file("file-exists", "/usr/bin/sudo")).admitted());
+}
+
+TEST_CASE("audit-only: a set a ticket-free call would store or send must be non-empty",
+          "[guardian][audit_only][security]") {
+    CHECK(rules_are_audit_only({})); // vacuous: the predicate itself
+    CHECK_FALSE(audit_set_admitted({}));
+    std::vector<GuaranteedStateRuleRow> one(1);
+    one[0].rule_id = "a1";
+    one[0].enforcement_mode = "audit";
+    one[0].spec_json = R"({"assertion":{"type":"service-running","params":{"service_name":"x"}}})";
+    CHECK(audit_set_admitted(one));
+    one[0].enforcement_mode = "enforce";
+    std::string refused;
+    CHECK_FALSE(audit_set_admitted(one, &refused));
+    CHECK(refused == "a1");
+}
+
+TEST_CASE("audit-only: the admission scope chain survives nesting, unwinding and threads",
+          "[guardian][audit_only][security]") {
+    static_assert(!std::is_copy_constructible_v<AuditOnlyAdmissionScope>);
+    static_assert(!std::is_move_constructible_v<AuditOnlyAdmissionScope>);
+    CHECK_FALSE(admitted_without_ticket());
+    {
+        AuditOnlyAdmissionScope outer(AuditOnlyRoute::kPush, true, true);
+        CHECK(admitted_without_ticket());
+        {
+            AuditOnlyAdmissionScope inner(AuditOnlyRoute::kRuleCreate, false);
+            CHECK(AuditOnlyAdmissionScope::current() == &inner);
+            CHECK_FALSE(admitted_without_ticket());
+        }
+        CHECK(AuditOnlyAdmissionScope::current() == &outer);
+        // Another thread never sees this thread's scope.
+        bool other_sees = true;
+        std::thread([&] { other_sees = AuditOnlyAdmissionScope::current() != nullptr; }).join();
+        CHECK_FALSE(other_sees);
+    }
+    CHECK(AuditOnlyAdmissionScope::current() == nullptr);
+    // An exception unwinding through a scope restores the predecessor.
+    try {
+        AuditOnlyAdmissionScope s(AuditOnlyRoute::kBaselineDeploy, true, true);
+        throw std::runtime_error("boom");
+    } catch (const std::runtime_error&) {
+    }
+    CHECK(AuditOnlyAdmissionScope::current() == nullptr);
+}
+
+TEST_CASE("audit-only: the push fan-out refuses a send set the admission does not cover, and only "
+          "when an admission requires it",
+          "[guardian][audit_only][security]") {
+    std::vector<GuaranteedStateRuleRow> audit(1), mixed(2), none;
+    audit[0].rule_id = "a1";
+    audit[0].enforcement_mode = "audit";
+    audit[0].spec_json = R"({"assertion":{"type":"service-running","params":{"service_name":"x"}}})";
+    mixed[0] = audit[0];
+    mixed[1] = audit[0];
+    mixed[1].rule_id = "e1";
+    mixed[1].enforcement_mode = "enforce";
+
+    // No scope: every other caller of the fan-out (the MCP twin, the dashboard wrapper, an
+    // operator token) is not refused by this check.
+    CHECK_FALSE(push_set_refused_by_admission(mixed));
+    CHECK_FALSE(push_set_refused_by_admission(none));
+
+    // A scope that does not require every sent rule to be an audit rule changes nothing either.
+    {
+        AuditOnlyAdmissionScope s(AuditOnlyRoute::kRuleCreate, true, /*require_all_audit=*/false);
+        CHECK_FALSE(push_set_refused_by_admission(mixed));
+    }
+    // The push and deploy scopes: an enforce rule, or nothing at all, is refused; an audit set not.
+    AuditOnlyAdmissionScope s(AuditOnlyRoute::kPush, true, /*require_all_audit=*/true);
+    std::string refused;
+    CHECK(push_set_refused_by_admission(mixed, &refused));
+    CHECK(refused == "e1");
+    CHECK(push_set_refused_by_admission(none));
+    CHECK_FALSE(push_set_refused_by_admission(audit));
 }

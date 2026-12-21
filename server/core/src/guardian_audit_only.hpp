@@ -32,6 +32,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace yuzu::server::guardian {
@@ -57,10 +58,31 @@ struct AuditOnlyVerdict {
 [[nodiscard]] AuditOnlyVerdict judge_audit_only(std::string_view enforcement_mode,
                                                 std::string_view spec_json);
 
-/// True when EVERY rule is admitted (an empty set is admitted: it sends nothing). On a refusal,
-/// `first_refused` (when given) receives the refused rule's id.
+/// The detail token a ticket-free admission writes into its `attempted` audit row, so an auditor
+/// can list "supervised calls that changed Guardian policy without an approval" from the audit
+/// trail alone (the row otherwise carries no tier).
+inline constexpr std::string_view kAdmissionMarker = "tier=supervised admission=audit_only_no_ticket";
+
+/// True when EVERY rule is admitted. Vacuously true for an empty set, so a caller that admits a
+/// SEND or a STORE must use `audit_set_admitted` below. On a refusal, `first_refused` (when
+/// given) receives the refused rule's id.
 [[nodiscard]] bool rules_are_audit_only(std::span<const GuaranteedStateRuleRow> rules,
                                         std::string* first_refused = nullptr);
+
+/// The push fan-out's own check, on the rows it is about to send: true when an admission is in
+/// force on this thread that requires every sent rule to be an audit rule (the push and deploy
+/// handlers) and the set is not admitted (empty, or holding a rule that is not). False with no
+/// scope in force, which is every other caller of the fan-out (no admission was given, so there
+/// is nothing to refuse). `first_refused` receives the refused rule's id.
+[[nodiscard]] bool push_set_refused_by_admission(std::span<const GuaranteedStateRuleRow> rules,
+                                                 std::string* first_refused = nullptr);
+
+/// The admission decision for a set of rules a ticket-free call would store or send: the set must
+/// be NON-EMPTY (an empty or all-dangling set converges agents to no guards, which withdraws
+/// protection and so keeps its ticket) and every rule must be admitted. One definition for the
+/// rule-create, baseline create/edit/deploy and push sites, so they cannot disagree.
+[[nodiscard]] bool audit_set_admitted(std::span<const GuaranteedStateRuleRow> rules,
+                                      std::string* first_refused = nullptr);
 
 /// Is this registry target on the allow-list? `hive`, `key` and `value_name` are the raw
 /// assertion params. Exposed so the tests can pin the normaliser.
@@ -68,7 +90,7 @@ struct AuditOnlyVerdict {
                                             std::string_view value_name);
 
 /// Is this `file-exists` path acceptable? One bit of information leaves the device, so there is
-/// no path list; the shape refusals stand (UNC, device and stream syntax, traversal, control or
+/// no path list; the shape refusals stand (UNC, device and stream syntax and traversal, for drive and '/'-rooted paths alike, control or
 /// non-ASCII bytes), because a LocalSystem agent that touches a UNC path sends machine-account
 /// NTLM authentication.
 [[nodiscard]] bool file_exists_path_admitted(std::string_view path);
@@ -97,9 +119,11 @@ enum class AuditOnlyRoute {
 [[nodiscard]] bool audit_only_route_for(std::string_view method, std::string_view path,
                                         AuditOnlyRoute* out);
 
-/// RAII, thread-local, never copied or moved: a handler builds one AFTER auth and the
-/// service-scope and cross-site denials, with the verdict it computed from the request and the
-/// stores BEFORE calling its gate. `audit_only` false (or no scope at all) means "ticket
+/// RAII, thread-local, never copied or moved: a handler builds one after it has resolved the
+/// session (the three /fragments handlers also after their service-scope and cross-site
+/// denials; the REST rule-create and push handlers right after `auth_fn`, with the service-scope
+/// and cross-site refusals running inside and after the gate), with the verdict it computed from
+/// the request and the stores BEFORE calling its gate. `audit_only` false (or no scope at all) means "ticket
 /// required". `require_all_audit` makes the push fan-out refuse, on the set it is about to send,
 /// anything that is not admitted: the fan-out check is the authority, the pre-gate fact is only
 /// the fast first look.
@@ -123,6 +147,17 @@ private:
     bool require_all_audit_;
     const AuditOnlyAdmissionScope* prev_;
 };
+
+static_assert(!std::is_copy_constructible_v<AuditOnlyAdmissionScope> &&
+                  !std::is_move_constructible_v<AuditOnlyAdmissionScope>,
+              "the admission scope is a stack-linked chain: it must never be copied or moved");
+
+
+/// True when the request on this thread is being admitted WITHOUT a ticket on an audit-only fact
+/// (a scope is in force and its fact is true). A handler that is about to change anything under
+/// that admission writes an `attempted` row carrying `kAdmissionMarker` first and refuses the
+/// change when the row cannot be stored: the ticket it did not need would have left a record.
+[[nodiscard]] bool admitted_without_ticket() noexcept;
 
 /// The ONE admission decision both mirror sites call, evaluated only where `requires_approval`
 /// already said "ticket". True only for a supervised token on a (method, path, pair) of the route

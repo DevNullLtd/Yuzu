@@ -1357,21 +1357,21 @@ can rotate itself, or a longer-lived or perpetual sibling. The rule keeps the
 rotates a perpetual plain sibling receives a perpetual successor secret.
 Dashboard and cookie sessions are not subject to this rule.
 
-**Rotate is not approval-gated the way Delete is.** The caller's own
+**Rotate needs no `ApiToken:Delete` grant, and takes no ticket at the `operator` tier.** The caller's own
 `mcp_tier`/`scope_service` must equal the predecessor's own values, except
 that a plain cookie session holding neither may rotate any of its own tokens
 (the authority-inheritance guard above), and the successor keeps the
 predecessor's tier and scope. That closes the tier and scope direction, but
 the lineage lifetime is a separate axis, bounded for a token caller by the rule
 above, and rotation does not make `rotate`/`confirm`
-approval-equivalent to `revoke`/`delete` — MCP's approval policy has no
-`ApiToken` rule for `Rotate`, so at the `supervised` tier a `Delete` call
-requires the approval workflow and a `Rotate`/`confirm` pair does not. A
-same-principal, equal-tier sibling token — for example two MCP agents both
-minted at `operator` for one human — can therefore be rotated and confirmed
+equivalent to `revoke`/`delete`: they are `ApiToken:Rotate`, not
+`ApiToken:Delete`. At the `supervised` tier both are ticketed like every
+non-read pair, and at the `operator` tier neither takes a ticket. A
+same-principal, equal-tier sibling token (for example two MCP agents both
+minted at `operator` for one human) can therefore be rotated and confirmed
 (destroying the sibling's predecessor and revealing a fresh successor
-secret to the caller) with neither an `ApiToken:Delete` grant nor a
-supervised-tier approval. The successor keeps the sibling's own tier, scope
+secret to the caller) with neither an `ApiToken:Delete` grant nor an
+approval. The successor keeps the sibling's own tier, scope
 and lineage lifetime, and the residual is availability (the
 sibling's predecessor is destroyed) plus cross-consumer credential capture
 (the caller sees the sibling's new raw secret) within one principal's own
@@ -1481,11 +1481,11 @@ MCP (Model Context Protocol) tokens are API tokens with an additional `mcp_tier`
 |---|---|
 | `readonly` | Read-only tools only (list agents, query audit log, check compliance, etc.) |
 | `operator` | Read-only tools + tag writes + auto-approved instruction executions |
-| `supervised` | All operations, but destructive actions require admin approval via the approval workflow, except the closed exempt list of MCP tools (`cancel_execution`, `create_file_search_job` and `cancel_file_search_job`; see "Tier details" in `mcp.md`) |
+| `supervised` | All operations, but every operation that is not a read requires admin approval via the approval workflow, except the closed exempt list of MCP tools (`cancel_execution`, `create_file_search_job` and `cancel_file_search_job`; see "Tier details" in `mcp.md`) |
 
 Tier enforcement happens *before* RBAC checks. A tier can block an operation even when RBAC would permit it; conversely, if the tier permits but RBAC denies, the request is still blocked. Both layers must allow.
 
-The `supervised` tier marks destructive operations as approval-gated, except for a closed list of exempt MCP tools (`cancel_execution`, which only marks a tracker record cancelled and sends nothing to a device, `create_file_search_job`, which asks for the file search job's own approval instead, and `cancel_file_search_job`; the exemption is MCP only, and "Tier details" in `mcp.md` explains it), and the behaviour now depends on the transport. On the MCP `/mcp/v1/` transport these run through the **ticket-then-recall** approval flow: the first call mints a pending approval, and after an admin approves it, a recall carrying the `approval_id` executes the operation. On a non-MCP transport (the REST API) an approval-gated operation is denied with an `auth.approval_required` audit; only Reads and trivially-allowed operations succeed there.
+The `supervised` tier marks every non-read operation as approval-gated, except for the closed exempt permission pairs (`AccessReview:Attest` and `Approval:Approve`) and a closed list of exempt MCP tools (`cancel_execution`, which only marks a tracker record cancelled and sends nothing to a device, `create_file_search_job`, which asks for the file search job's own approval instead, and `cancel_file_search_job`; the exemption is MCP only, and "Tier details" in `mcp.md` explains it), and the behaviour now depends on the transport. On the MCP `/mcp/v1/` transport these run through the **ticket-then-recall** approval flow: the first call mints a pending approval, and after an admin approves it, a recall carrying the `approval_id` executes the operation. On a non-MCP transport (the REST API) an approval-gated operation is denied with an `auth.approval_required` audit; only Reads and trivially-allowed operations succeed there. The one exception is five Guardian routes that admit a call made up only of audit-mode rules on allow-listed targets with no ticket (see "Supervised-tier tokens" under Guaranteed State in `rest-api.md`).
 
 ### Creating an MCP Token
 
@@ -1572,7 +1572,7 @@ The following audit actions are emitted for authentication and authorization eve
 | `auth.admin_required` | `denied` | Token blocked from admin route (service-scoped, MCP, or non-admin). Not written for an interactive cookie session refused on an auto-loading dashboard panel (Access Users; the Enrollment Tokens, Pending Agent Approvals and Auto-Approve Policies fragments, whether shown on Settings or on Groups and enrolment; the Plugins and updates plugin-config, kill-switch and product-pack panels). A refused token or engine caller, and every refused write, always writes a row |
 | `auth.permission_required` | `denied` or `failure` | Token blocked from permission-gated operation (`failure`: the authorization read itself failed, the call answered a retryable `503`, and no permission is named; the full list of `detail` forms is in the [audit log reference](audit-log.md#logged-actions)). A failed RBAC read on a role-checked route is also written here as an ordinary `RBAC denied` 403 (deny-on-degrade, ADR-0041), so `detail` alone cannot tell it from a missing grant. Not written for an interactive cookie session refused on an auto-loading dashboard panel (the probe-gated Dashboard, Access, Plugins and updates and Settings Engine Principals panels), though `yuzu_auth_topology_floor_denied_total` still counts a floored refusal; token and engine callers always are. When the authorization store cannot answer for a call that asks for a retryable outcome (the stored-response reads of Forensics-tier plugins), the row has `result` `denied` (by verb) and `detail` `RBAC denied: RBAC unavailable resolving <Securable>:<Operation>` (`engine principal denied: RBAC unavailable resolving ...` for an engine principal) while the caller is answered a retryable `503`. That row signals an authorization-store outage, not a missing grant: do not read it as a permission failure in SIEM rules, and expect one such row per retry from a token or engine caller that honors `retry_after_ms` (an interactive sign-in writes none). A `denied` row can also be written for a call that was served: an API token that passes the Settings Engine Principals panel's `EnginePrincipal:Read` check but lacks `AuditLog:Read` writes one, naming `AuditLog:Read`, on a panel view that lists a revoked principal (the Detail check), and the panel still answers `200`. That served-but-denied row arises only with RBAC enabled: both permissions are in the topology floor, so with RBAC off only an effective administrator reaches the panel and holds both. For the Engine Principals panel the quiet probe's denial verb is `auth.permission_required`; before #5882 its administrator gate wrote `auth.admin_required` |
 | `auth.scoped_permission_required` | `denied` | Token or user blocked from an agent-scoped operation. For the ordinary RBAC check, `target_type` is `Agent`, `target_id` the agent id, and `detail` reads `RBAC denied <Securable>:<Operation>`, with ` (read degraded: mgmt_group_store)` or ` (read degraded: rbac_store)` appended when a failed read means a missing grant could not be ruled out (still `403`; fail-closed, not a control failure; the source is the first failed read). Other forms of this action keep their earlier field placement (#3219). See the [audit log reference](audit-log.md) for the full row and the degrade counters to correlate with |
-| `auth.approval_required` | `denied` | Supervised-tier MCP token blocked from an approval-gated operation **on a non-MCP (REST) transport**. On the MCP `/mcp/v1/` transport there is no such denial — the operation runs through the ticket-then-recall approval flow (the first call mints JSON-RPC `-32006` `ApprovalRequired`; a recall with the approved `approval_id` executes). See `mcp.md`. |
+| `auth.approval_required` | `denied` | Supervised-tier MCP token blocked from an approval-gated operation **on a non-MCP (REST) transport**. On the MCP `/mcp/v1/` transport there is no such denial — the operation runs through the ticket-then-recall approval flow (the first call mints JSON-RPC `-32006` `ApprovalRequired`; a recall with the approved `approval_id` executes). See `mcp.md`. Not written for the five Guardian routes when they admit an audit-only call without a ticket, nor for a render of the compliance summary, the Guardian guard page or the workflow page. |
 | `auth.login` | `success` | Successful local password login |
 | `auth.login_failed` | `failure` | Failed login attempt |
 | `auth.logout` | `success` | User-initiated logout |

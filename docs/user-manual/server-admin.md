@@ -782,8 +782,10 @@ rather than going through `/mcp/v1/`. A `readonly`- or `operator`-tier caller th
 reached create/pin/unpin/delete on their own result sets via REST now gets `403`
 (`"MCP token tier does not allow Infrastructure:Write"` or `:Delete`). A `supervised`-tier caller
 deleting via REST now gets `403` with a `remediation` pointing at the MCP ticket-then-recall
-flow, instead of succeeding directly. A `supervised`-tier caller's create/pin/unpin is unaffected
-(never approval-gated at any tier). An untiered caller (a plain cookie session, or an API token
+flow, instead of succeeding directly. Since the supervised tier started to ticket every non-read
+pair, the same holds for a `supervised`-tier caller's create/pin/unpin (`Infrastructure:Write`):
+over REST it is `403` with a `remediation` naming the MCP tools, and the MCP tools take a ticket.
+An untiered caller (a plain cookie session, or an API token
 minted with no `mcp_tier`) sees no behavior change. See [rest-api.md](rest-api.md)'s per-route
 Errors tables for the exact new status codes.
 

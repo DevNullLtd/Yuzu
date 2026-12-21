@@ -5889,6 +5889,103 @@ TEST_CASE("MCP create_api_token: an issuance refusal is permission denied and a 
     }
 }
 
+static std::map<std::string, nlohmann::json> gated_minimal_instances(); // defined with the schema census
+
+TEST_CASE("MCP supervised tier: every ticket-gated tool answers approval_required to a first call "
+          "and runs nothing",
+          "[mcp][pg][approval][security]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+
+    McpTestServer ts;
+    ts.approval_manager_for_test = &appr;
+    ts.start("supervised");
+
+    // The set is DERIVED from the served catalogue, the instances are hand-kept: a tool that is
+    // ticketed but has no instance fails here, and so does a tool whose gate stopped firing (a
+    // handler test that auto-tickets cannot see that).
+    const auto derived = yuzu::server::mcp::approval_gated_tool_names();
+    const std::set<std::string> gated(derived.begin(), derived.end());
+    const auto instances = gated_minimal_instances();
+    // The tools this change newly ticketed (the older ticketed tools have their own, richer
+    // wiring in their feature tests). Each must still be in the derived set.
+    const std::vector<std::string> names = {
+        "rotate_api_token", "confirm_api_token_rotation", "push_guardian_rules",
+        "create_guardian_rule", "update_guardian_rule", "set_dex_score_policy",
+        "create_offload_target", "delete_offload_target", "set_runtime_config", "unpin_result_set",
+        "pin_result_set", "create_result_set", "set_crypto_dashboard_layout",
+        "create_instruction_set", "replace_software_normalization_pack", "reject_software_curation",
+        "curate_software_alias", "delete_software_lifecycle_rules",
+        "import_software_lifecycle_rules", "create_result_set_from_inventory_query",
+        "activate_platform_license", "set_plugin_kill_switch", "set_plugin_config",
+        "set_plugin_secret", "cancel_software_deployment", "create_software_deployment",
+        "rollback_software_deployment", "set_tag", "mint_upload_grant"};
+    for (const auto& name : names) {
+        INFO(name);
+        REQUIRE(gated.count(name) == 1);
+        const auto it = instances.find(name);
+        REQUIRE(it != instances.end());
+        nlohmann::json req = {{"jsonrpc", "2.0"},
+                              {"method", "tools/call"},
+                              {"id", 1},
+                              {"params", {{"name", name}, {"arguments", it->second}}}};
+        auto res = ts.call(req.dump());
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"].get<int>() == yuzu::server::mcp::kApprovalRequired);
+        REQUIRE(body["error"]["data"].contains("approval_id"));
+        // Approve the ticket so the submitter's pending slot is free for the next tool.
+        REQUIRE(appr.approve(body["error"]["data"]["approval_id"].get<std::string>(), "reviewer-bob",
+                             "").has_value());
+    }
+}
+
+TEST_CASE("MCP approval ticket: set_plugin_secret, create_offload_target and activate_platform_license "
+          "store no credential in the ticket subject",
+          "[mcp][pg][approval][security]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+
+    McpTestServer ts;
+    ts.approval_manager_for_test = &appr;
+    ts.start("supervised");
+
+    struct Case {
+        const char* tool;
+        nlohmann::json args;
+        const char* secret_key;
+    };
+    const std::string kSecret = "yuzu_test_sentinel_credential_0123456789";
+    const std::vector<Case> cases = {
+        {"set_plugin_secret", {{"plugin", "p"}, {"key", "k"}, {"value", kSecret}}, "value"},
+        {"create_offload_target",
+         {{"name", "n"}, {"url", "https://example.invalid/x"}, {"auth_credential", kSecret}},
+         "auth_credential"},
+        {"activate_platform_license", {{"organization", "o"}, {"license_key", kSecret}},
+         "license_key"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.tool);
+        nlohmann::json req = {{"jsonrpc", "2.0"},
+                              {"method", "tools/call"},
+                              {"id", 1},
+                              {"params", {{"name", c.tool}, {"arguments", c.args}}}};
+        auto mint = ts.call(req.dump());
+        REQUIRE(mint);
+        const auto body = nlohmann::json::parse(mint->body);
+        REQUIRE(body.contains("error"));
+        REQUIRE(body["error"].contains("data"));
+        REQUIRE(body["error"]["data"].contains("approval_id"));
+        auto row = appr.get(body["error"]["data"]["approval_id"].get<std::string>());
+        REQUIRE(row.has_value());
+        CHECK(row->scope_expression.find(kSecret) == std::string::npos);
+        CHECK(row->scope_expression.find("<redacted:sha256:") != std::string::npos);
+        // The rest of the subject stays readable to the approver.
+        CHECK(row->scope_expression.find(c.secret_key) != std::string::npos);
+    }
+}
+
 TEST_CASE("MCP approval ticket: the bound subject never holds a raw secret argument, and the "
           "recall still binds the exact secret (WP06 F12)",
           "[mcp][pg][approval][f12]") {
@@ -44527,16 +44624,10 @@ TEST_CASE("MCP 2405: subset compiler enforces every supported keyword",
     }
 }
 
-TEST_CASE("MCP 2405: every served schema compiles and the gated set is fully covered",
-          "[mcp][2g][schema]") {
-    using yuzu::server::mcp::compile_input_schema;
-    using yuzu::server::mcp::requires_approval;
-
-    // Hand-written minimal valid instance per approval-gated tool. The tether
-    // below derives the gated set from the REAL security rows +
-    // requires_approval(), so adding a gated tool without extending this map
-    // fails here rather than silently shipping unvalidated coverage.
-    const std::map<std::string, nlohmann::json> gated_instances = {
+/// One minimal schema-valid argument object per tool the supervised tier tickets, keyed by tool
+/// name. Shared by the schema census and the gate-fires test below.
+static std::map<std::string, nlohmann::json> gated_minimal_instances() {
+    return std::map<std::string, nlohmann::json>{
         {"delete_tag", nlohmann::json::parse(R"({"agent_id":"a","key":"k"})")},
         {"execute_instruction", nlohmann::json::parse(R"({"plugin":"p","action":"a"})")},
         {"execute_bundle",
@@ -44710,6 +44801,18 @@ TEST_CASE("MCP 2405: every served schema compiles and the gated set is fully cov
         {"set_tag", nlohmann::json::parse(R"({"agent_id":"a1","key":"k","value":"v"})")},
         {"mint_upload_grant", nlohmann::json::parse(R"({"agent_id":"a1","declared_max_size":1})")},
     };
+}
+
+TEST_CASE("MCP 2405: every served schema compiles and the gated set is fully covered",
+          "[mcp][2g][schema]") {
+    using yuzu::server::mcp::compile_input_schema;
+    using yuzu::server::mcp::requires_approval;
+
+    // Hand-written minimal valid instance per approval-gated tool. The tether
+    // below derives the gated set from the REAL security rows +
+    // requires_approval(), so adding a gated tool without extending this map
+    // fails here rather than silently shipping unvalidated coverage.
+    const std::map<std::string, nlohmann::json> gated_instances = gated_minimal_instances();
 
     // Tether: the gated set derived from security rows + requires_approval()
     // must equal the hand-written instance keys (stale-coverage guard).

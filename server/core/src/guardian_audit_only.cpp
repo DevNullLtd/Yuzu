@@ -20,41 +20,66 @@ constexpr std::size_t kMaxTargetBytes = 1024;
 
 // ── registry allow-list ────────────────────────────────────────────────────────────────────────
 //
-// DATA, and the only place a registry key becomes admissible without a ticket. Keys are in the
-// normalised form `normalise_registry_key` produces: lower case, `\`-separated, no empty
-// components, `system\currentcontrolset` and `system\controlset00N` folded to `system\<cs>`,
-// `wow6432node` removed after `software`, and HKLM only (the agent runs as LocalSystem, so
-// HKCU, HKU and HKCR would name the SYSTEM account's own hive and a class hive: nothing a
-// policy-flag rule needs). Matching is by whole component.
+// DATA, and the only place a registry value becomes admissible without a ticket: EXACT (key,
+// value) pairs, one per posture check (42 distinct targets; test_guardian_audit_only.cpp pins
+// every one). An audit rule reports the live value
+// when it differs from the expected one, so admitting a key admits reading every value under it;
+// the list therefore names each value, and a policy area is never admitted as a subtree (a
+// policy key can hold onboarding blobs and other values that are not posture flags). A new audit
+// target is a one-line change here and a review of that value, by design.
 //
-// Why exact keys for the Lsa and service entries: `...\control\lsa` itself holds posture flags,
-// while its SUBKEYS (`jd`, `skew1`, `gbg`, `data`, `secrets`) hold the boot key and LSA secrets.
-// An exact-key entry admits the flags and not the subtree. The service entries are further
-// bound to named values because a service key also holds `ImagePath`, which can embed a password.
-//
-// The three subtree entries are the Windows policy areas. The 42 distinct registry targets the audit-only list needs all fall under these entries;
-// test_guardian_audit_only.cpp pins every one.
-struct RegistryEntry {
+// Keys are in the normalised form `normalise_registry_key` produces: lower case, `\`-separated,
+// `system\currentcontrolset` and `system\controlset00N` folded to `system\<cs>`, and HKLM only
+// (the agent runs as LocalSystem, so HKCU, HKU and HKCR would name the SYSTEM account's own hive
+// and a class hive: nothing a policy-flag rule needs). Matching is on the whole key.
+struct RegistryTarget {
     std::string_view key;
-    bool subtree;
-    std::array<std::string_view, 5> values; ///< empty strings = unused; all empty = any value
+    std::string_view value;
 };
 
-constexpr std::array<RegistryEntry, 11> kRegistryAllow{{
-    {"software\\policies", true, {}},
-    {"software\\microsoft\\windows\\currentversion\\policies", true, {}},
-    {"software\\microsoft\\windows defender", true, {}},
-    {"system\\<cs>\\control\\lsa", false, {}},
-    {"system\\<cs>\\control\\lsa\\msv1_0", false, {}},
-    {"system\\<cs>\\control\\securityproviders\\wdigest", false, {}},
-    {"system\\<cs>\\control\\terminal server", false, {}},
-    {"system\\<cs>\\services\\ldap", false, {"ldapclientintegrity"}},
-    {"system\\<cs>\\services\\lanmanserver\\parameters", false,
-     {"requiresecuritysignature", "enablesecuritysignature", "restrictnullsessaccess", "smb1",
-      "smb2"}},
-    {"system\\<cs>\\services\\lanmanworkstation\\parameters", false,
-     {"requiresecuritysignature", "enablesecuritysignature"}},
-    {"system\\<cs>\\services\\spooler", false, {"start"}},
+constexpr std::array<RegistryTarget, 42> kRegistryAllow{{
+    {"software\\microsoft\\windows\\currentversion\\policies\\explorer", "nodrivetypeautorun"},
+    {"software\\microsoft\\windows\\currentversion\\policies\\system", "consentpromptbehavioradmin"},
+    {"software\\microsoft\\windows\\currentversion\\policies\\system", "consentpromptbehavioruser"},
+    {"software\\microsoft\\windows\\currentversion\\policies\\system", "enableinstallerdetection"},
+    {"software\\microsoft\\windows\\currentversion\\policies\\system", "enablelua"},
+    {"software\\microsoft\\windows\\currentversion\\policies\\system", "enablevirtualization"},
+    {"software\\microsoft\\windows\\currentversion\\policies\\system", "filteradministratortoken"},
+    {"software\\microsoft\\windows\\currentversion\\policies\\system", "promptonsecuredesktop"},
+    {"software\\policies\\microsoft\\windows defender", "puaprotection"},
+    {"software\\policies\\microsoft\\windows defender\\real-time protection", "disablerealtimemonitoring"},
+    {"software\\policies\\microsoft\\windows nt\\dnsclient", "enablemulticast"},
+    {"software\\policies\\microsoft\\windows nt\\terminal services", "fdisablecdm"},
+    {"software\\policies\\microsoft\\windows nt\\terminal services", "fpromptforpassword"},
+    {"software\\policies\\microsoft\\windows nt\\terminal services", "minencryptionlevel"},
+    {"software\\policies\\microsoft\\windows\\explorer", "noautoplayfornonvolume"},
+    {"software\\policies\\microsoft\\windows\\installer", "alwaysinstallelevated"},
+    {"software\\policies\\microsoft\\windows\\powershell\\scriptblocklogging", "enablescriptblocklogging"},
+    {"software\\policies\\microsoft\\windows\\removablestoragedevices", "deny_all"},
+    {"software\\policies\\microsoft\\windows\\system", "enablesmartscreen"},
+    {"software\\policies\\microsoft\\windows\\windowsupdate\\au", "noautoupdate"},
+    {"software\\policies\\microsoft\\windows\\winrm\\service", "allowbasic"},
+    {"software\\policies\\microsoft\\windowsfirewall\\domainprofile", "enablefirewall"},
+    {"software\\policies\\microsoft\\windowsfirewall\\publicprofile", "enablefirewall"},
+    {"system\\<cs>\\control\\lsa", "everyoneincludesanonymous"},
+    {"system\\<cs>\\control\\lsa", "limitblankpassworduse"},
+    {"system\\<cs>\\control\\lsa", "lmcompatibilitylevel"},
+    {"system\\<cs>\\control\\lsa", "nolmhash"},
+    {"system\\<cs>\\control\\lsa", "restrictanonymous"},
+    {"system\\<cs>\\control\\lsa", "restrictanonymoussam"},
+    {"system\\<cs>\\control\\lsa", "runasppl"},
+    {"system\\<cs>\\control\\lsa", "scenoapplylegacyauditpolicy"},
+    {"system\\<cs>\\control\\lsa\\msv1_0", "allownullsessionfallback"},
+    {"system\\<cs>\\control\\lsa\\msv1_0", "ntlmminclientsec"},
+    {"system\\<cs>\\control\\lsa\\msv1_0", "ntlmminserversec"},
+    {"system\\<cs>\\control\\securityproviders\\wdigest", "uselogoncredential"},
+    {"system\\<cs>\\control\\terminal server", "fdenytsconnections"},
+    {"system\\<cs>\\services\\lanmanserver\\parameters", "requiresecuritysignature"},
+    {"system\\<cs>\\services\\lanmanserver\\parameters", "restrictnullsessaccess"},
+    {"system\\<cs>\\services\\lanmanserver\\parameters", "smb1"},
+    {"system\\<cs>\\services\\lanmanworkstation\\parameters", "requiresecuritysignature"},
+    {"system\\<cs>\\services\\ldap", "ldapclientintegrity"},
+    {"system\\<cs>\\services\\spooler", "start"},
 }};
 
 bool plain_ascii(std::string_view s) {
@@ -90,19 +115,24 @@ bool is_controlset_component(std::string_view c) {
            std::all_of(c.begin() + 10, c.end(), [](unsigned char d) { return std::isdigit(d) != 0; });
 }
 
-/// The normalised components of a registry key, or nullopt when the key is of a shape the
-/// predicate will not judge (a refusal, never a pass-through).
-std::optional<std::vector<std::string>> normalise_registry_key(std::string_view key) {
+/// The normalised key text, or nullopt when the key is of a shape the predicate will not judge (a
+/// refusal, never a pass-through). The server judges a rewritten spelling, so every spelling the
+/// rewrite would have to guess about is refused instead: a forward slash (legal inside a key
+/// name), the angle brackets of the ControlSet sentinel, an empty component (leading, trailing or
+/// doubled separator), `.` and `..`, a hive or native-path prefix, and a Wow6432Node component.
+std::optional<std::string> normalise_registry_key(std::string_view key) {
     if (key.empty() || key.size() > kMaxTargetBytes || !plain_ascii(key))
         return std::nullopt; // NUL, control bytes and non-ASCII: a NUL truncates the key in the
                              // OS call while the server sees the longer text
-    std::string lowered = lower_ascii(key);
-    std::replace(lowered.begin(), lowered.end(), '/', '\\');
+    if (key.find_first_of("/<>") != std::string_view::npos)
+        return std::nullopt;
+    const std::string lowered = lower_ascii(key);
     auto parts = split_components(lowered, '\\');
-    if (parts.empty())
+    if (parts.empty() || key.front() == '\\' || key.back() == '\\' ||
+        key.find("\\\\") != std::string_view::npos)
         return std::nullopt;
     for (const auto& p : parts) {
-        if (p == "." || p == "..")
+        if (p == "." || p == ".." || p == "wow6432node")
             return std::nullopt;
     }
     // A key that spells a hive or a native path is not a subkey path under the named hive.
@@ -112,17 +142,13 @@ std::optional<std::vector<std::string>> normalise_registry_key(std::string_view 
         return std::nullopt;
     if (parts.size() >= 2 && parts[0] == "system" && is_controlset_component(parts[1]))
         parts[1] = "<cs>";
-    if (parts.size() >= 2 && parts[0] == "software" && parts[1] == "wow6432node")
-        parts.erase(parts.begin() + 1);
-    return parts;
-}
-
-bool components_have_prefix(const std::vector<std::string>& have, std::string_view want_path,
-                            bool exact) {
-    const auto want = split_components(want_path, '\\');
-    if (have.size() < want.size() || (exact && have.size() != want.size()))
-        return false;
-    return std::equal(want.begin(), want.end(), have.begin());
+    std::string joined;
+    for (const auto& p : parts) {
+        if (!joined.empty())
+            joined += '\\';
+        joined += p;
+    }
+    return joined;
 }
 
 // ── file-exists shape ──────────────────────────────────────────────────────────────────────────
@@ -170,23 +196,15 @@ bool registry_target_admitted(std::string_view hive, std::string_view key,
                               std::string_view value_name) {
     if (hive != "HKLM")
         return false;
-    if (value_name.size() > kMaxTargetBytes || !plain_ascii(value_name))
+    if (value_name.empty() || value_name.size() > kMaxTargetBytes || !plain_ascii(value_name))
         return false;
-    const auto parts = normalise_registry_key(key);
-    if (!parts)
+    const auto normalised = normalise_registry_key(key);
+    if (!normalised)
         return false;
     const std::string value = lower_ascii(value_name);
-    for (const auto& e : kRegistryAllow) {
-        if (!components_have_prefix(*parts, e.key, /*exact=*/!e.subtree))
-            continue;
-        const bool any_value = e.values[0].empty();
-        if (any_value)
-            return true;
-        if (!value.empty() &&
-            std::find(e.values.begin(), e.values.end(), std::string_view{value}) != e.values.end())
-            return true;
-    }
-    return false;
+    return std::any_of(kRegistryAllow.begin(), kRegistryAllow.end(), [&](const RegistryTarget& e) {
+        return e.key == *normalised && e.value == value;
+    });
 }
 
 bool file_exists_path_admitted(std::string_view path) {
@@ -205,8 +223,9 @@ bool file_exists_path_admitted(std::string_view path) {
     if (!drive && !posix)
         return false;
     const std::string_view rest = drive ? path.substr(2) : path;
-    if (drive && rest.find(':') != std::string_view::npos)
-        return false; // an alternate data stream
+    if (rest.find(':') != std::string_view::npos)
+        return false; // an alternate data stream; a '/'-rooted path is judged the same way, since
+                      // the agent on Windows reads it as drive-relative
     std::string lowered = lower_ascii(rest);
     std::replace(lowered.begin(), lowered.end(), '\\', '/');
     const auto parts = split_components(lowered, '/');
@@ -217,7 +236,7 @@ bool file_exists_path_admitted(std::string_view path) {
             return false;
         if (p.back() == '.' || p.back() == ' ')
             return false;
-        if (drive && reserved_device_component(p))
+        if (reserved_device_component(p))
             return false;
     }
     if (posix) {
@@ -325,6 +344,25 @@ bool rules_are_audit_only(std::span<const GuaranteedStateRuleRow> rules, std::st
     return true;
 }
 
+bool push_set_refused_by_admission(std::span<const GuaranteedStateRuleRow> rules,
+                                   std::string* first_refused) {
+    const auto* scope = AuditOnlyAdmissionScope::current();
+    if (scope == nullptr || !scope->require_all_audit())
+        return false;
+    return !audit_set_admitted(rules, first_refused);
+}
+
+bool admitted_without_ticket() noexcept {
+    const auto* scope = AuditOnlyAdmissionScope::current();
+    return scope != nullptr && scope->audit_only();
+}
+
+bool audit_set_admitted(std::span<const GuaranteedStateRuleRow> rules, std::string* first_refused) {
+    if (rules.empty())
+        return false;
+    return rules_are_audit_only(rules, first_refused);
+}
+
 bool audit_only_route_for(std::string_view method, std::string_view path, AuditOnlyRoute* out) {
     if (method != "POST")
         return false;
@@ -362,7 +400,12 @@ AuditOnlyAdmissionScope::AuditOnlyAdmissionScope(AuditOnlyRoute route, bool audi
     g_scope = this;
 }
 
-AuditOnlyAdmissionScope::~AuditOnlyAdmissionScope() { g_scope = prev_; }
+AuditOnlyAdmissionScope::~AuditOnlyAdmissionScope() {
+    // A stack-linked chain restores its predecessor. If a scope is ever destroyed out of order
+    // (which the lexical gate forbids by construction) the chain is not trusted: the thread-local
+    // is cleared, which means "ticket required", never pointed at a scope that may be gone.
+    g_scope = (g_scope == this) ? prev_ : nullptr;
+}
 
 const AuditOnlyAdmissionScope* AuditOnlyAdmissionScope::current() noexcept { return g_scope; }
 

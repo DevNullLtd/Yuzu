@@ -20585,7 +20585,8 @@ void RestApiV1::register_routes(
             res.set_content(detail::error_json_a4(
                                 403, "the rule is not an audit-mode rule on an ordinary target",
                                 cid, "send enforcement_mode \"audit\" with a target on the "
-                                     "audit-only allow-list, or use the ticket flow"),
+                                     "audit-only allow-list, or use the MCP "
+                                     "create_guardian_rule tool, which takes an approval ticket"),
                             "application/json");
             (void)detail::emit_behavioral_audit(audit_fn, req, res, "guaranteed_state.rule.create",
                                                 "denied", "GuaranteedState", audit_rid,
@@ -20596,6 +20597,14 @@ void RestApiV1::register_routes(
         row.updated_by = session->username;
         row.created_at = iso_now();
         row.updated_at = row.created_at;
+
+        // Admitted without a ticket: no audit row, no change. The `attempted` row carries the
+        // admission marker; a row that cannot be stored refuses the create (503, nothing stored).
+        if (guardian::admitted_without_ticket() &&
+            !detail::audit_attempted(audit_fn, req, res, "guaranteed_state.rule.create",
+                                     "GuaranteedState", audit_rid,
+                                     std::string(guardian::kAdmissionMarker)))
+            return;
 
         auto result = guaranteed_state_store->create_rule(row);
         if (!result) {
@@ -21285,7 +21294,7 @@ void RestApiV1::register_routes(
                 const auto all_rules = guaranteed_state_store->list_rules();
                 const auto deployed = baseline_store->deployed_member_rule_ids();
                 if (all_rules && deployed)
-                    audit_only = guardian::rules_are_audit_only(
+                    audit_only = guardian::audit_set_admitted(
                         guardian::filter_deployed_members(*all_rules, *deployed));
             }
             audit_only_scope.emplace(guardian::AuditOnlyRoute::kPush, audit_only,
@@ -21548,7 +21557,10 @@ void RestApiV1::register_routes(
         // rule set is distinguishable from an ordinary one in the audit trail.
         const std::string ack_tokens =
             std::string(ack_fleet_wide_used ? guardian::kPushAckFleetWideToken : "") +
-            (ack_empty_rule_set_used ? guardian::kPushAckEmptyRuleSetToken : "");
+            (ack_empty_rule_set_used ? guardian::kPushAckEmptyRuleSetToken : "") +
+            (guardian::admitted_without_ticket()
+                 ? " " + std::string(guardian::kAdmissionMarker)
+                 : std::string());
         int pushed = 0;
         if (guardian_push_fn) {
             // #5718: "no audit row, no mutation", the posture of the sibling policy-generation
@@ -21596,11 +21608,14 @@ void RestApiV1::register_routes(
                 res.set_content(
                     detail::a4_error(res, "the push set holds a rule that is not an audit-mode "
                                           "rule on an ordinary target; nothing was sent",
-                                     {.remediation = "retry, or use the ticket flow"}),
+                                     {.remediation = "make every deployed rule an audit rule on the audit-only "
+                                                     "allow-list and retry, or use the MCP push_guardian_rules "
+                                                     "tool, which takes an approval ticket"}),
                     "application/json");
                 (void)detail::emit_behavioral_audit(
                     audit_fn, req, res, "guaranteed_state.push", "denied", "GuaranteedState", "",
-                    "audit-only admission refused the send set" + push_id_suffix);
+                    "audit-only admission refused the send set scope=\"" +
+                        sanitize_audit_string(scope) + "\"" + push_id_suffix);
                 return;
             }
             // -2 is the ADR-0038 degraded-store sentinel (distinct from -1's
