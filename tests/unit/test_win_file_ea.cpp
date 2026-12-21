@@ -1338,6 +1338,48 @@ TEST_CASE("write: a file that is not the one hashed after the set is changed, or
     CHECK(failed.stamp == FileStamp{}); // the attribute is written (after_set checks the one set), and no stamp returns
 }
 
+TEST_CASE("write: a same-size rewrite inside the comparison-to-set window, last-write time kept, answers ok with the stamp "
+          "read after the set",
+          "[win_file_ea][bounded_os_call][agent]") {
+    // The residual the header states: the comparison is not atomic with the set, and the check after the set does
+    // not compare the change time. The set op stands for the rewrite landing first: the file keeps its size and
+    // last-write time and its change time moves.
+    auto calls = std::make_shared<Calls>();
+    auto moved = regular_file();
+    moved.stamp.ctime_s += 7;
+    const auto r = write_tag_ea_for_test(
+        fresh_slot(),
+        [calls, moved] {
+            auto ops = counted_ops(calls, regular_file());
+            ops->ea_facts = [calls, moved]() -> std::expected<HandleHashFacts, std::uint32_t> {
+                if (++calls->ea_facts == 3) // the stamp after the set
+                    return moved;
+                return regular_file();
+            };
+            return ops;
+        },
+        "payload", regular_file().stamp, kNeverHit);
+    check_ended(r, FileEaOutcome::ok);
+    CHECK(calls->set == 1);
+    CHECK(r.stamp == moved.stamp); // the stamp read after the set, whatever the bytes the tag now covers
+}
+
+TEST_CASE("write: a gate guard that leaves scope unopened releases the worker it blocked",
+          "[win_file_ea][bounded_os_call][agent]") {
+    auto& slot = fresh_slot();
+    auto file = std::make_shared<FakeFile>();
+    auto entered_f = file->entered.get_future();
+    {
+        // The guard of the two late-landing cases below, left to run without the test opening the gate.
+        const yuzu::test::ScopeExit open_gate{[&file] { file->gate.open(); }};
+        const auto r = write_tag_ea_for_test(slot, setup_over(file, std::make_shared<Calls>()), "payload",
+                                             file->stamp(), kStallDeadline);
+        CHECK(r.status == BoundedStatus::TimedOut);
+        REQUIRE(entered_f.wait_for(5s) == std::future_status::ready); // the worker is inside the set
+    }
+    CHECK(slot_recovered(slot)); // the worker came out of the set, so its slot is free again
+}
+
 TEST_CASE("write: a worker released past its deadline from a stalled query sets nothing",
           "[win_file_ea][bounded_os_call][agent]") {
     auto& slot = fresh_slot();
@@ -1374,6 +1416,9 @@ TEST_CASE("write: a set that lands after TimedOut leaves the retry changed, then
           "[win_file_ea][bounded_os_call][agent]") {
     auto& slot = fresh_slot();
     auto file = std::make_shared<FakeFile>();
+    // The worker holds the last reference to `file`, so the gate's own destructor cannot open it: this guard does,
+    // when the case ends however it ends.
+    const yuzu::test::ScopeExit open_gate{[&file] { file->gate.open(); }};
     const auto hashed = file->stamp();
     auto entered_f = file->entered.get_future();
 
@@ -1425,6 +1470,7 @@ TEST_CASE("write: a set that fails after TimedOut stores nothing, and the retry 
           "[win_file_ea][bounded_os_call][agent]") {
     auto& slot = fresh_slot();
     auto file = std::make_shared<FakeFile>();
+    const yuzu::test::ScopeExit open_gate{[&file] { file->gate.open(); }}; // see the case above
     file->set_status = 0xC0000001;
     const auto hashed = file->stamp();
     auto entered_f = file->entered.get_future();
@@ -1580,6 +1626,16 @@ VolumeInfo volume_info(HANDLE h) {
     return out;
 }
 
+/// True when the file system under `h` is NTFS: the one the last-write time and named-stream pins below were
+/// measured on. Elsewhere those pins are not made, and the WARN names the file system.
+bool pins_hold_here(HANDLE h, const char* pin) {
+    const auto volume = volume_info(h);
+    if (volume.known && volume.file_system == "NTFS")
+        return true;
+    WARN(pin << " not pinned: file_system=" << (volume.known ? volume.file_system : std::string("unknown")));
+    return false;
+}
+
 /// A new file for a case that reads or writes the tag attribute. The case SKIPs, with a WARN naming the file
 /// system, when the scratch volume keeps no extended attributes: there the calls answer `unsupported`, which
 /// the volume case pins on its own, and a case built on a stored attribute cannot say what it pins. A volume
@@ -1622,6 +1678,7 @@ TEST_CASE("read and write: a handle value that is not open in the process is unk
         stale = file.h;
     } // closed here: the value names no handle any more
     DWORD flags = 0;
+    // The handle table is the process's, not the volume's: this precondition does not vary with the file system.
     REQUIRE_FALSE(GetHandleInformation(stale, &flags));
 
     const auto read = read_tag_ea_bounded(stale, 5s);
@@ -1778,8 +1835,10 @@ TEST_CASE("write: a tag written through a held handle reads back byte for byte w
     // Read by name, through a handle of the test's own: an attribute write leaves the last-write time as it was
     // and moves the change time.
     const auto named_after = stamp_by_name(path);
-    REQUIRE(named_after.mtime_s == named_before.mtime_s);
-    REQUIRE(named_after.mtime_ns == named_before.mtime_ns);
+    if (pins_hold_here(file.h, "the last-write time kept by an attribute write")) {
+        REQUIRE(named_after.mtime_s == named_before.mtime_s);
+        REQUIRE(named_after.mtime_ns == named_before.mtime_ns);
+    }
     REQUIRE(change_time_advanced(named_before, named_after));
 
     const auto back = read_tag_ea_bounded(file.h, 5s);
@@ -2197,6 +2256,10 @@ TEST_CASE("read and write: a handle on a named stream answers query_failed and l
     const auto path = make_ea_file(dir, "abc.bin", "abc");
     const std::filesystem::path stream_path = path.wstring() + L":side";
     {
+        const auto probe = open_attribute_only(path);
+        REQUIRE(probe.ok());
+        if (!pins_hold_here(probe.h, "the answer for a handle on a named stream"))
+            SKIP("the named-stream answer was measured on NTFS only");
         const TestHandle created{CreateFileW(stream_path.c_str(), GENERIC_WRITE, kAllShares, nullptr, CREATE_NEW,
                                              FILE_ATTRIBUTE_NORMAL, nullptr)};
         if (!created.ok())
