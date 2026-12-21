@@ -337,7 +337,8 @@ probe_evidence() {
     cont="$(awk -F, -v a="$aid" '$1==a {print $2}' "$run/sample_containers.csv" 2>/dev/null | head -1)"
     est="na"; ends="na"
     if [ -n "$cont" ]; then
-        est="$(docker exec "$cont" sh -c 'cat /proc/net/tcp /proc/net/tcp6' 2>/dev/null | python3 -I -c '
+        local raw; raw="$(docker exec "$cont" sh -c 'cat /proc/net/tcp /proc/net/tcp6' 2>/dev/null)" || raw=""
+        [ -z "$raw" ] || est="$(printf '%s\n' "$raw" | python3 -I -c '
 import socket, struct, sys
 ip = sys.argv[1]
 want = "%08X" % struct.unpack("<I", socket.inet_aton(ip))[0]
@@ -348,16 +349,17 @@ for l in sys.stdin.read().splitlines()[1:]:
     # 8 hex digits are the same little-endian word. Header lines have a non-hex state and are skipped.
     if len(f) > 3 and f[3] == "01" and f[2].split(":")[0][-8:] == want: n += 1
 print(n)' "$vip" 2>/dev/null)"
-        ends="$(docker logs --since "$fiso" "$cont" 2>&1 | grep -acE 'Subscribe stream ended|Connection lost|Reconnecting in')"
+        ends="$(docker logs --since "$fiso" "$cont" 2>&1)" && ends="$(printf '%s\n' "$ends" | grep -acE 'Subscribe stream ended|Connection lost|Reconnecting in')" || ends="na"
     fi
     echo "$(ms),$label,$aid,lease=${lease:-na},route_on_victim=$([ "$node" = "$VICTIM_NODE" ] && echo 1 || echo 0),established_to_victim=${est:-na},log_reconnect_lines_since_fault=${ends:-na}" >> "$run/sample_evidence.csv"
 }
 
-# inflight_start RUN AGENT_ID : H9 (a command in flight at fault time). Starts the long-running, side-effect-free
+# inflight_dispatch / inflight_observe : H9 (a command in flight at fault time). Starts the non-returning, side-effect-free
 # chargen action (one numbered line a second until stopped) on one agent and records the command id. The
 # observations are rows and statuses of that command id from the server, taken before the fault, at the end of
-# the fault window and after the undo; inflight_stop then ends it. A chargen left running is ended by the
-# next settle_fleet (agent restart) if this script dies first.
+# the fault window and after the undo; inflight_stop then ends it. A chargen left running MAY be ended by the
+# next settle_fleet (agent restart) if this script dies first; the H9 runs showed an agent that stayed unregistered
+# and had to be restarted by hand, and --no-settle skips it.
 inflight_dispatch() { # inflight_dispatch ACTION AGENT_ID [PARAMS_JSON] : prints the command id
     local action="$1" aid="$2" params="${3:-}" pj=""
     [ -n "$params" ] && pj=",\"params\":$params"
@@ -404,7 +406,10 @@ print("delivered=%d status=%s error=%s" % (len(ok), st, bad[0] if bad else "none
 # preflight_rig MODE : refuse, before anything is touched, when this invocation would act on a rig it did not
 # create or on one in a state that voids a run. Read-only. Checks: the compose file in use is among the
 # project's recorded config files; no DIRTY marker; every agent is routable now (a rig whose agents cannot
-# re-register, for example an expired enrollment token, fails here, not 40 minutes into a batch).
+# re-register, for example an expired enrollment token, fails here, not 40 minutes into a batch). The DIRTY and
+# addressing refusals are what make a scenario never recreate the fleet by surprise; SPIKE_ALLOW_SWITCH=1 lifts
+# only those two, so the recreate branch of cmd_scenario stays reachable on purpose. A fleet that is not fully
+# routable is refused either way: repair it first (recreate-agents or settle), the scenario will not.
 preflight_rig() {
     local mode="$1" want labels c first
     want="$(readlink -f "$COMPOSE_FILE")"
@@ -416,9 +421,11 @@ preflight_rig() {
             *) die "preflight: the running rig's config_files for $c is '$labels', not '$want'. Set SPIKE_COMPOSE_FILE to a file the rig was created from; refusing, because compose could recreate the rig.";;
         esac
     done
-    [ ! -e "$STATE/DIRTY" ] || die "preflight: $STATE/DIRTY exists (an earlier address switch did not finish); refusing"
     case "$mode" in dns) first="gw-dns.ha.test:50051";; vip) first="gw-vip.ha.test:50051";; *) first="";; esac
-    [ "$SPIKE_SERVER_ADDR" = "$first" ] || die "preflight: rig agents use $SPIKE_SERVER_ADDR, not $first for mode $mode; refusing to switch addressing (it recreates the fleet)"
+    if [ "${SPIKE_ALLOW_SWITCH:-0}" != 1 ]; then
+        [ ! -e "$STATE/DIRTY" ] || die "preflight: $STATE/DIRTY exists (an earlier address switch did not finish); refusing. Set SPIKE_ALLOW_SWITCH=1 to let this scenario redo the recreate."
+        [ "$SPIKE_SERVER_ADDR" = "$first" ] || die "preflight: rig agents use $SPIKE_SERVER_ADDR, not $first for mode $mode; refusing to switch addressing (it recreates the fleet). Set SPIKE_ALLOW_SWITCH=1 to allow it."
+    fi
     local n; n="$(compose ps -q agent | wc -l)"
     [ "$(connected_count)" = "$n" ] || die "preflight: only $(connected_count)/$n agents are routable now; refusing"
     ok "preflight: compose config matches the running rig, no DIRTY, addressing $first, $n/$n routable"
@@ -735,7 +742,7 @@ cmd_scenario() {
         if ! compose up -d --scale agent="$n" --force-recreate agent >/dev/null 2>&1; then
             # The containers may be half-recreated: restoring the variable does not restore them.
             setenv SPIKE_SERVER_ADDR "$old_addr"
-            die "agent recreate failed: the fleet is in an unknown state ($STATE/DIRTY stays); re-run this scenario to retry the recreate, or 'down' the rig"
+            die "agent recreate failed: the fleet is in an unknown state ($STATE/DIRTY stays); re-run this scenario with SPIKE_ALLOW_SWITCH=1 to retry the recreate, or 'down' the rig"
         fi
         local s; s=$(date +%s)
         until [ "$(connected_count)" = "$n" ]; do
@@ -811,7 +818,12 @@ cmd_scenario() {
 
     local ifcmd="" ifagent=""
     if [ "$inflight" = 1 ]; then
-        ifagent="$(sample_victim_agents "$run" "$SEED" "$(( ${SPIKE_SAMPLE_N:-3} + 1 ))" | tail -1)"   # the agent after the probe sample, so no probe lands on it
+        local nvict; nvict="$(grep -c . "$run/victim_agents.txt" 2>/dev/null)"
+        if [ "${nvict:-0}" -le "${SPIKE_SAMPLE_N:-3}" ]; then
+            ifagent=""   # too few agents on the victim for one outside the probe sample
+        else
+            ifagent="$(sample_victim_agents "$run" "$SEED" "$(( ${SPIKE_SAMPLE_N:-3} + 1 ))" | tail -1)"   # the agent after the probe sample, so no probe lands on it
+        fi
         if [ -n "$ifagent" ]; then
             ifcmd="$(inflight_dispatch chargen_start "$ifagent" '{"rate_ms":"1000"}')"
             if [ -n "$ifcmd" ]; then
@@ -889,7 +901,10 @@ cmd_scenario() {
     local mgmt_end
     mgmt_end="$(curl -s --max-time 5 "http://$hp_ip:8404/stats;csv" 2>/dev/null | awk -F, '$1=="gw_mgmt" && $2!="BACKEND" && $2!="FRONTEND" && $5+0>0 {printf "%s ", $2}' | sed 's/ $//')"
     echo "mgmt_holder_end=${mgmt_end:-unknown}" >> "$run/meta.txt"
-    if [ "${mgmt_end:-unknown}" != "${mgmt_gw:-unknown}" ]; then
+    if [ -z "${mgmt_end:-}" ] || [ -z "${mgmt_gw:-}" ] || [ "$mgmt_gw" = unknown ]; then
+        fail "management holder unreadable (start '${mgmt_gw:-unknown}', end '${mgmt_end:-unknown}'): placement is not established, this run is INVALID for placement"
+        echo "management holder unreadable (${mgmt_gw:-unknown} -> ${mgmt_end:-unknown})" > "$run/INVALID"
+    elif [ "$mgmt_end" != "$mgmt_gw" ]; then
         fail "management holder changed during the run (${mgmt_gw:-unknown} -> ${mgmt_end:-unknown}): this run is INVALID for placement"
         echo "management holder changed (${mgmt_gw:-unknown} -> ${mgmt_end:-unknown})" > "$run/INVALID"
     fi
@@ -947,6 +962,9 @@ cmd_scenario() {
         sleep 10; inflight_observe "$run" "after_undo" "$ifcmd"
         inflight_dispatch chargen_stop "$ifagent" >/dev/null; sleep 6; inflight_observe "$run" "after_stop" "$ifcmd"
     fi
+    # INVALID is a file, not a failure of this function; say it in the exit status too, so a driver that loops on
+    # the status does not count a voided run as done. (A refused preflight is a die: no run directory exists.)
+    [ ! -e "$run/INVALID" ] || { fail "run $(basename "$run") is INVALID: $(cat "$run/INVALID")"; return 3; }
 }
 
 # ---- analysis ----------------------------------------------------------------

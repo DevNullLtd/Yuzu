@@ -25,7 +25,7 @@ Plus the harness change that made 1 to 3 possible.
 
 ## Harness change
 
-`scripts/ha/ha-gateway-failover-spike.sh` (a rig script, no product code), two commits:
+`scripts/ha/ha-gateway-failover-spike.sh` (a rig script, no product code), two commits plus a hardening round after review (the finding-10 runs ran the first commit, the H9 and F3 runs the second):
 
 1. **A preflight** (`preflight_rig`, read-only, skippable with `SPIKE_SKIP_PREFLIGHT=1`) refuses to start a
    scenario when the server, gateway-1 or HAProxy container was created from a different compose file than the one
@@ -39,13 +39,19 @@ Plus the harness change that made 1 to 3 possible.
 3. **Per-probe evidence** (`sample_evidence.csv`): whether the route row has a lease, whether it still names the
    victim, whether the agent's container has an ESTABLISHED socket to the victim's address (read from
    `/proc/net/tcp` and `tcp6`) and how many reconnect log lines it has written since the fault. The container is
-   resolved at fault time (`sample_containers.csv`), because the session in `agent_map.csv` is replaced when an
+   resolved immediately after the fault is injected and before the first probe (`sample_containers.csv`), because the session in `agent_map.csv` is replaced when an
    agent re-registers.
 4. **`mgmt_holder_end`** is read again after the last probe and an `INVALID` marker is written if it differs. This
    is the F2 placement check; it also fires for F3 (see "F3").
 5. **`--inflight`** (H9): before the fault, `chargen_start` with `rate_ms=1000` goes to one seeded agent that is
-   not in the sample; `inflight.csv` records the command's rows at the fault, at the end of the window, after the
+   not in the sample; `inflight.csv` records the command's rows just before the fault (`pre_fault`, about 8 s after dispatch), at the end of the window, after the
    undo and after a `chargen_stop` sent after the undo.
+
+6. **Hardening after review** (not in the runs above). A failed `docker exec` or `docker logs` in `probe_evidence` now
+   reads `na`, not 0; an unreadable management holder at the start or the end marks the run INVALID; `cmd_scenario`
+   returns 3 for an INVALID run; `--inflight` is refused when the victim holds no more agents than the sample size; the
+   preflight's DIRTY and addressing refusals can be lifted with `SPIKE_ALLOW_SWITCH=1` so the recreate branch stays
+   reachable (the routable-count refusal cannot).
 
 **Two limits of this change, stated.** (a) The 12 finding-10 runs below ran the first commit, whose
 `sample_evidence.csv` has `established_to_victim=na` at +120 s (the container lookup read the replaced session);
@@ -67,6 +73,7 @@ every F3 probe by construction and says nothing there; the F3 evidence is the ro
   same confound across batches; this one removes the batch and time confound and keeps the gateway one.
 - **Validity [measured].** 12 of 12 valid, none INVALID; every probe returned HTTP 200 and every run settled with
   100 agents. One-minute load average at the fault 0.69 to 2.77.
+- **Run names [measured].** Run directory names carry the time of day only. `100935` and `101850`, which fall inside the time range of this batch, are 2026-12-17 runs of the earlier record (script `fdfa178ce268`), not part of it; the 12 runs are the ones listed under "State left".
 - **Script [measured].** The 12 runs recorded `script_sha=b3cef8277274`, the blob of the first harness commit.
 
 ### Result
@@ -120,7 +127,7 @@ gateway-2) and `run-F2-dns-130350` (victim gateway-3), both with management on g
 - In each run the agent logged `Server rejected our session (unknown session) — re-registering after 2s (#1894)`
   (about 80 s after the command started) and **never logged `Registered with server` again**. Its log is
   preserved with the run (`inflight-agent-full.log`).
-- The command row read `rows=0` at the fault and at the end of the window and `rows=1 status=2` after the undo, and
+- The command row read `rows=0` just before the fault and at the end of the window and `rows=1 status=2` after the undo (what status 2 means for this command, finished or failed, is not established here), and
   the `chargen_stop` sent after the undo was not delivered (the agent was not registered).
 - In `120927` the agent was still unregistered about 45 minutes later, when I restarted it (after saving its log).
   The restarted container tried to re-enroll and was refused (expired token, section 4).
@@ -155,7 +162,7 @@ gateway-2) and `run-F2-dns-130350` (victim gateway-3), both with management on g
 - **Attempts [measured].** 7 attempts, **6 valid (3 per victim, gateway-2 and gateway-3) and 1 INVALID**. The
   invalid one, `run-F3-vip-134125` (victim gateway-3), was marked because the management holder moved from gateway-3 to
   gateway-1 during the run: the F2 placement check fires when the victim is the holder. It is reported here, not
-  dropped; it carries no probe evidence and I did not change the harness mid-batch to excuse it.
+  dropped; its probes were all delivered (3/3, 1/1 and 2/2 at each time, recovery 25 s) but it is excluded from every count because placement changed, and I did not change the harness mid-batch to excuse it.
 - **Placement [measured].** In all 6 valid runs the management connection was on **gateway-1** at the start and the
   end, so the victim never held it. This F3 data therefore says nothing about management on the victim.
 
@@ -172,12 +179,12 @@ gateway-2) and `run-F2-dns-130350` (victim gateway-3), both with management on g
 
 - **Delivery [measured].** **Every probe was delivered at the 6 s read: 18 of 18 victim-sample at each of +10, +120 and
   +300 s, 18 of 18 other-node, 12 of 12 re-attached at each of +120 and +300 s.** Unlike F2 there is no +10 s miss: the
-  agent edge is not faulted, so the victim's agents stay attached and reachable through the victim.
-- **Routing evidence [measured].** At +10 s every sampled agent had a lease and a route row naming the victim; at +120 and
+  agent edge is not faulted, so at +10 s the victim's agents were still attached to it and reachable (each had a route row naming it).
+- **Routing evidence [measured; the last sentence [inferred]].** At +10 s every sampled agent had a lease and a route row naming the victim; at +120 and
   +300 s none did (route moved), and each had 3 to 7 reconnect log lines since the fault (none at +10 s). The agents
-  therefore reconnected away from the victim and were still reachable. `established_to_victim` is 0 throughout, which
+  therefore reconnected away from the victim and were still reachable **[inferred: the cause of the reconnects under F3 is not established, and the socket column cannot show it in VIP mode]**. `established_to_victim` is 0 throughout, which
   is expected in VIP mode (limit (b) above) and is not evidence.
-- **The victim's breaker [measured]** (victim's `/readyz` at 1 Hz, relative to the fault). In all 6 runs the victim
+- **The victim's breaker [measured]** (the victim's `/readyz` JSON at 1 Hz, relative to the fault: HTTP 200 with `upstream_endpoints[].state` of `closed` or `half_open`, or not-ready while it is open; a 200 therefore does **not** mean the breaker is closed). In all 6 runs the victim
   left `closed` 21 to 57 s after the fault: `/readyz` went not-ready, then cycled `half_open` and not-ready (4 to 6
   cycles over the 400 s window), and returned to `closed` 428 to 460 s after the fault, that is about 28 to 60 s after
   the undo at +400 s. Per-run transition times:
@@ -191,15 +198,18 @@ gateway-2) and `run-F2-dns-130350` (victim gateway-3), both with management on g
   | `145753` | gateway-3 | +21 s | 4 | +428 s |
   | `151151` | gateway-3 | +21 s | 4 | +457 s |
 
-- **Recovery [measured].** After the undo the victim's `/readyz` returned 200 after 1 to 32 s and 100 of 100 agents were
-  routable at the same moment, in every run.
+- **Recovery [measured].** After the undo the victim's `/readyz` returned 200 after 1 to 32 s (this includes `half_open`) and
+  100 of 100 agents were routable at the same moment, in every run; the breaker itself was `closed` again 28 to 60 s
+  after the undo (table above). The sampler's `yuzu_gw_upstream_rpc_errors_total` values are not reported here.
 
 ### What this does and does not show
 
 - **It shows, on this rig and with the features on, that after the victim lost its path to the server every seeded
-  sample probe was delivered, and the fleet and the victim recovered within 32 s of the undo, in 6 of 6 valid runs.**
-  It adds seeded probes of the victim's own agents at +120 and +300 s, the item the earlier F3 record
-  (`ws13-0-f3-dropped-upstream-100-agents.md`) left owed.
+  sample probe was delivered, and the victim's `/readyz` was 200 and the fleet was routable within 32 s of the undo (its breaker closed within 60 s), in 6 of 6 valid runs.**
+  It adds seeded probes of the victim's own agents at +120 and +300 s, the earlier F3 record
+  (`ws13-0-f3-dropped-upstream-100-agents.md`) probed one agent whose route row kept a lapsed lease and saw it undelivered
+  at +120 and +300 s. These are different agents in a different condition (here every sampled agent had re-routed), so the two
+  results do not contradict each other and neither replaces the other.
 - **It does not test management on the victim.** All 6 valid runs had it on gateway-1. The one run where the victim was
   the holder moved the holder and was marked INVALID, so the F3-with-management-on-the-victim cell is **empty**.
 - **Churn is off** here, so this adds probes and does not replace a run with churn.
@@ -235,6 +245,12 @@ before each recreate and cleared after 100 of 100 are routable.
   delivery checks (a design call first). The two-replica F3 is #7082.
 
 ## State left
+
+**An interrupted run leaves its fault applied.** The harness deliberately does not undo an injected fault on Ctrl-C or
+`die` (`scenario_cleanup`): the victim keeps its iptables DROP rules, a `--inflight` chargen keeps running, and the next
+scenario's preflight refuses until the fleet is routable again; run the harness's `settle` or `restore` first. The enrollment
+token minted for section 4 has a 72 h life and will expire again, and nothing in the harness checks its age. The features-on
+compose override used for section 3 is not in the repository.
 
 The rig is up in DNS mode with plain agents (100 of 100 routable; 30, 30 and 40 per gateway) and the shuffled zone, the
 management connection on gateway-1 at the end of the last F3 run (not re-read after the restore). These are point-in-time statements. Run directories are under

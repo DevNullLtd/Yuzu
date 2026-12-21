@@ -350,7 +350,7 @@ could not resolve, so both of its probes failed); they were not used for any cla
 | H6 | DNS: a replaced node on a new IP is found only after the resolver cooldown | **Not run** |
 | H7 | Single management address: killing that node breaks dispatch fleet-wide | Observed (2 runs); a later control changing only the management address (`ws13-0-h7-control.md`: 3 runs in each of two arms, one host, one shuffled-zone run in each of arms A and B, with 100 agents where this record's H7 runs had 300, and the probes of a run share an agent) saw 0 of 6 other-node probes delivered with the address on the killed node and 6 of 6 with it behind the VIP |
 | H8 | Stale session re-announce after a partition heals | No reversion seen during the windows; post-heal period not observed |
-| H9 | In-flight command at fault time: lost / duplicated / delivered once | **Not run** (no suitable long-running action was identified) |
+| H9 | In-flight command at fault time: lost / duplicated / delivered once | **Not run here** (no suitable long-running action was identified); since run twice with `chargen_start`, see `ws13-0-f3-probes-f10-interleave-h9.md` |
 
 ## Not measured, voided, or limited
 
@@ -365,7 +365,7 @@ could not resolve, so both of its probes failed); they were not used for any cla
   5. a re-run of the early-harness runs on the corrected clock, to replace the corrections described above;
   6. the finding 10 experiment, with the management address on a node other than the victim, repeated
      several times (a verification, since the loss is intermittent); advanced, not proven, in `ws13-0-f10-lost-command-repeat.md` (12 runs, one host, 100 agents (300 here), the runs not randomised): the loss followed whether the gateway holding the server's management connection was the partitioned one, and the mechanism was not shown; #7051 stays open; repeated in one interleaved batch of 12 in `ws13-0-f3-probes-f10-interleave-h9.md` with the same split, still confounded with which gateway is the victim;
-- **Not run:** H6, H9, fixed-order DNS (apart from six runs in `ws13-0-h7-control.md`, with every agent on one node), a static endpoint list with no DNS (13.2's case), a real
+- **Not run:** H6, H9 (since run twice, see `ws13-0-f3-probes-f10-interleave-h9.md`), fixed-order DNS (apart from six runs in `ws13-0-h7-control.md`, with every agent on one node), a static endpoint list with no DNS (13.2's case), a real
   resolver with TTLs, a multi-replica server, PROXY-protocol / client-address attribution behind a VIP, and
   TLS session resumption across nodes.
 - **Voided or qualified runs** (kept in `ws13-0/results.csv` with a note): two runs (one kill, one
