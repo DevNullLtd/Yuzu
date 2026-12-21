@@ -49,7 +49,7 @@ Plus the harness change that made 1 to 3 possible.
 
 6. **Hardening after review** (not in the runs above). A failed `docker exec` or `docker logs` in `probe_evidence` now
    reads `na`, not 0; an unreadable management holder at the start or the end marks the run INVALID; `cmd_scenario`
-   returns 3 for an INVALID run; `--inflight` is refused when the victim holds no more agents than the sample size; the
+   returns 3 for an INVALID run; `--inflight` finds no carrier agent, and the run is marked INVALID, when the victim holds no more agents than the sample size; the
    preflight's DIRTY and addressing refusals can be lifted with `SPIKE_ALLOW_SWITCH=1` so the recreate branch stays
    reachable (the routable-count refusal cannot).
 
@@ -93,8 +93,8 @@ every F3 probe by construction and says nothing there; the F3 evidence is the ro
   `105334`. In the earlier record the other-node probe was delivered in every run, so this is new: an agent
   routed elsewhere was not reached on 2 of 6 management-on-victim runs. Whether those two agents were once on the
   victim is not recorded (the other-node probe goes to the first agent routed elsewhere).
-- **[measured]** The seeded +120 s victim-sample, which does not depend on which agents re-attached, gives the same
-  split as the re-attached probes (0 of 18 against 18 of 18). The +10 s victim-sample is 0 of 36 in both arms; it
+- **[measured]** The seeded +120 s victim-sample (chosen without regard to which agents re-attached, though at +120 s every sampled agent had in fact re-routed, `route_on_victim=0` in all 36) gives the same
+  split as the re-attached probes (0 of 18 against 18 of 18); it is not independent corroboration of them. The +10 s victim-sample is 0 of 36 in both arms; it
   is sent before agents notice the partition and is expected to fail.
 - **[measured]** `sample_evidence.csv` at +10 s: all 36 probes had a lease and a route row naming the victim
   (`established_to_victim=1`). At +120 s the same agents all had a lease; `established_to_victim` is `na` (limit (a)
@@ -156,7 +156,7 @@ gateway-2) and `run-F2-dns-130350` (victim gateway-3), both with management on g
   is a compose override file that is **not in this repository** (it was taken from the archive of the earlier F3
   features run); the gateways, HAProxy, server and Postgres were not touched.
 - **The fault [measured].** F3: the victim's path to the server is dropped (`iptables ... -d <server> --dport 50055`),
-  window 400 s, churn off, `--mode vip`. Victim chosen by a seeded alternating order (`order_seed=20261224`); hard stop
+  window 400 s, churn off, `--mode vip`. Victim chosen by a seeded order (victims 3, 2, 3, 2, 2, 3, 3) (`order_seed=20261224`); hard stop
   at 10 attempts; 3 valid runs wanted per victim. A 1 Hz sampler recorded each gateway's `/readyz` and
   `yuzu_gw_upstream_rpc_errors_total`.
 - **Attempts [measured].** 7 attempts, **6 valid (3 per victim, gateway-2 and gateway-3) and 1 INVALID**. The
@@ -181,17 +181,18 @@ gateway-2) and `run-F2-dns-130350` (victim gateway-3), both with management on g
   +300 s, 18 of 18 other-node, 12 of 12 re-attached at each of +120 and +300 s.** Unlike F2 there is no +10 s miss: the
   agent edge is not faulted, so at +10 s the victim's agents were still attached to it and reachable (each had a route row naming it).
 - **Routing evidence [measured; the last sentence [inferred]].** At +10 s every sampled agent had a lease and a route row naming the victim; at +120 and
-  +300 s none did (route moved), and each had 3 to 7 reconnect log lines since the fault (none at +10 s). The agents
+  +300 s all still had a lease but none had a route row naming the victim, and each had 3 to 7 reconnect log lines since the fault (none at +10 s). The agents
   therefore reconnected away from the victim and were still reachable **[inferred: the cause of the reconnects under F3 is not established, and the socket column cannot show it in VIP mode]**. `established_to_victim` is 0 throughout, which
   is expected in VIP mode (limit (b) above) and is not evidence.
 - **The victim's breaker [measured]** (the victim's `/readyz` JSON at 1 Hz, relative to the fault: HTTP 200 with `upstream_endpoints[].state` of `closed` or `half_open`, or not-ready while it is open; a 200 therefore does **not** mean the breaker is closed). In all 6 runs the victim
-  left `closed` 21 to 57 s after the fault: `/readyz` went not-ready, then cycled `half_open` and not-ready (4 to 6
-  cycles over the 400 s window), and returned to `closed` 428 to 460 s after the fault, that is about 28 to 60 s after
-  the undo at +400 s. Per-run transition times:
+  left `closed` 21 to 57 s after the fault: `/readyz` went not-ready, then cycled `half_open` and not-ready (4 to 5
+  `half_open` cycles over the window), and returned to `closed` 428 to 460 s after the fault. **The undo time is not
+  recorded** by the harness; from the sampler against `recovery.txt` it followed the 400 s window by roughly 23 to 34 s **[inferred]**,
+  so the breaker closed at or shortly after the victim's `/readyz` returned 200. Per-run transition times:
 
   | Run | Victim | Not-ready after fault | `half_open`/not-ready cycles | `closed` again |
   |---|---|---|---|---|
-  | `135517` | gateway-2 | +33 s | 6 | +445 s |
+  | `135517` | gateway-2 | +33 s | 5 | +445 s |
   | `141538` | gateway-3 | +57 s | 4 | +460 s |
   | `142946` | gateway-2 | +29 s | 5 | +440 s |
   | `144351` | gateway-2 | +38 s | 4 | +442 s |
@@ -199,13 +200,13 @@ gateway-2) and `run-F2-dns-130350` (victim gateway-3), both with management on g
   | `151151` | gateway-3 | +21 s | 4 | +457 s |
 
 - **Recovery [measured].** After the undo the victim's `/readyz` returned 200 after 1 to 32 s (this includes `half_open`) and
-  100 of 100 agents were routable at the same moment, in every run; the breaker itself was `closed` again 28 to 60 s
-  after the undo (table above). The sampler's `yuzu_gw_upstream_rpc_errors_total` values are not reported here.
+  100 of 100 agents were routable at the same moment, in every run; the breaker itself was `closed` again at +428 to +460 s
+  (table above; its distance from the undo is inferred, see above). The sampler's `yuzu_gw_upstream_rpc_errors_total` values are not reported here.
 
 ### What this does and does not show
 
 - **It shows, on this rig and with the features on, that after the victim lost its path to the server every seeded
-  sample probe was delivered, and the victim's `/readyz` was 200 and the fleet was routable within 32 s of the undo (its breaker closed within 60 s), in 6 of 6 valid runs.**
+  sample probe was delivered, and the victim's `/readyz` was 200 and the fleet was routable within 32 s of the undo (its breaker was closed again at +428 to +460 s), in 6 of 6 valid runs.**
   It adds seeded probes of the victim's own agents at +120 and +300 s, the earlier F3 record
   (`ws13-0-f3-dropped-upstream-100-agents.md`) probed one agent whose route row kept a lapsed lease and saw it undelivered
   at +120 and +300 s. These are different agents in a different condition (here every sampled agent had re-routed), so the two
@@ -213,8 +214,8 @@ gateway-2) and `run-F2-dns-130350` (victim gateway-3), both with management on g
 - **It does not test management on the victim.** All 6 valid runs had it on gateway-1. The one run where the victim was
   the holder moved the holder and was marked INVALID, so the F3-with-management-on-the-victim cell is **empty**.
 - **Churn is off** here, so this adds probes and does not replace a run with churn.
-- **The breaker timings are per run, six runs, one sampler at 1 Hz**; the `half_open` cycling and the return to `closed` 28 to 60 s
-  after the undo are what was read, not a claim about the breaker's design.
+- **The breaker timings are per run, six runs, one sampler at 1 Hz**; the `half_open` cycling and the return to `closed` at +428 to +460 s
+  are what was read, not a claim about the breaker's design.
 - **One host, 100 agents, a single replica.** Nothing here is evidence for the two-replica question (#7082).
 
 ## 4. Rig repair: the expired enrollment token
