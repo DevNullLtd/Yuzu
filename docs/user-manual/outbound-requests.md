@@ -26,8 +26,13 @@ sends. There is no dashboard page. The rules of the queue are described for deve
   enforcement on, the submitter must still hold `OutboundRequest:Execute`. With RBAC enforcement
   off, the account's role must still be admin, the role submit admission reads. Either way
   the account must be active. A submitter who no longer passes ends the queued request `dead`
-  (`submitter_not_permitted`), so demoting or deactivating an account stops its queued requests.
-  A check that cannot be completed holds the request instead of sending it.
+  (`submitter_not_permitted`). With enforcement on, removing the account's
+  `OutboundRequest:Execute` grant (its `Administrator` assignment) or deactivating the account
+  stops its queued requests; changing the account role alone does not, because the check reads
+  the grant. With enforcement off, demoting the account from admin or deactivating it stops them.
+  Turning enforcement on creates no grants: a queued request from an admin account that holds no
+  `OutboundRequest:Execute` grant ends `dead` the next time the sender claims it. A check that
+  cannot be completed holds the request instead of sending it.
 
 ## Submit and read
 

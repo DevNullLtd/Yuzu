@@ -76,8 +76,10 @@ and `get_outbound_request`. See [outbound requests](outbound-requests.md). What 
 - **The sender's submitter check changes.** It no longer asks for the Administrator role: a queued
   request is sent only while its submitter still holds `OutboundRequest:Execute` (with RBAC
   enforcement off, while the account's role is still admin, the role submit admission reads) and,
-  for a local user, an active account. Demoting the account stops its queued requests. A request
-  whose submitter is a federated principal (an id with a colon)
+  for a local user, an active account. With enforcement on, removing the account's grant or
+  deactivating it stops its queued requests, and changing the role alone does not; with
+  enforcement off, demoting or deactivating it does. A request whose submitter is a federated
+  principal (an id with a colon)
   ends `dead` with `submitter_not_permitted`. Only local administrators can submit.
 - **A request submit needs MFA step-up on a browser session**, and the REST body cap for
   `/api/v1/outbound/requests` is 1 MiB.
