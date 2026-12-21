@@ -50,7 +50,12 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$HERE/../.." && pwd)"
 # shellcheck source=../lib/agent-session-fp.sh
 . "$REPO_ROOT/scripts/lib/agent-session-fp.sh"
-COMPOSE_FILE="$REPO_ROOT/deploy/docker/docker-compose.ha-gateway-failover.yml"
+# SPIKE_COMPOSE_FILE: the compose file the RUNNING rig was created from. The default is this checkout's own
+# copy, which is right only when the rig was brought up from this checkout. A rig created from another
+# worktree has bind mounts and a config_files label naming that worktree; a `compose up` from here would
+# see changed bind sources and may recreate the server, gateways and HAProxy, destroying the rig's state.
+# cmd_scenario refuses to run when the label and this path disagree (preflight_rig).
+COMPOSE_FILE="${SPIKE_COMPOSE_FILE:-$REPO_ROOT/deploy/docker/docker-compose.ha-gateway-failover.yml}"
 STATE_ROOT="${SPIKE_STATE_ROOT:-$HOME/.local/share/yuzu/ws13-spike}"
 NETFAULT_IMAGE="yuzu-spike-netfault:1"
 
@@ -305,6 +310,72 @@ agent_map() {
     mv "$run/agent_map.csv.tmp" "$run/agent_map.csv"
 }
 
+# sample_victim_agents RUN SEED N : draw N agents, by a recorded seed, from the fault-time frame
+# ($RUN/victim_agents.txt: every agent routed to the victim BEFORE the fault). The draw does not look at
+# lease, session or reconnect state, so a probe is never selected on the thing it is meant to observe.
+sample_victim_agents() {
+    local run="$1" seed="$2" n="$3"
+    python3 -I - "$run/victim_agents.txt" "$seed" "$n" <<'PY'
+import random, sys
+ids = sorted(x.strip() for x in open(sys.argv[1]) if x.strip())
+random.Random(sys.argv[2]).shuffle(ids)
+print("\n".join(ids[:int(sys.argv[3])]))
+PY
+}
+
+# probe_evidence RUN LABEL AGENT_ID VICTIM_IP FAULT_ISO : what the agent and the route table say about this agent
+# at the moment of the probe, written before the command is sent. One row per probe in sample_evidence.csv:
+# lease flag (route row, DB clock), whether the route row still names the victim, whether the agent container
+# holds an ESTABLISHED TCP connection to the victim's address (/proc/net/tcp), and the number of
+# stream-ended / connection-lost / reconnect lines in its log since the fault. Classification is done later,
+# from these columns; nothing here filters.
+probe_evidence() {
+    local run="$1" label="$2" aid="$3" vip="$4" fiso="$5" sess cont lease node est ends
+    IFS='|' read -r sess lease node < <(psql_q "SELECT coalesce(session_id,''), (lease_until > now())::int, coalesce(gateway_node,'') FROM gateway_route_store.agent_routes WHERE agent_id='$aid'" | tr ',' '|')
+    cont="$(awk -F, -v s="$sess" '$3==s && s!="" {print $2}' "$run/agent_map.csv" | head -1)"
+    est="na"; ends="na"
+    if [ -n "$cont" ]; then
+        est="$(docker exec "$cont" sh -c 'cat /proc/net/tcp /proc/net/tcp6' 2>/dev/null | python3 -I -c '
+import socket, struct, sys
+ip = sys.argv[1]
+want = "%08X" % struct.unpack("<I", socket.inet_aton(ip))[0]
+n = 0
+for l in sys.stdin.read().splitlines()[1:]:
+    f = l.split()
+    # /proc/net/tcp6 holds an IPv4 peer as an IPv4-mapped address (the agent sockets are dual-stack): the last
+    # 8 hex digits are the same little-endian word. Header lines have a non-hex state and are skipped.
+    if len(f) > 3 and f[3] == "01" and f[2].split(":")[0][-8:] == want: n += 1
+print(n)' "$vip" 2>/dev/null)"
+        ends="$(docker logs --since "$fiso" "$cont" 2>&1 | grep -acE 'Subscribe stream ended|Connection lost|Reconnecting in')"
+    fi
+    echo "$(ms),$label,$aid,lease=${lease:-na},route_on_victim=$([ "$node" = "$VICTIM_NODE" ] && echo 1 || echo 0),established_to_victim=${est:-na},log_reconnect_lines_since_fault=${ends:-na}" >> "$run/sample_evidence.csv"
+}
+
+# inflight_start RUN AGENT_ID : H9 (a command in flight at fault time). Starts the long-running, side-effect-free
+# chargen action (one numbered line a second until stopped) on one agent and records the command id. The
+# observations are rows and statuses of that command id from the server, taken before the fault, at the end of
+# the fault window and after the undo; inflight_stop then ends it. A chargen left running is ended by the
+# next settle_fleet (agent restart) if this script dies first.
+inflight_dispatch() { # inflight_dispatch ACTION AGENT_ID [PARAMS_JSON] : prints the command id
+    local action="$1" aid="$2" params="${3:-}" pj=""
+    [ -n "$params" ] && pj=",\"params\":$params"
+    curl -ks -m 15 -b "$STATE/cookies" -H "Origin: $SPIKE_SERVER_URL" -X POST -H 'Content-Type: application/json' \
+        -d "{\"plugin\":\"chargen\",\"action\":\"$action\",\"agent_ids\":[\"$aid\"]$pj}" "$SPIKE_SERVER_URL/api/command" \
+        | sed -n 's/.*"command_id" *: *"\([^"]*\)".*/\1/p'
+}
+inflight_observe() { # inflight_observe RUN WHEN CMD : one row in inflight.csv
+    local run="$1" when="$2" cmd="$3" out
+    out="$(curl -ks -m 10 -b "$STATE/cookies" "$SPIKE_SERVER_URL/api/responses/$cmd" | python3 -I -c '
+import json, sys
+try: r = json.load(sys.stdin).get("responses", [])
+except Exception: r = None
+if r is None: print("rows=unreadable statuses=na")
+else:
+    st = sorted({str(x.get("status")) for x in r})
+    print("rows=%d statuses=%s errors=%d" % (len(r), "+".join(st) or "none", sum(1 for x in r if x.get("error_detail"))))')"
+    echo "$(ms),$when,cmd=$cmd,$out" >> "$run/inflight.csv"
+}
+
 dispatch_probe() { # dispatch_probe RUN LABEL AGENT_ID : one os_info command to one agent
     local run="$1" label="$2" aid="$3" body cmd status n
     need_rest
@@ -326,6 +397,29 @@ st = ",".join(str(x.get("status")) for x in r) or "none"
 print("delivered=%d status=%s error=%s" % (len(ok), st, bad[0] if bad else "none"))')"
     echo "$(ms),$label,$aid,http=$status,cmd=${cmd:-none},$n" >> "$run/dispatch.csv"
     [ "$status" = 200 ] || { fail "dispatch probe '$label' got http $status: the probes of this run are VOID"; echo "dispatch probe http $status" > "$run/INVALID"; }
+}
+
+# preflight_rig MODE : refuse, before anything is touched, when this invocation would act on a rig it did not
+# create or on one in a state that voids a run. Read-only. Checks: the compose file in use is among the
+# project's recorded config files; no DIRTY marker; every agent is routable now (a rig whose agents cannot
+# re-register, for example an expired enrollment token, fails here, not 40 minutes into a batch).
+preflight_rig() {
+    local mode="$1" want labels c first
+    want="$(readlink -f "$COMPOSE_FILE")"
+    for c in server gateway-1 haproxy; do
+        labels="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.config_files"}}' "$(cname $c)" 2>/dev/null)"
+        [ -n "$labels" ] || die "preflight: container $(cname $c) not found or has no compose label; is the rig up?"
+        case ",$labels," in
+            *",$want,"*) ;;
+            *) die "preflight: the running rig's config_files for $c is '$labels', not '$want'. Set SPIKE_COMPOSE_FILE to a file the rig was created from; refusing, because compose could recreate the rig.";;
+        esac
+    done
+    [ ! -e "$STATE/DIRTY" ] || die "preflight: $STATE/DIRTY exists (an earlier address switch did not finish); refusing"
+    case "$mode" in dns) first="gw-dns.ha.test:50051";; vip) first="gw-vip.ha.test:50051";; *) first="";; esac
+    [ "$SPIKE_SERVER_ADDR" = "$first" ] || die "preflight: rig agents use $SPIKE_SERVER_ADDR, not $first for mode $mode; refusing to switch addressing (it recreates the fleet)"
+    local n; n="$(compose ps -q agent | wc -l)"
+    [ "$(connected_count)" = "$n" ] || die "preflight: only $(connected_count)/$n agents are routable now; refusing"
+    ok "preflight: compose config matches the running rig, no DIRTY, addressing $first, $n/$n routable"
 }
 
 # settle_fleet : undo faults and re-spread the agents so every scenario starts from the
@@ -615,16 +709,17 @@ scenario_cleanup() {
 
 # ---- scenarios ---------------------------------------------------------------
 cmd_scenario() {
-    local id="${1:-}" mode="" window="" force_victim="" settle=1; shift || true
+    local id="${1:-}" mode="" window="" force_victim="" settle=1 inflight=0; shift || true
     while [ $# -gt 0 ]; do case "$1" in
         --mode) mode="$2"; shift 2;; --window) window="$2"; shift 2;;
-        --victim) force_victim="$2"; shift 2;; --no-settle) settle=0; shift;;
+        --victim) force_victim="$2"; shift 2;; --no-settle) settle=0; shift;; --inflight) inflight=1; shift;;
         *) die "scenario: unknown arg $1";; esac; done
     [ -n "$id" ] && [ -n "$mode" ] || die "usage: scenario <ID> --mode dns|vip [--window SECS]"
     trap 'scenario_cleanup' EXIT
     trap 'scenario_cleanup; exit 130' INT TERM
     load_state
     case "$mode" in dns) addr="gw-dns.ha.test:50051";; vip) addr="gw-vip.ha.test:50051";; *) die "bad mode";; esac
+    [ "${SPIKE_SKIP_PREFLIGHT:-0}" = 1 ] || preflight_rig "$mode"
     # A leftover DIRTY marker means an earlier addressing-mode switch did not finish (a failed or
     # interrupted recreate): the fleet may be mixed. Re-create it, even if the variable already
     # names the requested address; the marker is cleared only once the recreate and the registration
@@ -662,6 +757,8 @@ cmd_scenario() {
     fi
     [ -n "$victim" ] && [ "$victim" != "-" ] || { fail "no victim node found"; return 1; }
     local vnode="${victim%%.*}"; vnode="${vnode#*@}"
+    VICTIM_NODE="$victim"
+    SEED="${SPIKE_SEED:-$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')}"
     note "per node before: $(node_counts | tr '\n' ' ') ; victim node name=$victim"
     # the agents on the victim at fault time: the re-attached probe below targets only these
     psql_q "SELECT agent_id FROM gateway_route_store.agent_routes WHERE gateway_node='$victim' AND session_id IS NOT NULL ORDER BY agent_id" > "$run/victim_agents.txt"
@@ -710,6 +807,21 @@ cmd_scenario() {
     done < "$run/agent_map.csv"
     note "baseline 15s (capturing on ${#caps[@]} agents)"; sleep 15
 
+    local ifcmd="" ifagent=""
+    if [ "$inflight" = 1 ]; then
+        ifagent="$(sample_victim_agents "$run" "$SEED" "$(( ${SPIKE_SAMPLE_N:-3} + 1 ))" | tail -1)"   # the agent after the probe sample, so no probe lands on it
+        if [ -n "$ifagent" ]; then
+            ifcmd="$(inflight_dispatch chargen_start "$ifagent" '{"rate_ms":"1000"}')"
+            if [ -n "$ifcmd" ]; then
+                echo "inflight_agent=$ifagent inflight_cmd=$ifcmd" >> "$run/meta.txt"
+                sleep 8; inflight_observe "$run" "pre_fault" "$ifcmd"
+            else
+                fail "H9: chargen_start was not accepted; this run has no in-flight command"; echo "inflight dispatch failed" > "$run/INVALID"
+            fi
+        else
+            fail "H9: no agent on the victim to carry the in-flight command"; echo "inflight: empty frame" > "$run/INVALID"
+        fi
+    fi
     local t0; t0=$(ms); echo "$t0" > "$run/fault_ms"; date -u -d "@$((t0 / 1000))" +%FT%T > "$run/fault_iso"
     local frc=0
     case "$id" in
@@ -729,14 +841,25 @@ cmd_scenario() {
         note "fault $id injected at $(cat "$run/fault_iso")Z"
     fi
 
-    # dispatch probes at +10 s, +120 s, +300 s (to three agents: two on the victim, one elsewhere)
-    local probed=0
+    # dispatch probes at +10 s, +120 s, +300 s: a seeded sample of the victim's fault-time agents (the
+    # "victim-sample" label), one other-node agent, and up to two agents that have re-attached elsewhere.
+    local probed=0 sample=""
+    sample="$(sample_victim_agents "$run" "$SEED" "${SPIKE_SAMPLE_N:-3}")"
+    echo "sample_seed=$SEED sample_n=${SPIKE_SAMPLE_N:-3} sample=$(echo $sample | tr ' ' '+') churn=off" >> "$run/meta.txt"
     for at in 10 120 300; do
         [ "$at" -lt "$window" ] || continue
         local now_rel=$(( ($(ms) - t0) / 1000 )); [ "$now_rel" -lt "$at" ] && sleep $(( at - now_rel ))
         local aid
-        aid="$(psql_q "SELECT agent_id FROM gateway_route_store.agent_routes WHERE gateway_node='$victim' AND session_id IS NOT NULL LIMIT 1")"
-        [ -n "$aid" ] && dispatch_probe "$run" "+${at}s victim-attached" "$aid"
+        # The SAME seeded sample of agents routed to the victim at fault time is probed at every time (+10, +120,
+        # +300 s), whatever its lease, route or reconnect state; the state is recorded beside each probe.
+        if [ -n "$sample" ]; then
+            for aid in $sample; do
+                probe_evidence "$run" "+${at}s victim-sample" "$aid" "${victim#*@}" "$(cat "$run/fault_iso")Z"
+                dispatch_probe "$run" "+${at}s victim-sample" "$aid"
+            done
+        else
+            note "+${at}s: the fault-time frame of victim agents is empty; no victim-sample probe"
+        fi
         aid="$(psql_q "SELECT agent_id FROM gateway_route_store.agent_routes WHERE gateway_node<>'$victim' AND session_id IS NOT NULL LIMIT 1")"
         [ -n "$aid" ] && dispatch_probe "$run" "+${at}s other-node" "$aid"
         if [ "$at" -ge 120 ]; then   # up to two agents that WERE on the victim and now hold a session elsewhere (13.0 finding 10)
@@ -751,7 +874,17 @@ cmd_scenario() {
         fi
         probed=$((probed + 1))
     done
+    # The management holder is read once at the start; read it again after the last probe, so a move during the
+    # run is visible in meta.txt (a run whose holder changed is not classed by the start value).
+    local mgmt_end
+    mgmt_end="$(curl -s --max-time 5 "http://$hp_ip:8404/stats;csv" 2>/dev/null | awk -F, '$1=="gw_mgmt" && $2!="BACKEND" && $2!="FRONTEND" && $5+0>0 {printf "%s ", $2}' | sed 's/ $//')"
+    echo "mgmt_holder_end=${mgmt_end:-unknown}" >> "$run/meta.txt"
+    if [ "${mgmt_end:-unknown}" != "${mgmt_gw:-unknown}" ]; then
+        fail "management holder changed during the run (${mgmt_gw:-unknown} -> ${mgmt_end:-unknown}): this run is INVALID for placement"
+        echo "management holder changed (${mgmt_gw:-unknown} -> ${mgmt_end:-unknown})" > "$run/INVALID"
+    fi
     local now_rel=$(( ($(ms) - t0) / 1000 )); [ "$now_rel" -lt "$window" ] && sleep $(( window - now_rel ))
+    [ -n "$ifcmd" ] && inflight_observe "$run" "end_of_window" "$ifcmd"
 
     if [ -n "${STOP_PID:-}" ]; then wait "$STOP_PID" || { fail "docker stop failed (exit $?): this run is INVALID"; echo "docker stop failed" > "$run/INVALID"; }; STOP_PID=""; fi
     sampler_stop "$run"
@@ -800,6 +933,10 @@ cmd_scenario() {
         fi
         ;;
     esac
+    if [ -n "$ifcmd" ]; then
+        sleep 10; inflight_observe "$run" "after_undo" "$ifcmd"
+        inflight_dispatch chargen_stop "$ifagent" >/dev/null; sleep 6; inflight_observe "$run" "after_stop" "$ifcmd"
+    fi
 }
 
 # ---- analysis ----------------------------------------------------------------
