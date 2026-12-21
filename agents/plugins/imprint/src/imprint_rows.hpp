@@ -424,8 +424,8 @@ namespace detail {
 /// Reads an answer's rows. The answer is unknown when no trailer is last, a second trailer is present, a row holds
 /// a line break (the store's row-cap marker is appended to the newest retained row), a row's kind is none this
 /// build writes (a misspelt kind is never skipped), a `not_indexed` row is anything but one
-/// `not_indexed|other_streams`, or any count the trailer states differs from the rows present (the `rows` count
-/// included): a row the store dropped is never read as a row that was not there.
+/// `not_indexed|other_streams`, the trailer states a count twice, or any count it states differs from the rows
+/// present (the `rows` count included): a row the store dropped is never read as a row that was not there.
 [[nodiscard]] inline AnswerState answer_state(const std::vector<std::string>& lines) {
     AnswerState out;
     const auto is_trailer = [](std::string_view line) { return line.starts_with("find|") || line.starts_with("status|"); };
@@ -486,9 +486,8 @@ namespace detail {
     for (std::size_t i = 3; i < t.size(); ++i) {
         const auto eq = t[i].find('=');
         const auto n = eq == std::string_view::npos ? std::nullopt : detail::whole_number(t[i].substr(eq + 1));
-        if (!n)
-            return AnswerState{};
-        stated[t[i].substr(0, eq)] = *n;
+        if (!n || !stated.emplace(t[i].substr(0, eq), *n).second)
+            return AnswerState{}; // a count stated twice is no count to read, whether or not the two agree
     }
     const auto count = [](std::size_t n) { return static_cast<int64_t>(n); };
     const std::vector<std::pair<std::string_view, int64_t>> expected =

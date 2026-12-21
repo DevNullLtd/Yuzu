@@ -1127,6 +1127,23 @@ TEST_CASE("imprint answer state: a row whose kind is misspelled, or is none this
     }
 }
 
+TEST_CASE("imprint answer state: a trailer count stated twice reads unknown, whether or not the two agree",
+          "[imprint][find][state]") {
+    for (const auto& rows : both_answers(snapshot_of({{of_kind("NTFS"), {}}}))) {
+        REQUIRE(answer_state(rows).known);
+        const auto& trailer = rows.back();
+        const auto at = trailer.rfind("|rows=");
+        const auto right = trailer.substr(at); // |rows=<the rows before the trailer>
+        const auto wrong = "|rows=" + std::to_string(rows.size());
+        for (const auto& edited_trailer : {trailer + right, trailer + wrong, trailer.substr(0, at) + wrong + right}) {
+            auto edited = rows;
+            edited.back() = edited_trailer;
+            INFO(edited_trailer);
+            CHECK_FALSE(answer_state(edited).known);
+        }
+    }
+}
+
 // ---- the hand-off to the worker ------------------------------------------------------------------------------
 
 namespace {
