@@ -22,8 +22,9 @@ device, and report why (details: [four-eyes.md](four-eyes.md#automations-that-st
   already queued, including one queued before this upgrade or before four-eyes was turned on, and one
   that carries an approval, is marked failed (`four_eyes_schedule_refused`) and not sent.
 * **Policy remediation.** `POST /api/policies/{id}/remediate` answers `403` with `error.reason`
-  `fix_blocked_four_eyes` and takes no claim; the targeted devices that no other remediation owns,
-  and that are below the retry cap, show `blocked` with that reason.
+  `fix_blocked_four_eyes` and takes no claim; the targeted devices that are `non_compliant` (or
+  already `blocked`), that no other remediation owns and that are below the retry cap show
+  `blocked` with that reason. A compliant, unknown, error or never-checked device keeps its status.
   A policy check or post-fix check whose action changes a device is refused before it is sent:
   its devices show `blocked` with `check_blocked_four_eyes`, and `POST /api/policies/{id}/evaluate`
   answers `403` with that reason. A check that only reads still runs.

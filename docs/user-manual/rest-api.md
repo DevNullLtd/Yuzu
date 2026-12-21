@@ -6485,8 +6485,9 @@ nothing is sent. The targeted devices that are `non_compliant` (or already `bloc
 other remediation owns and that are below the retry cap show `blocked`, phase `fix`, reason
 `fix_blocked_four_eyes`; a device with a remediation in flight, at its retry cap, or named in
 `agent_ids` while compliant, unknown, in error or never checked, keeps its status. A fix whose
-action is also switched off for every OS by its kill switch answers the kill switch's refusal
-instead. A fix the dispatch gate refuses for another reason
+action is also switched off for every OS by its kill switch answers `403`
+`fix_instruction_not_authorized` (the answer it gets with four-eyes off) rather than
+`fix_blocked_four_eyes`, and writes no status. A fix the dispatch gate refuses for another reason
 (the `409` below), an operator refused for another reason (the `401`/`403` above), and a
 fix whose stored pair does not match or is missing (`instruction_pair_mismatch` /
 `snapshot_missing`, the `409` below, still decided before any claim) keep those answers. An

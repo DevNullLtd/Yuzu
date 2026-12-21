@@ -43,9 +43,14 @@ The refusal has its own reason:
 Both are counted in `yuzu_server_dispatch_denied_total{reason}`. The REST dry run, the MCP dry
 run, the workflow pre-check and the send itself all answer by cause, with the reason token in the
 body; the workflow pre-check no longer reports them as a plain `dispatch_denied`. When the action
-is also switched off for every OS by its kill switch, the dry run, and so the bundle, workflow and
-remediation pre-checks that read it, answers `kill_switched` instead: four-eyes allowing the
-action would not make it run. The send itself still answers the four-eyes reason first.
+is also switched off for every OS by its kill switch, the shared dry run answers `kill_switched`
+instead: four-eyes allowing the action would not make it run. That dry run is read by
+`POST /api/v1/commands`, the instruction execute routes, MCP `execute_instruction`, bundles,
+the workflow pre-checks and the remediation pre-check, so all of them answer the kill switch for
+such an action; `/api/command` and a refusal at the send itself still answer the four-eyes reason
+first. Only a switch the server read as off counts: when the switch cannot be read, the four-eyes
+reason stands. A remediation request while the four-eyes state cannot be read answers
+`four_eyes_state_unknown` (`503`, retryable) before the fix is checked at all.
 
 ### Refusals while you author
 
