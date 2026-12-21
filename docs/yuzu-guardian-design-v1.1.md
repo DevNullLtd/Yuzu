@@ -1146,7 +1146,7 @@ output with either of the two texts.
 
 | What | Value | Rule |
 |---|---|---|
-| Replay tail | 384 entries and 768 KiB (786,432 B) | the most the agent sends for one replay; the gateway reserves a full tail for every replay out |
+| Replay tail | 384 entries and 768 KiB (786,432 B) | the most the agent sends for one replay; the gateway counts a full tail for every replay out (admission does not set it aside) |
 | Report cap | 128 KiB payload, 4 KiB more for the frame | a larger report is refused at the gateway as `too_large` (lost) |
 | Hold TTL | 600 s | the gateway gives a held report up after this (`returned{ttl}`) |
 | Trim age | 900 s | the age the agent's copy is specified to be kept to; pinned at least 300 s over the hold TTL |
@@ -3361,8 +3361,9 @@ Guardian ladder must check these.
   literals in its own test (`yuzu_gw_guardian_constants_tests` here, the agent's twin when the agent half
   lands): a change to one side fails its own test. The gateway's replay gate counts a full tail for each agent
   whose replay is out and sends no further replay unless the hold plus those tails stays under half of
-  its limits. The count is not a reservation at admission: a replayed report can still be refused and
-  returned, and the agent is then owed again. Replayed reports pass the same admission caps as any
+  its limits. The count is not a reservation at admission: a replayed report can still be refused for
+  room (`agent_full`, `peer_full`, `queue_full`, `bytes_full`) and returned, and the agent is then owed
+  again. Replayed reports pass the same admission caps as any
   other, so signals cannot fill the hold past them.
 
 ---

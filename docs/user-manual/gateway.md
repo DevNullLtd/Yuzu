@@ -2776,8 +2776,8 @@ read "What can still be lost" below before you rely on it.
     out; the count is of those rows, so it survives a restart of the upstream process and ends only
     with the round. The count decides only whether another replay may go: admission does not set
     that room aside, so reports that arrive meanwhile, the agent's own or other agents', can use it,
-    and a replayed report then refused (`agent_full` or another refusal) is returned and the agent
-    is owed again. A replay goes only while the held reports plus the reservations (and
+    and a replayed report then refused (`agent_full`, `peer_full`, `queue_full` or `bytes_full`) is returned and the agent
+    is owed again. A replay goes only while the held reports plus the counted tails (and
     one more tail) stay under half of the entry cap and half of the byte budget
     (`yuzu_gw_guardian_replay_reserved` counts the agents reserving), and while the agent's own held
     reports and bytes plus a tail fit in its own per-agent bounds: an agent whose own frames are still
@@ -3143,7 +3143,7 @@ the round trip and the length of the tail), and the per-address share when the a
 address.
 
 **Slots (arithmetic, from the bounds).** A replay counts as a full tail (384 entries, 768 KiB), and the
-hold plus its reservations stays under half of each limit, so the number of replays out at once is
+hold plus its counted tails stays under half of each limit, so the number of replays out at once is
 the smaller of `(guardian_hold_max_bytes / 2) / 768 KiB` and `(guardian_hold_max / 2) / 384`, rounded
 down. A slot is freed when the agent answers `done` (or the replay times out), and the gateway asks for
 new replays once a second, at most 200 a tick, so a freed slot is used again at the next tick. One
@@ -3186,7 +3186,7 @@ agent yet).
 **So the rate is
 slots or window over the tail, not slots over a fixed slot life**: small tails go much faster than the
 first version of this table said, and a full tail through a server that takes 20 ms a forward is far
-slower than it said. A silent agent holds its reservation for 60 to 180 s before the replay times out,
+slower than it said. A silent agent's counted tail stays for 60 to 180 s before the replay times out,
 which lowers the rate by its share of the slots. **These are not promises.** They did not measure
 the server's own ingest of the tails, nor the cost of the stream writes to a real agent (the
 simulated agents are processes, not connections), nor a device client (none exists yet). Measure your
