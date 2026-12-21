@@ -4476,7 +4476,9 @@ public:
                           "established: read_failed (the bounded database read failed or there is "
                           "no auth store), refresh_busy (a refresh was in flight and the cache was "
                           "older than 1 s) and stale_read (a read said armed but started more than "
-                          "4.5 s earlier)",
+                          "4.5 s earlier). Driven by EVERY sso-only /login request whatever name "
+                          "it submits (not only requests naming the break-glass user); "
+                          "yuzu_auth_local_disabled_total{target=break_glass} is the probing signal",
                           "counter");
         for (const char* r : {"read_failed", "refresh_busy", "stale_read"})
             metrics_.counter("yuzu_auth_break_glass_arm_gate_total", {{"result", r}});

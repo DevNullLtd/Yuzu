@@ -356,14 +356,29 @@ public:
         bg_arm_id_.clear();
         bg_last_armed_id_.clear();
         bg_last_not_armed_at_.reset();
+        bg_arm_read_failing_.store(false);
+        bg_arm_last_warn_ms_.store(0);
+        bg_arm_warns_emitted_.store(0);
     }
     /// Test seam: replace the ONE database read inside the gate's refresh. The hook returns the
     /// read's result (`ok == false` is a failed read) and may block. Set it before any thread
     /// calls the gate, or from the request thread itself; never set in production.
     void set_break_glass_status_hook_for_test(std::function<BreakGlassArmRead()> fn) {
+        set_break_glass_status_named_hook_for_test(
+            fn ? std::function<BreakGlassArmRead(const std::string&)>(
+                     [f = std::move(fn)](const std::string&) { return f(); })
+               : std::function<BreakGlassArmRead(const std::string&)>{});
+    }
+    /// Same seam, but the hook is also given the name production would query (#8632: a test pins
+    /// that the shared refresh asks for the configured break-glass user, never the submitted name).
+    void set_break_glass_status_named_hook_for_test(
+        std::function<BreakGlassArmRead(const std::string&)> fn) {
         std::lock_guard lk(bg_arm_mu_);
         bg_arm_read_hook_for_test_ = std::move(fn);
     }
+    /// Test seam: how many "arm-state read failed" warnings were actually emitted (the rest were
+    /// rate-limited away).
+    [[nodiscard]] int arm_read_warnings_emitted_for_test() const { return bg_arm_warns_emitted_.load(); }
     /// Test seam: run `fn` on the calling thread after the gate found its cache too old and
     /// released the cache mutex, and BEFORE it tries to take the refresh. It lets a test put
     /// another request's whole refresh inside that gap, which no ordinary scheduling can do
@@ -1657,7 +1672,16 @@ private:
     std::string bg_last_armed_id_;
     std::optional<std::chrono::steady_clock::time_point> bg_last_not_armed_at_;
     std::atomic<bool> bg_arm_refreshing_{false};
-    std::function<BreakGlassArmRead()> bg_arm_read_hook_for_test_; ///< guarded by bg_arm_mu_
+    std::function<BreakGlassArmRead(const std::string&)> bg_arm_read_hook_for_test_; ///< guarded by bg_arm_mu_
+    /// Rate limit of the "arm-state read failed" warning (every sso-only /login can now drive it):
+    /// one line when reads start failing, then at most one per kArmReadWarnInterval while they keep
+    /// failing; a successful read re-arms it. The warning text is a constant (no caller data).
+    static constexpr std::chrono::seconds kArmReadWarnInterval{10};
+    std::atomic<bool> bg_arm_read_failing_{false};
+    std::atomic<std::int64_t> bg_arm_last_warn_ms_{0};
+    std::atomic<int> bg_arm_warns_emitted_{0};
+    /// Record one arm-state read outcome and log the (constant) warning when it is due.
+    void note_arm_read_outcome(bool ok);
     /// The MFA step's second re-check: one bounded read of the arm state by THIS request.
     [[nodiscard]] SsoOnlyGateResult break_glass_arm_own_read(const std::string& username);
     /// The shared (cached, single-flight) arm-state refresh for the CONFIGURED break-glass user.

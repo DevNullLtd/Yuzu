@@ -1842,10 +1842,13 @@ AuthDB::break_glass_status(const std::string& username) {
     if (!is_valid_username(username)) {
         return std::unexpected(AuthDBError::InvalidUsername);
     }
-    // Bounded in time on every axis (the caller is the sso-only login gate, run for every request
-    // naming the break-glass user): the pool acquire, the table-lock wait and the statement are
-    // each capped, so a stuck read surfaces as a failed statement (QueryFailed -> the gate fails
-    // CLOSED), never a parked refresher.
+    // Bounded in time on every axis a reachable database can stall (the caller is the sso-only
+    // login gate, run for EVERY sso-only /login request whatever name it submits): the pool
+    // acquire (1.5 s), the table-lock wait (1 s) and the statement (1 s) are each capped, so a
+    // stuck read surfaces as a failed statement (QueryFailed -> the gate fails CLOSED). The libpq
+    // calls themselves have no client-side timeout: on a dark network path the thread waits at
+    // most the pool's tcp_user_timeout (10 s default, Linux; a no-op on macOS), and a backend that
+    // ACKs but never answers is bounded by nothing here (pool-wide, shared by every store).
     std::optional<BreakGlassStatus> out;
     const bool ok = impl_->pool.with_txn_for(kReadTimeout, [&](PGconn* conn) -> bool {
         for (const char* guc : {"lock_timeout", "statement_timeout"}) {

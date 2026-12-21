@@ -2869,9 +2869,34 @@ void AuthRoutes::count_arm_gate(const char* result) {
 //  - a failed read, or an armed read older than the cap, writes NOTHING.
 // The two "last" facts are copied into the answer AFTER the read, under the mutex, so a
 // not-armed read another request recorded while this one was in flight is in the answer.
+void AuthRoutes::note_arm_read_outcome(bool ok) {
+    if (ok) {
+        bg_arm_read_failing_.store(false);
+        return;
+    }
+    // Every sso-only /login can now reach this, so a database outage must not become a log flood:
+    // one line when reads start failing, then at most one per kArmReadWarnInterval. The text is a
+    // constant. (The counter yuzu_auth_break_glass_arm_gate_total{result} still counts every one.)
+    const auto now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(arm_clock_now().time_since_epoch())
+            .count();
+    const bool was_failing = bg_arm_read_failing_.exchange(true);
+    auto last = bg_arm_last_warn_ms_.load();
+    const bool due =
+        !was_failing ||
+        (now_ms - last >= std::chrono::duration_cast<std::chrono::milliseconds>(kArmReadWarnInterval).count() &&
+         bg_arm_last_warn_ms_.compare_exchange_strong(last, now_ms));
+    if (!due)
+        return;
+    bg_arm_last_warn_ms_.store(now_ms);
+    ++bg_arm_warns_emitted_;
+    spdlog::warn("break-glass arm-state read failed; the arm state is unknown and the gate "
+                 "admits nothing on it until a read succeeds");
+}
+
 SsoOnlyGateResult AuthRoutes::break_glass_arm_own_read(const std::string& username) {
     SsoOnlyGateResult out;
-    std::function<BreakGlassArmRead()> hook;
+    std::function<BreakGlassArmRead(const std::string&)> hook;
     {
         std::lock_guard lk(bg_arm_mu_);
         hook = bg_arm_read_hook_for_test_;
@@ -2880,7 +2905,7 @@ SsoOnlyGateResult AuthRoutes::break_glass_arm_own_read(const std::string& userna
     read.ok = false;
     const auto started = arm_clock_now(); // BEFORE the read (see the gate)
     if (hook) {
-        read = hook();
+        read = hook(username);
     } else if (auto* db = auth_mgr_.auth_db_ptr()) {
         if (auto bg = db->break_glass_status(username)) {
             read.ok = true;
@@ -2893,9 +2918,7 @@ SsoOnlyGateResult AuthRoutes::break_glass_arm_own_read(const std::string& userna
     const auto deadline = started + std::chrono::milliseconds(read.remaining_ms);
     const bool armed_now = read.ok && read.armed && read.remaining_ms > 0 && finished < deadline;
     const bool too_old = armed_now && !arm_observation_fresh(started, finished);
-    if (!read.ok)
-        spdlog::warn("break-glass arm-state read failed; the arm state is unknown and the gate "
-                     "admits nothing on it until a read succeeds");
+    note_arm_read_outcome(read.ok);
     {
         std::lock_guard lk(bg_arm_mu_);
         if (read.ok && !armed_now) {
@@ -2978,8 +3001,12 @@ SsoOnlyGateResult AuthRoutes::break_glass_arm_shared_gate() {
     //    cache is older than the TTL (refresh_busy), the bounded read failed or there is no auth
     //    store (read_failed), or an armed read is older than the cap (stale_read). A transient
     //    answer is never cached and is never recorded as "not armed".
-    // The refresh itself is bounded in time (break_glass_status caps the pool acquire, the lock
-    // wait and the statement). Two facts are kept across failed reads for the MFA step's second
+    // The refresh itself is bounded in time on a reachable database (break_glass_status caps the
+    // pool acquire, the lock wait and the statement). On a dark network path the calling thread can
+    // wait longer, up to the pool's tcp_user_timeout (10 s default; a no-op on macOS), and only an
+    // unresponsive backend that still ACKs at the TCP level is unbounded (see #8632 UP-4 in
+    // auth-architecture.md): the in-flight flag is released by RAII whenever the read returns or
+    // throws, and until then the break-glass name is refused as refresh_busy (fail closed). Two facts are kept across failed reads for the MFA step's second
     // re-check: the id of the last definitive armed read and the newest "not armed" time (an
     // own read's end, a shared refresh's start; it never moves back).
     auto* metrics = auth_mgr_.metrics_registry();
@@ -2989,7 +3016,7 @@ SsoOnlyGateResult AuthRoutes::break_glass_arm_shared_gate() {
                 .increment();
     };
     const auto now = arm_clock_now();
-    std::function<BreakGlassArmRead()> hook;
+    std::function<BreakGlassArmRead(const std::string&)> hook;
     std::function<void()> after_cache_miss; // test seam, empty in production
     {
         std::lock_guard lk(bg_arm_mu_);
@@ -3059,7 +3086,7 @@ SsoOnlyGateResult AuthRoutes::break_glass_arm_shared_gate() {
     const auto started = arm_clock_now();
     const auto started_wall = arm_wall_clock_now(); // the same instant, for a suspend between this read and the first MFA check
     if (hook) {
-        read = hook();
+        read = hook(username);
     } else if (auto* db = auth_mgr_.auth_db_ptr()) {
         if (auto bg = db->break_glass_status(username)) {
             read.ok = true;
@@ -3071,9 +3098,7 @@ SsoOnlyGateResult AuthRoutes::break_glass_arm_shared_gate() {
     const auto finished = arm_clock_now();
     const auto deadline = started + std::chrono::milliseconds(read.remaining_ms);
     const bool armed_now = read.ok && read.armed && read.remaining_ms > 0 && finished < deadline;
-    if (!read.ok) // logged before the lock every request naming the user takes
-        spdlog::warn("break-glass arm-state read failed; the arm state is unknown and the gate "
-                     "admits nothing on it until a read succeeds");
+    note_arm_read_outcome(read.ok); // logged (rate-limited) before the lock every sso-only /login takes
     std::lock_guard lk(bg_arm_mu_);
     out.arm_id = bg_last_armed_id_;
     out.last_not_armed_at = bg_last_not_armed_at_;

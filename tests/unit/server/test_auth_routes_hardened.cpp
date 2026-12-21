@@ -53,6 +53,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstdio>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
@@ -749,6 +750,12 @@ struct ArmCtl {
     std::atomic<bool> window_ended_in_db{false};     // a not-armed read keeps the ended window's text
     std::atomic<int> real_sleep_in_read_ms{0};       // the read blocks this long in REAL time
     std::atomic<int> reads{0};
+    /// The name the production code asked the database about (#8632): every read must be for the
+    /// configured break-glass user, whatever name the request submitted.
+    std::mutex name_mu;
+    std::string last_name;
+    std::atomic<int> reads_for_other_names{0};
+    std::atomic<bool> throw_in_read{false}; // the next read throws (the refresh flag must still be released)
     std::atomic<bool> block{false}; // the NEXT read to arrive is held until release() (one-shot)
     /// Run once, on the reading thread, at the start of the next read. Set it only while no other
     /// thread can start a read (for example after `hold_a_refresh` returns, when the held reader
@@ -771,8 +778,16 @@ struct ArmCtl {
 void install_arm_hook(HardenedHarness& h, ArmCtl& ctl) {
     h.auth_routes->set_arm_clock_for_test(kT0);
     AuthRoutes* routes = h.auth_routes.get();
-    h.auth_routes->set_break_glass_status_hook_for_test([routes, &ctl]() {
+    h.auth_routes->set_break_glass_status_named_hook_for_test([routes, &ctl](const std::string& name) {
         ++ctl.reads;
+        {
+            std::lock_guard lk(ctl.name_mu);
+            ctl.last_name = name;
+        }
+        if (name != "admin")
+            ++ctl.reads_for_other_names;
+        if (ctl.throw_in_read.exchange(false))
+            throw std::runtime_error("injected arm-state read failure");
         if (const auto adv = ctl.advance_in_read_ms.load(); adv > 0)
             routes->advance_arm_clock_for_test(adv);
         if (const int ms = ctl.real_sleep_in_read_ms.load(); ms > 0)
@@ -939,6 +954,11 @@ TEST_CASE("break-glass gate: a definitive answer is kRefused and an unreadable a
         CHECK(g.why == SsoOnlyRefusedWhy::kNotBreakGlass);
         CHECK(g.arm_id.empty()); // nothing name-dependent (or arm-dependent) is returned for it
         CHECK(ctl.reads == 1);   // the SAME read the break-glass name would have paid
+        {
+            std::lock_guard lk(ctl.name_mu);
+            CHECK(ctl.last_name == "admin"); // the configured break-glass user, never the submitted name
+        }
+        CHECK(ctl.reads_for_other_names == 0);
         // Served from the cache the refresh filled: the break-glass name now reads nothing.
         CHECK(r.sso_only_local_password_gate("admin").state == SsoOnlyLocalGate::kBreakGlassArmed);
         CHECK(ctl.reads == 1);
@@ -2195,16 +2215,17 @@ TEST_CASE("sso-only /login: every name does the same arm-state read work (#8632 
         CHECK(w.reads == 1); // the same single arm-state read, whatever the name
         CHECK(w.pbkdf2 == c.pbkdf2);
     }
+    CHECK(ctl.reads_for_other_names == 0); // and always about the break-glass user
     CHECK(lane_rejected(h) == 0.0); // no lane was ever contended: the gate runs before any slot
 }
 
-TEST_CASE("sso-only /login: the first request after a cache expiry pays the read, and the name does not "
+TEST_CASE("sso-only /login: the first request after a cache expiry pays the read and the name does not "
           "predict who pays",
           "[pg][auth][hardened][routes][wp03][work-count]") {
     HardenedHarness h("sso-only", "admin");
     h.enroll_mfa("admin");
     ArmCtl ctl;
-    ctl.real_sleep_in_read_ms = 30; // an injected read delay (real time; only the COUNTS are asserted)
+    ctl.mode = ArmCtl::kNotArmed; // every name is refused without hashing, so no password is evaluated
     install_arm_hook(h, ctl);
     std::vector<std::string> names{"admin", "alice", "no-such-user"};
     std::sort(names.begin(), names.end());
@@ -2237,21 +2258,30 @@ TEST_CASE("sso-only /login: the first request after a cache expiry pays the read
     CHECK(orders == 6);
 }
 
-TEST_CASE("sso-only /login: a flood of other names cannot leave the break-glass name stuck in "
-          "refresh_busy beyond one read",
-          "[pg][auth][hardened][routes][wp03][concurrency][fail-closed]") {
+TEST_CASE("sso-only /login: sequential calls with other names while one read is held do not leave the "
+          "break-glass name stuck in refresh_busy beyond that read",
+          "[pg][auth][hardened][routes][wp03][fail-closed]") {
     HardenedHarness h("sso-only", "admin");
     ArmCtl ctl;
     install_arm_hook(h, ctl);
     auto& r = *h.auth_routes;
     REQUIRE(r.sso_only_local_password_gate("admin").state == SsoOnlyLocalGate::kBreakGlassArmed);
     r.advance_arm_clock_for_test(1100);
+    std::optional<yuzu::test::JoiningThread> refresher;
+    // Declared AFTER `refresher`, so it is destroyed first: a failing REQUIRE cannot leave the
+    // refresher blocked on the condition variable with its join waiting for it.
+    struct ReleaseFirst {
+        ArmCtl& c;
+        ~ReleaseFirst() { c.release(); }
+    } release_first{ctl};
     ctl.block = true; // the next read is held
-    yuzu::test::JoiningThread refresher([&] { (void)r.sso_only_local_password_gate("alice"); });
-    while (ctl.blocked.load() == 0)
+    refresher.emplace([&] { (void)r.sso_only_local_password_gate("alice"); });
+    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5); // real time
+    while (ctl.blocked.load() == 0 && std::chrono::steady_clock::now() < give_up)
         std::this_thread::yield();
-    constexpr int kFlood = 20;
-    for (int i = 0; i < kFlood; ++i) {
+    REQUIRE(ctl.blocked.load() == 1);
+    constexpr int kCalls = 20; // sequential: the genuinely concurrent case is the next test
+    for (int i = 0; i < kCalls; ++i) {
         const auto g = r.sso_only_local_password_gate(i % 2 ? "alice" : "no-such-user");
         CHECK(g.state == SsoOnlyLocalGate::kRefused); // never transient: their answer is the same 401
         CHECK(g.why == SsoOnlyRefusedWhy::kNotBreakGlass);
@@ -2262,14 +2292,72 @@ TEST_CASE("sso-only /login: a flood of other names cannot leave the break-glass 
     CHECK(during.state == SsoOnlyLocalGate::kTransient);
     CHECK(during.cause == SsoOnlyTransientCause::kRefreshBusy);
     CHECK(h.counter("yuzu_auth_break_glass_arm_gate_total", {{"result", "refresh_busy"}}) ==
-          static_cast<double>(kFlood + 1));
+          static_cast<double>(kCalls + 1));
     ctl.release();
-    refresher.join();
-    // One read only: the flood read nothing, and once it is done the break-glass name is served.
+    refresher.reset(); // join
     CHECK(ctl.reads == 2); // the warm-up read and the one held read
     const auto after = r.sso_only_local_password_gate("admin");
     CHECK(after.state == SsoOnlyLocalGate::kBreakGlassArmed);
     CHECK(ctl.reads == 2);
+    // The in-flight flag was released: once the cache is old again, the next call (another name)
+    // READS and is not answered refresh_busy. (Mutation: the flag left held -> reads stays 2.)
+    r.advance_arm_clock_for_test(1100);
+    const auto again = r.sso_only_local_password_gate("alice");
+    CHECK(again.state == SsoOnlyLocalGate::kRefused);
+    CHECK(again.why == SsoOnlyRefusedWhy::kNotBreakGlass);
+    CHECK(ctl.reads == 3);
+    CHECK(ctl.reads_for_other_names == 0);
+}
+
+TEST_CASE("sso-only /login: concurrent callers share one read per cache window and every other name "
+          "is refused as not-break-glass",
+          "[pg][auth][hardened][routes][wp03][concurrency]") {
+    HardenedHarness h("sso-only", "admin");
+    ArmCtl ctl;
+    install_arm_hook(h, ctl);
+    auto& r = *h.auth_routes;
+    constexpr int kThreads = 8;
+    constexpr int kCallsPerThread = 25;
+    const char* const kNames[] = {"alice", "no-such-user", "bob", "admin"};
+    for (int window = 0; window < 3; ++window) {
+        r.advance_arm_clock_for_test(1100); // a new cache window: the cache is past its TTL
+        const int reads0 = ctl.reads;
+        std::atomic<int> go{0};
+        std::atomic<int> wrong_answers{0};
+        {
+            std::vector<yuzu::test::JoiningThread> threads;
+            for (int t = 0; t < kThreads; ++t)
+                threads.emplace_back([&, t] {
+                    ++go;
+                    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    while (go.load() < kThreads && std::chrono::steady_clock::now() < give_up)
+                        std::this_thread::yield();
+                    for (int i = 0; i < kCallsPerThread; ++i) {
+                        const std::string name = kNames[(t + i) % 4];
+                        const auto g = r.sso_only_local_password_gate(name);
+                        if (name != "admin") {
+                            // Never armed/transient for another name, whatever the refresh did.
+                            if (g.state != SsoOnlyLocalGate::kRefused ||
+                                g.why != SsoOnlyRefusedWhy::kNotBreakGlass)
+                                ++wrong_answers;
+                        } else if (g.state != SsoOnlyLocalGate::kBreakGlassArmed &&
+                                   g.state != SsoOnlyLocalGate::kTransient) {
+                            ++wrong_answers; // armed, or refresh_busy while the one read runs
+                        }
+                    }
+                });
+        }
+        CHECK(wrong_answers.load() == 0);
+        // The cache is filled by the first read and fresh for the rest of the (frozen) window. A
+        // thread that checked the cache just before it was filled can still win the flag just
+        // after it was released and read once more (the refresh does not re-check the cache after
+        // taking the flag), so the bound is one read per thread, never one per call. A single read
+        // per window is asserted deterministically by the sequential cases above.
+        const int window_reads = ctl.reads - reads0;
+        CHECK(window_reads >= 1);
+        CHECK(window_reads <= kThreads);
+    }
+    CHECK(ctl.reads_for_other_names == 0);
 }
 
 TEST_CASE("sso-only: with no break-glass user configured no name reads anything",
@@ -2281,6 +2369,60 @@ TEST_CASE("sso-only: with no break-glass user configured no name reads anything"
     CHECK(g.state == SsoOnlyLocalGate::kRefused);
     CHECK(g.why == SsoOnlyRefusedWhy::kNotBreakGlass);
     CHECK(ctl.reads == 0);
+}
+
+TEST_CASE("standard mode: the gate is open and reads no arm state for any name",
+          "[pg][auth][hardened][routes][wp03]") {
+    HardenedHarness h("standard", "admin");
+    ArmCtl ctl;
+    install_arm_hook(h, ctl);
+    for (const char* name : {"admin", "alice", "no-such-user"}) {
+        const auto g = h.auth_routes->sso_only_local_password_gate(name);
+        CHECK(g.state == SsoOnlyLocalGate::kOpen);
+    }
+    CHECK(ctl.reads == 0);
+}
+
+TEST_CASE("break-glass gate: a refresh whose read throws still releases the in-flight flag",
+          "[pg][auth][hardened][routes][wp03][fail-closed]") {
+    HardenedHarness h("sso-only", "admin");
+    ArmCtl ctl;
+    install_arm_hook(h, ctl);
+    auto& r = *h.auth_routes;
+    ctl.throw_in_read = true;
+    CHECK_THROWS_AS(r.sso_only_local_password_gate("alice"), std::runtime_error);
+    // The flag is not left held: the next call reads (it is not refused as refresh_busy).
+    const int before = ctl.reads;
+    const auto g = r.sso_only_local_password_gate("admin");
+    CHECK(g.state == SsoOnlyLocalGate::kBreakGlassArmed);
+    CHECK(ctl.reads == before + 1);
+}
+
+TEST_CASE("break-glass gate: the arm-state read failed warning is rate-limited, the counter is not",
+          "[pg][auth][hardened][routes][wp03]") {
+    HardenedHarness h("sso-only", "admin");
+    ArmCtl ctl;
+    ctl.mode = ArmCtl::kFail;
+    install_arm_hook(h, ctl);
+    auto& r = *h.auth_routes;
+    const auto fail_once = [&] {
+        r.advance_arm_clock_for_test(1100); // past the (non-)cache: every call reads and fails
+        (void)r.sso_only_local_password_gate(ctl.reads % 2 ? "alice" : "admin");
+    };
+    for (int i = 0; i < 6; ++i)
+        fail_once(); // 6.6 s of frozen time: one warning when reads start failing, no more
+    CHECK(r.arm_read_warnings_emitted_for_test() == 1);
+    CHECK(h.counter("yuzu_auth_break_glass_arm_gate_total", {{"result", "read_failed"}}) == 6.0);
+    for (int i = 0; i < 6; ++i)
+        fail_once(); // 13.2 s since the start: the next one is due
+    CHECK(r.arm_read_warnings_emitted_for_test() == 2);
+    // A successful read re-arms the transition warning.
+    ctl.mode = ArmCtl::kArmed;
+    r.advance_arm_clock_for_test(1100);
+    REQUIRE(r.sso_only_local_password_gate("admin").state == SsoOnlyLocalGate::kBreakGlassArmed);
+    ctl.mode = ArmCtl::kFail;
+    fail_once();
+    CHECK(r.arm_read_warnings_emitted_for_test() == 3);
 }
 
 // #8632 criterion 2: at the MFA step a refusal by the arm check and a wrong code are NOT the same
@@ -2332,10 +2474,12 @@ TEST_CASE("break-glass MFA step: an arm refusal and a wrong code differ in exact
 
 // Not a gate and not run by default (the leading "." hides it): it MEASURES the MFA-step time of an
 // arm refusal against a wrong code, for the figures in docs/user-manual/authentication.md. Run it
-// by tag: yuzu_server_tests "[mfa-arm-timing-measure]"; the figures are machine- and load-
-// dependent and must never become a CI threshold.
-TEST_CASE("MEASURE: MFA step time, arm refusal vs wrong code (not a gate)",
-          "[.][pg][auth][hardened][routes][wp03][mfa-arm-timing-measure]") {
+// by tag: yuzu_server_tests "[mfa-arm-timing-measure]". It carries ONLY the hidden "." tag and its
+// own tag on purpose: a CI shard that selects on [pg], [auth] or [wp03] must never run it (it makes
+// about 160 logins, half of them with a ~100 ms PBKDF2 scan, and the figures are machine- and
+// load-dependent, so they must never become a CI threshold). It skips without a database DSN.
+TEST_CASE("MEASURE: MFA step time (arm refusal vs wrong code) is not a gate",
+          "[.][mfa-arm-timing-measure]") {
     constexpr int kIters = 40;
     HardenedHarness h("sso-only", "admin");
     const auto mfa = enroll_with_codes(h, "admin");

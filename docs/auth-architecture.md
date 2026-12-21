@@ -2171,6 +2171,26 @@ and `r10-mfa-step-arm-state-observable-and-lockout-parity`). The maintainers' ra
 owner confirmation: counting arm refusals toward the second-factor budget would let a holder of a
 break-glass pending token lock the account's second factor while it is disarmed.
 
+Further residuals of Step A, recorded by governance round 1. (1) A `refresh_busy` refusal is a
+slightly faster refusal than a hashing one, so, over many samples, it is a weak probabilistic timing
+signal for the break-glass name too; it needs a refresh in flight, which any sso-only traffic can
+cause. (2) Each server replica has its own cache and single flight, so N replicas read the arm state
+up to N times a second, and a disarm can lag by up to one cache window on each. (3) How long can one
+refresh hold the in-flight flag (#8632 UP-4)? The flag is released by RAII (`Done`) when the read
+returns or throws, so it is never held past the read. The read is bounded by the pool acquire
+(`kReadTimeout`, 1.5 s), `lock_timeout` 1 s and `statement_timeout` 1 s, which the SERVER enforces; the
+libpq calls have no client-side timeout. Measured from `pg_pool.hpp`/`pg_pool.cpp` (`Options`
+defaults, `connect_one`): `connect_timeout` 10 s, `keepalives_idle` 30 s and `tcp_user_timeout` 10 s,
+and `server.cpp` leaves them at the defaults. So on a DARK path (a dropped socket) the calling thread waits
+at most about `tcp_user_timeout` (10 s on Linux) plus a connect of up to 10 s, then the connection
+fails and the flag is released: bounded, and fail closed (the break-glass name is refused as
+`refresh_busy` meanwhile, and an armed answer is never honoured past 4.5 s). Two cases are NOT
+bounded by this change: macOS, where `tcp_user_timeout` is a no-op (keepalive detection only), and a
+backend or pooler that stays reachable and ACKs at the TCP level but never answers (nothing in libpq
+or the pool times it out). Both hang every store on that pool, not only this gate, so the gate does
+not add a deadline path of its own; the follow-up that moves the refresh to a background worker with
+its own deadline closes it.
+
 Implementation: gate at `auth_routes.cpp` `POST /login` (between the lockout
 pre-check and `verify_password`); accessors `AuthDB::break_glass_status` /
 `arm_break_glass` (single `UPDATE ... RETURNING`, no `sqlite3_changes()` —
