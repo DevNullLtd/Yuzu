@@ -53,7 +53,7 @@ namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 62> kPluginActionCatalogueB{{
+inline constexpr std::array<CommandCapability, 66> kPluginActionCatalogueB{{
     // ── hardware (agents/plugins/hardware/src/hardware_plugin.cpp) ────────
     // 13 actions, all pure fact-collection (manufacturer/model/BIOS/CPU/
     // memory/disks/drivers/drivers_inventory/serial+UUID, plus chassis/baseboard/swap/machine_id:
@@ -383,7 +383,8 @@ inline constexpr std::array<CommandCapability, 62> kPluginActionCatalogueB{{
     },
 
     // ── os_info (agents/plugins/os_info/src/os_info_plugin.cpp) ───────────
-    // 5 actions, all pure OS-fact reads (name/version/build/arch/uptime).
+    // 9 actions, all pure OS-fact reads (name/version/build/arch/uptime, display
+    // version, time zone, last boot, install date).
     {
         .plugin = "os_info",
         .action = "os_name",
@@ -431,6 +432,50 @@ inline constexpr std::array<CommandCapability, 62> kPluginActionCatalogueB{{
     {
         .plugin = "os_info",
         .action = "uptime",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Inventory",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::None,
+    },
+    {
+        .plugin = "os_info",
+        .action = "os_display_version",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Inventory",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::None,
+    },
+    {
+        .plugin = "os_info",
+        .action = "timezone",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Inventory",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::None,
+    },
+    {
+        .plugin = "os_info",
+        .action = "last_boot",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Inventory",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::None,
+    },
+    {
+        .plugin = "os_info",
+        .action = "install_date",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
         .securable = "Inventory",
