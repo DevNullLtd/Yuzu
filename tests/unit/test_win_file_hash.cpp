@@ -1499,6 +1499,21 @@ TEST_CASE("a null or invalid handle is unknown with ERROR_INVALID_HANDLE, never 
     }
 }
 
+TEST_CASE("a handle that is not a disk file (a pipe) is unknown with the OS code and reads nothing",
+          "[win_file_hash][bounded_os_call][agent]") {
+    HANDLE read_end = INVALID_HANDLE_VALUE;
+    HANDLE write_end = INVALID_HANDLE_VALUE;
+    REQUIRE(CreatePipe(&read_end, &write_end, nullptr, 0));
+    const TestHandle reader{read_end};
+    const TestHandle writer{write_end};
+    const auto r = hash_of(reader.h);
+    CHECK(r.status == BoundedStatus::Completed);
+    CHECK(r.outcome == HandleHashOutcome::unknown);
+    CHECK(r.os_error != 0);
+    CHECK(r.hex.empty());
+    CHECK(r.bytes_hashed == 0);
+}
+
 TEST_CASE("a handle value that is not open in the process fails the duplicate: unknown with its code, slot free",
           "[win_file_hash][bounded_os_call][agent]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_hash_"};

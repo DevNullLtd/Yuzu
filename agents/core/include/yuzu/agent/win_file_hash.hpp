@@ -71,6 +71,11 @@
  * `TimedOut`. A null
  * `cancel` is never cancelled.
  *
+ * A HANDLE THAT IS NOT A DISK FILE. A handle whose attribute or stamp query fails (a pipe, a console) answers
+ * `unknown` with the OS code, with no data-right open: those queries run before the disk-file test. A handle
+ * that answers both and is not a disk file is `not_regular`. A null or invalid handle, or one that cannot be
+ * duplicated, answers `unknown` or the mapped refusal with the OS code, before any slot is taken.
+ *
  * THE RESULT. `status` says whether the call completed (BoundedStatus); every other field is empty
  * unless it is Completed. For a Completed call `outcome` is the typed cause and is never collapsed:
  * `hex` is a digest only when `outcome` is `ok`, and an OS error that is not mapped keeps its code in

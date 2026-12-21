@@ -26,15 +26,18 @@
  * a parameter: a generic writer could set the attributes other writers own. A read is one NtQueryEaFile for
  * that one name into a fixed, zeroed buffer of kEaQueryBufferBytes, never resized; only the bytes the OS says
  * it returned are decoded, and an attribute that does not fit the buffer, or is longer than
- * kFileTagEaMaxValueBytes, is `truncated` with no bytes returned. A write is one NtSetEaFile of one record,
+ * kFileTagEaMaxValueBytes, is `truncated` with no bytes returned. The record's Flags byte and
+ * NextEntryOffset are not read: the lengths, the name and the value of the first record decide. A write is one NtSetEaFile of one record,
  * so every other attribute of the file is untouched; it removes nothing to make room (a full attribute space
  * is `ea_limit`).
  *
  * WHAT IT REFUSES, BEFORE ANY ATTRIBUTE-RIGHT OPEN
  * ------------------------------------------------
  * The attributes of the held handle are judged first (content_read_refusal, fs_walk_win.hpp): a directory, a
- * device or a handle that is not a disk file is `not_regular`; a file with the offline, recall-on-open or
- * recall-on-data-access attribute is `placeholder`; any other reparse point is `link`. The same judgment is
+ * device or a handle that answers its queries and is not a disk file is `not_regular`; a handle whose attribute
+ * or stamp query fails (a pipe, a console) is `unknown` with the OS code, because those queries run before the
+ * disk-file test; a file with the offline, recall-on-open or recall-on-data-access attribute is `placeholder`;
+ * any other reparse point is `link`. The same judgment is
  * made again on the attribute handle before its first query. A write of an empty value, or of more than
  * kFileTagEaMaxValueBytes bytes, is `invalid_value` with no OS call: a zero-length set would delete the
  * attribute.
@@ -62,7 +65,9 @@
  * `ok` carries that stamp. A volume, file id, size or last-write time that is not the one `expected` named
  * is `changed`: the attribute was written, but the file is not the one the digest describes, so the tag
  * cannot verify (it binds size and last-write time) and the caller hashes the file again. A set that fails
- * answers its own outcome with its NTSTATUS, and a call whose stop point has passed makes no set (`timeout`).
+ * answers its own outcome with its NTSTATUS, and a call whose stop point has passed makes no set (`timeout`). A
+ * set that lands and is followed by a stamp query that fails answers that failure with no stamp: the attribute
+ * is already written.
  *
  * AFTER A TimedOut WRITE. A write that answers TimedOut can still land when the OS returns, and the caller
  * records nothing from it. A write that landed moved the file's change time, so a retry with the same
@@ -92,7 +97,9 @@
  * has. The slot is one for the whole process, not one per volume: a call blocked on one volume answers
  * `Abandoned` to the tag calls on every volume until the OS returns. A refusal by the outstanding-call
  * ceiling, and a setup that cannot be made (the call's buffers cannot be allocated), is `Rejected`: no worker
- * runs and the duplicate is closed on the calling thread. A throw inside the worker answers `Completed` with
+ * runs and the duplicate is closed on the calling thread. A duplicate that cannot be made (a null or invalid
+ * handle, or an OS error from DuplicateHandle) is not a setup that failed: the call answers `Completed` with
+ * `unknown` or the mapped refusal and the OS code, before any slot is taken. A throw inside the worker answers `Completed` with
  * outcome `unknown`, never `TimedOut`. The write has no cancel flag: one short call under a ceiling checks its
  * own stop point before the set.
  *

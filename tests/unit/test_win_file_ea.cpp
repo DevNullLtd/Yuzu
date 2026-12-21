@@ -1335,6 +1335,7 @@ TEST_CASE("write: a file that is not the one hashed after the set is changed, or
     const auto failed = after_set([](const HandleHashFacts&) -> Moved { return std::unexpected(1117); });
     check_ended(failed, FileEaOutcome::unknown);
     CHECK(failed.os_error == 1117);
+    CHECK(failed.stamp == FileStamp{}); // the attribute is written (after_set checks the one set), and no stamp returns
 }
 
 TEST_CASE("write: a worker released past its deadline from a stalled query sets nothing",
@@ -1634,6 +1635,21 @@ TEST_CASE("read and write: a handle value that is not open in the process is unk
     const auto file = open_for_read(path);
     REQUIRE(file.ok());
     check_ended(read_tag_ea_bounded(file.h, 5s), FileEaOutcome::absent);
+}
+
+TEST_CASE("read and write: a handle that is not a disk file (a pipe) is unknown with the OS code, and runs no attribute-right open",
+          "[win_file_ea][bounded_os_call][agent]") {
+    HANDLE read_end = INVALID_HANDLE_VALUE;
+    HANDLE write_end = INVALID_HANDLE_VALUE;
+    REQUIRE(CreatePipe(&read_end, &write_end, nullptr, 0));
+    const TestHandle reader{read_end};
+    const TestHandle writer{write_end};
+    const auto read = read_tag_ea_bounded(reader.h, 5s);
+    check_ended(read, FileEaOutcome::unknown);
+    CHECK(read.os_error != 0);
+    const auto write = write_tag_ea_bounded(writer.h, "tag", regular_file().stamp, 5s);
+    check_ended(write, FileEaOutcome::unknown);
+    CHECK(write.os_error != 0);
 }
 
 TEST_CASE("read: a file with no attribute is absent, with the file's stamp, and the caller's handle is untouched",
