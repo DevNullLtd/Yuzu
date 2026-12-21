@@ -2,9 +2,9 @@
 
 ## What it is
 
-A fine-grained GitHub personal access token that `.github/workflows/scorecard.yml` passes to `ossf/scorecard-action` as `repo_token`. It lets Scorecard read the repository's branch-protection settings, which the workflow's default token cannot. The published result on 2026-12-14, made with this token, scored Branch-Protection 8/10.
+A fine-grained GitHub personal access token that `.github/workflows/scorecard.yml` passes to `ossf/scorecard-action` as `repo_token`. Upstream says such a token is needed only to read classic Branch Protection settings, and that Repository Rules (rulesets) are readable with the workflow's default token. `main` and `dev` have no classic branch protection (the API answers "Branch not protected"); they are protected by the `Protect Main` and `Protect Dev` rulesets. So the token may no longer change the score. That has not been measured: the published result of 2026-12-14 scored Branch-Protection 8/10 while the secret was set. To find out, delete the secret, let one Scorecard run publish with the default token, and compare: if Branch-Protection holds, retire the token; if it drops, store a token again.
 
-The secret is optional by design: the workflow falls back to `github.token` when it's absent, so fork runs and first-time-setup scans still succeed. Upstream says Repository Rules (rulesets) are readable with the default token and the token is needed for classic Branch Protection settings; what our score would be without the token has not been measured.
+The secret is optional by design: the workflow falls back to `github.token` when the secret is empty, so fork runs and first-time-setup scans still succeed.
 
 ## Required permissions
 
@@ -25,7 +25,8 @@ Grant nothing else. Upstream lists `Webhooks: Read-only` only for its experiment
 - **Process:**
   1. On the token's page (Settings → Developer settings → Personal access tokens → Fine-grained tokens) choose **Regenerate token**. It keeps the permissions above. The old value stops working at once.
   2. Store the new value: `gh secret set SCORECARD_READ_TOKEN --repo DevNullLtd/Yuzu` (it prompts for the value).
-  3. Run Scorecard once: `gh workflow run scorecard.yml --ref main`, and confirm the `analysis` job succeeds.
+  3. Run Scorecard once: `gh workflow run scorecard.yml --ref main`, and confirm the `analysis` job succeeds and the published Branch-Protection score has not dropped.
+  4. Delete the old token if you replaced it rather than regenerated it (`docs/ci-troubleshooting.md` §9).
 - **Reminder:** set one calendar reminder a week before the shared CI token expiry.
 
 ## Who holds it
@@ -34,7 +35,7 @@ The token is held by fjarvis (regenerated 2026-12-21). A shared org account or a
 
 ## Why a PAT and not a GitHub App
 
-The Scorecard action's `repo_token` input expects a bearer token that the action passes to the GitHub API as `Authorization: token <value>`. GitHub App installation tokens are valid bearer values but require a signing-key-based exchange step per run, which `ossf/scorecard-action` does not orchestrate. If Sigstore / OSSF ships a GitHub-App-backed variant of the action in the future, migrate to it — less rotation overhead, installation-scoped permissions are finer-grained than PAT scopes.
+The Scorecard action's `repo_token` input expects a bearer token that the action passes to the GitHub API as `Authorization: token <value>`. GitHub App installation tokens are valid bearer values but require a signing-key-based exchange step per run, which `ossf/scorecard-action` does not orchestrate. If Sigstore / OSSF ships a GitHub-App-backed variant of the action in the future, migrate to it — an App key does not expire, so there is less rotation overhead.
 
 ## GitHub token format (stateless `ghs_`) — compatibility confirmed
 

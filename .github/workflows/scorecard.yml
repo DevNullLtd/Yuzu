@@ -57,12 +57,12 @@ jobs:
           results_format: sarif
           publish_results: true
           # Fine-grained token, Administration: read-only on this
-          # repository only, so Scorecard can read the branch-protection
-          # settings. Permissions and rotation are in
-          # docs/security/scorecard-token.md.
-          # Gracefully optional — when the secret is not yet populated
-          # (e.g. fork runs), the action falls back to the default token
-          # and the Branch-Protection score stays at its public-API limit.
+          # repository only, so Scorecard can read classic branch-protection
+          # settings. Permissions, rotation and whether it is still needed
+          # (the branches are protected by rulesets): see
+          # docs/security/scorecard-token.md. The fallback to the default
+          # token applies only when the secret is empty (e.g. fork runs); an
+          # expired token is not empty, so the run fails instead.
           repo_token: ${{ secrets.SCORECARD_READ_TOKEN || github.token }}
 
       - name: Upload SARIF artifact

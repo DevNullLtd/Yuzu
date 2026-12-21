@@ -614,12 +614,15 @@ the two listings in steps 4 and 5.
 Since 2026-12-02 GitHub blocks `pull_request_target` in public repositories
 unless an Actions policy allows it. A blocked run never starts a job: it ends
 in `startup_failure`. `cla.yml` needs that trigger (see the comment on its
-`on:` block), and from 2026-12-02 to 2026-12-21 every pull-request run of it
-was blocked, so no CLA check ran on any pull request in that time. Runs
-started by a comment were not blocked.
+`on:` block). The last pull-request run that got past startup was at
+22:28 UTC on 2026-12-02; from then until the policy below was created on
+2026-12-21 every pull-request run of it was blocked, so no CLA check ran on
+any pull request in that time. Runs started by a comment were not blocked.
+The CLA status is not a required check, so those pull requests could still
+merge.
 
-The fix is a repository Actions policy (Settings → Actions → Policies), created
-on 2026-12-21:
+The fix is a repository Actions policy (Settings → Actions → Policies), id
+37346, created on 2026-12-21 by fjarvis (project owner), who approved it:
 
 ```json
 {"name": "CLA bot: allow pull_request_target",
@@ -635,9 +638,14 @@ on 2026-12-21:
   `issue_comment` must stay in the list or the `recheck` and signing comments
   stop working. A new trigger in `cla.yml` needs adding here too, and a
   rename of the file needs the path changed.
-- Check it with `gh api -H 'X-GitHub-Api-Version: 2026-03-10'
-  repos/DevNullLtd/Yuzu/actions/policies`. A repository administrator can
-  change it.
+- Check it, rules included, with `gh api -H 'X-GitHub-Api-Version:
+  2026-03-10' repos/DevNullLtd/Yuzu/actions/policies/37346` (the list
+  endpoint, `.../actions/policies`, omits the rules). A repository
+  administrator can change it.
+- It allows the events for whatever the file at that path contains, so a
+  change to `cla.yml` is reviewed as a change to what this policy lets run.
+  Revisit it with the workflow's other `pull_request_target` exceptions
+  (#8228, 2027-05-18).
 
 **The token.** `CLA_REPO_ACCESS_TOKEN` writes the signatures store
 `Tr3kkR/Yuzu-cla-signatures`, a private repository on the personal account
