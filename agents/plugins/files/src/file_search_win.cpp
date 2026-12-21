@@ -83,6 +83,7 @@
 #include <win_placeholder_view.hpp>
 #include <win_str.hpp>
 #include <win_thread_error_mode.hpp>
+#include <win_upcase.hpp>
 
 #include <yuzu/agent/confined_fs.hpp>
 #include <yuzu/agent/win_ntfs_enum.hpp>
@@ -156,40 +157,8 @@ void os_in_worker_environment(const std::function<void()>& body) {
 
 // ---- names ----
 
-namespace {
-
-[[nodiscard]] std::string windows_upcase(std::string_view name) {
-    if (std::ranges::all_of(name, [](unsigned char c) { return c < 0x80; })) {
-        std::string out(name);
-        for (auto& c : out)
-            if (c >= 'a' && c <= 'z')
-                c = static_cast<char>(c - 'a' + 'A');
-        return out;
-    }
-    // Not ASCII: UTF-8 to UTF-16 through win_str.hpp, the invariant locale's upper-casing, back to UTF-8. Any
-    // failure leaves the bytes as they are (a name that cannot be converted compares as the bytes it is). The
-    // shared conversion replaces an invalid sequence rather than failing, so strictness is the round trip: a
-    // name that does not convert back to its own bytes was not valid UTF-8.
-    const std::wstring wide = yuzu::win::to_wide(name);
-    if (wide.empty() || yuzu::win::from_wide(wide.data(), static_cast<int>(wide.size())) != name)
-        return std::string(name);
-    const int wide_len = static_cast<int>(wide.size());
-    const int up_len = ::LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, wide.data(), wide_len, nullptr, 0, nullptr,
-                                       nullptr, 0);
-    if (up_len <= 0)
-        return std::string(name);
-    std::wstring upper(static_cast<std::size_t>(up_len), L'\0');
-    if (::LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, wide.data(), wide_len, upper.data(), up_len, nullptr,
-                        nullptr, 0) != up_len)
-        return std::string(name);
-    std::string out = yuzu::win::from_wide(upper.data(), up_len);
-    return out.empty() ? std::string(name) : out;
-}
-
-} // namespace
-
 fsr::NameSemantics os_name_semantics() {
-    return {"windows_upcase_v1", [](std::string_view s) { return windows_upcase(s); }};
+    return {"windows_upcase_v1", [](std::string_view s) { return yuzu::shared::windows_upcase(s); }};
 }
 
 // ---- the volume ----

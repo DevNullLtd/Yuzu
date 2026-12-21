@@ -44,6 +44,7 @@
 #include "local_dispatcher.hpp"
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -76,7 +77,7 @@ constexpr const char* kPluginExt = ".so";
 fs::path find_echo_plugin() {
     const std::string lib_name = std::string{"echo"} + kPluginExt;
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT"))
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT"))
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "echo" / lib_name);
     candidates.emplace_back(fs::path{"agents"} / "plugins" / "echo" / lib_name);
     candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "echo" / lib_name);
@@ -279,7 +280,7 @@ TEST_CASE("echo plugin: corrupt boot quarantines, publishes the fleet signal, st
           "[echo][local_dispatcher][corruption]") {
     const auto plugin_path = find_echo_plugin();
     if (plugin_path.empty()) {
-        if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+        if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
             FAIL("echo plugin library not found under meson test");
         WARN("echo plugin library not found -- skipping (run from the build root or via meson test)");
         return;
@@ -507,7 +508,7 @@ TEST_CASE("echo plugin: every source is enabled by default with no stored flag; 
           "[echo][local_dispatcher][default-on]") {
     const auto plugin_path = find_echo_plugin();
     if (plugin_path.empty()) {
-        if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+        if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
             FAIL("echo plugin library not found under meson test");
         WARN("echo plugin library not found -- skipping (run from the build root or via meson test)");
         return;
@@ -603,7 +604,7 @@ TEST_CASE("echo plugin: init rewrites a process baseline an earlier build left w
           "[echo][local_dispatcher][process-baseline]") {
     const auto plugin_path = find_echo_plugin();
     if (plugin_path.empty()) {
-        if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+        if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
             FAIL("echo plugin library not found under meson test");
         WARN("echo plugin library not found -- skipping (run from the build root or via meson test)");
         return;
@@ -658,7 +659,7 @@ TEST_CASE("echo plugin: db_budget_bytes validates, persists and shows in status 
           "[echo][local_dispatcher][budget]") {
     const auto plugin_path = find_echo_plugin();
     if (plugin_path.empty()) {
-        if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+        if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
             FAIL("echo plugin library not found under meson test");
         WARN("echo plugin library not found -- skipping (run from the build root or via meson test)");
         return;
@@ -838,7 +839,7 @@ TEST_CASE("echo plugin: configure reports a write that failed after earlier ones
           "[echo][local_dispatcher][configure]") {
     const auto plugin_path = find_echo_plugin();
     if (plugin_path.empty()) {
-        if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+        if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
             FAIL("echo plugin library not found under meson test");
         WARN("echo plugin library not found -- skipping (run from the build root or via meson test)");
         return;
@@ -962,7 +963,7 @@ TEST_CASE("echo plugin: purge_source reports a stopped sweep and a pinned log in
     // and the busy checkpoint is a reader on a second connection.
     const auto plugin_path = find_echo_plugin();
     if (plugin_path.empty()) {
-        if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+        if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
             FAIL("echo plugin library not found under meson test");
         WARN("echo plugin library not found -- skipping (run from the build root or via meson test)");
         return;
@@ -1066,7 +1067,7 @@ TEST_CASE("echo plugin: a rollup pass on an over-budget legacy database evicts t
 
     const auto plugin_path = find_echo_plugin();
     if (plugin_path.empty()) {
-        if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+        if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
             FAIL("echo plugin library not found under meson test");
         WARN("echo plugin library not found -- skipping (run from the build root or via meson test)");
         return;
@@ -1393,7 +1394,7 @@ TEST_CASE("echo plugin: status counts each source's finest tier and query and ex
     // the old column shape (ts = the bucket start, action = bucket, snapshot_id = 0).
     const auto plugin_path = find_echo_plugin();
     if (plugin_path.empty()) {
-        if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+        if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
             FAIL("echo plugin library not found under meson test");
         WARN("echo plugin library not found -- skipping (run from the build root or via meson test)");
         return;
@@ -1511,7 +1512,7 @@ TEST_CASE("echo plugin: a polled tcp row is named by the process source, and sta
 #endif
     const auto plugin_path = find_echo_plugin();
     if (plugin_path.empty()) {
-        if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+        if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
             FAIL("echo plugin library not found under meson test");
         WARN("echo plugin library not found -- skipping (run from the build root or via meson test)");
         return;
@@ -1625,7 +1626,7 @@ TEST_CASE("echo plugin: a closing tcp socket whose insert failed is recorded on 
 #endif
     const auto plugin_path = find_echo_plugin();
     if (plugin_path.empty()) {
-        if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+        if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
             FAIL("echo plugin library not found under meson test");
         WARN("echo plugin library not found -- skipping (run from the build root or via meson test)");
         return;
@@ -1717,7 +1718,7 @@ TEST_CASE("echo plugin: a query over a retired $X_Live name fails as an unknown 
     // "nothing happened". A query over a tier view still answers.
     const auto plugin_path = find_echo_plugin();
     if (plugin_path.empty()) {
-        if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+        if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
             FAIL("echo plugin library not found under meson test");
         WARN("echo plugin library not found -- skipping (run from the build root or via meson test)");
         return;
@@ -1760,7 +1761,7 @@ TEST_CASE("echo plugin: a failed v10 migration loads Echo offline with the reaso
           "[echo][local_dispatcher][offline]") {
     const auto plugin_path = find_echo_plugin();
     if (plugin_path.empty()) {
-        if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+        if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
             FAIL("echo plugin library not found under meson test");
         WARN("echo plugin library not found -- skipping (run from the build root or via meson test)");
         return;
@@ -1831,7 +1832,7 @@ TEST_CASE("echo plugin: init upgrades a pre-v8 database's formerly-off sources, 
           "[echo][local_dispatcher][upgrade]") {
     const auto plugin_path = find_echo_plugin();
     if (plugin_path.empty()) {
-        if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+        if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
             FAIL("echo plugin library not found under meson test");
         WARN("echo plugin library not found -- skipping (run from the build root or via meson test)");
         return;
@@ -1893,7 +1894,7 @@ TEST_CASE("echo plugin: a failing cursor source backs off on the real tick, and 
     // capture_incomplete, then retry_backoff while the delay holds.
     const auto plugin_path = find_echo_plugin();
     if (plugin_path.empty()) {
-        if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+        if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
             FAIL("echo plugin library not found under meson test");
         WARN("echo plugin library not found -- skipping (run from the build root or via meson test)");
         return;

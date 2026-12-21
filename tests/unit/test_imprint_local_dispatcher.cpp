@@ -15,6 +15,7 @@
 #include <sqlite3.h>
 
 #include <yuzu/agent/plugin_loader.hpp>
+#include <yuzu/agent/walk_read.hpp>
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
 #include <yuzu/string_utils.hpp>
@@ -26,11 +27,16 @@
 #include "local_dispatcher.hpp"
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
+#include "utf8_path.hpp"
+#include "test_getenv.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <atomic>
 #include <filesystem>
+#include <future>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -76,7 +82,7 @@ fs::path find_plugin() {
 #pragma warning(push)
 #pragma warning(disable : 4996)
 #endif
-    const char* build_root = std::getenv("MESON_BUILD_ROOT");
+    const char* build_root = yuzu::test::get_env("MESON_BUILD_ROOT");
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
@@ -491,6 +497,7 @@ TEST_CASE("imprint plugin: a malformed excluded directory list refuses the whole
         const auto rows = captured_rows(result.captured);
         REQUIRE(rows.size() == 1);
         CHECK(rows[0].rfind("error|", 0) == 0);
+        CHECK(rows[0].find("excluded_dirs") != std::string::npos); // each refusal names the setting it is about
         CHECK(stored_settings(r.store()) == before);
     }
 }
@@ -526,6 +533,75 @@ TEST_CASE("imprint plugin: a store that cannot be opened leaves the plugin loade
     REQUIRE(rows.size() == 1);
     CHECK(rows[0].rfind("error|store_unavailable: ", 0) == 0);
     CHECK(fs::is_directory(r.store()));
+}
+
+TEST_CASE("imprint plugin: init opens its store in a data directory named outside ASCII", "[imprint][actions]") {
+    ScratchDir parent{"yuzu_test_imprint_utf8_dir_"};
+    const fs::path data = parent.path / fs::path{u8"d\u00e9-\u4e2d"};
+    fs::create_directories(data);
+    auto plugin = load_plugin();
+    REQUIRE(plugin.has_value());
+    // the agent hands the directory over as UTF-8 text on every OS
+    yuzu::agent::StandalonePluginContext ctx{"imprint", {{"agent.data_dir", yuzu::shared::path_to_utf8(data)}}};
+    REQUIRE(plugin->descriptor()->init(ctx.get()) == 0);
+    yuzu::agent::LocalDispatcher dispatcher;
+    CHECK(dispatcher.run(plugin->descriptor(), "configure", {}).rc == 0);
+    plugin->descriptor()->shutdown(ctx.get());
+    CHECK(fs::exists(data / "imprint.db")); // under the directory's own name, not a mangled one
+}
+
+// The free-space probe `configure` makes for its indexing row is a bounded agent-core call, and it takes the flag
+// shutdown sets: a stalled data volume holds the configure for the give-up grace, not for the probe's whole deadline.
+TEST_CASE("imprint plugin: a configure stalled in its free-space probe ends when the plugin shuts down",
+          "[imprint][lifecycle]") {
+    static std::promise<void> inside;
+    static std::promise<void> release;
+    static std::atomic<int> entered;
+    inside = std::promise<void>{};
+    release = std::promise<void>{};
+    entered = 0;
+    static std::shared_future<void> gate;
+    gate = release.get_future().share();
+    auto inside_read = inside.get_future();
+
+    Running r;
+    r.seed_roots = false;
+    {
+        // The switch is off before the plugin loads, so the worker reads nothing and the probe below is the only
+        // bounded read the hook can meet.
+        auto db = ImprintDb::open(r.store());
+        REQUIRE(db.has_value());
+        SettingsChange change;
+        change.enabled = false;
+        change.excluded_dirs = host_roots();
+        REQUIRE((*db)->update_settings(change).has_value());
+    }
+    r.start();
+    bool released = false;
+    const auto open_gate = [&] {
+        if (!released) {
+            released = true;
+            release.set_value();
+        }
+    };
+    yuzu::agent::detail::set_walk_read_hook_for_test(+[] {
+        if (entered.fetch_add(1) == 0) {
+            inside.set_value();
+            gate.wait();
+        }
+    });
+    auto configure = std::async(std::launch::async, [&] { return r.run(); });
+    // Declared after `configure`: a failing REQUIRE ends the stalled read before the future waits for it.
+    const yuzu::test::ScopeExit cleanup{[&] {
+        yuzu::agent::detail::set_walk_read_hook_for_test(nullptr);
+        open_gate();
+    }};
+    REQUIRE(inside_read.wait_for(std::chrono::seconds{60}) == std::future_status::ready); // the probe is stalled
+
+    r.stop(); // sets the flag the probe holds; the gate stays closed
+    CHECK(configure.wait_for(yuzu::agent::kWalkSpaceDeadline - std::chrono::seconds{1}) == std::future_status::ready);
+    open_gate();
+    CHECK(configure.get().rc == 0);
 }
 
 TEST_CASE("imprint plugin: an unknown action is refused with its name escaped", "[imprint][actions]") {
@@ -721,4 +797,56 @@ TEST_CASE("imprint contained: a leg that throws runs the handler once and answer
                         throw std::runtime_error("handler");
                     }) == 1);
     CHECK(handled == 3);
+}
+
+namespace {
+CancelFlag fresh_flag() { return std::make_shared<std::atomic<bool>>(false); }
+} // namespace
+
+TEST_CASE("imprint steps: each step holds a flag of its own and no flag is ever cleared", "[imprint][steps]") {
+    StepFlags steps{fresh_flag()};
+    steps.interrupt(); // a change before any step has nothing to end
+    const CancelFlag first = steps.begin(fresh_flag());
+    CHECK_FALSE(first->load());
+    steps.interrupt(); // a committed change ends the step in flight
+    CHECK(first->load());
+    const CancelFlag second = steps.begin(fresh_flag());
+    CHECK(second != first);
+    CHECK_FALSE(second->load()); // a later step reads the new settings and runs
+    CHECK(first->load());        // the first still reads set after the second began
+    steps.interrupt();
+    CHECK(second->load());
+    CHECK(first->load());
+    CHECK_FALSE(steps.shutdown_flag()->load()); // a settings change is not a shutdown
+}
+
+TEST_CASE("imprint steps: after shutdown every step is born set", "[imprint][steps]") {
+    StepFlags steps{fresh_flag()};
+    const CancelFlag running = steps.begin(fresh_flag());
+    const CancelFlag outside = steps.shutdown_flag();
+    CHECK_FALSE(outside->load());
+    steps.latch();
+    CHECK(running->load());
+    CHECK(outside->load()); // a call that belongs to no step ends too
+    CHECK(steps.shutdown_flag() == outside);
+    const CancelFlag later = steps.begin(fresh_flag());
+    CHECK(later->load());
+    CHECK(running->load());
+}
+
+TEST_CASE("imprint worker: a wake ends a nap", "[imprint][worker]") {
+    std::promise<void> napping;
+    std::promise<bool> ended;
+    auto ended_at = ended.get_future();
+    MaintenanceWorker worker(
+        [&](const TickEnv& env) {
+            napping.set_value();
+            ended.set_value(env.nap(std::chrono::hours{1})); // true: a stop or a wake ended it
+            return TickOutcome::idle;
+        },
+        std::chrono::hours{1});
+    napping.get_future().wait();
+    worker.wake();
+    REQUIRE(ended_at.wait_for(std::chrono::seconds{30}) == std::future_status::ready);
+    CHECK(ended_at.get());
 }

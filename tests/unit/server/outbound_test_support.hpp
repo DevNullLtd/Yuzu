@@ -23,6 +23,7 @@
 
 #include "../../../server/core/src/outbound_transport.hpp"
 #include "fake_vendor/fake_vendor.hpp"
+#include "../test_getenv.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_tostring.hpp>
@@ -113,7 +114,7 @@ inline constexpr Ms kQuiet{400};
 
 /// Part B N: the spike's value, or YUZU_TEST_OUTBOUND_PARTB_N when set to a positive integer.
 [[nodiscard]] inline int partb_n(int spike_n) {
-    if (const char* v = std::getenv("YUZU_TEST_OUTBOUND_PARTB_N"); v && *v) {
+    if (const char* v = yuzu::test::get_env("YUZU_TEST_OUTBOUND_PARTB_N"); v && *v) {
         const int n = std::atoi(v);
         if (n > 0)
             return n;

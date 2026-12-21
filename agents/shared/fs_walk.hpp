@@ -63,8 +63,9 @@ struct DirEntry {
 /// hook cut (interrupted_page): it is an `error` too, so a caller that does not read the cause sees a listing that
 /// failed, never an empty one that finished. `other_device` is a leg that refused to enumerate a directory on a device
 /// other than the one its caller pinned (PosixFsOptions::only_device): the directory was opened and its device read,
-/// its entries never were.
-enum class ListError { none, unreadable, permission_denied, dataless, interrupted, other_device };
+/// its entries never were. `network_mount` is a leg that refused a directory whose filesystem is a network one
+/// (PosixFsOptions::judge_listed_fs), a mount attached after the caller's mount list was read.
+enum class ListError { none, unreadable, permission_denied, dataless, interrupted, other_device, network_mount };
 
 struct ListResult {
     std::vector<DirEntry> entries;
@@ -576,6 +577,32 @@ struct OrderedResult {
 using OrderedVisit =
     std::function<bool(const std::string& dir_path, const DirEntry& entry, std::uint64_t dir_dev)>;
 
+/// One page of a paged directory the walker accepted, handed to OrderedPageHooks::after. The page holds the names
+/// above `floor` (at it, when inclusive), sorted by name bytes with a repeated name dropped. `whole`: every entry
+/// of it was walked. Otherwise the slice ended inside it and `through` is the last name completed, or the name of
+/// the subdirectory the slice ended inside (empty: none).
+/// `last`: no further page of the directory follows, so a whole page covers every name above the floor.
+struct OrderedPage {
+    const std::string& dir;
+    const ListFloor& floor;
+    const std::vector<DirEntry>& entries;
+    bool whole{false};
+    const std::string& through;
+    bool last{false};
+};
+
+/// OPTIONAL observation of a paged walk (WalkLimits::paged_dirs, FsOps::list_page); a walk with none is unchanged.
+/// A page the walker refuses (an error, an interrupted read, a truncated page with no file id, another device, one
+/// over the retained-bytes bound) is reported to neither hook. `before` runs before a page's entries are walked,
+/// with `begins_again` true when the directory's identity changed and the walk of it starts again from its first
+/// name. `after` runs when the walk leaves the page. A page one of whose subdirectories the slice ended inside is
+/// reported as cut, through that subdirectory's name: every name below it was seen, and the next slice lists the
+/// page again from the subdirectory's name (inclusive), so no name below it would otherwise be asked for.
+struct OrderedPageHooks {
+    std::function<void(const std::string& dir, bool begins_again)> before;
+    std::function<void(const OrderedPage& page)> after;
+};
+
 namespace walk_ordered_detail {
 
 namespace fsr = yuzu::shared::file_search;
@@ -593,6 +620,8 @@ using Cause = OrderedGap::Cause;
         return Cause::dataless;
     case ListError::other_device:
         return Cause::other_device;
+    case ListError::network_mount:
+        return Cause::network_mount;
     case ListError::none:
     case ListError::unreadable:
     case ListError::interrupted:
@@ -608,9 +637,10 @@ class Walker {
 public:
     Walker(const std::string& root, const fsr::Position& resume, const WalkLimits& limits, const FsOps& fs,
            std::chrono::steady_clock::time_point deadline, const OrderedVisit& visit,
-           std::size_t max_retained, const std::function<bool()>& stop_requested)
+           std::size_t max_retained, const std::function<bool()>& stop_requested,
+           const OrderedPageHooks* hooks)
         : root_(root), original_(resume), resume_(resume), limits_(limits), fs_(fs), deadline_(deadline),
-          visit_(visit), max_retained_(max_retained), stop_requested_(stop_requested),
+          visit_(visit), max_retained_(max_retained), stop_requested_(stop_requested), hooks_(hooks),
           // A Position cannot name deeper than this, so nothing deeper is entered either.
           max_depth_((std::min)(limits.max_depth, fsr::kMaxPositionDepth)) {
         stack_.reserve(max_depth_ + 1);
@@ -640,6 +670,7 @@ private:
     const OrderedVisit& visit_;
     std::size_t max_retained_;
     const std::function<bool()>& stop_requested_;
+    const OrderedPageHooks* hooks_;
     std::size_t max_depth_;
 
     OrderedResult out_;
@@ -720,7 +751,9 @@ private:
 
         retained_ += charge;
         out_.retained_bytes_peak = (std::max)(out_.retained_bytes_peak, retained_);
-        const bool done = walk_entries(path, depth, lr, on_path);
+        std::string through;
+        bool inside_child = false;
+        const bool done = walk_entries(path, depth, lr, on_path, through, inside_child);
         retained_ -= charge;
         return done;
     }
@@ -793,6 +826,7 @@ private:
         std::uint64_t id0 = 0;
         std::uint64_t birth0 = 0;
         bool listed = false;         // a page has been asked for: every pass after that is a further page
+        bool begins_again = false;   // the directory's identity changed: its next accepted page starts it again
         for (;;) {
             // Before every page: the entry budget, so a directory entered with the budget already spent (its own
             // entry took the last of it) reads no page. Before every page but the first (walk_dir checked the
@@ -847,6 +881,7 @@ private:
                 floor = {};
                 recorded = nullptr;
                 first = true;
+                begins_again = true;
                 continue;
             }
             if (depth == 0 && first)
@@ -863,6 +898,7 @@ private:
             if (first) {
                 const IdentityVerdict settled = settle_identity(depth, recorded, lr);
                 on_path = settled.on_path;
+                begins_again = begins_again || settled.replaced;
                 if (settled.replaced && !floor.name.empty()) {
                     // The page was cut from the stale resume position of a directory that was replaced: list
                     // it from its start instead.
@@ -878,7 +914,18 @@ private:
 
             retained_ += charge;
             out_.retained_bytes_peak = (std::max)(out_.retained_bytes_peak, retained_);
-            const bool done = walk_entries(path, depth, lr, on_path); // sorts lr.entries in place
+            if (hooks_ != nullptr && hooks_->before)
+                hooks_->before(path, begins_again);
+            begins_again = false;
+            std::string through;
+            bool inside_child = false;
+            const bool done = walk_entries(path, depth, lr, on_path, through, inside_child); // sorts lr.entries in place
+            if (hooks_ != nullptr && hooks_->after) {
+                // A slice that ended inside a subdirectory has seen every name of the page below its name: the
+                // page is reported through that name (the frame the walker just entered or resumed).
+                const std::string& reported = inside_child ? stack_[depth].name : through;
+                hooks_->after({path, floor, lr.entries, done, reported, !lr.truncated});
+            }
             const std::string last = lr.entries.empty() ? std::string{} : lr.entries.back().name;
             retained_ -= charge;
             if (!done)
@@ -892,7 +939,10 @@ private:
         }
     }
 
-    bool walk_entries(const std::string& path, std::size_t depth, ListResult& lr, bool on_path) {
+    /// `through` receives the last name of the page completed, and `inside_child` says the slice ended inside a
+    /// subdirectory of it (the page is then not complete; its frame is the last one of `stack_`).
+    bool walk_entries(const std::string& path, std::size_t depth, ListResult& lr, bool on_path, std::string& through,
+                      bool& inside_child) {
         // Never trusted to arrive sorted; a repeated name keeps its first entry. An entry the leg cannot
         // search (a gap) sorts BEFORE a searchable entry of the same name, so its gap is always reported
         // in the pass that completes that entry and a later `after` floor can never hide it, and it is
@@ -941,8 +991,11 @@ private:
                 const fsr::Frame& want = *next;
                 next = nullptr;
                 if (e.name == want.name && e.type == Type::dir) {
-                    if (!enter_resumed(path, depth, e.name, want))
+                    if (!enter_resumed(path, depth, e.name, want)) {
+                        inside_child = true;
                         return false;
+                    }
+                    through = e.name;
                     continue;
                 }
                 // The name is missing or no longer a directory: the remaining frames are dropped and
@@ -964,15 +1017,18 @@ private:
                 ++out_.stats.links_skipped;
                 note_link(path, e.name);
                 complete(e.name);
+                through = e.name;
                 continue;
             case Type::network_mount:
                 ++out_.stats.mounts_skipped;
                 add_gap(walk_detail::join(path, e.name), Cause::network_mount);
                 complete(e.name);
+                through = e.name;
                 continue;
             case Type::other:
                 note_special(path, e.name);
                 complete(e.name);
+                through = e.name;
                 continue;
             case Type::dir:
             case Type::file: break;
@@ -984,20 +1040,25 @@ private:
 
             if (e.type == Type::file) {
                 complete(e.name);
+                through = e.name;
             } else if (depth + 1 > max_depth_) {
                 add_gap(walk_detail::join(path, e.name), Cause::depth);
                 complete(e.name);
+                through = e.name;
             } else {
                 // Entered: from here the position is INSIDE the directory, at its start.
                 stack_.push_back({e.name, 0, 0, 0});
                 after_.clear();
                 moved_ = true;
+                inside_child = true;
                 if (row_cap)
                     return stop(Stop::section_rows);
                 if (!walk_dir(walk_detail::join(path, e.name), depth + 1, nullptr))
                     return false;
+                inside_child = false;
                 stack_.pop_back();
                 complete(e.name);
+                through = e.name;
             }
             if (row_cap)
                 return stop(Stop::section_rows);
@@ -1226,9 +1287,9 @@ private:
 walk_ordered(const std::string& root, const yuzu::shared::file_search::Position& resume,
              const WalkLimits& limits, const FsOps& fs, std::chrono::steady_clock::time_point deadline,
              const OrderedVisit& visit, std::size_t max_retained_bytes = kMaxOrderedRetainedBytes,
-             const std::function<bool()>& stop_requested = {}) {
+             const std::function<bool()>& stop_requested = {}, const OrderedPageHooks* page_hooks = nullptr) {
     return walk_ordered_detail::Walker(root, resume, limits, fs, deadline, visit, max_retained_bytes,
-                                       stop_requested)
+                                       stop_requested, page_hooks)
         .run();
 }
 

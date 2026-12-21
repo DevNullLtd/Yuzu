@@ -46,6 +46,7 @@
  * WMI/argv adapters -- a larger change than this migration's own scope).
  */
 #include <catch2/catch_test_macros.hpp>
+#include "test_getenv.hpp"
 
 #ifndef _WIN32
 
@@ -78,7 +79,7 @@ fs::path find_windows_updates_plugin() {
     const std::string lib_name = std::string{"windows_updates"} + kPluginExt;
 
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT")) {
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT")) {
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "windows_updates" /
                                 lib_name);
     }

@@ -51,6 +51,7 @@
 
 #include "../scoped_env.hpp"
 #include "../test_helpers.hpp"
+#include "../test_getenv.hpp"
 
 namespace {
 
@@ -434,7 +435,7 @@ TEST_CASE("PgDeferredDropper: a per-test database is gone once deferred drops ar
     // off (YUZU_TEST_PG_DEFERRED_DROP=0: the destructor drops synchronously
     // and flush() returns at once). A destructor that neither drops nor
     // hands the drop over leaves the database behind and fails here.
-    const char* knob = std::getenv("YUZU_TEST_PG_DEFERRED_DROP");
+    const char* knob = yuzu::test::get_env("YUZU_TEST_PG_DEFERRED_DROP");
     if (knob == nullptr || std::string_view(knob) != "0") {
         // The listener's testRunStarting must have enabled deferral: without
         // this, a lost enable() call would leave every drop synchronous and
