@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -82,7 +83,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         break;
     case 2: {
         const std::string_view text(reinterpret_cast<const char*>(body.data()), body.size());
-        const cert::PemScan scan = cert::scan_pem(text);
+        cert::Budget budget(cert::BudgetLimits{}, {}, std::nullopt, {});
+        const cert::PemScan scan = cert::scan_pem(text, budget);
         std::size_t last = 0;
         for (const auto& b : scan.blocks) {
             require(b.offset >= last && b.offset < text.size() && b.length <= text.size() - b.offset);

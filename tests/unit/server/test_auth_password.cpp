@@ -62,6 +62,8 @@
 #include <stdlib.h>
 #include <termios.h>
 #include <unistd.h>
+
+using yuzu::server::auth::SessionTouch;
 #endif
 
 namespace fs = std::filesystem;
@@ -295,7 +297,7 @@ TEST_CASE("commit_password_change (self): anchor compared under the row lock; ol
     CHECK_FALSE(r.lockout_cleared); // a self change never touches the lockout
     CHECK_FALSE(vrole(mgr, "alice", kOld).has_value());
     CHECK(vrole(mgr, "alice", kNew) == Role::user);
-    CHECK_FALSE(mgr.validate_session(s1).has_value());
+    CHECK_FALSE(mgr.validate_session(s1, SessionTouch::kSlide).has_value());
     CHECK(f.sessions_of("alice") == 0);
     CHECK(f.audit_rows("user.password_change", "alice") == 1);
     CHECK(f.audit_detail("user.password_change", "alice") ==
@@ -312,7 +314,7 @@ TEST_CASE("commit_password_change: every refusal under the lock writes NOTHING",
     auto check_untouched = [&](const std::string& user, const std::string& hash_before,
                                const std::string& session) {
         CHECK(f.db->get_user(user)->hash_hex == hash_before);
-        CHECK(mgr.validate_session(session).has_value());
+        CHECK(mgr.validate_session(session, SessionTouch::kSlide).has_value());
         CHECK(f.sessions_of(user) == 1);
         CHECK(f.audit_total() == 0);
     };
@@ -501,7 +503,7 @@ TEST_CASE("commit_password_change: a REAL audit statement fault rolls the whole 
     const auto r = mgr.commit_password_change(mkreq(Kind::kAdminReset, "ivy", kNew));
     CHECK(r.result == Result::kAuditUnavailable);
     CHECK(f.db->get_user("ivy")->hash_hex == before);
-    CHECK(mgr.validate_session(s).has_value());
+    CHECK(mgr.validate_session(s, SessionTouch::kSlide).has_value());
     CHECK(f.sessions_of("ivy") == 1);
     CHECK(vrole(mgr, "ivy", kOld) == Role::user);
     CHECK_FALSE(vrole(mgr, "ivy", kNew).has_value());
@@ -532,7 +534,7 @@ TEST_CASE("commit_password_change (admin): a fault on ONLY the auth.lockout.clea
     CHECK(r.result == Result::kAuditUnavailable);
     CHECK_FALSE(r.lockout_cleared);
     CHECK(f.db->get_user("lockd")->hash_hex == before);
-    CHECK(mgr.validate_session(s).has_value());
+    CHECK(mgr.validate_session(s, SessionTouch::kSlide).has_value());
     CHECK(f.sessions_of("lockd") == 1);
     const auto st = f.db->lockout_status("lockd");
     REQUIRE(st.has_value());
@@ -610,7 +612,7 @@ TEST_CASE("create_local_session denies a mint whose verified hash is no longer s
     // The anchor is current: the mint lands.
     auto ok = mgr.create_local_session("mira", Role::user, anchor);
     REQUIRE_FALSE(ok.empty());
-    CHECK(mgr.validate_session(ok).has_value());
+    CHECK(mgr.validate_session(ok, SessionTouch::kSlide).has_value());
 
     // An empty anchor never disables the check — it denies (fail closed).
     CHECK(mgr.create_local_session("mira", Role::user, "").empty());
@@ -620,7 +622,7 @@ TEST_CASE("create_local_session denies a mint whose verified hash is no longer s
     REQUIRE(mgr.commit_password_change(mkreq(Kind::kAdminReset, "mira", kNew)).result ==
             Result::kOk);
     CHECK(mgr.create_local_session("mira", Role::user, anchor).empty());
-    CHECK_FALSE(mgr.validate_session(ok).has_value());
+    CHECK_FALSE(mgr.validate_session(ok, SessionTouch::kSlide).has_value());
     CHECK(f.sessions_of("mira") == 0);
 }
 

@@ -1,6 +1,6 @@
 /**
  * test_file_search_rows.cpp -- the rows, budgets, extents model and user-directory tag of the on-demand
- * file search plugin (agents/plugins/file_search/src/file_search_rows.hpp, file_search_extents.hpp). Pure:
+ * file search plugin (agents/plugins/files/src/file_search_rows.hpp, file_search_extents.hpp). Pure:
  * strings and numbers only, no OS, no I/O, portable.
  *
  * MUTATION NOTES (each case FAILS if the named production rule is removed):

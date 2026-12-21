@@ -9,13 +9,16 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       argument, so a call pattern would not see it);
   (b) no include of the agent-core driver bounded_single_flight.hpp, and no use of a *_for_test
       seam declared in agents/core/include/yuzu/agent/win_*.hpp, proc_snapshot_read.hpp,
-      pkgdb_files_read.hpp, binary_version_read.hpp, efi_variable_read.hpp or agents/core/src/device_load_read.hpp;
+      pkgdb_files_read.hpp, binary_version_read.hpp, efi_variable_read.hpp, macos_firmlinks_read.hpp,
+      walk_read.hpp or
+      agents/core/src/device_load_read.hpp, agents/core/src/open_descriptor_hash_seam.hpp or
+      agents/core/src/win_held_file.hpp (hash_file_handle_with_cache_for_test);
   (c) the per-file count of `bounded_call*(` sites equals GRANDFATHERED. A new file or a higher
       count fails; a lower count fails until the table is lowered, so the freeze only ratchets down;
   (d) each WIRED site keeps the text that handles a bounded answer, in shells no unit test reaches:
       shares' unanswered page; users' "did not complete" returns, its declaration of a failed or
       cut read, its return on a refused session listing, and the tool budget's deadline, settlement
-      and end-of-run status on the per-account tools; the status device_identity and network_config
+      and end-of-run status on the per-account tools; the status device_identity, network_config and os_info
       forward; the cause filesystem_posture puts on its VSS marks; and disk_actions' volumes leg,
       which hands read_volumes' answer to its portable half;
   (e) no `.detach(`: a thread detached by plugin code can outlive the plugin;
@@ -28,21 +31,26 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       in a plugin: a file that reads a file's content is named in ALLOWED in this gate, on
       purpose, in the change that adds the consumer (the reader's confinement is the ADR-3008 row of
       .claude/routed-concerns-software-estate.md). The certificates plugin has three: the POSIX leg
-      `discover` and `scan` share (certificates_file_leg.hpp), the Windows shell of `scan` (certificates_scan_win.cpp) and
+      `discover` and `scan` share (certificates_file_leg.hpp), the Windows leg they share (certificates_file_leg_win.cpp) and
       protocols_reader.cpp, the one reader TU of the protocols report on every OS;
   (h) no spelling of `read_efi_variable` (agents/core/include/yuzu/agent/efi_variable_read.hpp) in a plugin except
       certificates/src/certificates_discover_linux.cpp, the one caller: it reads firmware variables, which have no
       timeout of their own, so a plugin reaches them through the bounded agent-core function and a second caller
       is added to ALLOWED here, on purpose, in the change that adds it;
-  (i) no spelling of `hash_file_handle_bounded` (agents/core/include/yuzu/agent/win_file_hash.hpp) in a
-      plugin: it hashes a handle the caller already holds, bounded and cancellable, and no plugin
-      consumes it yet, so ALLOWED holds no entry for it; the file that first does adds one here, on
-      purpose, in the change that adds the consumer;
+  (i) no spelling of `hash_file_handle_bounded` (agents/core/include/yuzu/agent/win_file_hash.hpp), of
+      `hash_held_file_on_worker` (agents/core/src/win_held_file.hpp) or of `hash_open_descriptor`
+      (agents/core/include/yuzu/agent/open_descriptor_hash.hpp) in a plugin: the first hashes a handle the caller
+      already holds, bounded and cancellable, and no plugin names it (agent core's walk_read.cpp calls it); the
+      second is the body the descriptor hash shares with it and only agent core calls it; the third hashes the
+      file behind a descriptor of another process and no plugin names it yet; so ALLOWED holds no entry for any
+      of them; a plugin that first does adds its file here, on purpose, in the change that adds the consumer;
   (j) over agent-core's own win_file_hash.hpp, win_file_hash.cpp and win_held_file.hpp (not plugins): the
       unit enables no privilege (no FILE_FLAG_BACKUP_SEMANTICS, AdjustTokenPrivileges, SeBackupPrivilege or its
       relatives), moves no file pointer (no SetFilePointer(Ex): reads are positioned), spells no
-      spdlog (a failure is a typed outcome, never a log line per file), and the production signature
-      of hash_file_handle_bounded takes no std::function and no default argument (ADR-3008 D5);
+      spdlog (a failure is a typed outcome, never a log line per file), and the production signatures
+      of hash_file_handle_bounded and hash_held_file_on_worker (the body the descriptor hash shares, declared in
+      win_held_file.hpp and defined in win_file_hash.cpp) take no std::function and no default argument
+      (ADR-3008 D5);
   (k) no spelling of `read_tag_ea_bounded` or `write_tag_ea_bounded` (agents/core/include/yuzu/agent/win_file_ea.hpp)
       in a plugin: they read and write one extended attribute of a handle the caller already holds, and no plugin
       consumes them yet, so ALLOWED holds no entry for either; the file that first does adds one here, on purpose,
@@ -60,7 +68,48 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       `run(g_file_ea_slot, ...)` call, whose setup takes the duplicate by a move into the one owner `os_ops`
       empties it into (ADR-3008 D3, D5). The helper that makes the duplicate (win_held_file.hpp) is held to the
       same open and access-right spellings, since it opens nothing of its own (DuplicateHandle with
-      DUPLICATE_SAME_ACCESS).
+      DUPLICATE_SAME_ACCESS);
+  (m) no spelling of `read_volume_names` (agents/core/include/yuzu/agent/win_volumes.hpp) in a plugin except
+      files/src/file_search_win.cpp (the listing of every Windows volume for the all-volumes root) and
+      certificates/src/certificates_scan_win.cpp (the volume behind each drive letter, for the walk's units), which a
+      plugin reaches only through the bounded agent-core function;
+  (n) no spelling of `read_macos_firmlinks` (agents/core/include/yuzu/agent/macos_firmlinks_read.hpp) in a plugin
+      except files/src/file_search_posix.cpp, the one caller: the verified macOS firmlink list that lets the
+      search of the root or of every volume search the Data volume once, which a plugin reaches only through the
+      bounded agent-core function;
+  (o) no spelling of `write_file_content` (agents/core/include/yuzu/agent/file_content_write.hpp) in a plugin except
+      files/src/files_actions.cpp, the one caller: the bounded write behind the six write actions of the files plugin;
+      and that file spells no direct write of its own (`ofstream`, `write_file_atomic`, a std::filesystem rename,
+      remove, create_directory or copy).
+
+  (o) over the Imprint plugin (imprint/**): no shared atomic made in plugin text (make_shared,
+      allocate_shared or `new` of a std::atomic): the cancel flag a bounded agent-core call holds comes
+      from yuzu::agent::win::make_hash_cancel_flag(), so the code that destroys it is agent-core's: the
+      call's worker holds a copy of it and can outlive an unloaded plugin (ADR-3008 D1, D3). And in
+      agent-core, win_file_hash.hpp must declare that factory and win_file_hash.cpp define it;
+  (p) over agent-core's own win_profile_list_read.hpp and win_profile_list_read.cpp (not plugins): the production
+      signature of read_profile_list takes no std::function and no default argument (ADR-3008 D5), and both files
+      exist, so the export cannot be moved out from under the gate;
+  (q) no spelling of `enumerate_profile_list`, `enumerate_profile_records` or `enumerate_hku_subkeys_checked`
+      (agents/shared/win_profiles.hpp) in the certificates plugin: the registry walks have no wall-clock bound of
+      their own, so its Windows shells read the ProfileList and the HKEY_USERS names through the one bounded
+      agent-core call `read_profile_list`, and a WIRED row keeps each shell's handling of an answer that did not
+      come (the other plugins that call those helpers are outside this rule);
+  (r) over agent-core's own action_slot.hpp and action_slot.cpp (not plugins): the production functions of the action
+      slot (try_hold_action_slot and the two it calls) take no std::function and no default argument (ADR-3008 D5), and
+      both files exist, so the export cannot be moved out from under the gate;
+  (s) over agent-core's own src/keychain_read.cpp (not plugins): kSecMatchLimit is set only inside set_match_limit,
+      whose body holds the numeric cap plus one, and kSecMatchLimitAll is spelled nowhere, so no query asks for a whole
+      keychain; no CFStringGetCString, CFStringGetCStringPtr or CFStringGetMaximumSizeForEncoding is spelled, and
+      cfstring_text judges a string's UTF-8 length with fits_field_bound and returns for one over the bound before it
+      builds a buffer; an item's label_over_bound is set from that state of its label, and both trust-settings
+      constraint texts keep the cut add_constraint_text reports;
+  (t) over agent-core's own bounded_single_flight.hpp (not plugins): a static_assert requires the late-return hook to be
+      nothrow-move-constructible and nothrow-invocable, because it runs where the worker releases the slot;
+  (u) over agent-core's own open_descriptor_hash.hpp and open_descriptor_hash.cpp (not plugins): the production signature
+      of hash_open_descriptor takes no std::function and no default argument (ADR-3008 D5), and both files exist, so the
+      export cannot be moved out from under the gate. The call shapes of the descriptor hash's own TU are
+      gated in tests/test_open_descriptors_lexical.py.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
@@ -69,7 +118,10 @@ include, not a transitive one; (e) does not see `->detach(`; (f) sees the two pu
 not the `detail::` readers beneath them (read_dpkg, read_rpm_host); (g), (h) and (i) see the one public name each;
 (j) and (l) see the named files' text, so a spelling behind a macro or in another file is not seen; (l) refuses
 the access-right spellings it lists, so a numeric mask or a right reached through a variable is not seen;
-(k) sees the two public names only.
+(k) sees the two public names only;
+(o) sees the one public name;
+(q) sees the three public names in the plugin's own files, not a helper that
+calls them from another plugin's header.
 Lexical only; the
 self-test plants each violation in memory and requires it flagged.
 """
@@ -94,13 +146,26 @@ BANNED_CODES = ("FSCTL_ENUM_USN_DATA", "FSCTL_QUERY_USN_JOURNAL", "FSCTL_GET_NTF
 ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            ("installed_apps/src/installed_apps_pkgdb_read.hpp", "read_host_packages"),
            # the consumers of the bounded content read (ADR-3010): certificates `discover` and `scan` (the POSIX leg
-           # both shells share, and the Windows leg of `scan`; one file at a time through fs_read::read_bounded), and
+           # and the Windows leg both shells share; one file at a time through fs_read::read_bounded), and
            # the config files and directory typing byte of the certificates protocols report (one reader TU for every OS)
            ("certificates/src/certificates_file_leg.hpp", "read_file_content_chunk"),
-           ("certificates/src/certificates_scan_win.cpp", "read_file_content_chunk"),
+           ("certificates/src/certificates_file_leg_win.cpp", "read_file_content_chunk"),
            ("certificates/src/protocols_reader.cpp", "read_file_content_chunk"),
            # the one consumer of the bounded firmware variable read (ADR-3010 D5: the Secure Boot and MOK sources of `discover` on Linux)
-           ("certificates/src/certificates_discover_linux.cpp", "read_efi_variable")}
+           ("certificates/src/certificates_discover_linux.cpp", "read_efi_variable"),
+           # the two consumers of the bounded Windows volume-names listing: the all-volumes root of file_search, and the
+           # Windows facts of the certificates walk (the volume behind each drive letter)
+           ("files/src/file_search_win.cpp", "read_volume_names"),
+           ("certificates/src/certificates_scan_win.cpp", "read_volume_names"),
+           # the one consumer of the bounded macOS firmlink read (the all-volumes and root `/` searches on macOS)
+           ("files/src/file_search_posix.cpp", "read_macos_firmlinks"),
+           # the digest a search takes of a matched file, one bounded chunk per call, once in each OS shell
+           ("files/src/file_search_posix.cpp", "read_file_content_chunk"),
+           ("files/src/file_search_win.cpp", "read_file_content_chunk"),
+           # the digest file_hash takes of the caller's file
+           ("files/src/files_actions.cpp", "read_file_content_chunk"),
+           # the one consumer of the bounded file write: the six write actions of the files plugin
+           ("files/src/files_actions.cpp", "write_file_content")}
 
 # Frozen plugin-local sites, relative to agents/plugins: definitions of bounded_call* wrappers
 # count too. Lower a number when a site moves to agent-core; never raise one (ADR-3008 D7 repeats
@@ -110,8 +175,8 @@ GRANDFATHERED = {
     "discovery/src/discovery_plugin.cpp": 1,
     "echo/src/echo_mapdrive_collector.cpp": 1,
     "echo/src/echo_registry_source.cpp": 2,
-    "file_search/src/file_search_shell.cpp": 1,
-    "file_search/src/file_search_win.cpp": 1,
+    "files/src/file_search_shell.cpp": 1,
+    "files/src/file_search_win.cpp": 1,
     "installed_apps/src/installed_apps_pkgdb_read.hpp": 1,
     "ioc/src/ioc_plugin.cpp": 1,
     "power_health/src/power_health_plugin.cpp": 10,
@@ -165,8 +230,14 @@ WIRED = (
      r"[^{}]*\byuzu::agent::forward_bounded_failure\s*\(\s*ctx\s*,\s*read\.status\s*,\s*\)\s*;",
      1),
     ("network_config/src/network_config_plugin.cpp", r"\bread_adapters\s*\(",
-     r"[^;]*;\s*yuzu::agent::forward_bounded_failure\s*\(\s*ctx\s*,\s*list\.status\s*,\s*\)\s*;",
+     r"[^;]*;\s*yuzu::agent::forward_bounded_failure\s*\(\s*ctx\s*,\s*list\.status\s*,\s*\)\s*;"
+     r"\s*if\s*\(\s*yuzu::network_config::emit_adapter_list_failure\s*\(\s*ctx\s*,\s*list\s*\)\s*\)",
      1),
+    # os_info's one registry read forwards a call that did not answer; os_name and os_build return 1 without a row,
+    # and the three Windows fact actions write a `-` row and return 0.
+    ("os_info/src/os_info_plugin.cpp", r"\bread_hklm_values\s*\(",
+     r"[^;]*;\s*return\s*!\s*yuzu::agent::forward_bounded_failure\s*\(\s*ctx\s*,\s*out\.status\s*,"
+     r"\s*\)\s*;", 1),
     ("filesystem_posture/src/filesystem_posture_win.cpp", r"\bread_vss_snapshots\s*\(",
      r"[\s\S]*?\bprovenance\.append\s*\(\s*\)\s*\.append\s*\(\s*mark\.cause\s*\)\s*;", 1),
     # The ETW session read is the pure report's only input.
@@ -176,6 +247,24 @@ WIRED = (
     ("disk_actions/src/disk_actions_win.cpp",
      r"\breport_volumes\s*\(\s*ctx\s*,\s*yuzu::agent::win::read_volumes\s*\(",
      r"\s*yuzu::agent::win::kVolumesDeadline\s*\)\s*\)\s*;", 1),
+    # The certificates shells read the ProfileList and the HKEY_USERS names in one bounded call, and a call that did not
+    # answer ends the read before any other field of it is used: `discover` as one failing source, `scan` as a cause
+    # on the facts, which the one profile judgement turns into the coverage of every root.
+    ("certificates/src/certificates_discover_win.cpp", r"\bread_profile_list\s*\(",
+     r"[^;]*;\s*if\s*\(\s*const\s+auto\s+gap\s*=\s*bounded_gap\s*\(\s*listing\.status\s*\)\s*\)\s*\{"
+     r"[^{}]*\breturn\s+plan\s*;", 1),
+    ("certificates/src/certificates_scan_win.cpp", r"\bread_profile_list\s*\(",
+     r"[^;]*;\s*if\s*\(\s*const\s+auto\s+gap\s*=\s*cd::bounded_gap\s*\(\s*listing\.status\s*\)\s*\)\s*\{"
+     r"\s*out\.profiles\.cause\s*=\s*gap->reason\.str\(\)\s*;\s*return\s+out\s*;", 1),
+    # A source that did not answer carries the cause a continued call answers `busy` with: the one status source every
+    # shell builds its failed sources with.
+    ("certificates/src/certificates_discover.hpp", r"\bSource\s+status_source\s*\(",
+     r"[^{}]*\{[^{}]*\bs\.unanswered\s*=\s*unanswered_cause\s*\(\s*status\s*\)\s*;", 1),
+    # The Linux leg of `scan` reads /etc/passwd through the bounded content read only, whole or not at all: the file
+    # names no other reader.
+    ("certificates/src/certificates_scan_linux.cpp", r"\bread_small_file\s*\(",
+     r"\s*,\s*kPasswdCap\s*,\s*cd::bounded_chunk_reader\s*\(", 1),
+    ("certificates/src/certificates_scan_linux.cpp", r"\b(?:read_file_no_follow|ifstream|fopen)\b", "", 0),
     # The one allowed spelling of read_host_packages (see ALLOWED) is the HostReader default.
     ("installed_apps/src/installed_apps_pkgdb_read.hpp", r"\bread_host_packages\b",
      r"\s*\)\s*\{", 1),
@@ -187,21 +276,63 @@ BANNED_CODE = re.compile(r"\b(" + "|".join(BANNED_CODES) + r")\b")
 DETACH = re.compile(r"\.\s*detach\s*\(")
 UNBOUNDED_PKGDB = re.compile(r"\b(read_package_files|read_host_packages)\b")
 CONTENT_READ = re.compile(r"\b(read_file_content_chunk)\b")
-EFI_READ = re.compile(r"\b(read_efi_variable)\b")
-HANDLE_HASH = re.compile(r"\b(hash_file_handle_bounded)\b")
+CONTENT_WRITE = re.compile(r"\b(write_file_content)\b")
+# (o): the one file that writes, and the spellings of a write that would bypass the bounded function.
+WRITE_ACTIONS = "files/src/files_actions.cpp"
+DIRECT_WRITE = re.compile(
+    r"\b(ofstream|write_file_atomic\w*|(?:fs|std::filesystem)::(?:rename|remove\w*|create_director\w*|copy\w*))")
+ONE_CALLER_READ = re.compile(r"\b(read_efi_variable|read_volume_names|read_macos_firmlinks)\b")
+HANDLE_HASH = re.compile(r"\b(hash_file_handle_bounded|hash_held_file_on_worker|hash_open_descriptor)\b")
+# (o): a shared atomic made in a plugin's own text. Only the Imprint plugin hands such a flag to an agent-core worker.
+PLUGIN_FLAG_DIRS = ("imprint/",)
+SHARED_FLAG = re.compile(r"\b(?:make_shared|allocate_shared)\s*<\s*(?:const\s+)?(?:std::)?atomic\b"
+                         r"|\bnew\s+(?:std::)?atomic\b")
+CANCEL_FLAG_FACTORY = re.compile(r"\bmake_hash_cancel_flag\s*\(\s*\)")
+# (q): the unbounded registry walks of agents/shared/win_profiles.hpp, refused in the certificates plugin.
+PROFILE_HELPERS = re.compile(r"\b(enumerate_profile_list|enumerate_profile_records|enumerate_hku_subkeys_checked)\b")
 # (j): agent-core's handle hash unit, relative to agents/core.
 # (j): os_ops takes the duplicated handle as a move-only value, empties it into the one owner before it builds
 # the closures, and its one caller hands the handle over with a move: no second owner can close it on the
 # calling thread after the worker is done.
 HANDLE_HASH_OPS_OWNER = re.compile(
     r"os_ops\(yuzu::win::NoReparseHandle\s+(\w+)\)[^{]*\{\s*const\s+auto\s+os\s*=\s*std::make_shared<OsFile>\(\)\s*;"
-    r"\s*os->held\s*=\s*std::move\(\1\)\s*;")
+    r"\s*os->duplicate\s*=\s*std::move\(\1\)\s*;\s*os->held\s*=\s*os->duplicate\.get\(\)\s*;")
 HANDLE_HASH_OPS_CALL = re.compile(r"\bos_ops\(\s*std::move\(\s*\w+\s*\)\s*\)")
 HANDLE_HASH_UNIT = ("include/yuzu/agent/win_file_hash.hpp", "src/win_file_hash.cpp", "src/win_held_file.hpp")
 HANDLE_HASH_FORBIDDEN = re.compile(
     r"\b(FILE_FLAG_BACKUP_SEMANTICS|AdjustTokenPrivileges|SeBackupPrivilege|SE_BACKUP_NAME|"
     r"LookupPrivilegeValue[AW]?|RtlAdjustPrivilege|SetFilePointer(?:Ex)?|spdlog)\b")
-HANDLE_HASH_SIGNATURE = re.compile(r"\bhash_file_handle_bounded\s*\([^)]*(std::function|=)")
+HANDLE_HASH_SIGNATURE = re.compile(r"\b(?:hash_file_handle_bounded|hash_held_file_on_worker)\s*\([^)]*(std::function|=)")
+# (j): the body the descriptor hash shares is declared in win_held_file.hpp and defined in win_file_hash.cpp.
+HASH_HELD_DECLARATION = re.compile(r"\bhash_held_file_on_worker\s*\([^)]*\)\s*;")
+HASH_HELD_DEFINITION = re.compile(r"\bhash_held_file_on_worker\s*\([^)]*\)\s*\{")
+# (u): agent-core's descriptor hash, relative to agents/core. hash_open_descriptor_for_test is the seam, which takes a
+# std::function: the pattern ends the name at the open parenthesis, so it matches the production function only.
+DESCRIPTOR_HASH_UNIT = ("include/yuzu/agent/open_descriptor_hash.hpp", "src/open_descriptor_hash.cpp")
+DESCRIPTOR_HASH_SIGNATURE = re.compile(r"\bhash_open_descriptor\s*\([^)]*(std::function|=)")
+# (p): agent-core's profile list read, relative to agents/core. read_profile_list_for_test is the seam, which may take a
+# std::function: the pattern ends the name at the open parenthesis, so it matches the production function only.
+PROFILE_LIST_UNIT = ("include/yuzu/agent/win_profile_list_read.hpp", "src/win_profile_list_read.cpp")
+PROFILE_LIST_SIGNATURE = re.compile(r"\bread_profile_list\s*\([^)]*(std::function|=)")
+# (r): agent-core's action slot, relative to agents/core. A production function takes no std::function and no default.
+ACTION_SLOT_UNIT = ("include/yuzu/agent/action_slot.hpp", "src/action_slot.cpp")
+ACTION_SLOT_SIGNATURE = re.compile(r"\b(?:try_hold|acquire|release)_action_slot\s*\([^)]*(std::function|=)")
+KEYCHAIN_UNIT = ("src/keychain_read.cpp",)
+# (t): the bounded driver, relative to agents/core. The late-return hook runs where the worker releases the slot.
+DRIVER_UNIT = ("include/yuzu/agent/bounded_single_flight.hpp",)
+ON_LATE_NOTHROW = re.compile(r"static_assert\s*\(\s*std::is_nothrow_move_constructible_v<OnLate>\s*&&\s*"
+                             r"std::is_nothrow_invocable_v<OnLate&>\s*,")
+MATCH_LIMIT = re.compile(r"\bkSecMatchLimit\b")
+MATCH_LIMIT_ALL = re.compile(r"\bkSecMatchLimitAll\b")
+UNSIZED_CFSTRING = re.compile(r"\b(CFStringGetCString|CFStringGetCStringPtr|CFStringGetMaximumSizeForEncoding)\s*\(")
+SET_MATCH_LIMIT_DEFINITION = re.compile(r"\bbool\s+set_match_limit\s*\(")
+CAP_PLUS_ONE = re.compile(r"\bstatic_cast\s*<\s*long\s+long\s*>\s*\(\s*cap\s*\)\s*\+\s*1\b")
+RETURN_OUT = re.compile(r"\breturn\s+out\s*;")
+LABEL_OVER_BOUND = re.compile(r"\bFieldText\s+label\s*=\s*cfstring_text\s*\([^;]*;[^{}]*"
+                              r"\bout\.label_over_bound\s*=\s*label\.state\s*==\s*detail::FieldText::State::over_bound\s*;")
+CONSTRAINT_TEXT = re.compile(r"\badd_constraint_text\s*\(")
+CONSTRAINT_CUT = re.compile(r"\bcut\s*=\s*detail::add_constraint_text\s*\([^;]*\)\s*\|\|\s*cut\s*;")
+CFSTRING_TEXT_DEFINITION = re.compile(r"\bFieldText\s+cfstring_text\s*\(")
 FILE_EA = re.compile(r"\b(read_tag_ea_bounded|write_tag_ea_bounded)\b")
 # (l): agent-core's tag attribute unit, relative to agents/core. Its one open is ReOpenFile on the duplicate with
 # attribute rights only (FILE_READ_EA, FILE_WRITE_EA, FILE_READ_ATTRIBUTES, SYNCHRONIZE), so no other access right
@@ -262,8 +393,11 @@ def seams():
     return {name
             for p in (*headers.glob("win_*.hpp"), headers / "proc_snapshot_read.hpp",
                       headers / "pkgdb_files_read.hpp", headers / "binary_version_read.hpp", headers / "file_content_read.hpp",
-                      headers / "efi_variable_read.hpp",
-                      core / "src" / "device_load_read.hpp")
+                      headers / "file_content_write.hpp",
+                      headers / "efi_variable_read.hpp", headers / "macos_firmlinks_read.hpp",
+                      headers / "walk_read.hpp",
+                      core / "src" / "device_load_read.hpp", core / "src" / "open_descriptor_hash_seam.hpp",
+                      core / "src" / "win_held_file.hpp")
             for name in re.findall(r"\b(\w+_for_test)\s*\(", blank(p.read_text(encoding="utf-8")))}
 
 
@@ -292,25 +426,81 @@ def scan(name, raw, seam):
             found.append(f"{name}: names {m[1]}, the bounded file content read: only the files in ALLOWED "
                          "here may (today the certificates file legs of `discover` and `scan`, and the protocols report); a new "
                          "consumer adds its file to ALLOWED here, on purpose (ADR-3008)")
-    for m in EFI_READ.finditer(code):
+    for m in CONTENT_WRITE.finditer(code):
         if (name, m[1]) not in ALLOWED:
-            found.append(f"{name}: names {m[1]}, the bounded firmware variable read: only the files in ALLOWED "
-                         "here may (today the Linux shell of the certificates `discover` action); a new consumer adds "
-                         "its file to ALLOWED here, on purpose (ADR-3008)")
+            found.append(f"{name}: names {m[1]}, the bounded file write: its one plugin caller is "
+                         "files/src/files_actions.cpp (ADR-3008)")
+    for m in DIRECT_WRITE.finditer(code if name == WRITE_ACTIONS else ""):
+        found.append(f"{name}: spells {m[1]}, a direct write: the write actions write only through "
+                     "write_file_content (ADR-3008)")
+    for m in ONE_CALLER_READ.finditer(code):
+        if (name, m[1]) not in ALLOWED:
+            found.append(f"{name}: names {m[1]}, a bounded agent-core read with one allowed plugin caller: only the "
+                         "files in ALLOWED here may (the Linux shell of the certificates `discover` action for the "
+                         "firmware variable read, the Windows shells of file_search and of the certificates scan for the volume names, the POSIX shell of "
+                         "file_search for the macOS firmlinks); a new "
+                         "consumer adds its file to ALLOWED here, on purpose (ADR-3008)")
     for m in HANDLE_HASH.finditer(code):
         if (name, m[1]) not in ALLOWED:
             found.append(f"{name}: names {m[1]}, the bounded handle hash: no plugin names it yet; the file "
                          "that first does adds itself to ALLOWED here, on purpose (ADR-3008)")
+    if name.startswith("certificates/"):
+        for m in PROFILE_HELPERS.finditer(code):
+            found.append(f"{name}: names {m[1]}, a registry walk with no wall-clock bound: the certificates plugin "
+                         "reads the ProfileList and the HKEY_USERS names through the bounded agent-core call "
+                         "read_profile_list (ADR-3008)")
     for m in FILE_EA.finditer(code):
         if (name, m[1]) not in ALLOWED:
             found.append(f"{name}: names {m[1]}, the bounded tag attribute call: no plugin names it yet; the file "
                          "that first does adds itself to ALLOWED here, on purpose (ADR-3008)")
+    if name.startswith(PLUGIN_FLAG_DIRS):
+        for m in SHARED_FLAG.finditer(code):
+            found.append(f"{name}: makes a shared atomic flag: take the cancel flag of a bounded agent-core call "
+                         "from yuzu::agent::win::make_hash_cancel_flag(), so agent-core owns its control block "
+                         "(a worker can outlive this plugin: ADR-3008 D1, D3)")
     return tuple(found), len(SITE.findall(code))
+
+
+def body_of(code, definition):
+    """The text between the braces of the first function `definition` matches, or "" when there is none."""
+    m = definition.search(code)
+    open_at = code.find("{", m.end()) if m else -1
+    depth = 0
+    for i in range(open_at, len(code)) if open_at >= 0 else ():
+        depth += {"{": 1, "}": -1}.get(code[i], 0)
+        if depth == 0:
+            return code[open_at:i + 1]
+    return ""
+
+
+def keychain_problems(rel, code):
+    """(s): the match limit of a keychain query, the buffer of a keychain string and the flags of one over its bound."""
+    found = []
+    limit_body, string_body = body_of(code, SET_MATCH_LIMIT_DEFINITION), body_of(code, CFSTRING_TEXT_DEFINITION)
+    if len(MATCH_LIMIT.findall(code)) != 1 or len(MATCH_LIMIT.findall(limit_body)) != 1:
+        found.append(f"{rel}: kSecMatchLimit is set once, inside set_match_limit (the cap plus one), and nowhere else")
+    if not CAP_PLUS_ONE.search(limit_body):
+        found.append(f"{rel}: set_match_limit must set the cap plus one, so a list cut at the cap is told from a whole one")
+    if MATCH_LIMIT_ALL.search(code):
+        found.append(f"{rel}: spells kSecMatchLimitAll: a keychain query asks for at most the cap plus one")
+    for m in UNSIZED_CFSTRING.finditer(code):
+        found.append(f"{rel}: spells {m[1]}: the buffer of a keychain string is sized from its UTF-8 length")
+    judged, built = string_body.find("fits_field_bound("), string_body.find(".text.resize(")
+    if judged < 0 or built < 0 or judged > built:
+        found.append(f"{rel}: cfstring_text must judge a string's length with fits_field_bound before it builds a buffer")
+    elif not RETURN_OUT.search(string_body, judged, built):
+        found.append(f"{rel}: cfstring_text must return for a string over the bound before it builds a buffer")
+    if not LABEL_OVER_BOUND.search(code):
+        found.append(f"{rel}: a label over the bound is reported: set label_over_bound from the state cfstring_text gave")
+    if (len(CONSTRAINT_CUT.findall(code)), len(CONSTRAINT_TEXT.findall(code))) != (2, 2):
+        found.append(f"{rel}: both constraint texts must keep the cut add_constraint_text reports")
+    return found
 
 
 def core_sources():
     core = ROOT / "agents" / "core"
-    return {rel: (core / rel).read_text(encoding="utf-8") for rel in (*HANDLE_HASH_UNIT, *FILE_EA_UNIT)}
+    return {rel: (core / rel).read_text(encoding="utf-8") for rel in (*HANDLE_HASH_UNIT, *FILE_EA_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT,
+                        *KEYCHAIN_UNIT, *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT)}
 
 
 def file_ea_problems(core_srcs):
@@ -351,30 +541,63 @@ def file_ea_problems(core_srcs):
 
 
 def core_problems(core_srcs):
-    """(j) and (l): what the handle hash unit and the tag attribute unit in agent-core must not spell."""
-    found = [f"{rel}: missing: the handle hash unit is gated here (ADR-3008)"
-             for rel in HANDLE_HASH_UNIT if rel not in core_srcs]
+    """(j) and (l): what the handle hash unit and the tag attribute unit in agent-core must not spell. (p): the profile
+    list read's signature. (r): the action slot's signatures. (t): the driver's late-return hook. (u): the descriptor
+    hash's signature."""
+    found = [f"{rel}: missing: the unit is gated here (ADR-3008)"
+             for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT, *DRIVER_UNIT,
+                         *DESCRIPTOR_HASH_UNIT)
+             if rel not in core_srcs]
     found += file_ea_problems(core_srcs)
     for rel in sorted(core_srcs):
         if rel in FILE_EA_UNIT:
             continue
         code = blank(core_srcs[rel])
-        for m in HANDLE_HASH_FORBIDDEN.finditer(code):
-            found.append(f"{rel}: spells {m[1]}: the handle hash enables no privilege, moves no file pointer "
-                         "and logs nothing per file (ADR-3008)")
-        if rel == HELD_FILE:
-            for m in HELD_FILE_FORBIDDEN.finditer(code):
-                found.append(f"{rel}: spells {m[1]}: the helper that makes the duplicate opens nothing of its own and "
-                             "asks for no access right, so the tag attribute calls keep the attribute rights "
-                             "their one open asks for (ADR-3008)")
-        if rel.endswith("win_file_hash.cpp") and not (HANDLE_HASH_OPS_OWNER.search(code)
-                                                      and HANDLE_HASH_OPS_CALL.search(code)):
-            found.append(f"{rel}: os_ops does not take a move-only handle, empty it into its one owner and get it "
-                         "from a moved argument: a second owner of the handles can close them on the calling "
-                         "thread, after the worker is done (ADR-3008 D3)")
-        for m in HANDLE_HASH_SIGNATURE.finditer(code):
-            found.append(f"{rel}: hash_file_handle_bounded takes {m[1]!r}: an exported production function "
-                         "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel in HANDLE_HASH_UNIT:
+            for m in HANDLE_HASH_FORBIDDEN.finditer(code):
+                found.append(f"{rel}: spells {m[1]}: the handle hash enables no privilege, moves no file pointer "
+                             "and logs nothing per file (ADR-3008)")
+            if rel.endswith("win_file_hash.hpp") and not CANCEL_FLAG_FACTORY.search(code):
+                found.append(f"{rel}: does not declare make_hash_cancel_flag(), the cancel flag's one maker (ADR-3008 D3)")
+            if rel.endswith("win_file_hash.cpp") and not re.search(
+                    r"\bmake_hash_cancel_flag\s*\(\s*\)\s*\{[^{}]*\bmake_shared<\s*std::atomic<bool>\s*>", code):
+                found.append(f"{rel}: does not define make_hash_cancel_flag(): agent-core makes the cancel flag (ADR-3008 D3)")
+            if rel == HELD_FILE and not HASH_HELD_DECLARATION.search(code):
+                found.append(f"{rel}: does not declare hash_held_file_on_worker, the body the descriptor hash shares "
+                             "(ADR-3008 D6)")
+            if rel.endswith("win_file_hash.cpp") and not HASH_HELD_DEFINITION.search(code):
+                found.append(f"{rel}: does not define hash_held_file_on_worker, the body the descriptor hash shares "
+                             "(ADR-3008 D6)")
+            if rel == HELD_FILE:
+                for m in HELD_FILE_FORBIDDEN.finditer(code):
+                    found.append(f"{rel}: spells {m[1]}: the helper that makes the duplicate opens nothing of its own and "
+                                 "asks for no access right, so the tag attribute calls keep the attribute rights "
+                                 "their one open asks for (ADR-3008)")
+            if rel.endswith("win_file_hash.cpp") and not (HANDLE_HASH_OPS_OWNER.search(code)
+                                                          and HANDLE_HASH_OPS_CALL.search(code)):
+                found.append(f"{rel}: os_ops does not take a move-only handle, empty it into its one owner and get it "
+                             "from a moved argument: a second owner of the handles can close them on the calling "
+                             "thread, after the worker is done (ADR-3008 D3)")
+            for m in HANDLE_HASH_SIGNATURE.finditer(code):
+                found.append(f"{rel}: a handle hash function takes {m[1]!r}: an exported production function "
+                             "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel in DESCRIPTOR_HASH_UNIT:
+            for m in DESCRIPTOR_HASH_SIGNATURE.finditer(code):
+                found.append(f"{rel}: hash_open_descriptor takes {m[1]!r}: an exported production function "
+                             "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel in PROFILE_LIST_UNIT:
+            for m in PROFILE_LIST_SIGNATURE.finditer(code):
+                found.append(f"{rel}: read_profile_list takes {m[1]!r}: an exported production function "
+                             "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel in ACTION_SLOT_UNIT:
+            for m in ACTION_SLOT_SIGNATURE.finditer(code):
+                found.append(f"{rel}: the action slot takes {m[1]!r}: an exported production function "
+                             "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel in KEYCHAIN_UNIT:
+            found += keychain_problems(rel, code)
+        if rel in DRIVER_UNIT and not ON_LATE_NOTHROW.search(code):
+            found.append(f"{rel}: the late-return hook is not statically required to be nothrow: it runs where the "
+                         "worker releases the slot, so it cannot throw (ADR-3008)")
     return found
 
 
@@ -426,10 +649,18 @@ class BoundedOsCall(unittest.TestCase):
         self.assertIn("read_package_files_bounded_for_test", self.seams)
         self.assertIn("set_file_content_for_test", self.seams)
         self.assertIn("set_dataless_guard_failure_for_test", self.seams)
+        self.assertIn("set_file_write_for_test", self.seams)
+        self.assertIn("set_file_write_setup_for_test", self.seams)
         self.assertIn("set_efi_os_for_test", self.seams)
         self.assertIn("set_efi_syscalls_for_test", self.seams)
+        self.assertIn("read_macos_firmlinks_for_test", self.seams)
         self.assertIn("hash_file_handle_for_test", self.seams)
+        self.assertIn("hash_open_descriptor_for_test", self.seams)
+        self.assertIn("hash_pinned_source_for_test", self.seams)
+        self.assertIn("set_descriptor_hash_dataless_guard_failure_for_test", self.seams)
+        self.assertIn("set_walk_read_hook_for_test", self.seams)
         self.assertIn("hash_file_handle_setup_for_test", self.seams)
+        self.assertIn("hash_file_handle_with_cache_for_test", self.seams)
         self.assertIn("read_tag_ea_for_test", self.seams)
         self.assertIn("write_tag_ea_for_test", self.seams)
         self.assertEqual(self.run_gate(), [])
@@ -468,12 +699,37 @@ class BoundedOsCall(unittest.TestCase):
              "names read_host_packages"),
             (new, "auto r = yuzu::agent::read_file_content_chunk(p, {}, 0, 4096, d);",
              "names read_file_content_chunk"),
+            (new, "auto r = yuzu::agent::write_file_content(std::move(q), d);",
+             "names write_file_content"),
+            (new, "yuzu::agent::detail::set_file_write_for_test(f, true);", "seam for test binaries"),
             (new, "yuzu::agent::detail::set_efi_os_for_test(f, true);", "seam for test binaries"),
             (new, "yuzu::agent::detail::set_efi_syscalls_for_test(&t, true);", "seam for test binaries"),
             (new, "auto r = yuzu::agent::win::hash_file_handle_for_test(s, o, 1, d, c);",
              "seam for test binaries"),
             (new, "auto r = yuzu::agent::win::hash_file_handle_bounded(h, 1, d, c, m);",
              "names hash_file_handle_bounded"),
+            (new, "auto r = yuzu::agent::win::detail::hash_held_file_on_worker(h, 1, d, nullptr, nullptr);",
+             "names hash_held_file_on_worker"),
+            ("imprint/src/imprint_plugin.cpp",
+             "auto r = yuzu::agent::win::detail::hash_held_file_on_worker(h, 1, d, nullptr, nullptr);",
+             "names hash_held_file_on_worker"),
+            (new, "auto r = yuzu::agent::win::detail::hash_file_handle_with_cache_for_test(s, o, 1, d, c, k);",
+             "seam for test binaries"),
+            (new, "auto r = yuzu::agent::hash_open_descriptor(q, d);", "names hash_open_descriptor"),
+            (processes, "auto r = hash_open_descriptor(q, d);", "names hash_open_descriptor"),
+            ("imprint/src/imprint_plugin.cpp", "auto r = yuzu::agent::hash_open_descriptor(q, d);",
+             "names hash_open_descriptor"),
+            (new, "auto r = yuzu::agent::hash_open_descriptor_for_test(s, b, q, d);", "seam for test binaries"),
+            (new, "auto r = yuzu::agent::hash_pinned_source_for_test(s, src, q, d);", "seam for test binaries"),
+            (new, "yuzu::agent::detail::set_descriptor_hash_dataless_guard_failure_for_test(true);",
+             "seam for test binaries"),
+            # an unbounded registry walk of the profile list or the loaded user hives in a certificates file
+            ("certificates/src/certificates_scan_win.cpp", "auto l = yuzu::win::enumerate_profile_list();",
+             "names enumerate_profile_list"),
+            ("certificates/src/certificates_discover_win.cpp", "auto l = yuzu::win::enumerate_profile_records(1);",
+             "names enumerate_profile_records"),
+            ("certificates/src/certificates_walk_win.cpp", "auto h = yuzu::win::enumerate_hku_subkeys_checked();",
+             "names enumerate_hku_subkeys_checked"),
             (new, "auto r = yuzu::agent::win::read_tag_ea_bounded(h, d);", "names read_tag_ea_bounded"),
             (new, "auto r = yuzu::agent::win::write_tag_ea_bounded(h, v, s, d);", "names write_tag_ea_bounded"),
             (new, "auto r = yuzu::agent::win::read_tag_ea_for_test(s, f, d);", "seam for test binaries"),
@@ -487,6 +743,7 @@ class BoundedOsCall(unittest.TestCase):
             (new, "auto r = yuzu::agent::read_efi_variable(yuzu::agent::EfiVar::pk, d);",
              "names read_efi_variable"),
             (wrapper, "auto p = read_host_packages(r, l, {});", "1 of 2"),
+            ("certificates/src/certificates_scan_linux.cpp", "std::ifstream in(name);", "0 expected"),
             (new, "void f() { WTSEnumerateSessions(0); }", "calls WTSEnumerateSessions"),
             (new, "void f() { ::WTSEnumerateSessionsExW(0); }", "calls WTSEnumerateSessionsExW"),
             (new, "void f() { WTSQuerySessionInformationA(0); }",
@@ -499,13 +756,36 @@ class BoundedOsCall(unittest.TestCase):
             with self.subTest(line=line):
                 self.assert_flagged(name, needle, edits=self.append(name, line))
 
+    def test_selftest_the_write_actions_file_spells_no_direct_write(self):
+        actions = "files/src/files_actions.cpp"
+        for line, needle in (
+            ("std::ofstream out(p, std::ios::binary);", "spells ofstream"),
+            ("auto r = yuzu::shared::write_file_atomic(p, c);", "spells write_file_atomic"),
+            ("auto r = yuzu::shared::write_file_atomic_at(d, n, c);", "spells write_file_atomic_at"),
+            ("fs::rename(a, b);", "spells fs::rename"),
+            ("std::filesystem::remove_all(p, ec);", "spells std::filesystem::remove_all"),
+            ("fs::create_directories(p, ec);", "spells fs::create_directories"),
+            ("fs::copy_file(a, b, ec);", "spells fs::copy_file"),
+        ):
+            with self.subTest(line=line):
+                self.assert_flagged(actions, needle, edits=self.append(actions, line))
+        # the rule is that file's alone, and neither a comment nor a literal is a spelling
+        other = "shares/src/planted.cpp"
+        self.assertEqual(self.run_gate(edits=self.append(other, "std::ofstream out(p);")), [])
+        self.assertEqual(self.run_gate(edits=self.append(actions, '// std::ofstream\nauto s = "fs::rename";')), [])
+
     def test_selftest_dropped_wiring_is_caught(self):
         shares, users = "shares/src/shares_win.cpp", "users/src/users_plugin.cpp"
         identity = "device_identity/src/device_identity_plugin.cpp"
         network = "network_config/src/network_config_plugin.cpp"
         posture = "filesystem_posture/src/filesystem_posture_win.cpp"
+        osinfo = "os_info/src/os_info_plugin.cpp"
         hardening = "system_hardening/src/system_hardening_win.cpp"
         disks = "disk_actions/src/disk_actions_win.cpp"
+        certs_discover = "certificates/src/certificates_discover_win.cpp"
+        certs_discover_hpp = "certificates/src/certificates_discover.hpp"
+        certs_scan = "certificates/src/certificates_scan_win.cpp"
+        certs_scan_linux = "certificates/src/certificates_scan_linux.cpp"
         guard = r"if \(yuzu::agent::forward_bounded_failure\("
         # (file, what to break, its replacement, how often it occurs): one occurrence at a time.
         for name, pattern, replacement, expected in (
@@ -525,10 +805,18 @@ class BoundedOsCall(unittest.TestCase):
             (users, r"if \(!read\.enumerated\)\s+return 1;", "", 2),
             (identity, r"yuzu::agent::forward_bounded_failure\([^;]*;", "", 1),
             (network, r"yuzu::agent::forward_bounded_failure\([^;]*;", "", 1),
+            (osinfo, r"yuzu::agent::forward_bounded_failure\([^;]*;", "", 1),
+            (network, r"if \(yuzu::network_config::emit_adapter_list_failure\(ctx, list\)\)", "if (false)", 1),
             (posture, r"provenance\.append\([^;]*mark\.cause\);", "", 1),
             (hardening, r"trace::build_trace_report\(read\)", "trace::build_trace_report(other)", 1),
             (disks, r"yuzu::agent::win::read_volumes\(", "yuzu::agent::win::read_other(", 1),
             (disks, r"yuzu::agent::win::kVolumesDeadline", "std::chrono::seconds{0}", 1),
+            (certs_discover, r"if \(const auto gap = bounded_gap\(listing\.status\)\) \{", "if (false) {", 1),
+            (certs_discover, r"(?s)(bounded_gap\(listing\.status\)\) \{.*?)return plan;", r"\1", 1),
+            (certs_scan, r"out\.profiles\.cause = gap->reason\.str\(\);", "", 1),
+            (certs_scan, r"yuzu::agent::win::read_profile_list\(", "yuzu::agent::win::read_other(", 1),
+            (certs_scan_linux, r"cd::bounded_chunk_reader\(\{\}\)", "reader", 1),
+            (certs_discover_hpp, r"s\.unanswered = unanswered_cause\(status\);", "", 1),
         ):
             src = self.srcs[name]
             matches = list(re.finditer(pattern, src))
@@ -539,6 +827,30 @@ class BoundedOsCall(unittest.TestCase):
                     got = self.run_gate(edits={name: edit})
                     self.assertTrue(got and all(g.startswith(name + ":") for g in got), got)
 
+    def test_selftest_the_cancel_flag_is_never_made_in_the_imprint_plugin(self):
+        plugin = "imprint/src/imprint_plugin.cpp"
+        self.assertIn(plugin, self.srcs)  # else the plants below are vacuous
+        self.assertIn("make_hash_cancel_flag", blank(self.srcs[plugin]))  # the call, not the include comment
+        for name in (plugin, "imprint/src/imprint_fs_win.cpp", "imprint/src/imprint_fs_posix.cpp"):
+            for line in ("auto c = std::make_shared<std::atomic<bool>>(false);",
+                         "auto c = std::allocate_shared<std::atomic<bool>>(a, false);",
+                         "std::shared_ptr<std::atomic<bool>> c{new std::atomic<bool>(false)};",
+                         "auto c = make_shared< const std::atomic<bool> >(false);"):
+                with self.subTest(file=name, line=line):
+                    self.assert_flagged(name, "makes a shared atomic flag", edits=self.append(name, line))
+        # another plugin's own flag is its own business; a declaration or a parameter is not a making
+        other = "file_search/src/file_search_state.hpp"
+        self.assertEqual(self.run_gate(edits=self.append(other, "auto c = std::make_shared<std::atomic<bool>>(false);")), [])
+        self.assertEqual(self.run_gate(edits=self.append(plugin, "void f(const std::shared_ptr<std::atomic<bool>>& c);")), [])
+        # the factory itself is gated in agent-core: both halves must exist
+        header, source = HANDLE_HASH_UNIT[:2]
+        for rel, old in ((header, "make_hash_cancel_flag"), (source, "make_hash_cancel_flag")):
+            weakened = self.core[rel].replace(old, "make_other_flag")
+            with self.subTest(weakened=rel):
+                got = core_problems({**self.core, rel: weakened})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(rel + ":") and "make_hash_cancel_flag" in got[0], got)
+
     def test_selftest_the_firmware_read_has_one_allowed_caller(self):
         linux = "certificates/src/certificates_discover_linux.cpp"
         self.assertIn(linux, self.srcs)  # else the allowance below is vacuous
@@ -548,6 +860,36 @@ class BoundedOsCall(unittest.TestCase):
         for other in ("certificates/src/certificates_discover_win.cpp", "certificates/src/certificates_plugin.cpp"):
             with self.subTest(file=other):
                 self.assert_flagged(other, "names read_efi_variable", edits=self.append(other, line))
+
+    def test_selftest_the_volume_names_read_has_two_allowed_callers(self):
+        win = "files/src/file_search_win.cpp"
+        facts = "certificates/src/certificates_scan_win.cpp"
+        for allowed in (win, facts):
+            self.assertIn(allowed, self.srcs)  # else the allowance below is vacuous
+        line = "auto r = yuzu::agent::win::read_volume_names(d);"
+        self.assertEqual(self.run_gate(edits=self.append(win, line)), [])
+        self.assertEqual(self.run_gate(edits=self.append(facts, line)), [])
+        # the same line anywhere else in the plugin tree is the planted extra caller
+        for other in ("files/src/file_search_posix.cpp", "disk_actions/src/disk_actions_win.cpp",
+                      "certificates/src/certificates_walk_win.cpp"):
+            with self.subTest(file=other):
+                self.assert_flagged(other, "names read_volume_names", edits=self.append(other, line))
+        for allowed in (win, facts):
+            with self.subTest(file=allowed):
+                self.assert_flagged(allowed, "seam for test binaries",
+                                    edits=self.append(allowed, "auto r = yuzu::agent::win::read_volume_names_for_test(d, l, f);"))
+
+    def test_selftest_the_firmlinks_read_has_one_allowed_caller(self):
+        posix = "files/src/file_search_posix.cpp"
+        self.assertIn(posix, self.srcs)  # else the allowance below is vacuous
+        line = "auto r = yuzu::agent::read_macos_firmlinks(m, d);"
+        self.assertEqual(self.run_gate(edits=self.append(posix, line)), [])
+        # the same line anywhere else in the plugin tree is the planted second caller
+        for other in ("files/src/file_search_win.cpp", "certificates/src/certificates_walk_macos.cpp"):
+            with self.subTest(file=other):
+                self.assert_flagged(other, "names read_macos_firmlinks", edits=self.append(other, line))
+        self.assert_flagged(posix, "seam for test binaries",
+                            edits=self.append(posix, "auto r = yuzu::agent::read_macos_firmlinks_for_test(m, d, f);"))
 
     def test_selftest_the_handle_hash_unit_stays_privilege_free(self):
         header, source, held = HANDLE_HASH_UNIT
@@ -568,13 +910,18 @@ class BoundedOsCall(unittest.TestCase):
             (held, "spdlog::warn(\"{}\", 1);", "spells spdlog"),
             (header, "YUZU_EXPORT int hash_file_handle_bounded(void* h, std::function<void()> f);", "std::function"),
             (header, "YUZU_EXPORT int hash_file_handle_bounded(void* h, int n = 3);", "'='"),
+            (held, "HandleHashResult hash_held_file_on_worker(HANDLE h, std::function<void()> f);", "std::function"),
+            (held, "HandleHashResult hash_held_file_on_worker(HANDLE h, const HeldHashCache* c = nullptr);", "'='"),
+            (source, "HandleHashResult hash_held_file_on_worker(HANDLE h, std::function<void()> f) { return {}; }",
+             "std::function"),
         ):
             with self.subTest(line=line):
                 got = core_problems({**self.core, rel: self.core[rel] + "\n" + line + "\n"})
                 self.assertEqual(len(got), 1, got)
                 self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
         source_text = self.core[source]
-        for old, new in (("os->held = std::move(held_in);", "os->held = held_in;"),
+        for old, new in (("os->duplicate = std::move(held_in);", "os->duplicate = held_in;"),
+                         ("os->held = os->duplicate.get();", "os->held = INVALID_HANDLE_VALUE;"),
                          ("os_ops(std::move(held))", "os_ops(held)"),
                          ("yuzu::win::NoReparseHandle held_in", "std::shared_ptr<OsFile> held_in")):
             weakened = source_text.replace(old, new)
@@ -588,6 +935,120 @@ class BoundedOsCall(unittest.TestCase):
                 got = core_problems({k: v for k, v in self.core.items() if k != rel})
                 self.assertEqual(len(got), 1, got)
                 self.assertTrue(got[0].startswith(rel + ":") and "missing" in got[0], got)
+        # the body the descriptor hash shares is declared in the held-file header and defined with the hash
+        for rel in (held, source):
+            weakened = self.core[rel].replace("hash_held_file_on_worker", "hash_other_file_on_worker")
+            with self.subTest(body=rel):
+                self.assertNotEqual(weakened, self.core[rel])
+                got = core_problems({**self.core, rel: weakened})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(rel + ":") and "hash_held_file_on_worker" in got[0], got)
+
+    def test_selftest_the_descriptor_hash_takes_no_default_or_function(self):
+        for rel in DESCRIPTOR_HASH_UNIT:
+            for line, needle in (
+                ("YUZU_EXPORT int hash_open_descriptor(int r, std::function<void()> f);", "std::function"),
+                ("YUZU_EXPORT int hash_open_descriptor(int r, int d = 3);", "'='"),
+            ):
+                with self.subTest(rel=rel, line=line):
+                    got = core_problems({**self.core, rel: self.core[rel] + "\n" + line + "\n"})
+                    self.assertEqual(len(got), 1, got)
+                    self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
+        # the seam may take a std::function; a comment or a literal is not a signature
+        quiet = ("// hash_open_descriptor(int r, std::function<void()> f = {})\n"
+                 'auto s = "hash_open_descriptor(int d = 3)";\n'
+                 "YUZU_EXPORT int hash_open_descriptor_for_test(int s, std::function<void()> b, int d = 3);\n")
+        for rel in DESCRIPTOR_HASH_UNIT:
+            self.assertEqual(core_problems({**self.core, rel: self.core[rel] + quiet}), [])
+        for rel in DESCRIPTOR_HASH_UNIT:  # a missing file is flagged
+            with self.subTest(missing=rel):
+                got = core_problems({k: v for k, v in self.core.items() if k != rel})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(rel + ":") and "missing" in got[0], got)
+
+    def test_selftest_the_profile_list_read_takes_no_default_or_function(self):
+        header, source = PROFILE_LIST_UNIT
+        for rel, line, needle in (
+            (header, "YUZU_EXPORT ProfileListRead read_profile_list(std::function<int()> f);", "std::function"),
+            (header, "YUZU_EXPORT ProfileListRead read_profile_list(std::chrono::milliseconds d = 5s);", "'='"),
+            (source, "ProfileListRead read_profile_list(std::chrono::milliseconds d, int n = 1) { return {}; }", "'='"),
+        ):
+            with self.subTest(line=line):
+                got = core_problems({**self.core, rel: self.core[rel] + "\n" + line + "\n"})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
+        # the seam may take a std::function: it is not the production function
+        seam = "YUZU_EXPORT ProfileListRead read_profile_list_for_test(int d, const std::function<int()>& r);"
+        self.assertEqual(core_problems({**self.core, header: self.core[header] + "\n" + seam + "\n"}), [])
+        # a missing file is flagged
+        self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
+
+    def test_selftest_the_action_slot_takes_no_default_or_function(self):
+        header, source = ACTION_SLOT_UNIT
+        for rel, line, needle in (
+            (header, "[[nodiscard]] inline ActionSlotHold try_hold_action_slot(std::function<int()> f) noexcept;",
+             "std::function"),
+            (header, "[[nodiscard]] inline ActionSlotHold try_hold_action_slot(ActionSlotId id = Walk) noexcept;", "'='"),
+            (header, "YUZU_EXPORT bool acquire_action_slot(ActionSlotId id, int n = 1) noexcept;", "'='"),
+            (source, "void release_action_slot(ActionSlotId id, std::function<void()> f) noexcept {}", "std::function"),
+        ):
+            with self.subTest(line=line):
+                got = core_problems({**self.core, rel: self.core[rel] + "\n" + line + "\n"})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
+        # a missing file is flagged
+        self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
+
+    def test_selftest_the_keychain_match_limit_and_string_buffer(self):
+        (source,) = KEYCHAIN_UNIT
+        real = self.core[source]
+        limit = "CFDictionarySetValue(query, kSecMatchLimit, number.get());"
+        for what, mutated, needle in (
+            ("a limit set elsewhere", real + "\nvoid f() { CFDictionarySetValue(q, kSecMatchLimit, n); }\n",
+             "set once, inside set_match_limit"),
+            ("a limit not set inside set_match_limit", real.replace(limit, ";"), "set once, inside set_match_limit"),
+            ("a query for everything", real + "\nauto v = kSecMatchLimitAll;\n", "spells kSecMatchLimitAll"),
+            ("an unsized string read", real + "\nvoid g() { CFStringGetCString(s, b, n, e); }\n",
+             "spells CFStringGetCString"),
+            ("a buffer built from the maximum size",
+             real + "\nvoid h() { CFStringGetMaximumSizeForEncoding(n, e); }\n", "CFStringGetMaximumSizeForEncoding"),
+            ("a buffer built before the bound is judged",
+             real.replace("detail::fits_field_bound(out.length)", "true"), "before it builds a buffer"),
+            ("the limit is the cap itself", real.replace("static_cast<long long>(cap) + 1", "static_cast<long long>(cap)"),
+             "must set the cap plus one"),
+            ("no return for a string over the bound",
+             real.replace("out.state = detail::FieldText::State::over_bound;\n        return out;",
+                          "out.state = detail::FieldText::State::over_bound;"),
+             "must return for a string over the bound"),
+            ("a label over the bound not flagged",
+             real.replace("out.label_over_bound = label.state == detail::FieldText::State::over_bound;", ""),
+             "set label_over_bound"),
+            *((f"the cut of the {key} text dropped",
+               re.sub(rf'(cut = detail::add_constraint_text\(kv, "{key}", .*?) \|\| cut;', r"\1;", real),
+               "keep the cut") for key in ("policy_string", "policy")),
+        ):
+            with self.subTest(what):
+                self.assertNotEqual(mutated, real, what)  # the mutation found its text
+                got = core_problems({**self.core, source: mutated})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(source + ":") and needle in got[0], got)
+
+    def test_selftest_the_late_return_hook_cannot_throw(self):
+        (header,) = DRIVER_UNIT
+        real = self.core[header]
+        clause = "std::is_nothrow_invocable_v<OnLate&>"
+        for what, mutated in (
+            ("the clause dropped", real.replace(clause, "true")),
+            ("a hook that may throw", real.replace(clause, "std::is_invocable_v<OnLate&>")),
+            ("the assert commented out", real.replace("static_assert(std::is_nothrow_move_constructible_v<OnLate>",
+                                                      "// static_assert(std::is_nothrow_move_constructible_v<OnLate>")),
+        ):
+            with self.subTest(what):
+                self.assertNotEqual(mutated, real, what)  # the mutation found its text
+                got = core_problems({**self.core, header: mutated})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(header + ":") and "late-return hook" in got[0], got)
+        self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != header})), 1)
 
     def test_selftest_the_tag_attribute_unit_stays_rights_free_and_single_site(self):
         header, source = FILE_EA_UNIT
@@ -746,11 +1207,21 @@ class BoundedOsCall(unittest.TestCase):
                 'void i() { read_file_content_chunks(); my_read_file_content_chunk(); }\n'
                 '// read_efi_variable(v, d)\nauto x = "read_efi_variable(";\n'
                 'void j() { read_efi_variables(); my_read_efi_variable(); }\n'
-                '// hash_file_handle_bounded(h, 1, d, c, m)\nauto y = "hash_file_handle_bounded(";\n'
-                'void k() { my_hash_file_handle_bounded_x(); }\n'
-                '// read_tag_ea_bounded(h, d) write_tag_ea_bounded(h, v, s, d)\nauto z = "write_tag_ea_bounded(";\n'
-                'void l() { my_read_tag_ea_bounded_x(); write_tag_ea_bounded_x(); }\n')
+                '// read_volume_names(d)\nauto y = "read_volume_names(";\n'
+                'void k() { read_volume_names_for_x(); my_read_volume_names(); }\n'
+                '// read_macos_firmlinks(m, d)\nauto z = "read_macos_firmlinks(";\n'
+                'void l() { read_macos_firmlinks_x(); my_read_macos_firmlinks(); }\n'
+                '// hash_file_handle_bounded(h, 1, d, c, m)\nauto hy = "hash_file_handle_bounded(";\n'
+                'void hk() { my_hash_file_handle_bounded_x(); }\n'
+                '// hash_open_descriptor(q, d)\nauto hz = "hash_open_descriptor(";\n'
+                'void hd() { my_hash_open_descriptor(); hash_open_descriptors(); }\n'
+                '// read_tag_ea_bounded(h, d) write_tag_ea_bounded(h, v, s, d)\nauto tz = "write_tag_ea_bounded(";\n'
+                'void tl() { my_read_tag_ea_bounded_x(); write_tag_ea_bounded_x(); }\n')
         self.assertEqual(self.run_gate(edits={"shares/src/planted.cpp": text}), [])
+        flag = ('// auto c = std::make_shared<std::atomic<bool>>(false);\n'
+                'auto s = "std::make_shared<std::atomic<bool>>(";\n'
+                'void f() { make_hash_cancel_flag(); my_make_shared_atomic(); }\n')
+        self.assertEqual(self.run_gate(edits={"imprint/src/planted.cpp": flag}), [])
         unit = ("// AdjustTokenPrivileges( FILE_FLAG_BACKUP_SEMANTICS SetFilePointerEx( spdlog::warn\n"
                 'auto s = "SeBackupPrivilege spdlog";\n/* hash_file_handle_bounded(h, std::function f = 1) */\n')
         header, source, held = HANDLE_HASH_UNIT

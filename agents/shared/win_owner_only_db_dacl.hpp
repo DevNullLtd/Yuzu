@@ -60,8 +60,8 @@
  * SQLite's Windows VFS ignores SQLITE_OPEN_NOFOLLOW (CreateFileW follows a reparse point), so a
  * link swapped into the entry between the last check and SQLite's own CreateFileW is followed.
  * Recorded limits: outside WAL mode SQLite re-creates -journal per write with the inherited ACL;
- * the pass works on the wide path while both callers hand SQLite path.string() (the ANSI code
- * page, pre-existing at echo_db.cpp and kv_store.cpp (#9027)).
+ * the pass works on the wide path; Echo and Imprint hand SQLite the UTF-8 name of the path they
+ * checked, and KvStore hands it path.string() (the ANSI code page, #9027).
  *
  * VOLUMES. Measured on a Windows host, on FAT32 and on exFAT, as an administrator and as SYSTEM:
  * the volume's flags lack FILE_PERSISTENT_ACLS, an owner read answers success with S-1-1-0 (also
@@ -75,7 +75,7 @@
  * replaced.
  * On a volume that has the flag, or whose flags cannot be queried, a file whose owner never reads
  * as an accepted one is not judged by the call of this pass that creates it and is judged foreign
- * by the next one. Both callers run the pass again at the end of open(), so both refuse such a
+ * by the next one. Echo and Imprint run the pass again at the end of open(), so both refuse such a
  * database from the FIRST open (read from the code; no such volume was measured). KvStore moves
  * nothing on either kind of volume: it moves a store only after a file it has just created beside
  * it reads back as its own (kv_store.cpp).
@@ -214,12 +214,28 @@ inline DWORD delete_planted_file(const std::filesystem::path& file) {
 /// What `secure_db_files` found. `refusal` stops the open. `main_not_ours` (set with `refusal`) is
 /// the bare reason the main file is foreign-owned or hard-linked. `main_access_denied` is true when
 /// both opens of the main file answered ERROR_ACCESS_DENIED (see the banner); it is never a
-/// refusal, and the pass then does nothing beside the main file. `notes` are for the caller to log.
+/// refusal, and the pass then does nothing beside the main file. `hardening_incomplete` is true when
+/// a file was left with the ACL it already had, or its owner could not be read, so the pass cannot
+/// vouch that every file is owner-only; the callers that favour availability only log `notes`, and a
+/// caller that fails closed refuses on it. `notes` are for the caller to log.
 struct SecuredDbFiles {
     std::optional<std::string> refusal;
     std::optional<std::string> main_not_ours;
     bool main_access_denied = false;
+    bool hardening_incomplete = false;
+    /// The first note that made `hardening_incomplete` true: the cause a caller that refuses on it
+    /// quotes (`notes` also holds notes of other kinds, so the first note need not be the cause).
+    std::optional<std::string> incomplete_note;
     std::vector<std::string> notes;
+
+    /// Records a file the pass could not vouch for: sets `hardening_incomplete`, keeps the first such
+    /// note as `incomplete_note` and appends every one to `notes`.
+    void note_incomplete(std::string note) {
+        hardening_incomplete = true;
+        if (!incomplete_note)
+            incomplete_note = note;
+        notes.push_back(std::move(note));
+    }
 };
 
 /// Creates or re-secures `db`, `db`-wal, -shm and -journal (see the banner). `db_label` names the
@@ -297,7 +313,7 @@ struct SecuredDbFiles {
             // the agent's own. An entry that cannot be removed fails the open with a refusal that
             // names it. Only beside a main file that is established as the agent's own.
             if (is_main || !main_ours || look_err != ERROR_ACCESS_DENIED) {
-                result.notes.push_back(std::format(
+                result.note_incomplete(std::format(
                     "could not open {} to secure it (error {}); it keeps its current ACL", name,
                     open_err));
                 continue;
@@ -333,7 +349,7 @@ struct SecuredDbFiles {
                                      name);
             }
             if (owner_rc != ERROR_SUCCESS) {
-                result.notes.push_back(std::format("could not read the owner of {} (error {}); the "
+                result.note_incomplete(std::format("could not read the owner of {} (error {}); the "
                                                    "owner test is skipped for it",
                                                    name, owner_rc));
             }
@@ -388,7 +404,7 @@ struct SecuredDbFiles {
         }
         if (!can_secure) {
             // Ours by owner and link count, but its DACL withholds WRITE_DAC: nothing to apply.
-            result.notes.push_back(std::format(
+            result.note_incomplete(std::format(
                 "could not open {} to secure it (error {}); it keeps its current ACL", name,
                 open_err));
             continue;
@@ -397,7 +413,7 @@ struct SecuredDbFiles {
         // is ours: re-secure in place. Best-effort -- availability of a diagnostics DB over
         // confidentiality.
         if (const DWORD rc = dacl.apply(h.get()); rc != ERROR_SUCCESS) {
-            result.notes.push_back(std::format("could not apply the owner-only DACL to {} (error "
+            result.note_incomplete(std::format("could not apply the owner-only DACL to {} (error "
                                                "{}); it keeps its current ACL",
                                                name, rc));
         }

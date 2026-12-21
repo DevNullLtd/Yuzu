@@ -5,6 +5,8 @@
 #include <yuzu/server/auth.hpp> // auth::Session (service_scope_authority_ok)
 
 #include <cstdint>
+#include <expected>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -133,6 +135,17 @@ template <class Scope>
     return session.token_scope_service.empty() || scope.has_value();
 }
 
+/// Stream recheck only (#7815, `AuthRoutes::stream_authority`): may a STALE legacy-open view have
+/// produced this gate answer? True for a narrowed admit and for `Forbidden`, the two answers a
+/// fresh disabled view would not give. An unfiltered admit, `Unauthenticated`, `Degraded` and
+/// `InvariantViolated` stand as they are (the last still closes the stream at once).
+[[nodiscard]] inline bool
+stale_view_unreliable(const std::expected<VisibleSet, GateFailure>& answer) {
+    if (answer.has_value())
+        return answer->has_value();
+    return answer.error() == GateFailure::Forbidden;
+}
+
 /// The `gate` and `site` labels of `yuzu_server_authz_service_scope_unrestricted_refused_total`
 /// (closed sets; `refuse_service_scoped_unrestricted` maps them to label text).
 enum class UnrestrictedRefusalGate : std::uint8_t { kFleetRead, kListRead };
@@ -178,7 +191,9 @@ public:
     /// The raw `VisibleSet`, for a caller that must hand the scope to a
     /// store query (e.g. a SQL id-list) rather than filter an
     /// already-resolved list.
-    [[nodiscard]] const VisibleSet& visible_for_query() const { return visible_; }
+    [[nodiscard]] const VisibleSet& visible_for_query() const& { return visible_; }
+    /// The same set, moved out of a witness that is about to die (a per-tick stream recheck).
+    [[nodiscard]] VisibleSet visible_for_query() && { return std::move(visible_); }
 
 private:
     friend class yuzu::server::AuthRoutes;
@@ -211,6 +226,9 @@ struct FleetReadGate {
     /// that forgets to overwrite this on the admitted path filters
     /// everything out rather than leaking the whole fleet.
     VisibleSet scope{deny_all()};
+    /// The session this gate authenticated and admitted. The stream routes use it for the whole
+    /// attach (`stream_attach.hpp`) and refuse an admit that reports none.
+    std::optional<auth::Session> session{};
 };
 
 } // namespace yuzu::server::authz

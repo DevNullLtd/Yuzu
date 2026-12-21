@@ -18,7 +18,7 @@ The plugin reports how a device is attached to its network: its adapters, addres
 
 | Action | Windows | macOS | Linux |
 |---|---|---|---|
-| `adapters` | `GetAdaptersAddresses`; loopback and tunnel-type adapters are left out | `getifaddrs` and `SIOCGIFMEDIA`; `lo0` is listed | rtnetlink link dump; `lo` is left out |
+| `adapters` | `GetAdaptersAddresses`; loopback is left out, tunnel adapters are listed | `getifaddrs` and `SIOCGIFMEDIA`; `lo0` is listed | rtnetlink link dump; `lo` is left out |
 | `ip_addresses` | `GetAdaptersAddresses`; each adapter's own first gateway | `getifaddrs` plus the routing-socket default route; one host-wide gateway | rtnetlink address and route dump; one host-wide default gateway |
 | `dns_servers` | each adapter's DNS list | SystemConfiguration dynamic store | `nameserver` lines of `/etc/resolv.conf` |
 | `proxy` | WinHTTP Internet Explorer settings of each signed-in user, read in that user's session | SystemConfiguration proxy settings (HTTP and PAC only) | `*_proxy` variables in the agent's own environment |
@@ -26,6 +26,16 @@ The plugin reports how a device is attached to its network: its adapters, addres
 | `arp` | `GetIpNetTable2` | routing-socket neighbour dump | `/proc/net/arp` (IPv4 only) |
 | `routes` | `GetIpForwardTable2` | routing-socket `NET_RT_DUMP` | rtnetlink `RTM_GETROUTE` for IPv4 and IPv6 |
 | `mapped_drives` | WNet enumeration of each signed-in user's connected drives, read in that user's session | not supported (returns a `drive\|unsupported` row) | not supported (returns a `drive\|unsupported` row) |
+
+Every `adapters` row ends with a `kind` column, a closed vocabulary (`ethernet`, `loopback`, `tunnel`, `vpn`, `ppp`, `virtual`, `other`) taken only from what the OS declares for the interface, never from the adapter's name on Windows or Linux. The two Windows status rows (a failed read and an empty list) carry `-` in that column:
+
+| OS | Where `kind` comes from | Mapping |
+|---|---|---|
+| Windows | the adapter's ifType | Ethernet and Wi-Fi: `ethernet`; software loopback: `loopback`; tunnel: `tunnel`; PPP: `ppp`; proprietary virtual: `virtual`; any other type: `other`. Windows never answers `vpn`: the adapter record has no field that says so, so a VPN client reads as `tunnel`, `ppp` or `virtual` by how its driver registers. |
+| Linux | the rtnetlink driver kind (`IFLA_INFO_KIND`), then the link type | `wireguard`, `xfrm`, `ovpn`, `vti`, `vti6`: `vpn`; `tun`: `tunnel` (a tap device, which carries Ethernet frames, is `virtual`); `gre`, `gretap`, `ip6gre`, `ip6gretap`, `ipip`, `sit`, `ip6tnl`, `vxlan`, `geneve`, `erspan`, `ip6erspan`, `gtp`, `l2tpeth`, `bareudp`: `tunnel`; `ppp`: `ppp`; any other driver kind (`bridge`, `veth`, `vlan`, ...): `virtual`. With no driver kind the link type decides: Ethernet is `ethernet`, loopback `loopback`, PPP `ppp`, the IP tunnel link types `tunnel`, anything else `other`. |
+| macOS | the interface type | loopback, PPP, `gif` and `stf` (tunnel), bridge, VLAN and link aggregate (virtual), Ethernet. A tunnel or VPN pseudo device registers as the unnamed other type, so for that one type the kernel's own unit-name family decides: `utun` is `tunnel`, `ipsec` is `vpn`. An interface with no link-layer entry is `other`. |
+
+The loopback row set differs by OS and is not aligned: Windows and Linux leave loopback out, macOS lists `lo0` with kind `loopback`. On Windows a tunnel adapter's addresses and resolvers also appear in `ip_addresses` and `dns_servers`. The Linux `status` of a device in `IF_OPER_UNKNOWN` (tun, tap, WireGuard) is `up` when both `IFF_UP` and `IFF_LOWER_UP` are set and `down` otherwise; every other known operational state reads `down`, and `unknown` appears only when the kernel sends no operational state.
 
 On Windows `proxy` and `mapped_drives` answer one signed-in user's setting, so the agent runs them in each signed-in user's session through its user-session bridge (the installer-registered task and helper) with a 30-second limit, and the answer holds one `user` row, one `session` row and that user's rows per signed-in session; `session_user` limits the call to one account. When nobody is signed in, or the task is absent, the call is answered `status|not_reachable` (see Caveat 2). `mapped_drives` reads the user's connected drives with `WNetOpenEnumW` and `WNetEnumResourceW` and stops at 256 rows; the plugin reads no registry key for it. The WNet enumeration has no time limit of its own: a read that does not return is answered `status|timeout` and the helper then leaves. On Windows `adapters`, `ip_addresses` and `dns_servers` share one adapter-list read, made inside the agent core and bounded at 5 seconds (see Result status). `arp` and `routes` each stop at 20,000 rows so a very large or forged table cannot grow a response without bound. `routes` reports the configured table (IPv4 and IPv6 together, with destination prefix, gateway, interface, metric, table, route type and origin), not the host's own addresses, and only after per-OS filtering described under Caveat 5. A read that fails or is cut short is reported through the result status, never as an empty success.
 
@@ -49,7 +59,8 @@ flowchart LR
 | Is this device sending all its traffic through a VPN? | `routes` | Look at the default routes (`prefix_len` 0, destination `0.0.0.0` or `::`) and at the split-default pair `0.0.0.0/1` and `128.0.0.0/1` (IPv6 `::/1` and `8000::/1`) that many VPN clients install. A default or split-default route whose `interface` is the VPN adapter means a full tunnel; routes for specific networks via the VPN with a different default means a split tunnel. The table lists routes, it does not work out which route wins for a destination, and on Linux the policy rules that steer traffic between tables are not read. |
 | Is there an unexpected default route (a second gateway, a hijacked path)? | `routes` | Count the rows with `prefix_len` 0 per `family` and compare `gateway`, `interface` and `metric`. Windows and Linux give a metric; macOS has none and lists interface-scoped defaults (such as one per VPN tunnel) as ordinary rows. |
 | Which networks go via which gateway? | `routes` | Non-default rows with a `gateway` are routed hops; a `gateway` of `-` is directly attached. `origin` says who installed the route, with a different vocabulary per OS (Caveat 5). |
-| What are this device's addresses, MACs and link state? | `adapters`, `ip_addresses` | Per adapter. Tunnel-type adapters and loopback are skipped on Windows; see Caveat 2. |
+| What are this device's addresses, MACs and link state? | `adapters`, `ip_addresses` | Per adapter. Loopback is skipped on Windows and Linux; tunnel adapters are listed with their `kind`, and a Windows hardware address that is not exactly six bytes reads `-`; see Caveat 2. |
+| Which adapters are tunnels or VPNs? | `adapters` | The `kind` column: `tunnel`, `vpn`, `ppp` or `virtual`. It says how the OS declares the interface, not whether traffic is encrypted or which service owns it; Windows never answers `vpn`, so a Windows VPN client appears as `tunnel`, `ppp` or `virtual` and `routes` is the place to see whether traffic goes through it. |
 | Which resolvers does it use? | `dns_servers` | Windows: per adapter. macOS: the dynamic store. Linux: only what `/etc/resolv.conf` lists, which on a host that runs a local resolver stub is the stub address, not the upstream servers. |
 | Does it use a proxy? | `proxy` | Windows reports each signed-in user's own Internet Explorer setting, one set of rows per user; a user who is not signed in is not read. macOS reports HTTP and PAC only, Linux reports only variables the agent process inherited. A result of `none` is not a statement about any user's browser, and `unavailable` means the read itself failed. |
 | Which network drives does a user have connected? | `mapped_drives` | Windows only, for each signed-in user: the drive letter, the remote UNC path and the provider. `drive\|none` means that user has no connected drive; a user who is not signed in answers `not_reachable`, which is not the same answer. |
@@ -122,7 +133,7 @@ On macOS and Linux a host with several default routes still shows a single gatew
 
 | OS | Runs as | Extra grant needed | Measured | If the read is refused |
 |---|---|---|---|---|
-| Windows | agent service account (LocalSystem today, #1442) | **None.** Every leg is a native Win32 read API; none requires elevation. | 2026-09-07 on bare metal as `SYSTEM`; `routes` 2026-10-03 on bare metal as `SYSTEM` | no dedicated `PERMISSION_DENIED` path: a failed API call returns `rc=1`, with an in-band error row for `adapters` and no rows for `ip_addresses` and `dns_servers`, or `GetIpNetTable2 failed (rc=N)` (arp); `routes` instead returns `rc=0` with `UNAVAILABLE`/`PARTIAL` `network_config:routes_table_unavailable` |
+| Windows | agent service account (LocalSystem today, #1442) | **None.** Every leg is a native Win32 read API; none requires elevation. | 2026-09-07 on bare metal as `SYSTEM`; `routes` 2026-10-03 on bare metal as `SYSTEM` | no dedicated `PERMISSION_DENIED` path: a failed API call returns `rc=1` (the adapter-list calls also declare `UNAVAILABLE`/`PARTIAL` `network_config:adapter_list:win32_<code>`), with an in-band error row for `adapters` and no rows for `ip_addresses` and `dns_servers`, or `GetIpNetTable2 failed (rc=N)` (arp); `routes` instead returns `rc=0` with `UNAVAILABLE`/`PARTIAL` `network_config:routes_table_unavailable` |
 | macOS | agent daemon, root (no `_yuzu` account yet, #1455) | **None.** `getifaddrs`, `ioctl(SIOCGIFMEDIA)`, routing-socket sysctl reads and `SCDynamicStore` reads all work unprivileged. | 2026-09-07 as an unprivileged user (euid 501), below the agent's actual root runtime; `routes` 2026-10-03, also euid 501 | `UNAVAILABLE`/`PARTIAL` with a named provenance (for example `network_config:getifaddrs_failed`, `network_config:pf_route_arp_sysctl_failed`, `network_config:pf_route_dump_failed`) |
 | Linux | agent's own unprivileged account (`yuzu-agent` on the packaged unit) | **None** for adapters, ip_addresses, dns_servers, proxy, arp and routes (native reads only). `dns_cache` runs `resolvectl` or `systemd-resolve` through the bounded direct-argv runner (no elevation needed, but the tool must be present). | 2026-09-06 in a container as euid 0 (root), more privileged than the agent's real runtime; `routes` 2026-10-03, also euid 0 (an `RTM_GETROUTE` dump is an unprivileged read by design, but it was not measured below root) | `UNAVAILABLE`/`PARTIAL` with a named provenance (for example `network_config:resolv_conf_unreadable`, `network_config:proc_net_arp_unreadable`, `network_config:rtnetlink_routes_dump_incomplete`) |
 
@@ -145,26 +156,30 @@ Binaries and subprocesses: only the Linux `dns_cache` leg spawns a process, `res
 
 Pipe-delimited rows via `write_output()`. `adapters`/`ip_addresses`/`dns_servers`/`arp`/`routes` each emit one
 row per record under a single literal-prefix discriminator. `proxy` and `dns_cache` do **not** — see
-their own notes below the field tables. `-` marks a value the leg could not resolve; it never means
+their own notes below the field tables. Every free-text field of the `adapters`, `ip_addresses`,
+`dns_servers`, `arp` and `dns_cache` rows takes the shared row escape (`|` becomes `\|`, CR and LF become a space,
+interior backslashes are kept and a trailing backslash becomes `/`), so an adapter, interface or cache name cannot
+add a column or forge a row. `-` marks a value the leg could not resolve; it never means
 zero, and it is not used as a "no rows" sentinel (a leg that finds nothing on `adapters`/
 `ip_addresses`/`dns_servers`/`arp`/`routes` simply emits zero rows, which is itself a legitimate host state
 distinguished from failure by the typed result status).
 
 <!-- BEGIN GENERATED: plugin-doc-gen outputs -->
-**`device.network_config.adapters` — `name|mac|speed_mbps|status`**
+**`device.network_config.adapters` — `name|mac|speed_mbps|status|kind`**
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `name` | string | - | Windows, Linux, macOS | `en0` | Adapter's OS-reported display name (Windows friendly name; Linux/macOS kernel interface name). Values: free text. |
-| `mac` | string | - | Windows, Linux, macOS | `00:00:5e:00:53:04` | Adapter's MAC address, colon-separated hex, or '-' when the leg could not resolve one (loopback, tunnel/utun interfaces). |
+| `name` | string | - | Windows, Linux, macOS | `en0` | Adapter's OS-reported display name (Windows friendly name; Linux/macOS kernel interface name). A '\|' in the name is written as `\\|` and CR or LF as a space, so the name cannot add a column. Values: free text. |
+| `mac` | string | - | Windows, Linux, macOS | `00:00:5e:00:53:04` | Adapter's MAC address, colon-separated hex, or '-' when the leg could not resolve one: loopback and tunnel/utun interfaces, and on Windows any hardware address whose length is not exactly six bytes. |
 | `speed_mbps` | int64 | - | Windows, Linux, macOS | `1000` | Link speed reported by the OS, in megabits per second; 0 when unknown, inactive, or not applicable (loopback/tunnel). Values: integer Mbps, 0 for unknown/inactive (Linux/macOS); Windows emits the unclamped TransmitLinkSpeed sentinel (18446744073709) instead of 0 when the adapter reports no known speed — see Caveats. |
-| `status` | string | - | Windows, Linux, macOS | `up` | Adapter link state. Windows/Linux report the OS's OPERATIONAL state (IfOperStatus / IFLA_OPERSTATE); macOS reports the ADMINISTRATIVE IFF_UP flag instead, so a cable-unplugged Mac NIC can read 'up' where Windows/Linux would read 'down'. Values: up, down (Windows, macOS); up, down, unknown (Linux, when the kernel omits IFLA_OPERSTATE). |
+| `status` | string | - | Windows, Linux, macOS | `up` | Adapter link state. Windows/Linux report the OS's OPERATIONAL state (IfOperStatus / IFLA_OPERSTATE); macOS reports the ADMINISTRATIVE IFF_UP flag instead, so a cable-unplugged Mac NIC can read 'up' where Windows/Linux would read 'down'. A Linux interface in IF_OPER_UNKNOWN (tun, tap, WireGuard) reads 'up' when both IFF_UP and IFF_LOWER_UP are set and 'down' otherwise. Values: up, down (Windows, macOS); up, down, unknown (Linux, when the kernel omits IFLA_OPERSTATE). |
+| `kind` | string | - | Windows, Linux, macOS | `tunnel` | What the OS declares the adapter to be, from its interface type or driver family and never from its name on Windows or Linux. Windows maps the ifType (Ethernet and Wi-Fi: ethernet; loopback; tunnel; ppp; virtual) and never answers vpn, so a VPN client reads as tunnel, ppp or virtual by how its driver registers. Linux maps the rtnetlink driver kind (wireguard, xfrm, ovpn, vti: vpn; tun, gre, ipip, sit, vxlan, geneve and the other encapsulations: tunnel, a tap device virtual; ppp; any other driver kind: virtual) and, with no driver kind, the link type. macOS maps the interface type (if_data ifi_type: a bridge, VLAN or link aggregate is virtual) and, for the unnamed IFT_OTHER type, the kernel's unit-name family (utun: tunnel, ipsec: vpn). The two Windows status rows (a failed read and an empty list) carry '-' in this column. Values: ethernet, loopback, tunnel, vpn, ppp, virtual, other. |
 
 **`device.network_config.arp` — `interface|ip_address|mac_address|entry_type`**
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `interface` | string | - | Windows, Linux, macOS | `Ethernet` | Owning network interface name; always '-' on macOS, where the PF_ROUTE RTF_LLINFO dump carries no interface field. Values: interface name, or '-' (macOS, always). |
+| `interface` | string | - | Windows, Linux, macOS | `Ethernet` | Owning network interface name; always '-' on macOS, where the PF_ROUTE RTF_LLINFO dump carries no interface field. A '\|' in an interface name is written as `\\|` and CR or LF as a space, so the name cannot add a column. Values: interface name, or '-' (macOS, always). |
 | `ip_address` | string | - | Windows, Linux, macOS | `203.0.113.61` | Neighbour's IPv4 or IPv6 address. Values: IPv4 or IPv6 literal. |
 | `mac_address` | string | - | Windows, Linux, macOS | `00:00:5e:00:53:0f` | Neighbour's MAC address, colon-separated hex; '-' for a Windows entry with no resolved hardware address yet (incomplete). Linux drops all-zero-MAC rows rather than emitting '-'. Values: colon-separated hex, or '-' (Windows incomplete entries only). |
 | `entry_type` | string | - | Windows, Linux, macOS | `dynamic` | Static/dynamic/incomplete classification; always '-' on macOS, where the PF_ROUTE RTF_LLINFO dump carries no such distinction. Values: static, dynamic, incomplete (Windows only); static, dynamic (Linux); '-' (macOS, always). |
@@ -173,7 +188,7 @@ distinguished from failure by the typed result status).
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `name` | string | - | Windows | `windowsupdate.microsoft.com` | Resolved DNS name of the cached entry. Populated only on Windows — Linux emits opaque, unparsed resolvectl/systemd-resolve text under a different row shape, and macOS never populates this action at all. See Caveats. Values: free text (FQDN or reverse-lookup name). |
+| `name` | string | - | Windows | `windowsupdate.microsoft.com` | Resolved DNS name of the cached entry; a '\|' in it is written as `\\|` and CR or LF as a space. Populated only on Windows — Linux emits opaque, unparsed resolvectl/systemd-resolve text under a different row shape, and macOS never populates this action at all. See Caveats. Values: free text (FQDN or reverse-lookup name). |
 | `record_type` | string | - | Windows | `PTR` | DNS resource-record type of the cached entry, decoded from DnsGetCacheDataTable's wType. Populated only on Windows; an unrecognised wType value reports 'unknown'. Values: A, AAAA, CNAME, PTR, MX, SRV, unknown. |
 | `ttl` | int32 | - | Windows | `0` | Always the literal 0 — the Windows leg does not decode a real time-to-live from DnsGetCacheDataTable's cache entry structure, so this is not a measured value. |
 
@@ -181,7 +196,7 @@ distinguished from failure by the typed result status).
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `adapter` | string | - | Windows, Linux, macOS | `system` | Adapter owning this resolver on Windows; Linux and macOS report the system-wide resolver list under the literal value 'system' (resolv.conf and SCDynamicStore are not per-adapter). Values: adapter name (Windows), or the literal 'system' (Linux, macOS). |
+| `adapter` | string | - | Windows, Linux, macOS | `system` | Adapter owning this resolver on Windows; Linux and macOS report the system-wide resolver list under the literal value 'system' (resolv.conf and SCDynamicStore are not per-adapter). A '\|' in a Windows adapter name is written as `\\|` and CR or LF as a space, so the name cannot add a column. Values: adapter name (Windows), or the literal 'system' (Linux, macOS). |
 | `server` | string | - | Windows, Linux, macOS | `192.0.2.100` | Configured DNS server address. Values: IPv4 or IPv6 literal. |
 | `type` | string | - | Windows, Linux, macOS | `IPv4` | Address family of the server value. Values: IPv4, IPv6. |
 
@@ -189,7 +204,7 @@ distinguished from failure by the typed result status).
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `adapter` | string | - | Windows, Linux, macOS | `en0` | Adapter name the address belongs to (same name as the adapters action's name field). Values: free text. |
+| `adapter` | string | - | Windows, Linux, macOS | `en0` | Adapter name the address belongs to (same name as the adapters action's name field). A '\|' in the name is written as `\\|` and CR or LF as a space, so the name cannot add a column. Values: free text. |
 | `address` | string | - | Windows, Linux, macOS | `203.0.113.131` | IPv4 or IPv6 unicast address assigned to the adapter; an IPv6 link-local zone suffix ('%ifname') is stripped on macOS. Values: IPv4 or IPv6 literal. |
 | `prefix_length` | int32 | - | Windows, Linux, macOS | `24` | CIDR prefix length of the address's subnet. Values: integer, 0-32 (IPv4) or 0-128 (IPv6). |
 | `gateway` | string | - | Windows, Linux, macOS | `203.0.113.1` | Default gateway address for this row. Windows resolves it per-adapter (FirstGatewayAddress); Linux/macOS resolve a single system-wide default gateway and repeat it on every row. Values: IPv4 literal, or '-' when none or unresolved. |
@@ -257,7 +272,7 @@ a space, interior backslashes are kept and a trailing backslash becomes `/`). Se
 | `remote` | string | the UNC path as the user connected it | W only | `\\fileserver\projects` |
 | `provider` | string | the network provider's name, or `-` | W only | `Microsoft Windows Network` |
 
-**`dns_cache` — no shared row shape across platforms.** Windows: `cache_entry|name|record_type|0|` (the literal `0` is a hardcoded placeholder, not a real TTL, and the trailing field is always empty; `do_dns_cache`). Linux (`resolvectl` path): `cache_entry|<raw resolvectl line>`, one opaque field, not split into name, type and TTL. Linux (`systemd-resolve` fallback): `dns_stats|<raw statistics line>`, a different discriminator entirely. Every platform also has sentinel rows: `dns_cache|empty` (Windows, zero entries), `dns_cache|not_available|<reason>` (Windows and Linux, tool missing or query failed), `dns_cache|unsupported|<reason>` (macOS, always). The three schema-mapped fields below apply to the Windows structured row only.
+**`dns_cache` — no shared row shape across platforms.** Windows: `cache_entry|name|record_type|0|` (the literal `0` is a hardcoded placeholder, not a real TTL, and the trailing field is always empty; `do_dns_cache`). Linux (`resolvectl` path): `cache_entry|<raw resolvectl line>`, one opaque field, not split into name, type and TTL. Linux (`systemd-resolve` fallback): `dns_stats|<raw statistics line>`, a different discriminator entirely. Every platform also has sentinel rows: `dns_cache|empty` (Windows, zero entries), `dns_cache|not_available|<reason>` (Windows and Linux, tool missing or query failed; both declare the result status `UNAVAILABLE`, see Result status), `dns_cache|unsupported|<reason>` (macOS, always). The three schema-mapped fields below apply to the Windows structured row only.
 
 | Field | Type | Values | Available | Example |
 |---|---|---|---|---|
@@ -283,10 +298,12 @@ Read the table by its first column. `OK` means the read was complete, and then z
 | `UNAVAILABLE` / `PARTIAL` (rc 1) | partial | `windows:wnet:open_failed` / `windows:wnet:enum_failed` | Windows `mapped_drives`, `WNetOpenEnumW` failed, or `WNetEnumResourceW` failed part-way (or one entry was larger than the 16 KiB buffer); the row is `drive\|unavailable\|<token>` and no drive row is written |
 | `CONSTRAINED` / `PARTIAL` | partial | `windows:wnet:row_cap` | Windows `mapped_drives`, the user has more than 256 connected drives; the first 256 are reported |
 | `UNAVAILABLE` / `PARTIAL` | partial | `network_config:no_resolver_cache_tool` | Linux `dns_cache`, neither `resolvectl` nor `systemd-resolve` available/usable |
+| `UNAVAILABLE` / `PARTIAL` | partial | `network_config:dns_cache:dnsapi_missing` / `network_config:dns_cache:export_missing` / `network_config:dns_cache:query_failed` | Windows `dns_cache`, `dnsapi.dll` could not be loaded, it has no `DnsGetCacheDataTable` export, or the call failed; the row is `dns_cache\|not_available\|<reason>` and the return code is 0 |
 | — (forwarded) | — | — | Linux `dns_cache`, a `resolvectl`/`systemd-resolve` subprocess failure is forwarded via `yuzu::agent::forward_runner_failure` (its own CONSTRAINED/UNAVAILABLE classification; not independently verified here — see Caveats) |
 | `CONSTRAINED`/`UNAVAILABLE` / `PARTIAL` | partial | `network_config:arp_row_cap_reached`, `network_config:proc_net_arp_unreadable`, `network_config:proc_net_arp_read_error` | Linux `arp`, 20k-row cap hit, or `/proc/net/arp` unreadable/errored |
 | `CONSTRAINED`/`UNAVAILABLE` / `PARTIAL` | partial | `network_config:pf_route_arp_sysctl_failed`, `network_config:pf_route_arp_truncated`, `network_config:arp_row_cap_reached` | macOS `arp`, PF_ROUTE ARP sysctl failed/truncated, or 20k-row cap hit |
 | `CONSTRAINED` / `PARTIAL` | partial | `network_config:arp_row_cap_reached` | Windows `arp`, 20k-row cap hit |
+| `UNAVAILABLE` / `PARTIAL` (rc 1) | partial | `network_config:adapter_list:win32_<code>` | Windows `adapters`, `ip_addresses`, `dns_servers`, the adapter-list read completed but the OS refused it with that Win32 error (the code is also in one agent log warning). `adapters` writes its error row, the other two write no rows |
 | `CONSTRAINED` / `PARTIAL` (rc 1) | partial | `network_config:adapter_list:deadline_exceeded` / `network_config:adapter_list:call_in_progress` / `network_config:adapter_list:abandoned_call_pending` | Windows `adapters`, `ip_addresses`, `dns_servers`, the adapter-list read did not complete: no answer within its 5 s limit (or it could not be started), another read still in progress, or an earlier read that passed the limit has still not returned. `adapters` writes its error row, the other two write no rows |
 | `CONSTRAINED` / `PARTIAL` | partial | `network_config:routes_row_cap_reached` | `routes` on any OS, the 20k-row cap was hit; the first 20,000 routes are reported, the table is longer |
 | `CONSTRAINED` / `PARTIAL` | partial | `network_config:rtnetlink_routes_dump_incomplete` | Linux `routes`, the RTM_GETROUTE dump did not complete (error, truncation, foreign-datagram flood, timeout, the kernel aborting it with an errno in the closing NLMSG_DONE, or the kernel flagging that the table changed during the read — NLM_F_DUMP_INTR, so rows may repeat or be missing); the rows decoded so far are reported |
@@ -303,13 +320,13 @@ Read the table by its first column. `OK` means the read was complete, and then z
 | `CONSTRAINED` / `PARTIAL` | partial | `subprocess_runner:signaled` | Linux `dns_cache`, the `resolvectl`/`systemd-resolve` child was killed by a signal rather than exiting cleanly |
 | `OK` / `PARTIAL` | partial | `subprocess_runner:line_limit` | Linux `dns_cache`, the runner capped `resolvectl`/`systemd-resolve` output at its line limit and killed the still-producing child — a deliberate bounded stop, not a failure |
 
-Windows sets a typed status on `proxy` only when the WinHTTP call failed and never on `dns_cache`, and on `adapters`, `ip_addresses` and `dns_servers` sets one only when the adapter-list read did not complete: an API call that answers with an error there returns `rc=1` with no typed status (see Privileges above). `mapped_drives` sets its own (open or enumeration failure, row cap). `arp` and `routes` set their own (`arp`: row-cap `CONSTRAINED`; `routes`: row cap, an unavailable table, an unformattable row). No action on any OS sets `PERMISSION_DENIED`: a refused read surfaces as `UNAVAILABLE` or `CONSTRAINED` with a named reason, or as an in-band error row.
+Windows sets a typed status on `proxy` only when the WinHTTP call failed, on `dns_cache` only when the read could not run, and on `adapters`, `ip_addresses` and `dns_servers` only when the adapter-list read did not complete or the OS refused it (the refusal also returns `rc=1`; see Privileges above). `mapped_drives` sets its own (open or enumeration failure, row cap). `arp` and `routes` set their own (`arp`: row-cap `CONSTRAINED`; `routes`: row cap, an unavailable table, an unformattable row). No action on any OS sets `PERMISSION_DENIED`: a refused read surfaces as `UNAVAILABLE` or `CONSTRAINED` with a named reason, or as an in-band error row.
 
 ### Where the data goes
 
 - **Instruction result.** Rows travel over the agent's mTLS gRPC channel as the command response and land in the ResponseStore, queryable at `/api/responses/{id}`.
 - **Device page "Get live info".** `ip_addresses`, `arp`, `dns_cache` and `adapters` back four of the live-snapshot cards (`device.live.netconfig` "Adapters & IP", `device.live.arp` "ARP", `device.live.dns_cache` "DNS cache", `device.live.adapters` "Network adapters"), dispatched through the shared "Get live info" chokepoint; the REST route and the MCP tool serve the same four (`kind=netconfig`, `arp`, `dns_cache`, `adapters`) behind a global `Infrastructure:Read` grant. This dispatch is deliberately untracked (no ExecutionTracker row, not in the executions drawer) because it fires one query per card on every click.
-- **Daily-sync device_ci source (ADR-0016).** `adapters` is one of the four plugin reads (`hardware`, `device_identity`, `os_info`, `network_config`) the `device_ci` daily-sync source invokes in process to build the device's configuration-item record; its MAC addresses are deduped and sorted, and the first becomes the record's primary MAC. A MAC address is device-identifying data, so this source is in the GDPR personal-data and behavioural-PII tier of the daily-sync routed concern. A failed `adapters` read aborts the whole sync cycle rather than syncing a partial record.
+- **Daily-sync device_ci source (ADR-0016).** `adapters` is one of the four plugin reads (`hardware`, `device_identity`, `os_info`, `network_config`) the `device_ci` daily-sync source invokes in process to build the device's configuration-item record; its MAC addresses are deduped and sorted, and the first becomes the record's primary MAC. The source splits each row on an unescaped pipe, so an escaped pipe in an adapter name shifts no column, and it does not read the `kind` column. A Windows tunnel adapter whose hardware address is exactly six bytes counts in the MAC roll-up (an all-zero address is dropped); a Windows hardware address of any other length reads `-` and does not. A MAC address is device-identifying data, so this source is in the GDPR personal-data and behavioural-PII tier of the daily-sync routed concern. A failed `adapters` read (a non-zero return code or a truncated capture) aborts the whole sync cycle rather than syncing a partial record.
 - **Not consumed by** Echo, DEX or Prometheus metrics.
 - **Sensitivity.** `adapters` rows carry the host's own MAC addresses, and `arp` rows carry the MAC and IP address of every other device currently seen on the local subnet: device-identifying data by another route. `routes` rows carry the host's routing topology (internal networks, and the next-hop addresses and interface names of VPN and internal gateways), which is infrastructure detail rather than personal data. `ip_addresses` and `dns_servers` rows carry only this host's own address and resolver configuration. `dns_cache` entries can include hostnames of other devices the host has contacted (for example the names of phones or workstations on the LAN), which is potentially device-identifying. `proxy` and `mapped_drives` rows on Windows name the user: each user's rows follow a `user` row carrying the account name, so a result is personal data about that user, held under the normal read permission. `mapped_drives` rows carry remote UNC paths, which are share names a user chose and can name internal servers and projects. `proxy` rows otherwise carry network configuration only: the `proxy_address` value is credential-scrubbed on every OS and fails closed: when the value contains any `@`, everything up to the LAST `@` is replaced by `REDACTED@` (the scheme, the host of any earlier entry in a Windows proxy list, and a path `@` in a PAC URL are over-redacted on purpose), and a value with no `@` is otherwise reported with the shared row escape (`|` becomes `\|`, CR and LF become a space, interior backslashes are kept and a trailing backslash becomes `/`); the proxy host and port themselves are reported as configured. A decoy `@` in a proxy path makes the whole value read `REDACTED@<tail>`. Only `user:password@` userinfo is scrubbed: a secret in a PAC URL query string or path, or in a `bypass` / `no_proxy` value, is NOT removed (`bypass` values get the row escape only).
 - **Siblings:** `echo` has its own ARP collector that enumerates Windows ARP independently for the Echo capture surface; it is not a consumer of this plugin's `arp` action. `network_diag` covers listening ports and active connections, a distinct surface from this plugin's adapter, address, DNS and ARP inventory.
@@ -318,44 +335,44 @@ Windows sets a typed status on `proxy` only when the WinHTTP call failed and nev
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-12 · elevated administrator session (non-interactive scheduled task) · leg-hash 7b82b6fe771d
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-19 · interactive user (elevated; addresses, MACs and DNS servers redacted) · leg-hash 665a4c04db08
 
 ```
 == action=adapters
-adapter|Ethernet 4|00:00:5e:00:53:01|18446744073709|down
-adapter|Tailscale|-|100000|up
-adapter|Ethernet 3|00:00:5e:00:53:02|1000|up
-adapter|Wi-Fi 2|00:00:5e:00:53:03|18446744073709|down
-adapter|Local Area Connection* 3|00:00:5e:00:53:04|18446744073709|down
-adapter|Local Area Connection* 4|00:00:5e:00:53:05|18446744073709|down
-adapter|Bluetooth Network Connection|00:00:5e:00:53:06|3|down
-adapter|vEthernet (WSL (Hyper-V firewall))|00:00:5e:00:53:07|10000|up
+adapter|Ethernet 4|00:00:5e:00:53:01|18446744073709|down|ethernet
+adapter|Tailscale|-|100000|up|virtual
+adapter|Ethernet 3|00:00:5e:00:53:02|1000|up|ethernet
+adapter|Wi-Fi 2|00:00:5e:00:53:03|18446744073709|down|ethernet
+adapter|Local Area Connection* 3|00:00:5e:00:53:04|18446744073709|down|ethernet
+adapter|Local Area Connection* 4|00:00:5e:00:53:05|18446744073709|down|ethernet
+adapter|Bluetooth Network Connection|00:00:5e:00:53:06|3|down|ethernet
+adapter|vEthernet (WSL (Hyper-V firewall))|00:00:5e:00:53:07|10000|up|ethernet
 [result_status] UNDECLARED / UNKNOWN
 
 == action=ip_addresses
 ip|Ethernet 4|fe80::200:5eff:fe00:5301|64|-
-ip|Ethernet 4|169.254.100.1|16|-
+ip|Ethernet 4|169.254.167.91|16|-
 ip|Tailscale|fd7a:115c:a1e0::20|128|-
 ip|Tailscale|fe80::200:5eff:fe00:5302|64|-
-ip|Tailscale|198.51.100.11|32|-
-ip|Ethernet 3|fe80::200:5eff:fe00:5303|64|203.0.113.1
-ip|Ethernet 3|203.0.113.149|24|203.0.113.1
+ip|Tailscale|100.64.0.1|32|-
+ip|Ethernet 3|fe80::200:5eff:fe00:5303|64|192.0.2.2
+ip|Ethernet 3|192.0.2.3|24|192.0.2.2
 ip|Wi-Fi 2|fe80::200:5eff:fe00:5304|64|-
-ip|Wi-Fi 2|169.254.101.38|16|-
+ip|Wi-Fi 2|169.254.148.147|16|-
 ip|Local Area Connection* 3|fe80::200:5eff:fe00:5305|64|-
-ip|Local Area Connection* 3|169.254.102.75|16|-
+ip|Local Area Connection* 3|169.254.37.192|16|-
 ip|Local Area Connection* 4|fe80::200:5eff:fe00:5306|64|-
 … 12 of 17 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=dns_servers
-dns|Ethernet 4|192.0.2.109|IPv4
-dns|Ethernet 4|192.0.2.110|IPv4
+dns|Ethernet 4|192.0.2.5|IPv4
+dns|Ethernet 4|192.0.2.6|IPv4
 dns|Tailscale|fec0:0:0:ffff::1|IPv6
 dns|Tailscale|fec0:0:0:ffff::2|IPv6
 dns|Tailscale|fec0:0:0:ffff::3|IPv6
-dns|Ethernet 3|192.0.2.111|IPv4
-dns|Ethernet 3|192.0.2.112|IPv4
+dns|Ethernet 3|192.0.2.7|IPv4
+dns|Ethernet 3|192.0.2.8|IPv4
 dns|Wi-Fi 2|fec0:0:0:ffff::1|IPv6
 dns|Wi-Fi 2|fec0:0:0:ffff::2|IPv6
 dns|Wi-Fi 2|fec0:0:0:ffff::3|IPv6
@@ -371,36 +388,36 @@ status|not_reachable
 
 == action=dns_cache
 dns_cache|not_available|query failed
-[result_status] UNDECLARED / UNKNOWN
+[result_status] UNAVAILABLE / PARTIAL / network_config:dns_cache:query_failed
 
 == action=arp
 arp|Loopback Pseudo-Interface 1|224.0.0.22|-|static
 arp|Loopback Pseudo-Interface 1|239.255.255.250|-|static
 arp|Tailscale|100.100.100.100|-|incomplete
-arp|Tailscale|169.254.105.186|-|dynamic
+arp|Tailscale|169.254.83.107|-|dynamic
 arp|Tailscale|169.254.169.254|-|incomplete
 arp|Tailscale|224.0.0.22|-|static
 arp|Tailscale|224.0.0.251|-|static
 arp|Tailscale|239.255.255.250|-|static
-arp|Ethernet 3|169.254.105.186|00:00:00:00:00:00|incomplete
+arp|Ethernet 3|169.254.83.107|00:00:00:00:00:00|incomplete
 arp|Ethernet 3|169.254.255.255|00:00:00:00:00:00|incomplete
-arp|Ethernet 3|203.0.113.1|00:00:5e:00:53:08|dynamic
-arp|Ethernet 3|203.0.113.61|00:00:5e:00:53:09|dynamic
-… 12 of 124 rows shown
+arp|Ethernet 3|192.0.2.2|00:00:5e:00:53:08|dynamic
+arp|Ethernet 3|192.0.2.9|00:00:5e:00:53:09|dynamic
+… 12 of 149 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=routes
-route|ipv4|0.0.0.0|0|203.0.113.1|Ethernet 3|0|-|unicast|netmgmt
-route|ipv4|198.51.100.12|32|-|Tailscale|0|-|unicast|netmgmt
+route|ipv4|0.0.0.0|0|192.0.2.2|Ethernet 3|0|-|unicast|netmgmt
+route|ipv4|100.64.0.17|32|-|Tailscale|0|-|unicast|netmgmt
 route|ipv4|100.100.100.100|32|-|Tailscale|0|-|unicast|netmgmt
-route|ipv4|198.51.100.13|32|-|Tailscale|0|-|unicast|netmgmt
-route|ipv4|198.51.100.14|32|-|Tailscale|0|-|unicast|netmgmt
-route|ipv4|198.51.100.15|32|-|Tailscale|0|-|unicast|netmgmt
+route|ipv4|100.64.0.18|32|-|Tailscale|0|-|unicast|netmgmt
+route|ipv4|100.64.0.19|32|-|Tailscale|0|-|unicast|netmgmt
+route|ipv4|100.64.0.20|32|-|Tailscale|0|-|unicast|netmgmt
 route|ipv4|127.0.0.0|8|-|Loopback Pseudo-Interface 1|256|-|unicast|local
-route|ipv4|198.18.32.0|20|-|vEthernet (WSL (Hyper-V firewall))|256|-|unicast|local
-route|ipv4|203.0.113.0|24|-|Ethernet 3|256|-|unicast|local
-route|ipv6|fd7a:115c:a1e0::|48|fd7a:115c:a1e0::21|Tailscale|0|-|unicast|netmgmt
-route|ipv6|fd7a:115c:a1e0::21|128|-|Tailscale|0|-|unicast|netmgmt
+route|ipv4|192.0.2.21|20|-|vEthernet (WSL (Hyper-V firewall))|256|-|unicast|local
+route|ipv4|192.0.2.22|24|-|Ethernet 3|256|-|unicast|local
+route|ipv6|fd7a:115c:a1e0::|48|fd7a:115c:a1e0::53|Tailscale|0|-|unicast|netmgmt
+route|ipv6|fd7a:115c:a1e0::53|128|-|Tailscale|0|-|unicast|netmgmt
 route|ipv6|fe80::|64|-|Ethernet 3|256|-|unicast|local
 … 12 of 18 rows shown
 [result_status] OK / FULL
@@ -411,39 +428,39 @@ status|not_reachable
 [rc] 1
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-12 · euid 501 (addresses redacted) · leg-hash 7b82b6fe771d
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-19 · euid 501 (addresses redacted) · leg-hash 665a4c04db08
 
 ```
 == action=adapters
-adapter|lo0|-|0|up
-adapter|gif0|-|0|down
-adapter|stf0|-|0|down
-adapter|anpi3|00:00:5e:00:53:01|0|up
-adapter|anpi0|00:00:5e:00:53:02|0|up
-adapter|anpi1|00:00:5e:00:53:03|0|up
-adapter|en0|00:00:5e:00:53:04|1000|up
-adapter|en5|00:00:5e:00:53:05|0|up
-adapter|en6|00:00:5e:00:53:06|0|up
-adapter|en7|00:00:5e:00:53:07|0|up
-adapter|en2|00:00:5e:00:53:08|0|up
-adapter|en3|00:00:5e:00:53:09|0|up
-… 12 of 31 rows shown
+adapter|lo0|-|0|up|loopback
+adapter|gif0|-|0|down|tunnel
+adapter|stf0|-|0|down|tunnel
+adapter|anpi3|00:00:5e:00:53:01|0|up|ethernet
+adapter|anpi0|00:00:5e:00:53:02|0|up|ethernet
+adapter|anpi1|00:00:5e:00:53:03|0|up|ethernet
+adapter|en0|00:00:5e:00:53:04|1000|up|ethernet
+adapter|en5|00:00:5e:00:53:05|0|up|ethernet
+adapter|en6|00:00:5e:00:53:06|0|up|ethernet
+adapter|en7|00:00:5e:00:53:07|0|up|ethernet
+adapter|en2|00:00:5e:00:53:08|0|up|ethernet
+adapter|en3|00:00:5e:00:53:09|0|up|ethernet
+… 12 of 32 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=ip_addresses
 ip|en0|203.0.113.66|24|203.0.113.1
 ip|en0|fe80::200:5eff:fe00:5380|64|203.0.113.1
-ip|en1|fe80::200:5eff:fe00:5381|64|203.0.113.1
-ip|en1|203.0.113.200|24|203.0.113.1
-ip|awdl0|fe80::200:5eff:fe00:5382|64|203.0.113.1
-ip|llw0|fe80::200:5eff:fe00:5382|64|203.0.113.1
-ip|utun0|fe80::200:5eff:fe00:5383|64|203.0.113.1
-ip|utun1|fe80::200:5eff:fe00:5384|64|203.0.113.1
-ip|utun2|fe80::200:5eff:fe00:5385|64|203.0.113.1
-ip|utun3|fe80::200:5eff:fe00:5386|64|203.0.113.1
+ip|awdl0|fe80::200:5eff:fe00:5381|64|203.0.113.1
+ip|llw0|fe80::200:5eff:fe00:5381|64|203.0.113.1
+ip|utun0|fe80::200:5eff:fe00:5382|64|203.0.113.1
+ip|utun1|fe80::200:5eff:fe00:5383|64|203.0.113.1
+ip|utun2|fe80::200:5eff:fe00:5384|64|203.0.113.1
+ip|utun3|fe80::200:5eff:fe00:5385|64|203.0.113.1
 ip|bridge100|198.51.100.2|24|203.0.113.1
-ip|bridge100|fe80::200:5eff:fe00:5387|64|203.0.113.1
-… 12 of 21 rows shown
+ip|bridge100|fe80::200:5eff:fe00:5386|64|203.0.113.1
+ip|bridge100|2001:db8:1::1|64|203.0.113.1
+ip|bridge101|192.0.2.2|24|203.0.113.1
+… 12 of 19 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=dns_servers
@@ -467,35 +484,43 @@ dns_cache|unsupported|macOS does not expose DNS resolver cache contents
 
 == action=routes
 route|ipv4|0.0.0.0|0|203.0.113.1|en0|-|-|unicast|static
-route|ipv4|0.0.0.0|0|203.0.113.1|en1|-|-|unicast|static
 route|ipv4|0.0.0.0|0|-|bridge100|-|-|unicast|static
 route|ipv4|0.0.0.0|0|-|bridge101|-|-|unicast|static
-route|ipv4|0.0.0.0|0|-|utun4|-|-|unicast|static
+route|ipv4|0.0.0.0|0|-|utun7|-|-|unicast|static
 route|ipv4|192.0.2.0|24|-|bridge101|-|-|unicast|other
 route|ipv4|198.51.100.0|24|-|bridge100|-|-|unicast|other
-route|ipv4|100.64.0.0|10|-|utun4|-|-|unicast|static
-route|ipv4|100.100.100.100|32|-|utun4|-|-|unicast|static
+route|ipv4|100.64.0.0|10|-|utun7|-|-|unicast|static
+route|ipv4|100.100.100.100|32|-|utun7|-|-|unicast|static
 route|ipv4|127.0.0.0|8|127.0.0.1|lo0|-|-|unicast|static
 route|ipv4|169.254.0.0|16|-|en0|-|-|unicast|static
-route|ipv4|169.254.0.0|16|-|en1|-|-|unicast|static
-… 12 of 44 rows shown
+route|ipv4|203.0.113.0|24|-|en0|-|-|unicast|static
+route|ipv4|203.0.113.1|32|-|en0|-|-|unicast|static
+… 12 of 37 rows shown
 [result_status] OK / FULL
 ```
 
-**Linux** — captured: linux Ubuntu 26.04 x86_64 (WSL2 VM) · vm · 2026-12-12 · euid 0 (root; lane session in a WSL2 VM; addresses, names and MACs redacted) · leg-hash 7b82b6fe771d
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-19 · euid 0 (root; addresses and MACs redacted) · leg-hash 665a4c04db08
 
 ```
 == action=adapters
-adapter|eth0|00:00:5e:00:53:01|0|up
+adapter|eth0|00:00:5e:00:53:01|10000|up|ethernet
+adapter|docker0|00:00:5e:00:53:02|10000|up|virtual
+adapter|veth561966e|00:00:5e:00:53:03|10000|up|virtual
+adapter|vh173|00:00:5e:00:53:04|10000|up|virtual
 [result_status] UNDECLARED / UNKNOWN
 
 == action=ip_addresses
-ip|eth0|192.0.2.10|30|192.0.2.1
-ip|eth0|fe80::200:5eff:fe00:5301|64|192.0.2.1
+ip|eth0|192.0.2.1|20|192.0.2.2
+ip|docker0|192.0.2.3|16|192.0.2.2
+ip|vh173|192.0.2.4|30|192.0.2.2
+ip|eth0|fe80::200:5eff:fe00:5301|64|192.0.2.2
+ip|docker0|fe80::200:5eff:fe00:5302|64|192.0.2.2
+ip|veth561966e|fe80::200:5eff:fe00:5303|64|192.0.2.2
+ip|vh173|fe80::200:5eff:fe00:5304|64|192.0.2.2
 [result_status] UNDECLARED / UNKNOWN
 
 == action=dns_servers
-dns|system|192.0.2.53|IPv4
+dns|system|192.0.2.5|IPv4
 [result_status] UNDECLARED / UNKNOWN
 
 == action=proxy
@@ -507,12 +532,22 @@ dns_cache|not_available|no systemd-resolved
 [result_status] UNAVAILABLE / PARTIAL / network_config:no_resolver_cache_tool
 
 == action=arp
+arp|docker0|192.0.2.6|00:00:5e:00:53:05|dynamic
+arp|eth0|192.0.2.2|00:00:5e:00:53:06|dynamic
+arp|vh173|192.0.2.7|00:00:5e:00:53:07|dynamic
+arp|docker0|192.0.2.8|00:00:5e:00:53:08|dynamic
+arp|docker0|192.0.2.9|00:00:5e:00:53:09|dynamic
 [result_status] UNDECLARED / UNKNOWN
 
 == action=routes
-route|ipv4|0.0.0.0|0|192.0.2.1|eth0|0|main|unicast|boot
-route|ipv4|192.0.2.0|30|-|eth0|0|main|unicast|kernel
+route|ipv4|0.0.0.0|0|192.0.2.2|eth0|0|main|unicast|kernel
+route|ipv4|192.0.2.10|30|-|vh173|0|main|unicast|kernel
+route|ipv4|192.0.2.11|16|-|docker0|0|main|unicast|kernel
+route|ipv4|192.0.2.12|20|-|eth0|0|main|unicast|kernel
 route|ipv6|fe80::|64|-|eth0|256|main|unicast|kernel
+route|ipv6|fe80::|64|-|docker0|256|main|unicast|kernel
+route|ipv6|fe80::|64|-|veth561966e|256|main|unicast|kernel
+route|ipv6|fe80::|64|-|vh173|256|main|unicast|kernel
 [result_status] OK / FULL
 
 == action=mapped_drives
@@ -525,10 +560,10 @@ The Linux `arp` block shows zero rows with no `[not captured]` or `[rc]` marker:
 
 ## Caveats and known gaps
 
-1. **Windows `speed_mbps` is not clamped for an unknown-speed adapter.** `TransmitLinkSpeed` is divided by 1,000,000 with no sentinel check (`windows_adapter_rows`); when the API reports its "unknown speed" value (`ULONG64_MAX`) the row shows `18446744073709` instead of `0`, as on three of the nine adapters in the Windows sample (`WiFi`, `Local Area Connection* 1`, `Local Area Connection* 2`). Any consumer treating `speed_mbps` as a real figure must guard against that value.
-2. **Each action sees less than its name suggests.** On Windows `adapters`, `ip_addresses` and `dns_servers` skip loopback and tunnel-type adapters (other VPN adapter types, such as the Tailscale adapter in the sample, are listed), and `proxy` returns each signed-in user's own setting, not the agent account's. On Linux `dns_servers` reads only `/etc/resolv.conf` and `proxy` only the agent's inherited environment, so a resolver or proxy managed elsewhere is not reported. On Windows `proxy` and `mapped_drives` run in a signed-in user's session, so an unattended device (nobody signed in, or the installer-registered task or helper absent) answers `status|not_reachable` and no `proxy_*` or `drive` row exists: a policy or bundle step that reads them there reads `not_reachable`, which is unknown, not evidence of "no proxy" or "no mapped drives", and a compliance rule must treat it as unevaluated. Linux and macOS never answer `not_reachable` here: `proxy` reads the agent's own environment or the system store, and `mapped_drives` answers `drive|unsupported`.
+1. **Windows `speed_mbps` is not clamped for an unknown-speed adapter.** `TransmitLinkSpeed` is divided by 1,000,000 with no sentinel check (`windows_adapter_rows`); when the API reports its "unknown speed" value (`ULONG64_MAX`) the row shows `18446744073709` instead of `0`, as on four of the eight adapters in the Windows sample (`Ethernet 4`, `Wi-Fi 2`, `Local Area Connection* 3`, `Local Area Connection* 4`). Any consumer treating `speed_mbps` as a real figure must guard against that value.
+2. **Each action sees less than its name suggests.** On Windows `adapters`, `ip_addresses` and `dns_servers` skip loopback and list tunnel adapters, and `proxy` returns each signed-in user's own setting, not the agent account's. On Linux `dns_servers` reads only `/etc/resolv.conf` and `proxy` only the agent's inherited environment, so a resolver or proxy managed elsewhere is not reported. On Windows `proxy` and `mapped_drives` run in a signed-in user's session, so an unattended device (nobody signed in, or the installer-registered task or helper absent) answers `status|not_reachable` and no `proxy_*` or `drive` row exists: a policy or bundle step that reads them there reads `not_reachable`, which is unknown, not evidence of "no proxy" or "no mapped drives", and a compliance rule must treat it as unevaluated. Linux and macOS never answer `not_reachable` here: `proxy` reads the agent's own environment or the system store, and `mapped_drives` answers `drive|unsupported`.
 3. **Some row shapes differ by platform and are not normalised.** `dns_cache` has no shared shape (a structured `name|type|0|` row on Windows, one raw line under `cache_entry|` or a `dns_stats|` line on Linux, an `unsupported` row on macOS), so a consumer that parses `cache_entry|` as name, type and TTL everywhere will misparse Linux. Linux `proxy_type` is the raw environment-variable name (`http_proxy`, `HTTPS_PROXY`, ...) and can appear several times in one response, where Windows and macOS emit `none`, `http`, `pac` or `auto_detect` once. `ip_addresses.gateway` is per adapter on Windows but one host-wide value repeated on every row on macOS and Linux.
-4. **The `adapters` loopback asymmetry is deliberate; do not "align" it.** Linux leaves out `lo`, while macOS reports `lo0` as a real adapter. Changing either side silently alters what the fleet reports.
+4. **The `adapters` loopback asymmetry is deliberate; do not "align" it.** Windows and Linux leave loopback out, while macOS reports `lo0` as a real adapter with kind `loopback`. Changing either side silently alters what the fleet reports.
 5. **`routes` is the configured table, filtered differently on each OS.** Linux reports the main and custom tables but drops the local table, cloned entries and local, broadcast, anycast and multicast route types, shows only the first nexthop of a multipath route, and shows an `ip nexthop`-object route's gateway as `nhid:<n>` (the last two are flagged in the result status). macOS has no metric or table id (both `-`), calls a route `static` whenever the kernel sets `RTF_STATIC` (which includes connected-interface routes that Linux calls `kernel` and Windows `local`), lists interface-scoped routes like any other, and drops the entries the kernel flags as neighbour, cloned, multicast, broadcast or own-address (the filter is flag-based, so an ordinary host route such as `255.255.255.255/32` can still appear). Windows reports the route metric alone (the interface metric Windows adds when ranking routes is not shown) and drops the host's own, broadcast and multicast prefixes while keeping connected-subnet routes, so a cross-OS comparison must not assume the same filter or the same `origin` vocabulary.
 
 ## Troubleshooting
@@ -542,6 +577,8 @@ The Linux `arp` block shows zero rows with no `[not captured]` or `[rc]` marker:
 | `windows:wnet:open_failed` | `WNetOpenEnumW` failed; the agent log has one warning with the Win32 error | Read the error in the log |
 | `windows:wnet:enum_failed` | `WNetEnumResourceW` failed part-way, or one connection entry was larger than the 16 KiB buffer | Read the error in the log; no drive row is written, so the answer is never a short list read as complete |
 | `windows:wnet:row_cap` | the user has more than 256 connected drives | The first 256 are reported; the rest are not read |
+| `network_config:adapter_list:win32_<code>` | the Windows adapter-list read completed but the OS refused it with that Win32 error | Look up the code; `adapters` writes `adapter\|Error enumerating adapters\|-\|0\|unknown\|-` and returns 1, `ip_addresses` and `dns_servers` write no rows |
+| `network_config:dns_cache:dnsapi_missing` / `:export_missing` / `:query_failed` | Windows `dns_cache` could not load `dnsapi.dll`, found no `DnsGetCacheDataTable` export, or the call failed | The row is `dns_cache\|not_available\|<reason>`; an unavailable status is not an empty cache |
 
 ## Source and tests
 

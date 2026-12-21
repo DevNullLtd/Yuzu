@@ -2,6 +2,8 @@
 
 #include "step_up_gate.hpp"
 
+#include "request_credential_pin.hpp"
+
 #include "evp_raii.hpp"
 #include "mcp_jsonrpc.hpp"
 #include "on_behalf_guard.hpp" // onbehalf::sanitize_for_log
@@ -192,21 +194,6 @@ void note_pass_identity_mismatch(const std::string& label) noexcept {
                          "session is not the principal that earned it; evaluating afresh (1 log "
                          "per {} occurrences)",
                          onbehalf::sanitize_for_log(label), kStepUpLogSample);
-    } catch (...) { // NOLINT(bugprone-empty-catch)
-    }
-}
-
-// A session resolution that the request's binding did not admit. One sampled warning with a fixed
-// message (no username, no credential, no route: the resolution site does not know one). Must not
-// throw: a logger failure is swallowed.
-void note_binding_refused() noexcept {
-    try {
-        static std::atomic<std::uint64_t> binding_refused_hits{0};
-        if (should_log_sampled(binding_refused_hits))
-            spdlog::warn("step-up gate: a session resolution for a gated request was refused because "
-                         "it is not the principal the step-up check was made for (1 log per {} "
-                         "occurrences)",
-                         kStepUpLogSample);
     } catch (...) { // NOLINT(bugprone-empty-catch)
     }
 }
@@ -812,15 +799,18 @@ StepUpChokepointResult apply_step_up_chokepoint(const httplib::Request& req, htt
         if (!v.passed())
             return refuse(v, session->auth_source);
 
-        // Bind the request to the principal decided on. The identity is computed BEFORE the pass is
-        // counted: if it cannot be fingerprinted the request cannot be bound, and a request the gate
-        // cannot vouch for is refused (fail closed, 503), not passed on with a handler-side
-        // evaluation that would leave later session resolutions unbound.
+        // Tie the pass to the principal decided on. The identity is computed BEFORE the pass is
+        // counted: if it cannot be fingerprinted the pass cannot be matched to the handler's
+        // session, and a request the gate cannot vouch for is refused (fail closed, 503).
         StepUpPassIdentity identity;
         if (!step_up_identity_of(*session, identity)) {
             note_chokepoint_unfingerprintable(label);
             return fail_closed();
         }
+        // Hold the rest of the request to the credential decided on. In the server it is already
+        // pinned (pre-routing resolved first); a different one here fails closed.
+        if (!request_pin::bind(*session))
+            return fail_closed();
         count_gate(deps.metrics, "pass", session->auth_source, surface);
         auto& stash = tls_step_up_pass();
         stash = StepUpPassStash{};
@@ -830,7 +820,6 @@ StepUpChokepointResult apply_step_up_chokepoint(const httplib::Request& req, htt
         stash.source = step_up_source_label(session->auth_source);
         stash.identity = identity;
         stash.admission = admission;
-        stash.bound = true;
         return StepUpChokepointResult::kPassed;
     } catch (const std::exception& e) {
         // Fail closed: a gated row never passes because evaluating it threw.
@@ -884,7 +873,7 @@ bool consume_step_up_pass(const httplib::Request& req, const auth::Session& hand
     // A pass is honoured only for the principal that earned it. The identity compares the exact
     // engine class and the hashes of kind, source and username. Whatever the outcome the pass is
     // spent (`row` cleared, so the post-routing report does not count a skipped gate and a second
-    // consume finds nothing) and the binding stays armed until the end-of-request clear. On a
+    // consume finds nothing). On a
     // mismatch (or if the handler's identity cannot be fingerprinted) the caller evaluates the
     // handler's session afresh.
     StepUpPassIdentity handler_identity;
@@ -902,23 +891,13 @@ bool consume_step_up_pass(const httplib::Request& req, const auth::Session& hand
     return true;
 }
 
-bool step_up_binding_admits(const httplib::Request& req, const auth::Session& session) noexcept {
-    const auto& stash = tls_step_up_pass();
-    if (!stash.bound || stash.req != &req)
-        return true; // no binding armed for this request
-    StepUpPassIdentity identity;
-    if (step_up_identity_of(session, identity) && identity == stash.identity)
-        return true;
-    note_binding_refused();
-    return false;
-}
-
 void finish_step_up_pass(const httplib::Request& req, const httplib::Response& res,
                          yuzu::MetricsRegistry* metrics) noexcept {
     auto& stash = tls_step_up_pass();
     if (stash.req == &req && stash.row != nullptr && res.status >= 200 && res.status < 300)
         count_gate(metrics, "handler_skipped", stash.source, stash.surface);
     clear_step_up_pass();
+    request_pin::end_request();
 }
 
 } // namespace detail

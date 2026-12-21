@@ -43,7 +43,8 @@ namespace bh = yuzu::shared::binary_header;
 
 /// Most components a declared version keeps (a Mach-O source version has five).
 inline constexpr std::size_t kMaxVersionComponents = 5;
-/// A product name over this is not kept (it can equal no product filter, which is at most 128 bytes).
+/// A product name over this is not kept: `product_name_over` records that the file declared one, so a caller
+/// matching a product pattern reports the file as not judged instead of as a miss.
 inline constexpr std::size_t kMaxProductNameBytes = 256;
 
 /// How one read of one file ended. The adapter produces ok, not_binary, unreadable, limit_exceeded, malformed
@@ -87,6 +88,7 @@ struct BinaryVersionFacts {
     std::vector<std::uint32_t> version;         ///< empty: the file declares none
     std::vector<std::uint32_t> product_version; ///< empty: none (PE only)
     std::string product_name;                   ///< empty: none (PE only); raw, at most kMaxProductNameBytes
+    bool product_name_over{false};              ///< a ProductName over kMaxProductNameBytes was declared, not kept
 };
 
 namespace detail {
@@ -185,6 +187,8 @@ inline void from_pe(const bh::PeVersionInfo& pe, BinaryVersionFacts& out) {
             if (key == "ProductName") {
                 if (value.size() <= kMaxProductNameBytes)
                     out.product_name = value;
+                else
+                    out.product_name_over = true;
                 break;
             }
     out.source = !out.version.empty() ? VersionSource::pe_fixed

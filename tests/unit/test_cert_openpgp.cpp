@@ -39,6 +39,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cert_openpgp.hpp>
+#include "cert_budget_shims.hpp"
 #include <cert_x509.hpp>
 
 #include "cert_ssh_openpgp_fixtures.hpp"
@@ -58,7 +59,7 @@ using Bytes = std::vector<unsigned char>;
 namespace {
 
 cert::Sha1HexFn sha1() {
-    return [](std::span<const unsigned char> d) { return yuzu::certificates_x509::detail::digest_hex(EVP_sha1(), d); };
+    return [](std::span<const unsigned char> d) { return yuzu::cert_x509::digest_hex(EVP_sha1(), d); };
 }
 
 std::span<const unsigned char> sp(const Bytes& b) {
@@ -118,7 +119,7 @@ KeyPkt make_key(unsigned tag, std::uint32_t created, unsigned char fill = 0xAB) 
     k.packet = bld::packet(tag, body);
     Bytes buf{0x99, static_cast<unsigned char>(body.size() >> 8), static_cast<unsigned char>(body.size() & 0xFF)};
     buf.insert(buf.end(), body.begin(), body.end());
-    const auto hex = *yuzu::certificates_x509::detail::digest_hex(EVP_sha1(), sp(buf));
+    const auto hex = *yuzu::cert_x509::digest_hex(EVP_sha1(), sp(buf));
     for (std::size_t i = 0; i < 20; ++i)
         k.fingerprint.push_back(static_cast<unsigned char>(std::stoi(hex.substr(2 * i, 2), nullptr, 16)));
     k.key_id.assign(k.fingerprint.begin() + 12, k.fingerprint.end());
@@ -504,13 +505,15 @@ TEST_CASE("cert_openpgp: totality, framing: every truncation, an appended byte a
         CHECK(cert::split_openpgp_keyring(sp(indeterminate), 8).certs.empty());
         at += p->header + p->body;
     }
-    // a changed version octet of the primary key packet is unsupported
+    // a changed version octet of the primary key packet is a certificate the decoder does not read: it is kept, whole
     const auto first = *cert::next_packet(sp(alice), 0);
     Bytes v5 = alice;
     v5[first.header] = 5;
     const auto vs = cert::split_openpgp_keyring(sp(v5), 8);
-    CHECK(vs.certs.empty());
-    CHECK(vs.unsupported == 1);
+    REQUIRE(vs.certs.size() == 1);
+    CHECK(vs.certs[0].bytes.size() == v5.size());
+    CHECK(vs.unsupported == 0);
+    CHECK(vs.refused == 0);
     // a tag rewritten to 5 or 7 is a secret packet: no certificate
     for (const unsigned tag : {5u, 7u}) {
         Bytes t = alice;
@@ -569,7 +572,8 @@ TEST_CASE("cert_openpgp: totality, content: a changed byte still gives one objec
     CHECK(one(s, "openpgp.fingerprint") == one(original_rec, "openpgp.fingerprint"));
 }
 
-TEST_CASE("cert_openpgp: versions: a version 3, 5 or 6 key and a version 3 or 6 signature are unsupported", "[cert_openpgp]") {
+TEST_CASE("cert_openpgp: versions: a version 3, 5 or 6 key and a version 3 or 6 signature parse as unsupported, and the splitter keeps the certificate",
+          "[cert_openpgp]") {
     const KeyPkt k = make_key(6, kT0);
     const Bytes uid = user_id("Zed");
     const Bytes sig = self_cert(k, kT0 + 1, 0x03);
@@ -578,7 +582,10 @@ TEST_CASE("cert_openpgp: versions: a version 3, 5 or 6 key and a version 3 or 6 
         body[0] = static_cast<unsigned char>(version);
         const auto parsed = cert::parse_openpgp_certificate(sp(cat({bld::packet(6, body), uid, sig})));
         CHECK(parsed.status == cert::PgpParse::unsupported);
-        CHECK(cert::split_openpgp_keyring(sp(cat({bld::packet(6, body), uid, sig})), 8).unsupported == 1);
+        const auto split = cert::split_openpgp_keyring(sp(cat({bld::packet(6, body), uid, sig})), 8);
+        CHECK(split.certs.size() == 1);
+        CHECK(split.unsupported == 0);
+        CHECK(split.refused == 0);
     }
     for (const int version : {3, 6}) {
         Bytes body = bld::sig_body(0x13, cat({bld::sp_issuer_fpr(k.fingerprint), bld::sp_created(kT0)}), bld::sp_issuer_kid(k.key_id));
@@ -662,10 +669,11 @@ TEST_CASE("cert_openpgp: signature algorithms: a hash id outside the table and p
         CHECK(cert::parse_openpgp_certificate(sp(cert_bytes)).status == cert::PgpParse::unsupported);
         const auto rec = decode_cert(cert_bytes);
         CHECK(rec.decode == cert::DecodeStatus::unsupported);
+        CHECK(rec.walked_as_object); // a certificate this build does not decode: its row and bytes are delivered
         CHECK(rec.fields.empty());
         const auto split = cert::split_openpgp_keyring(sp(cert_bytes), 8);
-        CHECK(split.certs.empty());
-        CHECK(split.unsupported == 1);
+        CHECK(split.certs.size() == 1); // delivered with its bytes and no decoded field
+        CHECK(split.unsupported == 0);
         CHECK(split.refused == 0);
     }
 
@@ -959,7 +967,7 @@ TEST_CASE("cert_openpgp: SHA-1 injected: a function that returns nothing is a fa
     const Bytes obj(s.certs.at(0).bytes.begin(), s.certs.at(0).bytes.end());
     const auto rec = cert::decode_openpgp(sp(obj), [](std::span<const unsigned char>) { return std::optional<std::string>{}; });
     CHECK(rec.decode == cert::DecodeStatus::failed);
-    CHECK(rec.walked_as_certificate);
+    CHECK(rec.walked_as_object);
     CHECK(rec.notes == std::vector<std::string>{"sha1_unavailable"});
     CHECK(rec.fields.empty());
     // a function that answers something that is not 40 hex digits is the same
@@ -983,6 +991,48 @@ TEST_CASE("cert_openpgp: sniff: a tag 6 version 4 header hits, a tag 5 header an
     CHECK_FALSE(cert::openpgp_public_magic(head(Bytes{0xC6})));
 }
 
+TEST_CASE("cert_openpgp: the budget: a stop in the framing delivers nothing, a stop in the split keeps the certificates split so far",
+          "[cert_openpgp][budget]") {
+    const Bytes bob = bytes_of(fx::kBob.binary);
+    const Bytes stream = cat({bob, bob, bob});
+    auto count = cert::production_budget({});
+    REQUIRE(cert::frame_openpgp_stream(sp(stream), count).whole);
+    const std::uint64_t frame_steps = count.steps();
+    auto one = cert::production_budget({});
+    REQUIRE(cert::frame_openpgp_stream(sp(bob), one).whole);
+    const std::uint64_t per_cert = one.steps();
+    REQUIRE(frame_steps == 3 * per_cert);
+
+    SECTION("a stop in the framing: the stream is not proven free of a secret packet, so nothing is delivered") {
+        cert::Budget budget(cert::BudgetLimits{.steps = frame_steps - 1}, {}, std::nullopt, {});
+        const auto split = cert::split_openpgp_keyring(sp(stream), budget);
+        CHECK(split.certs.empty());
+        CHECK(split.capped);
+        CHECK(split.refused == 0); // never read as an unframed stream
+        CHECK_FALSE(split.secret_seen);
+        CHECK(budget.stopped() == cert::BudgetStop::steps);
+        cert::Budget again(cert::BudgetLimits{.steps = frame_steps - 1}, {}, std::nullopt, {});
+        const auto framing = cert::frame_openpgp_stream(sp(stream), again);
+        CHECK(framing.stopped);
+        CHECK_FALSE(framing.whole);
+    }
+    SECTION("a stop in the split, after the stream framed whole with no secret seen, keeps what was split") {
+        cert::Budget budget(cert::BudgetLimits{.steps = frame_steps + per_cert + 1}, {}, std::nullopt, {});
+        const auto split = cert::split_openpgp_keyring(sp(stream), budget);
+        CHECK(split.certs.size() == 1);
+        CHECK(split.capped);
+        CHECK(split.refused == 0);
+        CHECK(budget.stopped() == cert::BudgetStop::steps);
+    }
+    SECTION("an action stop is the deadline reason") {
+        auto budget = cert::production_budget([] { return true; });
+        const auto split = cert::split_openpgp_keyring(sp(stream), budget);
+        CHECK(split.certs.empty());
+        CHECK(split.capped);
+        CHECK(cert::budget_reason(budget.stopped()) == "deadline_exceeded");
+    }
+}
+
 TEST_CASE("cert_openpgp: caps: more certificates than max_certs, and more than 4096 packets in one certificate", "[cert_openpgp]") {
     const Bytes bob = bytes_of(fx::kBob.binary);
     const auto capped = cert::split_openpgp_keyring(sp(cat({bob, bob, bob})), 2);
@@ -1000,6 +1050,30 @@ TEST_CASE("cert_openpgp: caps: more certificates than max_certs, and more than 4
     for (std::size_t i = 0; i < cert::kMaxCertPackets - 1; ++i)
         fits = cat({fits, user_id("u")});
     CHECK(cert::split_openpgp_keyring(sp(fits), 8).certs.size() == 1);
+}
+
+TEST_CASE("cert_openpgp: a certificate of a version the decoder does not read stays in its place between two it reads",
+          "[cert_openpgp]") {
+    const Bytes alice = bytes_of(fx::kAlice.binary);
+    const Bytes bob = bytes_of(fx::kBob.binary);
+    Bytes v5 = alice;
+    v5[cert::next_packet(sp(v5), 0)->header] = 5;
+    const auto s = cert::split_openpgp_keyring(sp(cat({alice, v5, bob})), 8);
+    REQUIRE(s.certs.size() == 3);
+    CHECK(s.unsupported == 0);
+    CHECK(s.refused == 0);
+    CHECK(s.certs[1].offset == alice.size());
+    CHECK(s.certs[2].offset == alice.size() + v5.size());
+    // the certificate count and byte budgets apply to it like any other
+    CHECK(cert::split_openpgp_keyring(sp(cat({alice, v5, bob})), 2).capped);
+    // a stream whose only certificate is unreadable is still a certificate, not an empty answer
+    const auto only = cert::split_openpgp_keyring(sp(v5), 8);
+    CHECK(only.certs.size() == 1);
+    CHECK(only.unsupported == 0);
+    // a secret packet after it still gives no certificate at all
+    const auto with_secret = cert::split_openpgp_keyring(sp(cat({alice, v5, bld::packet(5, Bytes(20, 's'))})), 8);
+    CHECK(with_secret.secret_seen);
+    CHECK(with_secret.certs.empty());
 }
 
 TEST_CASE("cert_openpgp: a packet of another kind ends the walk as unsupported and what was emitted stays", "[cert_openpgp]") {

@@ -81,6 +81,10 @@ fuzz_targets = {
     'sources': files('fuzz_file_search_glob.cpp'),
     'deps': [],
   },
+  'fuzz_file_search_regex': {
+    'sources': files('fuzz_file_search_regex.cpp'),
+    'deps': [],
+  },
   'fuzz_session_bridge_wire': {
     'sources': files('fuzz_session_bridge_wire.cpp'),
     'deps': [],
@@ -95,8 +99,15 @@ fuzz_targets = {
     # bare name. Mirror these -I paths in .clusterfuzzlite/build.sh.
     'inc': [include_directories(
       '../../agents/shared',
-      '../../agents/plugins/file_search/src',
+      '../../agents/plugins/files/src',
     )],
+  },
+  # The sealed cursor of the certificates actions: certificates_cursor.hpp (agents/plugins/certificates/src) over the
+  # sealed token (agents/shared, found through server_src_inc). Mirror this -I path in .clusterfuzzlite/build.sh.
+  'fuzz_cert_cursor': {
+    'sources': files('fuzz_cert_cursor.cpp'),
+    'deps': [],
+    'inc': [include_directories('../../agents/plugins/certificates/src')],
   },
   'fuzz_ntfs_usn': {
     'sources': files('fuzz_ntfs_usn.cpp'),

@@ -31,6 +31,7 @@
 // reference is cut by make_binding and a setting value that names a PIN is withheld by make_setting, the one
 // constructor of each, so no emitter shows either.
 
+#include <cert_coverage.hpp>
 #include <row_field.hpp>
 #include <wire_utf8.hpp>
 
@@ -82,6 +83,14 @@ enum class Use { presented, trust_anchor };
         return "ipsec";
     }
     return "tls";
+}
+/// The family a spelling names (`tls`, `ssh`, `ipsec`; nothing for any other): the one place a family token is read,
+/// over the one `token(Family)` table.
+[[nodiscard]] constexpr std::optional<Family> family_named(std::string_view spelling) {
+    for (const auto f : {Family::tls, Family::ssh, Family::ipsec})
+        if (token(f) == spelling)
+            return f;
+    return std::nullopt;
 }
 [[nodiscard]] constexpr std::string_view token(Role r) {
     switch (r) {
@@ -211,23 +220,8 @@ using RowSink = std::function<bool(const Row&)>;
 // Coverage
 // ---------------------------------------------------------------------------
 
-enum class CoverageState { complete, partial, inaccessible, unsupported, not_attempted };
-
-[[nodiscard]] constexpr std::string_view token(CoverageState s) {
-    switch (s) {
-    case CoverageState::complete:
-        return "complete";
-    case CoverageState::partial:
-        return "partial";
-    case CoverageState::inaccessible:
-        return "inaccessible";
-    case CoverageState::unsupported:
-        return "unsupported";
-    case CoverageState::not_attempted:
-        return "not_attempted";
-    }
-    return "not_attempted";
-}
+using CoverageState = ::yuzu::shared::cert::CoverageState; // the one typed state (agents/shared/cert_coverage.hpp)
+using Reason = ::yuzu::shared::cert::Reason;
 
 // ---------------------------------------------------------------------------
 // Parser state that outlives a line
@@ -248,88 +242,64 @@ inline constexpr std::size_t kMaxIniSections = 64;
 
 /// Coverage reasons: the closed set a source can end with.
 namespace reason {
-inline constexpr std::string_view absent = "absent";
-inline constexpr std::string_view unreadable = "unreadable";
-inline constexpr std::string_view refused_mount = "refused_mount";
-inline constexpr std::string_view mount_table_unreadable = "mount_table_unreadable";
-inline constexpr std::string_view link_not_followed = "link_not_followed";
-inline constexpr std::string_view not_regular = "not_regular";
-inline constexpr std::string_view config_over_parse_bound = "config_over_parse_bound";
-inline constexpr std::string_view value_over_bound = "value_over_bound";
-inline constexpr std::string_view include_depth = "include_depth";
-inline constexpr std::string_view include_files = "include_files";
-inline constexpr std::string_view include_entries = "include_entries";
-inline constexpr std::string_view include_unsupported = "include_unsupported";
-inline constexpr std::string_view include_path_refused = "include_path_refused";
-inline constexpr std::string_view unsupported_layout = "unsupported_layout";
-inline constexpr std::string_view named_file_absent = "named_file_absent";
-inline constexpr std::string_view unsupported_encoding = "unsupported_encoding";
-inline constexpr std::string_view registry_child_cap = "registry_child_cap";
-inline constexpr std::string_view malformed_config = "malformed_config";
-inline constexpr std::string_view malformed_xml = "malformed_xml";
-inline constexpr std::string_view block_ref_cap = "block_ref_cap";
-inline constexpr std::string_view path_unresolved = "path_unresolved";
-inline constexpr std::string_view binary_plist_unsupported = "binary_plist_unsupported";
-inline constexpr std::string_view no_fixed_location = "no_fixed_location";
-inline constexpr std::string_view implicit_certificate_selection = "implicit_certificate_selection";
-inline constexpr std::string_view no_system_policy_file = "no_system_policy_file";
-inline constexpr std::string_view ipsec_policy_format = "ipsec_policy_format";
-inline constexpr std::string_view profiles_not_readable = "profiles_not_readable";
-inline constexpr std::string_view winrm_listener_format = "winrm_listener_format";
-inline constexpr std::string_view permission_denied = "permission_denied";
-inline constexpr std::string_view changed = "changed";
-inline constexpr std::string_view source_row_cap = "source_row_cap";
-inline constexpr std::string_view binding_unresolved = "binding_unresolved";
-inline constexpr std::string_view source_changed = "source_changed";
-inline constexpr std::string_view source_work_budget = "source_work_budget";
-inline constexpr std::string_view slice_continues = "slice_continues";
-inline constexpr std::string_view source_failed = "source_failed";
-inline constexpr std::string_view no_source_here = "no_source_here";
+inline constexpr Reason absent = "absent";
+inline constexpr Reason unreadable = "unreadable";
+inline constexpr Reason refused_mount = "refused_mount";
+inline constexpr Reason mount_table_unreadable = "mount_table_unreadable";
+inline constexpr Reason link_not_followed = "link_not_followed";
+inline constexpr Reason not_regular = "not_regular";
+inline constexpr Reason config_over_parse_bound = "config_over_parse_bound";
+inline constexpr Reason value_over_bound = "value_over_bound";
+inline constexpr Reason include_depth = "include_depth";
+inline constexpr Reason include_files = "include_files";
+inline constexpr Reason include_entries = "include_entries";
+inline constexpr Reason include_unsupported = "include_unsupported";
+inline constexpr Reason include_path_refused = "include_path_refused";
+inline constexpr Reason unsupported_layout = "unsupported_layout";
+inline constexpr Reason named_file_absent = "named_file_absent";
+inline constexpr Reason unsupported_encoding = "unsupported_encoding";
+inline constexpr Reason registry_child_cap = "registry_child_cap";
+inline constexpr Reason malformed_config = "malformed_config";
+inline constexpr Reason malformed_xml = "malformed_xml";
+inline constexpr Reason block_ref_cap = "block_ref_cap";
+inline constexpr Reason path_unresolved = "path_unresolved";
+inline constexpr Reason binary_plist_unsupported = "binary_plist_unsupported";
+inline constexpr Reason no_fixed_location = "no_fixed_location";
+inline constexpr Reason implicit_certificate_selection = "implicit_certificate_selection";
+inline constexpr Reason no_system_policy_file = "no_system_policy_file";
+inline constexpr Reason ipsec_policy_format = "ipsec_policy_format";
+inline constexpr Reason profiles_not_readable = "profiles_not_readable";
+inline constexpr Reason winrm_listener_format = "winrm_listener_format";
+inline constexpr Reason permission_denied = "permission_denied";
+inline constexpr Reason changed = "changed";
+inline constexpr Reason source_row_cap = "source_row_cap";
+inline constexpr Reason binding_unresolved = "binding_unresolved";
+inline constexpr Reason source_changed = "source_changed";
+inline constexpr Reason source_work_budget = "source_work_budget";
+inline constexpr Reason source_failed = "source_failed";
+inline constexpr Reason no_source_here = "no_source_here";
 } // namespace reason
 
-/// The three bounded-call causes (yuzu::agent::bounded_cause): a source that stopped because the agent-core
-/// call did not answer ends with one of these.
+/// The three bounded-call causes (yuzu::agent::bounded_cause): the cause a source names when an agent-core call did not
+/// answer, and the coverage reason of a source whose second slice did not get an answer either.
 namespace bounded_reason {
-inline constexpr std::string_view deadline_exceeded = "deadline_exceeded";
-inline constexpr std::string_view call_in_progress = "call_in_progress";
-inline constexpr std::string_view abandoned_call_pending = "abandoned_call_pending";
+inline constexpr Reason deadline_exceeded = "deadline_exceeded";
+inline constexpr Reason call_in_progress = "call_in_progress";
+inline constexpr Reason abandoned_call_pending = "abandoned_call_pending";
 } // namespace bounded_reason
-
-/// EVERY reason token a coverage row can carry, the one table the definition, the README and the tests are
-/// pinned to. A reason added to `reason::` or `bounded_reason::` is added here in the same change.
-inline constexpr std::array kProtocolReasons = {
-    reason::absent, reason::unreadable, reason::refused_mount, reason::mount_table_unreadable,
-    reason::link_not_followed, reason::not_regular, reason::config_over_parse_bound, reason::value_over_bound,
-    reason::include_depth, reason::include_files, reason::include_entries, reason::include_unsupported,
-    reason::include_path_refused, reason::unsupported_layout, reason::named_file_absent,
-    reason::unsupported_encoding, reason::registry_child_cap, reason::malformed_config, reason::malformed_xml,
-    reason::block_ref_cap, reason::path_unresolved, reason::binary_plist_unsupported, reason::no_fixed_location,
-    reason::implicit_certificate_selection, reason::no_system_policy_file, reason::ipsec_policy_format,
-    reason::profiles_not_readable, reason::winrm_listener_format, reason::permission_denied, reason::changed, reason::source_row_cap,
-    reason::binding_unresolved, reason::source_changed, reason::source_work_budget, reason::slice_continues,
-    reason::source_failed, reason::no_source_here, bounded_reason::deadline_exceeded,
-    bounded_reason::call_in_progress, bounded_reason::abandoned_call_pending};
-
-[[nodiscard]] constexpr bool known_reason(std::string_view r) {
-    for (const auto k : kProtocolReasons)
-        if (k == r)
-            return true;
-    return false;
-}
 
 /// How one parser (or one source) ended. A non-complete state keeps its FIRST reason.
 struct ParseEnd {
     bool interrupted = false; ///< the sink answered false, or the clock ran out
-    CoverageState state = CoverageState::complete;
-    std::string_view reason;
+    ::yuzu::shared::cert::CoverageTally tally; ///< every status the source met, in first-met order
+    /// The bounded_cause token of the boundary call that did not answer. The source stopped there and the call is no
+    /// coverage status: the next slice asks it again (certificates_discover.hpp, Chunk::unanswered).
+    std::string_view unanswered{};
 
-    void note(CoverageState s, std::string_view r) {
-        if (state == CoverageState::complete) {
-            state = s;
-            reason = r;
-        }
-    }
-    void partial(std::string_view r) { note(CoverageState::partial, r); }
+    void note(CoverageState s, Reason r) { tally.add(s, r); }
+    void partial(Reason r) { note(CoverageState::partial, r); }
+    [[nodiscard]] CoverageState state() const noexcept { return tally.state(); }
+    [[nodiscard]] Reason reason() const noexcept { return tally.first_reason(); }
 };
 
 // ---------------------------------------------------------------------------
@@ -361,44 +331,61 @@ inline void wipe(std::string& s) {
     return names("pin-value") || names("pin-source");
 }
 
-// Replaces an over-bound field with `-` and notes its byte length in `scope`. True when replaced. The
+// Replaces an over-bound field with `-` and appends the note of its byte length to `notes` (bound_scope puts the notes
+// into the scope). True when replaced. The
 // replacement is swapped in, not assigned: an assignment keeps the old heap capacity (it only shrinks size()),
 // so a row a parser retains would still hold the whole token.
-inline bool bound_field(std::string& field, std::size_t max, std::string_view name, std::string& scope) {
+inline bool bound_field(std::string& field, std::size_t max, std::string_view name, std::string& notes) {
     if (field.size() <= max)
         return false;
     const auto bytes = field.size();
     std::string("-").swap(field);
-    scope += ";";
-    scope += name;
-    scope += "_bytes=" + std::to_string(bytes);
+    notes += ";";
+    notes += name;
+    notes += "_bytes=" + std::to_string(bytes);
     return true;
+}
+
+/// Joins the notes of the fields a row cut (`;<field>_bytes=<n>`, in the order the fields were cut) onto its scope, the
+/// scope last: a scope over kMaxProtoMetaBytes, or one that cannot hold the notes within it, is itself replaced by `-`
+/// with its own note first, so a scope is never larger than the bound once the notes are in it. True when the scope was
+/// replaced.
+inline bool bound_scope(std::string& scope, const std::string& notes) {
+    const bool cut = scope.size() + notes.size() > kMaxProtoMetaBytes;
+    std::string head;
+    if (cut) {
+        head = ";scope_bytes=" + std::to_string(scope.size());
+        std::string("-").swap(scope);
+    }
+    scope += head;
+    scope += notes;
+    return cut;
 }
 } // namespace detail
 
 /// Applies the bounds of this header to a setting in place; true when any field was replaced.
 inline bool bound_row(Setting& s) {
+    std::string notes;
     bool cut = false;
-    cut |= detail::bound_field(s.scope, kMaxProtoMetaBytes, "scope", s.scope);
-    cut |= detail::bound_field(s.value, kMaxProtoValueBytes, "value", s.scope);
-    cut |= detail::bound_field(s.locator, kMaxProtoMetaBytes, "locator", s.scope);
-    cut |= detail::bound_field(s.key, kMaxProtoMetaBytes, "key", s.scope);
-    return cut;
+    cut |= detail::bound_field(s.value, kMaxProtoValueBytes, "value", notes);
+    cut |= detail::bound_field(s.locator, kMaxProtoMetaBytes, "locator", notes);
+    cut |= detail::bound_field(s.key, kMaxProtoMetaBytes, "key", notes);
+    return detail::bound_scope(s.scope, notes) || cut;
 }
 
 /// The same for a binding. A parser that must RETAIN a binding (a pending certificate reference) bounds it
 /// with this before keeping it, so what it holds is never larger than the row it will become.
 inline bool bound_row(Binding& b) {
+    std::string notes;
     bool cut = false;
-    cut |= detail::bound_field(b.scope, kMaxProtoMetaBytes, "scope", b.scope);
     // a reference cut to `-` names nothing the resolver could read: it must not answer refused_path or the like
-    if (detail::bound_field(b.ref, kMaxProtoValueBytes, "ref", b.scope)) {
+    if (detail::bound_field(b.ref, kMaxProtoValueBytes, "ref", notes)) {
         b.resolve = Resolve::unsupported_ref;
         cut = true;
     }
-    cut |= detail::bound_field(b.locator, kMaxProtoMetaBytes, "locator", b.scope);
-    cut |= detail::bound_field(b.endpoint, kMaxProtoMetaBytes, "endpoint", b.scope);
-    return cut;
+    cut |= detail::bound_field(b.locator, kMaxProtoMetaBytes, "locator", notes);
+    cut |= detail::bound_field(b.endpoint, kMaxProtoMetaBytes, "endpoint", notes);
+    return detail::bound_scope(b.scope, notes) || cut;
 }
 
 inline bool bound_row(Row& row) {
@@ -439,16 +426,13 @@ public:
             end_.interrupted = true;
             return false;
         }
-        ++rows_;
         return true;
     }
-    [[nodiscard]] std::size_t rows() const { return rows_; }
     [[nodiscard]] ParseEnd& end() { return end_; }
 
 private:
     const RowSink& sink_;
     ParseEnd& end_;
-    std::size_t rows_ = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -515,6 +499,24 @@ struct FileCtx {
 /// `parse_one(text, path)` while that file's buffer is held. Returns false when the parse must stop.
 using IncludeParse = std::function<bool(std::string_view text, std::string_view path)>;
 using IncludeFn = std::function<bool(std::string_view pattern, const IncludeParse& parse_one)>;
+
+/// The one way a parser follows an include: every file `pattern` names is handed to `parse(text, child)`, `child`
+/// being the including file's context with the included file's own path. With no include function nothing is read
+/// and the source ends partial with include_unsupported (the parse goes on: true). False when the include function
+/// or the sink asks the parse to stop.
+template <typename Parse>
+[[nodiscard]] inline bool follow_include(const IncludeFn& inc, std::string_view pattern, const FileCtx& f, Emitter& out,
+                                         Parse&& parse) {
+    if (!inc) {
+        out.end().partial(reason::include_unsupported);
+        return true;
+    }
+    return inc(pattern, [&](std::string_view sub, std::string_view path) {
+        FileCtx child = f;
+        child.path = std::string(path);
+        return parse(sub, child);
+    });
+}
 
 [[nodiscard]] inline std::string locator_of(const FileCtx& f, std::size_t line) {
     return line == 0 ? f.path : f.path + ":" + std::to_string(line);
@@ -615,7 +617,7 @@ namespace detail {
 /// inferred from a whole file goes through here; a default that is the answer of one registry read does not.
 [[nodiscard]] inline bool emit_default_if_complete(Emitter& out, const FileCtx& f, Role role, std::string scope,
                                                    std::string key, std::string_view value) {
-    if (out.end().state != CoverageState::complete)
+    if (out.end().state() != CoverageState::complete)
         return true; // (an interrupted emitter refuses the row itself)
     return out.emit(make_default(f, role, std::move(scope), std::move(key), value));
 }
@@ -703,10 +705,12 @@ bool for_each_logical_line(std::string_view text, F&& f, LogicalComments comment
 /// else in a file (secrets above all) is dropped unparsed.
 using AllowList = std::span<const std::string_view>;
 
+/// `s` with the letters A to Z in lower case and every other byte as it is: ASCII only, whatever the C locale.
 [[nodiscard]] inline std::string lower_ascii(std::string_view s) {
     std::string out(s);
     for (auto& c : out)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
     return out;
 }
 

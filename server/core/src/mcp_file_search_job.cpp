@@ -2,7 +2,6 @@
 
 #include "file_search_job_api.hpp"
 #include "file_search_job_rules.hpp"
-#include "forensics_read_audit.hpp" // ForensicsSurface
 #include "mcp_jsonrpc.hpp"          // kInvalidParams / kInternalError / kPermissionDenied / kTierDenied
 #include "mcp_policy.hpp"           // tier_allows, requires_approval
 #include "model_param_helpers.hpp"  // Params
@@ -268,7 +267,7 @@ std::optional<Answer> status(const Deps& d, const Caller& c, const nlohmann::jso
 std::optional<Answer> results(const Deps& d, const Caller& c, const nlohmann::json& args) {
     const std::string target = job_id_of(args);
     return guarded(d, c, routes::kResultsVerb, target, [&](Rows& rows) -> std::optional<Answer> {
-        if (!wired(d, c) || !c.forensics || !d.ports.results) {
+        if (!wired(d, c) || !c.response_scope || !d.ports.results) {
             routes::count_results(d.metrics, "unavailable");
             return unwired();
         }
@@ -293,12 +292,14 @@ std::optional<Answer> results(const Deps& d, const Caller& c, const nlohmann::js
         if (!query)
             return refuse_request(query.error());
         query->page_bytes = fsj::kMcpResultsPageBytes;
-        // This file decides no authority: the resolver's answer, whichever of its three, reaches
-        // the runner, which reads no row without a grant.
-        const ForensicsVisibility visible = c.forensics();
-        const auto page = d.ports.results(
-            *id, c.session.username, visible, *query, ForensicsSurface::kMcp,
-            routes::make_origin(d.event_for_session, c.request, c.session));
+        // Response:Read, asked once: a gate refusal has written the response, and its device
+        // scope bounds the rows the runner reads.
+        const authz::FleetReadGate gate = c.response_scope();
+        if (!gate.admitted)
+            return std::nullopt;
+        const auto page =
+            d.ports.results(*id, c.session.username, gate.scope, *query, "mcp",
+                            routes::make_origin(d.event_for_session, c.request, c.session));
         if (!page) {
             routes::count_results(d.metrics, page.error());
             return refusal(page.error());

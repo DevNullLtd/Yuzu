@@ -52,6 +52,7 @@
 #include <nlohmann/json.hpp>
 #include <yuzu/metrics.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -63,6 +64,8 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+using yuzu::server::auth::SessionTouch;
 
 using namespace yuzu::server;
 using json = nlohmann::json;
@@ -91,6 +94,10 @@ struct Harness {
 
     bool perm_allow{true};
     std::string last_perm_type, last_perm_op;
+    /// Every (type:op) the gate was asked, and one pair it refuses while allowing the rest
+    /// (PR 1.8: the extra approver permission of an outbound submit ticket).
+    std::vector<std::string> perm_calls;
+    std::string deny_only;
 
     /// Session `resolve_session_fn` returns. nullopt models an
     /// unresolvable session — approve/reject answer 503 and leave the ticket
@@ -154,9 +161,10 @@ struct Harness {
                               const std::string& type, const std::string& op) {
             last_perm_type = type;
             last_perm_op = op;
+            perm_calls.push_back(type + ":" + op);
             if (type == "Approval" && op == "Read")
                 ++gate_read_calls;
-            if (!perm_allow) {
+            if (!perm_allow || (!deny_only.empty() && type + ":" + op == deny_only)) {
                 res.status = 403;
                 res.set_content(R"({"error":{"code":403,"message":"denied"}})",
                                 "application/json");
@@ -299,6 +307,68 @@ TEST_CASE("approval_routes: a perm_fn denial 403s before the store is touched, o
     CHECK(r4->status == 403);
 
     CHECK(h.audits.empty()); // denial never reaches an audit call
+}
+
+// ── PR 1.8: the approver of an outbound submit ticket needs OutboundRequest:Execute ──────────
+
+TEST_CASE("approval_routes[pg]: an outbound submit ticket is decided only by a caller who holds "
+          "OutboundRequest:Execute",
+          "[pg][server][routes][approval_routes]") {
+    yuzu::test::ApprovalManagerPg appr;
+    appr->create_tables();
+    const auto submitted =
+        appr->submit_typed("mcp.submit_outbound_request", "submitter1",
+                           "outbound_submit v1\nconnection_id: 3", "", ApprovalOrigin::kMcp);
+    REQUIRE(submitted.has_value());
+    const std::string ticket = *submitted;
+
+    Harness h;
+    h.approval_manager = appr.get();
+    h.deny_only = "OutboundRequest:Execute";
+    h.wire();
+
+    for (const char* verb : {"approve", "reject"}) {
+        INFO(verb);
+        const auto refused = h.sink.Post("/api/approvals/" + ticket + "/" + verb, "{}");
+        REQUIRE(refused);
+        CHECK(refused->status == 403);
+        // Refused by the permission gate, before the MFA gates and before any decision: the
+        // ticket is untouched and no proof was spent.
+        CHECK(h.perm_calls.back() == "OutboundRequest:Execute");
+        CHECK(h.step_up_labels.empty());
+        CHECK(h.mfa_labels.empty());
+        const auto row = appr->get(ticket);
+        REQUIRE(row.has_value());
+        CHECK(row->status == "pending");
+    }
+
+    // A caller who holds it decides the ticket as usual.
+    h.deny_only.clear();
+    h.perm_calls.clear();
+    const auto approved = h.sink.Post("/api/approvals/" + ticket + "/approve", "{}");
+    REQUIRE(approved);
+    CHECK(approved->status == 200);
+    CHECK(std::find(h.perm_calls.begin(), h.perm_calls.end(), "OutboundRequest:Execute") !=
+          h.perm_calls.end());
+    CHECK(appr->get(ticket)->status == "approved");
+}
+
+TEST_CASE("approval_routes[pg]: a ticket of any other definition asks for no extra permission",
+          "[pg][server][routes][approval_routes]") {
+    yuzu::test::ApprovalManagerPg appr;
+    appr->create_tables();
+    const auto submitted = appr->submit_typed("mcp.execute_instruction", "submitter1", "scope", "",
+                                              ApprovalOrigin::kMcp);
+    REQUIRE(submitted.has_value());
+    Harness h;
+    h.approval_manager = appr.get();
+    h.deny_only = "OutboundRequest:Execute"; // would refuse if it were asked
+    h.wire();
+    const auto approved = h.sink.Post("/api/approvals/" + *submitted + "/approve", "{}");
+    REQUIRE(approved);
+    CHECK(approved->status == 200);
+    CHECK(std::find(h.perm_calls.begin(), h.perm_calls.end(), "OutboundRequest:Execute") ==
+          h.perm_calls.end());
 }
 
 // ── Store-unavailable degrade (#4654: all 4 routes 503, never an empty read) ──
@@ -2119,7 +2189,7 @@ TEST_CASE("approval integration: the gate agrees with a session minted and re-st
     // A login-time proof is stamped from the database clock; alice's enrolment is an hour old.
     const auto token = mgr.create_local_session_for_test("alice", auth::Role::admin, true);
     REQUIRE_FALSE(token.empty());
-    auto live = mgr.validate_session(token);
+    auto live = mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(live.has_value());
     g.h.session = live;
     g.durable = mgr.read_durable_mfa_proof(token, "alice");
@@ -2134,7 +2204,7 @@ TEST_CASE("approval integration: the gate agrees with a session minted and re-st
     const auto next = g.submit();
     REQUIRE(g.authdb->mfa_disable("alice").has_value());
     g.enroll("alice");
-    live = mgr.validate_session(token);
+    live = mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(live.has_value());
     g.h.session = live;
     g.durable = mgr.read_durable_mfa_proof(token, "alice");
@@ -2158,7 +2228,7 @@ TEST_CASE("approval integration: the gate agrees with a session minted and re-st
     REQUIRE(mgr.mark_session_mfa_verified(
         token, yuzu::server::LocalMfaProof{.factor_gen = fresh_status->factor_gen,
                                            .verified_ms = fresh_status->db_now_ms}));
-    live = mgr.validate_session(token);
+    live = mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(live.has_value());
     g.h.session = live;
     g.durable = mgr.read_durable_mfa_proof(token, "alice");
@@ -2251,7 +2321,7 @@ TEST_CASE("approval integration: enrol then approve at once passes for a bound s
             REQUIRE(mgr.mark_session_mfa_verified(token,
                                                   yuzu::server::LocalMfaProof{0, st->db_now_ms}));
         }
-        auto live = mgr.validate_session(token);
+        auto live = mgr.validate_session(token, SessionTouch::kSlide);
         REQUIRE(live.has_value());
         g.h.session = live;
         g.durable = mgr.read_durable_mfa_proof(token, user);

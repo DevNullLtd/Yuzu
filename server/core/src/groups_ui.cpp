@@ -42,10 +42,10 @@ extern const char* const kGroupsTemplate =
         <div class="hd"><h2>Management groups</h2></div>
         <p class="hint pad">Loading...</p>
       </section>
-      <section class="panel" hx-ext="sse" sse-connect="/events">
+      <section class="panel" hx-ext="sse" sse-connect="/events" sse-close="stream-closed">
         <div class="hd"><h2>Agents waiting for approval</h2></div>
         <div id="pending-section" hx-get="/fragments/settings/pending"
-             hx-trigger="load, sse:pending-agent, refreshPending from:body" hx-swap="innerHTML"
+             hx-trigger="load, sse:pending-agent, sse:events-dropped delay:1s, refreshPending from:body" hx-swap="innerHTML"
              data-src="/fragments/settings/pending"
              data-denied="Approving agents needs the Administrator account role."
              data-unavailable="The enrolment store did not answer, so the queue is unknown. This is not an empty list.">

@@ -1337,6 +1337,18 @@ TEST_CASE("McpStreamPump/#2367: a cached answer clears a grace deadline armed du
     CHECK(attached.sink->close_reason.load() == mcp::McpStreamClose::kAuthUnavailable);
 }
 
+TEST_CASE("RevalidateGrace: the MCP name is an alias of the neutral machine (#7815)",
+          "[mcp][stream][ch4][2f]") {
+    static_assert(std::is_same_v<mcp::RevalidateGrace,
+                                 yuzu::server::stream_revalidate::RevalidateGrace>);
+    static_assert(std::is_same_v<mcp::RevalidateGrace::Outcome,
+                                 yuzu::server::stream_revalidate::RevalidateGrace::Outcome>);
+    CHECK(mcp::kMcpRevalidateGraceDefault ==
+          yuzu::server::stream_revalidate::kRevalidateGraceDefault);
+    // A default Config carries the same grace the MCP surface has always used.
+    CHECK(mcp::RevalidateGrace::Config{}.grace == mcp::kMcpRevalidateGraceDefault);
+}
+
 TEST_CASE("RevalidateGrace: the extracted grace state machine, exercised directly (2f PR 3b)",
           "[mcp][stream][ch4][2f]") {
     using RG = mcp::RevalidateGrace;

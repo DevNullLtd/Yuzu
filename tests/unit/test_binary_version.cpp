@@ -167,6 +167,13 @@ TEST_CASE("binary_version: a product name over the cap is not kept, at the cap i
     CHECK(with_name(kMaxProductNameBytes).source == VersionSource::pe_strings);
     CHECK(with_name(kMaxProductNameBytes + 1).product_name.empty()); // and never the second table's
     CHECK(with_name(kMaxProductNameBytes + 1).source == VersionSource::none);
+    // The over-long name is recorded, so a caller matching a product pattern can tell it from a file with none.
+    CHECK_FALSE(with_name(kMaxProductNameBytes - 1).product_name_over);
+    CHECK_FALSE(with_name(kMaxProductNameBytes).product_name_over);
+    CHECK(with_name(kMaxProductNameBytes + 1).product_name_over);
+    BinaryVersionFacts none;
+    detail::from_pe(bh::PeVersionInfo{}, none);
+    CHECK_FALSE(none.product_name_over);
 }
 
 TEST_CASE("binary_version: elf_shared.bin declares the numeric tail of its SONAME", "[binary_version]") {

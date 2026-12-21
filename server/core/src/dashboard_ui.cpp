@@ -434,7 +434,11 @@ constexpr char kDashBodyConsole[] = R"HTM(  </section>
     <div id="filter-bar"></div>
     <!-- Loading indicator for HTMX filter/sort requests -->
     <div id="results-loading" class="htmx-indicator">Loading...</div>
-    <div class="table-wrap" hx-ext="sse" sse-connect="/events">
+    <div id="live-gap" class="result-degrade-banner" role="status" hidden><b>Live updates were
+      missed.</b> Rows, status or timing shown here may be incomplete or out of date.</div>
+    <!-- sse-connect stays last: the watchdog re-adds it, and htmx opens a second stream if the
+         attribute order changes. -->
+    <div class="table-wrap" hx-ext="sse" sse-close="stream-closed" sse-connect="/events">
       <table id="results-table">
         <thead id="results-thead"><tr></tr></thead>
         <tbody id="results-tbody">
@@ -454,6 +458,7 @@ constexpr char kDashBodyConsole[] = R"HTM(  </section>
       <div sse-swap="heartbeat" hx-swap="none" style="display:none"></div>
       <div sse-swap="agent-online" hx-swap="none" style="display:none"></div>
       <div sse-swap="agent-offline" hx-swap="none" style="display:none"></div>
+      <div sse-swap="events-dropped" hx-swap="none" style="display:none"></div>
     </div>
     <!-- Pagination + group creation slot — populated by OOB swaps -->
     <nav id="result-pagination"></nav>
@@ -759,6 +764,10 @@ constexpr char kDashJs3[] = R"HTM(
       document.getElementById('stat-total').innerHTML = '&mdash;';
       document.getElementById('result-context').textContent = '';
       clearChartDeck();
+      var gap = document.getElementById('live-gap');
+      if (gap) gap.hidden = true;
+      cancelGap();
+      gapCleared = true; /* a later drop must not fill the cleared table again */
       setBadge('idle');
     }
 
@@ -1422,6 +1431,62 @@ constexpr char kDashJs7[] = R"HTM(    /* ── Global Keyboard Shortcuts ──
       var el = document.querySelector(sel);
       if (el) el.addEventListener('htmx:sseMessage', scheduleResultsRefresh);
     });
+
+    /* The server dropped frames meant for this tab: say so, and re-read the agent list and the
+       current results page (the filter bar holds which command). Rows are re-read only while this
+       tab's own Send is recent (rrArmedUntil), after 2 s without output so queued rows are not
+       appended twice; output that never pauses is read every 15 s and again once it does. Status
+       and timing have no re-read, so the notice stays until the next Send or Clear. */
+    var gapTimer = null, gapAgents = null, gapSince = 0, lastOutput = 0;
+    var gapSending = false, gapCleared = false;
+    function cancelGap() { clearTimeout(gapTimer); gapTimer = null; }
+    function rereadAfterGap() {
+      gapTimer = null;
+      var now = Date.now(), f = document.getElementById('filter-bar');
+      if (gapCleared || (!gapSending && now >= rrArmedUntil)) return;
+      var noisy = now - lastOutput < 2000;
+      if (gapSending || !f || f.tagName !== 'FORM' || rrBusy > 0 ||
+          (noisy && now - gapSince < 15000)) {
+        gapTimer = setTimeout(rereadAfterGap, 1000);
+        return;
+      }
+      var nav = document.getElementById('result-pagination');
+      var p = new URLSearchParams(nav && nav.dataset.page ? {sort: nav.dataset.sort,
+          dir: nav.dataset.dir, page: nav.dataset.page, per_page: nav.dataset.perPage} : {});
+      htmx.ajax('GET', '/fragments/results?' + p, {source: f, target: '#results-tbody',
+                                                  swap: 'innerHTML'});
+      if (noisy) { gapSince = now; gapTimer = setTimeout(rereadAfterGap, 1000); }
+    }
+    var outEl = document.querySelector('[sse-swap="output"]');
+    if (outEl) outEl.addEventListener('htmx:sseMessage', function() { lastOutput = Date.now(); });
+    var gapEl = document.querySelector('[sse-swap="events-dropped"]');
+    if (gapEl) {
+      gapEl.addEventListener('htmx:sseMessage', function() {
+        var note = document.getElementById('live-gap');
+        if (note) note.hidden = false;
+        if (!gapAgents) gapAgents = setTimeout(function() {
+          gapAgents = null;
+          htmx.trigger(document.body, 'agentChanged');
+        }, 1000);
+        /* Not restarted by later drops, or a steady loss would put the read off for ever. */
+        if (!gapTimer) { gapSince = Date.now(); gapTimer = setTimeout(rereadAfterGap, 1000); }
+      });
+    }
+    if (instrForm) {
+      instrForm.addEventListener('htmx:beforeRequest', function(e) {
+        if (e.target !== instrForm) return;
+        var note = document.getElementById('live-gap');
+        if (note) note.hidden = true;
+        cancelGap();
+        gapCleared = false;
+      });
+      instrForm.addEventListener('htmx:beforeSend', function(e) {
+        if (e.target === instrForm) gapSending = true;
+      });
+      instrForm.addEventListener('htmx:afterRequest', function(e) {
+        if (e.target === instrForm) gapSending = false;
+      });
+    }
 
     /* Agent online/offline → trigger agentChanged on body */
     ['[sse-swap="agent-online"]', '[sse-swap="agent-offline"]'].forEach(function(sel) {

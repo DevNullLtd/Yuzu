@@ -93,6 +93,17 @@ TEST_CASE("Settings page carries all 21 panels, each wired to its fragment loade
     }
 }
 
+TEST_CASE("Settings page stops its legacy /events stream client on the stream-closed frame (#7815)",
+          "[settings][settings_page]") {
+    // The htmx SSE extension retries a closed stream forever unless the element carries
+    // sse-close=<event name of the server's final frame>.
+    const std::string html = kSettingsHtml;
+    CHECK(count_of(html, "sse-connect=\"/events\"") == 1);
+    CHECK(count_of(html, "sse-connect=\"/events\"\n         sse-close=\"stream-closed\"") == 1);
+    // A dropped-frames marker may have swallowed a pending-agent event: re-read the queue.
+    CHECK(count_of(html, "sse:events-dropped delay:1s") == 1);
+}
+
 TEST_CASE("Settings page carries the static Settings heading", "[settings][settings_page]") {
     const std::string html = kSettingsHtml;
     CHECK(count_of(html, "<h1>Settings</h1>") == 1);

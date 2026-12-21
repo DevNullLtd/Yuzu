@@ -44,6 +44,8 @@
 #include <stdexcept>
 #include <string>
 
+using yuzu::server::auth::SessionTouch;
+
 using yuzu::server::ScimStore;
 using yuzu::server::pg::PgConn;
 using yuzu::server::pg::PgPool;
@@ -200,7 +202,7 @@ TEST_CASE("link_oidc_login_to_scim: a closed/unusable ScimStore is fail-OPEN —
 
     // The store call above happened AFTER the session was already minted
     // (mirrors the real login-site ordering) and must not have touched it.
-    auto session = auth_mgr.validate_session(token);
+    auto session = auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(session.has_value());
 }
 

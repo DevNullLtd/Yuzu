@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""test_processes_definition.py -- pins the shipped `crossplatform.process.detail` definition
+(content/definitions/processes.yaml) to the rows the plugin writes: the column names are
+`kDetailColumns` of agents/plugins/processes/src/processes_detail_rows.hpp, in order, and `row_kind`
+opts in to the every-pipe split of the server's result-set matcher.
+
+tests/unit/server/test_result_set_matcher.cpp keeps its own copy of the schema (the server test
+binary has no YAML loader); its column names are pinned here too.
+
+Runnable standalone: `python3 tests/test_processes_definition.py` (how meson runs it).
+"""
+import re
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFINITIONS = ROOT / "content" / "definitions"
+ROWS_HEADER = ROOT / "agents" / "plugins" / "processes" / "src" / "processes_detail_rows.hpp"
+MATCHER_TEST = ROOT / "tests" / "unit" / "server" / "test_result_set_matcher.cpp"
+DETAIL_ID = "crossplatform.process.detail"
+
+
+def _definition(definition_id: str) -> dict:
+    text = (DEFINITIONS / "processes.yaml").read_text(encoding="utf-8")
+    matches = [d for d in yaml.safe_load_all(text) if d and d["metadata"]["id"] == definition_id]
+    assert len(matches) == 1, f"expected exactly one {definition_id}, found {len(matches)}"
+    return matches[0]
+
+
+def _columns() -> list:
+    return _definition(DETAIL_ID)["spec"]["result"]["columns"]
+
+
+class ProcessDetailDefinition(unittest.TestCase):
+    def test_runs_the_processes_plugins_detail_action(self):
+        execution = _definition(DETAIL_ID)["spec"]["execution"]
+        self.assertEqual((execution["plugin"], execution["action"]), ("processes", "detail"))
+
+    def test_columns_are_the_wire_columns_in_order(self):
+        header = ROWS_HEADER.read_text(encoding="utf-8")
+        array = re.search(r"kDetailColumns\{(.*?)\};", header, re.S)
+        self.assertIsNotNone(array, "kDetailColumns not found in the rows header")
+        wire = re.findall(r'"([a-z0-9_]+)"', array.group(1))
+        self.assertTrue(wire)
+        self.assertEqual([c["name"] for c in _columns()], wire)
+
+    def test_the_server_tests_copy_of_the_schema_has_the_same_columns(self):
+        source = MATCHER_TEST.read_text(encoding="utf-8")
+        schema = re.search(r"kProcessDetailSchema =(.*?);", source, re.S)
+        self.assertIsNotNone(schema, "kProcessDetailSchema not found in the matcher test")
+        names = re.findall(r'"name":"([a-z0-9_]+)"', schema.group(1))
+        self.assertTrue(names)
+        self.assertEqual(names, [c["name"] for c in _columns()])
+
+    def test_row_kind_opts_in_to_the_every_pipe_split(self):
+        # Without it a `processes` row is key + remainder to the matcher and never has the
+        # declared width, so every column matcher on this instruction matches nothing.
+        columns = _columns()
+        self.assertIs(columns[0]["discriminator"], True)
+        self.assertEqual([c["name"] for c in columns if "discriminator" in c], ["row_kind"])
+
+    def test_row_kind_values_are_the_wire_row_kinds(self):
+        self.assertEqual(_columns()[0]["values"], ["process", "summary"])
+
+    def test_opts_in_to_partial_when_constrained(self):
+        # A device that could not rule a process out must not count as not running it.
+        for definition_id in (
+            DETAIL_ID,
+            "crossplatform.process.list",
+            "crossplatform.process.query",
+        ):
+            with self.subTest(definition_id):
+                result = _definition(definition_id)["spec"]["result"]
+                self.assertIs(result.get("partialWhenConstrained"), True)
+
+    def test_parameters_are_the_filters_each_action_takes(self):
+        def parameters(definition_id):
+            return sorted(_definition(definition_id)["spec"]["parameters"]["properties"])
+        self.assertEqual(parameters(DETAIL_ID), ["min_age", "name", "pid", "user"])
+        self.assertEqual(parameters("crossplatform.process.list"), ["name", "pid"])
+
+    def test_the_process_software_set_holds_it(self):
+        text = (DEFINITIONS / "process_software_set.yaml").read_text(encoding="utf-8")
+        contents = yaml.safe_load(text)["metadata"]["contents"]
+        self.assertIn(DETAIL_ID, contents["instructionDefinitions"])
+
+
+if __name__ == "__main__":
+    unittest.main()

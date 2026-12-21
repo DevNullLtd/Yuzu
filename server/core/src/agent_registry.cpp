@@ -1211,14 +1211,26 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "no_such_process* and pid_reused terminal, torn_read (Linux, Windows) retryable; "
          "permission_denied on macOS means a process of another account (a retry does not help "
          "unless the agent runs as root) and on Windows that the kernel refused the open"},
-        {"file_search.search",
+        {"files.search",
          "On-demand, resumable search of the local disks of one device under an absolute root, by "
          "leaf-name pattern: names, types, sizes, times and the extents of every matched file; "
          "matched files are opened, and a bounded header read happens only when a version or product "
          "filter is present; no file content is returned or hashed. One call is one slice: "
          "repeat with the cursor row until a slice answers without one, and read the coverage row "
          "(an empty result is never confusable with a partial or failed one); a busy answer has "
-         "neither and does not end the search. Linux, macOS and "
+         "neither and does not end the search. The root is an absolute path, or on Windows a volume label "
+         "such as /C:, or * alone for every local volume of the device, at most 64 (on Linux and macOS it plans as /, and a "
+         "container's overlay root is searched when every layer it names is a local directory; "
+         "a mount that is not searched has its own row, and snapshot (an APFS snapshot mounted away "
+         "from the root, a past state of a volume the search already covers: to search it, name its mount "
+         "point as the root) and volume_unreadable (a Windows volume that could not be queried: retry "
+         "once it answers; a volume still blocked from an earlier attempt is skipped until it returns) are "
+         "such rows; on Windows the listing "
+         "and query of the volumes share one 10 second budget, and an overrun ends the slice with "
+         "mount_table_unreadable: search a volume by naming it as the root). The product filter is a name pattern "
+         "(* at most four times, and ?, ASCII case ignored) matched against the product name the file "
+         "declares; a declared name over 256 bytes is a version_unreadable gap. "
+         "Linux, macOS and "
          "Windows (fixed volumes only; the product filter is Windows only; folders are walked, except that a whole-volume search by an elevated agent of an "
          "NTFS volume, on a device with no seek penalty on a reported bus other than USB, FireWire, SD or MMC, reads "
          "the volume's NTFS file records: matches then come in record order, not path order, names are listed "
@@ -1227,8 +1239,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "name a file record carries, so a file is not found through another of its hard-link names and a "
          "complete answer, empty or not, does not list a file whose only matching name is a hard link other "
          "than its record's own name); "
-         "read-only, on by default, AdminOrApproval; stored results are "
-         "readable only with Forensics:Read; busy, device_busy (the device is under load: retry "
+         "read-only, on by default, AdminOrApproval; busy, device_busy (the device is under load: retry "
          "after a pause with the same cursor, or with the new one when the answer carries one), "
          "timed_out, rejected, no_progress retryable "
          "on the same cursor; source_changed (Windows: the same mounts, but the search now uses the other of the "
@@ -1238,7 +1249,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "for the whole search (the first slice spends it, later slices that carry the cursor "
          "ride it for 24 hours, or until the approval's 7-day lifetime ends, whichever comes "
          "first)"},
-        {"file_search.package_files",
+        {"files.package_files",
          "Where the files of one installed package are, from the dpkg and rpm databases of one "
          "device: the package's instances, then the size, time and extents of each listed regular "
          "file; files are opened and never read and no file content is read or hashed; links are "
@@ -1247,8 +1258,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "names next_offset: repeat with offset and the answer's list digest (list_changed: restart "
          "at offset 0). Read the coverage row; each answer's verdict is its own. Read-only, on by "
          "default, "
-         "AdminOrApproval, one approval per call; stored results are readable only with "
-         "Forensics:Read; busy, device_busy, timed_out, rejected, internal_error, pkgdb:busy and any "
+         "AdminOrApproval, one approval per call; busy, device_busy, timed_out, rejected, internal_error, pkgdb:busy and any "
          "<source>:timeout, <source>:locked or <source>:changed_during_read are retryable"},
         // status
         {"status.version", "Agent version, build number, and git commit hash"},
@@ -1262,6 +1272,8 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         // processes
         {"processes.list", "Enumerate all running processes (PID and name)"},
         {"processes.query", "Filter processes by case-insensitive name match"},
+        {"processes.detail", "Running processes with owner, times, memory, I/O and state, one row "
+                             "each, filtered by pid, name, user or minimum age"},
         // hardware
         {"hardware.manufacturer", "System manufacturer string"},
         {"hardware.model", "System model / product name"},
@@ -1285,6 +1297,10 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"os_info.os_build", "OS build identifier"},
         {"os_info.os_arch", "CPU architecture"},
         {"os_info.uptime", "System uptime in seconds and human-readable form"},
+        {"os_info.os_display_version", "Release name the vendor shows for the OS (VERSION_ID, ProductVersion, DisplayVersion)"},
+        {"os_info.timezone", "Operating system time zone name (IANA name on Linux and macOS, Windows zone key name on Windows)"},
+        {"os_info.last_boot", "Time of the last boot as unix seconds; it moves only on a restart or when the system clock is stepped"},
+        {"os_info.install_date", "Operating system install date as unix seconds (Windows InstallDate; the birth time of the root filesystem on Linux; when Setup Assistant last completed on macOS)"},
         // services
         {"services.list", "Installed services with name, status, and startup type"},
         {"services.running", "Only currently running services"},
@@ -1320,13 +1336,12 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "Enable or disable Remote Desktop (registry + firewall group + TermService)"},
         {"rdp_control.status",
          "Remote Desktop posture: registry, firewall group, service, derived rdp on/off"},
-        // filesystem
-        {"filesystem.exists", "Check if a path exists, report type and size"},
-        {"filesystem.list_dir", "List directory contents (max 1000 entries)"},
-        {"filesystem.file_hash", "Compute SHA-256 (or SHA-1) hash of a file"},
-        {"filesystem.create_temp", "Create a secure temporary file (owner-only permissions)"},
-        {"filesystem.create_temp_dir",
-         "Create a secure temporary directory (owner-only permissions)"},
+        // files (the actions on one path)
+        {"files.exists", "Check if a path exists, report type and size"},
+        {"files.list_dir", "List directory contents (max 1000 entries)"},
+        {"files.file_hash", "Compute the SHA-256 hash of a file"},
+        {"files.create_temp", "Create a secure temporary file (owner-only permissions)"},
+        {"files.create_temp_dir", "Create a secure temporary directory (owner-only permissions)"},
         // content_dist
         {"content_dist.stage", "Download a file to staging directory with hash verification"},
         {"content_dist.execute_staged", "Execute a previously staged file"},

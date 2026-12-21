@@ -23,7 +23,8 @@ BUDGET = REPO_ROOT / "agents" / "plugins" / "imprint" / "src" / "imprint_budget.
 
 ALL_OSES = ["windows", "linux", "darwin"]
 DEFINITION_ID = "crossplatform.imprint.configure"
-PARAMETERS = ["enabled", "tags_enabled", "budget_bytes", "free_disk_floor_bytes"]
+PARAMETERS = ["enabled", "tags_enabled", "budget_bytes", "free_disk_floor_bytes", "excluded_dirs"]
+LIST_PATTERN = r"^\s*\[[\s\S]*\]\s*$"
 BOOL_PATTERN = "^(true|false)$"
 BYTES_PATTERN = "^[0-9]+$"
 COLUMNS = ["row_kind", "name", "value"]
@@ -47,12 +48,17 @@ class ImprintDefinition(unittest.TestCase):
         self.assertEqual(spec["platforms"], ALL_OSES)
         self.assertEqual(spec["type"], "action")
 
-    def test_the_four_parameters_and_their_patterns(self):
+    def test_the_five_parameters_and_their_patterns(self):
         props = _spec()["parameters"]["properties"]
         self.assertEqual(list(props), PARAMETERS)
         for name in PARAMETERS:
             with self.subTest(parameter=name):
-                want = BOOL_PATTERN if name.endswith("_enabled") or name == "enabled" else BYTES_PATTERN
+                if name == "excluded_dirs":
+                    want = LIST_PATTERN
+                elif name.endswith("_enabled") or name == "enabled":
+                    want = BOOL_PATTERN
+                else:
+                    want = BYTES_PATTERN
                 self.assertEqual(props[name]["validation"]["pattern"], want)
                 self.assertEqual(props[name]["type"], "string")
 

@@ -476,6 +476,9 @@ private:
     /// @p served - #4990: when non-null, filled with the Forensics-tier rows the rendered PAGE
     /// shows (the stored rows behind the page's lines, not the whole filtered set), so the route can
     /// write the `response.forensics.read` row. Null = the caller discards it (the test seam).
+    /// @p view_filters - @p filters are the saved View's `equals` defaults, whose `col_idx` counts
+    /// the definition's declared columns; with a row discriminator they are matched per stored
+    /// line, without the facet index.
     std::string render_results(const std::string& command_id, const ResponseTierFilter& tier,
                                const std::string& plugin,
                                const std::string& sort_col, const std::string& sort_dir,
@@ -487,7 +490,7 @@ private:
                                const std::vector<std::string>& visible_columns = {},
                                const authz::VisibleSet& scope = std::nullopt,
                                ForensicsServed* served = nullptr,
-                               bool rows_omitted = false);
+                               bool rows_omitted = false, bool view_filters = false);
 
     /// Render filter controls for a plugin schema. Every control carries
     /// @ref kResultsSyncScope; the form itself is `hx-sync="this:drop"` so the SSE-driven summary

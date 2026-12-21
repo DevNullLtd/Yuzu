@@ -70,6 +70,8 @@
 #include <unordered_map>
 #include <vector>
 
+using yuzu::server::auth::SessionTouch;
+
 namespace fs = std::filesystem;
 using namespace yuzu::server;
 
@@ -1899,7 +1901,7 @@ TEST_CASE("SettingsRoutes DELETE: a failed durable session wipe after the deacti
     CHECK(again->status == 404);
     // ... and the repeat leaves it that way.
     CHECK(durable_sessions_of_bob() == 0);
-    CHECK_FALSE(h.auth_mgr.validate_session(token).has_value());
+    CHECK_FALSE(h.auth_mgr.validate_session(token, SessionTouch::kSlide).has_value());
 }
 
 // #4772: the credentials-first revoke holds the durable session DELETE to the same fail-closed
@@ -1947,7 +1949,7 @@ TEST_CASE("SettingsRoutes DELETE: a durable session delete that does not persist
     CHECK(again->status == 200);
     CHECK(durable_sessions_of_bob() == 0);
     CHECK_FALSE(h.auth_mgr.get_user_role("bob").has_value());
-    CHECK_FALSE(h.auth_mgr.validate_session(token).has_value());
+    CHECK_FALSE(h.auth_mgr.validate_session(token, SessionTouch::kSlide).has_value());
 }
 
 TEST_CASE("SettingsRoutes POST role: a failed durable session wipe after the role change is a "

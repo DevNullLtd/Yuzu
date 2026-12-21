@@ -9,7 +9,7 @@
 
 #include "device_load_read.hpp"
 
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 
 #include <yuzu/agent/battery_read.hpp>
 
@@ -32,7 +32,7 @@ namespace yuzu::agent {
 namespace {
 
 // Process-wide: one reading in flight.
-SingleFlightSlot& g_load_slot = win::detail::new_slot();
+SingleFlightSlot& g_load_slot = bounded_run::new_slot();
 
 std::atomic<detail::DeviceLoadFn> g_test_reading{nullptr};
 
@@ -102,7 +102,7 @@ yuzu::shared::DeviceLoadReading read_raw(DeviceLoadBaseline& baseline) noexcept 
 
 DeviceLoadRead read_device_load(const DeviceLoadBaseline& previous, std::chrono::milliseconds deadline) {
     // By value only: after the caller returns, the worker touches nothing but its own copies and the slot.
-    return win::detail::run_bounded_read<DeviceLoadRead>(
+    return bounded_run::run_bounded_read<DeviceLoadRead>(
         g_load_slot, deadline, "device_load", [baseline = previous, fn = g_test_reading.load()]() mutable {
             DeviceLoadRead out;
             out.reading = fn ? fn(baseline) : read_raw(baseline);

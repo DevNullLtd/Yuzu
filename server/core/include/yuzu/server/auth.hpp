@@ -112,10 +112,17 @@ enum class CredentialCheck : int {
     /// PRODUCER INVARIANT: every site that returns this must be bounded by a
     /// staleness limit the consumer knows about. `McpStreamPump` clamps its
     /// authoritative floor forward by `Config::revalidate_max_staleness`, which
-    /// is wired from the ONE current producer's cache TTL
-    /// (`EnginePrincipalStore::kAuthCacheTtl`). A second producer with a longer
-    /// window, added without raising that config, would silently over-grant
-    /// grace — the clamp would credit a confirmation that never happened.
+    /// is wired from its ONE producer's cache TTL, the engine liveness cache
+    /// (`EnginePrincipalStore::kAuthCacheTtl`). A second producer reaching that
+    /// pump with a longer window, added without raising that config, would
+    /// silently over-grant grace — the clamp would credit a confirmation that
+    /// never happened.
+    ///
+    /// The other producer is `AuthRoutes::stream_authority`, for a session
+    /// cookie served from a cache that was not freshly confirmed
+    /// (`kSessionConfirmationFreshness`). It never reaches the pump
+    /// (`revalidate_stream` reports such a session as `kValid`); its consumer,
+    /// `StreamAuthorityWatch`, rides it like `kIndeterminate`.
     kValidStale,
 };
 
@@ -134,6 +141,27 @@ enum class CredentialReadMode : int {
     /// A cookie session has no such cache to bypass: it is adjudicated by
     /// `AuthManager::validate_session` in both modes (see `revalidate_stream`).
     kAuthoritative,
+};
+
+/// How old the last successful session-generation poll may be for a cached session still to count
+/// as freshly confirmed by the database (#7815, stream rechecks only). Above the ~1 s poll
+/// interval, so that a validation which lost the single-flight poll to another caller is not called
+/// stale.
+inline constexpr std::chrono::milliseconds kSessionConfirmationFreshness{5000};
+
+/// Whether a session validation counts as ACTIVITY. Passed explicitly (no default) to
+/// `AuthManager::validate_session`, so each caller states whether the read may slide the idle
+/// window.
+///
+/// `kNone` runs the identical adjudication as `kSlide` (the absolute expiry, the idle verdict
+/// including the authoritative re-read, the account gate and the cache-epoch guarded insert) and
+/// skips ONLY the two writes that record activity: the in-memory slide of `last_activity_at` /
+/// `steady_last_activity`, and the durable `SessionStore::touch_activity` mirror. A held-open
+/// stream that rechecks its cookie every tick uses it, so an open page cannot keep an idle
+/// session alive (#7815).
+enum class SessionTouch : int {
+    kSlide, ///< an ordinary request: the read counts as activity
+    kNone,  ///< a recheck: adjudicate, never record activity
 };
 
 struct UserEntry {
@@ -1068,6 +1096,13 @@ public:
     /// call this.
     void age_session_generation_refresh_for_test(std::chrono::milliseconds age);
 
+    /// TEST-ONLY: run `fn` (no lock held) when a generation poll has found a change, before the
+    /// cache is cleared, so a test can read in that span (#7815). Production code MUST NOT call
+    /// this.
+    void set_before_session_cache_clear_for_test(std::function<void()> fn) {
+        before_session_cache_clear_for_test_ = std::move(fn);
+    }
+
     /// TEST-ONLY: installs a callback fired in `validate_session_durable` after the
     /// session to serve has been obtained (from the cache, or from the store on a
     /// miss) and before the tail's cache insert, with NO lock held. It lets a test
@@ -1184,8 +1219,20 @@ public:
                              std::int64_t now_ms);
 
     /// Look up a session by cookie token. An empty token (no cookie) and an over-long one
-    /// never match; both return nullopt before any cache or store access.
-    std::optional<Session> validate_session(const std::string& token) const;
+    /// never match; both return nullopt before any cache or store access. `touch` says whether
+    /// a valid answer counts as activity (`SessionTouch`); the verdict is the same either way.
+    ///
+    /// `unreadable`, when non-null, is set to true if the nullopt came from a session or account
+    /// store read that could not be completed, and to false otherwise. The return value does not
+    /// change: an unreadable store never yields a session.
+    ///
+    /// `confirmation_age`, when non-null, is set to how long ago the database confirmed the
+    /// answer: zero for a session just read from the store (and for the store-less deployment),
+    /// otherwise the age of the last successful session-generation poll, which is what a cache
+    /// hit or an unreadable answer rests on. Reading it costs no database round trip.
+    std::optional<Session>
+    validate_session(const std::string& token, SessionTouch touch, bool* unreadable = nullptr,
+                     std::chrono::milliseconds* confirmation_age = nullptr) const;
 
     /// Authoritative read of `token`'s durable MFA proof for the approver freshness gate
     /// (#6079). Always goes to `SessionStore::find` (never the validate cache), so a cached
@@ -1217,8 +1264,9 @@ private:
     /// the store-less deployment keeps the legacy body unchanged. A degraded
     /// authoritative read for an uncached token fails the request (401), never a
     /// silent grant.
-    std::optional<Session> validate_session_durable(const std::string& token,
-                                                    bool idle_enabled) const;
+    std::optional<Session>
+    validate_session_durable(const std::string& token, bool idle_enabled, SessionTouch touch,
+                             bool* unreadable, std::chrono::milliseconds* confirmation_age) const;
 
     /// Account gate for a session built from a store row (the only way a session reaches the
     /// `validate_session_durable` cache). Closed three-way on `auth_source`: `local` is
@@ -1227,7 +1275,8 @@ private:
     /// account); ANY other value, empty included, is refused. On every refusal the cache entry
     /// for `key` is also erased, so a copy cached before a stale-distrust window cannot flip
     /// a refusal back to a grant when trust returns. Called with no lock held.
-    [[nodiscard]] bool session_account_admits(const std::string& key, const Session& session) const;
+    [[nodiscard]] bool session_account_admits(const std::string& key, const Session& session,
+                                              bool* unreadable) const;
 
 public:
 
@@ -1384,6 +1433,26 @@ public:
     /// never become a counted administrator, so provisioning refuses a name that already holds one.
     /// `nullopt` = could not be answered (RbacStore not wired or a store fault): callers refuse.
     [[nodiscard]] std::optional<bool> holds_administrator_grant(const std::string& username) const;
+
+    /// PR 1.6 sender submitter check: `holds_administrator_grant` AND the account is active. A
+    /// grant row survives a deactivation, so the grant alone is not enough for a send. A
+    /// federated id (contains ':') has no `auth.users` row and is answered by the grant alone.
+    /// `nullopt` = could not be answered (grant or account read failed, or no AuthDB): a hold.
+    [[nodiscard]] std::optional<bool>
+    holds_active_administrator_grant(const std::string& username) const;
+
+    /// Is the local account `username` ACTIVE (the same active-only predicate session admission
+    /// uses)? `nullopt` = could not be answered (no AuthDB, or the read failed): a hold, never a
+    /// yes.
+    [[nodiscard]] std::optional<bool> account_is_active(const std::string& username) const;
+
+    /// Is the local account `username`'s role column `admin`? The record submit admission reads
+    /// under RBAC-off (`get_user_role`), not the `Administrator` grant row. Same answer as
+    /// `get_user_role`: with an AuthDB it is read from the database on every call; without one
+    /// (config-file mode) from the in-memory user table. `Role::admin` is true, any other role and
+    /// an unknown or removed account (`NotFound`) are false, and a store error (`DbError`) is
+    /// `nullopt`: a hold, never a yes.
+    [[nodiscard]] std::optional<bool> holds_local_admin_role(const std::string& username) const;
 
     /// Bool wrapper over `remove_user_checked` (GUARDED: it delegates). It has no production
     /// caller (production uses the checked form); it exists for tests. True iff `Removed`. Every refusal, absence and
@@ -2125,6 +2194,9 @@ private:
     /// a store. Takes `session_gen_mtx_`; caller must NOT hold it.
     [[nodiscard]] bool session_generation_view_stale() const;
 
+    /// Age of the last successful session-generation poll; nullopt if none ever succeeded.
+    [[nodiscard]] std::optional<std::chrono::milliseconds> session_generation_age() const;
+
     /// Shared body of every enrollment/pending store call: resolves the attached
     /// AuthDB (null => `StoreError::Unavailable`, fail closed) and counts a
     /// degrade (`yuzu_auth_enrollment_store_degrade_total{op,reason}`) on any
@@ -2184,6 +2256,7 @@ private:
     mutable std::mutex session_gen_mtx_;
     mutable std::uint64_t cached_session_gen_ = 0;
     mutable bool session_gen_valid_ = false;
+    std::function<void()> before_session_cache_clear_for_test_;
     mutable std::int64_t last_session_gen_refresh_ms_ = 0;
     // steady-ms of the last SUCCESSFUL generation read (bounded stale-serve, the
     // rbac_store pattern). 0 = never succeeded. Read by

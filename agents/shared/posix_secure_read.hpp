@@ -71,6 +71,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -306,6 +307,31 @@ inline DirOpen open_dir_no_follow_at(int parent_fd, const char* name) {
         return out;
     }
     return detail::finish_dir_open(detail::openat_retry(parent_fd, name, detail::kDirFlags));
+}
+
+/// The device and inode of the directory at the plain absolute path `path`, reached one component at a time from `/`
+/// with no link followed at any hop, so a link planted inside the path is refused, never crossed. Empty when any hop
+/// is a link, is not a directory or cannot be opened, or when `path` is not absolute.
+inline std::optional<std::pair<dev_t, ino_t>> directory_identity_no_follow(const std::string& path) {
+    if (!detail::is_plain_leaf_path(path) || path.empty() || path.front() != '/')
+        return std::nullopt;
+    DirOpen current = open_dir_no_follow("/");
+    if (!current.opened())
+        return std::nullopt;
+    std::size_t at = 1;
+    while (at < path.size()) {
+        const std::size_t end = path.find('/', at);
+        const std::string name = path.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        DirOpen next = open_dir_no_follow_at(current.dir.fd(), name.c_str());
+        if (!next.opened())
+            return std::nullopt;
+        current = std::move(next);
+        at = end == std::string::npos ? path.size() : end + 1;
+    }
+    struct stat st {};
+    if (::fstat(current.dir.fd(), &st) != 0 || !S_ISDIR(st.st_mode))
+        return std::nullopt;
+    return std::pair{st.st_dev, st.st_ino};
 }
 
 /// Read the regular file at `path` up to `cap` bytes; `leaf` selects whether a symlink leaf is followed.

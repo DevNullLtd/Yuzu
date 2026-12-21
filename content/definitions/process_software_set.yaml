@@ -22,6 +22,7 @@ metadata:
       # Process enumeration (processes plugin)
       - crossplatform.process.list
       - crossplatform.process.query
+      - crossplatform.process.detail
       # Deep process fetch with SHA-1 hashing (procfetch plugin)
       - crossplatform.process.fetch
       # Service enumeration (services plugin)

@@ -4,18 +4,22 @@
 
 #include <yuzu/agent/win_file_hash.hpp>
 
-#include "win_bounded_run.hpp"
+#include "hash_pacer.hpp"
+#include "bounded_run.hpp"
 #include "win_held_file.hpp" // duplicate_held, facts_of (Windows only)
 
 #include <bounded_file_hash.hpp>
 #include <fs_walk_win.hpp> // content_read_refusal: pure above its Windows guard
 #ifdef _WIN32
 #include <win_no_reparse_open.hpp> // NoReparseHandle: the owner of each handle
+#include <win_placeholder_view.hpp> // the hash worker's own cloud-files view (Windows only)
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <utility>
 
 namespace yuzu::agent::win {
@@ -24,6 +28,8 @@ namespace {
 
 namespace fr = yuzu::shared::fs_read;
 using Outcome = HandleHashOutcome;
+
+std::atomic<void (*)()> g_read_hook{nullptr}; // the test seam: runs before each read of the production worker
 
 // The OS errors every open and read can answer that keep a value of their own (static_asserted against
 // the SDK in the Windows section).
@@ -62,9 +68,10 @@ constexpr std::uint32_t kErrorLockViolation = 33;    // ERROR_LOCK_VIOLATION
 }
 
 /// Everything a call does after the handle is duplicated, on the bounded worker. `stop_at` is the call's
-/// own deadline, checked between chunks; `cancel` may be null.
+/// own deadline, checked between chunks; `cancel`, `pacer` and `cache` may be null.
 HandleHashResult hash_open_file(const HandleHashOps& ops, std::uint64_t max_bytes,
-                                yuzu::shared::HashClock::time_point stop_at, const std::atomic<bool>* cancel) {
+                                yuzu::shared::HashClock::time_point stop_at, const std::atomic<bool>* cancel,
+                                ::yuzu::agent::detail::HashPacer* pacer, const detail::HeldHashCache* cache) {
     HandleHashResult out;
     const auto stop = [&out](Outcome why, std::uint32_t os_error = 0) {
         out.outcome = why;
@@ -107,6 +114,18 @@ HandleHashResult hash_open_file(const HandleHashOps& ops, std::uint64_t max_byte
     if (data->stamp.size > max_bytes)
         return stop(Outcome::oversize);
 
+    // The ONE place a cache is asked: this request's own limit, the data-right open, the data handle's
+    // refusals and the same-file check are behind it, so a hit is never a digest of a file this call
+    // could not have read.
+    if (cache != nullptr && cache->lookup) {
+        if (auto hit = cache->lookup(data->stamp)) {
+            out.outcome = Outcome::ok;
+            out.hex = std::move(*hit);
+            out.stamp = data->stamp;
+            return out;
+        }
+    }
+
     // Sequential 64 KiB chunks. The OS is trusted for the shape of its answer, never for the bound: a count
     // past the request is clamped to it, and a request one byte past the stamped size is how a file that
     // grew is seen.
@@ -115,6 +134,8 @@ HandleHashResult hash_open_file(const HandleHashOps& ops, std::uint64_t max_byte
     Outcome cause = Outcome::read_failed; // why `read` last answered -1
     std::uint32_t cause_error = 0;
     const auto read = [&](unsigned char* buf, std::size_t len) -> long long {
+        if (pacer != nullptr)
+            pacer->pace();
         if (cancelled()) {
             cause = Outcome::cancelled;
             return -1;
@@ -161,6 +182,8 @@ HandleHashResult hash_open_file(const HandleHashOps& ops, std::uint64_t max_byte
     out.outcome = Outcome::ok;
     out.hex = hashed.hex;
     out.stamp = data->stamp;
+    if (cache != nullptr && cache->store)
+        cache->store(data->stamp, out.hex);
     return out;
 }
 
@@ -172,30 +195,23 @@ static_assert(kErrorLockViolation == ERROR_LOCK_VIOLATION);
 
 namespace fsw = yuzu::shared::fs_walk;
 
-// Process-wide: one hash in flight.
-SingleFlightSlot& g_hash_slot = detail::new_slot();
-
-/// The two handles of one call. The ops hold the only references to it, so the handles close when the
-/// ops end: on the worker, inside its body (so before the slot is freed, however late the OS returns), or
-/// on the calling thread when the worker never ran.
+/// The handles of one call. The ops hold the only references to it, so what it owns closes when the ops end:
+/// on the worker, inside its body (so before the slot is freed, however late the OS returns), or on the
+/// calling thread when the worker never ran.
 struct OsFile {
-    yuzu::win::NoReparseHandle held; ///< the duplicate of the caller's handle: queried, never read
-    yuzu::win::NoReparseHandle data; ///< the ReOpenFile handle: a file object of its own, with its own position
+    yuzu::win::NoReparseHandle duplicate; ///< the duplicate of the caller's handle, when this call owns one
+    HANDLE held = INVALID_HANDLE_VALUE;   ///< the file asked about: the duplicate, or a handle its caller keeps open; queried, never read
+    yuzu::win::NoReparseHandle data;      ///< the ReOpenFile handle: a file object of its own, with its own position
 };
 
-/// The OS calls of one hash, over the duplicate `held_in` of the caller's handle. The handle is move-only, so
-/// the caller keeps no copy of it, and it is emptied into the one owner at once: a by-value parameter can
-/// outlive the call on some ABIs, and a second owner of the handles would close them on the calling thread,
-/// after the worker is done.
-std::unique_ptr<HandleHashOps> os_ops(yuzu::win::NoReparseHandle held_in) {
-    const auto os = std::make_shared<OsFile>();
-    os->held = std::move(held_in);
+/// The OS calls of one hash, over the file `os->held` names. The closures are the only references to `os`.
+std::unique_ptr<HandleHashOps> ops_over(const std::shared_ptr<OsFile>& os) {
     auto ops = std::make_unique<HandleHashOps>();
-    ops->held_facts = [os](std::uint32_t& os_error) { return detail::facts_of(os->held.get(), os_error); };
+    ops->held_facts = [os](std::uint32_t& os_error) { return detail::facts_of(os->held, os_error); };
     ops->reopen = [os]() -> std::uint32_t {
         // The one data-right open. ReOpenFile makes a new file object on the same file, so the caller's file
         // position cannot move; no backup semantics, no privilege.
-        yuzu::win::NoReparseHandle data{ReOpenFile(os->held.get(), FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        yuzu::win::NoReparseHandle data{ReOpenFile(os->held, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                                    FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN)};
         if (data.get() == INVALID_HANDLE_VALUE)
@@ -206,12 +222,24 @@ std::unique_ptr<HandleHashOps> os_ops(yuzu::win::NoReparseHandle held_in) {
     ops->data_facts = [os](std::uint32_t& os_error) { return detail::facts_of(os->data.get(), os_error); };
     ops->read = [os](std::uint64_t at, char* buf, std::size_t len,
                     std::uint32_t& os_error) -> std::optional<std::size_t> {
+        if (void (*hook)() = g_read_hook.load(); hook != nullptr)
+            hook();
         const auto got = fsw::read_file_once(os->data.get())(at, buf, len);
         if (!got)
             os_error = GetLastError();
         return got;
     };
     return ops;
+}
+
+/// `ops_over` the duplicate `held_in` of the caller's handle. The handle is move-only, so the caller keeps no
+/// copy of it, and it is emptied into the one owner at once: a by-value parameter can outlive the call on some
+/// ABIs, and a second owner of the handles would close them on the calling thread, after the worker is done.
+std::unique_ptr<HandleHashOps> os_ops(yuzu::win::NoReparseHandle held_in) {
+    const auto os = std::make_shared<OsFile>();
+    os->duplicate = std::move(held_in);
+    os->held = os->duplicate.get();
+    return ops_over(os);
 }
 
 /// Background I/O priority for the worker thread (THREAD_MODE_BACKGROUND_BEGIN) for the guard's life, so a
@@ -241,27 +269,54 @@ struct BackgroundIo { // no thread mode off Windows
 
 #endif // _WIN32
 
+/// What the worker does first, on its own thread: expose the cloud-files view for the life of the returned guard,
+/// or return null when the thread could not be given it. Null function: the flow needs no view (a test image).
+using ExposeView = std::function<std::shared_ptr<void>()>;
+
+#ifdef _WIN32
+/// The thread view is per thread and the walk's own is not this worker's: without it a recall-on-open file looks
+/// ordinary on the data handle, so the worker that cannot have it reads nothing.
+std::shared_ptr<void> expose_placeholder_view() {
+    auto view = std::make_shared<yuzu::win::ScopedExposedPlaceholderView>();
+    if (!view->engaged())
+        return nullptr;
+    return view;
+}
+#endif
+
 /// The one flow behind the exported function and the test seam. The driver is instantiated here so every
 /// byte the detached thread runs is agent-core text.
 HandleHashResult run(SingleFlightSlot& slot, std::unique_ptr<HandleHashOps> ops, std::uint64_t max_bytes,
                      std::chrono::milliseconds deadline, std::shared_ptr<const std::atomic<bool>> cancel,
-                     HashIoMode io_mode) {
+                     HashIoMode io_mode, const yuzu::shared::file_search::GovernorLimits& pace,
+                     ExposeView expose, std::shared_ptr<const detail::HeldHashCache> cache) {
     // Both ends: a huge budget would overflow the clock below, and so would the most negative one.
     deadline = (std::clamp)(deadline, std::chrono::milliseconds::zero(), kHandleHashDeadlineCeiling);
     // Taken before the driver's own, so the worker's loop ends no later than the driver gives up.
     const auto stop_at = yuzu::shared::HashClock::now() + deadline;
     // The worker owns its copies of everything it touches: it can outlive this call. One call in flight:
     // a second answers Busy at once and starts no worker.
+    // `cancel` also ends the wait: a read stalled in the OS never looks at the flag.
     auto flight = ::yuzu::agent::detail::bounded_single_flight(
         slot, deadline, SlotWait::none,
-        [ops = std::move(ops), max_bytes, stop_at, cancel = std::move(cancel), io_mode]() mutable {
+        [ops = std::move(ops), max_bytes, stop_at, cancel, io_mode, pace, deadline, expose = std::move(expose),
+         cache]() mutable {
             // Moved into a local: the ops (and with them both handles) end with this body, before the driver
             // frees the slot, however late the OS returns. A moved-from unique_ptr is empty, so no other copy
             // of the closures is left to close them later or elsewhere.
             const std::unique_ptr<HandleHashOps> mine = std::move(ops);
             const BackgroundIo mode{io_mode}; // for the worker thread only, ended when the worker returns
-            return hash_open_file(*mine, max_bytes, stop_at, cancel.get());
-        });
+            // The cloud-files view of this thread, held for the whole read; not exposed: no byte is read.
+            const std::shared_ptr<void> view = expose ? expose() : nullptr;
+            if (expose && !view) {
+                HandleHashResult refused;
+                refused.outcome = Outcome::unsupported;
+                return refused;
+            }
+            ::yuzu::agent::detail::HashPacer pacer{pace, deadline, cancel.get()};
+            return hash_open_file(*mine, max_bytes, stop_at, cancel.get(), &pacer, cache.get());
+        },
+        cancel.get());
     HandleHashResult out = flight.value ? std::move(*flight.value) : HandleHashResult{};
     out.status = flight.status; // a call that did not complete keeps no answer
     return out;
@@ -273,20 +328,26 @@ HandleHashResult run(SingleFlightSlot& slot, std::unique_ptr<HandleHashOps> ops,
 template <typename Make>
 HandleHashResult run_setup(SingleFlightSlot& slot, Make&& make, std::uint64_t max_bytes,
                            std::chrono::milliseconds deadline, std::shared_ptr<const std::atomic<bool>> cancel,
-                           HashIoMode io_mode) {
-    auto ops = detail::contained_setup(make);
+                           HashIoMode io_mode, const yuzu::shared::file_search::GovernorLimits& pace,
+                           ExposeView expose, std::shared_ptr<const detail::HeldHashCache> cache = nullptr) {
+    auto ops = bounded_run::contained_setup(make);
     if (!ops || !*ops)
         return HandleHashResult{};
-    return run(slot, std::move(*ops), max_bytes, deadline, std::move(cancel), io_mode);
+    return run(slot, std::move(*ops), max_bytes, deadline, std::move(cancel), io_mode, pace, std::move(expose),
+               std::move(cache));
 }
 
 } // namespace
 
-HandleHashResult hash_file_handle_bounded([[maybe_unused]] void* file_handle,
+std::shared_ptr<std::atomic<bool>> make_hash_cancel_flag() { return std::make_shared<std::atomic<bool>>(false); }
+
+HandleHashResult hash_file_handle_bounded([[maybe_unused]] SingleFlightSlot& slot,
+                                          [[maybe_unused]] void* file_handle,
                                           [[maybe_unused]] std::uint64_t max_bytes,
                                           [[maybe_unused]] std::chrono::milliseconds deadline,
                                           [[maybe_unused]] std::shared_ptr<const std::atomic<bool>> cancel,
-                                          [[maybe_unused]] HashIoMode io_mode) {
+                                          [[maybe_unused]] HashIoMode io_mode,
+                                          [[maybe_unused]] const yuzu::shared::file_search::GovernorLimits& pace) {
     HandleHashResult out;
     out.status = BoundedStatus::Completed;
 #ifdef _WIN32
@@ -300,7 +361,8 @@ HandleHashResult hash_file_handle_bounded([[maybe_unused]] void* file_handle,
     }
     yuzu::win::NoReparseHandle held = std::move(*duplicate);
     return run_setup(
-        g_hash_slot, [&held] { return os_ops(std::move(held)); }, max_bytes, deadline, std::move(cancel), io_mode);
+        slot, [&held] { return os_ops(std::move(held)); }, max_bytes, deadline, std::move(cancel), io_mode,
+        pace, expose_placeholder_view);
 #else
     // This build has no handle to hash: answered before any worker starts.
     out.outcome = Outcome::unsupported;
@@ -308,19 +370,59 @@ HandleHashResult hash_file_handle_bounded([[maybe_unused]] void* file_handle,
 #endif
 }
 
+void set_handle_hash_read_hook_for_test(void (*hook)()) noexcept { g_read_hook.store(hook); }
+
 HandleHashResult hash_file_handle_for_test(SingleFlightSlot& slot, std::unique_ptr<HandleHashOps> ops,
                                            std::uint64_t max_bytes,
                                            std::chrono::milliseconds deadline,
-                                           std::shared_ptr<const std::atomic<bool>> cancel) {
+                                           std::shared_ptr<const std::atomic<bool>> cancel,
+                                           const yuzu::shared::file_search::GovernorLimits& pace) {
     return run_setup(
-        slot, [&ops] { return std::move(ops); }, max_bytes, deadline, std::move(cancel), HashIoMode::normal);
+        slot, [&ops] { return std::move(ops); }, max_bytes, deadline, std::move(cancel), HashIoMode::normal, pace, {});
+}
+
+HandleHashResult hash_file_handle_unexposed_for_test(SingleFlightSlot& slot, std::unique_ptr<HandleHashOps> ops,
+                                                     std::uint64_t max_bytes, std::chrono::milliseconds deadline,
+                                                     std::shared_ptr<const std::atomic<bool>> cancel,
+                                                     const yuzu::shared::file_search::GovernorLimits& pace) {
+    return run_setup(
+        slot, [&ops] { return std::move(ops); }, max_bytes, deadline, std::move(cancel), HashIoMode::normal, pace,
+        [] { return std::shared_ptr<void>{}; });
 }
 
 HandleHashResult hash_file_handle_setup_for_test(SingleFlightSlot& slot,
                                                  const std::function<std::unique_ptr<HandleHashOps>()>& setup,
                                                  std::uint64_t max_bytes, std::chrono::milliseconds deadline,
-                                                 std::shared_ptr<const std::atomic<bool>> cancel) {
-    return run_setup(slot, setup, max_bytes, deadline, std::move(cancel), HashIoMode::normal);
+                                                 std::shared_ptr<const std::atomic<bool>> cancel,
+                                                 const yuzu::shared::file_search::GovernorLimits& pace) {
+    return run_setup(slot, setup, max_bytes, deadline, std::move(cancel), HashIoMode::normal, pace, {});
 }
+
+namespace detail {
+
+HandleHashResult hash_file_handle_with_cache_for_test(SingleFlightSlot& slot, std::unique_ptr<HandleHashOps> ops,
+                                                      const HeldHashCache& cache, std::uint64_t max_bytes,
+                                                      std::chrono::milliseconds deadline,
+                                                      std::shared_ptr<const std::atomic<bool>> cancel,
+                                                      const yuzu::shared::file_search::GovernorLimits& pace) {
+    return run_setup(
+        slot, [&ops] { return std::move(ops); }, max_bytes, deadline, std::move(cancel), HashIoMode::normal, pace, {},
+        std::make_shared<const HeldHashCache>(cache));
+}
+
+#ifdef _WIN32
+
+HandleHashResult hash_held_file_on_worker(HANDLE held, std::uint64_t max_bytes,
+                                          std::chrono::steady_clock::time_point stop_at,
+                                          const std::atomic<bool>* cancel, const HeldHashCache* cache) {
+    const auto os = std::make_shared<OsFile>();
+    os->held = held; // borrowed: the caller keeps it open and closes it
+    const auto ops = ops_over(os);
+    return hash_open_file(*ops, max_bytes, stop_at, cancel, nullptr, cache);
+}
+
+#endif // _WIN32
+
+} // namespace detail
 
 } // namespace yuzu::agent::win

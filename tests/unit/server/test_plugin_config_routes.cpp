@@ -397,7 +397,7 @@ TEST_CASE("plugin_config_routes: kill-switch PUT flips the switch and is audited
     h.wire();
 
     yuzu::test::LogCapture logs;
-    auto put = h.sink.Put("/api/v1/plugin-config/firewall/kill-switch?action=block",
+    auto put = h.sink.Put("/api/v1/plugin-config/firewall/kill-switch?action=rules",
                           json{{"enabled", false}, {"reason", "incident 99"}}.dump());
     logs.stop();
     REQUIRE(put);
@@ -405,24 +405,50 @@ TEST_CASE("plugin_config_routes: kill-switch PUT flips the switch and is audited
     CHECK(logs.text().find("covers a protective action") == std::string::npos); // ordinary pair: no warning
     auto data = body(put->body)["data"];
     CHECK(data["enabled"] == false);
-    CHECK(data["action"] == "block");
+    CHECK(data["action"] == "rules");
     CHECK(data["reason"] == "incident 99");
     CHECK(data["set_by"] == "alice");
 
     REQUIRE(h.audits.size() == 2);
     CHECK(h.audits[0].action == "plugin_config.kill_switch.set");
     CHECK(h.audits[0].result == "attempted");
-    CHECK(h.audits[0].target_id == "firewall.block");
+    CHECK(h.audits[0].target_id == "firewall.rules");
     // ordinary pair: no protective label; the operator's reason rides on the attempted row
     // and the outcome row (the live row keeps only the latest reason).
     CHECK(h.audits[0].detail == "enabled=false, reason=\"incident 99\"");
     CHECK(h.audits[1].result == "success");
     CHECK(h.audits[1].detail == "enabled=false, reason=\"incident 99\"");
-    CHECK(h.audits[1].target_id == "firewall.block");
+    CHECK(h.audits[1].target_id == "firewall.rules");
 
-    auto get = h.sink.Get("/api/v1/plugin-config/firewall/kill-switch?action=block");
+    auto get = h.sink.Get("/api/v1/plugin-config/firewall/kill-switch?action=rules");
     REQUIRE(get);
     CHECK(body(get->body)["data"]["enabled"] == false);
+}
+
+TEST_CASE("plugin_config_routes: kill-switch PUT refuses a plugin or action no capability row names",
+          "[pg][server][routes][config][killswitch]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, route_tpl);
+    PgWired w{db.dsn()};
+    Harness h;
+    h.store = &w.store;
+    h.wire();
+
+    for (const char* target : {"file_search/kill-switch", "filez/kill-switch", "files/kill-switch?action=no_such",
+                               "firewall/kill-switch?action=block", "__no_such__/kill-switch"}) {
+        CAPTURE(target);
+        auto put = h.sink.Put(std::string("/api/v1/plugin-config/") + target, R"({"enabled":false})");
+        REQUIRE(put);
+        CHECK(put->status == 400);
+        CHECK(put->body.find("no capability row names this plugin or action") != std::string::npos);
+    }
+    CHECK(h.audits.empty()); // refused before the attempted row
+    CHECK(w.store.action_allowed("file_search", "search"));
+    CHECK(w.store.action_allowed("firewall", "block"));
+
+    auto put = h.sink.Put("/api/v1/plugin-config/files/kill-switch", R"({"enabled":false})");
+    REQUIRE(put);
+    CHECK(put->status == 200);
+    CHECK_FALSE(w.store.action_allowed("files", "search"));
 }
 
 // #3265 governance Gate 3 (quality-engineer): the MCP kill-switch surface got

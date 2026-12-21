@@ -121,13 +121,13 @@ struct ResponseExecutionAuthzPgRig {
     }
 
     FleetReadFn fleet_read_fn() {
-        return [this](const httplib::Request& req, httplib::Response& res,
-                      const std::string& type,
+        return [this](const httplib::Request& req, httplib::Response& res, const std::string& type,
                       const std::string& operation) -> server::authz::FleetReadGate {
-            auto result = auth_routes->require_fleet_read(req, res, type, operation);
+            std::optional<server::auth::Session> session;
+            auto result = auth_routes->require_fleet_read(req, res, type, operation, &session);
             if (!result)
                 return {};
-            return {true, result->visible_for_query()};
+            return {true, result->visible_for_query(), std::move(session)};
         };
     }
 

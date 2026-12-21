@@ -6,7 +6,7 @@ Each production binding below takes its table from it:
 
   * remote_access_audit and virtualization pass `whole_mounts(read_network_mounts())`, the composition that answers
     nullopt when the table is not had in full;
-  * the filesystem plugin passes `read_network_mounts()` to `mount_list_from(read.complete, ...)`, which discards a
+  * the files plugin passes `read_network_mounts()` to `mount_list_from(read.complete, ...)`, which discards a
     partial table.
 
 No file holds a private reader: no `kMountinfoCap`, no `read_strict_network_mounts`, and no open or read call that
@@ -36,7 +36,7 @@ PRIVATE = (
 PINNED = {  # file -> (label, the pattern the file must hold)
     "agents/plugins/remote_access_audit/src/remote_access_audit_linux.cpp": ("whole_mounts(read_network_mounts())", WHOLE),
     "agents/plugins/virtualization/src/virtualization_linux.cpp": ("whole_mounts(read_network_mounts())", WHOLE),
-    "agents/plugins/filesystem/src/filesystem_plugin.cpp": ("read_network_mounts() then mount_list_from(read.complete, ...)", None),
+    "agents/plugins/files/src/files_actions.cpp": ("read_network_mounts() then mount_list_from(read.complete, ...)", None),
 }
 HINT = (" (this gate pins the mount-table consumers to the shared reader; if a binding was legitimately"
         " restructured, update tests/test_mount_guard_sibling_pin_lexical.py)")

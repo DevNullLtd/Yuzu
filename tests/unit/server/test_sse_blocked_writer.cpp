@@ -15,12 +15,14 @@
  *   - the shared provider (`detail::sse_content_provider`, used by the legacy `/events`
  *     route) and the legacy bus-wide publish, the queue's event and byte bounds and the gap
  *     frame;
- *   - `detail::take_queued_events`, the helper the two inline providers (the workflow
- *     stream and `/api/v1/events`) take their batch with;
+ *   - `detail::take_queued_events` and `detail::requeue_unwritten`, the helpers the two inline
+ *     providers (the workflow stream and `/api/v1/events`) take their batch with and put its
+ *     unwritten rest back with, and a provider pass cut short by its watch;
  *   - the execution bus sweep and subscriber total, which must not wait on a channel
  *     whose mutex is held.
  *
- * Not covered: the two inline providers themselves, which need a live response to run.
+ * Not covered here: the two inline providers themselves, which need a live response to run;
+ * test_stream_executions_sse.cpp and test_stream_events_api.cpp drive them through their routes.
  */
 
 #include "event_bus.hpp"
@@ -146,7 +148,7 @@ TEST_CASE("legacy bus: a blocked socket write does not stall another publish",
     };
 
     bus.publish("refresh", "first"); // something for the provider to write
-    JoiningThread provider([&] { detail::sse_content_provider(stalled, 0, sink, nullptr); });
+    JoiningThread provider([&] { detail::sse_content_provider(stalled, 0, sink, nullptr, nullptr); });
     ReleaseOnExit release{socket};
     REQUIRE(wait_until([&] { return socket.entered(); }));
 
@@ -291,7 +293,7 @@ TEST_CASE("a connection queue holds at most the cap, drops the oldest and report
         wire.append(p, n);
         return true;
     };
-    CHECK(detail::sse_content_provider(st, 0, sink, nullptr));
+    CHECK(detail::sse_content_provider(st, 0, sink, nullptr, nullptr));
 
     // The gap is reported once, ahead of the events that follow it, and the count resets.
     const auto gap = wire.find("event: events-dropped\n");
@@ -331,6 +333,62 @@ TEST_CASE("a connection queue is bounded in bytes as well as in events",
         CHECK(batch.size() == 1);
         CHECK(st->queued_bytes == 0);
     }
+    SECTION("frames put back after a pass are counted and bounded like new ones (#7815)") {
+        // A recheck that falls due between two frames puts the unwritten rest of the batch back.
+        // The byte count was cleared when the batch was taken, so the put-back must restore it:
+        // otherwise a later enqueue starts from zero and the budget no longer bounds the queue.
+        // Distinct payloads, so which frames survive, and in what order, is observable.
+        auto st = std::make_shared<detail::SseSinkState>();
+        for (const char* d : {"a11", "a22", "a33"}) // each event is 4 bytes: "e" + 3
+            detail::enqueue_capped(st, {"e", d}, /*cap=*/500, /*max_bytes=*/10);
+        std::deque<detail::SseEvent> batch;
+        {
+            std::unique_lock<std::mutex> lk(st->mu);
+            batch = detail::take_queued_events(lk, *st);
+        }
+        REQUIRE(batch.size() == 2); // 12 bytes never fit: a11, the oldest, was dropped
+        REQUIRE(batch.front().data == "a22");
+        REQUIRE(st->queued_bytes == 0);
+        REQUIRE(st->dropped_total.load() == 1);
+
+        // A newer event arrives while the pass is writing, then the unwritten a33 goes back.
+        detail::enqueue_capped(st, {"e", "b44"}, 500, 10);
+        detail::requeue_unwritten(st, batch, /*from=*/1, /*cap=*/500, /*max_bytes=*/10);
+        REQUIRE(st->queue.size() == 2);
+        CHECK(st->queue.front().data == "a33"); // older than anything published since
+        CHECK(st->queue.back().data == "b44");
+        CHECK(st->queued_bytes == 8);
+        CHECK(st->dropped_total.load() == 1);
+
+        // The budget still applies to what arrives next: a third 4-byte event does not fit.
+        detail::enqueue_capped(st, {"e", "c55"}, 500, 10);
+        CHECK(st->queue.size() == 2);
+        CHECK(st->queue.front().data == "b44"); // a33, the oldest, made room
+        CHECK(st->queued_bytes == 8);
+        CHECK(st->dropped_total.load() == 2);
+    }
+    SECTION("a put-back larger than the budget drops its oldest frames and counts them") {
+        auto st = std::make_shared<detail::SseSinkState>();
+        std::deque<detail::SseEvent> batch;
+        for (const char* d : {"d11", "d22", "d33", "d44"})
+            batch.push_back({"e", d}); // 4 bytes each, 16 in all
+        detail::requeue_unwritten(st, batch, /*from=*/0, /*cap=*/500, /*max_bytes=*/10);
+        REQUIRE(st->queue.size() == 2);
+        CHECK(st->queue.front().data == "d33"); // d11 and d22 were the oldest
+        CHECK(st->queued_bytes == 8);
+        CHECK(st->dropped_total.load() == 2);
+    }
+    SECTION("a count-only put-back adds no bytes") {
+        // The MCP stream's shape: no byte budget, so nothing is counted that nothing subtracts.
+        auto st = std::make_shared<detail::SseSinkState>();
+        std::deque<detail::SseEvent> batch;
+        for (const char* d : {"d11", "d22", "d33"})
+            batch.push_back({"e", d});
+        detail::requeue_unwritten(st, batch, /*from=*/1, /*cap=*/500, /*max_bytes=*/0);
+        CHECK(st->queue.size() == 2);
+        CHECK(st->queued_bytes == 0);
+        CHECK(st->dropped_total.load() == 0);
+    }
     SECTION("the route bound holds five 2 MiB output lines to the budget") {
         auto st = std::make_shared<detail::SseSinkState>();
         const std::string line(2 * 1024 * 1024, 'x'); // the largest plugin output line
@@ -366,10 +424,80 @@ TEST_CASE("a drop with nothing left to send wakes the provider at once",
         return true;
     };
     const auto start = std::chrono::steady_clock::now();
-    CHECK(detail::sse_content_provider(st, 0, sink, nullptr));
+    CHECK(detail::sse_content_provider(st, 0, sink, nullptr, nullptr));
     const auto waited = std::chrono::steady_clock::now() - start;
 
     // The provider's wait runs for up to 3 s when nothing is queued.
     CHECK(waited < 1500ms);
     CHECK(wire.find("event: events-dropped\n") != std::string::npos);
+}
+
+TEST_CASE("a provider pass cut short by its watch keeps the byte budget end to end (#7815)",
+          "[sse][blocked_writer][event_bus][7815]") {
+    auto st = std::make_shared<detail::SseSinkState>();
+    const std::string big(2 * 1024 * 1024, 'x'); // the largest plugin output line
+    const std::size_t each = 6 + big.size();      // "output" + the data
+    for (int i = 0; i < 3; ++i)
+        detail::enqueue_bounded(st, {"output", big});
+    REQUIRE(st->queued_bytes == 3 * each);
+
+    detail::SseProviderWatch watch;
+    watch.frames_due = [] { return true; }; // cut the pass after the first frame
+    std::string wire;
+    httplib::DataSink sink;
+    sink.write = [&wire](const char* p, size_t n) {
+        wire.append(p, n);
+        return true;
+    };
+    CHECK(detail::sse_content_provider(st, 0, sink, nullptr, &watch));
+
+    // One frame went out; the other two went back, and the count follows them.
+    CHECK(st->queue.size() == 2);
+    CHECK(st->queued_bytes == 2 * each);
+    CHECK(st->dropped_total.load() == 0);
+
+    // The budget still bounds what arrives next: 3 * each fits in 8 MiB, 4 * each does not.
+    detail::enqueue_bounded(st, {"output", big});
+    CHECK(st->queue.size() == 3);
+    detail::enqueue_bounded(st, {"output", big});
+    CHECK(st->queue.size() == 3); // the oldest made room
+    CHECK(st->dropped_total.load() == 1);
+    CHECK(st->queued_bytes <= detail::kPerConnectionQueueBytesDefault);
+}
+
+TEST_CASE("repeated cut-short passes never leave a stream silent (#7815)",
+          "[sse][blocked_writer][event_bus][7815]") {
+    // Each pass finds the frame put back by the last one plus a new one, writes the first and puts
+    // the second back, so 12 MiB of frames go through a queue whose budget is 8 MiB. A put-back
+    // that counted its bytes and never released them would leave the count above the real queue
+    // from the first pass on (checked after every pass below), and would soon drop every event
+    // while the heartbeats kept flowing.
+    auto st = std::make_shared<detail::SseSinkState>();
+    const std::string big(2 * 1024 * 1024, 'x');
+    const std::size_t each = 6 + big.size();
+    detail::SseProviderWatch watch;
+    watch.frames_due = [] { return true; };
+    std::string wire;
+    httplib::DataSink sink;
+    sink.write = [&wire](const char* p, size_t n) {
+        wire.append(p, n);
+        return true;
+    };
+
+    detail::enqueue_bounded(st, {"output", big});
+    for (int pass = 0; pass < 6; ++pass) {
+        detail::enqueue_bounded(st, {"output", big});
+        REQUIRE(detail::sse_content_provider(st, 0, sink, nullptr, &watch));
+        INFO("pass " << pass);
+        CHECK(st->queue.size() == 1);
+        CHECK(st->queued_bytes == each);
+        CHECK(st->dropped_total.load() == 0);
+    }
+    // Six frames were written, one per pass, none of them a gap marker.
+    std::size_t frames = 0;
+    for (auto at = wire.find("event: output\n"); at != std::string::npos;
+         at = wire.find("event: output\n", at + 1))
+        ++frames;
+    CHECK(frames == 6);
+    CHECK(wire.find("events-dropped") == std::string::npos);
 }

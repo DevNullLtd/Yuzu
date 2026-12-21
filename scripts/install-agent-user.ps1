@@ -60,7 +60,7 @@ WHAT THIS SCRIPT DOES
                                   removes the default doesn't break us)
         SeBackupPrivilege       — read all files regardless of DACL
                                   (event log files, registry hives,
-                                   filesystem.read with system paths)
+                                   files.read with system paths)
         SeRestorePrivilege      — paired with SeBackupPrivilege; restore
                                   semantics for the same paths, and required by
                                   RegLoadKeyA/RegUnLoadKeyA (Echo `software`

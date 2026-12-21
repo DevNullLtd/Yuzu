@@ -44,6 +44,8 @@
 #include <thread>
 #include <vector>
 
+using yuzu::server::auth::SessionTouch;
+
 namespace fs = std::filesystem;
 using namespace yuzu::server;
 using yuzu::server::auth::AuthManager;
@@ -1652,7 +1654,7 @@ struct DurableFixture : ApproverFixture {
         mgr.set_auth_db(db.get());
         token = mgr.create_local_session_for_test("alice", Role::admin, /*mfa_verified=*/true);
         REQUIRE_FALSE(token.empty());
-        auto s = mgr.validate_session(token);
+        auto s = mgr.validate_session(token, SessionTouch::kSlide);
         REQUIRE(s.has_value());
         cached = *s;
     }
@@ -1773,7 +1775,7 @@ auth::Session mint_oidc_session(yuzu::server::SessionStore& store, AuthManager& 
     p.session_lifetime_ms = 3600'000;
     p.mfa_verified_ms_abs = proof_ms;
     REQUIRE(store.create(p).has_value());
-    auto s = mgr.validate_session(tok);
+    auto s = mgr.validate_session(tok, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     REQUIRE(s->auth_source == "oidc");
     return *s;

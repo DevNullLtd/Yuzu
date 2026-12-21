@@ -81,21 +81,25 @@ template <class AuditFn>
 }
 
 /// An MCP-tier bearer's refusal. `tool_names` is the MCP tool (or tools) the 403 body points at.
+/// A route with no MCP tool to point at passes its own `message`, which then replaces that body
+/// text.
 template <class AuditFn>
 [[nodiscard]] inline bool deny_mcp_token_session(
     const auth::Session& s, const httplib::Request& req, httplib::Response& res,
     const AuditFn& audit, const char* action, const char* target,
     const char* tool_names = "assign_rbac_role/unassign_rbac_role/set_rbac_enforcement",
-    const char* target_id = "") {
+    const char* target_id = "", const char* message = nullptr) {
     if (s.mcp_tier.empty())
         return false;
     (void)emit_behavioral_audit(audit, req, res, action, "denied", target, target_id,
                                 "MCP token blocked from admin route (mcp_tier='" + s.mcp_tier +
                                     "')");
     res.status = 403;
-    res.set_content(a4_error(res, std::string("MCP tokens cannot perform admin operations; use "
-                                              "the MCP tool ") +
-                                      tool_names + " instead"),
+    res.set_content(a4_error(res, message != nullptr
+                                      ? std::string(message)
+                                      : std::string("MCP tokens cannot perform admin operations; "
+                                                    "use the MCP tool ") +
+                                            tool_names + " instead"),
                     "application/json");
     return true;
 }

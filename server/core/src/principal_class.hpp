@@ -103,8 +103,9 @@ namespace detail {
 // thread_local, so it must be called ONLY on the request's own httplib worker
 // thread (the pre-routing → post-routing path). Never call it from a content
 // provider on another thread, a background task, or a signal handler — it
-// would read a different thread's stash. Its sole production caller is the
-// post-routing metric emission, on the correct thread.
+// would read a different thread's stash. Its production callers are the
+// post-routing metric emission (server.cpp) and the dashboard execution stream's
+// attach-time close row (workflow_routes.cpp), both on that thread.
 [[nodiscard]] inline std::string_view principal_class_resolved(const httplib::Request& req) {
     if (detail::tls_engine_principal()) return "engine";
     return principal_class_of(req);

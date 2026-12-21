@@ -7,6 +7,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "certificates_profiles.hpp"
+#include "cert_budget_shims.hpp"
 #include "secret_wipe_probe.hpp"
 
 #include <libxml/parser.h>
@@ -150,8 +151,8 @@ std::string trimmed(const std::string& s) {
 
 /// Every `data` element of `doc`, in document order, taken as a root payload by the reader's own take_data. libxml2 builds
 /// the document here, because parse_with refuses a document over kMaxProfileBytes, which is below both element bounds.
-detail::Walk take_every_data_element(const std::string& doc, Profile& out, detail::Decode decode) {
-    detail::Walk w{out, decode};
+detail::Walk take_every_data_element(const std::string& doc, Profile& out, detail::Decode decode, yuzu::shared::cert::Budget& budget) {
+    detail::Walk w{out, decode, budget};
     const yuzu::certificates_protocols::detail::XmlDocGuard g{xmlReadMemory(
         doc.data(), static_cast<int>(doc.size()), "profile.plist", nullptr,
         XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING)};
@@ -378,20 +379,40 @@ TEST_CASE("profiles: a data element over the object bound is not taken and the r
     std::string p = payload("com.apple.security.root", data_el(std::string(6u * 1024 * 1024, 'x')));
     p += payload("com.apple.security.pem", data_el("SMALL"));
     Profile out;
-    const auto w = take_every_data_element(configuration(p), out, &yuzu::shared::base64_decode<yuzu::shared::SecretBytes>);
+    auto budget = yuzu::shared::cert::production_budget({});
+    const auto w = take_every_data_element(configuration(p), out, &yuzu::shared::base64_decode<yuzu::shared::SecretBytes>, budget);
     CHECK_FALSE(w.complete);
     REQUIRE(out.certs.size() == 1);
     CHECK(out.certs[0].bytes == "SMALL");
 }
 
 TEST_CASE("profiles: payloads past the cap end the read at the cap, not ok", "[certificates][profiles]") {
-    std::string p;
-    for (std::size_t i = 0; i < kMaxProfilePayloads + 1; ++i)
-        p += "<dict><key>PayloadContent</key><data>QUJDRA==</data>"
-             "<key>PayloadType</key><string>com.apple.security.pem</string></dict>\n";
-    const auto r = parse_profile(configuration(p));
-    CHECK_FALSE(r.ok);
-    CHECK(r.certs.size() == kMaxProfilePayloads);
+    const auto payloads = [](std::size_t n) {
+        std::string p;
+        for (std::size_t i = 0; i < n; ++i)
+            p += "<dict><key>PayloadContent</key><data>QUJDRA==</data>"
+                 "<key>PayloadType</key><string>com.apple.security.pem</string></dict>\n";
+        return p;
+    };
+    SECTION("exactly the cap is read whole (#10140)") {
+        const auto r = parse_profile(configuration(payloads(yuzu::shared::cert::kMaxCertsPerSource)));
+        CHECK(r.ok);
+        CHECK(r.certs.size() == yuzu::shared::cert::kMaxCertsPerSource);
+    }
+    SECTION("one more is refused by the budget and is not ok") {
+        auto budget = yuzu::shared::cert::production_budget({});
+        const auto r = parse_profile(configuration(payloads(yuzu::shared::cert::kMaxCertsPerSource + 1)), budget);
+        CHECK_FALSE(r.ok);
+        CHECK(r.certs.size() == yuzu::shared::cert::kMaxCertsPerSource);
+        CHECK(budget.stopped() == yuzu::shared::cert::BudgetStop::objects);
+    }
+    SECTION("an action stop ends the read at once, with no payload taken and the deadline as its reason") {
+        auto budget = yuzu::shared::cert::production_budget([] { return true; });
+        const auto r = parse_profile(configuration(payloads(3)), budget);
+        CHECK_FALSE(r.ok);
+        CHECK(r.certs.empty());
+        CHECK(yuzu::shared::cert::budget_reason(budget.stopped()) == "deadline_exceeded");
+    }
 }
 
 TEST_CASE("profiles: payload dictionaries nested past the depth bound are not followed", "[certificates][profiles]") {
@@ -445,8 +466,9 @@ TEST_CASE("profiles: a data element past the base64 bound is never admitted to t
         Profile out;
         g_decode_calls = 0;
         g_decode_max_chars = 0;
+        auto budget = yuzu::shared::cert::production_budget({});
         const auto w = take_every_data_element(
-            configuration(payload("com.apple.security.root", raw_data(std::string(at, 'A')))), out, &counting_decode);
+            configuration(payload("com.apple.security.root", raw_data(std::string(at, 'A')))), out, &counting_decode, budget);
         CHECK(w.complete);
         REQUIRE(out.certs.size() == 1);
         CHECK(out.certs[0].bytes.size() == at / 4 * 3);
@@ -463,7 +485,8 @@ TEST_CASE("profiles: a data element past the base64 bound is never admitted to t
         Profile out;
         g_decode_calls = 0;
         g_decode_max_chars = 0;
-        const auto w = take_every_data_element(configuration(p), out, &counting_decode);
+        auto budget = yuzu::shared::cert::production_budget({});
+        const auto w = take_every_data_element(configuration(p), out, &counting_decode, budget);
         CHECK_FALSE(w.complete);
         REQUIRE(out.certs.size() == 1);
         CHECK(out.certs[0].bytes == "SMALL");
@@ -606,7 +629,8 @@ TEST_CASE("profiles: a decoder that throws on the second payload leaves the firs
                                           payload("com.apple.security.pem", data_el("SECOND")));
     g_throwing_calls = 0;
     const yuzu::test::WipeProbe probe;
-    CHECK_THROWS_AS(detail::parse_with(doc, &throwing_decode), std::runtime_error);
+    auto budget = yuzu::shared::cert::production_budget({});
+    CHECK_THROWS_AS(detail::parse_with(doc, &throwing_decode, budget), std::runtime_error);
     REQUIRE(g_first_block != nullptr);
     // the gathered text grows by swapping blocks, so an address can come round again: every record of it is zero
     CHECK(yuzu::test::WipeProbe::wiped(g_first_block));
@@ -619,8 +643,9 @@ TEST_CASE("profiles: a data element with a child that is no text, and one past t
         // the text before the child element is gathered, then the element is refused
         const yuzu::test::WipeProbe probe;
         Profile out;
+        auto budget = yuzu::shared::cert::production_budget({});
         const auto w = take_every_data_element(
-            configuration(payload("com.apple.security.root", "<data>QUJD<b/>REVG</data>\n")), out, &counting_decode);
+            configuration(payload("com.apple.security.root", "<data>QUJD<b/>REVG</data>\n")), out, &counting_decode, budget);
         CHECK_FALSE(w.complete);
         CHECK(out.certs.empty());
         CHECK(yuzu::test::WipeProbe::count() >= 1);
@@ -629,9 +654,10 @@ TEST_CASE("profiles: a data element with a child that is no text, and one past t
     {
         const yuzu::test::WipeProbe probe;
         Profile out;
+        auto budget = yuzu::shared::cert::production_budget({});
         const auto w = take_every_data_element(
             configuration(payload("com.apple.security.root", raw_data(std::string(detail::kMaxBase64Chars + 1, 'A')))), out,
-            &counting_decode);
+            &counting_decode, budget);
         CHECK_FALSE(w.complete);
         CHECK(out.certs.empty());
         CHECK(yuzu::test::WipeProbe::count() >= 1);
@@ -643,8 +669,9 @@ TEST_CASE("profiles: a refused decode leaves the gathered text and the partial d
     const yuzu::test::WipeProbe probe;
     Profile out;
     // three good characters before the one the decoder refuses: the decode has produced bytes when it gives up
+    auto budget = yuzu::shared::cert::production_budget({});
     const auto w = take_every_data_element(configuration(payload("com.apple.security.root", "<data>QUJD!REVG</data>\n")), out,
-                                           &yuzu::shared::base64_decode<yuzu::shared::SecretBytes>);
+                                           &yuzu::shared::base64_decode<yuzu::shared::SecretBytes>, budget);
     CHECK_FALSE(w.complete);
     CHECK(out.certs.empty());
     CHECK(yuzu::test::WipeProbe::count() >= 2); // the control: the text block and the decode's block were both held

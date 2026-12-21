@@ -100,6 +100,13 @@ nlohmann::json execution_coverage_json(const ExecutionCoverage& c, bool confined
 /// someone else).
 nlohmann::json execution_child_row_json(const Execution& c);
 
+/// The body of one page of a run's target list: REST `GET /api/v1/executions/{id}/targets` and
+/// MCP `get_execution_targets`. `page_size` is the limit the read ran with. `confined` (an engaged
+/// caller scope) serves `population` as null: it describes the whole run.
+nlohmann::json execution_targets_page_json(const std::string& exec_id,
+                                           const ExecutionTargetPage& page, int page_size,
+                                           bool confined);
+
 /// Execution-scoped response row for `GET /api/v1/executions/{id}/responses`
 /// ONLY. *(Correction, #2146 A2-R2: this doc comment previously claimed
 /// FIELD-SET PARITY with MCP `query_responses` on the grounds that

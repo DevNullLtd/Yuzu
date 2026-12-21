@@ -58,6 +58,8 @@
 #include <unordered_map>
 #include <vector>
 
+using yuzu::server::auth::SessionTouch;
+
 using yuzu::server::SessionStore;
 using yuzu::server::auth::AuthManager;
 using yuzu::server::auth::RemoveUserOutcome;
@@ -157,7 +159,7 @@ private:
 std::optional<yuzu::server::auth::Session> poll_and_validate(AuthManager& mgr,
                                                              const std::string& token) {
     mgr.expire_session_generation_poll_for_test();
-    return mgr.validate_session(token);
+    return mgr.validate_session(token, SessionTouch::kSlide);
 }
 
 // Arms `suppress_session_generation_poll_for_test` for real. The seam is voided while the
@@ -168,7 +170,7 @@ std::optional<yuzu::server::auth::Session> poll_and_validate(AuthManager& mgr,
 void warm_generation_view_then_suppress_poll(AuthManager& mgr) {
     const auto warmup = mgr.create_local_session_for_test("poll_warmup", Role::user, false);
     REQUIRE_FALSE(warmup.empty());
-    REQUIRE(mgr.validate_session(warmup).has_value());
+    REQUIRE(mgr.validate_session(warmup, SessionTouch::kSlide).has_value());
     mgr.suppress_session_generation_poll_for_test();
 }
 
@@ -196,11 +198,11 @@ TEST_CASE("session cache epoch: a sign-out on another replica is not undone by a
 
     const auto token = a->create_local_session_for_test("alice", Role::admin, true);
     REQUIRE_FALSE(token.empty());
-    REQUIRE(b->validate_session(token).has_value()); // B's cache is now warm
+    REQUIRE(b->validate_session(token, SessionTouch::kSlide).has_value()); // B's cache is now warm
 
     HeldValidation held;
     held.install(*b);
-    held.start([&] { return b->validate_session(token); }); // warm hit, parked before the insert
+    held.start([&] { return b->validate_session(token, SessionTouch::kSlide); }); // warm hit, parked before the insert
 
     REQUIRE(a->invalidate_session(token)); // the sign-out: durable delete + generation bump
     // B polls, sees the new generation and clears its cache; the held validation began
@@ -215,7 +217,7 @@ TEST_CASE("session cache epoch: a sign-out on another replica is not undone by a
     // that see an UNCHANGED generation (nothing else clears the cache).
     for (int i = 0; i < 3; ++i)
         CHECK_FALSE(poll_and_validate(*b, token).has_value());
-    CHECK_FALSE(b->validate_session(token).has_value());
+    CHECK_FALSE(b->validate_session(token, SessionTouch::kSlide).has_value());
 }
 
 TEST_CASE("session cache epoch: a sign-out and the poll on the SAME replica are not undone by a "
@@ -229,11 +231,11 @@ TEST_CASE("session cache epoch: a sign-out and the poll on the SAME replica are 
 
     const auto token = b->create_local_session_for_test("alice", Role::admin, true);
     REQUIRE_FALSE(token.empty());
-    REQUIRE(b->validate_session(token).has_value()); // warm
+    REQUIRE(b->validate_session(token, SessionTouch::kSlide).has_value()); // warm
 
     HeldValidation held;
     held.install(*b);
-    held.start([&] { return b->validate_session(token); });
+    held.start([&] { return b->validate_session(token, SessionTouch::kSlide); });
 
     // The replica does not write its own cached generation on a local mutation: it sees
     // its own bump through the next poll, which is the clear under test.
@@ -243,7 +245,7 @@ TEST_CASE("session cache epoch: a sign-out and the poll on the SAME replica are 
     CHECK(held.release_and_join().has_value());
     for (int i = 0; i < 3; ++i)
         CHECK_FALSE(poll_and_validate(*b, token).has_value());
-    CHECK_FALSE(b->validate_session(token).has_value());
+    CHECK_FALSE(b->validate_session(token, SessionTouch::kSlide).has_value());
 }
 
 TEST_CASE("session cache epoch: a cold validation in flight does not re-cache a signed-out "
@@ -261,11 +263,11 @@ TEST_CASE("session cache epoch: a cold validation in flight does not re-cache a 
     // Anchor B's generation view on something other than the token so its cache is cold for
     // this session (the validation below builds the candidate from the store row).
     const auto other = a->create_local_session_for_test("bob", Role::user, false);
-    REQUIRE(b->validate_session(other).has_value());
+    REQUIRE(b->validate_session(other, SessionTouch::kSlide).has_value());
 
     HeldValidation held;
     held.install(*b);
-    held.start([&] { return b->validate_session(token); }); // cold: candidate from the row
+    held.start([&] { return b->validate_session(token, SessionTouch::kSlide); }); // cold: candidate from the row
 
     REQUIRE(a->invalidate_session(token));
     CHECK_FALSE(poll_and_validate(*b, token).has_value());
@@ -273,7 +275,7 @@ TEST_CASE("session cache epoch: a cold validation in flight does not re-cache a 
     CHECK(held.release_and_join().has_value());
     for (int i = 0; i < 3; ++i)
         CHECK_FALSE(poll_and_validate(*b, token).has_value());
-    CHECK_FALSE(b->validate_session(token).has_value());
+    CHECK_FALSE(b->validate_session(token, SessionTouch::kSlide).has_value());
 }
 
 TEST_CASE("session cache epoch: a mismatch returns the session to that caller and leaves the "
@@ -288,11 +290,11 @@ TEST_CASE("session cache epoch: a mismatch returns the session to that caller an
 
     const auto token = a->create_local_session_for_test("alice", Role::admin, true);
     REQUIRE_FALSE(token.empty());
-    REQUIRE(b->validate_session(token).has_value()); // warm
+    REQUIRE(b->validate_session(token, SessionTouch::kSlide).has_value()); // warm
 
     HeldValidation held;
     held.install(*b);
-    held.start([&] { return b->validate_session(token); });
+    held.start([&] { return b->validate_session(token, SessionTouch::kSlide); });
 
     // Any generation change clears B's whole cache (an unrelated sign-in is enough).
     const auto other = a->create_local_session_for_test("bob", Role::user, false);
@@ -307,7 +309,7 @@ TEST_CASE("session cache epoch: a mismatch returns the session to that caller an
     // cache's back (no generation bump), a cached entry would still be served and an
     // uncached one reads the row, finds it absent and refuses.
     delete_durable_row_silently(pool, token);
-    CHECK_FALSE(b->validate_session(token).has_value());
+    CHECK_FALSE(b->validate_session(token, SessionTouch::kSlide).has_value());
 }
 
 // ═════════════════════════════════════════════════════════════════════════════════════════════
@@ -399,7 +401,7 @@ struct AcctFx {
 void check_stays_refused(AuthManager& m, const std::string& token) {
     for (int i = 0; i < 3; ++i)
         CHECK_FALSE(poll_and_validate(m, token).has_value());
-    CHECK_FALSE(m.validate_session(token).has_value());
+    CHECK_FALSE(m.validate_session(token, SessionTouch::kSlide).has_value());
 }
 
 } // namespace
@@ -413,8 +415,8 @@ TEST_CASE("account gate: a warm replica refuses the session of a deactivated acc
     f.seed_world("alice");
     const auto token = a.create_local_session_for_test("alice", Role::user, false);
     REQUIRE_FALSE(token.empty());
-    REQUIRE(a.validate_session(token).has_value());
-    REQUIRE(b.validate_session(token).has_value()); // warm on both replicas
+    REQUIRE(a.validate_session(token, SessionTouch::kSlide).has_value());
+    REQUIRE(b.validate_session(token, SessionTouch::kSlide).has_value()); // warm on both replicas
 
     f.deactivate_leaving_session(a, "alice");
 
@@ -437,7 +439,7 @@ TEST_CASE("account gate: a cold replica refuses the session of a deactivated acc
 
     auto& c = f.add(); // never saw the session: the cache is cold, the row is read from the store
     const double before = f.counter(kInactiveCounter);
-    CHECK_FALSE(c.validate_session(token).has_value());
+    CHECK_FALSE(c.validate_session(token, SessionTouch::kSlide).has_value());
     CHECK(f.counter(kInactiveCounter) == before + 1.0);
     CHECK(f.durable_sessions_of("alice") == 1); // refused, not deleted: the gate did it
     check_stays_refused(c, token);
@@ -459,7 +461,9 @@ TEST_CASE("account gate: an unreadable account store refuses, counts, and recove
         yuzu::test::SqlFault users_gone{f.db.pool(), "ALTER TABLE auth.users RENAME TO users_gone",
                                         "ALTER TABLE auth.users_gone RENAME TO users"};
         users_gone.arm();
-        CHECK_FALSE(b.validate_session(token).has_value());
+        bool unreadable = false;
+        CHECK_FALSE(b.validate_session(token, SessionTouch::kSlide, &unreadable).has_value());
+        CHECK(unreadable); // the refusal says it could not read, not that the session is gone
         CHECK(f.degrade("account_state") == degrade0 + 1.0);
         CHECK(f.counter(kInactiveCounter) == inactive0); // unreadable is not "inactive"
         CHECK(f.durable_sessions_of("alice") == 1);
@@ -467,7 +471,9 @@ TEST_CASE("account gate: an unreadable account store refuses, counts, and recove
     }
     // Nothing was cached by the refusal and the generation did not move, so the same cookie
     // validates again as soon as the store is readable: no unrelated mutation is needed.
-    CHECK(b.validate_session(token).has_value());
+    bool unreadable = true;
+    CHECK(b.validate_session(token, SessionTouch::kSlide, &unreadable).has_value());
+    CHECK_FALSE(unreadable); // the flag is reset on a readable store
     CHECK(f.counter(kInactiveCounter) == inactive0);
 }
 
@@ -483,10 +489,10 @@ TEST_CASE("account gate: an active account is unaffected warm, cold and across a
     const auto token = a.create_local_session_for_test("alice", Role::user, false);
     REQUIRE_FALSE(token.empty());
 
-    CHECK(a.validate_session(token).has_value()); // warm on the minting replica
-    CHECK(b.validate_session(token).has_value()); // cold read, gated, active
+    CHECK(a.validate_session(token, SessionTouch::kSlide).has_value()); // warm on the minting replica
+    CHECK(b.validate_session(token, SessionTouch::kSlide).has_value()); // cold read, gated, active
     auto& c = f.add();
-    CHECK(c.validate_session(token).has_value());
+    CHECK(c.validate_session(token, SessionTouch::kSlide).has_value());
 
     // Any generation change (another sign-in) clears every cache; the next read is cold again.
     REQUIRE_FALSE(a.create_local_session_for_test("alice", Role::user, false).empty());
@@ -502,14 +508,14 @@ TEST_CASE("account gate: an active account is unaffected warm, cold and across a
     const auto mfa_status = f.db->mfa_status("alice");
     REQUIRE(mfa_status.has_value());
     // Not yet stamped: the cached anchor is absent.
-    const auto before_stamp = a.validate_session(token);
+    const auto before_stamp = a.validate_session(token, SessionTouch::kSlide);
     REQUIRE(before_stamp.has_value());
     CHECK(before_stamp->steady_mfa_verified.time_since_epoch().count() == 0);
     REQUIRE(a.mark_session_mfa_verified(
         token, yuzu::server::LocalMfaProof{.factor_gen = mfa_status->factor_gen,
                                            .verified_ms = mfa_status->db_now_ms}));
     auto& d = f.add();
-    const auto seen = d.validate_session(token);
+    const auto seen = d.validate_session(token, SessionTouch::kSlide);
     REQUIRE(seen.has_value());
     CHECK(seen->steady_mfa_verified.time_since_epoch().count() != 0);
 
@@ -526,11 +532,11 @@ TEST_CASE("account gate: a warm validation in flight across a deactivation is no
     f.seed_world("alice");
     const auto token = a.create_local_session_for_test("alice", Role::user, false);
     REQUIRE_FALSE(token.empty());
-    REQUIRE(b.validate_session(token).has_value()); // warm
+    REQUIRE(b.validate_session(token, SessionTouch::kSlide).has_value()); // warm
 
     HeldValidation held;
     held.install(b);
-    held.start([&] { return b.validate_session(token); });
+    held.start([&] { return b.validate_session(token, SessionTouch::kSlide); });
 
     f.deactivate_leaving_session(a, "alice");
     CHECK_FALSE(poll_and_validate(b, token).has_value()); // the poll clears B's cache
@@ -550,13 +556,13 @@ TEST_CASE("account gate: a cold validation in flight across a deactivation is no
     REQUIRE_FALSE(token.empty());
     // Anchor B's generation view on something else so its cache is cold for this session.
     const auto other = a.create_local_session_for_test("acct_admin", Role::admin, false);
-    REQUIRE(b.validate_session(other).has_value());
+    REQUIRE(b.validate_session(other, SessionTouch::kSlide).has_value());
 
     HeldValidation held;
     held.install(b);
     // Cold: the candidate is built from the row and passes the gate (the account is active
     // now), then parks before the cache insert.
-    held.start([&] { return b.validate_session(token); });
+    held.start([&] { return b.validate_session(token, SessionTouch::kSlide); });
 
     f.deactivate_leaving_session(a, "alice");
     CHECK_FALSE(poll_and_validate(b, token).has_value());
@@ -575,14 +581,14 @@ TEST_CASE("account gate: an idle re-read that crosses a deactivation is refused 
     b.set_session_inactivity(std::chrono::seconds(600));
     const auto token = a.create_local_session_for_test("alice", Role::user, false);
     REQUIRE_FALSE(token.empty());
-    REQUIRE(b.validate_session(token).has_value()); // warm
+    REQUIRE(b.validate_session(token, SessionTouch::kSlide).has_value()); // warm
 
     // The cached entry looks idle, so the next validation re-reads the durable row (a second,
     // store-derived session, which passes the same account gate as the cold read), then parks.
     b.idle_session_for_test(token, std::chrono::minutes(11));
     HeldValidation held;
     held.install(b);
-    held.start([&] { return b.validate_session(token); });
+    held.start([&] { return b.validate_session(token, SessionTouch::kSlide); });
 
     f.deactivate_leaving_session(a, "alice");
     CHECK_FALSE(poll_and_validate(b, token).has_value());
@@ -601,16 +607,16 @@ TEST_CASE("account gate: the idle re-read is gated, so a warm session of an inac
     b.set_session_inactivity(std::chrono::seconds(600));
     const auto token = a.create_local_session_for_test("alice", Role::user, false);
     REQUIRE_FALSE(token.empty());
-    REQUIRE(b.validate_session(token).has_value()); // warm and not idle
+    REQUIRE(b.validate_session(token, SessionTouch::kSlide).has_value()); // warm and not idle
 
     // Direct SQL moves no generation, so no poll can clear B's cache whatever the timing: the
     // only path that reads the row again is the idle re-read below.
     f.exec_sql("UPDATE auth.users SET is_active = false WHERE username = 'alice'");
-    REQUIRE(b.validate_session(token).has_value()); // still served from the warm cache
+    REQUIRE(b.validate_session(token, SessionTouch::kSlide).has_value()); // still served from the warm cache
     const double before = f.counter(kInactiveCounter);
 
     b.idle_session_for_test(token, std::chrono::minutes(11)); // the cached copy now looks idle
-    CHECK_FALSE(b.validate_session(token).has_value());
+    CHECK_FALSE(b.validate_session(token, SessionTouch::kSlide).has_value());
     // The counter moving proves the refusal came from the gate on the idle re-read (the row
     // itself is fresh and not idle, so without the gate the session is served).
     CHECK(f.counter(kInactiveCounter) == before + 1.0);
@@ -631,7 +637,7 @@ TEST_CASE("account gate: a deleted account row is refused on a COLD read (T8); a
     f.exec_sql("DELETE FROM auth.users WHERE username = 'alice'");
 
     auto& c = f.add();
-    CHECK_FALSE(c.validate_session(token).has_value());
+    CHECK_FALSE(c.validate_session(token, SessionTouch::kSlide).has_value());
     CHECK(f.counter(kInactiveCounter) == 1.0);
 }
 
@@ -645,7 +651,7 @@ TEST_CASE("account gate: federated sessions are not gated on an account row (T9)
     const auto oidc = a.create_oidc_session("Fed One", "one@example.com", "sub-one", iss);
     REQUIRE_FALSE(oidc.empty());
     auto& b = f.add();
-    CHECK(b.validate_session(oidc).has_value());
+    CHECK(b.validate_session(oidc, SessionTouch::kSlide).has_value());
 
     // OIDC with a provisioned row. A regression pin, not a second behaviour: federated
     // sessions are never gated on an `auth.users` row, so provisioning one changes nothing.
@@ -655,13 +661,13 @@ TEST_CASE("account gate: federated sessions are not gated on an account row (T9)
                                      "sub-two", "Fed Two", "") ==
             yuzu::server::auth::SsoProvisionOutcome::kOk);
     auto& c = f.add();
-    CHECK(c.validate_session(oidc2).has_value());
+    CHECK(c.validate_session(oidc2, SessionTouch::kSlide).has_value());
 
     // SAML never provisions a row.
     const auto saml = a.create_saml_session("saml.user@example.com", "https://sp.example");
     REQUIRE_FALSE(saml.empty());
     auto& d = f.add();
-    CHECK(d.validate_session(saml).has_value());
+    CHECK(d.validate_session(saml, SessionTouch::kSlide).has_value());
 
     CHECK(f.counter(kInactiveCounter) == 0.0);
 }
@@ -676,7 +682,7 @@ TEST_CASE("account gate: a store-wired process with no AuthDB still validates a 
     auto& b = f.add(/*with_auth_db=*/false);
     const auto token = a.create_local_session_for_test("nobody-in-auth-users", Role::user, false);
     REQUIRE_FALSE(token.empty());
-    CHECK(b.validate_session(token).has_value());
+    CHECK(b.validate_session(token, SessionTouch::kSlide).has_value());
     CHECK(f.counter(kInactiveCounter) == 0.0);
 }
 
@@ -720,7 +726,7 @@ TEST_CASE("account gate: a replica that cannot read the generation distrusts its
     f.seed_world("alice");
     const auto token = a.create_local_session_for_test("alice", Role::user, false);
     REQUIRE_FALSE(token.empty());
-    REQUIRE(b.validate_session(token).has_value()); // warm, generation view fresh
+    REQUIRE(b.validate_session(token, SessionTouch::kSlide).has_value()); // warm, generation view fresh
 
     f.deactivate_leaving_session(a, "alice"); // the bump is committed; B has not polled
 
@@ -737,14 +743,14 @@ TEST_CASE("account gate: a replica that cannot read the generation distrusts its
     const double inactive0 = f.counter(kInactiveCounter);
     const double validate_degrade0 = f.degrade("validate");
     b.expire_session_generation_poll_for_test();
-    CHECK(b.validate_session(token).has_value());
+    CHECK(b.validate_session(token, SessionTouch::kSlide).has_value());
     b.age_session_generation_refresh_for_test(std::chrono::seconds(20));
     b.expire_session_generation_poll_for_test();
-    CHECK(b.validate_session(token).has_value());
+    CHECK(b.validate_session(token, SessionTouch::kSlide).has_value());
     // ... and past it the cache is distrusted, the row is read cold, and the gate refuses.
     b.age_session_generation_refresh_for_test(std::chrono::seconds(11));
     b.expire_session_generation_poll_for_test();
-    CHECK_FALSE(b.validate_session(token).has_value());
+    CHECK_FALSE(b.validate_session(token, SessionTouch::kSlide).has_value());
     // The refusal is the account gate's (the inactive counter moved), not a degraded session
     // read (that counter did not).
     CHECK(f.counter(kInactiveCounter) == inactive0 + 1.0);
@@ -777,7 +783,7 @@ TEST_CASE("account gate: the auth source is a closed three-way; oidc and saml pa
         auto& cold = f.add();
         const double before = f.counter(kUnknownCounter);
         const double inactive = f.counter(kInactiveCounter);
-        CHECK_FALSE(cold.validate_session(token).has_value());
+        CHECK_FALSE(cold.validate_session(token, SessionTouch::kSlide).has_value());
         CHECK(f.counter(kUnknownCounter) == before + 1.0);
         CHECK(f.counter(kInactiveCounter) == inactive); // not an account verdict
         check_stays_refused(cold, token);
@@ -792,7 +798,7 @@ TEST_CASE("account gate: the auth source is a closed three-way; oidc and saml pa
                    AuthManager::sha256_hex(token) + "'");
         auto& no_db = f.add(/*with_auth_db=*/false);
         const double before = f.counter(kUnknownCounter);
-        CHECK_FALSE(no_db.validate_session(token).has_value());
+        CHECK_FALSE(no_db.validate_session(token, SessionTouch::kSlide).has_value());
         CHECK(f.counter(kUnknownCounter) == before + 1.0);
     }
 
@@ -811,8 +817,8 @@ TEST_CASE("account gate: the auth source is a closed three-way; oidc and saml pa
         yuzu::test::SqlFault users_gone{f.db.pool(), "ALTER TABLE auth.users RENAME TO users_gone",
                                         "ALTER TABLE auth.users_gone RENAME TO users"};
         users_gone.arm();
-        CHECK(c.validate_session(oidc).has_value());
-        CHECK(c.validate_session(saml).has_value());
+        CHECK(c.validate_session(oidc, SessionTouch::kSlide).has_value());
+        CHECK(c.validate_session(saml, SessionTouch::kSlide).has_value());
         users_gone.repair();
     }
     CHECK(f.degrade("account_state") == degrade0);
@@ -829,7 +835,7 @@ TEST_CASE("account gate: a refusal while the cache is distrusted erases the cach
     f.seed_world("alice");
     const auto token = a.create_local_session_for_test("alice", Role::user, false);
     REQUIRE_FALSE(token.empty());
-    REQUIRE(b.validate_session(token).has_value()); // B's cache is warm
+    REQUIRE(b.validate_session(token, SessionTouch::kSlide).has_value()); // B's cache is warm
 
     // Direct SQL: the account is inactive but no generation moved, so nothing clears B's cache.
     f.exec_sql("UPDATE auth.users SET is_active = false WHERE username = 'alice'");
@@ -843,7 +849,7 @@ TEST_CASE("account gate: a refusal while the cache is distrusted erases the cach
         meta_gone.arm();
         b.age_session_generation_refresh_for_test(std::chrono::seconds(31));
         b.expire_session_generation_poll_for_test();
-        CHECK_FALSE(b.validate_session(token).has_value());
+        CHECK_FALSE(b.validate_session(token, SessionTouch::kSlide).has_value());
         meta_gone.repair();
     }
 
@@ -865,8 +871,8 @@ TEST_CASE("reactivation removes the sessions that existed, and a later sign-in w
     f.seed_world("alice");
     const auto old_token = a.create_local_session_for_test("alice", Role::user, false);
     REQUIRE_FALSE(old_token.empty());
-    REQUIRE(b.validate_session(old_token).has_value()); // warm on both replicas
-    REQUIRE(a.validate_session(old_token).has_value());
+    REQUIRE(b.validate_session(old_token, SessionTouch::kSlide).has_value()); // warm on both replicas
+    REQUIRE(a.validate_session(old_token, SessionTouch::kSlide).has_value());
 
     f.deactivate_leaving_session(a, "alice"); // inactive, durable row survives
 
@@ -877,14 +883,14 @@ TEST_CASE("reactivation removes the sessions that existed, and a later sign-in w
     check_stays_refused(b, old_token);
     check_stays_refused(a, old_token);
     auto& c = f.add();
-    CHECK_FALSE(c.validate_session(old_token).has_value());
+    CHECK_FALSE(c.validate_session(old_token, SessionTouch::kSlide).has_value());
 
     // A sign-in that completes after the reactivation is a new sign-in (a login whose first factor
     // was verified before the deactivation is a pre-existing residual; see reactivate_user).
     const auto fresh = a.create_local_session_for_test("alice", Role::user, false);
     REQUIRE_FALSE(fresh.empty());
-    CHECK(b.validate_session(fresh).has_value());
-    CHECK(c.validate_session(fresh).has_value());
+    CHECK(b.validate_session(fresh, SessionTouch::kSlide).has_value());
+    CHECK(c.validate_session(fresh, SessionTouch::kSlide).has_value());
 }
 
 TEST_CASE("reactivation of an ENROLLED account: a bound MFA proof does not survive a faulted wipe "
@@ -917,8 +923,8 @@ TEST_CASE("reactivation of an ENROLLED account: a bound MFA proof does not survi
 
     const auto old_token = a.create_local_session_for_test("alice", Role::user, true);
     REQUIRE_FALSE(old_token.empty());
-    REQUIRE(a.validate_session(old_token).has_value());
-    REQUIRE(b.validate_session(old_token).has_value()); // warm on both replicas
+    REQUIRE(a.validate_session(old_token, SessionTouch::kSlide).has_value());
+    REQUIRE(b.validate_session(old_token, SessionTouch::kSlide).has_value()); // warm on both replicas
     const auto stored = a.read_durable_mfa_proof(old_token, "alice");
     REQUIRE(stored.source == yuzu::server::auth::DurableMfaProof::Source::kRow);
     CHECK(stored.mfa_verified_ms != 0);
@@ -931,7 +937,7 @@ TEST_CASE("reactivation of an ENROLLED account: a bound MFA proof does not survi
     check_stays_refused(b, old_token);
     check_stays_refused(a, old_token);
     auto& cold = f.add();
-    CHECK_FALSE(cold.validate_session(old_token).has_value());
+    CHECK_FALSE(cold.validate_session(old_token, SessionTouch::kSlide).has_value());
 
     // Reactivation removes the row, and the account comes back UN-enrolled at a NEW factor
     // generation: a deactivation clears the factor, and the generation trigger redraws on every
@@ -954,7 +960,7 @@ TEST_CASE("reactivation of an ENROLLED account: a bound MFA proof does not survi
     // the surviving-row case is the assertions above).
     const auto fresh = a.create_local_session_for_test("alice", Role::user, false);
     REQUIRE_FALSE(fresh.empty());
-    const auto fresh_seen = b.validate_session(fresh);
+    const auto fresh_seen = b.validate_session(fresh, SessionTouch::kSlide);
     REQUIRE(fresh_seen.has_value());
     CHECK(fresh_seen->steady_mfa_verified.time_since_epoch().count() == 0);
     CHECK(a.read_durable_mfa_proof(fresh, "alice").mfa_verified_ms == 0);
@@ -1002,11 +1008,11 @@ TEST_CASE("reactivation with a validation in flight: that session is not served 
     f.seed_world("alice");
     const auto token = a.create_local_session_for_test("alice", Role::user, false);
     REQUIRE_FALSE(token.empty());
-    REQUIRE(b.validate_session(token).has_value()); // warm
+    REQUIRE(b.validate_session(token, SessionTouch::kSlide).has_value()); // warm
 
     HeldValidation held;
     held.install(b);
-    held.start([&] { return b.validate_session(token); });
+    held.start([&] { return b.validate_session(token, SessionTouch::kSlide); });
 
     f.deactivate_leaving_session(a, "alice");
     CHECK_FALSE(poll_and_validate(b, token).has_value());
@@ -1021,7 +1027,7 @@ TEST_CASE("reactivation with a validation in flight: that session is not served 
 
     const auto after = a.create_local_session_for_test("alice", Role::user, false);
     REQUIRE_FALSE(after.empty());
-    CHECK(b.validate_session(after).has_value());
+    CHECK(b.validate_session(after, SessionTouch::kSlide).has_value());
 }
 
 TEST_CASE("reactivating an account that is already active still removes its sessions (T-R10)",
@@ -1034,14 +1040,14 @@ TEST_CASE("reactivating an account that is already active still removes its sess
     f.seed_world("alice");
     const auto token = a.create_local_session_for_test("alice", Role::user, false);
     REQUIRE_FALSE(token.empty());
-    REQUIRE(a.validate_session(token).has_value());
-    REQUIRE(b.validate_session(token).has_value()); // warm on both replicas
+    REQUIRE(a.validate_session(token, SessionTouch::kSlide).has_value());
+    REQUIRE(b.validate_session(token, SessionTouch::kSlide).has_value()); // warm on both replicas
     REQUIRE(f.durable_sessions_of("alice") == 1);
 
     // The account is active throughout; whatever the call answers, the wipe has run.
     (void)a.reactivate_user("alice");
     CHECK(f.durable_sessions_of("alice") == 0);
-    CHECK_FALSE(a.validate_session(token).has_value());
+    CHECK_FALSE(a.validate_session(token, SessionTouch::kSlide).has_value());
     CHECK_FALSE(poll_and_validate(b, token).has_value());
 }
 
@@ -1053,7 +1059,7 @@ TEST_CASE("a failed deactivation bump through remove_user_checked evicts the tar
     f.seed_world("alice");
     const auto token = a.create_local_session_for_test("alice", Role::user, false);
     REQUIRE_FALSE(token.empty());
-    REQUIRE(a.validate_session(token).has_value()); // warm on A
+    REQUIRE(a.validate_session(token, SessionTouch::kSlide).has_value()); // warm on A
 
     {
         // The session generation table moved aside: the deactivation's bump (and so the whole
@@ -1070,7 +1076,7 @@ TEST_CASE("a failed deactivation bump through remove_user_checked evicts the tar
     // ... but the local cache no longer holds its session: with the durable row removed behind
     // the cache's back (no generation bump) a cached entry would still be served.
     delete_durable_row_silently(f.db.pool(), token);
-    CHECK_FALSE(a.validate_session(token).has_value());
+    CHECK_FALSE(a.validate_session(token, SessionTouch::kSlide).has_value());
 }
 
 TEST_CASE("cache epoch: a revoke on the SAME replica drops a validation held across it, with no "
@@ -1092,28 +1098,28 @@ TEST_CASE("cache epoch: a revoke on the SAME replica drops a validation held acr
     {
         const auto token = a.create_local_session_for_test("alice", Role::user, false);
         REQUIRE_FALSE(token.empty());
-        REQUIRE(a.validate_session(token).has_value()); // warm on A
+        REQUIRE(a.validate_session(token, SessionTouch::kSlide).has_value()); // warm on A
         HeldValidation held;
         held.install(a);
-        held.start([&] { return a.validate_session(token); });
+        held.start([&] { return a.validate_session(token, SessionTouch::kSlide); });
 
         REQUIRE(a.invalidate_session(token));
         CHECK(held.release_and_join().has_value()); // concurrent with the revoke: served once
-        CHECK_FALSE(a.validate_session(token).has_value()); // not re-cached
+        CHECK_FALSE(a.validate_session(token, SessionTouch::kSlide).has_value()); // not re-cached
     }
 
     // Account-removal form: remove_user_checked erases every session of the account.
     {
         const auto token = a.create_local_session_for_test("bob", Role::user, false);
         REQUIRE_FALSE(token.empty());
-        REQUIRE(a.validate_session(token).has_value()); // warm on A
+        REQUIRE(a.validate_session(token, SessionTouch::kSlide).has_value()); // warm on A
         HeldValidation held;
         held.install(a);
-        held.start([&] { return a.validate_session(token); });
+        held.start([&] { return a.validate_session(token, SessionTouch::kSlide); });
 
         REQUIRE(a.remove_user_checked("bob") == RemoveUserOutcome::Removed);
         CHECK(held.release_and_join().has_value());
-        CHECK_FALSE(a.validate_session(token).has_value());
+        CHECK_FALSE(a.validate_session(token, SessionTouch::kSlide).has_value());
     }
 }
 
@@ -1134,11 +1140,11 @@ TEST_CASE("cache epoch: a cold validation held across an MFA proof STAMP on the 
     REQUIRE_FALSE(token.empty());
     // Anchor B's generation view on something else so its cache is cold for this session.
     const auto other = a.create_local_session_for_test("acct_admin", Role::admin, false);
-    REQUIRE(b.validate_session(other).has_value());
+    REQUIRE(b.validate_session(other, SessionTouch::kSlide).has_value());
 
     HeldValidation held;
     held.install(b);
-    held.start([&] { return b.validate_session(token); }); // cold: reads the row, no proof yet
+    held.start([&] { return b.validate_session(token, SessionTouch::kSlide); }); // cold: reads the row, no proof yet
 
     const auto st = f.db->mfa_status("alice");
     REQUIRE(st.has_value());
@@ -1152,7 +1158,7 @@ TEST_CASE("cache epoch: a cold validation held across an MFA proof STAMP on the 
 
     // Not cached: the next read goes back to the store and sees the stamped proof. A cached
     // pre-stamp copy would still show no proof here.
-    const auto after = b.validate_session(token);
+    const auto after = b.validate_session(token, SessionTouch::kSlide);
     REQUIRE(after.has_value());
     CHECK(after->steady_mfa_verified.time_since_epoch().count() != 0);
 }
@@ -1172,7 +1178,7 @@ TEST_CASE("cache epoch: a cold validation held across an MFA proof CLEAR on the 
     const auto token = a.create_local_session_for_test("alice", Role::user, false);
     REQUIRE_FALSE(token.empty());
     const auto other = a.create_local_session_for_test("acct_admin", Role::admin, false);
-    REQUIRE(b.validate_session(other).has_value()); // B's cache is cold for `token`
+    REQUIRE(b.validate_session(other, SessionTouch::kSlide).has_value()); // B's cache is cold for `token`
 
     const auto st = f.db->mfa_status("alice");
     REQUIRE(st.has_value());
@@ -1184,7 +1190,7 @@ TEST_CASE("cache epoch: a cold validation held across an MFA proof CLEAR on the 
 
     HeldValidation held;
     held.install(b);
-    held.start([&] { return b.validate_session(token); }); // cold: reads the row WITH the proof
+    held.start([&] { return b.validate_session(token, SessionTouch::kSlide); }); // cold: reads the row WITH the proof
 
     // Stamp a proof bound to a generation that is not the account's: the recheck clears it.
     REQUIRE_FALSE(b.mark_session_mfa_verified(
@@ -1197,7 +1203,7 @@ TEST_CASE("cache epoch: a cold validation held across an MFA proof CLEAR on the 
 
     // Not cached: the next read goes back to the store and finds no proof. A cached pre-clear
     // copy would still carry the anchor.
-    const auto after = b.validate_session(token);
+    const auto after = b.validate_session(token, SessionTouch::kSlide);
     REQUIRE(after.has_value());
     CHECK(after->steady_mfa_verified.time_since_epoch().count() == 0);
 }
@@ -1217,7 +1223,7 @@ TEST_CASE("cache epoch: a cold validation held across a FUTURE-DATED stamp refus
     const auto token = a.create_local_session_for_test("alice", Role::user, false);
     REQUIRE_FALSE(token.empty());
     const auto other = a.create_local_session_for_test("acct_admin", Role::admin, false);
-    REQUIRE(b.validate_session(other).has_value()); // B's cache is cold for `token`
+    REQUIRE(b.validate_session(other, SessionTouch::kSlide).has_value()); // B's cache is cold for `token`
 
     const auto st = f.db->mfa_status("alice");
     REQUIRE(st.has_value());
@@ -1228,7 +1234,7 @@ TEST_CASE("cache epoch: a cold validation held across a FUTURE-DATED stamp refus
 
     HeldValidation held;
     held.install(b);
-    held.start([&] { return b.validate_session(token); }); // cold: reads the row WITH the proof
+    held.start([&] { return b.validate_session(token, SessionTouch::kSlide); }); // cold: reads the row WITH the proof
 
     // An instant an hour ahead of the database clock: the store keeps no proof and no binding,
     // and the stamp is refused.
@@ -1242,7 +1248,7 @@ TEST_CASE("cache epoch: a cold validation held across a FUTURE-DATED stamp refus
 
     // Not cached: the next read goes back to the store and finds the proof gone. A cached
     // pre-refusal copy would still carry the anchor.
-    const auto after = b.validate_session(token);
+    const auto after = b.validate_session(token, SessionTouch::kSlide);
     REQUIRE(after.has_value());
     CHECK(after->steady_mfa_verified.time_since_epoch().count() == 0);
 }
@@ -1263,13 +1269,13 @@ TEST_CASE("cache epoch: a cold validation held across an elevation REVOKE on the
     const auto token = a.create_local_session_for_test("alice", Role::user, false);
     REQUIRE_FALSE(token.empty());
     const auto other = a.create_local_session_for_test("acct_admin", Role::admin, false);
-    REQUIRE(b.validate_session(other).has_value()); // B's cache is cold for `token`
+    REQUIRE(b.validate_session(other, SessionTouch::kSlide).has_value()); // B's cache is cold for `token`
     // Elevate via A so that B's cache stays cold for the session.
     REQUIRE(a.elevate_session(token, std::chrono::seconds(600)).has_value());
 
     HeldValidation held;
     held.install(b);
-    held.start([&] { return b.validate_session(token); }); // cold: reads the ELEVATED row
+    held.start([&] { return b.validate_session(token, SessionTouch::kSlide); }); // cold: reads the ELEVATED row
 
     const auto revoked = b.revoke_elevation(token);
     REQUIRE(revoked.has_value());
@@ -1281,7 +1287,7 @@ TEST_CASE("cache epoch: a cold validation held across an elevation REVOKE on the
 
     // Not cached: the next read goes back to the store and finds no elevation. A cached
     // pre-revoke copy would still be elevated here.
-    const auto after = b.validate_session(token);
+    const auto after = b.validate_session(token, SessionTouch::kSlide);
     REQUIRE(after.has_value());
     CHECK_FALSE(yuzu::server::auth::is_elevated(*after));
 }
@@ -1299,12 +1305,12 @@ TEST_CASE("cache epoch: a cold validation held across revoke_user_elevations on 
     const auto token = a.create_local_session_for_test("alice", Role::user, false);
     REQUIRE_FALSE(token.empty());
     const auto other = a.create_local_session_for_test("acct_admin", Role::admin, false);
-    REQUIRE(b.validate_session(other).has_value()); // B's cache is cold for `token`
+    REQUIRE(b.validate_session(other, SessionTouch::kSlide).has_value()); // B's cache is cold for `token`
     REQUIRE(a.elevate_session(token, std::chrono::seconds(600)).has_value());
 
     HeldValidation held;
     held.install(b);
-    held.start([&] { return b.validate_session(token); }); // cold: reads the ELEVATED row
+    held.start([&] { return b.validate_session(token, SessionTouch::kSlide); }); // cold: reads the ELEVATED row
 
     const auto cleared = b.revoke_user_elevations("alice");
     REQUIRE(cleared.has_value());
@@ -1314,7 +1320,7 @@ TEST_CASE("cache epoch: a cold validation held across revoke_user_elevations on 
     REQUIRE(served.has_value());
     CHECK(yuzu::server::auth::is_elevated(*served));
 
-    const auto after = b.validate_session(token);
+    const auto after = b.validate_session(token, SessionTouch::kSlide);
     REQUIRE(after.has_value());
     CHECK_FALSE(yuzu::server::auth::is_elevated(*after));
 }
@@ -1351,7 +1357,7 @@ TEST_CASE("cache epoch: a validation inside the gap between a role change's loca
     REQUIRE_FALSE(token.empty());
 
     bool gap_validation_served = false;
-    GapHookGuard hook(a, [&] { gap_validation_served = a.validate_session(token).has_value(); });
+    GapHookGuard hook(a, [&] { gap_validation_served = a.validate_session(token, SessionTouch::kSlide).has_value(); });
     REQUIRE(a.update_role_checked("alice", Role::admin) ==
             yuzu::server::auth::UpdateRoleOutcome::Updated);
 
@@ -1359,7 +1365,7 @@ TEST_CASE("cache epoch: a validation inside the gap between a role change's loca
     // that removes the post-wipe drop is what proves the straddle (this test then fails).
     REQUIRE(gap_validation_served);
     CHECK(f.durable_sessions_of("alice") == 0);
-    CHECK_FALSE(a.validate_session(token).has_value());
+    CHECK_FALSE(a.validate_session(token, SessionTouch::kSlide).has_value());
 }
 
 TEST_CASE("cache epoch: a validation inside the gap between a reactivation's local erase and its "
@@ -1374,12 +1380,12 @@ TEST_CASE("cache epoch: a validation inside the gap between a reactivation's loc
     REQUIRE_FALSE(token.empty());
 
     bool gap_validation_served = false;
-    GapHookGuard hook(a, [&] { gap_validation_served = a.validate_session(token).has_value(); });
+    GapHookGuard hook(a, [&] { gap_validation_served = a.validate_session(token, SessionTouch::kSlide).has_value(); });
     REQUIRE(a.reactivate_user("alice"));
 
     REQUIRE(gap_validation_served);
     CHECK(f.durable_sessions_of("alice") == 0);
-    CHECK_FALSE(a.validate_session(token).has_value());
+    CHECK_FALSE(a.validate_session(token, SessionTouch::kSlide).has_value());
 }
 
 TEST_CASE("cache epoch: the same role-change gap with no AuthDB (config-file user map, durable "
@@ -1394,13 +1400,13 @@ TEST_CASE("cache epoch: the same role-change gap with no AuthDB (config-file use
     REQUIRE_FALSE(token.empty());
 
     bool gap_validation_served = false;
-    GapHookGuard hook(a, [&] { gap_validation_served = a.validate_session(token).has_value(); });
+    GapHookGuard hook(a, [&] { gap_validation_served = a.validate_session(token, SessionTouch::kSlide).has_value(); });
     REQUIRE(a.update_role_checked("cfguser", Role::admin) ==
             yuzu::server::auth::UpdateRoleOutcome::Updated);
 
     REQUIRE(gap_validation_served);
     CHECK(f.durable_sessions_of("cfguser") == 0);
-    CHECK_FALSE(a.validate_session(token).has_value());
+    CHECK_FALSE(a.validate_session(token, SessionTouch::kSlide).has_value());
 }
 
 TEST_CASE("update_role_checked answers UpdatedSessionWipeFailed when the durable wipe does not "
@@ -1451,8 +1457,8 @@ struct UnassignWorld {
         token = a.create_local_session_for_test("s10c_x", Role::user, false);
         REQUIRE_FALSE(token.empty());
         REQUIRE(a.elevate_session(token, std::chrono::seconds(300)).has_value());
-        REQUIRE(a.validate_session(token).has_value());
-        REQUIRE(b.validate_session(token).has_value()); // cold read: warms B with the elevation
+        REQUIRE(a.validate_session(token, SessionTouch::kSlide).has_value());
+        REQUIRE(b.validate_session(token, SessionTouch::kSlide).has_value()); // cold read: warms B with the elevation
         if (wire_callback)
             REQUIRE(f.rbac.set_local_session_drop(
                 [&mgr = a](const std::string& u) { mgr.drop_local_sessions_of_user(u); }));
@@ -1461,7 +1467,7 @@ struct UnassignWorld {
     }
 
     bool elevated(AuthManager& m) const {
-        const auto s = m.validate_session(token);
+        const auto s = m.validate_session(token, SessionTouch::kSlide);
         REQUIRE(s.has_value());
         return yuzu::server::auth::is_elevated(*s) &&
                yuzu::server::auth::effective_role(*s) == Role::admin;
@@ -1486,7 +1492,7 @@ TEST_CASE("unassign Administrator: the unassigning replica drops the elevation o
 
     // A: the callback evicted the cached copy, so the very next validate re-reads the cleared row.
     {
-        const auto s = w.a.validate_session(w.token);
+        const auto s = w.a.validate_session(w.token, SessionTouch::kSlide);
         REQUIRE(s.has_value());
         CHECK_FALSE(yuzu::server::auth::is_elevated(*s));
         CHECK(yuzu::server::auth::effective_role(*s) != Role::admin);
@@ -1697,7 +1703,7 @@ TEST_CASE("an elevation write that stalls across an Administrator unassign does 
     CHECK(res->elevations_cleared == 1);
     // A validator repopulates A's cache from the cleared row.
     {
-        const auto s = w.a.validate_session(w.token);
+        const auto s = w.a.validate_session(w.token, SessionTouch::kSlide);
         REQUIRE(s.has_value());
         REQUIRE_FALSE(yuzu::server::auth::is_elevated(*s));
     }
@@ -1706,7 +1712,7 @@ TEST_CASE("an elevation write that stalls across an Administrator unassign does 
     REQUIRE(until.has_value()); // the writer's own return value is untouched by the fix
 
     // The stale writer data must not have been re-derived into the fresh entry.
-    const auto s = w.a.validate_session(w.token);
+    const auto s = w.a.validate_session(w.token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK_FALSE(yuzu::server::auth::is_elevated(*s));
     CHECK(yuzu::server::auth::effective_role(*s) != Role::admin);
@@ -1733,7 +1739,7 @@ TEST_CASE("an MFA stamp that stalls across an Administrator unassign does not re
 
     REQUIRE(w.f.rbac.unassign_role_detailed("user", "s10c_x", "Administrator").has_value());
     {
-        const auto s = w.a.validate_session(w.token);
+        const auto s = w.a.validate_session(w.token, SessionTouch::kSlide);
         REQUIRE(s.has_value());
         REQUIRE_FALSE(yuzu::server::auth::is_elevated(*s));
     }
@@ -1741,7 +1747,7 @@ TEST_CASE("an MFA stamp that stalls across an Administrator unassign does not re
     parked.release_and_join();
     CHECK(outcome == AuthManager::MfaStampOutcome::kStamped);
 
-    const auto s = w.a.validate_session(w.token);
+    const auto s = w.a.validate_session(w.token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK_FALSE(yuzu::server::auth::is_elevated(*s));
     CHECK(yuzu::server::auth::effective_role(*s) != Role::admin);
@@ -1758,7 +1764,7 @@ TEST_CASE("elevate_session and the MFA stamp still show on the next validate, wh
     const auto token = a.create_local_session_for_test("s10d_y", Role::user, false);
     REQUIRE_FALSE(token.empty());
     {
-        const auto s = a.validate_session(token); // warm the cache with the plain session
+        const auto s = a.validate_session(token, SessionTouch::kSlide); // warm the cache with the plain session
         REQUIRE(s.has_value());
         REQUIRE_FALSE(yuzu::server::auth::is_elevated(*s));
         REQUIRE(s->mfa_verified_at == std::chrono::system_clock::time_point{});
@@ -1768,7 +1774,7 @@ TEST_CASE("elevate_session and the MFA stamp still show on the next validate, wh
                                                  0, wall_ms_minus(std::chrono::seconds(5))}) ==
             AuthManager::MfaStampOutcome::kStamped);
     {
-        const auto s = a.validate_session(token);
+        const auto s = a.validate_session(token, SessionTouch::kSlide);
         REQUIRE(s.has_value());
         CHECK(s->mfa_verified_at != std::chrono::system_clock::time_point{});
         CHECK_FALSE(yuzu::server::auth::is_elevated(*s));
@@ -1777,7 +1783,7 @@ TEST_CASE("elevate_session and the MFA stamp still show on the next validate, wh
     const auto until = a.elevate_session(token, std::chrono::seconds(300));
     REQUIRE(until.has_value());
     CHECK(*until > std::chrono::system_clock::now());
-    const auto s = a.validate_session(token);
+    const auto s = a.validate_session(token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK(yuzu::server::auth::is_elevated(*s));
     CHECK(yuzu::server::auth::effective_role(*s) == Role::admin);
@@ -1805,7 +1811,7 @@ TEST_CASE("revoke_elevation drops the cached session, so a validation that read 
     HeldValidation held;
     held.install(*a);
     // The cold validation reads the elevated durable row, then parks before the cache insert.
-    held.start([&] { return a->validate_session(token); });
+    held.start([&] { return a->validate_session(token, SessionTouch::kSlide); });
 
     const auto rev = a->revoke_elevation(token); // durable clear, then returns
     REQUIRE(rev.has_value());
@@ -1814,7 +1820,7 @@ TEST_CASE("revoke_elevation drops the cached session, so a validation that read 
     // The held validation is concurrent with the revoke, so what it returns is not asserted.
     (void)held.release_and_join();
 
-    const auto s = a->validate_session(token);
+    const auto s = a->validate_session(token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK_FALSE(yuzu::server::auth::is_elevated(*s));
     CHECK(yuzu::server::auth::effective_role(*s) == Role::user);
@@ -1845,14 +1851,14 @@ TEST_CASE("revoke_user_elevations drops the user's cached sessions, so a validat
         // Nothing is cached for the token: the held validation reads the durable row itself.
     }
     SECTION("a validator that copied a cached HIT") {
-        const auto warm = a->validate_session(token); // cold read: caches the elevated copy
+        const auto warm = a->validate_session(token, SessionTouch::kSlide); // cold read: caches the elevated copy
         REQUIRE(warm.has_value());
         REQUIRE(yuzu::server::auth::is_elevated(*warm));
     }
 
     HeldValidation held;
     held.install(*a);
-    held.start([&] { return a->validate_session(token); });
+    held.start([&] { return a->validate_session(token, SessionTouch::kSlide); });
 
     const auto cleared = a->revoke_user_elevations("alice");
     REQUIRE(cleared.has_value());
@@ -1861,7 +1867,7 @@ TEST_CASE("revoke_user_elevations drops the user's cached sessions, so a validat
     // The held validation is concurrent with the revoke, so what it returns is not asserted.
     (void)held.release_and_join();
 
-    const auto s = a->validate_session(token);
+    const auto s = a->validate_session(token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK_FALSE(yuzu::server::auth::is_elevated(*s));
     CHECK(yuzu::server::auth::effective_role(*s) == Role::user);

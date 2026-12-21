@@ -2,10 +2,12 @@
 // agents/shared/network_fstype.hpp: fixture text in, entries out, no I/O.
 #include <catch2/catch_test_macros.hpp>
 
+#include <macos_name_fold.hpp>
 #include <network_fstype.hpp>
 
 #include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -405,4 +407,328 @@ TEST_CASE("StrictNetworkMounts: network, unlisted FUSE and overlay-over-network 
         "37 22 0:32 / /srv/uponfs rw - overlay overlay rw,lowerdir=/ro,upperdir=/mnt/nfs/up,workdir=/mnt/nfs/w\n";
     CHECK(strict_of(text) == std::vector<std::string>{"/mnt/nfs", "/mnt/gcs", "/mnt/unknown", "/mnt/plain",
                                                       "/var/lib/ctr", "/srv/uponfs"});
+}
+
+// ---- the source of an APFS mount ----
+
+TEST_CASE("parse_apfs_source: the device spellings of a local Mac host name container, volume and snapshot",
+          "[network_fstype][apfs]") {
+    const auto snap = parse_apfs_source("/dev/disk3s1s1"); // the sealed system snapshot mounted at /
+    REQUIRE(snap.has_value());
+    CHECK(snap->bound);
+    CHECK(snap->container == 3);
+    CHECK(snap->volume == 1);
+    CHECK(snap->snapshot);
+
+    const auto data = parse_apfs_source("/dev/disk3s5"); // the data volume
+    REQUIRE(data.has_value());
+    CHECK(data->bound);
+    CHECK(data->container == 3);
+    CHECK(data->volume == 5);
+    CHECK_FALSE(data->snapshot);
+
+    const auto other = parse_apfs_source("/dev/disk1s2"); // a volume of the other container
+    REQUIRE(other.has_value());
+    CHECK(other->container == 1);
+    CHECK(other->volume == 2);
+
+    const auto external = parse_apfs_source("/dev/disk4s2"); // an external disk's container
+    REQUIRE(external.has_value());
+    CHECK(external->container == 4);
+    CHECK(external->volume == 2);
+    CHECK_FALSE(external->snapshot);
+
+    // container 0 is a value: bound says so, not the number
+    const auto zero = parse_apfs_source("/dev/disk0s1");
+    REQUIRE(zero.has_value());
+    CHECK(zero->bound);
+    CHECK(zero->container == 0);
+    CHECK(zero->volume == 1);
+}
+
+TEST_CASE("parse_apfs_source: a named snapshot is a snapshot of the volume its device part names",
+          "[network_fstype][apfs]") {
+    const auto named = parse_apfs_source("com.apple.TimeMachine.2026-12-01-120000.local@/dev/disk3s5");
+    REQUIRE(named.has_value());
+    CHECK(named->bound);
+    CHECK(named->container == 3);
+    CHECK(named->volume == 5);
+    CHECK(named->snapshot);
+
+    // an `@` whose device part cannot be read is a snapshot with no identity: declined, never searched beside its base
+    for (const std::string_view odd : {"name@", "name@/dev/disk", "name@/dev/disk3", "name@/dev/sda1", "name@garbage"}) {
+        const auto s = parse_apfs_source(odd);
+        REQUIRE(s.has_value());
+        CHECK_FALSE(s->bound);
+        CHECK(s->snapshot);
+    }
+}
+
+TEST_CASE("parse_apfs_source: anything else is not an APFS source", "[network_fstype][apfs]") {
+    for (const std::string_view bad :
+         {"", "disk3s1", "/dev/disk0", "/dev/disk", "/dev/disk3", "/dev/disk3s", "/dev/disk3s1s", "/dev/disk3s1s1s1",
+          "/dev/disk3s1x", "/dev/disk-3s1", "/dev/disk3s-1", "/dev/disk3s+1", "/dev/rdisk3s1", "/dev/sda2", "garbage",
+          "/dev/disk99999999999s1"})
+        CHECK_FALSE(parse_apfs_source(bad).has_value());
+}
+
+// ---- the firmlinks of macOS ----
+
+namespace {
+
+// /usr/share/firmlinks of a local Mac host (macOS 27.2): 19 lines, a tab between the two sides.
+constexpr std::string_view kMeasuredFirmlinks =
+    "/AppleInternal\tAppleInternal\n"
+    "/Applications\tApplications\n"
+    "/Library\tLibrary\n"
+    "/System/Library/Caches\tSystem/Library/Caches\n"
+    "/System/Library/Assets\tSystem/Library/Assets\n"
+    "/System/Library/PreinstalledAssets\tSystem/Library/PreinstalledAssets\n"
+    "/System/Library/AssetsV2\tSystem/Library/AssetsV2\n"
+    "/System/Library/PreinstalledAssetsV2\tSystem/Library/PreinstalledAssetsV2\n"
+    "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library\t"
+    "System/Library/CoreServices/CoreTypes.bundle/Contents/Library\n"
+    "/System/Library/Speech\tSystem/Library/Speech\n"
+    "/Users\tUsers\n"
+    "/Volumes\tVolumes\n"
+    "/cores\tcores\n"
+    "/opt\topt\n"
+    "/pkg\tpkg\n"
+    "/private\tprivate\n"
+    "/usr/local\tusr/local\n"
+    "/usr/libexec/cups\tusr/libexec/cups\n"
+    "/usr/share/snmp\tusr/share/snmp\n";
+
+bool has_system_side(const std::vector<Firmlink>& v, std::string_view system) {
+    return std::ranges::any_of(v, [&](const Firmlink& l) { return l.system == system; });
+}
+
+} // namespace
+
+TEST_CASE("parse_firmlinks: the measured list parses to its 19 pairs, system side absolute and data side relative",
+          "[network_fstype][firmlinks]") {
+    const auto list = parse_firmlinks(kMeasuredFirmlinks);
+    REQUIRE(list.has_value());
+    REQUIRE(list->size() == 19);
+    CHECK((*list)[0] == Firmlink{"/AppleInternal", "AppleInternal"});
+    CHECK((*list)[10] == Firmlink{"/Users", "Users"});
+    CHECK((*list)[8].data == "System/Library/CoreServices/CoreTypes.bundle/Contents/Library");
+    CHECK((*list)[18] == Firmlink{"/usr/share/snmp", "usr/share/snmp"});
+    // no trailing newline is the same list
+    CHECK(parse_firmlinks("/Users\tUsers")->size() == 1);
+}
+
+TEST_CASE("parse_firmlinks: one bad line drops the whole list", "[network_fstype][firmlinks]") {
+    const std::string good = "/Users\tUsers\n";
+    for (const std::string_view bad :
+         {"", "\n", "/Users Users\n", "/Users\n", "/Users\tUsers\tmore\n", "Users\tUsers\n", "/Users\t/Users\n",
+          "/\tUsers\n", "/Users/\tUsers\n", "/Users\tUsers/\n", "/a//b\tc\n", "/a\tb//c\n", "/a/./b\tc\n", "/a\tb/../c\n",
+          "/a/..\tc\n", "/a\t.\n", "/a\tb\x01\n", "/a\tb\r\n", "\t\n", "/a\t\n"}) {
+        INFO(bad);
+        CHECK_FALSE(parse_firmlinks(bad).has_value());
+        if (bad.empty())
+            continue; // an empty text is no list; nothing to put beside a good line
+        CHECK_FALSE(parse_firmlinks(good + std::string(bad)).has_value()); // a good line before it does not rescue it
+        CHECK_FALSE(parse_firmlinks(std::string(bad) + good).has_value());
+    }
+    // the bounds: one line too long, one line too many
+    CHECK_FALSE(parse_firmlinks("/" + std::string(kMaxFirmlinkLineBytes, 'a') + "\tb\n").has_value());
+    std::string many;
+    for (std::size_t i = 0; i < kMaxFirmlinkLines; ++i)
+        many += "/d" + std::to_string(i) + "\td" + std::to_string(i) + "\n";
+    CHECK(parse_firmlinks(many).has_value());
+    CHECK_FALSE(parse_firmlinks(many + "/x\tx\n").has_value());
+}
+
+TEST_CASE("probeable_firmlinks: a pair on or under any mount but / and the data volume is never looked up",
+          "[network_fstype][firmlinks]") {
+    const auto list = *parse_firmlinks(kMeasuredFirmlinks);
+    const std::vector<std::string> plain = {"/", "/System/Volumes/Data", "/System/Volumes/VM", "/dev"};
+    CHECK(probeable_firmlinks(list, plain).size() == 19);
+
+    // a network mount on the system side, at it or above it: dropped
+    const std::vector<std::string> nfs_users = {"/", "/System/Volumes/Data", "/Users"};
+    const auto kept = probeable_firmlinks(list, nfs_users);
+    CHECK(kept.size() == 18);
+    CHECK_FALSE(has_system_side(kept, "/Users"));
+    // a mount above the system side (the pair lies under it)
+    const std::vector<std::string> under_mount = {"/", "/System/Volumes/Data", "/usr/share"};
+    CHECK_FALSE(has_system_side(probeable_firmlinks(list, under_mount), "/usr/share/snmp"));
+    // a mount at the data side: dropped, and so is a pair whose data side lies under a mount of the volume
+    const std::vector<std::string> data_side = {"/", "/System/Volumes/Data", "/System/Volumes/Data/opt",
+                                                "/System/Volumes/Data/Library"};
+    const auto on_data = probeable_firmlinks(list, data_side);
+    CHECK(on_data.size() == 17);
+    CHECK_FALSE(has_system_side(on_data, "/opt"));
+    CHECK_FALSE(has_system_side(on_data, "/Library"));
+    // component boundaries, never a byte prefix: /optional is not /opt
+    const std::vector<std::string> prefix_only = {"/", "/System/Volumes/Data", "/optional", "/Userspace"};
+    CHECK(probeable_firmlinks(list, prefix_only).size() == 19);
+    // no data volume mounted, or no root: nothing is looked up
+    CHECK(probeable_firmlinks(list, std::vector<std::string>{"/"}).empty());
+    CHECK(probeable_firmlinks(list, std::vector<std::string>{"/System/Volumes/Data"}).empty());
+}
+
+TEST_CASE("probeable_firmlinks: a mount listed with a trailing slash or in another case is the same mount",
+          "[network_fstype][firmlinks]") {
+    const auto list = *parse_firmlinks(kMeasuredFirmlinks);
+    // the root and the Data volume listed in other spellings are still the two mounts the pairs lie on
+    CHECK(probeable_firmlinks(list, std::vector<std::string>{"/", "/System/Volumes/Data/"}).size() == 19);
+    CHECK(probeable_firmlinks(list, std::vector<std::string>{"/", "/system/volumes/DATA"}).size() == 19);
+    // a share listed as `/USERS/` still holds the pair at /Users
+    const auto kept = probeable_firmlinks(list, std::vector<std::string>{"/", "/System/Volumes/Data", "/USERS/"});
+    CHECK(kept.size() == 18);
+    CHECK_FALSE(has_system_side(kept, "/Users"));
+    CHECK(macos_mount_spelling("/Volumes/NAS//") == "/volumes/nas");
+    CHECK(macos_mount_spelling("/") == "/");
+}
+
+TEST_CASE("firmlink_list_on_root: a list under any other mount is not read, however the mount is spelled",
+          "[network_fstype][firmlinks]") {
+    const auto on_root = [](std::vector<std::string> mounts) {
+        return yuzu::shared::firmlink_list_on_root(mounts, &macos_mount_spelling);
+    };
+    CHECK(on_root({"/", "/System/Volumes/Data", "/usr/local"}));
+    CHECK_FALSE(on_root({"/", "/usr/share"}));
+    CHECK_FALSE(on_root({"/", "/USR/Share/"}));
+    CHECK_FALSE(on_root({"/usr"})); // no root mount listed
+}
+
+#if defined(__APPLE__)
+TEST_CASE("firmlinks: the list guard and the pair filter fold a mount's name as the plan does",
+          "[network_fstype][firmlinks]") {
+    // a system path written precomposed, the mount over it listed decomposed and in another case
+    const auto list = *parse_firmlinks("/Caf\xC3\xA9\tcafe\n");
+    const std::vector<std::string> mounts{"/", "/System/Volumes/Data", "/cafe\xCC\x81"};
+    CHECK(probeable_firmlinks(list, mounts).size() == 1); // the ASCII-only spelling does not equate them
+    CHECK(probeable_firmlinks(list, mounts, &yuzu::shared::macos_mount_fold).empty());
+}
+#endif
+
+TEST_CASE("verified_firmlinks: only a pair whose two sides are one directory is kept, and each side is asked about once",
+          "[network_fstype][firmlinks]") {
+    const auto list = *parse_firmlinks("/Users\tUsers\n/opt\topt\n/Library\tLibrary\n");
+    std::vector<std::pair<std::string, std::string>> asked;
+    const auto kept = verified_firmlinks(list, [&](const std::string& system, const std::string& data) {
+        asked.emplace_back(system, data);
+        return system != "/opt"; // /opt does not verify
+    });
+    REQUIRE(kept.size() == 2);
+    CHECK(kept[0].system == "/Users");
+    CHECK(kept[1].system == "/Library");
+    REQUIRE(asked.size() == 3);
+    CHECK(asked[0] == std::pair<std::string, std::string>{"/Users", "/System/Volumes/Data/Users"});
+
+    // the test is not called for a pair the probeable rule dropped (the caller applies it first)
+    int calls = 0;
+    const auto probed = probeable_firmlinks(list, std::vector<std::string>{"/", "/System/Volumes/Data", "/Users"});
+    CHECK(probed.size() == 2);
+    static_cast<void>(verified_firmlinks(probed, [&](const std::string&, const std::string&) {
+        ++calls;
+        return true;
+    }));
+    CHECK(calls == 2);
+    CHECK_FALSE(MountTable{}.firmlinks.has_value()); // a table that was never given a list does not claim to have one
+}
+
+namespace {
+
+/// The overlay at `/o` with these super-options, and the table of it beside `rest` (mountinfo lines).
+struct OverlayCase {
+    MountTable table;
+    const MountEntry* overlay{nullptr};
+};
+
+OverlayCase overlay_case(const std::string& options, const std::string& rest = "") {
+    OverlayCase c;
+    c.table = mount_entries(rest + "40 22 0:31 / /o rw - overlay overlay " + options + "\n");
+    for (const MountEntry& e : c.table.entries)
+        if (e.mount_point == "/o")
+            c.overlay = &e;
+    REQUIRE(c.overlay != nullptr);
+    return c;
+}
+
+OverlayBacking backing(const std::string& options, const std::string& rest = "") {
+    const OverlayCase c = overlay_case(options, rest);
+    return overlay_backing(*c.overlay, c.table);
+}
+
+const std::string kNfs = "30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw\n";
+
+} // namespace
+
+TEST_CASE("overlay_backing: layers on no network mount are local, on one are network, wherever the mount is listed",
+          "[network_fstype][overlay]") {
+    CHECK(backing("rw,lowerdir=/a:/b,upperdir=/u,workdir=/w", kNfs) == OverlayBacking::local);
+    CHECK(backing("rw,lowerdir=/a") == OverlayBacking::local); // a lowerdir alone is a stock read-only overlay
+    CHECK(backing("rw,lowerdir=/mnt/nfs/lower:/ro,upperdir=/u,workdir=/w", kNfs) == OverlayBacking::network);
+    // the backing mount listed AFTER the overlay: the same answer
+    const std::string overlay_first = "40 22 0:31 / /o rw - overlay overlay rw,lowerdir=/mnt/nfs/lower,upperdir=/u,workdir=/w\n";
+    const MountTable late = mount_entries(overlay_first + kNfs);
+    REQUIRE(late.entries.size() == 2);
+    CHECK(overlay_backing(late.entries[0], late) == OverlayBacking::network);
+}
+
+TEST_CASE("overlay_backing: a layer on a bare or unlisted fuse mount is network, one on a known-local fuse mount is local",
+          "[network_fstype][overlay]") {
+    const std::string opts = "rw,lowerdir=/mnt/f/lower,upperdir=/u,workdir=/w";
+    CHECK(backing(opts, "30 22 0:25 / /mnt/f rw - fuse userfs rw\n") == OverlayBacking::network);
+    CHECK(backing(opts, "30 22 0:25 / /mnt/f rw - fuse.unlisted userfs rw\n") == OverlayBacking::network);
+    CHECK(backing(opts, "30 22 0:25 / /mnt/f rw - fuse.lxcfs lxcfs rw\n") == OverlayBacking::local);
+}
+
+TEST_CASE("overlay_backing: the upperdir, the workdir and any entry of the lowerdir list count",
+          "[network_fstype][overlay]") {
+    CHECK(backing("rw,lowerdir=/ro,upperdir=/mnt/nfs/up,workdir=/w", kNfs) == OverlayBacking::network);
+    CHECK(backing("rw,lowerdir=/ro,upperdir=/u,workdir=/mnt/nfs/w", kNfs) == OverlayBacking::network);
+    CHECK(backing("rw,lowerdir=/a:/b:/mnt/nfs/c,upperdir=/u,workdir=/w", kNfs) == OverlayBacking::network);
+    CHECK(backing("rw,lowerdir=/mnt/nfs,upperdir=/u,workdir=/w", kNfs) == OverlayBacking::network); // the mount point itself
+    CHECK(backing("rw,lowerdir=/mnt/nfsx,upperdir=/u,workdir=/w", kNfs) == OverlayBacking::local);  // a name prefix is not a path
+}
+
+TEST_CASE("overlay_backing: a layer on a network mount wins over a layer its spelling cannot place",
+          "[network_fstype][overlay]") {
+    CHECK(backing("rw,lowerdir=/a::/mnt/nfs/b,upperdir=/u,workdir=/w", kNfs) == OverlayBacking::network);
+    CHECK(backing("rw,lowerdir=rel:/mnt/nfs/b,upperdir=/u,workdir=/w", kNfs) == OverlayBacking::network);
+    CHECK(backing("rw,lowerdir=/a::/b,upperdir=/u,workdir=/w", kNfs) == OverlayBacking::unjudged); // no network layer
+}
+
+TEST_CASE("overlay_backing: a layer on another overlay takes that overlay's answer", "[network_fstype][overlay]") {
+    const std::string over_nfs = "50 22 0:40 / /s rw - overlay overlay rw,lowerdir=/mnt/nfs/x,upperdir=/u2,workdir=/w2\n";
+    const std::string over_local = "50 22 0:40 / /s rw - overlay overlay rw,lowerdir=/x,upperdir=/u2,workdir=/w2\n";
+    const std::string over_bare = "50 22 0:40 / /s rw - overlay overlay rw\n"; // options a reader dropped
+    const std::string opts = "rw,lowerdir=/s/lower,upperdir=/u,workdir=/w";
+    CHECK(backing(opts, over_nfs + kNfs) == OverlayBacking::network);
+    CHECK(backing(opts, over_local) == OverlayBacking::local);
+    CHECK(backing(opts, over_bare) == OverlayBacking::unjudged);
+}
+
+TEST_CASE("overlay_backing: a layer on a network mount wins over an earlier one that cannot be judged",
+          "[network_fstype][overlay]") {
+    // the first layer sits on an overlay that cannot be judged, the second on one over NFS
+    const std::string stacked = "50 22 0:40 / /s rw - overlay overlay rw,lowerdir=rel\n"
+                                "51 22 0:41 / /t rw - overlay overlay rw,lowerdir=/mnt/nfs/x\n" + kNfs;
+    CHECK(backing("rw,lowerdir=/s/a:/t/b", stacked) == OverlayBacking::network);
+    CHECK(backing("rw,lowerdir=rel:/t/b", stacked) == OverlayBacking::network);
+    CHECK(backing("rw,lowerdir=/s/a:/plain", stacked) == OverlayBacking::unjudged);
+}
+
+TEST_CASE("overlay_backing: an escaped layer is decoded before it is compared", "[network_fstype][overlay]") {
+    const std::string nfs = "30 22 0:25 / /mnt/my\\040share rw - nfs4 srv:/e rw\n";
+    CHECK(backing("rw,lowerdir=/mnt/my\\040share/lower,upperdir=/u,workdir=/w", nfs) == OverlayBacking::network);
+    CHECK(backing("rw,lowerdir=/mnt/my\\040sharex/lower,upperdir=/u,workdir=/w", nfs) == OverlayBacking::local);
+}
+
+TEST_CASE("overlay_backing: a layer that its spelling cannot place is unjudged, never local", "[network_fstype][overlay]") {
+    CHECK(backing("rw") == OverlayBacking::unjudged);                                    // no lowerdir
+    CHECK(backing("rw,upperdir=/u,workdir=/w") == OverlayBacking::unjudged);             // no lowerdir
+    CHECK(backing("rw,lowerdir=lower,upperdir=/u,workdir=/w") == OverlayBacking::unjudged); // relative
+    CHECK(backing("rw,lowerdir=/a:rel,upperdir=/u,workdir=/w") == OverlayBacking::unjudged);
+    CHECK(backing("rw,lowerdir=/a,upperdir=up,workdir=/w") == OverlayBacking::unjudged);
+    CHECK(backing("rw,lowerdir=/mnt/nfs/../x,upperdir=/u,workdir=/w", kNfs) == OverlayBacking::unjudged); // `..`
+    CHECK(backing("rw,lowerdir=/a/./b,upperdir=/u,workdir=/w") == OverlayBacking::unjudged);              // `.`
+    CHECK(backing("rw,lowerdir=/a//b,upperdir=/u,workdir=/w") == OverlayBacking::unjudged);               // empty component
+    CHECK(backing("rw,lowerdir=/a::/b,upperdir=/u,workdir=/w") == OverlayBacking::unjudged);              // data-only layers
+    CHECK(backing("rw,lowerdir=/,upperdir=/u,workdir=/w") == OverlayBacking::unjudged);                   // the root itself
 }

@@ -49,6 +49,7 @@ __declspec(allocate(".CRT$XCB"))
 #include "local_dispatcher.hpp"
 #include "session_bridge.hpp"     // route_execute: session actions go to the user-session bridge
 #include <wire_utf8.hpp>        // F70: yuzu::shared::scrub_wire_bytes at the plugin-output seam
+#include <utf8_path.hpp>      // #10400: the data directory crosses the plugin ABI as UTF-8
 #include "ctx_slot.hpp"         // CtxSlot / cancel_ctx_slot (unit-tested, #2182)
 #include "command_frames.hpp"   // make_output_frame / make_final_frame (CommandResponse.action)
 #include "ota_update_thread.hpp" // OTA update thread lifecycle (unit-tested, #2182)
@@ -178,13 +179,14 @@ constexpr const char* kSessionMetadataKey = "x-yuzu-session-id";
 // claim below is unaffected — a TerminateProcess exit never reports SERVICE_STOPPED,
 // which IS the recovery-actions trigger condition.
 //
-// This two-watchdog analysis does NOT cover every hang: the reconnect loop's own inline
-// final-teardown block (trigger_engine_.stop() + the per-plugin shutdown() loop, see that
-// code) runs on run()'s own thread BETWEEN stop_requested_ being noticed and the ScopeExit
-// even arming its watchdog (W2) — if a plugin's shutdown() hangs there, run() never
-// returns, W2 never arms, and NEITHER watchdog catches it (external review, PR #3737).
-// Pre-existing, not introduced by this PR; tracked as #3756 item 5 (item 3 on that same
-// issue is the separate composition-aware-budget design work above), not fixed here.
+// The reconnect loop's own inline final-teardown block (trigger_engine_.stop() and the per-plugin
+// shutdown() loop, see that code) runs on run()'s own thread BETWEEN stop_requested_ being noticed
+// and the ScopeExit arming W2, so it arms a guard of its own, scoped to that block: a plugin
+// shutdown() that never returns ends in hard_exit(4) there. The command pool's join and the updater,
+// heartbeat, keepalive and sync thread joins come before the block and it does not cover them. The
+// guard is cancelled when the block ends and the block is entered only on a final stop. It is a
+// third independent budget: on run()'s thread it composes sequentially with W2, so a
+// slow-but-finite stop can take longer than any one of them without a guard firing.
 //
 // Also unwatched by this analysis: the OTA self-stop path can race stop_mu_ against an
 // external trigger — a caller that blocks on the mutex is still bounded by ITS OWN
@@ -1141,7 +1143,7 @@ public:
         }
 
         // Resolve every credential path the agent will use BEFORE the plugin config map is
-        // published below: the filesystem plugin builds its reserved set once, at init, from
+        // published below: the files plugin builds its reserved set once, at init, from
         // that map, so an auto-discovered client key or install CA resolved later would never
         // be refused (WP06 F55; agent_reserved_path_keys.hpp). Discovery only reads the
         // filesystem and the environment, so running it first changes nothing else.
@@ -1190,8 +1192,8 @@ public:
         plugin_ctx_.config["agent.heartbeat_interval"] =
             std::to_string(cfg_.heartbeat_interval.count());
         plugin_ctx_.config["agent.plugin_dir"] = cfg_.plugin_dir.string();
-        plugin_ctx_.config["agent.data_dir"] = cfg_.data_dir.string();
-        // WP06 F55: the agent's own credential/log paths, so the filesystem plugin can refuse
+        plugin_ctx_.config["agent.data_dir"] = yuzu::shared::path_to_utf8(cfg_.data_dir); // UTF-8 on every OS
+        // WP06 F55: the agent's own credential/log paths, so the files plugin can refuse
         // them (the agent_logging / status / diagnostics actions are PluginSecret-gated; a
         // FileRetrieval:Read caller must not reach the same bytes through filesystem.read).
         plugin_ctx_.config["agent.log_file"] = cfg_.log_file.string();
@@ -4815,6 +4817,9 @@ public:
 
                 // Only shutdown plugins on final exit — keep them loaded for reconnect
                 if (stop_requested_.load(std::memory_order_acquire)) {
+                    // Bounds this block, which runs before run()'s ScopeExit arms its own guard
+                    // (see kShutdownDeadlineGrace). Cancelled when the block ends.
+                    yuzu::agent::ShutdownDeadlineGuard teardown_watchdog{kShutdownDeadlineGrace};
                     // #1420 — the snapshot pump borrows a descriptor into
                     // `plugins_`; join it (and the other Run() workers) BEFORE
                     // shutting the plugins down and clearing the vector below,

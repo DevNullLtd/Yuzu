@@ -1,0 +1,315 @@
+/**
+ * processes_filters.hpp -- the filters of the processes plugin's listing actions: parsing the
+ * parameters and judging one process against them. Pure: no OS call and no clock, unit-tested on
+ * every OS.
+ *
+ * A verdict has three values. `unevaluated` is a process a set filter could not be checked against
+ * (the column it needs was not read); it is neither a match nor a non-match, and the action counts
+ * it instead of writing or silently dropping the row.
+ */
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
+
+#include <account_names.hpp> // parse_uid_text, parse_sid_text
+
+namespace yuzu::processes {
+
+/// Every filter parameter, and the ones each action takes.
+inline constexpr std::array<std::string_view, 6> kFilterKeys{"pid",  "name",   "user",
+                                                             "path", "sha256", "min_age"};
+inline constexpr std::array<std::string_view, 2> kListFilters{"pid", "name"};
+inline constexpr std::array<std::string_view, 1> kQueryFilters{"name"};
+inline constexpr std::array<std::string_view, 4> kHashedFilters{"pid", "name", "path", "sha256"};
+inline constexpr std::array<std::string_view, 4> kDetailFilters{"pid", "name", "user", "min_age"};
+
+[[nodiscard]] inline std::string ascii_lower(std::string_view text) {
+    std::string out{text};
+    for (char& c : out)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+/// The set filters. `name`, `path` and `sha256` are held lower-case; `user` as given.
+struct Filters {
+    std::optional<std::uint32_t> pid;
+    std::optional<std::string> name, user, path, sha256;
+    std::optional<std::uint64_t> min_age; ///< whole seconds
+};
+
+/// The filters in the parameters, or the one output row that refuses them: a filter the action does
+/// not take is `error|filter_not_supported|<key>`, a value that does not parse
+/// `error|filter_invalid|<key>`. `get(key)` returns the parameter's value; an empty value is unset.
+template <typename Get>
+[[nodiscard]] std::expected<Filters, std::string>
+parse_filters(const Get& get, std::span<const std::string_view> taken) {
+    for (const std::string_view key : kFilterKeys)
+        if (!std::string_view{get(key)}.empty() &&
+            std::find(taken.begin(), taken.end(), key) == taken.end())
+            return std::unexpected("error|filter_not_supported|" + std::string{key});
+    const auto invalid = [](std::string_view key) {
+        return std::unexpected("error|filter_invalid|" + std::string{key});
+    };
+    const auto whole_number = [](std::string_view text, auto& value) {
+        const char* const last = text.data() + text.size();
+        const auto [end, error] = std::from_chars(text.data(), last, value);
+        return error == std::errc{} && end == last;
+    };
+    Filters out;
+    if (const std::string_view text{get("pid")}; !text.empty()) {
+        std::uint32_t pid = 0;
+        if (!whole_number(text, pid))
+            return invalid("pid");
+        out.pid = pid;
+    }
+    if (const std::string_view text{get("min_age")}; !text.empty()) {
+        std::uint64_t seconds = 0;
+        if (!whole_number(text, seconds))
+            return invalid("min_age");
+        out.min_age = seconds;
+    }
+    if (const std::string_view text{get("sha256")}; !text.empty()) {
+        if (text.size() != 64 || !std::all_of(text.begin(), text.end(), [](unsigned char c) {
+                return std::isxdigit(c) != 0;
+            }))
+            return invalid("sha256");
+        out.sha256 = ascii_lower(text);
+    }
+    if (const std::string_view text{get("name")}; !text.empty())
+        out.name = ascii_lower(text);
+    if (const std::string_view text{get("path")}; !text.empty())
+        out.path = ascii_lower(text);
+    if (const std::string_view text{get("user")}; !text.empty())
+        out.user = std::string{text};
+    return out;
+}
+
+/// Ordered so that the verdict of several filters is the largest of theirs.
+enum class FilterVerdict { yes, unevaluated, no };
+
+/// How an account name is compared: exactly, or without case and also by the part after the
+/// domain.
+enum class NameRule { posix, windows };
+
+#if defined(_WIN32)
+inline constexpr NameRule kHostNameRule = NameRule::windows;
+#else
+inline constexpr NameRule kHostNameRule = NameRule::posix;
+#endif
+
+/// Where a process name was read from. Each source keeps a name up to a length of its own.
+enum class NameSource {
+    linux_comm,    ///< `Name:` of /proc status, or the comm of /proc stat: 15 bytes
+    macos_listing, ///< the image path, or p_comm (16 bytes) where there is no path
+    macos_detail,  ///< pbi_name (32 bytes), or pbi_comm (16 bytes) where that is empty
+    windows,       ///< the image file name, which is not cut
+};
+
+#if defined(_WIN32)
+inline constexpr NameSource kHostListingNames = NameSource::windows;
+inline constexpr NameSource kHostDetailNames = NameSource::windows;
+#elif defined(__APPLE__)
+inline constexpr NameSource kHostListingNames = NameSource::macos_listing;
+inline constexpr NameSource kHostDetailNames = NameSource::macos_detail;
+#else
+inline constexpr NameSource kHostListingNames = NameSource::linux_comm;
+inline constexpr NameSource kHostDetailNames = NameSource::linux_comm;
+#endif
+
+/// Whether `name` may be only the start of its process's name: it is as long as its source cuts at
+/// (a macOS field with or without room for its NUL), or it is at least that long and holds a
+/// backslash, as a name does whose bytes were escaped after the cut.
+[[nodiscard]] inline bool may_be_cut(std::string_view name, NameSource source) {
+    const std::size_t size = name.size();
+    const bool escaped = size >= 15 && name.find('\\') != std::string_view::npos;
+    switch (source) {
+    case NameSource::linux_comm:
+        return size == 15 || escaped;
+    case NameSource::macos_listing:
+        return size == 16 && !name.starts_with('/');
+    case NameSource::macos_detail:
+        return size == 15 || size == 16 || size == 31 || size == 32 || escaped;
+    case NameSource::windows:
+        break;
+    }
+    return false;
+}
+
+/// What was read of one process. An unset member was not read.
+struct Subject {
+    std::uint32_t pid{0};
+    std::optional<std::string_view> name, owner_id, owner_name, path, sha256;
+    std::optional<std::uint64_t> age_seconds;
+    bool name_may_be_cut{false}; ///< may_be_cut() of the name and the source it was read from
+};
+
+namespace detail {
+
+inline FilterVerdict verdict_of(bool matched) {
+    return matched ? FilterVerdict::yes : FilterVerdict::no;
+}
+
+inline FilterVerdict contains(const std::optional<std::string_view>& text,
+                              const std::string& needle_lower) {
+    if (!text)
+        return FilterVerdict::unevaluated;
+    return verdict_of(ascii_lower(*text).find(needle_lower) != std::string::npos);
+}
+
+/// Whether `wanted` can start inside `kept` and go on past its end: a proper prefix of it is a
+/// suffix of `kept`.
+inline bool runs_past(std::string_view kept, std::string_view wanted) {
+    for (std::size_t n = std::min(kept.size(), wanted.size() - 1); n > 0; --n)
+        if (kept.ends_with(wanted.substr(0, n)))
+            return true;
+    return false;
+}
+
+/// The `name` filter. A name that may be cut cannot rule its process out when the value can start
+/// inside it and go on past the cut. Text that lies wholly after the cut is not in the kept name,
+/// so it is not matched.
+inline FilterVerdict name_is(const Subject& subject, const std::string& wanted_lower) {
+    const FilterVerdict verdict = contains(subject.name, wanted_lower);
+    if (verdict != FilterVerdict::no || !subject.name_may_be_cut)
+        return verdict;
+    const std::string held = ascii_lower(*subject.name);
+    std::string_view kept{held};
+    // A UTF-8 character the cut split leaves up to three bytes: as they are, or written as one '_'
+    // (sanitize_comm) or one '?' (scrub_wire_bytes) each.
+    for (int split = 0; split <= 3; ++split) {
+        if (runs_past(kept, wanted_lower))
+            return FilterVerdict::unevaluated;
+        if (kept.empty() || (kept.back() != '_' && kept.back() != '?'))
+            break;
+        if (static_cast<unsigned char>(wanted_lower.front()) >= 0xC0)
+            return FilterVerdict::unevaluated; // the value can begin with the split character
+        kept.remove_suffix(1);
+    }
+    return FilterVerdict::no;
+}
+
+inline FilterVerdict owner_is(const std::string& user, const Subject& subject, NameRule rule) {
+    if (!subject.owner_id)
+        return FilterVerdict::unevaluated;
+    // A filter that is itself an id is settled by the ids' values, however either is spelled: no
+    // name is needed.
+    if (rule == NameRule::windows) {
+        std::string sid = user;
+        if (sid.starts_with("s-"))
+            sid.front() = 'S';
+        if (const auto wanted = yuzu::shared::parse_sid_text(sid))
+            return verdict_of(yuzu::shared::parse_sid_text(*subject.owner_id) == wanted);
+    } else if (const auto wanted = yuzu::shared::parse_uid_text(user)) {
+        return verdict_of(yuzu::shared::parse_uid_text(*subject.owner_id) == wanted);
+    }
+    // An owner with no name cannot be ruled out: a lookup that could not reach its directory can
+    // answer that no account has the id.
+    if (!subject.owner_name)
+        return FilterVerdict::unevaluated;
+    if (rule == NameRule::posix)
+        return verdict_of(*subject.owner_name == user);
+    const std::string wanted = ascii_lower(user);
+    const std::string name = ascii_lower(*subject.owner_name);
+    const std::size_t slash = name.find_last_of('\\');
+    return verdict_of(name == wanted ||
+                      (slash != std::string::npos && name.substr(slash + 1) == wanted));
+}
+
+} // namespace detail
+
+/// One process against every set filter. A `no` from any filter is the answer; otherwise one
+/// filter that could not be checked makes it `unevaluated`.
+[[nodiscard]] inline FilterVerdict matches(const Filters& filters, const Subject& subject,
+                                           NameRule rule = kHostNameRule) {
+    FilterVerdict out = FilterVerdict::yes;
+    const auto add = [&out](FilterVerdict one) { out = std::max(out, one); };
+    if (filters.pid)
+        add(detail::verdict_of(subject.pid == *filters.pid));
+    if (filters.name)
+        add(detail::name_is(subject, *filters.name));
+    if (filters.path)
+        add(detail::contains(subject.path, *filters.path));
+    if (filters.sha256)
+        add(subject.sha256 ? detail::verdict_of(ascii_lower(*subject.sha256) == *filters.sha256)
+                           : FilterVerdict::unevaluated);
+    if (filters.user)
+        add(detail::owner_is(*filters.user, subject, rule));
+    if (filters.min_age)
+        add(subject.age_seconds ? detail::verdict_of(*subject.age_seconds >= *filters.min_age)
+                                : FilterVerdict::unevaluated);
+    return out;
+}
+
+/// The result provenance of a listing: an image path that was refused, processes a filter could
+/// not be checked against, both, or nothing.
+[[nodiscard]] constexpr std::string_view listing_provenance(bool exe_unreadable,
+                                                            std::size_t unevaluated) {
+    if (unevaluated == 0)
+        return exe_unreadable ? "processes:exe_unreadable" : "";
+    return exe_unreadable ? "processes:exe_unreadable,filter_unevaluated"
+                          : "processes:filter_unevaluated";
+}
+
+/// How `query` opens its answer and what it returns: true when a process matched, false when every
+/// process was judged and none did, and a failure when none matched and the name filter could not
+/// be checked against at least one.
+struct QueryAnswer {
+    std::string_view row;
+    int rc;
+};
+
+[[nodiscard]] constexpr QueryAnswer query_answer(std::size_t matched, std::size_t unevaluated) {
+    if (matched > 0)
+        return {"found|true", 0};
+    if (unevaluated == 0)
+        return {"found|false", 0};
+    return {"error|filter_unevaluated|name", 1};
+}
+
+/// One row of list_hashed or list_tree, judged: the image path and hash it is written with.
+struct HashedRow {
+    FilterVerdict verdict{FilterVerdict::no};
+    std::string path, hash;
+};
+
+/// `listed` is the process as it was enumerated: its pid and its name. `resolve()` returns the
+/// image path, `hash(path)` its digest or a marker, and `settle(path, hash)` may drop or replace
+/// either. A pid or name that does not match stops before `resolve`, a resolved path that does not
+/// match stops before `hash`, and the verdict is over the path and hash that `settle` left.
+template <typename Resolve, typename Hash, typename Settle>
+[[nodiscard]] HashedRow judge_hashed_row(const Filters& filters, const Subject& listed,
+                                         Resolve&& resolve, Hash&& hash, Settle&& settle) {
+    HashedRow out;
+    Subject subject = listed;
+    Filters before_reads;
+    before_reads.pid = filters.pid;
+    before_reads.name = filters.name;
+    if (matches(before_reads, subject) == FilterVerdict::no)
+        return out;
+    out.path = resolve();
+    if (filters.path && !out.path.empty() &&
+        ascii_lower(out.path).find(*filters.path) == std::string::npos)
+        return out;
+    out.hash = hash(out.path);
+    settle(out.path, out.hash);
+    if (!out.path.empty())
+        subject.path = out.path;
+    // Only a whole digest is a digest: an empty value and a hash_unavailable marker were not read.
+    if (out.hash.size() == 64)
+        subject.sha256 = out.hash;
+    out.verdict = matches(filters, subject);
+    return out;
+}
+
+} // namespace yuzu::processes

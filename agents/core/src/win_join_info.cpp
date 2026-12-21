@@ -3,7 +3,7 @@
 
 #include <yuzu/agent/win_join_info.hpp>
 
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 
 #ifdef _WIN32
 
@@ -27,7 +27,7 @@ namespace yuzu::agent::win {
 namespace {
 
 // Process-wide: one read in flight.
-SingleFlightSlot& g_join_slot = detail::new_slot();
+SingleFlightSlot& g_join_slot = bounded_run::new_slot();
 
 #ifdef _WIN32
 
@@ -65,13 +65,13 @@ JoinInfoRead read_raw() {
 // The driver is instantiated here so every byte the detached thread runs is agent-core text.
 
 JoinInfoRead read_join_info(std::chrono::milliseconds deadline) {
-    return detail::run_bounded_read<JoinInfoRead>(g_join_slot, deadline, "join_info",
+    return bounded_run::run_bounded_read<JoinInfoRead>(g_join_slot, deadline, "join_info",
                                                   [] { return read_raw(); });
 }
 
 JoinInfoRead read_join_info_for_test(std::chrono::milliseconds deadline,
                                      const std::function<JoinInfoRead()>& reader) {
-    return detail::run_bounded_read<JoinInfoRead>(g_join_slot, deadline, "join_info", reader);
+    return bounded_run::run_bounded_read<JoinInfoRead>(g_join_slot, deadline, "join_info", reader);
 }
 
 } // namespace yuzu::agent::win

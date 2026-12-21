@@ -302,8 +302,18 @@ void register_instruction_routes(HttpRouteSink& sink, Deps deps) {
                 refuse_bad_dispatch_identifier(res, "action", def.action))
                 return;
 
-            if (auto session = deps.resolve_session_fn(req))
+            // Nothing is created when the gate's credential no longer resolves (empty function:
+            // no resolver is wired, so there is no creator to stamp).
+            if (deps.resolve_session_fn) {
+                auto session = deps.resolve_session_fn(req);
+                if (!session) {
+                    res.status = 503;
+                    res.set_content(detail::a4_error(res, "unable to resolve caller identity"),
+                                    "application/json");
+                    return;
+                }
                 def.created_by = session->username;
+            }
 
             auto result = deps.store->create_definition(def);
             if (!result) {
@@ -745,9 +755,16 @@ void register_instruction_routes(HttpRouteSink& sink, Deps deps) {
         }
 
         std::string creator;
-        if (deps.resolve_session_fn)
-            if (auto session = deps.resolve_session_fn(req))
-                creator = session->username;
+        if (deps.resolve_session_fn) {
+            auto session = deps.resolve_session_fn(req);
+            if (!session) {
+                res.status = 503;
+                res.set_content(detail::a4_error(res, "unable to resolve caller identity"),
+                                "application/json");
+                return;
+            }
+            creator = session->username;
+        }
         auto result = deps.store->import_definition_json(stamp_import_creator(req.body, creator));
         if (!result) {
             // ADR-0058: a genuine DB/lease failure 503s — never falls through to the

@@ -125,6 +125,92 @@ class EmbedContentIdempotent(unittest.TestCase):
         self.assertIsNotNone(m, r.stdout)
         self.assertGreater(int(m.group(1)), 0)
 
+    def test_real_tree_emits_the_outbound_pack_table(self):
+        self.assertIn(b"kBundledOutboundPacks", self.generate())
+
+
+PACK_DECL = b"kBundledOutboundPacks = {\n"
+
+
+class EmbedOutboundPacks(unittest.TestCase):
+    """content/packs/**/*.json is embedded byte for byte as (file name, bytes)."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory(prefix="yuzu_test_embed_packs_")
+        self.addCleanup(self._td.cleanup)
+        base = Path(self._td.name)
+        self.root = base / "content"
+        (self.root / "definitions").mkdir(parents=True)
+        (self.root / "packs").mkdir()
+        (self.root / "definitions" / "d.yaml").write_bytes(
+            b"kind: InstructionDefinition\nmetadata:\n  id: t.d\n"
+            b"spec:\n  execution:\n    plugin: p\n    action: a\n")
+        self.out = base / "bundled_content.cpp"
+
+    def run_tree(self):
+        return subprocess.run([sys.executable, str(SCRIPT), str(self.root), str(self.out)],
+                              capture_output=True, text=True, timeout=60)
+
+    def pack(self, rel, data):
+        p = self.root / "packs" / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+
+    def table(self):
+        text = self.out.read_bytes()
+        start = text.index(PACK_DECL) + len(PACK_DECL)
+        return text[start:text.index(b"\n};", start - 1)]
+
+    def test_no_pack_gives_an_empty_table(self):
+        r = self.run_tree()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.table(), b"")
+
+    def test_bytes_are_embedded_unchanged_with_the_name_and_sorted(self):
+        # A duplicate key and odd spacing must reach the C++ parser as written.
+        body = b'{ "a": 1,\n\t"a": 2 }\n'
+        self.pack("b.json", body)
+        self.pack("sub/a.json", b"{}")
+        r = self.run_tree()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        table = self.table()
+        self.assertIn(b'{R"BCT(a.json)BCT", R"BCT({})BCT"},', table)
+        self.assertIn(b'{R"BCT(b.json)BCT", R"BCT(' + body + b')BCT"},', table)
+        self.assertLess(table.index(b"a.json"), table.index(b"b.json"))
+
+    def test_a_large_pack_is_split_and_joins_back(self):
+        body = b'{"k":"' + b"x" * 130_000 + b'"}'
+        self.pack("big.json", body)
+        r = self.run_tree()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        chunks = re.findall(rb'R"BCT\((.*?)\)BCT"', self.table(), re.DOTALL)
+        self.assertEqual(chunks[0], b"big.json")
+        self.assertEqual(b"".join(chunks[1:]), body)
+
+    def test_bad_bytes_fail_the_build(self):
+        for label, data in (("non-ascii", b'{"a":"\xc3\xa9"}'), ("nul", b'{"a":"\x00"}'),
+                            ("cr", b'{}\r\n'), ("delimiter", b'{"a":")BCT\""}')):
+            with self.subTest(label):
+                self.pack("bad.json", data)
+                r = self.run_tree()
+                self.assertNotEqual(r.returncode, 0, label)
+                self.assertIn("bad.json", r.stderr)
+                self.assertFalse(self.out.exists())
+
+    def test_two_files_of_one_name_fail_the_build(self):
+        self.pack("one/x.json", b"{}")
+        self.pack("two/x.json", b"{}")
+        r = self.run_tree()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("x.json", r.stderr)
+
+    def test_unchanged_run_does_not_rewrite(self):
+        self.pack("a.json", b"{}")
+        self.assertEqual(self.run_tree().returncode, 0)
+        os.utime(self.out, ns=(PAST_NS, PAST_NS))
+        self.assertEqual(self.run_tree().returncode, 0)
+        self.assertEqual(self.out.stat().st_mtime_ns, PAST_NS)
+
 
 if __name__ == "__main__":
     unittest.main()

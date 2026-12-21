@@ -49,6 +49,10 @@ using ReadChunk = std::function<ssize_t(char* buf, std::size_t len)>;
 /// failed read, never a truncated one.
 inline constexpr std::size_t kMaxKeptMounts = 16'384;
 
+/// The most bytes of overlay options one kept table holds for the overlays other than the root's: the layers an
+/// overlay root can rest on. Past it an overlay is kept without options, so a layer on it is unjudged, never local.
+inline constexpr std::size_t kMaxOverlayOptionBytes = 8u * 1024 * 1024;
+
 /// Predicate over one parsed mount: true keeps it.
 using MountKeep = std::function<bool(const shared::MountEntry&)>;
 
@@ -101,19 +105,37 @@ template <typename Take>
 struct KeptMounts {
     shared::MountTable table;
     std::unordered_map<std::string, std::size_t> at; // mount point -> its index in table.entries
+    std::size_t overlay_bytes{0};                    // options kept for overlays other than the root's
 };
 
 /// THE keep-and-bound rule of a mount-table read, applied to one parsed batch: an entry `keep` accepts (an empty
 /// `keep` accepts all) is kept, the last entry of a mount point replacing an earlier one (an overmount shadows what it
-/// covers), and the malformed-line count is added up. false when the batch would make more than `max_kept` DISTINCT
+/// covers, and one `keep` refuses removes the entry it covers), and the malformed-line count is added up. false when the batch would make more than `max_kept` DISTINCT
 /// mount points: the read has then failed, and what `kept` holds is never to be used. Pure: no read, no OS call.
 [[nodiscard]] inline bool keep_mounts(KeptMounts& kept, shared::MountTable batch, const MountKeep& keep,
                                       std::size_t max_kept) {
     kept.table.malformed += batch.malformed;
     for (auto& e : batch.entries) {
-        if (keep && !keep(e))
+        if (keep && !keep(e)) {
+            // A later mount the rule refuses still covers the earlier one at its mount point: drop what it shadows.
+            if (const auto it = kept.at.find(e.mount_point); it != kept.at.end()) {
+                const std::size_t gone = it->second;
+                kept.table.entries.erase(kept.table.entries.begin() + static_cast<std::ptrdiff_t>(gone));
+                kept.at.erase(it);
+                for (auto& [point, index] : kept.at)
+                    if (index > gone)
+                        --index;
+            }
             continue;
-        std::string().swap(e.super_options); // no kept table holds the options: only the strict rule reads them
+        }
+        // A kept table holds no options but overlays' (the rule of a container's root filesystem reads its layers and
+        // those of the overlays they rest on, shared::overlay_backing): the root overlay's always, any other's while
+        // the table's total is within kMaxOverlayOptionBytes. The strict rule reads them as parsed.
+        const bool overlay = e.fstype == "overlay";
+        if (overlay && e.mount_point != "/" && kept.overlay_bytes + e.super_options.size() <= kMaxOverlayOptionBytes)
+            kept.overlay_bytes += e.super_options.size();
+        else if (!overlay || e.mount_point != "/")
+            std::string().swap(e.super_options);
         if (const auto it = kept.at.find(e.mount_point); it != kept.at.end()) {
             kept.table.entries[it->second] = std::move(e);
             continue;

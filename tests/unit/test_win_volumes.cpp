@@ -31,6 +31,8 @@ using namespace std::chrono_literals;
 using yuzu::agent::BoundedStatus;
 using yuzu::agent::win::kMaxVolumes;
 using yuzu::agent::win::read_volumes;
+using yuzu::agent::win::read_volume_names;
+using yuzu::agent::win::read_volume_names_for_test;
 using yuzu::agent::win::read_volumes_for_test;
 using yuzu::agent::win::VolumeEnumEnd;
 using yuzu::agent::win::VolumeFacts;
@@ -68,6 +70,14 @@ VolumeFacts echo_read(const std::string& name) {
 bool slot_recovered() {
     return yuzu::test::spin_until([] {
         return read_volumes_for_test(kNeverHit, listing(1), echo_read).status ==
+               BoundedStatus::Completed;
+    });
+}
+
+/// True once the names-only slot answers a read again (an abandoned worker has returned).
+bool names_slot_recovered() {
+    return yuzu::test::spin_until([] {
+        return read_volume_names_for_test(kNeverHit, listing(1), echo_read).status ==
                BoundedStatus::Completed;
     });
 }
@@ -266,7 +276,105 @@ TEST_CASE("a volume read waits for a healthy one inside its deadline, then reads
     CHECK(most->load() == 1); // never two readers at once
 }
 
+TEST_CASE("read_volume_names lists names with their mount points, and says how the listing ended",
+          "[bounded_os_call][agent]") {
+    const auto done = read_volume_names_for_test(kNeverHit, listing(3), echo_read);
+    REQUIRE(done.status == BoundedStatus::Completed);
+    CHECK(done.enum_end == VolumeEnumEnd::Complete);
+    REQUIRE(done.volumes.size() == 3);
+    CHECK(done.volumes[2].name == "v2");
+    CHECK(done.volumes[2].mount_points == std::vector<std::string>{"v2"});
+
+    const auto capped = read_volume_names_for_test(kNeverHit, listing(kMaxVolumes + 1), echo_read);
+    REQUIRE(capped.status == BoundedStatus::Completed);
+    CHECK(capped.enum_end == VolumeEnumEnd::Capped); // never a partial list that reads as the whole one
+    CHECK(capped.volumes.size() == kMaxVolumes);
+    CHECK(read_volume_names_for_test(kNeverHit, listing(kMaxVolumes), echo_read).enum_end == VolumeEnumEnd::Complete);
+
+    const auto first = read_volume_names_for_test(kNeverHit, listing(0, VolumeEnumEnd::FirstFailed, 5), echo_read);
+    REQUIRE(first.status == BoundedStatus::Completed);
+    CHECK(first.enum_end == VolumeEnumEnd::FirstFailed);
+    CHECK(first.enum_error == 5);
+    CHECK(first.volumes.empty());
+
+    const auto threw = read_volume_names_for_test(
+        kNeverHit, []() -> Volumes { throw std::runtime_error("listing failed"); }, echo_read);
+    CHECK(threw.status == BoundedStatus::Completed);
+    CHECK(threw.enum_end == VolumeEnumEnd::Threw);
+    CHECK(threw.volumes.empty());
+
+    const auto unread = read_volume_names_for_test(
+        kNeverHit, listing(2), [](const std::string& name) -> VolumeFacts {
+            if (name == "v0")
+                throw std::runtime_error("mount points failed");
+            return echo_read(name);
+        });
+    REQUIRE(unread.volumes.size() == 2);
+    CHECK(unread.volumes[0].unread); // one volume that throws is kept as unread, the other still answers
+    CHECK(unread.volumes[1].mount_points == std::vector<std::string>{"v1"});
+}
+
+TEST_CASE("read_volume_names keeps no volume past its deadline and its slot is not the volume walk's",
+          "[bounded_os_call][agent]") {
+    std::promise<void> gate;
+    bool gate_open = false;
+    const auto release = [&] {
+        if (!gate_open) {
+            gate_open = true;
+            gate.set_value();
+        }
+    };
+    yuzu::test::ScopeExit opener{[&] {
+        release();
+        names_slot_recovered();
+        slot_recovered();
+    }};
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_f = entered->get_future();
+    auto stalls = std::make_shared<std::atomic<int>>(0);
+    // v0 answers; v1 never does. What v0 read is not kept when the listing does not complete.
+    const Read stalled = [opened = gate.get_future().share(), entered,
+                          stalls](const std::string& name) -> VolumeFacts {
+        if (name == "v1") {
+            if (++*stalls == 1)
+                entered->set_value();
+            opened.wait();
+        }
+        return echo_read(name);
+    };
+
+    Volumes first;
+    yuzu::test::must_return_within(10s, "volume names, never returns", [&] {
+        first = read_volume_names_for_test(200ms, listing(2), stalled);
+    });
+    CHECK(first.status == BoundedStatus::TimedOut);
+    CHECK(first.volumes.empty());
+    REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
+
+    Volumes second;
+    yuzu::test::must_return_within(10s, "volume names on an abandoned slot", [&] {
+        second = read_volume_names_for_test(kNeverHit, listing(2), stalled);
+    });
+    CHECK(second.status == BoundedStatus::Abandoned);
+    CHECK(second.volumes.empty());
+    CHECK(stalls->load() == 1);
+
+    // the volume walk has a slot of its own: a blocked names listing does not stop it
+    CHECK(read_volumes_for_test(kNeverHit, listing(1), echo_read).status == BoundedStatus::Completed);
+
+    release();
+    REQUIRE(names_slot_recovered());
+}
+
 #ifndef _WIN32
+TEST_CASE("read_volume_names answers Completed with no volume on a host that is not Windows",
+          "[bounded_os_call][agent]") {
+    const auto r = read_volume_names(yuzu::agent::win::kVolumeNamesDeadline);
+    CHECK(r.status == BoundedStatus::Completed);
+    CHECK(r.enum_end == VolumeEnumEnd::Complete);
+    CHECK(r.volumes.empty());
+}
+
 TEST_CASE("read_volumes answers Completed with no volume on a host that is not Windows",
           "[bounded_os_call][agent]") {
     const auto r = read_volumes(yuzu::agent::win::kVolumesDeadline);
@@ -279,6 +387,19 @@ TEST_CASE("read_volumes answers Completed with no volume on a host that is not W
 #ifdef _WIN32
 // A smoke test of the real walk of this host's volumes. The D6 figure is a measurement made by hand
 // on a real host and recorded in ADR-3008; a wall-clock assertion here would fail on a loaded runner.
+TEST_CASE("read_volume_names lists this host's volumes by name and mount point and completes",
+          "[bounded_os_call][agent]") {
+    const auto r = read_volume_names(yuzu::agent::win::kVolumeNamesDeadline);
+    REQUIRE(r.status == BoundedStatus::Completed);
+    CHECK(r.enum_end == VolumeEnumEnd::Complete);
+    CHECK_FALSE(r.volumes.empty());
+    for (const auto& v : r.volumes) {
+        CHECK_FALSE(v.name.empty());
+        CHECK(v.extents.empty()); // no volume was opened
+        CHECK(v.fstype.empty());
+    }
+}
+
 TEST_CASE("read_volumes reads this host's volumes and completes",
           "[bounded_os_call][agent]") {
     const auto r = read_volumes(yuzu::agent::win::kVolumesDeadline);

@@ -1318,13 +1318,15 @@ public:
     using FixReport = std::function<void(const FixPreRead&)>;
     using FixDispatch = std::function<bool(const std::string&, FixReport)>;
     void set_fix_dispatcher(FixDispatch dispatcher);
-    /// A fix of `rule_id` just succeeded: a compliant read is not a new edge. The result
-    /// record says so when it is stored; this covers the time until then.
+    /// A fix of `rule_id` just succeeded: a compliant read is not a new edge, and the next
+    /// drift is reported whatever the debounce window says (#10543, see mark_told_compliant).
+    /// The result record says so when it is stored; this covers the time until then.
     void mark_fixed(const std::string& rule_id, std::uint64_t generation);
 
     /// The next pass over `rule_id` that reaches a verdict sends it, changed or not.
     void forget_sent_verdict(const std::string& rule_id, std::uint64_t generation);
-    /// guard.unhealthy for a rule whose fix write is not finished past its deadline.
+    /// guard.unhealthy for a rule whose fix write is not finished past its deadline, or
+    /// that was refused a write behind such a write or the unfinished pass of one.
     /// False = the outbox refused it. A stale generation returns true: nothing is sent.
     [[nodiscard]] bool report_fix_stalled(const std::string& rule_id, std::uint64_t generation);
     /// A push re-delivered this unchanged rule on purpose: its next fix signal says so, and

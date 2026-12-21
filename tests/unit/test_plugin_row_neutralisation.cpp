@@ -3,7 +3,7 @@
  * pipe/newline-delimited result rows must never add columns or forge rows, and
  * the network_config `proxy` row must not carry URL userinfo (credentials).
  *
- * The pure formatters are exercised on every OS; filesystem list_dir/search_dir
+ * The pure formatters are exercised on every OS; filesystem list_dir
  * run the real built plugin through LocalDispatcher on POSIX (a Windows file
  * name cannot hold '|' or LF).
  */
@@ -17,12 +17,14 @@
 #include <update_source_trust_parsers.hpp>
 #include <wmi_rows.hpp>
 
+#include "sync_source_device_ci.hpp"
+
 #include <algorithm>
 #include <string>
 #include <vector>
 
 #ifndef _WIN32
-#include "filesystem_dispatcher_test_support.hpp"
+#include "files_dispatcher_test_support.hpp"
 #include "local_dispatcher.hpp"
 #include <yuzu/plugin.h>
 #include <vector>
@@ -258,6 +260,80 @@ TEST_CASE("network_config bypass row neutralises delimiters", "[plugin][row][wp1
           "bypass|*.local,169.254/16");
 }
 
+TEST_CASE("network_config adapter, ip and dns rows keep their field count", "[plugin][row][8152]") {
+    namespace nc = yuzu::network_config;
+    const auto a = nc::format_adapter_row(kHostile, kHostile, "0", "up", nc::AdapterKind::tunnel);
+    CHECK(single_line(a));
+    CHECK(delimiters(a) == 5);
+    CHECK(a.rfind("adapter|a\\|b forged\\|row \\|x|", 0) == 0);
+    const auto i = nc::format_ip_row(kHostile, "10.0.0.1", 24, kHostile);
+    CHECK(single_line(i));
+    CHECK(delimiters(i) == 4);
+    const auto d = nc::format_dns_row(kHostile, kHostile, "IPv4");
+    CHECK(single_line(d));
+    CHECK(delimiters(d) == 3);
+    // a name ending in a backslash cannot glue onto the delimiter
+    CHECK(nc::format_adapter_row("eth\\", "-", "0", "up", nc::AdapterKind::ethernet) ==
+          "adapter|eth/|-|0|up|ethernet");
+    CHECK(nc::format_ip_row("eth0", "10.0.0.1", 24, "-") == "ip|eth0|10.0.0.1|24|-");
+    CHECK(nc::format_dns_row("system", "10.0.0.2", "IPv4") == "dns|system|10.0.0.2|IPv4");
+}
+
+TEST_CASE("network_config arp, cache_entry and dns_stats rows keep their field count",
+          "[plugin][row][8152]") {
+    namespace nc = yuzu::network_config;
+    const auto a = nc::format_arp_row(kHostile, kHostile, kHostile, "dynamic");
+    CHECK(single_line(a));
+    CHECK(delimiters(a) == 4);
+    // Windows shape: name, type, 0 and an empty fifth cell
+    const auto w = nc::format_cache_entry_row(kHostile, "A");
+    CHECK(single_line(w));
+    CHECK(delimiters(w) == 4);
+    CHECK(w.rfind("cache_entry|a\\|b forged\\|row \\|x|A|0|", 0) == 0);
+    // Linux shape: one text cell
+    const auto l = nc::format_cache_line_row(kHostile);
+    CHECK(single_line(l));
+    CHECK(delimiters(l) == 1);
+    const auto st = nc::format_dns_stats_row(kHostile);
+    CHECK(single_line(st));
+    CHECK(delimiters(st) == 1);
+    CHECK(nc::format_cache_line_row("x\\") == "cache_entry|x/");
+    CHECK(nc::format_arp_row("eth0", "10.0.0.1", "aa:bb:cc:dd:ee:ff", "static") ==
+          "arp|eth0|10.0.0.1|aa:bb:cc:dd:ee:ff|static");
+}
+
+TEST_CASE("network_config adapter and arp rows decode to the same cells in the server and device_ci readers",
+          "[plugin][row][8152]") {
+    namespace nc = yuzu::network_config;
+    // name written -> name read: a pipe, a backslash before a pipe, a trailing backslash (written
+    // as `/`), an empty name and a lone pipe.
+    const struct {
+        std::string name;
+        std::string read;
+    } names[] = {{"a|b", "a|b"}, {"a\\|b", "a\\|b"}, {"a\\", "a/"}, {"a\\|", "a\\|"},
+                 {"", ""},       {"|", "|"}};
+    const std::string mac = "aa:bb:cc:dd:ee:01";
+    for (const auto& n : names) {
+        CAPTURE(n.name);
+        const auto adapter = nc::format_adapter_row(n.name, mac, "1000", "up", nc::AdapterKind::tunnel);
+        const auto cells = server_split(adapter);
+        REQUIRE(cells.size() == 6);
+        CHECK(cells[1] == n.read);
+        CHECK(cells[2] == mac);
+
+        yuzu::agent::CiPluginOutputs out;
+        out.adapters = adapter;
+        const auto record = yuzu::agent::build_device_ci_record(out);
+        CHECK(record.nic_count == "1");
+        CHECK(record.primary_mac == mac);
+
+        const auto arp = server_split(nc::format_arp_row(n.name, "10.0.0.1", mac, "dynamic"));
+        REQUIRE(arp.size() == 5);
+        CHECK(arp[1] == n.read);
+        CHECK(arp[3] == mac);
+    }
+}
+
 TEST_CASE("installed_apps user_app row covers the system and brew tags", "[plugin][row][wp11]") {
     namespace ia = yuzu::installed_apps::parsers;
     for (const char* tag : {"system", "brew"}) {
@@ -328,7 +404,7 @@ TEST_CASE("update_source_trust redaction still forwards to the shared logic", "[
 #ifndef _WIN32
 namespace fsd = yuzu::test::filesystem_dispatcher_support;
 
-TEST_CASE("filesystem list_dir/search_dir neutralise hostile file names", "[filesystem][wp11]") {
+TEST_CASE("filesystem list_dir neutralises hostile file names", "[filesystem][wp11]") {
     auto plugin = fsd::load_or_fail();
     if (!plugin)
         return;
@@ -343,17 +419,6 @@ TEST_CASE("filesystem list_dir/search_dir neutralise hostile file names", "[file
         REQUIRE(rows.size() == 1);
         CHECK(delimiters(rows[0]) == 3);
         CHECK(rows[0].rfind("entry|", 0) == 0);
-    }
-    {
-        std::vector<YuzuParam> params{{"root", t.root.c_str()},
-                                      {"pattern", "*"},
-                                      {"match_type", "files"}};
-        yuzu::agent::LocalDispatcher d;
-        const auto r = d.run(plugin->descriptor, "search_dir", params);
-        const auto rows = fsd::captured_rows(r.captured);
-        REQUIRE(rows.size() == 2);
-        CHECK(rows[0].rfind("result|", 0) == 0);
-        CHECK(rows[1] == "total_matches|1");
     }
 }
 #endif

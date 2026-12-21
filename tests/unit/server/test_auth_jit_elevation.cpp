@@ -16,6 +16,7 @@
 #include "auth_routes.hpp"
 
 #include "analytics_event_store.hpp"
+#include "request_credential_pin.hpp"
 #include "api_token_store.hpp"
 #include "test_analytics_pg_helper.hpp" // AnalyticsEventStorePg — ADR-0049 PG port
 #include "test_api_token_pg_helper.hpp" // ApiTokenStorePg — PR 4.1 PG port
@@ -42,6 +43,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+using yuzu::server::auth::SessionTouch;
 
 namespace fs = std::filesystem;
 using namespace yuzu::server;
@@ -133,19 +136,19 @@ TEST_CASE("AuthManager::elevate_session sets the window; revoke clears it", "[ji
     REQUIRE(token.has_value());
 
     // Before elevation: effective role is the base (user).
-    REQUIRE(mgr->validate_session(*token).has_value());
-    CHECK(auth::effective_role(*mgr->validate_session(*token)) == Role::user);
+    REQUIRE(mgr->validate_session(*token, SessionTouch::kSlide).has_value());
+    CHECK(auth::effective_role(*mgr->validate_session(*token, SessionTouch::kSlide)) == Role::user);
 
     auto until = mgr->elevate_session(*token, std::chrono::seconds(60));
     REQUIRE(until.has_value());
-    auto s = mgr->validate_session(*token);
+    auto s = mgr->validate_session(*token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK(auth::is_elevated(*s));
     CHECK(auth::effective_role(*s) == Role::admin);
 
     // Manual revoke reverts to base and reports it WAS elevated.
     CHECK(mgr->revoke_elevation(*token).value_or(false));
-    auto s2 = mgr->validate_session(*token);
+    auto s2 = mgr->validate_session(*token, SessionTouch::kSlide);
     REQUIRE(s2.has_value());
     CHECK_FALSE(auth::is_elevated(*s2));
     CHECK(auth::effective_role(*s2) == Role::user);
@@ -170,22 +173,22 @@ TEST_CASE("AuthManager::drop_local_sessions_of_user (store-less) zeroes that use
     REQUIRE(tb.has_value());
     REQUIRE(mgr->elevate_session(*ta, std::chrono::seconds(60)).has_value());
     REQUIRE(mgr->elevate_session(*tb, std::chrono::seconds(60)).has_value());
-    REQUIRE(auth::is_elevated(*mgr->validate_session(*ta)));
-    REQUIRE(auth::is_elevated(*mgr->validate_session(*tb)));
+    REQUIRE(auth::is_elevated(*mgr->validate_session(*ta, SessionTouch::kSlide)));
+    REQUIRE(auth::is_elevated(*mgr->validate_session(*tb, SessionTouch::kSlide)));
 
     mgr->drop_local_sessions_of_user("alice");
 
-    const auto sa = mgr->validate_session(*ta);
+    const auto sa = mgr->validate_session(*ta, SessionTouch::kSlide);
     REQUIRE(sa.has_value()); // the session itself survives; only the elevation ends
     CHECK_FALSE(auth::is_elevated(*sa));
     CHECK(auth::effective_role(*sa) == Role::user);
-    const auto sb = mgr->validate_session(*tb);
+    const auto sb = mgr->validate_session(*tb, SessionTouch::kSlide);
     REQUIRE(sb.has_value());
     CHECK(auth::is_elevated(*sb)); // another user's elevation is untouched
     // Idempotent and safe for an unknown user.
     mgr->drop_local_sessions_of_user("alice");
     mgr->drop_local_sessions_of_user("nobody");
-    CHECK(auth::is_elevated(*mgr->validate_session(*tb)));
+    CHECK(auth::is_elevated(*mgr->validate_session(*tb, SessionTouch::kSlide)));
 }
 
 TEST_CASE("AuthManager::elevate_session clamps the window to the session's own "
@@ -195,7 +198,7 @@ TEST_CASE("AuthManager::elevate_session clamps the window to the session's own "
     mgr->upsert_user("carol", "secret123456", Role::user);
     auto token = mgr->authenticate("carol", "secret123456");
     REQUIRE(token.has_value());
-    auto session_before = mgr->validate_session(*token);
+    auto session_before = mgr->validate_session(*token, SessionTouch::kSlide);
     REQUIRE(session_before.has_value());
 
     // Request a window far longer than the session's own absolute lifetime
@@ -245,7 +248,7 @@ TEST_CASE("AuthManager::reap_expired_elevation fires exactly once on a passive "
     // no-op (never double-emits `role.elevation.expired`).
     CHECK_FALSE(mgr->reap_expired_elevation(*token).has_value());
 
-    auto s = mgr->validate_session(*token);
+    auto s = mgr->validate_session(*token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK_FALSE(auth::is_elevated(*s));
 
@@ -607,7 +610,7 @@ TEST_CASE("POST /api/v1/elevate: eligible operator is elevated to admin", "[pg][
     }
 
     // The session is now effectively admin.
-    auto s = h.auth_mgr.validate_session(token);
+    auto s = h.auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK(auth::is_elevated(*s));
     CHECK(auth::effective_role(*s) == Role::admin);
@@ -649,7 +652,7 @@ TEST_CASE("POST /api/v1/elevate: duration_secs:1 is a live window, not "
     CHECK(audit_duration >= 1);
 
     // The elevation is actually live (effective_role admin) right after.
-    auto s = h.auth_mgr.validate_session(token);
+    auto s = h.auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK(auth::is_elevated(*s));
     CHECK(auth::effective_role(*s) == Role::admin);
@@ -742,7 +745,7 @@ TEST_CASE("POST /api/v1/elevate: MFA enrollment is mandatory to elevate", "[pg][
     REQUIRE(res);
     CHECK(res->status == 403);
     CHECK(h.count_audits("role.elevation.denied", "bob") == 1);
-    CHECK_FALSE(auth::is_elevated(*h.auth_mgr.validate_session(token)));
+    CHECK_FALSE(auth::is_elevated(*h.auth_mgr.validate_session(token, SessionTouch::kSlide)));
 }
 
 // ── OIDC sessions and JIT elevation — SEVERED by the #1837/#1857 principal re-key ──
@@ -777,7 +780,7 @@ TEST_CASE("POST /api/v1/elevate: an OIDC session cannot elevate — denied at th
 
     // The session's actual principal (and audit-principal key) is the namespaced
     // OIDC id, never the local display name.
-    auto s = h.auth_mgr.validate_session(token);
+    auto s = h.auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK(s->username.rfind("oidc:", 0) == 0);
     // No grant on any principal; a denial IS recorded against the OIDC id; the
@@ -799,7 +802,7 @@ TEST_CASE("POST /api/v1/elevate: a federated-only OIDC identity (no local users 
     auto res = h.post("/api/v1/elevate", token, R"({"justification":"x"})");
     REQUIRE(res);
     CHECK(res->status == 403);
-    auto s = h.auth_mgr.validate_session(token);
+    auto s = h.auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK(h.count_audits("role.elevation.denied", s->username) == 1);
     CHECK_FALSE(auth::is_elevated(*s));
@@ -852,7 +855,7 @@ TEST_CASE("POST /api/v1/elevate: a stale MFA proof is challenged, not granted", 
     REQUIRE(res);
     CHECK(res->status != 200); // step-up challenge (4xx), not a grant
     CHECK(h.count_audits("role.elevation.granted", "alice") == 0);
-    CHECK_FALSE(auth::is_elevated(*h.auth_mgr.validate_session(token)));
+    CHECK_FALSE(auth::is_elevated(*h.auth_mgr.validate_session(token, SessionTouch::kSlide)));
 }
 
 // #6079 T10: the elevation step-up judges the STORED proof's binding like every other gate. A proof
@@ -884,7 +887,7 @@ TEST_CASE("POST /api/v1/elevate: an unbound stored proof is challenged, then gra
     CHECK(h.audit_detail("mfa.step_up.required", "alice").find("reason=proof_factor_unbound") !=
           std::string::npos);
     CHECK(h.count_audits("role.elevation.granted", "alice") == 0);
-    CHECK_FALSE(auth::is_elevated(*h.auth_mgr.validate_session(token)));
+    CHECK_FALSE(auth::is_elevated(*h.auth_mgr.validate_session(token, SessionTouch::kSlide)));
 
     // Re-proving writes a bound proof for the current factor: the same route now grants.
     const auto st = h.auth_db->mfa_status("alice");
@@ -894,7 +897,7 @@ TEST_CASE("POST /api/v1/elevate: an unbound stored proof is challenged, then gra
     auto again = h.post("/api/v1/elevate", token, R"({"justification":"re-proved"})");
     REQUIRE(again);
     CHECK(again->status == 200);
-    CHECK(auth::is_elevated(*h.auth_mgr.validate_session(token)));
+    CHECK(auth::is_elevated(*h.auth_mgr.validate_session(token, SessionTouch::kSlide)));
 }
 
 TEST_CASE("POST /api/v1/elevate: a proof bound to a factor since replaced is challenged; a session "
@@ -912,13 +915,13 @@ TEST_CASE("POST /api/v1/elevate: a proof bound to a factor since replaced is cha
     CHECK(h.audit_detail("mfa.step_up.required", "alice").find("reason=proof_factor_mismatch") !=
           std::string::npos);
     CHECK(h.count_audits("role.elevation.granted", "alice") == 0);
-    CHECK_FALSE(auth::is_elevated(*h.auth_mgr.validate_session(survivor)));
+    CHECK_FALSE(auth::is_elevated(*h.auth_mgr.validate_session(survivor, SessionTouch::kSlide)));
 
     auto current = h.session_for("alice"); // bound to factor 2
     auto ok = h.post("/api/v1/elevate", current, R"({"justification":"current factor"})");
     REQUIRE(ok);
     CHECK(ok->status == 200);
-    CHECK(auth::is_elevated(*h.auth_mgr.validate_session(current)));
+    CHECK(auth::is_elevated(*h.auth_mgr.validate_session(current, SessionTouch::kSlide)));
 }
 
 // #6079: an ENROLLED account whose stored factor generation reads 0 (a database carried over from
@@ -953,7 +956,7 @@ TEST_CASE("the elevation routes refuse an enrolled account at factor generation 
     CHECK(h.audit_detail("mfa.step_up.required", "alice").find("reason=mfa_proof_unavailable") !=
           std::string::npos);
     CHECK(h.count_audits("role.elevation.granted", "alice") == 0);
-    CHECK_FALSE(auth::is_elevated(*h.auth_mgr.validate_session(alice)));
+    CHECK_FALSE(auth::is_elevated(*h.auth_mgr.validate_session(alice, SessionTouch::kSlide)));
 
     auto by_path =
         h.post("/api/v1/users/bob/elevation-eligibility", admin, R"({"eligible":false})");
@@ -984,7 +987,7 @@ TEST_CASE("POST /api/v1/elevate: an ineligible operator is denied", "[pg][jit][r
     REQUIRE(res);
     CHECK(res->status == 403);
     CHECK(h.count_audits("role.elevation.denied", "alice") == 1);
-    CHECK_FALSE(auth::is_elevated(*h.auth_mgr.validate_session(token)));
+    CHECK_FALSE(auth::is_elevated(*h.auth_mgr.validate_session(token, SessionTouch::kSlide)));
 }
 
 TEST_CASE("POST /api/v1/elevate: justification is mandatory", "[pg][jit][routes]") {
@@ -993,7 +996,7 @@ TEST_CASE("POST /api/v1/elevate: justification is mandatory", "[pg][jit][routes]
     auto res = h.post("/api/v1/elevate", token, R"({"justification":"   "})"); // whitespace only
     REQUIRE(res);
     CHECK(res->status == 400);
-    CHECK_FALSE(auth::is_elevated(*h.auth_mgr.validate_session(token)));
+    CHECK_FALSE(auth::is_elevated(*h.auth_mgr.validate_session(token, SessionTouch::kSlide)));
 }
 
 TEST_CASE("POST /api/v1/elevate: wrong-typed fields are a 400, not a 500", "[pg][jit][routes]") {
@@ -1006,7 +1009,7 @@ TEST_CASE("POST /api/v1/elevate: wrong-typed fields are a 400, not a 500", "[pg]
     // A negative duration is rejected, not silently mapped to the max (review UP-5).
     CHECK(h.post("/api/v1/elevate", token,
                  R"({"justification":"x","duration_secs":-5})")->status == 400);
-    CHECK_FALSE(auth::is_elevated(*h.auth_mgr.validate_session(token)));
+    CHECK_FALSE(auth::is_elevated(*h.auth_mgr.validate_session(token, SessionTouch::kSlide)));
     // A duration > INT_MAX passes is_number_integer() but must not throw → 500
     // (Hermes pass-1 #1): it clamps to the cap, granting a bounded window.
     auto huge = h.post("/api/v1/elevate", token,
@@ -1041,13 +1044,13 @@ TEST_CASE("POST /api/v1/elevate/revoke reverts the elevation", "[pg][jit][routes
     JitHarness h;
     auto token = h.session_for("alice");
     REQUIRE(h.post("/api/v1/elevate", token, R"({"justification":"x"})")->status == 200);
-    REQUIRE(auth::is_elevated(*h.auth_mgr.validate_session(token)));
+    REQUIRE(auth::is_elevated(*h.auth_mgr.validate_session(token, SessionTouch::kSlide)));
 
     auto res = h.post("/api/v1/elevate/revoke", token, "");
     REQUIRE(res);
     CHECK(res->status == 200);
     CHECK(h.count_audits("role.elevation.revoked", "alice") == 1);
-    CHECK_FALSE(auth::is_elevated(*h.auth_mgr.validate_session(token)));
+    CHECK_FALSE(auth::is_elevated(*h.auth_mgr.validate_session(token, SessionTouch::kSlide)));
 }
 
 TEST_CASE("POST /api/v1/elevate/revoke audits was_elevated=unknown when the session lookup degrades "
@@ -1082,7 +1085,7 @@ TEST_CASE("POST /api/v1/elevate/revoke audits was_elevated=unknown when the sess
     CHECK(h.count_audits("role.elevation.revoked", "alice") == 1);
     // Never `was_elevated=true`: with the lookup degraded the answer is unknown.
     CHECK(h.audit_detail("role.elevation.revoked", "alice") == "was_elevated=unknown");
-    const auto after = h.auth_mgr.validate_session(token);
+    const auto after = h.auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(after.has_value());
     CHECK_FALSE(auth::is_elevated(*after));
 }
@@ -1093,13 +1096,13 @@ TEST_CASE("revoking eligibility terminates an active elevation", "[pg][jit][rout
     // elevation must drop immediately (review UP-1), not linger for the window.
     auto alice = h.session_for("alice");
     REQUIRE(h.post("/api/v1/elevate", alice, R"({"justification":"x"})")->status == 200);
-    REQUIRE(auth::is_elevated(*h.auth_mgr.validate_session(alice)));
+    REQUIRE(auth::is_elevated(*h.auth_mgr.validate_session(alice, SessionTouch::kSlide)));
 
     auto admin = h.session_for("admin", Role::admin);
     auto res = h.post("/api/v1/users/alice/elevation-eligibility", admin, R"({"eligible":false})");
     REQUIRE(res);
     CHECK(res->status == 200);
-    CHECK_FALSE(auth::is_elevated(*h.auth_mgr.validate_session(alice))); // elevation cleared
+    CHECK_FALSE(auth::is_elevated(*h.auth_mgr.validate_session(alice, SessionTouch::kSlide))); // elevation cleared
 }
 
 // The eligibility revoke flips the flag, then clears the durable elevations. If its
@@ -1134,7 +1137,7 @@ TEST_CASE("POST /api/v1/elevate: eligibility revoked after the durable write com
     REQUIRE(found.has_value());
     REQUIRE(found->has_value());
     CHECK((*found)->row.elevated_until_ms == 0);
-    auto s = h.auth_mgr.validate_session(alice);
+    auto s = h.auth_mgr.validate_session(alice, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK_FALSE(auth::is_elevated(*s));
     CHECK(auth::effective_role(*s) != Role::admin);
@@ -1168,7 +1171,7 @@ TEST_CASE("POST /api/v1/elevate: an unreadable eligibility after the durable wri
     REQUIRE(found.has_value());
     REQUIRE(found->has_value());
     CHECK((*found)->row.elevated_until_ms == 0);
-    auto s = h.auth_mgr.validate_session(alice);
+    auto s = h.auth_mgr.validate_session(alice, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK_FALSE(auth::is_elevated(*s));
 }
@@ -1225,7 +1228,7 @@ TEST_CASE("POST /api/v1/elevate: a failed rollback after the durable write answe
     auto revoke = h.post("/api/v1/elevate/revoke", alice, "");
     REQUIRE(revoke);
     CHECK(revoke->status == 200);
-    auto s = h.auth_mgr.validate_session(alice);
+    auto s = h.auth_mgr.validate_session(alice, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK_FALSE(auth::is_elevated(*s));
 }
@@ -1339,7 +1342,7 @@ TEST_CASE("a reap that fires within a request leaves THAT request's session "
     CHECK(h.count_audits("role.elevation.expired", "alice") == 1);
 
     // And the session itself now reads as base role going forward.
-    auto s = h.auth_mgr.validate_session(token);
+    auto s = h.auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK_FALSE(auth::is_elevated(*s));
     CHECK(auth::effective_role(*s) == Role::user);
@@ -1369,7 +1372,37 @@ TEST_CASE("a lazy role.elevation.expired reap survives an unwritable audit store
     REQUIRE(res);
     CHECK(res->status == 403); // no longer effectively admin — the reap still happened
 
-    auto s = h.auth_mgr.validate_session(token);
+    auto s = h.auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK_FALSE(auth::is_elevated(*s));
+}
+
+// #7815: the elevation routes validate the cookie themselves. A request pre-routing authenticated
+// as an API token must not act on a cookie session it also carries.
+TEST_CASE("elevate and revoke refuse a cookie on a request pinned to an API token",
+          "[pg][jit][routes][7815]") {
+    JitHarness h;
+    const auto token = h.session_for("alice");
+    auto token_session = h.auth_mgr.validate_session(token, SessionTouch::kSlide);
+    REQUIRE(token_session.has_value());
+    token_session->auth_source = "api_token";
+    token_session->api_token_id = "tok-pinned";
+    const auto pin_token = [session = *token_session](const httplib::Request&) {
+        REQUIRE(yuzu::server::request_pin::admits(session));
+    };
+    const auto elevated = [&] {
+        return auth::is_elevated(*h.auth_mgr.validate_session(token, SessionTouch::kSlide));
+    };
+
+    h.sink.pre_routing = pin_token;
+    CHECK(h.post("/api/v1/elevate", token, R"({"justification":"x"})")->status == 401);
+    CHECK_FALSE(elevated());
+
+    h.sink.pre_routing = nullptr;
+    REQUIRE(h.post("/api/v1/elevate", token, R"({"justification":"x"})")->status == 200);
+    REQUIRE(elevated());
+
+    h.sink.pre_routing = pin_token;
+    CHECK(h.post("/api/v1/elevate/revoke", token, "")->status == 401);
+    CHECK(elevated());
 }

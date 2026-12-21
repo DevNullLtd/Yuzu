@@ -654,10 +654,17 @@ void register_command_routes(HttpRouteSink& sink, Deps deps) {
             // 403, which would tell an operator whose secret reference is unknown that they
             // lack a grant. These take class, message and remediation from the one shared
             // wording and carry their machine-readable `reason`.
+            // Four-eyes P1 (ADR-1009): the two four-eyes refusals take the same shared wording,
+            // so the answer names its cause (`second_person_required`, a 403 that no grant can
+            // lift; `four_eyes_state_unknown`, a retryable 500) instead of a bare
+            // `permission denied: <securable>`. The variable keeps its name: every reason in it is
+            // answered with the shared text and its `reason`.
             const bool is_secret_denial =
                 denial.reason == yuzu::server::detail::DispatchDenialReason::SecretNotConfigured ||
                 denial.reason == yuzu::server::detail::DispatchDenialReason::SecretUnavailable ||
-                denial.reason == yuzu::server::detail::DispatchDenialReason::SecretNotUtf8;
+                denial.reason == yuzu::server::detail::DispatchDenialReason::SecretNotUtf8 ||
+                denial.reason == yuzu::server::detail::DispatchDenialReason::SecondPersonRequired ||
+                denial.reason == yuzu::server::detail::DispatchDenialReason::FourEyesStateUnknown;
             const auto secret_text =
                 is_secret_denial
                     ? yuzu::server::describe_dispatch_denial(denial.reason, plugin, action, denial,

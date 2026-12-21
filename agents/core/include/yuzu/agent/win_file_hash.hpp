@@ -63,10 +63,12 @@
  * only then frees the slot). A call whose worker never runs (`Busy`, `Abandoned`, `Rejected`, or a
  * budget already spent) closes its unused duplicate on the calling thread; no data handle exists then.
  *
- * `cancel` is read before the first query, before the data-right open and before every chunk; the
+ * `cancel` is a flag from make_hash_cancel_flag(), read before the first query, before the data-right open and before every chunk; the
  * call's own stop point (its deadline) is read before the data-right open and before every chunk. Once
  * `cancel` is set the call ends with `cancelled` at the next of those points, with no digest; a cancel
- * that comes after the last chunk does not discard a digest that is finished and stamp-verified. A null
+ * that comes after the last chunk does not discard a digest that is finished and stamp-verified. A worker
+ * still blocked in the OS yuzu::shared::kGiveUpGrace after `cancel` was set is left behind: the call answers
+ * `TimedOut`. A null
  * `cancel` is never cancelled.
  *
  * THE RESULT. `status` says whether the call completed (BoundedStatus); every other field is empty
@@ -90,7 +92,8 @@
 #include <optional>
 #include <string>
 
-#include <fs_read.hpp> // fs_read::FileStamp (agents/shared)
+#include <file_search_governor.hpp> // GovernorLimits (agents/shared)
+#include <fs_read.hpp>              // fs_read::FileStamp (agents/shared)
 
 #include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/plugin.h> // YUZU_EXPORT
@@ -119,7 +122,7 @@ enum class HandleHashOutcome {
     access_denied,     ///< refused for the account's rights (ERROR_ACCESS_DENIED), at an open, a query or a read
     read_failed,       ///< a read failed for any other cause; `os_error` is its code
     reopen_failed,     ///< the one data-right open failed for another cause; `os_error` is its code
-    unsupported,       ///< this build has no handle to hash
+    unsupported,       ///< this build has no handle to hash, or the worker thread could not be given the exposed cloud-files view (nothing was read)
     unknown,           ///< a failure no other value names (an invalid handle, a failed attribute query); `os_error` is its code
 };
 
@@ -157,14 +160,26 @@ inline constexpr std::chrono::milliseconds kHandleHashDeadlineCeiling{30 * 60 * 
         ms >= ceiling - base ? ceiling : base + ms)};
 }
 
+/// The cancel flag for hash_file_handle_bounded, made here so the code that destroys it is agent-core's.
+/// The worker holds a copy of the pointer and can outlive the call, so the last release may run on the
+/// worker after the caller's module is unloaded: a flag whose control block was made in plugin text would
+/// then be destroyed by code that is gone (ADR-3008 D1, D3). A plugin takes its flag from this function
+/// and never makes one itself (tests/test_bounded_os_call_lexical.py). The flag starts false. Out-of-line
+/// (agent-core only), on every OS: the shared flag is the plugin's whatever the platform.
+[[nodiscard]] YUZU_EXPORT std::shared_ptr<std::atomic<bool>> make_hash_cancel_flag();
+
 /// SHA-256 of the file behind `file_handle` (a HANDLE the caller holds open and keeps open for the call;
 /// null or INVALID_HANDLE_VALUE is `unknown`), at most `max_bytes` of it, waiting at most `deadline`
 /// (clamped to kHandleHashDeadlineCeiling; a budget that is not positive is `TimedOut` at once, with no
 /// worker, unless a call in flight answers `Busy` or `Abandoned` first). No default argument and no
-/// std::function: see ADR-3008 D5. Out-of-line (agent-core only).
+/// std::function: see ADR-3008 D5. The worker is paced by `pace` before each read: a SliceGovernor over the
+/// device's load (the duty nap and the busy pause), inside `deadline`. Out-of-line (agent-core only).
+/// `slot` is the one in-flight hash of the caller's own scope: a hash that never returns holds that slot and
+/// no other, and a slot another call holds is never passed in (the call would find it held and answer `Busy`).
 [[nodiscard]] YUZU_EXPORT HandleHashResult hash_file_handle_bounded(
-    void* file_handle, std::uint64_t max_bytes, std::chrono::milliseconds deadline,
-    std::shared_ptr<const std::atomic<bool>> cancel, HashIoMode io_mode);
+    SingleFlightSlot& slot, void* file_handle, std::uint64_t max_bytes, std::chrono::milliseconds deadline,
+    std::shared_ptr<const std::atomic<bool>> cancel, HashIoMode io_mode,
+    const yuzu::shared::file_search::GovernorLimits& pace);
 
 /// What one handle says about its file: its FILE_ATTRIBUTE_* bits, whether it is a disk file, and its stamp.
 struct HandleHashFacts {
@@ -191,12 +206,26 @@ struct HandleHashOps {
 YUZU_EXPORT HandleHashResult hash_file_handle_for_test(SingleFlightSlot& slot, std::unique_ptr<HandleHashOps> ops,
                                                       std::uint64_t max_bytes,
                                                       std::chrono::milliseconds deadline,
-                                                      std::shared_ptr<const std::atomic<bool>> cancel);
+                                                      std::shared_ptr<const std::atomic<bool>> cancel,
+                                                      const yuzu::shared::file_search::GovernorLimits& pace);
+
+/// Test seam: the same call as hash_file_handle_for_test, on a worker whose thread cannot be given the exposed
+/// cloud-files view: the answer is `unsupported` and not one op ran.
+YUZU_EXPORT HandleHashResult hash_file_handle_unexposed_for_test(SingleFlightSlot& slot,
+                                                                std::unique_ptr<HandleHashOps> ops,
+                                                                std::uint64_t max_bytes,
+                                                                std::chrono::milliseconds deadline,
+                                                                std::shared_ptr<const std::atomic<bool>> cancel,
+                                                                const yuzu::shared::file_search::GovernorLimits& pace);
+
+/// Test seam: runs before every read the production worker makes (null: none). For test binaries only.
+YUZU_EXPORT void set_handle_hash_read_hook_for_test(void (*hook)()) noexcept;
 
 /// Test seam for the setup: the same call as hash_file_handle_for_test, but the ops come from `setup`, run on
 /// the calling thread. A setup that throws, or returns no ops, is `Rejected` and no worker runs.
 YUZU_EXPORT HandleHashResult hash_file_handle_setup_for_test(
     SingleFlightSlot& slot, const std::function<std::unique_ptr<HandleHashOps>()>& setup, std::uint64_t max_bytes,
-    std::chrono::milliseconds deadline, std::shared_ptr<const std::atomic<bool>> cancel);
+    std::chrono::milliseconds deadline, std::shared_ptr<const std::atomic<bool>> cancel,
+    const yuzu::shared::file_search::GovernorLimits& pace);
 
 } // namespace yuzu::agent::win

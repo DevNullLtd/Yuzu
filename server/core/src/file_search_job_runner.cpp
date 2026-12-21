@@ -3,8 +3,7 @@
 #include "approval_continuation.hpp"
 #include "approval_manager.hpp"
 #include "audit_store.hpp"
-#include "capability_decls/plugin_action_catalogue_file_search.hpp"
-#include "forensics_read_audit.hpp"
+#include "capability_decls/plugin_action_catalogue_files.hpp"
 #include "plugin_config_store.hpp"
 #include "reserved_definition_id.hpp"
 #include "response_store.hpp"
@@ -28,10 +27,9 @@ namespace fsj = file_search_job;
 
 namespace {
 
-// The pair every slice dispatches, taken from the catalogue row that classifies
-// it and puts its stored rows in the Forensics tier.
+// The pair every slice dispatches, taken from the catalogue row that classifies it.
 constexpr const CommandCapability& kSliceCapability =
-    capdecls::detail::kPluginActionCatalogueFileSearch[0];
+    capdecls::detail::kPluginActionCatalogueFiles[0];
 static_assert(kSliceCapability.action == "search", "a slice runs the search action");
 // `judge` answers `file_retrieval_read_required` for a creator the dispatch chokepoint would refuse:
 // the token names the permission the catalogue row declares, so it cannot drift from the row.
@@ -105,16 +103,6 @@ fsj::DeviceView view_of(const FileSearchJobStore::DeviceRow& d) {
             .busy = d.busy};
 }
 
-/// A creator's authority as a tick came to know it: definite answers only. An answer that could
-/// not be determined is never stored here; `Pass::authority_unavailable` holds the pass instead.
-struct Authority {
-    bool granted{false}; ///< global Forensics:Read
-    /// The creator's administrator role, asked at the first job of this creator that runs on it
-    /// (a job under an approval never asks), and only after a grant.
-    std::optional<bool> administrator;
-    authz::VisibleSet visible; ///< what the stored-answer read goes through: nullopt for a grant
-};
-
 } // namespace
 
 std::size_t results_fit(std::span<const FileSearchJobStore::ResultsEntry> entries,
@@ -155,18 +143,19 @@ struct FileSearchJobRunner::Pass {
     bool halted{false};
     /// An authority that could not answer holds this job and every later one this tick.
     bool authority_unavailable{false};
-    /// Each creator's authority, asked once per tick however many of its jobs are active. It
-    /// lives for one tick, so a revocation is seen at the next.
-    std::unordered_map<std::string, Authority> authority;
+    /// Each creator's administrator role, asked at the first job of that creator that runs on it
+    /// (a job under an approval never asks) and once per tick. Definite answers only: an answer
+    /// that could not be determined is not stored, `authority_unavailable` holds the pass instead.
+    /// It lives for one tick, so a revocation is seen at the next.
+    std::unordered_map<std::string, std::optional<bool>> administrator;
 };
 
-std::optional<ChunkRead>
-read_slice_chunks(const ResponseStore& store, const ForensicsPluginSet* plugins,
-                  const std::string& execution_id, const std::string& agent_id,
-                  const authz::VisibleSet& visible, std::size_t max_chunks,
-                  std::size_t max_bytes) {
-    const ResponseTierFilter tier = plugins ? ResponseTierFilter::exclude(*plugins, visible)
-                                            : ResponseTierFilter::refuse_unwired();
+std::optional<ChunkRead> read_slice_chunks(const ResponseStore& store,
+                                           const ForensicsPluginSet* plugins,
+                                           const std::string& execution_id,
+                                           const std::string& agent_id, std::size_t max_chunks,
+                                           std::size_t max_bytes) {
+    const ResponseTierFilter tier = ResponseTierFilter::for_fixed_plugin_poll(plugins);
     ResponseQuery query;
     query.agent_id = agent_id;
     query.limit = fsj::kAnswerPageRows;
@@ -268,18 +257,10 @@ FileSearchJobRunner::judge(const JobSpec& spec, std::vector<std::string> targets
     const fsj::CreateDecision decision = fsj::decide_create(ids.size(), confirm);
     if (decision == fsj::CreateDecision::empty_targets)
         return refuse(fsj::to_token(decision));
-    // Entitlement before confirmation: a creator who may not have the job is told
-    // so, not asked to confirm it.
-    if (!d_.forensics_for)
-        return refuse("unavailable");
-    const ForensicsVisibility visible = d_.forensics_for(creator);
-    if (!visible)
-        return refuse("unavailable");
-    if (visible->has_value()) // a present set is Denied; only nullopt is a global grant
-        return refuse("forensics_read_required");
-    // The creator must also be one the dispatch chokepoint will send the slice for: a job whose
-    // every slice would be refused is never minted an approval or spent one. The tick asks
-    // `arming_check` again only when the chokepoint refuses a slice for permission.
+    // Entitlement before confirmation: a creator who may not have the job is told so, not asked
+    // to confirm it. The creator must be one the dispatch chokepoint will send the slice for, so a
+    // job whose every slice would be refused is never minted an approval or spent one. The tick
+    // asks `arming_check` again only when the chokepoint refuses a slice for permission.
     if (!d_.arming_check)
         return refuse("unavailable");
     const auto armed = d_.arming_check(
@@ -419,15 +400,6 @@ bool FileSearchJobRunner::finish(const FileSearchJobStore::JobRow& job, std::str
     return applied;
 }
 
-void FileSearchJobRunner::audit_forensics_read(const FileSearchJobStore::JobRow& job,
-                                               std::size_t rows, std::int64_t now) {
-    ForensicsServed served;
-    served.rows = rows;
-    served.plugins.emplace(kSliceCapability.plugin);
-    static_cast<void>(d_.audit(job_event(now, job.created_by, {}, kForensicsReadVerb, "success",
-                                         job.job_id, served.detail(ForensicsSurface::kJob))));
-}
-
 FileSearchJobRunner::Lookup FileSearchJobRunner::find_for(const std::string& job_id,
                                                           const std::string& actor) const {
     if (!d_.store || !d_.admin_for)
@@ -507,28 +479,18 @@ FileSearchJobRunner::cancel(const std::string& job_id, const std::string& actor,
 
 std::expected<FileSearchJobStore::ResultsPage, std::string>
 FileSearchJobRunner::results(const std::string& job_id, const std::string& actor,
-                             const ForensicsVisibility& reader, const ResultsRequest& request,
-                             ForensicsSurface surface, const Origin& origin) {
+                             const authz::VisibleSet& devices, const ResultsRequest& request,
+                             std::string_view surface, const Origin& origin) {
     const auto refuse = [](std::string_view token) { return std::unexpected(std::string(token)); };
     if (!d_.audit)
         return refuse("unavailable");
-    const auto row = [&](std::string_view action, std::string_view result, std::string detail) {
-        return job_event(d_.now_ms(), actor, origin, action, result, bounded_token(job_id),
+    const auto row = [&](std::string_view result, std::string detail) {
+        return job_event(d_.now_ms(), actor, origin, kResultsVerb, result, bounded_token(job_id),
                          std::move(detail));
     };
     const auto refusal_row = [&](std::string_view result, std::string_view reason) {
-        return row(kResultsVerb, result, "reason=" + ::yuzu::log_token(reason));
+        return row(result, "reason=" + ::yuzu::log_token(reason));
     };
-    // Authority first, and before any store is read: an unentitled caller learns nothing about
-    // whether a job id exists.
-    if (!reader) {
-        static_cast<void>(d_.audit(refusal_row("failure", "forensics_unavailable")));
-        return refuse("unavailable");
-    }
-    if (reader->has_value()) { // a present set is Denied; only nullopt is a global grant
-        static_cast<void>(d_.audit(refusal_row("denied", "forensics_read_required")));
-        return refuse("forensics_read_required");
-    }
     const Lookup found = find_for(job_id, actor);
     switch (found.kind) {
     case Lookup::Kind::unavailable:
@@ -544,7 +506,7 @@ FileSearchJobRunner::results(const std::string& job_id, const std::string& actor
         break;
     }
     auto read = d_.store->read_results_page(job_id, request.after, request.limit,
-                                            request.page_bytes);
+                                            request.page_bytes, devices);
     if (!read) {
         static_cast<void>(d_.audit(refusal_row("failure", "store_unavailable")));
         return refuse("unavailable");
@@ -556,17 +518,17 @@ FileSearchJobRunner::results(const std::string& job_id, const std::string& actor
         page.more = true;
     }
     // Evidence of what was served, one row a page, and no page without it.
-    std::size_t devices = 0;
-    ForensicsServed served;
-    served.plugins.emplace(kSliceCapability.plugin);
+    std::size_t seen_devices = 0;
+    std::size_t rows = 0;
     for (std::size_t i = 0; i < page.entries.size(); ++i) {
         if (i == 0 || page.entries[i - 1].agent_id != page.entries[i].agent_id)
-            ++devices;
+            ++seen_devices;
         if (page.entries[i].seq >= 0)
-            ++served.rows;
+            ++rows;
     }
-    if (!d_.audit(row(kForensicsReadVerb, "success",
-                      served.detail(surface) + " devices=" + std::to_string(devices))))
+    if (!d_.audit(row("success", "rows=" + std::to_string(rows) +
+                                     " devices=" + std::to_string(seen_devices) +
+                                     " surface=" + std::string(surface))))
         return refuse("audit_unavailable");
     return page;
 }
@@ -614,8 +576,8 @@ void FileSearchJobRunner::guarded(const std::string& job_id, const std::function
 }
 
 void FileSearchJobRunner::tick() {
-    if (!d_.store || !d_.store->is_open() || !d_.caller_for || !d_.dispatch || !d_.forensics_for ||
-        !d_.admin_for || !d_.read_chunks || !d_.audit || d_.should_stop())
+    if (!d_.store || !d_.store->is_open() || !d_.caller_for || !d_.dispatch || !d_.admin_for ||
+        !d_.read_chunks || !d_.audit || d_.should_stop())
         return;
     const int page_rows =
         d_.active_page_rows > 0 ? d_.active_page_rows : FileSearchJobStore::kActivePageRows;
@@ -671,36 +633,19 @@ bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {
     guarded(job.job_id, [&] {
         if (pass.authority_unavailable)
             return; // held: an authority that could not answer is not asked again this tick
-        auto known = pass.authority.find(job.created_by);
-        if (known == pass.authority.end()) {
-            const ForensicsVisibility visible = d_.forensics_for(job.created_by);
-            if (!visible) {
-                pass.authority_unavailable = true;
-                return;
-            }
-            known = pass.authority
-                        .emplace(job.created_by,
-                                 Authority{.granted = !visible->has_value(), .visible = *visible})
-                        .first;
-        }
-        Authority& authority = known->second;
-        if (!authority.granted) {
-            finish(job, "failed", "forensics_read_denied", pass.now);
-            ended = true;
-            return;
-        }
         if (job.approval_id.empty()) {
-            // A job that runs on its creator's role: the administrator check follows a Forensics
-            // grant, and is asked once per creator per tick.
-            if (!authority.administrator) {
+            // A job that runs on its creator's role: the administrator check is asked once per
+            // creator per tick.
+            auto& administrator = pass.administrator[job.created_by];
+            if (!administrator) {
                 const auto admin = d_.admin_for(job.created_by);
                 if (!admin) {
                     pass.authority_unavailable = true;
                     return;
                 }
-                authority.administrator = *admin;
+                administrator = *admin;
             }
-            if (!*authority.administrator) {
+            if (!*administrator) {
                 finish(job, "failed", "creator_not_administrator", pass.now);
                 ended = true;
                 return;
@@ -728,12 +673,7 @@ bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {
                 return;
             }
         }
-        std::size_t rows_read = 0;
-        const bool collected = collect(job, authority.visible, pass, rows_read);
-        // The tick read stored Forensics rows for this job's creator: one row says so, in its own
-        // guarded call so that a sink that throws cannot end the turn.
-        if (rows_read > 0)
-            guarded(job.job_id, [&] { audit_forensics_read(job, rows_read, pass.now); });
+        const bool collected = collect(job, pass);
         if (spent(pass)) {
             cut = true; // a part-collected job gets no verdict
             return;
@@ -778,9 +718,7 @@ bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {
     return whole;
 }
 
-bool FileSearchJobRunner::collect(const FileSearchJobStore::JobRow& job,
-                                  const authz::VisibleSet& visible, Pass& pass,
-                                  std::size_t& rows_read) {
+bool FileSearchJobRunner::collect(const FileSearchJobStore::JobRow& job, Pass& pass) {
     const auto in_flight =
         d_.store->list_devices(job.job_id, fsj::to_token(fsj::DeviceState::in_flight),
                                static_cast<int>(fsj::kMaxInFlightSlices));
@@ -791,13 +729,11 @@ bool FileSearchJobRunner::collect(const FileSearchJobStore::JobRow& job,
     for (const FileSearchJobStore::DeviceRow& device : *in_flight) {
         if (spent(pass))
             return false;
-        const std::optional<ChunkRead> read =
-            d_.read_chunks(device.execution_id, device.agent_id, visible);
+        const std::optional<ChunkRead> read = d_.read_chunks(device.execution_id, device.agent_id);
         if (!read) {
             store_failed(pass); // unreadable: no stall, asked again next tick
             continue;
         }
-        rows_read += read->chunks.size();
         std::vector<fsj::StoredChunk> chunks;
         chunks.reserve(read->chunks.size());
         for (const SliceChunk& c : read->chunks)

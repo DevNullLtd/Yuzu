@@ -57,24 +57,30 @@ linux_store_plan(const std::optional<std::vector<std::string>>& network_mounts,
     const bool table_ok = network_mounts.has_value();
     const FileLeg leg = make_leg(table_ok ? *network_mounts : std::vector<std::string>{});
 
+    // Every root of the plan that reads, in one list: a link is left unreported only when a root of its own kind and decoder
+    // family reads the file it names (a keyring root shares the trust kind but reads OpenPGP, not X.509). Each root registers itself as it is built, before its reader is made, so the list is whole by the time
+    // any source reads.
+    auto read_roots = std::make_shared<std::vector<ReadRoot>>();
+
     const auto add = [&](std::string_view root, bool p11kit_only) {
-        Source s;
-        s.id = std::string("linux:") + (p11kit_only ? "p11kit:" : "") + std::string(root);
-        s.kind = "trust";
-        if (!table_ok) {
-            s.read = [](const std::string&, std::size_t, std::size_t) {
-                Chunk c;
-                c.ok = false;
-                c.failure = {"inaccessible", "read_failed"};
-                return c;
-            };
-        } else {
-            s.read = file_reader(FileRoot{s.id, s.kind, std::string(root), std::string(root),
-                                          [p11kit_only](const std::string& name, std::string_view bytes) {
-                                              return parse_cert_file(name, bytes, p11kit_only);
-                                          }},
-                                 leg);
+        std::string id = std::string("linux:") + (p11kit_only ? "p11kit:" : "") + std::string(root);
+        if (!table_ok) { // no mount table: no leg, and a failed source that keeps its id and kind
+            plan.push_back(failed_source(std::move(id), "trust"));
+            return;
         }
+        Source s;
+        s.id = std::move(id);
+        s.kind = "trust";
+        FileRoot fr{s.id, s.kind, std::string(root), std::string(root),
+                    [p11kit_only](const std::string& name, std::string_view bytes, ::yuzu::shared::cert::Budget& budget) {
+                        return parse_cert_file(name, bytes, budget, p11kit_only);
+                    }};
+        if (p11kit_only) // the parser takes only these, so only these are read; the rest of the directory is never opened
+            fr.admit = [](const std::string& name) { return name.ends_with(".p11-kit") ? Admit::read : Admit::skip; };
+        fr.reader = Reader::x509;
+        fr.read_roots = read_roots;
+        read_roots->push_back(read_root_of(fr));
+        s.read = file_reader(std::move(fr), leg);
         plan.push_back(std::move(s));
     };
     for (const auto root : kLinuxTrustRoots)
@@ -87,7 +93,7 @@ linux_store_plan(const std::optional<std::vector<std::string>>& network_mounts,
     namespace ko = ::yuzu::certificates_ssh_openpgp;
     const auto add_keys = [&](std::string id, std::string kind, std::string_view root, auto admit, bool ssh) {
         plan.push_back(ko::key_source(std::move(id), std::move(kind), std::string(root), ko::kKeyDirDepth, admit, ssh,
-                                      table_ok ? std::optional<FileLeg>(leg) : std::nullopt));
+                                      table_ok ? std::optional<FileLeg>(leg) : std::nullopt, read_roots));
     };
     // source ids: linux:ssh:<root> (kind machine) and linux:openpgp:<root> (kind trust), built like the p11-kit ids above
     add_keys(std::string("linux:") + "ssh:" + std::string(ko::kLinuxSshRoot), "machine", ko::kLinuxSshRoot, ko::ssh_machine_dir_admit, true);

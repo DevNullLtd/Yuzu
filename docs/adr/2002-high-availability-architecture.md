@@ -165,15 +165,25 @@ server+everything model.
   guarantee is only **"effect-once, result-maybe-lost,"** which the ADR would then have to state. We do
   **not** promise exactly-once (a crash between claim commit and RPC send is unavoidable; durable
   receiver dedup **plus outcome-replay** is what closes it).
+  *Update (2026-10-30, ADR-0074 conflict 8): under the decided asynchronous default a failover can lose a
+  claim, and a reclaimed step is sent under a new command id that WS-0 dedup does not absorb; this holds
+  across a failover only once ADR-0074 D13's command-outbox-and-dispatch and execute-once-claims
+  requirements are met.*
 - **Events/SSE: at-least-once with gap detection.** Durable monotonic event IDs; consumers replay
   from a cursor / `Last-Event-ID`; NOTIFY is a latency hint only. A consumer may see a duplicate
   event and must tolerate it.
+  *Update (2026-10-30, ADR-0074 conflict 8): under the decided asynchronous default this holds across a
+  failover only once ADR-0074 D13's event-outbox requirement is met.*
 - **Leadership: fenced, not exclusive-by-wall-clock.** A fencing token is checked in the same
   transaction as every side-effecting claim; two momentary leaders cannot both commit the same
   occurrence.
+  *Update (2026-10-30, ADR-0074 conflict 8): under the decided asynchronous default the fence holds across
+  a failover only once ADR-0074 D13's leader-epoch requirement is met.*
 - **Durability: selectable.** RPO=0 holds **while a synchronous-commit quorum is available**; the
   shipped default is 3-node quorum (see §11/§13). It is *not* "writes always available" — loss of
   quorum blocks writes by design (fail-closed, consistent with ADR-0007).
+  *Update (2026-10-30, ADR-0074 conflict 8): the decided default becomes asynchronous replication, and
+  RPO=0 for acknowledged writes is no longer a target; see the updates at the end of §11 and §13.*
 - **Session expiry: absolute wall-clock, DB-clock-integrity-dependent.** Moving sessions to Postgres
   trades per-host monotonicity for a single shared wall clock; this is weaker on the monotonic axis
   and depends on DB-primary clock integrity (§4).
@@ -331,6 +341,10 @@ outbox** with **durable monotonic event IDs** (replacing the per-process channel
   against **core's spine API** (never the `yuzu` outbox directly) and **tolerate duplicates**
   (at-least-once). Cursor ownership: the client cursor is core's; presentation is a stateless relay.
 - The outbox inherits the **clock-guarded retention** rules (routed concern). Its rows are also the schedule runner's spent-ticket ledger (#6096, `approval_id`), so any reaper must retain approval-bearing rows at least 7 days from creation.
+- *Update (2026-10-30, ADR-0074 conflict 8):* under the decided asynchronous default, a failover can
+  lose outbox rows and let the promoted primary issue transaction ids below a replica's last-seen
+  cursor, so polling forward from it can skip events; ADR-0074 D13's event-outbox requirement must be
+  met before this delivery invariant holds across a failover.
 
 **Load-bearing prerequisite:** cross-instance correlation requires execution state in Postgres.
 `execution_tracker` (SQLite) and `cmd_execution_ids_` (in-process map, `agent_service_impl.hpp:330`)
@@ -503,6 +517,16 @@ cluster unit; intra-zone scale is more nodes.
 - **Agent-side:** agents are **pinned to their zone's cluster** (no cross-zone failover). Within a
   cluster they connect through a **cluster-front (VIP / DNS-multi / node list)** and reconnect on node
   loss. Both gateway endpoints are addressable by **VIP or node list — support both**.
+  *Update (2026-10-30, ADR-0074 D9 and D10; decided by Nathan Dornbrook on 2026-10-30): "no cross-zone
+  failover" now holds for fixed machines (servers, desktops) only. A roaming device (a laptop) is given
+  both the internal and the internet-facing gateways of its own tenant, and prefers an internal one
+  whenever one is reachable; it never fails over to another tenant's gateways. A gateway carries only
+  agents of its own tenant and zone (both zones for a roaming device), and the server refuses a route
+  claim outside that. The cluster unit gains the tenant: one cluster per zone and region inside one
+  tenant's domain, and regions coordinate through the servers and Postgres. An agent is no longer
+  pinned to one cluster (section 7h): it may use any cluster of its own tenant and zone, or of both
+  zones of its tenant for a roaming device. Who classifies a device as roaming is open for ADR-0074's
+  wave 4.*
 
 **Update (2026-11-02, WS-13 / #291 — decided after a Fable plan review).**
 - **First design: a VIP or a multi-address DNS name, with no agent code.** The agent takes one
@@ -554,7 +578,7 @@ cluster unit; intra-zone scale is more nodes.
   (1) **Slice 13.6** (a gateway node that is up but has lost its server) stays OUTSIDE the gate, because its harm is untested. In the six spike runs that cut a node off from the server while leaving its agents connected (faults F3 and F3x), `/readyz` never changed and the agents stayed on the node (every route went non-routable after about 60 to 90 s); in the five with a gateway log the breaker never opened in 400 s, on a quiet single-host fleet; and dispatch kept working on the single-replica server. What happens on two replicas, where the route directory is used, is not measured: by code reading, agents may be undispatchable there, protective actions included (whether a quarantine issued in that state reaches the endpoint is unmeasured). Spike finding 10 (a command accepted and then lost after a fault on the agent port only) is unexplained and is not reproduced by the 13.6 probe; its repeat is in #7051. Slice 13.6 moves INTO the gate if the two-replica probe owned by #7082 finds an agent still attached to such a node undispatchable, or if the one-replica loaded-fleet run in #7051 finds one (that run cannot show a lease-driven failure, because one replica does not consult the route directory, so such a finding is recorded as a separate defect and the project lead decides whether 13.6 moves in). The #7082 probe is a read-only dispatch sent through any replica, including one that does not hold the agent's session, at +120 s, +300 s and +420 s after the fault, in a two-replica WS-9 or lab run (never in production enablement); "delivered" means a terminal response produced by the agent (a result or an agent-reported failure) within a deadline the harness states, and a failure synthesised by the server (for example `gateway_unavailable`) is not delivered; the same probe is run before the fault as a control, and a failed control makes the run inconclusive, not a pass; results are recorded per replica; and a pass is evidence for that rig only and does not remove the known gap. #7082 records the outcome either way. Moving 13.6 in edits every hand-stated copy of the gate together: the matrix gate sentence, decision note, WS-13 row, gate column, Phase B and stamp; the ADR decision and gate-wording bullets; the `/ha` skill section 1b, both "Remaining gate items" lines, the WS-13 row and Phase B; and roadmap 14.2.
   (2) **#5649 and #5648 are INSIDE the gate**, whatever the gateway count. ADR-2002 section 7c's convergence claim holds for one replica only until #5649 is decided and run on two replicas (section 7g), and by code reading a hung or failing server out of two can feed the gateway's only circuit breaker (on a channel with two endpoints a cleanly dead one drops out of the channel's pick, though its lost connection may still count as a failure). Done means: for #5649, the decision (sticky to one upstream endpoint, or safe on any replica) is recorded in this ADR, a WS-9 two-replica scenario is run repeatedly, with the number of runs recorded, and converges (the scenario exists since 2026-12-08 as the `converge` and `settletime` subcommands of `scripts/ha/ha-gateway-two-replica-probe.sh`; see Update 2026-12-10), with `increase(yuzu_server_gateway_route_desync_total{op="renew_leases",outcome="unknown_session"}[10m]) == 0` AND `increase(yuzu_server_gateway_route_desync_total{op="batch_heartbeat",outcome="replay_no_delivery_path"}[10m]) == 0` on every replica from a settle time after both are up (the second signal, #5649: a session a replica holds with no delivery path is listed for replay but is not counted as `unknown_session`, so the first alone can read zero while placement is missing), in consecutive runs (the count and the settle time are set when the scenario is written), and the one-connection guidance in `docs/user-manual/gateway.md` and the boot warning are rewritten to match the decision; for #5648, the breaker is per upstream endpoint with failover and `/readyz` stays ready while one endpoint is usable, and a rig run with one hung (not killed) server out of two, while the fleet registers and syncs so that `yuzu_gw_upstream_rpc_errors_total` rises for an `rpc_name` other than `batch_heartbeat` with a transport, timeout or server-fault code (not an encode error, a stream-limit refusal or a request-fault status), leaves the other endpoint's breaker closed (read from its `yuzu_gw_upstream_circuit_transitions_total` and `/readyz`; a heartbeat-only run proves nothing, because heartbeat flushes do not feed the breaker). #5648's per-endpoint breaker is built in PR #10090 (the `breaker` scenario of `scripts/ha/ha-gateway-two-replica-probe.sh` passed 3 of 3 on one 20-agent lab rig under changed pass conditions, recorded in `docs/ha-spikes/ws13-6-two-replica-probe.md`), and whether that satisfies this item has not been decided by the project lead (the clause above was written before it: a hung server feeds only its own endpoint's breaker now, and a layer-4 VIP is still one endpoint with one breaker; the gateway's own idle probe, an empty `BatchHeartbeat`, does feed a breaker, so count only errors of another `rpc_name`); #5649's decision is recorded in section 7g (Update 2026-12-02, not yet ratified) and a lab run exists (Update 2026-12-10) but whether it satisfies this item has not been decided by the project lead, so the gate is not lifted.
   (3) A **one-gateway** deployment is deliberately not gated on WS-13's failover items: there is no second node to fail over to. The gateway is then a single point of failure for its fleet. This gate applies only when enabling a second server replica and does not address that, and this is not a statement that one gateway is acceptable for HA. Only (2) gates it, plus the rollout item while it still has direct-connect agents. The gate is checked per deployment: a fleet with no gateway first needs the rollout item and then the row for the shape it becomes; one gateway needs #5648 and #5649; several gateways need #5648, #5649, the failover items and slice 13.7; and a second server replica stays unsupported until the row for its shape holds and every other gate clause is closed. This keeps the 2026-11-02 relaxation of the original "for gateway-fronted fleets" clause.
-  (4) **Slice 13.7 (#7062)**, for a deployment with more than one gateway node, is INSIDE the gate: the server's `--gateway-command-addr` names one node, and killing it left the fleet undispatchable although every agent had re-attached. It is inside by this decision, not on measured evidence: four spike runs (H7) used the single-node address, two of them kill runs with valid probes, and none of the six probes in those two was delivered (spike finding 5: four refused as gateway-unavailable, two accepted with no result); there is no control run (#7051). By code reading, a protective command (quarantine included) sent in that state is queued as sent and then, about six seconds later for a refused connection (up to about two minutes for a silent node), recorded as `gateway_unavailable` on its execution row only; it is not confirmed delivered (the outcome is recorded as undetermined), and a missed scheduled occurrence is not retried. A release sent in that state is equally unconfirmed. On the device page only "Confirmed on device at the last status read" is evidence that a quarantine applied. The signal is `yuzu_server_gateway_forward_total{status="unavailable"}` rising; `YuzuGatewayForwardUnavailable` (added with this slice's alert, 2026-11-30) fires on it. The effect on the endpoint is unmeasured.
+  (4) **Slice 13.7 (#7062)**, for a deployment with more than one gateway node, is INSIDE the gate: the server's `--gateway-command-addr` names one node, and killing it left the fleet undispatchable although every agent had re-attached. It is inside by this decision, not on measured evidence: four spike runs (H7) used the single-node address, two of them kill runs with valid probes, and none of the six probes in those two was delivered (spike finding 5: four refused as gateway-unavailable, two accepted with no result); there was no control run when it was made; a later control designed to change only the address (#7051, `docs/ha-spikes/ws13-0-h7-control.md`: one host, 3 runs in each of two arms, the probes of a run share an agent) saw probes delivered to agents on surviving gateways with the address behind a VIP; that is consistent with the premise of this decision (the single address decides delivery) and does not validate the VIP as a supported shape, and the decision rests on its stated reasoning, not on this control. By code reading, a protective command (quarantine included) sent in that state is queued as sent and then, about six seconds later for a refused connection (up to about two minutes for a silent node), recorded as `gateway_unavailable` on its execution row only; it is not confirmed delivered (the outcome is recorded as undetermined), and a missed scheduled occurrence is not retried. A release sent in that state is equally unconfirmed. On the device page only "Confirmed on device at the last status read" is evidence that a quarantine applied. The signal is `yuzu_server_gateway_forward_total{status="unavailable"}` rising; `YuzuGatewayForwardUnavailable` (added with this slice's alert, 2026-11-30) fires on it. The effect on the endpoint is unmeasured.
   Risk acceptance (the project lead, 2026-11-04; recorded on #6920, https://github.com/DevNullLtd/Yuzu/issues/6920#issuecomment-6636272238). Accepted for now: (a) slice 13.6 stays outside the gate while its harm is unmeasured, including whether a quarantine reaches an agent in that state; (b) a one-gateway deployment is a single point of failure for its fleet, which this gate does not address. Not decided: spike finding 10 (its repeat in #7051 is its review trigger). Known open defect on the supported shape, not accepted and not mitigated: behind a dead `--gateway-command-addr` node a quarantine is not delivered (slice 13.7, #7062). Not accepted: lifting the gate. One server replica is the only supported shape (`docs/user-manual/server-admin.md`, "Leader election: metrics and alerts"), and nothing in the product prevents a second replica until the cluster-capability admission gate (#6528) is built. On that supported shape with several gateways, a dead `--gateway-command-addr` node left the fleet undispatchable in the two spike kill runs (control owed, #7051; fix tracked in #7062). Owner: the project lead. Review at the first recorded outcome of #7082 or of the #7051 dispatch probe, or when every other gate clause is closed, whichever is first.
   The gate is **not lifted**.
 
@@ -1569,7 +1593,7 @@ one core replica a server-only restart now recovers through the replay described
   code, not run): the agent stayed stranded without a signal. The disconnect makes the strand visible and
   lets the agent follow its own registration path. Released agents that wedge after any disconnect still
   need the agent service restarted until a release containing #5183 ships.
-- **Replay failures feed the shared breaker (INFERRED from `yuzu_gw_upstream.erl`).** A flush never feeds
+- **Replay failures feed the shared breaker (INFERRED from `yuzu_gw_upstream.erl`; historical, as of this 2026-10-04 update: the breaker has been per endpoint since PR #10090, see 7g consequence item 2).** A flush never feeds
   the circuit breaker, but a failed replay `ProxyRegister` does, like any other `ProxyRegister` (a server
   answer of superseded or `accepted=false` counts as a success). The breaker policy is unchanged; verdict
   replays are a new source of failures that count. With the default threshold of 5 and 20 ms spacing, a
@@ -1925,6 +1949,8 @@ adversarial review surfaced, not a routing change.
   blocking this slice per the reviewing pass's own recommendation (multi-cluster mode is opt-in with no
   production deployments today), but must close before multi-cluster mode is presented as providing
   trust-zone isolation.
+
+  *Update (2026-10-30): affinity is dropped by ADR-0074 conflict 1 (see section 7h); the route-claim gap is an accepted risk until ADR-0074's wave 2.*
 
   **Update (#4669, CLOSED via mitigation 1 — agent↔cluster affinity, NOT mitigation 2):**
   `agent_routes` gains a STICKY `home_cluster_id` column (migration v4), separate from the EPHEMERAL
@@ -2474,7 +2500,7 @@ drop after the gateway accepted a command can send it again; the agent's dedup s
 The decision recorded with it (the manual and #7062): one name in front of every gateway node (TCP pass-through,
 a certificate SAN for that name, the same management peer settings on each node) is the shape the spike
 exercised; a multi-address DNS name was not tried; an address-list syntax is deferred; the server has no second
-address or failover of its own. `YuzuGatewayForwardUnavailable` alerts on `yuzu_server_gateway_forward_total{status="unavailable"}` rising. Still owed before 13.7 is claimed closed for the gate: the H7 control run (#7051), a silent-drop run, and a quarantine and release delivery check behind a dead management node, including that the reconciler's re-drive (it runs only on the current leader server, so it also depends on that server's management address) after a `gateway_unavailable` frame (a failure frame with no `status|` line read as unknown state, then a status read) works as the code reads. Not covered by the alert: the dispatch audit row says sent and the failure is recorded on the execution row only.
+address or failover of its own. `YuzuGatewayForwardUnavailable` alerts on `yuzu_server_gateway_forward_total{status="unavailable"}` rising. The H7 control run (#7051) has since been recorded in `docs/ha-spikes/ws13-0-h7-control.md` (one host, small numbers; it does not claim 13.7 closed). Still owed before 13.7 is claimed closed for the gate: a silent-drop run, and a quarantine and release delivery check behind a dead management node, including that the reconciler's re-drive (it runs only on the current leader server, so it also depends on that server's management address) after a `gateway_unavailable` frame (a failure frame with no `status|` line read as unknown state, then a status read) works as the code reads. Not covered by the alert: the dispatch audit row says sent and the failure is recorded on the execution row only.
 The safe-to-scale gate is NOT lifted.
 
 **Update (2026-10-22, #5683): UNIQUE partial index on `agent_routes(session_id)`.** Migration v5 of
@@ -2622,6 +2648,22 @@ Decision (option (b) of item 3, recorded here for the project lead to ratify): t
 **Update (2026-12-10, #5649, a factual stamp; every ruling below awaits the project lead).** Since the Update of 2026-12-02: the gateway replays in full only on `BatchHeartbeatResponse.directory_unknown_session_count` (proto field 5, #9214, PR #9697, merged 2026-12-06), not on the count of listed ids; and the `converge` and `settletime` subcommands of `scripts/ha/ha-gateway-two-replica-probe.sh` (PR #9750, merged 2026-12-08) run the gate's two-counter criterion on a rig made with `up --upstream pair`. Measured on one 20-agent rig on one host: over 9 `settletime` runs the last rise of `replay_no_delivery_path` came 228 to 859 s after the fleet re-registered (859 s came from a run capped at 900 s, so it is a lower bound; nothing rose after 538 s in the three runs watched for 1800 s), and a 5-run `converge` pass at settle 1200 s and window 600 s passed 5 of 5, before the final hardening commits of that script. A single 100-agent repeat of the pass (one host; current gateway, older server and agent build) is recorded in `docs/ha-spikes/ws5649-converge-100-agents.md`: 4 of 5 runs passed and the script marked the pass INVALID. Run 1's failure is not explained, and a probable no-op replay loop that the criterion does not watch is tracked in #10361. The figures 5 runs, 1200 s and 600 s are the script's own lab default for 20 agents on one host; they are not an SLO and not a production convergence bound. The harness follow-ups are #9820 and #9822. **Awaiting the project lead, not decided here:** ratifying option (b) of item 3; accepting 5 runs, a 1200 s settle and a 600 s window (or other figures) as the gate's criterion; the #5685 residual and the no-op skips (point (2) above); whether slice 13.6 (#7082) moves inside the gate. #5649 is open, #5648's breaker was not built when this was stamped (it is built since, in PR #10090; whether that satisfies the gate item is not decided), and the gate is NOT lifted.
 
 **When #5648 lands, every statement that the gateway has ONE breaker stops being true and is updated in the same change (done in PR #10090).** Find them with a grep for `breaker|circuit` over `docs/user-manual/gateway.md` (the tuning rows, the hold and probe semantics, the replay and log rows, the `/readyz` check list, the several-replicas section), `gateway/apps/yuzu_gw/src/yuzu_gw_app.erl` (the `warn_multi_connection/1` boot warning and its comment), `gateway/apps/yuzu_gw/src/yuzu_gw_health.erl` (the `/readyz` doc comments) and `docs/prometheus/yuzu-alerts.yml` (the breaker alerts and their comments); and update the "not built" wording in the gate clause above, in `docs/ha-delivery-matrix.md` (gate clause, WS-4 row, the 2026-12-10 stamp) and in `.claude/skills/ha/SKILL.md`.
+
+### 7h. Transport security and topology (ADR-0074, 2026-10-28)
+
+**Status: proposed with ADR-0074; to be ratified at the end of its wave 0.** Added by Nathan Dornbrook. This section records what ADR-0074 proposes in this ADR's terms; the decisions themselves and their reasons are in ADR-0074. Every bullet below is proposed, not shipped.
+
+- **Gateway and server** admit each other by CA trust, then identity in the certificate, then revocation, in both directions, instead of per-pair SPKI pins (ADR-0074 D1).
+- **Section 2 stands.** In HA every agent terminates on a gateway. ADR-0074 adds mutual TLS at that edge: a separate enrollment port, and a main port that requires a client certificate (ADR-0074 D2).
+- **Section 7g, item 3 (#5649):** the 2026-12-02 update above makes the reconcile safe on any replica without making the gateway sticky (option (b)); its convergence is probabilistic and not yet run on two replicas. ADR-0074 D12 proposes, on top of that, that each agent's stream goes to one server chosen by consistent hashing on `agent_id`, so the reconcile is also sticky on the gateway side. It must still be shown correct when an agent's owning server changes (server loss or drain). A server that does not own an agent cannot reach it today (`AgentRegistry::send_to` only reaches agents in its own memory), so ADR-0074 D12's "any server sends straight to the gateway" is new server code.
+- **Adds to section 7g:** gateways find servers by DNS, and agents find their first gateway by DNS (ADR-0074 D9, D12).
+- **Agent-to-cluster affinity (#4669, the sticky `home_cluster_id`) is dropped (decided by Nathan Dornbrook on 2026-10-29).** Draining moves agents across gateways and possibly clusters (ADR-0074 D11), and from ADR-0074's wave 4 the choice of gateway is free within the agent's tenant and, for a fixed machine, its zone (ADR-0074 D9, D10). Until ADR-0074 D5 lands in its wave 2, a compromised gateway holding a valid gateway certificate can claim any agent's route; D5 (a per-session agent signature, server-signed commands and gateway lists, agent-signed results) closes that only once the route write depends on the server's verification of the session's agent signature, which ADR-0074's wave 2 makes so. Nathan Dornbrook accepted that gap by name on 2026-10-30, until ADR-0074's wave 2. One Erlang cluster of gateways is one `cluster_id` (WS-4 4.3): every member carries the same id, and a `cluster_id` mismatch check at join guards against misconfiguration only, because admission is the TLS distribution certificate (ADR-0074 conflicts 1 and 6).
+- **Gateway state:** no per-agent state beyond the connection. Fleet-level state any gateway could rebuild (cached CRL and the highest CRL number seen from each issuer, in memory only; drain flag, gateway list, cluster membership) is allowed (ADR-0074 conflict 5).
+- **Section 8, PKI:** the CA issues SPIFFE-form identities, 24-hour agent certificates and 7-day gateway and server certificates, from an issuing intermediate under the Yuzu root (created at first boot; decided by Nathan Dornbrook on 2026-10-30) or a customer-signed intermediate. Gateways pull the CRL that `CaStore::publish_next_crl` publishes; the published CRL drops revoked certificates past their notAfter while `ca_issued`'s revoked rows stay append-only (the PKI routed-concern wording, and section 8's sentence that each CRL is a superset of the one before it and that numbering is `MAX(version)+1` with no gaps, are amended in ADR-0074's wave 1). CRL signing never waits for a standby, so losing a standby or a failover does not make gateways fail closed, and the CRL number never goes backwards or repeats across a failover: servers derive it from the signing time, and gateways keep the highest number they have seen from each CRL issuer in memory only and trust the first good CRL they fetch from an issuing intermediate after a restart (the root's CRL rule is set in ADR-0074's wave 1), so gateways stay stateless (decided by Nathan Dornbrook on 2026-10-30, ADR-0074 D7). The SPIFFE trust domain is a random UUID generated at install, unless the operator sets one at first boot (locked afterwards). Renewing every 12 hours means about 28 signatures per second at 1.2 million agents, so the signing path and CRL size must be measured before the agent edge changes (ADR-0074 D3, D4, D6, D7). By default the root stays online behind `KeyProvider` and the intermediate renews itself; operator-supplied certificates are accepted only through subordinate mode from ADR-0074's wave 1; each renewal carries a generation counter that must survive a failover (ADR-0074 D4, D6, D13).
+- **Sections 11 and 13, Postgres (decided by Nathan Dornbrook on 2026-10-30, ADR-0074 conflict 8):** asynchronous replication by default, replacing ADR-0074's earlier proposal of one synchronous standby that never degrades; RPO zero for acknowledged writes is no longer a target, and each store's failover loss must meet the requirement ADR-0074 D13 sets for it in ADR-0074's wave 1 or wave 6; write downtime under 60 seconds; no standby reads in the first version; one DNS name or a multi-host DSN with `target_session_attrs=read-write`. Patroni is the on-premises reference (ADR-0074 D13). The shipped default is unchanged until ADR-0074's wave 6 changes it; see the dated updates at the end of sections 11 and 13.
+- **Gateway drain** is a new operator action through the server: weight zero, GOAWAY in staggered batches over a window, and results accepted through a different gateway than the one that carried the command (ADR-0074 D11). It relies on WS-0's durable command idempotency within its bounded ring, and needs new code: gateways forward results for commands they did not dispatch, and a re-drive for lost operator results (ADR-0074 D11.4). Drain is an explicit step before a stop; a bare stop runs a fast drain that fits the platform's stop grace, and ADR-0074's wave 4 sets an 11-minute stop grace for the gateway and the server (the shipped Compose files, the files the Compose Wizard generates, the systemd units, and any Kubernetes manifests, none of which ship today); today it is 40 seconds for a gateway, and for the server 210 seconds in the shipped Compose files and its systemd unit and Docker's 10-second default in a wizard-generated file (#4950) (decided by Nathan Dornbrook on 2026-10-30, and for the systemd unit and the server on 2026-10-31, ADR-0074 D11).
+- **Zones, regions and tenants (decided by Nathan Dornbrook on 2026-10-30):** Yuzu ships single-tenant installs (one customer per install, the on-premises norm; decided by Nathan Dornbrook on 2026-11-01) and multi-tenant SaaS installs, where one install may host several customers (decided by Nathan Dornbrook on 2026-10-30). The tenant is a security boundary designed once for both: a single-tenant install is exactly one tenant, with nothing for its operators to configure (ADR-0074 D3). A tenant id is a random UUID with a display name, kept in one Postgres `tenants` table that every agent and gateway record references, settled before ADR-0074's wave 1 (decided by Nathan Dornbrook on 2026-11-01, ADR-0074 D3). A tenancy ADR covering both modes is required before ADR-0074's wave 4. An agent's gateway list holds only its own tenant's gateways: a fixed machine gets its own zone's only, keeping section 7's "no cross-zone failover"; a roaming device gets both zones and prefers internal (section 7's dated update). A gateway carries only agents of its own tenant and zone, and the server refuses a route claim outside that (#5578's R-6). One cluster per region inside a domain, as section 7 says (ADR-0074 D9, D10).
+- **Gateway-to-gateway (decided by Nathan Dornbrook on 2026-10-30):** gateways link only inside one communication domain, a zone (internet-facing or internal) together with one organisation, over mutual TLS distribution with certificates naming both; a link across a domain is refused, and coordination across domains goes through the server (ADR-0074 D10). From ADR-0074's wave 4 this supersedes section 7b's statement that the distribution cookie is the security boundary; the cookie check stays as a boot refusal only.
 
 ### 8. PKI / CA high availability (Q8)
 Collapse CA HA into the KEK problem, with the versioning/rollout gaps review surfaced *(the
@@ -2792,6 +2834,17 @@ Yuzu ships Postgres, so HA Postgres is a delivery artifact we own.
   shipped-single, shipped-HA.
 - **Shipped operator-plane LB** in the HA profile, with **BYO-LB / VIP / DNS round-robin** supported.
 
+> **Update (2026-10-30, ADR-0074 conflict 8; decided by Nathan Dornbrook).** The text above is kept as
+> written; two facts now qualify it. (1) **The shipped default today** is the `quorum3` profile without
+> strict mode (the WS-7 note above; `YUZU_PG_DURABILITY=quorum3`, `YUZU_PG_SYNC_STRICT=false` in
+> `deploy/docker/ha-postgres/patroni-entrypoint.sh`): non-strict synchronous replication, where every
+> commit waits for one standby while any standby is up, and replication degrades to asynchronous only
+> on total standby loss. (2) **The decided default is asynchronous replication**: no commit waits for
+> a standby (except a transaction ADR-0074 D13's per-store requirements make wait), and the synchronous profiles become an operator's choice. Many enterprise data-centre
+> pairs are more than 2 ms apart, too far for a standby wait on every commit. The shipped default
+> changes in ADR-0074's wave 6; until then it is unchanged. What a failover can then lose, and the
+> requirement each store must meet in ADR-0074's wave 1 or wave 6, are in ADR-0074 D13.
+
 ### 12. Ingress / LB + health contract + MCP (Q11)
 - **Scope: operator/API plane incl. MCP + streaming.** MCP behind active–active pulls MCP state into
   §4/§5, **held as core-owned durable state**: the **MCP session registry → durable (core)** and the
@@ -2936,6 +2989,15 @@ Proposed targets for the team to ratify:
   "no acknowledged-write loss while quorum exists," **not** "writes always available" — quorum loss
   blocks writes deliberately. Async profile is a documented opt-out with a bounded loss window.
 
+> **Update (2026-10-30, ADR-0074 conflict 8; decided by Nathan Dornbrook).** The Postgres-primary
+> bullet above is kept as written. RPO zero for acknowledged writes is no longer a target: with the
+> decided asynchronous default (the update at the end of §11), a failover can lose writes the old
+> primary acknowledged but had not yet sent to the promoted standby. That loss is an accepted risk
+> (ADR-0074, Accepted risks), and each store must meet the requirement ADR-0074 D13 sets for it. This
+> decision does not change the RTO targets above. Asynchronous replication is the decided default (it ships in
+> ADR-0074's wave 6), not an opt-out; ADR-0074 sets no bound on its loss window beyond the failover
+> tool's lag cap, which its wave 6 sets deliberately (ADR-0074 D13).
+
 ### 14. Testing — failover harness (Q12)
 A **failover test harness** stands up the Patroni+etcd+HAProxy stack and **injects a primary kill
 mid-test**, asserting: pool reconnects to the promoted primary; **operator sessions survive** (§4);
@@ -2944,6 +3006,12 @@ effectively-once at the receiver** (§5/§6); NOTIFY listeners **cursor-poll for
 committed events (§5); in-flight commands re-drive (§7); **directory re-home races do not lose or
 duplicate** (§7). It must also cover **standby loss** (quorum-degrade behavior, §11). Owned by
 `build-ci` + `release-deploy`; scenarios by `chaos-injector`.
+
+> **Update (2026-10-30, ADR-0074 conflict 8).** The standby-loss scenario above applies to every profile; on the
+> synchronous profiles it also covers quorum-degrade. Under the decided asynchronous default, the harness also runs a failover that
+> loses acknowledged writes, against the per-store requirements in ADR-0074 D13. On that failover the
+> assertions above (sessions survive, no committed event lost, no double-dispatch) hold only as far as
+> those requirements make them hold.
 
 ## Decomposition into child workstreams
 
@@ -2970,7 +3038,7 @@ This ADR records the model and principles. Each area becomes a child ADR/issue:
 6. **PKI/CA HA** — shared CA key custody + node admission (not `SecretCodec`; §8 Update
    2026-09-23), CRL publication state machine, KEK versioning/rollout, enrollment to PG (§8).
 7. **HA-PG delivery** — Patroni+etcd+HAProxy profile with **selectable durability (3-node quorum
-   default)** + operator-plane LB (§11).
+   default)** + operator-plane LB (§11). *(Update 2026-10-30: the decided default becomes asynchronous; ADR-0074 conflict 8, §11 update.)*
 8. **Health contract + BYO-LB doc** (§12).
 9. **Failover test harness** incl. quorum-degrade + re-home-race cases (§14).
 10. **Background-job replica-safety classification (finding 4).** Active–active means every *existing*
@@ -2998,7 +3066,7 @@ This ADR records the model and principles. Each area becomes a child ADR/issue:
 - HA deployments **require the gateway** and take on **net-new distributed intra-cluster routing** and
   **shared presence state** — the honestly-priced cost of gateway-fronting.
 - We take on **operating a shipped HA-PG stack** (Patroni/etcd/HAProxy) with a **3-node quorum**
-  default footprint.
+  default footprint. *(Update 2026-10-30: the decided default becomes asynchronous; ADR-0074 conflict 8, §11 update.)*
 - We accept a **session-expiry monotonicity regression** on the DB host in exchange for shareable
   durable sessions (§4).
 - The **effectively-once** guarantee is contingent on **WS-0** (durable agent dedup); until it lands
@@ -3022,7 +3090,8 @@ This ADR records the model and principles. Each area becomes a child ADR/issue:
 
 - **Read-replica query routing** (§10) — later, opt-in, per-query-class.
 - **Second coordination backend** (Redis/NATS) (§3) — built only when SaaS scale demands it.
-- **Cross-zone agent failover** (§7) — deliberately not offered.
+- **Cross-zone agent failover** (§7) — deliberately not offered. *Update (2026-10-30, ADR-0074 D9):
+  offered for roaming devices within their own tenant only; see the dated update in §7.*
 - **Finer intra-zone gateway sharding** (§7) — handled by adding nodes.
 
 ## Review findings incorporated — round 1 (pre-open)

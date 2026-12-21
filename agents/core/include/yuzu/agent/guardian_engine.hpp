@@ -1871,11 +1871,16 @@ YUZU_EXPORT void guardian_emit_drift_for_test(
 /// anonymous-namespace `guardian_persist_baseline`/`guardian_seed_baseline`
 /// (internal linkage) — not friends, no GuardianEngine state involved. No
 /// production caller.
-YUZU_EXPORT void guardian_persist_baseline_for_test(KvStore& kv, const std::string& rule_id,
+YUZU_EXPORT void guardian_persist_baseline_for_test(IJournalStore& kv, const std::string& rule_id,
                                                     const std::string& fingerprint,
                                                     const std::string& hash);
+/// #9077: as above, returning the outcome name ("written", "refused" or "failed").
+YUZU_EXPORT std::string
+guardian_persist_baseline_outcome_for_test(IJournalStore& kv, const std::string& rule_id,
+                                           const std::string& fingerprint,
+                                           const std::string& hash);
 YUZU_EXPORT std::optional<std::string>
-guardian_seed_baseline_for_test(KvStore& kv, const std::string& rule_id,
+guardian_seed_baseline_for_test(IJournalStore& kv, const std::string& rule_id,
                                 const std::string& fingerprint);
 
 } // namespace yuzu::agent

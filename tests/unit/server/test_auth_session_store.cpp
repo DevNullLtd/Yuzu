@@ -30,12 +30,16 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+using yuzu::server::auth::SessionTouch;
 
 using yuzu::server::AuthRoutes;
 using yuzu::server::Config;
@@ -146,7 +150,7 @@ TEST_CASE("AuthManager+SessionStore: mark_session_mfa_verified stores the carrie
 
     auto token = mgr->create_local_session_for_test("alice", Role::admin, /*mfa_verified=*/false);
     REQUIRE_FALSE(token.empty());
-    auto before = mgr->validate_session(token);
+    auto before = mgr->validate_session(token, SessionTouch::kSlide);
     REQUIRE(before.has_value());
     CHECK(before->steady_mfa_verified.time_since_epoch().count() == 0);
 
@@ -157,7 +161,7 @@ TEST_CASE("AuthManager+SessionStore: mark_session_mfa_verified stores the carrie
     REQUIRE(g1.has_value());
     CHECK(*g1 > *g0); // every replica's cache drops its stale copy on the next refresh
 
-    auto after = mgr->validate_session(token);
+    auto after = mgr->validate_session(token, SessionTouch::kSlide);
     REQUIRE(after.has_value());
     CHECK(after->steady_mfa_verified.time_since_epoch().count() != 0);
     // A fresh proof: derived from the DB-authored instant, so its age is small and never negative.
@@ -167,7 +171,7 @@ TEST_CASE("AuthManager+SessionStore: mark_session_mfa_verified stores the carrie
 
     // A second manager on the same store (another replica) sees the proof through the durable row.
     auto other = make_mgr(store);
-    auto seen = other->validate_session(token);
+    auto seen = other->validate_session(token, SessionTouch::kSlide);
     REQUIRE(seen.has_value());
     CHECK(seen->steady_mfa_verified.time_since_epoch().count() != 0);
 
@@ -188,7 +192,7 @@ TEST_CASE("AuthManager+SessionStore: create_local_session → validate round-tri
     auto token = mgr->create_local_session_for_test("alice", Role::admin, /*mfa_verified=*/true);
     REQUIRE_FALSE(token.empty());
 
-    auto s = mgr->validate_session(token);
+    auto s = mgr->validate_session(token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK(s->username == "alice");
     CHECK(s->role == Role::admin);
@@ -209,6 +213,161 @@ TEST_CASE("AuthManager+SessionStore: create_local_session → validate round-tri
     CHECK(by_digest->has_value());
 }
 
+namespace {
+
+// Move a durable session row's idle anchor `ms` into the past (the store authors it from the
+// database clock, so the only way to age it without sleeping is to edit the row).
+void age_session_row(PgPool& pool, const std::string& token, long long ms) {
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    auto r = yuzu::server::pg::exec_params(
+        lease.get(),
+        "UPDATE session_store.sessions SET last_activity_ms = last_activity_ms - $2::bigint "
+        "WHERE token_hash = $1",
+        std::vector<std::string>{AuthManager::sha256_hex(token), std::to_string(ms)});
+    INFO(PQresultErrorMessage(r.get()));
+    REQUIRE(r.status() == PGRES_COMMAND_OK);
+}
+
+std::int64_t stored_last_activity_ms(SessionStore& store, const std::string& token) {
+    auto found = store.find(AuthManager::sha256_hex(token));
+    REQUIRE(found.has_value());
+    REQUIRE(found->has_value());
+    return found->value().row.last_activity_ms;
+}
+
+} // namespace
+
+TEST_CASE("AuthManager+SessionStore: SessionTouch::kNone adjudicates but records no activity (#7815)",
+          "[auth][session_store][pg][touch][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, authsess_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    SessionStore store{pool};
+    REQUIRE(store.is_open());
+
+    auto minter = make_mgr(store);
+    minter->set_session_inactivity(std::chrono::seconds(4));
+    const auto token = minter->create_local_session_for_test("alice", Role::user, false);
+    REQUIRE_FALSE(token.empty());
+
+    // Three seconds idle: inside the 4 s window, and old enough that an ordinary request slides
+    // the anchor in the cache AND writes it through (the persist throttle is half the window).
+    age_session_row(pool, token, 3000);
+    const auto aged_ms = stored_last_activity_ms(store, token);
+
+    // A COLD replica reads the aged row.
+    auto b = make_mgr(store);
+    b->set_session_inactivity(std::chrono::seconds(4));
+    const auto age_of = [](const yuzu::server::auth::Session& s) {
+        return std::chrono::system_clock::now() - s.last_activity_at;
+    };
+
+    const auto first = b->validate_session(token, yuzu::server::auth::SessionTouch::kNone);
+    REQUIRE(first.has_value());
+    CHECK(age_of(*first) >= std::chrono::milliseconds(2800));
+    CHECK(stored_last_activity_ms(store, token) == aged_ms); // no touch_activity
+
+    // A cache hit under kNone slides nothing either, in the cache or in the row.
+    for (int i = 0; i < 3; ++i) {
+        const auto again = b->validate_session(token, yuzu::server::auth::SessionTouch::kNone);
+        REQUIRE(again.has_value());
+        CHECK(again->last_activity_at == first->last_activity_at);
+        CHECK(again->steady_last_activity == first->steady_last_activity);
+    }
+    CHECK(stored_last_activity_ms(store, token) == aged_ms);
+
+    // The control: an ordinary request slides the cache entry and writes the row through.
+    const auto slid = b->validate_session(token, yuzu::server::auth::SessionTouch::kSlide);
+    REQUIRE(slid.has_value());
+    CHECK(age_of(*slid) < std::chrono::milliseconds(1000));
+    CHECK(slid->steady_last_activity > first->steady_last_activity);
+    CHECK(stored_last_activity_ms(store, token) > aged_ms);
+}
+
+TEST_CASE("AuthManager+SessionStore: SessionTouch verdicts are identical in both modes (#7815)",
+          "[auth][session_store][pg][touch][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, authsess_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    SessionStore store{pool};
+    REQUIRE(store.is_open());
+    auto minter = make_mgr(store);
+    minter->set_session_inactivity(std::chrono::seconds(4));
+
+    for (const auto touch : {yuzu::server::auth::SessionTouch::kSlide,
+                             yuzu::server::auth::SessionTouch::kNone}) {
+        // Idle past the window on a cold replica: refused in both modes.
+        const auto idle = minter->create_local_session_for_test("alice", Role::user, false);
+        age_session_row(pool, idle, 10'000);
+        auto cold = make_mgr(store);
+        cold->set_session_inactivity(std::chrono::seconds(4));
+        CHECK_FALSE(cold->validate_session(idle, touch).has_value());
+
+        // Absolute expiry on a cold replica: refused in both modes.
+        const auto expiring = minter->create_local_session_for_test("alice", Role::user, false);
+        {
+            auto lease = pool.acquire();
+            REQUIRE(lease);
+            auto r = yuzu::server::pg::exec_params(
+                lease.get(),
+                "UPDATE session_store.sessions SET expires_at_ms = "
+                "(extract(epoch from now())*1000)::bigint - 1000 WHERE token_hash = $1",
+                std::vector<std::string>{AuthManager::sha256_hex(expiring)});
+            INFO(PQresultErrorMessage(r.get()));
+            REQUIRE(r.status() == PGRES_COMMAND_OK);
+        }
+        auto cold2 = make_mgr(store);
+        CHECK_FALSE(cold2->validate_session(expiring, touch).has_value());
+
+        // A stale cache entry is checked against the authoritative row before it is evicted:
+        // a session active on another replica is kept, in both modes.
+        const auto live = minter->create_local_session_for_test("alice", Role::user, false);
+        auto warm = make_mgr(store);
+        warm->set_session_inactivity(std::chrono::seconds(4));
+        REQUIRE(warm->validate_session(live, yuzu::server::auth::SessionTouch::kNone).has_value());
+        warm->idle_session_for_test(live, std::chrono::milliseconds(5000)); // cache says idle
+        CHECK(warm->validate_session(live, touch).has_value());             // the row says active
+
+        // An unknown, an empty and an over-long token.
+        CHECK_FALSE(warm->validate_session("no-such-session", touch).has_value());
+        CHECK_FALSE(warm->validate_session("", touch).has_value());
+        CHECK_FALSE(warm->validate_session(std::string(65, 'a'), touch).has_value());
+    }
+}
+
+TEST_CASE("AuthManager+SessionStore: a failed idle re-read is unreadable, not a revocation (#7815)",
+          "[auth][session_store][pg][touch][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, authsess_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    SessionStore store{pool};
+    REQUIRE(store.is_open());
+    auto mgr = make_mgr(store);
+    mgr->set_session_inactivity(std::chrono::seconds(4));
+    const auto token = mgr->create_local_session_for_test("alice", Role::user, false);
+
+    // A healthy validation confirms the generation view and caches the row, so the next call
+    // is a cache hit (not the cold-miss read, which already reports `unreadable`).
+    REQUIRE(mgr->validate_session(token, yuzu::server::auth::SessionTouch::kNone).has_value());
+    mgr->idle_session_for_test(token, std::chrono::milliseconds(5000)); // the cached anchor is old
+
+    // Break the row read only: the generation read still answers, so the view stays fresh.
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto r = yuzu::server::pg::exec_params(
+            lease.get(),
+            "ALTER TABLE session_store.sessions RENAME COLUMN display_name TO display_name_gone",
+            std::vector<std::string>{});
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    }
+    REQUIRE(store.read_generation().has_value());
+    REQUIRE_FALSE(store.find(AuthManager::sha256_hex(token)).has_value());
+
+    bool unreadable = false;
+    CHECK_FALSE(mgr->validate_session(token, yuzu::server::auth::SessionTouch::kNone, &unreadable)
+                    .has_value()); // still refused: no false keep-alive
+    CHECK(unreadable);             // but not read as a definitive "no"
+}
+
 TEST_CASE("AuthManager+SessionStore: a session survives on a fresh replica",
           "[auth][session_store][pg]") {
     YUZU_REQUIRE_PG_DB_TPL(db, authsess_tpl);
@@ -223,7 +382,7 @@ TEST_CASE("AuthManager+SessionStore: a session survives on a fresh replica",
     // A fresh AuthManager sharing the same store = a second replica / a restart:
     // its cache is cold, so validation must read the durable row.
     auto b = make_mgr(store);
-    auto s = b->validate_session(token);
+    auto s = b->validate_session(token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK(s->username == "bob");
     CHECK(s->role == Role::user);
@@ -241,14 +400,14 @@ TEST_CASE("AuthManager+SessionStore: elevation persists and is honored on a fres
     REQUIRE_FALSE(token.empty());
 
     // Base role is user until elevated.
-    CHECK(effective_role(*a->validate_session(token)) == Role::user);
+    CHECK(effective_role(*a->validate_session(token, SessionTouch::kSlide)) == Role::user);
 
     auto until = a->elevate_session(token, std::chrono::seconds(120));
     REQUIRE(until.has_value());
 
     // Reflected on the SAME manager…
     {
-        auto s = a->validate_session(token);
+        auto s = a->validate_session(token, SessionTouch::kSlide);
         REQUIRE(s.has_value());
         CHECK(is_elevated(*s));
         CHECK(effective_role(*s) == Role::admin);
@@ -258,7 +417,7 @@ TEST_CASE("AuthManager+SessionStore: elevation persists and is honored on a fres
     // the (120s) window and is_elevated holds.
     {
         auto b = make_mgr(store);
-        auto s = b->validate_session(token);
+        auto s = b->validate_session(token, SessionTouch::kSlide);
         REQUIRE(s.has_value());
         CHECK(is_elevated(*s));
         CHECK(effective_role(*s) == Role::admin);
@@ -268,7 +427,7 @@ TEST_CASE("AuthManager+SessionStore: elevation persists and is honored on a fres
     CHECK(a->revoke_elevation(token).value_or(false));
     {
         auto c = make_mgr(store);
-        auto s = c->validate_session(token);
+        auto s = c->validate_session(token, SessionTouch::kSlide);
         REQUIRE(s.has_value());
         CHECK_FALSE(is_elevated(*s));
         CHECK(effective_role(*s) == Role::user);
@@ -284,14 +443,14 @@ TEST_CASE("AuthManager+SessionStore: invalidate deletes the durable session",
 
     auto a = make_mgr(store);
     auto token = a->create_local_session_for_test("dave", Role::admin, /*mfa_verified=*/true);
-    REQUIRE(a->validate_session(token).has_value());
+    REQUIRE(a->validate_session(token, SessionTouch::kSlide).has_value());
 
     CHECK(a->invalidate_session(token)); // happy path: durable delete persisted
     // Gone on A (local cache + durable row erased)…
-    CHECK_FALSE(a->validate_session(token).has_value());
+    CHECK_FALSE(a->validate_session(token, SessionTouch::kSlide).has_value());
     // …and on a fresh replica (the durable row is deleted).
     auto b = make_mgr(store);
-    CHECK_FALSE(b->validate_session(token).has_value());
+    CHECK_FALSE(b->validate_session(token, SessionTouch::kSlide).has_value());
 }
 
 TEST_CASE("AuthManager+SessionStore: invalidate_user_sessions kills every device",
@@ -311,9 +470,9 @@ TEST_CASE("AuthManager+SessionStore: invalidate_user_sessions kills every device
     CHECK(res.count == 2);
 
     auto b = make_mgr(store);
-    CHECK_FALSE(b->validate_session(t1).has_value());
-    CHECK_FALSE(b->validate_session(t2).has_value());
-    CHECK(b->validate_session(other).has_value()); // frank untouched
+    CHECK_FALSE(b->validate_session(t1, SessionTouch::kSlide).has_value());
+    CHECK_FALSE(b->validate_session(t2, SessionTouch::kSlide).has_value());
+    CHECK(b->validate_session(other, SessionTouch::kSlide).has_value()); // frank untouched
 }
 
 TEST_CASE("AuthManager+SessionStore: a role change durably wipes the user's sessions",
@@ -326,14 +485,14 @@ TEST_CASE("AuthManager+SessionStore: a role change durably wipes the user's sess
     auto a = make_mgr_with_config(store);
     REQUIRE(a->upsert_user("gina", "secret123456", Role::user));
     auto token = a->create_local_session_for_test("gina", Role::user, false);
-    REQUIRE(a->validate_session(token).has_value());
+    REQUIRE(a->validate_session(token, SessionTouch::kSlide).has_value());
 
     // Promote gina → the stale-role session must not survive on any replica:
     // wipe_user_sessions_durable deletes the durable rows (fail-closed on error).
     REQUIRE(a->update_role("gina", Role::admin));
-    CHECK_FALSE(a->validate_session(token).has_value());
+    CHECK_FALSE(a->validate_session(token, SessionTouch::kSlide).has_value());
     auto b = make_mgr(store);
-    CHECK_FALSE(b->validate_session(token).has_value()); // gone fleet-wide
+    CHECK_FALSE(b->validate_session(token, SessionTouch::kSlide).has_value()); // gone fleet-wide
 }
 
 TEST_CASE("AuthManager+SessionStore: a durable-clear failure fails revoke CLOSED, not false-ok",
@@ -349,7 +508,7 @@ TEST_CASE("AuthManager+SessionStore: a durable-clear failure fails revoke CLOSED
     auto a = make_mgr(store);
     auto token = a->create_local_session_for_test("jack", Role::user, /*mfa_verified=*/true);
     REQUIRE(a->elevate_session(token, std::chrono::seconds(120)).has_value());
-    REQUIRE(is_elevated(*a->validate_session(token))); // live elevation, cached on `a`
+    REQUIRE(is_elevated(*a->validate_session(token, SessionTouch::kSlide))); // live elevation, cached on `a`
 
     // Fault-inject: drop the schema so the durable clear_elevation UPDATE fails.
     {
@@ -414,7 +573,7 @@ TEST_CASE("AuthManager+SessionStore: revoke_elevation after elevate_session stil
     // The caller is told the answer is "unknown", so it cannot audit `was_elevated=true`.
     CHECK(lookup_degraded);
     auto b = make_mgr(store); // a fresh replica reads the durable row
-    const auto s = b->validate_session(token);
+    const auto s = b->validate_session(token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK_FALSE(is_elevated(*s)); // the durable elevation is gone
     CHECK(effective_role(*s) == Role::user);
@@ -441,7 +600,7 @@ TEST_CASE("AuthManager+SessionStore: revoke_elevation with BOTH the find and the
     CHECK(rev.error().find("session lookup degraded") != std::string::npos);
     CHECK(rev.error().find("durable clear also failed") != std::string::npos);
     auto b = make_mgr(store);
-    const auto s = b->validate_session(token);
+    const auto s = b->validate_session(token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK(is_elevated(*s)); // still live durably: the caller must see the failure
 }
@@ -482,7 +641,7 @@ TEST_CASE("AuthManager+SessionStore: a failed single-session invalidate reports 
 
     auto a = make_mgr(store);
     auto token = a->create_local_session_for_test("kate", Role::user, /*mfa_verified=*/false);
-    REQUIRE(a->validate_session(token).has_value());
+    REQUIRE(a->validate_session(token, SessionTouch::kSlide).has_value());
 
     // Fault-inject: drop the schema so the durable DELETE fails.
     {
@@ -523,7 +682,7 @@ TEST_CASE("AuthRoutes /logout: success clears the cookie; a durable-delete failu
         CHECK(res->status == 200);
         CHECK(res->get_header_value("HX-Redirect") == "/home");
         CHECK(res->get_header_value("Set-Cookie").find("Max-Age=0") != std::string::npos);
-        CHECK_FALSE(h.mgr->validate_session(tok).has_value()); // durable row gone
+        CHECK_FALSE(h.mgr->validate_session(tok, SessionTouch::kSlide).has_value()); // durable row gone
     }
 
     SECTION("success — non-HTMX: cookie cleared + {\"status\":\"ok\"}") {
@@ -533,12 +692,12 @@ TEST_CASE("AuthRoutes /logout: success clears the cookie; a durable-delete failu
         CHECK(res->status == 200);
         CHECK(res->body.find("\"status\":\"ok\"") != std::string::npos);
         CHECK(res->get_header_value("Set-Cookie").find("Max-Age=0") != std::string::npos);
-        CHECK_FALSE(h.mgr->validate_session(tok).has_value());
+        CHECK_FALSE(h.mgr->validate_session(tok, SessionTouch::kSlide).has_value());
     }
 
     SECTION("durable-delete failure — HTMX fails CLOSED (503, cookie kept, no redirect)") {
         auto tok = h.mgr->create_local_session_for_test("htmx-degrade", Role::user, /*mfa=*/false);
-        REQUIRE(h.mgr->validate_session(tok).has_value());
+        REQUIRE(h.mgr->validate_session(tok, SessionTouch::kSlide).has_value());
         drop_session_schema(pool); // the DELETE inside invalidate_session now fails
         auto res = h.sink.dispatch("POST", "/logout", "", "application/json", cookie_hdrs(tok, true));
         REQUIRE(res);
@@ -550,7 +709,7 @@ TEST_CASE("AuthRoutes /logout: success clears the cookie; a durable-delete failu
 
     SECTION("durable-delete failure — non-HTMX fails CLOSED (503, cookie kept, partial)") {
         auto tok = h.mgr->create_local_session_for_test("json-degrade", Role::user, /*mfa=*/false);
-        REQUIRE(h.mgr->validate_session(tok).has_value());
+        REQUIRE(h.mgr->validate_session(tok, SessionTouch::kSlide).has_value());
         drop_session_schema(pool);
         auto res = h.sink.dispatch("POST", "/logout", "", "application/json", cookie_hdrs(tok, false));
         REQUIRE(res);
@@ -585,7 +744,7 @@ TEST_CASE("AuthManager+SessionStore: the validate cache is trusted only after th
         auto tok = a->create_local_session_for_test("kate", Role::user, /*mfa=*/false);
         // First validate on a healthy store CONFIRMS the generation view and
         // re-caches the row (session_gen_valid_ = true, anchor = now).
-        REQUIRE(a->validate_session(tok).has_value());
+        REQUIRE(a->validate_session(tok, SessionTouch::kSlide).has_value());
         // Brownout: the durable store vanishes. Well within the stale-serve
         // bound the confirmed view is still trusted, so the cached session is
         // served WITHOUT the store — a cache hit, not an authoritative read.
@@ -603,7 +762,7 @@ TEST_CASE("AuthManager+SessionStore: the validate cache is trusted only after th
         // false-red inherent to testing a 30s bound without an injectable clock
         // (that numeric leg is deferred with #3716 / #3715).
         REQUIRE_FALSE(store.read_generation().has_value()); // schema is really gone
-        CHECK(a->validate_session(tok).has_value());
+        CHECK(a->validate_session(tok, SessionTouch::kSlide).has_value());
     }
 
     SECTION("unconfirmed view is never trusted — a cached session fails closed") {
@@ -618,7 +777,7 @@ TEST_CASE("AuthManager+SessionStore: the validate cache is trusted only after th
         // cache is not served under an unconfirmed generation view (a trusted
         // cache would have returned the session without touching the store).
         drop_session_schema(pool);
-        CHECK_FALSE(a->validate_session(tok).has_value());
+        CHECK_FALSE(a->validate_session(tok, SessionTouch::kSlide).has_value());
     }
 }
 
@@ -653,18 +812,18 @@ TEST_CASE("AuthManager+SessionStore: an empty token is refused without touching 
     const auto refresh_degrades = [&] { return degrades("generation_refresh"); };
 
     // An empty token (the no-cookie case) never reaches the store.
-    CHECK_FALSE(mgr->validate_session("").has_value());
+    CHECK_FALSE(mgr->validate_session("", SessionTouch::kSlide).has_value());
     CHECK(validate_degrades() == 0);
     CHECK(refresh_degrades() == 0);
 
     // Positive control: a non-empty token the replica has not seen DOES go to the store, so
     // both counters above are able to move.
-    CHECK_FALSE(mgr->validate_session("not-a-session-token").has_value());
+    CHECK_FALSE(mgr->validate_session("not-a-session-token", SessionTouch::kSlide).has_value());
     CHECK(validate_degrades() == 1);
     CHECK(refresh_degrades() == 1);
 
     // And the empty token still does not move either of them.
-    CHECK_FALSE(mgr->validate_session("").has_value());
+    CHECK_FALSE(mgr->validate_session("", SessionTouch::kSlide).has_value());
     CHECK(validate_degrades() == 1);
     CHECK(refresh_degrades() == 1);
 }
@@ -675,11 +834,11 @@ TEST_CASE("AuthManager+SessionStore: an empty token is refused without touching 
 TEST_CASE("AuthManager legacy path: an empty token never matches a session",
           "[auth][session]") {
     AuthManager mgr;
-    CHECK_FALSE(mgr.validate_session("").has_value());
+    CHECK_FALSE(mgr.validate_session("", SessionTouch::kSlide).has_value());
     const auto token = mgr.create_local_session_for_test("alice", Role::user, /*mfa=*/false);
     REQUIRE_FALSE(token.empty());
-    CHECK(mgr.validate_session(token).has_value());
-    CHECK_FALSE(mgr.validate_session("").has_value());
+    CHECK(mgr.validate_session(token, SessionTouch::kSlide).has_value());
+    CHECK_FALSE(mgr.validate_session("", SessionTouch::kSlide).has_value());
 }
 
 namespace {
@@ -711,7 +870,7 @@ void delete_session_rows_raw(PgPool& pool) {
 // Validate `tok` on `mgr` after forcing the generation poll to run now.
 bool validates_after_poll(AuthManager& mgr, const std::string& tok) {
     mgr.expire_session_generation_poll_for_test();
-    return mgr.validate_session(tok).has_value();
+    return mgr.validate_session(tok, SessionTouch::kSlide).has_value();
 }
 
 } // namespace
@@ -758,7 +917,7 @@ TEST_CASE("AuthManager+SessionStore: a LOWER durable generation clears the repli
     SECTION("an unchanged generation does not clear the cache (no thrash)") {
         auto a = make_mgr(store);
         auto tok = a->create_local_session_for_test("sol", Role::user, /*mfa=*/false);
-        REQUIRE(a->validate_session(tok).has_value()); // confirms the view, re-caches
+        REQUIRE(a->validate_session(tok, SessionTouch::kSlide).has_value()); // confirms the view, re-caches
         // Remove the row out-of-band with NO generation bump. Only a cache clear
         // could expose it: an unchanged generation must keep serving the cache.
         delete_session_rows_raw(pool);
@@ -769,7 +928,7 @@ TEST_CASE("AuthManager+SessionStore: a LOWER durable generation clears the repli
     SECTION("a normal advance still clears the cache") {
         auto a = make_mgr(store);
         auto tok = a->create_local_session_for_test("tess", Role::user, /*mfa=*/false);
-        REQUIRE(a->validate_session(tok).has_value());
+        REQUIRE(a->validate_session(tok, SessionTouch::kSlide).has_value());
         delete_session_rows_raw(pool);
         set_write_generation_raw(pool, 1'000'000); // far above any plausible cached value
         CHECK_FALSE(validates_after_poll(*a, tok));
@@ -778,7 +937,7 @@ TEST_CASE("AuthManager+SessionStore: a LOWER durable generation clears the repli
     SECTION("a failed generation read keeps the cache unchanged") {
         auto a = make_mgr(store);
         auto tok = a->create_local_session_for_test("uma", Role::user, /*mfa=*/false);
-        REQUIRE(a->validate_session(tok).has_value());
+        REQUIRE(a->validate_session(tok, SessionTouch::kSlide).has_value());
         drop_session_schema(pool);
         REQUIRE_FALSE(store.read_generation().has_value()); // fault-inject took effect
         // The poll runs and fails: the cached session is still served (inside
@@ -974,7 +1133,7 @@ TEST_CASE("AuthManager+SessionStore: create_local_session stores the carried pro
     CHECK(row.mfa_bind_seq == 1);
 
     // The cached proof ages from the verification, so it is already ~20 s old.
-    auto s = mgr->validate_session(token);
+    auto s = mgr->validate_session(token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     const auto age = std::chrono::steady_clock::now() - s->steady_mfa_verified;
     CHECK(age >= std::chrono::seconds(19));
@@ -1076,7 +1235,7 @@ TEST_CASE("AuthManager+SessionStore: stamping a carried proof stores it; a futur
     const auto g1 = store.read_generation();
     REQUIRE(g1.has_value());
     CHECK(*g1 > *g0);
-    auto cached = mgr->validate_session(token);
+    auto cached = mgr->validate_session(token, SessionTouch::kSlide);
     REQUIRE(cached.has_value());
     CHECK(cached->steady_mfa_verified.time_since_epoch().count() != 0);
 
@@ -1088,7 +1247,7 @@ TEST_CASE("AuthManager+SessionStore: stamping a carried proof stores it; a futur
     row = durable_row(store, token);
     CHECK(row.mfa_verified_ms == 0);
     CHECK(row.mfa_factor_gen == 0);
-    auto after = mgr->validate_session(token);
+    auto after = mgr->validate_session(token, SessionTouch::kSlide);
     REQUIRE(after.has_value());
     CHECK(after->steady_mfa_verified.time_since_epoch().count() == 0);
     CHECK(counter_value(metrics, "yuzu_auth_mfa_verification_future_dated_total") == 2.0);
@@ -1139,7 +1298,7 @@ TEST_CASE("AuthManager legacy path: a carried proof is stored, a future one refu
 
     auto token = mgr.create_local_session("alice", Role::user, "", LocalMfaProof{3, wall - 30'000});
     REQUIRE_FALSE(token.empty());
-    auto s = mgr.validate_session(token);
+    auto s = mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     const auto age = std::chrono::steady_clock::now() - s->steady_mfa_verified;
     CHECK(age >= std::chrono::seconds(29));
@@ -1156,7 +1315,7 @@ TEST_CASE("AuthManager legacy path: a carried proof is stored, a future one refu
           AuthManager::MfaStampOutcome::kFutureDated);
     CHECK(mgr.stamp_session_mfa_proof(bare, {3, wall - 10'000}) ==
           AuthManager::MfaStampOutcome::kStamped);
-    auto stamped = mgr.validate_session(bare);
+    auto stamped = mgr.validate_session(bare, SessionTouch::kSlide);
     REQUIRE(stamped.has_value());
     CHECK(stamped->steady_mfa_verified.time_since_epoch().count() != 0);
 }

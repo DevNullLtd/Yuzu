@@ -24,10 +24,28 @@ Checks live in PR 1.1a (1 and 5 extended to the 1.1b, 1.1c-1 and 1.1c-2 files):
 Live from PR 1.1b:
   9. every test title named in a `kRows*` contract-row table of a 1.1 header exists as a
      `TEST_CASE` title in a `tests/unit/server/test_outbound_*.cpp` file.
+Live from PR 1.2:
+ 11. no `server/core/src/outbound_*` file except `outbound_strict_json.cpp` holds `json::parse(`
+     or `sax_parse(` (comments stripped), so one parser reads every vendor body and pack.
+ 12. `outbound_pack.{hpp,cpp}` construct no `json_pointer`; `parse_pack_pointer` builds them all.
+ 13. `server.cpp` calls `load_packs(kBundledOutboundPacks)` and the failure branch sets
+     `startup_failed_`. A source scan only; it does not prove behaviour.
 Live from PR 1.1c-2:
   6. every header name in the brace list of `forbidden_header` in `outbound_transport.cpp` (the
      names the transport owns) is also reserved by the registry (`kReservedHeaders` or the
      `Proxy-` prefix), so a definition cannot set a header the transport refuses.
+Live from PR 1.6:
+ 16. the sender's wiring in `server.cpp`: made after the request store, its members declared after
+     the enqueue service, its thread under the job's assertion and leader gate, and the thread joined
+     before the sender and the stores are reset. A source scan; it does not prove behaviour. Check 14
+     also requires the connection store's destination-mismatch sink to be wired.
+Live from PR 1.7:
+ 16 (extended). the audit reconciler's thread is wired the same way (declared, started under
+     `lifecycle_mu_` with the same recheck, under its own job's assertion and leader gate) and joined
+     before the sender thread, the sender and the stores.
+ 17. `outbound_sender.cpp` starts a thread only inside `WorkerGroup`, whose destructor and
+     `join_all` join every thread; it never detaches one. So the one join of the sender thread in
+     `server.cpp` covers every worker `run()` started. A source scan; it does not prove behaviour.
 Check 3 has no target yet (no file includes an outbound store): it is a function with a synthetic
 mutant (a self-test input that must fail) so a target-less check cannot rot. A later PR makes it
 live and extends ONE_ONE_FILES.
@@ -140,6 +158,19 @@ ONE_ONE_FILES = (
     "tests/unit/server/test_outbound_prepare.cpp",
     "tests/unit/server/test_outbound_injection.cpp",
     "tests/unit/server/test_outbound_injection_freed.cpp",
+    "server/core/src/outbound_pack.hpp",
+    "server/core/src/outbound_pack.cpp",
+    "tests/unit/server/outbound_header_names.hpp",
+    "tests/unit/server/test_outbound_pack.cpp",
+    "server/core/src/outbound_connection.hpp",
+    "server/core/src/outbound_connection.cpp",
+    "tests/unit/server/outbound_connection_support.hpp",
+    "tests/unit/server/test_outbound_connection.cpp",
+    "server/core/src/outbound_sha256.hpp",
+    "server/core/src/outbound_request.hpp",
+    "server/core/src/outbound_request.cpp",
+    "tests/unit/server/outbound_request_support.hpp",
+    "tests/unit/server/test_outbound_request.cpp",
 )
 
 # The only two 1.1 files that may include outbound_transport.hpp (checks 1 and 2).
@@ -299,7 +330,9 @@ def check2(files):
     )
 
 
-# --- check 3: no target yet, mutant only ------------------------------------------------------
+# --- check 3: who may include an outbound store -----------------------------------------------
+# The two files outside the engine that wire and probe the connection store.
+STORE_INCLUDERS = ("server/core/src/health_routes.cpp", "server/core/src/server.cpp")
 def check3(files):
     """No outbound_*_store.hpp include from a file whose own name does not start `outbound_`
     (or `test_outbound_`)."""
@@ -309,6 +342,238 @@ def check3(files):
         if not re.match(r"(test_)?outbound_", rel.rpartition("/")[2])
         and any(re.search(r"(^|/)outbound_\w+_store\.hpp$", i) for i in _INCLUDE_RE.findall(text))
     )
+
+
+# --- one parser (check 11) --------------------------------------------------------------------
+_PARSE_RE = re.compile(r"json::parse\s*\(|sax_parse\s*\(", re.IGNORECASE)
+STRICT_JSON_CPP = "server/core/src/outbound_strict_json.cpp"
+
+
+def check11(files):
+    """Paths of `server/core/src/outbound_*` files, the strict parser aside, that hold
+    `json::parse(` or `sax_parse(` outside comments."""
+    return sorted(
+        rel
+        for rel, text in files.items()
+        if rel != STRICT_JSON_CPP and _PARSE_RE.search(_strip_comments(text))
+    )
+
+
+# --- no pointer built by the pack parser (check 12) -------------------------------------------
+PACK_FILES = ("server/core/src/outbound_pack.hpp", "server/core/src/outbound_pack.cpp")
+_POINTER_CTOR_RE = re.compile(r"json_pointer\s*[({]")
+
+
+def check12(files):
+    """Paths of pack files that construct a `json_pointer`, comments aside."""
+    return sorted(
+        rel for rel, text in files.items() if _POINTER_CTOR_RE.search(_strip_comments(text))
+    )
+
+
+# --- the boot hook (check 13) -----------------------------------------------------------------
+SERVER_CPP = "server/core/src/server.cpp"
+_BOOT_CALL_RE = re.compile(r"\bload_packs\s*\(\s*kBundledOutboundPacks\s*\)")
+_FAIL_BRANCH_RE = re.compile(r"if\s*\(\s*!\s*(\w+)\s*\)\s*\{(.*?)\n\s*\}", re.DOTALL)
+
+
+def check13(server_text):
+    """Problems with the boot hook: no `load_packs(kBundledOutboundPacks)` call, or no
+    `if (!<result>) { ... startup_failed_ = true; ... }` after it."""
+    code = _strip_comments(server_text)
+    call = _BOOT_CALL_RE.search(code)
+    if call is None:
+        return ["server.cpp does not call load_packs(kBundledOutboundPacks)"]
+    assigned = re.search(r"(\w+)\s*=\s*[\w:]*$", code[:call.start()].rstrip())
+    if assigned is None:
+        return ["the result of load_packs is not kept"]
+    name = assigned.group(1)
+    for branch in _FAIL_BRANCH_RE.finditer(code, call.end()):
+        if branch.group(1) == name:
+            if re.search(r"\bstartup_failed_\s*=\s*true\s*;", branch.group(2)):
+                return []
+            return ["the failure branch does not set startup_failed_"]
+    return ["no failure branch for the result of load_packs"]
+
+
+# --- the connection codec's wiring (check 14) ------------------------------------------------
+_ENROL_RE = re.compile(r"\bkek_enrolled_codecs\s*\(\s*\)\s*const\s*\{(.*?)\n    \}", re.DOTALL)
+_CODEC = "outbound_secret_codec_"
+
+
+def check14(server_text):
+    """Problems with the connection store's wiring in server.cpp: its codec not enrolled in
+    kek_enrolled_codecs(), `init` not called after the store is made, the codec not reset before
+    `auth_key_provider_.reset()`, or the destination-mismatch sink not set. A source scan: it says
+    nothing about what runs."""
+    code = _strip_comments(server_text)
+    problems = []
+    enrolled = _ENROL_RE.search(code)
+    if enrolled is None or f"out.push_back({_CODEC}.get())" not in enrolled.group(1):
+        problems.append(_CODEC + " is not in kek_enrolled_codecs()")
+    if not re.search(r"\boutbound_connection_store_->set_binding_mismatch_sink\s*\(\s*\[", code):
+        problems.append("the destination-mismatch sink is not wired")
+    made = re.search(r"make_unique\s*<\s*outbound::OutboundConnectionStore\s*>", code)
+    init = re.search(r"\b" + _CODEC + r"->init\s*\(", code)
+    if made is None or init is None or init.start() < made.start():
+        problems.append(_CODEC + "->init() is not called after the store is made")
+    reset = re.search(r"\b" + _CODEC + r"\.reset\s*\(\s*\)", code)
+    provider = re.search(r"\bauth_key_provider_\.reset\s*\(\s*\)", code)
+    if reset is None or provider is None or provider.start() < reset.start():
+        problems.append(_CODEC + " is not reset before auth_key_provider_")
+    return problems
+
+
+# --- the request store's wiring and teardown order (check 15) --------------------------------
+def check15(server_text):
+    """Problems with the request store and enqueue service in server.cpp: the service not made
+    after the request store, the members not declared after the connection store, or the
+    teardown not in the order service, backend, request store, connection store. A source scan:
+    it says nothing about what runs."""
+    code = _strip_comments(server_text)
+    problems = []
+
+    def first(pattern):
+        found = re.search(pattern, code)
+        return None if found is None else found.start()
+
+    made_store = first(r"make_unique\s*<\s*outbound::OutboundRequestStore\s*>")
+    made_service = first(r"make_unique\s*<\s*outbound::OutboundEnqueueService\s*>")
+    if made_store is None or made_service is None or made_service < made_store:
+        problems.append("the enqueue service is not made after the request store")
+    declared = [
+        first(r"unique_ptr\s*<\s*outbound::" + name + r"\s*>\s*" + member + r"\s*;")
+        for name, member in (
+            ("OutboundConnectionStore", "outbound_connection_store_"),
+            ("OutboundRequestStore", "outbound_request_store_"),
+            ("StoreSubmitBackend", "outbound_submit_backend_"),
+            ("OutboundEnqueueService", "outbound_enqueue_service_"),
+        )
+    ]
+    if None in declared or declared != sorted(declared):
+        problems.append("the request members are not declared after the connection store")
+    resets = [first(r"\b" + m + r"\.reset\s*\(\s*\)") for m in (
+        "outbound_enqueue_service_", "outbound_submit_backend_", "outbound_request_store_",
+        "outbound_connection_store_")]
+    if None in resets or resets != sorted(resets):
+        problems.append("the request stores are not reset before the connection store")
+    return problems
+
+
+# --- the sender's wiring and the join-before-store order (check 16) --------------------------
+def check16(server_text):
+    """Problems with the outbound sender in server.cpp: the sender not made after the request
+    store, its members not declared after the enqueue service, its thread not started under the
+    job's gate and assertion, or the teardown not in the order thread join, sender reset, request
+    store reset, connection store reset (the sender borrows both stores, so its thread is joined
+    before either goes). A source scan: it says nothing about what runs."""
+    code = _strip_comments(server_text)
+    problems = []
+
+    def first(pattern):
+        found = re.search(pattern, code)
+        return None if found is None else found.start()
+
+    made_store = first(r"make_unique\s*<\s*outbound::OutboundRequestStore\s*>")
+    made_sender = first(r"make_unique\s*<\s*outbound::OutboundSender\s*>")
+    if made_store is None or made_sender is None or made_sender < made_store:
+        problems.append("the sender is not made after the request store")
+    declared = [
+        first(r"unique_ptr\s*<\s*outbound::" + name + r"\s*>\s*" + member + r"\s*;")
+        for name, member in (
+            ("OutboundEnqueueService", "outbound_enqueue_service_"),
+            ("HttplibOutboundTransport", "outbound_transport_"),
+            ("OutboundSender", "outbound_sender_"),
+        )
+    ]
+    if None in declared or declared != sorted(declared):
+        problems.append("the sender members are not declared after the enqueue service")
+    if first(r"\bstd::thread\s+outbound_sender_thread_\s*;") is None:
+        problems.append("outbound_sender_thread_ is not declared")
+    if first(r"\bstd::thread\s+outbound_reconcile_thread_\s*;") is None:
+        problems.append("outbound_reconcile_thread_ is not declared")
+    if first(r'YUZU_ASSERT_BACKGROUND_JOB\s*\(\s*"outbound_request\.audit_reconcile"\s*\)') is None:
+        problems.append("the reconciler thread does not assert its background job")
+    if first(r'leader_gate_permits\s*<\s*background_job_class\s*\(\s*'
+             r'"outbound_request\.audit_reconcile"\s*\)\s*>') is None:
+        problems.append("the reconciler is not behind the leader gate")
+    if first(r"std::lock_guard\s*<\s*std::mutex\s*>\s*\w+\s*\(\s*lifecycle_mu_\s*\)\s*;"
+             r"\s*if\s*\(\s*outbound_reconciler_\s*&&\s*!\s*teardown_complete_\s*&&\s*!\s*"
+             r"stop_requested_\s*\.\s*load\s*\([^)]*\)\s*\)\s*\{\s*outbound_reconcile_thread_"
+             r"\s*=\s*std::thread") is None:
+        problems.append("the reconciler thread is not started under lifecycle_mu_ with the "
+                        "teardown_complete_/stop_requested_ recheck")
+    if first(r'YUZU_ASSERT_BACKGROUND_JOB\s*\(\s*"outbound_request\.deliver"\s*\)') is None:
+        problems.append("the sender thread does not assert its background job")
+    if first(r'leader_gate_permits\s*<\s*background_job_class\s*\(\s*"outbound_request\.deliver"'
+             r'\s*\)\s*>') is None:
+        problems.append("the sender thread is not behind the leader gate")
+    # The start holds lifecycle_mu_, reads the sender pointer under it (stop() resets it under
+    # that mutex) and rechecks teardown_complete_/stop_requested_ right before it, as the
+    # hardened late threads in run() do (a SIGTERM during boot must not leave a joinable thread
+    # that stop() never joins).
+    if first(r"std::lock_guard\s*<\s*std::mutex\s*>\s*\w+\s*\(\s*lifecycle_mu_\s*\)\s*;"
+             r"\s*if\s*\(\s*outbound_sender_\s*&&\s*!\s*teardown_complete_\s*&&\s*!\s*stop_requested_"
+             r"\s*\.\s*load"
+             r"\s*\([^)]*\)\s*\)\s*\{\s*outbound_sender_thread_\s*=\s*std::thread") is None:
+        problems.append("the sender thread is not started under lifecycle_mu_ with the "
+                        "teardown_complete_/stop_requested_ recheck")
+    cleared = first(r"\boutbound_connection_store_\s*->\s*set_binding_mismatch_sink\s*\(\s*\{\s*\}"
+                    r"\s*\)")
+    if cleared is None or cleared > (first(r"\boutbound_connection_store_\.reset\s*\(\s*\)") or 0):
+        problems.append("stop() does not clear the binding-mismatch sink before the store is reset")
+    order = [
+        first(r"\boutbound_reconcile_thread_\.join\s*\(\s*\)"),
+        first(r"\boutbound_sender_thread_\.join\s*\(\s*\)"),
+        first(r"\boutbound_sender_\.reset\s*\(\s*\)"),
+        first(r"\boutbound_reconciler_\.reset\s*\(\s*\)"),
+        first(r"\boutbound_enqueue_service_\.reset\s*\(\s*\)"),
+        first(r"\boutbound_request_store_\.reset\s*\(\s*\)"),
+        first(r"\boutbound_connection_store_\.reset\s*\(\s*\)"),
+    ]
+    if None in order or order != sorted(order):
+        problems.append("the sender thread is not joined before the sender and the stores are reset")
+    return problems
+
+
+# --- the worker pool joins every thread it starts (check 17) ----------------------------------
+SENDER_CPP = "server/core/src/outbound_sender.cpp"
+
+
+def check17(sender_text):
+    """Problems with the sender's worker threads in outbound_sender.cpp: a thread started anywhere
+    but in the WorkerGroup class, a WorkerGroup whose destructor or join_all does not join, a
+    detach, or run() that does not start its workers through a WorkerGroup. A source scan: it says
+    nothing about what runs."""
+    code = _strip_comments(sender_text)
+    problems = []
+    group = re.search(r"\bclass\s+WorkerGroup\b\s*\{", code)
+    if group is None:
+        return ["outbound_sender.cpp has no WorkerGroup class"]
+    # the class body: from its opening brace to the matching close
+    depth, i = 0, group.end() - 1
+    while i < len(code):
+        depth += code[i] == "{"
+        depth -= code[i] == "}"
+        if depth == 0:
+            break
+        i += 1
+    body = code[group.end() - 1:i + 1]
+    outside = code[:group.start()] + code[i + 1:]
+    if re.search(r"\bstd::thread\b(?!\s*>)", outside) and re.search(
+            r"\bstd::thread\s*(\w+\s*)?[({]", outside):
+        problems.append("a thread is started outside WorkerGroup")
+    if re.search(r"\.\s*detach\s*\(", code):
+        problems.append("a thread is detached")
+    if not re.search(r"~WorkerGroup\s*\(\s*\)\s*\{\s*join_all\s*\(\s*\)\s*;\s*\}", body):
+        problems.append("the WorkerGroup destructor does not join")
+    if not re.search(r"void\s+join_all\s*\(\s*\)\s*noexcept\s*\{[^}]*\.\s*join\s*\(\s*\)", body,
+                     re.S):
+        problems.append("WorkerGroup::join_all does not join")
+    if not re.search(r"void\s+OutboundSender::run\s*\(\s*\)\s*\{[^}]*\bWorkerGroup\s+\w+\s*;"
+                     r"[^}]*\.\s*start\s*\(", code, re.S):
+        problems.append("run() does not start its workers through a WorkerGroup")
+    return problems
 
 
 # --- the live run ----------------------------------------------------------------------------
@@ -365,6 +630,207 @@ class Check2RealTree(unittest.TestCase):
                 rel)
 
 
+class Check3And14RealTree(unittest.TestCase):
+    def test_only_the_two_wiring_files_include_an_outbound_store(self):
+        files = {}
+        for p in sorted((ROOT / "server/core/src").rglob("*")):
+            if p.suffix in (".cpp", ".hpp"):
+                files[p.relative_to(ROOT).as_posix()] = p.read_text(
+                    encoding="utf-8", errors="replace")
+        # equality, so it is not vacuous: both allowed files do include the store header
+        self.assertEqual(sorted(STORE_INCLUDERS), check3(files))
+
+    def test_the_connection_codec_is_wired(self):
+        text = (ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], check14(text))
+
+
+class Check14Mutants(unittest.TestCase):
+    GOOD = """
+    x = std::make_unique<outbound::OutboundConnectionStore>(*p, *outbound_secret_codec_, *c);
+    auto r = outbound_secret_codec_->init(lease.get());
+    outbound_secret_codec_.reset();
+    auth_key_provider_.reset();
+    [[nodiscard]] std::vector<pg::SecretCodec*> kek_enrolled_codecs() const {
+        out.push_back(outbound_secret_codec_.get());
+    }
+    outbound_connection_store_->set_binding_mismatch_sink([&](int) {});
+"""
+
+    def test_check14(self):
+        self.assertEqual([], check14(self.GOOD))
+        for old, new in (
+                ("out.push_back(outbound_secret_codec_.get());", ""),
+                ("outbound_connection_store_->set_binding_mismatch_sink([&](int) {});", ""),
+                ("auto r = outbound_secret_codec_->init(lease.get());", ""),
+                ("outbound_secret_codec_.reset();\n", ""),
+                ("    outbound_secret_codec_.reset();\n    auth_key_provider_.reset();",
+                 "    auth_key_provider_.reset();\n    outbound_secret_codec_.reset();")):
+            self.assertIn(old, self.GOOD)
+            self.assertTrue(check14(self.GOOD.replace(old, new)), old)
+
+
+class Check15(unittest.TestCase):
+    GOOD = """
+    std::unique_ptr<outbound::OutboundConnectionStore> outbound_connection_store_;
+    std::unique_ptr<outbound::OutboundRequestStore> outbound_request_store_;
+    std::unique_ptr<outbound::StoreSubmitBackend> outbound_submit_backend_;
+    std::unique_ptr<outbound::OutboundEnqueueService> outbound_enqueue_service_;
+    a = std::make_unique<outbound::OutboundRequestStore>(*p);
+    b = std::make_unique<outbound::OutboundEnqueueService>(*x);
+    outbound_enqueue_service_.reset();
+    outbound_submit_backend_.reset();
+    outbound_request_store_.reset();
+    outbound_connection_store_.reset();
+"""
+
+    def test_the_request_wiring_is_in_order_in_the_real_tree(self):
+        text = (ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], check15(text))
+
+    def test_check15_mutants(self):
+        self.assertEqual([], check15(self.GOOD))
+        swap = lambda a, b: self.GOOD.replace(a, "@@").replace(b, a).replace("@@", b)
+        service_before_store = self.GOOD.replace(
+            "a = std::make_unique<outbound::OutboundRequestStore>(*p);\n    "
+            "b = std::make_unique<outbound::OutboundEnqueueService>(*x);",
+            "b = std::make_unique<outbound::OutboundEnqueueService>(*x);\n    "
+            "a = std::make_unique<outbound::OutboundRequestStore>(*p);")
+        self.assertTrue(check15(service_before_store))
+        self.assertTrue(check15(swap("outbound_request_store_.reset();",
+                                     "outbound_connection_store_.reset();")))
+        self.assertTrue(check15(swap("outbound_enqueue_service_.reset();",
+                                     "outbound_submit_backend_.reset();")))
+        self.assertTrue(check15(self.GOOD.replace("    outbound_request_store_.reset();\n", "")))
+        self.assertTrue(check15(swap(
+            "std::unique_ptr<outbound::OutboundRequestStore> outbound_request_store_;",
+            "std::unique_ptr<outbound::OutboundConnectionStore> outbound_connection_store_;")))
+        self.assertTrue(check15(""))
+
+
+class Check16(unittest.TestCase):
+    GOOD = """
+    std::unique_ptr<outbound::OutboundEnqueueService> outbound_enqueue_service_;
+    std::unique_ptr<outbound::HttplibOutboundTransport> outbound_transport_;
+    std::unique_ptr<outbound::OutboundSender> outbound_sender_;
+    std::thread outbound_sender_thread_;
+    std::thread outbound_reconcile_thread_;
+    a = std::make_unique<outbound::OutboundRequestStore>(*p);
+    b = std::make_unique<outbound::OutboundSender>(deps);
+    std::lock_guard<std::mutex> life(lifecycle_mu_);
+    if (outbound_sender_ && !teardown_complete_ && !stop_requested_.load(std::memory_order_acquire)) {
+        outbound_sender_thread_ = std::thread([this]() {});
+    }
+    std::lock_guard<std::mutex> life(lifecycle_mu_);
+    if (outbound_reconciler_ && !teardown_complete_ && !stop_requested_.load(std::memory_order_acquire)) {
+        outbound_reconcile_thread_ = std::thread([this]() {});
+    }
+    YUZU_ASSERT_BACKGROUND_JOB("outbound_request.deliver");
+    YUZU_ASSERT_BACKGROUND_JOB("outbound_request.audit_reconcile");
+    if (leader_gate_permits<background_job_class("outbound_request.deliver")>(e)) {}
+    if (leader_gate_permits<background_job_class("outbound_request.audit_reconcile")>(e)) {}
+    outbound_reconcile_thread_.join();
+    outbound_sender_thread_.join();
+    outbound_sender_.reset();
+    outbound_reconciler_.reset();
+    outbound_enqueue_service_.reset();
+    outbound_request_store_.reset();
+    outbound_connection_store_->set_binding_mismatch_sink({});
+    outbound_connection_store_.reset();
+"""
+
+    def test_the_sender_wiring_is_in_order_in_the_real_tree(self):
+        text = (ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], check16(text))
+
+    def test_check16_mutants(self):
+        self.assertEqual([], check16(self.GOOD))
+        swap = lambda a, b: self.GOOD.replace(a, "@@").replace(b, a).replace("@@", b)
+        sender_before_store = self.GOOD.replace(
+            "a = std::make_unique<outbound::OutboundRequestStore>(*p);\n    "
+            "b = std::make_unique<outbound::OutboundSender>(deps);",
+            "b = std::make_unique<outbound::OutboundSender>(deps);\n    "
+            "a = std::make_unique<outbound::OutboundRequestStore>(*p);")
+        self.assertTrue(check16(sender_before_store))
+        # the join after the sender reset, and after the store reset
+        self.assertTrue(check16(swap("outbound_sender_thread_.join();",
+                                     "outbound_sender_.reset();")))
+        self.assertTrue(check16(swap("outbound_sender_thread_.join();",
+                                     "outbound_request_store_.reset();")))
+        self.assertTrue(check16(self.GOOD.replace("    outbound_sender_thread_.join();\n", "")))
+        # the reconciler's thread: not joined, joined late, no assertion, no leader gate, no recheck
+        self.assertTrue(check16(self.GOOD.replace("    outbound_reconcile_thread_.join();\n", "")))
+        self.assertTrue(check16(swap("outbound_reconcile_thread_.join();",
+                                     "outbound_sender_.reset();")))
+        self.assertTrue(check16(self.GOOD.replace(
+            'YUZU_ASSERT_BACKGROUND_JOB("outbound_request.audit_reconcile");', "")))
+        self.assertTrue(check16(self.GOOD.replace(
+            'leader_gate_permits<background_job_class("outbound_request.audit_reconcile")>(e)',
+            "true")))
+        self.assertTrue(check16(self.GOOD.replace(
+            "if (outbound_reconciler_ && !teardown_complete_ && "
+            "!stop_requested_.load(std::memory_order_acquire))", "if (outbound_reconciler_)")))
+        self.assertTrue(check16(self.GOOD.replace("    std::thread outbound_reconcile_thread_;\n", "")))
+        self.assertTrue(check16(self.GOOD.replace(
+            'YUZU_ASSERT_BACKGROUND_JOB("outbound_request.deliver");', "")))
+        self.assertTrue(check16(self.GOOD.replace(
+            'leader_gate_permits<background_job_class("outbound_request.deliver")>(e)', "true")))
+        self.assertTrue(check16(swap(
+            "std::unique_ptr<outbound::OutboundEnqueueService> outbound_enqueue_service_;",
+            "std::unique_ptr<outbound::OutboundSender> outbound_sender_;")))
+        # the start without the lock, and without the recheck
+        self.assertTrue(check16(self.GOOD.replace(
+            "    std::lock_guard<std::mutex> life(lifecycle_mu_);\n", "")))
+        self.assertTrue(check16(self.GOOD.replace(
+            "!teardown_complete_ && !stop_requested_.load(std::memory_order_acquire)", "true")))
+        # the sender pointer tested before the lock instead of under it
+        self.assertTrue(check16(self.GOOD.replace(
+            "    std::lock_guard<std::mutex> life(lifecycle_mu_);\n    if (outbound_sender_ && ",
+            "    if (outbound_sender_) {}\n    std::lock_guard<std::mutex> life(lifecycle_mu_);\n    if (")))
+        self.assertTrue(check16(self.GOOD.replace(
+            "    outbound_connection_store_->set_binding_mismatch_sink({});\n", "")))
+        self.assertTrue(check16(""))
+
+
+class Check17(unittest.TestCase):
+    GOOD = """
+    class WorkerGroup {
+    public:
+        ~WorkerGroup() { join_all(); }
+        void start(std::function<void()> fn) { threads_.emplace_back(std::move(fn)); }
+        void join_all() noexcept {
+            for (auto& t : threads_) {
+                if (t.joinable())
+                    t.join();
+            }
+        }
+    private:
+        std::vector<std::thread> threads_;
+    };
+    void OutboundSender::run() {
+        WorkerGroup group;
+        group.start([this] { worker_loop(false); });
+        worker_loop(true);
+        group.join_all();
+    }
+"""
+
+    def test_the_real_sender_joins_every_worker(self):
+        text = (ROOT / SENDER_CPP).read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], check17(text))
+
+    def test_check17_mutants(self):
+        self.assertEqual([], check17(self.GOOD))
+        self.assertTrue(check17(self.GOOD.replace("~WorkerGroup() { join_all(); }",
+                                                  "~WorkerGroup() {}")))
+        self.assertTrue(check17(self.GOOD.replace("t.join();", "t.detach();")))
+        self.assertTrue(check17(self.GOOD.replace("t.join();", ";")))
+        self.assertTrue(check17(self.GOOD.replace("WorkerGroup group;", "")))
+        self.assertTrue(check17(self.GOOD + "\nvoid f() { std::thread t([] {}); }\n"))
+        self.assertTrue(check17(self.GOOD.replace("class WorkerGroup", "class Other")))
+        self.assertTrue(check17(""))
+
+
 class Check6RealTree(unittest.TestCase):
     """Every header the transport refuses is reserved by the registry."""
 
@@ -385,6 +851,56 @@ class Check6RealTree(unittest.TestCase):
         reserved = reserved_header_names(
             (ROOT / REGISTRY_HPP).read_text(encoding="utf-8", errors="replace"))
         self.assertGreaterEqual(len(reserved), 18)
+
+
+class Check11To13RealTree(unittest.TestCase):
+    def test_one_parser(self):
+        files = read_scope(ROOT, (("server/core/src", "outbound_"),))
+        self.assertIn(STRICT_JSON_CPP, files)
+        self.assertEqual([], check11(files))
+        # not vacuous: the strict parser does hold the SAX call the rule keeps out of the others
+        self.assertTrue(_PARSE_RE.search(_strip_comments(files[STRICT_JSON_CPP])))
+
+    def test_pack_files_build_no_pointer(self):
+        self.assertEqual([], check12(read_files(ROOT, PACK_FILES)))
+
+    def test_boot_hook(self):
+        text = (ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], check13(text))
+
+
+class Check11To13Mutants(unittest.TestCase):
+    SRC = "server/core/src/outbound_x.cpp"
+    HOOK = """
+        auto packs = outbound::load_packs(kBundledOutboundPacks);
+        if (!packs) {
+            spdlog::error("bad {}", 1);
+            startup_failed_ = true;
+        } else {
+            spdlog::info("ok");
+        }
+"""
+
+    def test_check11(self):
+        for text in ("auto j = nlohmann::json::parse(body);\n", "json::sax_parse(b, &s);\n",
+                     "x = Json::parse (b);\n"):
+            self.assertEqual([self.SRC], check11({self.SRC: text}), text)
+        self.assertEqual([], check11({self.SRC: "// json::parse( in a comment\nint a;\n"}))
+        self.assertEqual([], check11({STRICT_JSON_CPP: "json::sax_parse(b, &s);\n"}))
+        self.assertEqual([], check11({self.SRC: "auto r = parse_strict(b, n);\n"}))
+
+    def test_check12(self):
+        for text in ("json::json_pointer{\"/a\"};\n", "Json::json_pointer(t);\n"):
+            self.assertTrue(check12({PACK_FILES[1]: text}), text)
+        self.assertEqual([], check12({PACK_FILES[1]: "// json_pointer(\nPackPointer p;\n"}))
+
+    def test_check13(self):
+        self.assertEqual([], check13(self.HOOK))
+        self.assertTrue(check13(""))
+        self.assertTrue(check13(self.HOOK.replace("load_packs", "other")))
+        self.assertTrue(check13(self.HOOK.replace("startup_failed_ = true;", "")))
+        self.assertTrue(check13(self.HOOK.replace("if (!packs)", "if (packs)")))
+        self.assertTrue(check13(self.HOOK.replace("kBundledOutboundPacks", "none")))
 
 
 class Check9RealTree(unittest.TestCase):

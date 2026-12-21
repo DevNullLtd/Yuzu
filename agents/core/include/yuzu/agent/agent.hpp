@@ -17,7 +17,7 @@ struct Config {
     std::filesystem::path plugin_dir; // Directory to scan for plugin .so/.dll
     std::filesystem::path data_dir;   // Directory for persistent state (agent.db)
     // Resolved agent log file (empty = none). Published to plugins as `agent.log_file` so the
-    // filesystem plugin can refuse it (WP06 F55) and agent_logging reads the real path.
+    // files plugin can refuse it (WP06 F55) and agent_logging reads the real path.
     std::filesystem::path log_file;
     std::chrono::seconds heartbeat_interval{30};
     bool tls_enabled{true};
