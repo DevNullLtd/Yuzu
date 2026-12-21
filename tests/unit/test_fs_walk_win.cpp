@@ -2216,6 +2216,40 @@ TEST_CASE("fs_walk_win leg: the drive rule is asked once, and a refusal is kept 
     CHECK(asked == 1);
 }
 
+TEST_CASE("fs_walk_win leg: a failed root open is tried again by the next call", "[fs_walk][fs_win][leg]") {
+    WinTree t;
+    // leg_over fixes the walk root at the volume root, so the leg is built here with a walk root that is not there yet.
+    const std::string dir = walk_of(t.root / "later");
+    const auto drive = drive_of_walk_path(dir);
+    REQUIRE(drive.has_value());
+    const auto hops = walk_components(dir);
+    REQUIRE(hops.has_value());
+    int asked = 0;
+    WinDirLegOptions options;
+    options.admit = [&asked] {
+        ++asked;
+        return true;
+    };
+    WinDirLeg leg(
+        std::string{*drive, ':', '\\'}, *hops, [](const std::string&) { return std::vector<std::string>{}; },
+        std::move(options));
+    CHECK(leg.root_state() == RootState::not_found); // attempt 1
+    CHECK(asked == 1);
+    CHECK(leg.list(dir, 10).error); // attempt 2: the failure was not kept
+    CHECK(asked == 2);
+
+    REQUIRE(fs::create_directory(t.root / "later"));
+    write_file(t.root / "later" / "f.txt", "x");
+    const ListResult listed = leg.list(dir, 10); // attempt 3
+    REQUIRE_FALSE(listed.error);
+    REQUIRE(listed.entries.size() == 1);
+    CHECK(listed.entries.front().name == "f.txt");
+    CHECK(asked == 3);
+    CHECK_FALSE(leg.list(dir, 10).error); // the open is kept: nothing is asked again
+    CHECK(leg.root_state() == RootState::ok);
+    CHECK(asked == 3);
+}
+
 TEST_CASE("fs_walk_win leg: a spelling the leg does not serve opens nothing and asks nothing",
           "[fs_walk][fs_win][leg]") {
     WinTree t;
