@@ -115,9 +115,9 @@ def get(url, token, out, give_up_at):
 
 def find_artifacts(api, repo, token, target, give_up_at):
     """Return (live corpora of `target` from this repo's dev runs, newest first;
-    whether every artifact of that name was seen)."""
+    whether every artifact of that name was seen and its origin was known)."""
     name = f"cifuzz-corpus-{target}"
-    seen, usable = set(), []
+    seen, totals, usable, unclear = set(), set(), [], False
     for page in range(1, MAX_PAGES + 1):
         query = urllib.parse.urlencode({"name": name, "per_page": 100, "page": page})
         with tempfile.TemporaryFile() as body:
@@ -125,22 +125,26 @@ def find_artifacts(api, repo, token, target, give_up_at):
             try:
                 answer = json.load(body)
                 total, records = int(answer["total_count"]), answer["artifacts"]
+                totals.add(total)
                 for artifact in records:
                     artifact_id, run = int(artifact["id"]), artifact["workflow_run"] or {}
-                    if (artifact_id not in seen
-                            and not artifact["expired"]
-                            and artifact["name"] == name
-                            and run.get("head_branch") == CORPUS_BRANCH
-                            and run.get("repository_id") is not None
-                            and run.get("head_repository_id") == run.get("repository_id")):
-                        usable.append((artifact["created_at"], artifact_id))
+                    if artifact_id in seen:
+                        continue
                     seen.add(artifact_id)
+                    if artifact["expired"] or artifact["name"] != name:
+                        continue
+                    if run.get("head_branch") is None or run.get("repository_id") is None:
+                        unclear = True  # may be ours: do not use it, do not rule it out
+                    elif (run["head_branch"] == CORPUS_BRANCH
+                            and run.get("head_repository_id") == run["repository_id"]):
+                        usable.append((artifact["created_at"], artifact_id))
                 usable.sort(reverse=True)
             except (ValueError, KeyError, TypeError, AttributeError) as error:
                 raise FetchError(f"unexpected artifact list ({type(error).__name__})") from None
         if len(seen) >= total or not records:
             break
-    return [artifact_id for _, artifact_id in usable], len(seen) == total
+    # A total that changed between pages means the list moved, so one may be missed.
+    return [artifact_id for _, artifact_id in usable], totals == {len(seen)} and not unclear
 
 
 def unpack(archive, target, directory):
@@ -198,7 +202,7 @@ def fetch(api, repo, token, target, corpora, give_up_at):
         raise FetchError(f"no usable copy; a re-run cannot help, delete damaged artifacts "
                          f"{', '.join(damaged)} first")
     if not saw_all:
-        raise FetchError("GitHub's artifact list was incomplete")
+        raise FetchError("GitHub's artifact list was incomplete or changed while reading it")
     return None
 
 

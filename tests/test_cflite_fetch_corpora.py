@@ -55,6 +55,7 @@ class FakeGitHub:
         self.status = {}      # path prefix -> list of statuses, used up in order
         self.raw_list = None  # overrides every list body
         self.extra_count = 0  # records total_count promises but no page holds
+        self.delete_after_list = []  # indexes removed once a page was served
         self.hang = False
         self.arrived = threading.Event()
         self.release = threading.Event()
@@ -104,6 +105,8 @@ class FakeGitHub:
                 self.reply(200, fake.raw_list if fake.raw_list is not None
                            else json.dumps({"total_count": len(every) + fake.extra_count,
                                             "artifacts": found}).encode())
+                if fake.delete_after_list:
+                    del every[fake.delete_after_list.pop()]
 
         self.api = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.blob = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -325,6 +328,28 @@ class FetchCorpora(unittest.TestCase):
         self.github.add("fuzz_a", 500, corpus_zip("fuzz_a", {"x": b"good"}))  # on page 2
         self.assertEqual(self.run_script("fail")[0], 0)
         self.assertEqual(self.files("fuzz_a"), {"x": b"good"})
+
+    def test_a_deletion_between_pages_cannot_hide_a_corpus(self):
+        self.target("fuzz_a")
+        for number in range(1, 151):
+            self.github.add("fuzz_a", number, b"", run={"head_repository_id": 9})
+        self.github.artifacts["fuzz_a"][100]["workflow_run"]["head_repository_id"] = 1
+        self.github.delete_after_list = [0]  # the good one slips from page 2 to page 1
+        code, out = self.run_script("fail")
+        self.assertEqual(code, 1, out)
+        self.assertIn("changed while reading", out)
+
+    def test_an_unknown_origin_is_not_used_and_not_ruled_out(self):
+        self.target("fuzz_a")
+        good = corpus_zip("fuzz_a", {"x": b"1"})
+        for run in ({"repository_id": None}, {"head_branch": None}, None):
+            with self.subTest(run):
+                self.github.artifacts.clear()
+                self.github.add("fuzz_a", 1, good, run=run or {})
+                if run is None:
+                    self.github.artifacts["fuzz_a"][0]["workflow_run"] = None
+                self.assertEqual(self.run_script("fail")[0], 1)
+                self.assertIsNone(self.files("fuzz_a"))
 
     def test_none_needs_a_complete_and_consistent_list(self):
         self.target("fuzz_a")

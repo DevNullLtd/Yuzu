@@ -1055,7 +1055,9 @@ but cannot be fetched, a PR run warns and fuzzes that target from seeds, while
 a batch, coverage or prune run **fails before fuzzing**. That is deliberate:
 continuing would upload a corpus grown from seeds as the newest one. To
 recover, read the annotations of the "Fetch stored corpora" step. If it names
-damaged artifacts, a re-run cannot help: delete those first. If the time budget
+damaged artifacts, a re-run cannot help: someone with write access deletes each
+with `gh api -X DELETE repos/DevNullLtd/Yuzu/actions/artifacts/<id>`, then
+re-runs. If the time budget
 is spent on every run, the corpora have outgrown it: raise it in the script.
 For anything else (HTTP 403 is usually the API quota, which resets hourly), use
 "Re-run failed jobs" later, unless a newer run is already green, and
