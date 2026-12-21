@@ -2067,6 +2067,79 @@ TEST_CASE("fs_walk_win leg: the pages of a directory are one enumeration per pag
     CHECK(small_passes > 1);
 }
 
+TEST_CASE("fs_walk_win leg: a held page set answers only the identity it was recorded under (identity seam)",
+          "[fs_walk][fs_win][leg]") {
+    WinTree t;
+    REQUIRE(fs::create_directory(t.root / "d"));
+    constexpr std::size_t kFiles = 10;
+    for (int i = 0; i < 10; ++i) {
+        char name[16];
+        std::snprintf(name, sizeof name, "n%06d", i);
+        write_file(t.root / "d" / name, "");
+    }
+    const std::string dir = walk_of(t.root / "d");
+    std::uint64_t file_id = 7;
+    std::uint64_t birth = 100;
+    int passes = 0;
+    WinDirLegOptions options;
+    options.fs_name = "NTFS"; // the name decides that ids are stable, on whatever volume the test drive is
+    options.batch_source = [&passes](HANDLE h, win_detail::Scan& scan) {
+        ++passes;
+        return win_detail::batch_source(h, scan);
+    };
+    options.identity = [&](const std::string&, const ListedIdentity& read) {
+        return ListedIdentity{read.dev, file_id, birth};
+    };
+    const auto leg = leg_over(t.root, std::move(options));
+    const auto names_of = [](const ListResult& page) {
+        std::vector<std::string> names;
+        for (const DirEntry& e : page.entries)
+            names.push_back(e.name);
+        return names;
+    };
+    const ListResult first = leg->list_page(dir, {}, 4, {});
+    REQUIRE_FALSE(first.error);
+    REQUIRE(first.entries.size() == 4);
+    CHECK(first.file_id == 7);
+    CHECK(first.birth == 100);
+    CHECK(passes == 1);
+    write_file(t.root / "d" / "zzz", ""); // not in the set recorded by the first pass
+    const ListFloor after_first{first.entries.back().name, false};
+
+    SECTION("the same identity: the next page is served from the held set") {
+        const ListResult second = leg->list_page(dir, after_first, 100, {});
+        REQUIRE_FALSE(second.error);
+        CHECK(passes == 1);
+        CHECK(second.entries.size() == kFiles - 4); // the set, without the file added since
+    }
+    SECTION("the same file id and a new creation stamp: a new pass, the directory as it is now") {
+        birth = 200;
+        const ListResult second = leg->list_page(dir, after_first, 100, {});
+        REQUIRE_FALSE(second.error);
+        CHECK(passes == 2);
+        CHECK(second.entries.size() == kFiles - 4 + 1);
+        CHECK(second.entries.back().name == "zzz");
+    }
+    SECTION("a creation stamp that becomes unknown, and then known again, is a miss each time") {
+        birth = 0;
+        const ListResult second = leg->list_page(dir, after_first, 4, {});
+        REQUIRE_FALSE(second.error);
+        CHECK(passes == 2);
+        REQUIRE(second.entries.size() == 4);
+        birth = 100;
+        const ListResult third = leg->list_page(dir, {second.entries.back().name, false}, 100, {});
+        REQUIRE_FALSE(third.error);
+        CHECK(passes == 3);
+        std::vector<std::string> joined = names_of(first);
+        for (const auto& n : names_of(second))
+            joined.push_back(n);
+        for (const auto& n : names_of(third))
+            joined.push_back(n);
+        CHECK(std::set<std::string>(joined.begin(), joined.end()).size() == joined.size()); // every name once
+        CHECK(joined.size() == kFiles + 1);
+    }
+}
+
 TEST_CASE("fs_walk_win leg: a filesystem without stable ids reports id 0 and the directory is not paged",
           "[fs_walk][fs_win][leg]") {
     WinTree t;

@@ -782,6 +782,14 @@ struct KeptScan {
 /// that counts the passes made over a directory.
 using BatchSourceOf = std::function<DirBatchSource(HANDLE dir, win_detail::Scan& scan)>;
 
+/// The identity a listing reports for a directory: its device, its file id (0 = unknown) and its creation stamp in
+/// microseconds (0 = unknown).
+struct ListedIdentity {
+    std::uint64_t dev{0};
+    std::uint64_t file_id{0};
+    std::uint64_t birth{0};
+};
+
 /// How a leg is asked to read one directory. Everything but the volume is optional.
 struct WinDirLegOptions {
     /// The reparse policy of every directory open (confined_fs::ReparseDirs): `refuse` for a leg that never
@@ -794,6 +802,10 @@ struct WinDirLegOptions {
     /// The most the names of one pass over a directory keep for its later pages (PageSet).
     std::size_t page_set_bytes{kPageSetBytes};
     BatchSourceOf batch_source; // empty: GetFileInformationByHandleEx on the held handle
+    // test seam: the identity a directory opened for listing reports, given what the handle itself read; empty = the
+    // handle's own. It runs after the handle's reads and before the device check, so the production reads run in
+    // every test and the seam can only replace what a listing reports.
+    std::function<ListedIdentity(const std::string& dir, const ListedIdentity& read)> identity;
 };
 
 /// THE ONE WINDOWS DIRECTORY LEG. One volume, opened once and then held: the volume root by `open_root`, every
@@ -1018,7 +1030,8 @@ private:
 
     /// The directory `dir` and its identity, read from the held handle into `out`: the device is `win_detail::device_of`
     /// (the one spelling a file's stamp uses too) and the 128-bit FileIdInfo gives, where ids are stable, the id; where
-    /// it is not answered (the FAT family) the id is UNKNOWN. The creation stamp comes from the same handle. A failure
+    /// it is not answered (the FAT family) the id is UNKNOWN. The creation stamp comes from the same handle. The `identity`
+    /// seam, when set, replaces all three after those reads. A failure
     /// leaves `out.error` set (and `out.cause` for an open that failed).
     [[nodiscard]] Acquired open_listing(const std::string& dir, ListResult& out) {
         Acquired a = acquire(dir);
@@ -1028,10 +1041,6 @@ private:
             return a;
         }
         out.dev = win_detail::device_of(a.handle);
-        if (out.dev == 0) { // a listing without a device is not one
-            out.error = true;
-            return a;
-        }
         FILE_ID_INFO info{};
         if (::GetFileInformationByHandleEx(a.handle, FileIdInfo, &info, sizeof(info)) != 0)
             out.file_id = win_rules::stable_id(stable_, win_detail::read_u64(info.FileId.Identifier),
@@ -1039,6 +1048,14 @@ private:
         FILE_BASIC_INFO basic{};
         if (::GetFileInformationByHandleEx(a.handle, FileBasicInfo, &basic, sizeof(basic)) != 0)
             out.birth = birth_micros_from_filetime(static_cast<std::uint64_t>(basic.CreationTime.QuadPart));
+        if (options_.identity) {
+            const ListedIdentity seen = options_.identity(dir, {out.dev, out.file_id, out.birth});
+            out.dev = seen.dev;
+            out.file_id = seen.file_id;
+            out.birth = seen.birth;
+        }
+        if (out.dev == 0) // a listing without a device is not one
+            out.error = true;
         return a;
     }
 
