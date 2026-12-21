@@ -152,48 +152,58 @@ def sources():
             for ext in ("*.cpp", "*.hpp") for p in SRC.glob(ext)}
 
 
+@functools.lru_cache(maxsize=None)
+def file_findings(name, raw):
+    """The findings one file's own text gives, and how many times it names std::thread. A function of
+    (name, text) alone and cached, so a planted edit to one file rescans only that file."""
+    found = []
+    code = blank(raw)
+    for m in WALK.finditer(code):
+        found.append(f"{name}: names {m[1]}: Imprint walks no directory in this change")
+    for m in SPAWN.finditer(code):
+        found.append(f"{name}: calls {m[1]}: the plugin spawns no process")
+    if RUNNER.search(raw):  # raw: an include path in quotes is a literal that blank() would hide
+        found.append(f"{name}: includes the argv runner: the plugin spawns no process")
+    if DETACH.search(code):
+        found.append(f"{name}: detaches a thread, which can outlive the plugin (ADR-3008)")
+    for m in OTHER_THREAD.finditer(code):
+        found.append(f"{name}: names {m[1]}: the one thread is the worker's std::thread")
+    n = len(STD_THREAD.findall(code))
+    if n and name != THREAD_HOME:
+        found.append(f"{name}: names std::thread outside {THREAD_HOME}")
+    for m in SPACE.finditer(code):
+        found.append(f"{name}: names {m[1]}: the free-space probe is agent core's (ADR-3008)")
+    for _ in BARE_SPACE.finditer(code):
+        found.append(f"{name}: calls space(: the free-space probe is agent core's (ADR-3008)")
+    for m in FILE_OPEN.finditer(code):
+        found.append(f"{name}: names {(m[1] or '::open')}: Imprint opens no file but its store")
+    for m in META_WRITE.finditer(code):
+        found.append(f"{name}: calls {m[1]}: Imprint changes no mode, owner, flag, security descriptor, "
+                     "attribute or time of any file")
+    for m in NULL_FLAG_PROBE.finditer(code):
+        found.append(f"{name}: probes free space with no cancel flag: a shutdown could not end it")
+    for m in FLAG_CLEARED.finditer(code):
+        found.append(f"{name}: clears an atomic flag: a cancel flag is set and never cleared (ADR-3008)")
+    writes = len(PERMISSIONS_WRITE.findall(code))
+    if name != PERMISSIONS_HOME and writes:
+        found.append(f"{name}: calls permissions(, which only {PERMISSIONS_HOME} may call (the store's owner-only mode)")
+    if name == PERMISSIONS_HOME and writes != 1:
+        found.append(f"{name}: calls permissions( {writes} times; the store's owner-only mode is set by exactly one call")
+    for ident, home in HOMES:
+        if name != home and HOME_NAME[ident].search(code):
+            found.append(f"{name}: names {ident}, which only {home} may name")
+    for ident, pattern in NOWHERE_NAME.items():
+        if pattern.search(code):
+            found.append(f"{name}: names {ident}, which no plugin text may name")
+    return tuple(found), n
+
+
 def problems(srcs):
     found, threads = [], 0
     for name, raw in sorted(srcs.items()):
-        code = blank(raw)
-        for m in WALK.finditer(code):
-            found.append(f"{name}: names {m[1]}: Imprint walks no directory in this change")
-        for m in SPAWN.finditer(code):
-            found.append(f"{name}: calls {m[1]}: the plugin spawns no process")
-        if RUNNER.search(raw):  # raw: an include path in quotes is a literal that blank() would hide
-            found.append(f"{name}: includes the argv runner: the plugin spawns no process")
-        if DETACH.search(code):
-            found.append(f"{name}: detaches a thread, which can outlive the plugin (ADR-3008)")
-        for m in OTHER_THREAD.finditer(code):
-            found.append(f"{name}: names {m[1]}: the one thread is the worker's std::thread")
-        n = len(STD_THREAD.findall(code))
+        hits, n = file_findings(name, raw)
+        found.extend(hits)
         threads += n
-        if n and name != THREAD_HOME:
-            found.append(f"{name}: names std::thread outside {THREAD_HOME}")
-        for m in SPACE.finditer(code):
-            found.append(f"{name}: names {m[1]}: the free-space probe is agent core's (ADR-3008)")
-        for _ in BARE_SPACE.finditer(code):
-            found.append(f"{name}: calls space(: the free-space probe is agent core's (ADR-3008)")
-        for m in FILE_OPEN.finditer(code):
-            found.append(f"{name}: names {(m[1] or '::open')}: Imprint opens no file but its store")
-        for m in META_WRITE.finditer(code):
-            found.append(f"{name}: calls {m[1]}: Imprint changes no mode, owner, flag, security descriptor, "
-                         "attribute or time of any file")
-        for m in NULL_FLAG_PROBE.finditer(code):
-            found.append(f"{name}: probes free space with no cancel flag: a shutdown could not end it")
-        for m in FLAG_CLEARED.finditer(code):
-            found.append(f"{name}: clears an atomic flag: a cancel flag is set and never cleared (ADR-3008)")
-        writes = len(PERMISSIONS_WRITE.findall(code))
-        if name != PERMISSIONS_HOME and writes:
-            found.append(f"{name}: calls permissions(, which only {PERMISSIONS_HOME} may call (the store's owner-only mode)")
-        if name == PERMISSIONS_HOME and writes != 1:
-            found.append(f"{name}: calls permissions( {writes} times; the store's owner-only mode is set by exactly one call")
-        for ident, home in HOMES:
-            if name != home and HOME_NAME[ident].search(code):
-                found.append(f"{name}: names {ident}, which only {home} may name")
-        for ident, pattern in NOWHERE_NAME.items():
-            if pattern.search(code):
-                found.append(f"{name}: names {ident}, which no plugin text may name")
     plugin = blank(srcs.get(PLUGIN_HOME, ""))
     lookups = [(name, blank(srcs.get(name, ""))) for name in LOOKUP_FILES]
     for entry in LOOKUP_ENTRIES:
