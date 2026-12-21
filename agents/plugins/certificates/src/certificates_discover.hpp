@@ -780,8 +780,9 @@ struct FileLeg {
 /// content read the stop cuts after the pace is not made: it answers `busy` at once, and the file's reader treats a failed
 /// read made while the stop is up as cut, never as a verdict on the file (the walker asks the stop before each listing and
 /// each entry, and a listing is one bounded call). A hook that throws ends the slice through the leg's stop, and the leg
-/// reads as yielding from then on, as it does while `yielding` (the governor's yield) says so.
-[[nodiscard]] inline FileLeg paced(FileLeg leg, std::function<void()> pace, std::function<bool()> yielding = {}) {
+/// reads as yielding from then on, as it does while `yielding` (the governor's yield) says so. A shell passes the two its
+/// PlatformCtx holds; a caller with no governor passes `{}`.
+[[nodiscard]] inline FileLeg paced(FileLeg leg, std::function<void()> pace, std::function<bool()> yielding) {
     if (!pace)
         return leg;
     const auto halted = std::make_shared<bool>(false);
@@ -2615,6 +2616,9 @@ struct PlatformCtx {
     /// The walk's governor: run before every listing, page and content read of a file leg (a shell builds its leg through
     /// `paced`) and before every read of a source (walk_stages), so a store or keychain read is paced too. Empty: none.
     std::function<void()> pace;
+    /// True while the device's load cuts the slice (the governor's yield): a file read it cut spends no try. A shell builds
+    /// its file leg through `paced(leg, ctx.pace, ctx.yielding)`. Empty: never.
+    std::function<bool()> yielding;
     std::function<LoginKeychain()> login_keychain; ///< macOS only
 };
 

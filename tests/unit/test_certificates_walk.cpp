@@ -1208,7 +1208,7 @@ TEST_CASE("walk prune: the stop the walker hands to list_page reaches the inner 
         return answer ? fsw::interrupted_page() : fsw::ListResult{};
     };
     int paces = 0;
-    const auto wrapped = cd::paced(cw::pruned(leg, std::make_shared<const cw::WalkVolumes>()), [&paces] { ++paces; });
+    const auto wrapped = cd::paced(cw::pruned(leg, std::make_shared<const cw::WalkVolumes>()), [&paces] { ++paces; }, {});
     const auto cut = wrapped.fs.list_page("/r", {}, 10, [] { return true; });
     CHECK(asked);
     CHECK(answer);
@@ -1526,7 +1526,7 @@ TEST_CASE("walk pace: the governor's pace runs before every listing, page and re
         log.emplace_back("read");
         return read(p, o, n);
     };
-    const cd::Source source = cw::disk_source({"/r", "/r", {}}, cd::paced(leg, [&] { log.emplace_back("pace"); }), false);
+    const cd::Source source = cw::disk_source({"/r", "/r", {}}, cd::paced(leg, [&] { log.emplace_back("pace"); }, {}), false);
     std::string position;
     for (int guard = 0; guard < 20; ++guard) {
         const cd::Chunk c = source.read(position, 256, 1u << 24);
@@ -1604,7 +1604,7 @@ TEST_CASE("walk pace: a stop raised during the pace reads nothing further, and t
     const cd::Source source = cw::disk_source({"/r", "/r", {}}, cd::paced(leg, [&] {
                                                    if (++paced_calls == 2)
                                                        stop_up = true;
-                                               }),
+                                               }, {}),
                                                false);
     const cd::Chunk cut = source.read("", 256, 1u << 24);
     REQUIRE(cut.ok);
@@ -1639,7 +1639,7 @@ TEST_CASE("walk pace: a hook that throws ends the leg through its stop, and no r
     const cd::FileLeg leg = cd::paced(rig.leg(), [&] {
         ++calls;
         throw std::runtime_error("pace");
-    });
+    }, {});
     REQUIRE(leg.stop);
     CHECK_FALSE(leg.stop()); // nothing has run yet
     CHECK(leg.read_chunk("/r/a.pem", 0, 16).status == cd::rd::ReadStatus::busy);
@@ -1762,7 +1762,7 @@ std::vector<Answer> run_on_fake_clock(Rig& rig, std::chrono::seconds cost, std::
         ctx.platform.stop = stop;
         ctx.platform.pace = [&] { now += cost; };
         if (by_load && slice < short_slices)
-            ctx.yielding = stop;
+            ctx.platform.yielding = stop;
         auto stages = cw::walk_stages(ctx, no_sources(), no_sources(),
                                       [] {
                                           cw::WalkVolumes v;
@@ -1841,7 +1841,7 @@ TEST_CASE("walk deadline: a slice the device's load cut before it moved answers 
     const auto stop = [&] { return load && !rig.touched.empty(); }; // the load shows once the walk reaches the disk
     cw::WalkCtx ctx;
     ctx.platform.stop = stop;
-    ctx.yielding = stop;
+    ctx.platform.yielding = stop;
     const cd::Request first_req = request_of({});
     cd::SliceEnv env = walk_env(first_req, stages_over(rig, "/r", ctx), stop);
     env.yield_reason = [&] { return stop() ? cg::busy::kDevice : std::string_view{}; };

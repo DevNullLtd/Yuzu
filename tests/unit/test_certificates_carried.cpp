@@ -2209,7 +2209,7 @@ TEST_CASE("carried layers: a metadata read the pace cut is delivered as stopped,
         std::size_t paces = 0;
         cd::FileLeg raw = tree.leg();
         raw.stop = [&stop_now] { return stop_now; };
-        const cd::FileLeg leg = cd::paced(raw, [&] { stop_now = ++paces == pace_at; });
+        const cd::FileLeg leg = cd::paced(raw, [&] { stop_now = ++paces == pace_at; }, {});
         const layers::StoreFs fs = scan::layer_store_fs(leg, [&stop_now] { return stop_now; });
         return fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes).state;
     };

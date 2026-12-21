@@ -143,7 +143,8 @@ Source ssh_source(const PlatformCtx& ctx) {
     const std::string root = program_data ? *program_data + "/ssh" : std::string{};
     return ko::key_source(program_data ? "win:ssh:" + root : "win:ssh", "machine", root, ko::kKeyDirDepth,
                           ko::ssh_machine_dir_admit, true,
-                          program_data ? std::optional<FileLeg>(paced(make_win_file_leg(ctx.stop), ctx.pace)) : std::nullopt);
+                          program_data ? std::optional<FileLeg>(paced(make_win_file_leg(ctx.stop), ctx.pace, ctx.yielding))
+                                      : std::nullopt);
 }
 
 } // namespace

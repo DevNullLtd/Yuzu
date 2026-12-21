@@ -369,8 +369,7 @@ inline void retype_pruned(const std::string& dir, std::vector<fsw::DirEntry>& en
 }
 
 struct WalkCtx {
-    cd::PlatformCtx platform;      ///< the slice's stop predicate and pace hook
-    std::function<bool()> yielding; ///< true while the device's load cuts the slice: a disk read it cut spends no try
+    cd::PlatformCtx platform;      ///< the slice's stop predicate, pace hook and load-cut predicate
     bool view_ok = true;           ///< the thread's view of the disks (placeholders, error mode) is in place
     bool links_are_gaps = false;   ///< Windows: a reparse point the walk skipped is a gap
 };
@@ -454,7 +453,7 @@ using LegFn = std::function<cd::FileLeg(const WalkUnit&, const std::function<boo
                               return plan;
                           }
                           for (const WalkUnit& unit : all->units)
-                              plan.push_back(disk_source(unit, cd::paced(pruned(leg_for(unit, ctx.platform.stop), all), ctx.platform.pace, ctx.yielding),
+                              plan.push_back(disk_source(unit, cd::paced(pruned(leg_for(unit, ctx.platform.stop), all), ctx.platform.pace, ctx.platform.yielding),
                                                          ctx.links_are_gaps));
                           return plan;
                       },

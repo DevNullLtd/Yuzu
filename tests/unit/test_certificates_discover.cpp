@@ -2342,7 +2342,7 @@ struct CutRig {
     cd::Chunk slice(const std::string& position) {
         stop_up = false;
         yield_up = false;
-        return cd::file_reader(root(), pace ? cd::paced(leg(), pace) : leg())(position, 256, 1u << 24);
+        return cd::file_reader(root(), pace ? cd::paced(leg(), pace, {}) : leg())(position, 256, 1u << 24);
     }
 };
 

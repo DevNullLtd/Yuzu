@@ -51,8 +51,8 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      unwrapped property list, each payload, the text gathered for a payload, the Decode alias and the decoder parse_profile
      passes), with no WipeProfileOnExit; the six shells that build a file leg for discover or scan (discover and scan on
      Linux, macOS and Windows)
-     build it through `paced(..., ctx.pace)`; run_walk spells the stop, the pace hook taken
-     from the governor, the busy answer and the walk's cursor label, walk_stages applies the leg wrappers and the
+     build it through `paced(..., ctx.pace, ctx.yielding)`; run_walk spells the stop, the pace hook and the
+     load-cut predicate taken from the governor, the busy answer and the walk's cursor label, walk_stages applies the leg wrappers and the
      source pacing, and the paged-action table names each action's slot, trailer kind and body, `run_action` takes the
      slot before the body parses a request, and `execute` reaches an action only through that table (no unit test
      links the plugin file);
@@ -662,7 +662,7 @@ READ_RESULT_DECL = re.compile(r"\brd::ReadResult\s+(\w+)\s*=")
 PACED_SHELLS = ("certificates_discover_linux.cpp", "certificates_discover_macos.cpp", "certificates_discover_win.cpp",
                 "certificates_scan_linux.cpp", "certificates_scan_macos.cpp", "certificates_scan_win.cpp")
 FILE_LEG_CALL = re.compile(r"\bmake_(?:posix|win)_file_leg\s*\(")
-PACED_LEG = re.compile(r"\bpaced\s*\(\s*(?:cd::)?make_(?:posix|win)_file_leg\s*\(.*\)\s*,\s*ctx\.pace\s*\)", re.S)
+PACED_LEG = re.compile(r"\bpaced\s*\(\s*(?:cd::)?make_(?:posix|win)_file_leg\s*\(.*\)\s*,\s*ctx\.pace\s*,\s*ctx\.yielding\s*\)", re.S)
 RUN_WALK = re.compile(r"\bSliceResult\s+run_walk\s*\([^)]*\)\s*\{")
 WALK_STAGES = re.compile(r"\binline\s+std::vector<cd::Stage>\s+walk_stages\s*\([^)]*\)\s*\{")
 RUN_WALK_PINS = (
@@ -670,6 +670,7 @@ RUN_WALK_PINS = (
     (re.compile(r"\bplatform\.stop\s*=\s*stop\b"), "the stop handed to the file legs (platform.stop = stop)"),
     (re.compile(r"\benv\.stop\s*=\s*stop\b"), "the stop handed to the driver (env.stop = stop)"),
     (re.compile(r"\bplatform\.pace\s*=[^;]*\bgovernor\.pace\s*\("), "the pace hook taken from the governor"),
+    (re.compile(r"\bplatform\.yielding\s*=[^;]*\bgovernor\.yield_due\s*\("), "the load-cut predicate taken from the governor"),
     (re.compile(r"\bwalk\.view_ok\s*=\s*view_ok\b"), "the thread's view of the disks (walk.view_ok = view_ok)"),
     (re.compile(r"\bwalk\.links_are_gaps\s*=\s*true\b"), "the Windows link gap (walk.links_are_gaps = true)"),
     (re.compile(r"\benv\.busy_reason\s*=[^;]*\bcertificates_governor::admit\s*\(\s*static_cast<bool>\(\s*hold\s*\)\s*,"
@@ -683,6 +684,7 @@ RUN_WALK_STAGES_PIN = RUN_WALK_PINS[-1][0]  # env.stages = cw::walk_stages(: eve
 WALK_STAGES_PINS = (
     (re.compile(r"\bpaced_sources\s*\("), "the pace before every source read of the discover and scan stages"),
     (re.compile(r"\bcd::paced\s*\("), "the pace before every listing and read of a unit"),
+    (re.compile(r"\bctx\.platform\.yielding\b"), "the load cut handed to the unit's paced file leg"),
     (re.compile(r"\bpruned\s*\("), "the user-directory and refused-mount retype of a unit's listings"),
 )
 
@@ -893,7 +895,7 @@ def pem_scan_into_findings(name: str, ident: str) -> list[str]:
 
 def shell_pace_findings(name: str, src: str) -> list[str]:
     """ADR-3010 D12: the governor paces every listing and read. The six shells that build a file leg for discover or
-    scan build it through `paced(..., ctx.pace)`, so a walk's discover and scan stages are paced (no unit test links
+    scan build it through `paced(..., ctx.pace, ctx.yielding)`, so a walk's discover and scan stages are paced (no unit test links
     a shell). The walk's own shells are paced by walk_stages and are not named here."""
     if name not in PACED_SHELLS:
         return []
@@ -906,8 +908,8 @@ def shell_pace_findings(name: str, src: str) -> list[str]:
         start = max(ident.rfind(";", 0, m.start()), ident.rfind("{", 0, m.start()), ident.rfind("}", 0, m.start())) + 1
         statement = ident[start:_statement_end(ident, m.start())]
         if not PACED_LEG.search(statement):
-            out.append(f"{name}: a file leg is built without `paced(..., ctx.pace)` (the walk's governor would not "
-                       "pace this source's listings and reads)")
+            out.append(f"{name}: a file leg is built without `paced(..., ctx.pace, ctx.yielding)` (the walk's governor would "
+                       "not pace this source's listings and reads, or its load cut would be spent as a try)")
     return out
 
 
@@ -1993,28 +1995,31 @@ def self_check() -> list[str]:
     for file, bad in pem_bad:
         if not pem_wipe_guard_findings(file, bad):
             errs.append(f"self-check: did not flag a mutated PEM wipe shape of {file}: {bad!r}")
-    # 4c. the shells that build a file leg for discover or scan build it through paced(..., ctx.pace)
+    # 4c. the shells that build a file leg for discover or scan build it through paced(..., ctx.pace, ctx.yielding)
     shell_good = {
         "certificates_discover_linux.cpp": "std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {\n"
-                                          "  const FileLeg leg = paced(make_posix_file_leg(mounts, ctx.stop), ctx.pace);\n}\n",
+                                          "  const FileLeg leg = paced(make_posix_file_leg(mounts, ctx.stop), ctx.pace, ctx.yielding);\n}\n",
         "certificates_discover_macos.cpp": "std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {\n"
-                                           "  plan.push_back(f(mounts ? std::optional<FileLeg>(paced(make_posix_file_leg(m, ctx.stop), ctx.pace)) : std::nullopt));\n}\n",
+                                           "  plan.push_back(f(mounts ? std::optional<FileLeg>(paced(make_posix_file_leg(m, ctx.stop), ctx.pace, ctx.yielding)) : std::nullopt));\n}\n",
         "certificates_discover_win.cpp": "Source ssh_source(const PlatformCtx& ctx) {\n"
-                                         "  return f(p ? std::optional<FileLeg>(paced(make_win_file_leg(ctx.stop), ctx.pace)) : std::nullopt);\n}\n",
+                                         "  return f(p ? std::optional<FileLeg>(paced(make_win_file_leg(ctx.stop), ctx.pace, ctx.yielding)) : std::nullopt);\n}\n",
         "certificates_scan_linux.cpp": "std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx) {\n"
-                                       "  const cd::FileLeg leg = cd::paced(cd::make_posix_file_leg(std::move(mounts), ctx.stop), ctx.pace);\n}\n",
+                                       "  const cd::FileLeg leg = cd::paced(cd::make_posix_file_leg(std::move(mounts), ctx.stop), ctx.pace, ctx.yielding);\n}\n",
         "certificates_scan_macos.cpp": "std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx) {\n"
-                                       "  const cd::FileLeg leg =\n      cd::paced(cd::make_posix_file_leg(f(), ctx.stop), ctx.pace);\n}\n",
+                                       "  const cd::FileLeg leg =\n      cd::paced(cd::make_posix_file_leg(f(), ctx.stop), ctx.pace, ctx.yielding);\n}\n",
         "certificates_scan_win.cpp": "cd::FileLeg make_win_file_leg(std::function<bool()> stop) {\n  return {};\n}\n"
                                      "std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx) {\n"
-                                     "  const cd::FileLeg leg = cd::paced(cd::make_win_file_leg(ctx.stop), ctx.pace);\n}\n",
+                                     "  const cd::FileLeg leg = cd::paced(cd::make_win_file_leg(ctx.stop), ctx.pace, ctx.yielding);\n}\n",
     }
     for shell, good in shell_good.items():
         if shell_pace_findings(shell, good):
             errs.append(f"self-check: flagged the good {shell}: {shell_pace_findings(shell, good)}")
-        unpaced = good.replace("paced(", "(").replace(", ctx.pace)", ")") if "cd::paced(" not in good else good.replace("cd::paced(", "(").replace(", ctx.pace)", ")")
+        unpaced = good.replace("paced(", "(").replace(", ctx.pace, ctx.yielding)", ")") if "cd::paced(" not in good else good.replace("cd::paced(", "(").replace(", ctx.pace, ctx.yielding)", ")")
         for bad in (unpaced,                                                                             # no wrapper
-                    good.replace(", ctx.pace)", ", {})"),                                                # a wrapper with no hook
+                    good.replace(", ctx.pace, ctx.yielding)", ", {}, ctx.yielding)"),                  # a wrapper with no hook
+                    good.replace(", ctx.pace, ctx.yielding)", ", ctx.pace)"),                           # no load-cut predicate
+                    good.replace(", ctx.pace, ctx.yielding)", ", ctx.pace, {})"),                       # an empty one
+                    good.replace("ctx.yielding", "other.yielding"),
                     "// " + good.splitlines()[-2].strip() + "\n"
                     + "\n".join(good.splitlines()[:-2] + ["  const auto leg = make_posix_file_leg(m, ctx.stop);", "}"]),  # comment + bare call
                     good.replace("ctx.pace", "other.pace"),
@@ -2068,6 +2073,7 @@ def self_check() -> list[str]:
         "    walk.platform = slice_platform(governor.deadline());\n"
         "    walk.platform.stop = stop;\n"
         "    walk.platform.pace = [&governor] { governor.pace(); };\n"
+        "    walk.platform.yielding = [&governor] { return governor.yield_due(); };\n"
         "    walk.view_ok = view_ok;\n"
         "    walk.links_are_gaps = true;\n"
         "    env.stop = stop;\n"
@@ -2097,13 +2103,14 @@ def self_check() -> list[str]:
     stages_good = (
         "[[nodiscard]] inline std::vector<cd::Stage> walk_stages(const WalkCtx& ctx, PlanFn d, PlanFn s) {\n"
         "  auto p = paced_sources(plan(), pace);\n"
-        "  plan.push_back(disk_source(unit, cd::paced(pruned(leg, all), ctx.platform.pace), links));\n"
+        "  plan.push_back(disk_source(unit, cd::paced(pruned(leg, all), ctx.platform.pace, ctx.platform.yielding), links));\n"
         "  return stages;\n"
         "}\n")
     if wiring_findings(WALK_HEADER, stages_good):
         errs.append(f"self-check: flagged the good walk_stages: {wiring_findings(WALK_HEADER, stages_good)}")
-    for bad in (stages_good.replace("paced_sources(plan(), pace)", "plan()"), stages_good.replace("cd::paced(pruned(leg, all), ctx.platform.pace)", "pruned(leg, all)"),
-                stages_good.replace("pruned(leg, all)", "leg"), stages_good.replace("paced_sources(plan(), pace)", "/* paced_sources(plan(), pace) */ plan()")):
+    for bad in (stages_good.replace("paced_sources(plan(), pace)", "plan()"), stages_good.replace("cd::paced(pruned(leg, all), ctx.platform.pace, ctx.platform.yielding)", "pruned(leg, all)"),
+                stages_good.replace("pruned(leg, all)", "leg"),
+                stages_good.replace(", ctx.platform.yielding", ", {}"), stages_good.replace(", ctx.platform.yielding", ""), stages_good.replace("paced_sources(plan(), pace)", "/* paced_sources(plan(), pace) */ plan()")):
         if not wiring_findings(WALK_HEADER, bad):
             errs.append(f"self-check: did not flag a mutated walk_stages: {bad!r}")
     governed_good = (

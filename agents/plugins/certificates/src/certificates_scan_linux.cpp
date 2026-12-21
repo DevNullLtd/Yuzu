@@ -32,7 +32,7 @@ ScanInputs read_scan_inputs(const cd::PlatformCtx& ctx, const WindowsFactsFn& /*
     in.passwd = passwd.text;
     in.passwd_cause = passwd.cause;
     in.make_leg = [&ctx](std::vector<std::string> mounts) {
-        return cd::paced(cd::make_posix_file_leg(std::move(mounts), ctx.stop), ctx.pace);
+        return cd::paced(cd::make_posix_file_leg(std::move(mounts), ctx.stop), ctx.pace, ctx.yielding);
     };
     return in;
 }
