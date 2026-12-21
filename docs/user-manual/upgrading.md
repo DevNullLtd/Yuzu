@@ -133,7 +133,10 @@ ended. There is nothing to configure and no switch to turn the prune off. What c
   `retention_meta` (the stored clock reading the prune keeps), two indexes (the retention index on
   `request` and one on the dedup records' age), a trigger on `request` that writes the dedup record
   when a request is deleted, and `ON DELETE CASCADE` on the foreign key from `attempt` to `request`.
-  The foreign-key change takes a short lock on `attempt`. `pg_dump` covers the new tables and the
+  The retention index and the foreign-key change are plain (not concurrent) builds inside that
+  transaction, so writes to `request` and `attempt` wait until the migration commits; this
+  release supports fresh databases only (see "Deployment contract (hard cutover)" below), where
+  those tables are small. `pg_dump` covers the new tables and the
   trigger. The server checks at start that the trigger, the cascade, the record table and the
   indexes exist and refuses to start without them.
 - **Behaviour:** a request that has ended (`delivered`, `dead`, `cancelled`, `expired` or
