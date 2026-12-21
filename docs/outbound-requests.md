@@ -295,6 +295,14 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
   same key and payload within 60 days of the request ending still returns the original answer. A
   request id read after deletion answers not found. Variables can hold `Personal`-class values, and
   they are not encrypted at rest. A credential is never in them: it is injected at send time.
+- **A forward jump of the database clock can shorten the dedup horizon.** Every window is measured
+  on the Postgres server's clock. If that clock steps forward by more than the window and stays
+  there, the prune first declines with a warning in the log (counted as `declined_clock`), then
+  accepts the new time and deletes requests and dedup records by it, so a repeat of a caller key
+  after that can queue a second request instead of returning the original answer. This is the
+  shared clock guard's design for every store that uses it. Keep the database host's clock
+  synchronised, and treat a `declined_clock` warning as a prompt to check that clock before the
+  next hourly pass.
 - **Backups and logs outlive the delete.** A deleted row remains in database backups and in the
   write-ahead log until those expire; the deployment's backup policy applies.
 - **A caller key is stored in the clear**, on the request and then on its dedup record. A caller key
