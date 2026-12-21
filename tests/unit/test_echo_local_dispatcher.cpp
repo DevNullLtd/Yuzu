@@ -1270,9 +1270,10 @@ std::uint32_t current_pid() {
 // spliced into the SQL as written: a literal of the caller's, never a value from a row or the host.
 std::vector<std::vector<std::string>> loopback_tcp_rows(const fs::path& db_path, int remote_port,
                                                         std::string_view extra = {}) {
-    return raw_sql(db_path, std::format("SELECT process_name{}{} FROM tcp_hourly WHERE remote_addr = "
-                                        "'127.0.0.1' AND remote_port = {} ORDER BY process_name",
-                                        extra.empty() ? "" : ", ", extra, remote_port));
+    return raw_sql(db_path,
+                   std::format("SELECT process_name{}{} FROM tcp_hourly WHERE remote_addr = "
+                               "'127.0.0.1' AND remote_port = {} ORDER BY process_name",
+                               extra.empty() ? "" : ", ", extra, remote_port));
 }
 
 // The rows a failed count prints, one per line, cells separated by '|'.
@@ -1308,8 +1309,8 @@ std::string socket_table_lines_for_port(int port) {
 #endif
 }
 
-// The socket table for the port when `wrong` is set, else nothing: the read is for a failure message
-// and Catch2 builds an INFO message whether or not an assertion then fails.
+// The socket table for the port when `wrong` is set, else nothing: the read is for a failure
+// message, and Catch2 builds an INFO message whether or not an assertion then fails.
 std::string table_if(bool wrong, int port) {
     return wrong ? socket_table_lines_for_port(port) : std::string{};
 }
@@ -1693,10 +1694,10 @@ TEST_CASE("echo plugin: a closing tcp socket whose insert failed is recorded on 
     // 127.0.0.1:<client port> folds into this very row (a parallel shard of this binary accepting a
     // loopback connection from that port number, which on Linux an auto-bound connect can share),
     // so the row's count is checked to be at least one, not exactly one; such a socket can also
-    // supply the row when this socket's own was lost (a false green, as with any count). That one diff of a socket
-    // first seen closing yields one event is the synthetic diff cases' to prove ("closing-state
-    // rule matrix", test_echo_diff.cpp); that the retry tick records the row once, not twice, is
-    // checked by no case now.
+    // supply the row when this socket's own was lost (a false green, as with any count). That one
+    // diff of a socket first seen closing yields one event is the synthetic diff cases' to prove
+    // ("closing-state rule matrix", test_echo_diff.cpp); that the retry tick records the row once,
+    // not twice, is checked by no case now.
     //
     // Limits. The plugin's hourly set belongs to the loaded plugin, not to this database: while
     // the library stays mapped (on Linux it does) it outlives this session, so an earlier echo
