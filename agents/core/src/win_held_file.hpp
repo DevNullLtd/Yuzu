@@ -3,13 +3,15 @@
 /**
  * win_held_file.hpp -- what every bounded call on a file the caller holds open shares (the handle hash and
  * the tag attribute calls): a duplicate of the caller's handle, what a handle says about its file, and, for the
- * hash, the digest cache one caller may hand to the flow. Internal to agent-core. The cache hook is portable (a
+ * hash, the digest cache one caller may hand to the flow, and the error mapping of both (one definition). Internal
+ * to agent-core. The cache hook is portable (a
  * test on any OS feeds it); the calls that make an OS call exist on Windows only.
  */
 
 #include <yuzu/agent/win_file_hash.hpp> // HandleHashFacts
 
 #include <fs_read.hpp> // fs_read::FileStamp
+#include <fs_walk_win.hpp> // content_read_refusal: pure above its Windows guard
 
 #include <atomic>
 #include <chrono>
@@ -31,6 +33,45 @@ struct HeldHashCache {
     std::function<std::optional<std::string>(const yuzu::shared::fs_read::FileStamp& stamp)> lookup;
     std::function<void(const yuzu::shared::fs_read::FileStamp& stamp, const std::string& hex)> store;
 };
+
+// The OS errors every open, query and read can answer that keep a value of their own (static_asserted against
+// the SDK in each unit's Windows section).
+inline constexpr std::uint32_t kErrorAccessDenied = 5;      // ERROR_ACCESS_DENIED
+inline constexpr std::uint32_t kErrorSharingViolation = 32; // ERROR_SHARING_VIOLATION
+inline constexpr std::uint32_t kErrorLockViolation = 33;    // ERROR_LOCK_VIOLATION
+
+/// The outcome of a failed OS call, in the outcome enum `Outcome` of the call (HandleHashOutcome or
+/// FileEaOutcome): a refusal for rights or for another handle's hold keeps its own value at every stage; any
+/// other code is the stage's `otherwise`, and the result keeps the code.
+template <class Outcome>
+[[nodiscard]] constexpr Outcome outcome_of(std::uint32_t os_error, Outcome otherwise) noexcept {
+    switch (os_error) {
+    case kErrorAccessDenied:
+        return Outcome::access_denied;
+    case kErrorSharingViolation:
+    case kErrorLockViolation:
+        return Outcome::sharing_violation;
+    default:
+        return otherwise;
+    }
+}
+
+/// The refusal a handle's facts call for, from its attributes alone, in `Outcome`; nullopt when it may be used.
+template <class Outcome>
+[[nodiscard]] std::optional<Outcome> refusal_of(const HandleHashFacts& facts) noexcept {
+    if (!facts.disk_file)
+        return Outcome::not_regular;
+    switch (yuzu::shared::fs_walk::content_read_refusal(facts.attributes)) {
+    case yuzu::shared::fs_read::ReadStatus::not_regular:
+        return Outcome::not_regular;
+    case yuzu::shared::fs_read::ReadStatus::placeholder:
+        return Outcome::placeholder;
+    case yuzu::shared::fs_read::ReadStatus::link:
+        return Outcome::link;
+    default:
+        return std::nullopt;
+    }
+}
 
 /// Test seam: hash_file_handle_for_test over the same flow, with `cache` handed to it (copied to the worker).
 /// For test binaries only. No default arguments.

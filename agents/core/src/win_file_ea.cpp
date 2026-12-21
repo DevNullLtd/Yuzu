@@ -35,40 +35,11 @@ namespace fr = yuzu::shared::fs_read;
 using Outcome = FileEaOutcome;
 using Clock = std::chrono::steady_clock;
 
-// The OS errors every open and query can answer that keep a value of their own.
-constexpr std::uint32_t kErrorAccessDenied = 5;      // ERROR_ACCESS_DENIED
-constexpr std::uint32_t kErrorSharingViolation = 32; // ERROR_SHARING_VIOLATION
-constexpr std::uint32_t kErrorLockViolation = 33;    // ERROR_LOCK_VIOLATION
-
-/// The outcome of a failed OS call: a refusal for rights or for another handle's hold keeps its own value at
-/// every stage; any other code is the stage's `otherwise`, and the result keeps the code.
-[[nodiscard]] constexpr Outcome outcome_of(std::uint32_t os_error, Outcome otherwise) noexcept {
-    switch (os_error) {
-    case kErrorAccessDenied:
-        return Outcome::access_denied;
-    case kErrorSharingViolation:
-    case kErrorLockViolation:
-        return Outcome::sharing_violation;
-    default:
-        return otherwise;
-    }
-}
-
-/// The refusal a handle's facts call for, from its attributes alone; nullopt when it may be used.
-[[nodiscard]] std::optional<Outcome> refusal_of(const HandleHashFacts& facts) noexcept {
-    if (!facts.disk_file)
-        return Outcome::not_regular;
-    switch (yuzu::shared::fs_walk::content_read_refusal(facts.attributes)) {
-    case fr::ReadStatus::not_regular:
-        return Outcome::not_regular;
-    case fr::ReadStatus::placeholder:
-        return Outcome::placeholder;
-    case fr::ReadStatus::link:
-        return Outcome::link;
-    default:
-        return std::nullopt;
-    }
-}
+using detail::kErrorAccessDenied;
+using detail::kErrorLockViolation;
+using detail::kErrorSharingViolation;
+using detail::outcome_of;
+using detail::refusal_of;
 
 [[nodiscard]] FileEaResult answer(Outcome why, std::uint32_t os_error = 0, std::uint32_t nt_status = 0) {
     FileEaResult out;
@@ -86,7 +57,7 @@ Judged judge_held(const FileEaOps& ops) {
     const auto held = ops.held_facts();
     if (!held)
         return std::unexpected(answer(outcome_of(held.error(), Outcome::unknown), held.error()));
-    if (const auto why = refusal_of(*held))
+    if (const auto why = refusal_of<Outcome>(*held))
         return std::unexpected(answer(*why));
     return *held;
 }
@@ -102,7 +73,7 @@ Judged open_judged(const FileEaOps& ops, const HandleHashFacts& held, Clock::tim
     auto ea = ops.ea_facts();
     if (!ea)
         return std::unexpected(answer(outcome_of(ea.error(), Outcome::unknown), ea.error()));
-    if (const auto why = refusal_of(*ea))
+    if (const auto why = refusal_of<Outcome>(*ea))
         return std::unexpected(answer(*why));
     if (ea->stamp.dev != held.stamp.dev || ea->stamp.id != held.stamp.id)
         return std::unexpected(answer(Outcome::changed));

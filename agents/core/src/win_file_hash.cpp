@@ -31,41 +31,11 @@ using Outcome = HandleHashOutcome;
 
 std::atomic<void (*)()> g_read_hook{nullptr}; // the test seam: runs before each read of the production worker
 
-// The OS errors every open and read can answer that keep a value of their own (static_asserted against
-// the SDK in the Windows section).
-constexpr std::uint32_t kErrorAccessDenied = 5;      // ERROR_ACCESS_DENIED
-constexpr std::uint32_t kErrorSharingViolation = 32; // ERROR_SHARING_VIOLATION
-constexpr std::uint32_t kErrorLockViolation = 33;    // ERROR_LOCK_VIOLATION
-
-/// The outcome of a failed OS call: a refusal for rights or for another handle's hold keeps its own value
-/// at every stage; any other code is the stage's `otherwise`, and the caller keeps the code.
-[[nodiscard]] constexpr Outcome outcome_of(std::uint32_t os_error, Outcome otherwise) noexcept {
-    switch (os_error) {
-    case kErrorAccessDenied:
-        return Outcome::access_denied;
-    case kErrorSharingViolation:
-    case kErrorLockViolation:
-        return Outcome::sharing_violation;
-    default:
-        return otherwise;
-    }
-}
-
-/// The refusal a handle's facts call for, from its attributes alone; nullopt when it may be read.
-[[nodiscard]] std::optional<Outcome> refusal_of(const HandleHashFacts& facts) noexcept {
-    if (!facts.disk_file)
-        return Outcome::not_regular;
-    switch (yuzu::shared::fs_walk::content_read_refusal(facts.attributes)) {
-    case fr::ReadStatus::not_regular:
-        return Outcome::not_regular;
-    case fr::ReadStatus::placeholder:
-        return Outcome::placeholder;
-    case fr::ReadStatus::link:
-        return Outcome::link;
-    default:
-        return std::nullopt;
-    }
-}
+using detail::kErrorAccessDenied;
+using detail::kErrorLockViolation;
+using detail::kErrorSharingViolation;
+using detail::outcome_of;
+using detail::refusal_of;
 
 /// Everything a call does after the handle is duplicated, on the bounded worker. `stop_at` is the call's
 /// own deadline, checked between chunks; `cancel`, `pacer` and `cache` may be null.
@@ -87,7 +57,7 @@ HandleHashResult hash_open_file(const HandleHashOps& ops, std::uint64_t max_byte
     if (!held)
         return stop(outcome_of(err, Outcome::unknown), err);
     // Judged on the held handle's attributes BEFORE any data-right open.
-    if (const auto why = refusal_of(*held))
+    if (const auto why = refusal_of<Outcome>(*held))
         return stop(*why);
     if (held->stamp.size > max_bytes)
         return stop(Outcome::oversize);
@@ -106,7 +76,7 @@ HandleHashResult hash_open_file(const HandleHashOps& ops, std::uint64_t max_byte
     const auto data = ops.data_facts(err);
     if (!data)
         return stop(outcome_of(err, Outcome::unknown), err);
-    if (const auto why = refusal_of(*data))
+    if (const auto why = refusal_of<Outcome>(*data))
         return stop(*why);
     // The reopened handle must be the file the caller holds.
     if (data->stamp.dev != held->stamp.dev || data->stamp.id != held->stamp.id)
