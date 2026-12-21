@@ -465,7 +465,7 @@ TEST_CASE("resolution service: the attempted and outcome rows carry the request 
     }
 }
 
-TEST_CASE("resolution service: a cancel and a refused action carry the request attribution",
+TEST_CASE("resolution service: a cancel carries the request attribution",
           "[outbound_resolution]") {
     Harness h;
     h.backend.head.state = S::RetryWait;
