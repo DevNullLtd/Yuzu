@@ -31,7 +31,6 @@
 #include "hardware_wmi_rows.hpp"        // shared WMI row accessors (Windows builds only)
 #include "hardware_drivers_inventory.hpp" // drivers_inventory: pure compose + Linux read shell
 
-#include <planned_leg.hpp> // shared planned-leg reporter (agents/shared)
 
 #include <algorithm>
 #include <cstdint>
@@ -53,6 +52,7 @@
 #include <iterator>
 
 #include <yuzu/agent/subprocess_runner.hpp> // yuzu::agent::run_bounded_subprocess/probe_tool_path (Wave 3, ADR-3002)
+#include <yuzu/agent/run_failure_cause.hpp>  // run_failure_cause: the one cause token of a finished run
 
 #include "hardware_linux_estate.hpp" // dimm_rows_from_table, socket_designations
 #include "hardware_linux_parsers.hpp"
@@ -170,7 +170,7 @@ int emit_rows_with_status(yuzu::CommandContext& ctx, std::string_view action,
     if (r.outcome != estate::Outcome::ok) {
         const auto code = estate::result_code_for(r.outcome);
         ctx.set_result_status(code.status, code.completeness, r.token);
-        if (r.token != estate::kMacosPerDimmAbsent) // every Mac's clean `memory` read
+        if (!r.expected)
             spdlog::warn("hardware: {} degraded read ({})", action, r.token);
     }
     for (const auto& row : r.rows)
@@ -460,29 +460,37 @@ int do_system(yuzu::CommandContext& ctx) {
     return 0;
 }
 
+#ifdef __linux__
+// One info line per rung that gave no answer, so an empty or reduced result is explained. The reason
+// is a closed token; the line carries no host data.
+void log_skipped_rungs(std::string_view action,
+                       const std::vector<yuzu::hardware::linuxestate::Skip>& skipped) {
+    for (const auto& k : skipped)
+        spdlog::info("hardware: {} rung '{}' skipped ({})", action, k.rung, k.reason);
+}
+#endif
+
 // ── processors action ─────────────────────────────────────────────────────
 
 int do_processors(yuzu::CommandContext& ctx, [[maybe_unused]] std::string_view data_dir) {
 #ifdef __linux__
     // The pure parser groups /proc/cpuinfo by physical id and reads the nominal clock (never the live
-    // "cpu MHz" sample: #6863); the two cpufreq attributes it may use come through read_file_fn.
+    // "cpu MHz" sample: #6863); the two cpufreq attributes it may use come through read_file_fn. The
+    // socket designation comes from the SMBIOS type 4 structures, read once, paired by ordinal with the
+    // packages (cpu_rows_linux: every socket "-" when the two lists do not agree).
     const auto read_file_fn = [](const std::string& path) -> std::string {
         std::ifstream f(path, std::ios::binary);
         return f ? std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>())
                  : std::string{};
     };
-    const std::string cpuinfo_text = read_file_fn("/proc/cpuinfo");
-    // The socket designation comes from the SMBIOS type 4 structures, paired by ordinal with the
-    // packages; socket_designations answers {} (every socket "-") when the two lists do not agree.
-    std::vector<std::string> sockets;
-    if (const auto table = yuzu::hardware::linuxestate::read_system_dmi_table(data_dir))
-        sockets = yuzu::hardware::linuxestate::socket_designations(
-            table->table, yuzu::hardware::linuxutil::parse_cpuinfo(cpuinfo_text).size());
-    const auto rows = yuzu::hardware::linuxutil::build_cpu_rows(cpuinfo_text, read_file_fn, sockets);
-    if (rows.empty()) {
+    namespace lx = yuzu::hardware::linuxestate;
+    const auto ladder = lx::cpu_rows_linux(read_file_fn("/proc/cpuinfo"), read_file_fn,
+                                           [&] { return lx::read_system_dmi_table(data_dir); });
+    log_skipped_rungs("processors", ladder.skipped);
+    if (ladder.rows.empty()) {
         ctx.write_output("cpu|0|unknown|0|0|0|-|-");
     } else {
-        for (const auto& row : rows)
+        for (const auto& row : ladder.rows)
             ctx.write_output(row);
     }
 
@@ -547,57 +555,38 @@ int do_processors(yuzu::CommandContext& ctx, [[maybe_unused]] std::string_view d
 
 int do_memory(yuzu::CommandContext& ctx, [[maybe_unused]] std::string_view data_dir) {
 #ifdef __linux__
-    // Ladder: the SMBIOS type 17 structures read in-process (the live table, else the start-up
-    // snapshot); then dmidecode (needs root); then the /proc/meminfo total. The table rung is all or
-    // nothing: this action carries no status row, so a partial DIMM list would read as a smaller RAM
-    // total, and an incomplete table falls through to the next rung.
-    // hardware/do_memory#1 — dmidecode runs unprivileged here: it typically
-    // fails EPERM/empty (docs/agent-spawn-sink-manifest.md), and the
-    // existing EPERM->empty->/proc/meminfo fallback is preserved exactly
-    // below. Rung 2 via the bounded runner instead of a raw popen; the text
-    // parsing itself is now the pure, unit-tested
-    // hardware_linux_parsers.hpp::parse_dmidecode_memory.
-    auto dmidecode_path =
-        yuzu::agent::probe_tool_path({"/usr/sbin/dmidecode", "/sbin/dmidecode"});
-    std::vector<std::string> dimm_rows;
-    if (const auto table = yuzu::hardware::linuxestate::read_system_dmi_table(data_dir))
-        if (auto rows = yuzu::hardware::linuxestate::dimm_rows_from_table(table->table))
-            dimm_rows = std::move(*rows);
-    if (dimm_rows.empty() && !dmidecode_path.empty()) {
-        auto res = yuzu::agent::run_bounded_subprocess(
-            {dmidecode_path, "-t", "memory"},
-            yuzu::agent::SubprocessOptions{.deadline = std::chrono::seconds(10)});
-        // A deadline/truncation partway through dmidecode's per-DIMM block
-        // stream can leave tool_ran=true over a partial device list -- treat
-        // that the same as a failed run (falls through to /proc/meminfo)
-        // rather than silently accepting a reduced RAM total.
-        if (res.tool_ran && !res.timed_out && !res.output_truncated && res.exit_code == 0) {
-            dimm_rows = yuzu::hardware::linuxutil::parse_dmidecode_memory(res.output);
-        } else {
-            spdlog::warn("hardware: degraded shell-out (timed_out={}, tool_ran={}, "
-                         "truncated={}, exit_code={}): {} -t memory",
-                         res.timed_out, res.tool_ran, res.output_truncated, res.exit_code,
-                         dmidecode_path);
-        }
-    }
-    if (!dimm_rows.empty()) {
-        for (const auto& row : dimm_rows)
-            ctx.write_output(row);
-    } else {
-        // Fallback: just report total memory from /proc/meminfo
-        std::ifstream meminfo("/proc/meminfo");
-        std::string line;
-        while (std::getline(meminfo, line)) {
-            if (line.starts_with("MemTotal:")) {
-                auto pos = line.find_first_of("0123456789");
-                if (pos != std::string::npos) {
-                    auto kb = std::stoull(line.substr(pos));
-                    ctx.write_output(std::format("dimm|total|{}|unknown|0|-|-|-", kb / 1024));
-                }
-                break;
-            }
-        }
-    }
+    // Ladder (memory_rows_linux): the SMBIOS type 17 structures read in-process (the live table, else
+    // the start-up snapshot); then dmidecode (needs root); then the /proc/meminfo total. The table rung
+    // is all or nothing: this action carries no status row, so a partial DIMM list would read as a
+    // smaller RAM total, and an incomplete table falls through to the next rung.
+    namespace lx = yuzu::hardware::linuxestate;
+    const auto ladder = lx::memory_rows_linux(
+        [&] { return lx::read_system_dmi_table(data_dir); },
+        [] {
+            // hardware/do_memory#1 -- dmidecode runs unprivileged here: it typically fails
+            // EPERM/empty (docs/agent-spawn-sink-manifest.md). Rung 2 via the bounded runner instead of
+            // a raw popen; the text parsing is the pure, unit-tested parse_dmidecode_memory. A run cut
+            // short (deadline, truncation, a non-zero exit) names its cause and is never parsed: a
+            // partial device list would read as a reduced RAM total.
+            const auto path = yuzu::agent::probe_tool_path({"/usr/sbin/dmidecode", "/sbin/dmidecode"});
+            if (path.empty())
+                return lx::DmidecodeRun{.tool_absent = true, .cause = {}, .output = {}};
+            auto res = yuzu::agent::run_bounded_subprocess(
+                {path, "-t", "memory"},
+                yuzu::agent::SubprocessOptions{.deadline = std::chrono::seconds(10)});
+            return lx::DmidecodeRun{.tool_absent = false,
+                                    .cause = yuzu::agent::run_failure_cause(res),
+                                    .output = std::move(res.output)};
+        },
+        []() -> std::optional<std::string> {
+            std::ifstream meminfo("/proc/meminfo");
+            if (!meminfo)
+                return std::nullopt;
+            return std::string((std::istreambuf_iterator<char>(meminfo)), std::istreambuf_iterator<char>());
+        });
+    log_skipped_rungs("memory", ladder.skipped);
+    for (const auto& row : ladder.rows)
+        ctx.write_output(row);
 
 #elif defined(__APPLE__)
     const auto mem = sysctl_value<uint64_t>("hw.memsize");
@@ -606,14 +595,8 @@ int do_memory(yuzu::CommandContext& ctx, [[maybe_unused]] std::string_view data_
     const auto res = yuzu::agent::run_bounded_subprocess(
         {"/usr/sbin/system_profiler", "SPMemoryDataType", "-json"},
         yuzu::agent::SubprocessOptions{.deadline = kSpMemoryDeadline});
-    using yuzu::agent::TerminationReason;
-    const auto why = res.termination_reason;
-    const auto cause = yuzu::shared::subprocess_failure_cause(
-        why == TerminationReason::spawn_error,
-        why == TerminationReason::deadline || why == TerminationReason::cancelled,
-        why == TerminationReason::exited, res.exit_code, res.output_truncated);
     return emit_rows_with_status(ctx, "memory",
-                                 yuzu::hardware::estate::memory_report_macos(mem, cause, res.output));
+                                 yuzu::hardware::estate::memory_report_macos(mem, res));
 
 #elif defined(_WIN32)
     bool found = false;
@@ -982,8 +965,10 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "-json)",
          "one aggregate row, no per-DIMM breakdown (macOS has no public per-DIMM API); type and "
          "manufacturer are read where system_profiler reports its two top-level fields (measured "
-         "on one Apple Silicon host), else unknown and - with "
-         "macos:system_profiler_memory:aggregate_fields_absent"},
+         "on one Apple Silicon host); when only one is reported, that field is kept, the other is "
+         "unknown or - and the answer is macos:system_profiler_memory:aggregate_fields_absent; a "
+         "system_profiler run that fails or whose output does not parse keeps the total, shows "
+         "unknown and -, and answers macos:system_profiler_memory:<cause>"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1, "WMI Win32_PhysicalMemory", nullptr},
     },
@@ -1161,7 +1146,7 @@ private:
 #elif defined(__APPLE__)
             return run_macos(ctx, *k);
 #else
-            return yuzu::shared::report_planned(ctx, yuzu::hardware::estate::kind_name(*k));
+#error "the hardware plugin has a leg for Windows, Linux and macOS only"
 #endif
         }
 
