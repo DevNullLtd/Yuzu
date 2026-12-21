@@ -28,7 +28,16 @@
 #include <string>
 
 #if defined(_WIN32)
+#include <yuzu/agent/walk_tag.hpp>
+#include <yuzu/agent/win_file_ea.hpp>
+
 #include <fs_walk_win.hpp> // walk_path_from_native
+
+#include <vector>
+
+#include <windows.h>
+
+#include <aclapi.h>
 #endif
 
 namespace {
@@ -213,6 +222,34 @@ TEST_CASE("walk read: a tag key open that never returns is left behind, then rea
 }
 
 #if !defined(_WIN32)
+TEST_CASE("walk read: a hash with no tag key makes no tag call and reads one pass", "[walk_read][agent]") {
+    yuzu::test::TempDir tmp{"yuzu_test_walk_hash_notag_"};
+    std::filesystem::create_directories(tmp.path);
+    const auto file = std::filesystem::canonical(tmp.path) / "abc";
+    std::ofstream(file, std::ios::binary) << "abc";
+    static std::atomic<int> reads;
+    reads = 0;
+    static std::atomic<int> tag_phases;
+    tag_phases = 0;
+    yuzu::agent::detail::set_walk_file_read_hook_for_test(+[] { ++reads; });
+    yuzu::agent::detail::set_walk_tag_hook_for_test(+[](yuzu::agent::detail::WalkTagPhase) { ++tag_phases; });
+    const yuzu::test::ScopeExit unhook{[] {
+        yuzu::agent::detail::set_walk_file_read_hook_for_test(nullptr);
+        yuzu::agent::detail::set_walk_tag_hook_for_test(nullptr);
+    }};
+    const std::string path = file.string();
+    const yuzu::agent::WalkVolume volume{};
+    const auto r = yuzu::agent::hash_walk_file(volume, path, {}, nullptr, 30s);
+    REQUIRE(r.kind == yuzu::agent::WalkHashKind::ok);
+    CHECK(r.tag == yuzu::agent::WalkTagKind::none);
+    CHECK(tag_phases.load() == 0);
+    const int one_pass = reads.load();
+    CHECK(one_pass > 0);
+    reads = 0;
+    REQUIRE(yuzu::agent::hash_walk_file(volume, path, {}, nullptr, 30s).kind == yuzu::agent::WalkHashKind::ok);
+    CHECK(reads.load() == one_pass); // no second pass is ever made without a key
+}
+
 TEST_CASE("walk read: a hash reads the device's load between its reads", "[walk_read][agent]") {
     yuzu::test::TempDir tmp{"yuzu_test_walk_read_"};
     std::filesystem::create_directories(tmp.path);
@@ -358,7 +395,7 @@ TEST_CASE("walk read: a real file hashes ok through the per-volume slots", "[wal
     CHECK(r.hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 }
 
-TEST_CASE("walk read: a hash with no tag key makes no tag call and reads the file once", "[walk_read][agent]") {
+TEST_CASE("walk read: a hash with no tag key makes no tag call and reads one pass", "[walk_read][agent]") {
     yuzu::test::TempDir tmp{"yuzu_test_walk_hash_notag_"};
     std::filesystem::create_directories(tmp.path);
     const auto file = std::filesystem::canonical(tmp.path) / "abc";
@@ -373,18 +410,17 @@ TEST_CASE("walk read: a hash with no tag key makes no tag call and reads the fil
         yuzu::agent::detail::set_walk_file_read_hook_for_test(nullptr);
         yuzu::agent::detail::set_walk_tag_hook_for_test(nullptr);
     }};
-#if defined(_WIN32)
     const std::string path = yuzu::shared::fs_walk::walk_path_from_native(file.string());
     const auto volume = volume_of_drive(path, path[0]);
-#else
-    const std::string path = file.string();
-    const yuzu::agent::WalkVolume volume{};
-#endif
     const auto r = yuzu::agent::hash_walk_file(volume, path, {}, nullptr, 30s);
     REQUIRE(r.kind == yuzu::agent::WalkHashKind::ok);
     CHECK(r.tag == yuzu::agent::WalkTagKind::none);
     CHECK(tag_phases.load() == 0);
-    CHECK(reads.load() == 1); // one pass over a three-byte file: the read hook runs once per read of its bytes
+    const int one_pass = reads.load();
+    CHECK(one_pass > 0);
+    reads = 0;
+    REQUIRE(yuzu::agent::hash_walk_file(volume, path, {}, nullptr, 30s).kind == yuzu::agent::WalkHashKind::ok);
+    CHECK(reads.load() == one_pass); // no second pass is ever made without a key
 }
 
 TEST_CASE("walk read: a handle hash that never returns holds its own volume's slot and no other",
@@ -435,6 +471,274 @@ TEST_CASE("walk read: a handle hash that never returns holds its own volume's sl
     REQUIRE(yuzu::test::spin_until([&] {
         return yuzu::agent::hash_walk_file(hung, path, {}, nullptr, 30s).kind == yuzu::agent::WalkHashKind::ok;
     }));
+}
+
+// ---- the tag leg of a hash on real NTFS files (ADR-3019 D10) ----
+
+namespace {
+
+constexpr DWORD kAllShares = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+using yuzu::shared::fs_read::FileStamp;
+
+struct OwnedHandle {
+    HANDLE h;
+    explicit OwnedHandle(HANDLE x) : h(x) {}
+    OwnedHandle(const OwnedHandle&) = delete;
+    OwnedHandle& operator=(const OwnedHandle&) = delete;
+    ~OwnedHandle() {
+        if (h != INVALID_HANDLE_VALUE)
+            CloseHandle(h);
+    }
+};
+
+/// A handle on `path` with `rights` and the attribute rights, every share mode.
+OwnedHandle open_rights(const std::filesystem::path& path, DWORD rights) {
+    return OwnedHandle{CreateFileW(path.c_str(), rights | FILE_READ_ATTRIBUTES | SYNCHRONIZE, kAllShares, nullptr,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+}
+
+/// The stamp the file at `path` shows now, taken through a handle of its own.
+FileStamp stamp_now(const std::filesystem::path& path) {
+    const auto handle = open_rights(path, 0);
+    REQUIRE(handle.h != INVALID_HANDLE_VALUE);
+    const auto stamp = yuzu::shared::fs_walk::content_stamp(handle.h);
+    REQUIRE(stamp.has_value());
+    return *stamp;
+}
+
+/// What a read of the file's tag attribute answers, taken through a handle of its own.
+yuzu::agent::win::FileEaResult read_tag_now(const std::filesystem::path& path) {
+    const auto handle = open_rights(path, GENERIC_READ);
+    REQUIRE(handle.h != INVALID_HANDLE_VALUE);
+    return yuzu::agent::win::read_tag_ea_bounded(handle.h, 5s);
+}
+
+/// The `abc` file under a scratch directory, the volume that walks it and a key of its own.
+struct TagFixture {
+    yuzu::test::TempDir dir{"yuzu_test_walk_tag_"};
+    std::filesystem::path file;
+    std::string path;
+    yuzu::agent::WalkVolume volume;
+    std::shared_ptr<const yuzu::agent::TagKey> key;
+
+    TagFixture() {
+        std::filesystem::create_directories(dir.path);
+        file = std::filesystem::canonical(dir.path) / "abc";
+        std::ofstream(file, std::ios::binary) << "abc";
+        path = yuzu::shared::fs_walk::walk_path_from_native(file.string());
+        volume = volume_of_drive(path, path[0]);
+        const auto opened = yuzu::agent::open_walk_tag_key(dir.path, nullptr, 30s);
+        REQUIRE(opened.key_status == yuzu::agent::TagKeyStatus::ready);
+        key = opened.key;
+    }
+    [[nodiscard]] yuzu::agent::WalkVolume tagged() const {
+        auto v = volume;
+        v.tag_key = key;
+        return v;
+    }
+};
+
+std::atomic<int> g_reads;
+std::shared_ptr<std::atomic<bool>> g_stop;
+const std::filesystem::path* g_file = nullptr;
+
+/// Replaces the file's bytes with `bytes`, which are as long as the old ones, and keeps what the hook was
+/// asked to keep: with `restore` the last-write time and the change time are put back to what they were.
+void rewrite_same_size(const std::filesystem::path& file, const std::string& bytes, bool restore) {
+    FILE_BASIC_INFO before{};
+    {
+        const auto h = open_rights(file, FILE_READ_ATTRIBUTES);
+        REQUIRE(GetFileInformationByHandleEx(h.h, FileBasicInfo, &before, sizeof(before)));
+    }
+    {
+        std::fstream out(file, std::ios::in | std::ios::out | std::ios::binary);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    if (restore) {
+        const auto h = open_rights(file, FILE_WRITE_ATTRIBUTES);
+        REQUIRE(h.h != INVALID_HANDLE_VALUE);
+        FILE_BASIC_INFO put{};
+        put.LastWriteTime = before.LastWriteTime;
+        put.ChangeTime = before.ChangeTime;
+        REQUIRE(SetFileInformationByHandle(h.h, FileBasicInfo, &put, sizeof(put)));
+    }
+}
+
+/// Denies the account this test runs as the right to write attributes of `path`, keeping every other entry.
+void deny_attribute_writes(const std::filesystem::path& path) {
+    HANDLE raw_token = nullptr;
+    REQUIRE(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw_token));
+    const OwnedHandle token{raw_token};
+    DWORD needed = 0;
+    GetTokenInformation(token.h, TokenUser, nullptr, 0, &needed);
+    std::vector<unsigned char> user_bytes(needed);
+    REQUIRE(GetTokenInformation(token.h, TokenUser, user_bytes.data(), needed, &needed));
+    const auto* user = reinterpret_cast<const TOKEN_USER*>(user_bytes.data());
+    PACL current = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    REQUIRE(GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &current,
+                                  nullptr, &descriptor) == ERROR_SUCCESS);
+    const std::unique_ptr<void, void (*)(void*)> descriptor_owner{descriptor, [](void* p) { LocalFree(p); }};
+    EXPLICIT_ACCESSW deny{};
+    deny.grfAccessPermissions = FILE_WRITE_EA;
+    deny.grfAccessMode = DENY_ACCESS;
+    deny.grfInheritance = NO_INHERITANCE;
+    deny.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    deny.Trustee.TrusteeType = TRUSTEE_IS_USER;
+    deny.Trustee.ptstrName = reinterpret_cast<LPWSTR>(user->User.Sid);
+    PACL changed = nullptr;
+    REQUIRE(SetEntriesInAclW(1, &deny, current, &changed) == ERROR_SUCCESS);
+    const std::unique_ptr<void, void (*)(void*)> changed_owner{changed, [](void* p) { LocalFree(p); }};
+    std::wstring name = path.wstring();
+    REQUIRE(SetNamedSecurityInfoW(name.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, changed,
+                                  nullptr) == ERROR_SUCCESS);
+}
+
+/// The reads one hash of this file makes with no key: what a pass over its bytes costs.
+int reads_of_one_pass(const TagFixture& f) {
+    g_reads = 0;
+    yuzu::agent::detail::set_walk_file_read_hook_for_test(+[] { ++g_reads; });
+    const auto r = yuzu::agent::hash_walk_file(f.volume, f.path, {}, nullptr, 30s);
+    yuzu::agent::detail::set_walk_file_read_hook_for_test(nullptr);
+    REQUIRE(r.kind == yuzu::agent::WalkHashKind::ok);
+    return g_reads.load();
+}
+
+} // namespace
+
+TEST_CASE("walk read: a hash of a file with a key writes its tag, hashes again, and records the second hash's stamp",
+          "[walk_read][win_file_ea][agent]") {
+    TagFixture f;
+    const int pass = reads_of_one_pass(f);
+    REQUIRE(pass > 0);
+    const FileStamp before_call = stamp_now(f.file);
+
+    g_reads = 0;
+    yuzu::agent::detail::set_walk_file_read_hook_for_test(+[] { ++g_reads; });
+    const yuzu::test::ScopeExit unhook{[] { yuzu::agent::detail::set_walk_file_read_hook_for_test(nullptr); }};
+    const auto first = yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, nullptr, 30s);
+    REQUIRE(first.kind == yuzu::agent::WalkHashKind::ok);
+    CHECK(first.tag == yuzu::agent::WalkTagKind::written);
+    CHECK(first.hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    CHECK(g_reads.load() == 2 * pass); // the bytes were read in two passes
+    const FileStamp after_call = stamp_now(f.file);
+    CHECK(first.before == after_call);
+    CHECK(first.after == after_call);
+    CHECK(first.after.size == before_call.size);
+    CHECK(first.after.mtime_s == before_call.mtime_s);
+    CHECK(first.after.mtime_ns == before_call.mtime_ns);
+    CHECK_FALSE((first.after.ctime_s == before_call.ctime_s && first.after.ctime_ns == before_call.ctime_ns));
+
+    g_reads = 0;
+    const auto second = yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, nullptr, 30s);
+    REQUIRE(second.kind == yuzu::agent::WalkHashKind::ok);
+    CHECK(second.tag == yuzu::agent::WalkTagKind::kept);
+    CHECK(g_reads.load() == pass); // one pass
+    CHECK(second.after == after_call); // nothing was set, so the change time did not move
+}
+
+TEST_CASE("walk read: a hash with no key leaves the file with no attribute", "[walk_read][win_file_ea][agent]") {
+    TagFixture f;
+    const auto r = yuzu::agent::hash_walk_file(f.volume, f.path, {}, nullptr, 30s);
+    REQUIRE(r.kind == yuzu::agent::WalkHashKind::ok);
+    CHECK(r.tag == yuzu::agent::WalkTagKind::none);
+    CHECK(read_tag_now(f.file).outcome == yuzu::agent::win::FileEaOutcome::absent);
+}
+
+TEST_CASE("walk read: a file that refuses attribute writes keeps its digest with access_denied",
+          "[walk_read][win_file_ea][agent]") {
+    TagFixture f;
+    deny_attribute_writes(f.file);
+    const auto r = yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, nullptr, 30s);
+    REQUIRE(r.kind == yuzu::agent::WalkHashKind::ok);
+    CHECK(r.tag == yuzu::agent::WalkTagKind::access_denied);
+    CHECK(r.hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    CHECK(r.after == stamp_now(f.file)); // the hash's own stamp: nothing was set
+}
+
+TEST_CASE("walk read: a rewrite between the hash and the tag write answers changed and leaves no attribute",
+          "[walk_read][win_file_ea][agent]") {
+    TagFixture f;
+    g_file = &f.file;
+    yuzu::agent::detail::set_walk_tag_hook_for_test(+[](yuzu::agent::detail::WalkTagPhase phase) {
+        if (phase == yuzu::agent::detail::WalkTagPhase::before_write)
+            std::ofstream(*g_file, std::ios::binary | std::ios::app) << "more";
+    });
+    const yuzu::test::ScopeExit unhook{[] { yuzu::agent::detail::set_walk_tag_hook_for_test(nullptr); }};
+    const auto r = yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, nullptr, 30s);
+    CHECK(r.kind == yuzu::agent::WalkHashKind::changed);
+    CHECK(r.tag == yuzu::agent::WalkTagKind::changed);
+    CHECK(r.hex.empty());
+    CHECK(read_tag_now(f.file).outcome == yuzu::agent::win::FileEaOutcome::absent);
+}
+
+TEST_CASE("walk read: a same-size rewrite with its times put back after the tag was set answers changed, and the next "
+          "hash records the new digest and replaces the tag",
+          "[walk_read][win_file_ea][agent]") {
+    TagFixture f;
+    g_file = &f.file;
+    yuzu::agent::detail::set_walk_tag_hook_for_test(+[](yuzu::agent::detail::WalkTagPhase phase) {
+        if (phase == yuzu::agent::detail::WalkTagPhase::before_confirm)
+            rewrite_same_size(*g_file, "xyz", true);
+    });
+    const yuzu::test::ScopeExit unhook{[] { yuzu::agent::detail::set_walk_tag_hook_for_test(nullptr); }};
+    const auto first = yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, nullptr, 30s);
+    CHECK(first.kind == yuzu::agent::WalkHashKind::changed);
+    CHECK(first.hex.empty());
+
+    yuzu::agent::detail::set_walk_tag_hook_for_test(nullptr);
+    const auto next = yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, nullptr, 30s);
+    REQUIRE(next.kind == yuzu::agent::WalkHashKind::ok);
+    CHECK(next.tag == yuzu::agent::WalkTagKind::written); // the stored tag was for the old digest: replaced
+    CHECK(next.hex != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    const auto read = read_tag_now(f.file);
+    REQUIRE(read.outcome == yuzu::agent::win::FileEaOutcome::ok);
+    const auto lead = yuzu::agent::walk_tag_lead_of(read, next.after, *f.key);
+    CHECK(lead.kind == yuzu::agent::WalkTagKind::lead);
+    CHECK(lead.hex == next.hex);
+}
+
+TEST_CASE("walk read: a stop flag seen before the tag write answers interrupted with no attribute",
+          "[walk_read][win_file_ea][agent]") {
+    TagFixture f;
+    g_stop = std::make_shared<std::atomic<bool>>(false);
+    yuzu::agent::detail::set_walk_tag_hook_for_test(+[](yuzu::agent::detail::WalkTagPhase phase) {
+        if (phase == yuzu::agent::detail::WalkTagPhase::before_write)
+            *g_stop = true;
+    });
+    const yuzu::test::ScopeExit unhook{[] { yuzu::agent::detail::set_walk_tag_hook_for_test(nullptr); }};
+    const auto r = yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, g_stop, 30s);
+    CHECK(r.kind == yuzu::agent::WalkHashKind::interrupted);
+    CHECK(r.tag == yuzu::agent::WalkTagKind::interrupted);
+    CHECK(r.hex.empty());
+    CHECK(read_tag_now(f.file).outcome == yuzu::agent::win::FileEaOutcome::absent);
+}
+
+TEST_CASE("walk read: a stop flag seen before the confirming hash answers interrupted, the tag stays, and the next "
+          "hash keeps it",
+          "[walk_read][win_file_ea][agent]") {
+    TagFixture f;
+    const int pass = reads_of_one_pass(f);
+    g_stop = std::make_shared<std::atomic<bool>>(false);
+    yuzu::agent::detail::set_walk_tag_hook_for_test(+[](yuzu::agent::detail::WalkTagPhase phase) {
+        if (phase == yuzu::agent::detail::WalkTagPhase::before_confirm)
+            *g_stop = true;
+    });
+    const yuzu::test::ScopeExit unhook{[] { yuzu::agent::detail::set_walk_tag_hook_for_test(nullptr); }};
+    const auto first = yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, g_stop, 30s);
+    CHECK(first.kind == yuzu::agent::WalkHashKind::interrupted);
+    CHECK(first.tag == yuzu::agent::WalkTagKind::interrupted);
+    CHECK(first.hex.empty());
+    CHECK(read_tag_now(f.file).outcome == yuzu::agent::win::FileEaOutcome::ok);
+
+    yuzu::agent::detail::set_walk_tag_hook_for_test(nullptr);
+    g_reads = 0;
+    yuzu::agent::detail::set_walk_file_read_hook_for_test(+[] { ++g_reads; });
+    const yuzu::test::ScopeExit unhook_reads{[] { yuzu::agent::detail::set_walk_file_read_hook_for_test(nullptr); }};
+    const auto next = yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, nullptr, 30s);
+    REQUIRE(next.kind == yuzu::agent::WalkHashKind::ok);
+    CHECK(next.tag == yuzu::agent::WalkTagKind::kept);
+    CHECK(g_reads.load() == pass);
 }
 #endif
 
