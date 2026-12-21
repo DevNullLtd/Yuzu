@@ -45,7 +45,7 @@ namespace yuzu::imprint {
 
 /// The store's schema version, in the config table. The store is derived state with one build per
 /// deployment: a file carrying another version is refused, not migrated.
-inline constexpr int kSchemaVersion = 2;
+inline constexpr int kSchemaVersion = 3;
 /// How long a statement waits for another connection to release the file.
 inline constexpr int kBusyTimeoutMs = 2000;
 /// Quarantined copies kept beside the store: the newest three.
@@ -153,6 +153,12 @@ struct VolumeRecord {
     std::string mount_path;
     std::string fs_type;
     bool tag_capable{false};
+    /// What the tag work did on this volume (ADR-3019 D10), counted as digests are recorded: tags written (or
+    /// kept), leads the hash confirmed (`hits`) and refuted (`misses`), and completed tag calls a file refused.
+    int64_t tag_writes{0};
+    int64_t tag_hits{0};
+    int64_t tag_misses{0};
+    int64_t tag_refusals{0};
     VolumeState state{VolumeState::building};
     /// The volume's identity was established; 0 is a valid identity value, so this flag, not the
     /// value, says "unset".
@@ -281,6 +287,9 @@ struct FileInfo {
     int64_t changed_at{0};
     /// The size and times the stamp carried (`continuity_of`); empty when the sighting has no stamp.
     std::vector<std::uint8_t> continuity;
+    /// The digest a verified tag on the file names (ADR-3019 D10): a lead that orders the hashing, never a digest.
+    /// Stored on a new or re-armed pending row and cleared by the hash.
+    std::optional<std::array<std::uint8_t, 32>> lead;
 };
 
 /// A name a directory listing holds, for `ImprintDb::absent_in_range`: whether the entry is a file and whether

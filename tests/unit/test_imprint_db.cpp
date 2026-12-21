@@ -130,7 +130,7 @@ std::string host_dir(std::string posix) {
 
 } // namespace
 
-TEST_CASE("imprint db: a fresh open creates schema v2 with the ruled defaults, owner-only",
+TEST_CASE("imprint db: a fresh open creates schema v3 with the ruled defaults, owner-only",
           "[imprint][db][open]") {
     ScratchDir dir{"yuzu_test_imprint_open_"};
     const auto path = dir.path / "imprint.db";
@@ -146,7 +146,7 @@ TEST_CASE("imprint db: a fresh open creates schema v2 with the ruled defaults, o
         CHECK(s->free_disk_floor_bytes == 1073741824LL);
     }
     auto d = raw_open(path);
-    CHECK(raw_text(d.get(), "SELECT value FROM config WHERE key='schema_version'") == "2");
+    CHECK(raw_text(d.get(), "SELECT value FROM config WHERE key='schema_version'") == "3");
 #ifndef _WIN32
     // POSIX mode 0600: the owner reads and writes, nobody else does.
     struct stat st {};
@@ -843,6 +843,10 @@ TEST_CASE("imprint db: a new volume reads unset until the plugin sets a flag", "
     CHECK_FALSE(v->identity_established);
     CHECK_FALSE(v->notify_position_set);
     CHECK_FALSE(v->tag_capable);
+    CHECK(v->tag_writes == 0);
+    CHECK(v->tag_hits == 0);
+    CHECK(v->tag_misses == 0);
+    CHECK(v->tag_refusals == 0);
     CHECK(v->state_changed_at == 100);
 
     // A second report of the same volume refreshes the facts and keeps the state and the id.
@@ -981,7 +985,7 @@ TEST_CASE("imprint db: a store without the progress table gains it on open and k
     CHECK(kept.budget_bytes == 321 * kMiB); // a stored setting is not put back to its default
     CHECK_FALSE(kept.enabled);
     auto raw = raw_open(path);
-    CHECK(raw_text(raw.get(), "SELECT value FROM config WHERE key='schema_version'") == "2");
+    CHECK(raw_text(raw.get(), "SELECT value FROM config WHERE key='schema_version'") == "3");
 }
 
 TEST_CASE("imprint db: coverage rows are one per volume, scope, kind and reason", "[imprint][db][schema]") {
@@ -2001,6 +2005,23 @@ TEST_CASE("imprint db: the store is opened with incremental auto_vacuum, a cappe
     CHECK_FALSE(s.db->pragma_value("").has_value());
 }
 
+TEST_CASE("imprint db: a file row holds no lead until one is stored, and a lead has its own partial index",
+          "[imprint][db][schema]") {
+    Store s{"yuzu_test_imprint_lead_schema_"};
+    FileInfo f;
+    f.volume_id = s.volume;
+    f.file_id = {1};
+    f.size = 3;
+    f.mtime_ns = 1;
+    f.changed_at = 1;
+    const auto row = s.db->put_file(f);
+    REQUIRE(row.has_value());
+    CHECK(count_of(s, "SELECT count(*) FROM files WHERE file_row = " + std::to_string(*row) +
+                          " AND lead_sha256 IS NULL") == "1");
+    CHECK(count_of(s, "SELECT sql FROM sqlite_master WHERE name = 'files_pending_by_lead'")
+              .find("lead_sha256 IS NOT NULL AND hash_state = 'pending'") != std::string::npos);
+}
+
 TEST_CASE("imprint db: the schema refuses a flag, a size or a counter outside its range",
           "[imprint][db][schema]") {
     Store s{"yuzu_test_imprint_checks_"};
@@ -2030,6 +2051,13 @@ TEST_CASE("imprint db: the schema refuses a flag, a size or a counter outside it
     };
     const std::vector<std::pair<std::string, std::string>> bad{
         {"tag_capable 2", "UPDATE volumes SET tag_capable = 2"},
+        {"tag_writes -1", "UPDATE volumes SET tag_writes = -1"},
+        {"tag_hits -1", "UPDATE volumes SET tag_hits = -1"},
+        {"tag_misses -1", "UPDATE volumes SET tag_misses = -1"},
+        {"tag_refusals -1", "UPDATE volumes SET tag_refusals = -1"},
+        {"lead of 31 bytes", "INSERT INTO files(volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, "
+                             "hash_state, changed_at, lead_sha256) VALUES (" + v +
+                                 ", zeroblob(16), 1, 0, 0, 1, 'pending', 1, zeroblob(31))"},
         {"identity_established -1", "UPDATE volumes SET identity_established = -1"},
         {"notify_position_set 2", "UPDATE volumes SET notify_position_set = 2"},
         {"coverage_generation -1", "UPDATE volumes SET coverage_generation = -1"},

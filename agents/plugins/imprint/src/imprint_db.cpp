@@ -214,6 +214,12 @@ constexpr const char* kCreateSchema = R"(
         mount_path           TEXT NOT NULL,
         fs_type              TEXT NOT NULL,
         tag_capable          INTEGER NOT NULL DEFAULT 0 CHECK (tag_capable IN (0, 1)),
+        -- What the tag work did here (D10): tags written or kept, leads the hash confirmed and refuted, and tag
+        -- calls a file refused. Counted as digests are recorded; reset when the volume is replaced.
+        tag_writes           INTEGER NOT NULL DEFAULT 0 CHECK (tag_writes >= 0),
+        tag_hits             INTEGER NOT NULL DEFAULT 0 CHECK (tag_hits >= 0),
+        tag_misses           INTEGER NOT NULL DEFAULT 0 CHECK (tag_misses >= 0),
+        tag_refusals         INTEGER NOT NULL DEFAULT 0 CHECK (tag_refusals >= 0),
         state                TEXT NOT NULL CHECK (state IN
             ('building', 'current', 'reconciling', 'capped', 'unsupported', 'detached')),
         identity_established INTEGER NOT NULL DEFAULT 0 CHECK (identity_established IN (0, 1)),
@@ -264,8 +270,13 @@ constexpr const char* kCreateSchema = R"(
         hashed_at         INTEGER NOT NULL DEFAULT 0,
         changed_at        INTEGER NOT NULL,
         tag_state         TEXT NOT NULL DEFAULT 'none',
+        -- The digest a verified tag named when the file was seen (D10): a lead that orders the hashing of a
+        -- pending row, never a digest. Cleared when the file is hashed.
+        lead_sha256       BLOB CHECK (lead_sha256 IS NULL OR length(lead_sha256) = 32),
         UNIQUE (volume_id, file_id, incarnation, stream)
     );
+    CREATE INDEX IF NOT EXISTS files_pending_by_lead ON files(lead_sha256, file_row)
+        WHERE lead_sha256 IS NOT NULL AND hash_state = 'pending';
     CREATE INDEX IF NOT EXISTS files_by_sha256 ON files(sha256) WHERE sha256 IS NOT NULL;
     CREATE INDEX IF NOT EXISTS files_pending_by_size ON files(size) WHERE hash_state = 'pending';
     -- The files that stay partial with their reason: counted for an answer's verdict without reading the table.
@@ -869,6 +880,10 @@ std::expected<VolumeRecord, std::string> volume_from_row(sqlite3_stmt* stmt) {
     v.coverage_generation = sqlite3_column_int64(stmt, 8);
     v.last_reconcile_at = sqlite3_column_int64(stmt, 9);
     v.state_changed_at = sqlite3_column_int64(stmt, 10);
+    v.tag_writes = sqlite3_column_int64(stmt, 11);
+    v.tag_hits = sqlite3_column_int64(stmt, 12);
+    v.tag_misses = sqlite3_column_int64(stmt, 13);
+    v.tag_refusals = sqlite3_column_int64(stmt, 14);
     return v;
 }
 
@@ -960,7 +975,8 @@ std::expected<std::vector<VolumeRecord>, std::string> ImprintDb::volumes_locked(
     auto stmt = prepare(db_.get(),
                         "SELECT volume_id, volume_key, mount_path, fs_type, tag_capable, state, "
                         "identity_established, notify_position_set, coverage_generation, "
-                        "last_reconcile_at, state_changed_at FROM volumes ORDER BY volume_id");
+                        "last_reconcile_at, state_changed_at, tag_writes, tag_hits, tag_misses, tag_refusals "
+                        "FROM volumes ORDER BY volume_id");
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
     std::vector<VolumeRecord> out;
@@ -980,7 +996,8 @@ std::expected<std::optional<VolumeRecord>, std::string> ImprintDb::find_volume_l
     auto stmt = prepare(db_.get(),
                         "SELECT volume_id, volume_key, mount_path, fs_type, tag_capable, state, "
                         "identity_established, notify_position_set, coverage_generation, "
-                        "last_reconcile_at, state_changed_at FROM volumes WHERE volume_key = ?1");
+                        "last_reconcile_at, state_changed_at, tag_writes, tag_hits, tag_misses, tag_refusals "
+                        "FROM volumes WHERE volume_key = ?1");
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
     if (!bind_all(stmt->get(), volume_key))
@@ -1017,7 +1034,8 @@ std::expected<VolumeRecord, std::string> ImprintDb::volume_locked(int64_t volume
     auto stmt = prepare(db_.get(),
                         "SELECT volume_id, volume_key, mount_path, fs_type, tag_capable, state, "
                         "identity_established, notify_position_set, coverage_generation, "
-                        "last_reconcile_at, state_changed_at FROM volumes WHERE volume_id = ?1");
+                        "last_reconcile_at, state_changed_at, tag_writes, tag_hits, tag_misses, tag_refusals "
+                        "FROM volumes WHERE volume_id = ?1");
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
     if (!bind_all(stmt->get(), volume_id))
