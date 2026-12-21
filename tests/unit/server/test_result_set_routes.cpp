@@ -443,26 +443,18 @@ TEST_CASE("result_set_routes: tier_policy_fn is NOT called on the 2 read "
     CHECK_FALSE(h.tier_policy_fn_called);
 }
 
-TEST_CASE("result_set_routes: a supervised-tier session pinning/creating its "
-          "own result set is allowed (Infrastructure:Write is on "
-          "tier_allows' supervised path — this asserts the WIRING calls "
-          "through correctly, not just tier_allows in isolation); only a "
-          "false tier_policy_fn return would halt the handler before the "
-          "store is touched",
+TEST_CASE("result_set_routes: a supervised-tier session pinning a result set is approval-gated "
+          "(Infrastructure:Write is ticketed at that tier like every non-read pair), so the wiring "
+          "halts the handler with a 403 before the store is touched",
           "[server][routes][result_set_routes]") {
-    // Sanity: supervised tier DOES allow Infrastructure:Write per
-    // tier_allows() -- so pin/create should NOT be blocked by tier_allows.
-    // What SHOULD block a supervised caller is delete (Infrastructure:Delete
-    // requires_approval() on a non-MCP transport) -- covered below. This
-    // case pins that pin/create succeed for supervised (regression net for
-    // the operator-tier-denied case immediately after).
     Harness h;
     h.session_mcp_tier = "supervised";
     h.wire();
 
     auto pin = h.sink.Post("/fragments/result-sets/" + kFakeId + "/pin", "");
     REQUIRE(pin);
-    CHECK(pin->status == 200); // null store -> 200 empty body (degrade asymmetry), not 403
+    CHECK(pin->status == 403);
+    CHECK(pin->body.find("approval") != std::string::npos);
     CHECK(h.tier_policy_fn_called);
 }
 

@@ -7,6 +7,7 @@
 /// routes (no public REST/MCP twin) live in policy_admin_routes.cpp.
 
 #include "compliance_routes.hpp"
+#include "mcp_policy.hpp" // mcp::approval_gated_hint (render probes write no denial row)
 
 #include "compliance_fragments.hpp" // pure HTML renderers for the fragments below
 #include "compliance_model.hpp"      // shared REST/MCP/fragment builders (#4034, recipe Rule 1)
@@ -370,10 +371,24 @@ void ComplianceRoutes::register_routes(HttpRouteSink& sink,
                          // response (perm_fn_ writes a 403 into what it is
                          // handed and audits each denial). The detail and
                          // fragment panels reuse these flags client-side.
+                         // A supervised-tier token is approval-gated on every one of these
+                         // on this transport, and probing the gate would write one
+                         // auth.approval_required row per probe: answer it from the session
+                         // (mcp::approval_gated_hint) and probe only for the rest.
                          httplib::Response probe;
-                         const bool can_write = perm_fn_(req, probe, "Policy", "Write");
-                         const bool can_execute = perm_fn_(req, probe, "Policy", "Execute");
-                         const bool can_delete = perm_fn_(req, probe, "Policy", "Delete");
+                         std::string tier;
+                         {
+                             httplib::Response scratch; // perm_fn_ already authenticated
+                             if (const auto session = auth_fn_(req, scratch))
+                                 tier = session->mcp_tier;
+                         }
+                         const auto may = [&](const char* op) {
+                             return !mcp::approval_gated_hint(tier, "Policy", op) &&
+                                    perm_fn_(req, probe, "Policy", op);
+                         };
+                         const bool can_write = may("Write");
+                         const bool can_execute = may("Execute");
+                         const bool can_delete = may("Delete");
                          res.set_content(render_compliance_summary_fragment(can_write, can_execute,
                                                                            can_delete),
                                          "text/html; charset=utf-8");

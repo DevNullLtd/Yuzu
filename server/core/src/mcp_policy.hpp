@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <string_view>
 
 namespace yuzu::server::mcp {
@@ -141,6 +142,64 @@ inline bool tier_allows(std::string_view mcp_tier,
     return false;  // Unknown tier → deny
 }
 
+/// (securable, operation) pairs exempt from the supervised-tier approval ticket on EVERY transport
+/// (MCP and the REST mirror alike, because `requires_approval()` itself consults this table).
+/// CLOSED, pair-keyed; adding a row is a security decision recorded here and at the
+/// `kToolSecurityRows` comment of each tool that maps to it, and the MCP row of
+/// `.claude/routed-concerns-access-control.md` names this table. It is the second of the closed
+/// exemption lists beside the tool-keyed `kApprovalExemptTools` below.
+///
+///   AccessReview:Attest (owner ruling 2026-11-16/17): the attestation IS the control. Recording
+///     an access-review decision is its own audited, reviewer-gated act (a reviewer cannot attest
+///     their own grants, #4752) and the decision is APPENDED, never overwritten; asking a second
+///     human to approve a reviewer's attestation would put an approval ticket in front of the
+///     very control that reviews approvals. Exempt today by the absence of a rule, so this row
+///     preserves that.
+///   Approval:Approve (owner ruling 2026-11-17): required, not merely safe. approve_request and
+///     reject_request carry an `approval_id` that names the approval being DECIDED, so a ticket
+///     gate would misread it as the call's own ticket. The MCP handler refuses every bearer
+///     token as an approver outright, so the exemption admits no tier-bearing token to decide
+///     anything.
+struct ApprovalExemptPair {
+    std::string_view securable_type;
+    std::string_view operation;
+};
+inline constexpr std::array<ApprovalExemptPair, 2> kApprovalExemptPairs = {{
+    {"AccessReview", "Attest"},
+    {"Approval", "Approve"},
+}};
+
+[[nodiscard]] constexpr bool approval_exempt_pair(std::string_view securable_type,
+                                                  std::string_view operation) {
+    for (const auto& p : kApprovalExemptPairs) {
+        if (p.securable_type == securable_type && p.operation == operation)
+            return true;
+    }
+    return false;
+}
+
+namespace detail {
+[[nodiscard]] constexpr bool exempt_pairs_well_formed() {
+    for (std::size_t i = 0; i < kApprovalExemptPairs.size(); ++i) {
+        // A Read pair is never ticketed, so a Read row would be a dead entry that reads as a
+        // decision; and a duplicate is a copy-paste that hides which row was meant.
+        if (kApprovalExemptPairs[i].operation == "Read")
+            return false;
+        for (std::size_t j = i + 1; j < kApprovalExemptPairs.size(); ++j) {
+            if (kApprovalExemptPairs[i].securable_type == kApprovalExemptPairs[j].securable_type &&
+                kApprovalExemptPairs[i].operation == kApprovalExemptPairs[j].operation)
+                return false;
+        }
+    }
+    return true;
+}
+} // namespace detail
+static_assert(kApprovalExemptPairs.size() == 2,
+              "kApprovalExemptPairs is a CLOSED list of two: adding a row is a security decision "
+              "(amend the routed MCP row and each tool's kToolSecurityRows comment with it)");
+static_assert(detail::exempt_pairs_well_formed(),
+              "kApprovalExemptPairs holds a Read row or a duplicate");
+
 /// Returns true if this (securable_type, operation) must go through the
 /// approval workflow when invoked via MCP, regardless of the token's RBAC role.
 ///
@@ -155,126 +214,40 @@ inline bool requires_approval(std::string_view mcp_tier,
     // readonly tokens can't do anything that needs approval
     if (mcp_tier == "readonly") return false;
 
-    // ── supervised tier: destructive operations always require approval ──
+    // ── supervised tier: ONE rule ────────────────────────────────────────
+    // A ticket is required for every operation that is not `Read`, unless the pair is on
+    // `kApprovalExemptPairs`. The rule is keyed on the pair and it fails CLOSED on an operation
+    // string it does not know: a new or unrecognised non-Read operation needs a ticket.
+    // Do NOT layer a default under per-pair rules and do NOT add a pair-by-pair list back: a new
+    // pair is covered by this rule, and an exemption is a row on `kApprovalExemptPairs` (or a
+    // name on `kApprovalExemptTools`), each a security decision recorded where it is declared.
+    //
+    // Record of the per-pair decisions this rule replaced, kept because several carried a
+    // reason that still binds the code around them:
+    //  * Execution:Execute, any Delete, Policy:Write, Security:Write, Security:Execute (device
+    //    isolation: the kToolSecurity mapping for quarantine_device and this rule move together,
+    //    and AuthRoutes::require_permission mirrors the rule on every non-MCP transport, so a
+    //    supervised token cannot reach POST/DELETE /api/v1/quarantine unticketed, #520/#1796),
+    //    UserManagement:Write, ManagementGroup:Write, Workflow:Execute (owner ruling 2026-10-30),
+    //    RevocationSource:Write (ADR-0070 R1: registering a source adds an egress target and a
+    //    reset reopens the CRL replay window), OutboundRequest:Execute (a submit queues a call to
+    //    an external service; the approver must hold the same permission, approval_routes.cpp),
+    //    ApiToken:Write (minting a new credential can set expires_at and the tier up to the
+    //    caller's own authority, #2146 B4), InstructionDefinition:Write (an unticketed update can
+    //    flip approval_mode to `auto`) and ProductPack:Write (a second way to author a
+    //    definition): all gated before, all still gated.
+    //  * Reversed by owner ruling 2026-11-17: ApiToken:Rotate (rotation is self-service,
+    //    authority-inheriting and lifetime-neutral, which was the reason to leave it unticketed;
+    //    the tier now asks for a ticket anyway, and the operator tier keeps ticket-free rotation
+    //    in tier_allows()) and InstructionSet:Write (a set carries no authorization consumer,
+    //    which was the reason to leave it unticketed; every non-read pair is ticketed now,
+    //    including the Infrastructure:Write and Inventory:Write tools).
+    //  * OutboundRequest:Write (cancel and resolve of a later release) was left to the release
+    //    that adds it; under this rule that pair is ticketed unless a row is added above, so
+    //    that release must be told.
     if (mcp_tier == "supervised") {
-        if (securable_type == "Execution" && operation == "Execute") return true;
-        if (operation == "Delete") return true;
-        if (securable_type == "Policy" && operation == "Write") return true;
-        if (securable_type == "Security" && operation == "Write") return true;
-        // Security:Execute is live device isolation (quarantine) — as destructive
-        // as it gets. This rule and the kToolSecurity mapping
-        // {"quarantine_device", {"Security","Execute"}} in mcp_server.cpp move
-        // TOGETHER (see the invariant note above kToolSecurity): the mapping
-        // keys the C8 ticket gate on this rule, and AuthRoutes::require_permission
-        // mirrors this SAME rule on non-MCP transports, so a supervised token
-        // cannot bypass the ticket flow via POST/DELETE /api/v1/quarantine
-        // (#520; PR #1796 review C2 closed the Write/Execute mismatch that made
-        // that REST bypass possible).
-        if (securable_type == "Security" && operation == "Execute") return true;
-        if (securable_type == "UserManagement" && operation == "Write") return true;
-        if (securable_type == "ManagementGroup" && operation == "Write") return true;
-        // Workflow:Execute (execute_workflow / POST /api/v1/workflows/{id}/execute and the legacy
-        // POST /api/workflows/{id}/execute): a workflow fans several steps out to the fleet in
-        // one call, with no per-step human look. Owner ruling 2026-10-30: a supervised token
-        // needs an approval ticket for it, like every other fleet execution at this tier.
-        // Before this line a supervised token passed Workflow:Execute with NO ticket. Because
-        // AuthRoutes::require_permission mirrors this rule on every non-MCP transport, a
-        // supervised-tier token is now also refused (403; use the MCP ticket flow, i.e. the
-        // execute_workflow tool) on both REST execute routes (#520). The operator tier stays DENIED by tier_allows()
-        // above, which admits only Execution:Execute among execute operations.
-        if (securable_type == "Workflow" && operation == "Execute") return true;
-
-        // RevocationSource:Write (ADR-0070 R1, slice 2b-1a): register, replace, remove and reset
-        // the anti-rollback marks of a registered CRL source. Registering a source adds an
-        // egress target the server will fetch from, and a reset reopens the CRL replay window,
-        // so a supervised MCP token held by an administrator must not do either with no
-        // ticket. This is a DELIBERATE addition to the supervised list (removal, reset and
-        // registration are all a `Write`, never a `Delete`, so the `Delete` rule above does not
-        // cover them). (REST refuses an MCP-tier token outright, so on the REST routes
-        // this entry is defence in depth, not the gate.)
-        if (securable_type == "RevocationSource" && operation == "Write") return true;
-
-        // OutboundRequest:Execute (submit_outbound_request / POST /api/v1/outbound/requests): a
-        // submit queues a call to an external service that the sender then makes, so a supervised
-        // MCP token needs an approval ticket for it, and the approver must hold the same
-        // permission (approval_routes.cpp). Because AuthRoutes::require_permission mirrors this
-        // rule on every non-MCP transport, a supervised-tier token is also refused (403) on the
-        // REST submit and is pointed at the MCP tool. The operator and readonly tiers never reach
-        // it: tier_allows() admits only Read there. DELIBERATELY ABSENT: OutboundRequest:Write
-        // (the cancel and resolve of a later release, which decides how those are gated), and
-        // OutboundRequest:Read (a read needs no ticket).
-        if (securable_type == "OutboundRequest" && operation == "Execute")
-            return true;
-
-        // ApiToken:Write (create_api_token / POST /api/v1/tokens) gates here too
-        // (gov security-guardian finding, #2146 B4 fix round): minting a NEW
-        // credential is a genuinely different risk shape from ApiToken:Rotate
-        // below -- it can set an arbitrary `expires_at` (including 0/perpetual)
-        // and `mcp_tier`/`scope_service` up to the caller's own authority, none
-        // of which is inherited/pinned from a predecessor the way rotation's
-        // successor is. Before this entry, a supervised MCP token -- and, since
-        // this rule is shared by AuthRoutes::require_permission, an equally-
-        // tiered REST caller of POST /api/v1/tokens -- could self-mint a fresh,
-        // untiered, non-expiring bearer token with no human in the loop and no
-        // MFA step-up (unlike the dashboard's own token-creation form). Adding
-        // it here closes both transports via the one shared policy table.
-        if (securable_type == "ApiToken" && operation == "Write") return true;
-
-        // InstructionDefinition:Write (create_definition / update_definition / import_definition /
-        // save_definition_yaml, the v1 REST routes and the legacy POST/PUT /api/instructions and
-        // /api/v1/definitions/{id}/response-templates): an unticketed update can flip a
-        // definition's approval_mode from `always` to `auto`, or repoint its plugin/action,
-        // after which an existing schedule (schedule_runner.cpp) or an operator-tier
-        // Execution:Execute run of that definition needs no human. A supervised token therefore
-        // needs a ticket for every definition write, so the write is the one place a human is
-        // asked. That holds only while no sibling path creates definitions unticketed, which is
-        // why ProductPack:Write sits directly below. Because AuthRoutes::require_permission
-        // mirrors this rule on every non-MCP transport, a supervised-tier token is also refused
-        // (403) on those REST routes; the response-templates routes have no MCP tool, so there it
-        // can only use an untiered credential or a browser session. InstructionSet:Write is
-        // deliberately NOT gated: a set carries no authorization consumer. Delete is already
-        // gated by the rule above. validate_definition_yaml is InstructionDefinition:Read and
-        // stays ungated.
-        if (securable_type == "InstructionDefinition" && operation == "Write") return true;
-
-        // ProductPack:Write (POST /api/product-packs; there is no MCP tool for it): a pack install
-        // creates instruction definitions whose approval_mode, plugin and action come from the
-        // pack's own YAML. Unticketed it would be a second way to author a definition with
-        // approval_mode `auto` that bypasses the InstructionDefinition:Write gate above (owner
-        // ruling, batch C fix round). Uninstall is ProductPack:Delete and already gated by the
-        // Delete rule. AuthRoutes::require_permission mirrors this rule, so a supervised-tier
-        // token gets a 403 on the install route and, with no MCP tool to take a ticket, can only
-        // install through an untiered credential or a browser session.
-        if (securable_type == "ProductPack" && operation == "Write") return true;
-
-        // ApiToken:Rotate is DELIBERATELY ABSENT — recorded here rather than
-        // left silent-by-omission (PR #2974 review).
-        //
-        // It is destructive by the usual test: it revokes a predecessor and
-        // reveals a fresh raw secret. What makes it different from the entries
-        // above is that it cannot move authority or reach another principal:
-        //
-        //   * self-service only — `requesting_user == principal_id` in the
-        //     store, no admin override, so a supervised token can only ever
-        //     rotate a token the SAME principal already owns;
-        //   * authority-inheriting — the successor inherits the predecessor's
-        //     (mcp_tier, scope_service) verbatim, and the caller's must EQUAL
-        //     the predecessor's, so nothing is gained;
-        //   * lifetime-neutral — the successor inherits `expires_at`, so it
-        //     cannot be used to extend a credential quietly.
-        //
-        // So the worst a supervised token achieves unapproved is replacing one
-        // of its own secrets with an equally-scoped one that dies at the same
-        // instant. Requiring four-eyes for that would gate routine credential
-        // hygiene — the CC6.3 behaviour this exists to encourage — behind an
-        // admin, on the tier most likely to be automating it.
-        //
-        // If that trade is ever revisited, the entry goes HERE and the
-        // `kToolSecurity` mapping for rotate_api_token /
-        // confirm_api_token_rotation must move with it — see the invariant
-        // note above `kToolSecurity`, and note `AuthRoutes::require_permission`
-        // mirrors this rule on non-MCP transports, so a partial change would
-        // open the same REST bypass #520/#1796 closed for quarantine.
+        if (operation == "Read") return false;
+        return !approval_exempt_pair(securable_type, operation);
     }
 
     // ── operator tier: tag deletes require approval, executions are auto-approved ──
@@ -284,6 +257,19 @@ inline bool requires_approval(std::string_view mcp_tier,
     }
 
     return false;
+}
+
+/// Render hint: would a call to this pair by a token of this tier be refused for want of an
+/// approval ticket on a non-MCP transport? A page that draws a control only when the caller may
+/// use it asks THIS instead of probing the gate: the gate writes one `auth.approval_required`
+/// denial row per probe for a token caller (a probe never withholds a token caller's row), so a
+/// render of a fragment would write rows for a question nobody asked as an access attempt. An
+/// empty tier (a cookie session, an untiered token) is never gated here. A hint only: the action
+/// route keeps its own gate. ONE copy: extend, never fork.
+[[nodiscard]] inline bool approval_gated_hint(std::string_view mcp_tier,
+                                              std::string_view securable_type,
+                                              std::string_view operation) {
+    return !mcp_tier.empty() && requires_approval(mcp_tier, securable_type, operation);
 }
 
 /// Returns true if the given string is a valid MCP tier name.

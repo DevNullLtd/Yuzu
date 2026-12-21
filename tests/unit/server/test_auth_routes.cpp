@@ -12,6 +12,8 @@
  */
 
 #include "auth_routes.hpp"
+#include "guardian_audit_only.hpp"
+#include "mcp_server.hpp"
 #include "mcp_stream.hpp"
 
 #include "analytics_event_store.hpp"
@@ -927,9 +929,10 @@ TEST_CASE("AuthRoutes::require_permission - supervised MCP token blocked from ap
 // owner ruling): an unticketed update can flip approval_mode to `auto` or repoint plugin/action,
 // after which a schedule or an operator-tier run needs no human. require_permission mirrors the rule
 // on every non-MCP transport, so a supervised token is refused on the legacy PUT (and the v1 twins);
-// the ticket flow is the MCP update_definition tool. InstructionSet:Write is deliberately not gated.
+// the ticket flow is the MCP update_definition tool. InstructionSet:Write is gated too, like every
+// non-read pair at the supervised tier.
 TEST_CASE("AuthRoutes::require_permission - supervised MCP token blocked from approval-gated "
-          "InstructionDefinition:Write on the legacy REST route; InstructionSet:Write unaffected",
+          "InstructionDefinition:Write on the legacy REST route; InstructionSet:Write gated too",
           "[pg][auth_routes][scope][mcp]") {
     AuthRoutesFixture fix;
     auto now = std::chrono::duration_cast<std::chrono::seconds>(
@@ -947,11 +950,93 @@ TEST_CASE("AuthRoutes::require_permission - supervised MCP token blocked from ap
     CHECK(j["error"]["permission"].get<std::string>() == "InstructionDefinition:Write");
     CHECK(res.body.find("approval") != std::string::npos);
 
-    // Read stays open, and a set carries no authorization consumer so its write is not gated.
+    // Read stays open; a set's write is ticketed like every other non-read pair.
     httplib::Response read_res;
     CHECK(fix.ar->require_permission(req, read_res, "InstructionDefinition", "Read"));
     httplib::Response set_res;
-    CHECK(fix.ar->require_permission(req, set_res, "InstructionSet", "Write"));
+    CHECK_FALSE(fix.ar->require_permission(req, set_res, "InstructionSet", "Write"));
+    CHECK(set_res.status == 403);
+    CHECK(set_res.body.find("approval") != std::string::npos);
+}
+
+// The supervised tier tickets every non-read pair, and the REST mirror inherits that: a supervised
+// token is refused on a non-MCP transport for a pair that had no per-pair rule. Three classes of
+// pair, each asserting the exact 403 body: a pair with served MCP tools (the remediation names
+// them), a pair no served tool maps to (it must not point at a ticket flow), and the two exempt
+// pairs (not refused for want of a ticket).
+TEST_CASE("AuthRoutes::require_permission - supervised token on a non-read pair with MCP tools: "
+          "403 naming the real tools",
+          "[pg][auth_routes][scope][mcp]") {
+    AuthRoutesFixture fix;
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+    auto raw = fix.api_tokens->create_token("mcp-inv-sup", "test_user", now + 3600, "", "supervised");
+    REQUIRE(raw.has_value());
+    auto req = request_with_header("Authorization", "Bearer " + *raw);
+    req.path = "/api/v1/settings/runtime"; // a REST (non-MCP) transport
+    httplib::Response res;
+
+    const auto tools = yuzu::server::mcp::approval_gated_tools_for_pair("Infrastructure", "Write");
+    REQUIRE_FALSE(tools.empty());
+    CHECK_FALSE(fix.ar->require_permission(req, res, "Infrastructure", "Write"));
+    CHECK(res.status == 403);
+    auto j = nlohmann::json::parse(res.body);
+    CHECK(j["error"]["code"].get<int>() == 403);
+    CHECK(j["error"]["permission"].get<std::string>() == "Infrastructure:Write");
+    const auto remediation = j["error"]["remediation"].get<std::string>();
+    for (const auto& t : tools)
+        CHECK(remediation.find(t) != std::string::npos);
+    CHECK(remediation.find("approval_id") != std::string::npos);
+    CHECK(remediation.find("this route has no ticket flow of its own") != std::string::npos);
+}
+
+TEST_CASE("AuthRoutes::require_permission - supervised token on a non-read pair no served tool "
+          "maps to: 403 that names no ticket flow",
+          "[pg][auth_routes][scope][mcp]") {
+    AuthRoutesFixture fix;
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+    auto raw = fix.api_tokens->create_token("mcp-inv-rest", "test_user", now + 3600, "", "supervised");
+    REQUIRE(raw.has_value());
+    auto req = request_with_header("Authorization", "Bearer " + *raw);
+    req.path = "/api/v1/schedules";
+    httplib::Response res;
+
+    REQUIRE(yuzu::server::mcp::approval_gated_tools_for_pair("Schedule", "Write").empty());
+    CHECK_FALSE(fix.ar->require_permission(req, res, "Schedule", "Write"));
+    CHECK(res.status == 403);
+    auto j = nlohmann::json::parse(res.body);
+    CHECK(j["error"]["permission"].get<std::string>() == "Schedule:Write");
+    const auto remediation = j["error"]["remediation"].get<std::string>();
+    CHECK(remediation.find("no MCP tool to take an approval ticket") != std::string::npos);
+    CHECK(remediation.find("approval_id") == std::string::npos);
+}
+
+TEST_CASE("AuthRoutes::require_permission - the two exempt pairs are never refused for want of a "
+          "ticket on a supervised token",
+          "[pg][auth_routes][scope][mcp]") {
+    AuthRoutesFixture fix;
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+    auto raw = fix.api_tokens->create_token("mcp-inv-exempt", "test_user", now + 3600, "", "supervised");
+    REQUIRE(raw.has_value());
+    for (const auto& [sec, op] : {std::pair<const char*, const char*>{"AccessReview", "Attest"},
+                                  {"Approval", "Approve"}}) {
+        INFO(sec << ":" << op);
+        auto req = request_with_header("Authorization", "Bearer " + *raw);
+        req.path = "/api/v1/access-reviews/1/attest";
+        httplib::Response res;
+        (void)fix.ar->require_permission(req, res, sec, op);
+        // The ticket gate does not fire. (Whether the caller's RBAC grant admits it is a separate
+        // question this test does not ask.)
+        CHECK(res.body.find("requires approval for this MCP tier") == std::string::npos);
+    }
+    // A sibling operation on the same securable is still ticketed.
+    auto req = request_with_header("Authorization", "Bearer " + *raw);
+    req.path = "/api/v1/access-reviews";
+    httplib::Response res;
+    CHECK_FALSE(fix.ar->require_permission(req, res, "AccessReview", "Write"));
+    CHECK(res.body.find("requires approval for this MCP tier") != std::string::npos);
 }
 
 // ProductPack:Write (POST /api/product-packs) joined the supervised-tier requires_approval() list
@@ -1547,8 +1632,14 @@ TEST_CASE("AuthRoutes::require_permission — supervised MCP token blocked from 
     CHECK_FALSE(ok);
     CHECK(res.status == 403);
     CHECK(res.body.find("approval") != std::string::npos);
-    // A pair with no named MCP tool keeps the generic remediation.
-    CHECK(res.body.find("ticket-then-recall") != std::string::npos);
+    // The remediation names the MCP tools mapped to this pair, derived from the catalogue, and
+    // not the tool of another pair.
+    const auto tools = yuzu::server::mcp::approval_gated_tools_for_pair("Execution", "Execute");
+    REQUIRE_FALSE(tools.empty());
+    const auto remediation = nlohmann::json::parse(res.body)["error"]["remediation"].get<std::string>();
+    for (const auto& t : tools)
+        CHECK(remediation.find(t) != std::string::npos);
+    CHECK(remediation.find("ticket-then-recall") != std::string::npos);
     CHECK(res.body.find("execute_workflow") == std::string::npos);
 }
 
@@ -2666,10 +2757,8 @@ TEST_CASE("AuthRoutes::require_tier_policy — operator tier is denied "
     }
 }
 
-TEST_CASE("AuthRoutes::require_tier_policy — supervised tier IS allowed "
-          "Infrastructure:Write (create/pin/unpin are never approval-gated "
-          "at any tier — Infrastructure:Write is absent from "
-          "requires_approval()'s list)",
+TEST_CASE("AuthRoutes::require_tier_policy — supervised tier's Infrastructure:Write "
+          "(create/pin/unpin) is approval-gated on a REST transport like every non-read pair",
           "[pg][auth_routes][mcp][tier_policy]") {
     AuthRoutesFixture fix;
     auth::Session session;
@@ -2679,8 +2768,11 @@ TEST_CASE("AuthRoutes::require_tier_policy — supervised tier IS allowed "
     req.path = "/api/v1/result-sets";
     httplib::Response res;
 
-    CHECK(fix.ar->require_tier_policy(req, res, session, "Infrastructure", "Write",
+    CHECK_FALSE(fix.ar->require_tier_policy(req, res, session, "Infrastructure", "Write",
                                             /*actionable_permission=*/true));
+    CHECK(res.status == 403);
+    CHECK(res.body.find("approval") != std::string::npos);
+    CHECK(res.body.find("create_result_set") != std::string::npos); // a tool mapped to the pair
 }
 
 TEST_CASE("AuthRoutes::require_tier_policy — supervised tier's "
@@ -3113,4 +3205,69 @@ TEST_CASE("LogCapture nested captures restore the outer logger and leave no regi
     }
     CHECK(spdlog::default_logger() == before);
     CHECK(spdlog::get("test_log_capture") == nullptr);
+}
+
+
+// ── the audit-only admission at the REAL mirror (guardian_audit_only.hpp) ────────────────────────
+// A supervised token is ticketed on GuaranteedState:Write and :Push on a REST transport, except on
+// the five Guardian routes whose handler computed, before the gate, an audit-only fact. Both mirror
+// sites (require_tier_policy here, require_scoped_permission_outcome through the same predicate)
+// call ONE function; this pins the global one with exact outcomes.
+
+TEST_CASE("AuthRoutes::require_tier_policy - a supervised token's Guardian write is admitted only "
+          "under an audit-only scope for that exact route",
+          "[pg][auth_routes][mcp][tier_policy][audit_only][security]") {
+    AuthRoutesFixture fix;
+    auth::Session session;
+    session.username = "test_user";
+    session.mcp_tier = "supervised";
+    const auto gate = [&](const char* path, const char* op) {
+        httplib::Request req;
+        req.method = "POST";
+        req.path = path;
+        httplib::Response res;
+        const bool ok = fix.ar->require_tier_policy(req, res, session, "GuaranteedState", op, true);
+        return std::pair<bool, httplib::Response>{ok, std::move(res)};
+    };
+
+    // No scope: the ticket denial, with the text that names what is admitted instead.
+    auto none = gate("/api/v1/guaranteed-state/rules", "Write");
+    CHECK_FALSE(none.first);
+    CHECK(none.second.status == 403);
+    CHECK(none.second.body.find("audit-mode rule on an ordinary target") != std::string::npos);
+    CHECK(none.second.body.find("no ticket flow") != std::string::npos);
+    CHECK(none.second.body.find("create_guardian_rule") != std::string::npos);
+
+    {
+        yuzu::server::guardian::AuditOnlyAdmissionScope scope(
+            yuzu::server::guardian::AuditOnlyRoute::kRuleCreate, /*audit_only=*/true);
+        CHECK(gate("/api/v1/guaranteed-state/rules", "Write").first);
+        // The scope names ONE route: another Write route, the Push pair, and a different method
+        // all keep the ticket denial.
+        CHECK_FALSE(gate("/fragments/guardian/baselines", "Write").first);
+        CHECK_FALSE(gate("/api/v1/guaranteed-state/rules", "Push").first);
+        CHECK_FALSE(gate("/api/v1/guaranteed-state/rules", "Delete").first);
+        CHECK_FALSE(gate("/api/v1/guaranteed-state/push", "Push").first);
+    }
+    {
+        yuzu::server::guardian::AuditOnlyAdmissionScope refused(
+            yuzu::server::guardian::AuditOnlyRoute::kRuleCreate, /*audit_only=*/false);
+        auto res = gate("/api/v1/guaranteed-state/rules", "Write");
+        CHECK_FALSE(res.first);
+        CHECK(res.second.status == 403);
+    }
+    // After the scope is gone nothing lingers.
+    CHECK_FALSE(gate("/api/v1/guaranteed-state/rules", "Write").first);
+
+    // An operator token, an untiered one and a readonly one never consult the scope: the
+    // supervised ticket rule is what this admission relaxes, and only for that tier.
+    yuzu::server::guardian::AuditOnlyAdmissionScope scope(
+        yuzu::server::guardian::AuditOnlyRoute::kRuleCreate, true);
+    session.mcp_tier = "operator";
+    httplib::Request req;
+    req.method = "POST";
+    req.path = "/api/v1/guaranteed-state/rules";
+    httplib::Response res;
+    CHECK_FALSE(fix.ar->require_tier_policy(req, res, session, "GuaranteedState", "Write", true));
+    CHECK(res.body.find("does not allow") != std::string::npos); // refused by tier_allows, not by tickets
 }

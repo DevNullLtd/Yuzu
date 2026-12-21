@@ -466,11 +466,17 @@ void handle_get_crypto_dashboard_layout(const ToolCallContext& ctx) {
 
 void handle_set_crypto_dashboard_layout(const ToolCallContext& ctx) {
     namespace cw = crypto_widgets;
-    if (const auto bad = cw::strict_layout_args_error(ctx.args)) {
+    // The supervised tier tickets this write, so a recall carries approval_id (already consumed
+    // by the generic gate). The shared strict check stays strict for the REST body; the ticket
+    // id is removed from this copy before it runs.
+    nlohmann::json layout_args = ctx.args;
+    if (layout_args.is_object())
+        layout_args.erase("approval_id");
+    if (const auto bad = cw::strict_layout_args_error(layout_args)) {
         refuse_params(ctx, *bad);
         return;
     }
-    const auto lr = cw::layout_request_from_args(ctx.args);
+    const auto lr = cw::layout_request_from_args(layout_args);
     if (const auto bad = cw::layout_error(lr.widgets)) {
         refuse_params(ctx, *bad);
         return;
@@ -805,14 +811,18 @@ constexpr ToolRecord kToolRecords[] = {
      "conflict is a non-retryable error: read it again, then save. Omit only for a first save: "
      "without it the save succeeds only when nothing is stored, and a stored layout is the same "
      "non-retryable conflict naming the stored version. Idempotent: the same list twice stores the same layout. Keyed by your session. "
+     "Approval-gated at the supervised tier: the first call returns an approval_id (-32006) and "
+     "stores nothing; once an administrator approves it, repeat the identical call with that "
+     "approval_id. "
      "Input is strict: an unknown or repeated id, more than 64 ids, a non-string id or any other "
-     "argument is rejected. Audited as crypto.dashboard.layout.update (an attempted row first: if "
+     "argument is rejected (approval_id excepted). Audited as crypto.dashboard.layout.update (an attempted row first: if "
      "it cannot be written the layout is not changed). A degraded layout store is a retryable "
      "error; a save whose commit outcome is unknown is a retryable error that says so (read the "
      "layout to check). Mirrors PUT /api/v1/crypto/dashboard/layout.",
      R"j({"type":"object","properties":{)j"
      R"j("widgets":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":64},"description":"Catalogue widget ids in display order"},)j"
-     R"j("expected_version":{"type":"integer","minimum":0,"description":"The version you last read; 0 = only when nothing is saved. Omit only for a first save (a stored layout is then a conflict)"})j"
+     R"j("expected_version":{"type":"integer","minimum":0,"description":"The version you last read; 0 = only when nothing is saved. Omit only for a first save (a stored layout is then a conflict)"},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."})j"
      R"j(},"required":["widgets"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"widgets":{"type":"array","items":{"type":"string"},"description":"Catalogue widget ids in display order"},"is_default":{"type":"boolean"},"version":{"type":"integer","description":"The new stored version"},"preserved_unknown":{"type":"integer"},"max_layout_widgets":{"type":"integer"},"audit_persisted":{"type":"boolean","description":"Present and false only when the outcome audit row failed to persist"}},"required":["widgets","is_default","version","preserved_unknown","max_layout_widgets"]})j",
      "Infrastructure", "Write", ServiceScopeClass::denied, ToolEffect::Destructive, true,

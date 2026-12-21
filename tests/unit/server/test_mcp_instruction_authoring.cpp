@@ -16,7 +16,7 @@
 /// Matrix: catalogue (annotations, security pairs, write set, approval_id, closed schemas, typed
 /// outputs, step-up rows, the closed approval list); schema-vs-constant bounds; tiers (readonly
 /// and operator refused, no ticket minted, supervised ticket flow for the definition writes and
-/// both deletes, create_instruction_set unticketed); service-scoped default-deny; RBAC gate
+/// both deletes and create_instruction_set); service-scoped default-deny; RBAC gate
 /// denial; per-tool happy path, validation refusal, store refusal; audit-first refusal with no
 /// mutation; a lost outcome row (`audit_persisted:false`); the import signature gate.
 
@@ -68,11 +68,14 @@ constexpr const char* kWriteTools[] = {"create_definition", "update_definition",
                                        "delete_definition", "import_definition",
                                        "save_definition_yaml", "create_instruction_set",
                                        "delete_instruction_set"};
-/// The write tools that are approval-gated at the supervised tier (InstructionDefinition:Write and
-/// every Delete). create_instruction_set (InstructionSet:Write) is deliberately not.
+/// The write tools that are approval-gated at the supervised tier: every non-read pair is, so this
+/// is all nine (InstructionDefinition:Write, InstructionSet:Write and every Delete).
+/// create_instruction_set was the one deliberately unticketed until the supervised tier inverted
+/// its default; the recorded ground (a set carries no authorization consumer) is superseded.
 constexpr const char* kTicketedTools[] = {"create_definition", "update_definition",
                                           "delete_definition", "import_definition",
-                                          "save_definition_yaml", "delete_instruction_set"};
+                                          "save_definition_yaml", "create_instruction_set",
+                                          "delete_instruction_set"};
 constexpr const char* kAllTools[] = {"create_definition",       "update_definition",
                                      "delete_definition",       "import_definition",
                                      "save_definition_yaml",    "validate_definition_yaml",
@@ -397,7 +400,8 @@ TEST_CASE("mcp instruction authoring: every write tool declares approval_id; the
     }
 
     // requires_approval: InstructionDefinition:Write (ruling 2) and every Delete at the supervised
-    // tier; InstructionSet:Write and every Read are not. validate stays Read-gated and ungated.
+    // tier, and (since the supervised default inverted) InstructionSet:Write too; every Read is
+    // not. validate stays Read-gated and ungated.
     for (const char* name : kTicketedTools) {
         INFO(name);
         const auto rows = mcp::tool_security_rows_for_test();
@@ -410,7 +414,7 @@ TEST_CASE("mcp instruction authoring: every write tool declares approval_id; the
         CHECK_FALSE(mcp::tier_allows("operator", std::string(it->securable),
                                      std::string(it->operation)));
     }
-    CHECK_FALSE(mcp::requires_approval("supervised", "InstructionSet", "Write"));
+    CHECK(mcp::requires_approval("supervised", "InstructionSet", "Write"));
     CHECK_FALSE(mcp::requires_approval("supervised", "InstructionDefinition", "Read"));
     CHECK_FALSE(mcp::requires_approval("supervised", "InstructionSet", "Read"));
     // The closed exempt list is exactly the cancel_execution and file search job names and none of
@@ -565,13 +569,13 @@ TEST_CASE("mcp instruction authoring: a service-scoped token is denied every too
 
 TEST_CASE("mcp instruction authoring: an RBAC denial is the gate's own body and writes no domain row",
           "[mcp][instruction_authoring][security]") {
-    // create_instruction_set is the one write that is neither tier-refused here nor ticketed, so
-    // the handler's own perm_fn is the first gate it meets; the Read tools likewise.
+    // The Read tools are neither tier-refused nor ticketed, so the handler's own perm_fn is the
+    // first gate they meet. Every write is ticketed at this tier, so the ticket gate (not perm_fn)
+    // is the first thing a write meets, and its order is pinned by the ticket tests below.
     Mcp m;
     m.perm_allow = false;
     m.wire();
     for (const auto& [tool, args, pair] : std::vector<std::tuple<std::string, json, std::pair<std::string, std::string>>>{
-             {"create_instruction_set", {{"name", "n"}}, {"InstructionSet", "Write"}},
              {"validate_definition_yaml", {{"yaml_source", kYaml}}, {"InstructionDefinition", "Read"}},
              {"list_instruction_sets", json::object(), {"InstructionSet", "Read"}}}) {
         INFO(tool);
@@ -590,7 +594,7 @@ TEST_CASE("mcp instruction authoring: an RBAC denial is the gate's own body and 
 }
 
 TEST_CASE("mcp instruction authoring: a supervised ticketed tool with no approval manager is refused "
-          "without a ticket; and an unwired store is a retryable error",
+          "without a ticket, create_instruction_set included",
           "[mcp][instruction_authoring]") {
     Mcp m;
     m.wire();
@@ -600,12 +604,12 @@ TEST_CASE("mcp instruction authoring: a supervised ticketed tool with no approva
     CHECK(error_data(denied)["approval_id"].is_null());
     CHECK(m.domain_keys().empty());
 
-    // create_instruction_set is unticketed: with no store it answers the retryable store error.
+    // create_instruction_set is ticketed like every non-read pair at this tier, so with no
+    // approval manager it is refused before the handler, the store and any ticket.
     const json r = m.call("create_instruction_set", {{"name", "n"}});
     REQUIRE(r.contains("error"));
-    CHECK(r["error"]["code"] == mcp::kInternalError);
-    CHECK(error_data(r)["reason"] == "store_unavailable");
-    CHECK(error_data(r)["retry_after_ms"] == mcp::kMcpStoreFaultRetryMs);
+    CHECK(r["error"]["code"] == mcp::kTierDenied);
+    CHECK(error_data(r)["approval_id"].is_null());
     CHECK(m.domain_keys().empty());
 }
 
@@ -1332,8 +1336,7 @@ static void check_attempt_row_refusal(PgWired& w, Mcp& m, bool throws) {
     for (const auto& c : cases) {
         INFO(c.tool);
         m.clear();
-        const bool ticketed = std::string_view(c.tool) != "create_instruction_set";
-        const json r = ticketed ? m.call_ticketed(c.tool, c.args) : m.call(c.tool, c.args);
+        const json r = m.call_ticketed(c.tool, c.args);
         REQUIRE(r.contains("error"));
         CHECK(r["error"]["code"] == mcp::kInternalError);
         CHECK(error_data(r)["reason"] == "audit_unavailable");
@@ -1388,8 +1391,8 @@ TEST_CASE("mcp definition writes: a lost OUTCOME row keeps the change and flags 
     CHECK(sc["audit_persisted"] == false);
     CHECK(w.get("lost.row").has_value()); // the mutation stands
 
-    // create_instruction_set (unticketed): the same flag.
-    const json set = m.call("create_instruction_set", {{"name", "lost row set"}});
+    // create_instruction_set: the same flag.
+    const json set = m.call_ticketed("create_instruction_set", {{"name", "lost row set"}});
     CHECK(ok_result(set)["audit_persisted"] == false);
     CHECK_FALSE(w.sets().empty());
 
@@ -1400,7 +1403,7 @@ TEST_CASE("mcp definition writes: a lost OUTCOME row keeps the change and flags 
         return row.action == "instruction_set.create" && row.result == "success";
     };
     m.clear();
-    const json thrown = m.call("create_instruction_set", {{"name", "thrown row set"}});
+    const json thrown = m.call_ticketed("create_instruction_set", {{"name", "thrown row set"}});
     CHECK(ok_result(thrown)["audit_persisted"] == false);
     CHECK(w.sets().size() == 2); // both creates stand
     m.audit_throws = [](const AuditRow& row) {
@@ -1411,12 +1414,12 @@ TEST_CASE("mcp definition writes: a lost OUTCOME row keeps the change and flags 
     CHECK(ok_result(thrown_def)["audit_persisted"] == false);
     CHECK(w.get("thrown.row").has_value());
 
-    // A returned-false attempt row on the ungated create is refused (the throwing-attempt case is
+    // A returned-false attempt row on the set create is refused (the throwing-attempt case is
     // pinned across all seven writes by the check_attempt_row_refusal twins above).
     m.audit_throws = nullptr;
     m.audit_fails = [](const AuditRow& row) { return row.result == "attempted"; };
     m.clear();
-    const json refused = m.call("create_instruction_set", {{"name", "never"}});
+    const json refused = m.call_ticketed("create_instruction_set", {{"name", "never"}});
     REQUIRE(refused.contains("error"));
     CHECK(error_data(refused)["reason"] == "audit_unavailable");
 }
@@ -1431,7 +1434,7 @@ TEST_CASE("mcp definition writes: a lost OUTCOME row on an ERROR path flags audi
     REQUIRE_FALSE(m.call_ticketed("create_definition", {{"id", "err.one"}, {"name", "n"},
                                                          {"type", "question"}, {"plugin", "p"}})
                       .contains("error"));
-    REQUIRE_FALSE(m.call("create_instruction_set", {{"name", "dup set"}}).contains("error"));
+    REQUIRE_FALSE(m.call_ticketed("create_instruction_set", {{"name", "dup set"}}).contains("error"));
 
     // Only the DOMAIN outcome rows fail: a lost generic `mcp.<tool>` row would set the flag
     // through another path and make this test green without the per-path capture.
@@ -1475,11 +1478,10 @@ TEST_CASE("mcp definition writes: a lost OUTCOME row on an ERROR path flags audi
              w.store.set_require_signed_definitions(true);
              return r;
          }},
-        // The store refuses an over-long set name (the builder does not bound it). A set conflict
-        // needs a duplicate id, and ids are generated, so that settle site is unreachable here.
-        // InstructionSet:Write is not ticketed, so a plain call reaches the handler.
-        {"create set, name too long (invalid)", "invalid",
-         [&] { return m.call("create_instruction_set", {{"name", std::string(4096, 'x')}}); }},
+        // A set conflict needs a duplicate id, and ids are generated, so that settle site is
+        // unreachable here. An over-long set name is refused by the input schema at the ticket
+        // gate (maxLength 128, the store's own bound) before the handler, so it has no domain
+        // outcome row to lose and is not a case of this table.
         {"delete unknown set (not_found)", "not_found",
          [&] { return m.call_ticketed("delete_instruction_set", {{"id", "no-such-set"}}); }},
     };
@@ -2359,7 +2361,7 @@ TEST_CASE("mcp instruction sets: create (unticketed); list; delete (ticketed) un
 
     // Unticketed: runs on the first call; attempted then success; created_by stamped.
     m.clear();
-    const json created = m.call("create_instruction_set", {{"name", "Ops"}, {"description", "d"}});
+    const json created = m.call_ticketed("create_instruction_set", {{"name", "Ops"}, {"description", "d"}});
     const auto csc = ok_result(created);
     const std::string set_id = csc["id"].get<std::string>();
     REQUIRE_FALSE(set_id.empty());
@@ -2416,7 +2418,8 @@ TEST_CASE("mcp create_instruction_set: shape and bound refusals cost no domain r
     PgWired w{db.dsn()};
     Supervised s{&w.store};
     Mcp& m = s.m;
-    // create_instruction_set is not ticketed, so the handler (not C8) validates every argument.
+    // create_instruction_set is ticketed: a shape or bound refusal that the C8 schema check
+    // makes costs no ticket, and the handler's own checks cover what the schema does not.
     const std::vector<json> bad = {
         json::object(),
         {{"name", ""}},
@@ -2429,18 +2432,19 @@ TEST_CASE("mcp create_instruction_set: shape and bound refusals cost no domain r
     for (const auto& args : bad) {
         INFO(args.dump().substr(0, 80));
         m.clear();
+        // Every one of these is refused by the input schema at the ticket gate (a missing or
+        // empty name, a wrong type, an unknown key, a name or description over its bound) before
+        // any ticket is minted, so the plain call is the one that is answered: -32602, no ticket,
+        // and nothing created.
         const json r = m.call("create_instruction_set", args);
         REQUIRE(r.contains("error"));
-        // The store's own refusals (empty name) are audited denied after the attempt; shape and
-        // bound refusals cost none. Either way: -32602 and nothing created.
         CHECK(r["error"]["code"] == mcp::kInvalidParams);
-        CHECK(error_data(r)["reason"] == "invalid");
+        CHECK(m.domain_keys().empty());
         CHECK(m.emits.empty());
     }
     CHECK(w.sets().empty());
-    // approval_id is accepted and ignored (the schema declares it for uniformity).
-    const json with_ticket = m.call("create_instruction_set",
-                                    {{"name", "fine"}, {"approval_id", "ignored"}});
+    // A valid call goes through the ticket flow and creates the set.
+    const json with_ticket = m.call_ticketed("create_instruction_set", {{"name", "fine"}});
     CHECK_FALSE(with_ticket.contains("error"));
 }
 

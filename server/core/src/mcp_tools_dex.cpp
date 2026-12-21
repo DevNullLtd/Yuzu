@@ -31,10 +31,10 @@
 //   * reset is registered as the DISTINCT operation Infrastructure:Delete so the generic
 //     supervised "Delete needs an approval ticket" rule applies (the delete_plugin_config /
 //     delete_result_set mechanism); MCP is therefore stricter than REST DELETE, which needs
-//     Infrastructure:Write only. set is NOT approval-gated (Infrastructure:Write, like
-//     set_runtime_config). The ticket gates this MCP tool, not the capability: the same
-//     supervised token can DELETE over REST with Infrastructure:Write alone and no ticket, and
-//     set stores any valid document without one (a declared residual, ADR-1005 2026-11-09).
+//     Infrastructure:Write only. set is approval-gated too (Infrastructure:Write, like
+//     every non-read pair at the supervised tier). The ticket gates this MCP tool and the REST
+//     mirror refuses a supervised token on the same pairs, so the supervised tier has no
+//     ticket-free route to either write.
 //     The ticket is consumed BEFORE the handler runs, so any failure after
 //     that point spends it: the remediation says so and how to recover (the one exception is a
 //     refusal by the handler's own perm_fn gate, whose 403 body is the gate's; the tool
@@ -139,11 +139,11 @@ constexpr const char* kUsageOutputSchema =
     R"j("audit_persisted":{"type":"boolean","description":"Present and false only when the generic mcp.get_dex_apps_usage row failed to persist; the data is served and the dex.apps.usage.view row was written before the read"})j"
     R"j(},"required":["window","platform_scope","slice","as_of","basis","freshness_window_hours","floor","floor_scope","population","reporting_devices","stale_devices","apps"]})j";
 
-/// Carried by every reset refusal or failure the handler answers after the ticket is consumed:
+/// Carried by every set or reset refusal or failure the handler answers after the ticket is consumed:
 /// the generic gate consumed the approval ticket before the handler ran (mcp_server.cpp), so a
 /// repeat with the same approval_id is refused. The remediation of a reset error that already
 /// has one gets it after a "; ".
-constexpr std::string_view kResetTicketSpentNote =
+constexpr std::string_view kTicketSpentNote =
     "the approval ticket this call consumed is spent: read the policy with "
     "get_dex_score_policy, compare its revision with the one named here (or with your if_match "
     "when none is named), then submit a new request without approval_id for a fresh ticket";
@@ -285,12 +285,15 @@ void handle_set_dex_score_policy(const ToolCallContext& ctx) {
         return; // loud
     if (!ctx.perm_fn(ctx.req, ctx.res, "GuaranteedState", "Read"))
         return; // loud: the answer carries application names
+    // The approval ticket was consumed by the generic gate before this handler ran (as for
+    // reset), so every refusal or failure from here on has spent it: say how to recover.
     auto rq = dex_score_policy_mcp_request(DexScorePolicyWriteRequest::Op::Put, ctx.args);
     if (!rq) {
-        refuse_params(ctx, rq.error(), kBadArgsRemediation);
+        refuse_params(ctx, rq.error(),
+                      std::string(kBadArgsRemediation) + "; " + std::string(kTicketSpentNote));
         return;
     }
-    const auto who = writer_identity(ctx, "set_dex_score_policy", {});
+    const auto who = writer_identity(ctx, "set_dex_score_policy", kTicketSpentNote);
     if (!who)
         return; // refused BEFORE any row; the answer is written
     rq->actor = who->session.username;
@@ -310,7 +313,8 @@ void handle_set_dex_score_policy(const ToolCallContext& ctx) {
                    std::string(dex_score_policy_mcp_status_token(r.status))))
         persisted = false;
     const std::string message = dex_score_policy_mcp_message(r.message);
-    const std::string remediation = dex_score_policy_mcp_remediation(r.remediation);
+    const std::string remediation = dex_score_policy_mcp_remediation(r.remediation) + "; " +
+                                    std::string(kTicketSpentNote);
     if (code == kInvalidParams) {
         answer(ctx, ctx.a4_error(kInvalidParams, message, remediation, -1, {}, persisted)); // retry-hint-exempt: caller refusal (If-Match, dry_run, invalid or stale document); resending fails identically
         return;
@@ -334,10 +338,10 @@ void handle_reset_dex_score_policy(const ToolCallContext& ctx) {
     if (!rq) {
         // The ticket was spent before this handler ran: this refusal carries the recovery too.
         refuse_params(ctx, rq.error(),
-                      std::string(kBadArgsRemediation) + "; " + std::string(kResetTicketSpentNote));
+                      std::string(kBadArgsRemediation) + "; " + std::string(kTicketSpentNote));
         return;
     }
-    const auto who = writer_identity(ctx, "reset_dex_score_policy", kResetTicketSpentNote);
+    const auto who = writer_identity(ctx, "reset_dex_score_policy", kTicketSpentNote);
     if (!who)
         return;
     rq->actor = who->session.username;
@@ -360,7 +364,7 @@ void handle_reset_dex_score_policy(const ToolCallContext& ctx) {
     // has burned it: say how to recover.
     const std::string message = dex_score_policy_mcp_message(r.message);
     const std::string remediation = dex_score_policy_mcp_remediation(r.remediation) + "; " +
-                                    std::string(kResetTicketSpentNote);
+                                    std::string(kTicketSpentNote);
     if (code == kInvalidParams) {
         answer(ctx, ctx.a4_error(kInvalidParams, message, remediation, -1, {}, persisted)); // retry-hint-exempt: caller refusal (If-Match, stale revision); resending fails identically
         return;
@@ -508,12 +512,19 @@ constexpr ToolRecord kToolRecords[] = {
      "error answer the row recording that refusal was not stored. Audited as "
      "dex.score_policy.update (an attempted row first: if it cannot be written the policy is not "
      "changed) or dex.score_policy.validate, plus the generic mcp.set_dex_score_policy row. "
-     "Requires a supervised-tier token with Infrastructure:Write and GuaranteedState:Read; no "
-     "approval ticket. Mirrors PUT /api/v1/dex/score-policy.",
+     "Requires a supervised-tier token with Infrastructure:Write and GuaranteedState:Read, and an "
+     "approval ticket: the first call answers kApprovalRequired with an approval_id and changes "
+     "nothing, and after a human approves it you repeat the SAME call with that approval_id. The "
+     "ticket is consumed before the handler runs, so ANY failure after approval (a stale "
+     "if_match, an invalid document, a busy writer, an unavailable store or audit log, a write "
+     "whose outcome is unknown) spends it: call get_dex_score_policy, compare its revision, then "
+     "submit a NEW request without approval_id for a fresh ticket. dry_run needs a ticket too. "
+     "Mirrors PUT /api/v1/dex/score-policy.",
      R"j({"type":"object","properties":{)j"
      R"j("document":{"type":"object","description":"The whole policy document in the shape get_dex_score_policy returns (version, tiers.edges, tiers.names, weights, optional model, overrides); it replaces the stored one"},)j"
      R"j("if_match":{"type":"string","maxLength":64,"description":"The revision get_dex_score_policy returned: 16 lower-case hex digits, or 'default' when no policy has been written. Required; a stale value is refused"},)j"
-     R"j("dry_run":{"type":"boolean","description":"true validates the document and the revision and answers what would be in force without storing it; default false"})j"
+     R"j("dry_run":{"type":"boolean","description":"true validates the document and the revision and answers what would be in force without storing it; default false"},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"Approval ticket id from a prior kApprovalRequired response; repeat the same call with it once a human has approved"})j"
      R"j(},"required":["document","if_match"],"additionalProperties":false})j",
      kWriteOutputSchema,
      "Infrastructure", "Write", ServiceScopeClass::denied, ToolEffect::Destructive, true,
@@ -541,9 +552,9 @@ constexpr ToolRecord kToolRecords[] = {
      "retryable: retry after retry_after_ms with a NEW request (no approval_id), never the spent "
      "one; invalid-params errors name the field and are not. Under RBAC this tool needs "
      "Infrastructure:Delete, which REST DELETE does not (it needs Infrastructure:Write only). The "
-     "ticket gates this MCP tool, not the capability: the same supervised token can DELETE "
-     "/api/v1/dex/score-policy over REST with Infrastructure:Write alone and no ticket, and "
-     "set_dex_score_policy stores any valid document without one. audit_persisted:false appears "
+     "ticket gates this MCP tool, and a supervised token is refused on REST DELETE "
+     "/api/v1/dex/score-policy too (the REST mirror applies the same rule), so it has no "
+     "ticket-free route. audit_persisted:false appears "
      "only when an audit row failed to persist: on a success the change stands and a row after it "
      "is missing; on an error answer the row recording that refusal was not stored. Audited as "
      "dex.score_policy.reset (attempted first) plus the generic mcp.reset_dex_score_policy row. "

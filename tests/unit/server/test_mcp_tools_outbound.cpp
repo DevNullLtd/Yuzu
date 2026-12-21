@@ -653,7 +653,7 @@ TEST_CASE("outbound request tools: the supervised tier needs an approval ticket"
     // The approval policy table, which the generic gate and the REST mirror both read.
     CHECK(requires_approval("supervised", "OutboundRequest", "Execute"));
     CHECK_FALSE(requires_approval("supervised", "OutboundRequest", "Read"));
-    CHECK_FALSE(requires_approval("supervised", "OutboundRequest", "Write"));
+    CHECK(requires_approval("supervised", "OutboundRequest", "Write")); // ticketed like every non-read pair; no tool maps to it yet
     CHECK_FALSE(requires_approval("operator", "OutboundRequest", "Execute"));
     CHECK_FALSE(requires_approval("readonly", "OutboundRequest", "Execute"));
     CHECK_FALSE(tier_allows("operator", "OutboundRequest", "Execute"));

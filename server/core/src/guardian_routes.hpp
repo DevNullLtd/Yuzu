@@ -167,11 +167,15 @@ private:
     /// real gate rather than a copy-pasted placeholder — governance found
     /// that mismatch on several sibling helpers elsewhere in this branch.
     /// Same call/return contract as `deny_service_scoped_` otherwise.
+    /// `session_out` (optional) receives the session this guard resolved, so a route that needs
+    /// the caller before its gate (the audit-only admission) does not resolve it a second time.
     [[nodiscard]] bool deny_service_scoped_mutation_(const httplib::Request& req,
                                                       httplib::Response& res,
                                                       const std::string& operation,
                                                       const std::string& audit_action,
-                                                      const std::string& target_id) const;
+                                                      const std::string& target_id,
+                                                      std::optional<auth::Session>* session_out =
+                                                          nullptr) const;
 
     // -- Fragment renderers (called by route handlers) -------------------------
     std::string render_status_fragment(const std::string& view) const;
@@ -271,6 +275,16 @@ private:
     /// `POST /fragments/guardian/baseline/<id>/delete`.
     void delete_baseline_action(const httplib::Request& req, httplib::Response& res,
                                 const std::string& baseline_id);
+
+    // -- Audit-only admission facts (guardian_audit_only.hpp) -------------------
+    // Computed BEFORE the gate for a supervised token only; every failure to read or judge is
+    // "false", which means "ticket required". They read the stores and never write.
+    /// The posted `guards` (names) of a Baseline create or edit: every one resolves to a rule that
+    /// is an audit rule on an allow-listed target. An unknown name is false.
+    [[nodiscard]] bool posted_guards_are_audit_only(const httplib::Request& req) const;
+    /// The set a deploy of this Baseline would persist and then push: its live members together
+    /// with every already-deployed member, all audit rules on allow-listed targets.
+    [[nodiscard]] bool deploy_set_is_audit_only(const std::string& baseline_id) const;
 
     // -- Dependency pointers (stored by register_routes) -----------------------
     AuthFn auth_fn_;

@@ -24,7 +24,9 @@
 #include "home_ui.hpp" // the landing and sign-in page (GET /home; GET /login redirects there)
 #include "http_route_sink.hpp"
 #include "legacy_self_service_allow.hpp"
+#include "guardian_audit_only.hpp" // rest_audit_only_admits: the one conditional exemption beside the two closed lists
 #include "mcp_policy.hpp"
+#include "mcp_server.hpp" // mcp::approval_gated_tools_for_pair: the remediation text names real tools
 #include "mfa_entropy_signal.hpp" // #6995 — the MFA CSPRNG-failure counter (not a store outage)
 #include "mfa_qr.hpp"
 #include "mfa_step_up.hpp"
@@ -246,7 +248,20 @@ struct AuditProbeScope {
 // definition tools' REST twins from the response-templates routes, which share the pair and have
 // no tool. EXTEND this function when a pair gains a tool, never fork.
 std::string approval_gated_remediation(std::string_view securable_type, std::string_view operation,
-                                       std::string_view path) {
+                                       std::string_view method, std::string_view path) {
+    // The five Guardian routes that admit an audit-only call without a ticket. A refused call on
+    // one of them held an enforce rule, or an audit rule outside the allow-list, or something the
+    // server could not read; there is no ticket flow on the route for it.
+    if (securable_type == "GuaranteedState" && guardian::is_audit_only_route(method, path))
+        return "this call is approval-gated for the supervised MCP tier and this route has no "
+               "ticket flow for it. A supervised token needs no ticket when everything the call "
+               "creates, stores or sends is an audit-mode rule on an ordinary target (a policy "
+               "flag, a service state or a file existence check); this call held an enforce-mode "
+               "rule, an audit rule whose target is outside that allow-list (for example a file "
+               "hash or a registry key that is not a policy area), or a set the server could not "
+               "read. Use audit-mode rules on ordinary targets, a credential without an MCP "
+               "tier, or the MCP tools create_guardian_rule, update_guardian_rule and "
+               "push_guardian_rules (ticket-then-recall)";
     if (securable_type == "Workflow" && operation == "Execute")
         return "this operation is approval-gated for the supervised MCP tier; call the MCP "
                "execute_workflow tool (POST /mcp/v1/) with an idempotency_key: the first call "
@@ -260,11 +275,15 @@ std::string approval_gated_remediation(std::string_view securable_type, std::str
                "covers the submit, not the send; a call without the approval_id returns the "
                "pending "
                "ticket for the same arguments, or mints a new one";
-    // Pairs and routes with no MCP tool: product pack install and uninstall, and the
-    // response-templates routes of a definition (the other InstructionDefinition:Write routes
-    // are twinned by the definition authoring tools below).
+    // Routes with no MCP tool: the response-templates routes of a definition (the other
+    // InstructionDefinition:Write routes are twinned by the definition authoring tools below),
+    // and any pair NO served tool maps to (product pack install and uninstall, the REST-only
+    // pairs), derived from the catalogue so a pair that gains a tool, or loses one, needs no edit
+    // here.
+    const std::vector<std::string> pair_tools =
+        mcp::approval_gated_tools_for_pair(securable_type, operation);
     const bool no_mcp_tool =
-        securable_type == "ProductPack" ||
+        pair_tools.empty() ||
         (securable_type == "InstructionDefinition" && operation == "Write" &&
          path.find("/response-templates") != std::string_view::npos);
     if (no_mcp_tool)
@@ -283,8 +302,19 @@ std::string approval_gated_remediation(std::string_view securable_type, std::str
                "delete_definition tool (POST /mcp/v1/): the first call returns an approval_id, "
                "and once an administrator approves it, repeat the same call with that "
                "approval_id";
-    return "this operation is approval-gated for the supervised MCP tier; use the MCP "
-           "ticket-then-recall flow (POST /mcp/v1/) or the dashboard";
+    // The pair has served tools, but this route is not one of them: the route itself has no
+    // ticket flow, and a tool on the same pair may do something else. Name the tools and say so.
+    std::string tools;
+    for (const auto& t : pair_tools)
+        tools += (tools.empty() ? "" : ", ") + t;
+    return "this operation is approval-gated for the supervised MCP tier and this route has no "
+           "ticket flow of its own. The MCP tools that take an approval ticket (the "
+           "ticket-then-recall flow) for this permission are: " +
+           tools +
+           " (POST /mcp/v1/): the first call returns an approval_id, and once an administrator "
+           "approves it, repeat the same call with that approval_id. If none of them does what "
+           "this route does, use a credential without an MCP tier or a signed-in browser "
+           "session";
 }
 
 // The ONE place a CredentialReadMode is interpreted: true == read the durable row, false == a
@@ -1545,7 +1575,15 @@ bool AuthRoutes::require_tier_policy(const httplib::Request& req, httplib::Respo
     // would break that recall (consume-then-deny) — so skip it on the MCP
     // endpoint. Keep the denial for EVERY OTHER transport: a REST route hit
     // by an MCP token must not bypass the ticket flow (#520).
-    if (req.path != "/mcp/v1/" && mcp::requires_approval(session.mcp_tier, securable_type, operation)) {
+    // One conditional exemption beside the two closed lists in mcp_policy.hpp: a supervised token
+    // on one of the five Guardian routes whose handler computed, BEFORE this gate, that
+    // everything the call creates or sends is an audit rule on the allow-list (see
+    // guardian_audit_only.hpp). Absent scope, a different route or a refused fact: the ticket
+    // denial below stands. require_scoped_permission_outcome carries the identical test.
+    if (req.path != "/mcp/v1/" &&
+        mcp::requires_approval(session.mcp_tier, securable_type, operation) &&
+        !guardian::rest_audit_only_admits(session.mcp_tier, securable_type, operation, req.method,
+                                          req.path)) {
         audit_log(req, "auth.approval_required", "denied", "", "",
                   "MCP token tier '" + session.mcp_tier + "' requires approval for " +
                       securable_type + ":" + operation + " on a non-MCP transport");
@@ -1558,7 +1596,7 @@ bool AuthRoutes::require_tier_policy(const httplib::Request& req, httplib::Respo
         // would separately admit the caller).
         // Named local: the A4 options hold views, so the text must outlive the a4_denial call.
         const std::string remediation =
-            approval_gated_remediation(securable_type, operation, req.path);
+            approval_gated_remediation(securable_type, operation, req.method, req.path);
         res.set_content(
             detail::a4_denial(
                 res, 403, "operation requires approval for this MCP tier on this transport",
@@ -1685,13 +1723,15 @@ ScopedGateOutcome AuthRoutes::require_scoped_permission_outcome(const httplib::R
         // consume-then-denied. Do not remove it as "dead defense-in-depth".
         // Mirrors require_permission exactly (gov: architect/consistency/security).
         if (req.path != "/mcp/v1/" &&
-            mcp::requires_approval(session->mcp_tier, securable_type, operation)) {
+            mcp::requires_approval(session->mcp_tier, securable_type, operation) &&
+            !guardian::rest_audit_only_admits(session->mcp_tier, securable_type, operation,
+                                              req.method, req.path)) {
             audit_log(req, "auth.approval_required", "denied", "", "",
                       "MCP token tier '" + session->mcp_tier + "' requires approval for " +
                           securable_type + ":" + operation + " on a non-MCP transport");
             res.status = 403;
             const std::string remediation =
-                approval_gated_remediation(securable_type, operation, req.path);
+                approval_gated_remediation(securable_type, operation, req.method, req.path);
             res.set_content(
                 detail::a4_denial(
                     res, 403,

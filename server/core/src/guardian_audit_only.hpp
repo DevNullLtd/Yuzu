@@ -1,0 +1,139 @@
+#pragma once
+
+// The audit-only Guardian admission for the supervised MCP tier.
+//
+// The supervised tier tickets every non-read pair (mcp_policy.hpp). ONE conditional exemption
+// stands beside the two closed exemption lists there: a supervised token may create, edit, deploy
+// and push Guardian rules WITHOUT a ticket when EVERYTHING the call creates, stores or sends is an
+// `audit` rule whose target is on the allow-list below. Audit mode writes nothing to a managed
+// target, but an audit rule still READS and reports (a registry rule returns the live value of
+// the key it names), so the mode alone is not enough: the target is bounded too, and the bound is
+// an ALLOW-list, because a deny-list of credential material can never be complete.
+//
+// What this header owns, and why it is one place:
+//   1. `judge_audit_only` / `rules_are_audit_only`: the ONE predicate. It FAILS CLOSED: a malformed
+//      spec, a non-string member, an unknown assertion type, anything it does not recognise is a
+//      refusal. (dangerous_enforce_in_spec in guardian_rule_spec.cpp does the opposite, because it
+//      guards a different failure.) The allow-list is DATA in guardian_audit_only.cpp; extending it
+//      is a security decision (owner decision 2026-12-21, security-guardian proposal).
+//   2. The closed route table and `rest_audit_only_admits`, the ONE decision both mirror sites in
+//      AuthRoutes call (require_tier_policy and require_scoped_permission_outcome).
+//   3. `AuditOnlyAdmissionScope`, the request-scoped fact: computed by the handler BEFORE its gate
+//      runs, default "ticket required", absent means "ticket required".
+//
+// The scope is constructed ONLY by the five handlers named in the route table, pinned by
+// tests/test_audit_only_scope_lexical.py (a best-effort lexical backstop). EXTEND these, never
+// fork a second predicate or a second admission path. Branch order in the mirror is unchanged:
+// this sits inside the existing `requires_approval` call site, so the `mcp_tier` branch of
+// require_permission still never returns true by itself.
+
+#include "guardian_types.hpp"
+
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace yuzu::server::guardian {
+
+/// Why a rule is not admitted without a ticket. `kNone` is the only admitted value.
+enum class AuditOnlyRefusal {
+    kNone,
+    kNotAuditMode,          ///< enforcement_mode is not exactly the string "audit"
+    kMalformedSpec,         ///< the structured spec is absent, unparseable, or a member has the wrong type
+    kUnsupportedAssertion,  ///< an assertion type this predicate does not recognise
+    kRegistryTarget,        ///< the registry key (or value) is not on the allow-list
+    kFileHashAssertion,     ///< file-hash-equals is never admitted: it hashes any readable path
+    kFileTarget,            ///< a file-exists path of a shape the predicate refuses
+};
+
+struct AuditOnlyVerdict {
+    AuditOnlyRefusal why{AuditOnlyRefusal::kMalformedSpec};
+    [[nodiscard]] bool admitted() const noexcept { return why == AuditOnlyRefusal::kNone; }
+};
+
+/// The predicate for one rule: `enforcement_mode` is the stored or about-to-be-stored mode and
+/// `spec_json` the canonical structured spec (assertion block). Total over arbitrary bytes.
+[[nodiscard]] AuditOnlyVerdict judge_audit_only(std::string_view enforcement_mode,
+                                                std::string_view spec_json);
+
+/// True when EVERY rule is admitted (an empty set is admitted: it sends nothing). On a refusal,
+/// `first_refused` (when given) receives the refused rule's id.
+[[nodiscard]] bool rules_are_audit_only(std::span<const GuaranteedStateRuleRow> rules,
+                                        std::string* first_refused = nullptr);
+
+/// Is this registry target on the allow-list? `hive`, `key` and `value_name` are the raw
+/// assertion params. Exposed so the tests can pin the normaliser.
+[[nodiscard]] bool registry_target_admitted(std::string_view hive, std::string_view key,
+                                            std::string_view value_name);
+
+/// Is this `file-exists` path acceptable? One bit of information leaves the device, so there is
+/// no path list; the shape refusals stand (UNC, device and stream syntax, traversal, control or
+/// non-ASCII bytes), because a LocalSystem agent that touches a UNC path sends machine-account
+/// NTLM authentication.
+[[nodiscard]] bool file_exists_path_admitted(std::string_view path);
+
+/// The fact for POST /api/v1/guaranteed-state/rules, computed from the RAW body before the gate:
+/// true only when the body is a well-formed structured rule that states `enforcement_mode` as the
+/// string "audit" EXPLICITLY (an omitted mode defaults to enforce and is refused), derives a
+/// structured spec, and that spec is admitted. A body the create handler would reject for any
+/// reason is false (the handler then answers its own error after the ticket denial).
+[[nodiscard]] bool rule_create_body_is_audit_only(std::string_view raw_body);
+
+// ── the request-scoped admission fact ──────────────────────────────────────────────────────────
+
+/// The closed route table. Each row is a (method, route shape, pair): adding a row is a security
+/// decision recorded here and in the routed MCP row.
+enum class AuditOnlyRoute {
+    kRuleCreate,      ///< POST /api/v1/guaranteed-state/rules                     GuaranteedState:Write
+    kBaselineCreate,  ///< POST /fragments/guardian/baselines                      GuaranteedState:Write
+    kBaselineEdit,    ///< POST /fragments/guardian/baseline/{id}                  GuaranteedState:Write
+    kBaselineDeploy,  ///< POST /fragments/guardian/baseline/{id}/deploy           GuaranteedState:Push
+    kPush,            ///< POST /api/v1/guaranteed-state/push                      GuaranteedState:Push
+};
+
+/// The route a (method, path) names, if it is one of the five; segment-boundary matching, never a
+/// bare prefix test.
+[[nodiscard]] bool audit_only_route_for(std::string_view method, std::string_view path,
+                                        AuditOnlyRoute* out);
+
+/// RAII, thread-local, never copied or moved: a handler builds one AFTER auth and the
+/// service-scope and cross-site denials, with the verdict it computed from the request and the
+/// stores BEFORE calling its gate. `audit_only` false (or no scope at all) means "ticket
+/// required". `require_all_audit` makes the push fan-out refuse, on the set it is about to send,
+/// anything that is not admitted: the fan-out check is the authority, the pre-gate fact is only
+/// the fast first look.
+class AuditOnlyAdmissionScope {
+public:
+    AuditOnlyAdmissionScope(AuditOnlyRoute route, bool audit_only, bool require_all_audit = false);
+    ~AuditOnlyAdmissionScope();
+    AuditOnlyAdmissionScope(const AuditOnlyAdmissionScope&) = delete;
+    AuditOnlyAdmissionScope& operator=(const AuditOnlyAdmissionScope&) = delete;
+
+    [[nodiscard]] AuditOnlyRoute route() const noexcept { return route_; }
+    [[nodiscard]] bool audit_only() const noexcept { return audit_only_; }
+    [[nodiscard]] bool require_all_audit() const noexcept { return require_all_audit_; }
+
+    /// The innermost scope on this thread, or nullptr.
+    [[nodiscard]] static const AuditOnlyAdmissionScope* current() noexcept;
+
+private:
+    AuditOnlyRoute route_;
+    bool audit_only_;
+    bool require_all_audit_;
+    const AuditOnlyAdmissionScope* prev_;
+};
+
+/// The ONE admission decision both mirror sites call, evaluated only where `requires_approval`
+/// already said "ticket". True only for a supervised token on a (method, path, pair) of the route
+/// table with a scope present for THAT route whose fact is audit-only.
+[[nodiscard]] bool rest_audit_only_admits(std::string_view mcp_tier, std::string_view securable_type,
+                                          std::string_view operation, std::string_view method,
+                                          std::string_view path);
+
+/// True when (method, path) names a route of the table, whatever the verdict: the 403 text for a
+/// refused call on one of them says plainly that audit-mode rules on ordinary targets need no
+/// ticket and that this call held something else.
+[[nodiscard]] bool is_audit_only_route(std::string_view method, std::string_view path);
+
+} // namespace yuzu::server::guardian

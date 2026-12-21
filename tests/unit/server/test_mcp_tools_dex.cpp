@@ -156,10 +156,27 @@ struct Twin {
         bool wire_legacy_audit = true; // the domain audit sink (audit_fn)
         bool wire_usage = true;        // the usage read closure (dex_apps_usage_fn)
         yuzu::server::ApprovalManager* approval = nullptr;
+        /// The score-policy writes are ticketed at the supervised tier: the Twin owns a real
+        /// approval manager and `call` mints, approves and recalls each ticket request, so a
+        /// test reaches the handler through the production gate. Needs PostgreSQL.
+        bool tickets = false;
     };
+    static Opts ticketed() {
+        Opts o;
+        o.tickets = true;
+        return o;
+    }
+
+    std::unique_ptr<yuzu::test::ApprovalManagerPg> owned_approval;
+    bool auto_ticket = false;
 
     Twin() : Twin(Opts{}) {}
     explicit Twin(Opts o) {
+        if (o.tickets) {
+            owned_approval = std::make_unique<yuzu::test::ApprovalManagerPg>();
+            o.approval = &**owned_approval;
+            auto_ticket = true;
+        }
         provider = std::make_shared<DexScorePolicyProvider>(
             [this]() -> std::expected<std::optional<std::string>, std::string> { return stored; },
             [this] {
@@ -356,10 +373,56 @@ struct Twin {
 
     json call(const std::string& tool, const json& arguments = json::object()) {
         json params = {{"name", tool}, {"arguments", arguments}};
+        // The ticket-minting request must itself persist its generic row: a test that drops the
+        // generic row means the one the handler writes on the recall.
+        const bool generic_ok_for_recall = generic_audit_ok;
+        if (auto_ticket)
+            generic_audit_ok = true;
         auto res = post(json{{"jsonrpc", "2.0"}, {"method", "tools/call"}, {"id", 7}, {"params", params}}
                             .dump());
+        generic_audit_ok = generic_ok_for_recall;
         REQUIRE(res);
-        return json::parse(res->body);
+        json first = json::parse(res->body);
+        if (!auto_ticket || !first.contains("error") ||
+            first["error"].value("code", 0) != mcp::kApprovalRequired)
+            return first;
+        // A ticketed tool: a different principal approves the ticket, then the same call repeats
+        // with its id.
+        const std::string id = first["error"]["data"]["approval_id"].get<std::string>();
+        REQUIRE(owned_approval->get()->approve(id, "reviewer-bob", ""));
+        session_calls = 0; // the handler resolves the session once per request: the recall is one
+        json again = arguments;
+        again["approval_id"] = id;
+        json params2 = {{"name", tool}, {"arguments", again}};
+        auto res2 = post(json{{"jsonrpc", "2.0"}, {"method", "tools/call"}, {"id", 7}, {"params", params2}}
+                             .dump());
+        REQUIRE(res2);
+        // The gate's own bookkeeping rows (the ticket's mint and its approval) are not what a
+        // test asserts on; every other row stays.
+        for (std::size_t i = generic_rows.size(); i-- > 0;)
+            if (generic_rows[i].ends_with("|pending") || generic_rows[i].ends_with("|approved"))
+                generic_rows.erase(generic_rows.begin() + static_cast<std::ptrdiff_t>(i));
+        return json::parse(res2->body);
+    }
+
+    /// The raw response of the RECALL of a ticketed tools/call: mint, a different principal
+    /// approves, repeat with the id. For a test that asserts the HTTP status of a refusal the
+    /// handler makes (the gate's own 403), which `call` parses away.
+    std::unique_ptr<httplib::Response> post_ticketed(const std::string& tool, json arguments) {
+        REQUIRE(owned_approval != nullptr);
+        auto mint = post(json{{"jsonrpc", "2.0"}, {"method", "tools/call"}, {"id", 7},
+                              {"params", {{"name", tool}, {"arguments", arguments}}}}
+                             .dump());
+        REQUIRE(mint);
+        const json first = json::parse(mint->body);
+        REQUIRE(first.contains("error"));
+        REQUIRE(first["error"]["code"] == mcp::kApprovalRequired);
+        const std::string id = first["error"]["data"]["approval_id"].get<std::string>();
+        REQUIRE(owned_approval->get()->approve(id, "reviewer-bob", ""));
+        arguments["approval_id"] = id;
+        return post(json{{"jsonrpc", "2.0"}, {"method", "tools/call"}, {"id", 7},
+                         {"params", {{"name", tool}, {"arguments", arguments}}}}
+                        .dump());
     }
 
     json output_schema(const std::string& tool) {
@@ -474,9 +537,9 @@ TEST_CASE("dex score policy mcp: the request builder is strict and maps dry_run 
         CHECK_FALSE(dex_score_policy_mcp_request(
             Op::Put, {{"document", doc}, {"dry_run", "true"}})); // a string, not a boolean
     }
-    SECTION("approval_id is accepted on a reset only; dry_run and document never on a reset") {
+    SECTION("approval_id is accepted on a set and a reset; dry_run and document never on a reset") {
         CHECK(dex_score_policy_mcp_request(Op::Reset, {{"if_match", "default"}, {"approval_id", "x"}}));
-        CHECK_FALSE(dex_score_policy_mcp_request(
+        CHECK(dex_score_policy_mcp_request(
             Op::Put, {{"document", doc_json(95.0)}, {"approval_id", "x"}}));
         CHECK_FALSE(dex_score_policy_mcp_request(Op::Reset, {{"dry_run", true}}));
         CHECK_FALSE(dex_score_policy_mcp_request(Op::Reset, {{"document", doc_json(95.0)}}));
@@ -643,7 +706,8 @@ TEST_CASE("dex score policy mcp: the three tools are served with their security 
             CHECK(desc.find("rolling upgrade") != std::string::npos);
         }
         if (e["name"] == "reset_dex_score_policy") {
-            CHECK(desc.find("gates this MCP tool, not the capability") != std::string::npos);
+            CHECK(desc.find("gates this MCP tool") != std::string::npos);
+            CHECK(desc.find("no ticket-free route") != std::string::npos);
             CHECK(desc.find("NEW request (no approval_id)") != std::string::npos);
             // The schema refuses a missing if_match before any ticket exists: never "spends" one.
             CHECK(desc.find("stale or missing if_match") == std::string::npos);
@@ -787,7 +851,7 @@ TEST_CASE("get_dex_score_policy: any argument is refused, every tier reads, a re
 TEST_CASE("set_dex_score_policy: a supervised token stores the canonical text, audits attempted "
           "then success before the generic row, and gates Write then Read",
           "[mcp][dex][score_policy]") {
-    Twin t;
+    Twin t{Twin::ticketed()};
     const json r = t.call("set_dex_score_policy", set_args(95.0, "default"));
     REQUIRE_FALSE(r.contains("error"));
     CHECK(t.cas_calls == 1);
@@ -822,7 +886,7 @@ TEST_CASE("set_dex_score_policy: a supervised token stores the canonical text, a
 
 TEST_CASE("set_dex_score_policy: dry_run validates, audits one validate row and stores nothing",
           "[mcp][dex][score_policy]") {
-    Twin t;
+    Twin t{Twin::ticketed()};
     t.stored = doc_with_excellent(80.0);
     json args = set_args(95.0, rev_of(*t.stored));
     args["dry_run"] = true;
@@ -843,7 +907,7 @@ TEST_CASE("set and reset: every domain row and updated_by come from the session 
           "even when the caller no longer resolves mid-request",
           "[mcp][dex][score_policy][security]") {
     SECTION("a set") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.session_lapses_after_first = true; // any SECOND resolution names no one
         const json r = t.call("set_dex_score_policy", set_args(95.0, "default"));
         REQUIRE_FALSE(r.contains("error"));
@@ -854,7 +918,7 @@ TEST_CASE("set and reset: every domain row and updated_by come from the session 
         t.check_rows_stamped_as_session();
     }
     SECTION("a dry run and a refusal") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.session_lapses_after_first = true;
         json args = set_args(95.0, "default");
         args["dry_run"] = true;
@@ -863,12 +927,14 @@ TEST_CASE("set and reset: every domain row and updated_by come from the session 
         t.check_rows_stamped_as_session();
         t.clear_audit();
         t.session_calls = 0;
-        REQUIRE(t.call("set_dex_score_policy", {{"document", doc_json(95.0)}}).contains("error"));
+        // A revision that is not the stored one is the handler's own refusal (a missing if_match
+        // is refused by the input schema at the ticket gate, before any domain row).
+        REQUIRE(t.call("set_dex_score_policy", set_args(95.0, "0123456789abcdef")).contains("error"));
         REQUIRE(t.domain_rows.size() == 1); // the denied row
         t.check_rows_stamped_as_session();
     }
     SECTION("a reset") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.tier = ""; // not ticket-gated: the body is under test, the round trip is below
         t.session_lapses_after_first = true;
         t.stored = doc_with_excellent(80.0);
@@ -882,7 +948,7 @@ TEST_CASE("set and reset: every domain row and updated_by come from the session 
         CHECK(in_force->source == "default"); // the reset is installed, not just stored
     }
     SECTION("a caller that resolves to no session is refused before any row, on both writes") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.tier = "";
         t.session_unresolved = true;
         t.stored = doc_with_excellent(80.0);
@@ -913,7 +979,7 @@ TEST_CASE("set and reset: every domain row and updated_by come from the session 
 TEST_CASE("set and reset: every domain row carries the caller's effective role, elevated or not",
           "[mcp][dex][score_policy][security]") {
     SECTION("a base-role caller with a live elevation is stamped admin; updated_by stays the username") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.tier = ""; // reset is then not ticket-gated; set is not ticket-gated at any tier
         t.session_role = auth::Role::user;
         t.session_elevated = true;
@@ -929,7 +995,7 @@ TEST_CASE("set and reset: every domain row carries the caller's effective role, 
         t.check_rows_stamped_as_session("admin");
     }
     SECTION("an unelevated base-role caller is stamped with that role on both writes") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.tier = "";
         t.session_role = auth::Role::user;
         REQUIRE_FALSE(t.call("set_dex_score_policy", set_args(95.0, "default")).contains("error"));
@@ -947,22 +1013,24 @@ TEST_CASE("set_dex_score_policy: caller refusals are non-retryable invalid-param
           "denied row and no store write",
           "[mcp][dex][score_policy]") {
     SECTION("a missing If-Match") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         const json r = t.call("set_dex_score_policy", {{"document", doc_json(95.0)}});
         REQUIRE(r.contains("error"));
         CHECK(r["error"]["code"] == mcp::kInvalidParams);
-        // apply's REST wording ("If-Match header required") is rewritten for the argument.
-        CHECK(r["error"]["message"].get<std::string>().starts_with(
-            "If-Match (the if_match argument)"));
-        CHECK(r["error"]["message"].get<std::string>().find("header") == std::string::npos);
-        CHECK(r["error"]["data"]["remediation"].get<std::string>().find("get_dex_score_policy") !=
+        // if_match is required by the input schema, which the ticket gate checks before it mints
+        // anything: the refusal names the schema path, costs no ticket and writes only the
+        // generic denied row (the handler's own wording for a missing If-Match is unreachable
+        // through the supervised tier, and stays as defence in depth).
+        CHECK(r["error"]["message"].get<std::string>().find("if_match") != std::string::npos);
+        CHECK(r["error"]["data"]["remediation"].get<std::string>().find("inputSchema") !=
               std::string::npos);
         CHECK(r["error"]["data"]["retry_after_ms"].is_null());
-        CHECK(audit_count(t.domain_rows, "dex.score_policy.update|denied|RuntimeConfig|dex_score_policy") == 1);
+        CHECK(t.domain_rows.empty());
+        CHECK(audit_count(t.generic_rows, "mcp.set_dex_score_policy|denied") == 1);
         CHECK(t.cas_calls == 0);
     }
     SECTION("a stale If-Match names the stored revision") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.stored = doc_with_excellent(80.0);
         const json r = t.call("set_dex_score_policy", set_args(95.0, "default"));
         REQUIRE(r.contains("error"));
@@ -971,7 +1039,7 @@ TEST_CASE("set_dex_score_policy: caller refusals are non-retryable invalid-param
         CHECK(t.cas_calls == 0);
     }
     SECTION("an invalid document names the field") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         const json r = t.call("set_dex_score_policy",
                               {{"document", {{"version", 3}}}, {"if_match", "default"}});
         REQUIRE(r.contains("error"));
@@ -979,32 +1047,33 @@ TEST_CASE("set_dex_score_policy: caller refusals are non-retryable invalid-param
         CHECK(r["error"]["message"].get<std::string>().find("version") != std::string::npos);
         CHECK(t.cas_calls == 0);
     }
-    SECTION("a string dry_run is refused before apply: only the generic denied row") {
-        Twin t;
+    SECTION("a string dry_run is refused by the input schema: only the generic denied row") {
+        Twin t{Twin::ticketed()};
         json args = set_args(95.0, "default");
         args["dry_run"] = "true";
         const json r = t.call("set_dex_score_policy", args);
-        check_a4_refusal(r, "correct the arguments and call again");
+        check_a4_refusal(r, "correct the arguments to match");
         CHECK(t.domain_rows.empty());
         CHECK(audit_count(t.generic_rows, "mcp.set_dex_score_policy|denied") == 1);
     }
     SECTION("an unknown argument and a non-object document") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         json args = set_args(95.0, "default");
         args["bogus"] = 1;
-        check_a4_refusal(t.call("set_dex_score_policy", args), "correct the arguments and call again");
+        check_a4_refusal(t.call("set_dex_score_policy", args), "correct the arguments to match");
         check_a4_refusal(t.call("set_dex_score_policy", {{"document", "x"}, {"if_match", "default"}}),
-                         "correct the arguments and call again");
+                         "correct the arguments to match");
         CHECK(t.domain_rows.empty());
         CHECK(t.cas_calls == 0);
     }
     SECTION("a dropped denial row is reported in the refusal's envelope") {
-        Twin t;
+        // A refusal the handler itself makes (a stale revision) reaches the envelope; one the
+        // input schema makes at the ticket gate is answered before the handler and does not.
+        Twin t{Twin::ticketed()};
+        t.stored = doc_with_excellent(80.0);
         t.generic_audit_ok = false;
-        json args = set_args(95.0, "default");
-        args["bogus"] = 1;
-        check_a4_refusal(t.call("set_dex_score_policy", args), "correct the arguments and call again",
-                         /*audit_persisted=*/false);
+        check_a4_refusal(t.call("set_dex_score_policy", set_args(95.0, "default")),
+                         "get_dex_score_policy", /*audit_persisted=*/false);
         CHECK(t.cas_calls == 0);
     }
 }
@@ -1014,7 +1083,7 @@ TEST_CASE("set_dex_score_policy: the generic tier gate refuses readonly and oper
           "[mcp][dex][score_policy][security]") {
     for (const char* tier : {"readonly", "operator"}) {
         INFO(tier);
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.tier = tier;
         const json r = t.call("set_dex_score_policy", set_args(95.0, "default"));
         REQUIRE(r.contains("error"));
@@ -1026,7 +1095,7 @@ TEST_CASE("set_dex_score_policy: the generic tier gate refuses readonly and oper
         CHECK(rr["error"]["code"] == mcp::kTierDenied);
         CHECK(t.car_calls == 0);
     }
-    Twin t;
+    Twin t{Twin::ticketed()};
     t.scope_service = "printers";
     for (const char* tool : {"get_dex_score_policy", "set_dex_score_policy", "reset_dex_score_policy"}) {
         INFO(tool);
@@ -1044,13 +1113,10 @@ TEST_CASE("set_dex_score_policy: each loud RBAC gate refuses with its own body a
           "[mcp][dex][score_policy][security]") {
     for (const char* denied : {"Infrastructure:Write", "GuaranteedState:Read"}) {
         INFO(denied);
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.perm_deny = denied;
-        auto res = t.post(
-            json{{"jsonrpc", "2.0"}, {"method", "tools/call"}, {"id", 7},
-                 {"params", {{"name", "set_dex_score_policy"},
-                             {"arguments", set_args(95.0, "default")}}}}
-                .dump());
+        // The gate's own refusal comes after the ticket (the pair is ticketed first).
+        auto res = t.post_ticketed("set_dex_score_policy", set_args(95.0, "default"));
         REQUIRE(res);
         CHECK(res->status == 403);
         CHECK(t.domain_rows.empty());
@@ -1063,7 +1129,7 @@ TEST_CASE("reset_dex_score_policy: each loud RBAC gate refuses with its own body
           "[mcp][dex][score_policy][security]") {
     for (const char* denied : {"Infrastructure:Delete", "GuaranteedState:Read"}) {
         INFO(denied);
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.tier = ""; // not ticket-gated: the handler's own gate pair is under test
         t.stored = doc_with_excellent(80.0);
         t.perm_deny = denied;
@@ -1087,7 +1153,7 @@ TEST_CASE("reset_dex_score_policy: each loud RBAC gate refuses with its own body
 
 TEST_CASE("set_dex_score_policy: no audit row, no mutation", "[mcp][dex][score_policy][security]") {
     SECTION("a sink that refuses the attempted row: retryable with the audit hint, nothing stored") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.domain_fail_result = "attempted";
         const json r = t.call("set_dex_score_policy", set_args(95.0, "default"));
         REQUIRE(r.contains("error"));
@@ -1097,7 +1163,7 @@ TEST_CASE("set_dex_score_policy: no audit row, no mutation", "[mcp][dex][score_p
         CHECK_FALSE(t.stored.has_value());
     }
     SECTION("a throwing sink is caught and fails the write closed") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.domain_audit_throws = true;
         const json r = t.call("set_dex_score_policy", set_args(95.0, "default"));
         REQUIRE(r.contains("error"));
@@ -1109,6 +1175,7 @@ TEST_CASE("set_dex_score_policy: no audit row, no mutation", "[mcp][dex][score_p
         for (int which = 0; which < 3; ++which) {
             INFO(which);
             Twin::Opts o;
+            o.tickets = true;
             o.wire_audit = which != 0;
             o.wire_apply = which != 1;
             o.wire_session = which != 2;
@@ -1117,7 +1184,10 @@ TEST_CASE("set_dex_score_policy: no audit row, no mutation", "[mcp][dex][score_p
             REQUIRE(r.contains("error"));
             CHECK(r["error"]["code"] == mcp::kInternalError);
             CHECK(r["error"]["data"]["retry_after_ms"].is_null());
-            CHECK(r["error"]["data"]["remediation"].is_null()); // set spends no ticket
+            // The ticket was consumed before the handler ran: the refusal says how to recover.
+            REQUIRE(r["error"]["data"]["remediation"].is_string());
+            CHECK(r["error"]["data"]["remediation"].get<std::string>().find("fresh ticket") !=
+                  std::string::npos);
             CHECK(t.cas_calls == 0);
             CHECK_FALSE(t.stored.has_value());
             CHECK(audit_count(t.generic_rows, "mcp.set_dex_score_policy|failure") == 1);
@@ -1128,7 +1198,7 @@ TEST_CASE("set_dex_score_policy: no audit row, no mutation", "[mcp][dex][score_p
 TEST_CASE("set_dex_score_policy: a dropped audit row after the change is reported, not hidden",
           "[mcp][dex][score_policy]") {
     SECTION("a sink that accepts attempted but refuses success: the write stands, audit_persisted false") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.domain_fail_result = "success";
         const json r = t.call("set_dex_score_policy", set_args(95.0, "default"));
         REQUIRE_FALSE(r.contains("error"));
@@ -1138,16 +1208,17 @@ TEST_CASE("set_dex_score_policy: a dropped audit row after the change is reporte
         CHECK(schema_violation(t.output_schema("set_dex_score_policy"), sc) == "");
     }
     SECTION("a refused denied row on a refusal reaches the A4 envelope's audit flag") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.domain_fail_result = "denied";
-        const json r = t.call("set_dex_score_policy", {{"document", doc_json(95.0)}});
+        t.stored = doc_with_excellent(80.0); // a stale if_match is the handler's own refusal
+        const json r = t.call("set_dex_score_policy", set_args(95.0, "default"));
         REQUIRE(r.contains("error"));
         CHECK(r["error"]["code"] == mcp::kInvalidParams);
         CHECK(r["error"]["data"]["audit_persisted"] == false);
         CHECK(t.cas_calls == 0);
     }
     SECTION("a retryable failure whose failure row is dropped reaches the envelope's audit flag") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.cas_after_error = Twin::AfterError::other; // outcome unknown: a failure row follows
         t.domain_fail_result = "failure";
         const json r = t.call("set_dex_score_policy", set_args(95.0, "default"));
@@ -1157,11 +1228,12 @@ TEST_CASE("set_dex_score_policy: a dropped audit row after the change is reporte
         CHECK(r["error"]["data"]["audit_persisted"] == false);
     }
     SECTION("a sink that accepts everything leaves no audit_persisted key anywhere") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         const json ok = t.call("set_dex_score_policy", set_args(95.0, "default"));
         REQUIRE_FALSE(ok.contains("error"));
         CHECK_FALSE(ok["result"]["structuredContent"].contains("audit_persisted"));
-        const json refused = t.call("set_dex_score_policy", {{"document", doc_json(95.0)}});
+        // The stored revision moved on: a stale if_match is the handler's own refusal.
+        const json refused = t.call("set_dex_score_policy", set_args(90.0, "default"));
         REQUIRE(refused.contains("error"));
         CHECK_FALSE(refused["error"]["data"].contains("audit_persisted"));
     }
@@ -1171,7 +1243,7 @@ TEST_CASE("set_dex_score_policy: store faults are retryable; the outcome after a
           "judged by a re-read",
           "[mcp][dex][score_policy]") {
     SECTION("an unreadable store") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.read_fails = true;
         const json r = t.call("set_dex_score_policy", set_args(95.0, "default"));
         REQUIRE(r.contains("error"));
@@ -1180,7 +1252,7 @@ TEST_CASE("set_dex_score_policy: store faults are retryable; the outcome after a
         CHECK(t.cas_calls == 0);
     }
     SECTION("the store errors after writing the intended text: success, recorded as observed") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.cas_after_error = Twin::AfterError::intended;
         const json r = t.call("set_dex_score_policy", set_args(95.0, "default"));
         REQUIRE_FALSE(r.contains("error"));
@@ -1191,7 +1263,7 @@ TEST_CASE("set_dex_score_policy: store faults are retryable; the outcome after a
         CHECK(observed);
     }
     SECTION("the store errors with a different document in place: outcome unknown, retryable") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.cas_after_error = Twin::AfterError::other;
         const json r = t.call("set_dex_score_policy", set_args(95.0, "default"));
         REQUIRE(r.contains("error"));
@@ -1206,7 +1278,7 @@ TEST_CASE("set_dex_score_policy: store faults are retryable; the outcome after a
 TEST_CASE("set_dex_score_policy: boundaries of if_match, the document and dry_run",
           "[mcp][dex][score_policy]") {
     SECTION("an if_match of exactly 64 bytes reaches apply, which refuses it as malformed") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         const json r = t.call("set_dex_score_policy", set_args(95.0, std::string(64, 'a')));
         REQUIRE(r.contains("error"));
         CHECK(r["error"]["code"] == mcp::kInvalidParams);
@@ -1218,14 +1290,14 @@ TEST_CASE("set_dex_score_policy: boundaries of if_match, the document and dry_ru
         t.check_rows_stamped_as_session();
     }
     SECTION("one byte past the cap is refused before apply: only the generic denied row") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         check_a4_refusal(t.call("set_dex_score_policy", set_args(95.0, std::string(65, 'a'))),
-                         "correct the arguments and call again");
+                         "correct the arguments to match");
         CHECK(t.domain_rows.empty());
         CHECK(t.cas_calls == 0);
     }
     SECTION("a document over the size cap is an invalid-params error and stores nothing") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         const json big = {{"padding", std::string(kDexScorePolicyMaxBytes + 1, 'x')}};
         const json r = t.call("set_dex_score_policy", {{"document", big}, {"if_match", "default"}});
         REQUIRE(r.contains("error"));
@@ -1237,7 +1309,7 @@ TEST_CASE("set_dex_score_policy: boundaries of if_match, the document and dry_ru
         CHECK(t.domain_rows[0] == "dex.score_policy.update|denied|RuntimeConfig|dex_score_policy");
     }
     SECTION("dry_run false is a real write, and the answer carries no dry_run key") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         json args = set_args(95.0, "default");
         args["dry_run"] = false;
         const json r = t.call("set_dex_score_policy", args);
@@ -1249,7 +1321,7 @@ TEST_CASE("set_dex_score_policy: boundaries of if_match, the document and dry_ru
         CHECK(t.domain_rows[0] == kAttemptedUpdate);
     }
     SECTION("a failure after the commit (the install throws) is judged by a re-read: observed") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.clock_throws = true; // the provider's install reads the clock AFTER the commit
         const json r = t.call("set_dex_score_policy", set_args(95.0, "default"));
         t.clock_throws = false;
@@ -1268,7 +1340,7 @@ TEST_CASE("set_dex_score_policy: boundaries of if_match, the document and dry_ru
 TEST_CASE("set_dex_score_policy: a second writer in this process is told to retry, through the "
           "adapter",
           "[mcp][dex][score_policy]") {
-    Twin t;
+    Twin t{Twin::ticketed()};
     // The first write parks inside its commit holding the provider's writer lock. It runs on its
     // own deps and sink, sharing with the Twin only the provider and the stored text (read, not
     // written, until it is released), so the two calls touch no common mutable state.
@@ -1356,7 +1428,7 @@ TEST_CASE("set_dex_score_policy: a dropped generic mcp.<tool> row is reported on
           "and on the error envelope, on every write",
           "[mcp][dex][score_policy]") {
     SECTION("a set: the write stands, audit_persisted false, both domain rows written") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.generic_audit_ok = false;
         const json r = t.call("set_dex_score_policy", set_args(95.0, "default"));
         REQUIRE_FALSE(r.contains("error"));
@@ -1367,7 +1439,7 @@ TEST_CASE("set_dex_score_policy: a dropped generic mcp.<tool> row is reported on
         CHECK(t.domain_rows.size() == 2);
     }
     SECTION("a dry run") {
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.generic_audit_ok = false;
         json args = set_args(95.0, "default");
         args["dry_run"] = true;
@@ -1377,9 +1449,10 @@ TEST_CASE("set_dex_score_policy: a dropped generic mcp.<tool> row is reported on
         CHECK(r["result"]["structuredContent"]["audit_persisted"] == false);
     }
     SECTION("a refused set reaches the A4 envelope's audit flag") {
-        Twin t;
+        Twin t{Twin::ticketed()};
+        t.stored = doc_with_excellent(80.0); // a stale if_match is the handler's own refusal
         t.generic_audit_ok = false;
-        const json r = t.call("set_dex_score_policy", {{"document", doc_json(95.0)}});
+        const json r = t.call("set_dex_score_policy", set_args(95.0, "default"));
         REQUIRE(r.contains("error"));
         CHECK(r["error"]["code"] == mcp::kInvalidParams);
         CHECK(r["error"]["data"]["audit_persisted"] == false);
@@ -1400,7 +1473,7 @@ TEST_CASE("set_dex_score_policy: a dropped generic mcp.<tool> row is reported on
 TEST_CASE("set_dex_score_policy: resending the same document with the current revision is a second "
           "success that stores the same policy",
           "[mcp][dex][score_policy]") {
-    Twin t;
+    Twin t{Twin::ticketed()};
     const json first = t.call("set_dex_score_policy", set_args(95.0, "default"));
     REQUIRE_FALSE(first.contains("error"));
     const std::string rev = first["result"]["structuredContent"]["revision"];

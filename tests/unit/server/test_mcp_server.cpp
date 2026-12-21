@@ -538,7 +538,7 @@ TEST_CASE("MCP Policy: supervised requires approval for destructive ops", "[mcp]
     // never reaches the pair: tier_allows denies it.
     CHECK(requires_approval("supervised", "Workflow", "Execute"));
     CHECK_FALSE(requires_approval("supervised", "Workflow", "Read"));
-    CHECK_FALSE(requires_approval("supervised", "Workflow", "Write"));
+    CHECK(requires_approval("supervised", "Workflow", "Write")); // every non-read pair is ticketed
     CHECK_FALSE(tier_allows("operator", "Workflow", "Execute"));
     // The rule lives inside the supervised branch. The empty-tier and readonly negatives only fail
     // if the rule is hoisted above the early returns at the top of requires_approval(); the operator
@@ -554,7 +554,10 @@ TEST_CASE("MCP Policy: supervised requires approval for destructive ops", "[mcp]
     CHECK(requires_approval("supervised", "InstructionDefinition", "Write"));
     CHECK(requires_approval("supervised", "InstructionDefinition", "Delete"));
     CHECK_FALSE(requires_approval("supervised", "InstructionDefinition", "Read"));
-    CHECK_FALSE(requires_approval("supervised", "InstructionSet", "Write"));
+    // InstructionSet:Write was left unticketed on the recorded ground that a set carries no
+    // authorization consumer; the supervised tier now tickets every non-read pair, so that ground
+    // is superseded and the write needs a ticket.
+    CHECK(requires_approval("supervised", "InstructionSet", "Write"));
     CHECK(requires_approval("supervised", "InstructionSet", "Delete")); // any Delete
     CHECK_FALSE(requires_approval("", "InstructionDefinition", "Write"));
     CHECK_FALSE(requires_approval("readonly", "InstructionDefinition", "Write"));
@@ -580,6 +583,47 @@ TEST_CASE("MCP Policy: supervised requires approval for destructive ops", "[mcp]
     // Read does not require approval
     CHECK(!requires_approval("supervised", "Infrastructure", "Read"));
     CHECK(!requires_approval("supervised", "AuditLog", "Read"));
+}
+
+TEST_CASE("MCP Policy: supervised tier tickets every non-read pair except the closed exempt table",
+          "[mcp][policy]") {
+    // Every operation in the closed RBAC vocabulary, against securables that had no per-pair rule
+    // before the inversion, plus a securable name no table has ever heard of.
+    for (const char* securable : {"Infrastructure", "Inventory", "GuaranteedState", "Schedule",
+                                  "Policy", "Response", "ApiToken", "InstructionSet", "Tag",
+                                  "NotARealSecurable"}) {
+        CAPTURE(securable);
+        CHECK_FALSE(requires_approval("supervised", securable, "Read"));
+        for (const char* op : {"Write", "Execute", "Delete", "Push", "Rotate", "Approve", "Attest"}) {
+            CAPTURE(op);
+            CHECK(requires_approval("supervised", securable, op));
+        }
+        // An operation string no table defines is non-Read and so ticketed: the rule fails closed.
+        CHECK(requires_approval("supervised", securable, "Frobnicate"));
+        CHECK(requires_approval("supervised", securable, ""));
+    }
+    // The two exempt pairs, and ONLY those two (each with its sibling operations still ticketed).
+    CHECK_FALSE(requires_approval("supervised", "AccessReview", "Attest"));
+    CHECK_FALSE(requires_approval("supervised", "Approval", "Approve"));
+    CHECK(requires_approval("supervised", "AccessReview", "Write"));
+    CHECK(requires_approval("supervised", "AccessReview", "Delete"));
+    CHECK(requires_approval("supervised", "Approval", "Write"));
+    CHECK(requires_approval("supervised", "Approval", "Delete"));
+    CHECK(requires_approval("supervised", "Infrastructure", "Attest"));
+    CHECK(requires_approval("supervised", "Infrastructure", "Approve"));
+    // Rotation is ticketed on the supervised tier; the operator tier keeps ticket-free rotation.
+    CHECK(requires_approval("supervised", "ApiToken", "Rotate"));
+    CHECK_FALSE(requires_approval("operator", "ApiToken", "Rotate"));
+    CHECK(tier_allows("operator", "ApiToken", "Rotate"));
+    // The inversion lives in the supervised branch only.
+    for (const char* securable : {"Infrastructure", "Inventory", "GuaranteedState", "ApiToken"}) {
+        CAPTURE(securable);
+        CHECK_FALSE(requires_approval("", securable, "Write"));
+        CHECK_FALSE(requires_approval("readonly", securable, "Write"));
+        CHECK_FALSE(requires_approval("operator", securable, "Write"));
+    }
+    CHECK(kApprovalExemptPairs.size() == 2);
+    CHECK(kApprovalExemptTools.size() == 3);
 }
 
 TEST_CASE("MCP Policy: is_valid_tier", "[mcp][policy]") {
@@ -1525,6 +1569,17 @@ struct McpTestServer {
     /// nullptr keeps existing tests on the store-unavailable path.
     yuzu::server::TagStore* tag_store_for_test{nullptr};
     yuzu::server::ApprovalManager* approval_manager_for_test{nullptr};
+    /// A real (PostgreSQL) approval manager the fixture owns, for a test of a handler whose tool
+    /// the supervised tier tickets: `wire_test_approvals()` wires it and makes `mcp_tool_call` mint,
+    /// approve and recall each ticket request, so the test reaches the handler through the
+    /// production gate. A test that asserts the ticket request itself calls `call` directly.
+    std::unique_ptr<yuzu::test::ApprovalManagerPg> owned_approvals_for_test;
+    bool auto_ticket_for_test{false};
+    void wire_test_approvals() {
+        owned_approvals_for_test = std::make_unique<yuzu::test::ApprovalManagerPg>();
+        approval_manager_for_test = &**owned_approvals_for_test;
+        auto_ticket_for_test = true;
+    }
     /// #4654: the approval read tier's Approval:Approve answer, re-read per call. The default is
     /// a caller who may approve, so every pre-tier approval case still sees full rows; nullopt is
     /// an RBAC outage and `approval_tier_unwired_for_test` leaves the closure unwired.
@@ -1688,6 +1743,52 @@ struct McpTestServer {
         REQUIRE(handler);
         handler(req, *res);
         return res;
+    }
+
+    /// `call`, then, when the tier asked for an approval ticket (the supervised tier tickets every
+    /// non-read pair), approve it as a different principal through `approval_manager_for_test` and
+    /// repeat the same call with the `approval_id`. A response that is not a ticket request is
+    /// returned as is, so a refusal that precedes the gate is still seen. Needs an approval
+    /// manager wired before the call.
+    std::unique_ptr<httplib::Response> call_gated(const std::string& json_body,
+                                                  bool forget_mint_rows = false) {
+        auto first = call(json_body);
+        const auto fb = nlohmann::json::parse(first->body, nullptr, /*allow_exceptions=*/false);
+        if (fb.is_discarded() || !fb.contains("error") ||
+            fb["error"].value("code", 0) != yuzu::server::mcp::kApprovalRequired)
+            return first;
+        REQUIRE(approval_manager_for_test != nullptr);
+        if (forget_mint_rows) {
+            // The request that minted the ticket is not what the calling test asserts on.
+            audit_log.clear();
+            audit_details.clear();
+            audit_target_ids.clear();
+            audit_target_types.clear();
+            audit_principals.clear();
+        }
+        const std::string ticket = fb["error"]["data"]["approval_id"].get<std::string>();
+        REQUIRE(approval_manager_for_test->approve(ticket, "test-approver", "ok").has_value());
+        auto again = nlohmann::json::parse(json_body);
+        again["params"]["arguments"]["approval_id"] = ticket;
+        auto recalled = call(again.dump());
+        if (forget_mint_rows) {
+            // The gate's own bookkeeping rows (the ticket's mint and its approval) are not what
+            // the calling test asserts on; every other row stays.
+            for (std::size_t i = audit_log.size(); i-- > 0;) {
+                if (!(audit_log[i].ends_with("|pending") || audit_log[i].ends_with("|approved")))
+                    continue;
+                const auto at = [i](auto& v) {
+                    if (i < v.size())
+                        v.erase(v.begin() + static_cast<std::ptrdiff_t>(i));
+                };
+                at(audit_log);
+                at(audit_details);
+                at(audit_target_ids);
+                at(audit_target_types);
+                at(audit_principals);
+            }
+        }
+        return recalled;
     }
 
     /// 2f: dispatch an arbitrary method (POST/GET/DELETE) with custom headers
@@ -34684,8 +34785,9 @@ void catalogue_seed(SoftwareInventoryStore& store) {
 }
 
 nlohmann::json mcp_tool_call(McpTestServer& ts, const std::string& name, const std::string& args) {
-    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":7,"params":{"name":")" + name +
-                       R"(","arguments":)" + args + "}}");
+    const std::string body = R"({"jsonrpc":"2.0","method":"tools/call","id":7,"params":{"name":")" +
+                             name + R"(","arguments":)" + args + "}}";
+    auto res = ts.auto_ticket_for_test ? ts.call_gated(body, /*forget_mint_rows=*/true) : ts.call(body);
     REQUIRE(res);
     REQUIRE(res->status == 200);
     return nlohmann::json::parse(res->body);
@@ -44576,6 +44678,37 @@ TEST_CASE("MCP 2405: every served schema compiles and the gated set is fully cov
         {"submit_outbound_request",
          nlohmann::json::parse(
              R"({"connection_id":3,"pack":"fixture","definition_id":"create_ticket","variables":{"summary":"s"},"caller_key":"k"})")},
+        // The supervised tier tickets every non-read pair (the single rule in requires_approval()),
+        // so each of these is gated too; a minimal instance per tool, accepted by its schema.
+        {"rotate_api_token", nlohmann::json::parse(R"({"token_id":"t1"})")},
+        {"confirm_api_token_rotation", nlohmann::json::parse(R"({"token_id":"t1","secret":"s"})")},
+        {"push_guardian_rules", nlohmann::json::parse(R"({})")},
+        {"create_guardian_rule", nlohmann::json::parse(R"({"rule_id":"r1","name":"n"})")},
+        {"update_guardian_rule", nlohmann::json::parse(R"({"rule_id":"r1"})")},
+        {"set_dex_score_policy", nlohmann::json::parse(R"({"document":{},"if_match":"default"})")},
+        {"create_offload_target", nlohmann::json::parse(R"({"name":"n","url":"https://example.invalid/x"})")},
+        {"delete_offload_target", nlohmann::json::parse(R"({"id":1})")},
+        {"set_runtime_config", nlohmann::json::parse(R"({"key":"log_level","value":"info"})")},
+        {"unpin_result_set", nlohmann::json::parse(R"({"id":"rs_1"})")},
+        {"pin_result_set", nlohmann::json::parse(R"({"id":"rs_1"})")},
+        {"create_result_set", nlohmann::json::parse(R"({})")},
+        {"set_crypto_dashboard_layout", nlohmann::json::parse(R"({"widgets":[]})")},
+        {"create_instruction_set", nlohmann::json::parse(R"({"name":"n"})")},
+        {"replace_software_normalization_pack", nlohmann::json::parse(R"({"content":"c"})")},
+        {"reject_software_curation", nlohmann::json::parse(R"({"key":"k"})")},
+        {"curate_software_alias", nlohmann::json::parse(R"({"ecosystem":"e","raw_name":"r","vendor":"v","product":"p"})")},
+        {"delete_software_lifecycle_rules", nlohmann::json::parse(R"({})")},
+        {"import_software_lifecycle_rules", nlohmann::json::parse(R"({"name":"n","format":"csv","content":"c"})")},
+        {"create_result_set_from_inventory_query", nlohmann::json::parse(R"({"conditions":[]})")},
+        {"activate_platform_license", nlohmann::json::parse(R"({"organization":"o","license_key":"k"})")},
+        {"set_plugin_kill_switch", nlohmann::json::parse(R"({"plugin":"p","enabled":true})")},
+        {"set_plugin_config", nlohmann::json::parse(R"({"plugin":"p","key":"k","value":"v"})")},
+        {"set_plugin_secret", nlohmann::json::parse(R"({"plugin":"p","key":"k","value":"v"})")},
+        {"cancel_software_deployment", nlohmann::json::parse(R"({"id":"d1"})")},
+        {"create_software_deployment", nlohmann::json::parse(R"({"package_id":"p1"})")},
+        {"rollback_software_deployment", nlohmann::json::parse(R"({"id":"d1"})")},
+        {"set_tag", nlohmann::json::parse(R"({"agent_id":"a1","key":"k","value":"v"})")},
+        {"mint_upload_grant", nlohmann::json::parse(R"({"agent_id":"a1","declared_max_size":1})")},
     };
 
     // Tether: the gated set derived from security rows + requires_approval()
@@ -50037,8 +50170,9 @@ TEST_CASE("MCP result-sets: oversized fields are rejected by the #4353 handler-s
     }
 
     SECTION("create_result_set: an oversized name is rejected at supervised tier "
-            "(Infrastructure:Write is absent from requires_approval()'s list entirely, so "
-            "the schema bound was never enforced even there)") {
+            "(Infrastructure:Write is ticketed there, so the gate "
+            "enforces the schema bound)") {
+        ts.wire_test_approvals(); // the schema bound is checked by the ticket gate, which needs a manager
         ts.start("supervised");
         const std::string big(257, 'a');
         auto res = ts.call(
@@ -50051,6 +50185,7 @@ TEST_CASE("MCP result-sets: oversized fields are rejected by the #4353 handler-s
     }
 
     SECTION("create_result_set: an oversized device_ids entry is rejected") {
+        ts.wire_test_approvals(); // the schema bound is checked by the ticket gate, which needs a manager
         ts.start("supervised");
         const std::string big(257, 'b');
         auto res = ts.call(
@@ -50068,6 +50203,7 @@ TEST_CASE("MCP result-sets: oversized fields are rejected by the #4353 handler-s
             "consistency-auditor finding: a prior revision's device_ids check ran after that "
             "lookup, which short-circuits on a non-resolving parent_id before device_ids is "
             "ever inspected)") {
+        ts.wire_test_approvals(); // the schema bound is checked by the ticket gate, which needs a manager
         ts.start("supervised");
         const std::string big(257, 'b');
         auto res = ts.call(
@@ -57807,6 +57943,7 @@ TEST_CASE("MCP runtime config: set writes the store and the live config, get rea
     YUZU_REQUIRE_PG_DB_TPL(db, mcp_runtime_config_tpl);
     RuntimeConfigPgWired w{db.dsn()};
     McpTestServer ts;
+    ts.wire_test_approvals();
     ts.runtime_config_for_test = w.backing();
     ts.start("supervised");
 
@@ -57841,6 +57978,7 @@ TEST_CASE("MCP runtime config: a supervised token is refused every administrator
     YUZU_REQUIRE_PG_DB_TPL(db, mcp_runtime_config_tpl);
     RuntimeConfigPgWired w{db.dsn()};
     McpTestServer ts;
+    ts.wire_test_approvals();
     ts.runtime_config_for_test = w.backing();
     ts.start("supervised"); // an admin-minted token: mock_role is admin
 
@@ -57890,6 +58028,7 @@ TEST_CASE("MCP runtime config: the route-owned key and bad input are invalid par
     YUZU_REQUIRE_PG_DB_TPL(db, mcp_runtime_config_tpl);
     RuntimeConfigPgWired w{db.dsn()};
     McpTestServer ts;
+    ts.wire_test_approvals();
     ts.runtime_config_for_test = w.backing();
     ts.start("supervised");
 
@@ -57918,8 +58057,8 @@ TEST_CASE("MCP runtime config: the route-owned key and bad input are invalid par
                 CHECK_FALSE(entry.starts_with("config.update"));
         CHECK(w.store.get_value(c.key).empty());
     }
-    // The advertised bounds are enforced by the handler itself: input schemas are validated only
-    // on the approval-gated path, which this tool never takes.
+    // The advertised bounds are enforced before the handler by the ticket gate's schema check
+    // (the tool is ticketed at the supervised tier) and again by the handler.
     const std::pair<std::string, std::string> out_of_bounds[] = {
         {"BAD-KEY", "1"}, {"", "1"}, {std::string(65, 'a'), "1"}, {"log_level", std::string(257, 'x')}};
     for (const auto& [key, value] : out_of_bounds) {
@@ -57928,9 +58067,8 @@ TEST_CASE("MCP runtime config: the route-owned key and bad input are invalid par
         auto bad = set_runtime_config_call(ts, key, value);
         REQUIRE(bad.contains("error"));
         CHECK(bad["error"]["code"] == yuzu::server::mcp::kInvalidParams);
-        CHECK(bad["error"]["message"].get<std::string>().find("at most 256 bytes") !=
-              std::string::npos);
-        CHECK(ts.audit_log.empty()); // refused before any audit row
+        for (const auto& entry : ts.audit_log)
+            CHECK_FALSE(entry.starts_with("config.update")); // refused before any domain row
     }
 }
 
@@ -57941,16 +58079,17 @@ TEST_CASE("MCP runtime config: an extra argument is refused, not ignored; effect
     YUZU_REQUIRE_PG_DB_TPL(db, mcp_runtime_config_tpl);
     RuntimeConfigPgWired w{db.dsn()};
     McpTestServer ts;
+    ts.wire_test_approvals();
     ts.runtime_config_for_test = w.backing();
     ts.start("supervised");
 
-    // additionalProperties:false is advertised on a tool that never takes the schema-validated
-    // path, so the handler refuses it: {"dry_run":true} must not become a real write.
+    // additionalProperties:false is advertised and the ticket gate checks it before minting a
+    // ticket: {"dry_run":true} must not become a real write.
     auto extra = mcp_tool_call(ts, "set_runtime_config",
                                R"({"key":"response_retention_days","value":"150","dry_run":true})");
     REQUIRE(extra.contains("error"));
     CHECK(extra["error"]["code"] == yuzu::server::mcp::kInvalidParams);
-    CHECK(extra["error"]["message"].get<std::string>().find("dry_run") != std::string::npos);
+    CHECK(extra["error"]["message"].get<std::string>().find("input schema") != std::string::npos);
     CHECK(w.store.get_value("response_retention_days").empty());
     for (const auto& entry : ts.audit_log)
         CHECK_FALSE(entry.starts_with("config.update"));
@@ -57980,6 +58119,7 @@ TEST_CASE("MCP runtime config: no audit row, no mutation",
     YUZU_REQUIRE_PG_DB_TPL(db, mcp_runtime_config_tpl);
     RuntimeConfigPgWired w{db.dsn()};
     McpTestServer ts;
+    ts.wire_test_approvals();
     ts.runtime_config_for_test = w.backing();
     ts.start("supervised");
     const int before = w.cfg.response_retention_days;
@@ -58043,10 +58183,12 @@ TEST_CASE("MCP runtime config: readonly and operator tokens cannot write, a serv
 }
 
 TEST_CASE("MCP runtime config: an unwired store answers unavailable with a retry hint, "
-          "and an RBAC denial stops both tools before any work (no PostgreSQL)",
-          "[mcp][runtime_config]") {
+          "and an RBAC denial stops both tools before any work (the write is ticketed, so a "
+          "PostgreSQL approval manager is wired)",
+          "[pg][mcp][runtime_config]") {
     {
         McpTestServer ts; // runtime_config_for_test left unwired
+        ts.wire_test_approvals();
         ts.start("supervised");
         for (auto body : {set_runtime_config_call(ts, "log_level", "info"),
                           mcp_tool_call(ts, "get_runtime_config", "{}")}) {
@@ -58063,12 +58205,13 @@ TEST_CASE("MCP runtime config: an unwired store answers unavailable with a retry
         for (const char* denied_op : {"Write", "Read"}) {
             INFO(denied_op);
             McpTestServer ts;
+            ts.wire_test_approvals();
             ts.start("supervised");
             ts.perm_override_for_test = [denied_op](const std::string& sec, const std::string& op) {
                 return !(sec == "Infrastructure" && op == denied_op);
             };
             const bool write_denied = std::string(denied_op) == "Write";
-            auto set = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":)"
+            auto set = ts.call_gated(R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":)"
                                R"("set_runtime_config","arguments":{"key":"log_level","value":"info"}}})");
             auto get = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":)"
                                R"("get_runtime_config","arguments":{}}})");
@@ -58083,9 +58226,10 @@ TEST_CASE("MCP runtime config: an unwired store answers unavailable with a retry
 }
 
 TEST_CASE("MCP runtime config: the administrator-only keys are refused with a denied row even "
-          "with no store (no PostgreSQL)",
-          "[mcp][runtime_config][elevation]") {
-    McpTestServer ts; // no store: the refusal must not need it
+          "with no config store (a PostgreSQL approval manager is wired for the ticket)",
+          "[pg][mcp][runtime_config][elevation]") {
+    McpTestServer ts; // no config store: the refusal must not need it
+    ts.wire_test_approvals();
     ts.start("supervised");
     auto keys = config_keys_of_class(yuzu::server::ConfigWriteClass::AdminRoute);
     REQUIRE(keys.size() == 7);
@@ -64974,6 +65118,7 @@ TEST_CASE("MCP result-sets: a name with an embedded NUL is rejected before any d
 TEST_CASE("MCP result-sets: create_result_set refuses a name with an embedded NUL as invalid params",
           "[pg][mcp][integration][result-sets][validation]") {
     McpTestServer ts;
+    ts.wire_test_approvals();
     yuzu::test::ExecutionTrackerPg tracker_bundle;
     yuzu::test::ResultSetStorePg rs_bundle;
     ts.execution_tracker_for_test = tracker_bundle.get();
@@ -64988,7 +65133,7 @@ TEST_CASE("MCP result-sets: create_result_set refuses a name with an embedded NU
         return {.sent = 1, .command_id = "cmd-nul-2"};
     };
     ts.start_with_dispatch(dispatch, "supervised");
-    auto res = ts.call(
+    auto res = ts.call_gated(
         R"({"jsonrpc":"2.0","method":"tools/call","id":3,"params":{"name":"create_result_set","arguments":{"name":"a\u0000b"}}})");
     REQUIRE(res);
     auto body = nlohmann::json::parse(res->body);
@@ -65111,6 +65256,7 @@ TEST_CASE("MCP result-sets: a NUL in sql, an instruction parameter or parent_id 
 TEST_CASE("MCP result-sets: create_result_set audits a NUL name, source_kind or parent_id as denied",
           "[pg][mcp][integration][result-sets][validation]") {
     McpTestServer ts;
+    ts.wire_test_approvals();
     yuzu::test::ExecutionTrackerPg tracker_bundle;
     yuzu::test::ResultSetStorePg rs_bundle;
     ts.execution_tracker_for_test = tracker_bundle.get();
@@ -65128,7 +65274,7 @@ TEST_CASE("MCP result-sets: create_result_set audits a NUL name, source_kind or 
 
     auto expect_refused = [&](const nlohmann::json& arguments, const std::string& field) {
         const auto before = ts.audit_log.size();
-        auto res = ts.call(rs_tool_call_body("create_result_set", arguments));
+        auto res = ts.call_gated(rs_tool_call_body("create_result_set", arguments));
         REQUIRE(res);
         const auto body = nlohmann::json::parse(res->body);
         REQUIRE(body.contains("error"));
@@ -65152,8 +65298,8 @@ TEST_CASE("MCP result-sets: create_result_set audits a NUL name, source_kind or 
     SECTION("NUL in source_kind") {
         const auto before = ts.audit_log.size();
         const std::string kind_with_nul("echo\0query", 10);
-        auto res = ts.call(rs_tool_call_body("create_result_set",
-                                             {{"name", "ok"}, {"source_kind", kind_with_nul}}));
+        auto res = ts.call_gated(rs_tool_call_body("create_result_set",
+                                                   {{"name", "ok"}, {"source_kind", kind_with_nul}}));
         REQUIRE(res);
         const auto body = nlohmann::json::parse(res->body);
         REQUIRE(body.contains("error"));
@@ -66333,9 +66479,10 @@ TEST_CASE("MCP create_result_set: a pending parent is refused with RESULT_SET_NO
 
     McpTestServer ts;
     ts.result_set_store_for_test = rs_bundle.get();
+    ts.wire_test_approvals(); // create_result_set is ticketed at the supervised tier
     ts.start("supervised"); // create_result_set is Infrastructure:Write, above the operator tier
     const auto create_child = [&ts](const std::string& parent_id) {
-        return ts.call(
+        return ts.call_gated(
             R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"create_result_set","arguments":{"name":"child","device_ids":[],"parent_id":")" +
             parent_id + R"("}}})");
     };
@@ -69146,11 +69293,14 @@ TEST_CASE("MCP SAM-29 tools: an unwired store is an internal error with no retry
     CHECK(sam29_domain_audits(ts) == 0);
 }
 
-TEST_CASE("MCP SAM-29 tools: the tier ladder refuses the writes below supervised and asks for no ticket",
-          "[mcp][inventory][software][security]") {
+TEST_CASE("MCP SAM-29 tools: the tier ladder refuses the writes below supervised, and supervised "
+          "takes the ticket flow first",
+          "[pg][mcp][inventory][software][security]") {
     for (const char* tier : {"readonly", "operator", "supervised"}) {
         INFO(tier);
         McpTestServer ts; // stores unwired: a call that passes every gate answers the store arm
+        if (std::string{tier} == "supervised")
+            ts.wire_test_approvals(); // the writes are ticketed: reach the handler through the gate
         ts.start(tier);
         for (const auto& [tool, args] : sam29_valid_calls()) {
             auto body = mcp_tool_call(ts, tool, args);
@@ -69159,7 +69309,7 @@ TEST_CASE("MCP SAM-29 tools: the tier ladder refuses the writes below supervised
             const bool refused_by_tier = sam29_is_write(tool) && std::string{tier} != "supervised";
             if (refused_by_tier)
                 CHECK(body["error"]["code"] == yuzu::server::mcp::kTierDenied);
-            else // served at this tier: it reached the handler, with no approval ticket
+            else // served at this tier: it reached the handler (a write after its ticket)
                 CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
         }
         CHECK(sam29_domain_audits(ts) == 0);
@@ -75049,4 +75199,45 @@ TEST_CASE("MCP streams: a streamed POST recheck runs pinned to the attach creden
     const auto run = yuzu::server::test::drive_chunked_provider_once(*res);
     CHECK(run.body.find("credential_revoked") != std::string::npos);
     CHECK(pinned == std::vector<std::string>{"tok-attach"});
+}
+
+TEST_CASE("MCP Policy: every tool the supervised inversion newly ticketed declares approval_id",
+          "[mcp][policy]") {
+    // The set the inversion newly ticketed (every non-Read, non-exempt pair no per-pair rule
+    // covered before), counted from the catalogue when it landed. A schema that does not declare
+    // approval_id advertises a call that cannot carry the ticket the gate asks for. The boot
+    // validator already refuses the worse case (additionalProperties:false without it); this pins
+    // the declaration for the rest. A tool added later is covered by that validator, not by this
+    // list: ticketed tools added after the inversion are expected to declare it in their own PR.
+    static constexpr const char* kNewlyTicketed[] = {
+        "rotate_api_token", "confirm_api_token_rotation", "push_guardian_rules",
+        "create_guardian_rule", "update_guardian_rule", "set_dex_score_policy",
+        "create_offload_target", "delete_offload_target", "set_runtime_config", "unpin_result_set",
+        "pin_result_set", "create_result_set", "set_crypto_dashboard_layout",
+        "create_instruction_set", "replace_software_normalization_pack", "reject_software_curation",
+        "curate_software_alias", "delete_software_lifecycle_rules",
+        "import_software_lifecycle_rules", "create_result_set_from_inventory_query",
+        "activate_platform_license", "set_plugin_kill_switch", "set_plugin_config",
+        "set_plugin_secret", "cancel_software_deployment", "create_software_deployment",
+        "rollback_software_deployment", "set_tag", "mint_upload_grant"};
+    static_assert(std::size(kNewlyTicketed) == 29);
+    std::map<std::string, std::string> schemas;
+    for (const auto& r : input_schemas_for_test())
+        schemas.emplace(r.name, r.schema_json);
+    const auto gated = approval_gated_tool_names();
+    for (const char* name : kNewlyTicketed) {
+        INFO(name);
+        CHECK(std::binary_search(gated.begin(), gated.end(), std::string(name)));
+        const auto it = schemas.find(name);
+        REQUIRE(it != schemas.end());
+        const auto j = nlohmann::json::parse(it->second);
+        REQUIRE(j.contains("properties"));
+        CHECK(j["properties"].contains("approval_id"));
+    }
+    for (const char* name : {"cancel_execution", "create_file_search_job", "cancel_file_search_job",
+                             "approve_request", "reject_request", "open_access_review",
+                             "record_attestation", "close_access_review"}) {
+        INFO(name);
+        CHECK_FALSE(std::binary_search(gated.begin(), gated.end(), std::string(name)));
+    }
 }

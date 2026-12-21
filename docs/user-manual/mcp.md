@@ -401,8 +401,10 @@ as defence in depth; a tier-less caller no longer reaches them.
 | `operator` | Yes[^4031] | Yes | Yes (auto-approved)[^1398] | No | Tags only (via approval) |
 | `supervised` | Yes[^4031][^live][^devactions] | Yes | Yes (via approval) | Yes (via approval) | Yes (via approval) |
 
-The approval column has one exception, a closed list of exempt tools (`cancel_execution`,
-`create_file_search_job` and `cancel_file_search_job`): a supervised token calls them with no ticket.
+The approval column has two exceptions, both closed lists: the tools `cancel_execution`,
+`create_file_search_job` and `cancel_file_search_job`, and the two permission pairs
+`AccessReview:Attest` and `Approval:Approve` (`approve_request` and `reject_request` are refused
+over MCP for a different reason, see their rows). A supervised token calls them with no ticket.
 `create_file_search_job` has the file search job's own approval instead. See "Tier details" below.
 
 ### Tier details
@@ -416,8 +418,17 @@ instructions. Instruction executions are auto-approved (they run immediately
 without admin approval)[^1398]. Tag deletions still require approval. Suitable for
 day-to-day operational use.
 
-**supervised** -- Full access to all operations, but destructive actions
-require admin approval before taking effect. This includes:
+**supervised** -- Full access to all operations, but every operation that is not a read
+requires admin approval before taking effect (one rule: a ticket for every non-read permission,
+unless it is on the exempt lists below). The REST API applies the same rule to a supervised-tier
+token, so a REST route for a non-read permission answers `403` for it, and the `403` names the MCP
+tools that take a ticket for that permission, or says that none does and the route needs a
+credential without an MCP tier or a signed-in browser session. The writes below were ticketed
+before; the others (for example `set_tag`, `set_plugin_config`, `set_plugin_secret`,
+`set_plugin_kill_switch`, `set_runtime_config`, `set_dex_score_policy`,
+`set_crypto_dashboard_layout`, the result-set writes, the offload target writes, the software
+deployment writes, the Guardian rule and push writes, the Inventory writes, `create_instruction_set`
+and `rotate_api_token`/`confirm_api_token_rotation`) are ticketed under the same rule:
 
 - Instruction executions, including `execute_instruction_definition` and `record_execution_rerun`
 - Any delete operation
@@ -436,7 +447,10 @@ require admin approval before taking effect. This includes:
   supervised token ran a workflow with no ticket. The operator tier cannot run a
   workflow at all.
 
-The one exception is the closed exempt list, three tools that mint no MCP ticket:
+The exceptions are two closed lists. The pair list is `AccessReview:Attest` (recording an
+attestation is itself the audited, reviewer-gated control) and `Approval:Approve` (the
+`approval_id` on those calls names the approval being decided, so a ticket gate would misread it).
+The tool list is three tools that mint no MCP ticket:
 
 - `cancel_execution` only marks a tracker record cancelled and sends nothing to any device (the REST
   cancel route still needs the approval; ADR-1005's 2026-10-31 entry records the ruling).
@@ -444,23 +458,16 @@ The one exception is the closed exempt list, three tools that mint no MCP ticket
   ask twice (ADR-1005's 2026-12-11 entry).
 - `cancel_file_search_job` only stops further work (ADR-1005's 2026-12-11 entry).
 
-Some writes are deliberately **audit-first and not approval-gated** at this tier, so a supervised
-token can make them without a human: `set_plugin_config` (plugin configuration values),
-`set_runtime_config` (the five runtime-configuration keys that are not administrator-only:
-`heartbeat_timeout`, `response_retention_days`, `guardian_event_retention_days`,
-`auto_approve_enabled` and `log_level`) and `set_dex_score_policy` (replaces the fleet-wide DEX
-score policy document; it needs `Infrastructure:Write` and `GuaranteedState:Read` and writes an
-`attempted` audit row first, but no ticket, while its twin `reset_dex_score_policy` is a Delete
-and does need one). Each is audited before it applies, and the administrator-only keys,
-including every sign-in setting, stay out of an MCP-tier token's reach.
-`cancel_execution` is the fourth: it only marks one execution cancelled in the server's tracker
-(nothing is sent to a device and nothing running is stopped), it writes an `attempted`
-`execution.cancel` audit row before the change, and it is on the server's closed
-approval-exempt list (`kApprovalExemptTools`). `cancel_file_search_job` is the fifth: it only stops
-a file search job's further work, and it is on the same list; `create_file_search_job` is also on it,
-but it is not an unticketed write, because it takes the file search job's own approval. The exemption
-is MCP only: the REST twins `POST /api/v1/executions/{id}/cancel` and
-`POST /api/v1/file-search/jobs/{id}/cancel` still refuse a supervised-tier token.
+Every write above is audited before it applies, and the administrator-only runtime
+configuration keys, including every sign-in setting, stay out of an MCP-tier token's reach.
+`cancel_execution` only marks one execution cancelled in the server's tracker (nothing is sent to a
+device and nothing running is stopped), it writes an `attempted` `execution.cancel` audit row before
+the change, and it is on the server's closed approval-exempt list (`kApprovalExemptTools`).
+`cancel_file_search_job` only stops a file search job's further work, and it is on the same list;
+`create_file_search_job` is also on it, but it is not an unticketed write, because it takes the file
+search job's own approval. The tool exemption is MCP only: the REST twins
+`POST /api/v1/executions/{id}/cancel` and `POST /api/v1/file-search/jobs/{id}/cancel` still refuse
+a supervised-tier token.
 
 Use the supervised tier for automation pipelines where an AI assistant proposes
 changes that a human reviews and approves.

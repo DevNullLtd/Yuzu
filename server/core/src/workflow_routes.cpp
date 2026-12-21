@@ -101,8 +101,7 @@ void fragment_note(httplib::Response& res, const char* attr, std::string_view te
 // call, no row. A hint only; the action routes keep their own gate.
 [[nodiscard]] bool approval_gated_hint(const std::optional<auth::Session>& session,
                                        std::string_view securable_type, std::string_view operation) {
-    return session && !session->mcp_tier.empty() &&
-           mcp::requires_approval(session->mcp_tier, securable_type, operation);
+    return session && mcp::approval_gated_hint(session->mcp_tier, securable_type, operation);
 }
 
 // Operate Executions page (`detail?view=page`): the collapsed responses list of the devices

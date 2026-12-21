@@ -3,6 +3,8 @@
 /// for the coordination/mock contract.
 
 #include "guardian_routes.hpp"
+#include "guardian_audit_only.hpp" // the audit-only admission scope and predicate (supervised tier)
+#include "mcp_policy.hpp" // mcp::approval_gated_hint (render probes write no denial row)
 
 #include "guardian_rule_body_shape.hpp" // the ONE rule type table and value sets (SG-5)
 #include "guardian_rule_error.hpp"      // guardian_rule_error_is_store_fault: shared with REST and MCP
@@ -474,10 +476,13 @@ bool GuardianRoutes::deny_service_scoped_mutation_(const httplib::Request& req,
                                                     httplib::Response& res,
                                                     const std::string& operation,
                                                     const std::string& audit_action,
-                                                    const std::string& target_id) const {
+                                                    const std::string& target_id,
+                                                    std::optional<auth::Session>* session_out) const {
     auto session = auth_fn_(req, res);
     if (!session)
         return true; // auth_fn_ already wrote 401/redirect; caller returns.
+    if (session_out)
+        *session_out = session;
     if (session->token_scope_service.empty())
         return false;
     // Write the 403 FIRST, audit after — same throw-safety rationale as
@@ -1588,6 +1593,58 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
     res.set_content(html, "text/html; charset=utf-8");
 }
 
+namespace {
+
+/// Every rule id resolves to a stored rule and the resolved set is audit-only. An id with no row
+/// is a refusal (a set the server cannot read is never admitted).
+bool rule_ids_are_audit_only(GuaranteedStateStore* store,
+                             const std::unordered_set<std::string>& ids) {
+    if (!store || !store->is_open())
+        return false;
+    const auto rules = store->list_rules();
+    if (!rules)
+        return false;
+    const auto set = guardian::filter_deployed_members(*rules, ids);
+    return set.size() == ids.size() && guardian::rules_are_audit_only(set);
+}
+
+} // namespace
+
+bool GuardianRoutes::posted_guards_are_audit_only(const httplib::Request& req) const {
+    if (!store_ || !store_->is_open())
+        return false;
+    const auto rules = store_->list_rules();
+    if (!rules)
+        return false;
+    std::unordered_map<std::string, std::string> name_to_id;
+    for (const auto& r : *rules)
+        name_to_id.emplace(r.name, r.rule_id);
+    std::unordered_set<std::string> ids;
+    const size_t n = req.get_param_value_count("guards");
+    for (size_t i = 0; i < n; ++i) {
+        const std::string gname = req.get_param_value("guards", i);
+        if (gname.empty())
+            continue;
+        const auto it = name_to_id.find(gname);
+        if (it == name_to_id.end())
+            return false; // the handler refuses an unknown name; never admit on a guess
+        ids.insert(it->second);
+    }
+    return rule_ids_are_audit_only(store_, ids);
+}
+
+bool GuardianRoutes::deploy_set_is_audit_only(const std::string& baseline_id) const {
+    if (!baseline_store_ || !baseline_store_->is_open())
+        return false;
+    const auto members = baseline_store_->get_members_checked(baseline_id);
+    const auto deployed = baseline_store_->deployed_member_rule_ids();
+    if (!members || !deployed)
+        return false;
+    std::unordered_set<std::string> ids(members->begin(), members->end());
+    ids.insert(deployed->begin(), deployed->end());
+    return rule_ids_are_audit_only(store_, ids);
+}
+
 void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
                                                httplib::Response& res) {
     // Errors return 200 + the form re-rendered with an inline banner (htmx's
@@ -1740,6 +1797,29 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
         return;
     }
 
+    // An audit-only admission (a supervised token's deploy, admitted without a ticket) holds only
+    // while the set this deploy PERSISTS is audit rules on allow-listed targets: judged here on
+    // the exact members about to be snapshotted, together with every already-deployed member
+    // (the push that follows sends their union), BEFORE anything is stored. The fan-out judges
+    // the send set once more.
+    if (const auto* admission = guardian::AuditOnlyAdmissionScope::current();
+        admission != nullptr && admission->audit_only()) {
+        std::unordered_set<std::string> ids(members_result->begin(), members_result->end());
+        const auto deployed_now = baseline_store_->deployed_member_rule_ids();
+        const bool judged = deployed_now.has_value() &&
+                            (ids.insert(deployed_now->begin(), deployed_now->end()), true) &&
+                            rule_ids_are_audit_only(store_, ids);
+        if (!judged) {
+            (void)detail::emit_behavioral_audit(
+                audit_fn_, req, res, "guaranteed_state.baseline.deploy", "denied",
+                "GuaranteedState", baseline_id, "audit-only admission refused the deploy set");
+            res.set_content(panel("Deploy refused: the set to deploy holds a rule that is not an "
+                                  "audit-mode rule on an ordinary target. Nothing was deployed."),
+                            "text/html; charset=utf-8");
+            return;
+        }
+    }
+
     // Mark deployed (lifecycle + deploy stamps). Re-deploy just refreshes them.
     b->lifecycle = kBaselineDeployed;
     b->deployed_at = now_epoch_seconds();
@@ -1779,6 +1859,19 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     int pushed = -1;
     if (push_fn_)
         pushed = push_fn_(/*scope=*/"", /*full_sync=*/true);
+
+    // -4: an audit-only admission was in force and the set the fan-out resolved held a rule that
+    // is not an audit rule on an allow-listed target (the rules changed after the pre-persist
+    // judgement above). Nothing was sent; say so instead of "push not wired".
+    if (pushed == guardian::kPushAuditOnlyRefused) {
+        (void)detail::emit_behavioral_audit(
+            audit_fn_, req, res, "guaranteed_state.baseline.deploy", "denied", "GuaranteedState",
+            baseline_id, "audit-only admission refused the send set; nothing sent");
+        res.set_content(panel("Deployed, but nothing was sent: the set to send holds a rule that "
+                              "is not an audit-mode rule on an ordinary target."),
+                        "text/html; charset=utf-8");
+        return;
+    }
 
     // Gate 2 LOW2: -2 is "a store read degraded" (a rule, deployed-set, tag, property or
     // group-membership read; distinct from -1 "not wired / other push failure"). The
@@ -3029,10 +3122,23 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
                                   "per-guard fleet-wide agent status drilldown via dashboard fragment");
                     // Render-only capability probe, once per page load: a scratch response
                     // absorbs perm_fn_'s 403 so a denial never touches the real one.
+                    // A supervised-tier token is approval-gated on both pairs on this
+                    // transport; the hint answers from the session so the probe writes no
+                    // auth.approval_required row (mcp::approval_gated_hint).
+                    std::string tier;
+                    {
+                        httplib::Response scratch; // list_read_fn_ already authenticated
+                        if (const auto session = auth_fn_(req, scratch))
+                            tier = session->mcp_tier;
+                    }
                     httplib::Response probe;
-                    const bool can_write = perm_fn_(req, probe, "GuaranteedState", "Write");
+                    const bool can_write =
+                        !mcp::approval_gated_hint(tier, "GuaranteedState", "Write") &&
+                        perm_fn_(req, probe, "GuaranteedState", "Write");
                     probe = httplib::Response{};
-                    const bool can_delete = perm_fn_(req, probe, "GuaranteedState", "Delete");
+                    const bool can_delete =
+                        !mcp::approval_gated_hint(tier, "GuaranteedState", "Delete") &&
+                        perm_fn_(req, probe, "GuaranteedState", "Delete");
                     res.set_content(render_guard_page_fragment(guard_id, can_write, can_delete),
                                     "text/html; charset=utf-8");
                     return;
@@ -3164,10 +3270,17 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
     // targeting (management-group assignment) + deploy are set afterwards.
     sink.Post("/fragments/guardian/baselines",
              [this](const httplib::Request& req, httplib::Response& res) {
+                 std::optional<auth::Session> who;
                  if (deny_service_scoped_mutation_(req, res, "Write",
-                                                   "guaranteed_state.baseline.create", ""))
+                                                   "guaranteed_state.baseline.create", "", &who))
                      return;
                  if (deny_cross_origin_(req, res, "guaranteed_state.baseline.create", "")) return;
+                 // Audit-only admission, supervised token only: the fact is computed before the
+                 // gate and the gate reads it (guardian_audit_only.hpp).
+                 std::optional<guardian::AuditOnlyAdmissionScope> audit_only_scope;
+                 if (who && who->mcp_tier == "supervised")
+                     audit_only_scope.emplace(guardian::AuditOnlyRoute::kBaselineCreate,
+                                              posted_guards_are_audit_only(req));
                  if (!perm_fn_(req, res, "GuaranteedState", "Write")) return;
                  create_baseline_from_form(req, res);
              });
@@ -3179,10 +3292,19 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
     sink.Post(R"(/fragments/guardian/baseline/([A-Za-z0-9._\-]+)/deploy)",
              [this](const httplib::Request& req, httplib::Response& res) {
                  const std::string id = req.matches[1].str();
+                 std::optional<auth::Session> who;
                  if (deny_service_scoped_mutation_(req, res, "Push",
-                                                   "guaranteed_state.baseline.deploy", id))
+                                                   "guaranteed_state.baseline.deploy", id, &who))
                      return;
                  if (deny_cross_origin_(req, res, "guaranteed_state.baseline.deploy", id)) return;
+                 // Audit-only admission, supervised token only: the fact covers the set this
+                 // deploy persists and pushes; deploy_baseline and the fan-out judge it again on
+                 // the very rows they use.
+                 std::optional<guardian::AuditOnlyAdmissionScope> audit_only_scope;
+                 if (who && who->mcp_tier == "supervised")
+                     audit_only_scope.emplace(guardian::AuditOnlyRoute::kBaselineDeploy,
+                                              deploy_set_is_audit_only(id),
+                                              /*require_all_audit=*/true);
                  if (!perm_fn_(req, res, "GuaranteedState", "Push")) return;
                  deploy_baseline(req, res, id);
              });
@@ -3203,10 +3325,16 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
     sink.Post(R"(/fragments/guardian/baseline/([A-Za-z0-9._\-]+))",
              [this](const httplib::Request& req, httplib::Response& res) {
                  const std::string id = req.matches[1].str();
+                 std::optional<auth::Session> who;
                  if (deny_service_scoped_mutation_(req, res, "Write",
-                                                   "guaranteed_state.baseline.update", id))
+                                                   "guaranteed_state.baseline.update", id, &who))
                      return;
                  if (deny_cross_origin_(req, res, "guaranteed_state.baseline.update", id)) return;
+                 // Audit-only admission, supervised token only (see the create route above).
+                 std::optional<guardian::AuditOnlyAdmissionScope> audit_only_scope;
+                 if (who && who->mcp_tier == "supervised")
+                     audit_only_scope.emplace(guardian::AuditOnlyRoute::kBaselineEdit,
+                                              posted_guards_are_audit_only(req));
                  if (!perm_fn_(req, res, "GuaranteedState", "Write")) return;
                  update_baseline_from_form(req, res, id);
              });

@@ -1835,7 +1835,7 @@ static const ToolDef kTools[] = {
      "the new set does not inherit the parent's agents_failed or agents_unanswered, since its "
      "members are the given device_ids. REST v1 twin: POST /api/v1/result-sets. "
      "Service-scoped API tokens are denied outright.",
-     R"j({"type":"object","properties":{"name":{"type":"string","maxLength":256},"source_kind":{"type":"string","maxLength":64,"default":"manual_curate"},"source_payload":{"type":"object","description":"Arbitrary JSON object, stored as supplied -- except that when parent_id is also supplied AND source_payload is itself a JSON object, a scope_input_id key recording the raw parent_id is merged in (overwriting any caller-supplied key of that name, #4306), so a later re-eval can detect the row was narrowed at creation if this parent is deleted; a non-object source_payload skips this marker (re-eval independently refuses such a row before dispatch regardless)"},"parent_id":{"type":"string","maxLength":64,"description":"An existing set owned by the caller to parent this one onto"},"device_ids":{"type":"array","items":{"type":"string","maxLength":256},"maxItems":100000}}})j",
+     R"j({"type":"object","properties":{"approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"name":{"type":"string","maxLength":256},"source_kind":{"type":"string","maxLength":64,"default":"manual_curate"},"source_payload":{"type":"object","description":"Arbitrary JSON object, stored as supplied -- except that when parent_id is also supplied AND source_payload is itself a JSON object, a scope_input_id key recording the raw parent_id is merged in (overwriting any caller-supplied key of that name, #4306), so a later re-eval can detect the row was narrowed at creation if this parent is deleted; a non-object source_payload skips this marker (re-eval independently refuses such a row before dispatch regardless)"},"parent_id":{"type":"string","maxLength":64,"description":"An existing set owned by the caller to parent this one onto"},"device_ids":{"type":"array","items":{"type":"string","maxLength":256},"maxItems":100000}}})j",
      R"j({"type":"object","properties":{)j" YUZU_MCP_RESULT_SET_ROW_PROPS
      R"j(},"required":[)j" YUZU_MCP_RESULT_SET_ROW_REQUIRED R"j(]})j"},
 
@@ -1872,7 +1872,7 @@ static const ToolDef kTools[] = {
      "also counts in agents_unanswered (with a `parent_id`, only members of the parent), so the "
      "set is partial and a NOT scope over it is refused. REST v1 twin: "
      "POST /api/v1/result-sets/from-inventory-query.",
-     R"j({"type":"object","properties":{"name":{"type":"string","maxLength":256},"combine":{"type":"string","enum":["all","any"],"default":"all"},"conditions":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string","maxLength":64},"field":{"type":"string","maxLength":128},"op":{"type":"string","maxLength":32,"description":"version_gte and version_lte compare dotted all-digit versions; a value with any other segment matches under neither operator."},"value":{"type":"string","maxLength":512,"description":"Declared as a string because the in-house schema compiler (mcp_input_schema.cpp) supports a single type per node. The handler also accepts a JSON number for ==, !=, >, >=, <, <= (== and != then compare numerically) and a boolean for == and != only. Under > >= < <= a string that is a plain decimal number (e.g. \"4\", \"2e-7\") is compared exactly against a stored number or fully numeric string; a stored string that merely starts with a number (a dotted version, \"5 GB\") keeps the legacy leading-number read (use version_gte or version_lte for dotted versions) and any other stored value never matches, whereas a JSON number operand never matches a non-numeric stored string; == and != with a string stay an exact text compare. JSON integers are exact; every JSON float (a decimal point or exponent: 5.0, 1e3, 5.5) is -32602: send an integer, or send the decimal as a string under > >= < <= (at most 15 significant digits, a magnitude below 2^53, not subnormal, within the range of a double), where == and != stay a text compare; write a whole number as an integer up to 18446744073709551615, or as digits or an exponent form such as 1e16 (read exactly). Null, an array, an object, or a number/boolean under another op is -32602. maxLength bounds the string form."}}}},"parent_id":{"type":"string","maxLength":64,"description":"An owned result set whose CURRENT members narrow the candidate set"}},"required":["conditions"]})j",
+     R"j({"type":"object","properties":{"approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"name":{"type":"string","maxLength":256},"combine":{"type":"string","enum":["all","any"],"default":"all"},"conditions":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string","maxLength":64},"field":{"type":"string","maxLength":128},"op":{"type":"string","maxLength":32,"description":"version_gte and version_lte compare dotted all-digit versions; a value with any other segment matches under neither operator."},"value":{"type":"string","maxLength":512,"description":"Declared as a string because the in-house schema compiler (mcp_input_schema.cpp) supports a single type per node. The handler also accepts a JSON number for ==, !=, >, >=, <, <= (== and != then compare numerically) and a boolean for == and != only. Under > >= < <= a string that is a plain decimal number (e.g. \"4\", \"2e-7\") is compared exactly against a stored number or fully numeric string; a stored string that merely starts with a number (a dotted version, \"5 GB\") keeps the legacy leading-number read (use version_gte or version_lte for dotted versions) and any other stored value never matches, whereas a JSON number operand never matches a non-numeric stored string; == and != with a string stay an exact text compare. JSON integers are exact; every JSON float (a decimal point or exponent: 5.0, 1e3, 5.5) is -32602: send an integer, or send the decimal as a string under > >= < <= (at most 15 significant digits, a magnitude below 2^53, not subnormal, within the range of a double), where == and != stay a text compare; write a whole number as an integer up to 18446744073709551615, or as digits or an exponent form such as 1e16 (read exactly). Null, an array, an object, or a number/boolean under another op is -32602. maxLength bounds the string form."}}}},"parent_id":{"type":"string","maxLength":64,"description":"An owned result set whose CURRENT members narrow the candidate set"}},"required":["conditions"]})j",
      R"j({"type":"object","properties":{)j" YUZU_MCP_RESULT_SET_ROW_PROPS
      R"j(,"excluded_agents":{"type":"array","maxItems":100,"items":{"type":"string"},"description":"Devices left out of the inventory read for being over the per-device record or byte limit, in byte order, only devices the caller may read"},"excluded_agent_count":{"type":"integer","minimum":0,"description":"Exact number of devices left out for that reason"}},"required":[)j" YUZU_MCP_RESULT_SET_ROW_REQUIRED
      R"j(,"excluded_agents","excluded_agent_count"]})j"},
@@ -2034,14 +2034,14 @@ static const ToolDef kTools[] = {
      "Pin a result set, exempting it from TTL expiry. Idempotent — pinning an already-pinned "
      "set is a no-op success, same end state. Owner-scoped; capped at 50 pinned sets per "
      "owner. REST v1 twin: POST /api/v1/result-sets/{id}/pin.",
-     R"({"type":"object","properties":{"id":{"type":"string","minLength":1,"maxLength":64}},"required":["id"]})",
+     R"({"type":"object","properties":{"approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"id":{"type":"string","minLength":1,"maxLength":64}},"required":["id"]})",
      R"j({"type":"object","properties":{)j" YUZU_MCP_RESULT_SET_ROW_PROPS
      R"j(},"required":[)j" YUZU_MCP_RESULT_SET_ROW_REQUIRED R"j(]})j"},
 
     {"unpin_result_set",
      "Unpin a result set, restoring its normal TTL. Idempotent — unpinning an already-unpinned "
      "set is a no-op success. Owner-scoped. REST v1 twin: POST /api/v1/result-sets/{id}/unpin.",
-     R"({"type":"object","properties":{"id":{"type":"string","minLength":1,"maxLength":64}},"required":["id"]})",
+     R"({"type":"object","properties":{"approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"id":{"type":"string","minLength":1,"maxLength":64}},"required":["id"]})",
      R"j({"type":"object","properties":{)j" YUZU_MCP_RESULT_SET_ROW_PROPS
      R"j(},"required":[)j" YUZU_MCP_RESULT_SET_ROW_REQUIRED R"j(]})j"},
 
@@ -2336,7 +2336,7 @@ static const ToolDef kTools[] = {
      "disable, a delete and an update that does not grow a rule are never refused on size. "
      "Every length in this description is in bytes, not characters. ",
      R"j({"type":"object","properties":{)j"
-     R"j("rule_id":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9._-]+$","description":"Unique Guard identifier"},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"rule_id":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9._-]+$","description":"Unique Guard identifier"},)j"
      R"j("name":{"type":"string","minLength":1,"maxLength":256,"description":"Unique human-authored Guard name; at most 256 bytes (not characters)"},)j"
      R"j("version":{"type":"integer","minimum":1,"maximum":2147483647,"default":1},)j"
      R"j("enabled":{"type":"boolean","default":true},)j"
@@ -2397,7 +2397,7 @@ static const ToolDef kTools[] = {
      "description is in bytes, not characters. A rule_id that is not a JSON string is -32602 with "
      "no audit row.",
      R"j({"type":"object","properties":{)j"
-     R"j("rule_id":{"type":"string","minLength":1,"maxLength":256},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"rule_id":{"type":"string","minLength":1,"maxLength":256},)j"
      R"j("name":{"type":"string","minLength":1,"maxLength":256},)j"
      R"j("enabled":{"type":"boolean"},)j"
      R"j("enforcement_mode":{"type":"string","enum":["enforce","audit"],"description":"Must equal the Guard's current mode; a different value is rejected (see description above)"},)j"
@@ -2477,7 +2477,7 @@ static const ToolDef kTools[] = {
      "when no enabled rule with a spec is a deployed Baseline member unless "
      "acknowledge_empty_rule_set is true.",
      R"j({"type":"object","properties":{)j"
-     R"j("scope":{"type":"string","maxLength":2048,"default":"","description":"Scope DSL expression selecting target agents; empty = fleet-wide"},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"scope":{"type":"string","maxLength":2048,"default":"","description":"Scope DSL expression selecting target agents; empty = fleet-wide"},)j"
      R"j("full_sync":{"type":"boolean","default":false,"description":"Force a full re-sync of the enabled rule set to in-scope agents. When false the push is a merge that does not retry a still-unresolved rule it omits"},)j"
      R"j("emit_verdicts":{"type":"boolean","default":false,"description":"true asks each receiving agent for a fresh verdict from every healthy rule the push would otherwise leave untouched, so a server census row lost with the server's state is written again. Effective only on agents that run the Spark detection path, which no released agent does today; other agents ignore it. There it also restarts the retry policy of enforced Registry and Service rules, so one that had given up may write again. Costs about one event per healthy rule per agent; send once, never in a loop, never retry blindly. The server does not pace the burst; send about 1,000 agents per push (an estimate; scope by tag) and watch the ingest signals in the Guaranteed State manual, section Cost and pacing. Verify with get_guardian_rule_status. A non-boolean value is refused with -32602. With an empty or absent scope it is refused with -32602 unless acknowledge_fleet_wide is true"},)j"
      R"j("acknowledge_fleet_wide":{"type":"boolean","default":false,"description":"Must be true to send emit_verdicts true with an empty or absent scope, which asks every agent in the fleet for a verdict burst. Ignored otherwise. A non-boolean value is refused with -32602"},)j"
@@ -4062,8 +4062,8 @@ static const ToolDef kTools[] = {
      "ALWAYS inherits the predecessor's expires_at verbatim — rotation is lifetime-neutral, "
      "never accepted as a caller argument. Requires ApiToken:Rotate (self-service, not an admin "
      "operation — unlike the engine credential arm's Security:Write, and deliberately distinct "
-     "from the create/list/revoke ApiToken:Write axis; deliberately NOT approval-gated - "
-     "rotation is lifetime-neutral and cannot move authority). Requires a tiered bearer "
+     "from the create/list/revoke ApiToken:Write axis). At the supervised tier it is approval-gated: "
+     "the first call returns an approval_id (-32006) and changes nothing; once an administrator approves it, repeat the identical call with that approval_id; the operator tier needs no ticket. Requires a tiered bearer "
      "token; a tierless credential is refused at /mcp/v1/ admission (REST's twin applies a "
      "mandatory step-up on every rotate call including a re-serve). "
      "#2963: the shared ApiToken:Rotate permission gate is "
@@ -4084,7 +4084,7 @@ static const ToolDef kTools[] = {
      "briefly unavailable. Mirrors POST "
      "/api/v1/tokens/{id}/rotate. Destructive — requires ApiToken:Rotate.",
      R"j({"type":"object","properties":{)j"
-     R"j("token_id":{"type":"string","minLength":1,"maxLength":64,"description":"The token_id of the predecessor token being rotated — must be owned by the calling principal"},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"token_id":{"type":"string","minLength":1,"maxLength":64,"description":"The token_id of the predecessor token being rotated — must be owned by the calling principal"},)j"
      R"j("overlap_days":{"type":"integer","default":7,"minimum":1,"maximum":3650,"description":"Overlap window before the predecessor auto-revokes; rejected outright (never truncated) if it would fall below the 24h floor"})j"
      R"j(},"required":["token_id"]})j",
      R"j({"type":"object","properties":{"token_id":{"type":"string","description":"The successor's token_id, scoped exactly to the predecessor rotated"},"raw_token":{"type":"string","description":"One-time (or bounded-replay) reveal — capture now"},"expires_at":{"type":"integer","description":"The successor's expiry — inherited from the predecessor verbatim"},"overlap_expires_at":{"type":"integer","description":"The PREDECESSOR's own overlap-expiry stamp"}},"required":["token_id","raw_token","expires_at","overlap_expires_at"]})j"},
@@ -4118,7 +4118,7 @@ static const ToolDef kTools[] = {
      "disambiguated) refuses it. Mirrors "
      "POST /api/v1/tokens/{id}/confirm. Destructive — requires ApiToken:Rotate.",
      R"j({"type":"object","properties":{)j"
-     R"j("token_id":{"type":"string","minLength":1,"maxLength":64,"description":"Successor token_id returned by rotate_api_token (pins the exact rotation being confirmed) — must be owned by the calling principal"},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"token_id":{"type":"string","minLength":1,"maxLength":64,"description":"Successor token_id returned by rotate_api_token (pins the exact rotation being confirmed) — must be owned by the calling principal"},)j"
      // #3015 proof of possession — same contract as confirm_engine_rotation's
      // own "secret" field (see that schema's comment).
      R"j("secret":{"type":"string","minLength":1,"maxLength":512,"description":"The raw successor secret returned by rotate_api_token - proof that the caller actually received the new credential before this call revokes the predecessor"})j"
@@ -4228,7 +4228,7 @@ static const ToolDef kTools[] = {
      "Requires the operator or supervised MCP tier (Tag:Write). Fires the agent tag-push on "
      "a structured-category change, exactly like the REST path.",
      R"j({"type":"object","properties":{)j"
-     R"j("agent_id":{"type":"string","minLength":1,"description":"Target agent id"},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"agent_id":{"type":"string","minLength":1,"description":"Target agent id"},)j"
      R"j("key":{"type":"string","minLength":1,"description":"Tag key (category keys role/environment/location/service are case-normalised)"},)j"
      R"j("value":{"type":"string","description":"Tag value; category keys validate against their allowed set"})j"
      R"j(},"required":["agent_id","key","value"]})j",
@@ -4987,7 +4987,9 @@ static const ToolDef kTools[] = {
     {"set_runtime_config",
      "Set one runtime configuration override. Mirrors PUT /api/v1/config/{key} (body {value}). "
      "Idempotent: the same key and value converge on the same stored state. Requires "
-     "Infrastructure:Write; not approval-gated, but the readonly and operator tiers cannot call it "
+     "Infrastructure:Write. Approval-gated at the supervised tier: the first call returns an "
+     "approval_id (-32006) and changes nothing; once an administrator approves it, repeat the "
+     "identical call with that approval_id. The readonly and operator tiers cannot call it "
      "at all. A supervised-tier token can write only these keys: "
      "heartbeat_timeout (whole seconds, 30 to 86400), response_retention_days and "
      "guardian_event_retention_days (whole days), auto_approve_enabled ('true' or 'false'; stored, "
@@ -5014,7 +5016,9 @@ static const ToolDef kTools[] = {
      "server's command-line flags (#483), so this call does not change what they delete. "
      "auto_approve_enabled, plugin_signing_required (which records intent and hardens nothing) "
      "and the other oidc_* keys are stored_only too.",
-     R"j({"type":"object","properties":{"key":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[a-z_]+$","description":"Runtime config key, one of get_runtime_config's allowed_keys"},"value":{"type":"string","maxLength":256,"description":"The new value as a string, e.g. \"90\" or \"debug\""}},"required":["key","value"],"additionalProperties":false})j",
+     R"j({"type":"object","properties":{"key":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[a-z_]+$","description":"Runtime config key, one of get_runtime_config's allowed_keys"},"value":{"type":"string","maxLength":256,"description":"The new value as a string, e.g. \"90\" or \"debug\""},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."})j"
+     R"j(},"required":["key","value"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"key":{"type":"string"},"value":{"type":"string"},"applied":{"type":"boolean","description":"the value was accepted and stored; see effect for whether it is in use"},"effect":{"type":"string","enum":["immediate","deferred","stored_only"],"description":"immediate: used by the running server now; deferred: applied by the next DEX Alerts save or a restart (dex_*), or by a restart (oidc_admin_group, oidc_redirect_uri); stored_only: nothing consumes it"},"audit_persisted":{"type":"boolean","description":"present and false only when the outcome audit row could not be persisted"}},"required":["key","applied","effect"]})j"},
 
     {"get_plugin_config",
@@ -5041,7 +5045,7 @@ static const ToolDef kTools[] = {
      "Upsert one plugin config value. Mirrors PUT /api/v1/plugin-config/{plugin}/{key} (body "
      "{value}). Additive/overwriting, not idempotent-in-response (updated_at_ms changes every "
      "call) but converges on one target value. Requires PluginConfig:Write.",
-     R"j({"type":"object","properties":{"plugin":{"type":"string","minLength":1,"maxLength":64},"key":{"type":"string","minLength":1,"maxLength":128},"value":{"type":"string","maxLength":8192,"description":"Plain-text config value; NUL bytes are rejected"}},"required":["plugin","key","value"]})j",
+     R"j({"type":"object","properties":{"approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"plugin":{"type":"string","minLength":1,"maxLength":64},"key":{"type":"string","minLength":1,"maxLength":128},"value":{"type":"string","maxLength":8192,"description":"Plain-text config value; NUL bytes are rejected"}},"required":["plugin","key","value"]})j",
      R"j({"type":"object","properties":{"plugin":{"type":"string"},"key":{"type":"string"},"value":{"type":"string"},"updated_at_ms":{"type":"integer"},"updated_by":{"type":"string"}},"required":["plugin","key","value","updated_at_ms","updated_by"]})j"},
 
     {"delete_plugin_config",
@@ -5060,7 +5064,7 @@ static const ToolDef kTools[] = {
      "on this surface, REST or MCP, ever returns a secret's plaintext, so there is no "
      "get_plugin_secret tool and never will be. Each write mints a fresh DEK (never reused). "
      "Requires PluginSecret:Write.",
-     R"j({"type":"object","properties":{"plugin":{"type":"string","minLength":1,"maxLength":64},"key":{"type":"string","minLength":1,"maxLength":128},"value":{"type":"string","minLength":1,"maxLength":65536,"description":"Secret plaintext; sealed at rest, never echoed back or logged"}},"required":["plugin","key","value"]})j",
+     R"j({"type":"object","properties":{"approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"plugin":{"type":"string","minLength":1,"maxLength":64},"key":{"type":"string","minLength":1,"maxLength":128},"value":{"type":"string","minLength":1,"maxLength":65536,"description":"Secret plaintext; sealed at rest, never echoed back or logged"}},"required":["plugin","key","value"]})j",
      R"j({"type":"object","properties":{"plugin":{"type":"string"},"key":{"type":"string"},"updated_at_ms":{"type":"integer"},"updated_by":{"type":"string"}},"required":["plugin","key","updated_at_ms","updated_by"]})j"},
 
     {"delete_plugin_secret",
@@ -5102,7 +5106,7 @@ static const ToolDef kTools[] = {
      "The result echoes the row written, not the effective state. Requires "
      "PluginConfig:Write.",
      // plugin maxLength is 68 — see the identical note on get_plugin_kill_switch above.
-     R"j({"type":"object","properties":{"plugin":{"type":"string","minLength":1,"maxLength":68},"action":{"type":"string","maxLength":64,"description":"Action name for an action-level switch; omit for the whole-plugin switch"},"os":{"type":"string","enum":["windows","linux","darwin"],"description":"Agent OS to narrow the switch to; omit for the all-OS switch. Within the OS layer an action@os ON row overrides a plugin@os OFF row, but a per-OS row never widens past the all-OS layer"},"enabled":{"type":"boolean","description":"true = allowed (the default/no-row state); false = killed; for a protective action the row is stored but has no dispatch effect"},"reason":{"type":"string","maxLength":512,"description":"Operator-entered explanation, audited and displayed verbatim"}},"required":["plugin","enabled"]})j",
+     R"j({"type":"object","properties":{"approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"plugin":{"type":"string","minLength":1,"maxLength":68},"action":{"type":"string","maxLength":64,"description":"Action name for an action-level switch; omit for the whole-plugin switch"},"os":{"type":"string","enum":["windows","linux","darwin"],"description":"Agent OS to narrow the switch to; omit for the all-OS switch. Within the OS layer an action@os ON row overrides a plugin@os OFF row, but a per-OS row never widens past the all-OS layer"},"enabled":{"type":"boolean","description":"true = allowed (the default/no-row state); false = killed; for a protective action the row is stored but has no dispatch effect"},"reason":{"type":"string","maxLength":512,"description":"Operator-entered explanation, audited and displayed verbatim"}},"required":["plugin","enabled"]})j",
      R"j({"type":"object","properties":{"plugin":{"type":"string"},"action":{"type":"string"},"enabled":{"type":"boolean"},"reason":{"type":"string"},"set_by":{"type":"string"},"updated_at_ms":{"type":"integer"},"os":{"type":"string"},"source":{"type":"string"}},"required":["plugin","action","enabled"]})j"},
 
     {"mint_upload_grant",
@@ -5115,7 +5119,7 @@ static const ToolDef kTools[] = {
      "only — source_path is stored as informational metadata and never influences where the "
      "file lands. Additive (mints new state, not idempotent — each call issues a distinct "
      "grant). Requires UploadGrant:Write.",
-     R"j({"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"The agent authorised to redeem this grant"},"source_path":{"type":"string","maxLength":4096,"description":"Informational only; NEVER used to derive the destination key"},"expected_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"Optional expected content hash, lowercase hex"},"retention_class":{"type":"string","enum":["standard","extended","transient"],"default":"standard"},"declared_max_size":{"type":"integer","minimum":1,"description":"Upper bound on the upload size in bytes"},"ttl_secs":{"type":"integer","minimum":1,"description":"Optional grant expiry override in seconds; server default applies when omitted"}},"required":["agent_id","declared_max_size"]})j",
+     R"j({"type":"object","properties":{"approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"The agent authorised to redeem this grant"},"source_path":{"type":"string","maxLength":4096,"description":"Informational only; NEVER used to derive the destination key"},"expected_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"Optional expected content hash, lowercase hex"},"retention_class":{"type":"string","enum":["standard","extended","transient"],"default":"standard"},"declared_max_size":{"type":"integer","minimum":1,"description":"Upper bound on the upload size in bytes"},"ttl_secs":{"type":"integer","minimum":1,"description":"Optional grant expiry override in seconds; server default applies when omitted"}},"required":["agent_id","declared_max_size"]})j",
      R"j({"type":"object","properties":{"grant_id":{"type":"string"},"grant_secret":{"type":"string","description":"RAW one-time secret; returned only in this response, never again"},"expires_at":{"type":"integer"},"destination_key":{"type":"string"}},"required":["grant_id","grant_secret","expires_at","destination_key"]})j"},
 
     {"list_upload_grants",
@@ -5341,7 +5345,7 @@ static const ToolDef kTools[] = {
      "own loopback or internal network (opt-in policy: #4816). Requires "
      "Infrastructure:Write.",
      R"j({"type":"object","properties":{)j"
-     R"j("name":{"type":"string","minLength":1,"maxLength":256,"description":"Unique target name; a duplicate is rejected"},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"name":{"type":"string","minLength":1,"maxLength":256,"description":"Unique target name; a duplicate is rejected"},)j"
      R"j("url":{"type":"string","minLength":8,"maxLength":2048,"pattern":"^https?://","description":"Delivery endpoint; must be http:// or https://"},)j"
      R"j("auth_type":{"type":"string","enum":["none","bearer","basic","hmac"],"default":"none"},)j"
      R"j("auth_credential":{"type":"string","maxLength":8192,"description":"Write-only; bearer token, \"user:pass\" for basic, or the HMAC shared secret. Never echoed back by any tool"},)j"
@@ -5359,11 +5363,9 @@ static const ToolDef kTools[] = {
 
     {"delete_offload_target",
      "Delete an offload target (cascades its delivery history). Mirrors DELETE "
-     "/api/v1/offload-targets/{id}. Destructive but NOT approval-gated — matches the REST "
-     "route's own Infrastructure:Write gate exactly (not Infrastructure:Delete), so this stays "
-     "reachable at the supervised MCP tier without a maker-checker ticket, same as the REST "
-     "twin. A retry against an already-deleted id answers not_found, never a silent success.",
-     R"j({"type":"object","properties":{"id":{"type":"integer","minimum":1,"description":"Target id from list_offload_targets"}},"required":["id"]})j",
+     "/api/v1/offload-targets/{id}. Destructive. Approval-gated at the supervised tier "
+     "(Infrastructure:Write, like every non-read pair there): the first call returns an approval_id (-32006) and changes nothing; once an administrator approves it, repeat the identical call with that approval_id. A retry against an already-deleted id answers not_found, never a silent success.",
+     R"j({"type":"object","properties":{"approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"id":{"type":"integer","minimum":1,"description":"Target id from list_offload_targets"}},"required":["id"]})j",
      R"j({"type":"object","properties":{"deleted":{"type":"boolean"},"status":{"const":"deleted","description":"Matches REST's twin response shape exactly"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this action itself failed"}},"required":["deleted","status"]})j"},
 
     {"list_offload_target_deliveries",
@@ -5431,7 +5433,7 @@ static const ToolDef kTools[] = {
      "silently re-activated. Additive: mints a new license row, overwrites nothing existing. "
      "Requires License:Write.",
      R"j({"type":"object","properties":{)j"
-     R"j("organization":{"type":"string","minLength":1,"maxLength":256},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"organization":{"type":"string","minLength":1,"maxLength":256},)j"
      R"j("license_key":{"type":"string","minLength":1,"maxLength":512,"description":"Write-only; hashed at rest, never echoed back"},)j"
      R"j("seat_count":{"type":"integer","minimum":0,"default":0},)j"
      R"j("edition":{"type":"string","maxLength":32,"default":"community"},)j"
@@ -5482,7 +5484,7 @@ static const ToolDef kTools[] = {
      "carries destructiveHint:true regardless of its own semantics. Requires "
      "SoftwareDeployment:Execute.",
      R"j({"type":"object","properties":{)j"
-     R"j("package_id":{"type":"string","minLength":1,"maxLength":64,"description":"Must reference an existing software package"},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"package_id":{"type":"string","minLength":1,"maxLength":64,"description":"Must reference an existing software package"},)j"
      R"j("scope_expression":{"type":"string","maxLength":4096,"description":"Target scope DSL expression; not validated against the live fleet at creation time"})j"
      R"j(},"required":["package_id"]})j",
      R"j({"type":"object","properties":{"id":{"type":"string"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this action itself failed"}},"required":["id"]})j"},
@@ -5493,7 +5495,7 @@ static const ToolDef kTools[] = {
      "rejected with a wrong-state business error, never a silent no-op. Mirrors POST "
      "/api/v1/software-deployments/{id}/rollback. Destructive, one-way (no un-rollback). "
      "Requires SoftwareDeployment:Execute.",
-     R"j({"type":"object","properties":{"id":{"type":"string","minLength":1,"description":"Deployment id from list_software_deployments"}},"required":["id"]})j",
+     R"j({"type":"object","properties":{"approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"id":{"type":"string","minLength":1,"description":"Deployment id from list_software_deployments"}},"required":["id"]})j",
      R"j({"type":"object","properties":{"rolled_back":{"const":true},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this action itself failed"}},"required":["rolled_back"]})j"},
 
     {"cancel_software_deployment",
@@ -5502,7 +5504,7 @@ static const ToolDef kTools[] = {
      "business error (use rollback_software_deployment for a completed/verifying deployment "
      "instead). Mirrors POST /api/v1/software-deployments/{id}/cancel. Destructive, one-way. "
      "Requires SoftwareDeployment:Execute.",
-     R"j({"type":"object","properties":{"id":{"type":"string","minLength":1,"description":"Deployment id from list_software_deployments"}},"required":["id"]})j",
+     R"j({"type":"object","properties":{"approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"id":{"type":"string","minLength":1,"description":"Deployment id from list_software_deployments"}},"required":["id"]})j",
      R"j({"type":"object","properties":{"cancelled":{"const":true},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this action itself failed"}},"required":["cancelled"]})j"},
 
     // Fleet-wide RBAC role assignment listing — MCP twin of GET
@@ -6067,15 +6069,15 @@ static const ToolDef kTools[] = {
      "Membership grants nothing: a set carries no authorization, so creating one changes no "
      "one's access. name is required (at most 128 characters), description optional (at most "
      "512); an unknown or mistyped field is refused with -32602. SUPERVISED tier only (operator "
-     "and readonly tokens are refused); unlike the definition writes this is NOT approval-gated, "
-     "so it runs on the first call. Audited: an instruction_set.create row is written BEFORE the "
+     "and readonly tokens are refused); like every write at this tier it is approval-gated: "
+     "the first call returns an approval_id (-32006) and changes nothing; once an administrator approves it, repeat the identical call with that approval_id. Audited: an instruction_set.create row is written BEFORE the "
      "change, and the change is refused (retryable, nothing changed) if that row cannot be "
      "stored; audit_persisted:false means only the outcome row was lost after the change was "
      "made. Returns {id}. Mirrors POST /api/v1/instruction-sets. Requires InstructionSet:Write.",
      R"j({"type":"object","properties":{)j"
      R"j("name":{"type":"string","minLength":1,"maxLength":128,"description":"Set name"},)j"
      R"j("description":{"type":"string","maxLength":512,"description":"Free text"},)j"
-     R"j("approval_id":{"type":"string","maxLength":128,"description":"Accepted for uniformity with the other authoring tools. This tool is not approval-gated, so no ticket is ever issued for it and the value is ignored."})j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."})j"
      R"j(},"required":["name"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"id":{"type":"string"},"audit_persisted":{"type":"boolean","description":"Present and false only when the OUTCOME audit row failed to persist after the change was made"}},"required":["id"],"additionalProperties":false})j"},
 
@@ -6259,7 +6261,7 @@ static const ToolDef kTools[] = {
      "counted by reason in skipped. The shipped and external sets are never touched. content is at "
      "most 4,194,304 bytes (a csv file at most 262,144), and over MCP the whole JSON-RPC request is also capped at 4 MiB before "
      "routing, so a file whose JSON-escaped form plus the envelope passes that cap is refused by "
-     "the transport first. SUPERVISED tier only (readonly and operator tokens are refused). "
+     "the transport first. SUPERVISED tier only (readonly and operator tokens are refused). Approval-gated: the first call returns an approval_id (-32006) and changes nothing; once an administrator approves it, repeat the identical call with that approval_id. "
      "Audited like the REST route: a requested row is written BEFORE the change and the change is "
      "refused (retryable, nothing changed) if that row cannot be stored, and an outcome row "
      "follows; audit_persisted:false means only the outcome row was lost after the change was "
@@ -6268,19 +6270,22 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{)j"
      R"j("name":{"type":"string","minLength":1,"maxLength":128,"description":"File name, stamped on every rule as its source reference"},)j"
      R"j("format":{"type":"string","enum":["csv","cle"],"maxLength":8,"description":"csv or cle (CLE 1.0 JSON)"},)j"
-     R"j("content":{"type":"string","maxLength":4194304,"description":"The file text; at most 4,194,304 bytes"})j"
+     R"j("content":{"type":"string","maxLength":4194304,"description":"The file text; at most 4,194,304 bytes"},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."})j"
      R"j(},"required":["name","format","content"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"stored":{"type":"integer"},"replaced":{"const":true},"format":{"type":"string"},"spec_version":{"type":"string"},"source_reference":{"type":"string"},"skipped":{"type":"array","items":{"type":"object","properties":{"reason":{"type":"string"},"count":{"type":"integer"}},"required":["reason","count"]}},"audit_persisted":{"type":"boolean","description":"Present and false only when an audit row failed to persist after the change was made"}},"required":["stored","replaced","format","spec_version","source_reference","skipped"]})j"},
 
     {"delete_software_lifecycle_rules",
      "Empty the imported software lifecycle rule set. The shipped and external sets are never "
      "touched. Takes no arguments. Returns {removed}, the count the call saw; a second delete "
-     "answers removed 0. SUPERVISED tier only (readonly and operator tokens are refused). Audited "
+     "answers removed 0. SUPERVISED tier only (readonly and operator tokens are refused). Approval-gated: the first call returns an approval_id (-32006) and changes nothing; once an administrator approves it, repeat the identical call with that approval_id. Audited "
      "like the REST route: a requested row is written BEFORE the change and the change is refused "
      "(retryable, nothing changed) if that row cannot be stored, and an outcome row follows; "
      "audit_persisted:false means only the outcome row was lost. Mirrors DELETE "
      "/api/v1/inventory/software/lifecycle/rules. Requires Inventory:Write (global grant).",
-     R"j({"type":"object","properties":{},"additionalProperties":false})j",
+     R"j({"type":"object","properties":{)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."})j"
+     R"j(},"additionalProperties":false})j",
      R"j({"type":"object","properties":{"removed":{"type":"integer"},"audit_persisted":{"type":"boolean","description":"Present and false only when an audit row failed to persist after the change was made"}},"required":["removed"]})j"},
 
     {"get_software_normalization_status",
@@ -6313,8 +6318,7 @@ static const ToolDef kTools[] = {
      "category (web_server, database, message_broker, runtime or other) and cpe_product are "
      "optional, and an omitted category keeps an existing product's category (a new product gets "
      "other). Every field is at most 256 bytes. The write marks every title for re-resolution at "
-     "the next normalisation pass, fleet-wide. SUPERVISED tier only (readonly and operator "
-     "tokens are refused). Audited like the REST route: a requested row is written BEFORE the "
+     "the next normalisation pass, fleet-wide. SUPERVISED tier only (readonly and operator tokens are refused). Approval-gated: the first call returns an approval_id (-32006) and changes nothing; once an administrator approves it, repeat the identical call with that approval_id. Audited like the REST route: a requested row is written BEFORE the "
      "change and the change is refused (retryable, nothing changed) if that row cannot be stored. "
      "Not idempotent in the hint's sense: each call re-marks every title and records its own "
      "audit row. Mirrors POST /api/v1/inventory/software/normalization/aliases. Requires "
@@ -6327,7 +6331,8 @@ static const ToolDef kTools[] = {
      R"j("product":{"type":"string","minLength":1,"maxLength":256,"description":"Canonical product"},)j"
      R"j("edition":{"type":"string","maxLength":256,"description":"Canonical edition; omit for none"},)j"
      R"j("category":{"type":"string","enum":["web_server","database","message_broker","runtime","other"],"maxLength":256,"description":"Product category; omit to keep an existing product's"},)j"
-     R"j("cpe_product":{"type":"string","maxLength":256,"description":"CPE product token; omit for none"})j"
+     R"j("cpe_product":{"type":"string","maxLength":256,"description":"CPE product token; omit for none"},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."})j"
      R"j(},"required":["ecosystem","raw_name","vendor","product"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"product_id":{"type":"integer"},"norm_key":{"type":"string"},"alias_source":{"type":"string"},"alias_key":{"type":"string"},"alias_publisher":{"type":"string"},"audit_persisted":{"type":"boolean","description":"Present and false only when an audit row failed to persist"}},"required":["product_id","norm_key","alias_source","alias_key","alias_publisher"]})j"},
 
@@ -6335,13 +6340,14 @@ static const ToolDef kTools[] = {
      "Reject one open entry of the software title curation queue so it stops being offered for "
      "curation; a rejected entry is kept. key is the opaque key list_software_curation_queue "
      "returned. A key that does not decode is refused, and a key with no open entry (unknown or "
-     "already rejected) is refused as not found and nothing changes. SUPERVISED tier only "
-     "(readonly and operator tokens are refused). Audited like the REST route: a requested row "
+     "already rejected) is refused as not found and nothing changes. SUPERVISED tier only (readonly and operator tokens are refused). Approval-gated: the first call returns an approval_id (-32006) and changes nothing; once an administrator approves it, repeat the identical call with that approval_id. Audited like the REST route: a requested row "
      "is written BEFORE the change and the change is refused (retryable, nothing changed) if that "
      "row cannot be stored. Mirrors POST "
      "/api/v1/inventory/software/normalization/queue/{key}/reject. Requires Inventory:Write "
      "(global grant).",
-     R"j({"type":"object","properties":{"key":{"type":"string","minLength":1,"maxLength":3204,"pattern":"^[A-Za-z0-9_-]+$","description":"Queue entry key from list_software_curation_queue"}},"required":["key"],"additionalProperties":false})j",
+     R"j({"type":"object","properties":{"key":{"type":"string","minLength":1,"maxLength":3204,"pattern":"^[A-Za-z0-9_-]+$","description":"Queue entry key from list_software_curation_queue"},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."})j"
+     R"j(},"required":["key"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"rejected":{"const":true},"audit_persisted":{"type":"boolean","description":"Present and false only when an audit row failed to persist"}},"required":["rejected"]})j"},
 
     {"replace_software_normalization_pack",
@@ -6351,13 +6357,15 @@ static const ToolDef kTools[] = {
      "whose version equals the stored version is refused as a conflict and nothing changes. "
      "Curated products and aliases are kept; every title is re-resolved at the next "
      "normalisation pass, fleet-wide. Over MCP the whole JSON-RPC request is also capped at 4 "
-     "MiB before routing. SUPERVISED tier only (readonly and operator tokens are refused). "
+     "MiB before routing. SUPERVISED tier only (readonly and operator tokens are refused). Approval-gated: the first call returns an approval_id (-32006) and changes nothing; once an administrator approves it, repeat the identical call with that approval_id. "
      "Audited like the REST route: a requested row is written BEFORE the change and the change "
      "is refused (retryable, nothing changed) if that row cannot be stored. Not idempotent in "
      "the hint's sense: each call re-marks every title and records its own audit row. Mirrors "
      "POST /api/v1/inventory/software/normalization/pack. Requires Inventory:Write (global "
      "grant).",
-     R"j({"type":"object","properties":{"content":{"type":"string","minLength":1,"maxLength":1048576,"description":"The pack CSV text; at most 1,048,576 bytes"}},"required":["content"],"additionalProperties":false})j",
+     R"j({"type":"object","properties":{"content":{"type":"string","minLength":1,"maxLength":1048576,"description":"The pack CSV text; at most 1,048,576 bytes"},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."})j"
+     R"j(},"required":["content"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"pack_version":{"type":"string"},"sha256":{"type":"string"},"rows":{"type":"integer"},"audit_persisted":{"type":"boolean","description":"Present and false only when an audit row failed to persist"}},"required":["pack_version","sha256","rows"]})j"},
     // ── SAM-21 lookup and sync-status twins. query_software_components mirrors GET
     // /api/v1/inventory/software/components and get_software_sync_status mirrors GET
@@ -9015,6 +9023,18 @@ std::vector<std::string> approval_gated_tool_names() {
                 break;
             }
     std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::vector<std::string> approval_gated_tools_for_pair(std::string_view securable_type,
+                                                       std::string_view operation) {
+    std::vector<std::string> out;
+    for (const auto& r : catalogue().raw_security)
+        if (r.securable == securable_type && r.operation == operation &&
+            requires_approval_for_tool("supervised", r.name, r.securable, r.operation))
+            out.emplace_back(r.name);
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
     return out;
 }
 
@@ -15292,7 +15312,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 static constexpr sra::ArgSpec kImportArgs[] = {
                     {AT::kString, "name", 0, kLifecycleImportNameMaxBytes},
                     {AT::kString, "format", 0, 8},
-                    {AT::kString, "content", 0, lifecycle_import::kImportMaxBytes}};
+                    {AT::kString, "content", 0, lifecycle_import::kImportMaxBytes},
+                    {AT::kString, "approval_id", 0, 128}};
                 // The cursor bound 3236 is the key bound plus decode_cursor's 24 bytes of
                 // count/separator slack (software_curation_routes.cpp), both as base64url
                 // upper bounds: the encoder is unpadded, so the exact lengths are no larger.
@@ -15308,10 +15329,16 @@ McpServer::HandlerFn McpServer::build_handler(
                     {AT::kString, "product", 0, kMaxFieldBytes},
                     {AT::kString, "edition", 0, kMaxFieldBytes},
                     {AT::kString, "category", 0, kMaxFieldBytes},
-                    {AT::kString, "cpe_product", 0, kMaxFieldBytes}};
+                    {AT::kString, "cpe_product", 0, kMaxFieldBytes},
+                    {AT::kString, "approval_id", 0, 128}};
                 // 3204 = base64url of curation_keys::kMaxKeyBytes, rounded up.
-                static constexpr sra::ArgSpec kRejectArgs[] = {{AT::kString, "key", 0, 3204}};
-                static constexpr sra::ArgSpec kPackArgs[] = {{AT::kString, "content", 0, kMaxPackBytes}};
+                static constexpr sra::ArgSpec kRejectArgs[] = {{AT::kString, "key", 0, 3204},
+                                                               {AT::kString, "approval_id", 0, 128}};
+                static constexpr sra::ArgSpec kPackArgs[] = {{AT::kString, "content", 0, kMaxPackBytes},
+                                                             {AT::kString, "approval_id", 0, 128}};
+                // The ticket-gated tool that takes no other argument: the recall carries the
+                // ticket id, so a strict check that refused it would make every ticket unredeemable.
+                static constexpr sra::ArgSpec kTicketOnlyArgs[] = {{AT::kString, "approval_id", 0, 128}};
                 constexpr std::span<const sra::ArgSpec> kNoArgs{}; // the tools that take none
 
                 const bool lifecycle_family = tool_name.ends_with("_lifecycle_rules");
@@ -15437,7 +15464,7 @@ McpServer::HandlerFn McpServer::build_handler(
                         name ? "name=" + audit_token(name->substr(0, kLifecycleImportNameMaxBytes))
                              : std::string{});
                 } else if (tool_name == "delete_software_lifecycle_rules") {
-                    if (!strict(kNoArgs))
+                    if (!strict(kTicketOnlyArgs))
                         return;
                     finish_lifecycle(sla::delete_rules(software_lifecycle_store_, audit_sink),
                                      "source=imported");
@@ -32142,14 +32169,14 @@ McpServer::HandlerFn McpServer::build_handler(
                 // additionalProperties:false is advertised; enforce it, because an extra argument
                 // such as {"dry_run":true} must not turn into a real write.
                 for (auto it = args.begin(); it != args.end(); ++it)
-                    if (it.key() != "key" && it.key() != "value") {
-                        res.set_content(error_response(id, kInvalidParams, "unknown argument '" + it.key().substr(0, 64) + "'; set_runtime_config takes key and value only"), "application/json"); // retry-hint-exempt: caller-input rejection
+                    if (it.key() != "key" && it.key() != "value" && it.key() != "approval_id") {
+                        res.set_content(error_response(id, kInvalidParams, "unknown argument '" + it.key().substr(0, 64) + "'; set_runtime_config takes key, value and approval_id only"), "application/json"); // retry-hint-exempt: caller-input rejection
                         return;
                     }
                 const std::string key = args["key"].get<std::string>();
                 const std::string value = args["value"].get<std::string>();
-                // The advertised schema bounds, enforced here: input schemas are validated only
-                // on the approval-gated path, which this tool never takes.
+                // The advertised schema bounds, enforced here too: the ticket gate validates the
+                // input schema, but a handler must not depend on which path reached it.
                 if (key.empty() || key.size() > 64 ||
                     !std::ranges::all_of(key, [](unsigned char c) {
                         return (c >= 'a' && c <= 'z') || c == '_';
