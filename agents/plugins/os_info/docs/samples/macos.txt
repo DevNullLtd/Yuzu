@@ -23,17 +23,17 @@ uptime_display|22d 22h 34m
 
 == action=os_display_version
 os_display_version|27.2.1
-[result_status] OK / FULL / 
+[result_status] OK / FULL /
 
 == action=timezone
 timezone|Europe/London
-[result_status] OK / FULL / 
+[result_status] OK / FULL /
 
 == action=last_boot
 last_boot_epoch|1795702700
-[result_status] OK / FULL / 
+[result_status] OK / FULL /
 
 == action=install_date
 install_date_epoch|1787151343
-[result_status] OK / FULL / 
+[result_status] OK / FULL /
 
