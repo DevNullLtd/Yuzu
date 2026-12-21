@@ -280,6 +280,10 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"os_info", "os_build", kWin | kLin | kMac},
     {"os_info", "os_arch", kWin | kLin | kMac},
     {"os_info", "uptime", kWin | kLin | kMac},
+    {"os_info", "os_display_version", kWin | kLin | kMac},
+    {"os_info", "timezone", kWin | kLin | kMac},
+    {"os_info", "last_boot", kWin | kLin | kMac},
+    {"os_info", "install_date", kWin | kLin | kMac},
     {"peripherals", "usb", kWin | kLin | kMac},
     {"peripherals", "pci", kWin | kLin | kMac},
     {"peripherals", "thunderbolt", kWin | kLin | kMac},
@@ -324,8 +328,10 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     // san_inventory: planned on every leg (applicable).
     {"san_inventory", "fc_hba", kWin | kLin | kMac},
     {"san_inventory", "iscsi", kWin | kLin | kMac},
-    // imprint: configure is supported on every leg (the store and the switch).
+    // imprint: configure, find and status are supported on every leg (the store, the switch and the stored answer).
     {"imprint", "configure", kWin | kLin | kMac},
+    {"imprint", "find", kWin | kLin | kMac},
+    {"imprint", "status", kWin | kLin | kMac},
     {"sccm", "client_version", kWin},
     {"sccm", "site", kWin},
     {"script_exec", "exec", kWin | kLin | kMac},

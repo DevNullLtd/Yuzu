@@ -35,6 +35,7 @@
 
 #include "agent_registry.hpp"
 #include "capability_decls/core_dispatch_capabilities.hpp"
+#include "capability_fragments.hpp"
 #include "capability_decls/plugin_action_catalogue_a.hpp"
 #include "capability_decls/plugin_action_catalogue_b.hpp"
 #include "capability_decls/plugin_action_catalogue_c.hpp"
@@ -704,41 +705,9 @@ TEST_CASE("catalogue-consistency tripwire: the live Destructive row count is 21,
           "[server][dispatch][security]") {
     namespace capdecls = yuzu::server::capdecls;
 
-    const auto sources = std::to_array<std::span<const CommandCapability>>({
-        capdecls::plugin_action_catalogue_content_dist(),
-        capdecls::plugin_action_catalogue_a(),
-        capdecls::plugin_action_catalogue_b(),
-        capdecls::plugin_action_catalogue_c(),
-        capdecls::plugin_action_catalogue_d(),
-        capdecls::plugin_action_catalogue_disk_actions(),
-        capdecls::plugin_action_catalogue_power_health(),
-        capdecls::plugin_action_catalogue_filesystem_posture(),
-        capdecls::plugin_action_catalogue_autoruns(),
-        capdecls::plugin_action_catalogue_app_usage(),
-        capdecls::plugin_action_catalogue_execution_artifacts(),
-        capdecls::plugin_action_catalogue_windows_optional_features(),
-        capdecls::plugin_action_catalogue_peripherals(),
-        capdecls::plugin_action_catalogue_printing(),
-        capdecls::plugin_action_catalogue_browser_policy(),
-        capdecls::plugin_action_catalogue_update_source_trust(),
-        capdecls::plugin_action_catalogue_app_control(),
-        capdecls::plugin_action_catalogue_firmware_posture(),
-        capdecls::plugin_action_catalogue_components(),
-        capdecls::plugin_action_catalogue_runtimes(),
-        capdecls::plugin_action_catalogue_platform_security(),
-        capdecls::plugin_action_catalogue_browser_inventory(),
-        capdecls::plugin_action_catalogue_local_security_policy(),
-        capdecls::plugin_action_catalogue_privacy_permissions(),
-        capdecls::plugin_action_catalogue_system_hardening(),
-        capdecls::plugin_action_catalogue_pkg_inventory(),
-        capdecls::plugin_action_catalogue_mgmt_posture(),
-        capdecls::plugin_action_catalogue_shares(),
-        capdecls::plugin_action_catalogue_remote_access_audit(),
-        capdecls::plugin_action_catalogue_certificates(),
-        capdecls::plugin_action_catalogue_interaction(),
-        capdecls::plugin_action_catalogue_files(),
-        capdecls::core_dispatch_capabilities(),
-    });
+    // The production list itself: a fragment the server composes can never be missing from this count.
+    // test_capability_catalogue_complete.py fails on a fragment file the list does not name.
+    const auto sources = std::to_array<std::span<const CommandCapability>>({YUZU_ALL_CAPABILITY_FRAGMENTS});
 
     std::size_t destructive_count = 0;
     std::size_t destructive_execution_securable_count = 0;
@@ -775,43 +744,10 @@ TEST_CASE("catalogue-consistency tripwire: the live Destructive row count is 21,
     CHECK(destructive_execution_securable_count == 4);
 
     // Composability spot check — mirrors test_capability_catalogue.cpp's own
-    // `build_registry`: the same thirty-one spans compose into a real registry
+    // `build_registry`: the production list composes into a real registry
     // exactly as the production composition site does, and a known
     // Destructive row still resolves through it.
-    CommandCapabilityRegistry registry{
-        capdecls::plugin_action_catalogue_content_dist(),
-        capdecls::plugin_action_catalogue_a(),
-        capdecls::plugin_action_catalogue_b(),
-        capdecls::plugin_action_catalogue_c(),
-        capdecls::plugin_action_catalogue_d(),
-        capdecls::plugin_action_catalogue_disk_actions(),
-        capdecls::plugin_action_catalogue_power_health(),
-        capdecls::plugin_action_catalogue_filesystem_posture(),
-        capdecls::plugin_action_catalogue_autoruns(),
-        capdecls::plugin_action_catalogue_app_usage(),
-        capdecls::plugin_action_catalogue_execution_artifacts(),
-        capdecls::plugin_action_catalogue_windows_optional_features(),
-        capdecls::plugin_action_catalogue_peripherals(),
-        capdecls::plugin_action_catalogue_printing(),
-        capdecls::plugin_action_catalogue_browser_policy(),
-        capdecls::plugin_action_catalogue_update_source_trust(),
-        capdecls::plugin_action_catalogue_app_control(),
-        capdecls::plugin_action_catalogue_firmware_posture(),
-        capdecls::plugin_action_catalogue_components(),
-        capdecls::plugin_action_catalogue_runtimes(),
-        capdecls::plugin_action_catalogue_platform_security(),
-        capdecls::plugin_action_catalogue_browser_inventory(),
-        capdecls::plugin_action_catalogue_local_security_policy(),
-        capdecls::plugin_action_catalogue_privacy_permissions(),
-        capdecls::plugin_action_catalogue_system_hardening(),
-        capdecls::plugin_action_catalogue_pkg_inventory(),
-        capdecls::plugin_action_catalogue_mgmt_posture(),
-        capdecls::plugin_action_catalogue_shares(),
-        capdecls::plugin_action_catalogue_remote_access_audit(),
-        capdecls::plugin_action_catalogue_certificates(),
-        capdecls::plugin_action_catalogue_interaction(),
-        capdecls::core_dispatch_capabilities(),
-    };
+    CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
     auto classified = registry.classify("echo", "purge_source");
     REQUIRE(classified.has_value());
     CHECK(classified->dispatch_class == DispatchClass::Destructive);

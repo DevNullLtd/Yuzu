@@ -236,8 +236,9 @@ is the watchdog's.
 `yuzu_server_outbound_send_outcomes_total{outcome}` counts one outcome per `send` call, not per
 address tried. The four `outcome` values are created at 0 when a transport is constructed with a
 metrics registry. The server constructs one at start-up for the outbound sender, with its metrics
-registry, so the four series are exposed (all 0) and count the sender's sends; nothing submits a
-request yet, so a running server sends nothing. The reason is in the log only, not in a label. See [Prometheus Metrics](user-manual/metrics.md#outbound-transport-metrics).
+registry, so the four series are exposed (all 0) and count the sender's sends; the series stay at 0
+until an account holding `OutboundConnection:Write` creates a connection that allows a definition and a local account holding
+`OutboundRequest:Execute` submits a request for it. The reason is in the log only, not in a label. See [Prometheus Metrics](user-manual/metrics.md#outbound-transport-metrics).
 
 ## Known limits
 

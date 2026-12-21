@@ -201,7 +201,7 @@ SectionStatus section_status_of(const CiActionResult& r, std::string_view action
     if (!plugin_loaded)
         return make(kLevelUnavailable, "agent:plugin_not_loaded");
     if (r.rc != 0) {
-        // A plugin that predates the action answers `unknown action: <name>` at rc 1. That prefix
+        // A plugin that has no such action answers `unknown action: <name>` at rc 1. That prefix
         // is the convention of the hardware and disk_actions plugins, not the plugin ABI: a plugin
         // that answers differently maps to `agent:rc=<n>` -- the section is unavailable either way,
         // only the reason token is less specific.
@@ -236,7 +236,9 @@ bool rows_allowed(const SectionStatus& s) {
 
 // One wire row `kind 1F c1 .. 1F cn 1E` from a plugin data line, or nullopt when the line is not a
 // row of this kind (a status line, another kind, or an empty-result placeholder). `plugin_kind` is
-// the row token the plugin prints; swap drops used_mb (plugin column 3: volatile telemetry).
+// the row token the plugin prints; swap drops used_mb (plugin column 3: volatile telemetry), and a
+// swap row whose source is `sysctl` (macOS, where the OS grows and shrinks swap itself) carries `-`
+// for the total, so neither the presence nor the size of swap moves the daily hash.
 std::optional<std::string> project_row(const CiV2Section& sec, std::string_view plugin_kind,
                                        const std::vector<std::string_view>& t, bool& redacted) {
     if (t.empty() || t[0] != plugin_kind)
@@ -250,6 +252,7 @@ std::optional<std::string> project_row(const CiV2Section& sec, std::string_view 
     if (sec.token == std::string_view("volume") && t.size() >= 2 && t[1] == "-")
         return std::nullopt; // the disk_actions empty-result placeholder (volume name "-")
     const bool swap = sec.token == std::string_view("swap");
+    const bool sysctl_swap = swap && t.size() > 4 && t[4] == "sysctl";
     // The plugin column holding the comma-separated mount points (volume: column 2, partition:
     // column 5); 0 for every other kind.
     const std::size_t mount_col = sec.token == std::string_view("volume")      ? 2
@@ -260,7 +263,7 @@ std::optional<std::string> project_row(const CiV2Section& sec, std::string_view 
         const std::size_t src = swap && c == 2 ? 4 : static_cast<std::size_t>(c) + 1;
         row += '\x1f';
         if (src < t.size()) {
-            std::string cell = unescape_pipes(t[src]);
+            std::string cell = sysctl_swap && c == 1 ? std::string{"-"} : unescape_pipes(t[src]);
             if (src == mount_col) {
                 // clamp_field strips the framing bytes later; strip them first so one inside a root
                 // ("/Us\x1fers") cannot hide a personal path from the match.
@@ -660,6 +663,12 @@ SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
             if (a.truncated) {
                 spdlog::warn("sync: device_ci action '{}' output truncated — skipping this cycle",
                              action);
+                return std::nullopt;
+            }
+            if (required_action_skips_cycle(action, a.provenance)) {
+                spdlog::warn("sync: device_ci action '{}' did not complete ({}) — skipping this "
+                             "cycle",
+                             action, a.provenance);
                 return std::nullopt;
             }
             if (meta) { // the three actions with a section keep both copies

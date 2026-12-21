@@ -22,6 +22,18 @@ sends. There is no dashboard page. The rules of the queue are described for deve
   submit makes afterwards (for example the queue filled meanwhile) does, and a retry with the same
   caller key answers the stored request if one was made.
 
+- **The send-time check.** The sender repeats the submitter check just before it sends. With RBAC
+  enforcement on, the submitter must still hold `OutboundRequest:Execute`. With RBAC enforcement
+  off, the account's role must still be admin, the role submit admission reads. Either way
+  the account must be active. A submitter who no longer passes ends the queued request `dead`
+  (`submitter_not_permitted`). With enforcement on, removing the account's
+  `OutboundRequest:Execute` grant (its `Administrator` assignment) or deactivating the account
+  stops its queued requests; changing the account role alone does not, because the check reads
+  the grant. With enforcement off, demoting the account from admin or deactivating it stops them.
+  Turning enforcement on creates no grants: a queued request from an admin account that holds no
+  `OutboundRequest:Execute` grant ends `dead` the next time the sender claims it. A check that
+  cannot be completed holds the request instead of sending it.
+
 ## Submit and read
 
 | Call | MCP twin | Permission |
@@ -80,7 +92,13 @@ written to the audit row.
 - Revoking a token does not recall requests it already queued.
 - A pack change after a request is queued ends the request `dead`; resubmitting with the same
   caller key then conflicts, so use a new key. A `dead`, `expired`, `cancelled` or `abandoned` request keeps its caller key.
-- No outbound pack ships in this release, so there is nothing to submit until one is installed.
+- One outbound pack ships ([ServiceNow](../outbound-servicenow-pack.md)). Data leaves only when an account holding `OutboundConnection:Write`
+  creates a connection that allows one of its definitions and a local account holding
+  `OutboundRequest:Execute` (an Administrator by default) submits a request for it.
+- Any caller allowed to submit (see the rules at the top of this page) can submit against every
+  definition the connection allows,
+  with the connection's service account rights. Today only the connection's allowed-definitions list
+  narrows that; a finer submit scope is planned.
 
 ## Data kept
 
