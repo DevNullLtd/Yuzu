@@ -2155,7 +2155,7 @@ TEST_CASE("fs_walk_win leg: a held page set answers only the identity it was rec
         CHECK(passes == 1);
         CHECK(second.entries.size() == kFiles - 4); // the set, without the file added since
     }
-    SECTION("the same file id and a new creation stamp: a new pass, the directory as it is now") {
+    SECTION("the same file id and a new creation stamp: a new pass, the directory as it is on disk") {
         birth = 200;
         const ListResult second = leg->list_page(dir, after_first, 100, {});
         REQUIRE_FALSE(second.error);
