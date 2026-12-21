@@ -37,6 +37,7 @@
 #include "test_bounded_return.hpp" // must_return_within (#5551: the stop() under test must RETURN)
 #include "test_helpers.hpp"
 #include "test_log_capture.hpp" // LogCapture (#5551: the tick's persist-failure warning)
+#include "test_getenv.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -231,7 +232,7 @@ void allow_generation_writes_for_test(const std::filesystem::path& db_path) {
 
 std::string uid_suffix() {
 #ifdef _WIN32
-    if (const char* u = std::getenv("USERNAME")) return std::string("_") + u;
+    if (const char* u = yuzu::test::get_env("USERNAME")) return std::string("_") + u;
     return "_unknown";
 #else
     return "_" + std::to_string(static_cast<unsigned long>(::geteuid()));
@@ -11443,7 +11444,7 @@ TEST_CASE("#4045 E48b: metrics.md names the stop-time lines an operator is told 
     // none of them and SKIPS (a loud message, not a failure of the code under test).
     const fs::path rel{"docs/user-manual/metrics.md"};
     std::vector<fs::path> starts;
-    if (const char* root = std::getenv("MESON_SOURCE_ROOT"))
+    if (const char* root = yuzu::test::get_env("MESON_SOURCE_ROOT"))
         starts.emplace_back(root);
     std::error_code ec;
     starts.emplace_back(fs::current_path(ec));

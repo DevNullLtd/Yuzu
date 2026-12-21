@@ -34,20 +34,24 @@
 #include <yuzu/agent/open_descriptor_read.hpp>
 
 #include "open_descriptor_read_seam.hpp"
+#include <bounded_wait.hpp> // time_budget_spent (agents/shared)
 #include "test_helpers.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 #ifndef _WIN32
 #include <yuzu/agent/scoped_fd.hpp>
@@ -59,6 +63,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -270,9 +275,15 @@ TEST_CASE("a real Windows listing of this process names its File handles, and re
     REQUIRE(::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
     const std::uint16_t port = ntohs(address.sin_port);
 
-    // A first listing, so what its calls open once per process is open before the count.
+    // A first listing, so what its calls open once per process is open before the count. The
+    // probe threads left once its own have ended are the host's (objects that never answer): the
+    // case is judged against them and assumes none.
+    // The first listing has no stalled handle in it: its time is the healthy one, judged against the
+    // 7,500 ms mark the reader's budget keeps clear of (ADR-3008).
+    const auto healthy_start = std::chrono::steady_clock::now();
     REQUIRE(list_self().status == BoundedStatus::Completed);
-    REQUIRE(yuzu::agent::parked_descriptor_probes_for_test(10s) == 0);
+    CHECK(std::chrono::steady_clock::now() - healthy_start < 7500ms);
+    const std::size_t baseline = yuzu::agent::parked_descriptor_probes_for_test(2s, 0);
 
     // A synchronous pipe end with a read pending on another thread: a query on it waits.
     const std::wstring pipe_name = L"\\\\.\\pipe\\" + path.filename().wstring();
@@ -332,6 +343,9 @@ TEST_CASE("a real Windows listing of this process names its File handles, and re
     REQUIRE(f != nullptr);
     CHECK(f->kind == sh::DescriptorKind::file);
     CHECK(f->link_state == sh::LinkState::linked);
+    // A disk file carries its NTFS file index: it is what a later hash compares to refuse a reused
+    // descriptor, so a zero here would leave every disk file unproven.
+    CHECK(f->object_id != 0);
     REQUIRE(f->name.has_value());
     CHECK(f->name->ends_with(path.filename().string()));
 
@@ -356,6 +370,8 @@ TEST_CASE("a real Windows listing of this process names its File handles, and re
     REQUIRE(p != nullptr);
     REQUIRE(p->kind == sh::DescriptorKind::other);
     REQUIRE(self.stalled >= 1);
+    // And its probe is parked in the query on that pipe, so the release below is what ends it.
+    CHECK(yuzu::agent::parked_descriptor_probes_for_test(0ms, baseline) > baseline);
 
     // Describing is not reading: the pending read gets the byte written after the listing.
     write_byte();
@@ -365,9 +381,11 @@ TEST_CASE("a real Windows listing of this process names its File handles, and re
     DWORD available = 0;
     CHECK(::PeekNamedPipe(unread.get(), nullptr, 0, nullptr, &available, nullptr));
     CHECK(available == 1);
-    // Every probe thread has ended, so its duplicate is closed; no handle was closed twice.
-    CHECK(yuzu::agent::parked_descriptor_probes_for_test(10s) == 0);
-    CHECK(handle_count() == before);
+    // The pipe's probe has ended, so its duplicate is closed; no handle was closed twice.
+    const std::size_t remaining = yuzu::agent::parked_descriptor_probes_for_test(10s, baseline);
+    CHECK(remaining <= baseline);
+    if (remaining == baseline)
+        CHECK(handle_count() == before);
 }
 
 TEST_CASE("a pid no process has is exited, and the System process never reads complete and empty",
@@ -579,5 +597,133 @@ TEST_CASE("a child that has exited and is not yet reaped is one exited entry wit
     CHECK(::waitpid(child, nullptr, 0) == child);
     reaped = true;
 }
+
+#if defined(__linux__)
+
+// The real Linux binding over a directory shaped like /proc/<pid>: a `stat` file and an `fd`
+// directory of links to real files, so the walk, the link read and the statx are the production
+// calls. Temp files under the yuzu_test_ prefix, no process and no timing.
+namespace {
+
+struct PidDirFixture {
+    yuzu::test::TempDir root{"yuzu_test_open_fd_"};
+    std::filesystem::path pid_dir() const { return root.path / "pid"; }
+    std::filesystem::path fd_dir() const { return pid_dir() / "fd"; }
+
+    PidDirFixture() {
+        std::filesystem::create_directories(fd_dir());
+        std::ofstream{pid_dir() / "stat"}
+            << "4242 (bash) S 4200 4242 4100 34816 4242 4194304 100 0 0 0 250 50 0 0 20 0 1 0 "
+               "987654 12345678 100 18446744073709551615 1 1\n";
+        for (const char* name : {"target_a", "target_b"})
+            std::ofstream{root.path / name} << name;
+        std::filesystem::create_symlink(root.path / "target_a", fd_dir() / "3");
+        std::filesystem::create_symlink(root.path / "target_b", fd_dir() / "4");
+    }
+
+    yuzu::agent::ScopedFd open_pid_dir() const {
+        return yuzu::agent::ScopedFd(::open(pid_dir().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    }
+};
+
+std::vector<std::uint64_t> numbers_of(const sh::ProcessDescriptors& process) {
+    std::vector<std::uint64_t> out;
+    for (const auto& row : process.rows)
+        out.push_back(row.number);
+    return out;
+}
+
+// The seam's hook is a plain function: the fixture it acts on is named here.
+const PidDirFixture* g_hook_fixture = nullptr;
+
+// A removed directory cannot fail the walk: glibc's readdir reads the ENOENT of getdents on a directory
+// that is gone as its end, on every filesystem. getdents on a descriptor that is not a directory answers
+// ENOTDIR, which readdir passes on, so the hook puts a regular file over the descriptor the reader holds
+// (found by the device and inode of the fixture's fd directory).
+void replace_the_held_fd_directory_with_a_file() {
+    struct stat directory {};
+    if (::stat(g_hook_fixture->fd_dir().c_str(), &directory) != 0)
+        return;
+    yuzu::agent::ScopedFd file(::open((g_hook_fixture->pid_dir() / "stat").c_str(), O_RDONLY | O_CLOEXEC));
+    if (!file.valid())
+        return;
+    for (int fd = 0; fd < 1024; ++fd) {
+        struct stat held {};
+        if (fd != file.get() && ::fstat(fd, &held) == 0 && S_ISDIR(held.st_mode) &&
+            held.st_dev == directory.st_dev && held.st_ino == directory.st_ino) {
+            ::dup2(file.get(), fd);
+            return;
+        }
+    }
+}
+
+void swap_the_fd_directory_for_a_link() {
+    std::error_code ec;
+    const auto other = g_hook_fixture->root.path / "other_fd";
+    std::filesystem::create_directories(other, ec);
+    std::filesystem::create_symlink(g_hook_fixture->root.path / "target_a", other / "9", ec);
+    std::filesystem::rename(g_hook_fixture->fd_dir(), g_hook_fixture->pid_dir() / "fd_held", ec);
+    std::filesystem::create_directory_symlink(other, g_hook_fixture->fd_dir(), ec);
+}
+
+} // namespace
+
+TEST_CASE("the real Linux binding lists a directory shaped like /proc/<pid>",
+          "[open_descriptors][open_descriptors_real][agent]") {
+    const PidDirFixture fixture;
+    const auto pid_fd = fixture.open_pid_dir();
+    REQUIRE(pid_fd.valid());
+    const auto p = yuzu::agent::read_linux_descriptors_at_for_test(pid_fd.get(), 4242, nullptr);
+    CHECK(p.outcome == sh::ProcessOutcome::complete);
+    CHECK(p.error == 0);
+    auto numbers = numbers_of(p);
+    std::sort(numbers.begin(), numbers.end());
+    CHECK(numbers == std::vector<std::uint64_t>{3, 4});
+}
+
+TEST_CASE("a descriptor directory that stops being a directory after its open is a failed walk with its errno (#10231)",
+          "[open_descriptors][open_descriptors_real][agent]") {
+    const PidDirFixture fixture;
+    g_hook_fixture = &fixture;
+    const auto pid_fd = fixture.open_pid_dir();
+    REQUIRE(pid_fd.valid());
+    const auto p = yuzu::agent::read_linux_descriptors_at_for_test(pid_fd.get(), 4242,
+                                                                   replace_the_held_fd_directory_with_a_file);
+    CHECK(p.outcome == sh::ProcessOutcome::partial_enumeration_error);
+    CHECK(p.error == ENOTDIR);
+    CHECK(p.rows.empty());
+}
+
+TEST_CASE("a descriptor directory swapped for a link after its open changes no row (#10231)",
+          "[open_descriptors][open_descriptors_real][agent]") {
+    const PidDirFixture fixture;
+    g_hook_fixture = &fixture;
+    const auto pid_fd = fixture.open_pid_dir();
+    REQUIRE(pid_fd.valid());
+    const auto p = yuzu::agent::read_linux_descriptors_at_for_test(
+        pid_fd.get(), 4242, swap_the_fd_directory_for_a_link);
+    REQUIRE(std::filesystem::is_symlink(fixture.fd_dir())); // the swap happened
+    CHECK(p.outcome == sh::ProcessOutcome::complete);
+    auto numbers = numbers_of(p);
+    std::sort(numbers.begin(), numbers.end());
+    CHECK(numbers == std::vector<std::uint64_t>{3, 4}); // the held directory, never descriptor 9
+}
+
+TEST_CASE("a descriptor directory that is a link when the reader opens it is refused (#10231)",
+          "[open_descriptors][open_descriptors_real][agent]") {
+    const PidDirFixture fixture;
+    std::filesystem::rename(fixture.fd_dir(), fixture.pid_dir() / "fd_held");
+    std::filesystem::create_directory_symlink(fixture.pid_dir() / "fd_held", fixture.fd_dir());
+    const auto pid_fd = fixture.open_pid_dir();
+    REQUIRE(pid_fd.valid());
+    const int expected = sh::open_dir_no_follow_at(pid_fd.get(), "fd").err; // the helper's own errno
+    REQUIRE(expected != 0);
+    const auto p = yuzu::agent::read_linux_descriptors_at_for_test(pid_fd.get(), 4242, nullptr);
+    CHECK(p.outcome == sh::ProcessOutcome::unreadable);
+    CHECK(p.error == expected);
+    CHECK(p.rows.empty());
+}
+
+#endif
 
 #endif

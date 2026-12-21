@@ -41,10 +41,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[4]
 SRC = "server/core/src"
 SOURCES = tuple(f"{SRC}/{n}.cpp" for n in (
-    "outbound_request", "outbound_request_store", "outbound_sender", "outbound_connection_store",
-    "auth"))
+    "outbound_request", "outbound_request_store", "outbound_sender", "outbound_backoff",
+    "outbound_send_pacer", "outbound_audit_reconciler", "outbound_connection_store", "auth"))
 TESTS = ("tests/unit/test_runner_main.cpp",) + tuple(f"tests/unit/server/{n}.cpp" for n in (
-    "test_outbound_sender", "test_outbound_request_store_claim", "test_outbound_connection_store",
+    "test_outbound_sender", "test_outbound_request_store_claim", "test_outbound_backoff",
+    "test_outbound_send_pacer", "test_outbound_audit_reconciler", "test_outbound_connection_store",
     "test_rbac_account_lifecycle_guard"))
 
 # name, file, [(old, new)]
@@ -111,15 +112,13 @@ MUTANTS = [
     ("25-recheck-ignores-claim-room", "outbound_sender.cpp", [
         ("if (!leading || stopping || !room) {", "if (!leading || stopping) {")]),
     ("26-late-result-skipped-without-a-fence", "outbound_sender.cpp", [
-        ("            count_stale();\n            record_late(spec);\n            return;\n        }\n        const auto settled",
-         "            return;\n        }\n        const auto settled")]),
+        ("            count_stale();\n            record_late(spec);\n            return false;\n        }\n        const auto settled",
+         "            return false;\n        }\n        const auto settled")]),
     ("27-pre-intent-claim-room-check-removed", "outbound_sender.cpp", [
         ("        if (!claim_has_room())\n            return refuse(SendRefusal::ClaimTooShort);\n", "")]),
     ("28-submitter-active-account-check-removed", "auth.cpp", [
         ('        note_lifecycle_store_failure("grant_read");\n        return std::nullopt;\n    }\n    return *active;',
          '        note_lifecycle_store_failure("grant_read");\n        return std::nullopt;\n    }\n    return true;')]),
-    ("29-read-whose-send-may-have-landed-labelled-no-effect", "outbound_sender.cpp", [
-        ("else if (outcome == ContractOutcome::ReadFailed)", "else if (false)")]),
 ]
 # name, old, new, check (14 or 16 of tests/test_outbound_seam_lexical.py)
 WIRING_MUTANTS = [

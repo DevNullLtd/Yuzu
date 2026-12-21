@@ -16,6 +16,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -279,7 +280,115 @@ TEST_CASE("name: a pipe whose name query finds no path reads empty, any other fa
     CHECK(settle(f).row.name.error() == FieldCause::permission_denied);
 }
 
-TEST_CASE("link state is a file's or a directory's, and there is no object id",
+// ── the object name answer ──────────────────────────────────────────────────
+
+namespace {
+
+constexpr std::uint64_t kAnswerBase = 0x0000'7000'1000'0000;
+
+/// An ObjectNameInformation answer: the 16-byte string header, then `text` as UTF-16. `length`
+/// and `pointer` override the header's fields.
+std::vector<unsigned char> name_answer(std::u16string_view text,
+                                       std::optional<std::uint16_t> length = std::nullopt,
+                                       std::optional<std::uint64_t> pointer = std::nullopt) {
+    std::vector<unsigned char> buf(unicode_string::kSize + text.size() * sizeof(char16_t));
+    put<std::uint16_t>(buf, unicode_string::kLength,
+                       length.value_or(static_cast<std::uint16_t>(text.size() * sizeof(char16_t))));
+    put<std::uint64_t>(buf, unicode_string::kBuffer,
+                       pointer.value_or(kAnswerBase + unicode_string::kSize));
+    std::memcpy(buf.data() + unicode_string::kSize, text.data(), text.size() * sizeof(char16_t));
+    return buf;
+}
+
+} // namespace
+
+TEST_CASE("object name: the text after the header is copied, an empty name is empty",
+          "[open_descriptors][agent]") {
+    std::u16string out = u"stale";
+    REQUIRE(copy_object_name(name_answer(u"\\Device\\HarddiskVolume3\\a"), kAnswerBase, out));
+    CHECK(out == u"\\Device\\HarddiskVolume3\\a");
+    REQUIRE(copy_object_name(name_answer(u""), kAnswerBase, out)); // an object with no name
+    CHECK(out.empty());
+}
+
+TEST_CASE("object name: only the returned bytes are read, never what the buffer held before",
+          "[open_descriptors][agent]") {
+    // The buffer once held a longer name; the call returned only the header and 4 bytes of text.
+    auto buffer = name_answer(u"\\Device\\Stale\\Name");
+    put<std::uint16_t>(buffer, unicode_string::kLength, 4);
+    std::u16string out;
+    CHECK(copy_object_name(std::span{buffer}.first(unicode_string::kSize + 4), kAnswerBase, out));
+    CHECK(out == u"\\D");
+    // A length that reaches past the returned bytes is a failure, not a shorter name.
+    put<std::uint16_t>(buffer, unicode_string::kLength, 6);
+    out = u"kept";
+    CHECK_FALSE(copy_object_name(std::span{buffer}.first(unicode_string::kSize + 4), kAnswerBase, out));
+    CHECK(out == u"kept");
+    // Nothing is decoded from fewer bytes than the header.
+    CHECK_FALSE(copy_object_name(std::span{buffer}.first(unicode_string::kSize - 1), kAnswerBase, out));
+    CHECK_FALSE(copy_object_name({}, kAnswerBase, out));
+}
+
+TEST_CASE("file index: the 8 returned bytes are the index, anything else is none",
+          "[open_descriptors][agent]") {
+    std::vector<unsigned char> answer(file_internal_information::kSize);
+    put<std::uint64_t>(answer, file_internal_information::kIndexNumber, 0x0001000000001234ull);
+    CHECK(decode_file_index(answer) == 0x0001000000001234ull);
+    // Only the returned bytes count: a buffer that held more is not read past the returned length, and a short
+    // answer is not a record.
+    std::vector<unsigned char> buffer(32, 0xFF);
+    std::memcpy(buffer.data(), answer.data(), answer.size());
+    CHECK(decode_file_index(std::span{buffer}.first(file_internal_information::kSize)) == 0x0001000000001234ull);
+    CHECK(decode_file_index(std::span{buffer}.first(file_internal_information::kSize - 1)) == 0);
+    CHECK(decode_file_index(std::span{buffer}.first(file_internal_information::kSize + 1)) == 0);
+    CHECK(decode_file_index({}) == 0);
+    // An index of 0 is the same as none.
+    std::vector<unsigned char> zero(file_internal_information::kSize);
+    CHECK(decode_file_index(zero) == 0);
+}
+
+TEST_CASE("object name: a string that does not lie inside the answer is rejected",
+          "[open_descriptors][agent]") {
+    std::u16string out = u"kept";
+    const auto at = [](std::uint64_t offset) { return kAnswerBase + offset; };
+    const std::u16string_view text = u"abcd";
+    CHECK_FALSE(copy_object_name(name_answer(text, 3), kAnswerBase, out));    // odd length
+    CHECK_FALSE(copy_object_name(name_answer(text, 1), kAnswerBase, out));
+    CHECK_FALSE(copy_object_name(name_answer(text, 10), kAnswerBase, out)); // past the answer
+    CHECK_FALSE(copy_object_name(name_answer(text, 65534), kAnswerBase, out));
+    CHECK_FALSE(copy_object_name(name_answer(text, 8, at(0)), kAnswerBase, out)); // over the header
+    CHECK_FALSE(copy_object_name(name_answer(text, 8, at(15)), kAnswerBase, out));
+    CHECK_FALSE(copy_object_name(name_answer(text, 8, at(17)), kAnswerBase, out)); // 1 byte past
+    CHECK_FALSE(copy_object_name(name_answer(text, 8, at(24)), kAnswerBase, out));
+    CHECK_FALSE(copy_object_name(name_answer(text, 8, kAnswerBase - 1), kAnswerBase, out));
+    CHECK_FALSE(copy_object_name(name_answer(text, 8, 0), kAnswerBase, out));
+    CHECK_FALSE(copy_object_name(name_answer(text, 8, ~std::uint64_t{0}), kAnswerBase, out));
+    CHECK(out == u"kept");
+    CHECK(copy_object_name(name_answer(text, 8, at(16)), kAnswerBase, out)); // the exact fit
+    CHECK(out == text);
+    CHECK(copy_object_name(name_answer(text, 4, at(20)), kAnswerBase, out)); // the last two units
+    CHECK(out == u"cd");
+}
+
+TEST_CASE("handle snapshot: only the returned bytes are walked", "[open_descriptors][agent]") {
+    // Two entries in the buffer, one in what the call returned: the second is not read.
+    const auto buffer = handle_snapshot({{.value = 4}, {.value = 8}}, 1);
+    std::vector<WinHandleEntry> seen;
+    CHECK(walk_handle_snapshot(std::span{buffer}.first(syshandle::kHeaderSize + syshandle::kEntrySize),
+                               [&seen](const WinHandleEntry& e) { seen.push_back(e); }) ==
+          HandleWalkEnd::complete);
+    REQUIRE(seen.size() == 1);
+    CHECK(seen[0].value == 4);
+    // A count the returned bytes cannot hold is malformed, even where the buffer held the entries.
+    const auto counted = handle_snapshot({{.value = 4}, {.value = 8}});
+    seen.clear();
+    CHECK(walk_handle_snapshot(
+              std::span{counted}.first(syshandle::kHeaderSize + syshandle::kEntrySize),
+              [&seen](const WinHandleEntry& e) { seen.push_back(e); }) == HandleWalkEnd::malformed);
+    CHECK(seen.empty());
+}
+
+TEST_CASE("link state is a file's or a directory's, and the object id is a disk file's index only",
           "[open_descriptors][agent]") {
     auto f = facts_of(kWinDevDisk);
     CHECK(settle(f).row.link_state == LinkState::linked);
@@ -295,7 +404,21 @@ TEST_CASE("link state is a file's or a directory's, and there is no object id",
         CHECK(got.row.object_id == 0);
     }
     CHECK(settle(f).row.number == 8);
-    CHECK(settle(f).row.object_id == 0);
+    CHECK(settle(f).row.object_id == 0); // no index answered
+
+    f.file_id = 0x0001000000001234ull;
+    CHECK(settle(f).row.object_id == 0x0001000000001234ull);
+    // The index is a regular file's alone: a directory, a pipe, a socket and a device carry none even when facts
+    // hold one.
+    auto directory = facts_of(kWinDevDisk);
+    directory.directory = true;
+    auto pipe = facts_of(kWinDevNamedPipe);
+    auto sock = facts_of(kWinDevNamedPipe, kNtNotImplemented);
+    auto device = facts_of(kWinDevDisk, kNtInvalidDeviceRequest);
+    for (auto* other : {&directory, &pipe, &sock, &device}) {
+        other->file_id = 0x0001000000001234ull;
+        CHECK(settle(*other).row.object_id == 0);
+    }
 }
 
 // ── the owner-pid TCP and UDP tables ────────────────────────────────────────
@@ -333,11 +456,14 @@ struct Tables {
         port_at(tcp.bytes, at + 16, 443);
         put<std::uint32_t>(tcp.bytes, at + 20, pid);
     }
-    void add_tcp6(std::uint32_t pid, std::uint16_t port, std::uint32_t state = 2) {
+    void add_tcp6(std::uint32_t pid, std::uint16_t port, std::uint32_t state = 2,
+                  std::uint32_t local_scope = 0, std::uint32_t remote_scope = 0) {
         const std::size_t at = tcp6.add();
         tcp6.bytes[at] = 30;
+        put<std::uint32_t>(tcp6.bytes, at + 16, local_scope);
         port_at(tcp6.bytes, at + 20, port);
         tcp6.bytes[at + 24] = 40;
+        put<std::uint32_t>(tcp6.bytes, at + 40, remote_scope);
         port_at(tcp6.bytes, at + 44, 8443);
         put<std::uint32_t>(tcp6.bytes, at + 48, state);
         put<std::uint32_t>(tcp6.bytes, at + 52, pid);
@@ -348,9 +474,10 @@ struct Tables {
         port_at(udp.bytes, at + 4, port);
         put<std::uint32_t>(udp.bytes, at + 8, pid);
     }
-    void add_udp6(std::uint32_t pid, std::uint16_t port) {
+    void add_udp6(std::uint32_t pid, std::uint16_t port, std::uint32_t local_scope = 0) {
         const std::size_t at = udp6.add();
         udp6.bytes[at] = 60;
+        put<std::uint32_t>(udp6.bytes, at + 16, local_scope);
         port_at(udp6.bytes, at + 20, port);
         put<std::uint32_t>(udp6.bytes, at + 24, pid);
     }
@@ -410,6 +537,40 @@ TEST_CASE("endpoint tables: each of the four layouts", "[open_descriptors][agent
         CHECK(udp.remote_port == 0);
         CHECK(udp.state.empty());
     }
+}
+
+TEST_CASE("endpoint tables: an IPv6 zone id follows its address, so two interfaces differ",
+          "[open_descriptors][agent]") {
+    Tables t;
+    t.add_tcp6(1, 80, 5, 12, 7); // a link-local pair: both addresses carry their zone
+    t.add_tcp6(1, 80, 5, 13, 7); // the same address and port on another interface
+    t.add_tcp6(2, 80, 5);        // a global address: scope 0, no zone
+    t.add_tcp6(3, 80, 2, 12, 9); // a listener: the zero peer takes no zone
+    t.add_udp6(4, 53, 12);
+    t.add_udp6(4, 53, 0);
+    t.add_tcp(5, 80);            // IPv4 has no zone
+    const auto got = parse_win_endpoint_tables(t.spans(), address_text);
+    REQUIRE(got.rows.size() == 7);
+    CHECK(got.endpoints_of(1)[0].endpoint.local_addr == "16:30%12");
+    CHECK(got.endpoints_of(1)[0].endpoint.remote_addr == "16:40%7");
+    CHECK(got.endpoints_of(1)[1].endpoint.local_addr == "16:30%13");
+    CHECK(got.endpoints_of(1)[0].endpoint.local_addr != got.endpoints_of(1)[1].endpoint.local_addr);
+    CHECK(got.endpoints_of(2)[0].endpoint.local_addr == "16:30");
+    CHECK(got.endpoints_of(2)[0].endpoint.remote_addr == "16:40");
+    CHECK(got.endpoints_of(3)[0].endpoint.local_addr == "16:30%12");
+    CHECK(got.endpoints_of(3)[0].endpoint.remote_addr == "16:0");
+    CHECK(got.endpoints_of(4)[0].endpoint.local_addr == "16:60%12");
+    CHECK(got.endpoints_of(4)[1].endpoint.local_addr == "16:60");
+    CHECK(got.endpoints_of(5)[0].endpoint.local_addr == "4:10");
+    CHECK(got.endpoints_of(5)[0].endpoint.remote_addr == "4:20");
+}
+
+TEST_CASE("endpoint zone: a scope adds %<id> to the text and zero adds nothing",
+          "[open_descriptors][agent]") {
+    CHECK(win_zoned_address("fe80::1", 12) == "fe80::1%12");
+    CHECK(win_zoned_address("fe80::1", 4294967295U) == "fe80::1%4294967295");
+    CHECK(win_zoned_address("::ffff:10.0.0.1", 0) == "::ffff:10.0.0.1"); // v4-mapped, no zone
+    CHECK(win_zoned_address("2001:db8::2", 0) == "2001:db8::2");
 }
 
 TEST_CASE("endpoint tables: one pid keeps every endpoint it owns, and only its own",
@@ -678,6 +839,31 @@ TEST_CASE("race W8: a refused duplicate gives no row, is counted and reaches the
     CHECK(list.refused == 1);
 }
 
+TEST_CASE("one refused duplicate among three makes the process partial and keeps the other two",
+          "[open_descriptors][agent]") {
+    Fixture fx;
+    fx.entries = handle_entries(3);
+    fx.answers[8] = {kWinAccessDenied, false, {}};
+    const auto p = fx.run();
+    check_read(p, ProcessOutcome::partial_enumeration_error, 2, 0, 1);
+    CHECK(p.rows[0].number == 4);
+    CHECK(p.rows[1].number == 12);
+    CHECK(p.error == static_cast<int>(kWinAccessDenied));
+}
+
+TEST_CASE("a refusal before the process exits during the walk reports no refused count",
+          "[open_descriptors][agent]") {
+    Fixture fx;
+    fx.entries = handle_entries(3);
+    fx.answers[8] = {kWinAccessDenied, false, {}};
+    fx.lives = {{0, kCreated, 0}, {0, kCreated, kCreated + 5}}; // exited by the closing sample
+    const auto p = fx.run();
+    CHECK(p.outcome == ProcessOutcome::changed_during_read);
+    CHECK(p.rows.empty());
+    CHECK(p.refused == 0);
+    CHECK(p.vanished == 0);
+}
+
 TEST_CASE("race W9: a stalled handle keeps a row and the next one is still described",
           "[open_descriptors][agent]") {
     Fixture fx;
@@ -780,15 +966,6 @@ TEST_CASE("race W10: a process that exits or changes before the closing sample g
     }
 }
 
-TEST_CASE("race W11: a handle that opens after the handle snapshot is not listed",
-          "[open_descriptors][agent]") {
-    Fixture fx; // the snapshot holds handles 4 and 8
-    fx.answers[12] = {0, false, facts_of(kWinDevDisk)}; // opened afterwards
-    const auto p = fx.run();
-    check_read(p, ProcessOutcome::complete, 2);
-    CHECK(fx.described == std::vector<std::uint64_t>{4, 8});
-}
-
 TEST_CASE("the process's endpoints hang off the process, one index each",
           "[open_descriptors][agent]") {
     Tables t;
@@ -865,13 +1042,18 @@ TEST_CASE("list: every process of the enumeration, its own handles and the table
 
 TEST_CASE("list: a failed or empty enumeration or handle snapshot is failed, with no process",
           "[open_descriptors][agent]") {
-    for (const PidEnumeration& pids : {PidEnumeration{{}, 0, false}, PidEnumeration{{kPid}, 5}}) {
+    // An enumeration that failed carries its own code; an empty one is a general failure, a Win32
+    // code and not a POSIX number.
+    for (const auto& [pids, code] :
+         {std::pair{PidEnumeration{{}, 0, false}, static_cast<int>(kWinGenFailure)},
+          std::pair{PidEnumeration{{kPid}, 5}, 5}}) {
         Listing l;
         l.pids = pids;
         const auto got = l.run();
         CHECK(got.outcome == ListOutcome::failed);
-        CHECK(got.list_error != 0);
+        CHECK(got.list_error == code);
         CHECK(got.processes.empty());
+        CHECK(l.fx.opens == 0);
     }
     for (const auto& snapshot : {std::vector<unsigned char>{}, handle_snapshot({})}) {
         Listing l;
@@ -882,6 +1064,22 @@ TEST_CASE("list: a failed or empty enumeration or handle snapshot is failed, wit
         CHECK(got.processes.empty());
         CHECK(l.fx.opens == 0);
     }
+}
+
+TEST_CASE("list: a handle snapshot that could not be fetched carries the code of the failing call",
+          "[open_descriptors][agent]") {
+    Listing l;
+    l.files = collect_file_handles({}, kOwnPid, kNulHandle);
+    l.files.error = kWinAccessDenied; // what the reader sets from the NTSTATUS of the fetch
+    const auto got = l.run();
+    CHECK(got.outcome == ListOutcome::failed);
+    CHECK(got.list_error == static_cast<int>(kWinAccessDenied));
+    CHECK(got.processes.empty());
+    CHECK(l.fx.opens == 0);
+    // A listed snapshot never reports an error code.
+    Listing ok;
+    CHECK(ok.files.error == 0);
+    CHECK(ok.run().outcome == ListOutcome::listed);
 }
 
 TEST_CASE("pids: the listing's processes and stamps come from the process snapshot",

@@ -233,6 +233,42 @@ TEST_CASE("acquire_until takes a free slot, gives up on a held one and sees aban
     slot.release();
 }
 
+TEST_CASE("a wait for a held slot ends within the grace once the caller's stop flag is set",
+          "[bounded_os_call][agent]") {
+    using Slot = SingleFlightSlot;
+    Slot slot;
+    const auto held = slot.try_acquire();
+    REQUIRE(held.result == Slot::Acquire::acquired);
+    yuzu::test::ScopeExit free_it{[&slot] { slot.release(); }};
+    std::atomic<bool> stop{false};
+    auto waiter = std::async(std::launch::async, [&] {
+        return slot.acquire_until(std::chrono::steady_clock::now() + 1h, &stop);
+    });
+    // the waiter is parked: the stop flag is raised after it, and nothing else ends the wait
+    REQUIRE(yuzu::test::spin_until([&slot] { return slot.waiters() == 1; }));
+    stop = true;
+    yuzu::test::must_return_within(60s, "a slot wait with the stop flag set", [&] {
+        CHECK(waiter.get().result == Slot::Acquire::busy);
+    });
+}
+
+TEST_CASE("a slot wait with a stop flag that is not set still takes the slot when it is released",
+          "[bounded_os_call][agent]") {
+    using Slot = SingleFlightSlot;
+    Slot slot;
+    REQUIRE(slot.try_acquire().result == Slot::Acquire::acquired);
+    std::atomic<bool> stop{false};
+    auto waiter = std::async(std::launch::async, [&] {
+        return slot.acquire_until(std::chrono::steady_clock::now() + 1h, &stop);
+    });
+    REQUIRE(yuzu::test::spin_until([&slot] { return slot.waiters() == 1; }));
+    slot.release();
+    yuzu::test::must_return_within(60s, "a slot wait that is released", [&] {
+        CHECK(waiter.get().result == Slot::Acquire::acquired);
+    });
+    slot.release();
+}
+
 TEST_CASE("a spent budget releases the slot, starts nothing and answers TimedOut",
           "[bounded_os_call][agent]") {
     static SingleFlightSlot slot;
@@ -246,6 +282,29 @@ TEST_CASE("a spent budget releases the slot, starts nothing and answers TimedOut
         slot.release();
     }
     CHECK(calls->load() == 0);
+}
+
+TEST_CASE("a negative deadline reads as spent and a huge one is clamped before it becomes a time point",
+          "[bounded_os_call][agent]") {
+    static SingleFlightSlot slot;
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    for (const auto wait : {SlotWait::none, SlotWait::within_deadline}) {
+        const auto spent = bounded_single_flight(slot, -5s, wait, [calls] { return ++*calls; });
+        CHECK(spent.status == BoundedStatus::TimedOut);
+        CHECK_FALSE(spent.value.has_value());
+        CHECK(slot.try_acquire().result == SingleFlightSlot::Acquire::acquired);
+        slot.release();
+    }
+    CHECK(calls->load() == 0);
+
+    // milliseconds::max() added to now() would overflow the clock's rep; clamped, the call runs.
+    for (const auto wait : {SlotWait::none, SlotWait::within_deadline}) {
+        const auto r =
+            bounded_single_flight(slot, std::chrono::milliseconds::max(), wait, [] { return 7; });
+        CHECK(r.status == BoundedStatus::Completed);
+        REQUIRE(r.value.has_value());
+        CHECK(*r.value == 7);
+    }
 }
 
 TEST_CASE("a call that throws answers TimedOut with threw set; a call that stalls answers it clear",

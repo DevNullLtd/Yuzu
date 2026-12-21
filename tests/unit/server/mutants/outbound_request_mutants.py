@@ -53,7 +53,7 @@ MUTANTS = [
         ("return digest_fields({submitter, connection, definition_id});",
          "return digest_fields({connection, definition_id});")]),
     ("03-cap-check-removed", "outbound_request_store.cpp", [
-        ("if (*queued >= kMaxQueuedRequests || *queued_bytes + req.body_bytes > kMaxQueuedBytes) {",
+        ("if (*queued >= kMaxQueuedRequests || *queued_bytes + req.body_bytes > kMaxQueuedBytes ||\n            *queued_mine >= kMaxQueuedPerSubmitter) {",
          "if (false) {")]),
     ("04-cap-outside-the-lock", "outbound_request_store.cpp", [
         ('"SELECT pg_advisory_xact_lock(hashtextextended(\'outbound_request_store:enqueue\', 0))";',
@@ -76,8 +76,8 @@ MUTANTS = [
     ("11-schema-probe-removed", "outbound_request_store.cpp", [
         ("if (!schema_sound(lease.get()))", "if (false && !schema_sound(lease.get()))")]),
     ("12-pack-digest-not-bound", "outbound_enqueue_service.cpp", [
-        ("pack->digest(), request.definition_id,\n                       request.connection_id, kOutboundRegistryVersion, *variables);",
-         "Sha256Digest{}, request.definition_id,\n                       request.connection_id, kOutboundRegistryVersion, *variables);")]),
+        ("out.pack->version(), out.pack->digest(),",
+         "out.pack->version(), Sha256Digest{},")]),
     ("13-existing-key-refused-when-full", "outbound_request_store.cpp", [
         ("        if (found)\n            return answer_existing(*found);\n",
          "        if (found && false)\n            return answer_existing(*found);\n")]),
@@ -97,13 +97,23 @@ MUTANTS = [
     ("19-lock-wait-bound-removed", "outbound_request_store.cpp", [
         ("std::to_string(kEnqueueLockWait.count())", 'std::string{"600000"}')]),
     ("20-store-error-read-as-no-connection", "outbound_enqueue_service.cpp", [
-        ("connection.error() == ConnectionError::NotFound ? E::UnknownConnection\n                                                                      : E::Unavailable",
+        ("connection.error() == ConnectionError::NotFound\n                                   ? E::UnknownConnection\n                                   : E::Unavailable",
          "E::UnknownConnection")]),
     ("23-read-degrade-never-counted", "outbound_request_store.cpp", [
         ("metrics->counter(kDegradeMetric, {{\"reason\", reason}}).increment();", "(void)reason;")]),
     ("24-get-query-error-not-counted", "outbound_request_store.cpp", [
         ("failure(res, \"read failed\"));\n        count_degrade(metrics_, kReasonQueryError);",
          "failure(res, \"read failed\"));")]),
+    ("25-enqueue-does-not-set-the-submit-flag", "outbound_request_store.cpp", [
+        ('"now() + make_interval(secs => $12::double precision), $13, true) "',
+         '"now() + make_interval(secs => $12::double precision), $13, false) "')]),
+    ("26-submit-clear-lowers-the-sender-flag", "outbound_request_store.cpp", [
+        ('"UPDATE outbound_request_store.request SET submit_audit_owed = false WHERE id = "',
+         '"UPDATE outbound_request_store.request SET audit_owed = false WHERE id = "')]),
+    ("27-service-never-clears-the-submit-flag", "outbound_enqueue_service.cpp", [
+        ("} else if (!outcome->existing) {", "} else if (false) {")]),
+    ("28-service-clears-the-flag-of-an-existing-request", "outbound_enqueue_service.cpp", [
+        ("} else if (!outcome->existing) {", "} else {")]),
 ]
 WIRING_MUTANTS = [
     ("21-request-store-not-reset-before-connection-store",

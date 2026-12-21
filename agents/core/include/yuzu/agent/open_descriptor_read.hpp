@@ -8,7 +8,8 @@
  *
  * Windows lists File-object handles only: files, directories, pipes, sockets, devices and, where
  * the queries cannot separate them, `other`. A row's number is the handle value, its name the NT
- * object name (\Device\...) and its object_id 0. A socket's endpoints are not joined to its row:
+ * object name (\Device\...) and its object_id the file index of a regular disk file (0 for every other
+ * kind, and for a file whose index query did not answer). A socket's endpoints are not joined to its row:
  * those of the process are in ProcessDescriptors::pid_endpoints, and the row says `pid_only`,
  * `not_in_tables` or `unavailable`. `error` is a Win32 code. Each query on a duplicated handle
  * runs on a probe thread: a handle that does not answer inside its stall wait, matches a query

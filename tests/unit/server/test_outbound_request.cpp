@@ -225,5 +225,5 @@ TEST_CASE("sender constants: the claim outlasts a send, its drain and the margin
     CHECK(kClaimTtl > kSendDeadline + kTransportDrainAllowance + kClaimMargin);
     CHECK(kClaimTtl == std::chrono::seconds{120});
     CHECK(kSendDeadline == std::chrono::seconds{30});
-    CHECK(kRetryHold == std::chrono::seconds{60});
+    CHECK(kHeldCheckDelay == std::chrono::seconds{60});
 }

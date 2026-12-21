@@ -39,6 +39,13 @@ Live from PR 1.6:
      the enqueue service, its thread under the job's assertion and leader gate, and the thread joined
      before the sender and the stores are reset. A source scan; it does not prove behaviour. Check 14
      also requires the connection store's destination-mismatch sink to be wired.
+Live from PR 1.7:
+ 16 (extended). the audit reconciler's thread is wired the same way (declared, started under
+     `lifecycle_mu_` with the same recheck, under its own job's assertion and leader gate) and joined
+     before the sender thread, the sender and the stores.
+ 17. `outbound_sender.cpp` starts a thread only inside `WorkerGroup`, whose destructor and
+     `join_all` join every thread; it never detaches one. So the one join of the sender thread in
+     `server.cpp` covers every worker `run()` started. A source scan; it does not prove behaviour.
 Check 3 has no target yet (no file includes an outbound store): it is a function with a synthetic
 mutant (a self-test input that must fail) so a target-less check cannot rot. A later PR makes it
 live and extends ONE_ONE_FILES.
@@ -483,6 +490,19 @@ def check16(server_text):
         problems.append("the sender members are not declared after the enqueue service")
     if first(r"\bstd::thread\s+outbound_sender_thread_\s*;") is None:
         problems.append("outbound_sender_thread_ is not declared")
+    if first(r"\bstd::thread\s+outbound_reconcile_thread_\s*;") is None:
+        problems.append("outbound_reconcile_thread_ is not declared")
+    if first(r'YUZU_ASSERT_BACKGROUND_JOB\s*\(\s*"outbound_request\.audit_reconcile"\s*\)') is None:
+        problems.append("the reconciler thread does not assert its background job")
+    if first(r'leader_gate_permits\s*<\s*background_job_class\s*\(\s*'
+             r'"outbound_request\.audit_reconcile"\s*\)\s*>') is None:
+        problems.append("the reconciler is not behind the leader gate")
+    if first(r"std::lock_guard\s*<\s*std::mutex\s*>\s*\w+\s*\(\s*lifecycle_mu_\s*\)\s*;"
+             r"\s*if\s*\(\s*outbound_reconciler_\s*&&\s*!\s*teardown_complete_\s*&&\s*!\s*"
+             r"stop_requested_\s*\.\s*load\s*\([^)]*\)\s*\)\s*\{\s*outbound_reconcile_thread_"
+             r"\s*=\s*std::thread") is None:
+        problems.append("the reconciler thread is not started under lifecycle_mu_ with the "
+                        "teardown_complete_/stop_requested_ recheck")
     if first(r'YUZU_ASSERT_BACKGROUND_JOB\s*\(\s*"outbound_request\.deliver"\s*\)') is None:
         problems.append("the sender thread does not assert its background job")
     if first(r'leader_gate_permits\s*<\s*background_job_class\s*\(\s*"outbound_request\.deliver"'
@@ -503,14 +523,56 @@ def check16(server_text):
     if cleared is None or cleared > (first(r"\boutbound_connection_store_\.reset\s*\(\s*\)") or 0):
         problems.append("stop() does not clear the binding-mismatch sink before the store is reset")
     order = [
+        first(r"\boutbound_reconcile_thread_\.join\s*\(\s*\)"),
         first(r"\boutbound_sender_thread_\.join\s*\(\s*\)"),
         first(r"\boutbound_sender_\.reset\s*\(\s*\)"),
+        first(r"\boutbound_reconciler_\.reset\s*\(\s*\)"),
         first(r"\boutbound_enqueue_service_\.reset\s*\(\s*\)"),
         first(r"\boutbound_request_store_\.reset\s*\(\s*\)"),
         first(r"\boutbound_connection_store_\.reset\s*\(\s*\)"),
     ]
     if None in order or order != sorted(order):
         problems.append("the sender thread is not joined before the sender and the stores are reset")
+    return problems
+
+
+# --- the worker pool joins every thread it starts (check 17) ----------------------------------
+SENDER_CPP = "server/core/src/outbound_sender.cpp"
+
+
+def check17(sender_text):
+    """Problems with the sender's worker threads in outbound_sender.cpp: a thread started anywhere
+    but in the WorkerGroup class, a WorkerGroup whose destructor or join_all does not join, a
+    detach, or run() that does not start its workers through a WorkerGroup. A source scan: it says
+    nothing about what runs."""
+    code = _strip_comments(sender_text)
+    problems = []
+    group = re.search(r"\bclass\s+WorkerGroup\b\s*\{", code)
+    if group is None:
+        return ["outbound_sender.cpp has no WorkerGroup class"]
+    # the class body: from its opening brace to the matching close
+    depth, i = 0, group.end() - 1
+    while i < len(code):
+        depth += code[i] == "{"
+        depth -= code[i] == "}"
+        if depth == 0:
+            break
+        i += 1
+    body = code[group.end() - 1:i + 1]
+    outside = code[:group.start()] + code[i + 1:]
+    if re.search(r"\bstd::thread\b(?!\s*>)", outside) and re.search(
+            r"\bstd::thread\s*(\w+\s*)?[({]", outside):
+        problems.append("a thread is started outside WorkerGroup")
+    if re.search(r"\.\s*detach\s*\(", code):
+        problems.append("a thread is detached")
+    if not re.search(r"~WorkerGroup\s*\(\s*\)\s*\{\s*join_all\s*\(\s*\)\s*;\s*\}", body):
+        problems.append("the WorkerGroup destructor does not join")
+    if not re.search(r"void\s+join_all\s*\(\s*\)\s*noexcept\s*\{[^}]*\.\s*join\s*\(\s*\)", body,
+                     re.S):
+        problems.append("WorkerGroup::join_all does not join")
+    if not re.search(r"void\s+OutboundSender::run\s*\(\s*\)\s*\{[^}]*\bWorkerGroup\s+\w+\s*;"
+                     r"[^}]*\.\s*start\s*\(", code, re.S):
+        problems.append("run() does not start its workers through a WorkerGroup")
     return problems
 
 
@@ -652,16 +714,25 @@ class Check16(unittest.TestCase):
     std::unique_ptr<outbound::HttplibOutboundTransport> outbound_transport_;
     std::unique_ptr<outbound::OutboundSender> outbound_sender_;
     std::thread outbound_sender_thread_;
+    std::thread outbound_reconcile_thread_;
     a = std::make_unique<outbound::OutboundRequestStore>(*p);
     b = std::make_unique<outbound::OutboundSender>(deps);
     std::lock_guard<std::mutex> life(lifecycle_mu_);
     if (outbound_sender_ && !teardown_complete_ && !stop_requested_.load(std::memory_order_acquire)) {
         outbound_sender_thread_ = std::thread([this]() {});
     }
+    std::lock_guard<std::mutex> life(lifecycle_mu_);
+    if (outbound_reconciler_ && !teardown_complete_ && !stop_requested_.load(std::memory_order_acquire)) {
+        outbound_reconcile_thread_ = std::thread([this]() {});
+    }
     YUZU_ASSERT_BACKGROUND_JOB("outbound_request.deliver");
+    YUZU_ASSERT_BACKGROUND_JOB("outbound_request.audit_reconcile");
     if (leader_gate_permits<background_job_class("outbound_request.deliver")>(e)) {}
+    if (leader_gate_permits<background_job_class("outbound_request.audit_reconcile")>(e)) {}
+    outbound_reconcile_thread_.join();
     outbound_sender_thread_.join();
     outbound_sender_.reset();
+    outbound_reconciler_.reset();
     outbound_enqueue_service_.reset();
     outbound_request_store_.reset();
     outbound_connection_store_->set_binding_mismatch_sink({});
@@ -687,6 +758,19 @@ class Check16(unittest.TestCase):
         self.assertTrue(check16(swap("outbound_sender_thread_.join();",
                                      "outbound_request_store_.reset();")))
         self.assertTrue(check16(self.GOOD.replace("    outbound_sender_thread_.join();\n", "")))
+        # the reconciler's thread: not joined, joined late, no assertion, no leader gate, no recheck
+        self.assertTrue(check16(self.GOOD.replace("    outbound_reconcile_thread_.join();\n", "")))
+        self.assertTrue(check16(swap("outbound_reconcile_thread_.join();",
+                                     "outbound_sender_.reset();")))
+        self.assertTrue(check16(self.GOOD.replace(
+            'YUZU_ASSERT_BACKGROUND_JOB("outbound_request.audit_reconcile");', "")))
+        self.assertTrue(check16(self.GOOD.replace(
+            'leader_gate_permits<background_job_class("outbound_request.audit_reconcile")>(e)',
+            "true")))
+        self.assertTrue(check16(self.GOOD.replace(
+            "if (outbound_reconciler_ && !teardown_complete_ && "
+            "!stop_requested_.load(std::memory_order_acquire))", "if (outbound_reconciler_)")))
+        self.assertTrue(check16(self.GOOD.replace("    std::thread outbound_reconcile_thread_;\n", "")))
         self.assertTrue(check16(self.GOOD.replace(
             'YUZU_ASSERT_BACKGROUND_JOB("outbound_request.deliver");', "")))
         self.assertTrue(check16(self.GOOD.replace(
@@ -706,6 +790,45 @@ class Check16(unittest.TestCase):
         self.assertTrue(check16(self.GOOD.replace(
             "    outbound_connection_store_->set_binding_mismatch_sink({});\n", "")))
         self.assertTrue(check16(""))
+
+
+class Check17(unittest.TestCase):
+    GOOD = """
+    class WorkerGroup {
+    public:
+        ~WorkerGroup() { join_all(); }
+        void start(std::function<void()> fn) { threads_.emplace_back(std::move(fn)); }
+        void join_all() noexcept {
+            for (auto& t : threads_) {
+                if (t.joinable())
+                    t.join();
+            }
+        }
+    private:
+        std::vector<std::thread> threads_;
+    };
+    void OutboundSender::run() {
+        WorkerGroup group;
+        group.start([this] { worker_loop(false); });
+        worker_loop(true);
+        group.join_all();
+    }
+"""
+
+    def test_the_real_sender_joins_every_worker(self):
+        text = (ROOT / SENDER_CPP).read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], check17(text))
+
+    def test_check17_mutants(self):
+        self.assertEqual([], check17(self.GOOD))
+        self.assertTrue(check17(self.GOOD.replace("~WorkerGroup() { join_all(); }",
+                                                  "~WorkerGroup() {}")))
+        self.assertTrue(check17(self.GOOD.replace("t.join();", "t.detach();")))
+        self.assertTrue(check17(self.GOOD.replace("t.join();", ";")))
+        self.assertTrue(check17(self.GOOD.replace("WorkerGroup group;", "")))
+        self.assertTrue(check17(self.GOOD + "\nvoid f() { std::thread t([] {}); }\n"))
+        self.assertTrue(check17(self.GOOD.replace("class WorkerGroup", "class Other")))
+        self.assertTrue(check17(""))
 
 
 class Check6RealTree(unittest.TestCase):
