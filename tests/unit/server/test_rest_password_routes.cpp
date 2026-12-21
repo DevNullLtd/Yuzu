@@ -1970,3 +1970,53 @@ TEST_CASE("password routes: under sso-only an unreadable break-glass arm state i
     REQUIRE(ok);
     CHECK(ok->status == 200);
 }
+
+// #8632 Step A: the self-service password change runs the SAME shared arm-state refresh for a
+// session user who is NOT the break-glass account (one read, of the configured break-glass user),
+// and still refuses it as sso_only_local_disabled with nothing hashed. Outside sso-only the gate is
+// open and reads nothing.
+TEST_CASE("password routes: a non-break-glass session user triggers exactly one shared arm read "
+          "under sso-only and none in standard mode",
+          "[pg][rest][password][wp03][work-count]") {
+    for (const bool sso_only : {true, false}) {
+        INFO((sso_only ? "sso-only" : "standard"));
+        PasswordRoutesHarness h(/*lockout_threshold=*/3);
+        h.cfg.auth_mode = sso_only ? "sso-only" : "standard";
+        h.cfg.break_glass_user = "bg";
+        h.wire();
+        h.seed("olga", kOld, Role::user);
+        std::atomic<int> reads{0};
+        std::mutex mu;
+        std::string last_name;
+        h.auth_routes->set_arm_clock_for_test(1'000'000);
+        h.auth_routes->set_break_glass_status_named_hook_for_test(
+            [&](const std::string& name) {
+                ++reads;
+                std::lock_guard lk(mu);
+                last_name = name;
+                yuzu::server::BreakGlassArmRead r;
+                r.ok = true;
+                r.armed = true;
+                r.armed_until = "arm-1";
+                r.remaining_ms = 600'000;
+                return r;
+            });
+        h.auth_routes->reset_break_glass_arm_cache_for_test();
+        h.session_user = "olga";
+        h.session_role = Role::user;
+        const auto pbkdf2_before = h.pbkdf2_runs();
+        auto res = h.change(kOld, kNew);
+        REQUIRE(res);
+        if (sso_only) {
+            CHECK(res->status == 403);
+            CHECK(h.has_audit("user.password_change", "denied", "sso_only_local_disabled"));
+            CHECK(reads.load() == 1);
+            std::lock_guard lk(mu);
+            CHECK(last_name == "bg"); // the configured break-glass user, never the session's name
+            CHECK(h.pbkdf2_runs() == pbkdf2_before);
+            CHECK(h.password_works("olga", kOld));
+        } else {
+            CHECK(reads.load() == 0);
+        }
+    }
+}

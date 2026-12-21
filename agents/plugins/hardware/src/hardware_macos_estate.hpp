@@ -13,6 +13,9 @@
 #include "hardware_estate_legs.hpp"
 #include "hardware_estate_parsers.hpp"
 
+#include <yuzu/agent/bounded_status.hpp>
+#include <yuzu/agent/run_failure_cause.hpp>
+
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
@@ -59,14 +62,13 @@ struct SwapUsage {
 };
 
 /// `swap|<device>|<total_mb>|<used_mb>|sysctl`. The total is what macOS has allocated now (it
-/// grows and shrinks swap itself). A total of 0 is a definitive "no swap": ok, no row.
+/// grows and shrinks swap itself). A readable usage always gives the one row, whatever the total
+/// (a total of 0 reads `swap|<device>|0|0|sysctl`).
 [[nodiscard]] inline Report swap_report_macos(const std::optional<SwapUsage>& usage,
                                               std::string_view device) {
     if (!usage)
         return Report::failure(Outcome::constrained, "macos:sysctl_vm_swapusage:unread");
     Report r;
-    if (usage->total_bytes == 0)
-        return r;
     constexpr std::uint64_t kMiB = 1024 * 1024;
     r.rows.push_back("swap|" + clean_identity(device) + "|" +
                      std::to_string(usage->total_bytes / kMiB) + "|" +
@@ -84,6 +86,10 @@ inline constexpr std::string_view kMacosPerDimmAbsent = "macos:per_dimm_api:abse
 /// document is read). `run_cause` is why the system_profiler run is unusable ("" when it is
 /// usable). Always constrained; the one token says what is missing, and the per-DIMM token alone
 /// needs BOTH fields usable.
+///
+/// A run that did not complete (the bounded cause) is named even when hw.memsize was not read: the
+/// daily collector acts on that token, and a second failure must not hide it. The unread-size
+/// token is for a run that did complete.
 [[nodiscard]] inline Report memory_report_macos(std::optional<std::uint64_t> memsize_bytes,
                                                 std::string_view run_cause,
                                                 std::string_view json) {
@@ -119,15 +125,29 @@ inline constexpr std::string_view kMacosPerDimmAbsent = "macos:per_dimm_api:abse
     Report r;
     r.outcome = Outcome::constrained;
     if (!memsize_bytes) {
-        r.token = "macos:sysctl_hw_memsize:unread";
+        r.token = cause == yuzu::agent::bounded_cause(yuzu::agent::BoundedStatus::TimedOut)
+                      ? std::format("macos:system_profiler_memory:{}", cause)
+                      : std::string{"macos:sysctl_hw_memsize:unread"};
         r.rows.emplace_back("dimm|total|unknown|unknown|0|-|-|-");
         return r;
     }
+    r.expected = cause.empty(); // every Mac's clean read
     r.token = cause.empty() ? std::string{kMacosPerDimmAbsent}
                             : std::format("macos:system_profiler_memory:{}", cause);
     r.rows.push_back(format_dimm_row("total", *memsize_bytes / (1024 * 1024), type, 0, manufacturer,
                                      "-", "-"));
     return r;
+}
+
+/// The same answer from the finished system_profiler run. A deadline or a cancel gives the
+/// bounded cause `deadline_exceeded`; any other failure gives its own cause, none of them bounded.
+[[nodiscard]] inline Report memory_report_macos(std::optional<std::uint64_t> memsize_bytes,
+                                                const yuzu::agent::SubprocessResult& run) {
+    return memory_report_macos(
+        memsize_bytes,
+        yuzu::agent::run_failure_cause(
+            run, yuzu::agent::bounded_cause(yuzu::agent::BoundedStatus::TimedOut)),
+        run.output);
 }
 
 // -- the absent sources -------------------------------------------------------------------------

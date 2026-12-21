@@ -1474,14 +1474,14 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
     // change for anyone who holds Response:Read but not Forensics:Read.
     // Plus the unresolved-provenance sentinel (#4990): a response whose command id has no server
     // dispatch record is stored under it and is Forensics-tier everywhere.
-    // `interaction` and `certificates` are Forensics-tier through the stored-row flag on their rows
-    // (their dispatch securables are Infrastructure and Security, so neither is one of the
+    // `imprint`, `interaction` and `certificates` are Forensics-tier through the stored-row flag on their rows
+    // (their dispatch securables are Infrastructure, Infrastructure and Security, so none is one of the
     // `forensics_rows` counted above). Every certificates result, already stored ones
     // included, is read under the tier from this build on: docs/user-manual/upgrading.md records
     // it.
     CHECK(set->names() == std::vector<std::string>{"app_usage", "browser_inventory", "certificates",
-                                                   "execution_artifacts", "interaction",
-                                                   "privacy_permissions", "process_introspect",
+                                                   "execution_artifacts", "imprint",
+                                                   "interaction", "privacy_permissions", "process_introspect",
                                                    "remote_access_audit", "~unverified"});
     CHECK(set->contains(kUnverifiedProvenanceLabel));
 
@@ -1501,8 +1501,8 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
             CHECK(std::ranges::binary_search(set->names(), lower));
         }
     }
-    // The seven certificates rows and the seven interaction rows (the tier is per plugin).
-    CHECK(flagged_rows == 14);
+    // The seven certificates rows, the seven interaction rows and the three imprint rows (the tier is per plugin).
+    CHECK(flagged_rows == 17);
 }
 
 // #4990: the unresolved-provenance sentinel "~unverified" is safe as a stored plugin label only
@@ -1593,14 +1593,14 @@ TEST_CASE("capability catalogue: san_inventory.fc_hba and san_inventory.iscsi pi
     }
 }
 
-/// Exact-row pin for `imprint.configure`: it writes the plugin's own store, so it is
+/// Exact-row pins for the imprint rows. `configure` writes the plugin's own store, so it is
 /// Mutating/Reversible on `Infrastructure:Write` at Medium risk, behind the same
 /// `AdminOrApproval` gate as `echo.configure`. The generic invariants accept any seeded securable
 /// and any gate, so only this pin catches the gate being dropped.
 TEST_CASE("capability catalogue: imprint.configure pins its exact classification and gate",
           "[server][dispatch][capability]") {
     const auto rows = capdecls::plugin_action_catalogue_imprint();
-    REQUIRE(rows.size() == 1);
+    REQUIRE(rows.size() == 3);
     const auto& r = rows[0];
     CHECK(r.plugin == "imprint");
     CHECK(r.action == "configure");
@@ -1611,4 +1611,46 @@ TEST_CASE("capability catalogue: imprint.configure pins its exact classification
     CHECK(r.risk_tier == authz::RiskTier::Medium);
     CHECK_FALSE(r.system_reserved);
     CHECK(r.execute_gate == ExecuteGate::AdminOrApproval);
+    CHECK(r.stored_rows == StoredRowTier::ForensicsRead); // the tier is per plugin: every imprint row carries it
+}
+
+/// Exact-row pin for `imprint.find`: it reads the stored index of the device, so it is ReadOnly/None on
+/// `FileRetrieval:Read` at High risk behind `AdminOrApproval`, like the files walker's reads, and it declares no
+/// continuation: each request, `after=` ones included, is approved on its own.
+TEST_CASE("capability catalogue: imprint.find pins its exact classification, gate and tier",
+          "[server][dispatch][capability]") {
+    const auto rows = capdecls::plugin_action_catalogue_imprint();
+    REQUIRE(rows.size() == 3);
+    const auto& r = rows[1];
+    CHECK(r.plugin == "imprint");
+    CHECK(r.action == "find");
+    CHECK(r.dispatch_class == DispatchClass::ReadOnly);
+    CHECK(r.mutability == Mutability::None);
+    CHECK(r.securable == "FileRetrieval");
+    CHECK(r.operation == authz::Operation::Read);
+    CHECK(r.risk_tier == authz::RiskTier::High);
+    CHECK_FALSE(r.system_reserved);
+    CHECK(r.execute_gate == ExecuteGate::AdminOrApproval);
+    CHECK(r.stored_rows == StoredRowTier::ForensicsRead);
+    CHECK(r.continuation_param.empty());
+}
+
+/// Exact-row pin for `imprint.status`: it reads the store's own state and coverage, so it is ReadOnly/None on
+/// `FileRetrieval:Read` at Low risk with no gate, and its rows are as Forensics-tier as every other imprint row.
+TEST_CASE("capability catalogue: imprint.status pins its exact classification, gate and tier",
+          "[server][dispatch][capability]") {
+    const auto rows = capdecls::plugin_action_catalogue_imprint();
+    REQUIRE(rows.size() == 3);
+    const auto& r = rows[2];
+    CHECK(r.plugin == "imprint");
+    CHECK(r.action == "status");
+    CHECK(r.dispatch_class == DispatchClass::ReadOnly);
+    CHECK(r.mutability == Mutability::None);
+    CHECK(r.securable == "FileRetrieval");
+    CHECK(r.operation == authz::Operation::Read);
+    CHECK(r.risk_tier == authz::RiskTier::Low);
+    CHECK_FALSE(r.system_reserved);
+    CHECK(r.execute_gate == ExecuteGate::None);
+    CHECK(r.stored_rows == StoredRowTier::ForensicsRead);
+    CHECK(r.continuation_param.empty());
 }

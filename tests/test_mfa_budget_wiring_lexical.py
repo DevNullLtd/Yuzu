@@ -384,7 +384,7 @@ def check_arm_recheck(files):
                 bad.append(f"the gate must apply the cap as `{stmt}`")
         # The wall anchor of a cached snapshot is the wall time when its read STARTED (UP-1b).
         if "const auto started_wall = arm_wall_clock_now();" not in gate or \
-                gate.find("const auto started_wall = arm_wall_clock_now();") > gate.find("read = hook();"):
+                gate.find("const auto started_wall = arm_wall_clock_now();") > gate.find("read = hook(username);"):
             bad.append("the gate must sample `started_wall` before the read")
         for stmt in ("bg_arm_started_wall_ = started_wall;", "out.read_wall_at = bg_arm_started_wall_;",
                      "out.read_wall_at = started_wall;"):
@@ -397,8 +397,20 @@ def check_arm_recheck(files):
             if stmt not in _ws(gate):
                 bad.append(f"the gate must contain `{stmt}`")
         if "const auto started = arm_clock_now();" not in gate or \
-                gate.find("const auto started = arm_clock_now();") > gate.find("read = hook();"):
+                gate.find("const auto started = arm_clock_now();") > gate.find("read = hook(username);"):
             bad.append("the gate must sample `started` before the read")
+        # #8632 Step A: every sso-only name goes through the shared refresh BEFORE the
+        # name test, and the refresh queries the CONFIGURED break-glass user, never the submitted name.
+        wsg = _ws(gate)
+        shared_call = wsg.find("SsoOnlyGateResult shared = break_glass_arm_shared_gate();")
+        name_test = wsg.find("if (username != cfg_.break_glass_user) return out; return shared;")
+        if shared_call < 0 or name_test < shared_call:
+            bad.append("the gate must call break_glass_arm_shared_gate() for EVERY name BEFORE the "
+                       "`username != cfg_.break_glass_user` return (#8632 Step A)")
+        if "SsoOnlyGateResult AuthRoutes::break_glass_arm_shared_gate() { SsoOnlyGateResult out; " \
+                "const std::string& username = cfg_.break_glass_user;" not in wsg:
+            bad.append("break_glass_arm_shared_gate() must bind `username` to cfg_.break_glass_user "
+                       "(the refresh query is never the submitted name)")
         busy = re.search(r"compare_exchange_strong\(expected, true\)\) \{(.*?)count\(\"refresh_busy\"\);", gate, re.S)
         if not busy or "out.arm_id = bg_last_armed_id_;" not in busy.group(1) or \
                 "out.last_not_armed_at = bg_last_not_armed_at_;" not in busy.group(1) or \
@@ -426,7 +438,7 @@ def check_arm_recheck(files):
                            "if (!bg_last_not_armed_at_ || *bg_last_not_armed_at_ < finished)"):
                 if needed not in own:
                     bad.append(f"the second re-check's own read must contain `{needed}`")
-            if not (0 <= own.find("const auto started = arm_clock_now();") < own.find("read = hook();")):
+            if not (0 <= own.find("const auto started = arm_clock_now();") < own.find("read = hook(username);")):
                 bad.append("the own read must sample `started` before the read")
             # The two "last" facts are copied into the answer AFTER the read.
             if not (0 <= own.find("const auto finished = arm_clock_now();")
@@ -543,6 +555,8 @@ def selftest(files):
             return True
         return f
 
+    mut("shared refresh queries the submitted name", sub_cpp("const std::string& username = cfg_.break_glass_user;", "const std::string& username = submitted_name;"))
+    mut("name test moved before the shared refresh", sub_cpp("SsoOnlyGateResult shared = break_glass_arm_shared_gate();\n    if (username != cfg_.break_glass_user)\n        return out;\n    return shared;", "if (username != cfg_.break_glass_user)\n        return out;\n    SsoOnlyGateResult shared = break_glass_arm_shared_gate();\n    return shared;"))
     mut("stripe without defer_lock", sub_cpp("login_lock_for(username), std::defer_lock)", "login_lock_for(username))"))
     mut("ad-hoc stripe wait", sub_cpp("try_lock_for(kLoginStripeWait)", "try_lock_for(std::chrono::hours(1))"))
     mut("extra lock_guard", sub_cpp("std::unique_lock<std::timed_mutex> login_lk;", "std::lock_guard<std::timed_mutex> extra(login_lock_for(username)); std::unique_lock<std::timed_mutex> login_lk;"))
