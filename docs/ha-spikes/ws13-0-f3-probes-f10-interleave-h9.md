@@ -240,6 +240,6 @@ The rig is up in DNS mode with plain agents (100 of 100 routable; 30, 30 and 40 
 management connection on gateway-1 at the end of the last F3 run (not re-read after the restore). These are point-in-time statements. Run directories are under
 `~/.local/share/yuzu/ws13-spike/current/` (never the repository): finding 10 `run-F2-dns-100704` to `-114858` (12 runs),
 H9 `run-F2-dns-120927` and `-130350`, F3 `run-F3-vip-135517`, `-141538`, `-142946`, `-144351`, `-145753`, `-151151`
-(valid) and `-134125` (INVALID). The 1 Hz breaker sampler output and the attempt log are in the scratchpad, not the rig
-directory, and are summarised above. A same-machine copy with checksums, **unscrubbed and not off-host**, of the earlier
+(valid) and `-134125` (INVALID). The 1 Hz breaker sampler output (`breaker.csv`) and the attempt log (`attempts.csv`) are in
+`~/.local/share/yuzu/ws13-spike/current/f3-sampler/` with a `files.sha256`, and are summarised above. A same-machine copy with checksums, **unscrubbed and not off-host**, of the earlier
 runs is described in `ws13-0-run-data-archive.md`; these runs are **not** in it yet.
