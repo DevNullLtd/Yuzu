@@ -99,11 +99,11 @@ no rule matched ([sender: what a result does](outbound-sender.md#what-a-result-d
 |---|---|---|
 | `201` with `result.number` | `delivered`, reference stored | |
 | `401` | `retry_wait`, reason `auth_failed` | the connection is held for 15 minutes; fix the credential |
-| `429` | `retry_wait`, reason `throttled` | waits for the larger of the backoff and `Retry-After` |
+| `429` | `retry_wait`, reason `throttled` | waits for the larger of the backoff and `Retry-After`; a wait longer than the request's life ends it `dead`, reason `throttle_beyond_horizon` |
 | `400`, `403`, `404` | `dead`, reason `rejected_by_vendor` | the vendor did not act on it |
 | other `2xx` or `3xx`, or a `201` with no number or an unreadable body | `delivered`, reason `delivered_reference_unknown` | the effect is assumed and flagged; no reference is stored |
 | `405`, `406`, `410`, `411`, `412`, `413`, `414`, `415`, `422`, `428`, `431` | `dead`, reason `rejected_by_vendor` | the engine's table for statuses that mean the vendor did not act |
-| any other `4xx` (such as `408` or `409`), any `5xx`, a timeout or reset after the request was written | `needs_resolution`, reason `ambiguous_send` | waits for an operator |
+| any `1xx`, any other `4xx` (such as `408` or `409`), any `5xx`, a timeout or reset after the request was written | `needs_resolution`, reason `ambiguous_send` | waits for an operator |
 | not sent (connection refused, name not resolved) | `retry_wait` | sent again after a backoff |
 
 ## Class D in plain words
