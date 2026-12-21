@@ -7,7 +7,7 @@ string contents kept or blanked as each check needs): a name built at run time o
 not caught. Checks:
   1. no key accessor: every member function of `class TagKey` returns one of a frozen set of types (the
      TagKeyOpen answer, the 16-byte MAC, the verify answer, the generation), the only data members are the
-     32-byte key and the generation, the only friend is TagKeyOpener, and `key_` is named once in the whole
+     32-byte key (held in the shared wiping array type) and the generation, the only friend is TagKeyOpener, and `key_` is named once in the whole
      header (its declaration, so no inline body reads it);
   2. logging: every spdlog call in the key's files is a bare string literal from a frozen set (no format
      arguments at all, so no value can reach a log line), and no other output channel (printf family,
@@ -53,7 +53,7 @@ SKIPPED_DIRS = {".git", "vcpkg_installed", "subprojects", "node_modules", "__pyc
 # The return types of the members of TagKey: the open answer, the 16-byte MAC, the verify answer, the
 # generation. A new accessor of any other type fails here.
 ALLOWED_RETURNS = {"TagKeyOpen", "std::array<unsigned char, 16>", "TagMacCheck", "std::uint8_t"}
-ALLOWED_DATA = {"std::array<unsigned char, 32> key_", "std::uint8_t generation_"}
+ALLOWED_DATA = {"yuzu::shared::SecretArray<32> key_", "std::uint8_t generation_"}
 ALLOWED_FRIENDS = {"friend struct TagKeyOpener"}
 SPECIFIERS = re.compile(r"\[\[nodiscard\]\]|\bstatic\b|\bconstexpr\b|\binline\b|\bexplicit\b|\bYUZU_EXPORT\b")
 
@@ -254,14 +254,14 @@ def self_check():
         "enum class TagMacCheck { mismatch, authentic_needs_continuity };\n"
         "class YUZU_EXPORT TagKey {\npublic:\n"
         "  TagKey(const TagKey&) = delete;\n  TagKey& operator=(const TagKey&) = delete;\n"
-        "  TagKey(TagKey&& other) noexcept;\n  TagKey& operator=(TagKey&& other) noexcept;\n  ~TagKey();\n"
+        "  TagKey(TagKey&& other) noexcept;\n  TagKey& operator=(TagKey&& other) noexcept;\n"
         "  [[nodiscard]] static TagKeyOpen open_or_create(const std::filesystem::path& d);\n"
         "  [[nodiscard]] std::array<unsigned char, 16> mac(std::span<const std::byte> m) const;\n"
         "  [[nodiscard]] TagMacCheck verify(std::span<const std::byte> m,\n"
         "                                   std::span<const unsigned char, 16> mac) const;\n"
         "  [[nodiscard]] std::uint8_t generation() const noexcept { return generation_; }\n"
         "private:\n  friend struct TagKeyOpener;\n  TagKey(std::uint8_t g, const std::array<unsigned char, 32>& k) noexcept;\n"
-        "  std::array<unsigned char, 32> key_;\n  std::uint8_t generation_;\n};\n")
+        "  yuzu::shared::SecretArray<32> key_;\n  std::uint8_t generation_;\n};\n")
     expect("the clean header", check_accessors("h", clean_header), False)
     plants = {
         "span accessor": "  [[nodiscard]] std::span<const unsigned char> key_bytes() const;\n",
@@ -271,9 +271,13 @@ def self_check():
         "hex accessor": "  [[nodiscard]] std::string hex() const;\n",
         "extra data member": "  std::string cache_;\n",
         "extra friend": "  friend struct Consumer;\n",
+        "a raw array as the key member": "  std::array<unsigned char, 32> other_;\n",
     }
     for label, plant in plants.items():
         expect(label, check_accessors("h", clean_header.replace("private:\n", plant + "private:\n")), True)
+    expect("the key held in a raw array, not the wiping type",
+           check_accessors("h", clean_header.replace("yuzu::shared::SecretArray<32> key_;",
+                                                      "std::array<unsigned char, 32> key_;")), True)
     expect("a comment naming an accessor",
            check_accessors("h", clean_header.replace("private:\n", "// const unsigned char* data() const;\nprivate:\n")),
            False)

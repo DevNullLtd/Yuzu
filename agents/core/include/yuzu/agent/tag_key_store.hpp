@@ -188,7 +188,6 @@ public:
     TagKey& operator=(const TagKey&) = delete;
     TagKey(TagKey&& other) noexcept;
     TagKey& operator=(TagKey&& other) noexcept;
-    ~TagKey();
 
     /// The tag key of `data_dir`, created when `tag.key` is absent (see CONTRACT). `data_dir` is the
     /// agent's data directory, which the caller has created.
@@ -219,7 +218,7 @@ private:
     friend struct TagKeyOpener; // builds a TagKey from a key read back from its file
     TagKey(std::uint8_t generation, const std::array<unsigned char, 32>& key) noexcept;
 
-    std::array<unsigned char, 32> key_;
+    yuzu::shared::SecretArray<32> key_; ///< wipes itself when it ends; a moved-from TagKey holds no key
     std::uint8_t generation_;
 };
 

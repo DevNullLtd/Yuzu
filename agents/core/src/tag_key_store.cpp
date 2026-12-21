@@ -133,29 +133,25 @@ TagKeyReason create(const TagKeyOps& ops, const std::filesystem::path& data_dir,
 } // namespace
 
 TagKey::TagKey(std::uint8_t generation, const std::array<unsigned char, 32>& key) noexcept
-    : key_(key), generation_(generation) {}
+    : key_{key}, generation_(generation) {}
 
-TagKey::TagKey(TagKey&& other) noexcept : key_(other.key_), generation_(other.generation_) {
+TagKey::TagKey(TagKey&& other) noexcept : key_{other.key_.value}, generation_(other.generation_) {
     yuzu::shared::SecretArray<tk::kKeyBytes> source; // takes the key out of `other` and wipes it at the end of the scope
-    source.value.swap(other.key_);
+    source.value.swap(other.key_.value);
 }
 
 TagKey& TagKey::operator=(TagKey&& other) noexcept {
     if (this != &other) {
-        key_ = other.key_;
+        key_.value = other.key_.value;
         generation_ = other.generation_;
         yuzu::shared::SecretArray<tk::kKeyBytes> source;
-        source.value.swap(other.key_);
+        source.value.swap(other.key_.value);
     }
     return *this;
 }
 
-TagKey::~TagKey() {
-    tk::wipe(key_.data(), key_.size());
-}
-
 std::array<unsigned char, 16> TagKey::mac(std::span<const std::byte> message) const {
-    return tk::mac16(key_, std::string_view(reinterpret_cast<const char*>(message.data()), message.size()));
+    return tk::mac16(key_.value, std::string_view(reinterpret_cast<const char*>(message.data()), message.size()));
 }
 
 TagMacCheck TagKey::verify(std::span<const std::byte> message,
