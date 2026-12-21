@@ -25,6 +25,58 @@
           "support": "supported"
         }
       }
+    },
+    {
+      "action": "find",
+      "definition_ids": [
+        "crossplatform.imprint.find"
+      ],
+      "legs": {
+        "linux": {
+          "fallback": "answers from the stored index of the device's local volumes: the files whose stored digest equals each digest asked for, with coverage",
+          "mechanism": "sqlite",
+          "rung": "1",
+          "support": "supported"
+        },
+        "macos": {
+          "fallback": "answers from the stored index of the device's local volumes: the files whose stored digest equals each digest asked for, with coverage",
+          "mechanism": "sqlite",
+          "rung": "1",
+          "support": "supported"
+        },
+        "windows": {
+          "fallback": "answers from the stored index of the device's fixed NTFS volumes: the files whose stored digest equals each digest asked for, with coverage",
+          "mechanism": "sqlite",
+          "rung": "1",
+          "support": "supported"
+        }
+      }
+    },
+    {
+      "action": "status",
+      "definition_ids": [
+        "crossplatform.imprint.status"
+      ],
+      "legs": {
+        "linux": {
+          "fallback": "answers from the store: the indexing state, the store's size, why the baseline is not indexing, the excluded directories no walk has reached, and each local volume's state and coverage",
+          "mechanism": "sqlite",
+          "rung": "1",
+          "support": "supported"
+        },
+        "macos": {
+          "fallback": "answers from the store: the indexing state, the store's size, why the baseline is not indexing, the excluded directories no walk has reached, and each local volume's state and coverage",
+          "mechanism": "sqlite",
+          "rung": "1",
+          "support": "supported"
+        },
+        "windows": {
+          "fallback": "answers from the store: the indexing state, the store's size, why the baseline is not indexing, the excluded directories no walk has reached, and each fixed NTFS volume's state and coverage",
+          "mechanism": "sqlite",
+          "rung": "1",
+          "support": "supported"
+        }
+      }
     }
   ],
   "caveats": [
@@ -52,10 +104,50 @@
         "linux",
         "darwin"
       ]
+    },
+    {
+      "approval_mode": "role-gated",
+      "author_roles": [
+        "content-author"
+      ],
+      "description": "Finds the files whose stored SHA-256 equals any of up to 64 digests, from the retained file identity index on the device, and states how much of the device that index covers. It reads the store and starts no walk; with no sizes and no rehash it hashes nothing and answers at once. An answer with no match means not found only when its coverage row reads complete. Complete means every file's default data stream is covered: the index holds that stream and no other, so an answer from a device whose filesystems keep other content streams (alternate data streams, resource forks) carries one not_indexed row naming them as not indexed, and it reads complete all the same when nothing else is left out. A digest is stored only for a file the device finished hashing, so a file not yet hashed, a file on a volume still being indexed and a file in an excluded directory are not found; the coverage row and the gap rows name each such scope. Every answer ends with one find row, the trailer, which counts the rows before it so a reader can tell a whole answer from a cut one. A match row carries the file's path, size, the time it was hashed, its volume and the position that finds it. At most 200 match rows are shown, shared equally among the digests; a digest with more stored names marks its last shown row more=1 and the answer reads partial. While Imprint is switched off on the device nothing is read from the index: the answer has no match row and its coverage row reads partial with off=1. On by default (an operator can switch it off with the plugin kill switch); a non-administrator needs an approval. Stored results are read at Forensics:Read.",
+      "display_name": "Find Files By SHA256 In The Imprint Index",
+      "execute_roles": [
+        "endpoint-admin"
+      ],
+      "gather": {
+        "ttlSeconds": 600
+      },
+      "id": "crossplatform.imprint.find",
+      "platforms": [
+        "windows",
+        "linux",
+        "darwin"
+      ]
+    },
+    {
+      "approval_mode": "auto",
+      "author_roles": [
+        "content-author"
+      ],
+      "description": "Reports the state of the retained file identity index on a device, from the store, in place: the indexing state, the store's size and entry count (unknown when a figure could not be read), why the baseline is not indexing (the switch off, a volume list the device could not give or gave in part, a filesystem scope the agent could not make, a store failure), each excluded directory no walk has yet reached, and each volume with its state and the scopes it does not cover. The index holds each file's default data stream and no other, so an answer from a device whose filesystems keep other content streams (alternate data streams, resource forks) carries one not_indexed row naming them. It reads the store and starts no walk and hashes nothing. Every answer ends with one status row, the trailer, which counts the rows before it, so a reader can tell a whole answer from a cut one. The coverage row reads partial while anything is left out, and always while Imprint is switched off (off=1). On by default (an operator can switch it off with the plugin kill switch); it needs no approval. Stored results are read at Forensics:Read.",
+      "display_name": "Imprint Index Status",
+      "execute_roles": [
+        "endpoint-admin"
+      ],
+      "gather": {
+        "ttlSeconds": 600
+      },
+      "id": "crossplatform.imprint.status",
+      "platforms": [
+        "windows",
+        "linux",
+        "darwin"
+      ]
     }
   ],
   "description": "Retained file identity index kept on each device: owner-only store, byte budget with eviction, a local switch, and the baseline that walks the device's local volumes and hashes their files under the governor",
-  "how_it_works": "Imprint is the retained file identity index of ADR-3019. In this build it holds the store, the byte budget, the switch, the baseline (the first complete index of the device's local volumes) and the reconcile pass that walks each volume again once a day. `init` opens `<agent.data_dir>/imprint.db` (owner-only: POSIX mode 0600, a Windows owner-only DACL) and starts one maintenance worker thread, which `shutdown` joins after setting the flag that ends a hash in flight. A store that cannot be made owner-only, or cannot be opened, leaves the plugin loaded and every call answers a failed status row.\n\n`configure` is the one action. With no parameter it changes nothing and answers the five settings, the indexing state, the store's size and its entry count. With parameters it checks every one first and stores none if any is malformed; otherwise it stores all of them in one transaction and wakes the worker. Imprint is on by default (`enabled=true`), with a 4 GiB byte budget, a 1 GiB free-disk floor and no excluded directory.\n\nThe worker's tick keeps the store inside its budget in bounded batches that check for a stop between batches, then runs one step of the baseline. Over the budget it evicts the coldest directory first; below the free-disk floor it admits nothing new but still evicts and trims; with `enabled=false` it writes nothing.\n\n**The baseline** starts by itself while the switch is on, has no start action and no pace setting, and yields to the device's load. Each step reads the device's volume list and plans one unit per local volume it can walk (a volume it can name and cannot index is `unsupported`, and a network mount is excluded and reported). A volume is walked first, in sorted depth-first slices that commit their entries and their position in one transaction, so a stop or a restart resumes at the last commit. The walk comes first: while a volume that answers is being walked, a step hashes nothing; with none left to walk, a digest pass hashes the files whose digest is pending, smallest first, in batches. Every name of a hard-linked file is an entry, and only the default data stream is read.\n\n- **Exclusions.** Four categories are always excluded, have no setting and are reported under their own reasons: network mounts, cloud placeholders, pseudo-filesystems and the macOS system and data volume duplicates. `excluded_dirs` adds directories; an excluded directory is never entered, is reported by one `excluded` coverage row, and the entries stored under it are removed before a changed list takes effect. A list entry at or above a volume's root excludes the whole volume. A path reached through a link excludes nothing: only the walked spelling is compared.\n- **Hashing under a held handle.** A file is hashed through the descriptor (Linux, macOS) or handle (Windows) that was opened, checked and stamped, never through a path checked earlier. The digest is recorded only when the stamp is equal before and after the read; a file that changed under the read stays pending. A cloud placeholder, a link and a non-regular file are skipped and never read.\n- **Pace.** Every listing, stamp and hash is a bounded agent-core call at lowered disk priority. The hash worker reads the device's load between its reads and naps and pauses by it; on Windows it also reads at background I/O priority. A pause is the worker's own wait, which a stop request ends.\n- **Reconciliation.** A volume whose pass has ended is walked again 24 hours after it ended, as the next pass over the same volume. Each entry a listing returns is judged against its stored row by one decision: the device, the file id, the creation time where the filesystem reports one, and the size, modification time and change time. An entry the row still describes writes nothing and keeps its digest; an entry that differs is stored again as pending; a stored name the completed listing of its directory does not hold is removed (at most 500 names a slice), and a stored directory it does not hold is marked and removed in bounded batches. Each pass writes its own coverage rows and retires those of earlier passes when it ends. A volume reads `reconciling` for the length of every pass and `current` only after a pass that ended with nothing left out; files waiting for a hash make an answer partial and never change a state.\n- **Retries.** A pass that ends with files still pending (a timeout, a file held open elsewhere, a changed file) is not begun again for an hour, unless a slice has stored entries since.\n- **Coverage reasons.** A walk or a plan writes seven reasons besides the exclusion ones, each a `coverage` row that keeps an answer partial: `entry_unreadable` (a count of entries a listing could not read, one row per directory), `position_lost` (a walk position that could not be decoded, so the walk began again from the volume's root), `gaps_dropped` (more gaps in a slice than it keeps, with the number not kept), `directory_replaced` (a directory replaced while it was listed, so the listing began again), `walk_stalled` (a volume's walk that moved nothing for three slices in a row without the agent stopping it, the one gap that reads as failed work), `no_stable_file_id` (a filesystem whose file ids do not stay the same, so the volume is `unsupported`) and `coverage_full` (the volume holds as many coverage rows as it may, so one row on its mount says more scopes went uncovered). The full table is in `docs/imprint.md`.",
+  "how_it_works": "Imprint is the retained file identity index of ADR-3019. In this build it holds the store, the byte budget, the switch, the baseline (the first complete index of the device's local volumes) and the reconcile pass that walks each volume again once a day. `init` opens `<agent.data_dir>/imprint.db` (owner-only: POSIX mode 0600, a Windows owner-only DACL) and starts one maintenance worker thread, which `shutdown` joins after setting the flag that ends a hash in flight. A store that cannot be made owner-only, or cannot be opened, leaves the plugin loaded and every call answers a failed status row.\n\n`configure` has five settings. With no parameter it changes nothing and answers the five settings, the indexing state, the store's size and its entry count. With parameters it checks every one first and stores none if any is malformed; otherwise it stores all of them in one transaction and wakes the worker. Imprint is on by default (`enabled=true`), with a 4 GiB byte budget, a 1 GiB free-disk floor and no excluded directory.\n\n`find` answers \"which files on this device have this SHA-256?\" from the index and `status` states the index's own state; both read the store, start no walk and answer in place (`status` also asks once for the free space of the store's volume). `find` takes 1 to 64 digests (and, optionally, `after` to read on from the last row of a cut digest, `sizes` to have the worker hash the pending files of those sizes first, and `rehash` to have it read each match's file again before it is reported). Its answer is `match` rows (and, with `rehash`, `unverified` rows), the `volume` rows of the volumes the index knows, `gap` rows for each scope the index cannot vouch for, one `not_indexed` row when a volume's filesystem keeps content streams beside the default data stream (the index holds each file's default data stream and no other), one `coverage` row (`complete` only when nothing is left out of what the index holds, which is every file's default data stream; `partial` with `off=1` while the switch is off) and one trailer that counts the rows before it, so a cut answer is never read as a whole one: an answer with no match means the digest is not held only when `coverage` reads `complete`. At most 200 match rows are shown, shared equally among the digests, and an answer holds at most 245 rows. A lookup is held to 60 seconds, of which the wait for the worker is at most 30; a store call on a disk that does not answer lies outside it. `status` answers the indexing state, the store figures, why the baseline is not indexing, the excluded directories no walk has reached, and the same `volume`, `gap`, `not_indexed` and `coverage` rows, with a `status` trailer. Both are on by default, and their stored rows are read at `Forensics:Read`. The digests of a lookup are never logged or stored; the server erases them from the execution record, so a scheduled `find` is refused. The full row grammar, the reading rule and the bounds are in `docs/imprint.md` (sections 7.1 and 7.2).\n\nThe worker's tick keeps the store inside its budget in bounded batches that check for a stop between batches, then runs one step of the baseline. Over the budget it evicts the coldest directory first; below the free-disk floor it admits nothing new but still evicts and trims; with `enabled=false` it writes nothing.\n\n**The baseline** starts by itself while the switch is on, has no start action and no pace setting, and yields to the device's load. Each step reads the device's volume list and plans one unit per local volume it can walk (a volume it can name and cannot index is `unsupported`, and a network mount is excluded and reported). A volume is walked first, in sorted depth-first slices that commit their entries and their position in one transaction, so a stop or a restart resumes at the last commit. The walk comes first: while a volume that answers is being walked, a step hashes nothing; with none left to walk, a digest pass hashes the files whose digest is pending, smallest first, in batches. Every name of a hard-linked file is an entry, and only the default data stream is read.\n\n- **Exclusions.** Four categories are always excluded, have no setting and are reported under their own reasons: network mounts, cloud placeholders, pseudo-filesystems and the macOS system and data volume duplicates. `excluded_dirs` adds directories; an excluded directory is never entered, is reported by one `excluded` coverage row, and the entries stored under it are removed before a changed list takes effect. A list entry at or above a volume's root excludes the whole volume. A path reached through a link excludes nothing: only the walked spelling is compared.\n- **Hashing under a held handle.** A file is hashed through the descriptor (Linux, macOS) or handle (Windows) that was opened, checked and stamped, never through a path checked earlier. The digest is recorded only when the stamp is equal before and after the read; a file that changed under the read stays pending. A cloud placeholder, a link and a non-regular file are skipped and never read.\n- **Pace.** Every listing, stamp and hash is a bounded agent-core call at lowered disk priority. The hash worker reads the device's load between its reads and naps and pauses by it; on Windows it also reads at background I/O priority. A pause is the worker's own wait, which a stop request ends.\n- **Reconciliation.** A volume whose pass has ended is walked again 24 hours after it ended, as the next pass over the same volume. Each entry a listing returns is judged against its stored row by one decision: the device, the file id, the creation time where the filesystem reports one, and the size, modification time and change time. An entry the row still describes writes nothing and keeps its digest; an entry that differs is stored again as pending; a stored name the completed listing of its directory does not hold is removed (at most 500 names a slice), and a stored directory it does not hold is marked and removed in bounded batches. Each pass writes its own coverage rows and retires those of earlier passes when it ends. A volume reads `reconciling` for the length of every pass and `current` only after a pass that ended with nothing left out; files waiting for a hash make an answer partial and never change a state.\n- **Retries.** A pass that ends with files still pending (a timeout, a file held open elsewhere, a changed file) is not begun again for an hour, unless a slice has stored entries since.\n- **Coverage reasons.** A walk or a plan writes seven reasons besides the exclusion ones, each a `coverage` row that keeps an answer partial: `entry_unreadable` (a count of entries a listing could not read, one row per directory), `position_lost` (a walk position that could not be decoded, so the walk began again from the volume's root), `gaps_dropped` (more gaps in a slice than it keeps, with the number not kept), `directory_replaced` (a directory replaced while it was listed, so the listing began again), `walk_stalled` (a volume's walk that moved nothing for three slices in a row without the agent stopping it, the one gap that reads as failed work), `no_stable_file_id` (a filesystem whose file ids do not stay the same, so the volume is `unsupported`) and `coverage_full` (the volume holds as many coverage rows as it may, so one row on its mount says more scopes went uncovered). The full table is in `docs/imprint.md`.",
   "inputs": [
     {
       "constraints": {
@@ -111,14 +203,61 @@
       "name": "excluded_dirs",
       "required": false,
       "type": "string"
+    },
+    {
+      "constraints": {
+        "maxLength": 4096,
+        "minLength": 64
+      },
+      "default": null,
+      "definition_id": "crossplatform.imprint.find",
+      "description": "One to 64 SHA-256 digests, each 64 hex digits in either case, written one after another with no separator. A length that is not a multiple of 64, a character that is not a hex digit or more than 64 digests is refused with a find row reading invalid, before the store is read. A digest given twice is read once. The server never keeps this value in the execution record or in an approval.\n",
+      "name": "digests",
+      "required": true,
+      "type": "string"
+    },
+    {
+      "constraints": {
+        "maxLength": 40,
+        "pattern": "^[0-9]+\\.[0-9]+$"
+      },
+      "default": null,
+      "definition_id": "crossplatform.imprint.find",
+      "description": "Optional, with exactly one digest. The at= position of the last match row of the previous answer for that digest, <file row>.<path row>; the answer then holds the names that follow it. Send it as a request of its own: a request that carries it is approved on its own. Anything else, or a value with more than one digest, is refused with a find row reading invalid and bad_after before the store is read. Leave it out for the first answer.\n",
+      "name": "after",
+      "required": false,
+      "type": "string"
+    },
+    {
+      "constraints": {
+        "maxLength": 1280,
+        "pattern": "^[0-9]+(,[0-9]+)*$"
+      },
+      "default": null,
+      "definition_id": "crossplatform.imprint.find",
+      "description": "Optional. Up to 64 file sizes in bytes, whole numbers separated by commas, for example \"48213,1048576\". Before the answer is read, the device hashes the files of exactly these sizes that are still waiting for a hash, then reads the index, so a file of the size of the one sought that was not yet hashed can still be found. It waits for that work at most about 30 seconds of the 60 a lookup may take, and does not wait when no size is named. A value that is not such a list, or names more than 64 sizes, is refused with a find row reading invalid, before the store is read. Unlike the digests, the sizes are kept in the execution record.\n",
+      "name": "sizes",
+      "required": false,
+      "type": "string"
+    },
+    {
+      "constraints": {
+        "pattern": "^(true|false)$"
+      },
+      "default": null,
+      "definition_id": "crossplatform.imprint.find",
+      "description": "Optional, \"true\" or \"false\" (default \"false\"). With \"true\" the device reads each file the index holds under a digest asked for again before it reports the file, under the same bounds, the same exclusions and the same load rules as the index's own hashing, within the same 30 seconds of the lookup's 60. A file read again to the digest it was found under is a match row marked verified; any other is an unverified row naming why, with no size, and the coverage row reads partial. A file that is read again returns to waiting for a hash until the device has hashed it and, if the lookup is cut short, until the device's own pass does. Any other value is refused with a find row reading invalid and bad_rehash, before the store is read.\n",
+      "name": "rehash",
+      "required": false,
+      "type": "string"
     }
   ],
   "kind": {
     "collector": false,
-    "gathered": false,
+    "gathered": true,
     "mutating": true
   },
-  "leg_hash": "a4739f4dab72",
+  "leg_hash": "4414b4b0579d",
   "manifest_version": 1,
   "name": "imprint",
   "outputs": [
@@ -166,6 +305,255 @@
         }
       ],
       "definition_id": "crossplatform.imprint.configure"
+    },
+    {
+      "columns": [
+        {
+          "description": "Row shape discriminator (field 0). The find row is the last row of every answer and there is exactly one.",
+          "example": "match",
+          "name": "row_kind",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": [
+            "match",
+            "unverified",
+            "volume",
+            "gap",
+            "volumes_dropped",
+            "gaps_dropped",
+            "not_indexed",
+            "coverage",
+            "find"
+          ]
+        },
+        {
+          "description": "match and unverified: the SHA-256 of the file, 64 lower-case hex digits. volume: the mount point. gap: the scope not covered. volumes_dropped and gaps_dropped: how many rows were left out. not_indexed: other_streams, the content streams beside the default data stream that filesystems on the device keep and the index does not hold. coverage: complete or partial. find: ok, invalid or failed.",
+          "example": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+          "name": "field_1",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "match and unverified: the path of the file, with each byte outside well-formed printable UTF-8 and each % | \\ written as %XX; empty when the path does not fit a row, in which case at= finds it. volume: the filesystem type. gap: the reason. coverage: the reasons with their counts, or \"-\". find: the reason, a closed token, or \"-\".",
+          "example": "/srv/data/report-2026.pdf",
+          "name": "field_2",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "match: the size in bytes as stored. unverified: -. volume: the volume state. gap: entries=<n> or entries=unknown. find: digests=<n>.",
+          "example": "48213",
+          "name": "field_3",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "match: the time the file was hashed, in seconds since the epoch. unverified: -. volume: gen=<n>, the volume coverage generation. find: matches=<n>.",
+          "example": "1763251200",
+          "name": "field_4",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "match and unverified: vol=<id>, the volume the file is on. volume: reconciled=<time>. find: unverified=<n>.",
+          "example": "vol=1",
+          "name": "field_5",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "match and unverified: gen=<n>, the generation of that volume when the answer was read. volume: changed=<time>. find: cut=<n>, the digests whose last shown row carries more=1.",
+          "example": "gen=3",
+          "name": "field_6",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "match and unverified: at=<file row>.<path row>, the position of this name in the index, passed back as after= with that digest alone to read the names that follow it. find: unnamed=<n>, the match rows whose path is empty.",
+          "example": "at=412.1",
+          "name": "field_7",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "match: indexed, the digest is the one the index stored, or verified, the device read the file again to that digest. unverified: why it could not (mismatch, unstable, unreadable, busy, timeout, volume_not_attached, scope_unavailable, excluded, budget, interrupted or not_running). find: volumes=<n>, the volume rows.",
+          "example": "indexed",
+          "name": "field_8",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "match and unverified: more=1 on the last shown row of a digest that has further stored names, else more=0. find: gaps=<n>, the gap rows.",
+          "example": "more=0",
+          "name": "field_9",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "find: rows=<n>, the number of rows before this one.",
+          "example": "rows=7",
+          "name": "field_10",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        }
+      ],
+      "definition_id": "crossplatform.imprint.find"
+    },
+    {
+      "columns": [
+        {
+          "description": "Row shape discriminator (field 0). The status row is the last row of every answer and there is exactly one.",
+          "example": "indexing",
+          "name": "row_kind",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": [
+            "indexing",
+            "store",
+            "baseline",
+            "exclusion",
+            "exclusions_dropped",
+            "volume",
+            "volumes_dropped",
+            "gap",
+            "gaps_dropped",
+            "not_indexed",
+            "coverage",
+            "status"
+          ]
+        },
+        {
+          "description": "indexing: the word state. store: data_bytes, physical_bytes or entries. baseline: why the baseline is not indexing, or running. exclusion: the excluded directory, with each byte outside well-formed printable UTF-8 and each % | \\ written as %XX. exclusions_dropped, volumes_dropped and gaps_dropped: how many rows were left out. volume: the mount point. gap: the scope not covered. not_indexed: other_streams, the content streams beside the default data stream that filesystems on the device keep and the index does not hold. coverage: complete or partial. status: ok or failed.",
+          "example": "state",
+          "name": "field_1",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "indexing: off, disabled_budget_too_small, measurement_failed, budget_reduction_pending, capped, paused_low_disk or active. store: the figure in whole bytes or entries, or unknown. exclusion: not_seen. volume: the filesystem type. gap: the reason. coverage: the reasons with their counts, or \"-\". status: the reason, a closed token, or \"-\".",
+          "example": "active",
+          "name": "field_2",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "volume: the volume state. gap: entries=<n> or entries=unknown. status: volumes=<n>.",
+          "example": "current",
+          "name": "field_3",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "volume: gen=<n>, the volume coverage generation. status: gaps=<n>.",
+          "example": "gen=3",
+          "name": "field_4",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "volume: reconciled=<time>, seconds since the epoch. status: exclusions=<n>, the exclusion rows.",
+          "example": "reconciled=1763251200",
+          "name": "field_5",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "volume: changed=<time>, seconds since the epoch. status: rows=<n>, the number of rows before this one.",
+          "example": "changed=1763251200",
+          "name": "field_6",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        }
+      ],
+      "definition_id": "crossplatform.imprint.status"
     }
   ],
   "outputs_note": "Rows are pipe-delimited `<row_kind>|<name>|<value>`. `configure` answers five `setting` rows (`enabled`, `tags_enabled`, `budget_bytes`, `free_disk_floor_bytes`, `excluded_dirs`, the last as a JSON array in its stored spelling with a `|` in a path written as the escape `\\u007c`), one `indexing|state|<state>` row and three `store` rows (`data_bytes`, `physical_bytes` and `entries`, the number of names the index holds; each is `unknown` when it could not be read, never 0). A failure answers one `error|<text>` row with return code 1; an unknown action answers `unknown action: <name>`.",
@@ -185,7 +573,7 @@
     {
       "grant": "None: it writes only its own store in the agent data directory and reads the local volumes' directories and files through no-follow opens",
       "if_refused": "`error|store_unavailable: <cause>` with status `UNAVAILABLE`; nothing is moved or recreated",
-      "measured": "`configure` 2026-12-13, macOS arm64 build host, standard user (euid 501); the baseline's reads are not measured yet",
+      "measured": "`configure` 2026-12-13, `find` and `status` 2026-12-20, macOS arm64 build host, standard user (euid 501); the baseline's reads are not measured yet",
       "os": "macOS",
       "runs_as": "agent service account"
     },
@@ -203,13 +591,25 @@
       "completeness": "full",
       "provenance": "none",
       "status": "`OK`",
-      "when": "`configure` answered the settings, with or without a change"
+      "when": "`configure` answered the settings, with or without a change; or a `find` or `status` answer whose `coverage` row reads `complete`"
+    },
+    {
+      "completeness": "partial",
+      "provenance": "none",
+      "status": "`OK`",
+      "when": "a `find` or `status` answer whose `coverage` row reads `partial` (the answer is whole; the index is not)"
     },
     {
       "completeness": "unknown",
       "provenance": "`imprint:store_unavailable`",
       "status": "`UNAVAILABLE`",
-      "when": "the store could not be opened at start"
+      "when": "the store could not be opened at start, or `find` or `status` could not read it"
+    },
+    {
+      "completeness": "unknown",
+      "provenance": "`imprint:<fault>`",
+      "status": "`UNAVAILABLE`",
+      "when": "a `find` request was refused before the store was read; the fault is `no_digests`, `bad_digests`, `too_many_digests`, `bad_after`, `bad_sizes`, `too_many_sizes` or `bad_rehash`, and the trailer reads `find|invalid|<fault>`"
     },
     {
       "completeness": "unknown",
@@ -252,12 +652,51 @@
             "setting|excluded_dirs|[]"
           ],
           "truncated": false
+        },
+        {
+          "action": "find",
+          "not_captured": null,
+          "params": "digests=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "rc": 0,
+          "result_status": {
+            "completeness": "PARTIAL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 4,
+          "rows": [
+            "volumes_dropped|0",
+            "gaps_dropped|0",
+            "coverage|partial|no_volume=1",
+            "find|ok|-|digests=1|matches=0|unverified=0|cut=0|unnamed=0|volumes=0|gaps=0|rows=3"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "status",
+          "not_captured": null,
+          "params": "",
+          "rc": 0,
+          "result_status": {
+            "completeness": "PARTIAL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 10,
+          "rows": [
+            "indexing|state|active",
+            "store|data_bytes|94208",
+            "store|physical_bytes|189000",
+            "store|entries|0",
+            "baseline|starting"
+          ],
+          "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-12-16",
+        "date": "2026-12-21",
         "host_class": "vm",
-        "leg_hash": "a4739f4dab72",
+        "leg_hash": "4414b4b0579d",
         "os": "linux",
         "os_version": "Ubuntu 26.04.1 LTS x86_64",
         "privilege": "euid 0"
@@ -284,12 +723,51 @@
             "setting|excluded_dirs|[]"
           ],
           "truncated": false
+        },
+        {
+          "action": "find",
+          "not_captured": null,
+          "params": "digests=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "rc": 0,
+          "result_status": {
+            "completeness": "PARTIAL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 4,
+          "rows": [
+            "volumes_dropped|0",
+            "gaps_dropped|0",
+            "coverage|partial|no_volume=1",
+            "find|ok|-|digests=1|matches=0|unverified=0|cut=0|unnamed=0|volumes=0|gaps=0|rows=3"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "status",
+          "not_captured": null,
+          "params": "",
+          "rc": 0,
+          "result_status": {
+            "completeness": "PARTIAL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 10,
+          "rows": [
+            "indexing|state|active",
+            "store|data_bytes|94208",
+            "store|physical_bytes|189000",
+            "store|entries|0",
+            "baseline|starting"
+          ],
+          "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-12-15",
+        "date": "2026-12-21",
         "host_class": "bare-metal",
-        "leg_hash": "a4739f4dab72",
+        "leg_hash": "4414b4b0579d",
         "os": "macos",
         "os_version": "macOS 27.2.1 arm64",
         "privilege": "euid 501"
@@ -316,12 +794,51 @@
             "setting|excluded_dirs|[]"
           ],
           "truncated": false
+        },
+        {
+          "action": "find",
+          "not_captured": null,
+          "params": "digests=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "rc": 0,
+          "result_status": {
+            "completeness": "PARTIAL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 4,
+          "rows": [
+            "volumes_dropped|0",
+            "gaps_dropped|0",
+            "coverage|partial|no_volume=1",
+            "find|ok|-|digests=1|matches=0|unverified=0|cut=0|unnamed=0|volumes=0|gaps=0|rows=3"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "status",
+          "not_captured": null,
+          "params": "",
+          "rc": 0,
+          "result_status": {
+            "completeness": "PARTIAL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 10,
+          "rows": [
+            "indexing|state|active",
+            "store|data_bytes|94208",
+            "store|physical_bytes|189000",
+            "store|entries|0",
+            "baseline|starting"
+          ],
+          "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-12-16",
+        "date": "2026-12-21",
         "host_class": "bare-metal",
-        "leg_hash": "a4739f4dab72",
+        "leg_hash": "4414b4b0579d",
         "os": "windows",
         "os_version": "Windows 10.0.26300 x86_64",
         "privilege": "interactive user (elevated)"
@@ -337,6 +854,24 @@
       "operation": "Write",
       "risk_tier": "Medium",
       "securable": "Infrastructure"
+    },
+    {
+      "action": "find",
+      "dispatch_class": "ReadOnly",
+      "execute_gate": "AdminOrApproval",
+      "mutability": "None",
+      "operation": "Read",
+      "risk_tier": "High",
+      "securable": "FileRetrieval"
+    },
+    {
+      "action": "status",
+      "dispatch_class": "ReadOnly",
+      "execute_gate": "None",
+      "mutability": "None",
+      "operation": "Read",
+      "risk_tier": "Low",
+      "securable": "FileRetrieval"
     }
   ],
   "source": {
@@ -347,7 +882,8 @@
       "changelog.d/20261213-adr-imprint-and-renumber.changed.md",
       "changelog.d/20261213-imprint-plugin-skeleton.added.md",
       "changelog.d/20261214-imprint-baseline.added.md",
-      "changelog.d/20261217-imprint-reconcile-coverage.added.md"
+      "changelog.d/20261217-imprint-reconcile-coverage.added.md",
+      "changelog.d/20261219-imprint-digest-lookup.added.md"
     ],
     "definitions": [
       "content/definitions/imprint.yaml"
@@ -360,12 +896,14 @@
       "agents/plugins/imprint/src/imprint_db.hpp",
       "agents/plugins/imprint/src/imprint_evidence.hpp",
       "agents/plugins/imprint/src/imprint_exclusions.hpp",
+      "agents/plugins/imprint/src/imprint_find.hpp",
       "agents/plugins/imprint/src/imprint_fs.hpp",
       "agents/plugins/imprint/src/imprint_fs_posix.cpp",
       "agents/plugins/imprint/src/imprint_fs_win.cpp",
       "agents/plugins/imprint/src/imprint_maintenance.cpp",
       "agents/plugins/imprint/src/imprint_maintenance.hpp",
       "agents/plugins/imprint/src/imprint_plugin.cpp",
+      "agents/plugins/imprint/src/imprint_rows.hpp",
       "agents/plugins/imprint/src/imprint_verdict.hpp",
       "agents/plugins/imprint/src/imprint_volumes.hpp"
     ],
@@ -378,6 +916,7 @@
       "tests/unit/test_imprint_db.cpp",
       "tests/unit/test_imprint_evidence.cpp",
       "tests/unit/test_imprint_exclusions.cpp",
+      "tests/unit/test_imprint_find.cpp",
       "tests/unit/test_imprint_fs_posix.cpp",
       "tests/unit/test_imprint_fs_win.cpp",
       "tests/unit/test_imprint_local_dispatcher.cpp",
@@ -389,7 +928,7 @@
   "where_the_data_goes": [
     "**Instruction result.** Rows travel over the agent's mTLS gRPC channel as the command response, land in the ResponseStore (90-day default retention), and are queryable at `/api/responses/{id}` and exportable as JSON from `/api/responses/{id}/export`.",
     "**Not consumed by** the daily-sync device record, the Echo warehouse, DEX or metrics.",
-    "**Sensitivity.** The rows are the settings, the indexing state, two byte counts and an entry count. They name no person, file or installed software, except that the `excluded_dirs` row carries the directory paths the operator named, which can be a user's home. The store file sits in the agent data directory and holds every file name on the device's local volumes with each file's identity, size, times and SHA-256, so it is owner-only and is opened only when it can be made so; nothing in it leaves the device in this build. An entry stays in the store until it is evicted under the byte budget, removed because its directory was excluded, found absent by a pass, or overwritten by a later walk or digest pass; `enabled=false` keeps the index, a budget of 0 still keeps the names directly in a volume's root, and this build has no action that erases the index. A copied data directory carries the settings and the index with it.",
+    "**Sensitivity.** The `configure` rows are the settings, the indexing state, two byte counts and an entry count. They name no person, file or installed software, except that the `excluded_dirs` row carries the directory paths the operator named, which can be a user's home. A `find` answer names the paths of the files whose digest was asked for (a path can name a user) and an `exclusion` row of `status` names an operator's excluded directory, so every row of the plugin is stored and read at `Forensics:Read`. The store file sits in the agent data directory and holds every file name on the device's local volumes with each file's identity, size, times and SHA-256, so it is owner-only and is opened only when it can be made so; nothing in it leaves the device except the rows of a `find` or `status` answer. An entry stays in the store until it is evicted under the byte budget, removed because its directory was excluded, found absent by a pass, or overwritten by a later walk or digest pass; `enabled=false` keeps the index, a budget of 0 still keeps the names directly in a volume's root, and this build has no action that erases the index. A copied data directory carries the settings and the index with it.",
     "**Siblings:** `crossplatform.echo.configure` (another local store with its own byte budget)."
   ]
 }
