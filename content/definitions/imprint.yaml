@@ -186,7 +186,11 @@ metadata:
     Finds the files whose stored SHA-256 equals any of up to 64 digests, from the retained file
     identity index on the device, and states how much of the device that index covers. It reads the
     store and starts no walk; with no sizes and no rehash it hashes nothing and answers at once. An
-    answer with no match means not found only when its coverage row reads complete. A digest is stored only for a file the
+    answer with no match means not found only when its coverage row reads complete. Complete means
+    every file's default data stream is covered: the index holds that stream and no other, so an
+    answer from a device whose filesystems keep other content streams (alternate data streams,
+    resource forks) carries one not_indexed row naming them as not indexed, and it reads complete
+    all the same when nothing else is left out. A digest is stored only for a file the
     device finished hashing, so a file not yet hashed, a file on a volume still being indexed and a
     file in an excluded directory are not found; the coverage row and the gap rows name each such
     scope. Every answer ends with one find row, the trailer, which counts the rows before it so a
@@ -270,19 +274,20 @@ spec:
     # unverified|<sha256>|<path>|-|-|vol=<id>|gen=<n>|at=<file row>.<path row>|<reason>|more=<0|1>
     # volume|<mount>|<fstype>|<state>|gen=<n>|reconciled=<time>|changed=<time>
     # gap|<scope>|<reason>|entries=<n|unknown>
+    # not_indexed|other_streams   (one row, only when a stored volume's filesystem keeps other content streams)
     # coverage|<complete|partial>|<reason>=<n>,...
     # find|<ok|invalid|failed>|<reason>|digests=|matches=|unverified=|cut=|unnamed=|volumes=|gaps=|rows=
     columns:
       - name: row_kind
         type: string
         discriminator: true
-        values: [match, unverified, volume, gap, volumes_dropped, gaps_dropped, coverage, find]
+        values: [match, unverified, volume, gap, volumes_dropped, gaps_dropped, not_indexed, coverage, find]
         description: 'Row shape discriminator (field 0). The find row is the last row of every answer and there is exactly one.'
         example: match
         platforms: [windows, linux, darwin]
       - name: field_1
         type: string
-        description: 'match and unverified: the SHA-256 of the file, 64 lower-case hex digits. volume: the mount point. gap: the scope not covered. volumes_dropped and gaps_dropped: how many rows were left out. coverage: complete or partial. find: ok, invalid or failed.'
+        description: 'match and unverified: the SHA-256 of the file, 64 lower-case hex digits. volume: the mount point. gap: the scope not covered. volumes_dropped and gaps_dropped: how many rows were left out. not_indexed: other_streams, the content streams beside the default data stream that filesystems on the device keep and the index does not hold. coverage: complete or partial. find: ok, invalid or failed.'
         example: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
         platforms: [windows, linux, darwin]
       - name: field_2
@@ -362,8 +367,10 @@ metadata:
     indexing state, the store's size and entry count (unknown when a figure could not be read), why the
     baseline is not indexing (the switch off, a volume list the device could not give or gave in part, a
     filesystem scope the agent could not make, a store failure), each excluded directory no walk has yet
-    reached, and each volume with its state and the scopes it does not cover. It reads the store and starts
-    no walk and hashes nothing. Every answer ends with one status row, the trailer, which counts the rows
+    reached, and each volume with its state and the scopes it does not cover. The index holds each file's
+    default data stream and no other, so an answer from a device whose filesystems keep other content
+    streams (alternate data streams, resource forks) carries one not_indexed row naming them. It reads the
+    store and starts no walk and hashes nothing. Every answer ends with one status row, the trailer, which counts the rows
     before it, so a reader can tell a whole answer from a cut one. The coverage row reads partial while
     anything is left out, and always while Imprint is switched off (off=1). On by default (an operator can
     switch it off with the plugin kill switch); it needs no approval. Stored results are read at
@@ -386,19 +393,20 @@ spec:
     # exclusion|<dir>|not_seen       exclusions_dropped|<n>
     # volume|<mount>|<fstype>|<state>|gen=<n>|reconciled=<time>|changed=<time>   volumes_dropped|<n>
     # gap|<scope>|<reason>|entries=<n|unknown>   gaps_dropped|<n>
+    # not_indexed|other_streams   (one row, only when a stored volume's filesystem keeps other content streams)
     # coverage|<complete|partial>|<reason>=<n>,...
     # status|<ok|failed>|<reason>|volumes=|gaps=|exclusions=|rows=
     columns:
       - name: row_kind
         type: string
         discriminator: true
-        values: [indexing, store, baseline, exclusion, exclusions_dropped, volume, volumes_dropped, gap, gaps_dropped, coverage, status]
+        values: [indexing, store, baseline, exclusion, exclusions_dropped, volume, volumes_dropped, gap, gaps_dropped, not_indexed, coverage, status]
         description: 'Row shape discriminator (field 0). The status row is the last row of every answer and there is exactly one.'
         example: indexing
         platforms: [windows, linux, darwin]
       - name: field_1
         type: string
-        description: 'indexing: the word state. store: data_bytes, physical_bytes or entries. baseline: why the baseline is not indexing, or running. exclusion: the excluded directory, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX. exclusions_dropped, volumes_dropped and gaps_dropped: how many rows were left out. volume: the mount point. gap: the scope not covered. coverage: complete or partial. status: ok or failed.'
+        description: 'indexing: the word state. store: data_bytes, physical_bytes or entries. baseline: why the baseline is not indexing, or running. exclusion: the excluded directory, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX. exclusions_dropped, volumes_dropped and gaps_dropped: how many rows were left out. volume: the mount point. gap: the scope not covered. not_indexed: other_streams, the content streams beside the default data stream that filesystems on the device keep and the index does not hold. coverage: complete or partial. status: ok or failed.'
         example: state
         platforms: [windows, linux, darwin]
       - name: field_2

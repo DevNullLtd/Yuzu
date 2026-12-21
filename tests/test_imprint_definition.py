@@ -32,7 +32,8 @@ BOOL_PATTERN = "^(true|false)$"
 BYTES_PATTERN = "^[0-9]+$"
 COLUMNS = ["row_kind", "name", "value"]
 FIND_COLUMNS = ["row_kind"] + [f"field_{n}" for n in range(1, 11)]
-FIND_ROW_KINDS = ["match", "unverified", "volume", "gap", "volumes_dropped", "gaps_dropped", "coverage", "find"]
+FIND_ROW_KINDS = ["match", "unverified", "volume", "gap", "volumes_dropped", "gaps_dropped", "not_indexed", "coverage",
+                  "find"]
 MAX_DIGESTS = 64
 
 
@@ -152,7 +153,7 @@ class ImprintDefinition(unittest.TestCase):
         self.assertEqual(
             columns[0]["values"],
             ["indexing", "store", "baseline", "exclusion", "exclusions_dropped", "volume", "volumes_dropped", "gap",
-             "gaps_dropped", "coverage", "status"],
+             "gaps_dropped", "not_indexed", "coverage", "status"],
         )
         rows = (REPO_ROOT / "agents" / "plugins" / "imprint" / "src" / "imprint_rows.hpp").read_text(encoding="utf-8")
         for kind in columns[0]["values"][:5]:
@@ -165,6 +166,15 @@ class ImprintDefinition(unittest.TestCase):
             if note in {"starting", "running", "off", "store_dir_unnamed", "fs_scope_unavailable",
                         "plan_unreadable", "plan_partial", "store_error"}:
                 self.assertIn(note, text)
+
+    def test_the_not_indexed_row_is_in_both_answers_and_both_descriptions(self):
+        rows = (REPO_ROOT / "agents" / "plugins" / "imprint" / "src" / "imprint_rows.hpp").read_text(encoding="utf-8")
+        self.assertIn('"not_indexed|other_streams"', rows)
+        for definition_id in (FIND_ID, STATUS_ID):
+            with self.subTest(definition=definition_id):
+                definition = _definitions()[definition_id]
+                self.assertIn("not_indexed", definition["metadata"]["description"])
+                self.assertIn("not_indexed", definition["spec"]["result"]["columns"][0]["values"])
 
     def test_no_text_names_an_earlier_build(self):
         raw = DEFINITION.read_text(encoding="utf-8").lower()
