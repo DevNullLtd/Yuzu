@@ -50,6 +50,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <expected>
@@ -461,6 +462,31 @@ TEST_CASE("read: a setup that throws std::bad_alloc is Rejected, runs no op and 
     // Ops that are not there are a setup that failed too.
     const auto none = read_tag_ea_for_test(slot, [] { return std::unique_ptr<FileEaOps>{}; }, kNeverHit);
     CHECK(none.status == BoundedStatus::Rejected);
+}
+
+TEST_CASE("read and write: a setup that outlasts the call's deadline is TimedOut, with no worker and no op call",
+          "[win_file_ea][bounded_os_call][agent]") {
+    for (const bool write : {false, true}) {
+        INFO((write ? "write" : "read"));
+        auto& slot = fresh_slot();
+        auto calls = std::make_shared<Calls>();
+        // Returns once the clock has passed the call's own 1 ms deadline: it waits on a condition nobody
+        // signals, up to a time that is later than the call's deadline whenever the setup began.
+        const FileEaSetup slow = [&calls] {
+            std::mutex gate;
+            std::condition_variable never;
+            std::unique_lock lock{gate};
+            never.wait_until(lock, std::chrono::steady_clock::now() + 5ms, [] { return false; });
+            return counted_ops(calls, regular_file());
+        };
+        const auto r = write ? write_tag_ea_for_test(slot, slow, "tag", regular_file().stamp, 1ms)
+                             : read_tag_ea_for_test(slot, slow, 1ms);
+        CHECK(r.status == BoundedStatus::TimedOut);
+        CHECK(r.value.empty());
+        CHECK(calls->held + calls->attribute_calls() == 0);
+        CHECK(slot.try_acquire().result == SingleFlightSlot::Acquire::acquired); // no worker holds it
+        slot.release();
+    }
 }
 
 TEST_CASE("read: an op that throws on the worker is Completed/unknown, never TimedOut, and the slot is free",

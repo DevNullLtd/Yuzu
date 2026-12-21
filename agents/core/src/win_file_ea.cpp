@@ -261,9 +261,13 @@ FileEaResult run(SingleFlightSlot& slot, Make&& make, const WriteView* write, st
     });
     if (!call || !call->ops)
         return FileEaResult{};
+    // The setup above is part of the call: the driver gets what is left of the caller's deadline (zero when the
+    // setup spent it, which the driver answers TimedOut with no worker), never a fresh whole one.
+    const auto left = (std::max)(std::chrono::ceil<std::chrono::milliseconds>(stop_at - Clock::now()),
+                                 std::chrono::milliseconds::zero());
     // One call in flight; a second waits inside its own deadline. The worker owns everything it touches.
     auto flight = ::yuzu::agent::detail::bounded_single_flight(
-        slot, deadline, SlotWait::within_deadline, [call = std::move(*call), stop_at]() mutable {
+        slot, left, SlotWait::within_deadline, [call = std::move(*call), stop_at]() mutable {
             // Moved into a local: the ops (and with them both handles) end with this body, before the driver
             // frees the slot, however late the OS returns. A moved-from unique_ptr is empty, so no other copy
             // of the closures is left to close them later or elsewhere.
