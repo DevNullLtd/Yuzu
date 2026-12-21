@@ -62,6 +62,7 @@ on:
       - 'agents/shared/cert_signed_relatives*'
       - 'agents/shared/cert_efi_siglist*'
       - 'agents/plugins/certificates/src/certificates_keystore_*'
+      - 'agents/plugins/certificates/src/certificates_cursor*'
       - 'agents/shared/cert_jwk*'
       - 'agents/shared/cert_budget*'
       - 'agents/shared/network_fstype*'
@@ -110,6 +111,12 @@ jobs:
                                # via the REST artifact API; unspecified scopes
                                # in this block are none, which degrades every run
                                # to seeds + keep-all
+      actions: read            # the corpus step and the coverage lookups read
+                               # cross-workflow artifacts (cifuzz-corpus-<target>,
+                               # cifuzz-coverage-latest) by name via the REST
+                               # artifact API; unspecified scopes in this block
+                               # are none, which silently breaks both corpus
+                               # download and target pruning
       security-events: write   # SARIF upload of crash findings
     steps:
       # #3770: a non-empty-but-STALE cifuzz-coverage-latest actively prunes a
@@ -232,9 +239,85 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 cflite-tools/scripts/ci/cflite_fetch_corpora.py --on-error seeds
+      # Corpus by name. run_fuzzers' own lookup lists every artifact in the
+      # repository when the named one is missing, so it is not used for the
+      # corpus: this step asks for each built target's corpus by name (one
+      # lookup and one download per target), takes the newest unexpired one, and unpacks it
+      # where run_fuzzers expects it. A missing corpus, an API error or a bad
+      # archive is a notice and an empty directory, never a failed job.
+      - name: Fetch fuzz corpora by name
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          python3 - <<'PY'
+          import io, os, re, subprocess, sys, tarfile, zipfile
+          MAX_BYTES = 256 * 1024 * 1024
+          def note(msg):
+              print(f"::notice title=cflite corpus::{msg}")
+          def gh(*args):
+              try:
+                  r = subprocess.run(["gh", "api", *args], capture_output=True, timeout=120)
+              except (subprocess.TimeoutExpired, OSError) as e:
+                  return 1, type(e).__name__.encode()
+              return r.returncode, r.stdout
+          def safe(member):
+              parts = member.name.split("/")
+              return (member.isreg() or member.isdir()) and not member.name.startswith("/") and ".." not in parts
+          def fetch(ws, repo, t):
+              dest = os.path.join(ws, "cifuzz-corpus", t)
+              os.makedirs(dest, exist_ok=True)
+              rc, body = gh(f"repos/{repo}/actions/artifacts?name=cifuzz-corpus-{t}&per_page=10",
+                            "--jq", '[.artifacts[] | select(.expired == false)][0].archive_download_url // empty')
+              url = body.decode(errors="replace").strip()
+              if rc != 0:
+                  note(f"{t}: the corpus lookup failed (exit {rc}); fuzzing from the seed corpora")
+                  return
+              if not url:
+                  note(f"{t}: no unexpired stored corpus; fuzzing from the seed corpora")
+                  return
+              rc, blob = gh(url.replace("https://api.github.com/", ""))
+              if rc != 0 or len(blob) > MAX_BYTES:
+                  note(f"{t}: the corpus download failed or is over {MAX_BYTES} bytes; fuzzing from the seed corpora")
+                  return
+              with zipfile.ZipFile(io.BytesIO(blob)) as z, z.open(f"cifuzz-corpus-{t}.tar") as fh:
+                  tar_bytes = fh.read(MAX_BYTES + 1)
+              if len(tar_bytes) > MAX_BYTES:
+                  note(f"{t}: the corpus archive is over {MAX_BYTES} bytes; fuzzing from the seed corpora")
+                  return
+              with tarfile.open(fileobj=io.BytesIO(tar_bytes)) as tar:
+                  members = tar.getmembers()
+                  if not all(safe(m) for m in members):
+                      note(f"{t}: the corpus archive has an unsafe member; fuzzing from the seed corpora")
+                      return
+                  tar.extractall(dest, members=members)
+              note(f"{t}: corpus restored")
+          def main():
+              ws = os.environ["GITHUB_WORKSPACE"]
+              repo = os.environ["REPO"]
+              out = os.path.join(ws, "build-out")
+              name_ok = re.compile(r"^fuzz_[a-z0-9_]{1,80}$")
+              targets = sorted(f for f in os.listdir(out) if name_ok.match(f) and os.access(os.path.join(out, f), os.X_OK)) if os.path.isdir(out) else []
+              if not targets:
+                  note("no fuzz targets found in build-out; nothing to fetch")
+              for t in targets:
+                  try:
+                      fetch(ws, repo, t)
+                  except Exception as e:
+                      note(f"{t}: the corpus could not be restored ({type(e).__name__}); fuzzing from the seed corpora")
+          try:
+              main()
+          except Exception as e:
+              note(f"the corpus step stopped early ({type(e).__name__}); fuzzing from the seed corpora")
+          PY
 
       - name: Run fuzzers
         uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        env:
+          # Selects the no-op deployment: it keeps the corpus directory the
+          # step above filled and makes no artifact API call of its own.
+          NO_CLUSTERFUZZ_DEPLOYMENT: 'true'
         with:
           # Not a credential, on purpose: the corpora are already in place (see
           # above). It also ends the lookup of stored builds that run_fuzzers
@@ -252,3 +335,14 @@ jobs:
           mode: code-change
           sanitizer: address
           output-sarif: true
+
+      # The no-op deployment above skips the crash upload, so keep the crash
+      # inputs here.
+      - name: Upload crash inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cflite-pr-crashes
+          path: out/artifacts
+          if-no-files-found: ignore
+          retention-days: 14

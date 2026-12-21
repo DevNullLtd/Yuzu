@@ -931,9 +931,8 @@ struct World {
     }
 
     /// Every slice by cursor to the answer that has none; the rows (not coverage, cursor, trailer) in order.
-    std::vector<Answer> run_all(std::size_t max_slices = 200) {
+    std::vector<Answer> run_all(std::size_t max_slices = 200, std::string cursor = {}) {
         std::vector<Answer> slices;
-        std::string cursor;
         for (std::size_t i = 0; i < max_slices; ++i) {
             slices.push_back(run(cursor));
             cursor = slices.back().cursor;
@@ -1094,6 +1093,37 @@ TEST_CASE("protocols request: sources are selected by their family and implement
     (void)f.run();
     CHECK(skipped->reads == 0);
     CHECK(wanted->reads == 1);
+}
+
+TEST_CASE("protocols cursor: a source removed between two slices ends with its plan_changed row and the report continues",
+          "[protocols][action]") {
+    World w;
+    auto big = rows_script(40), next = rows_script(3, "n");
+    w.plan = {scripted("t.big", Family::tls, "a", big), scripted("t.next", Family::tls, "b", next)};
+    w.small_slice(5);
+    const auto first = w.run();
+    REQUIRE_FALSE(first.cursor.empty());
+    const cd::CursorShape shape{.label = kProtocolsCursorLabel, .max_token = kMaxProtocolsCursorBytes};
+    REQUIRE(cd::decode_cursor(first.cursor, w.key, shape)->key == "t.big");
+
+    w.plan = {scripted("t.next", Family::tls, "b", next)}; // the source the report stood in is gone
+    const auto big_reads = big->reads;
+    const auto rest = w.run_all(200, first.cursor);
+    CHECK(big->reads == big_reads); // it is not asked again
+    std::size_t settings = 0, gone_rows = 0, gaps = 0;
+    for (const auto& a : rest) {
+        CHECK(a.exit_code == 0);
+        settings += a.with("proto|").size();
+        gone_rows += a.with("coverage|t.big|file|partial|plan_changed|rows=0").size(); // counted in the report's own unit
+        gaps += a.slice_gap ? 1u : 0u;
+    }
+    CHECK(settings == 3); // the next source is reported whole
+    CHECK(gone_rows == 1);
+    CHECK(gaps == 1);
+    CHECK(rest.back().trailer.starts_with("protocols|ok|"));
+    CHECK(rest.back().trailer.ends_with("|coverage=partial|gaps=1|not_attempted=0"));
+    CHECK(rest.back().cursor.empty());
+    CHECK(w.run(first.cursor).lines == rest.front().lines); // a replay answers the same rows
 }
 
 TEST_CASE("protocols cursor: a forged, foreign or other-query cursor is bad_cursor before any boundary call",
@@ -1725,7 +1755,7 @@ TEST_CASE("protocols driver: a binding refused by the byte budget does not carry
 
 TEST_CASE("protocols driver: a read cut by the clock writes no row and the cursor names it", "[protocols][action]") {
     World w;
-    w.plan = {scripted("t.b", Family::tls, "a", bindings_script(w, 5)), scripted("t.after", Family::tls, "b", rows_script(1, "z"))};
+    w.plan = {scripted("t.b", Family::tls, "a", bindings_script(w, 5)), scripted("t.c", Family::tls, "b", rows_script(1, "z"))};
     w.cert.status["/etc/ssl/c2.pem"] = ReadStatus::out_of_time; // the read ran out of the slice's time
     const auto first = w.run();
     CHECK(first.with("binding|").size() == 2); // c0 and c1; the cut row is not written
@@ -1747,17 +1777,17 @@ TEST_CASE("protocols driver: a read cut by the clock writes no row and the curso
 // The cursor codec
 // ---------------------------------------------------------------------------
 
-TEST_CASE("protocols cursor: a sealed state that does not fit the call is bad_cursor, one that fits is believed",
+TEST_CASE("protocols cursor: a sealed state of another query or stage is bad_cursor, a changed plan is reported, one that fits is believed",
           "[protocols][action]") {
     World w;
     w.plan = {scripted("t.a", Family::tls, "a", rows_script(2))};
     const auto req = parse_protocols_request([](std::string_view) { return std::string{}; });
-    std::vector<cd::Source> sources; // what the driver hashes: the ids of the selected sources
+    std::vector<cd::Source> sources; // what the driver locates the cursor in: the selected sources
     for (const SourceSpec* spec : select_sources(w.plan, req))
         sources.push_back(protocol_source(*spec, std::make_shared<SliceState>(Boundaries{}, false, false)));
     cd::CursorState good;
     good.query = req.query_hash;
-    good.plan = cd::plan_hash(sources);
+    cd::detail::stand_in(good, sources, 0);
     const cd::CursorShape shape{.label = kProtocolsCursorLabel};
     std::size_t boundary_builds = 0, busy_reads = 0; ///< of the last answer
     const auto answer = [&](const cd::CursorState& state) {
@@ -1769,15 +1799,9 @@ TEST_CASE("protocols cursor: a sealed state that does not fit the call is bad_cu
         busy_reads = v.busy_reads;
         return a;
     };
-    // the control: source 0 of 1 under this plan is believed, so the boundaries ARE built for it
+    // the control: the one selected source under this plan is believed, so the boundaries ARE built for it
     CHECK(answer(good).exit_code == 0);
     CHECK(boundary_builds == 1);
-    // the last source's end (one past it) is the index the driver accepts and has nothing to read at
-    cd::CursorState end = good;
-    end.source_index = 1;
-    const auto done = answer(end);
-    CHECK(done.exit_code == 0);
-    CHECK(done.with("proto|").empty());
 
     struct Case {
         const char* what;
@@ -1785,12 +1809,6 @@ TEST_CASE("protocols cursor: a sealed state that does not fit the call is bad_cu
         bool before_any_build; ///< refused before the plan, so before any boundary
     };
     std::vector<Case> bad;
-    cd::CursorState other_plan = good;
-    other_plan.plan[0] ^= 1;
-    bad.push_back({"another plan", other_plan, false});
-    cd::CursorState past = good;
-    past.source_index = 2;
-    bad.push_back({"a source past the selected ones", past, false});
     cd::CursorState other_query = good;
     other_query.query[0] ^= 1;
     bad.push_back({"another query", other_query, true});
@@ -1806,6 +1824,18 @@ TEST_CASE("protocols cursor: a sealed state that does not fit the call is bad_cu
         if (c.before_any_build)
             CHECK(boundary_builds == 0);
     }
+
+    // other sources before the cursor's, and a source the plan does not hold: the plan changed, which is reported, not refused
+    cd::CursorState other_plan = good;
+    other_plan.done_digest[0] ^= 1;
+    const auto changed = answer(other_plan);
+    CHECK(changed.exit_code == 0);
+    CHECK(changed.with("coverage|plan|plan|partial|plan_changed|rows=0").size() == 1);
+    cd::CursorState absent = good;
+    absent.key = "t.z";
+    const auto gone = answer(absent);
+    CHECK(gone.exit_code == 0);
+    CHECK(gone.with("coverage|t.z|").size() == 1);
 }
 
 // ---------------------------------------------------------------------------

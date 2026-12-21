@@ -4,7 +4,7 @@
 // everything they hand over is judged here, on every OS.
 //
 // THE STAGES, in this order, one cursor, one sealed token under its own label:
-//   1. `discover`'s plan, 2. `scan`'s plan (both bound: the cursor carries their plan hash), 3. the notes (unbound: a
+//   1. `discover`'s plan, 2. `scan`'s plan (both bound: read in key order, the cursor names the source it stands in), 3. the notes (unbound: a
 //   mount the walk refuses, a user directory it leaves, a disk list it could not read), 4. one `disk` unit per local
 //   mount, or per fixed drive on Windows (bound). A stage's plan is built when a slice reaches it.
 //
@@ -97,23 +97,25 @@ static_assert(cd::kListDeadline + cd::kFileReadDeadline <= kWalkActionBudget,
 /// A mount point, and so a source id `walk:<mount point>`, over this is not walked or named: one note says so.
 inline constexpr std::size_t kMaxWalkPathBytes = 240;
 
-/// The sealed token of the deepest position of `depth` directories of the longest names: the file position
-/// `<walker token>|<skip>|<stamp>|<count>|<tries>` (skip and count at most 20 digits, a stamp of seven 64-bit fields at
-/// most 20 characters each and six colons, tries one digit below kMaxReadTries) inside the cursor body, sealed and
-/// encoded. Mirrors the layouts in file_search_cursor.hpp and certificates_discover.hpp; the walk tests seal the real
-/// thing.
-[[nodiscard]] constexpr std::size_t sealed_bytes_of_deepest_position(std::size_t depth) noexcept {
+/// The longest source id of the disks stage, `walk:<mount point>`: the key the cursor of a unit names it by.
+inline constexpr std::size_t kMaxWalkUnitIdBytes = 5 + kMaxWalkPathBytes;
+
+/// The sealed token of the deepest position of `depth` directories of the longest names, in a unit of the longest id: the
+/// file position `<walker token>|<skip>|<stamp>|<count>|<tries>` (skip and count at most 20 digits, a stamp of seven 64-bit
+/// fields at most 20 characters each and six colons, tries one digit below kMaxReadTries) inside the cursor body, sealed
+/// and encoded. Mirrors the layout in file_search_cursor.hpp; the walk tests seal the real thing.
+[[nodiscard]] constexpr std::size_t sealed_bytes_of_deepest_walk_cursor(std::size_t depth) noexcept {
     const std::size_t walker_token =
         4 + 4 * ((57 + depth * (2 + fsr::kMaxNameBytes + 23) + 2 + fsr::kMaxNameBytes + 2) / 3);
     const std::size_t position = walker_token + 1 + 20 + 1 + (7 * 20 + 6) + 1 + 20 + 1 + 1;
-    const std::size_t body = 3 + 16 + 8 + 8 + 4 + 4 + 4 + 2 + position + 16 + 4;
-    return 4 + 4 * ((body + 2) / 3) + 1 + 32;
+    return cd::sealed_cursor_bytes(cd::cursor_body_bytes(kMaxWalkUnitIdBytes, kDiskKind.size(), position));
 }
+static_assert(kMaxWalkUnitIdBytes <= cd::kMaxSourceKeyBytes, "a unit id is its own cursor key");
 static_assert(kWalkMaxPositionBytes <= 0xFFFF, "the position length is two bytes of the cursor body");
 static_assert(fsr::kMaxCursorTokenBytes == kWalkMaxCursorBytes, "the walk cursor is the parameter limit");
-static_assert(sealed_bytes_of_deepest_position(kWalkDiskDepth) <= kWalkMaxCursorBytes,
+static_assert(sealed_bytes_of_deepest_walk_cursor(kWalkDiskDepth) <= kWalkMaxCursorBytes,
               "the deepest position of the walk's depth must seal within the cursor bound");
-static_assert(sealed_bytes_of_deepest_position(kWalkDiskDepth + 1) > kWalkMaxCursorBytes,
+static_assert(sealed_bytes_of_deepest_walk_cursor(kWalkDiskDepth + 1) > kWalkMaxCursorBytes,
               "kWalkDiskDepth is the deepest the cursor holds");
 
 // ---- the plan of the disks ----
@@ -367,7 +369,7 @@ inline void retype_pruned(const std::string& dir, std::vector<fsw::DirEntry>& en
 }
 
 struct WalkCtx {
-    cd::PlatformCtx platform;      ///< the slice's stop predicate and pace hook
+    cd::PlatformCtx platform;      ///< the slice's stop predicate, pace hook and load-cut predicate
     bool view_ok = true;           ///< the thread's view of the disks (placeholders, error mode) is in place
     bool links_are_gaps = false;   ///< Windows: a reparse point the walk skipped is a gap
 };
@@ -375,16 +377,18 @@ struct WalkCtx {
 /// `plan` with `pace` run before every read of every source. A store or a keychain has no leg to pace, and a file source
 /// also paces its own listings and reads (its shell builds its leg through `cd::paced`). A read the stop cuts after the pace
 /// is not made, and one whose pace threw is not made either: both answer an interrupted chunk at the position they were
-/// asked for, so the slice ends there and the next one reads it (#9682).
+/// asked for, so the slice ends there and the next one reads it (#9682). The plan shares one latch: a hook that threw is
+/// not run again by any source of it.
 [[nodiscard]] inline std::vector<cd::Source> paced_sources(std::vector<cd::Source> plan, const std::function<void()>& pace,
                                                            const std::function<bool()>& stop) {
     if (!pace)
         return plan;
+    const auto halted = std::make_shared<bool>(false);
     for (cd::Source& s : plan)
         if (s.read) {
-            s.read = [inner = std::move(s.read), pace, stop](const std::string& position, std::size_t max_items, std::size_t max_bytes) {
-                bool halted = false;
-                if (!cd::pace_allows(pace, stop, halted)) {
+            s.read = [inner = std::move(s.read), pace, stop, halted](const std::string& position, std::size_t max_items,
+                                                                    std::size_t max_bytes) {
+                if (*halted || !cd::pace_allows(pace, stop, *halted)) {
                     cd::Chunk cut;
                     cut.finished = false;
                     cut.interrupted = true;
@@ -449,7 +453,7 @@ using LegFn = std::function<cd::FileLeg(const WalkUnit&, const std::function<boo
                               return plan;
                           }
                           for (const WalkUnit& unit : all->units)
-                              plan.push_back(disk_source(unit, cd::paced(pruned(leg_for(unit, ctx.platform.stop), all), ctx.platform.pace),
+                              plan.push_back(disk_source(unit, cd::paced(pruned(leg_for(unit, ctx.platform.stop), all), ctx.platform.pace, ctx.platform.yielding),
                                                          ctx.links_are_gaps));
                           return plan;
                       },
