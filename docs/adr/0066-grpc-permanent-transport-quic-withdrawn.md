@@ -49,7 +49,7 @@ QUIC coming, those deferrals point at nothing.
 
 Constraints on the #5578 design:
 
-- It must not install a grpcbox `auth_fun` on `:50051`. An `auth_fun` rejects every certless peer and breaks agent bootstrap fleet-wide (see the PKI routed concern). `verify_peer` + `fail_if_no_peer_cert=false` is already configurable in the patched grpcbox (`grpcbox_pool.erl`).
+- (Pointer, 2026-12-06: ADR-0074's update of that date inverts this at its slice S8, once every agent carries an enrollment package certificate; until then it stands.) It must not install a grpcbox `auth_fun` on `:50051`. An `auth_fun` rejects every certless peer and breaks agent bootstrap fleet-wide (see the PKI routed concern). `verify_peer` + `fail_if_no_peer_cert=false` is already configurable in the patched grpcbox (`grpcbox_pool.erl`).
 - Under `verify_peer`, a certificate that is *presented but invalid* (expired, wrong CA, revoked) aborts the handshake whatever `fail_if_no_peer_cert` says. A stale-leaf agent must not be locked out of re-enrolment.
 - Service handlers cannot read the peer certificate today (only `auth_fun` sees it), so a vendored accessor is needed.
 

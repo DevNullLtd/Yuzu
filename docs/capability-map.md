@@ -27,7 +27,7 @@ Each capability is rated on two axes:
 | Default | As shipped | Row | Issue |
 |---|---|---|---|
 | RBAC | RBAC ships disabled (`rbac_store.cpp` seeds `rbac_enabled='false'`), so the legacy admin/user model is in force until an administrator enables it. | §18.2 | — |
-| MFA step-up | Step-up is enforced on 48 REST/dashboard routes only (46 `kRequired` and 2 `kFactorCredential`); 73 `kPendingRuling` routes and every MCP tool are not step-up gated. | §18.10 | — |
+| MFA step-up | Step-up is enforced on 51 REST/dashboard routes only (49 `kRequired` and 2 `kFactorCredential`); 73 `kPendingRuling` routes and every MCP tool are not step-up gated. | §18.10 | — |
 | Gateway agent listener | Every gateway release artefact (tarball, .deb/.rpm, both GHCR images) serves `:50051` in plaintext on `0.0.0.0` with no boot guard; TLS is only in `sys.config.prod` and the docker reference config. | §37.5 | #6598 |
 | Plugin signatures | An unsigned plugin loads on a default agent install, because the trust bundle and `--plugin-require-signature` both default off. | §24.1 | #4915 |
 | Gateway management-plane CRL | The CRL check is opt-in: `gateway/config/sys.config.prod` sets no `mgmt_crl_source`, so withdrawal is the serial deny-list plus a restart. | §37.7 | — |
@@ -363,11 +363,11 @@ Not implemented. Legacy reverse lookup on IP addresses.
 
 ### 5.1 Process Enumeration :white_check_mark: `T1`
 
-`processes` plugin (cross-platform). `procfetch` for formatted view with executable hash.
+`processes` plugin (cross-platform): listing, name query, image hashes, parent ids and, with the `detail` action, owner, times, memory, I/O and state per process. `procfetch` for formatted view with executable hash.
 
 ### 5.2 Process Termination :x: `T1` *(verified 2026-09-07)*
 
-**Corrected 2026-09-08 (external audit, Codex Astra C1):** the `processes` plugin has no `kill` action. Its full and only action set, quoted from the dispatcher, is `acts[] = {"list", "list_hashed", "list_tree", "query", nullptr}` (`agents/plugins/processes/src/processes_plugin.cpp:301`); an unrecognized action is rejected (`:331`). *(Line cites re-checked 2026-11-14.)* No other plugin declares a process-kill action (`grep -rl '"kill"' agents/plugins/*/src/*.cpp` → 0 hits). **Generic scripting can terminate a process** — `taskkill`/`Stop-Process` (Windows) or `kill` (POSIX) via the `script_exec` plugin's `exec`, `powershell` and `bash` actions — but that is a different contract from a native, governed, RBAC-scoped `processes.kill` action: no dedicated action descriptor, no typed parameters, no per-action authorization classification. *(Evidence: `processes_plugin.cpp:301,331`; previously mis-graded Done.)*
+**Corrected 2026-09-08 (external audit, Codex Astra C1):** the `processes` plugin has no `kill` action. Its full and only action set, quoted from the dispatcher, is `acts[] = {"list", "list_hashed", "list_tree", "query", "detail", nullptr}` (`actions()` in `agents/plugins/processes/src/processes_plugin.cpp`); `execute()` rejects an unrecognized action. No other plugin declares a process-kill action (`grep -rl '"kill"' agents/plugins/*/src/*.cpp` → 0 hits). **Generic scripting can terminate a process** — `taskkill`/`Stop-Process` (Windows) or `kill` (POSIX) via the `script_exec` plugin's `exec`, `powershell` and `bash` actions — but that is a different contract from a native, governed, RBAC-scoped `processes.kill` action: no dedicated action descriptor, no typed parameters, no per-action authorization classification. *(Evidence: `actions()` and `execute()` in `processes_plugin.cpp`.)*
 
 ### 5.3 Service Enumeration :white_check_mark: `T1`
 

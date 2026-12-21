@@ -288,15 +288,15 @@ TEST_CASE("redact_tool_args_for_ticket erases the resume token from a definition
     CHECK(marked->dump().find("cursor") == std::string::npos);
 }
 
-// The protocols action pages under its own sealed cursor (`cp1`), named exactly `cursor`: the server erases it by
-// that key name in every shape, and every slice binds one approval subject while `family` stays.
+// The protocols action pages under the plugin's sealed cursor, named exactly `cursor`: the server erases it by that
+// key name in every shape, and every slice binds one approval subject while `family` stays.
 TEST_CASE("redact_tool_args_for_ticket erases the protocols cursor from a direct call, a bundle step and a definition run",
           "[server][sensitive_params]") {
     const nlohmann::json first = {{"plugin", "certificates"},
                                   {"action", "protocols"},
-                                  {"params", {{"family", "tls"}, {"cursor", "cp1.sealed-token-a.mac"}}}};
+                                  {"params", {{"family", "tls"}, {"cursor", "cd1.sealed-token-a.mac"}}}};
     nlohmann::json second = first;
-    second["params"]["cursor"] = "cp1.sealed-token-b.mac";
+    second["params"]["cursor"] = "cd1.sealed-token-b.mac";
     nlohmann::json none = first;
     none["params"].erase("cursor");
     const auto direct = redact_tool_args_for_ticket(first);
@@ -310,14 +310,14 @@ TEST_CASE("redact_tool_args_for_ticket erases the protocols cursor from a direct
     const nlohmann::json bundle = {
         {"steps", nlohmann::json::array({{{"plugin", "certificates"},
                                           {"action", "protocols"},
-                                          {"params", {{"cursor", "cp1.sealed-token-step.mac"}, {"family", "ssh"}}}}})}};
+                                          {"params", {{"cursor", "cd1.sealed-token-step.mac"}, {"family", "ssh"}}}}})}};
     const auto step = redact_tool_args_for_ticket(bundle);
     REQUIRE(step.has_value());
     CHECK(step->dump().find("sealed-token") == std::string::npos);
     CHECK(step->at("steps").at(0).at("params").at("family") == "ssh");
 
     const nlohmann::json run = {{"definition_id", "security.certificates.protocols"},
-                                {"params", {{"cursor", "cp1.sealed-token-run.mac"}, {"family", "ipsec"}}},
+                                {"params", {{"cursor", "cd1.sealed-token-run.mac"}, {"family", "ipsec"}}},
                                 {"approval_id", "unused"}};
     const auto def = redact_tool_args_for_ticket(run);
     REQUIRE(def.has_value());

@@ -438,6 +438,8 @@ struct PosixFsOptions {
     // Judge the filesystem of a directory opened for listing (local_path::posix_fd_refusal) and refuse a
     // network, FUSE or pseudo one before a name is read: a mount that appeared after the caller's mount list.
     bool judge_listed_fs{false};
+    // test seam: the refusal a directory opened for listing is judged as; empty = local_path::posix_fd_refusal
+    std::function<local_path::Refusal(int fd)> listed_fs_judge;
     // Mount spellings no hop, listed entry or match may name, compared in the judged spelling (NFC and case folded on
     // macOS), on top of the exact `network_mounts`.
     std::vector<std::string> folded_mounts;
@@ -771,6 +773,21 @@ public:
         return a.opened() && ::fstat(a.fd(), &st) == 0 ? posix_detail::device_of(st) : 0;
     }
 
+    /// The text of the link `name` of directory `dir`, read with readlinkat on the directory the hop-by-hop open holds:
+    /// nothing is followed. nullopt for a directory that does not open, a name that is not a link or cannot be read,
+    /// and a text over kMaxLinkTextBytes.
+    [[nodiscard]] std::optional<std::string> read_link(const std::string& dir, const std::string& name) const {
+        const Acquired a = acquire(dir);
+        if (!a.opened())
+            return std::nullopt;
+        std::string text(kMaxLinkTextBytes + 1, '\0'); // one byte past the bound: its arrival proves the text is over it
+        const ssize_t n = ::readlinkat(a.fd(), name.c_str(), text.data(), text.size());
+        if (n < 0 || static_cast<std::size_t>(n) > kMaxLinkTextBytes)
+            return std::nullopt;
+        text.resize(static_cast<std::size_t>(n));
+        return text;
+    }
+
     [[nodiscard]] RootState root_state(const std::string& path) const {
         const Acquired a = acquire(path);
         if (a.opened())
@@ -781,6 +798,10 @@ public:
             return RootState::not_found;
         if (a.err == ENOTDIR)
             return RootState::not_a_directory;
+        if (a.err == EXDEV) // the hop opener refuses a hop onto a network mount
+            return RootState::network_mount;
+        if (a.err == EACCES)
+            return RootState::permission_denied;
         return RootState::other;
     }
 
@@ -809,9 +830,16 @@ private:
             return a;
         }
         int fs_err = 0;
-        if (opts_.judge_listed_fs && local_path::posix_fd_refusal(a.fd(), fs_err) != local_path::Refusal::none) {
-            out.error = true;
-            return a;
+        if (opts_.judge_listed_fs) {
+            const auto refusal = opts_.listed_fs_judge ? opts_.listed_fs_judge(a.fd())
+                                                       : local_path::posix_fd_refusal(a.fd(), fs_err);
+            if (refusal != local_path::Refusal::none) {
+                out.error = true;
+                // A network mount is excluded by policy, not a fault; every other refusal reads as unreadable.
+                if (refusal == local_path::Refusal::network_or_device)
+                    out.cause = ListError::network_mount;
+                return a;
+            }
         }
         out.dev = dev;
         out.file_id = static_cast<std::uint64_t>(st.st_ino);

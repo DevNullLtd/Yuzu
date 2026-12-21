@@ -428,7 +428,7 @@ TEST_CASE("cert_object: a throw that ends a PEM scan leaves every body it decode
     // the third argument of the scan throws on its Nth label: the blocks before it are decoded and sit in the scan
     const auto scan_throwing_at = [&](int throw_at, cert::PemScan& scan) {
         int calls = 0;
-        auto budget = cert::production_budget({}, {});
+        auto budget = cert::production_budget({});
         try {
             cert::detail::scan_pem_labelled_into(
                 scan, text,
@@ -500,12 +500,12 @@ cert::Budget limited(cert::BudgetLimits limits, cert::Budget::StopFn stop = {}) 
 TEST_CASE("cert_object: the PEM framing admits each accepted block to the budget and keeps the blocks framed before a refusal",
           "[cert_object][budget]") {
     // the cap is the budget's one cap on objects: cap blocks are framed whole, one more is refused
-    auto exact = cert::production_budget({}, {});
+    auto exact = cert::production_budget({});
     const auto at_cap = cert::scan_pem(small_blocks("CERTIFICATE", cert::kMaxCertsPerSource), exact);
     CHECK(at_cap.blocks.size() == cert::kMaxCertsPerSource);
     CHECK_FALSE(at_cap.cut);
     CHECK(exact.ok());
-    auto over = cert::production_budget({}, {});
+    auto over = cert::production_budget({});
     const auto past = cert::scan_pem(small_blocks("CERTIFICATE", cert::kMaxCertsPerSource + 1), over);
     CHECK(past.blocks.size() == cert::kMaxCertsPerSource);
     CHECK(past.cut);

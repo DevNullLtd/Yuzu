@@ -73,9 +73,10 @@ CLASSIFY_ALLOWED = {
     "tests/unit/server/test_outbound_send_outcome.cpp",
 }
 NAMED_CALLERS = (SRC + "webhook_store.cpp", SRC + "offload_target_store.cpp")
-# The two engine headers that may include outbound_transport.hpp (rule 4); every other file under
+# The engine files (two headers, and the sender's header and source: PR 1.6) that may include outbound_transport.hpp (rule 4); every other file under
 # server/core/src that includes it is a finding.
-ENGINE_INCLUDERS = (SRC + "outbound_prepare.hpp", SRC + "outbound_credential_injection.hpp")
+ENGINE_INCLUDERS = (SRC + "outbound_prepare.hpp", SRC + "outbound_credential_injection.hpp",
+                    SRC + "outbound_sender.hpp", SRC + "outbound_sender.cpp")
 # A pack, vendor or store header: the transport reports transport facts only (EC6).
 FORBIDDEN_DEP = re.compile(r"(^|/)(packs?|vendors?)(/|[^/]*\.h(pp)?$)|_store\.h(pp)?$|(^|/)store[^/]*\.h(pp)?$")
 
@@ -356,7 +357,8 @@ def problems(srcs):
             if basename(target) == "outbound_transport.hpp":
                 tag = " (a named delivery caller)" if name in NAMED_CALLERS else ""
                 found.append(f"{name}: includes outbound_transport.hpp{tag}; only "
-                             "outbound_prepare.hpp and outbound_credential_injection.hpp may (EC5)")
+                             "outbound_prepare.hpp, outbound_credential_injection.hpp and "
+                             "outbound_sender.{hpp,cpp} may (EC5)")
     if CPP not in srcs:
         found.append(f"{CPP}: missing (the transport is not implemented yet)")
     else:
@@ -528,11 +530,12 @@ class SelfTest(unittest.TestCase):
                      SRC + "webhook_store.cpp"):
             found = self.mutated(name, inc + self.srcs.get(name, ""))
             self.assertTrue([p for p in found if name in p and p not in self.base], name)
-        # the finding says what is allowed (and no longer says there is no call site)
+        # the sender's two files are allowed too (PR 1.6) and the finding says what is allowed (and no longer says there is no call site)
         found = self.mutated(SRC + "outbound_render.hpp", inc)
         msg = [p for p in found if SRC + "outbound_render.hpp" in p][0]
         self.assertIn("outbound_prepare.hpp", msg)
         self.assertIn("outbound_credential_injection.hpp", msg)
+        self.assertIn("outbound_sender.{hpp,cpp}", msg)
         self.assertNotIn("no call site", msg)
         # a comment is not an include
         self.assertEqual(

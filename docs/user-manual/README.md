@@ -19,7 +19,8 @@ All `curl` examples assume a running Yuzu server at `https://localhost:8080` (HT
 | [Management Groups](management-groups.md) | Hierarchical device grouping for access scoping and policy inheritance |
 | [Instruction Engine](instructions.md) | Instruction definitions, sets, parameter/result schemas, scheduling, and approval workflows |
 | [Scope Engine](scope-engine.md) | Expression-tree device targeting with AND/OR/NOT, tags, OS filters, and wildcards |
-| [Outbound Connections](outbound-connections.md) | The HTTPS destinations the server may send to: permissions, REST routes, the MCP reads, the host check and audit. Nothing sends a request yet |
+| [Outbound Connections](outbound-connections.md) | The HTTPS destinations the server may send to: permissions, REST routes, the MCP reads, the host check and audit |
+| [Outbound Requests](outbound-requests.md) | Submitting and reading outbound requests over REST and MCP: who can submit, the queue, the cap and the limits |
 | [Audit Log](audit-log.md) | Structured audit events -- who did what, when, on which devices |
 | [Response Store](response-store.md) | Persistent, filterable, aggregatable instruction response data |
 | [Installed-Software Inventory](inventory.md) | Daily machine-scope installed-software sync to central Postgres (hash-skip, fleet-wide queries); first source of the agent daily-sync framework |

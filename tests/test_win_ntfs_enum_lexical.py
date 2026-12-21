@@ -122,7 +122,7 @@ GET_PROC_SITE = re.compile(_ID + r'GetProcAddress\(ntdll,"([A-Za-z0-9_]+)"\)')
 # The names budget: the clock is read as the statement before the driver call, captured by the worker
 # lambda and handed to read_names_raw (the canonical text holds no whitespace around punctuation).
 NAMES_CLOCK = re.compile(
-    _ID + r"started=std::chrono::steady_clock::now\(\);return detail::run_bounded_read<FileNames>\(g_names_slot,"
+    _ID + r"started=std::chrono::steady_clock::now\(\);return bounded_run::run_bounded_read<FileNames>\(g_names_slot,"
     r"[^;{}]*\[[^\]]*" + _ID + r"started" + _END + r"[^\]]*\]\{return read_names_raw\([^;]*"
     + _ID + r"started" + _END + r"[^;]*\);\}\);")
 # Every macro definition or removal, as whole words: `#define`, `# define`, `%:define`, `#undef`. The two
@@ -237,7 +237,7 @@ def problems(raw: str | None) -> list[tuple[str, str]]:
                       f"FILE_FLAG_OPEN_REPARSE_POINT: a by-id open must open a link as itself, never follow it{HINT}"))
     if not NAMES_CLOCK.search(text):
         found.append(("names-budget-clock", f"{TARGET}: read_file_names_by_id must read std::chrono::steady_clock::now() "
-                      f"as the statement right before detail::run_bounded_read<FileNames>(g_names_slot, ..., capture "
+                      f"as the statement right before bounded_run::run_bounded_read<FileNames>(g_names_slot, ..., capture "
                       f"`started` in the worker lambda and pass it to read_names_raw; a clock read inside the worker "
                       f"starts the names budget after the slot wait and the call can then run past its deadline{HINT}"))
     return found
@@ -435,7 +435,7 @@ def selftest() -> int:
     expect(ids(raw.replace("read_names_raw(vol, copy, started, deadline)",
                            "read_names_raw(vol, copy, std::chrono::steady_clock::now(), deadline)", 1)) == {"names-budget-clock"},
            "a fresh clock read handed to the worker instead of `started` is named")
-    driver = "    return detail::run_bounded_read<FileNames>(\n        g_names_slot, deadline, \"ntfs_file_names\","
+    driver = "    return bounded_run::run_bounded_read<FileNames>(\n        g_names_slot, deadline, \"ntfs_file_names\","
     expect(driver in raw, "the real names call must keep the spelling the selftest separates from the clock read")
     expect(ids(raw.replace(driver, "    (void)deadline;\n" + driver, 1)) == {"names-budget-clock"},
            "a statement between the clock read and the driver call is named")

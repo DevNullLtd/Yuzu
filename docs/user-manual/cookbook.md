@@ -94,7 +94,7 @@ CEL expressions are used in PolicyFragment compliance checks to evaluate instruc
 
 ### 1.1 OS Information (`os_info`)
 
-Query operating system name, version, build, architecture, and uptime. The simplest plugin — no parameters, read-only, all platforms.
+Query operating system name, version, build, architecture, uptime, display version, time zone, last boot and install date. The simplest plugin — no parameters, read-only, all platforms.
 
 #### Actions
 
@@ -105,6 +105,10 @@ Query operating system name, version, build, architecture, and uptime. The simpl
 | `os_build` | `device.os_info.os_build` | Build identifier (e.g., "22631.4890") |
 | `os_arch` | `device.os_info.os_arch` | CPU architecture (x86_64, aarch64) |
 | `uptime` | `device.os_info.uptime` | System uptime in seconds + display string |
+| `os_display_version` | `device.os_info.os_display_version` | Release name the vendor shows (e.g., "24.04", "23H2") |
+| `timezone` | `device.os_info.timezone` | The operating system's own time zone name (e.g., "Europe/London", "GMT Standard Time") |
+| `last_boot` | `device.os_info.last_boot` | Last boot as unix seconds |
+| `install_date` | `device.os_info.install_date` | Install date as unix seconds (the Linux and macOS values are not installer records) |
 
 #### YAML Definition
 
@@ -312,8 +316,11 @@ List and query running processes. Demonstrates multi-row results and aggregation
 
 | Action | Definition ID | Description |
 |---|---|---|
-| `list` | `crossplatform.process.list` | List all running processes (PID + name) |
+| `list` | `crossplatform.process.list` | List running processes (PID + name); optional `pid` and `name` filters |
 | `query` | `crossplatform.process.query` | Search processes by name substring |
+| `detail` | `crossplatform.process.detail` | Owner, start time, state, CPU, memory, threads, handles and I/O per process, then a summary row that says whether the answer is whole; optional `pid`, `name`, `user` and `min_age` filters |
+
+`list`, `list_hashed`, `list_tree` and `query` answer one error row, and list nothing, for a filter the action does not take (`error|filter_not_supported|<key>`) or a filter value that does not parse (`error|filter_invalid|<key>`).
 
 #### Python: Check if a Process is Running Across the Fleet
 
@@ -926,6 +933,10 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 | `device.os_info.os_build` | os_build | Q | WLM | *(none)* | os_build:string |
 | `device.os_info.os_arch` | os_arch | Q | WLM | *(none)* | os_arch:string |
 | `device.os_info.uptime` | uptime | Q | WLM | *(none)* | uptime_seconds:int64, uptime_display:string |
+| `device.os_info.os_display_version` | os_display_version | Q | WLM | *(none)* | os_display_version:string |
+| `device.os_info.timezone` | timezone | Q | WLM | *(none)* | timezone:string |
+| `device.os_info.last_boot` | last_boot | Q | WLM | *(none)* | last_boot_epoch:int64 |
+| `device.os_info.install_date` | install_date | Q | WLM | *(none)* | install_date_epoch:int64 |
 | `device.hardware.manufacturer` | manufacturer | Q | WLM | *(none)* | manufacturer:string |
 | `device.hardware.model` | model | Q | WLM | *(none)* | model:string |
 | `device.hardware.bios` | bios | Q | WLM | *(none)* | vendor:string, version:string, date:string |
@@ -943,7 +954,8 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 
 | Definition ID | Action | Type | Platforms | Parameters | Result Columns |
 |---|---|---|---|---|---|
-| `crossplatform.process.list` | list | Q | WLM | *(none)* | pid:int64, name:string |
+| `crossplatform.process.list` | list | Q | WLM | pid:int64, name:string | pid:int64, name:string |
+| `crossplatform.process.detail` | detail | Q | WLM | pid:int64, name:string, user:string, min_age:int64 | row_kind:string, then 34 columns: the process fields and the summary row's counts (see `agents/plugins/processes/README.md`) |
 | `crossplatform.process.query` | query | Q | WLM | name:string (req) | found:bool, pid:int64, name:string |
 | `crossplatform.service.list` | list | Q | WLM | *(none)* | name:string, display_name:string, status:string, startup_type:string |
 | `crossplatform.service.running` | running | Q | WLM | *(none)* | name:string, display_name:string, status:string, startup_type:string |
@@ -962,7 +974,7 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 
 | Definition ID | Action | Type | Platforms | Parameters | Result Columns |
 |---|---|---|---|---|---|
-| `device.network_config.adapters` | adapters | Q | WLM | *(none)* | name:string, mac:string, speed_mbps:int64, status:string |
+| `device.network_config.adapters` | adapters | Q | WLM | *(none)* | name:string, mac:string, speed_mbps:int64, status:string, kind:string |
 | `device.network_config.ip_addresses` | ip_addresses | Q | WLM | *(none)* | adapter:string, address:string, prefix_length:int32, gateway:string |
 | `device.network_config.dns_servers` | dns_servers | Q | WLM | *(none)* | adapter:string, server:string, type:string |
 | `device.network_config.proxy` | proxy | Q | WLM | *(none)* | proxy_type:string, proxy_address:string, bypass:string |

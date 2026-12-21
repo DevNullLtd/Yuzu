@@ -158,8 +158,9 @@ H7. Each arm's probes are few and not independent (see above): read the counts a
   probes of a run share an agent.
 - **Single replica, one host, no second server.** Nothing here is evidence for the two-replica question
   (#7082).
-- **Not done here:** the lost-command repeat (13.0 finding 10, follow-up item 6), the early-harness reruns on the
-  corrected clock (item 5), and H9 (a command in flight at fault time). They remain open on #7051.
+- **Not done here:** the lost-command repeat (13.0 finding 10, follow-up item 6; since advanced in
+  `ws13-0-f10-lost-command-repeat.md`), the early-harness reruns on the corrected clock (item 5), and H9 (a command
+  in flight at fault time). They remain open on #7051.
 
 ## State left
 

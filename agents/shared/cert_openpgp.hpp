@@ -16,11 +16,13 @@
  * certificate is emitted: a header that does not frame (a partial or indeterminate length, a length past the end), a
  * trailing byte or an empty stream means no certificate from that stream. A tag 5 (secret key) or 7 (secret subkey)
  * packet anywhere in a framed stream means no certificate from it, so a stop at a cap or at an unsupported packet
- * cannot hide one. A certificate is emitted only after `parse_openpgp_certificate` accepted it: a key or signature
- * version other than 4, a public-key algorithm or a signature hash algorithm this table does not know, is `unsupported`;
- * a length that does not close exactly, and an MPI whose bit count is not the count its leading octet gives, are
- * `refused`. An armor block with any label other than the public key label is never decoded, and what it holds is
- * not examined.
+ * cannot hide one. A certificate is emitted unless `parse_openpgp_certificate` refuses it: a length that does not
+ * close exactly, and an MPI whose bit count is not the count its leading octet gives, are `refused`. A key or
+ * signature version other than 4, a public-key algorithm or a signature hash algorithm this table does not know
+ * parses as `unsupported`, and such a certificate is emitted all the same, to be delivered with its bytes and no decoded
+ * field. `OpenPgpSplit::unsupported` counts only what is no certificate at all: a lead that is not a public key, a
+ * packet of another kind and a stream of markers only. An armor block with any label other than the public key label is
+ * never decoded, and what it holds is not examined.
  *
  * THE BUDGET. Every pass spends the caller's Budget (cert_budget.hpp): one step per armor line, per packet header of
  * the framing and per packet of the split, and one admitted object per certificate, so the cap on certificates is the
@@ -103,6 +105,10 @@ struct ArmorBlock {
     return crc & 0xFFFFFFu;
 }
 
+/// The two armor lines of an OpenPGP public key block, the only armor label this reader decodes.
+inline constexpr std::string_view kArmorBegin = "-----BEGIN PGP PUBLIC KEY BLOCK-----";
+inline constexpr std::string_view kArmorEnd = "-----END PGP PUBLIC KEY BLOCK-----";
+
 /// Decodes every public key block of `text` into `out` (one block after another; `blocks` says where each is).
 /// Only a line-start public key BEGIN marker starts a block; any other armor label is not read and the lines of
 /// such a block are not examined. A block is refused for a header line without a colon, a body line that is not
@@ -112,8 +118,6 @@ struct ArmorBlock {
 /// delivers nothing from a text whose blocks were not all read.
 [[nodiscard]] inline bool dearmor_public_blocks(std::string_view text, SecretBytes& out, std::vector<ArmorBlock>& blocks,
                                                 Budget& budget) {
-    constexpr std::string_view kBegin = "-----BEGIN PGP PUBLIC KEY BLOCK-----";
-    constexpr std::string_view kEnd = "-----END PGP PUBLIC KEY BLOCK-----";
     out.reserve(out.size() + text.size()); // the decoded bytes are fewer than the text: reserved once, so no append grows `out`
     const auto rtrim = [](std::string_view s) {
         while (!s.empty() && (s.back() == '\r' || s.back() == ' ' || s.back() == '\t'))
@@ -137,7 +141,7 @@ struct ArmorBlock {
 
     std::string_view line;
     while (next_line(line)) {
-        if (rtrim(line) != kBegin)
+        if (rtrim(line) != kArmorBegin)
             continue;
         ArmorBlock block;
         block.begin = out.size();
@@ -147,11 +151,11 @@ struct ArmorBlock {
         bool padded = false;
         std::optional<std::uint32_t> crc;
         while (next_line(line)) {
-            if (rtrim(line) == kEnd) {
+            if (rtrim(line) == kArmorEnd) {
                 ended = true;
                 break;
             }
-            if (rtrim(line) == kBegin) { // a new block starts: this one has no END marker
+            if (rtrim(line) == kArmorBegin) { // a new block starts: this one has no END marker
                 pos = line_start;
                 break;
             }
@@ -715,7 +719,7 @@ struct PgpCertBytes {
 struct OpenPgpSplit {
     std::vector<PgpCertBytes> certs;
     std::size_t refused{0};     ///< a stream that does not frame, or a certificate that is malformed or has too many packets
-    std::size_t unsupported{0}; ///< a version or algorithm this decoder does not read, or a packet of another kind
+    std::size_t unsupported{0}; ///< a lead that is not a public key, a packet of another kind, or a stream of markers only
     bool secret_seen{false};    ///< a tag 5 or 7 packet: no certificate is delivered from the stream
     bool capped{false};         ///< the budget refused: the cap on certificates, or a stop (`budget.stopped()` says which)
 };
@@ -754,9 +758,7 @@ struct OpenPgpSplit {
         const auto parsed = parse_openpgp_certificate({reinterpret_cast<const unsigned char*>(cur.data()), cur.size()});
         if (parsed.status == PgpParse::malformed) {
             ++out.refused;
-        } else if (parsed.status == PgpParse::unsupported) {
-            ++out.unsupported;
-        } else {
+        } else { // a certificate this decoder does not read (a version or algorithm) is delivered with its bytes, undecoded
             if (!budget.admit_object(cur.size())) {
                 out.capped = true;
                 return false;
@@ -891,7 +893,8 @@ template <class Pred>
 } // namespace detail
 
 /// Decodes one certificate's bytes. A refused one is a failed decode that is not a certificate (a driver delivers
-/// nothing of it); an unsupported one likewise with decode `unsupported`; a certificate whose fingerprint cannot be
+/// nothing of it). An unsupported one (a version or an algorithm this decoder does not read) IS a certificate with decode
+/// `unsupported` and no field: a driver delivers its row and its bytes. A certificate whose fingerprint cannot be
 /// computed is a failed decode that IS a certificate, noted `sha1_unavailable`, so the failure is visible.
 [[nodiscard]] inline ObjectRecord decode_openpgp(std::span<const unsigned char> bytes, const Sha1HexFn& sha1) {
     ObjectRecord rec;
@@ -902,9 +905,10 @@ template <class Pred>
         return rec;
     if (parsed.status == PgpParse::unsupported) {
         rec.decode = DecodeStatus::unsupported;
+        rec.walked_as_object = true; // recognised, not decoded: the row and the bytes are still delivered
         return rec;
     }
-    rec.walked_as_certificate = true;
+    rec.walked_as_object = true;
     const PgpCertFacts& c = parsed.cert;
     std::string fingerprint;
     const auto primary_fp = detail::pgp_fingerprint(bytes, c.primary, sha1, fingerprint);

@@ -25,6 +25,7 @@
  * template taking the slot by reference: production binds agent-core's slots, tests bind their own.
  */
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -58,11 +59,27 @@ public:
         return take_locked();
     }
     /// Waits while the slot is busy. Answers abandoned at once when the slot is, or becomes,
-    /// abandoned, and busy if the slot is still held at `until`.
-    [[nodiscard]] Ticket acquire_until(std::chrono::steady_clock::time_point until) noexcept {
+    /// abandoned, and busy if the slot is still held at `until`. `give_up` (may be null; read by the
+    /// waiting thread only) is the caller's stop flag: once it is set the wait ends within
+    /// yuzu::shared::kGiveUpGrace, as the call's own wait does (bounded_wait.hpp).
+    [[nodiscard]] Ticket acquire_until(std::chrono::steady_clock::time_point until,
+                                       const std::atomic<bool>* give_up = nullptr) noexcept {
         std::unique_lock lock{mtx_};
         ++waiters_;
-        cv_.wait_until(lock, until, [this] { return state_ != State::busy; });
+        const auto free_or_abandoned = [this] { return state_ != State::busy; };
+        if (give_up == nullptr) {
+            cv_.wait_until(lock, until, free_or_abandoned);
+        } else {
+            constexpr std::chrono::milliseconds kPoll{100};
+            for (;;) {
+                const auto now = std::chrono::steady_clock::now();
+                if (give_up->load(std::memory_order_acquire) && now + yuzu::shared::kGiveUpGrace < until)
+                    until = now + yuzu::shared::kGiveUpGrace; // once set, only the first read of the flag shortens the wait
+                if (cv_.wait_until(lock, now + kPoll < until ? now + kPoll : until, free_or_abandoned) ||
+                    std::chrono::steady_clock::now() >= until)
+                    break;
+            }
+        }
         --waiters_;
         return take_locked();
     }
@@ -121,9 +138,18 @@ enum class SlotWait {
 template <typename R> struct BoundedFlight {
     BoundedStatus status = BoundedStatus::Rejected;
     std::optional<R> value; ///< set only when status == Completed
+    bool threw = false;     ///< with TimedOut: the call ended in an exception
 };
 
 namespace detail {
+
+/// The longest deadline the driver honours; a longer one is clamped to it before it becomes a time
+/// point, so `now() + deadline` cannot overflow the clock's representation.
+inline constexpr std::chrono::milliseconds kBoundedDeadlineCeiling = std::chrono::hours{24};
+static_assert(kBoundedDeadlineCeiling > std::chrono::milliseconds::zero() &&
+                  kBoundedDeadlineCeiling <
+                      std::chrono::steady_clock::duration::max() / 2,
+              "a clock reading plus the ceiling must stay inside the clock's representation");
 
 /// What a worker does when it returns after its caller gave up: nothing.
 struct NoLateReturn {
@@ -153,9 +179,11 @@ auto bounded_single_flight(SingleFlightSlot& slot, std::chrono::milliseconds dea
                       std::is_nothrow_invocable_v<OnLate&>,
                   "the late-return hook runs where the worker releases the slot: it cannot throw");
     BoundedFlight<std::invoke_result_t<Fn&>> out;
+    // A negative deadline reads as spent and a huge one as the ceiling, both before the addition.
+    deadline = std::clamp(deadline, std::chrono::milliseconds::zero(), kBoundedDeadlineCeiling);
     const auto until = std::chrono::steady_clock::now() + deadline;
     // Admission first: a call during an in-flight one is Busy/Abandoned even with a spent budget.
-    const auto ticket = wait == SlotWait::none ? slot.try_acquire() : slot.acquire_until(until);
+    const auto ticket = wait == SlotWait::none ? slot.try_acquire() : slot.acquire_until(until, give_up);
     switch (ticket.result) {
     case SingleFlightSlot::Acquire::acquired:
         break;
@@ -198,6 +226,7 @@ auto bounded_single_flight(SingleFlightSlot& slot, std::chrono::milliseconds dea
         // running, mark it abandoned so the next call is told so, not just "busy".
         slot.mark_abandoned(ticket.generation);
         out.status = BoundedStatus::TimedOut;
+        out.threw = r.threw;
         break;
     case yuzu::shared::BoundedCallStatus::Rejected:
         // The worker never ran, so no releaser exists: release the slot here.

@@ -966,6 +966,7 @@ jobs:
         with:
           name: coverage-report
           path: build-linux-coverage/coverage-html/
+          retention-days: 7
 
       - name: Upload meson testlog (on failure or cancel)
         # Supersedes the leg's prior bare `if: failure()` testlog upload (adversarial-

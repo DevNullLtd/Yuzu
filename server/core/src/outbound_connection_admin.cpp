@@ -299,6 +299,9 @@ Refusal refusal_of(ConnectionError error) noexcept {
     case E::NotFound:
         return caller(404, "no such outbound connection");
     case E::StoreUnavailable:
+    case E::CredentialUnavailable: // never returned by a REST write; the sender's codes
+    case E::CredentialMismatch:
+    case E::CredentialMissing:
         return store_unavailable;
     case E::DbError:
         return {503, "the outbound connection store failed",

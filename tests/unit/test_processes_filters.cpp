@@ -1,0 +1,403 @@
+/**
+ * test_processes_filters.cpp -- the listing filters of the processes plugin
+ * (processes_filters.hpp): parsing, one process against them, and the hashed row's read order.
+ */
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <processes_filters.hpp>
+
+#include <map>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace pf = yuzu::processes;
+using V = pf::FilterVerdict;
+
+namespace {
+
+using Params = std::map<std::string, std::string, std::less<>>;
+
+auto parse(const Params& params, std::span<const std::string_view> taken) {
+    return pf::parse_filters(
+        [&params](std::string_view key) -> std::string_view {
+            const auto found = params.find(key);
+            return found == params.end() ? std::string_view{} : std::string_view{found->second};
+        },
+        taken);
+}
+
+/// The filters of parameters that parse, over every key.
+pf::Filters filters(const Params& params) {
+    const auto parsed = parse(params, pf::kFilterKeys);
+    REQUIRE(parsed.has_value());
+    return *parsed;
+}
+
+const std::string kDigest(64, 'a');
+
+pf::Subject shell() {
+    pf::Subject s;
+    s.pid = 4321;
+    s.name = "BashHelper";
+    s.owner_id = "1001";
+    s.owner_name = "alice";
+    s.path = "/Usr/Bin/bash";
+    s.sha256 = kDigest;
+    s.age_seconds = 60;
+    return s;
+}
+
+} // namespace
+
+TEST_CASE("processes filters: no filter parameter matches every process", "[processes][agent]") {
+    const auto none = filters({});
+    CHECK(pf::matches(none, shell()) == V::yes);
+    CHECK(pf::matches(none, pf::Subject{}) == V::yes);
+    CHECK(pf::matches(filters({{"pid", ""}, {"user", ""}}), pf::Subject{}) == V::yes);
+}
+
+TEST_CASE("processes filters: an action refuses the keys it does not take", "[processes][agent]") {
+    const auto refusal = [](std::span<const std::string_view> taken, const char* key,
+                            const char* value) {
+        const auto parsed = parse({{key, value}}, taken);
+        return parsed ? std::string{} : parsed.error();
+    };
+    for (const char* key : {"user", "path", "sha256", "min_age"})
+        CHECK(refusal(pf::kListFilters, key, "1") ==
+              std::string{"error|filter_not_supported|"} + key);
+    for (const char* key : {"pid", "user", "path", "sha256", "min_age"})
+        CHECK(refusal(pf::kQueryFilters, key, "1") ==
+              std::string{"error|filter_not_supported|"} + key);
+    for (const char* key : {"user", "min_age"})
+        CHECK(refusal(pf::kHashedFilters, key, "1") ==
+              std::string{"error|filter_not_supported|"} + key);
+    for (const char* key : {"path", "sha256"})
+        CHECK(refusal(pf::kDetailFilters, key, "1") ==
+              std::string{"error|filter_not_supported|"} + key);
+    CHECK(refusal(pf::kListFilters, "name", "x").empty());
+    CHECK(refusal(pf::kDetailFilters, "user", "x").empty());
+    // A refused key is named even beside a value that would not parse.
+    CHECK(parse({{"pid", "x"}, {"sha256", "x"}}, pf::kListFilters).error() ==
+          "error|filter_not_supported|sha256");
+}
+
+TEST_CASE("processes filters: a value that does not parse names its key", "[processes][agent]") {
+    const auto error = [](const char* key, std::string value) {
+        const auto parsed = parse({{key, std::move(value)}}, pf::kFilterKeys);
+        return parsed ? std::string{} : parsed.error();
+    };
+    for (const char* pid : {"x", "-1", "12a", " 12", "4294967296"})
+        CHECK(error("pid", pid) == "error|filter_invalid|pid");
+    for (const std::string& digest :
+         {std::string(63, 'a'), std::string(65, 'a'), std::string(63, 'a') + "g"})
+        CHECK(error("sha256", digest) == "error|filter_invalid|sha256");
+    for (const char* age : {"-1", "soon", "1.5", "60s"})
+        CHECK(error("min_age", age) == "error|filter_invalid|min_age");
+    CHECK(error("pid", "4294967295").empty());
+    CHECK(error("sha256", std::string(64, 'F')).empty());
+    CHECK(error("min_age", "0").empty());
+}
+
+TEST_CASE("processes filters: pid is exact, name and path are substrings without case",
+          "[processes][agent]") {
+    CHECK(pf::matches(filters({{"pid", "4321"}}), shell()) == V::yes);
+    CHECK(pf::matches(filters({{"pid", "432"}}), shell()) == V::no);
+    CHECK(pf::matches(filters({{"name", "shhel"}}), shell()) == V::yes);
+    CHECK(pf::matches(filters({{"name", "zsh"}}), shell()) == V::no);
+    CHECK(pf::matches(filters({{"path", "USR/bin"}}), shell()) == V::yes);
+    CHECK(pf::matches(filters({{"path", "/opt"}}), shell()) == V::no);
+    CHECK(pf::matches(filters({{"sha256", std::string(64, 'A')}}), shell()) == V::yes);
+    CHECK(pf::matches(filters({{"sha256", std::string(64, 'b')}}), shell()) == V::no);
+}
+
+TEST_CASE("processes filters: a name may be cut only at a length its source cuts at",
+          "[processes][agent]") {
+    using S = pf::NameSource;
+    const auto cut = [](std::size_t bytes, S source) {
+        return pf::may_be_cut(std::string(bytes, 'a'), source);
+    };
+    CHECK(cut(15, S::linux_comm));
+    CHECK_FALSE(cut(14, S::linux_comm));
+    CHECK_FALSE(cut(16, S::linux_comm));
+    CHECK_FALSE(pf::may_be_cut("kworker/u16:3-events_unbound", S::linux_comm));
+    CHECK(pf::may_be_cut("seven\\eight-nine", S::linux_comm)); // 15 bytes before the escape
+    CHECK_FALSE(pf::may_be_cut("a\\b", S::linux_comm));
+
+    CHECK(cut(16, S::macos_listing));
+    CHECK_FALSE(cut(15, S::macos_listing));
+    CHECK_FALSE(pf::may_be_cut("/usr/bin/resolve", S::macos_listing)); // 16 bytes, but a path
+
+    for (const std::size_t bytes : {15u, 16u, 31u, 32u})
+        CHECK(cut(bytes, S::macos_detail));
+    for (const std::size_t bytes : {14u, 20u, 30u, 33u})
+        CHECK_FALSE(cut(bytes, S::macos_detail));
+    CHECK(pf::may_be_cut("seventeen\\n-bytes", S::macos_detail));
+
+    for (const std::size_t bytes : {15u, 16u, 31u, 32u})
+        CHECK_FALSE(cut(bytes, S::windows));
+}
+
+TEST_CASE("processes filters: a name the kernel may have cut does not rule its process out",
+          "[processes][agent]") {
+    const auto judged = [](const char* wanted, const char* name,
+                           pf::NameSource source = pf::NameSource::linux_comm) {
+        pf::Subject s = shell();
+        s.name = name;
+        s.name_may_be_cut = pf::may_be_cut(name, source);
+        return pf::matches(filters({{"name", wanted}}), s);
+    };
+    CHECK(judged("systemd-resolved", "systemd-resolve") == V::unevaluated); // 15 bytes held
+    CHECK(judged("SYSTEMD-RESOLVED", "Systemd-Resolve") == V::unevaluated);
+    CHECK(judged("systemd-resolve", "systemd-resolve") == V::yes);
+    CHECK(judged("systemd-resolv", "systemd-resolv") == V::yes);
+    CHECK(judged("systemd-resolved", "systemd-resolv") == V::no); // 14 bytes are whole
+    CHECK(judged("systemd-resolved", "systemd-networ") == V::no);
+    CHECK(judged("systemd-resolved", "systemd-network") == V::no); // not a prefix
+    CHECK(judged("systemd-resolved", "systemd-resolve", pf::NameSource::windows) == V::no);
+    CHECK(judged("sshd", "nginx") == V::no);
+
+    // The value starts inside the kept name and goes on past the cut.
+    CHECK(judged("resolved", "systemd-resolve") == V::unevaluated);
+    CHECK(judged("shell-calendar-server", "gnome-shell-cal") == V::unevaluated);
+    CHECK(judged("nginx", "systemd-timesyn") == V::unevaluated); // one byte in common is enough
+    CHECK(judged("cron", "systemd-timesyn") == V::no);
+
+    // The same text against a name that is whole.
+    CHECK(judged("resolved", "systemd-resolv") == V::no); // 14 bytes
+    CHECK(judged("bound-worker", "kworker/u16:3-events_unbound") == V::no);
+    CHECK(judged("resolved", "/usr/bin/resolve", pf::NameSource::macos_listing) == V::no);
+    CHECK(judged("resolved", "com.example.xresolve", pf::NameSource::macos_detail) == V::no);
+}
+
+TEST_CASE("processes filters: a name cut inside a UTF-8 character does not rule its process out",
+          "[processes][agent]") {
+    const auto judged = [](const char* wanted, const char* name,
+                           pf::NameSource source = pf::NameSource::linux_comm) {
+        pf::Subject s = shell();
+        s.name = name;
+        s.name_may_be_cut = pf::may_be_cut(name, source);
+        return pf::matches(filters({{"name", wanted}}), s);
+    };
+    // As /proc status keeps it, and as sanitize_comm and scrub_wire_bytes write it.
+    CHECK(judged("caf\xC3\xA9-menu", "app-bar-de-caf\xC3") == V::unevaluated);
+    CHECK(judged("caf\xC3\xA9-menu", "app-bar-de-caf_") == V::unevaluated);
+    CHECK(judged("caf\xC3\xA9-menu", "apps-bar-de-caf?", pf::NameSource::macos_listing) ==
+          V::unevaluated);
+    // Two and three bytes of the character are left.
+    CHECK(judged("x\xE2\x82\xAC-rate", "app-bar-de-zx__") == V::unevaluated);
+    CHECK(judged("x\xF0\x9F\x98\x80-menu", "app-bar-de-x___") == V::unevaluated);
+    // The value begins with the split character.
+    CHECK(judged("\xC3\xA9-menu", "app-bar-de-caf_") == V::unevaluated);
+    CHECK(judged("menu", "app-bar-de-caf_") == V::no);
+}
+
+TEST_CASE("processes filters: user is the owner id or the account name", "[processes][agent]") {
+    using R = pf::NameRule;
+    const auto posix = [](const char* user, const pf::Subject& s) {
+        return pf::matches(filters({{"user", user}}), s, R::posix);
+    };
+    CHECK(posix("1001", shell()) == V::yes);
+    CHECK(posix("alice", shell()) == V::yes);
+    CHECK(posix("Alice", shell()) == V::no);
+    CHECK(posix("bob", shell()) == V::no);
+
+    pf::Subject windows = shell();
+    windows.owner_id = "S-1-5-21-1-2-3-1001";
+    windows.owner_name = "DESK\\Alice";
+    const auto win = [&windows](const char* user) {
+        return pf::matches(filters({{"user", user}}), windows, R::windows);
+    };
+    CHECK(win("S-1-5-21-1-2-3-1001") == V::yes);
+    CHECK(win("desk\\alice") == V::yes);
+    CHECK(win("alice") == V::yes);
+    CHECK(win("desk") == V::no);
+    CHECK(win("S-1-5-18") == V::no);
+}
+
+TEST_CASE("processes filters: a user that is an id is compared by value", "[processes][agent]") {
+    using R = pf::NameRule;
+    const auto judged = [](const char* user, const char* owner_id, R rule) {
+        pf::Subject s = shell();
+        s.owner_id = owner_id;
+        return pf::matches(filters({{"user", user}}), s, rule);
+    };
+    CHECK(judged("0", "0", R::posix) == V::yes);
+    CHECK(judged("00", "0", R::posix) == V::yes);
+    CHECK(judged("0501", "501", R::posix) == V::yes);
+    CHECK(judged("1", "0", R::posix) == V::no);
+    CHECK(judged("S-1-5-18", "S-1-5-18", R::windows) == V::yes);
+    CHECK(judged("S-1-5-018", "S-1-5-18", R::windows) == V::yes);
+    CHECK(judged("s-1-5-18", "S-1-5-18", R::windows) == V::yes);
+    CHECK(judged("S-1-5-19", "S-1-5-18", R::windows) == V::no);
+    CHECK(judged("S-1-5", "S-1-5-18", R::windows) == V::no);
+}
+
+TEST_CASE("processes filters: a Windows account name is compared without ASCII case only",
+          "[processes][agent]") {
+    pf::Subject s = shell();
+    s.owner_id = "S-1-5-21-1-2-3-1002";
+    const auto win = [&s](const char* user) {
+        return pf::matches(filters({{"user", user}}), s, pf::NameRule::windows);
+    };
+    s.owner_name = "CORP\\MULLER";
+    CHECK(win("muller") == V::yes);
+    s.owner_name = "CORP\\M\xC3\x9CLLER";   // a capital U with diaeresis, in UTF-8
+    CHECK(win("m\xC3\xBCller") == V::no);   // the small letter is another byte pair
+    CHECK(win("m\xC3\x9Cller") == V::yes);
+}
+
+TEST_CASE("processes filters: a column that was not read is unevaluated", "[processes][agent]") {
+    pf::Subject bare;
+    bare.pid = 7;
+    for (const Params& params : {Params{{"name", "x"}}, Params{{"path", "x"}},
+                                 Params{{"sha256", kDigest}}, Params{{"user", "alice"}},
+                                 Params{{"min_age", "1"}}})
+        CHECK(pf::matches(filters(params), bare) == V::unevaluated);
+    // A no from another filter settles it.
+    CHECK(pf::matches(filters({{"pid", "8"}, {"user", "alice"}}), bare) == V::no);
+
+    // The owner is known and its name is not: a name filter waits for it, an id filter does not.
+    pf::Subject unnamed = shell();
+    unnamed.owner_name.reset();
+    CHECK(pf::matches(filters({{"user", "alice"}}), unnamed, pf::NameRule::posix) ==
+          V::unevaluated);
+    CHECK(pf::matches(filters({{"user", "1001"}}), unnamed, pf::NameRule::posix) == V::yes);
+    CHECK(pf::matches(filters({{"user", "1002"}}), unnamed, pf::NameRule::posix) == V::no);
+    CHECK(pf::matches(filters({{"user", "alice"}}), unnamed, pf::NameRule::windows) ==
+          V::unevaluated);
+}
+
+TEST_CASE("processes filters: min_age includes its boundary second", "[processes][agent]") {
+    CHECK(pf::matches(filters({{"min_age", "59"}}), shell()) == V::yes);
+    CHECK(pf::matches(filters({{"min_age", "60"}}), shell()) == V::yes);
+    CHECK(pf::matches(filters({{"min_age", "61"}}), shell()) == V::no);
+    // The answer is a function of its arguments alone.
+    const auto f = filters({{"min_age", "60"}, {"name", "bash"}});
+    CHECK(pf::matches(f, shell()) == pf::matches(f, shell()));
+}
+
+TEST_CASE("processes filters: a listing's provenance names what it could not read",
+          "[processes][agent]") {
+    CHECK(pf::listing_provenance(false, 0).empty());
+    CHECK(pf::listing_provenance(true, 0) == "processes:exe_unreadable");
+    CHECK(pf::listing_provenance(false, 3) == "processes:filter_unevaluated");
+    CHECK(pf::listing_provenance(true, 3) == "processes:exe_unreadable,filter_unevaluated");
+}
+
+TEST_CASE("processes filters: query says not found only when every process was judged",
+          "[processes][agent]") {
+    struct Case {
+        std::size_t matched, unevaluated;
+        std::string_view row;
+        int rc;
+    };
+    const Case cases[] = {
+        {0, 0, "found|false", 0},
+        {1, 0, "found|true", 0},
+        {2, 3, "found|true", 0},
+        {0, 1, "error|filter_unevaluated|name", 1},
+    };
+    for (const Case& c : cases) {
+        INFO(c.matched << " matched, " << c.unevaluated << " unevaluated");
+        const auto answer = pf::query_answer(c.matched, c.unevaluated);
+        CHECK(answer.row == c.row);
+        CHECK(answer.rc == c.rc);
+    }
+}
+
+namespace {
+
+/// Three callables that record their calls and answer as told.
+struct Reads {
+    std::string path{"/usr/bin/bash"};
+    std::string hash = kDigest;
+    bool drop_path{false};
+    std::string settled_hash;
+    std::vector<std::string> calls;
+
+    pf::HashedRow judge(const pf::Filters& f) {
+        pf::Subject listed;
+        listed.pid = 4321;
+        listed.name = "bash";
+        return pf::judge_hashed_row(
+            f, listed,
+            [this] {
+                calls.push_back("resolve");
+                return path;
+            },
+            [this](const std::string&) {
+                calls.push_back("hash");
+                return hash;
+            },
+            [this](std::string& p, std::string& h) {
+                calls.push_back("settle");
+                if (drop_path)
+                    p.clear();
+                if (!settled_hash.empty())
+                    h = settled_hash;
+            });
+    }
+};
+
+using Calls = std::vector<std::string>;
+
+} // namespace
+
+TEST_CASE("judge_hashed_row: with no filter the three reads run once, in order",
+          "[processes][agent]") {
+    Reads reads;
+    const auto row = reads.judge({});
+    CHECK(reads.calls == Calls{"resolve", "hash", "settle"});
+    CHECK(row.verdict == V::yes);
+    CHECK(row.path == "/usr/bin/bash");
+    CHECK(row.hash == kDigest);
+
+    Reads unresolved;
+    unresolved.path.clear();
+    unresolved.hash.clear();
+    CHECK(unresolved.judge({}).verdict == V::yes);
+}
+
+TEST_CASE("judge_hashed_row: a pid or name that does not match makes no read",
+          "[processes][agent]") {
+    Reads by_pid;
+    CHECK(by_pid.judge(filters({{"pid", "1"}})).verdict == V::no);
+    CHECK(by_pid.calls.empty());
+    Reads by_name;
+    CHECK(by_name.judge(filters({{"name", "zsh"}, {"sha256", kDigest}})).verdict == V::no);
+    CHECK(by_name.calls.empty());
+}
+
+TEST_CASE("judge_hashed_row: a resolved path that does not match is not hashed",
+          "[processes][agent]") {
+    Reads reads;
+    CHECK(reads.judge(filters({{"path", "/opt/"}})).verdict == V::no);
+    CHECK(reads.calls == Calls{"resolve"});
+}
+
+TEST_CASE("judge_hashed_row: the verdict is over what settle left", "[processes][agent]") {
+    Reads dropped;
+    dropped.drop_path = true;
+    CHECK(dropped.judge(filters({{"path", "bash"}})).verdict == V::unevaluated);
+
+    Reads replaced;
+    replaced.settled_hash = "hash_unavailable:pid_reused";
+    CHECK(replaced.judge(filters({{"sha256", kDigest}})).verdict == V::unevaluated);
+
+    Reads unresolved;
+    unresolved.path.clear();
+    unresolved.hash.clear();
+    CHECK(unresolved.judge(filters({{"path", "bash"}})).verdict == V::unevaluated);
+    CHECK(unresolved.judge(filters({{"sha256", kDigest}})).verdict == V::unevaluated);
+
+    Reads whole;
+    const auto row = whole.judge(
+        filters({{"pid", "4321"}, {"name", "BASH"}, {"path", "usr"}, {"sha256", kDigest}}));
+    CHECK(row.verdict == V::yes);
+    CHECK(row.path == "/usr/bin/bash");
+    CHECK(row.hash == kDigest);
+    CHECK(Reads{}.judge(filters({{"sha256", std::string(64, 'b')}})).verdict == V::no);
+}

@@ -176,7 +176,7 @@ struct SrContent {
     if (bad || !r.empty() || r.failed())
         return std::nullopt;
     rec.decode = DecodeStatus::ok;
-    rec.walked_as_certificate = true;
+    rec.walked_as_object = true;
     return rec;
 }
 
@@ -241,7 +241,7 @@ struct SrContent {
     }
     rec.not_before = time->rfc3339;
     rec.decode = DecodeStatus::ok;
-    rec.walked_as_certificate = true;
+    rec.walked_as_object = true;
     return rec;
 }
 

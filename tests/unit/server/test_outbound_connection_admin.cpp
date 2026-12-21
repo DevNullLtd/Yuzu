@@ -176,6 +176,9 @@ TEST_CASE("refusal_of: every store error has a status, fixed text and an audit c
             status = 404;
             break;
         case E::StoreUnavailable:
+        case E::CredentialUnavailable:
+        case E::CredentialMismatch:
+        case E::CredentialMissing:
         case E::DbError:
             status = 503;
             retry = true;

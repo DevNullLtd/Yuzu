@@ -160,20 +160,25 @@ struct JavaStore {
 
 inline constexpr std::size_t kJavaDigestBytes = 20;
 
-/// The layout of a JKS (magic 0xFEEDFEED) or JCEKS (0xCECECECE) file; nullopt when `bytes` is neither or its
-/// version is not 1 or 2.
+/// The four leading bytes of a JKS file and of a JCEKS file: the one spelling, read by the layout reader and by the
+/// scan's format sniff.
+inline constexpr std::string_view kJksMagic = "\xFE\xED\xFE\xED";
+inline constexpr std::string_view kJceksMagic = "\xCE\xCE\xCE\xCE";
+
+/// The layout of a JKS or JCEKS file; nullopt when `bytes` is neither or its version is not 1 or 2.
 [[nodiscard]] inline std::optional<JavaStore> read_java_store(std::span<const unsigned char> bytes,
                                                               ::yuzu::shared::cert::Budget& budget) {
     detail::ByteReader r(bytes);
-    const auto magic = r.u32();
-    if (!r.ok() || (magic != 0xFEEDFEEDu && magic != 0xCECECECEu))
+    const auto lead = r.take(4);
+    const std::string_view magic(reinterpret_cast<const char*>(lead.data()), lead.size());
+    if (!r.ok() || (magic != kJksMagic && magic != kJceksMagic))
         return std::nullopt;
     const auto version = r.u32();
     const auto count = r.u32();
     if (!r.ok() || (version != 1 && version != 2))
         return std::nullopt;
     JavaStore out;
-    out.jceks = magic == 0xCECECECEu;
+    out.jceks = magic == kJceksMagic;
     const bool typed = version == 2; // version 1 has no certificate type name: X.509 is implied
     for (std::uint32_t i = 0; i < count; ++i) {
         if (!budget.step()) {
