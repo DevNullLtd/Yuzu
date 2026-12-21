@@ -1280,6 +1280,51 @@ TEST_CASE("tag key store (Windows): a key file whose DACL is not the protected o
     CHECK(read_all(file) == stored);
 }
 
+TEST_CASE("tag key store (Windows): the DACL rule is protected, allow entries only, no trustee but SYSTEM, "
+          "Administrators and the agent's account",
+          "[tag_key][store][windows]") {
+    namespace acl = yuzu::test::win_acl;
+    const yuzu::test::TempDir dir("yuzu_test_tagkey_");
+    std::filesystem::create_directories(dir.path);
+    REQUIRE(ag::TagKey::open_or_create(dir.path).key.has_value());
+    const auto file = key_file_in(dir.path);
+    const std::string stored = read_all(file);
+
+    // A DACL that names fewer of the three is accepted: the rule is a subset, not an equality.
+    acl::set_only_dacl(file, FILE_ALL_ACCESS, {acl::kSystem, acl::token_user_sid()});
+    const auto fewer = ag::TagKey::open_or_create(dir.path);
+    CHECK(fewer.status == ag::TagKeyStatus::ready);
+    CHECK(read_all(file) == stored);
+
+    // A deny entry, on a protected DACL that otherwise names only the three: refused, and left as it is.
+    PSID users = nullptr;
+    REQUIRE(::ConvertStringSidToSidW(L"S-1-5-32-545", &users));
+    const acl::LocalPtr users_guard{users, ::LocalFree};
+    const acl::LocalPtr allowed = acl::grant_only_acl(FILE_ALL_ACCESS, {acl::kSystem, acl::token_user_sid()});
+    REQUIRE(allowed.get() != nullptr);
+    EXPLICIT_ACCESS_W deny{};
+    deny.grfAccessPermissions = FILE_GENERIC_READ;
+    deny.grfAccessMode = DENY_ACCESS;
+    deny.grfInheritance = NO_INHERITANCE;
+    deny.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    deny.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+    deny.Trustee.ptstrName = reinterpret_cast<LPWSTR>(users);
+    PACL with_deny = nullptr;
+    REQUIRE(::SetEntriesInAclW(1, &deny, static_cast<PACL>(allowed.get()), &with_deny) == ERROR_SUCCESS);
+    const acl::LocalPtr with_deny_guard{with_deny, ::LocalFree};
+    std::wstring name = file.wstring();
+    REQUIRE(::SetNamedSecurityInfoW(name.data(), SE_FILE_OBJECT,
+                                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr,
+                                    nullptr, with_deny, nullptr) == ERROR_SUCCESS);
+    const acl::DaclFacts before = acl::dacl_facts(file);
+    const auto denied = ag::TagKey::open_or_create(dir.path);
+    CHECK(denied.status == ag::TagKeyStatus::unavailable);
+    CHECK(denied.reason == TagKeyReason::insecure_mode);
+    CHECK_FALSE(denied.key.has_value());
+    CHECK(read_all(file) == stored);
+    CHECK(acl::dacl_facts(file).dacl_protected == before.dacl_protected);
+}
+
 TEST_CASE("tag key store (Windows): a key file owned by another account is refused untouched",
           "[tag_key][store][windows]") {
     namespace acl = yuzu::test::win_acl;

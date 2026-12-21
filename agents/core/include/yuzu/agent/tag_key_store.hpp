@@ -12,7 +12,7 @@
  *    which a later change checks).
  *  - LOAD never creates, repairs, moves or deletes a file. A file that is short, corrupt, foreign,
  *    linked, in the wrong mode, under protection other than the one the key relies on (Windows: a
- *    DACL that is not the protected one) or that does not unwrap answers `unavailable` with a typed
+ *    DACL that is not protected, or has a deny entry or a trustee but SYSTEM, Administrators and the agent's account) or that does not unwrap answers `unavailable` with a typed
  *    reason, and the caller treats every tag as a lead (a hash is recomputed). An owner or DACL that
  *    cannot be read answers `io_error`. The bytes on disk are the same afterwards.
  *  - CREATE happens only when `tag.key` does not exist. The key is written to a randomly named
@@ -32,7 +32,8 @@
  *    access, no inheritance) holding the payload wrapped by DPAPI with the machine scope. The wrap binds
  *    the file to this machine; it does not hide it from other processes on it, so the DACL is the access
  *    control and the wrap only stops the file working elsewhere. A load checks the open file's DACL
- *    against that protected set and refuses any other, never repairing it. A volume without
+ *    as it stands: protected, allow entries only, no trustee but those three (a DACL naming fewer of them is
+ *    accepted). It refuses any other, never repairing it. A volume without
  *    persistent ACLs answers `acl_unsupported_volume`: no key and no tags, rather than a key on
  *    protection the volume cannot hold.
  *  - macOS: a file owned by the effective user at mode 0600. That is the whole protection: owner and
@@ -162,7 +163,7 @@ struct OpenFileFacts {
     bool regular;          ///< a regular file: not a directory, a link, a device or a pipe
     std::uint64_t links;   ///< hard links to the file
     bool owner_accepted;   ///< macOS: the effective user owns it; Windows: SYSTEM, Administrators or the agent's account does
-    bool protection_exact; ///< macOS: mode exactly 0600; Windows: the DACL is the protected one and no other
+    bool protection_exact; ///< macOS: mode exactly 0600; Windows: the DACL is protected, allow entries only, no trustee but SYSTEM, Administrators and the agent's account
 };
 
 /// Why the open key file is refused, or none. Both operating systems judge through this one function, in
