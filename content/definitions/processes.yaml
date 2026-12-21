@@ -8,13 +8,15 @@ kind: InstructionDefinition
 metadata:
   id: crossplatform.process.list
   displayName: List Running Processes
-  version: 1.1.0
+  version: 1.2.0
   description: >
     Enumerates all running processes on the endpoint, returning each
     process's PID and executable name. Uses native in-process APIs on
     each platform: CreateToolhelp32Snapshot (Windows), the /proc
     filesystem (Linux), sysctl(KERN_PROC_ALL) (macOS) — no subprocess
-    is spawned on any platform.
+    is spawned on any platform. When the OS gave no listing the answer
+    is the one row error|not_listed|<cause> (os_error_<code> or empty)
+    and the command fails.
   tags: [processes, inventory, diagnostics]
 
 spec:
@@ -101,7 +103,7 @@ kind: InstructionDefinition
 metadata:
   id: crossplatform.process.query
   displayName: Query Processes by Name
-  version: 1.1.0
+  version: 1.2.0
   description: >
     Searches running processes by case-insensitive partial name match.
     Returns a found/not-found indicator followed by matching process
@@ -151,7 +153,7 @@ spec:
       - name: found
         type: bool
         description: >-
-          One leading row: true if at least one process name contains the filter (case-insensitive substring), false if none does and every process could be judged. When none does and a process could not be judged, there is no found row: the answer is the one row error|filter_unevaluated|name and the command fails. Values: true, false.
+          One leading row: true if at least one process name contains the filter (case-insensitive substring), false if none does and every process could be judged. When none does and a process could not be judged, there is no found row: the answer is the one row error|filter_unevaluated|name and the command fails. When the OS gave no listing there is no found row either: the answer is the one row error|not_listed|<cause> and the command fails. Values: true, false.
         example: "true"
         platforms: [windows, linux, darwin]
       - name: pid
