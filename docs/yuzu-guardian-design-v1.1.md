@@ -3345,7 +3345,8 @@ Guardian ladder must check these.
   `hold` and `replay` of the `__guard__` plugin, parameterless, built only by
   `yuzu_gw_guardian_signal:command/2` (two clauses; a third command or any parameter is a security
   decision, not an edit), sent only to an agent with a live session on that gateway node, addressed by
-  the gateway-asserted agent id. Their content is never derived from an upstream answer or a request
+  the gateway-asserted agent id. They are not the server's command fan-out: the management-plane gate
+  (`yuzu_gw_authz:check_mgmt_peer/1`) neither covers them nor is bypassed by them. Their content is never derived from an upstream answer or a request
   value (WHEN a replay goes does depend on the upstream's health: the replay gate reads it). The `gwg-`
   command-id prefix is minted only by `yuzu_gw_guardian_signal:new_id/0`; a reply carrying it that
   matches no pending command is read in the gateway's session (`is_signal_reply/1`), applied to the
