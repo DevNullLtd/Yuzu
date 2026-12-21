@@ -385,6 +385,7 @@ TEST_CASE("client key: the closed Note set and the degraded counter", "[client_k
     for (int i = 0; i < kNoteCount; ++i)
         labels.insert(to_string(static_cast<Note>(i)));
     CHECK(labels.size() == static_cast<std::size_t>(kNoteCount));
+    CHECK(std::string(to_string(Note::kCount_)) == "invalid"); // the sentinel is never labelled ok
     CHECK(labels == std::set<std::string>{"ok", "untrusted_source", "no_claim", "bad_claim",
                                           "bad_peer"});
 
@@ -588,7 +589,9 @@ TEST_CASE("rate limiter: a key inserted between purge batches survives the pass 
     while (!RateLimiterTestAccess::batch(limiter) && ++guard < 100000) {
     }
     REQUIRE(guard < 100000);
-    // The mid-pass key is live and was never erased, and its budget is intact (4 left).
+    // Modest claim: a live key inserted mid-pass is not erased by the rest of the pass and keeps
+    // its budget. It does NOT prove cursor behaviour across a rehash (the insert may or may not
+    // have rehashed); that is best-effort by design and caught by the next sweep.
     int admitted = 0;
     for (int i = 0; i < 10; ++i)
         admitted += limiter.allow("late") ? 1 : 0;

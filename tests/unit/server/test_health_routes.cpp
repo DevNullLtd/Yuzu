@@ -2608,11 +2608,11 @@ TEST_CASE("health_routes: /fragments/dashboard/health agrees with /api/health on
 
 // ── The per-source rate limit on /health and /api/health ───────────────────
 //
-// Timing note: RateLimiter refills continuously (`rate` tokens per second) and has no
-// injectable clock. Every test below that expects a refusal uses a limiter built with a rate
-// of 1, so a refusal can only turn into an admission if the thread is descheduled for more
-// than a full second between two adjacent calls; a larger rate would shrink that margin to
-// `1/rate` seconds.
+// Timing note: RateLimiter refills continuously (`rate` tokens per second) and takes an injectable
+// clock (see test_fake_clock.hpp), but the older cases below still use the real clock. Every
+// test below that expects a refusal on the real clock uses a limiter built with a rate of 1, so
+// a refusal can only turn into an admission if the thread is descheduled for more than a full
+// second between two adjacent calls; a larger rate would shrink that margin to `1/rate` seconds.
 
 namespace {
 httplib::Request probe_request(const char* path, const char* addr = "10.0.0.7",
@@ -2708,7 +2708,7 @@ TEST_CASE("health_routes: a request with no credential header is never charged a
         limiter, probe_request("/health", "10.3.0.1", /*credential=*/false), bare));
 }
 
-TEST_CASE("health_routes: the probe budget is per IPv6 /64, and a credential-less probe is never charged",
+TEST_CASE("health_routes: the probe budget is per IPv6 /64 and a credential-less probe is never charged",
           "[server][routes][health_routes][ratelimit][8307]") {
     yuzu::test::FakeClock clk;
     RateLimiter limiter(1, RateLimiter::kMaxBuckets, clk.fn());

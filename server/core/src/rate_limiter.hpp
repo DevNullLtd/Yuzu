@@ -27,7 +27,7 @@ namespace yuzu::server {
  *   - `purge_stale()` (called from the server's 15 s sweep) drops buckets idle for 60 s, in
  *     batches (`kPurgeBatch` entries / `kPurgeBucketWalk` buckets each) with the mutex RELEASED
  *     and a short pause (`kSweepGap`) between them, so a request waits behind at most one
- *     short batch (see docs for the measured figures).
+ *     short batch.
  *   - At `max_buckets` keys, a request from a NEW key first triggers at most ONE batch of the
  *     same purge, and at most once per `kInlinePurgeInterval`; it never rescans on every miss.
  *   - If the map is still full, the NEW key is served from ONE shared overflow bucket (this
