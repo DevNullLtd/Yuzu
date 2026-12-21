@@ -2629,6 +2629,7 @@ TEST_CASE("discover slices: a source the cursor stands in leaving the plan ends 
     CHECK(cov.at("plan")[0] == "plan");
     CHECK(cov.at("plan")[1] == "partial");
     CHECK(cov.at("plan")[2] == "plan_changed");
+    CHECK(cov.at("plan")[3] == "objects=0");
     CHECK(cov.at("win:C")[0] == "machine");
     CHECK(cov.at("win:C")[1] == "partial");
     CHECK(cov.at("win:C")[2] == "plan_changed");

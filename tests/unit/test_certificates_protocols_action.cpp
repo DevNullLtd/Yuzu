@@ -1114,7 +1114,7 @@ TEST_CASE("protocols cursor: a source removed between two slices ends with its p
     for (const auto& a : rest) {
         CHECK(a.exit_code == 0);
         settings += a.with("proto|").size();
-        gone_rows += a.with("coverage|t.big|file|partial|plan_changed|").size();
+        gone_rows += a.with("coverage|t.big|file|partial|plan_changed|rows=0").size(); // counted in the report's own unit
         gaps += a.slice_gap ? 1u : 0u;
     }
     CHECK(settings == 3); // the next source is reported whole
@@ -1830,7 +1830,7 @@ TEST_CASE("protocols cursor: a sealed state of another query or stage is bad_cur
     other_plan.done_digest[0] ^= 1;
     const auto changed = answer(other_plan);
     CHECK(changed.exit_code == 0);
-    CHECK(changed.with("coverage|plan|plan|partial|plan_changed|").size() == 1);
+    CHECK(changed.with("coverage|plan|plan|partial|plan_changed|rows=0").size() == 1);
     cd::CursorState absent = good;
     absent.key = "t.z";
     const auto gone = answer(absent);

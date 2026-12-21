@@ -656,6 +656,7 @@ namespace detail {
     out.cursor.label = kProtocolsCursorLabel;
     out.cursor.max_token = kMaxProtocolsCursorBytes;
     out.trailer_kind = "protocols";
+    out.row_unit = "rows"; // its sources count rows: so does the plan_changed row the driver writes
     out.busy_reason = env.busy_reason;
     return out;
 }

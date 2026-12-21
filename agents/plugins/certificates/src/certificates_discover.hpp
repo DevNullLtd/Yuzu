@@ -2033,6 +2033,9 @@ struct SliceEnv {
     CursorShape cursor{};
     /// The kind column of the trailer: `discover` for discover, scan and walk, `protocols` for protocols.
     std::string_view trailer_kind = "discover";
+    /// The unit column of the coverage rows the driver writes for no source of its own (the `plan_changed` row): the unit
+    /// the action's own sources count in, `objects` for discover, scan and walk and `rows` for protocols.
+    std::string_view row_unit = "objects";
     /// Asked once, after the cursor checks and before any plan is built: a token ends the slice as
     /// `busy|<token>` with the cursor it was given; an empty answer or an empty function runs the slice. The one place a
     /// call is refused for another call or for the device's load (certificates_governor.hpp).
@@ -2388,13 +2391,13 @@ inline void count_source(SliceRun& s, const SourceRun& run, std::size_t si) {
 /// A change of the plan since the cursor was issued ends as one terminal coverage row of its own, partial with
 /// `plan_changed`, counted as a gap unless `counted_before` says an earlier slice counted it. `id` and `kind` are the
 /// cursor's own source or the synthetic `plan`: echoed into this one row and never read as a source. The row's room is
-/// taken before the slice reads, like any source's.
+/// taken before the slice reads, like any source's. Its unit is the action's own (`SliceEnv::row_unit`).
 inline void note_plan_change(SliceRun& s, std::string id, std::string kind, bool counted_before) {
     s.budget.add(sc::kCoverageRowBytes, 0);
     SourceRun run;
     run.id = std::move(id);
     run.kind = std::move(kind);
-    run.unit = "objects";
+    run.unit = std::string(s.env.row_unit);
     run.counted_before = counted_before;
     run.tally.add(CoverageState::partial, "plan_changed");
     count_source(s, run, 0);
