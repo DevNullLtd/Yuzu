@@ -442,6 +442,36 @@ TEST_CASE("sender: every send-time refusal and hold, in order, with no send and 
     }
 }
 
+TEST_CASE("sender: a federated submitter is denied, dead, with one audit row, and is not sent",
+          "[outbound_sender][outbound_submit]") {
+    for (const char* who : {"oidc:alice", "saml:bob@corp", "x:", ":y"}) {
+        INFO(who);
+        Rig rig;
+        rig.backend.queue[0].submitter = who;
+        // An authority that would permit anyone: the sender does not even ask.
+        rig.authority.verdict = AuthorityVerdict::Permitted;
+        CHECK(rig.tick() == 1);
+        CHECK(rig.authority.asked.empty());
+        CHECK(rig.transport.sends == 0);
+        CHECK_FALSE(rig.logged("intent"));
+        CHECK(rig.backend.credential_opens == 0);
+        CHECK(rig.backend.connection_reads == 0);
+        REQUIRE(rig.backend.releases.size() == 1);
+        CHECK(rig.backend.releases[0].to == S::Dead);
+        CHECK(rig.backend.releases[0].reason == "submitter_not_permitted");
+        CHECK(rig.backend.releases[0].audit_owed);
+        REQUIRE(rig.rows.size() == 1);
+        CHECK(rig.rows[0].action == "outbound.request.authorization_revoked");
+        CHECK(rig.rows[0].result == "denied");
+        CHECK(rig.rows[0].detail.find("reason=submitter_not_permitted") != std::string::npos);
+        CHECK(rig.counter(kRefused, "reason", "submitter_not_permitted") == 1.0);
+    }
+    // A local name is still asked.
+    Rig local;
+    local.tick();
+    CHECK(local.authority.asked == "alice");
+}
+
 TEST_CASE(
     "sender: a paused connection's credential is never opened; one snapshot serves every check",
     "[outbound_sender]") {

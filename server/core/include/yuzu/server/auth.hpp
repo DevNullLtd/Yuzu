@@ -1441,6 +1441,11 @@ public:
     [[nodiscard]] std::optional<bool>
     holds_active_administrator_grant(const std::string& username) const;
 
+    /// Is the local account `username` ACTIVE (the same active-only predicate session admission
+    /// uses)? `nullopt` = could not be answered (no AuthDB, or the read failed): a hold, never a
+    /// yes.
+    [[nodiscard]] std::optional<bool> account_is_active(const std::string& username) const;
+
     /// Bool wrapper over `remove_user_checked` (GUARDED: it delegates). It has no production
     /// caller (production uses the checked form); it exists for tests. True iff `Removed`. Every refusal, absence and
     /// failure (including `RemovedSessionWipeFailed`, which was `false` before this wrapper

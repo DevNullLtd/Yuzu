@@ -992,3 +992,33 @@ TEST_CASE("approvals_page_render: a redacted unbound row is not tagged Bound and
     CHECK(html.find(" data-scope=\"group:x\"") != std::string::npos);
     CHECK(html.find("redacted - confined view") == std::string::npos);
 }
+
+TEST_CASE("approvals_page_render: a row the viewer cannot decide says so, and only then",
+          "[ui][approvals][render]") {
+    // PR 1.8: a ticket whose definition needs an extra permission of its approver
+    // (kApproverPermissions) is rendered with a row-level `data-can-decide="0"` when the viewer
+    // lacks it. A row without that need emits nothing, so the page follows the list's attribute.
+    ApprovalListView v;
+    v.now = kNow;
+    v.can_decide = true;
+    auto plain = make_row("a1", "pending");
+    auto outbound = make_row("a2", "pending");
+    outbound.definition_id = "mcp.submit_outbound_request";
+    outbound.mcp = true;
+    outbound.can_decide = false;
+    v.rows = {plain, outbound};
+    const auto html = render_approvals_page(v);
+
+    CHECK(count_of(html, "data-can-decide=\"0\"") == 1);
+    // The list-level attribute is untouched.
+    CHECK(count_of(html, "data-can-decide=\"1\"") == 1);
+    const auto row_a2 = html.find("data-id=\"a2\"");
+    REQUIRE(row_a2 != std::string::npos);
+    const auto row_end = html.find(">", row_a2);
+    REQUIRE(row_end != std::string::npos);
+    CHECK(html.substr(row_a2, row_end - row_a2).find("data-can-decide=\"0\"") != std::string::npos);
+    const auto row_a1 = html.find("data-id=\"a1\"");
+    REQUIRE(row_a1 != std::string::npos);
+    CHECK(html.substr(row_a1, html.find(">", row_a1) - row_a1).find("data-can-decide") ==
+          std::string::npos);
+}

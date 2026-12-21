@@ -1,0 +1,444 @@
+/**
+ * test_outbound_submit_ticket.cpp -- PR 1.8: the MCP submit's argument parser, the approval
+ * ticket's subject and the checks the approval gate makes before it mints or consumes a ticket
+ * (outbound_submit_ticket.hpp). Pure: the enqueue service is a fake port, no database.
+ */
+#include "outbound_submit_ticket.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <nlohmann/json.hpp>
+
+#include <chrono>
+#include <cstdint>
+#include <expected>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <variant>
+
+namespace ob = yuzu::server::outbound;
+using json = nlohmann::json;
+using namespace std::chrono_literals;
+
+namespace {
+
+json good_args() {
+    return {{"connection_id", 7},
+            {"pack", "fixture"},
+            {"definition_id", "create_ticket"},
+            {"variables", {{"summary", "VALUE-MARKER-ONE"}, {"priority", "2"}}},
+            {"caller_key", "KEY-MARKER-TWO"}};
+}
+
+ob::Sha256Digest digest_of(std::uint8_t first) {
+    ob::Sha256Digest d{};
+    d[0] = first;
+    d[31] = 0x5a;
+    return d;
+}
+
+/// A fake dry-run port: counts its calls, answers what the test sets.
+struct FakePorts {
+    int calls = 0;
+    std::optional<ob::RequestError> error;
+    std::optional<ob::KeyMatch> existing;
+    ob::Sha256Digest digest = digest_of(0x11);
+    bool throws = false;
+    std::string seen_principal;
+    std::string seen_caller_key;
+    std::chrono::seconds seen_ttl{0};
+
+    ob::OutboundRequestPorts ports() {
+        ob::OutboundRequestPorts p;
+        p.dry_run =
+            [this](
+                const ob::SubmitRequest& r) -> std::expected<ob::DryRunResult, ob::RequestError> {
+            ++calls;
+            seen_principal = r.submitter;
+            seen_caller_key = r.caller_key.value_or("");
+            seen_ttl = r.ttl.value_or(0s);
+            if (throws)
+                throw std::runtime_error("port threw");
+            if (error)
+                return std::unexpected(*error);
+            ob::DryRunResult out;
+            out.payload_digest = digest;
+            out.existing = existing;
+            return out;
+        };
+        return p;
+    }
+};
+
+const ob::GateRefusal& refusal_of(const ob::GateResult& r) {
+    REQUIRE(std::holds_alternative<ob::GateRefusal>(r));
+    return std::get<ob::GateRefusal>(r);
+}
+
+} // namespace
+
+TEST_CASE("submit ticket: the arguments parse, and the caller key is mandatory",
+          "[outbound_submit_ticket]") {
+    const auto ok = ob::parse_submit_arguments(good_args());
+    REQUIRE(ok.has_value());
+    CHECK(ok->connection_id == 7);
+    CHECK(ok->pack == "fixture");
+    CHECK(ok->definition_id == "create_ticket");
+    CHECK(ok->variables.size() == 2);
+    CHECK(ok->caller_key == "KEY-MARKER-TWO");
+    CHECK_FALSE(ok->ttl.has_value());
+    CHECK(ob::requested_ttl(*ok) == ob::kMcpMaxTtl);
+    CHECK_FALSE(ok->approval_id.has_value());
+
+    auto no_key = good_args();
+    no_key.erase("caller_key");
+    CHECK(ob::parse_submit_arguments(no_key).error().reason == "bad_caller_key");
+
+    auto bad_key = good_args();
+    bad_key["caller_key"] = "has space";
+    CHECK(ob::parse_submit_arguments(bad_key).error().reason == "bad_caller_key");
+
+    auto with_ticket = good_args();
+    with_ticket["approval_id"] = "abc123";
+    const auto t = ob::parse_submit_arguments(with_ticket);
+    REQUIRE(t.has_value());
+    CHECK(t->approval_id == "abc123");
+}
+
+TEST_CASE("submit ticket: a malformed argument is refused with a fixed token and no value",
+          "[outbound_submit_ticket]") {
+    SECTION("an unknown key") {
+        auto a = good_args();
+        a["extra"] = 1;
+        CHECK(ob::parse_submit_arguments(a).error().reason == "bad_arguments");
+    }
+    SECTION("arguments that are not an object") {
+        CHECK(ob::parse_submit_arguments(json::array()).error().reason == "bad_arguments");
+        CHECK(ob::parse_submit_arguments(json(nullptr)).error().reason == "bad_arguments");
+    }
+    SECTION("a connection id that is not a positive integer") {
+        for (const json& v : {json(0), json(-3), json("7"), json(1.5), json(nullptr)}) {
+            auto a = good_args();
+            a["connection_id"] = v;
+            INFO(v.dump());
+            CHECK(ob::parse_submit_arguments(a).error().reason == "bad_arguments");
+        }
+    }
+    SECTION("a variable value that is not a string") {
+        for (const json& v : {json(5), json(true), json(nullptr), json::object()}) {
+            auto a = good_args();
+            a["variables"]["n"] = v;
+            INFO(v.dump());
+            CHECK(ob::parse_submit_arguments(a).error().reason == "bad_variables");
+        }
+    }
+    SECTION("variables that are not an object") {
+        auto a = good_args();
+        a["variables"] = json::array();
+        CHECK(ob::parse_submit_arguments(a).error().reason == "bad_variables");
+    }
+    SECTION("too many variables, and a value over the bound") {
+        auto many = good_args();
+        many["variables"] = json::object();
+        for (std::size_t i = 0; i <= ob::kMcpMaxVariables; ++i)
+            many["variables"]["v" + std::to_string(i)] = "x";
+        CHECK(ob::parse_submit_arguments(many).error().reason == "bad_variables");
+        auto big = good_args();
+        big["variables"]["summary"] = std::string(ob::kMcpMaxVariableValueBytes + 1, 'a');
+        CHECK(ob::parse_submit_arguments(big).error().reason == "bad_variables");
+        big["variables"]["summary"] = std::string(ob::kMcpMaxVariableValueBytes, 'a');
+        CHECK(ob::parse_submit_arguments(big).has_value());
+    }
+    SECTION("an empty or oversized pack or definition id") {
+        auto a = good_args();
+        a["pack"] = "";
+        CHECK(ob::parse_submit_arguments(a).error().reason == "bad_arguments");
+        a = good_args();
+        a["definition_id"] = std::string(ob::kMcpMaxIdBytes + 1, 'd');
+        CHECK(ob::parse_submit_arguments(a).error().reason == "bad_arguments");
+    }
+    SECTION("no message holds an argument value") {
+        auto a = good_args();
+        a["variables"]["n"] = 5;
+        a["caller_key"] = "KEY-MARKER-TWO";
+        const auto e = ob::parse_submit_arguments(a);
+        REQUIRE_FALSE(e.has_value());
+        CHECK(std::string{e.error().message}.find("MARKER") == std::string::npos);
+    }
+}
+
+TEST_CASE("submit ticket: a lifetime over 24 hours is refused, never clamped",
+          "[outbound_submit_ticket]") {
+    auto a = good_args();
+    a["ttl_seconds"] = 86400;
+    const auto at_cap = ob::parse_submit_arguments(a);
+    REQUIRE(at_cap.has_value());
+    CHECK(ob::requested_ttl(*at_cap) == 86400s);
+
+    a["ttl_seconds"] = 86401;
+    const auto over = ob::parse_submit_arguments(a);
+    REQUIRE_FALSE(over.has_value());
+    CHECK(over.error().reason == "bad_ttl");
+
+    for (const json& v : {json(0), json(-1), json("60"), json(1.5)}) {
+        a["ttl_seconds"] = v;
+        INFO(v.dump());
+        CHECK(ob::parse_submit_arguments(a).error().reason == "bad_ttl");
+    }
+    a["ttl_seconds"] = 1;
+    CHECK(ob::requested_ttl(*ob::parse_submit_arguments(a)) == 1s);
+}
+
+TEST_CASE("submit ticket: the lifetime that remains is counted from the approval's creation",
+          "[outbound_submit_ticket]") {
+    CHECK(ob::remaining_ttl(3600s, 0s) == 3600s);
+    CHECK(ob::remaining_ttl(3600s, 600s) == 3000s);
+    CHECK(ob::remaining_ttl(3600s, 3599s) == 1s);
+    CHECK_FALSE(ob::remaining_ttl(3600s, 3600s).has_value());
+    CHECK_FALSE(ob::remaining_ttl(3600s, 7200s).has_value());
+    // A ticket that looks created in the future (clock skew) loses nothing.
+    CHECK(ob::remaining_ttl(3600s, -50s) == 3600s);
+    CHECK(ob::remaining_ttl(ob::kMcpMaxTtl, 1h) == ob::kMcpMaxTtl - 1h);
+}
+
+TEST_CASE("submit ticket: the subject names ids, lengths and presence, never a value or the key",
+          "[outbound_submit_ticket]") {
+    const auto args = *ob::parse_submit_arguments(good_args());
+    const auto subject = ob::build_ticket_subject(args, digest_of(0x11));
+    REQUIRE(subject.has_value());
+    CHECK(ob::is_submit_subject(*subject));
+    CHECK(subject->rfind(std::string{ob::kSubjectHeader}, 0) == 0);
+    CHECK(subject->find("connection_id: 7") != std::string::npos);
+    CHECK(subject->find("pack: fixture") != std::string::npos);
+    CHECK(subject->find("definition_id: create_ticket") != std::string::npos);
+    CHECK(subject->find("caller_key: present") != std::string::npos);
+    // Each variable: its name and its length in bytes.
+    CHECK(subject->find("summary: 16 bytes") != std::string::npos);
+    CHECK(subject->find("priority: 1 bytes") != std::string::npos);
+    // The digest the ticket binds, in full.
+    CHECK(subject->find(ob::to_hex(digest_of(0x11))) != std::string::npos);
+    // Never a value and never the key.
+    CHECK(subject->find("VALUE-MARKER-ONE") == std::string::npos);
+    CHECK(subject->find("KEY-MARKER-TWO") == std::string::npos);
+    CHECK(subject->find("MARKER") == std::string::npos);
+}
+
+TEST_CASE("submit ticket: the subject is deterministic and binds payload, key and lifetime",
+          "[outbound_submit_ticket]") {
+    const auto args = *ob::parse_submit_arguments(good_args());
+    const auto base = *ob::build_ticket_subject(args, digest_of(0x11));
+    CHECK(*ob::build_ticket_subject(args, digest_of(0x11)) == base);
+
+    // The recall carries approval_id: the subject does not change.
+    auto with_ticket = good_args();
+    with_ticket["approval_id"] = "ticket-1";
+    CHECK(*ob::build_ticket_subject(*ob::parse_submit_arguments(with_ticket), digest_of(0x11)) ==
+          base);
+
+    // Another payload digest (another variable value, pack version or definition) differs.
+    CHECK(*ob::build_ticket_subject(args, digest_of(0x12)) != base);
+
+    // Another caller key differs, though the key itself is not shown.
+    auto other_key = good_args();
+    other_key["caller_key"] = "KEY-MARKER-OTHER";
+    const auto other_key_subject =
+        *ob::build_ticket_subject(*ob::parse_submit_arguments(other_key), digest_of(0x11));
+    CHECK(other_key_subject != base);
+    CHECK(other_key_subject.find("OTHER") == std::string::npos);
+
+    // Another lifetime differs.
+    auto other_ttl = good_args();
+    other_ttl["ttl_seconds"] = 60;
+    CHECK(*ob::build_ticket_subject(*ob::parse_submit_arguments(other_ttl), digest_of(0x11)) !=
+          base);
+
+    // Another connection differs.
+    auto other_connection = good_args();
+    other_connection["connection_id"] = 8;
+    CHECK(*ob::build_ticket_subject(*ob::parse_submit_arguments(other_connection),
+                                    digest_of(0x11)) != base);
+}
+
+TEST_CASE("submit ticket: control bytes in a shown name are folded and a long name is cut",
+          "[outbound_submit_ticket]") {
+    auto a = good_args();
+    a["variables"] = json::object();
+    a["variables"][std::string{"na\nme\x01x\xc3\xa9"}] = "v";
+    a["variables"][std::string(ob::kSubjectNameClip + 20, 'n')] = "v";
+    const auto args = *ob::parse_submit_arguments(a);
+    const auto subject = *ob::build_ticket_subject(args, digest_of(0x11));
+    CHECK(subject.find("na_me_x__") != std::string::npos);
+    // Every line break in the subject is one this builder wrote: one header line, one line per
+    // field and per variable.
+    std::size_t lines = 1;
+    for (const char c : subject)
+        lines += (c == '\n') ? 1 : 0;
+    CHECK(lines == 7 + args.variables.size() + 2);
+    for (const char c : subject) {
+        const auto u = static_cast<unsigned char>(c);
+        CHECK((u == '\n' || (u >= 0x20 && u < 0x7f)));
+    }
+    CHECK(subject.find(std::string(ob::kSubjectNameClip, 'n') + "...") != std::string::npos);
+    CHECK(subject.find(std::string(ob::kSubjectNameClip + 1, 'n')) == std::string::npos);
+}
+
+TEST_CASE("submit gate: a federated principal is refused before anything else runs",
+          "[outbound_submit_ticket]") {
+    FakePorts fake;
+    for (const char* principal :
+         {"oidc:https://idp.example/sub-1", "saml:alice", "ad:corp\\bob", "engine:worker"}) {
+        INFO(principal);
+        const auto r = ob::evaluate_submit_gate(good_args(), principal, fake.ports());
+        const auto& g = refusal_of(r);
+        CHECK(g.code == ob::GateCode::PermissionDenied);
+        CHECK(g.reason == "federated_principal");
+        CHECK(g.retry_after_ms < 0);
+        CHECK(g.remediation.find("local administrator") != std::string::npos);
+    }
+    CHECK(fake.calls == 0);
+}
+
+TEST_CASE("submit gate: bad arguments are refused before the service is asked",
+          "[outbound_submit_ticket]") {
+    FakePorts fake;
+    auto no_key = good_args();
+    no_key.erase("caller_key");
+    const auto r = ob::evaluate_submit_gate(no_key, "alice", fake.ports());
+    const auto& g = refusal_of(r);
+    CHECK(g.code == ob::GateCode::InvalidParams);
+    CHECK(g.reason == "bad_caller_key");
+    CHECK(g.caller_fault);
+    CHECK(g.retry_after_ms < 0);
+    CHECK(g.remediation.find("no approval was created or consumed") != std::string::npos);
+    CHECK(fake.calls == 0);
+}
+
+TEST_CASE("submit gate: the dry run's refusals are caller faults or carry the fixed wait",
+          "[outbound_submit_ticket]") {
+    using E = ob::RequestError;
+    FakePorts fake;
+    struct Row {
+        E error;
+        ob::GateCode code;
+        std::int64_t retry_ms;
+        const char* reason;
+    };
+    const Row rows[] = {
+        {E::UnknownDefinition, ob::GateCode::InvalidParams, -1, "unknown_definition"},
+        {E::UnknownConnection, ob::GateCode::InvalidParams, -1, "unknown_connection"},
+        {E::BadVariables, ob::GateCode::InvalidParams, -1, "bad_variables"},
+        {E::BodyTooLarge, ob::GateCode::InvalidParams, -1, "body_too_large"},
+        {E::KeyConflict, ob::GateCode::InvalidParams, -1, "key_conflict"},
+        {E::ConnectionPaused, ob::GateCode::InvalidParams, -1, "connection_paused"},
+        {E::DefinitionNotAllowed, ob::GateCode::InvalidParams, -1, "definition_not_allowed"},
+        {E::QueueFull, ob::GateCode::Internal, 30000, "queue_full"},
+        {E::AuditUnavailable, ob::GateCode::Internal, 5000, "audit_unavailable"},
+        {E::Unavailable, ob::GateCode::Internal, 5000, "unavailable"},
+        {E::Busy, ob::GateCode::Internal, 5000, "busy"},
+        {E::DbError, ob::GateCode::Internal, 5000, "db_error"},
+    };
+    for (const auto& row : rows) {
+        INFO(row.reason);
+        fake.error = row.error;
+        const auto r = ob::evaluate_submit_gate(good_args(), "alice", fake.ports());
+        const auto& g = refusal_of(r);
+        CHECK(g.code == row.code);
+        CHECK(g.reason == row.reason);
+        CHECK(g.retry_after_ms == row.retry_ms);
+        CHECK(g.caller_fault == (row.code == ob::GateCode::InvalidParams));
+        // No refusal text holds a variable value or the key.
+        CHECK(g.message.find("MARKER") == std::string::npos);
+        CHECK(g.remediation.find("MARKER") == std::string::npos);
+    }
+}
+
+TEST_CASE("submit gate: the service is asked for the principal, the key and the lifetime asked for",
+          "[outbound_submit_ticket]") {
+    FakePorts fake;
+    auto a = good_args();
+    a["ttl_seconds"] = 120;
+    const auto r = ob::evaluate_submit_gate(a, "alice", fake.ports());
+    REQUIRE(std::holds_alternative<ob::GateProceed>(r));
+    CHECK(fake.calls == 1);
+    CHECK(fake.seen_principal == "alice");
+    CHECK(fake.seen_caller_key == "KEY-MARKER-TWO");
+    CHECK(fake.seen_ttl == 120s);
+}
+
+TEST_CASE(
+    "submit gate: a stored request with the same key and payload is the answer, with no ticket",
+    "[outbound_submit_ticket]") {
+    FakePorts fake;
+    fake.existing =
+        ob::KeyMatch{"0b0c4f60-aaaa-bbbb-cccc-000000000001", ob::RequestState::RetryWait};
+    const auto r = ob::evaluate_submit_gate(good_args(), "alice", fake.ports());
+    REQUIRE(std::holds_alternative<ob::GateExisting>(r));
+    const auto& e = std::get<ob::GateExisting>(r);
+    CHECK(e.request_id == "0b0c4f60-aaaa-bbbb-cccc-000000000001");
+    CHECK(e.state == ob::RequestState::RetryWait);
+}
+
+TEST_CASE("submit gate: a call that may go on carries the subject of its payload digest",
+          "[outbound_submit_ticket]") {
+    FakePorts fake;
+    fake.digest = digest_of(0x42);
+    const auto r = ob::evaluate_submit_gate(good_args(), "alice", fake.ports());
+    REQUIRE(std::holds_alternative<ob::GateProceed>(r));
+    const auto expected =
+        ob::build_ticket_subject(*ob::parse_submit_arguments(good_args()), digest_of(0x42));
+    REQUIRE(expected.has_value());
+    CHECK(std::get<ob::GateProceed>(r).subject == *expected);
+    // The mint and the recall compute one string: the recall's extra approval_id changes nothing.
+    auto recall = good_args();
+    recall["approval_id"] = "ticket-1";
+    const auto again = ob::evaluate_submit_gate(recall, "alice", fake.ports());
+    REQUIRE(std::holds_alternative<ob::GateProceed>(again));
+    CHECK(std::get<ob::GateProceed>(again).subject == *expected);
+}
+
+TEST_CASE("submit gate: an unwired or throwing service fails closed", "[outbound_submit_ticket]") {
+    const ob::OutboundRequestPorts unwired;
+    const auto a = ob::evaluate_submit_gate(good_args(), "alice", unwired);
+    const auto& g = refusal_of(a);
+    CHECK(g.code == ob::GateCode::Internal);
+    CHECK(g.reason == "not_wired");
+    CHECK(g.retry_after_ms < 0);
+
+    FakePorts fake;
+    fake.throws = true;
+    const auto t = ob::evaluate_submit_gate(good_args(), "alice", fake.ports());
+    const auto& gt = refusal_of(t);
+    CHECK(gt.code == ob::GateCode::Internal);
+    CHECK(gt.reason == "internal");
+    CHECK(gt.retry_after_ms == 5000);
+    CHECK_FALSE(gt.caller_fault);
+}
+
+TEST_CASE("submit ticket: the approver table names the one extra permission",
+          "[outbound_submit_ticket]") {
+    const auto* row = ob::approver_permission_for("mcp.submit_outbound_request");
+    REQUIRE(row != nullptr);
+    CHECK(row->securable == "OutboundRequest");
+    CHECK(row->operation == "Execute");
+    CHECK(ob::approver_permission_for("mcp.execute_instruction") == nullptr);
+    CHECK(ob::approver_permission_for("submit_outbound_request") == nullptr);
+    CHECK(ob::approver_permission_for("") == nullptr);
+    CHECK(std::size(ob::kApproverPermissions) == 1);
+}
+
+TEST_CASE("submit ticket: the answers a ticket gives are fixed text that names no value",
+          "[outbound_submit_ticket]") {
+    CHECK(ob::kApproverRemediation.find("second administrator") != std::string_view::npos);
+    CHECK(ob::kApproverRemediation.find("MFA") != std::string_view::npos);
+    CHECK(ob::kApproverRemediation.find("OutboundRequest:Execute") != std::string_view::npos);
+    CHECK(ob::kApproverRemediation.find("not the send") != std::string_view::npos);
+    CHECK(ob::kDigestMismatchRemediation.find("not consumed") != std::string_view::npos);
+    CHECK(ob::kDigestMismatchReason == "request_changed");
+}
+
+TEST_CASE("submit ticket: the MCP lifetime cap is the day the schema states",
+          "[outbound_submit_ticket]") {
+    CHECK(ob::kMcpMaxTtl == 86400s);
+    const json schema = json::parse(ob::kMcpSubmitOutputSchema);
+    CHECK(schema["required"] == json::array({"request_id", "state", "existing"}));
+}
