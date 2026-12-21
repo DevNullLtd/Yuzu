@@ -2,6 +2,7 @@
 /// Four-eyes P2: the automation refusal header (four_eyes_automation.hpp), tested directly over the
 /// shipped catalogue. Pure: no store, no server.
 
+#include "agent_registry.hpp" // four_eyes_denial_or_kill_switch
 #include "capability_fragments.hpp"
 #include "four_eyes_automation.hpp"
 
@@ -43,6 +44,38 @@ TEST_CASE("four_eyes_automation_refusal: the mode x pair matrix over the shipped
          {FourEyesMode::NotEnforcing, FourEyesMode::Enforcing, FourEyesMode::StateUnknown})
         CHECK_FALSE(
             four_eyes_automation_refusal(r, "no_such_plugin", "no_such_action", mode).has_value());
+}
+
+TEST_CASE("four_eyes_denial_or_kill_switch: a pair the kill switch refuses on every OS is answered "
+          "with the kill switch, every other refusal keeps its reason (four-eyes P2, F1)",
+          "[four_eyes][automation]") {
+    using yuzu::server::detail::DispatchDenial;
+    using yuzu::server::detail::four_eyes_denial_or_kill_switch;
+    using yuzu::server::detail::KillSwitchFn;
+    using Set = std::unordered_set<std::string>;
+    const auto& r = shipped();
+    const KillSwitchFn off = [](std::string_view, std::string_view) -> std::optional<Set> {
+        return std::nullopt; // switched off for every OS
+    };
+    const KillSwitchFn on = [](std::string_view, std::string_view) -> std::optional<Set> {
+        return Set{};
+    };
+    const KillSwitchFn linux_only = [](std::string_view, std::string_view) -> std::optional<Set> {
+        return Set{"linux"};
+    };
+    const auto ask = [&](Reason why, std::string_view plugin, std::string_view action,
+                         const KillSwitchFn& ks) {
+        return four_eyes_denial_or_kill_switch(r, plugin, action, DispatchDenial{why, {}, {}}, ks)
+            .reason;
+    };
+    for (const auto why : {Reason::SecondPersonRequired, Reason::FourEyesStateUnknown}) {
+        CHECK(ask(why, "power_health", "set_power_plan", off) == Reason::KillSwitched);
+        CHECK(ask(why, "power_health", "set_power_plan", on) == why);
+        CHECK(ask(why, "power_health", "set_power_plan", linux_only) == why);
+        CHECK(ask(why, "power_health", "set_power_plan", KillSwitchFn{}) == why);
+        CHECK(ask(why, "no_such_plugin", "no_such_action", off) == why);
+    }
+    CHECK(ask(Reason::Forbidden, "power_health", "set_power_plan", off) == Reason::Forbidden);
 }
 
 TEST_CASE("ask_four_eyes: an unset seam answers nullopt; a set one is asked with the pair",

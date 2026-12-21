@@ -32994,7 +32994,8 @@ McpServer::HandlerFn McpServer::build_handler(
                      deployment_detail_json(
                          read.deployment, read.devices, read.device_limit,
                          // Four-eyes P2: the same read-time hold the REST twin shows.
-                         deployment_four_eyes_hold(four_eyes_refusal_fn_, read.deployment))}};
+                         deployment_four_eyes_hold(four_eyes_refusal_fn_, read.deployment,
+                                                   read.devices))}};
                 mcp_audit("success");
                 res.set_content(
                     success_response(id, tool_result(payload.dump(), kObjectOutputSchema)),

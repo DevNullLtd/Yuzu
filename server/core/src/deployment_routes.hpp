@@ -105,10 +105,16 @@ nlohmann::json deployment_detail_json(const DeploymentRow& d,
                                       const std::optional<detail::DispatchDenialReason>& four_eyes);
 
 /// Four-eyes P2 (OD-19): the hold a RUNNING deployment meets now (`deployment::four_eyes_hold`),
-/// or `nullopt` for a finished run or an unset seam. Asked at read time: a hold writes nothing
-/// to the run, so the cause is computed, never stored. Shared by REST, MCP and the page.
-std::optional<detail::DispatchDenialReason> deployment_four_eyes_hold(const FourEyesRefusalFn& fn,
-                                                                      const DeploymentRow& d);
+/// or `nullopt` for a finished run, an unset seam, or a run with no device waiting to be staged
+/// or run. Asked at read time: a hold writes nothing to the run, so the cause is computed, never
+/// stored. Shared by REST, MCP and the detail page. `devices` is the grid the read returned; as
+/// `advance` does, it asks only when a row is `pending` or `staged` (the engine also needs
+/// the operator to see that device, and a poll skips the rows the operator no longer sees, so
+/// the two differ only between a visibility change and the next poll). A grid cut short of the
+/// run's `total` cannot show every row, so the hold is then asked anyway.
+std::optional<detail::DispatchDenialReason>
+deployment_four_eyes_hold(const FourEyesRefusalFn& fn, const DeploymentRow& d,
+                          const std::vector<DeploymentDeviceRow>& devices);
 
 /// The operator text for a four-eyes hold, one wording for the page, REST and MCP.
 std::string deployment_four_eyes_message(detail::DispatchDenialReason reason);
@@ -246,8 +252,12 @@ private:
     /// `caller` is the live session's dispatch identity (principal + role);
     /// `caller.principal` doubles as the owner-scoped `viewer` for the store
     /// reads below — the two were always the same value, now carried as one.
-    std::string advance_and_render(const std::string& deployment_id,
-                                   const yuzu::server::DispatchCaller& caller, int attempt);
+    /// `four_eyes_held`, when given, receives the four-eyes hold this tick met (four-eyes P2),
+    /// so the result poll can audit a held tick as `held`.
+    std::string
+    advance_and_render(const std::string& deployment_id, const yuzu::server::DispatchCaller& caller,
+                       int attempt,
+                       std::optional<detail::DispatchDenialReason>* four_eyes_held = nullptr);
 };
 
 } // namespace yuzu::server

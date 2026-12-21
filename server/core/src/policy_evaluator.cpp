@@ -967,7 +967,8 @@ PolicyEvaluator::record_denial_status(const std::string& policy_id, std::string_
         if (marked) {
             if (marked->left_alone > 0)
                 spdlog::info("policy_evaluator: policy={} phase={} reason={}: {} device(s) left "
-                             "as they were (a remediation in flight or the retry cap reached)",
+                             "as they were (not non_compliant, a remediation in flight, or the "
+                             "retry cap reached)",
                              policy_id, phase, token, marked->left_alone);
             // Every written target now carries this refusal (a fenced-out one belongs to a
             // sibling): an earlier lost write for these agents no longer stands. A target the
@@ -1524,8 +1525,10 @@ std::optional<PolicyEvaluator::RemediateResult> PolicyEvaluator::refuse_fix_for_
         r.denial = PolicyDispatchDenial{PolicyDispatchDenialReason::FixBlockedFourEyes};
     }
 
-    // No claim is taken, so the `blocked` write is mark_blocked's UNCLAIMED-ONLY mode: its own
-    // statement leaves alone a row whose status is `fixing`, whose remediation claim is live
+    // No claim is taken, so the `blocked` write is mark_blocked's UNCLAIMED-ONLY mode: it writes
+    // only a row that is `non_compliant` or already `blocked` (a compliant, unknown, error or
+    // unchecked device named in `agent_ids` keeps its status: nothing was sent), and its own
+    // statement leaves alone a row whose remediation claim is live
     // (claim_remediation sets only the claim columns, never the status, so a row another
     // remediation has just claimed is not yet `fixing`), or whose retry cap is reached (four-eyes
     // allowing the fix would not make it run again). Such a row keeps the answer of the

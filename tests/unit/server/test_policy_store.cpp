@@ -2242,8 +2242,9 @@ TEST_CASE("PolicyStore: mark_blocked writes on change and reports the changed ro
     CHECK(wider->changed == 1);
 }
 
-TEST_CASE("PolicyStore: mark_blocked's unclaimed-only mode leaves fixing and live-claimed rows "
-          "alone and writes the rest (four-eyes P2, B1)",
+TEST_CASE("PolicyStore: mark_blocked's unclaimed-only mode writes only unclaimed non_compliant or "
+          "blocked rows and leaves fixing, live-claimed, compliant and absent rows alone (four-eyes "
+          "P2, B1, F4)",
           "[policy_store][pg][blocked][four_eyes]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -2254,31 +2255,41 @@ TEST_CASE("PolicyStore: mark_blocked's unclaimed-only mode leaves fixing and liv
     REQUIRE(pol.has_value());
     const auto& pid = pol.value();
 
-    // agent-1: a live claim (status untouched by the claim); agent-2: fixing; agent-3: no row;
-    // agent-4: an ordinary non_compliant row.
+    // agent-1: non_compliant with a live claim (status untouched by the claim); agent-2: fixing;
+    // agent-3: no row; agent-4: an ordinary non_compliant row; agent-5: compliant; agent-6:
+    // already blocked (for another reason).
+    REQUIRE(store.update_agent_status(pid, "agent-1", "non_compliant"));
     auto claim = store.claim_remediation(pid, {"agent-1"}, 1800);
     REQUIRE(claim);
     REQUIRE(claim->ids.size() == 1);
     REQUIRE(store.update_agent_status(pid, "agent-2", "fixing"));
     REQUIRE(store.update_agent_status(pid, "agent-4", "non_compliant"));
+    REQUIRE(store.update_agent_status(pid, "agent-5", "compliant"));
+    REQUIRE(store.update_agent_status(pid, "agent-6", "non_compliant"));
+    REQUIRE(store.mark_blocked(pid, {"agent-6"}, "fix", "tags", "set", "gated").has_value());
     const std::string before_1 = status_of(store, pid, "agent-1");
 
-    auto r = store.mark_blocked(pid, {"agent-1", "agent-2", "agent-3", "agent-4"}, "fix", "tags",
-                                "set", "fix_blocked_four_eyes", std::nullopt, nullptr, 1800);
+    auto r = store.mark_blocked(pid,
+                                {"agent-1", "agent-2", "agent-3", "agent-4", "agent-5", "agent-6"},
+                                "fix", "tags", "set", "fix_blocked_four_eyes", std::nullopt,
+                                nullptr, 1800);
     REQUIRE(r.has_value());
-    CHECK(r->changed == 2);
-    CHECK(r->left_alone == 2);
+    CHECK(r->changed == 2); // agent-4 (non_compliant) and agent-6 (another blocked reason)
+    CHECK(r->left_alone == 4);
     // UP8-1: the left-alone ids are named, so a per-agent lost-write tracker keeps theirs.
     {
         auto ids = r->left_alone_ids;
         std::sort(ids.begin(), ids.end());
-        CHECK(ids == std::vector<std::string>{"agent-1", "agent-2"});
+        CHECK(ids == std::vector<std::string>{"agent-1", "agent-2", "agent-3", "agent-5"});
     }
     CHECK(r->fenced_out == 0);
     CHECK(status_of(store, pid, "agent-1") == before_1);
     CHECK(status_of(store, pid, "agent-2") == "fixing");
-    CHECK(status_of(store, pid, "agent-3") == "blocked");
+    // F4: nothing was sent, so a device never checked gets no row and a compliant one stays.
+    CHECK(status_of(store, pid, "agent-3") == "<none>");
     CHECK(status_of(store, pid, "agent-4") == "blocked");
+    CHECK(status_of(store, pid, "agent-5") == "compliant");
+    CHECK(status_of(store, pid, "agent-6") == "blocked");
 
     // A claim older than the window is not live: a zero-second window treats it as stale.
     auto stale = store.mark_blocked(pid, {"agent-1"}, "fix", "tags", "set",
@@ -3448,6 +3459,9 @@ TEST_CASE("PolicyStore mark_blocked (four-eyes P2, QE8-1): in unclaimed-only mod
     std::vector<std::string> ids;
     for (int i = 0; i < 1001; ++i) // chunks of 500 after sorting: agent-0 is in chunk 0
         ids.push_back("agent-" + std::to_string(i));
+    // F4: the unclaimed-only mode writes only existing non_compliant (or blocked) rows.
+    for (const auto& id : ids)
+        REQUIRE(store.update_agent_status(pid, id, "non_compliant"));
     auto claim = store.claim_remediation(pid, {"agent-0"}, 1800);
     REQUIRE(claim);
     REQUIRE(claim->ids.size() == 1);

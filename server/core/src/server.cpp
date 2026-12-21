@@ -25373,8 +25373,6 @@ private:
                         return dispatch_has_permission(principal, securable, op, caller.service_scoped);
                     },
                     /*parameters=*/nullptr, four_eyes_mode()); // four-eyes P1: the live mode
-                if (!decision)
-                    return decision;
                 const yuzu::server::detail::KillSwitchFn action_allowed =
                     plugin_config_store_ != nullptr
                         ? yuzu::server::detail::KillSwitchFn(
@@ -25382,6 +25380,14 @@ private:
                                   return plugin_config_store_->kill_switch_decision(p, a);
                               })
                         : yuzu::server::detail::KillSwitchFn{};
+                // Four-eyes P2 (F1): a four-eyes refusal of a pair the kill switch also refuses
+                // on every OS is answered with the kill switch, so the bundle, workflow and
+                // remediation pre-checks that read this dry run never say a switched-off action
+                // returns once four-eyes allows it.
+                if (!decision)
+                    return std::unexpected(yuzu::server::detail::four_eyes_denial_or_kill_switch(
+                        capability_registry_, plugin, action, std::move(decision.error()),
+                        action_allowed));
                 // The dry run has no target, so it cannot see the per-OS
                 // layer (only the all-OS denial); a per-OS withhold shows
                 // up at dispatch as kill_switched_os_count > 0.

@@ -1035,17 +1035,19 @@ TEST_CASE("deployment routes: four-eyes P2: the deploy result page says why a he
     auto poll = [](const std::string&) {
         return std::unordered_map<std::string, deployment::AgentResponse>{};
     };
-    auto audit = [](const httplib::Request&, const std::string&, const std::string&,
-                    const std::string&, const std::string&, const std::string&) { return true; };
+    std::vector<std::string> audits;
+    auto audit = [&](const httplib::Request&, const std::string& a, const std::string& r,
+                     const std::string&, const std::string&, const std::string& d) {
+        audits.push_back(a + "|" + r + "|" + d);
+        return true;
+    };
 
     yuzu::MetricsRegistry metrics;
     DeploymentRoutes routes;
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    std::optional<Reason> answer = Reason::SecondPersonRequired;
     routes.set_four_eyes_refusal(
-        [](const std::string&, const std::string&) {
-            return std::optional<yuzu::server::detail::DispatchDenialReason>{
-                yuzu::server::detail::DispatchDenialReason::SecondPersonRequired};
-        },
-        &metrics);
+        [&](const std::string&, const std::string&) { return answer; }, &metrics);
     yuzu::server::test::TestRouteSink sink;
     routes.register_routes(sink, okAuth, okPerm, devices, dispatch, poll, audit, nullptr, &store);
 
@@ -1058,4 +1060,60 @@ TEST_CASE("deployment routes: four-eyes P2: the deploy result page says why a he
               .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
                        {{"automation", "deployment"}, {"reason", "second_person_required"}})
               .value() == 1.0);
+    // F3: the tick's audit row is written after the tick and says it was held, by reason.
+    REQUIRE(audits.size() == 1);
+    CHECK(audits[0] == "deployment.advance|held|reason=second_person_required");
+
+    answer = Reason::FourEyesStateUnknown;
+    REQUIRE(sink.Get("/fragments/auto/deploy/result?dep=" + dep_id + "&n=2"));
+    REQUIRE(audits.size() == 2);
+    CHECK(audits[1] == "deployment.advance|held|reason=four_eyes_state_unknown");
+    CHECK(sends == 0);
+
+    // Nothing holds it: the tick sends and the row reads success, as before P2.
+    answer.reset();
+    REQUIRE(sink.Get("/fragments/auto/deploy/result?dep=" + dep_id + "&n=3"));
+    REQUIRE(audits.size() == 3);
+    CHECK(audits[2] == "deployment.advance|success|");
+    CHECK(sends == 1);
+}
+
+// F2: the read-only detail page shows the same hold the REST and MCP twins report.
+TEST_CASE("deployment routes: four-eyes P2: the deployment detail page names the hold a running "
+          "deployment meets, and nothing when no device is waiting or nothing holds it",
+          "[pg][deployment][routes][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(depdb, deprun_routes_tpl);
+    PgPool pool{{.conninfo = depdb.dsn(), .size = 4}};
+    DeploymentRunStore store(pool);
+    REQUIRE(store.is_open());
+    REQUIRE(store.create_deployment(make_dep(hex_id(41), "run-d", "alice", now_ms()), {tgt("a1")}));
+
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    std::optional<Reason> answer = Reason::SecondPersonRequired;
+    ReadRig rig;
+    rig.routes.set_four_eyes_refusal([&](const std::string&, const std::string&) { return answer; },
+                                     nullptr);
+    rig.wire(nullptr, &store);
+
+    const std::string url = "/fragments/auto/deployments/detail?dep=" + hex_id(41);
+    auto held = rig.sink.Get(url);
+    REQUIRE(held);
+    CHECK(held->status == 200);
+    CHECK(held->body.find("data-four-eyes-hold") != std::string::npos);
+    CHECK(held->body.find("four-eyes is enforcing") != std::string::npos);
+
+    answer = Reason::FourEyesStateUnknown;
+    CHECK(rig.sink.Get(url)->body.find("could not read its four-eyes state") != std::string::npos);
+
+    answer.reset();
+    CHECK(rig.sink.Get(url)->body.find("data-four-eyes-hold") == std::string::npos);
+
+    // A running run whose only device is already executing has nothing to stage or run: no
+    // hold on the page or in the REST twin, matching what a tick would ask.
+    answer = Reason::SecondPersonRequired;
+    REQUIRE(store.claim_for_stage(hex_id(41), {"a1"}).size() == 1);
+    CHECK(rig.sink.Get(url)->body.find("data-four-eyes-hold") == std::string::npos);
+    auto j = nlohmann::json::parse(rig.sink.Get("/api/v1/deployments/" + hex_id(41))->body);
+    CHECK(j["data"]["four_eyes_hold"].is_null());
+    CHECK(rig.dispatches == 0); // a read never advances the engine
 }

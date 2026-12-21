@@ -180,10 +180,24 @@ std::string deployment_four_eyes_message(detail::DispatchDenialReason reason) {
            "stay as they are.";
 }
 
-std::optional<detail::DispatchDenialReason> deployment_four_eyes_hold(const FourEyesRefusalFn& fn,
-                                                                      const DeploymentRow& d) {
+std::optional<detail::DispatchDenialReason>
+deployment_four_eyes_hold(const FourEyesRefusalFn& fn, const DeploymentRow& d,
+                          const std::vector<DeploymentDeviceRow>& devices) {
     if (d.status != "running")
         return std::nullopt; // a finished run has nothing left to stage or run
+    const bool whole_grid = static_cast<int>(devices.size()) >= d.total;
+    if (whole_grid) {
+        bool waiting = false;
+        for (const auto& dev : devices) {
+            const auto s = deployment::step_from_token(dev.step);
+            if (s == deployment::Step::kPending || s == deployment::Step::kStaged) {
+                waiting = true;
+                break;
+            }
+        }
+        if (!waiting)
+            return std::nullopt; // nothing left that a stage or execute claim could take
+    }
     return deployment::four_eyes_hold(fn);
 }
 
@@ -249,9 +263,10 @@ DeploymentRoutes::caller_from_session(const auth::Session& session) const {
         .principal_is_admin = auth::effective_role(session) == auth::Role::admin};
 }
 
-std::string DeploymentRoutes::advance_and_render(const std::string& deployment_id,
-                                                 const yuzu::server::DispatchCaller& caller,
-                                                 int attempt) {
+std::string
+DeploymentRoutes::advance_and_render(const std::string& deployment_id,
+                                     const yuzu::server::DispatchCaller& caller, int attempt,
+                                     std::optional<detail::DispatchDenialReason>* four_eyes_held) {
     const std::string& viewer = caller.principal;
     if (!deploy_store_)
         return render_deploy_note("Deployment store is unavailable on this server.");
@@ -274,6 +289,8 @@ std::string DeploymentRoutes::advance_and_render(const std::string& deployment_i
 
     const auto cfg = config_from_row(*dep);
     const auto advanced = deployment::advance(engine_, deployment_id, cfg, authorized, caller);
+    if (four_eyes_held)
+        *four_eyes_held = advanced.four_eyes;
 
     // Re-read fresh state for the render.
     dep = deploy_store_->get_deployment(deployment_id, viewer);
@@ -560,10 +577,26 @@ void DeploymentRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, Perm
             } catch (...) {
             }
         }
-        if (audit_fn_)
-            audit_fn_(req, "deployment.advance", "success", "SoftwareDeployment", dep_id, "");
-        res.set_content(advance_and_render(dep_id, caller_from_session(*session), attempt),
-                        "text/html; charset=utf-8");
+        // Four-eyes P2 (F3): the row is written after the tick, so a tick four-eyes held reads
+        // `held` with its reason rather than `success`. A tick that threw still leaves a row.
+        std::optional<detail::DispatchDenialReason> held;
+        std::string html;
+        try {
+            html = advance_and_render(dep_id, caller_from_session(*session), attempt, &held);
+        } catch (...) {
+            if (audit_fn_)
+                audit_fn_(req, "deployment.advance", "error", "SoftwareDeployment", dep_id,
+                          "reason=advance_failed");
+            throw;
+        }
+        if (audit_fn_) {
+            if (held)
+                audit_fn_(req, "deployment.advance", "held", "SoftwareDeployment", dep_id,
+                          "reason=" + std::string(detail::to_string(*held)));
+            else
+                audit_fn_(req, "deployment.advance", "success", "SoftwareDeployment", dep_id, "");
+        }
+        res.set_content(html, "text/html; charset=utf-8");
     });
 
     // ── Delete a deployment (owner-scoped, confirm-guarded on the client) ────
@@ -781,9 +814,10 @@ void DeploymentRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, Perm
             return;
         }
         nlohmann::json out = {
-            {"data", deployment_detail_json(
-                         read.deployment, read.devices, read.device_limit,
-                         deployment_four_eyes_hold(engine_.four_eyes_refusal, read.deployment))},
+            {"data",
+             deployment_detail_json(read.deployment, read.devices, read.device_limit,
+                                    deployment_four_eyes_hold(engine_.four_eyes_refusal,
+                                                              read.deployment, read.devices))},
             {"meta", {{"api_version", "v1"}}},
         };
         res.set_content(out.dump(), "application/json");
@@ -878,8 +912,13 @@ void DeploymentRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, Perm
                             "text/html; charset=utf-8");
             return;
         }
-        res.set_content(render_deployment_detail(read.deployment, read.devices),
-                        "text/html; charset=utf-8");
+        // Four-eyes P2: the same read-time hold the REST and MCP twins report.
+        const auto hold =
+            deployment_four_eyes_hold(engine_.four_eyes_refusal, read.deployment, read.devices);
+        res.set_content(
+            render_deployment_detail(read.deployment, read.devices,
+                                     hold ? deployment_four_eyes_message(*hold) : std::string{}),
+            "text/html; charset=utf-8");
     });
 }
 

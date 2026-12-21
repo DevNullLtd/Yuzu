@@ -464,6 +464,28 @@ kill_switch_denial(const CommandCapability& cap, const KillSwitchFn& action_allo
     return std::move(*decision);
 }
 
+/// Four-eyes P2 (F1): the answer a dispatch dry run gives for a pair
+/// `classify_and_authorize_dispatch` refused. When the refusal is four-eyes'
+/// (`second_person_required` or `four_eyes_state_unknown`) and the kill switch ALSO refuses the
+/// pair on every OS, the kill switch's refusal is given instead: four-eyes allowing the pair would
+/// not make it run, so the four-eyes reason would point the operator at the wrong cause. Every
+/// other refusal, an unclassified pair, and a pair the kill switch allows (or withholds on some OS
+/// only) keep `denial`. The result is always a refusal; nothing is admitted here.
+[[nodiscard]] inline DispatchDenial
+four_eyes_denial_or_kill_switch(const CommandCapabilityRegistry& registry, std::string_view plugin,
+                                std::string_view action, DispatchDenial denial,
+                                const KillSwitchFn& action_allowed) {
+    if (denial.reason != DispatchDenialReason::SecondPersonRequired &&
+        denial.reason != DispatchDenialReason::FourEyesStateUnknown)
+        return denial;
+    const auto cap = registry.classify(plugin, action);
+    if (!cap)
+        return denial;
+    if (auto killed = kill_switch_denial(*cap, action_allowed); !killed)
+        return std::move(killed.error());
+    return denial;
+}
+
 /// The composition step `ServerImpl::build_classified_command` runs AFTER
 /// `classify_and_authorize_dispatch` succeeds — extracted for the identical
 /// reason that function was: a from-scratch copy inside a test is how a

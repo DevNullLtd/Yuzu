@@ -4629,6 +4629,40 @@ TEST_CASE("policy remediate (four-eyes P2): while enforcing, the fix takes no cl
                        {{"automation", "policy_remediation"}, {"reason", "second_person_required"}})
               .value() == 1.0);
 
+    // F4: a refused request names a device that is compliant, and one with no status row at all.
+    // Nothing was sent, so neither is rewritten: compliance does not move on a refusal.
+    {
+        PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        const std::string sql =
+            "INSERT INTO policy_store.policy_status (policy_id, agent_id, status, last_check_at, "
+            "last_fix_at, check_result, fix_attempt_count) VALUES ('" +
+            f.pid +
+            "', 'agentB', 'compliant', 1, 0, '{}', 0) ON CONFLICT (policy_id, agent_id) DO "
+            "UPDATE SET status = 'compliant', check_result = '{}'";
+        PgResult up{PQexec(conn.get(), sql.c_str())};
+        REQUIRE(up.ok());
+    }
+    rr = ev.remediate(f.pid, {"agentA", "agentB"}, caller);
+    REQUIRE(rr.denial.has_value());
+    CHECK(to_string(rr.denial->reason) == "fix_blocked_four_eyes");
+    CHECK(h.status_of(f.pid, "agentA") == "blocked");
+    CHECK(h.status_of(f.pid, "agentB") == "compliant");
+    {
+        PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        const std::string del = "DELETE FROM policy_store.policy_status WHERE policy_id = '" +
+                                f.pid + "' AND agent_id = 'agentB'";
+        PgResult gone{PQexec(conn.get(), del.c_str())};
+        REQUIRE(gone.ok());
+    }
+    rr = ev.remediate(f.pid, {"agentA", "agentB"}, caller);
+    REQUIRE(rr.denial.has_value());
+    auto unchecked = h.ps.get_agent_status(f.pid, "agentB");
+    REQUIRE(unchecked.has_value());
+    CHECK_FALSE(unchecked->has_value()); // no row was inserted for a device never checked
+    CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
+
     // Not enforcing: the same request runs as before P2 (the blocked row is a status, not a
     // claim, so nothing is in flight).
     mode = yuzu::server::FourEyesMode::NotEnforcing;

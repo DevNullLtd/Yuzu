@@ -1614,8 +1614,11 @@ PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::s
         "   OR old.status IS DISTINCT FROM 'blocked' "
         "   OR old.check_result IS DISTINCT FROM $3::text";
     // Unclaimed-only (a refusal recorded with no claim held, such as four-eyes refusing a fix):
-    // the same UPSERT, but the ON CONFLICT branch updates a row only when no remediation owns it
-    // and it can still be retried. The guard is the statement's own, so a claim another
+    // only an EXISTING row whose status is `non_compliant` or `blocked` is written, and only
+    // when no remediation owns it and it can still be retried. A device that is compliant, unknown,
+    // in error or never checked keeps its status (F4): nothing was sent, so a refused request must
+    // not move fleet compliance. The status test is in both the row selection and the ON CONFLICT
+    // guard, which reads the locked row, so a verdict written after the "old" read is kept. The guard is the statement's own, so a claim another
     // remediation takes after any earlier read is never overwritten; the shape matches
     // claim_remediation's WHERE (the stale window from Postgres NOW(), the same retry cap).
     // First count: rows written (inserted or updated); second: rows that really changed; third:
@@ -1631,11 +1634,13 @@ PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::s
         "  SELECT DISTINCT $1::text, x, 'blocked', EXTRACT(EPOCH FROM NOW())::bigint, 0::bigint, "
         "                  $3::text, 0 "
         "  FROM unnest($2::text[]) AS x "
+        "  WHERE EXISTS (SELECT 1 FROM old WHERE old.agent_id = x "
+        "                AND old.status IN ('non_compliant', 'blocked')) "
         "  ON CONFLICT (policy_id, agent_id) DO UPDATE SET "
         "    status = 'blocked', "
         "    last_check_at = EXCLUDED.last_check_at, "
         "    check_result = EXCLUDED.check_result "
-        "  WHERE policy_status.status <> 'fixing' "
+        "  WHERE policy_status.status IN ('non_compliant', 'blocked') "
         "    AND (policy_status.remediation_claim_at = 0 "
         "         OR policy_status.remediation_claim_at <= EXTRACT(EPOCH FROM NOW())::bigint "
         "                                                  - $4::bigint) "
