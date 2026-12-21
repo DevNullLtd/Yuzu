@@ -2772,9 +2772,12 @@ read "What can still be lost" below before you rely on it.
     thing shut, one replay goes as a probe, and no other within 30 s of it; its delivery shows the
     failures are the agents' own and opens the gate. It is also paced: at most 200 new agents a tick, oldest first, and an agent whose backoff (above) has
     not passed is held, not replayed. The replay carries a new command id, which the row names. A
-    full tail (384 reports, 768 KiB) is reserved for every agent whose replay is out, and the
-    reservation is the count of those rows, so it survives a restart of the upstream process and
-    ends only with the round. A replay goes only while the held reports plus the reservations (and
+    full tail (384 reports, 768 KiB) is counted against the bounds for every agent whose replay is
+    out; the count is of those rows, so it survives a restart of the upstream process and ends only
+    with the round. The count decides only whether another replay may go: admission does not set
+    that room aside, so reports that arrive meanwhile, the agent's own or other agents', can use it,
+    and a replayed report then refused (`agent_full` or another refusal) is returned and the agent
+    is owed again. A replay goes only while the held reports plus the reservations (and
     one more tail) stay under half of the entry cap and half of the byte budget
     (`yuzu_gw_guardian_replay_reserved` counts the agents reserving), and while the agent's own held
     reports and bytes plus a tail fit in its own per-agent bounds: an agent whose own frames are still
@@ -3139,7 +3142,7 @@ how many replays may be out at once (the slots), how fast the server answers (th
 the round trip and the length of the tail), and the per-address share when the agents share an
 address.
 
-**Slots (arithmetic, from the bounds).** A replay reserves a full tail (384 entries, 768 KiB), and the
+**Slots (arithmetic, from the bounds).** A replay counts as a full tail (384 entries, 768 KiB), and the
 hold plus its reservations stays under half of each limit, so the number of replays out at once is
 the smaller of `(guardian_hold_max_bytes / 2) / 768 KiB` and `(guardian_hold_max / 2) / 384`, rounded
 down. A slot is freed when the agent answers `done` (or the replay times out), and the gateway asks for
@@ -6788,7 +6791,7 @@ that are actually emitted are listed.
 | `yuzu_gw_guardian_no_custody_total` | counter | Agents that answered a signal with a failure: they keep no copy of their reports (created at 0) |
 | `yuzu_gw_guardian_replay_gate` | gauge | Why replays go or not, one series per `reason`, 1 on the current one: `open`, `stopping`, `breaker`, `no_recent_success`, `shared_failure` (one probe replay every 30 s), `no_table`; read in the same evaluation as the gate (once a second) |
 | `yuzu_gw_guardian_sessions_without_peer_key` | gauge | Agent sessions that sent a Guardian report and have no per-address key, so the per-address share does not bound them, by `cause` (`placeholder`: the address is the placeholder a trusted proxy leaves; `unparsed`: text that is not an address); counted every 30 s over live sessions, 0 when the share is off |
-| `yuzu_gw_guardian_replay_reserved` | gauge | Agents whose replay is out, each with a full tail reserved against the hold's bounds: the count of rows in that state (0 when none) |
+| `yuzu_gw_guardian_replay_reserved` | gauge | Agents whose replay is out, each counted as a full tail against the hold's bounds when the gateway decides whether another replay may go (admission does not set that room aside): the count of rows in that state (0 when none) |
 | `yuzu_gw_guardian_forward_window` | gauge | The live number of Guardian forwards allowed in flight (the drain window) |
 | `yuzu_gw_session_limit_rejected_total` | counter | Registrations refused because one connection already holds the configured number of agent sessions, pending plus live (`max_sessions_per_connection`, default 8). Unlabelled, created at 0 at start. A `Register` over the cap is answered `UNAVAILABLE` (14); a `Subscribe` over the cap is also answered `UNAVAILABLE` (14) and is counted the same. A stock agent holds one session per connection (INFERRED), so a rise points to an L4 balancer, forwarder or client that carries several agents on one connection; see "Per-connection session cap" under Configuration. |
 | `yuzu_gw_mgmt_auth_rejected_total` | counter | Management-listener (`:50063`) streams refused by the peer authorization (the SPKI pin and/or, since #6016, the server identity and the serial deny-list), by `reason` (closed set: `pin_mismatch`, `missing_server_auth_eku`, `no_pins_resolved`, `no_pins_configured`, `bad_peer_cert`, `bad_pin_config`, `no_uri_san`, `identity_mismatch`, `identity_unresolved`, `revoked`, `revocation_unknown`, `revocation_stale`, `crl_revoked`, `internal_error`; all created at 0 at start). Alerts: `YuzuGatewayMgmtAuthRejected` (every reason but `pin_mismatch`), `YuzuGatewayMgmtPinMismatch`, `YuzuGatewayMgmtIdentityOutage` |

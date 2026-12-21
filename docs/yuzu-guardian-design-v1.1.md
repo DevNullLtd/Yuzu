@@ -3359,9 +3359,11 @@ Guardian ladder must check these.
   session end a row), and a FAILURE reply proves "no copy" only as section 7.3 states (the current id,
   the row's session, and an output that starts with one of the two texts). The two sides are two code bases, so each writes the same numbers out as
   literals in its own test (`yuzu_gw_guardian_constants_tests` here, the agent's twin when the agent half
-  lands): a change to one side fails its own test. The gateway's replay gate and per-agent reservation
-  bound what comes back (the hold plus the reservations stays under half of its limits), so signals
-  cannot fill the hold.
+  lands): a change to one side fails its own test. The gateway's replay gate counts a full tail for each agent
+  whose replay is out and sends no further replay unless the hold plus those tails stays under half of
+  its limits. The count is not a reservation at admission: a replayed report can still be refused and
+  returned, and the agent is then owed again. Replayed reports pass the same admission caps as any
+  other, so signals cannot fill the hold past them.
 
 ---
 

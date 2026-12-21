@@ -1275,11 +1275,11 @@ metric_specs() ->
         {gauge, [
             {name, yuzu_gw_guardian_replay_reserved},
             {labels, []},
-            {help, "Agents holding a replay reservation: a replay is out and room for a "
-                   "full copy of their reports (384 entries, 768 KiB) is set aside in the "
-                   "hold until the agent answers it or it times out. The hold plus the "
-                   "reservations stays under half its limits. Counted from the owed rows "
-                   "once a second"}]},
+            {help, "Agents whose replay is out, each counted as a full copy of their "
+                   "reports (384 entries, 768 KiB) until the agent answers or the replay "
+                   "times out. No further replay goes unless the hold plus these copies "
+                   "stays under half its limits; admission does not set the room aside. "
+                   "Counted from the owed rows once a second"}]},
         {gauge, [
             {name, yuzu_gw_guardian_replay_gate},
             {labels, [reason]},
