@@ -58,6 +58,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -1265,9 +1266,10 @@ std::uint32_t current_pid() {
 // owner's descriptors this user cannot read. Port numbers are shared too: a closed connection's
 // peer leaves a TIME_WAIT socket naming the port after the port itself is free to bind again, and
 // on Linux an auto-bound connect can be handed a port this process still holds, for a different
-// destination. Columns: process_name, then each name in `extra`.
+// destination. Columns: process_name, then the comma-separated column list in `extra`, which is
+// spliced into the SQL as written: a literal of the caller's, never a value from a row or the host.
 std::vector<std::vector<std::string>> loopback_tcp_rows(const fs::path& db_path, int remote_port,
-                                                        const std::string& extra = {}) {
+                                                        std::string_view extra = {}) {
     return raw_sql(db_path, std::format("SELECT process_name{}{} FROM tcp_hourly WHERE remote_addr = "
                                         "'127.0.0.1' AND remote_port = {} ORDER BY process_name",
                                         extra.empty() ? "" : ", ", extra, remote_port));
@@ -1286,7 +1288,8 @@ std::string dump_rows(const std::vector<std::vector<std::string>>& rows) {
 
 // On Linux, the kernel's own lines naming the port (as either end), so a failed count shows each
 // socket's state, local and peer endpoints, uid and inode (inode 0: no process owns it), which the
-// tier does not keep. Elsewhere, and if the table cannot be read, a note saying so.
+// tier does not keep. Elsewhere, and if the table cannot be read, a note saying so. It reads the
+// whole table, so the cases call it only once a count has already gone wrong (`table_if`).
 std::string socket_table_lines_for_port(int port) {
 #ifdef __linux__
     std::ifstream in("/proc/net/tcp");
@@ -1303,6 +1306,12 @@ std::string socket_table_lines_for_port(int port) {
     (void)port;
     return "(socket table not captured on this platform)\n";
 #endif
+}
+
+// The socket table for the port when `wrong` is set, else nothing: the read is for a failure message
+// and Catch2 builds an INFO message whether or not an assertion then fails.
+std::string table_if(bool wrong, int port) {
+    return wrong ? socket_table_lines_for_port(port) : std::string{};
 }
 
 // Two ESTABLISHED loopback sockets owned by this process: a listener on 127.0.0.1 (kernel-chosen
@@ -1599,7 +1608,7 @@ TEST_CASE("echo plugin: a polled tcp row is named by the process source, and sta
     // the host can share the endpoint (`loopback_tcp_rows`), so the legs count rows by name rather
     // than all rows on the endpoint (#7872).
     const auto rows_named = [](const std::vector<std::vector<std::string>>& rows,
-                               const std::string& name) {
+                               std::string_view name) {
         return std::ranges::count_if(rows, [&](const auto& row) { return row[0] == name; });
     };
 
@@ -1609,10 +1618,11 @@ TEST_CASE("echo plugin: a polled tcp row is named by the process source, and sta
         const auto r = d.run(desc, "collect_fast");
         INFO(r.captured);
         const auto rows = loopback_tcp_rows(db_path, first.listener_port);
+        const auto named = rows_named(rows, expected);
         INFO("rows for remote_port " << first.listener_port << ":\n"
                                      << dump_rows(rows) << "socket table:\n"
-                                     << socket_table_lines_for_port(first.listener_port));
-        CHECK(rows_named(rows, expected) == 1);
+                                     << table_if(named != 1, first.listener_port));
+        CHECK(named == 1);
     }
 
     // A confirmed disable forgets the map: a socket opened afterwards is stored unnamed rather
@@ -1626,13 +1636,17 @@ TEST_CASE("echo plugin: a polled tcp row is named by the process source, and sta
         const auto r = d.run(desc, "collect_fast");
         INFO(r.captured);
         // Every socket is unnamed now, so another socket on the endpoint folds into the same
-        // unnamed row; one the map had named under this process's name is the failure.
+        // unnamed row; one the map had named under this process's name is the failure. The unnamed
+        // count therefore cannot tell this socket's row from another socket's: the leg's claim is
+        // the second check, that nothing on the endpoint carries the forgotten name.
         const auto rows = loopback_tcp_rows(db_path, second.listener_port);
+        const auto unnamed = rows_named(rows, "");
+        const auto named = rows_named(rows, expected);
         INFO("rows for remote_port " << second.listener_port << ":\n"
                                      << dump_rows(rows) << "socket table:\n"
-                                     << socket_table_lines_for_port(second.listener_port));
-        CHECK(rows_named(rows, "") == 1);
-        CHECK(rows_named(rows, expected) == 0);
+                                     << table_if(unnamed != 1 || named != 0, second.listener_port));
+        CHECK(unnamed == 1);
+        CHECK(named == 0);
     }
 
     // The unwind the restore above exists for, taken on purpose: a second session pauses the source
@@ -1676,8 +1690,11 @@ TEST_CASE("echo plugin: a closing tcp socket whose insert failed is recorded on 
     // can name the same remote endpoint (`loopback_tcp_rows`), and this first tick diffs against an
     // empty baseline, so each of them is a row too: on loaded shared runners an unnamed one was
     // the second row of #7872. Residual: a socket of ANOTHER process with this binary's name whose
-    // peer is 127.0.0.1:<client port> folds into this row and makes its count 2 (a concurrent run
-    // of this binary accepting a loopback connection from that port number).
+    // peer is 127.0.0.1:<client port> folds into this row and makes its count 2 (a parallel shard of
+    // this binary accepting a loopback connection from that port number, which on Linux an
+    // auto-bound connect can share). And on a host with more closing sockets than the plugin's
+    // hourly set holds (20,000), the set clears itself and records every key again, so there this
+    // case passes whether or not a failed insert consumes the key.
     //
     // As root on macOS the nstat stream is the
     // primary tcp source and bypasses the poll leg under test, so the case is skipped there.
@@ -1762,7 +1779,7 @@ TEST_CASE("echo plugin: a closing tcp socket whose insert failed is recorded on 
         // shows which sockets the rows came from (#7872).
         INFO("rows for remote_port " << pair.client_port << " (process_name|connect_count):\n"
                                      << dump_rows(rows) << "socket table:\n"
-                                     << socket_table_lines_for_port(pair.client_port));
+                                     << table_if(own.size() != 1, pair.client_port));
         REQUIRE(own.size() == 1);
     }
     CHECK(own[0][1] == "1");
