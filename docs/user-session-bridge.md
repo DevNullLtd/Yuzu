@@ -267,8 +267,10 @@ interaction actions answer `not_reachable` (`macos:peer_identity_unset`) on macO
 **The helper's log.** The helper writes its lifecycle to the unified log, subsystem
 `com.yuzu.session-helper`, category `lifecycle`: a default-level line when it starts (with its process id)
 and when it ends because the daemon's channel closed or it was idle, and an error-level line for a refused
-argument, a lost session loop and an end with a non-zero exit code. A helper that could not dial the
-daemon ends with exit code 4 at error level. Read it as the signed-in user, or as root for any user:
+argument, a lost session loop and an end with a non-zero exit code. A helper that ends while a form or a
+plugin call is still running writes its exit line at error level before it ends the process, whatever the
+exit code. A helper that could not dial the daemon ends with exit code 4 at error level. Read it as the
+signed-in user, or as root for any user:
 
 ```
 log show --last 1h --predicate 'subsystem == "com.yuzu.session-helper"'

@@ -34,6 +34,7 @@
 #include <spdlog/spdlog.h>
 
 #include <dispatch/dispatch.h>
+#include <os/log.h>
 #include <xpc/xpc.h>
 
 #include <algorithm>
@@ -470,9 +471,14 @@ int run_mac_session_helper() {
     }
     // A worker still running (a form on screen, a wedged plugin call) cannot be stopped from outside its
     // own thread, and a std::thread destroyed while joinable ends the process badly. The helper's whole
-    // job is over: end the process, which takes the workers with it (hard_exit.hpp).
-    if (!ended.workers.empty())
+    // job is over: end the process, which takes the workers with it (hard_exit.hpp). The helper's own exit
+    // line (session_helper_mac_main.mm) is never reached on this path, so it is written here, to the same
+    // subsystem and category.
+    if (!ended.workers.empty()) {
+        os_log_error(os_log_create("com.yuzu.session-helper", "lifecycle"),
+                     "session helper ended with a worker still running: exit code %d", code);
         hard_exit(code);
+    }
     return code;
 }
 
