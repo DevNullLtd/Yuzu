@@ -91,9 +91,10 @@ MUTANTS = [
     ("09-expires-at-not-reset", STORE, [
         ("next_attempt_at = now(), expires_at = now() + make_interval(secs => \"",
          "next_attempt_at = now(), expires_at = expires_at - make_interval(secs => \"")]),
-    ("10-send-again-token-not-cleared", STORE, [
-        ("\"generation = generation + 1, attempt_token = NULL, claim_expires_at = NULL, \"",
-         "\"generation = generation + 1, \"")]),
+    # Not a mutant: dropping "attempt_token = NULL, claim_expires_at = NULL" from the send-again
+    # UPDATE changes nothing observable. The statement only matches `needs_resolution` rows, and
+    # the schema constraint request_sending_has_claim already forces a NULL token and claim on
+    # every row that is not `sending`, so the two assignments are defensive and unreachable.
     ("11-duplicate-risk-check-removed", SERVICE, [
         ("if (plan.kind == Plan::Kind::SendAgain && !command.confirm_duplicate_risk) {",
          "if (false && plan.kind == Plan::Kind::SendAgain && !command.confirm_duplicate_risk) {")]),
