@@ -30,6 +30,7 @@
 #include "imprint_baseline.hpp"
 #include "imprint_db.hpp"
 #include "imprint_exclusions.hpp"
+#include "imprint_find.hpp"
 #include "imprint_fs.hpp"
 #include "imprint_maintenance.hpp"
 
@@ -44,6 +45,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <memory>
@@ -72,6 +74,36 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1, "sqlite",
          "the baseline reads the directories and files of the fixed NTFS drives through handle-relative opens "
          "and hashes regular files under a held handle, never a cloud placeholder"},
+    },
+    {
+        /* .action      = */ "find",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "sqlite",
+         "answers from the stored index of the device's local volumes: the files whose stored digest equals each "
+         "digest asked for, with coverage"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "sqlite",
+         "answers from the stored index of the device's local volumes: the files whose stored digest equals each "
+         "digest asked for, with coverage"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "sqlite",
+         "answers from the stored index of the device's fixed NTFS volumes: the files whose stored digest equals "
+         "each digest asked for, with coverage"},
+    },
+    {
+        /* .action      = */ "status",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "sqlite",
+         "answers from the store: the indexing state, the store's size, why the baseline is not indexing, the "
+         "excluded directories no walk has reached, and each local volume's state and coverage"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "sqlite",
+         "answers from the store: the indexing state, the store's size, why the baseline is not indexing, the "
+         "excluded directories no walk has reached, and each local volume's state and coverage"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "sqlite",
+         "answers from the store: the indexing state, the store's size, why the baseline is not indexing, the "
+         "excluded directories no walk has reached, and each fixed NTFS volume's state and coverage"},
     },
 };
 
@@ -116,15 +148,37 @@ std::optional<int64_t> free_disk_bytes(const std::filesystem::path& store,
 
 /// What the worker keeps between ticks, in memory only. The boundary is built on the first tick that
 /// needs it, so a throw while building it is contained by the worker like any other tick failure.
+/// The latest baseline step's note, shared between the plugin and the worker's tick. A cell of its own, so the plugin
+/// makes no shared atomic flag (the bounded-call gate reserves that for agent-core's cancel flags).
+struct NoteCell {
+    std::atomic<imprint::BaselineNote> value{imprint::BaselineNote::starting};
+};
+
 struct BaselineRun {
     std::optional<std::vector<std::string>> store_dirs;
     imprint::StepState step;
 };
 
-/// One tick: the byte budget's own maintenance, then one step of the baseline. A budget that still has
+/// The store's own directory in every spelling the store is reached by (the one it was opened through and the one it
+/// was configured under), normalised as the walk spells a path. It is never indexed, so a store whose directory
+/// cannot be named in the walk's spelling leaves the baseline off rather than running without that rule.
+std::expected<std::vector<std::string>, std::string> store_dirs_of(const imprint::ImprintDb& db) {
+    std::vector<std::string> store_dirs;
+    for (const auto& dir : {db.resolved_dir(), db.configured_dir()}) {
+        // the walk's paths are UTF-8
+        auto named = imprint::normalise_dir(yuzu::shared::path_to_utf8(dir));
+        if (!named)
+            return std::unexpected(std::move(named.error()));
+        if (std::ranges::find(store_dirs, *named) == store_dirs.end())
+            store_dirs.push_back(std::move(*named));
+    }
+    return store_dirs;
+}
+
+/// The tick's own work: the byte budget's maintenance, then one step of the baseline. A budget that still has
 /// batches to run, or a store error, ends the tick before the baseline starts.
-imprint::TickOutcome run_baseline_tick(imprint::ImprintDb& db, BaselineRun& run, imprint::StepFlags& flags,
-                                       const imprint::TickEnv& env) {
+imprint::TickOutcome run_baseline_step(imprint::ImprintDb& db, BaselineRun& run, imprint::StepFlags& flags,
+                                       std::atomic<imprint::BaselineNote>& note, const imprint::TickEnv& env) {
     // The step's flag is published before anything reads the settings: a configure that commits after that read
     // finds it and ends the step. The agent core makes it: a hash worker can outlive this plugin.
     const imprint::CancelFlag cancel = flags.begin(yuzu::agent::win::make_hash_cancel_flag());
@@ -134,28 +188,43 @@ imprint::TickOutcome run_baseline_tick(imprint::ImprintDb& db, BaselineRun& run,
     if (outcome != imprint::TickOutcome::idle || stop())
         return outcome;
     if (!run.store_dirs) {
-        // The store's own directory is never indexed, in the spelling the store was opened through and in
-        // the spelling it was configured under, so a store that cannot be named in the walk's spelling
-        // leaves the baseline off rather than running without that rule.
-        std::vector<std::string> store_dirs;
-        for (const auto& dir : {db.resolved_dir(), db.configured_dir()}) {
-            // the walk's paths are UTF-8
-            auto named = imprint::normalise_dir(yuzu::shared::path_to_utf8(dir));
-            if (!named) {
-                spdlog::warn("Imprint: the baseline is off: the store's directory cannot be named: {}",
-                             named.error());
-                return imprint::TickOutcome::store_error;
-            }
-            if (std::ranges::find(store_dirs, *named) == store_dirs.end())
-                store_dirs.push_back(std::move(*named));
+        auto named = store_dirs_of(db);
+        if (!named) {
+            spdlog::warn("Imprint: the baseline is off: the store's directory cannot be named: {}", named.error());
+            note = imprint::BaselineNote::store_dir_unnamed;
+            return imprint::TickOutcome::store_error;
         }
-        run.store_dirs = std::move(store_dirs);
+        run.store_dirs = std::move(*named);
     }
     // The boundary is the step's own: every bounded call in it takes the step's flag.
     const imprint::Boundary boundary = imprint::make_boundary(
         *run.store_dirs, [env](std::chrono::milliseconds time) { (void)env.nap(time); },
         [path = db.path(), cancel] { return free_disk_bytes(path, cancel); }, cancel);
-    return imprint::baseline_step(db, boundary, run.step, stop, now);
+    const auto stepped = imprint::baseline_step(db, boundary, run.step, stop, now);
+    note = run.step.note;
+    return stepped;
+}
+
+/// Ends the lookups posted before a tick began unless the tick goes on: a lookup waiting on a worker that stopped,
+/// is idle or failed would otherwise wait out its deadline. One posted after the tick began is left for the next.
+struct TicketRelease {
+    imprint::LookupQueue& queue;
+    std::uint64_t mark;
+    imprint::TickOutcome outcome{imprint::TickOutcome::store_error}; // what a tick that threw ends as
+    ~TicketRelease() {
+        if (outcome != imprint::TickOutcome::more)
+            queue.release_through(mark);
+    }
+};
+
+/// One tick, and the end of the lookups it leaves behind.
+imprint::TickOutcome run_baseline_tick(imprint::ImprintDb& db, BaselineRun& run, imprint::StepFlags& flags,
+                                       std::atomic<imprint::BaselineNote>& note, imprint::LookupQueue& lookups,
+                                       const imprint::TickEnv& env) {
+    TicketRelease release{lookups, lookups.posted()};
+    run.step.lookups = &lookups;
+    release.outcome = run_baseline_step(db, run, flags, note, env);
+    return release.outcome;
 }
 
 } // namespace
@@ -171,7 +240,7 @@ public:
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"configure", nullptr};
+        static const char* acts[] = {"configure", "find", "status", nullptr};
         return acts;
     }
 
@@ -208,6 +277,8 @@ public:
             worker = std::move(worker_);
             db = std::move(db_);
             steps_->latch(); // a hash in flight ends at its next read, before the stop request; no later step starts
+            // a lookup waiting for the worker is answered with what the store holds: the old owner closes its queue
+            lookups_ = imprint::LookupQueueOwner::ended();
         }
         if (db)
             db->request_stop(); // the store's statements and lock waits end before the join
@@ -227,6 +298,10 @@ public:
         return imprint::execute_contained(ctx, kLegExceptionToken, [&]() -> int {
             if (action == "configure")
                 return do_configure(ctx, params);
+            if (action == "find")
+                return do_find(ctx, params);
+            if (action == "status")
+                return do_status(ctx);
             ctx.write_output(std::string{"unknown action: "} +
                              yuzu::util::safe_output_field(
                                  yuzu::util::sanitize_utf8(std::string{action})));
@@ -249,6 +324,8 @@ private:
         std::lock_guard lock(mu_);
         steps_->latch();
         steps_ = make_steps(); // the steps of this load are not the latched ones
+        lookups_ = imprint::LookupQueueOwner::open(); // the old load's queue closes with its owner
+        note_ = std::make_shared<NoteCell>();
         if (db_)
             db_->request_stop();
         worker_.reset();
@@ -262,8 +339,9 @@ private:
         }
         db_ = std::shared_ptr<imprint::ImprintDb>{std::move(*opened)};
         worker_ = std::make_unique<imprint::MaintenanceWorker>(
-            [db = db_, steps = steps_, run = std::make_shared<BaselineRun>()](const imprint::TickEnv& env) {
-                return run_baseline_tick(*db, *run, *steps, env);
+            [db = db_, steps = steps_, note = note_, lookups = lookups_->queue(), run = std::make_shared<BaselineRun>()](
+                const imprint::TickEnv& env) {
+                return run_baseline_tick(*db, *run, *steps, note->value, *lookups, env);
             },
             imprint::kTickInterval);
     }
@@ -272,6 +350,7 @@ private:
     void release() {
         std::lock_guard lock(mu_);
         steps_->latch();
+        lookups_ = imprint::LookupQueueOwner::ended();
         if (db_)
             db_->request_stop();
         worker_.reset();
@@ -357,6 +436,101 @@ private:
         return 0;
     }
 
+    /// Writes an answer's rows and states its status. A failed answer is the trailer alone.
+    static int finish_answer(yuzu::CommandContext& ctx, const imprint::Answer& answer, std::string_view reason) {
+        for (const auto& row : answer.rows)
+            ctx.write_output(row);
+        if (answer.failed) {
+            ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
+                                  std::format("imprint:{}", reason));
+            return 1;
+        }
+        ctx.set_result_status(YUZU_RESULT_STATUS_OK,
+                              answer.complete ? YUZU_RESULT_COMPLETENESS_FULL : YUZU_RESULT_COMPLETENESS_PARTIAL, "");
+        return 0;
+    }
+
+    /// `find`: the stored answer to the digests asked for. It reads the store in one call and never starts a walk.
+    int do_find(yuzu::CommandContext& ctx, yuzu::Params params) {
+        const auto request =
+            imprint::parse_find_request(params.get("digests"), params.has("after") ? params.get("after") : std::string_view{},
+                                        params.has("sizes") ? params.get("sizes") : std::string_view{},
+                                        params.has("rehash") ? params.get("rehash") : std::string_view{});
+        if (!request) {
+            const auto answer = imprint::find_invalid(request.error());
+            return finish_answer(ctx, answer, imprint::to_string(request.error()));
+        }
+        std::shared_ptr<imprint::ImprintDb> db;
+        std::shared_ptr<imprint::LookupQueue> lookups;
+        {
+            std::lock_guard lock(mu_);
+            db = db_;
+            lookups = lookups_->queue();
+        }
+        if (!db)
+            return finish_answer(ctx, imprint::find_failed("store_unavailable"), "store_unavailable");
+        const auto store_dirs = store_dirs_of(*db);
+        if (!store_dirs)
+            return finish_answer(ctx, imprint::find_failed("store_dir_unnamed"), "store_dir_unnamed");
+        imprint::LookupOps ops;
+        ops.now = [] { return std::chrono::steady_clock::now(); };
+        ops.read = [&](const imprint::AnswerRead& read) { return db->answer_snapshot(request->digests, read); };
+        ops.post = [&](std::vector<int64_t> sizes, std::vector<imprint::RehashRow> rows) -> std::optional<std::uint64_t> {
+            const auto ticket = lookups->post(std::move(sizes), std::move(rows));
+            if (!ticket)
+                return std::nullopt;
+            imprint::PostedTicket held{*lookups, *ticket}; // anything thrown before the wait takes the ticket away
+            {
+                std::lock_guard lock(mu_);
+                if (worker_)
+                    worker_->wake();
+            }
+            return held.hand_on();
+        };
+        ops.wait = [&](std::uint64_t ticket, std::chrono::steady_clock::time_point deadline) {
+            return lookups->wait(ticket, deadline);
+        };
+        const auto looked = imprint::run_lookup(*request, ops);
+        const auto& snapshot = looked.snapshot;
+        std::optional<imprint::ExclusionPolicy> policy;
+        if (snapshot)
+            policy.emplace(snapshot->settings.excluded_dirs, *store_dirs, imprint::fold_for(imprint::kHostOs));
+        const auto answer = imprint::answer_find(
+            *request, snapshot, [&policy](const std::string& path) { return policy && policy->reason_for(path); },
+            request->rehash ? &looked.rehash : nullptr);
+        return finish_answer(ctx, answer, "store_unavailable");
+    }
+
+    /// `status`: what the store holds about the index itself, answered in place. It starts no walk.
+    int do_status(yuzu::CommandContext& ctx) {
+        std::shared_ptr<imprint::ImprintDb> db;
+        std::shared_ptr<imprint::StepFlags> steps;
+        std::shared_ptr<NoteCell> note;
+        {
+            std::lock_guard lock(mu_);
+            db = db_;
+            steps = steps_;
+            note = note_;
+        }
+        if (!db)
+            return finish_answer(ctx, imprint::status_failed("store_unavailable"), "store_unavailable");
+        const auto snapshot = db->answer_snapshot({}, imprint::AnswerRead{.seen_exclusions = true});
+        imprint::StatusFacts facts;
+        facts.note = note->value.load();
+        if (snapshot) {
+            facts.state = db->indexing_state_now(snapshot->settings, free_disk_bytes(db->path(), steps->shutdown_flag()));
+            const auto bytes = db->storage_bytes();
+            if (bytes.ok) {
+                facts.data_bytes = bytes.data_bytes();
+                facts.physical_bytes = bytes.physical_bytes();
+            }
+            if (const auto entries = db->entry_count())
+                facts.entries = *entries;
+        }
+        return finish_answer(ctx, imprint::answer_status(snapshot, facts, imprint::fold_for(imprint::kHostOs)),
+                             "store_unavailable");
+    }
+
     /// The cancel flags are agent core's to make: a hash worker can outlive this plugin.
     static std::shared_ptr<imprint::StepFlags> make_steps() {
         return std::make_shared<imprint::StepFlags>(yuzu::agent::win::make_hash_cancel_flag());
@@ -391,6 +565,10 @@ private:
     std::mutex mu_; // guards db_, worker_, steps_ and open_error_ against shutdown racing an action
     std::shared_ptr<imprint::ImprintDb> db_;
     std::shared_ptr<imprint::StepFlags> steps_{make_steps()}; // the steps' cancel flags
+    /// Why the latest baseline step could not go on, copied here after each tick (diagnostic only: `status` reads it).
+    std::shared_ptr<NoteCell> note_{std::make_shared<NoteCell>()};
+    /// The lookups waiting for the worker; one queue to a load, closed when the load ends (its owner goes).
+    std::unique_ptr<imprint::LookupQueueOwner> lookups_{imprint::LookupQueueOwner::open()};
     std::unique_ptr<imprint::MaintenanceWorker> worker_;
     std::string open_error_;
 };
