@@ -140,9 +140,10 @@ TEST_CASE("imprint find: the bounds are the stated ones and an answer fits its c
     CHECK(kMaxMatchRows == 200);
     CHECK(kMaxVolumeRows == 16);
     CHECK(kMaxGapRows == 24);
-    CHECK(kMaxAnswerRows == 244);
+    CHECK(kMaxAnswerRows == 245);
     CHECK(kMaxLineBytes == 4096);
-    CHECK(kMaxAnswerBytes == 244 * 4097);
+    CHECK(kMaxAnswerBytes == 245 * 4097);
+    CHECK(kMaxStatusRows == 83);
 }
 
 TEST_CASE("imprint find: row 200 of a kind is kept and row 201 is cut and counted", "[imprint][find][rows]") {
@@ -173,12 +174,13 @@ TEST_CASE("imprint find: a full answer at the line limit stays within one MiB", 
         b.add(RowKind::volume, std::string(kMaxLineBytes, 'v'));
     for (std::size_t i = 0; i < kMaxGapRows; ++i)
         b.add(RowKind::gap, std::string(kMaxLineBytes, 'g'));
-    for (std::size_t i = 0; i < 4; ++i)
+    for (std::size_t i = 0; i < 5; ++i) // the dropped counts, the not-indexed row, the coverage row and the trailer
         b.add(RowKind::fixed, std::string(kMaxLineBytes, 'f'));
     std::size_t bytes = 0;
     for (const auto& row : b.rows())
         bytes += row.size() + 1;
     CHECK(b.rows().size() == kMaxAnswerRows);
+    CHECK(b.rows().size() < kStoreRowsPerAgent);
     CHECK(bytes <= 1024 * 1024);
 }
 
@@ -482,18 +484,19 @@ std::size_t rows_starting(const FindAnswer& a, std::string_view prefix) {
 
 } // namespace
 
-TEST_CASE("imprint find: a stored digest answers its match row, a coverage row and one trailer",
+TEST_CASE("imprint find: a stored digest answers its match row, the not-indexed row, a coverage row and one trailer",
           "[imprint][find][answer]") {
     const auto answer = answer_find(request_of({7}), found({{match_of(7, 11, 21, "/a/b.txt")}}), kNothingExcluded);
     REQUIRE_FALSE(answer.failed);
     CHECK(answer.complete);
-    REQUIRE(answer.rows.size() == 6);
+    REQUIRE(answer.rows.size() == 7);
     CHECK(answer.rows[0] == "match|" + hex_of_byte(7) + "|/a/b.txt|111|5000|vol=1|gen=3|at=11.21|indexed|more=0");
     CHECK(answer.rows[1].starts_with("volume|/|"));
     CHECK(answer.rows[2] == "volumes_dropped|0");
     CHECK(answer.rows[3] == "gaps_dropped|0");
-    CHECK(answer.rows[4] == "coverage|complete|-");
-    CHECK(answer.rows[5].starts_with("find|ok|-|digests=1|matches=1|"));
+    CHECK(answer.rows[4] == "not_indexed|other_streams"); // the helper volume is apfs
+    CHECK(answer.rows[5] == "coverage|complete|-");
+    CHECK(answer.rows[6].starts_with("find|ok|-|digests=1|matches=1|"));
     CHECK(rows_starting(answer, "find|") == 1);
 }
 
@@ -916,6 +919,132 @@ TEST_CASE("imprint status: a store that cannot be read answers the failed traile
     REQUIRE(a.rows.size() == 1);
     CHECK(a.rows[0] == "status|failed|store_unavailable|volumes=0|gaps=0|exclusions=0|rows=0");
     CHECK_FALSE(answer_state(a.rows).known);
+}
+
+// ---- the standing not-indexed row (ADR-3019 D4, D13) ----
+
+namespace {
+
+constexpr std::string_view kNotIndexed = "not_indexed|other_streams";
+
+VolumeRecord of_kind(std::string fs_type, int64_t id = 1, VolumeState state = VolumeState::current) {
+    auto v = in_state("/v" + std::to_string(id), state, id);
+    v.fs_type = std::move(fs_type);
+    return v;
+}
+
+std::vector<std::vector<std::string>> both_answers(const AnswerSnapshot& snap) {
+    return {answer_find(request_of({1}), snap, kNothingExcluded).rows, answer_status(snap, facts_of(), kFold).rows};
+}
+
+/// Exactly one not-indexed row, straight after `gaps_dropped`, with the coverage row then the trailer after it.
+void check_one_row_in_place(const std::vector<std::string>& rows) {
+    CHECK(std::ranges::count(rows, kNotIndexed) == 1);
+    const auto at = static_cast<std::size_t>(std::ranges::find(rows, kNotIndexed) - rows.begin());
+    REQUIRE(at >= 1);
+    REQUIRE(at + 3 == rows.size());
+    CHECK(rows[at - 1].starts_with("gaps_dropped|"));
+    CHECK(rows[at + 1].starts_with("coverage|"));
+    CHECK((rows[at + 2].starts_with("find|ok|") || rows[at + 2].starts_with("status|ok|")));
+}
+
+} // namespace
+
+TEST_CASE("imprint not-indexed: the closed list of single-stream kinds, every other kind keeps more",
+          "[imprint][find][not-indexed]") {
+    for (const char* kind : {"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "overlay", "EXT4", "Xfs", "fat", "FAT32",
+                             "exFAT", "vfat", "msdos"})
+        CHECK_FALSE(keeps_other_streams(kind));
+    for (const char* kind : {"NTFS", "ntfs", "ReFS", "apfs", "hfs", "zfs", "something-new", ""})
+        CHECK(keeps_other_streams(kind));
+}
+
+TEST_CASE("imprint not-indexed: an NTFS volume gives find and status one row each, in place",
+          "[imprint][find][not-indexed]") {
+    for (const auto& rows : both_answers(snapshot_of({{of_kind("NTFS"), {}}})))
+        check_one_row_in_place(rows);
+    // one such volume among others is still one row
+    for (const auto& rows : both_answers(snapshot_of({{of_kind("ext4", 1), {}}, {of_kind("NTFS", 2), {}}})))
+        check_one_row_in_place(rows);
+    // the kind is read in any case, and a kind this build does not name keeps more
+    for (const char* kind : {"ntfs", "ReFS", "apfs", "hfs", "zfs", "something-new", ""})
+        for (const auto& rows : both_answers(snapshot_of({{of_kind(kind), {}}})))
+            check_one_row_in_place(rows);
+}
+
+TEST_CASE("imprint not-indexed: an NTFS volume past the sixteen shown still gives the row",
+          "[imprint][find][not-indexed]") {
+    std::vector<std::pair<VolumeRecord, std::vector<CoverageRow>>> vols;
+    for (int64_t i = 1; i <= 16; ++i)
+        vols.push_back({of_kind("ext4", i), {}});
+    vols.push_back({of_kind("NTFS", 17), {}});
+    for (const auto& rows : both_answers(snapshot_of(std::move(vols)))) {
+        CHECK(std::ranges::count(rows, "volumes_dropped|1") == 1);
+        check_one_row_in_place(rows);
+    }
+}
+
+TEST_CASE("imprint not-indexed: a detached or unsupported NTFS volume still gives the row",
+          "[imprint][find][not-indexed]") {
+    for (const auto state : {VolumeState::detached, VolumeState::unsupported, VolumeState::building})
+        for (const auto& rows : both_answers(snapshot_of({{of_kind("NTFS", 1, state), {}}})))
+            check_one_row_in_place(rows);
+}
+
+TEST_CASE("imprint not-indexed: no row for single-stream kinds, no volume, or an answer that is not ok",
+          "[imprint][find][not-indexed]") {
+    for (const char* kind : {"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "overlay", "fat", "FAT32", "exFAT", "vfat",
+                             "msdos"})
+        for (const auto& rows : both_answers(snapshot_of({{of_kind(kind), {}}})))
+            CHECK(std::ranges::count(rows, kNotIndexed) == 0);
+    for (const auto& rows : both_answers(snapshot_of({{of_kind("ext4", 1), {}}, {of_kind("vfat", 2), {}}})))
+        CHECK(std::ranges::count(rows, kNotIndexed) == 0);
+    for (const auto& rows : both_answers(snapshot_of({})))
+        CHECK(std::ranges::count(rows, kNotIndexed) == 0);
+    CHECK(find_failed("store_unavailable").rows.size() == 1);
+    CHECK(find_invalid(FindFault::no_digests).rows.size() == 1);
+    CHECK(answer_status(std::unexpected(std::string{"x"}), facts_of(), kFold).rows.size() == 1);
+}
+
+TEST_CASE("imprint not-indexed: the row is a fact about the index, so a complete answer stays complete",
+          "[imprint][find][not-indexed]") {
+    const auto snap = snapshot_of({{of_kind("NTFS"), {}}});
+    const auto found_answer = answer_find(request_of({1}), snap, kNothingExcluded);
+    CHECK(found_answer.complete);
+    CHECK(std::ranges::count(found_answer.rows, "coverage|complete|-") == 1);
+    CHECK_FALSE(remainder_of(snap).whole_device);
+    CHECK(remainder_of(snap).rows.empty());
+    const auto status = answer_status(snap, facts_of(), kFold);
+    CHECK(status.complete);
+    CHECK(std::ranges::count(status.rows, "coverage|complete|-") == 1);
+}
+
+TEST_CASE("imprint not-indexed: the largest answers keep the row, the coverage row and the trailer",
+          "[imprint][find][not-indexed]") {
+    // find: 200 match rows (a digest with 201 names), sixteen shown volumes with a stored scope each, one dropped
+    std::vector<DigestMatch> many;
+    for (int64_t i = 1; i <= 201; ++i)
+        many.push_back(match_of(1, i, i, "/f" + std::to_string(i)));
+    std::vector<std::pair<VolumeRecord, std::vector<CoverageRow>>> vols;
+    for (int64_t i = 1; i <= 17; ++i)
+        vols.push_back({of_kind("NTFS", i), {stored("/v" + std::to_string(i) + "/x")}});
+    auto snap = snapshot_of(std::move(vols));
+    snap.matches = {many};
+    const auto answer = answer_find(request_of({1}), snap, kNothingExcluded);
+    CHECK(answer.rows.size() <= kMaxAnswerRows);
+    CHECK(answer.rows.size() < kStoreRowsPerAgent);
+    CHECK(rows_starting(answer, "match|") == kMaxMatchRows);
+    check_one_row_in_place(answer.rows);
+    CHECK(answer_state(answer.rows).known);
+
+    // status: 32 exclusion rows and every fixed row, the coverage row among them
+    for (int i = 0; i < 100; ++i)
+        snap.settings.excluded_dirs.push_back("/x" + std::to_string(i));
+    const auto status = answer_status(snap, facts_of(), kFold);
+    CHECK(status.rows.size() <= kMaxStatusRows);
+    CHECK(lines_starting(status, "exclusions_dropped|").size() == 1);
+    check_one_row_in_place(status.rows);
+    CHECK(answer_state(status.rows).known);
 }
 
 // ---- the hand-off to the worker ------------------------------------------------------------------------------

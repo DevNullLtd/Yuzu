@@ -12,8 +12,10 @@
 #include "imprint_db.hpp"
 #include "imprint_exclusions.hpp"
 #include "imprint_verdict.hpp"
+#include "imprint_volumes.hpp" // is_fat_family
 
 #include <file_search_names.hpp> // encode_name: the one canonical spelling of a name in a row
+#include <file_search_volume_plan.hpp> // ascii_ieq
 
 #include <algorithm>
 #include <array>
@@ -41,9 +43,9 @@ inline constexpr std::size_t kMaxMatchRows = 200;
 inline constexpr std::size_t kMaxVolumeRows = 16;
 inline constexpr std::size_t kMaxGapRows = 24;
 inline constexpr std::size_t kMaxLineBytes = 4096;
-/// Rows of an `imprint.find` answer at most: the capped kinds, `volumes_dropped`, `gaps_dropped`, the coverage row
-/// and the trailer.
-inline constexpr std::size_t kMaxAnswerRows = kMaxMatchRows + kMaxVolumeRows + kMaxGapRows + 4;
+/// Rows of an `imprint.find` answer at most: the capped kinds, `volumes_dropped`, `gaps_dropped`, the
+/// `not_indexed` row, the coverage row and the trailer.
+inline constexpr std::size_t kMaxAnswerRows = kMaxMatchRows + kMaxVolumeRows + kMaxGapRows + 5;
 
 /// The store's own caps, mirrored from the server: rows kept per (instruction, agent) pair
 /// (`kDefaultResponseMaxRowsPerAgent`, response_store.hpp) and bytes kept per row (`kMaxIngestBytes`,
@@ -55,9 +57,9 @@ inline constexpr std::size_t kStoreBytesPerRow = 2ull * 1024 * 1024;
 inline constexpr std::size_t kMaxAnswerBytes = kMaxAnswerRows * (kMaxLineBytes + 1);
 
 /// Rows of an `imprint.status` answer at most: indexing, three store figures and the baseline note, the capped kinds
-/// (exclusions, volumes, gaps), the three dropped counts, the coverage row and the trailer.
+/// (exclusions, volumes, gaps), the three dropped counts, the `not_indexed` row, the coverage row and the trailer.
 inline constexpr std::size_t kMaxExclusionRows = 32;
-inline constexpr std::size_t kMaxStatusRows = 5 + kMaxExclusionRows + kMaxVolumeRows + kMaxGapRows + 3 + 1 + 1;
+inline constexpr std::size_t kMaxStatusRows = 5 + kMaxExclusionRows + kMaxVolumeRows + kMaxGapRows + 3 + 1 + 1 + 1;
 static_assert(kMaxStatusRows < kStoreRowsPerAgent && kMaxStatusRows * (kMaxLineBytes + 1) <= 1024 * 1024,
               "a status answer fits the store's row and byte caps");
 
@@ -67,8 +69,8 @@ static_assert(kMaxAnswerBytes < kStoreBytesPerRow, "the whole answer fits the st
 static_assert(kStoredRemainderRows == kMaxGapRows + 1, "a volume's stored rows are read one past what an answer states");
 static_assert(kMaxGapRows >= kMaxVolumeRows, "every shown volume can fold to one volume-wide gap row");
 
-/// The kinds of row an answer counts, each with its own cap. `fixed` rows are the few the action always writes
-/// (the dropped counts, the coverage row, the trailer).
+/// The kinds of row an answer counts, each with its own cap. `fixed` rows are the few the action writes whatever
+/// it found (the dropped counts, the `not_indexed` row, the coverage row, the trailer).
 enum class RowKind : std::uint8_t { match, volume, gap, fixed, exclusion };
 
 /// Rows of an answer by kind, each kind held to its cap. A row past its kind's cap, or longer than a line, is
@@ -99,7 +101,7 @@ public:
         case RowKind::gap:
             return kMaxGapRows;
         case RowKind::fixed:
-            return 4;
+            return 5;
         case RowKind::exclusion:
             return kMaxExclusionRows;
         }
@@ -217,7 +219,18 @@ struct Remainder {
     std::vector<std::string> rows;
     int64_t dropped{0};       ///< stored rows folded into a volume-wide row, in no row of their own
     bool whole_device{false}; ///< no volume is shown (none is stored, or one was dropped): no scope names what is left out
+    bool other_streams{false}; ///< a stored volume's filesystem keeps content streams the index does not hold
 };
+
+/// Whether a volume of this filesystem kind keeps content streams other than the default data stream (NTFS and ReFS
+/// alternate data streams, the resource forks of APFS and HFS+). The kinds that keep one stream are a closed
+/// list; any other kind, a name this build does not know included, is read as keeping more: it errs wide.
+[[nodiscard]] constexpr bool keeps_other_streams(std::string_view fs_type) noexcept {
+    for (const std::string_view name : {"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "overlay"})
+        if (yuzu::shared::file_search::ascii_ieq(fs_type, name))
+            return false;
+    return !is_fat_family(fs_type);
+}
 
 /// The reason a stored coverage row has. A kind this build does not know reads `failed`, which is in the
 /// remainder: a row it cannot read is stated, never dropped.
@@ -240,10 +253,13 @@ struct Remainder {
 /// volume-wide row with its state as the reason. A walked volume gives its stored remainder rows and, while any
 /// file on the device waits for its hash, one volume-wide `pending` row (the store counts pending files for the
 /// device, not for a volume). A volume whose rows pass its share of kMaxGapRows, or whose scope does not fit a
-/// line, folds to one volume-wide `folded` row, counted in `dropped`.
+/// line, folds to one volume-wide `folded` row, counted in `dropped`. Whether any stored volume, shown or dropped,
+/// in any state, keeps other content streams is `other_streams`: a fact about the index, not a gap.
 [[nodiscard]] inline Remainder remainder_rows(const AnswerSnapshot& snap, const ShownVolumes& shown) {
     Remainder out;
     out.whole_device = shown.dropped > 0 || shown.shown.empty();
+    out.other_streams = std::ranges::any_of(
+        snap.volumes, [](const VolumeRecord& v) { return keeps_other_streams(v.fs_type); });
     const std::size_t share = shown.shown.empty() ? 0 : std::max<std::size_t>(1, kMaxGapRows / shown.shown.size());
     const bool pending = snap.facts.counted[static_cast<std::size_t>(Reason::pending)] > 0;
     for (const auto i : shown.shown) {
@@ -283,11 +299,14 @@ struct Remainder {
     return out;
 }
 
-/// The gap rows, then `gaps_dropped|<n>`.
+/// The gap rows, `gaps_dropped|<n>`, then `not_indexed|other_streams` when a volume keeps other content streams:
+/// the index holds every file's default data stream and no other.
 inline void add_gap_rows(AnswerBuilder& out, const Remainder& remainder) {
     for (const auto& row : remainder.rows)
         out.add(RowKind::gap, row);
     out.add(RowKind::fixed, std::format("gaps_dropped|{}", remainder.dropped));
+    if (remainder.other_streams)
+        out.add(RowKind::fixed, "not_indexed|other_streams");
 }
 
 // ---- the status answer ----
@@ -320,8 +339,8 @@ struct StatusFacts {
 /// The answer to `imprint.status` from `snapshot`, which was read in one store call with the seen exclusions:
 ///   indexing|state|<state>, store|data_bytes|<n|unknown>, store|physical_bytes|..., store|entries|...,
 ///   baseline|<note>, exclusion|<dir>|not_seen (an excluded directory no walk has reached, at most
-///   kMaxExclusionRows, then `exclusions_dropped|<n>`), the volume and gap rows of `imprint.find`, the coverage
-///   row (`off=1` while the switch is off), and `status|ok|-|volumes=|gaps=|exclusions=|rows=` last.
+///   kMaxExclusionRows, then `exclusions_dropped|<n>`), the volume, gap and `not_indexed` rows of `imprint.find`,
+///   the coverage row (`off=1` while the switch is off), and `status|ok|-|volumes=|gaps=|exclusions=|rows=` last.
 [[nodiscard]] inline Answer answer_status(const std::expected<AnswerSnapshot, std::string>& snapshot,
                                           const StatusFacts& facts, const FoldFn& fold) {
     if (!snapshot)
