@@ -249,7 +249,8 @@ void OutboundResolutionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         return true;
     };
 
-    const auto actor_of = [](const auth::Session& session, httplib::Response& res) {
+    const auto actor_of = [this](const httplib::Request& req, const auth::Session& session,
+                                 httplib::Response& res) {
         ob::Actor actor;
         actor.principal = session.username;
         actor.correlation_id = detail::ensure_correlation_id(res);
@@ -257,6 +258,8 @@ void OutboundResolutionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         // Recorded for the day tokens can be recalled; a token id past the column is not recorded.
         if (!session.api_token_id.empty() && session.api_token_id.size() <= ob::kMaxTokenIdBytes)
             actor.token_id = session.api_token_id;
+        if (deps_.attribution_fn)
+            actor.attribution = deps_.attribution_fn(req);
         return actor;
     };
 
@@ -306,7 +309,7 @@ void OutboundResolutionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                       rest_error(res, 503, "service unavailable");
                       return;
                   }
-                  answer(res, deps_.cancel_fn(actor_of(*session, res), id, *note));
+                  answer(res, deps_.cancel_fn(actor_of(req, *session, res), id, *note));
               });
 
     sink.Post(R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/resolve)",
@@ -340,7 +343,7 @@ void OutboundResolutionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                   command.external_ref = std::move(body->external_ref);
                   command.confirm_duplicate_risk = body->confirm_duplicate_risk;
                   command.note = std::move(body->note);
-                  answer(res, deps_.resolve_fn(actor_of(*session, res), command));
+                  answer(res, deps_.resolve_fn(actor_of(req, *session, res), command));
               });
 }
 

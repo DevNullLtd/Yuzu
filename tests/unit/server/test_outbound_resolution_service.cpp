@@ -450,6 +450,35 @@ TEST_CASE("resolution service: a reference and a note never reach a log-visible 
     CHECK(rendered.find("checked with the vendor") == std::string::npos);
 }
 
+TEST_CASE("resolution service: the attempted and outcome rows carry the request attribution",
+          "[outbound_resolution]") {
+    Harness h;
+    h.actor.attribution = {"agent", "203.0.113.9", "curl/8", "sess-digest", "admin"};
+    REQUIRE(h.service.resolve(h.actor, h.command(ResolveAction::Abandon)).has_value());
+    REQUIRE(h.rows.size() == 2);
+    for (const auto& row : h.rows) {
+        CHECK(row.attribution.principal_class == "agent");
+        CHECK(row.attribution.source_ip == "203.0.113.9");
+        CHECK(row.attribution.user_agent == "curl/8");
+        CHECK(row.attribution.session_id == "sess-digest");
+        CHECK(row.attribution.principal_role == "admin");
+    }
+}
+
+TEST_CASE("resolution service: a cancel and a refused action carry the request attribution",
+          "[outbound_resolution]") {
+    Harness h;
+    h.backend.head.state = S::RetryWait;
+    h.actor.attribution = {"human", "198.51.100.4", "browser", "sess-2", "operator"};
+    REQUIRE(h.service.cancel(h.actor, kId, std::nullopt).has_value());
+    REQUIRE(h.rows.size() == 2);
+    for (const auto& row : h.rows) {
+        CHECK(row.attribution.principal_class == "human");
+        CHECK(row.attribution.source_ip == "198.51.100.4");
+        CHECK(row.attribution.principal_role == "operator");
+    }
+}
+
 TEST_CASE("resolution service: the audit detail names the surface, token and approval of the call",
           "[outbound_resolution]") {
     Harness h;

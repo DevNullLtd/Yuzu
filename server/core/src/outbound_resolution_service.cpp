@@ -297,7 +297,8 @@ ResolutionService::Result<ResolutionResult> ResolutionService::run(const Actor& 
         if (!audit_)
             return false;
         try {
-            return audit_({principal, correlation, audit_action, result, plan.id, base + more});
+            return audit_({principal, correlation, audit_action, result, plan.id, base + more,
+                           actor.attribution});
         } catch (...) {
             spdlog::warn("outbound_resolution: the audit sink threw");
             return false;

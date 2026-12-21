@@ -9636,12 +9636,16 @@ public:
                         return audit_store_->log(
                             {.timestamp = std::time(nullptr),
                              .principal = row.principal,
-                             .principal_role = "",
+                             .principal_role = row.attribution.principal_role,
                              .action = row.action,
                              .target_type = "OutboundRequest",
                              .target_id = row.target_id,
                              .detail = row.detail + " correlation_id=" + row.correlation_id,
-                             .result = row.result});
+                             .source_ip = row.attribution.source_ip,
+                             .user_agent = row.attribution.user_agent,
+                             .session_id = row.attribution.session_id,
+                             .result = row.result,
+                             .principal_class = row.attribution.principal_class});
                     });
                 outbound_resolution_service_->set_metrics(&metrics_);
 
@@ -24316,6 +24320,8 @@ private:
                 .perm_fn = perm_fn,
                 .write_gate = WriteGate{resolve_session_fn, cfg_.csrf_trusted_origins},
                 .step_up_fn = step_up_fn,
+                .attribution_fn =
+                    [this](const httplib::Request& req) { return outbound_attribution_of(req); },
                 .cancel_fn =
                     [this](const outbound::Actor& actor, std::string_view id,
                            const std::optional<std::string>& note)

@@ -159,6 +159,8 @@ public:
     using StepUpFn = std::function<bool(const httplib::Request&, httplib::Response&,
                                         const auth::Session&, const std::string& action_label)>;
 
+    using AttributionFn = std::function<outbound::SubmitAttribution(const httplib::Request&)>;
+
     /// The seams of the service, so the routes run without a database.
     using CancelFn = std::function<outbound::ResolutionService::Result<outbound::ResolutionResult>(
         const outbound::Actor&, std::string_view id, const std::optional<std::string>& note)>;
@@ -172,6 +174,9 @@ public:
         /// Same-site gate of the writes.
         WriteGate write_gate;
         StepUpFn step_up_fn;
+        /// The attribution of a request, copied into the audit rows of the action. Empty = none
+        /// recorded (a test seam; server.cpp wires it).
+        AttributionFn attribution_fn;
         CancelFn cancel_fn;
         ResolveFn resolve_fn;
         /// Answers whether the service and the request store are open. Empty = not ready (503).

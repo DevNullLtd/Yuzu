@@ -114,6 +114,9 @@ struct Harness {
             }
             return true;
         };
+        deps.attribution_fn = [](const httplib::Request&) {
+            return SubmitAttribution{"agent", "203.0.113.9", "test-agent", "sess-digest", "admin"};
+        };
         deps.cancel_fn = [this](const Actor& actor, std::string_view id,
                                 const std::optional<std::string>& note) {
             cancels.push_back({actor, std::string{id}, note});
@@ -324,6 +327,11 @@ TEST_CASE("cancel: the actor and the note reach the service; the id is the one i
     CHECK_FALSE(call.actor.correlation_id.empty());
     CHECK(call.actor.token_id == "tok-1");
     CHECK_FALSE(call.actor.approval_id.has_value());
+    CHECK(call.actor.attribution.principal_class == "agent");
+    CHECK(call.actor.attribution.source_ip == "203.0.113.9");
+    CHECK(call.actor.attribution.user_agent == "test-agent");
+    CHECK(call.actor.attribution.session_id == "sess-digest");
+    CHECK(call.actor.attribution.principal_role == "admin");
     CHECK(call.id == kId);
     CHECK(call.note == kNoteMarker);
 
@@ -387,6 +395,9 @@ TEST_CASE("resolve: each action's command reaches the service as read",
     CHECK_FALSE(a.confirm_duplicate_risk);
     CHECK(h.resolves[0].first.principal == "alice");
     CHECK(h.resolves[0].first.surface == SubmitSurface::Rest);
+    CHECK(h.resolves[0].first.attribution.principal_class == "agent");
+    CHECK(h.resolves[0].first.attribution.source_ip == "203.0.113.9");
+    CHECK(h.resolves[0].first.attribution.principal_role == "admin");
 }
 
 TEST_CASE("resolve: send_again without confirm_duplicate_risk reaches the service as not "

@@ -185,6 +185,10 @@ struct Actor {
     SubmitSurface surface = SubmitSurface::Rest;
     std::optional<std::string> token_id;    ///< the API token the call came in with, shown in rows
     std::optional<std::string> approval_id; ///< the approval id of an MCP call, shown in rows
+    /// Request attribution (class, address, agent, session, role) copied onto every audit row of
+    /// the operator action (attempted, outcome); empty when the surface has none. The sender's
+    /// owed outcome row is a system row and does not carry it.
+    SubmitAttribution attribution;
 };
 
 struct ResolveCommand {

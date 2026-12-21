@@ -1229,6 +1229,9 @@ struct Harness {
             return session();
         };
         if (wire_closures) {
+            deps.outbound_request_ports.attribution = [](const httplib::Request&) {
+                return ob::SubmitAttribution{"agent", "203.0.113.9", "mcp-client", "", "admin"};
+            };
             deps.outbound_cancel_fn =
                 [this](const ob::Actor& actor, std::string_view id,
                        const std::optional<std::string>& note)
@@ -1555,6 +1558,9 @@ TEST_CASE("outbound resolution[pg]: an approved cancel_outbound_request reaches 
     CHECK(s.h.last_actor.surface == ob::SubmitSurface::Mcp);
     CHECK(s.h.last_actor.token_id == "tok-1");
     CHECK(s.h.last_actor.approval_id.has_value());
+    CHECK(s.h.last_actor.attribution.principal_class == "agent");
+    CHECK(s.h.last_actor.attribution.source_ip == "203.0.113.9");
+    CHECK(s.h.last_actor.attribution.principal_role == "admin");
 
     // The generic row names the request and the action, never the note.
     const auto rows = s.h.audit_rows_of("cancel_outbound_request");
@@ -1603,6 +1609,9 @@ TEST_CASE("outbound resolution[pg]: each resolve_outbound_request action reaches
         CHECK(c.note == std::string{kNoteMarker});
         CHECK_FALSE(c.confirm_duplicate_risk);
         CHECK(s.h.last_actor.surface == ob::SubmitSurface::Mcp);
+        CHECK(s.h.last_actor.attribution.principal_class == "agent");
+        CHECK(s.h.last_actor.attribution.source_ip == "203.0.113.9");
+        CHECK(s.h.last_actor.attribution.principal_role == "admin");
         // Neither the reference nor the note is in the generic audit row.
         REQUIRE_FALSE(s.h.audit_rows_of("resolve_outbound_request").empty());
         for (const auto& row : s.h.audit_rows_of(kResolve)) {

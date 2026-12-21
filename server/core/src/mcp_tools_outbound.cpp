@@ -541,6 +541,8 @@ outbound::Actor actor_of(const ToolCallContext& ctx, const auth::Session& sessio
     if (!session.api_token_id.empty() && session.api_token_id.size() <= outbound::kMaxTokenIdBytes)
         actor.token_id = session.api_token_id;
     actor.approval_id = std::move(approval_id);
+    if (ctx.deps != nullptr && ctx.deps->outbound_request_ports.attribution)
+        actor.attribution = ctx.deps->outbound_request_ports.attribution(ctx.req);
     return actor;
 }
 
