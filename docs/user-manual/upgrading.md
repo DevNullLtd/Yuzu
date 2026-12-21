@@ -148,12 +148,14 @@ ended. There is nothing to configure and no switch to turn the prune off. What c
   digest, the final state and reason, the vendor reference and the request id is kept for another 30
   days. A repeat of the same key and payload within 60 days of the request ending still returns the
   original request id and final state (`200`, `existing: true`); the same key with another payload is
-  still `key_conflict`. After 60 days the key is free again. A read of a deleted request by its id
+  still `key_conflict`. No sooner than 60 days after the request ended the key is free again; the
+  hourly pass, a declined pass or a backlog can make it later. A read of a deleted request by its id
   answers not found (`404` over REST).
 - **The first pass can decline once.** The prune keeps a stored clock reading and declines a pass,
   with a warning in the log, when it has none and requests are already old enough to delete. On
   an upgraded server with old rows the first pass therefore deletes nothing; the next hourly pass
-  deletes. A server that was stopped for a day or more declines once on restart in the same way.
+  deletes. A server that was stopped for a day or more declines once on restart in the same way,
+  but only when requests are due.
   This is expected and is not an alert.
 - **Metrics:** new series, per replica and created at 0:
   `yuzu_server_outbound_retention_passes_total{target,result}`,

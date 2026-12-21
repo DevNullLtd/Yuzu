@@ -62,8 +62,10 @@ inline constexpr std::int64_t kTombstonePruneCapPerPass = 5000;
 inline constexpr int kPruneDrainPasses = 12;
 
 /// The `result` label of the pass counter for one guard outcome. `error` is the guard's own
-/// error flag; a held lock is `lock_held`; a decline on a missing anchor is `declined_bootstrap`
-/// and every other decline is `declined_clock`.
+/// error flag; a held lock is `lock_held`; a decline whose anomaly is a missing anchor is
+/// `declined_bootstrap` and every other decline is `declined_clock`. A first pass with no anchor
+/// is a missing-anchor decline only when some dated row is not yet due: if every dated row is
+/// due, the would-wipe check ranks first and the label is `declined_clock`.
 [[nodiscard]] const char*
 retention_result_label(const pg::ClockGuardedPruneOutcome& outcome) noexcept;
 

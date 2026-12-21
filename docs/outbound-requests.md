@@ -156,8 +156,9 @@ the connection, the registry version and the canonical variable bytes.
 - A pack edited without a version bump is another pack (its digest differs), so a key does not
   return a request made against the old text.
 - A finished request keeps its key: to try again after `dead` or `expired`, use a new key. The key is
-  held for the dedup horizon of 60 days after the request ended (see [Retention](#retention)); after
-  that the key is free again.
+  held for the dedup horizon of 60 days after the request ended (see [Retention](#retention)); no
+  sooner than 60 days after the request ended the key is free again. The hourly cadence, a declined
+  pass or a backlog can make it later.
 - A caller key is **not a complete duplicate guard**: a new key for the same payload queues a second
   request, and after a pack upgrade the same key with the same variables is a conflict.
 - Over MCP the key is looked up, read-only, before a ticket is made: the same key and payload
@@ -210,9 +211,11 @@ Ended requests are deleted; requests that have not ended never are.
   clock declines and deletes nothing (see below).
 - **A first or quiet pass can decline once.** The guard declines a pass, with one warning in the log,
   when it has no stored clock reading and rows are already old enough to delete (the first pass after
-  an upgrade), when a day or more has passed since the previous pass (a server that was stopped),
-  or when every dated row is old enough to delete (for example after a quiet 30 days). The next pass
-  with the same facts deletes. This is expected, not an alarm.
+  an upgrade), when a day or more has passed since the previous pass and rows are due (a server that
+  was stopped), or when every dated row is old enough to delete (for example after a quiet 30 days).
+  The next pass with the same facts deletes. This is expected, not an alarm. A first pass with no
+  stored clock reading is counted as `declined_bootstrap`, unless every dated row is old enough to
+  delete: then the would-wipe check ranks first and it is counted as `declined_clock`.
 - **Delete and dedup record are one step.** The dedup record is written by a database trigger in the
   same statement and transaction as the delete, so a pass that fails keeps both the request and its
   attempt records, and a pass that succeeds has written the record. The pass is one transaction.
@@ -289,8 +292,9 @@ series are created at 0 at start-up.
 
 - `yuzu_server_outbound_retention_passes_total{target,result}`: `target` is `request` or `tombstone`
   (the dedup records); `result` is `deleted`, `nothing_due`, `declined_clock` (a clock anomaly),
-  `declined_bootstrap` (no stored clock reading yet, counted apart so it does not read as a clock
-  alarm), `skipped_lock`, `lock_held` or `error`.
+  `declined_bootstrap` (no stored clock reading yet, and some dated row not yet due; counted apart
+  so it does not read as a clock alarm; a first pass with no reading where every dated row is due
+  is `declined_clock`), `skipped_lock`, `lock_held` or `error`.
 - `yuzu_server_outbound_retention_deleted_total{target}`: rows deleted.
 - `yuzu_server_outbound_tombstones`: dedup records held, read after each dedup-record pass.
 

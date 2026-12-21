@@ -66,13 +66,14 @@ variable values and its attempt records. A request that has not ended is never d
 old. For a request submitted with a caller key, a small record (the key, the payload digest, the
 final state and reason, the vendor reference and the request id) is kept for another 30 days, so a
 repeat of the same key and payload within 60 days of the request ending still returns the original
-answer. A request id read after deletion answers not found. After the 60 days the same caller key is
-free again.
+answer. A request id read after deletion answers not found. No sooner than 60 days after the request
+ended the same caller key is free again; the hourly pass, a declined pass or a backlog can make it
+later.
 
 Deleted rows remain in database backups and write-ahead log until those expire, so your backup policy
 applies. A caller key is stored in the clear; do not put personal data in one. Credentials are never
 stored in a request. Reads never return the variables.
 
 The prune runs every hour on every replica. After an upgrade, or after the server was stopped for a
-day or more, the first pass can decline once with a warning in the log and delete nothing; the next
-pass deletes. There is nothing to configure and no switch.
+day or more with requests then due, the first pass can decline once with a warning in the log and
+delete nothing; the next pass deletes. There is nothing to configure and no switch.
