@@ -1005,7 +1005,8 @@ TEST_CASE("T-PACK every fault code has a name", "[outbound_pack]") {
 }
 
 TEST_CASE("T-PACK every shipped pack parses", "[outbound_pack]") {
-    // No pack ships yet: this passes on an empty table and guards the first one that does.
+    // Every embedded pack must parse and validate: a pack the strict parser or the definition
+    // validator refuses fails here, as it makes the server refuse to start (server.cpp).
     const auto r = load_packs(yuzu::server::kBundledOutboundPacks);
     if (!r.has_value())
         INFO(r.error().file << ": " << pack_fault_name(r.error().fault.code) << " at "

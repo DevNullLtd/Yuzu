@@ -1,4 +1,4 @@
-captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-16 · interactive user (elevated) · leg-hash a4739f4dab72
+captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-21 · interactive user (elevated) · leg-hash 4414b4b0579d
 == action=configure
 setting|enabled|true
 setting|tags_enabled|true
@@ -6,7 +6,28 @@ setting|budget_bytes|4294967296
 setting|free_disk_floor_bytes|1073741824
 setting|excluded_dirs|[]
 indexing|state|active
-store|data_bytes|86016
-store|physical_bytes|176688
+store|data_bytes|94208
+store|physical_bytes|189000
 store|entries|0
-[result_status] OK / FULL /
+[result_status] OK / FULL / 
+
+== action=find digests=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+volumes_dropped|0
+gaps_dropped|0
+coverage|partial|no_volume=1
+find|ok|-|digests=1|matches=0|unverified=0|cut=0|unnamed=0|volumes=0|gaps=0|rows=3
+[result_status] OK / PARTIAL / 
+
+== action=status
+indexing|state|active
+store|data_bytes|94208
+store|physical_bytes|189000
+store|entries|0
+baseline|starting
+exclusions_dropped|0
+volumes_dropped|0
+gaps_dropped|0
+coverage|partial|no_volume=1
+status|ok|-|volumes=0|gaps=0|exclusions=0|rows=9
+[result_status] OK / PARTIAL / 
+

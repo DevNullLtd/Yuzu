@@ -1,0 +1,39 @@
+{
+  "pack_format": 1,
+  "registry_version": 4,
+  "name": "servicenow_table",
+  "version": 1,
+  "definitions": [
+    {
+      "id": "create_incident",
+      "effect": "mutation",
+      "method": "post",
+      "path_segments": ["api", "now", "table", "incident"],
+      "query": [{"name": "sysparm_fields", "value": "number,sys_id"}],
+      "headers": [{"name": "Accept", "value": ["application/json"]}],
+      "variables": [
+        {"name": "short_description", "type": "string", "data_class": "personal", "max_len": 160},
+        {"name": "description", "type": "string", "data_class": "personal", "max_len": 4000},
+        {"name": "urgency", "type": "integer", "data_class": "operational", "min": 1, "max": 3},
+        {"name": "impact", "type": "integer", "data_class": "operational", "min": 1, "max": 3}
+      ],
+      "body_template": {
+        "short_description": {"$var": "short_description"},
+        "description": {"$var": "description"},
+        "urgency": {"$var": "urgency"},
+        "impact": {"$var": "impact"}
+      },
+      "rules": [
+        {"status_lo": 201, "status_hi": 201, "pointer": "/result/number", "outcome": "delivered"},
+        {"status_lo": 401, "status_hi": 401, "outcome": "auth_failed"},
+        {"status_lo": 429, "status_hi": 429, "outcome": "throttled"},
+        {"status_lo": 400, "status_hi": 400, "outcome": "rejected"},
+        {"status_lo": 403, "status_hi": 404, "outcome": "rejected"}
+      ],
+      "extraction": [
+        {"name": "number", "source": "json_pointer", "pointer": "/result/number", "is_reference": true}
+      ],
+      "guarantee": {"class": "none"}
+    }
+  ]
+}
