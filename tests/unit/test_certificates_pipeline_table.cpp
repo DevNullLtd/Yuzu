@@ -5,7 +5,9 @@
  * (`protocols_slice_env`), so one fake source per state is run through each of the four and the four answers are held to
  * the SAME verdict: the coverage row's state and reasons, the trailer's `coverage=`, `gaps=` and `not_attempted=`, the
  * slice's own gap flag, and the counter the governor files the answer under (`outcome_of`). A row of the table that
- * drifts for one action, or for the driver as a whole, fails here and names the action.
+ * drifts for one action, or for the driver as a whole, fails here and names the action. A plan that changed since the
+ * cursor was issued is held to one verdict the same way: the two `plan_changed` rows the driver writes for no source of
+ * its own, each in the unit its action counts in.
  *
  * Pure: fake sources and a fake clock, no file, process, thread or sleep. Portable.
  *
@@ -14,12 +16,15 @@
  *    fails its row for all four actions;
  *  - a source that was cut by the slice and written as complete (not `continuing`) fails the last row, and so does a
  *    non-final slice whose trailer reads `coverage=complete`;
- *  - a gap that does not set the slice's own gap flag fails the governor column (`gapped`).
+ *  - a gap that does not set the slice's own gap flag fails the governor column (`gapped`);
+ *  - a `plan_changed` row written in a unit other than its action's (the protocols report counts `rows`) fails its row, and
+ *    so does a plan change that one action reads as a refusal or as a clean answer.
  */
 #include <catch2/catch_test_macros.hpp>
 
 #include <certificates_discover.hpp>
 #include <certificates_governor.hpp>
+#include <certificates_scan.hpp>
 #include <certificates_walk.hpp>
 #include <protocols_action.hpp>
 
@@ -36,6 +41,7 @@
 
 namespace cd = yuzu::certificates_discover;
 namespace cp = yuzu::certificates_protocols;
+namespace cs = yuzu::certificates_scan;
 namespace cw = yuzu::certificates_walk;
 namespace gov = yuzu::certificates_governor;
 namespace sc = yuzu::shared::cert;
@@ -122,10 +128,12 @@ std::vector<std::string> columns(const std::string& row) {
     return out;
 }
 
-/// `cd::run_slice` of a plan that holds the one source, under the cursor of the action (walk has its own label).
-Answer run_driver(Act act, const Case& c, const std::string& cursor) {
+using Ids = std::vector<std::string>;
+
+/// `cd::run_slice` of a plan that holds one source per id (each meets the case), under the cursor of the action (scan and
+/// walk have their own labels).
+Answer run_driver(Act act, const Case& c, const std::string& cursor, const Ids& ids) {
     cd::Source source;
-    source.id = "s1";
     source.kind = "machine";
     source.read = [c](const std::string& position, std::size_t, std::size_t) {
         cd::Chunk chunk;
@@ -146,7 +154,11 @@ Answer run_driver(Act act, const Case& c, const std::string& cursor) {
         }
         return chunk;
     };
-    std::vector<cd::Source> plan = {source};
+    std::vector<cd::Source> plan;
+    for (const std::string& id : ids) {
+        source.id = id;
+        plan.push_back(source);
+    }
     const cd::Request req = cd::parse_request([&](std::string_view name) { return name == "cursor" ? cursor : std::string{}; });
     cd::SliceEnv env;
     env.request = &req;
@@ -155,6 +167,8 @@ Answer run_driver(Act act, const Case& c, const std::string& cursor) {
     env.decode = [](sc::Kind, std::span<const unsigned char>, std::optional<std::int64_t>, sc::Budget&) { return sc::ObjectRecord{}; };
     if (act == Act::walk)
         env.cursor = cw::kWalkCursor;
+    else if (act == Act::scan)
+        env.cursor = cs::kScanCursor;
     Answer a;
     a.result = cd::run_slice(env, [&](std::string_view row) { a.rows.emplace_back(row); });
     return a;
@@ -176,13 +190,12 @@ cp::Row setting_row(const std::string& key) {
 
 /// `cd::run_slice` over the protocols adapter: a source of two rows that meets the state after its rows, or is cut by the
 /// clock after its first row (the driver's own ask of the clock passes, and so does the sink's first; the sink's second does not).
-Answer run_protocols(const Case& c, const std::string& cursor) {
-    std::array<cp::SourceSpec, 1> plan;
-    plan[0].id = "s1";
-    plan[0].family = cp::Family::tls;
-    plan[0].implementation = "alpha";
-    plan[0].source_kind = "file";
-    plan[0].collect = [c](const cp::Boundaries&, const cp::RowSink& sink) {
+Answer run_protocols(const Case& c, const std::string& cursor, const Ids& ids) {
+    cp::SourceSpec spec;
+    spec.family = cp::Family::tls;
+    spec.implementation = "alpha";
+    spec.source_kind = "file";
+    spec.collect = [c](const cp::Boundaries&, const cp::RowSink& sink) {
         cp::SourceEnd end;
         for (const char* key : {"k0", "k1"}) {
             if (!sink(setting_row(key))) { // the adapter's sink asks the clock before it takes a row
@@ -194,6 +207,11 @@ Answer run_protocols(const Case& c, const std::string& cursor) {
             end.tally.add(c.state, cd::reason_of(c.token));
         return end;
     };
+    std::vector<cp::SourceSpec> plan;
+    for (const std::string& id : ids) {
+        spec.id = id;
+        plan.push_back(spec);
+    }
     const cp::ProtoRequest req =
         cp::parse_protocols_request([&](std::string_view name) { return name == "cursor" ? cursor : std::string{}; });
     const std::size_t cut_after = c.cut && cursor.empty() ? 2 : static_cast<std::size_t>(-1);
@@ -213,8 +231,8 @@ Answer run_protocols(const Case& c, const std::string& cursor) {
     return a;
 }
 
-Answer run_action(Act act, const Case& c, const std::string& cursor = {}) {
-    return act == Act::protocols ? run_protocols(c, cursor) : run_driver(act, c, cursor);
+Answer run_action(Act act, const Case& c, const std::string& cursor = {}, const Ids& ids = {"s1"}) {
+    return act == Act::protocols ? run_protocols(c, cursor, ids) : run_driver(act, c, cursor, ids);
 }
 
 } // namespace
@@ -266,5 +284,36 @@ TEST_CASE("pipeline table: the slice after a continuing one reads the source to 
         CHECK(columns(cov[0])[3] == "complete");
         CHECK(last.trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
         CHECK_FALSE(last.result.slice_gap);
+    }
+}
+
+TEST_CASE("pipeline table: a plan that changed since the cursor was issued gives one verdict through every action, each row in its unit",
+          "[certificates_pipeline]") {
+    const Case& cut = kTable[5];
+    const Case& whole = kTable[0];
+    REQUIRE(cut.cut);
+    for (const Act act : kActions) {
+        INFO(name_of(act));
+        const Answer first = run_action(act, cut);
+        REQUIRE_FALSE(first.cursor().empty());
+        // the source the cursor stands in is gone and a source before it is new: the answer reads on over the new plan
+        // and says so, once for the plan and once for the source
+        const Answer after = run_action(act, whole, first.cursor(), {"s0", "s2"});
+        CHECK(after.result.exit_code == 0);
+        CHECK(after.result.status == "ok");
+        CHECK(after.result.reason.empty());
+        CHECK(after.cursor().empty());
+        const std::string unit = act == Act::protocols ? "rows" : "objects";
+        const std::string kind(act == Act::protocols ? "file" : "machine");
+        const auto cov = after.coverage_rows();
+        REQUIRE(cov.size() == 3);
+        CHECK(cov[0] == "coverage|plan|plan|partial|plan_changed|" + unit + "=0");   // the plan itself, a source of no action
+        CHECK(cov[1] == "coverage|s1|" + kind + "|partial|plan_changed|" + unit + "=0"); // the source the cursor stood in
+        CHECK(columns(cov[2])[1] == "s2");
+        CHECK(columns(cov[2])[3] == "complete");
+        CHECK(after.trailer().ends_with("|coverage=partial|gaps=2|not_attempted=0"));
+        CHECK(after.result.slice_gap);
+        CHECK(gov::outcome_of(after.result.status, after.result.reason, after.result.whole()) ==
+              std::optional<gov::Outcome>{gov::Outcome::gapped});
     }
 }
