@@ -1885,7 +1885,9 @@ public:
                                      "for a transient, stale or install-failed chain, not "
                                      "measured; for a permanent cause once, while its warning "
                                      "is unclaimed, measured on one box in one run, and not "
-                                     "retried by a later check; with no switch of its own); "
+                                     "retried by a later check, except that a chain whose "
+                                     "armed nodes have no wait is repaired at every "
+                                     "check; with no switch of its own); "
                                      "on an "
                                      "audited key these write Security-log events (see "
                                      "docs/user-manual/guaranteed-state.md)",

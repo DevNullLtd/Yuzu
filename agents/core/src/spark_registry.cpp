@@ -188,7 +188,9 @@
  *     of a partial chain repaired it), because the repair path reinstalls the chain. A periodic
  *     check now repairs a partial chain at every check for a transient cause (budget, exhausted,
  *     no_wait) and for a stale or install_failed chain, and for a permanent cause only while the
- *     watch's warn is unclaimed (periodic_wants_chain), so once, at the first check. Measured on
+ *     watch's warn is unclaimed (periodic_wants_chain), so once, at the first check, and for a
+ *     chain whose armed nodes have no wait (wait_missing) at every check whatever its cause.
+ *     Measured on
  *     the same box (one run, 46 s observed): 6 records at that check (repair count inferred) and
  *     0 at every later check with Registry auditing alone, 38.6 and then 7.6 with Handle
  *     Manipulation also on, the later figures equal to a healthy watch's; the every-check cases
@@ -274,7 +276,8 @@
  *     only when the harvest has no result or the install degraded at its entry; an installed
  *     partial or empty chain settles a decided harvest, and a periodic verification repairs it
  *     only when registry_chain::periodic_wants_chain says so (every check for a transient, stale
- *     or install_failed cause; for a permanent cause only while its warn is unclaimed, so once:
+ *     or install_failed cause, or a chain whose armed nodes have no wait; for a permanent cause
+ *     otherwise only while its warn is unclaimed, so once:
  *     a later one is re-armed by an event verification, a fire, a retry, a shelter move, a fresh
  *     watch or an agent restart, not by a periodic check). In that harvest (finish_verify_locked)
  *     only an EVENT verification's
@@ -2752,7 +2755,8 @@ private:
     /// fire's re-arm, every Deferred retry) and every EVENT verification carries it while the
     /// chain is enabled; a PERIODIC verification (`verification` true) only when
     /// registry_chain::periodic_wants_chain says so: a partial chain that a retry can help (a
-    /// transient, stale or install-failed cause, every interval) or whose warn has not been
+    /// transient, stale or install-failed cause, or any cause while the armed nodes have no wait
+    /// (`wait_missing`), every interval) or whose warn has not been
     /// claimed yet (a permanent cause: once, unless the claim is refused by the hold-off or the
     /// staged line is dropped, which leaves the warn unclaimed), in either mode. The EVENT term is
     /// `snap != 0`: a verification the sweeper staged to answer owed chain debt (chain_due_locked)
@@ -2765,7 +2769,9 @@ private:
             return false;
         if (!verification || w.chain.snap != 0)
             return true;
-        return registry_chain::periodic_wants_chain(w.chain_cause, w.chain_partial_warned);
+        return registry_chain::periodic_wants_chain(
+            w.chain_cause, w.chain_partial_warned,
+            registry_chain::wait_missing(w.chain_nodes, w.chain_wait != nullptr));
     }
 
     /// Under mu_: the chain test hook's `install` stage, at the ENTRY of install_chain_locked. The

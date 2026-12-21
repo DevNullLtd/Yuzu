@@ -268,7 +268,8 @@ history:
     leaves the watch where it is wrote 0 Security-log records with Registry auditing alone and
     7.6 with Handle Manipulation also on. A periodic check repairs a partial chain at every
     check for a transient, stale or install-failed cause, and for a permanent cause only while
-    the watch's warning is unclaimed, so once (6 records, 38.6 with Handle Manipulation); a
+    the watch's warning is unclaimed, so once (6 records, 38.6 with Handle Manipulation), and for
+    a chain whose armed nodes have no wait at every check whatever its cause; a
     permanent cause that later clears is not retried by a periodic check (an hourly retry and the
     event verification's chain reinstall are owed before the default interval changes). The
     figures and their limits are in `docs/spark-rebuild-baselines/9604-registry-verify-audit-run.md`.

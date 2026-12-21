@@ -651,53 +651,83 @@ TEST_CASE("Registry chain L8: periodic_wants_chain", "[spark][mechanism][7877][r
     // Mutation M44: answering false for a partial cause leaves it partial for ever.
     // Ignoring `warned` would repair a permanent partial chain at every check.
     // The whole table, as LITERALS (not a restatement of the rule's own expression): one row per
-    // cause with the answer when the episode's warn is unclaimed and when it is claimed. A
-    // transient cause (budget, exhausted, no_wait), `stale` and `install_failed` repair either
-    // way; a permanent partial cause repairs only while unwarned; a chain that is not partial
-    // never does.
+    // cause with the answer when the episode's warn is unclaimed, when it is claimed, and when it
+    // is claimed but the chain's armed nodes have no wait (the third input). A transient cause
+    // (budget, exhausted, no_wait), `stale` and `install_failed` repair either way; a permanent
+    // partial cause repairs only while unwarned, or while the wait is missing (a permanent cause
+    // recorded over a failed wait creation hides that failure; the repair creates the wait); a
+    // chain that is not partial never does, wait or no wait.
     struct Row {
         ChainCause cause;
         bool when_unwarned;
         bool when_warned;
+        bool when_warned_wait_missing;
     };
     constexpr std::array<Row, 14> kTable{{
-        {ChainCause::off, false, false},
-        {ChainCause::complete, false, false},
-        {ChainCause::root, false, false},
-        {ChainCause::denied, true, false},
-        {ChainCause::denied_pair, true, false},
-        {ChainCause::top_unreadable, true, false},
-        {ChainCause::vanished, true, false},
-        {ChainCause::notify_failed, true, false},
-        {ChainCause::budget, true, true},
-        {ChainCause::exhausted, true, true},
-        {ChainCause::too_deep, true, false},
-        {ChainCause::no_wait, true, true},
-        {ChainCause::install_failed, true, true},
-        {ChainCause::stale, true, true},
+        {ChainCause::off, false, false, false},
+        {ChainCause::complete, false, false, false},
+        {ChainCause::root, false, false, false},
+        {ChainCause::denied, true, false, true},
+        {ChainCause::denied_pair, true, false, true},
+        {ChainCause::top_unreadable, true, false, true},
+        {ChainCause::vanished, true, false, true},
+        {ChainCause::notify_failed, true, false, true},
+        {ChainCause::budget, true, true, true},
+        {ChainCause::exhausted, true, true, true},
+        {ChainCause::too_deep, true, false, true},
+        {ChainCause::no_wait, true, true, true},
+        {ChainCause::install_failed, true, true, true},
+        {ChainCause::stale, true, true, true},
     }};
     static_assert(kTable.size() == kChainCauseCount, "one row per ChainCause");
     for (std::size_t i = 0; i < kTable.size(); ++i) {
         INFO("cause index " << i);
         CHECK(static_cast<std::size_t>(kTable[i].cause) == i); // the rows follow declaration order
-        CHECK(periodic_wants_chain(kTable[i].cause, false) == kTable[i].when_unwarned);
-        CHECK(periodic_wants_chain(kTable[i].cause, true) == kTable[i].when_warned);
+        CHECK(periodic_wants_chain(kTable[i].cause, false, false) == kTable[i].when_unwarned);
+        CHECK(periodic_wants_chain(kTable[i].cause, true, false) == kTable[i].when_warned);
+        CHECK(periodic_wants_chain(kTable[i].cause, true, true) ==
+              kTable[i].when_warned_wait_missing);
+        // An unwarned episode repairs whether or not the wait is missing.
+        CHECK(periodic_wants_chain(kTable[i].cause, false, true) == kTable[i].when_unwarned);
     }
     for (const bool warned : {false, true}) {
-        CHECK_FALSE(periodic_wants_chain(ChainCause::complete, warned));
-        CHECK_FALSE(periodic_wants_chain(ChainCause::off, warned));
-        CHECK_FALSE(periodic_wants_chain(ChainCause::root, warned));
-        CHECK(periodic_wants_chain(ChainCause::budget, warned));
-        CHECK(periodic_wants_chain(ChainCause::exhausted, warned));
-        CHECK(periodic_wants_chain(ChainCause::no_wait, warned));
+        for (const bool missing : {false, true}) {
+            CHECK_FALSE(periodic_wants_chain(ChainCause::complete, warned, missing));
+            CHECK_FALSE(periodic_wants_chain(ChainCause::off, warned, missing));
+            CHECK_FALSE(periodic_wants_chain(ChainCause::root, warned, missing));
+            CHECK(periodic_wants_chain(ChainCause::budget, warned, missing));
+            CHECK(periodic_wants_chain(ChainCause::exhausted, warned, missing));
+            CHECK(periodic_wants_chain(ChainCause::no_wait, warned, missing));
+            // Repairable whatever the warn flag says: a re-arm builds a fresh chain and clears
+            // them.
+            CHECK(periodic_wants_chain(ChainCause::install_failed, warned, missing));
+            CHECK(periodic_wants_chain(ChainCause::stale, warned, missing));
+        }
     }
-    CHECK(periodic_wants_chain(ChainCause::denied, false));
-    CHECK_FALSE(periodic_wants_chain(ChainCause::denied, true));
-    // Repairable whatever the warn flag says: a re-arm builds a fresh chain and clears them.
-    CHECK(periodic_wants_chain(ChainCause::install_failed, false));
-    CHECK(periodic_wants_chain(ChainCause::install_failed, true));
-    CHECK(periodic_wants_chain(ChainCause::stale, false));
-    CHECK(periodic_wants_chain(ChainCause::stale, true));
+    CHECK(periodic_wants_chain(ChainCause::denied, false, false));
+    CHECK_FALSE(periodic_wants_chain(ChainCause::denied, true, false));
+    CHECK(periodic_wants_chain(ChainCause::denied, true, true));
+}
+
+TEST_CASE("Registry chain L8b: wait_missing is one definition (#9604)",
+          "[spark][mechanism][7877][r3chain]") {
+    // A chain of no node needs no wait; a chain with nodes and no wait cannot deliver them.
+    // Mutation: `nodes >= 0` (always missing without a wait) or dropping `nodes > 0` makes the
+    // zero-node rows red; answering false for the nodes+no-wait row makes the install cause
+    // `complete` for a chain nothing can wake.
+    CHECK_FALSE(wait_missing(0, false));
+    CHECK_FALSE(wait_missing(0, true));
+    CHECK(wait_missing(1, false));
+    CHECK(wait_missing(7, false));
+    CHECK_FALSE(wait_missing(1, true));
+    CHECK_FALSE(wait_missing(7, true));
+    // install_cause reads the same definition: no recorded degrade, nodes, no wait -> no_wait.
+    CHECK(install_cause(ChainCause::off, 3, 3, /*has_wait=*/false, false) == ChainCause::no_wait);
+    CHECK(install_cause(ChainCause::off, 3, 3, /*has_wait=*/true, false) == ChainCause::complete);
+    // A recorded permanent degrade wins over the missing wait, which is the case the third input
+    // of periodic_wants_chain exists for.
+    CHECK(install_cause(ChainCause::top_unreadable, 2, 3, /*has_wait=*/false, false) ==
+          ChainCause::top_unreadable);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -761,6 +791,10 @@ struct Watch {
     /// has been claimed. Written only by install_replacement below (set when a staged warn is
     /// claimed, cleared by a complete or root replacement), read by periodic_wants_chain.
     bool chain_partial_warned{false};
+    /// spark_registry.cpp RegWatch::chain_wait != nullptr: the watch's chain wait exists. Adopted
+    /// by the first replacement whose arm created one (install_replacement's `wait_created`), kept
+    /// for the life of the watch; read by wait_missing and so by periodic_wants_chain.
+    bool chain_has_wait{false};
     std::vector<std::string> writes; // row 5c's field writes, in the model's declared order
 };
 
@@ -1115,10 +1149,13 @@ enum class WarnClaim { Discarded, Claimed, Refused };
 /// it; a complete or root cause clears it, the ONLY place that does. Returns whether a warn was
 /// claimed by this install. A KEEP (NotAttempted) never reaches the flag, so it is not modelled.
 bool install_replacement(Watch& w, ChainCause degrade, std::uint8_t nodes, std::uint8_t held,
-                         WarnClaim claim) {
+                         WarnClaim claim, bool wait_created = true) {
     w.chain_nodes = nodes;
     w.chain_armed_held = held;
-    w.chain_cause = install_cause(degrade, nodes, expected_nodes(held), true, held == 0);
+    if (!w.chain_has_wait && wait_created)
+        w.chain_has_wait = true; // "(a) an initial establishment brings its own never-armed wait"
+    w.chain_cause =
+        install_cause(degrade, nodes, expected_nodes(held), w.chain_has_wait, held == 0);
     if (!is_partial(w.chain_cause)) {
         w.chain_partial_warned = false;
         return false;
@@ -1140,19 +1177,25 @@ void install_root(Watch& w) {
 }
 
 /// A partial install at held depth 4 recording `degrade` with one node fewer than expected.
-bool install_partial(Watch& w, ChainCause degrade, WarnClaim claim) {
+/// `wait_created` false is an arm whose chain wait could not be created (CreateThreadpoolWait
+/// failed): the degrade recorded is then whatever arm_chain's refinement left, which for a
+/// permanent unobservable cause OVERWRITES `no_wait` (spark_registry.cpp, the observability step
+/// at the end of arm_chain).
+bool install_partial(Watch& w, ChainCause degrade, WarnClaim claim, bool wait_created = true) {
     return install_replacement(w, degrade, static_cast<std::uint8_t>(expected_nodes(4) - 1), 4,
-                               claim);
+                               claim, wait_created);
 }
 
 /// One PERIODIC verification of a Target watch (no event debt): the chain is repaired only when
 /// periodic_wants_chain says so (want_chain_locked), and the repair is a replacement install that
 /// meets the same cause again (the path itself still causes it) with `claim` deciding the fate of
-/// the warn it stages. Returns whether the check repaired the chain.
-bool periodic_check(Watch& w, ChainCause persisting, WarnClaim claim) {
-    if (!periodic_wants_chain(w.chain_cause, w.chain_partial_warned))
+/// the warn it stages. Returns whether the check repaired the chain. `wait_available` is whether
+/// the repair's arm can create a chain wait (false: the resource failure persists).
+bool periodic_check(Watch& w, ChainCause persisting, WarnClaim claim, bool wait_available = true) {
+    if (!periodic_wants_chain(w.chain_cause, w.chain_partial_warned,
+                              wait_missing(w.chain_nodes, w.chain_has_wait)))
         return false;
-    (void)install_partial(w, persisting, claim);
+    (void)install_partial(w, persisting, claim, wait_available);
     return true;
 }
 
@@ -1707,7 +1750,7 @@ TEST_CASE("Registry chain L1 scenario 14: Ancestor RecommitDeeper from a periodi
     CHECK(w.verify_launched == 1);
     CHECK(w.chain_verify_launched == 1); // the earlier event cycle's only: not incremented again
 
-    CHECK_FALSE(periodic_wants_chain(w.chain_cause, /*warned=*/false));
+    CHECK_FALSE(periodic_wants_chain(w.chain_cause, /*warned=*/false, /*wait_is_missing=*/false));
     row8_recommit(w, t(1100));
     CHECK(w.chain_nodes == 2); // nothing of the verification's result is installed
     CHECK(w.d == owed_debt);
@@ -2218,7 +2261,8 @@ TEST_CASE("Registry chain L10: a complete install ends a partial episode (#9604)
         install_root(w);
         CHECK(w.chain_cause == ChainCause::root);
         CHECK_FALSE(w.chain_partial_warned);
-        CHECK_FALSE(periodic_wants_chain(w.chain_cause, w.chain_partial_warned));
+        CHECK_FALSE(periodic_wants_chain(w.chain_cause, w.chain_partial_warned,
+                                         wait_missing(w.chain_nodes, w.chain_has_wait)));
         CHECK(install_partial(w, ChainCause::vanished, WarnClaim::Claimed));
         CHECK(w.chain_partial_warned);
         CHECK(repairs_over(w, ChainCause::vanished, WarnClaim::Claimed) == 0);
@@ -2311,11 +2355,80 @@ TEST_CASE(
         CHECK(install_partial(w, cause, WarnClaim::Claimed));
         const auto nodes = w.chain_nodes;
         for (int i = 0; i < kChecks; ++i) {
-            CHECK_FALSE(periodic_wants_chain(w.chain_cause, w.chain_partial_warned));
+            CHECK_FALSE(periodic_wants_chain(w.chain_cause, w.chain_partial_warned,
+                                             wait_missing(w.chain_nodes, w.chain_has_wait)));
             CHECK_FALSE(periodic_check(w, cause, WarnClaim::Claimed));
         }
         CHECK(w.chain_cause == cause);
         CHECK(w.chain_nodes == nodes);
         CHECK(w.chain_partial_warned);
     }
+}
+
+TEST_CASE("Registry chain L11: a missing wait is repaired under a permanent cause (#9604)",
+          "[spark][mechanism][7877][r3chain]") {
+    // The compound arm: CreateThreadpoolWait failed (no_wait) AND the observability refinement at
+    // the end of arm_chain recorded a permanent unobservable cause over it, so the install's
+    // cause is the permanent one and `no_wait` is invisible to periodic_wants_chain. The third
+    // input (wait_missing) is what still repairs it. The model restates the install's wait
+    // adoption (install_replacement's `wait_created`); the production wiring is covered by the
+    // Windows case "a permanent cause hides a failed wait creation (#9604)" in
+    // test_spark_mechanism.cpp. Mutation: dropping the third input from want_chain_locked, or from
+    // periodic_wants_chain, turns the first two checks red.
+    constexpr int kChecks = 6;
+    for (const auto cause : {ChainCause::top_unreadable, ChainCause::denied_pair}) {
+        INFO("permanent cause " << static_cast<int>(cause));
+        Watch w;
+        // Establishment: permanent cause recorded, nodes armed, NO wait created; watch() destroys
+        // the staged warn unread.
+        CHECK_FALSE(install_partial(w, cause, WarnClaim::Discarded, /*wait_created=*/false));
+        CHECK(w.chain_cause == cause);
+        CHECK(w.chain_nodes > 0);
+        CHECK_FALSE(w.chain_has_wait);
+        CHECK_FALSE(w.chain_partial_warned);
+        // The first check repairs it for the unwarned episode (as before), the wait cannot be
+        // created again, and the warn is claimed at that install.
+        CHECK(periodic_check(w, cause, WarnClaim::Claimed, /*wait_available=*/false));
+        CHECK(w.chain_partial_warned);
+        CHECK_FALSE(w.chain_has_wait);
+        // WARNED, wait still missing, resources still failing: every check repairs again, like
+        // any transient cause (the pre-fix model stopped here after the one repair).
+        for (int i = 0; i < kChecks; ++i)
+            CHECK(periodic_check(w, cause, WarnClaim::Claimed, /*wait_available=*/false));
+        CHECK(w.chain_cause == cause);
+        // Resources recover: the next check repairs once more, the wait exists, and the permanent
+        // cause is then treated as before (warned, no more repairs).
+        CHECK(periodic_check(w, cause, WarnClaim::Claimed, /*wait_available=*/true));
+        CHECK(w.chain_has_wait);
+        CHECK(w.chain_cause == cause);
+        CHECK(w.chain_partial_warned);
+        for (int i = 0; i < kChecks; ++i)
+            CHECK_FALSE(periodic_check(w, cause, WarnClaim::Claimed));
+    }
+}
+
+TEST_CASE("Registry chain L11: a permanent cause with its wait present is not repaired (#9604)",
+          "[spark][mechanism][7877][r3chain]") {
+    // The control for the case above: the third input is false for a watch whose wait exists, so
+    // the owner-accepted permanent-cause behaviour (one repair, then none) is unchanged, and a
+    // chain of no node is not "missing" a wait it does not need.
+    constexpr int kChecks = 6;
+    Watch w;
+    CHECK_FALSE(install_partial(w, ChainCause::top_unreadable, WarnClaim::Discarded));
+    CHECK(w.chain_has_wait);
+    CHECK(periodic_check(w, ChainCause::top_unreadable, WarnClaim::Claimed));
+    for (int i = 0; i < kChecks; ++i)
+        CHECK_FALSE(periodic_check(w, ChainCause::top_unreadable, WarnClaim::Claimed));
+
+    // A permanent cause that armed no node at all (a path too deep): nothing to deliver, so no
+    // wait is needed and none is "missing", whether or not the arm could create one.
+    Watch empty;
+    CHECK(install_replacement(empty, ChainCause::too_deep, 0, 4, WarnClaim::Claimed,
+                              /*wait_created=*/false));
+    CHECK(empty.chain_cause == ChainCause::too_deep);
+    CHECK(empty.chain_partial_warned);
+    CHECK_FALSE(wait_missing(empty.chain_nodes, empty.chain_has_wait));
+    for (int i = 0; i < kChecks; ++i)
+        CHECK_FALSE(periodic_wants_chain(empty.chain_cause, empty.chain_partial_warned,
+                                         wait_missing(empty.chain_nodes, empty.chain_has_wait)));
 }

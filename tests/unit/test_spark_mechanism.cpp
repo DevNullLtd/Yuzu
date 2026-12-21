@@ -35481,6 +35481,78 @@ TEST_CASE("Registry chain (real mechanism): a permanent partial Target chain is 
     h.engine.stop();
 }
 
+// A PERMANENT cause recorded over a failed wait creation must not hide it (#9604, adversarial
+// review round 5). Establishment with the level-1 (top) ancestor refused AND the chain wait
+// refused: the chain's nodes below the top are armed with nothing to wake the watch, and
+// arm_chain's observability refinement records `top_unreadable` OVER `no_wait` (one stored cause,
+// by precedence). A permanent cause alone is repaired once per episode, so before the fix this
+// watch kept its armed nodes deaf after that one repair for as long as the permanent cause held,
+// even once the wait could be created. Positive control: while both refusals persist every periodic
+// verification repairs (the missing wait is repairable whatever the cause); with the wait lifted
+// the next repair creates it, and the permanent cause is then repaired no more (one claimed warn).
+// Mutations pinned: want_chain_locked dropping the wait_missing term, or periodic_wants_chain
+// ignoring its third input -> the repairs stop after the first and the first REQUIRE times out.
+TEST_CASE("Registry chain (real mechanism): a permanent cause hides a failed wait creation "
+          "(#9604)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    ChainRig rig("chain_9604_wait_hidden");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    st->inject_code(RegistryChainStage::open, 1, ERROR_ACCESS_DENIED); // the top ancestor
+    st->inject_code(RegistryChainStage::wait, 0, ERROR_NOT_ENOUGH_MEMORY);
+    RegVerifyHarness h({rig.path}, chain_controls(60s, st));
+    REQUIRE(quiesced(h));
+    const auto c00 = h.counters();
+    CHECK(c00.chain_nodes_live == ChainRig::kNodes - 1); // every node but the top is armed
+    CHECK(c00.chain_partial_now == 1);
+    CHECK(chain_partial_of(c00, registry_chain::ChainCause::top_unreadable) >= 1);
+    CHECK(chain_partial_of(c00, registry_chain::ChainCause::no_wait) == 0); // the cause is hidden
+    // Both refusals persist: every periodic verification repairs (installs another partial chain),
+    // not only the first. A permanent cause alone stops after one (the test above).
+    h.apply(chain_controls(20ms, st));
+    REQUIRE(eventually(
+        [&] { return h.counters().chain_installed_total >= c00.chain_installed_total + 3; },
+        kDeafBound));
+    h.apply(chain_controls(60s, st));
+    REQUIRE(quiesced(h));
+    {
+        const auto c = h.counters();
+        CHECK(c.chain_partial_now == 1);
+        CHECK(c.chain_nodes_live == ChainRig::kNodes - 1);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 0);
+    }
+    // The wait can be created again; the top ancestor is still refused. The next repair creates the
+    // wait and installs the same permanent cause.
+    st->clear_injections();
+    st->inject_code(RegistryChainStage::open, 1, ERROR_ACCESS_DENIED);
+    const auto before_lift = h.counters().chain_installed_total;
+    h.apply(chain_controls(20ms, st));
+    REQUIRE(
+        eventually([&] { return h.counters().chain_installed_total > before_lift; }, kDeafBound));
+    const auto repaired = h.counters();
+    const auto launched = repaired.verify_launched;
+    REQUIRE(eventually([&] { return h.counters().verify_launched >= launched + 3; }, kDeafBound));
+    h.apply(chain_controls(60s, st));
+    REQUIRE(quiesced(h));
+    const auto after = h.counters();
+    CHECK(after.chain_partial_now == 1);
+    CHECK(after.chain_nodes_live == ChainRig::kNodes - 1);
+    // The wait exists now: the permanent cause is repaired no more. A shared-node signal earns an
+    // event verification whose install is not a periodic one, so the exact counts need the quiet
+    // check (against the mechanism's creation).
+    if (chain_quiet_since_creation(after)) {
+        CHECK(after.chain_installed_total == repaired.chain_installed_total);
+        CHECK(after.warns_claimed_chain_partial == 1);
+        CHECK(chain_partial_of(after, registry_chain::ChainCause::top_unreadable) ==
+              after.chain_installed_total);
+        CHECK(chain_partial_of(after, registry_chain::ChainCause::no_wait) == 0);
+    } else {
+        chain_exact_counts_skipped("hidden wait: a shared-node signal arrived");
+    }
+    CHECK(faulted_events(h) == 0);
+    h.engine.stop();
+}
+
 // A complete chain ENDS a partial episode (#9604): the ChainPartial warn flag is cleared only when
 // a complete (or root) chain installs (install_chain_locked), so the NEXT partial episode stages
 // and claims its warn again. Episode one: a Target watch whose level-2 ancestor open is refused

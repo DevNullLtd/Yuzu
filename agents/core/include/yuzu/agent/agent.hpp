@@ -178,7 +178,8 @@ struct Config {
     // partial-chain watch when a retry can help: every check for a transient, stale or
     // install-failed chain, and for a permanent cause (an ancestor refused, absent or unreadable,
     // a registration error that is not a resource error, a path too deep) only while the watch's
-    // warning is unclaimed, so once. Measured on one box in one run of 46 s: 6 records at that
+    // warning is unclaimed, so once, and a chain whose armed nodes have no wait is repaired at
+    // every check whatever its cause. Measured on one box in one run of 46 s: 6 records at that
     // check (repair count inferred) and 0 at every later one with Registry auditing
     // alone, 38.6 then 7.6 with Handle Manipulation also on, the later figures equal to a healthy
     // watch's; the every-check cases are by construction from the code, not measured. After that

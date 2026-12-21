@@ -567,7 +567,8 @@ make_file_mechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter,
 /// wrote 6 (38.6 with Handle Manipulation) and an event verification of the chain 7 (41.3), because
 /// both reinstall the chain. A periodic check repairs a partial chain
 /// at every check for a transient, stale or install-failed cause, and for a permanent cause only
-/// while the watch's warning is unclaimed, so once; measured on the same box in one run of 46 s: 6
+/// while the watch's warning is unclaimed, so once, and for a chain whose armed nodes have no wait
+/// at every check whatever its cause; measured on the same box in one run of 46 s: 6
 /// records at that check (repair count inferred) and 0 at every later one with Registry auditing
 /// alone, 38.6 then 7.6 with Handle Manipulation also on (the every-check cases are by construction
 /// from the code, not measured). After that one repair a periodic check does not retry a permanent
