@@ -100,8 +100,11 @@ with the switch on or when `configure` switches it on, and the device's own load
 
 **What is indexed.** Every regular file on a local volume: one file id per content stream and one name
 row per name, so a hard-linked file has several names and counts once for each in the entry count. Only the
-default data stream of a file is read. A directory is stored when it holds a name. Each file keeps the
-identity, size and times its filesystem reports, and its SHA-256 follows later (below).
+default data stream of a file is read and indexed. The other content streams some filesystems keep (the
+alternate data streams of NTFS and ReFS, the resource forks of APFS and HFS+) are not indexed, and an answer
+from a device that holds such a filesystem says so (section 7.1, `not_indexed`). A directory is stored when it
+holds a name. Each file keeps the identity, size and times its filesystem reports, and its SHA-256 follows
+later (below).
 
 **Which volumes.** Every step reads the device's mount table (Linux and macOS) or volume list (Windows)
 and plans from it: one unit for each local volume the baseline can walk. A volume it can name and cannot
@@ -237,7 +240,8 @@ differ from the stored row is hashed again; a file that matches keeps its row an
 basis the decision reports (`times_only` where either side has no incarnation). This build holds no continuity
 record, so a digest it keeps through such a restore rests on the file's stored evidence alone (ADR-3019 D10).
 
-**What an answer says.** The index's verdict is `complete` only when nothing is left out, and otherwise
+**What an answer says.** The index's verdict is `complete` only when nothing is left out of what the index
+holds, which is every file's default data stream, and otherwise
 `partial` with each reason and the count it holds: excluded directories, cloud placeholders, evicted and
 unadmitted subtrees, unsupported volumes, volumes or scopes being reconciled, scopes whose work failed or
 timed out, files known and not yet hashed, volumes held at the budget, detached volumes, files that could not
@@ -247,7 +251,10 @@ unadmitted, unsupported, reconciling, failed and pending scopes and files. A hel
 volume, and files that are unreadable, unstable or skipped, keep an answer partial and are not in it. A file
 waiting for a hash, unreadable, unstable or skipped keeps an answer partial and never changes a volume's
 state. `imprint.find` and `imprint.status` return the verdict as their `coverage` row, with the remainder as
-`gap` rows (section 7.1); the agent log also carries it once each time a digest pass ends.
+`gap` rows (section 7.1); the agent log also carries it once each time a digest pass ends. The content streams
+beside the default data stream are not in the index and are not a gap in it: an answer from a device whose
+filesystems keep them states them in one standing `not_indexed` row, and the verdict reads `complete` all the
+same when the default data streams are covered.
 
 **Coverage reasons a walk writes.** Besides the exclusion reasons above, a walk or a plan writes seven reasons,
 each as a `coverage` row that keeps an answer partial:
@@ -522,6 +529,7 @@ trailer.
 | `unverified\|<digest>\|<path>\|-\|-\|vol=\|gen=\|at=\|<reason>\|more=` | With `rehash`: a file the index holds under the digest that was not read again to it. It carries no size. The reason is one of `mismatch`, `unstable`, `unreadable`, `busy`, `timeout`, `volume_not_attached`, `scope_unavailable`, `excluded`, `budget`, `interrupted` or `not_running`. |
 | `volume\|<mount>\|<fstype>\|<state>\|gen=\|reconciled=\|changed=` | One volume the index knows, at most 16 shown, then `volumes_dropped\|<n>`. |
 | `gap\|<scope>\|<reason>\|entries=<n or unknown>` | One scope the answer cannot vouch for, at most 24 shown, then `gaps_dropped\|<n>`. |
+| `not_indexed\|other_streams` | One row, after `gaps_dropped`, when any volume the index stores keeps content streams other than the default data stream. The index holds each file's default data stream and no other. It is a fact about the index, not a gap, so it never makes `coverage` partial. An `ok` answer carries it; a refused or failed answer is the trailer alone. |
 | `coverage\|<complete or partial>\|<reason>=<n>,...` | The verdict, with every reason and its count (`truncated`, `unverified` and `off=1` are the answer's own). |
 | `find\|<ok, invalid or failed>\|<reason>\|digests=\|matches=\|unverified=\|cut=\|unnamed=\|volumes=\|gaps=\|rows=` | The trailer: last, exactly one, and the counts of the rows before it. |
 
@@ -537,11 +545,21 @@ its scopes into one volume-wide row, and a volume dropped from the answer makes 
 device, as does a store that holds no volume at all: the answer names a larger scope, never a narrower one. A
 stopped baseline does not make an answer partial by itself; the scopes it has not covered do.
 
+**Which devices carry `not_indexed`.** The row is present when any volume the index stores, shown or dropped
+and in any state, has a filesystem kind outside a closed list of the kinds that keep one stream: `ext2`,
+`ext3`, `ext4`, `xfs`, `btrfs`, `f2fs`, `overlay` and the FAT family, compared without regard to case. Every
+other kind carries the row (NTFS, ReFS, APFS, HFS+ and ZFS among them, and a kind this build does not name); a
+device holding only the listed kinds, or no stored volume, carries none. A digest with no match row
+is absent from the default data streams the index holds; content held only in another stream is not in the
+index. A reader takes `not_indexed` only as exactly the two fields `not_indexed|other_streams`, at most once:
+any other spelling, an extra field or a second row reads the answer unknown, and a deleted row differs from
+the `rows=` count of the trailer.
+
 **Bounds.** At most 200 match and `unverified` rows are shown, shared equally among the digests asked for (at
-least 3 each). Rows of an answer: 200 + 16 volume + 24 gap + the two dropped counts, the `coverage` row and the
-trailer, 244 at most, under the 256 rows the server keeps for one device and instruction, so the trailer is
+least 3 each). Rows of an answer: 200 + 16 volume + 24 gap + the two dropped counts, the `not_indexed` row, the `coverage` row and the
+trailer, 245 at most, under the 256 rows the server keeps for one device and instruction, so the trailer is
 never the row a cap drops, and under the 2 MiB the server keeps for one stored row. An answer is at most 1 MiB
-(244 rows of at most 4 KiB, a newline after each). The 256 rows are the server's default per device and
+(245 rows of at most 4 KiB, a newline after each). The 256 rows are the server's default per device and
 instruction: where that cap is set lower, the tail of an answer is dropped, the trailer with it, and the answer
 reads unknown, never whole. A row longer than 4 KiB is not written and is counted as cut. A digest with more
 stored names than its share ends on a row marked `more=1`, and the answer reads partial (`truncated`).
@@ -581,9 +599,9 @@ needs. Its rows are `indexing|state`, the store's `data_bytes`, `physical_bytes`
 figure could not be read), `baseline|<note>` (why the baseline is not indexing; the note is one of `starting`,
 `running`, `off`, `store_dir_unnamed`, `fs_scope_unavailable`, `plan_unreadable`, `plan_partial` and
 `store_error`), one `exclusion` row for each excluded directory no walk has reached (32 at most, then
-`exclusions_dropped`), the `volume`, `gap` and
+`exclusions_dropped`), the `volume`, `gap`, `not_indexed` and
 `coverage` rows of section 7.1 with the same caps, and the trailer `status|<ok or failed>|<reason>|volumes=|gaps=|exclusions=|rows=`.
-An answer has at most 82 rows. While the switch is off the `coverage` row reads `partial` with `off=1`.
+An answer has at most 83 rows. While the switch is off the `coverage` row reads `partial` with `off=1`.
 
 # Part B. How it is built
 
@@ -679,5 +697,5 @@ The full text behind the `imprint` row of `.claude/routed-concerns-security-post
 5. the baseline: a directory the operator excludes, the store's own directory and the four fixed categories (network mounts, cloud placeholders, pseudo-filesystems, the macOS system and data duplicates; no switch for any) are never entered and are always reported by their own `excluded` coverage row, and the entries stored under a directory are purged by row, in bounded batches, before a new list takes effect; a digest is recorded only from a hash taken on one held handle or descriptor whose stamp is equal before and after the read, only on the row that was hashed, and a file that changed under the read stays pending; a cloud placeholder and a network mount are never read; on Windows the reads use `ReparseDirs::allow_populated_cloud` and attribute-only opens (`open_file_attributes_at`); device load is the only pace (no setting). EXTEND these, never add a second open path, thread, budget rule, walker or hasher.
 6. a volume's state and an answer's verdict come from counts the store holds, never from a clock: `volume_state_after` reads `current` only for a pass after the baseline that reached its end with no directory marked for removal and no gap, failed, evicted or unadmitted row written in it, and `reconcile_due` only schedules a pass (a clock set back starts a pass at once); a file waiting for a hash, unreadable, unstable or skipped makes an answer partial and never changes a state; ONE decision, `judge_unchanged`, says a file is unchanged, for the walk and the digest batch alike, and an answer that rests on `times_only` evidence is never described as resting on an incarnation
 7. a removal that takes several transactions (an exclusion change, a directory a pass found absent, a replaced volume) is a durable mark on the top of the subtree (`dirs.doomed`), stored in the one fenced transaction that records its cause and removed a bounded batch (`kPurgeBatchRows`) a step; a volume that holds a mark is not walked and cannot read `current`; a hash is recorded only for a file read from the device of the row's own volume
-8. `imprint.find` and `imprint.status` read the store and start no walk: a request is parsed and bounded before the store is read, its digests are never logged, echoed, stored or kept by the server (`digests` is in `kUnretainedInstructionParamKeys`), and a refusal names a closed token; the answer is built by pure code (`imprint_find.hpp`, `imprint_rows.hpp`: no log call, no filesystem call) from one store read, holds at most 244 rows (`find`) or 82 (`status`) under the store's 256, and ends with one trailer whose counts the reader checks, so a cut answer reads unknown, never "not found"; the remainder errs wide (a scope it cannot state is a larger one, a dropped volume is the whole device) and a stopped baseline never reads as complete coverage
+8. `imprint.find` and `imprint.status` read the store and start no walk: a request is parsed and bounded before the store is read, its digests are never logged, echoed, stored or kept by the server (`digests` is in `kUnretainedInstructionParamKeys`), and a refusal names a closed token; the answer is built by pure code (`imprint_find.hpp`, `imprint_rows.hpp`: no log call, no filesystem call) from one store read, holds at most 245 rows (`find`) or 83 (`status`) under the store's 256, and ends with one trailer whose counts the reader checks, so a cut answer reads unknown, never "not found"; the remainder errs wide (a scope it cannot state is a larger one, a dropped volume is the whole device) and a stopped baseline never reads as complete coverage; `complete` means every default data stream is covered, and an `ok` answer from a device whose filesystems keep other content streams states them in one `not_indexed|other_streams` row, which is not a gap
 9. the work a lookup hands the worker (`sizes`, `rehash`) goes through one bounded queue of four tickets served by the plugin's one worker thread, ahead of the digest pass and under the same admission, exclusions, pacing and fences as the pass; a lookup is held to one 60 s deadline (a wait of at most 30 s, then one store call of at most 30 s), a waiter that leaves abandons its ticket, and the queue is closed at shutdown; a file read again is re-armed only if it still matches the digest and fence it was found under, and its digest is recorded only from a stable hash of that file (clause 5)
