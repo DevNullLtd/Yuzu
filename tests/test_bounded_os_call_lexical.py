@@ -297,7 +297,8 @@ PROFILE_HELPERS = re.compile(r"\b(enumerate_profile_list|enumerate_profile_recor
 HANDLE_HASH_OPS_OWNER = re.compile(
     r"os_ops\(yuzu::win::NoReparseHandle\s+(\w+)\)[^{]*\{\s*const\s+auto\s+os\s*=\s*std::make_shared<OsFile>\(\)\s*;"
     r"\s*os->duplicate\s*=\s*std::move\(\1\)\s*;\s*os->held\s*=\s*os->duplicate\.get\(\)\s*;")
-HANDLE_HASH_OPS_CALL = re.compile(r"\bos_ops\(\s*std::move\(\s*\w+\s*\)\s*\)")
+HANDLE_HASH_OPS_CALL = re.compile(
+    r"\brun_setup\(\s*slot\s*,\s*\[&(\w+)\]\s*\{\s*return\s+os_ops\(\s*std::move\(\s*\1\s*\)\s*\)\s*;\s*\}")
 HANDLE_HASH_UNIT = ("include/yuzu/agent/win_file_hash.hpp", "src/win_file_hash.cpp", "src/win_held_file.hpp")
 HANDLE_HASH_FORBIDDEN = re.compile(
     r"\b(FILE_FLAG_BACKUP_SEMANTICS|AdjustTokenPrivileges|SeBackupPrivilege|SE_BACKUP_NAME|"
@@ -930,6 +931,13 @@ class BoundedOsCall(unittest.TestCase):
                 got = core_problems({**self.core, source: weakened})
                 self.assertEqual(len(got), 1, got)
                 self.assertIn("does not take a move-only handle", got[0])
+        # a decoy os_ops(std::move(x)) elsewhere in the file does not stand in for the real call site (#10404)
+        decoy = source_text.replace("[&held] { return os_ops(std::move(held)); }", "[&held] { return os_ops(held); }")
+        self.assertNotEqual(decoy, source_text)
+        decoy += "\nauto planted = os_ops(std::move(other));\n"
+        got = core_problems({**self.core, source: decoy})
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("does not take a move-only handle", got[0])
         for rel in HANDLE_HASH_UNIT:  # a missing file is flagged
             with self.subTest(missing=rel):
                 got = core_problems({k: v for k, v in self.core.items() if k != rel})
