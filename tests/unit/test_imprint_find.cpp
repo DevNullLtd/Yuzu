@@ -174,7 +174,9 @@ TEST_CASE("imprint find: a full answer at the line limit stays within one MiB", 
         b.add(RowKind::volume, std::string(kMaxLineBytes, 'v'));
     for (std::size_t i = 0; i < kMaxGapRows; ++i)
         b.add(RowKind::gap, std::string(kMaxLineBytes, 'g'));
-    for (std::size_t i = 0; i < 5; ++i) // the dropped counts, the not-indexed row, the coverage row and the trailer
+    // the four fixed rows a find answer holds (two dropped counts, the not-indexed row, the coverage row) and one
+    // standing for the trailer, which an answer appends after the builder's rows
+    for (std::size_t i = 0; i < 5; ++i)
         b.add(RowKind::fixed, std::string(kMaxLineBytes, 'f'));
     std::size_t bytes = 0;
     for (const auto& row : b.rows())

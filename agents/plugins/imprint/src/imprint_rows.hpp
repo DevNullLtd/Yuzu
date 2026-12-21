@@ -70,7 +70,8 @@ static_assert(kStoredRemainderRows == kMaxGapRows + 1, "a volume's stored rows a
 static_assert(kMaxGapRows >= kMaxVolumeRows, "every shown volume can fold to one volume-wide gap row");
 
 /// The kinds of row an answer counts, each with its own cap. `fixed` rows are the few the action writes whatever
-/// it found (the dropped counts, the `not_indexed` row, the coverage row, the trailer).
+/// it found (the dropped counts, the `not_indexed` row when a volume keeps other streams, the coverage row); the
+/// trailer is appended after the builder's rows and is not one of them.
 enum class RowKind : std::uint8_t { match, volume, gap, fixed, exclusion };
 
 /// Rows of an answer by kind, each kind held to its cap. A row past its kind's cap, or longer than a line, is
@@ -168,7 +169,8 @@ struct AnswerReasons {
     bool off{false};
 };
 
-/// The verdict with the answer's own reasons added: complete only when nothing at all is left out.
+/// The verdict with the answer's own reasons added: complete only when nothing is left out of what the index holds,
+/// which is every file's default data stream.
 [[nodiscard]] inline CoverageVerdict verdict_with(CoverageVerdict v, const AnswerReasons& r) noexcept {
     v.counts[static_cast<std::size_t>(Reason::excluded)] += r.excluded;
     v.complete = v.complete && r.truncated == 0 && r.unverified == 0 && r.excluded == 0 && !r.off;
@@ -387,7 +389,9 @@ struct AnswerState {
     bool other_streams{false}; ///< the answer names other content streams as not indexed
     std::vector<std::string> scopes; ///< the scopes of the gap rows, decoded: the rest of the remainder
 
-    /// A digest with no match row is absent only when the answer is whole AND nothing was left out.
+    /// A digest with no match row is absent from the default data streams the index holds only when the answer is
+    /// known AND its coverage row reads complete. Other content streams are named by `other_streams`, not by
+    /// `scopes`, which holds the gap rows only.
     [[nodiscard]] bool absent_is_certain() const noexcept { return known && complete; }
 };
 
