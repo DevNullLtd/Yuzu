@@ -1020,6 +1020,12 @@ onto `detect-code-change.sh`), so a very large PR touching a fuzzed file
 can skip both legs; adopting the detect-code-change pattern here is
 tracked on #3771.
 
+`cflite-pr.yml` fetches each built target's corpus by name (a lookup and a download
+per target), then runs the fuzzers with
+`NO_CLUSTERFUZZ_DEPLOYMENT: 'true'`, which keeps the corpus directory it was
+given and makes no artifact request, and uploads `out/artifacts` as
+`cflite-pr-crashes` when the job fails.
+
 `cflite-batch.yml` (push-to-dev on those paths; manual dispatch once the
 file is on `main` — until then push-to-dev is its only live trigger) grows
 the corpus and publishes the coverage report the PR job uses for
