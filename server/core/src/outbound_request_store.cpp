@@ -199,7 +199,7 @@ const std::vector<pg::PgMigration>& migrations() {
             "(date_trunc('milliseconds', created_at AT TIME ZONE 'UTC') DESC, id DESC);"
             "CREATE INDEX request_submitter_queue_idx ON request (submitter) "
             "WHERE state IN ('pending','sending','retry_wait','needs_resolution');"},
-        // v3 (PR 1.10, retention): deleting a request now works with attempts (the foreign key
+        // v3 (retention): a request delete takes its attempts with it (the foreign key
         // cascades), the retention pass's bookkeeping table, the dedup tombstone table, the row
         // trigger that writes a tombstone inside every delete of a keyed ended request, and the
         // partial index the pass's probe reads.

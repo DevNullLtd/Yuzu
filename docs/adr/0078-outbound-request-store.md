@@ -54,8 +54,8 @@ schema change.
 9. **Variables are stored as the canonical bytes**, in a `bytea` column (the bytes hold length
    prefixes, so they can hold NUL), so the digest and the stored value cannot drift and no JSON is
    parsed. They are kept in clear text until the request is deleted by retention (see "Update:
-   retention" below, which replaces the original statement that the schema has no
-   `dedup_tombstone` and that request rows are the dedup record).
+   retention" below: the dedup record of a deleted request is kept in the
+   `dedup_tombstone` table).
 10. **No foreign key across stores.** A deleted connection leaves its requests; the sender ends them
     `dead` with the reason `connection_removed`.
 11. **`audit_owed`** is in the schema from v1 and written `false` here. The design is that the sender
@@ -76,13 +76,13 @@ schema change.
 
 ## Update: retention
 
-Ended requests are now deleted, and the request store gains the `dedup_tombstone` table that
-decision 9 said it did not have.
+Ended requests are deleted, and the dedup record of a deleted keyed request is kept in the
+`dedup_tombstone` table.
 
 1. **One stage, 30 days.** A request in `delivered`, `dead`, `cancelled`, `expired` or `abandoned` is
    deleted 30 days after its last update, which for an ended request is the moment it ended. The
    request row, its variable values and its attempt records go together (the foreign key from
-   `attempt` to `request` now cascades). A request in `pending`, `sending`, `retry_wait` or
+   `attempt` to `request` cascades). A request in `pending`, `sending`, `retry_wait` or
    `needs_resolution` is never selected, at any age. An ended request whose audit row is still owed
    (`audit_owed` or `submit_audit_owed`) is not selected until the flag clears. `dead` is pruned like
    the others; the rule for an ordered key's blocking head is a later decision and will amend the

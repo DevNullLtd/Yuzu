@@ -101,7 +101,7 @@ Deleted rows remain in database backups and write-ahead log until those expire, 
 applies. A caller key is stored in the clear; do not put personal data in one. Credentials are never
 stored in a request. Reads never return the variables.
 
-The prune runs every hour on every replica. After an upgrade, or after the server was stopped for a
+The prune runs every hour on every replica. When it has no stored clock reading, or after the server was stopped for a
 day or more with requests then due, the first pass can decline with a warning in the log and
 delete nothing; the next pass deletes, or the one after it when every ended request (one whose
 audit row is written) is already old enough to delete. There is nothing to configure and no switch.

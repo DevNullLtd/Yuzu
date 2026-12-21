@@ -269,8 +269,7 @@ Ended requests are deleted; requests that have not ended never are.
   fewer than that cap, so a backlog drains over several hours. A pass that finds an implausible
   clock declines and deletes nothing (see below).
 - **A first or quiet pass can decline.** The guard declines a pass, with one warning in the log,
-  when it has no stored clock reading and rows are already old enough to delete (the first pass after
-  an upgrade), when a day or more has passed since the previous pass and rows are due (a server that
+  when it has no stored clock reading and rows are already old enough to delete, when a day or more has passed since the previous pass and rows are due (a server that
   was stopped), or when every dated row is old enough to delete (for example after a quiet 30 days).
   The next pass with the same facts deletes. This is expected, not an alarm. A first pass with no
   stored clock reading is counted as `declined_bootstrap`, unless every dated row is old enough to
