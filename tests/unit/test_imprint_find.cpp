@@ -1106,6 +1106,27 @@ TEST_CASE("imprint not-indexed: a row that is not exactly the one row reads unkn
     }
 }
 
+TEST_CASE("imprint answer state: a row whose kind is misspelled, or is none this build writes, reads unknown",
+          "[imprint][find][state]") {
+    auto answers = both_answers(snapshot_of({{of_kind("NTFS"), {}}}));
+    answers.push_back(whole_answer());
+    for (const auto& rows : answers) {
+        REQUIRE(answer_state(rows).known);
+        for (std::size_t i = 0; i + 1 < rows.size(); ++i) {
+            // the first letter of the kind in capitals (every kind this build writes begins with a lower-case letter)
+            REQUIRE((rows[i][0] >= 'a' && rows[i][0] <= 'z'));
+            auto edited = rows;
+            edited[i][0] = static_cast<char>(rows[i][0] - 'a' + 'A');
+            INFO("row " << i << ": " << rows[i]);
+            CHECK_FALSE(answer_state(edited).known);
+        }
+        // a row of a kind no build writes, the trailer's count made to agree so that only the rule can refuse it
+        auto extra = rows;
+        extra.insert(extra.end() - 1, "unknown_kind|x");
+        CHECK_FALSE(answer_state(recounted(extra)).known);
+    }
+}
+
 // ---- the hand-off to the worker ------------------------------------------------------------------------------
 
 namespace {

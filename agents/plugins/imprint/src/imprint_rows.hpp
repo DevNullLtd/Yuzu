@@ -404,6 +404,12 @@ namespace detail {
     }
 }
 
+/// The kinds of row this build writes that answer_state counts nothing from and reads no field of.
+[[nodiscard]] inline bool is_ignored_kind(std::string_view kind) noexcept {
+    return kind == "indexing" || kind == "store" || kind == "baseline" || kind == "exclusions_dropped" ||
+           kind == "gaps_dropped";
+}
+
 [[nodiscard]] inline std::optional<int64_t> whole_number(std::string_view text) {
     int64_t value = 0;
     const auto* end = text.data() + text.size();
@@ -416,9 +422,10 @@ namespace detail {
 } // namespace detail
 
 /// Reads an answer's rows. The answer is unknown when no trailer is last, a second trailer is present, a row holds
-/// a line break (the store's row-cap marker is appended to the newest retained row), a `not_indexed` row is
-/// anything but one `not_indexed|other_streams`, or any count the trailer states differs from the rows present
-/// (the `rows` count included): a row the store dropped is never read as a row that was not there.
+/// a line break (the store's row-cap marker is appended to the newest retained row), a row's kind is none this
+/// build writes (a misspelt kind is never skipped), a `not_indexed` row is anything but one
+/// `not_indexed|other_streams`, or any count the trailer states differs from the rows present (the `rows` count
+/// included): a row the store dropped is never read as a row that was not there.
 [[nodiscard]] inline AnswerState answer_state(const std::vector<std::string>& lines) {
     AnswerState out;
     const auto is_trailer = [](std::string_view line) { return line.starts_with("find|") || line.starts_with("status|"); };
@@ -465,6 +472,8 @@ namespace detail {
             out.whole_device = out.whole_device || names("off=1") || names("no_volume=1");
         } else if (f[0] == "volumes_dropped") {
             out.whole_device = out.whole_device || f.size() != 2 || detail::whole_number(f[1]).value_or(1) > 0;
+        } else if (!detail::is_ignored_kind(f[0])) {
+            return out; // a kind this build writes under no spelling: the answer is unknown, never read around
         }
     }
     if (trailers != 1 || coverage != 1)
