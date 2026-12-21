@@ -61,13 +61,16 @@ void ScheduleRunner::tick() {
     auto due = std::move(*due_res);
     const std::int64_t now = now_secs();
     // Forget holds for schedules that are no longer due (fired, deleted, disabled) or have lapsed.
+    // A hold ending more than kArmingHoldSeconds from now was set before the clock stepped back:
+    // it is forgotten too, so a backward step cannot stretch a hold past its own length.
     if (!arming_held_until_.empty() || !four_eyes_held_until_.empty()) {
         std::unordered_set<std::string> due_ids;
         for (const auto& s : due)
             due_ids.insert(s.id);
         for (auto* held : {&arming_held_until_, &four_eyes_held_until_}) {
             for (auto it = held->begin(); it != held->end();) {
-                if (it->second <= now || !due_ids.contains(it->first))
+                if (it->second <= now || it->second - now > kArmingHoldSeconds ||
+                    !due_ids.contains(it->first))
                     it = held->erase(it);
                 else
                     ++it;

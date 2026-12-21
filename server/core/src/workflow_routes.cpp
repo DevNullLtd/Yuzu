@@ -5013,7 +5013,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             if (kind == "PolicyFragment") {
                 auto pairs = authorize_fragment(yaml_source, /*precheck=*/true);
                 if (!pairs)
-                    return is_authz_error(pairs.error()) ? std::unexpected(pairs.error())
+                    return is_authz_error(pairs.error()) ? std::unexpected(std::move(pairs.error()))
                                                          : std::expected<void, std::string>{};
                 if (const auto id = PolicyStore::peek_fragment_id(yaml_source); !id.empty())
                     pack_fragment_pairs.emplace(id, std::move(*pairs));

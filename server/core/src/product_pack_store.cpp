@@ -17,8 +17,8 @@
 #include <chrono>
 #include <cstdio>
 #include <format>
-#include <random>
 #include <optional>
+#include <random>
 #include <unordered_set>
 
 // Ed25519 signature verification — OpenSSL EVP on every platform.
@@ -314,6 +314,19 @@ bool hex_decode(const std::string& hex, std::vector<uint8_t>& out) {
         out[i / 2] = static_cast<uint8_t>(byte);
     }
     return true;
+}
+
+// Splits an install_fn or precheck_fn error into its authorization prefix (one of the three
+// kProductPackAuthz*Prefix values, or empty) and the text after it. The prefix views a static
+// literal; the detail views `error`.
+std::pair<std::string_view, std::string_view> split_authz_prefix(std::string_view error) {
+    for (const std::string_view prefix :
+         {kProductPackAuthzMisconfiguredPrefix, kProductPackAuthzUnavailablePrefix,
+          kProductPackAuthzDeniedPrefix}) {
+        if (error.starts_with(prefix))
+            return {prefix, error.substr(prefix.size())};
+    }
+    return {std::string_view{}, error};
 }
 
 } // namespace
@@ -677,10 +690,11 @@ ProductPackStore::install(const std::string& yaml_bundle, ItemInstallFn install_
         return kind;
     };
     // WP06 F4 (D5): install by kind, stably within a kind, so a fragment is stored before a Policy
-    // that names it. (A pack's InstructionDefinition is stored under a generated id, so no fragment
+    // that names it. A pack's InstructionDefinition is stored under a generated id, so no fragment
     // in the same pack can name it: a fragment is authorized against definitions that already
-    // exist, which is what lets the pre-check below run before anything is stored, #10614.) A kind this loop does not know goes last (its install_fn refuses it). The compensation
-    // walk below reverses the installed order, so it still undoes policies before fragments before
+    // exist, which is what lets the pre-check below run before anything is stored (#10614). A kind
+    // this loop does not know goes last (its install_fn refuses it). The compensation walk below
+    // reverses the installed order, so it still undoes policies before fragments before
     // definitions.
     const auto kind_rank = [](const std::string& kind) {
         if (kind == "InstructionDefinition")
@@ -711,14 +725,20 @@ ProductPackStore::install(const std::string& yaml_bundle, ItemInstallFn install_
             if (kinds[i].empty())
                 continue;
             if (auto checked = precheck_fn(kinds[i], documents[i]); !checked) {
+                // The same shape as a refusal the loop below meets with nothing stored: the
+                // authorization prefix (if any) at byte 0, then "pack refused, nothing stored: ",
+                // then "<kind>: <reason>".
+                const auto [prefix, detail] = split_authz_prefix(checked.error());
+                std::string reason = kinds[i] + ": " + std::string(detail);
                 if (partial_result) {
-                    partial_result->errors = {kinds[i] + ": " + checked.error()};
+                    partial_result->errors = {reason};
                     partial_result->total_items = static_cast<int>(install_order.size());
                     partial_result->installed_count = 0;
                 }
                 spdlog::warn("ProductPackStore: pack '{}' refused before any item was stored ({})",
                              sanitize_for_log(pack_name), kinds[i]);
-                return std::unexpected(std::move(checked.error()));
+                return std::unexpected(std::string(prefix) +
+                                       "pack refused, nothing stored: " + reason);
             }
         }
     }
@@ -753,25 +773,22 @@ ProductPackStore::install(const std::string& yaml_bundle, ItemInstallFn install_
             // in a multi-document bundle where an earlier item already installed, continuing the
             // loop would let the pack persist with this item silently missing. Mirrors
             // uninstall()'s identical origin-store-DB-error-aborts-immediately shape below.
-            // The items this call already stored are removed below (compensate_and_fail), so a
-            // retry once the database answers starts clean rather than meeting them.
+            // The items this call already stored are removed below (compensate_and_fail, best
+            // effort: it stops at the first undo that also meets a database error). Only a full
+            // undo ("compensated N/N") leaves nothing for a retry to meet.
             db_failure = std::string(kProductPackDbErrorPrefix) + "failed to install " + kind +
                          " item: " + result.error();
             break;
         } else {
             // An authorization refusal keeps its HTTP class through the aggregation below (the
             // prefix must sit at byte 0 of the final error): strip it here, remember the class.
-            std::string_view detail = result.error();
-            if (detail.starts_with(kProductPackAuthzMisconfiguredPrefix)) {
+            const auto [prefix, detail] = split_authz_prefix(result.error());
+            if (prefix == kProductPackAuthzMisconfiguredPrefix)
                 authz_misconfigured = true;
-                detail.remove_prefix(kProductPackAuthzMisconfiguredPrefix.size());
-            } else if (detail.starts_with(kProductPackAuthzUnavailablePrefix)) {
+            else if (prefix == kProductPackAuthzUnavailablePrefix)
                 authz_unavailable = true;
-                detail.remove_prefix(kProductPackAuthzUnavailablePrefix.size());
-            } else if (detail.starts_with(kProductPackAuthzDeniedPrefix)) {
+            else if (prefix == kProductPackAuthzDeniedPrefix)
                 authz_denied = true;
-                detail.remove_prefix(kProductPackAuthzDeniedPrefix.size());
-            }
             errors.push_back(kind + ": " + std::string(detail));
             // #10614: an authorization answer refuses the whole pack: install nothing more.
             if (authz_misconfigured || authz_unavailable || authz_denied)
@@ -813,7 +830,10 @@ ProductPackStore::install(const std::string& yaml_bundle, ItemInstallFn install_
         // Every document's failure reason, not just the first — a bundle with several
         // independently-wrong documents previously only ever told the caller about one.
         populate_partial_result();
-        return std::unexpected(std::string(authz_prefix) + "no items installed: " + join_errors());
+        if (!authz_prefix.empty()) // #10614: refused for authorization, nothing stored
+            return std::unexpected(std::string(authz_prefix) +
+                                   "pack refused, nothing stored: " + join_errors());
+        return std::unexpected("no items installed: " + join_errors());
     }
 
     // F031/#3481 (gov Gate 2 finding, security-guardian): factored out so every failure path
@@ -860,13 +880,28 @@ ProductPackStore::install(const std::string& yaml_bundle, ItemInstallFn install_
         std::size_t attempted = 0;
         if (compensate_fn) {
             std::unordered_set<std::string> already_compensated;
+            // An undo that meets a database error stops the walk: the database that failed is
+            // unlikely to answer the next one, and each try can wait for a connection on this
+            // request thread. The items not tried still count in M, so the answer reads N < M.
+            bool db_down = false;
             for (auto it = items_to_store.rbegin(); it != items_to_store.rend(); ++it) {
                 if (!already_compensated.insert(it->kind + '\x1f' + it->item_id).second)
                     continue;
                 ++attempted;
+                if (db_down) {
+                    spdlog::error("ProductPackStore: install compensation NOT TRIED for {} '{}' "
+                                  "after {} for pack '{}' (an earlier undo met a database error) "
+                                  "— orphaned sibling content requires manual/operator cleanup",
+                                  it->kind, sanitize_for_log(it->item_id), log_context,
+                                  sanitize_for_log(pack_name));
+                    continue;
+                }
                 bool ok = false;
                 try {
-                    ok = compensate_fn(it->kind, it->item_id).has_value();
+                    const auto undone = compensate_fn(it->kind, it->item_id);
+                    ok = undone.has_value();
+                    if (!ok && is_generic_db_error(undone.error()))
+                        db_down = true;
                 } catch (const std::exception& e) {
                     spdlog::error(
                         "ProductPackStore: install compensation THREW for {} '{}' after {} "
@@ -926,8 +961,7 @@ ProductPackStore::install(const std::string& yaml_bundle, ItemInstallFn install_
     // error keeps its authorization prefix at byte 0 so the route answers 403 or 503.
     if (!authz_prefix.empty())
         return compensate_and_fail("authorization refusal after items were stored",
-                                   std::string(authz_prefix) +
-                                       "pack refused, nothing kept: " + join_errors());
+                                   std::string(authz_prefix) + "pack refused: " + join_errors());
 
     // Gate 8 review (Fable, external): a bundle whose documents assign the same item id
     // twice would otherwise reach the persist transaction below, violate
