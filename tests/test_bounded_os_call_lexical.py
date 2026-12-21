@@ -365,6 +365,10 @@ FILE_EA_RUN_CALL = re.compile(
     r"\brun\(\s*g_file_ea_slot\s*,\s*\[&(\w+)\s*,\s*access\s*\]\s*\{\s*return\s+os_ops\(\s*std::move\(\s*\1\s*\)"
     r"\s*,\s*access\s*\)\s*;\s*\}")
 FILE_EA_ALIAS = re.compile(r"\bNoReparseHandle\s+\w+\s*[({]\s*[\w:]+(?:(?:\.|->)\w+)*?(?:\.|->)get\s*\(")
+# (j): the handle hash's one owner of each handle: no second owning construction from the held handle's get() or
+# from the caller's raw handle (the constructor adopts what it is given, so a second owner closes it twice).
+HANDLE_HASH_RAW_ALIAS = re.compile(
+    r"\bNoReparseHandle\s+\w+\s*[({]\s*(?:(?:static|reinterpret)_cast\s*<[^<>]*>\s*\(\s*)?file_handle\b")
 INCLUDE = re.compile(r"^[ \t]*#[ \t]*include\b", re.M)
 DRIVER = re.compile(r'[ \t]*[<"][^<>"\n]*\bbounded_single_flight\.hpp[>"]')
 TOKEN = re.compile(
@@ -582,6 +586,10 @@ def core_problems(core_srcs):
             for m in HANDLE_HASH_SIGNATURE.finditer(code):
                 found.append(f"{rel}: a handle hash function takes {m[1]!r}: an exported production function "
                              "takes no std::function and no default argument (ADR-3008 D5)")
+            if rel.endswith("win_file_hash.cpp"):
+                for m in (*FILE_EA_ALIAS.finditer(code), *HANDLE_HASH_RAW_ALIAS.finditer(code)):
+                    found.append(f"{rel}: makes an owner of a handle from the held handle's get() or the raw handle: "
+                                 "one owner closes each handle, on the worker (ADR-3008 D3)")
         if rel in DESCRIPTOR_HASH_UNIT:
             for m in DESCRIPTOR_HASH_SIGNATURE.finditer(code):
                 found.append(f"{rel}: hash_open_descriptor takes {m[1]!r}: an exported production function "
@@ -904,6 +912,10 @@ class BoundedOsCall(unittest.TestCase):
             (source, "SetFilePointer(h, 0, 0, FILE_BEGIN);", "spells SetFilePointer"),
             (source, "SetFilePointerEx(h, o, &n, FILE_CURRENT);", "spells SetFilePointerEx"),
             (source, "spdlog::warn(\"{}\", 1);", "spells spdlog"),
+            (source, "yuzu::win::NoReparseHandle alias{held.get()};", "makes an owner of a handle"),
+            (source, "yuzu::win::NoReparseHandle alias{os->duplicate.get()};", "makes an owner of a handle"),
+            (source, "yuzu::win::NoReparseHandle alias{static_cast<HANDLE>(file_handle)};", "makes an owner of a handle"),
+            (source, "yuzu::win::NoReparseHandle alias(file_handle);", "makes an owner of a handle"),
             (header, "inline auto log = spdlog::default_logger();", "spells spdlog"),
             (held, "auto f = FILE_FLAG_BACKUP_SEMANTICS;", "spells FILE_FLAG_BACKUP_SEMANTICS"),
             (held, "AdjustTokenPrivileges(t, FALSE, &n, 0, 0, 0);", "spells AdjustTokenPrivileges"),
