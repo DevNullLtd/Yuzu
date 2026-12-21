@@ -55,4 +55,42 @@ struct KeyHit {
     std::string payload_digest_hex;
 };
 
+/// What one operator state change did (PR 1.9). `applied` is false when the guarded statement
+/// matched no row (the request is not in the state, or has not the attempt number, the change
+/// needs); `state_after` and `generation` then hold nothing meaningful and the caller reads the
+/// request again to learn why. Never carries a variable, a reference or a note.
+struct TransitionOutcome {
+    bool applied = false;
+    RequestState state_after = RequestState::Pending;
+    std::int32_t generation = 1;
+};
+
+/// The columns an operator action needs to classify a request, read without parsing the rest of
+/// the row, so a row the checked parser refuses can still be cancelled or abandoned.
+struct RequestHead {
+    RequestState state = RequestState::Pending;
+    std::int32_t attempt_no = 0;
+    std::int32_t generation = 1;
+    std::optional<std::string> outcome_reason;
+    bool audit_owed = false; ///< the sender's outcome audit row for `attempt_no` is still owed
+};
+
+/// One send attempt of a request, as evidence for an operator. Times are milliseconds since the
+/// epoch, authored by the database. `result` and `settled_at_ms` are unset while the attempt has
+/// no result (an ambiguous send whose claim was lost). Holds no vendor text, token or variable.
+struct AttemptEvidence {
+    std::int32_t attempt_no = 0;
+    std::int64_t send_intent_at_ms = 0;
+    std::optional<std::string> result;
+    std::optional<std::int64_t> settled_at_ms;
+    bool late_result = false; ///< the result arrived after the claim was lost
+};
+
+/// Requests held in `needs_resolution` now: how many, and how long the oldest has waited by the
+/// database's clock (0 when none).
+struct NeedsResolutionStats {
+    std::int64_t count = 0;
+    std::int64_t oldest_age_seconds = 0;
+};
+
 } // namespace yuzu::server::outbound
