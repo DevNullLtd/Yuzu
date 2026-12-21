@@ -200,11 +200,19 @@ inline bool requires_approval(std::string_view mcp_tier,
         // permission (approval_routes.cpp). Because AuthRoutes::require_permission mirrors this
         // rule on every non-MCP transport, a supervised-tier token is also refused (403) on the
         // REST submit and is pointed at the MCP tool. The operator and readonly tiers never reach
-        // it: tier_allows() admits only Read there. DELIBERATELY ABSENT: OutboundRequest:Write
-        // (the cancel and resolve of a later release, which decides how those are gated), and
-        // OutboundRequest:Read (a read needs no ticket).
+        // it: tier_allows() admits only Read there. OutboundRequest:Read is DELIBERATELY ABSENT
+        // (a read needs no ticket).
         if (securable_type == "OutboundRequest" && operation == "Execute")
             return true;
+
+        // OutboundRequest:Write (cancel_outbound_request and resolve_outbound_request, and the
+        // REST routes POST /api/v1/outbound/requests/{id}/cancel and .../resolve): an operator
+        // ends a queued request, or settles one whose send outcome is unknown, and a resolve
+        // may queue a second send. Both tools need an approval ticket at the supervised tier,
+        // and the two REST routes refuse a supervised-tier token as the submit does (this rule
+        // is shared by AuthRoutes::require_permission). Operator and readonly tokens never
+        // reach it: tier_allows() admits only Read there.
+        if (securable_type == "OutboundRequest" && operation == "Write") return true;
 
         // ApiToken:Write (create_api_token / POST /api/v1/tokens) gates here too
         // (gov security-guardian finding, #2146 B4 fix round): minting a NEW

@@ -49,6 +49,8 @@ SubmitAuditRow build_submit_row(const RequestRecord& r) {
     return row;
 }
 
+} // namespace
+
 /// The outcome row of one request, from its stored columns only; nullopt when the columns do not
 /// say what to record. A request that is `pending` or `sending` has no outcome to record yet, and
 /// a settled one with no reason is not one the sender settled. (The submit row is separate: see
@@ -76,8 +78,6 @@ std::optional<SubmitAuditRow> build_outcome_row(const RequestRecord& r) {
         (r.external_ref ? " has_ref=true" : " has_ref=false") + " reconciled=true";
     return row;
 }
-
-} // namespace
 
 bool StoreReconcilerBackend::open() const {
     return requests_.is_open();

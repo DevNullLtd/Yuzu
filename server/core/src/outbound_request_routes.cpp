@@ -13,6 +13,7 @@
 #include <string_view>
 #include <utility>
 
+#include <spdlog/spdlog.h>
 #include <yuzu/metrics.hpp>
 
 #include "body_cap_policy.hpp" // the pre-routing twin of kSubmitBodyMaxBytes
@@ -40,6 +41,8 @@ static_assert(resolve_body_cap("POST", "/api/v1/outbound/requests").max_json_val
 
 constexpr const char* kSubmitVerb = "outbound.request.submit";
 constexpr std::int64_t kDefaultPage = 50;
+/// The start of every reason an operator action writes (outbound_request.hpp, `reason`).
+constexpr std::string_view kOperatorReasonPrefix = "operator_";
 /// Hex characters of the payload digest a get shows.
 constexpr std::size_t kDigestPrefixChars = 16;
 const std::string kTargetType{ob::kRequestTargetType};
@@ -216,9 +219,49 @@ json request_view(const RequestRecord& r, std::string_view connection_slug) {
     v["has_caller_key"] = r.caller_key.has_value();
     v["payload_digest"] = r.payload_digest_hex.substr(0, kDigestPrefixChars);
     v["audit_pending"] = r.audit_owed;
+    json actions = json::array();
+    for (const auto action : accepted_actions(r.state))
+        actions.push_back(std::string{action});
+    v["accepted_actions"] = std::move(actions);
+    v["resolved_by_operator"] =
+        r.outcome_reason.has_value() && r.outcome_reason->starts_with(kOperatorReasonPrefix);
     if (r.external_ref)
         v["external_ref"] = *r.external_ref;
     return v;
+}
+
+std::vector<std::string_view> accepted_actions(RequestState state) {
+    switch (state) {
+    case RequestState::Pending:
+    case RequestState::RetryWait:
+        return {"cancel"};
+    case RequestState::NeedsResolution:
+        return {"delivered", "send_again", "abandon"};
+    case RequestState::Sending:
+    case RequestState::Delivered:
+    case RequestState::Dead:
+    case RequestState::Cancelled:
+    case RequestState::Expired:
+    case RequestState::Abandoned:
+    case RequestState::kCount:
+        break;
+    }
+    return {};
+}
+
+json attempts_view(const std::vector<AttemptEvidence>& attempts) {
+    json rows = json::array();
+    for (const auto& a : attempts) {
+        json row{{"attempt_no", a.attempt_no},
+                 {"send_intent_at_ms", a.send_intent_at_ms},
+                 {"late_result", a.late_result}};
+        if (a.result)
+            row["result"] = *a.result;
+        if (a.settled_at_ms)
+            row["settled_at_ms"] = *a.settled_at_ms;
+        rows.push_back(std::move(row));
+    }
+    return rows;
 }
 
 } // namespace outbound
@@ -445,15 +488,35 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
              [this, read_gate, slug_of](const httplib::Request& req, httplib::Response& res) {
                  if (!read_gate(req, res))
                      return;
-                 const auto found = deps_.get_fn(req.matches[1].str());
+                 const std::string id = req.matches[1].str();
+                 const auto found = deps_.get_fn(id);
                  if (!found) {
+                     // A store fault on a request whose classifying columns still read means the
+                     // row exists and cannot be parsed: say so, and keep cancel and abandon (which
+                     // never parse the row) reachable by id.
+                     if (found.error() == ob::RequestError::DbError && deps_.head_fn &&
+                         deps_.head_fn(id)) {
+                         spdlog::warn("outbound request {} cannot be read by the checked parser", id);
+                         rest_error(res, 422, ob::kUnreadableRowMessage, ob::kUnreadableRowReason,
+                                    ob::kUnreadableRowRemediation);
+                         return;
+                     }
                      refuse_read(res, found.error());
                      return;
                  }
                  std::map<std::int64_t, std::string> slugs;
-                 res.set_content(
-                     ok_json(ob::request_view(*found, slug_of(slugs, found->connection_id))),
-                     "application/json");
+                 auto view = ob::request_view(*found, slug_of(slugs, found->connection_id));
+                 // The evidence an operator decides on. Without it the read fails rather than
+                 // showing a request that looks undecidable.
+                 if (found->state == ob::RequestState::NeedsResolution && deps_.attempts_fn) {
+                     const auto attempts = deps_.attempts_fn(id);
+                     if (!attempts) {
+                         refuse_read(res, attempts.error());
+                         return;
+                     }
+                     view["attempts"] = ob::attempts_view(*attempts);
+                 }
+                 res.set_content(ok_json(std::move(view)), "application/json");
              });
 }
 

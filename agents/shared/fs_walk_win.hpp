@@ -67,7 +67,9 @@
  *  - last-write time is compared at 100 ns resolution on the same handle, but a writer that rewrites
  *    a file and restores its size and time cannot be told from no change (the POSIX leg's residual).
  *  - Every listing and page reports the identity of the held handle (ListResult::dev, file_id and birth): the
- *    64-bit volume serial, the file id and the creation stamp. Listing ids are stable on NTFS only, decided by the
+ *    64-bit volume serial, the file id and the creation stamp. The device of a file's stamp (content_stamp) is the
+ *    same value, from the one `win_detail::device_of`, so a stamp and the listing of its directory name one volume
+ *    in one spelling. Listing ids are stable on NTFS only, decided by the
  *    filesystem's name (read from the volume root's handle unless the caller names it); a volume that keeps no
  *    stable id, or whose name the OS does not answer, reports file_id 0, and the walker then never pages that
  *    directory (PAGED DIRECTORIES on walk_ordered, fs_walk.hpp).
@@ -720,6 +722,17 @@ struct Stamp {
     return s;
 }
 
+/// The device of an open handle, the one spelling the listing (ListResult::dev) and the stamp (FileStamp::dev) share,
+/// so a file's stamp and its directory's listing name one volume with one value: the 64-bit volume serial FileIdInfo
+/// gives, or, where that query is not answered (the FAT family), the handle's 32-bit volume serial. 0 when neither is.
+[[nodiscard]] inline std::uint64_t device_of(HANDLE h) {
+    FILE_ID_INFO id{};
+    if (GetFileInformationByHandleEx(h, FileIdInfo, &id, sizeof(id)))
+        return id.VolumeSerialNumber;
+    BY_HANDLE_FILE_INFORMATION info{};
+    return GetFileInformationByHandle(h, &info) ? info.dwVolumeSerialNumber : 0;
+}
+
 /// What one pass over a directory carries between its calls: the 8-byte aligned storage of the records, the first-call
 /// flag (the first call restarts the scan, the next ones continue it), and the OS error of the call that failed.
 struct Scan {
@@ -991,10 +1004,10 @@ private:
         }
     }
 
-    /// The directory `dir` and its identity, read from the held handle into `out`: the 128-bit FileIdInfo gives the
-    /// device (the 64-bit volume serial) and, where ids are stable, the id; where it is not answered (the FAT family)
-    /// the device is the 32-bit serial of the volume root and the id is UNKNOWN. The creation stamp comes from the
-    /// same handle. A failure leaves `out.error` set (and `out.cause` for an open that failed).
+    /// The directory `dir` and its identity, read from the held handle into `out`: the device is `win_detail::device_of`
+    /// (the one spelling a file's stamp uses too) and the 128-bit FileIdInfo gives, where ids are stable, the id; where
+    /// it is not answered (the FAT family) the id is UNKNOWN. The creation stamp comes from the same handle. A failure
+    /// leaves `out.error` set (and `out.cause` for an open that failed).
     [[nodiscard]] Acquired open_listing(const std::string& dir, ListResult& out) {
         Acquired a = acquire(dir);
         if (a.failure) {
@@ -1002,18 +1015,15 @@ private:
             out.cause = a.failure->list;
             return a;
         }
-        FILE_ID_INFO info{};
-        if (::GetFileInformationByHandleEx(a.handle, FileIdInfo, &info, sizeof(info)) != 0) {
-            out.dev = info.VolumeSerialNumber;
-            out.file_id = win_rules::stable_id(stable_, win_detail::read_u64(info.FileId.Identifier),
-                                               win_detail::read_u64(info.FileId.Identifier + 8));
-        } else {
-            out.dev = volume_->identity().volume_serial;
-        }
+        out.dev = win_detail::device_of(a.handle);
         if (out.dev == 0) { // a listing without a device is not one
             out.error = true;
             return a;
         }
+        FILE_ID_INFO info{};
+        if (::GetFileInformationByHandleEx(a.handle, FileIdInfo, &info, sizeof(info)) != 0)
+            out.file_id = win_rules::stable_id(stable_, win_detail::read_u64(info.FileId.Identifier),
+                                               win_detail::read_u64(info.FileId.Identifier + 8));
         FILE_BASIC_INFO basic{};
         if (::GetFileInformationByHandleEx(a.handle, FileBasicInfo, &basic, sizeof(basic)) != 0)
             out.birth = birth_micros_from_filetime(static_cast<std::uint64_t>(basic.CreationTime.QuadPart));
@@ -1114,7 +1124,8 @@ private:
     return v;
 }
 
-/// The stamp of an open handle (fs_read::stamped_chunk): volume serial, file index, size, last-write time and
+/// The stamp of an open handle (fs_read::stamped_chunk): the device (`win_detail::device_of`, the value the listing of
+/// the file's directory reports as ListResult::dev), file index, size, last-write time and
 /// ChangeTime (FileBasicInfo), the last two converted the same way, and the CreationTime from the same query
 /// (information only: it is out of the stamp's equality, and a zero CreationTime is absent). ChangeTime is
 /// whatever the volume reports, and equality is all the reader asks of it. What the stamp cannot see is in fs_read.hpp. nullopt when either
@@ -1130,7 +1141,7 @@ private:
                                 info.ftLastWriteTime.dwLowDateTime;
     const auto change = static_cast<std::uint64_t>(basic.ChangeTime.QuadPart);
     const auto birth = birth_seconds_from_filetime(static_cast<std::uint64_t>(basic.CreationTime.QuadPart));
-    return fs_read::FileStamp{info.dwVolumeSerialNumber,
+    return fs_read::FileStamp{win_detail::device_of(h),
                               (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow,
                               (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow,
                               unix_seconds_from_filetime(ticks),

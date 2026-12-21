@@ -85,6 +85,28 @@ and `get_outbound_request`. See [outbound requests](outbound-requests.md). What 
 - **Three new OpenAPI operations.** The document gains `postOutboundRequests`, `getOutboundRequests` and `getOutboundRequestsById`, all typed. No existing `operationId` changed, so a generated client only gains three methods.
 - No outbound pack ships in this release, so there is nothing to submit until one is installed.
 
+## Behaviour change: operators can cancel and resolve outbound requests (REST and MCP)
+
+Administrators can now end a queued outbound request (`POST /api/v1/outbound/requests/{id}/cancel`,
+MCP `cancel_outbound_request`) and settle one whose send outcome is unknown
+(`POST /api/v1/outbound/requests/{id}/resolve`, MCP `resolve_outbound_request`). See
+[outbound requests](outbound-requests.md) and the [operator runbook](../outbound-runbook.md). What
+changes on upgrade:
+
+- **`OutboundRequest:Write` is now used.** It was seeded to the Administrator role in the previous
+  release and nothing used it. Both routes and both tools need it.
+- **Both REST routes need MFA step-up on a browser session**, and a supervised MCP token is refused on
+  them and must use the tools with an approval ticket. The approver also needs `OutboundRequest:Write`.
+- **Sending again can deliver a request twice.** It needs `confirm_duplicate_risk: true`, and every
+  resolve names the attempt the operator saw.
+- **New reasons** `operator_cancelled`, `operator_delivered`, `operator_resend` and
+  `operator_abandoned` can appear on a request, and the get view gains `accepted_actions`,
+  `resolved_by_operator` and, for a `needs_resolution` request, `attempts`.
+- **New metrics** show the backlog: `yuzu_server_outbound_needs_resolution`,
+  `yuzu_server_outbound_needs_resolution_oldest_age_seconds` and the counter
+  `yuzu_server_outbound_operator_actions_total`.
+- **Two new OpenAPI operations.** The document gains `postOutboundRequestsByIdCancel` and `postOutboundRequestsByIdResolve`, both typed. No existing `operationId` changed, so a generated client only gains two methods.
+
 ## Behaviour change: new `outbound_request_store` schema
 
 The server creates the `outbound_request_store` schema (tables `request` and `attempt`) at its first
@@ -3625,7 +3647,7 @@ the session store it uses to end the account's sessions the same way.
 
 ## ⚠️ Breaking: the OpenAPI document is larger and typed, every operation has an `operationId`, and there is a `/swagger` page
 
-**What changed.** `GET /api/v1/openapi.json` now gives 329 of its 331 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 83 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 83 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
+**What changed.** `GET /api/v1/openapi.json` now gives 331 of its 333 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 83 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 83 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
 
 **Who is affected.** Anyone who generates a client from the document (typed return types, renamed methods and a changed security-scheme model can break generated code), anyone who compares or hash-pins the document byte for byte, and any agentic worker that reads `yuzu://openapi` into its context.
 

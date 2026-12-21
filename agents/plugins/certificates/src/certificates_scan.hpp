@@ -222,6 +222,12 @@ enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh, pe,
     return m != Magic::none && m != Magic::pe && m != Magic::macho;
 }
 
+// ---- the scan's cursor ----
+
+/// A scan seals its cursor under its own label, so a token of `discover` is refused by `scan` and a token of `scan` by
+/// `discover` before any plan is built. The bounds are discover's.
+inline constexpr cd::CursorShape kScanCursor{.label = "yuzu.certificates.scan.cursor"};
+
 // ---- the keystore password a scan names ----
 
 /// The request parameter that names the ONE keystore password of a scan: the KEY of a secret the operator configured
@@ -1346,8 +1352,8 @@ scan_dir_rule(const ScanRoot& root, const char* operator_password, std::shared_p
 
 // ---- container layers (ADR-3010 container source) ----
 //
-// The plan holds exactly two sources for the container stores of a Linux host, whatever the stores hold: a source id is
-// part of the plan hash a cursor carries, so a source per layer would end a paged run with `bad_cursor` whenever a
+// The plan holds exactly two sources for the container stores of a Linux host, whatever the stores hold: a cursor names
+// its source by id, so a source per layer would read as a source that left the plan (`plan_changed`) whenever a
 // container started or stopped between two slices. Each source resolves its store (resolve_layers, which uses only the
 // store's own metadata files, never a runtime socket) once per slice and then reads the layers it names, in key order,
 // each as a walk of its root under the machine roots' candidate, sniff and key-directory rules and a parser with NO
@@ -1591,6 +1597,7 @@ inline void add_layer_props(cd::Item& item, const layers::LayerRoot& layer) {
     if (!read.ok) { // that layer gave no answer: a gap on the store, and the read goes on with the next layer
         chunk.gaps.push_back({cd::CoverageState::partial, read.failure.reason});
     } else {
+        chunk.charged = read.charged; // the layer's read spent a try: the driver may take it back
         for (cd::SourceStatus& gap : read.gaps)
             chunk.gaps.push_back(std::move(gap));
         if (!read.unanswered.empty()) { // the content reader did not answer: the store's read is asked again at that layer

@@ -29,6 +29,12 @@
 /// itself before the service runs: a federated principal, an engine principal and a body that does
 /// not parse (result `denied`); the permission and tier gates write their own. Reads write no row.
 ///
+/// READ OF A REQUEST THE STORE CANNOT PARSE (PR 1.9). When the checked read of one request fails
+/// with a store fault, the route reads the classifying columns; when they read, the request exists
+/// but its row is not readable and the answer is 422 `unreadable_row` (the id is logged), so an
+/// operator can still cancel or abandon it by id. When they do not read either, it is a store
+/// fault (503).
+///
 /// Reads are administrator-only for now (the securable is seeded to Administrator only). A later
 /// grant to other roles needs per-submitter scoping first (the owner filter in the store query,
 /// before paging); until then a grant of `OutboundRequest:Read` shows every request.
@@ -42,6 +48,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -110,6 +117,14 @@ struct SubmitBodyFault {
 /// at most kSubmitBodyMaxBytes. It checks shape only; the enqueue service judges the values.
 [[nodiscard]] std::expected<SubmitBody, SubmitBodyFault> parse_submit_body(std::string_view body);
 
+// --- the answer for a request the checked parser refuses ----------------------------------------
+inline constexpr std::string_view kUnreadableRowReason = "unreadable_row";
+inline constexpr std::string_view kUnreadableRowMessage =
+    "the request exists but its stored row cannot be read";
+inline constexpr std::string_view kUnreadableRowRemediation =
+    "cancel it, or resolve it with the action abandon, using its id; an answer that refuses the "
+    "action names the state the request is in";
+
 // --- views ---------------------------------------------------------------------------------------
 
 /// One row of a list. Never the variables, the attempt token, the claim, the namespace key, the
@@ -119,10 +134,22 @@ struct SubmitBodyFault {
                                                std::string_view connection_slug);
 
 /// The full view of one request: the list fields and `submitter`, `generation`, `pack_version`,
-/// `has_caller_key`, `payload_digest` (a prefix), `audit_pending` and, when there is one,
-/// `external_ref`: untrusted vendor text, shown here only. Still no variables, token, claim or key.
+/// `has_caller_key`, `payload_digest` (a prefix), `audit_pending`, `accepted_actions` (what an
+/// operator may do with it now: `cancel` for a pending or retry_wait request; `delivered`,
+/// `send_again` and `abandon` for one in needs_resolution; none otherwise),
+/// `resolved_by_operator` (true when an operator's action set the latest reason: Yuzu did not
+/// verify it) and, when there is one, `external_ref`: untrusted vendor text, or the reference an
+/// operator recorded, shown here only. Still no variables, token, claim or key.
 [[nodiscard]] nlohmann::json request_view(const RequestRecord& record,
                                           std::string_view connection_slug);
+
+/// The operator actions a request in `state` accepts, as the route and tool spell them.
+[[nodiscard]] std::vector<std::string_view> accepted_actions(RequestState state);
+
+/// The attempts of a request as evidence for an operator: per attempt its number, the time the
+/// send was recorded, its result and settle time when it has them, and `late_result`. Never vendor
+/// text, a token or a variable. Timestamps are milliseconds since the epoch.
+[[nodiscard]] nlohmann::json attempts_view(const std::vector<AttemptEvidence>& attempts);
 
 } // namespace outbound
 
@@ -156,6 +183,13 @@ public:
     /// The slug of a connection id, or nullopt when it is gone or could not be read. Opens no
     /// credential.
     using SlugFn = std::function<std::optional<std::string>(std::int64_t connection_id)>;
+    /// The attempts of a request (evidence of a needs_resolution request; PR 1.9).
+    using AttemptsFn = std::function<std::expected<std::vector<outbound::AttemptEvidence>,
+                                                   outbound::RequestError>(std::string_view id)>;
+    /// The classifying columns of a request, read without parsing the rest of the row: answers
+    /// whether a request the checked read refused exists (PR 1.9).
+    using HeadFn = std::function<std::expected<outbound::RequestHead, outbound::RequestError>(
+        std::string_view id)>;
 
     struct Deps {
         AuthFn auth_fn;
@@ -171,6 +205,10 @@ public:
         SlugFn slug_fn;
         /// Answers whether the service and the request store are open. Empty = not ready (503).
         std::function<bool()> ready_fn;
+        /// Nullable. Without it a needs_resolution request is shown with no attempt list.
+        AttemptsFn attempts_fn;
+        /// Nullable. Without it a read the store refuses answers as a store fault (503).
+        HeadFn head_fn;
         /// Nullable. Counts the refusals the route makes itself under the three surface reasons of
         /// `yuzu_server_outbound_submit_refused_total` and pre-seeds them at zero.
         yuzu::MetricsRegistry* metrics{nullptr};

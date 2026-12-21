@@ -264,6 +264,33 @@ TEST_CASE("imprint fs posix: a listing that does not come back is unanswered, ne
     CHECK(yuzu::test::spin_until([&] { return !again.ops.list_page(t.walk(t.root), {}, 100, [] { return false; }).error; }));
 }
 
+TEST_CASE("imprint fs posix: a read past its deadline stays the unit's answer after one that never started",
+          "[imprint][fs]") {
+    static std::shared_future<void> gate;
+    std::promise<void> release;
+    gate = release.get_future().share();
+    RealTree t;
+    t.write("a.txt");
+    const auto cancel = std::make_shared<std::atomic<bool>>(true); // a set flag ends the wait after the grace
+    fsw::DirEntry entry;
+    entry.name = "a.txt";
+    entry.type = fsw::DirEntry::Type::file;
+    yuzu::agent::detail::set_walk_read_hook_for_test(+[] { gate.wait(); });
+    // the first unit's stamp holds the volume's stamp slot with a worker that does not come back
+    const UnitFs holder = make_unit_fs(t.unit(), cancel);
+    yuzu::test::must_return_within(60s, "a stalled stamp", [&] { (void)holder.stamp(t.walk(t.root), entry); });
+    // the second unit's stamp finds the slot held and never starts; its listing then runs past its deadline
+    const UnitFs fs = make_unit_fs(t.unit(), cancel);
+    (void)fs.stamp(t.walk(t.root), entry);
+    CHECK(fs.unanswered() == Unanswered::not_asked);
+    yuzu::test::must_return_within(60s, "a stalled listing", [&] {
+        CHECK(fs.ops.list_page(t.walk(t.root), {}, 100, [] { return false; }).error);
+    });
+    yuzu::agent::detail::set_walk_read_hook_for_test(nullptr);
+    release.set_value();
+    CHECK(fs.unanswered() == Unanswered::timed_out);
+}
+
 // ---- hashing ----
 
 namespace {
@@ -348,7 +375,7 @@ TEST_CASE("imprint fs posix: a file replaced after the enumeration stamp is a di
     PendingFile row;
     row.file_id = file_id_of(enumerated.stamp.id);
     row.size = static_cast<int64_t>(enumerated.stamp.size);
-    const Verdict v = classify(row, a);
+    const Verdict v = classify(row, a, enumerated.stamp.dev);
     CHECK(v.kind == Verdict::Kind::pending);
     CHECK(v.reason == "identity_mismatch");
 }

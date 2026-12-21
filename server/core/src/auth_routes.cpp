@@ -260,6 +260,13 @@ std::string approval_gated_remediation(std::string_view securable_type, std::str
                "covers the submit, not the send; a call without the approval_id returns the "
                "pending "
                "ticket for the same arguments, or mints a new one";
+    if (securable_type == "OutboundRequest" && operation == "Write")
+        return "this operation is approval-gated for the supervised MCP tier; call the MCP "
+               "cancel_outbound_request or resolve_outbound_request tool (POST /mcp/v1/): the "
+               "first call returns an approval_id, and once a second administrator with MFA "
+               "approves it, repeat the same call with that approval_id. The approval covers "
+               "the operator action on the request; a call without the approval_id returns the "
+               "pending ticket for the same arguments, or mints a new one";
     // Pairs and routes with no MCP tool: product pack install and uninstall, and the
     // response-templates routes of a definition (the other InstructionDefinition:Write routes
     // are twinned by the definition authoring tools below).

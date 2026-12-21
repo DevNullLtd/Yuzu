@@ -37,6 +37,7 @@
 #include <yuzu/plugin.h>
 
 #include "local_dispatcher.hpp"
+#include "test_getenv.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -60,7 +61,7 @@ namespace {
 // sets MESON_BUILD_ROOT and runs from the right place, a missing plugin means
 // the build is genuinely broken and must NOT report "All tests passed".
 void require_plugin_or_skip() {
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr) {
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr) {
         FAIL("network_config plugin library not found under meson test — the plugin did not "
              "build, or link_depends is not forcing it to build before this test runs");
     }
@@ -84,7 +85,7 @@ fs::path find_network_config_plugin() {
     const std::string lib_name = std::string{"network_config"} + kPluginExt;
 
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT")) {
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT")) {
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "network_config" /
                                 lib_name);
     }

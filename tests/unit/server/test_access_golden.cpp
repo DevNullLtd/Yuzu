@@ -11,6 +11,7 @@
  */
 
 #include "access_render.hpp"
+#include "../test_getenv.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -31,7 +32,7 @@ std::filesystem::path golden_dir() {
 
 void check_golden(const std::string& cell, const std::string& actual) {
     const auto path = golden_dir() / (cell + ".html");
-    if (std::getenv("YUZU_UPDATE_GOLDEN") != nullptr) {
+    if (yuzu::test::get_env("YUZU_UPDATE_GOLDEN") != nullptr) {
         std::error_code ec;
         std::filesystem::create_directories(golden_dir(), ec);
         std::ofstream out(path, std::ios::binary | std::ios::trunc);

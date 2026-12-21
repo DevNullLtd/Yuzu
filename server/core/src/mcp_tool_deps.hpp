@@ -72,6 +72,7 @@
 #include "hardware_list_model.hpp" // HardwareCiDetail
 #include "inventory_types.hpp"    // InventoryDevicesResult
 #include "outbound_connection.hpp" // outbound::Connection / ConnectionError (store-free)
+#include "outbound_resolution_service.hpp" // outbound::ResolutionService's result and argument types
 #include "outbound_submit_ticket.hpp" // outbound::OutboundRequestPorts (closures only, store-free)
 #include "quarantine_visible.hpp" // QuarantineListFn
 
@@ -83,6 +84,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace yuzu::server::mcp {
@@ -241,6 +243,20 @@ struct ToolDeps {
     // closures of the enqueue service and the request store that REST /api/v1/outbound/requests
     // uses. Unset members mean "not wired": every user answers an internal error.
     outbound::OutboundRequestPorts outbound_request_ports;
+
+    // Outbound request resolution (PR 1.9; mcp_tools_outbound.cpp): the two closures of the
+    // ResolutionService that REST POST /api/v1/outbound/requests/{id}/cancel and .../resolve use.
+    // The service writes the audit rows and makes the one store change; the tools only adapt the
+    // arguments and the answer. An unset closure means "not wired": the tool answers an internal
+    // error and changes nothing.
+    using OutboundCancelFn =
+        std::function<outbound::ResolutionService::Result<outbound::ResolutionResult>(
+            const outbound::Actor&, std::string_view id, const std::optional<std::string>& note)>;
+    using OutboundResolveFn =
+        std::function<outbound::ResolutionService::Result<outbound::ResolutionResult>(
+            const outbound::Actor&, const outbound::ResolveCommand&)>;
+    OutboundCancelFn outbound_cancel_fn;
+    OutboundResolveFn outbound_resolve_fn;
 };
 
 } // namespace yuzu::server::mcp

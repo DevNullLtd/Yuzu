@@ -45,6 +45,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -63,6 +64,12 @@ class OutboundRequestStore;
 inline constexpr std::chrono::seconds kReconcileInterval{30};
 inline constexpr std::size_t kReconcileBatch = 100;
 inline constexpr std::chrono::seconds kReconcileMinAge{10};
+
+/// The outcome row of one request, from its stored columns only; nullopt when the columns do not
+/// say what to record (a request that is `pending` or `sending`, or one with no reason). The one
+/// builder of this row: the reconciler writes it, and the operator resolution service writes it
+/// for an owed row just before an operator action would change the columns it is built from.
+[[nodiscard]] std::optional<SubmitAuditRow> build_outcome_row(const RequestRecord& request);
 
 /// What one pass did.
 struct ReconcileCounts {

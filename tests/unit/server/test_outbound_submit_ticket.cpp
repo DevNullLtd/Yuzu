@@ -282,6 +282,54 @@ TEST_CASE("submit ticket: control bytes in a shown name are folded and a long na
     CHECK(subject.find(std::string(ob::kSubjectNameClip + 1, 'n')) == std::string::npos);
 }
 
+TEST_CASE("operator ticket subject: shows ids and lengths, binds note and reference by digest only",
+          "[outbound_submit_ticket]") {
+    const json resolve{{"id", "0b0c4f60-1111-4222-8333-000000000001"},
+                       {"action", "delivered"},
+                       {"expected_attempt_no", 2},
+                       {"note", "NOTE-TEXT-MARKER"},
+                       {"external_ref", "REF-TEXT-MARKER"}};
+    const auto subject = ob::build_operator_ticket_subject("resolve_outbound_request", resolve);
+    REQUIRE(subject.has_value());
+    CHECK(subject->rfind(std::string{ob::kOperatorSubjectHeader}, 0) == 0);
+    CHECK(subject->find("id: 0b0c4f60-1111-4222-8333-000000000001") != std::string::npos);
+    CHECK(subject->find("action: delivered") != std::string::npos);
+    CHECK(subject->find("expected_attempt_no: 2") != std::string::npos);
+    CHECK(subject->find("note: present, 16 bytes") != std::string::npos);
+    CHECK(subject->find("external_ref: present, 15 bytes") != std::string::npos);
+    CHECK(subject->find("NOTE-TEXT-MARKER") == std::string::npos);
+    CHECK(subject->find("REF-TEXT-MARKER") == std::string::npos);
+
+    const auto base = *subject;
+    CHECK(*ob::build_operator_ticket_subject("resolve_outbound_request", resolve) == base);
+    // The approval id is control-plane: it is not part of the subject.
+    auto with_ticket = resolve;
+    with_ticket["approval_id"] = "ap-1";
+    CHECK(*ob::build_operator_ticket_subject("resolve_outbound_request", with_ticket) == base);
+    // A change to any bound argument, including a same-length note or reference, differs.
+    const auto differs = [&](const char* key, const json& value) {
+        auto changed = resolve;
+        changed[key] = value;
+        return *ob::build_operator_ticket_subject("resolve_outbound_request", changed) != base;
+    };
+    CHECK(differs("note", "NOTE-TEXT-MARKEX"));
+    CHECK(differs("external_ref", "REF-TEXT-MARKEX"));
+    CHECK(differs("expected_attempt_no", 3));
+    CHECK(differs("action", "abandon"));
+    CHECK(differs("confirm_duplicate_risk", true));
+    CHECK(differs("id", "0b0c4f60-1111-4222-8333-000000000002"));
+    auto without_note = resolve;
+    without_note.erase("note");
+    CHECK(*ob::build_operator_ticket_subject("resolve_outbound_request", without_note) != base);
+    // The same arguments under the other tool do not match.
+    CHECK(*ob::build_operator_ticket_subject("cancel_outbound_request", resolve) != base);
+    CHECK_FALSE(ob::build_operator_ticket_subject("resolve_outbound_request", json::array())
+                    .has_value());
+    CHECK(ob::is_operator_tool("cancel_outbound_request"));
+    CHECK(ob::is_operator_tool("resolve_outbound_request"));
+    CHECK_FALSE(ob::is_operator_tool("submit_outbound_request"));
+}
+
 TEST_CASE("submit gate: a federated principal is refused before anything else runs",
           "[outbound_submit_ticket]") {
     FakePorts fake;
@@ -423,7 +471,13 @@ TEST_CASE("submit ticket: the approver table names the one extra permission",
     CHECK(ob::approver_permission_for("mcp.execute_instruction") == nullptr);
     CHECK(ob::approver_permission_for("submit_outbound_request") == nullptr);
     CHECK(ob::approver_permission_for("") == nullptr);
-    CHECK(std::size(ob::kApproverPermissions) == 1);
+    for (const char* id : {"mcp.cancel_outbound_request", "mcp.resolve_outbound_request"}) {
+        const auto* w = ob::approver_permission_for(id);
+        REQUIRE(w != nullptr);
+        CHECK(w->securable == "OutboundRequest");
+        CHECK(w->operation == "Write");
+    }
+    CHECK(std::size(ob::kApproverPermissions) == 3);
 }
 
 TEST_CASE("submit ticket: the answers a ticket gives are fixed text that names no value",
