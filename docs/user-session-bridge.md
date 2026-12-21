@@ -207,14 +207,16 @@ the daemon's next call loads the plist now on disk: it answers launchd's "not lo
 4. waits up to 10 s for the helper's first message (`macos:helper_connect_timeout` past it). XPC shows
    the listener a peer only when its first message arrives, so the helper's first message is a
    **knock**: a dictionary with no key. The accept handler reads the peer's effective user id and
-   audit session id from the public getters and hands the connection to the wait slot of that uid; a
-   different audit session id is delivered and refused by the portable check (`bridge:wrong_session`);
-   a peer no slot expects is dropped with one warning line;
+   audit session id from the public getters and hands the connection to the wait slot of that uid, which
+   takes it only when the peer's audit session id is the one that start waits for; any other peer is dropped
+   with one warning line, and the start goes on waiting for its own session's helper and ends
+   `macos:helper_connect_timeout` at the 10 s bound if none dials in;
 5. sends `Hello` and requires a `HelloAck`, as on Windows.
 
 **A session that is not on the console.** A background target (section 4) is started the same way: its
 uid names the `gui/<uid>` domain the `launchctl` run addresses, and the audit session id of that
-session is the one the helper's connection must carry (`bridge:wrong_session` otherwise). Nothing in
+session is the one the helper's connection must carry (a helper from any other audit session is dropped,
+and the start ends `macos:helper_connect_timeout`). Nothing in
 the accept handler or in the portable check compares the peer with the console session. A user whose
 graphical session has ended has no `gui/<uid>` domain, and the start answers `macos:no_gui_session`.
 A form the helper draws in a session that is not on the console is not seen by anyone at the screen
@@ -1110,7 +1112,7 @@ strong as the Windows session and pipe-ownership guarantees.
 
 | Question | Answer |
 |---|---|
-| Can another user's process connect to the Mach service? | Only code that meets the code-signing requirement, and then only for the uid and audit session the daemon is waiting for: the accept handler reads the peer's user id and audit session id from the public getters, a different user id finds no wait slot and is dropped with a warning, a different audit session id is refused as `bridge:wrong_session`. |
+| Can another user's process connect to the Mach service? | Only code that meets the code-signing requirement, and then only for the uid and audit session the daemon is waiting for: the accept handler reads the peer's user id and audit session id from the public getters, a different user id or a different audit session id finds no wait slot that takes it and is dropped with a warning. |
 | Can another process claim the service name first? | No: launchd registers the name for the daemon from its LaunchDaemon plist, in the system domain, which only root can load into. |
 | Can a process of that same user in that same session connect first? | Only if its code meets the requirement. In a release that means code signed by the release's Developer ID Team under the helper's identifier, so a script or other program of the user cannot. In a development build that passes `adhoc` it means any program that signs itself under the identifier: that value is for development and a test pins that no workflow, script or packaging file passes it. |
 | What does a build with no signing identity do? | It refuses every helper (`macos:peer_identity_unset`) before it opens XPC or runs anything: the four interaction actions answer `status|not_reachable` on macOS. A release built without the Team ID secret is such a build. |

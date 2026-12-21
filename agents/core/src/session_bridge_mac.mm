@@ -16,8 +16,8 @@
 //   * The peer is proved by the operating system, never by a process id: the listener's code-signing
 //     requirement (session_bridge_mac_rules.hpp, peer_requirement) refuses every connection whose code
 //     does not meet it, and the peer's effective user id and audit session id come from the public
-//     getters. The audit session id is the bridge's session id; the portable check refuses a helper that
-//     is in another session (wrong_session).
+//     getters. The audit session id is the bridge's session id; the wait slot takes only a helper in the
+//     audit session its start waits for, and the accept handler drops any other peer.
 //
 // ARC owns every XPC object here: no xpc_release is spelled. A connection is cancelled in one place, the
 // destructor of its ConnectionHandle. Every block body is contained(): nothing thrown reaches the XPC
