@@ -2100,6 +2100,27 @@ TEST_CASE("fs_walk_win leg: the drive rule is asked once, and a refusal is kept 
     CHECK(asked == 1);
 }
 
+TEST_CASE("fs_walk_win leg: a spelling the leg does not serve opens nothing and asks nothing",
+          "[fs_walk][fs_win][leg]") {
+    WinTree t;
+    int asked = 0;
+    WinDirLegOptions options;
+    options.admit = [&asked] {
+        ++asked;
+        return true;
+    };
+    const auto leg = leg_over(t.root, std::move(options));
+    const std::string bad = std::string{*drive_of_walk_path(walk_of(t.root)), ':', '/', '\xFF'}; // not WTF-8
+    const ListResult listed = leg->list(bad, 10);
+    CHECK(listed.error);
+    CHECK(listed.cause == ListError::unreadable);
+    CHECK(leg->list_page(bad, {}, 10, {}).error);
+    CHECK(leg->acquire(bad).failure.has_value());
+    CHECK(asked == 0); // admit is asked before the root open, so no open was attempted
+    CHECK_FALSE(leg->list(walk_of(t.root), 10).error); // control: a served path opens the root
+    CHECK(asked == 1);
+}
+
 TEST_CASE("fs_walk_win leg: a directory renamed away and replaced after the first page goes on being listed from the "
           "held handle",
           "[fs_walk][fs_win][leg]") {

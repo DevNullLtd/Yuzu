@@ -806,7 +806,8 @@ struct WinDirLegOptions {
 /// as frame 0; the frames below it are the directories of the current path. A caller whose walk starts at the
 /// volume root passes none. `place` turns a walk directory into its components below the walk root (nullopt for a
 /// directory this leg does not serve), so the label spelling a consumer uses is its own and no label is ever
-/// handed to the OS. At most kMaxPositionDepth + 1 frames are held (a Position names at most kMaxPositionDepth
+/// handed to the OS. `place` is asked before anything is opened: a directory it refuses opens nothing and asks
+/// `admit` nothing (`root_state()` opens the roots by design). At most kMaxPositionDepth + 1 frames are held (a Position names at most kMaxPositionDepth
 /// directories below the walk root); a deeper directory is a failed open.
 ///
 /// WHAT KEEPS THE LEG FROM RECALLING A CLOUD PLACEHOLDER is the rule file_search states once (its banner): every
@@ -833,18 +834,24 @@ public:
         return failure_ ? failure_->root : RootState::ok;
     }
 
-    /// The directory `dir`: the held frames' common prefix with its path is kept by exact name, the rest is closed,
-    /// and only the missing hops are opened, each from the deepest held handle. A hop the OS refuses, a placeholder
-    /// and a path deeper than the frame bound are failures.
+    /// The directory `dir`: `place` and the frame bound are asked first, so a directory the leg does not serve (a
+    /// spelling `place` refuses, a path deeper than the frame bound) opens nothing and asks `admit` nothing. For a
+    /// served directory the volume root and the walk root are opened if they are not held, the held frames' common
+    /// prefix with its path is kept by exact name, the rest is closed, and only the missing hops are opened, each from
+    /// the deepest held handle. A hop the OS refuses and a placeholder are failures.
     [[nodiscard]] Acquired acquire(const std::string& dir) {
         Acquired out;
+        const auto parts = place_ ? place_(dir) : std::nullopt;
+        if (!parts || parts->size() + 1 > yuzu::shared::file_search::kMaxPositionDepth + 1) {
+            out.failure = win_rules::OpenFailure{};
+            return out;
+        }
         ensure_open();
         if (failure_) {
             out.failure = failure_;
             return out;
         }
-        const auto parts = place_ ? place_(dir) : std::nullopt;
-        if (!parts || stack_.empty() || parts->size() + 1 > yuzu::shared::file_search::kMaxPositionDepth + 1) {
+        if (stack_.empty()) {
             out.failure = win_rules::OpenFailure{};
             return out;
         }
