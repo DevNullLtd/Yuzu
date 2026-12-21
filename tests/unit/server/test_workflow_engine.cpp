@@ -1195,6 +1195,67 @@ TEST_CASE("WorkflowEngine: a DRAINING server abandons a retry sleep but keeps di
     }
 }
 
+// #10617: a DRAINING server abandons the retry of a step refused four_eyes_state_unknown, but the
+// refusal stands (the drain does not turn it into an ordinary on_failure=continue failure): one
+// dispatch, no retry, the later step skipped with the refusal's token and the run failed. The
+// answer the twins derive from a standing refusal (aborted, reason = the token) is pinned in
+// test_workflow_execute_twins.cpp ("a refusal a retry got past, then a refusal that stands").
+TEST_CASE("WorkflowEngine: a drain during a four-eyes retry wait leaves the refusal standing "
+          "(#10617)",
+          "[workflow_engine][pg][execute][shutdown][drain][four_eyes]") {
+    WORKFLOW_ENGINE(engine);
+    auto wf_id = *engine.create_workflow(kSlowRetryYaml); // inst-1: 2 retries, 30 s, continue
+    std::vector<std::string> dispatched;
+    LevelFlipper flip;
+    StepDispatchFn refuse =
+        [&dispatched, &flip](const std::string& id, const std::string&,
+                             const std::string&) -> std::expected<std::string, StepDispatchError> {
+        dispatched.push_back(id);
+        flip.on_dispatch();
+        StepDispatchError refused{"state unreadable", /*permanent=*/false};
+        refused.stops_run = true;
+        refused.stop_reason = "four_eyes_state_unknown";
+        return std::unexpected(std::move(refused));
+    };
+    int interrupted_calls = 0;
+    WorkflowRunControl control;
+    control.on_interrupted = [&interrupted_calls] {
+        ++interrupted_calls;
+    };
+
+    const auto check_refusal_stands = [&](std::chrono::steady_clock::duration elapsed) {
+        CHECK(elapsed < std::chrono::seconds(3));                // the 30 s delay was not slept out
+        CHECK(dispatched == std::vector<std::string>{"inst-1"}); // no retry, inst-2 never sent
+        CHECK(interrupted_calls == 0);                           // a drain is not a stop
+        const auto exec = only_execution(engine, wf_id);
+        CHECK(exec.status == "failed");
+        REQUIRE(exec.step_results.size() == 2);
+        CHECK(exec.step_results[0].status == "failed");
+        CHECK(exec.step_results[0].result_json.find("draining") != std::string::npos);
+        CHECK(exec.step_results[1].status == "skipped");
+        CHECK(nlohmann::json::parse(exec.step_results[1].result_json).value("reason", "") ==
+              "four_eyes_state_unknown");
+    };
+
+    SECTION("draining flips while the run sleeps") {
+        flip.arm(std::chrono::milliseconds(100), WorkflowStopLevel::kDraining);
+        engine.set_should_stop([&flip] { return flip.get(); });
+        const auto t0 = std::chrono::steady_clock::now();
+        auto r = engine.execute(wf_id, {"agent-1"}, refuse, nullptr, control);
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
+        REQUIRE(r.has_value());
+        check_refusal_stands(elapsed);
+    }
+    SECTION("draining already set at the retry decision") {
+        engine.set_should_stop([] { return WorkflowStopLevel::kDraining; });
+        const auto t0 = std::chrono::steady_clock::now();
+        auto r = engine.execute(wf_id, {"agent-1"}, refuse, nullptr, control);
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
+        REQUIRE(r.has_value());
+        check_refusal_stands(elapsed);
+    }
+}
+
 TEST_CASE("WorkflowEngine: in_flight_runs counts a run from the top of execute() to after its final "
           "write, a throw included, and never counts rows (#2146)",
           "[workflow_engine][pg][execute][shutdown][inflight]") {
