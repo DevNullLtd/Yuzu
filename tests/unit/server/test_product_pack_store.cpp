@@ -1384,6 +1384,8 @@ TEST_CASE("product_pack_db_error_text keeps only the undo count of a database er
     CHECK(product_pack_db_error_text("t", db + "x (compensated 1/2 items)") ==
           "service unavailable");
     CHECK(product_pack_compensation_suffix("no count here").empty());
+    // The head and the tail can share their one space; no count, nothing kept.
+    CHECK(product_pack_compensation_suffix("x (compensated item(s))").empty());
     CHECK(product_pack_compensation_suffix("a (compensated 2/2 item(s))") ==
           " (compensated 2/2 item(s))");
 }
@@ -1960,14 +1962,16 @@ name: d5
             return std::unexpected(db_error + "connection lost");
         return name;
     };
-    // The walk is reverse order: d4 fails (not a database error, the walk goes on), d3 is
+    // The walk is reverse order: d4 throws (not a database error, the walk goes on), d3 is
     // removed, d2 meets a database error (the walk stops), d1 is not tried.
     std::vector<std::string> asked;
     auto compensate = [&](const std::string&,
                           const std::string& id) -> std::expected<void, std::string> {
         asked.push_back(id);
+        if (id == "d5")
+            throw std::runtime_error("never asked: d5 was not stored");
         if (id == "d4")
-            return std::unexpected("not_found: still used by a policy");
+            throw std::runtime_error("an undo that throws does not stop the walk");
         if (id == "d2")
             return std::unexpected(db_error + "still down");
         return {};
@@ -2038,8 +2042,8 @@ TEST_CASE("ProductPackStore::install (#10614): a pre-check refusal stores nothin
     CHECK(ok.has_value());
     CHECK(installs == 3);
 
-    // A misconfigured authorizer keeps its own prefix through the pre-check shape (a 503 with no
-    // retry hint at the route, never a 400).
+    // A misconfigured authorizer keeps its own prefix through the pre-check shape (the prefix is
+    // what makes the route answer 503 rather than 400).
     const std::string misconfigured{yuzu::server::kProductPackAuthzMisconfiguredPrefix};
     yuzu::server::ItemPrecheckFn misconfigured_check =
         [&](const std::string&, const std::string&) -> std::expected<void, std::string> {

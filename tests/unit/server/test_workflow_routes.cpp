@@ -6505,6 +6505,59 @@ TEST_CASE("ADR-0064: a genuine WorkflowEngine DB failure during pack install 503
     CHECK(listed.at("product_packs").empty()); // nothing persisted
 }
 
+// Gate 8 v (G8V-CA-1): a database error after a stored item keeps the undo count, and only it,
+// in both the 503 body and the product_pack.install audit detail.
+TEST_CASE("POST /api/product-packs: a database error after a stored item answers 503 with the "
+          "undo count in the body and the audit detail",
+          "[pg][workflow][workflow_engine][product_pack]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ExecHarness h(pool, /*with_bus=*/true, /*budget=*/nullptr, /*wire_exec_visible=*/true,
+                  /*with_workflow_engine=*/true, /*wire_fleet_read_fn_arg=*/true,
+                  /*with_product_pack_store=*/true);
+    PgConn conn{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    PgResult drop = yuzu::server::pg::exec_params(
+        conn.get(), "DROP TABLE workflow_engine.workflow_steps", std::vector<std::string>{});
+    REQUIRE(drop.status() == PGRES_COMMAND_OK);
+
+    const std::string bundle = "apiVersion: yuzu.io/v1alpha1\n"
+                               "kind: ProductPack\n"
+                               "name: test-db-error-after-store\n"
+                               "version: 1.0.0\n"
+                               "description: a definition is stored, then the workflow fails\n"
+                               "---\n"
+                               "apiVersion: yuzu.io/v1alpha1\n"
+                               "kind: InstructionDefinition\n"
+                               "name: undo-count-def\n"
+                               "plugin: os_info\n"
+                               "action: os_name\n"
+                               "---\n"
+                               "apiVersion: yuzu.io/v1alpha1\n"
+                               "kind: Workflow\n"
+                               "metadata:\n"
+                               "  displayName: undo-count-workflow\n"
+                               "spec:\n"
+                               "  steps:\n"
+                               "    - instruction: inst-1\n";
+    h.audit_calls.clear();
+    auto res = h.sink.Post("/api/product-packs", bundle, "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->body.find("service unavailable (compensated 1/1 item(s))") != std::string::npos);
+    CHECK(res->body.find("db_error") == std::string::npos);
+    const decltype(h.audit_calls)::value_type* pack = nullptr;
+    for (const auto& c : h.audit_calls)
+        if (c.action == "product_pack.install")
+            pack = &c;
+    REQUIRE(pack != nullptr);
+    CHECK(pack->result == "error");
+    CHECK(pack->detail == "service unavailable (compensated 1/1 item(s))");
+    auto defs = h.instructions->query_definitions({.name_filter = "undo-count-def"});
+    REQUIRE(defs.has_value());
+    CHECK(defs->empty()); // the stored definition was removed
+}
+
 // ── /fragments/schedules confinement (guardian-confinement-2298) ──────────
 //
 // Previously reachable by ANY authenticated session with no RBAC check at
