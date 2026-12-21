@@ -358,6 +358,35 @@ TEST_CASE("walk read: a real file hashes ok through the per-volume slots", "[wal
     CHECK(r.hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 }
 
+TEST_CASE("walk read: a hash with no tag key makes no tag call and reads the file once", "[walk_read][agent]") {
+    yuzu::test::TempDir tmp{"yuzu_test_walk_hash_notag_"};
+    std::filesystem::create_directories(tmp.path);
+    const auto file = std::filesystem::canonical(tmp.path) / "abc";
+    std::ofstream(file, std::ios::binary) << "abc";
+    static std::atomic<int> reads;
+    reads = 0;
+    static std::atomic<int> tag_phases;
+    tag_phases = 0;
+    yuzu::agent::detail::set_walk_file_read_hook_for_test(+[] { ++reads; });
+    yuzu::agent::detail::set_walk_tag_hook_for_test(+[](yuzu::agent::detail::WalkTagPhase) { ++tag_phases; });
+    const yuzu::test::ScopeExit unhook{[] {
+        yuzu::agent::detail::set_walk_file_read_hook_for_test(nullptr);
+        yuzu::agent::detail::set_walk_tag_hook_for_test(nullptr);
+    }};
+#if defined(_WIN32)
+    const std::string path = yuzu::shared::fs_walk::walk_path_from_native(file.string());
+    const auto volume = volume_of_drive(path, path[0]);
+#else
+    const std::string path = file.string();
+    const yuzu::agent::WalkVolume volume{};
+#endif
+    const auto r = yuzu::agent::hash_walk_file(volume, path, {}, nullptr, 30s);
+    REQUIRE(r.kind == yuzu::agent::WalkHashKind::ok);
+    CHECK(r.tag == yuzu::agent::WalkTagKind::none);
+    CHECK(tag_phases.load() == 0);
+    CHECK(reads.load() == 1); // one pass over a three-byte file: the read hook runs once per read of its bytes
+}
+
 TEST_CASE("walk read: a handle hash that never returns holds its own volume's slot and no other",
           "[walk_read][bounded_os_call][agent]") {
     yuzu::test::TempDir tmp{"yuzu_test_walk_hash_win_"};

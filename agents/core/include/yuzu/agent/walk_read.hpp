@@ -104,6 +104,10 @@ struct WalkVolume {
     std::string walk_root;          ///< The volume's key for its read slots. Windows: "X:/", also opened.
     std::vector<std::string> prune; ///< POSIX: mount points that are never opened or listed.
     std::string fs_type;            ///< Windows: the volume's filesystem name.
+    /// Windows: the device tag key (open_walk_tag_key). Set: a hash of a file also writes its tag (ADR-3019 D10)
+    /// and, with `read_tags`, a stamp also reads and verifies it. Null: no tag call of any kind is made.
+    std::shared_ptr<const TagKey> tag_key;
+    bool read_tags{false}; ///< a stamp also reads the file's tag (only with `tag_key`)
 };
 
 struct WalkPageRead {
@@ -169,6 +173,10 @@ struct WalkHashRead {
     std::string hex; ///< lower-case SHA-256 when `ok`
     yuzu::shared::fs_read::FileStamp before;
     yuzu::shared::fs_read::FileStamp after;
+    /// How the tag call after the hash ended (`none` with no key). With `written` the file was hashed a second
+    /// time on the same handle and `hex`, `before` and `after` are that second hash's: a digest never stands
+    /// beside a stamp that a tag set moved. `changed` and `interrupted` also set `kind`, with no digest.
+    WalkTagKind tag{WalkTagKind::none};
 };
 
 #if defined(_WIN32)
@@ -206,6 +214,10 @@ struct WalkHashRead {
                                                       std::chrono::milliseconds deadline);
 
 namespace detail {
+/// Where a walk's tag leg calls the test hook: right before it writes the tag, and right before it hashes again.
+enum class WalkTagPhase { before_write, before_confirm };
+/// Test seam: run on the worker inside a hash's tag leg at each phase (null: nothing). Windows only.
+YUZU_EXPORT void set_walk_tag_hook_for_test(void (*hook)(WalkTagPhase)) noexcept;
 /// Test seam: run on the worker of every walk read before it opens anything (null: nothing).
 YUZU_EXPORT void set_walk_read_hook_for_test(void (*hook)()) noexcept;
 /// Test seam: run on the worker before every read of a file's bytes (null: nothing).

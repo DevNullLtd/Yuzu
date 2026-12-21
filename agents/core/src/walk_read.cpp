@@ -26,6 +26,8 @@
 
 #if defined(_WIN32)
 #include <yuzu/agent/confined_fs.hpp>
+#include <yuzu/agent/walk_tag.hpp>
+#include <yuzu/agent/win_file_ea.hpp>
 #include <yuzu/agent/win_file_hash.hpp>
 
 #include <fs_walk_win.hpp>
@@ -108,6 +110,7 @@ SingleFlightSlot& g_mounts_slot = bounded_run::new_slot();
 
 std::atomic<void (*)()> g_test_hook{nullptr};
 std::atomic<void (*)()> g_test_file_read{nullptr};
+std::atomic<void (*)(detail::WalkTagPhase)> g_test_tag_hook{nullptr};
 std::atomic<bool> g_test_dataless_failure{false};
 std::atomic<bool> g_test_dataless_file{false};
 
@@ -470,6 +473,74 @@ WalkHashKind walk_hash_kind_of(const win::HandleHashResult& r) noexcept {
 
 namespace {
 
+/// A hash that did not stand: its kind, and no digest and no stamp.
+void drop_digest(WalkHashRead& out, WalkHashKind kind) noexcept {
+    out.kind = kind;
+    out.hex.clear();
+    out.before = {};
+    out.after = {};
+}
+
+/// The tag leg of a hash that answered ok with `hashed`, on the same held handle (ADR-3019 D10). A tag never
+/// backs a digest: the tag is written after the hash, and a file whose tag was SET is hashed once more on this
+/// handle, because the tag call's compare-then-set is not atomic and the stamp it returns is the file's after a
+/// set that moved its change time. Only that second hash's digest and stamp are recorded, and only when its
+/// digest is the first one and its stamp the tag call's. Any other answer keeps the first digest with the first
+/// hash's stamp, or drops the digest when the file moved or the stop flag was seen. Never throws.
+void tag_leg(WalkHashRead& out, const TagKey& key, void* file, const win::HandleHashResult& hashed,
+             SingleFlightSlot& handle_slot, const yuzu::shared::file_search::GovernorLimits& pace,
+             const std::shared_ptr<std::atomic<bool>>& cancel, std::chrono::milliseconds deadline) noexcept {
+    try {
+        const auto hook = [](detail::WalkTagPhase phase) {
+            if (const auto fn = g_test_tag_hook.load())
+                fn(phase);
+        };
+        hook(detail::WalkTagPhase::before_write);
+        if (cancel && cancel->load(std::memory_order_acquire)) { // no tag call starts: hashed and tagged on a later run
+            drop_digest(out, WalkHashKind::interrupted);
+            out.tag = WalkTagKind::interrupted;
+            return;
+        }
+        const auto tag = seal_walk_tag(key, out.hex, hashed.stamp);
+        if (!tag) {
+            out.tag = WalkTagKind::failed;
+            return;
+        }
+        const win::FileEaResult wrote = win::write_tag_ea_bounded(
+            file, std::string_view{reinterpret_cast<const char*>(tag->data()), tag->size()}, hashed.stamp, cancel,
+            win::kFileEaDeadline);
+        out.tag = walk_tag_write_kind_of(wrote);
+        if (out.tag == WalkTagKind::changed) {
+            drop_digest(out, WalkHashKind::changed);
+            return;
+        }
+        if (out.tag == WalkTagKind::interrupted) {
+            drop_digest(out, WalkHashKind::interrupted);
+            return;
+        }
+        if (out.tag != WalkTagKind::written)
+            return; // kept or refused: the digest stands with the hash's own stamp
+        hook(detail::WalkTagPhase::before_confirm);
+        const win::HandleHashResult again =
+            win::hash_file_handle_bounded(handle_slot, file, (std::numeric_limits<std::uint64_t>::max)(), deadline,
+                                          cancel, win::HashIoMode::background, pace);
+        const WalkHashKind kind =
+            walk_confirm_kind_of(out.hex, wrote.stamp, walk_hash_kind_of(again), again.hex, again.stamp);
+        if (kind != WalkHashKind::ok) {
+            drop_digest(out, kind);
+            if (kind == WalkHashKind::changed)
+                out.tag = WalkTagKind::changed;
+            else if (kind == WalkHashKind::interrupted)
+                out.tag = WalkTagKind::interrupted;
+            return;
+        }
+        out.before = again.stamp; // the stamp a hash held stable after the set
+        out.after = again.stamp;
+    } catch (...) { // the digest stands with the hash's own stamp
+        out.tag = WalkTagKind::failed;
+    }
+}
+
 /// The file at `path`, whose directory is a directory of the volume's drive.
 WalkHashRead hash_os(const WalkVolume& volume, const std::string& path, SingleFlightSlot& handle_slot,
                      const yuzu::shared::file_search::GovernorLimits& pace,
@@ -527,6 +598,8 @@ WalkHashRead hash_os(const WalkVolume& volume, const std::string& path, SingleFl
     out.hex = hashed.hex;
     out.before = hashed.stamp; // the call proved the stamp equal before the first read and after the last
     out.after = hashed.stamp;
+    if (volume.tag_key)
+        tag_leg(out, *volume.tag_key, opened.h.get(), hashed, handle_slot, pace, cancel, deadline);
     return out;
 }
 
@@ -547,6 +620,7 @@ std::shared_ptr<void> walk_thread_scope() {
 namespace detail {
 
 void set_walk_read_hook_for_test(void (*hook)()) noexcept { g_test_hook.store(hook); }
+void set_walk_tag_hook_for_test(void (*hook)(WalkTagPhase)) noexcept { g_test_tag_hook.store(hook); }
 void set_walk_file_read_hook_for_test(void (*hook)()) noexcept {
     g_test_file_read.store(hook);
 #if defined(_WIN32)
@@ -632,7 +706,9 @@ WalkHashRead hash_walk_file(const WalkVolume& volume, const std::string& path,
     SingleFlightSlot* const handle_slot = volume_slot(Kind::handle_hash, volume.walk_root);
     if (handle_slot == nullptr)
         return {};
-    return bounded<WalkHashRead>(*slot, deadline + kWalkStampDeadline, cancel,
+    // With a key the call also writes a tag and may hash a second time: both are inside the wait.
+    const auto tag_leg_time = volume.tag_key ? win::kFileEaDeadline + deadline : std::chrono::milliseconds{0};
+    return bounded<WalkHashRead>(*slot, deadline + kWalkStampDeadline + tag_leg_time, cancel,
                                  [volume = volume, path = path, pace = pace, cancel = cancel, deadline, handle_slot] {
                                      return hash_os(volume, path, *handle_slot, pace, cancel, deadline);
                                  });
