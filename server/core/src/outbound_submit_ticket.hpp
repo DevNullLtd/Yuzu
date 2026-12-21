@@ -129,6 +129,26 @@ inline constexpr std::string_view kSubjectHeader = "outbound_submit v1";
 [[nodiscard]] std::optional<std::string> build_ticket_subject(const SubmitArguments& args,
                                                               const Sha256Digest& payload_digest);
 
+// --- the operator tools' ticket subject ------------------------------------------------------
+
+/// First line of the subject of `cancel_outbound_request` and `resolve_outbound_request`.
+inline constexpr std::string_view kOperatorSubjectHeader = "outbound_operator v1";
+
+/// True for the two tools whose ticket carries an operator subject.
+[[nodiscard]] constexpr bool is_operator_tool(std::string_view tool_name) noexcept {
+    return tool_name == "cancel_outbound_request" || tool_name == "resolve_outbound_request";
+}
+
+/// The subject text of an operator tool's ticket (what an approver reads and what the ticket is
+/// matched with). It shows the request id, the action, the expected attempt number and the duplicate
+/// confirmation. `note` and `external_ref` appear only as present or absent and a length in bytes;
+/// the ticket binds their exact bytes through one SHA-256 digest line, so a call that changes either
+/// does not match. `approval_id` is control-plane and is not part of the subject. Deterministic:
+/// the same arguments give the same text. nullopt when `arguments` is not an object or the digest
+/// provider fails.
+[[nodiscard]] std::optional<std::string>
+build_operator_ticket_subject(std::string_view tool_name, const nlohmann::json& arguments);
+
 // --- the gate -------------------------------------------------------------------------------
 
 enum class GateCode : std::uint8_t {
@@ -224,6 +244,8 @@ struct ApproverPermission {
 
 inline constexpr ApproverPermission kApproverPermissions[] = {
     {"mcp.submit_outbound_request", "OutboundRequest", "Execute"},
+    {"mcp.cancel_outbound_request", "OutboundRequest", "Write"},
+    {"mcp.resolve_outbound_request", "OutboundRequest", "Write"},
 };
 
 /// The row of `definition_id`, or nullptr when a ticket of it needs no permission beyond

@@ -24,6 +24,7 @@
  * same shape as test_content_dist_actions.cpp and test_users_posix_actions.cpp.
  */
 #include <catch2/catch_test_macros.hpp>
+#include "test_getenv.hpp"
 
 #ifndef _WIN32
 
@@ -63,7 +64,7 @@ bool contains_line(const std::vector<std::string>& lines, std::string_view needl
 // fixture sits alongside the test executable in tests/).
 fs::path find_echo_argv_fixture() {
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT"))
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT"))
         candidates.emplace_back(fs::path{build_root} / "tests" / "echo_argv_fixture");
     candidates.emplace_back(fs::path{"tests"} / "echo_argv_fixture");
     candidates.emplace_back(fs::path{"."} / "echo_argv_fixture");

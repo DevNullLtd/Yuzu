@@ -440,6 +440,11 @@ inline constexpr std::string_view kReadFailed = "read_failed";
 inline constexpr std::string_view kPaced = "paced";
 inline constexpr std::string_view kClaimLostBeforeIntent = "claim_lost_before_intent";
 inline constexpr std::string_view kClaimLostAfterIntent = "claim_lost_after_intent";
+/// Written by an operator action (PR 1.9), never by the sender.
+inline constexpr std::string_view kOperatorCancelled = "operator_cancelled";
+inline constexpr std::string_view kOperatorDelivered = "operator_delivered";
+inline constexpr std::string_view kOperatorResend = "operator_resend";
+inline constexpr std::string_view kOperatorAbandoned = "operator_abandoned";
 } // namespace reason
 
 /// Longest `external_ref` the store accepts (the column's own bound, in bytes here).

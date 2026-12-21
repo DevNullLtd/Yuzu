@@ -35,6 +35,7 @@
 #include "local_dispatcher.hpp"
 
 #include "update_source_trust_legs.hpp" // execute_sources (the plugin's whole execute body)
+#include "test_getenv.hpp"
 #if defined(__linux__)
 #include "update_source_trust_linux_parsers.hpp" // lnx::linux_rows_at: the in-process oracle
 #endif
@@ -93,7 +94,7 @@ std::vector<std::string> captured_rows(const std::string& captured) {
 #pragma warning(disable : 4996)
 #endif
 void require_plugin_or_skip() {
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr) {
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr) {
         FAIL("update_source_trust plugin library not found under meson test -- the plugin did not "
              "build, or link_depends is not forcing it to build before this test runs");
     }
@@ -118,7 +119,7 @@ fs::path find_plugin() {
 #pragma warning(push)
 #pragma warning(disable : 4996)
 #endif
-    auto* build_root = std::getenv("MESON_BUILD_ROOT");
+    auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT");
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif

@@ -8,6 +8,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "../test_helpers.hpp"
+#include "../test_getenv.hpp"
 
 TEST_CASE("is_migration_ddl_opt_in: exact \"1\" only; fail-closed otherwise",
           "[helpers][pg_migration_skip]") {
@@ -35,7 +36,7 @@ TEST_CASE("pg_fresh_db_migration_skipped_here: never skips off Windows",
     // #ifdef, not by any runtime check this test could accidentally
     // exercise on the wrong platform. Compiled out entirely on Windows,
     // where the function's own #ifdef branch (tested via
-    // is_migration_ddl_opt_in above, since std::getenv itself isn't
+    // is_migration_ddl_opt_in above, since yuzu::test::get_env itself isn't
     // meaningfully mockable here) is the live path instead.
 #ifndef _WIN32
     CHECK_FALSE(yuzu::test::pg_fresh_db_migration_skipped_here());

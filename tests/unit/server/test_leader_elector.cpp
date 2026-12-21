@@ -18,6 +18,7 @@
 
 #include "../test_helpers.hpp"
 #include "../test_log_capture.hpp" // F56: the dedicated-connection failure line
+#include "../test_getenv.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -1040,7 +1041,7 @@ TEST_CASE("LeaderElector counts a connect failure when the post-liveness reconne
     const std::string quoted = "\"" + dbname + "\"";
     // ALTER DATABASE ... ALLOW_CONNECTIONS cannot target the session's own database, so it
     // runs from the suite's maintenance database (the same DSN the fixture clones from).
-    const char* base_dsn = std::getenv("YUZU_TEST_POSTGRES_DSN");
+    const char* base_dsn = yuzu::test::get_env("YUZU_TEST_POSTGRES_DSN");
     REQUIRE(base_dsn != nullptr);
     auto maint = connect(base_dsn);
     PgResult deny{PQexec(maint.get(),
