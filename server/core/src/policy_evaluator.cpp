@@ -1723,7 +1723,7 @@ void PolicyEvaluator::collect_ready() {
         // so `dispatch_instruction` refuses it and the targets show `blocked`; the same holds for
         // `certificates.scan`, `certificates.walk` and `certificates.delete`. A check of an
         // ungated Forensics-tier action (the `certificates` read actions `list`, `details`,
-        // `discover` and `protocols`, and `interaction.survey_result`) is dispatched and scored;
+        // `discover` and `protocols`, `imprint.status`, and `interaction.survey_result`) is dispatched and scored;
         // `interaction.survey_cancel` is refused as destructive. The FixWait phase reads no
         // verdict from an answer: its read excludes the Forensics plugins outright.
         const auto tier = f.phase == Phase::Check
