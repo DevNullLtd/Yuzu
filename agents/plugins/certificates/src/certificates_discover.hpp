@@ -2574,6 +2574,8 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
                 cur.position.clear();
                 cur.pending_occ = {};
                 cur.pending_row = 0;
+                cur.stalls = 0; // what the stalls and the miss counted was the other source
+                cur.missed = false;
                 s.next.generation = cur.generation + 1;
                 s.next.pending_occ = {};
                 s.next.pending_row = 0;

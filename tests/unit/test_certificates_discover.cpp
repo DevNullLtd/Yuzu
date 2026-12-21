@@ -2885,6 +2885,31 @@ TEST_CASE("discover slices: a cursor no twin's digest names restarts both twins,
     CHECK(next->generation == issued->generation + 1); // the restart is counted
 }
 
+TEST_CASE("discover slices: a restart of both twins reads each from its start, whatever stall count the cursor carried",
+          "[certificates_discover]") {
+    FakeStore a = store_of("a", 3), b = store_of("b", 3), c1 = store_of("c1", 400), c2 = store_of("c2", 7), d = store_of("d", 5);
+    std::vector<cd::Source> settled = {keyed("win:A", "machine", a), keyed("win:B", "machine", b), keyed("win:C", "machine", c1),
+                                       keyed("win:D", "machine", d)};
+    std::vector<cd::Source> twice = {keyed("win:A", "machine", a), keyed("win:C", "machine", c1), keyed("win:C", "machine", c2),
+                                     keyed("win:D", "machine", d)}; // B left and a second C arrived: no twin's digest is the cursor's
+    const auto req = request_of();
+    const Answer first = run(env_for(req, &settled, 96u << 10, 24u << 10), req);
+    REQUIRE_FALSE(first.cursor().empty());
+    auto issued = cd::decode_cursor(first.cursor(), test_key());
+    REQUIRE(issued);
+    REQUIRE(issued->key == "win:C");
+    issued->stalls = cd::kMaxSliceStalls; // the stalls were counted in the source that is now one of two
+    issued->missed = true;
+
+    const auto rest = finish_over(twice, cd::encode_cursor(*issued, test_key()));
+    REQUIRE(rest.size() > 2);
+    CHECK(certs_of(rest) == 400 + 7 + 5); // fails without the fix: the first twin ends no_progress before it is read
+    const auto next = cd::decode_cursor(rest.front().cursor(), test_key());
+    REQUIRE(next);
+    CHECK(next->stalls == 0);
+    CHECK_FALSE(next->missed);
+}
+
 TEST_CASE("discover stages: they run in order and a stage's plan is built only when a slice reaches it",
           "[certificates_discover][stages]") {
     const auto req = request_of();
