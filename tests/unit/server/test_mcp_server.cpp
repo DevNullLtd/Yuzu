@@ -26250,14 +26250,16 @@ TEST_CASE("MCP imprint.find: the digests of an approved, a denied and an over-si
     if (const auto row = appr.get(refused_id))
         CHECK_FALSE(holds(row->scope_expression, other_digests));
 
-    // 3. Refused for its size: the input bound answers before a ticket is minted, and neither the body nor the
-    // audit row repeats what was sent.
+    // 3. Refused for its size: the tool's published schema bounds every `params` value, so the pre-mint schema
+    // gate answers before a ticket is minted, and neither the body nor the audit row repeats what was sent.
     const std::string oversized(kExecInstrParamValueMaxLen + 1, 'c');
     const std::size_t pending_before = appr.pending_count();
     const auto too_big = call(arguments(oversized, ""));
     INFO(too_big.dump());
     REQUIRE(too_big.contains("error"));
     CHECK(too_big["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    const std::string refused_cid = too_big["error"]["data"]["correlation_id"].get<std::string>();
+    CHECK_FALSE(refused_cid.empty());
     CHECK_FALSE(holds(too_big.dump(), std::string(64, 'c')));
     CHECK(appr.pending_count() == pending_before);
     CHECK(dispatched.size() == 1);
@@ -26277,7 +26279,8 @@ TEST_CASE("MCP imprint.find: the digests of an approved, a denied and an over-si
             detail.find("execution_id=" + dispatched[0].execution_id) != std::string::npos &&
             detail.find("approval_id=" + approval_id) != std::string::npos)
             ++success_rows;
-        if (ts.audit_log[i] == "mcp.execute_instruction|denied" && detail.starts_with("input bound exceeded"))
+        if (ts.audit_log[i] == "mcp.execute_instruction|denied" &&
+            detail == "arguments do not match the tool input schema at '/params/*' correlation_id=" + refused_cid)
             refused_row = true;
     }
     CHECK(success_rows == 1);
