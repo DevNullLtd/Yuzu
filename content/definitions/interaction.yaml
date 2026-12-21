@@ -396,7 +396,8 @@ metadata:
     answer_window_minutes makes the call return status|pending at once with
     a stream_id: the form stays on screen for each user signed in at that
     moment (and a named user at next sign-in; on macOS a user who signs in
-    is reached within five minutes), is shown again after a sign-out, a
+    is reached when the console user changes, with the five-minute relist as
+    the backstop), is shown again after a sign-out, a
     crash or a restart until the window ends, and the answers are read with
     device.interaction.survey_result and withdrawn with
     device.interaction.survey_cancel. Reading the answers needs
@@ -457,8 +458,9 @@ spec:
           is signed in off the console is treated as one that is not signed in. Without
           answer_window_minutes, an account that is not signed in (Linux: to an active graphical
           session) is answered status|not_reachable; with it (Windows and macOS), the named account
-          is kept and asked at its next sign-in inside the window (macOS: within five minutes of
-          it, or of its session coming to the console), and the call answers status|pending.
+          is kept and asked at its next sign-in inside the window (macOS: when it becomes the
+          console user, with the five-minute relist as the backstop), and the call answers
+          status|pending.
         maxLength: 256
 
   result:
