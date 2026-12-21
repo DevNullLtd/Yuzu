@@ -230,44 +230,63 @@ jobs:
           set -uo pipefail
           python3 - <<'PY'
           import io, os, re, subprocess, sys, tarfile, zipfile
-          ws = os.environ["GITHUB_WORKSPACE"]
-          repo = os.environ["REPO"]
-          out = os.path.join(ws, "build-out")
-          name_ok = re.compile(r"^fuzz_[a-z0-9_]{1,80}$")
+          MAX_BYTES = 256 * 1024 * 1024
           def note(msg):
               print(f"::notice title=cflite corpus::{msg}")
           def gh(*args):
-              r = subprocess.run(["gh", "api", *args], capture_output=True, timeout=120)
+              try:
+                  r = subprocess.run(["gh", "api", *args], capture_output=True, timeout=120)
+              except (subprocess.TimeoutExpired, OSError) as e:
+                  return 1, type(e).__name__.encode()
               return r.returncode, r.stdout
           def safe(member):
               parts = member.name.split("/")
               return (member.isreg() or member.isdir()) and not member.name.startswith("/") and ".." not in parts
-          targets = sorted(f for f in os.listdir(out) if name_ok.match(f) and os.access(os.path.join(out, f), os.X_OK)) if os.path.isdir(out) else []
-          for t in targets:
+          def fetch(ws, repo, t):
               dest = os.path.join(ws, "cifuzz-corpus", t)
               os.makedirs(dest, exist_ok=True)
-              rc, body = gh(f"repos/{repo}/actions/artifacts?name=cifuzz-corpus-{t}&per_page=1",
+              rc, body = gh(f"repos/{repo}/actions/artifacts?name=cifuzz-corpus-{t}&per_page=10",
                             "--jq", '[.artifacts[] | select(.expired == false)][0].archive_download_url // empty')
-              url = body.decode().strip()
-              if rc != 0 or not url:
-                  note(f"{t}: no stored corpus (lookup exit {rc}); fuzzing from the seed corpora")
-                  continue
-              rc, blob = gh(url.replace("https://api.github.com/", ""))
+              url = body.decode(errors="replace").strip()
               if rc != 0:
-                  note(f"{t}: corpus download failed; fuzzing from the seed corpora")
-                  continue
-              try:
-                  with zipfile.ZipFile(io.BytesIO(blob)) as z:
-                      inner = f"cifuzz-corpus-{t}.tar"
-                      with z.open(inner) as fh, tarfile.open(fileobj=io.BytesIO(fh.read())) as tar:
-                          members = tar.getmembers()
-                          if not all(safe(m) for m in members):
-                              note(f"{t}: corpus archive has an unsafe member; fuzzing from the seed corpora")
-                              continue
-                          tar.extractall(dest, members=members)
-                  note(f"{t}: corpus restored")
-              except Exception as e:
-                  note(f"{t}: corpus archive unreadable ({type(e).__name__}); fuzzing from the seed corpora")
+                  note(f"{t}: the corpus lookup failed (exit {rc}); fuzzing from the seed corpora")
+                  return
+              if not url:
+                  note(f"{t}: no unexpired stored corpus; fuzzing from the seed corpora")
+                  return
+              rc, blob = gh(url.replace("https://api.github.com/", ""))
+              if rc != 0 or len(blob) > MAX_BYTES:
+                  note(f"{t}: the corpus download failed or is over {MAX_BYTES} bytes; fuzzing from the seed corpora")
+                  return
+              with zipfile.ZipFile(io.BytesIO(blob)) as z, z.open(f"cifuzz-corpus-{t}.tar") as fh:
+                  tar_bytes = fh.read(MAX_BYTES + 1)
+              if len(tar_bytes) > MAX_BYTES:
+                  note(f"{t}: the corpus archive is over {MAX_BYTES} bytes; fuzzing from the seed corpora")
+                  return
+              with tarfile.open(fileobj=io.BytesIO(tar_bytes)) as tar:
+                  members = tar.getmembers()
+                  if not all(safe(m) for m in members):
+                      note(f"{t}: the corpus archive has an unsafe member; fuzzing from the seed corpora")
+                      return
+                  tar.extractall(dest, members=members)
+              note(f"{t}: corpus restored")
+          def main():
+              ws = os.environ["GITHUB_WORKSPACE"]
+              repo = os.environ["REPO"]
+              out = os.path.join(ws, "build-out")
+              name_ok = re.compile(r"^fuzz_[a-z0-9_]{1,80}$")
+              targets = sorted(f for f in os.listdir(out) if name_ok.match(f) and os.access(os.path.join(out, f), os.X_OK)) if os.path.isdir(out) else []
+              if not targets:
+                  note("no fuzz targets found in build-out; nothing to fetch")
+              for t in targets:
+                  try:
+                      fetch(ws, repo, t)
+                  except Exception as e:
+                      note(f"{t}: the corpus could not be restored ({type(e).__name__}); fuzzing from the seed corpora")
+          try:
+              main()
+          except Exception as e:
+              note(f"the corpus step stopped early ({type(e).__name__}); fuzzing from the seed corpora")
           PY
 
       - name: Run fuzzers
