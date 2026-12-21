@@ -93,29 +93,29 @@ agent_test_() ->
        fun signal_reply_is_dropped_not_forwarded/0},
       {"qe2-3: an unsolicited Guardian frame is forwarded with the session's own id and peer address as its origin, and the agent id it is bound to, never a field of the frame",
        fun a_guardian_frame_is_forwarded_with_the_sessions_origin/0},
-      {"plan v3 row 4: held for the row's current hold id acknowledges it; another word, a stale id or a foreign id changes nothing and is counted; both key shapes read",
+      {"#10803: held for the row's current hold id acknowledges it; another word, a stale id or a foreign id changes nothing and is counted; both key shapes read",
        fun held_acknowledges_the_current_hold/0},
-      {"plan v3 row 5: done for the round's id settles it when no report was given up meanwhile, and is unclean (owed again, a hold at once, a backoff) when one was; an old or foreign id changes nothing",
+      {"#10803: done for the round's id settles it when no report was given up meanwhile, and is unclean (owed again, a hold at once, a backoff) when one was; an old or foreign id changes nothing",
        fun done_settles_or_returns_the_round/0},
-      {"plan v3 row 6: busy returns the round to owed for 30 s; only for the round's own id",
+      {"#10803: busy returns the round to owed for 30 s; only for the round's own id",
        fun busy_holds_the_ask_back_30_s/0},
-      {"plan v3 row 7 (R1): a failure reply to the row's CURRENT ask id that says the agent does not know the action ends all asking: no_custody, counted, warned once; not forwarded, no pending entry",
+      {"#10803 (R1): a failure reply to the row's CURRENT ask id that says the agent does not know the action ends all asking: no_custody, counted, warned once; not forwarded, no pending entry",
        fun a_failure_reply_is_no_custody/0},
-      {"plan v3 row 7 (R1): the same words for the row's current HOLD id, and the engine-not-initialised words, end all asking too",
+      {"#10803 (R1): the same words for the row's current HOLD id, and the engine-not-initialised words, end all asking too",
        fun a_failure_for_the_current_hold_is_no_custody/0},
-      {"plan v3 row 7 (R1, sec2-1): a failure that names an id the row does not (an older signal, a foreign gateway id) changes nothing and is counted dropped, whatever it says",
+      {"#10803 (R1, sec2-1): a failure that names an id the row does not (an older signal, a foreign gateway id) changes nothing and is counted dropped, whatever it says",
        fun a_failure_for_a_stale_id_changes_nothing/0},
-      {"plan v3 row 7 (R1, sec2-1): a failure for the current id that is a transient fault, not the two no-copy texts, changes nothing and is counted dropped; the agent is not told off for a passing fault",
+      {"#10803 (R1, sec2-1): a failure for the current id that is a transient fault, not the two no-copy texts, changes nothing and is counted dropped; the agent is not told off for a passing fault",
        fun a_transient_failure_for_the_current_id_changes_nothing/0},
-      {"plan v3 row 7 (R1, sec2-1): a failure for the current id of a row that belongs to ANOTHER session changes nothing",
+      {"#10803 (R1, sec2-1): a failure for the current id of a row that belongs to ANOTHER session changes nothing",
        fun a_failure_for_another_sessions_row_changes_nothing/0},
       {"COD-R01: a no-copy answer on a row that names no session makes the row that session's: another session's give-up does not read it as its own, and the session's end deletes it",
        fun a_no_custody_row_ends_with_the_session_that_proved_it/0},
       {"COD-R3-01: under a silent registry another session's give-up over a no_custody row owes the agent a fresh sessionless row, counted returned, held for the session that comes back",
        fun a_silent_registry_keeps_another_sessions_report_owed_over_a_no_custody_row/0},
-      {"plan v3 row 9: a replay that reaches a session that is not streaming returns the round to owed, not before 5 s",
+      {"#10803: a replay that reaches a session that is not streaming returns the round to owed, not before 5 s",
        fun a_replay_to_a_session_not_streaming_is_released/0},
-      {"plan v3 row 14: a session entering streaming sends the hold of an owed row not yet acknowledged, once, with a new id on the row; an acknowledged or absent row sends nothing",
+      {"#10803: a session entering streaming sends the hold of an owed row not yet acknowledged, once, with a new id on the row; an acknowledged or absent row sends nothing",
        fun streaming_entry_sends_the_unacknowledged_hold/0},
       {"R3 (UP2-4, CH2-1): a give-up of the LIVE session's entry that meets a row an older session left (its hold cast not yet handled) owes the agent under the live session: the row is the live session's and it is sent a hold, and the older session's late cast deletes nothing",
        fun a_give_up_over_a_stale_row_owes_the_live_session/0},
@@ -153,13 +153,13 @@ agent_test_() ->
        fun a_session_end_leaves_a_row_that_names_no_session/0},
       {"UP3-4: a row a session end drops is counted owed_dropped{session_ended}, a no_custody row is not",
        fun a_session_end_counts_the_owed_row_it_drops/0},
-      {"plan v3 15a: a signal for another session's row deletes that row and writes nothing",
+      {"#10803: a signal for another session's row deletes that row and writes nothing",
        fun a_signal_for_another_session_deletes_its_row_and_writes_nothing/0},
-      {"plan v3 15a: a row of the live session is never deleted by a stale signal",
+      {"#10803: a row of the live session is never deleted by a stale signal",
        fun a_stale_signal_does_not_delete_the_live_row/0},
-      {"plan v3 15a: a session entering streaming drops a row left by an older session",
+      {"#10803: a session entering streaming drops a row left by an older session",
        fun entering_streaming_drops_a_row_of_an_older_session/0},
-      {"plan v3 12: the end of a session deletes a row of its own session, not another's",
+      {"#10803: the end of a session deletes a row of its own session, not another's",
        fun session_end_deletes_only_its_own_sessions_row/0},
       {"F-3: a session superseded before its stream is ready leaves the live session's row, and a live one still drops an older session's",
        fun entering_streaming_drops_a_row_only_while_the_registry_names_the_session/0},
@@ -396,7 +396,7 @@ streaming_orphaned_response() ->
     ?assert(is_process_alive(Pid)),
     stop_agent(Pid).
 
-%% Plan v2 3.3: the command is the three keys of the plan and nothing else, so no request,
+%% #10803: the command is the three keys of the plan and nothing else, so no request,
 %% upstream answer or agent value reaches it; the id is the gateway's own, never empty.
 signals_write_the_fixed_command() ->
     with_store(fun signals_write_the_fixed_command_/0).
@@ -500,7 +500,7 @@ signal_reply_is_dropped_not_forwarded_() ->
     stop_agent(Pid).
 
 %% qe2-3 (g3-qe): the origin stamped at the intercept site decides which session a later give-up of
-%% the held entry belongs to (plan v3 2.1), and nothing pinned it: dropping it, swapping the two
+%% the held entry belongs to (#10803), and nothing pinned it: dropping it, swapping the two
 %% or reading them from the frame all passed. The session id and the peer address here are
 %% distinct from each other and from every field of the frame.
 a_guardian_frame_is_forwarded_with_the_sessions_origin() ->
@@ -580,7 +580,7 @@ session_end_clears_the_owed_row() ->
         ?assertEqual(0, yuzu_gw_guardian_store:owed_count())
     end).
 
-%% Plan v3 row 15a. The cast carries the session id of the row; a session that is not it
+%% #10803. The cast carries the session id of the row; a session that is not it
 %% (the agent reconnected, the row belongs to the old session) deletes that row, only if it is
 %% still that session's, and writes nothing to the agent.
 a_signal_for_another_session_deletes_its_row_and_writes_nothing() ->
@@ -767,7 +767,7 @@ a_failure_reply_is_no_custody() ->
         ?assertEqual(0, meck:num_calls(yuzu_gw_upstream, forward_guardian_message, '_')),
         ?assertEqual(1, length([x || {_, {telemetry, execute, [[yuzu, gw, guardian, no_custody], _, _]}, _}
                                          <- meck:history(telemetry)])),
-        %% plan v3 row 9: from here on what the gateway gives up for this agent is lost, not
+        %% #10803: from here on what the gateway gives up for this agent is lost, not
         %% returned, and nothing is sent (a hold the row did not already carry would be one)
         meck:reset(telemetry),
         Row = yuzu_gw_guardian_store:owed(AgentId),
@@ -1091,7 +1091,7 @@ the_live_sessions_refusal_replaces_an_older_row() ->
 %% COD-05 (adversarial review of 47820727de). yuzu_gw_guardian:owe/4 marks the row and then casts the
 %% first hold as a second step, from the process that gave the entry up; the upstream tick can ask
 %% for the replay in between, from another process, and the session then wrote the replay before the
-%% hold ("the first hold always precedes the first replay", plan v3 section 4). The session now writes
+%% hold ("the first hold always precedes the first replay", #10803). The session now writes
 %% a signal only while its row still names it, and writes the row's own hold before a replay.
 a_late_first_hold_is_fenced_and_the_hold_still_precedes_the_replay() ->
     with_store(fun() ->

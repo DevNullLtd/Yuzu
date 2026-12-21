@@ -411,7 +411,7 @@ handle_event([yuzu, gw, guardian, forward_held],
     prometheus_gauge:set(yuzu_gw_guardian_forward_oldest_age_seconds, [], Oldest),
     prometheus_gauge:set(yuzu_gw_guardian_forward_window, [], Window);
 
-%% Why the replay gate is as it is (plan v3 3.1, sre-1): the upstream process's tick reports the
+%% Why the replay gate is as it is (#10803): the upstream process's tick reports the
 %% reason of the very reading that decided the gate. One series per closed reason is 1 for the
 %% current one and 0 for the rest; a reason outside the set sets all six to 0 (it cannot happen:
 %% the one emitter is pinned to the set).

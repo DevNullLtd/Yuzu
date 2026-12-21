@@ -36,7 +36,7 @@
 %%%   eight frames (1/8 of an 8 MiB budget); from 16 MiB up the share is 1/16. Without the share the entry cap alone lets one agent
 %%%   of large frames take the whole byte budget and leave every other agent
 %%%   `bytes_full'; with it no agent holds more than 1/16 of the budget.
-%%%   A third bound is the peer's (plan v3 section 5, `peer_full'): the entries of one source
+%%%   A third bound is the peer's (#10803, `peer_full'): the entries of one source
 %%%   address, the text the session stamps on the entry (never a field of a frame), may take at most
 %%%   1/guardian_hold_peer_divisor of the entry cap and of the byte budget, never less than two
 %%%   replay tails. `peer_key/1' is the bucket (IPv4 as is, IPv6 by /64, none for an unknown or
@@ -72,7 +72,7 @@
 %%% - Each entry records its admission time (the caller's monotonic
 %%%   milliseconds) for the hold TTL. `expired/2' applies the TTL.
 %%%
-%%% Owed rows (plan v3 2.1 to 2.3). The same table holds one row per agent that the
+%%% Owed rows (#10803). The same table holds one row per agent that the
 %%% gateway owes a replay of its reports. A row is the tuple `{{owed, AgentId}, State,
 %%% Session, Peer, Gen, SinceMs, Rounds, NotBeforeMs, HoldId, HoldMs, HoldAcked, AskId,
 %%% AskMs, AskGen, Unanswered, LastRoundMs}' and carries every per-agent fact, so a restart
@@ -93,7 +93,7 @@
 %%% age are read from the rows (`select_count/2'), never kept in a counter that a kill
 %%% between a write and its update could leave short for the life of the node.
 %%%
-%%% The rules (plan v3 2.2): `mark_owed/2,3' and `mark/4' create a row `owed', raise `Gen' of
+%%% The rules (#10803): `mark_owed/2,3' and `mark/4' create a row `owed', raise `Gen' of
 %%% a row that is `owed' or `asked' (the reservation of a round that is out is kept), and
 %%% return a `settled' row to `owed'. Within 20 minutes of its last round that is the same
 %%% episode (Rounds + 1, held back until now plus `backoff_ms/1', SinceMs kept); later it is
@@ -104,7 +104,7 @@
 %%% the tick's timeout (Unanswered + 1, never a delete) and `no_custody/3' ends all asking for
 %%% an agent that keeps no copy, only on a failure that names the row's current hold or ask id
 %%% (`no_custody/1' is the unconditional form, for a test). `stamp_hold/3' and `ack_hold/2' keep the current hold id and
-%%% whether the agent answered it. A delivered report does NOT touch Rounds (plan v3 3.3, UP-18:
+%%% whether the agent answered it. A delivered report does NOT touch Rounds (#10803, UP-18:
 %%% the reset let a partial admission pin the backoff at its first step); Rounds is forgotten only
 %%% when a `settled' row is swept. `sweep_owed/1' deletes a `settled' row whose last round is 30 minutes
 %%% old. The gauges' counts (`owed_count/0' is owed + asked, `asked_count/0' is the
@@ -133,7 +133,7 @@
 %%% entry, is `ets:first/1' and `oldest/0' reads it without copying a frame):
 %%% `{Seq, AgentId, Frame, Bytes, AdmittedMs, Attempts, InFlight, Session, Peer}' per entry (Session and Peer
 %%% are the agent's session id and peer address, stamped at admission by the session that
-%%% held the frame: a later give-up of the entry names them, plan v3 2.1), `{{agent, AgentId}, Count, Bytes}' per agent
+%%% held the frame: a later give-up of the entry names them, #10803), `{{agent, AgentId}, Count, Bytes}' per agent
 %%% that holds entries (both counters move in one atomic update), `{{peer, PeerKey}, Count, Bytes}' per peer
 %%% bucket that holds entries, one `{peer_cfg, Divisor}' row, and one `{meta, Atomics, Max, MaxBytes, MaxPerAgent, TtlMs}' row.
 %%% The atomics hold the node-wide entry count, the byte total and the sequence.
@@ -187,7 +187,7 @@
 -define(DEFAULT_MAX_BYTES, 268435456).          %% 256 MiB
 -define(DEFAULT_MAX_PER_AGENT, 512).
 %% The share one peer address may hold of the hold: 1/Divisor of the byte budget and of the entry
-%% cap (never below two replay tails), 1 = no bound (plan v3 section 5).
+%% cap (never below two replay tails), 1 = no bound (#10803).
 -define(DEFAULT_PEER_DIVISOR, 4).
 -define(MAX_PEER_DIVISOR, 16).
 %% The lowest valid guardian_hold_max_bytes (8 MiB), and the least the default is clamped to.
@@ -221,12 +221,12 @@
 %% read as a recent success for ever. The slot is set to this at creation.
 -define(NEVER, -(1 bsl 62)).
 
-%% Owed rows (plan v2 3.2 and 3.5; see the module doc).
+%% Owed rows (#10803; see the module doc).
 %% A re-mark within this long of the last replay is the same episode: the replay did
 %% not settle the agent, so the backoff grows.
 -define(OWED_EPISODE_MS, 1200000).                %% 20 minutes
 %% The backoff after Rounds failed replays is 30 s * 2^Rounds, never over 10 minutes (the
-%% cap is lower than the 30 minutes it was: plan v3 3.3, a device that climbed is asked at most
+%% cap is lower than the 30 minutes it was: #10803, a device that climbed is asked at most
 %% 10 minutes late once the server is back). The constants are yuzu_gw_guardian_constants'.
 -define(BACKOFF_BASE_MS, yuzu_gw_guardian_constants:backoff_base_ms()).
 -define(BACKOFF_MAX_MS, yuzu_gw_guardian_constants:backoff_max_ms()).
@@ -320,7 +320,7 @@ ensure_table(MemoryFun, Options) when is_function(MemoryFun, 0), is_map(Options)
             PerAgent = per_agent_limit(MinPerAgent),
             Ttl = yuzu_gw_env:env_int(guardian_hold_ttl_ms, ?DEFAULT_TTL_MS, 10000, 600000),
             true = ets:insert(?TABLE, {meta, Atomics, Max, MaxBytes, PerAgent, Ttl}),
-            %% The per-peer share's divisor, read once like every other bound (plan v3 section 5):
+            %% The per-peer share's divisor, read once like every other bound (#10803):
             %% 1 turns the bound off, and then no peer counter is ever taken.
             Divisor = yuzu_gw_env:env_int(guardian_hold_peer_divisor, ?DEFAULT_PEER_DIVISOR,
                                           1, ?MAX_PEER_DIVISOR),
@@ -342,7 +342,7 @@ ensure_resv_table() ->
             ok
     end.
 
-%% The one rule for a bound that has a floor (plan v3 row 10, arch-3): a positive integer BELOW the
+%% The one rule for a bound that has a floor (#10803): a positive integer BELOW the
 %% floor is RAISED to it, with a warning that names the key, the value and the floor; the operator
 %% asked for "small", and small is the floor, never the (much larger) default. Anything else out of
 %% range, a value above the top, or not a positive integer, is env_int/4's generic refusal and the
@@ -365,7 +365,7 @@ max_bytes_limit(Default, MinBytes) ->
 %% The per-agent entry cap: an integer in MinPerAgent..10000. A value below the minimum (one replay
 %% tail) is raised to it: with less a replay round could not be admitted whole, the agent would be
 %% asked again and again, and the newest reports (the ones that never land) are the ones that
-%% matter (plan v3 hp-5, UP-18).
+%% matter (#10803, UP-18).
 per_agent_limit(MinPerAgent) ->
     floored_env(guardian_hold_max_per_agent, ?DEFAULT_MAX_PER_AGENT, MinPerAgent, 10000,
                 " (one replay tail, so a replay of an agent's reports can be admitted whole)").
@@ -625,7 +625,7 @@ mark_owed(AgentId, Origin, NowMs) when is_map(Origin), is_integer(NowMs) ->
 %% `raised' (Gen + 1 of a row already `owed'), `returned' (an `asked' or `settled' row back to
 %% `owed'), `no_custody' (the
 %% row of the agent's own session says it keeps no copy: the caller counts the report lost,
-%% plan v3 decision 3), `other_session' (see mark_owed/3) or `ignored' (no table); the last
+%% #10803), `other_session' (see mark_owed/3) or `ignored' (no table); the last
 %% three write nothing: `no_custody' and `ignored' return `none', and `other_session' returns the
 %% other session's row AS IT WAS READ, so that a caller that decides the row should be replaced
 %% can do it with replace_row/4 on exactly that row.
@@ -786,7 +786,7 @@ ask(AgentId, AskId, NowMs) when is_binary(AskId), is_integer(NowMs) ->
                             keep
                     end).
 
-%% @doc The agent answered the replay with id AskId: `done' (plan v3 row 5). An `asked' row
+%% @doc The agent answered the replay with id AskId: `done' (#10803). An `asked' row
 %% with that id, whose Gen is still the one the round was asked at, is `settled' (Unanswered
 %% 0): the round covered everything. A row given up again since (Gen is higher) goes back to
 %% `owed' with Rounds + 1 and the backoff, and the hold with id HoldId, which the caller
@@ -811,7 +811,7 @@ done(AgentId, AskId, NowMs, HoldId) when is_binary(AskId), is_integer(NowMs), is
                     end).
 
 %% @doc The round with id AskId ends without a verdict on the agent: an `asked' row with that
-%% id goes back to `owed', not to be asked before NotBeforeMs (`busy', plan v3 row 6: now +
+%% id goes back to `owed', not to be asked before NotBeforeMs (`busy', #10803: now +
 %% 30 s; a session that was not streaming, row 9: now + 5 s; `undefined' leaves the stamp as
 %% it was). Rounds, Unanswered and the hold are untouched. `skip' for any other row or id.
 -spec release_ask(term(), binary(), undefined | integer()) -> {ok, owed_row()} | skip | gone.
@@ -828,7 +828,7 @@ release_ask(AgentId, AskId, NotBeforeMs) when is_binary(AskId) ->
                             keep
                     end).
 
-%% @doc The replay the row was read with got no answer in time (plan v3 row 8, the tick):
+%% @doc The replay the row was read with got no answer in time (#10803, the tick):
 %% that exact `asked' row goes back to `owed' with Unanswered + 1, not to be asked before
 %% now + min(5 minutes, 30 s * 2^Unanswered) (Unanswered as it was), and the hold with id
 %% HoldId, which the caller sends now. Never deleted. `stale' when the row changed or went
@@ -851,7 +851,7 @@ ask_timeout(_NotAnAskedRow, _NowMs, _HoldId) ->
     stale.
 
 %% @doc The agent answered a signal with a failure that says it keeps no copy of its reports
-%% (plan v3 row 7; the session decides by the reply's text, yuzu_gw_guardian_signal:reply/1):
+%% (#10803; the session decides by the reply's text, yuzu_gw_guardian_signal:reply/1):
 %% there is nothing to ask. The row, in any state, becomes `no_custody' (nothing asks or holds
 %% it again; it ends with the session) and its reservation is gone. `no_custody/1' is
 %% unconditional: for a caller that is itself the proof (a test, never a reply).
@@ -1070,7 +1070,7 @@ last_seq() ->
     end.
 
 %% @doc An upstream call that is not the upstream process's own succeeded at NowMs (the heartbeat
-%% buffer's flush, plan v3 3.1 condition 3): the gate and the attempt rule read it with the
+%% buffer's flush, #10803): the gate and the attempt rule read it with the
 %% upstream process's own last success, so a node whose only traffic is heartbeats is healthy. It
 %% is one atomic write, never a message to that process and no part of any breaker. A reading
 %% older than the one held is ignored. `ok' without a table: the caller is a process that may run
@@ -1095,7 +1095,7 @@ upstream_ok_ms() ->
     end.
 
 %% @doc Delete the `settled' rows whose last round is 30 minutes old as of NowMs and return
-%% how many went (plan v3 row 10). Only a `settled' row is swept: it is backoff memory and
+%% how many went (#10803). Only a `settled' row is swept: it is backoff memory and
 %% nothing more. A row `owed', `asked' or `no_custody' is never swept. The reading
 %% is the caller's monotonic clock and every stamp was written from the same clock in this
 %% VM, so nothing here can be moved by a wall clock step.
@@ -1148,7 +1148,7 @@ scan() ->
     [row_entry(R) || R <- lists:keysort(1, Rows)].
 
 %% @doc Every held entry in admission order as scan/0 reads it, WITHOUT its frame or size
-%% (plan v3 row 10, sec-4 and erl-5): the restart rebuild of the upstream process indexes
+%% (#10803): the restart rebuild of the upstream process indexes
 %% entries by sequence number, agent, attempts, in-flight flag, session and peer and reads no
 %% frame, so the table projects those fields, and the admission time (the recovery after a
 %% counter repair stamps the agent's replay activity from it, COD-R3-04), and nothing else is
@@ -1280,7 +1280,7 @@ expired(AdmittedMs, NowMs) ->
 frame_bytes(Frame) -> erlang:external_size(Frame).
 
 %%--------------------------------------------------------------------
-%% The per-peer share (plan v3 section 5)
+%% The per-peer share (#10803)
 %%--------------------------------------------------------------------
 
 %% @doc The bucket of a peer address as the session stamps it on an entry (the text of the
@@ -1315,7 +1315,7 @@ peerless_cause(<<"unknown">>) -> placeholder;
 peerless_cause(_)             -> unparsed.
 
 %% @doc The calling process is a session whose frames are not bound by the per-address share
-%% because its peer has no key (plan v3 5): remember the process, once, under its cause. Called from
+%% because its peer has no key (#10803): remember the process, once, under its cause. Called from
 %% admission when the share is on and the peer has no bucket. A row costs one table entry and ends
 %% with the process (peerless_count/0 forgets one whose process has gone).
 -spec note_peerless(term()) -> ok.

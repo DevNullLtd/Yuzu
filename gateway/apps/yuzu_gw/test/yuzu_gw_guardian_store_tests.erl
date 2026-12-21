@@ -95,7 +95,7 @@ environment_keys_are_read_test() ->
     end).
 
 values_outside_the_valid_range_fall_back_to_the_default_test() ->
-    %% FLIPPED (plan v3 row 10, arch-3): a byte budget or a per-agent cap BELOW its minimum is
+    %% FLIPPED (#10803): a byte budget or a per-agent cap BELOW its minimum is
     %% raised to that minimum (see the clamp tests), no longer replaced by the default: 8 MiB less
     %% one byte is 8 MiB and a cap of 383 is 384. The other two keys still fall back to theirs.
     with_production_store([{guardian_hold_max, 999}, {guardian_hold_max_bytes, 8 * ?MIB - 1},
@@ -128,7 +128,7 @@ ensure_table_is_idempotent_test() ->
         ?assertEqual([Seq], [maps:get(seq, E) || E <- yuzu_gw_guardian_store:scan()])
     end).
 
-%% Plan v3 row 10 (the "sessions without a peer key" gauge, sec8-4's residual made visible). A
+%% #10803 (the "sessions without a peer key" gauge, sec8-4's residual made visible). A
 %% session whose peer has no bucket (the placeholder a trusted proxy leaves when it gave no usable
 %% claim, or text that is not an address) is not bound by the per-address share, and the operator
 %% should be able to see how many of those there are. The admission notes its own process; the
@@ -172,7 +172,7 @@ peerless_sessions_are_counted_by_the_live_process_test() ->
     %% no table: zero, never a crash
     ?assertEqual(#{placeholder => 0, unparsed => 0}, yuzu_gw_guardian_store:peerless_count()).
 
-%% Plan v3 row 10 (sec-4, erl-5): the index the restart rebuild reads. Every entry in admission
+%% #10803 (sec-4, erl-5): the index the restart rebuild reads. Every entry in admission
 %% order, each with only what the rebuild needs (seq, agent, attempts, in_flight, session, peer, and
 %% the admission time the recovery stamps replay activity from) and never the frame or its size; the
 %% values are scan/0's, entry for entry.
@@ -195,7 +195,7 @@ scan_index_is_scan_without_the_frames_test() ->
     %% no table: nothing, as scan/0 (the caller is a restart that may find none)
     ?assertEqual([], try yuzu_gw_guardian_store:scan_index() catch error:badarg -> [] end).
 
-%% Plan v3 3.1 condition 3: the heartbeat buffer's success stamp. "Never" is its own value, not 0
+%% #10803: the heartbeat buffer's success stamp. "Never" is its own value, not 0
 %% (a monotonic reading is usually negative, so 0 would read as a recent success), the stamp only
 %% moves forward, it survives ensure_table/0 being called again, and without a table it is
 %% harmless (the buffer must never crash on it).
@@ -757,7 +757,7 @@ an_explicit_byte_budget_is_never_clamped_test() ->
         ?assertEqual(256 * MiB, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
     end).
 
-%% FLIPPED (plan v3 row 10, arch-3): the invalid value used here was 12, a positive integer below
+%% FLIPPED (#10803): the invalid value used here was 12, a positive integer below
 %% the minimum, which now takes the minimum (8 MiB), not the clamped default. A value that is not a
 %% positive integer at all still falls back to the clamped default.
 an_invalid_byte_budget_falls_back_to_the_clamped_default_test() ->
@@ -807,7 +807,7 @@ a_limit_that_clamps_below_the_minimum_gives_8_mib_and_a_warning_test() ->
         ?assertEqual(20 * MiB, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
     end).
 
-%% Plan v3 row 10 (arch-3). An explicit byte budget below the 8 MiB minimum is RAISED to it, with a
+%% #10803 (arch-3). An explicit byte budget below the 8 MiB minimum is RAISED to it, with a
 %% warning that names the key, the value and the minimum, on any memory limit: it no longer falls
 %% back to the default (256 MiB, or 0.15 of the memory), which was up to 32 times what the operator
 %% asked for. A value that is not a positive integer is no "low" value and keeps the generic refusal
@@ -922,7 +922,7 @@ the_test_seam_lifts_only_the_whole_frame_bound_test() ->
     end).
 
 %%--------------------------------------------------------------------
-%% Owed rows (plan v3 2.1 to 2.3)
+%% Owed rows (#10803)
 %%--------------------------------------------------------------------
 
 -define(MIN_MS, 60000).
@@ -989,7 +989,7 @@ owed_rows_are_invisible_to_the_entry_reads_test() ->
         ?assertEqual(2, yuzu_gw_guardian_store:owed_count())
     end).
 
-%% The backoff arithmetic: 30 s * 2^Rounds, capped at 10 minutes (plan v3 3.3, row 6; it was 30,
+%% The backoff arithmetic: 30 s * 2^Rounds, capped at 10 minutes (#10803; it was 30,
 %% which sits on the OwedTooLong threshold; the shift is bounded, so a huge Rounds is the cap and
 %% not a huge integer). It climbs at every round up to the cap.
 backoff_arithmetic_test() ->
@@ -1051,7 +1051,7 @@ remark_after_the_episode_is_a_new_one_test() ->
         ?assertEqual(1, yuzu_gw_guardian_store:owed_count())
     end).
 
-%% FLIPPED (UP-22, plan v3 row 1): a give-up while the round is out used to put the row back
+%% FLIPPED (UP-22, #10803): a give-up while the round is out used to put the row back
 %% to `owed' and drop its reservation; now it only raises Gen. The round stays asked, the
 %% reservation stays, and `done' then finds Gen moved on: the round was not clean.
 a_mark_during_a_round_only_raises_the_generation_test() ->
@@ -1072,7 +1072,7 @@ a_mark_during_a_round_only_raises_the_generation_test() ->
         ?assertEqual(0, yuzu_gw_guardian_store:asked_count())
     end).
 
-%% The verdicts on a round, each by the ask's own id (plan v3 rows 5, 6, 8, 9): a clean `done'
+%% The verdicts on a round, each by the ask's own id (#10803): a clean `done'
 %% settles it; a reply to another id, to a round that is over, or for no row changes nothing.
 done_settles_a_clean_round_by_its_id_test() ->
     with_store([], fun() ->
@@ -1247,7 +1247,7 @@ owed_ready_has_no_window_and_no_custody_rows_are_readable_test() ->
         ?assertEqual([], S:no_custody_rows())
     end).
 
-%% FLIPPED (plan v3 row 6, UP-18): a delivered report no longer resets Rounds. The reset let a
+%% FLIPPED (#10803, UP-18): a delivered report no longer resets Rounds. The reset let a
 %% partial admission pin the backoff at its first step (a frame of the agent got through in every
 %% round, so every round started again at 60 s), which is what eight replays in a few minutes
 %% needed. `note_delivered/2' is gone; Rounds is forgotten only when a settled row is swept, and
@@ -1270,7 +1270,7 @@ the_rounds_are_not_reset_by_a_delivery_test() ->
         ?assertMatch(#{rounds := 7, state := owed}, yuzu_gw_guardian_store:owed(a))
     end).
 
-%% CH-20 (plan v3 row 6; UP-18, hp-5), FLIPPED by row 10 (arch-3): a per-agent cap below the replay
+%% CH-20 (#10803; UP-18, hp-5), FLIPPED by row 10 (arch-3): a per-agent cap below the replay
 %% tail cannot be used (a replay round could never be admitted whole), and it is RAISED to the tail,
 %% 384, not replaced by the default 512: the same rule as the byte budget's 8 MiB floor. The log
 %% line names the key, the value, the tail and what is used. 384 itself and the top of the range are
@@ -1390,7 +1390,7 @@ owed_ready_is_oldest_first_and_honours_the_backoff_test() ->
         ?assertEqual(undefined, yuzu_gw_guardian_store:owed_oldest_ms())
     end).
 
-%% FLIPPED (UP-17, UP-22; plan v3 row 10): the sweep deletes a SETTLED row whose last round is
+%% FLIPPED (UP-17, UP-22; #10803): the sweep deletes a SETTLED row whose last round is
 %% 30 minutes old, nothing else. An asked row, which holds a reservation, is never swept
 %% however old (its timeout is the tick's: it returns to owed); neither is an owed row or a
 %% row that keeps no copy.
@@ -1523,7 +1523,7 @@ signal_tick_reads_test() ->
 
 %%--------------------------------------------------------------------
 %% The row is changed only by a swap of the whole row and removed only by a delete of the
-%% row that was read (plan v3 2.2, 2.3; CH-15, ret-7)
+%% row that was read (#10803; CH-15, ret-7)
 %%--------------------------------------------------------------------
 
 %% A delete names the row it read: a mark made after the read changed the row (its
@@ -1564,7 +1564,7 @@ concurrent_marks_each_raise_the_generation_once_test() ->
     end).
 
 %%--------------------------------------------------------------------
-%% Session and peer on the entry, and the mark of a session (plan v3 2.1, 2.2 rows 1 and 1a)
+%% Session and peer on the entry, and the mark of a session (#10803)
 %%--------------------------------------------------------------------
 
 %% An entry carries the session id and peer its session stamped at admission, through take,
@@ -1719,7 +1719,7 @@ a_no_custody_row_is_replaced_only_by_a_newer_session_test() ->
     end).
 
 %%--------------------------------------------------------------------
-%% The per-peer share (plan v3 section 5, row 7; sec8-4)
+%% The per-peer share (#10803; sec8-4)
 %%--------------------------------------------------------------------
 
 peer(Addr) -> #{session => <<"s">>, peer => Addr}.
@@ -1774,7 +1774,7 @@ the_peer_divisor_is_read_once_and_bounded_test() ->
         ?assertEqual(Before, yuzu_gw_guardian_store:peer_limits())
     end).
 
-%% The arithmetic of plan v3 section 5: a peer may hold budget div Divisor bytes and
+%% The arithmetic of #10803: a peer may hold budget div Divisor bytes and
 %% max(768, cap div Divisor) entries; 1 is `off'. At the 8 MiB minimum budget and the default
 %% divisor the share is 2 MiB, so two tails (768 KiB each) fit.
 peer_limits_at_divisor(1) -> off;
@@ -1794,7 +1794,7 @@ the_peer_share_arithmetic_test() ->
         ?assertMatch(#{bytes := 1572864}, yuzu_gw_guardian_store:peer_limits())
     end).
 
-%% CH-22 (plan v3 row 7, sec8-4): a peer that enrols many agent ids cannot take more than its
+%% CH-22 (#10803): a peer that enrols many agent ids cannot take more than its
 %% share of the hold. 64 identities at ONE address fill their entry share and then every frame of
 %% theirs is refused `peer_full'; 20 honest agents at other addresses are admitted throughout;
 %% nothing is evicted by any refusal; when the hog's frames go (expiry), the share and every

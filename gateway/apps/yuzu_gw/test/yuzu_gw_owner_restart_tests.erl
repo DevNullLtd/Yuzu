@@ -179,7 +179,7 @@ open_stream_is_recovered() ->
     ?assertMatch(#{state := owed}, yuzu_gw_guardian_store:owed(Id)),
     ?assertEqual([recovered], outcomes()).
 
-%% CH-16 (plan v3 10 row 2, UP-15). The window between an owner's death and its successor's
+%% CH-16 (#10803, UP-15). The window between an owner's death and its successor's
 %% re-registration (the registry has dropped the session; the stream is alive and re-attaches).
 %% Held open with the agent supervisor suspended, so the successor does not start until the test
 %% lets it.
@@ -232,7 +232,7 @@ ch16_c_row_survives_the_window() ->
                              ?assertMatch(#{state := owed}, yuzu_gw_guardian_store:owed(Id))
                      end),
     ?assertMatch(#{state := owed}, yuzu_gw_guardian_store:owed(Id)),
-    %% FLIPPED (plan v3 row 14): the recovered session is the same session, and on entering
+    %% FLIPPED (#10803): the recovered session is the same session, and on entering
     %% `streaming' it sends the hold the row has not had answered, without waiting for a tick
     %% (it used to be held by the first tick after recovery).
     ?assertEqual(ok, wait_until(fun() -> frames_with(Conn, <<"gwg-">>) >= 1 end, ?PROMPT_MS)),
@@ -334,7 +334,7 @@ gone_stream_is_not_resurrected() ->
     ?assertEqual(ok, wait_until(fun() -> notices(S, 'DISCONNECTED') =/= [] end, ?PROMPT_MS)),
     ?assertEqual(ok, wait_until(fun() -> children() =:= [] end, ?PROMPT_MS)),
     timer:sleep(300),
-    %% the restarted owner ended the session (plan v2 3.2): its owed row goes with it
+    %% the restarted owner ended the session (#10803): its owed row goes with it
     ?assertEqual(none, yuzu_gw_guardian_store:owed(Id)),
     ?assertEqual(1, length(notices(S, 'DISCONNECTED'))),
     ?assertEqual(1, length(notices(S, 'CONNECTED'))),

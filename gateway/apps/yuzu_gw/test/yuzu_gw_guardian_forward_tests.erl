@@ -153,27 +153,27 @@ guardian_forward_test_() ->
        {timeout, 60, fun split_counters_balance_through_a_mixed_run/0}},
       {"every give-up reason counts on its table's counter and marks the agent owed exactly when the table says",
        {timeout, 30, fun give_up_follows_the_table/0}},
-      {"FLIPPED (plan v3 row 1): an agent with no live session is marked owed all the same",
+      {"FLIPPED (#10803): an agent with no live session is marked owed all the same",
        {timeout, 30, fun no_session_no_owed_row/0}},
-      {"plan v3 rows 1 and 1a: a give-up names the session of its entry; another session's entry leaves the row",
+      {"#10803: a give-up names the session of its entry; another session's entry leaves the row",
        fun give_up_names_the_session_of_the_entry/0},
-      {"plan v3 row 9 (CH-17, old-agent mode): after a failure reply every later give-up of a reason that owes counts lost{no_custody} (after acceptance) or lost{no_custody_refused} (at admission), never returned; the first give-up, other sessions, and the reasons that never owe stay as they were",
+      {"#10803 (CH-17, old-agent mode): after a failure reply every later give-up of a reason that owes counts lost{no_custody} (after acceptance) or lost{no_custody_refused} (at admission), never returned; the first give-up, other sessions, and the reasons that never owe stay as they were",
        fun no_custody_give_ups_are_lost/0},
-      {"plan v3 row 9: a held entry of a no_custody agent that ends by TTL is lost{no_custody} and the balance holds",
+      {"#10803: a held entry of a no_custody agent that ends by TTL is lost{no_custody} and the balance holds",
        {timeout, 30, fun no_custody_ttl_end_balances/0}},
-      {"plan v3 2.1: the held entry carries its session's id and peer, and the give-up of it uses them",
+      {"#10803: the held entry carries its session's id and peer, and the give-up of it uses them",
        {timeout, 30, fun the_entry_carries_its_sessions_origin/0}},
       {"the refusal at admission marks the agent owed (agent_full, bytes_full, queue_full) but not too_large",
        {timeout, 30, fun owed_at_the_admission_site/0}},
-      {"plan v3 row 10 (sec-4, erl-5): the restart index rebuild reads no frame body: it never calls scan/0, and every entry is indexed again",
+      {"#10803 (sec-4, erl-5): the restart index rebuild reads no frame body: it never calls scan/0, and every entry is indexed again",
        {timeout, 30, fun recovery_reads_no_frame_body/0}},
-      {"CH-22 (plan v3 row 7): 64 agent ids at one address hold at most the peer share; the refused are returned, owed and none lost; an agent at another address is admitted; the peer is the session's, never a frame's",
+      {"CH-22 (#10803): 64 agent ids at one address hold at most the peer share; the refused are returned, owed and none lost; an agent at another address is admitted; the peer is the session's, never a frame's",
        {timeout, 30, fun ch22_a_peer_share_through_the_session_origin/0}},
       {"a forward ended at dequeue marks owed for ttl and crashed, not for rejected",
        {timeout, 60, fun owed_at_the_retire_site/0}},
       {"attempts marks the agent owed",
        {timeout, 60, fun owed_after_attempts/0}},
-      {"FLIPPED (plan v3 row 5): a lone poison entry among delivering agents ends as returned poison and the agent is owed",
+      {"FLIPPED (#10803): a lone poison entry among delivering agents ends as returned poison and the agent is owed",
        {timeout, 60, fun lone_poison_among_delivering_ends_as_poison/0}},
       {"a quiet gateway with one poison agent and only heartbeats ends as returned attempts, owed",
        {timeout, 60, fun quiet_gateway_poison_is_owed/0}},
@@ -195,7 +195,7 @@ guardian_forward_test_() ->
        {timeout, 30, fun() -> recovery_retire_killed_at(delete_enter) end}},
       {"K3: a kill just after the delete of a crashed entry leaves it counted",
        {timeout, 30, fun() -> recovery_retire_killed_at(delete_exit) end}},
-      {"FLIPPED (plan v3 row 6): a delivered report does not reset the agent's rounds",
+      {"FLIPPED (#10803): a delivered report does not reset the agent's rounds",
        {timeout, 30, fun a_delivery_does_not_reset_the_owed_rounds/0}},
       {"the tick sweeps idle replayed rows every 30 s and reports the owed gauges",
        {timeout, 30, fun the_tick_sweeps_owed_rows_and_reports_the_gauges/0}},
@@ -203,11 +203,11 @@ guardian_forward_test_() ->
        {timeout, 60, fun the_replay_gate/0}},
       {"qe2-1 (hp-2): the gate and the attempt rule read the LATER of this process's last success and the heartbeat buffer's stamp: either one fresh is healthy, both stale or absent is not",
        {timeout, 60, fun the_last_ok_is_the_later_of_the_two_stamps/0}},
-      {"plan v3 row 10 (sre-1): every tick reports why the replay gate is shut, from the same reading that decides it: open, stopping, breaker, no_recent_success, shared_failure, no_table, in that precedence",
+      {"#10803 (sre-1): every tick reports why the replay gate is shut, from the same reading that decides it: open, stopping, breaker, no_recent_success, shared_failure, no_table, in that precedence",
        {timeout, 60, fun the_gate_reason_is_reported_from_the_same_reading/0}},
-      {"plan v3 row 10 (qe-1): the gate hands the signal tick the hold's real held count, byte total and limits: a replay goes at exactly half the entry cap and half the byte budget minus one tail, never past it",
+      {"#10803 (qe-1): the gate hands the signal tick the hold's real held count, byte total and limits: a replay goes at exactly half the entry cap and half the byte budget minus one tail, never past it",
        {timeout, 60, fun the_gate_reads_the_holds_counts_and_limits/0}},
-      {"plan v3 row 10 (qe-3): an error, an exit or a throw in the signal tick leaves the upstream process alive, warns once, keeps its signal memory and the next tick signals",
+      {"#10803 (qe-3): an error, an exit or a throw in the signal tick leaves the upstream process alive, warns once, keeps its signal memory and the next tick signals",
        {timeout, 60, fun a_fault_in_the_signal_tick_leaves_the_process_alive/0}},
       {"plan 3.4, S5: a restarted upstream process still replays the owed agents and asks a silent replayed one again",
        {timeout, 60, fun replays_survive_an_upstream_restart/0}},
@@ -235,7 +235,7 @@ guardian_forward_test_() ->
        {timeout, 30, fun oversized_frame_is_rejected_through_the_real_encoder/0}},
       {"a result that reached the mailbox behind the deadline timer is used, not counted as a timeout",
        {timeout, 30, fun late_result_beats_the_deadline/0}},
-      {"CH-12 (a) (plan v3 row 5, ruling: never drop on inference): a shard whose forwards time out, while others deliver, ends returned and owed, never lost, and its reports reach the server by replay",
+      {"CH-12 (a) (#10803, ruling: never drop on inference): a shard whose forwards time out, while others deliver, ends returned and owed, never lost, and its reports reach the server by replay",
        {timeout, 120, fun ch12_a_timeouts_on_a_shard/0}},
       {"CH-12 (b): the same for an answered INTERNAL",
        {timeout, 120, fun ch12_b_internal_on_a_shard/0}},
@@ -255,9 +255,9 @@ guardian_forward_test_() ->
        {timeout, 120, fun ch13_e_a_half_open_breaker/0}},
       {"CH-13 (f): two failing agents on a quiet node, 300 owed: the probe's own delivery opens the gate",
        {timeout, 120, fun ch13_f_the_probe_opens_the_gate/0}},
-      {"CH-21 (plan v3 row 8): the classifier output for every gRPC status 0 to 16; only INVALID_ARGUMENT and a local encode error retire a report",
+      {"CH-21 (#10803): the classifier output for every gRPC status 0 to 16; only INVALID_ARGUMENT and a local encode error retire a report",
        fun classification_of_every_status/0},
-      {"plan v3 row 8: a server that answers NOT_FOUND on the call loses nothing",
+      {"#10803: a server that answers NOT_FOUND on the call loses nothing",
        {timeout, 30, fun a_server_mistake_on_the_contract_returns_the_report/0}},
       {"reserved_streams stays 61", fun reserved_streams_is_61/0},
       {"the classification of every result shape", fun classification/0}
@@ -1004,7 +1004,7 @@ transport_failures_have_no_attempt_limit() ->
     ?assertEqual(1, held()),
     [?assert(c(forward_retried, R) >= 1) || R <- [transport, stream_limit]].
 
-%% CH-2a (UP-3), FLIPPED (plan v3 row 5, the owner's ruling: never drop on inference): one
+%% CH-2a (UP-3), FLIPPED (#10803, the owner's ruling: never drop on inference): one
 %% agent's frame always times out while the others deliver. It ends as returned poison after the
 %% limit (every charged try after the first had another agent's delivery after it), well before
 %% the TTL, and the agent is owed: the gateway's inference that the report is the problem does
@@ -1173,7 +1173,7 @@ shared_failure_is_not_a_poison_frame() ->
     await(fun() -> held() =:= 0 end),
     assert_balanced().
 
-%% FLIPPED (plan v3 row 5). Two agents whose frames always time out, one agent delivering: the
+%% FLIPPED (#10803). Two agents whose frames always time out, one agent delivering: the
 %% deliveries come after each poison's first failed try, so the failures are its own and both
 %% end as returned poison, and both agents are owed (a delivery BEFORE a poison's first failure
 %% does not count for that poison).
@@ -2005,7 +2005,7 @@ split_counters_balance_through_a_mixed_run() ->
     ?assertEqual(0, c(forward_returned, rejected)).
 
 %%%===================================================================
-%%% Owed rows (plan v2 3.2, 3.5)
+%%% Owed rows (#10803)
 %%%===================================================================
 
 %% A live session for each agent, as the registry's lookup_local_session/1 reads it. The
@@ -2037,7 +2037,7 @@ give_up_follows_the_table() ->
                  peer_full => {returned, true}, poison => {returned, true},
                  rejected => {lost, false},
                  too_large => {lost, false}, unavailable => {lost, false},
-                 %% plan v3 row 9: these two are never a caller's reason (an owing reason
+                 %% #10803: these two are never a caller's reason (an owing reason
                  %% becomes one when the agent keeps no copy), so given as one they simply count
                  no_custody => {lost, false}, no_custody_refused => {lost, false}},
     ?assertEqual(lists:sort(maps:keys(Expected)), lists:sort(yuzu_gw_guardian:reasons())),
@@ -2060,7 +2060,7 @@ give_up_follows_the_table() ->
         ?assertEqual(8, yuzu_gw_guardian_store:owed_count())
     end).
 
-%% FLIPPED (plan v3 2.2 row 1, UP-15). The marker no longer asks the registry for a session:
+%% FLIPPED (#10803, UP-15). The marker no longer asks the registry for a session:
 %% an agent with none at that instant may be inside an owner restart (the registry has dropped
 %% the session, the stream is alive, the agent will not resend), so it is marked all the same,
 %% with the origin's session and peer. A row of an agent that never gets a session is ended by
@@ -2083,7 +2083,7 @@ no_session_no_owed_row() ->
         ?assertMatch(#{state := owed, gen := 2, session := <<"s-1">>}, owed(agent(1)))
     end).
 
-%% Plan v3 row 9 (decision 3; UP-25, CH-17 in old-agent mode). An agent that answered a gateway
+%% #10803 (decision 3; UP-25, CH-17 in old-agent mode). An agent that answered a gateway
 %% signal with a failure keeps no copy of its reports (its row is `no_custody'), so what the
 %% gateway gives up on afterwards is gone, not returned. The first give-up of every old-agent
 %% session happens BEFORE the failure reply (it is what sends the first signal), and it stays
@@ -2323,7 +2323,7 @@ owed_after_attempts() ->
         ?assertMatch(#{state := _, rounds := 0}, owed(<<"agent-poison">>))
     end).
 
-%% FLIPPED (plan v3 row 5). Eight charged tries, one other agent delivering between every try:
+%% FLIPPED (#10803). Eight charged tries, one other agent delivering between every try:
 %% the poison decision, which is returned and owed (the gateway's inference is no loss: the
 %% agent's copy comes back by replay).
 lone_poison_among_delivering_ends_as_poison() ->
@@ -2542,7 +2542,7 @@ remove_kill() ->
     catch meck:unload(yuzu_gw_guardian_store),
     ok.
 
-%% Plan v3 row 10 (sec-4, erl-5). A restarted upstream process indexes what it finds in the hold
+%% #10803 (sec-4, erl-5). A restarted upstream process indexes what it finds in the hold
 %% table by its sequence number, agent, attempts, in-flight flag, session and peer: it never needs a
 %% frame, and scan/0 copies every held frame to the process heap (1.3 s of one process at 240,000
 %% entries). The rebuild reads scan_index/0, which projects those fields inside the table. Three
@@ -2568,7 +2568,7 @@ recovery_reads_no_frame_body() ->
         release_blocked()
     end.
 
-%% CH-22 through the real admission site (plan v3 row 7, sec8-4). The peer an entry is bucketed by
+%% CH-22 through the real admission site (#10803). The peer an entry is bucketed by
 %% is the one the SESSION stamps in its origin, never a field of the frame: a frame that names
 %% another address changes nothing. 64 ids at one address send 14 frames each into a hold of 1000
 %% entries (peer share 768): 768 are held, the other 128 are returned as `peer_full' and their
@@ -2603,7 +2603,7 @@ ch22_a_peer_share_through_the_session_origin() ->
     ?assertEqual(none, owed(<<"honest">>)),
     assert_balanced().
 
-%% FLIPPED (plan v3 row 6, UP-18): the row survives a replay that did not settle the agent, and
+%% FLIPPED (#10803, UP-18): the row survives a replay that did not settle the agent, and
 %% a delivery from the agent no longer starts its backoff again. The reset let a partial admission
 %% (a frame of the agent got through in every round) pin the backoff at its first step. The
 %% `rounds' of an unclean round stay, whatever the agent delivers afterwards.
@@ -2624,13 +2624,13 @@ a_delivery_does_not_reset_the_owed_rounds() ->
     await(fun() -> c(forward_delivered) =:= 2 end),
     ?assertEqual(none, owed(agent(2))).
 
-%% The per-agent bound the tests lower to 16 (the valid range starts at 384, plan v3 row 6; the
+%% The per-agent bound the tests lower to 16 (the valid range starts at 384, #10803; the
 %% test seam of ensure_table/2 lowers its minimum, as it does the byte budget's).
 ensure_small_cap_table() ->
     yuzu_gw_guardian_store:ensure_table(fun() -> undefined end, #{min_max_per_agent => 16}).
 
 the_tick_sweeps_owed_rows_and_reports_the_gauges() ->
-    %% (plan v3 row 10: only a settled row is swept.) sessions for the agents: the signal tick clears the row of an agent with none
+    %% (#10803: only a settled row is swept.) sessions for the agents: the signal tick clears the row of an agent with none
     with_sessions([agent(1), agent(2), agent(3)], fun the_tick_sweeps_owed_rows_and_reports_the_gauges_1/0).
 
 the_tick_sweeps_owed_rows_and_reports_the_gauges_1() ->
@@ -2674,7 +2674,7 @@ the_tick_sweeps_owed_rows_and_reports_the_gauges_1() ->
     end.
 
 %%%===================================================================
-%%% The signal gate and the wake-up (plan v2 3.4), through the real upstream process
+%%% The signal gate and the wake-up (#10803), through the real upstream process
 %%%===================================================================
 
 %% Sessions that hand the signals they are cast to the test: {sig, Agent, Signal, Resent}.
@@ -2767,7 +2767,7 @@ the_replay_gate() ->
              ?assertEqual({Name, [{agent(1), hold, false}]}, {Name, Signals}),
              ?assertEqual({Name, owed}, {Name, owed_state(agent(1))})
          end || {Name, Why} <- Shut],
-        %% FLIPPED (plan v3 row 5, perf-1): the only failing agent is that agent's own fault, not
+        %% FLIPPED (#10803): the only failing agent is that agent's own fault, not
         %% the node's: the gate stays open
         Fresh(),
         restart_upstream([]),
@@ -2808,7 +2808,7 @@ the_replay_gate() ->
 handle_gate_reason(_Event, _Measurements, #{reason := Reason}, Test) ->
     Test ! {gate_reason, Reason}.
 
-%% Plan v3 row 10 (sre-1). The reason is read in the same evaluation as the gate, so the two cannot
+%% #10803 (sre-1). The reason is read in the same evaluation as the gate, so the two cannot
 %% disagree: the node shows `open' exactly when a replay may go, and any other reason with the
 %% replay held back (a hold only). `shared_failure' is the probe: the gate is open for one replay
 %% in 30 s and the reason says why it is not wide open. Precedence, written out: a stopping process,
@@ -2858,7 +2858,7 @@ the_gate_reason_is_reported_from_the_same_reading() ->
 drain_gate_reasons() ->
     receive {gate_reason, R} -> [R | drain_gate_reasons()] after 0 -> [] end.
 
-%% Plan v3 row 10 (qe-1; g3-qe: the mutants held => 0, bytes => 0, max * 2 and max_bytes * 2 all
+%% #10803 (qe-1; g3-qe: the mutants held => 0, bytes => 0, max * 2 and max_bytes * 2 all
 %% survived the whole module). guardian_signal_gate/2 hands yuzu_gw_guardian_signal:tick/3 four
 %% numbers, and "a full tail fits within half the entry cap and half the byte budget" is only as
 %% good as they are. Four DIFFERENT values (max 1000, 8 MiB of bytes, 117 held entries, about 3.25
@@ -2910,7 +2910,7 @@ the_gate_reads_the_holds_counts_and_limits() ->
         ?assertEqual([hold], Signals())
     end).
 
-%% Plan v3 row 10 (qe-3). "A fault in it is logged (at most once a second) and costs this tick's
+%% #10803 (qe-3). "A fault in it is logged (at most once a second) and costs this tick's
 %% signals, never this process: it also drives the notify path." Pinned for the three ways a call
 %% can fail: if the signal module raises, the upstream process is the same process, its signal
 %% memory is what it was, the fault is warned (once, under its own key), and the next tick, with the
@@ -2954,7 +2954,7 @@ owed_state(Agent) -> case owed(Agent) of none -> none; #{state := S} -> S end.
 
 %% S5: the owed rows are in the supervisor's table, not in the upstream process, so a
 %% restarted process sends the replay the old one had not yet sent, and adopts nothing and
-%% forgets nothing of the rounds the old one had out (plan v3 row 11): a round runs its
+%% forgets nothing of the rounds the old one had out (#10803): a round runs its
 %% timeout from the row's own AskMs, so a round asked 40 s ago is not asked again, and one
 %% asked 70 s ago times out, with a hold.
 replays_survive_an_upstream_restart() ->
@@ -3166,7 +3166,7 @@ classification() ->
     ?assertEqual(delivered, C({ok, not_a_map})),
     ?assertEqual({retry, unacknowledged, counted}, C({ok, #{acknowledged => false}})),
     ?assertEqual({retire, rejected}, C({local_error, {error, request_too_large}})),
-    %% FLIPPED (plan v3 row 8, section 8 decision 4): only INVALID_ARGUMENT is the server saying a
+    %% FLIPPED (#10803): only INVALID_ARGUMENT is the server saying a
     %% report can never be stored. NOT_FOUND, ALREADY_EXISTS, FAILED_PRECONDITION and OUT_OF_RANGE
     %% are never answered on this call by contract, so one that arrives is a server mistake, and a
     %% mistake must return the report, not lose it: a counted retry.
@@ -3185,7 +3185,7 @@ classification() ->
         S <- [<<"2">>, <<"13">>, <<"12">>, <<"7">>, <<"15">>, <<"16">>, <<"10">>]],
     ?assertEqual({retry, transport, uncounted}, C({error, some_unknown_shape})).
 
-%% CH-21 (plan v3 row 8; UP-21, UP-28): the classifier pinned for every gRPC status 0 to 16, as
+%% CH-21 (#10803; UP-21, UP-28): the classifier pinned for every gRPC status 0 to 16, as
 %% written out here and not read from the macro. Exactly one status retires a report as lost:
 %% INVALID_ARGUMENT (3), the server's own statement that this report can never be stored, plus
 %% a local encode error. Every other status, and every shape the list does not know, is a
@@ -3244,7 +3244,7 @@ a_server_mistake_on_the_contract_returns_the_report() ->
     end).
 
 %%%===================================================================
-%%% CH-12 and CH-13 (plan v3 section 10 row 5; g5-chaos CH-12, CH-13 as adjusted)
+%%% CH-12 and CH-13 (#10803; g5-chaos CH-12, CH-13 as adjusted)
 %%%
 %%% Ruling: the gateway never ends a report on its own inference (a `poison' retirement is
 %%% returned and owed, so the agent's copy comes back by replay), and the replay gate closes
@@ -3505,7 +3505,7 @@ ch13_f_the_probe_opens_the_gate() ->
         ?debugFmt("CH-13 f: the probe replay at tick 1, all 300 by tick ~b", [Ticks])
     end).
 
-%% CH-12 (plan v3 row 5; sec-1, UP-20): a shard of N agents whose forwards fail with Answer
+%% CH-12 (#10803; sec-1, UP-20): a shard of N agents whose forwards fail with Answer
 %% while one healthy agent delivers every round. Each shard report is returned and its agent
 %% owed, none is lost; when the shard is healed the agents' copies reach the ledger by replay.
 ch12_shard(Answer, N) ->

@@ -1,5 +1,5 @@
 %%%-------------------------------------------------------------------
-%%% @doc Pins the custody constants the gateway and the agent mirror (plan v3 section 10 row 6,
+%%% @doc Pins the custody constants the gateway and the agent mirror (#10803,
 %%% section 8 "Mirrored constants").
 %%%
 %%% The values are written out here as literals, on purpose: a change to a constant must be a

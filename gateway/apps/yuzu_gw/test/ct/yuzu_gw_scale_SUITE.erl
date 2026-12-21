@@ -78,13 +78,13 @@
 %%%                  stream_window_data_threshold => 0 (see yuzu_gw_scale_fleet): without it a
 %%%                  Subscribe stream stops taking data after its first 64 KiB window with frames
 %%%                  of 1.5 KB or more. The gateway
-%%%                  paces the replays by its reservation (plan v3 3.3). Checks: every agent
+%%%                  paces the replays by its reservation (#10803). Checks: every agent
 %%%                  replayed and nothing is owed or held at the end; no report was refused or
 %%%                  given up; and at no sample did the hold pass half of its limits (one
 %%%                  address's share, when that is less): the reservation of a full tail is
 %%%                  what keeps the wave inside them, so an under-counted one shows here.
 %%%                  Estimates for the budget: a few agents per second under the 8 MiB floor,
-%%%                  about 33 per second at the default 256 MiB (plan v3 perf-3, measured
+%%%                  about 33 per second at the default 256 MiB (#10803, measured
 %%%                  before the per-address share)
 %%%
 %%% "Since the kill", "after the marker": decided on the node that recorded the

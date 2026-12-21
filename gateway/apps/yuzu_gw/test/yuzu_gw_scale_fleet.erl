@@ -114,7 +114,7 @@
 %%   hb_snapshot     the fleet_snapshot_json bytes (default none)
 %%   hb_snapshot_every  attach the snapshot to every Nth heartbeat (default 1)
 %%   guard_tail      {Frames, Bytes}: what an agent that keeps a copy of its Guardian reports
-%%                   (the agent side of plan v3: the hold and replay signals) does on a
+%%                   (the agent side of #10803: the hold and replay signals) does on a
 %%                   `__guard__' command. `hold': it answers `held'. `replay': it sends
 %%                   Frames unsolicited `__guard__' frames of Bytes output bytes, then answers
 %%                   `done'. `none' (the default) answers every command as any other.
@@ -395,7 +395,7 @@ live(#a{conn = Conn, mref = MRef, sub = Sub, hb = Hb, gen = Gen} = A) ->
         {reply, _OldGen, _CmdId} ->
             live(A);
         {guard_signal, Gen, CmdId, Action} ->
-            %% hold -> held; replay -> the tail, then done (plan v3 section 9)
+            %% hold -> held; replay -> the tail, then done (#10803)
             {Frames, Bytes} = cfg(guard_tail),
             Answer = case Action of
                          <<"replay">> ->

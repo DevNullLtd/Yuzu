@@ -1,6 +1,6 @@
 %%%-------------------------------------------------------------------
 %%% @doc The two commands the gateway sends its own agents about the Guardian reports
-%%% it gave up on (plan v2 3.3, 3.11): `hold' and `replay'.
+%%% it gave up on (#10803): `hold' and `replay'.
 %%%
 %%% `hold' says "the gateway could not pass your reports on and returned them: keep your
 %%% own copy". `replay' says "the server is reachable again: send your copy". They are
@@ -21,7 +21,7 @@
 %%% it answers the row's current signal, counted dropped when it changes nothing, and never
 %%% forwarded upstream.
 %%%
-%%% == When they are sent (plan v2 3.2, 3.4) ==
+%%% == When they are sent (#10803) ==
 %%%
 %%% The upstream process calls tick/3 from its one-second Guardian tick, with a
 %%% reading of the gate; this module keeps what the process needs between ticks (its
@@ -33,7 +33,7 @@
 %%%   (hold_on_entry/2), and the tick sends a new one every 60 s while the agent has not
 %%%   answered `held' to the row's current hold, with no limit on the count, 500 a tick at
 %%%   most. Every send has a new id, set on the row first; only `held' with that id ends
-%%%   the repeats (plan v3 2.2 rows 1, 2, 4, 14). The down channel drops a command under
+%%%   the repeats (#10803). The down channel drops a command under
 %%%   stream backpressure, so a single send is not a promise. A row that is `asked' is
 %%%   not `owed' and is sent no hold.
 %%%   A row whose agent has no session (any `owed' row, acknowledged or not, and any `no_custody'
@@ -47,7 +47,7 @@
 %%%   forward delivered in the last 30 s), an upstream call succeeded in the last 30 s (a
 %%%   heartbeat flush included) and no failure is shared by the node, that is, no failing head
 %%%   is neither delivered around by another agent nor the only failing agent (the caller reads
-%%%   these, plan v3 3.1; a closed gate sends no replay and changes nothing else). When only
+%%%   these, #10803; a closed gate sends no replay and changes nothing else). When only
 %%%   the last condition fails the gate is a probe: one replay, and no other within 30 s of it
 %%%   (`probe => true'). A tail is 384 entries, 768 KiB.
 %%%   Room is the node's (`held + (asked + 1) tails' within half the entry cap and half the
@@ -81,12 +81,12 @@
 -type signal() :: hold | replay.
 %% The gate reading of one tick: `closed' (no replay), or the open gate with the hold's
 %% counts and bounds the reservation is measured against.
-%% With `probe => true' only one replay may go, and not within 30 s of the last one (plan v3 3.1
+%% With `probe => true' only one replay may go, and not within 30 s of the last one (#10803
 %% condition 5: the gate is shut only by a failure the node shares).
 -type gate() :: closed | #{held := non_neg_integer(), bytes := non_neg_integer(),
                            max := pos_integer(), max_bytes := pos_integer(),
                            probe => true}.
-%% Why the gate reads as it does (plan v3 3.1, sre-1), in precedence order: a stopping process, then
+%% Why the gate reads as it does (#10803), in precedence order: a stopping process, then
 %% the breaker, no recent upstream success, no hold table, a failure the node shares (the gate is
 %% open for one probe replay only) and `open'. The closed label set of the gate gauge.
 -type gate_reason() :: open | stopping | breaker | no_recent_success | shared_failure | no_table.
@@ -146,7 +146,7 @@ command(replay, <<"gwg-", _/binary>> = Id) ->
     #{command_id => Id, plugin => <<"__guard__">>, action => <<"replay">>}.
 
 %% @doc The reply of an agent to a signal, read from the CommandResponse the session got
-%% (plan v3 9): `{held | done | busy, Id}' for exactly a SUCCESS whose output is that word and
+%% (#10803): `{held | done | busy, Id}' for exactly a SUCCESS whose output is that word and
 %% whose command id is a gateway id; `{no_copy, Id}' for a FAILURE with a gateway id whose output
 %% STARTS with one of the two texts that say the agent keeps no copy (an agent that does not
 %% know the signal or has no engine: yuzu_gw_guardian_constants:no_copy_failure_prefixes/0);
@@ -214,7 +214,7 @@ reserve_bytes()    -> ?RESERVE_BYTES.
 
 %% @doc The number of agents holding a reservation (the `replay_reserved' gauge): the rows
 %% in state `asked', counted from the table, so a restart, a late give-up or a lost message
-%% cannot make it drift (plan v3 sre-8, UP-22). The state argument is for the callers that
+%% cannot make it drift (#10803, UP-22). The state argument is for the callers that
 %% hold one.
 -spec reserved(state()) -> non_neg_integer().
 reserved(#sig{}) ->
@@ -290,7 +290,7 @@ timeout_one(Now, Agent, #{ask_ms := AskMs, session := RowSession} = Row,
 %% row is a candidate, read before any filter and walked until the room is spent: a row whose
 %% agent has no session, no room of its own or no room at its peer is skipped without using up
 %% a place, so the agents behind it are asked within the tick, however many such rows are older
-%% (plan v3 R2: a window cut at 200 before these tests let 200 rows nobody could ask hold the
+%% (#10803: a window cut at 200 before these tests let 200 rows nobody could ask hold the
 %% window shut for every other agent). The cost is one registry read per ready row per tick, and
 %% a few table reads more for the rows with a session, never a signal.
 replay(_Now, closed, Sig) ->
@@ -309,7 +309,7 @@ replay(Now, #{held := Held, bytes := Bytes, max := Max, max_bytes := MaxBytes} =
     case min(Cap, min(ByEntries, ByBytes)) of
         Room when Room >= 1 ->
             Limits = yuzu_gw_guardian_store:limits(),
-            %% The peer is the third level of the room (plan v3 section 5): its limits and the
+            %% The peer is the third level of the room (#10803): its limits and the
             %% tails its asked rows already reserve, counted once and raised as each ask is made.
             PeerCtx0 = peer_context(),
             {Left, Sig1} = replay_each(yuzu_gw_guardian_store:owed_ready(Now, infinity), Room,
@@ -369,7 +369,7 @@ replay_one(Now, Agent, Limits, PeerCtx, #sig{frames = Frames} = Sig) ->
             {not_asked, Sig}
     end.
 
-%% The peer level of the replay room (plan v3 section 5): `off' (no peer bound) or the peer's
+%% The peer level of the replay room (#10803): `off' (no peer bound) or the peer's
 %% limits with the count of asked rows per peer bucket. An agent whose peer has no bucket (an
 %% unknown address) has no peer room to check.
 peer_context() ->
@@ -411,18 +411,18 @@ peer_asked(none, Ctx)  -> Ctx;
 peer_asked(Key, {Limits, Counts}) ->
     {Limits, maps:update_with(Key, fun(N) -> N + 1 end, 1, Counts)}.
 
-%% The agent's own bounds (plan v3 3.2): a full tail on top of what it already holds fits in
+%% The agent's own bounds (#10803): a full tail on top of what it already holds fits in
 %% its entry cap and in its byte share. An agent still draining its own frames waits a tick.
 agent_has_room(Agent, #{max_per_agent := MaxPerAgent, max_bytes := MaxBytes}) ->
     yuzu_gw_guardian_store:agent_count(Agent) + ?RESERVE_ENTRIES =< MaxPerAgent
         andalso yuzu_gw_guardian_store:agent_bytes(Agent) + ?RESERVE_BYTES
                     =< yuzu_gw_guardian_store:agent_bytes_limit(MaxBytes).
 
-%% Holds (plan v3 2.2 row 2, 4.1) and the reaper of the rows that have no session (row 15).
+%% Holds (#10803) and the reaper of the rows that have no session (row 15).
 %%
 %% Every `owed' and `no_custody' row is looked up in the registry once per tick, and what that
 %% says decides which of the two things happens to it; neither can use up the other's place
-%% (plan v3 R2):
+%% (#10803):
 %%  - an agent WITH a live session: its `owed' row, unless the agent has answered `held' to the
 %%    row's current hold, is a candidate for a new hold when its last hold is 60 s old (or it
 %%    never was sent one), with a new id and no limit on how often, at most 500 in a tick: the
@@ -514,7 +514,7 @@ absent(Now, Agent, Row, #sig{absent = Absent} = Sig) ->
 
 %% @doc The first hold of a row the caller has just written (yuzu_gw_guardian, which made it
 %% or returned it to `owed' with a hold id on it): sent now, in the caller's call, so no first
-%% hold waits behind a renewal at any fleet size (plan v3 row 1). A cast to no session or to a
+%% hold waits behind a renewal at any fleet size (#10803). A cast to no session or to a
 %% session that is not streaming sends nothing; the session sends the hold when it starts
 %% streaming (hold_on_entry/2) and the tick renews it. The cast is a second step after the mark
 %% and can be handled after the tick has asked for a replay (a different process): the session
@@ -526,7 +526,7 @@ first_hold(#{agent := Agent, session := RowSession, hold_id := Id}) when is_bina
     ok.
 
 %% @doc The session SessionId of AgentId has just started streaming: if the agent's row is
-%% `owed' and the agent has not answered `held', its hold goes now (plan v3 row 14; a restarted
+%% `owed' and the agent has not answered `held', its hold goes now (#10803; a restarted
 %% owner is the same session and reads the same row). The new id goes on the row first. Returns
 %% the command to write to the stream and whether it repeats an earlier hold, or `none'.
 -spec hold_on_entry(term(), term()) -> {send, map(), boolean()} | none.

@@ -1,5 +1,5 @@
 %%%-------------------------------------------------------------------
-%%% @doc The custody constants the gateway and the agent mirror (plan v3 section 8, row 6): the
+%%% @doc The custody constants the gateway and the agent mirror (#10803): the
 %%% ONE place on the gateway side that names each of them. A module that needs one reads it from
 %%% here and carries no literal of its own.
 %%%
@@ -75,7 +75,7 @@ agent_trim_age_ms() -> 900000.
 replay_floor_ms() -> 30000.
 
 %% @doc The lowest valid guardian_hold_max_per_agent: a cap below one tail can never admit a
-%% whole replay round (plan v3 hp-5).
+%% whole replay round (#10803).
 -spec min_per_agent_entries() -> pos_integer().
 min_per_agent_entries() -> tail_entries().
 

@@ -276,7 +276,7 @@ reannounce(Pid, SessionId) ->
     gen_statem:cast(Pid, {upstream_reannounced, SessionId}).
 
 %% @doc Tell the agent AgentId, if this node holds a live session for it, to `hold' or
-%% to `replay' its Guardian reports (plan v2 3.3; see yuzu_gw_guardian_signal). Fire and
+%% to `replay' its Guardian reports (#10803; see yuzu_gw_guardian_signal). Fire and
 %% forget: `ok' means the session process was handed the request, not that the command
 %% was written (a session that is not streaming drops it and counts it) or that the
 %% agent heard it (the down channel has no acknowledgement and drops a command under
@@ -286,7 +286,7 @@ reannounce(Pid, SessionId) ->
 %% owed row before it stored it (a gateway id, yuzu_gw_guardian_signal:new_id/0), so the reply
 %% to it names the row. RowSession is the session id of the owed row the signal
 %% is for (`undefined' when the row names none): the session that receives it writes
-%% nothing and deletes that row when it is not that session (plan v3 2.2 row 15a), so a
+%% nothing and deletes that row when it is not that session (#10803), so a
 %% signal for an old session never reaches the agent of a newer one.
 -spec guardian_signal(binary(), yuzu_gw_guardian_signal:signal(), binary(), boolean(), term()) ->
     ok | {error, no_session}.
@@ -401,7 +401,7 @@ registering(internal, {register, ConnKey, Ack},
             ok = yuzu_gw_registry:join_agent_group(AgentId),
             %% A new session is a reconnect: an agent build that keeps its own copy resends it
             %% when its stream starts (the agent half of this work), so a row left by an earlier session of it
-            %% (this node still owed it a replay) has no use (plan v2 3.2). Only while the registry
+            %% (this node still owed it a replay) has no use (#10803). Only while the registry
             %% still names this session: a newer session of the agent may have registered and
             %% marked its own row since the answer above.
             drop_owed_row(AgentId),
@@ -765,7 +765,7 @@ streaming(enter, _OldState, #data{agent_id = AgentId, session_id = SessionId,
     %% v3 row 15a): an upstream give-up of an old session's entry can land after this
     %% session registered. Compare-delete it, but only while the registry names this session (a
     %% session a newer one superseded may find the live session's row: drop_stale_row/2). Then, if the agent is owed and has not answered
-    %% `held', its hold goes now (plan v3 row 14: this is also the owner restart, the same
+    %% `held', its hold goes now (#10803: this is also the owner restart, the same
     %% session reading the same row, and a session whose first hold was cast before it could
     %% write it).
     drop_row_of_other_session(AgentId, SessionId),
@@ -1134,7 +1134,7 @@ handle_stream_response(ResponseFrame, #data{agent_id = AgentId, pending = Pendin
             end
     end.
 
-%% What the agent's answer to a signal does (plan v3 2.2 rows 4 to 7). Every change is a swap
+%% What the agent's answer to a signal does (#10803). Every change is a swap
 %% of the whole row read, against the id the row names, so an answer to an older signal, a
 %% round that is over or a row that has gone changes nothing and is counted as dropped.
 guardian_reply(Reply, Data) ->
@@ -1241,7 +1241,7 @@ hold_before_replay(_Signal, _Row, Data) ->
 remember_hold(hold, Id, Data) -> Data#data{hold_id_sent = Id};
 remember_hold(replay, _Id, Data) -> Data.
 
-%% A signal the session could not write because it is not streaming (plan v3 row 9): a replay
+%% A signal the session could not write because it is not streaming (#10803): a replay
 %% was asked, so its row goes back to `owed' and is not asked again for 5 s (a hold needs
 %% nothing: the tick renews it).
 signal_not_sent(#data{agent_id = AgentId}, replay, Id) ->
@@ -1299,7 +1299,7 @@ clear_owed_row(AgentId, SessionId) ->
 %% just given: it waits for the session that comes back or for the absence reaper (120 s, counted
 %% `absent'). A session with no id owns nothing. A row it deletes that is owed a replay is counted
 %% (`session_ended'); a `settled' or `no_custody' row owes nothing and goes uncounted. The row is
-%% read once and deleted only if it is still that row (plan v3 2.2 row 12).
+%% read once and deleted only if it is still that row (#10803).
 drop_row_of_session(AgentId, SessionId) when SessionId =/= undefined ->
     case yuzu_gw_guardian_store:owed(AgentId) of
         #{session := SessionId, state := State} = Row ->

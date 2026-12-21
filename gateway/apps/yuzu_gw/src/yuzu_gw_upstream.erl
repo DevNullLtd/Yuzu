@@ -1126,7 +1126,7 @@
     gowed_swept_ms = undefined :: undefined | integer(),
     %% The Seqs with a weak charged try after their first (memory only; see
     %% guardian_retry/8): an entry not in it retires as poison, one in it as attempts (both
-    %% are returned and owed: the label is for diagnosis, plan v3 6).
+    %% are returned and owed: the label is for diagnosis, #10803).
     gweak = #{} :: #{pos_integer() => true},
     %% What the signal tick keeps between ticks (memory only; see yuzu_gw_guardian_signal):
     %% the replays in the air, the holds' stamps and the agents' silent counts.
@@ -4775,7 +4775,7 @@ guardian_healthy(Last, Now)       -> Now - Last =< ?GUARDIAN_HEALTHY_WINDOW_MS.
 
 %% When an upstream call last succeeded: the later of this process's own reading (a registration,
 %% a notify, an inventory call, a delivered forward: glast_ok_ms) and the heartbeat buffer's stamp
-%% in the hold table, which cannot reach this process's state (plan v3 3.1 condition 3, hp-2).
+%% in the hold table, which cannot reach this process's state (#10803).
 %% The attempt rule and the replay gate read it, so they share one reading of "healthy".
 guardian_last_ok(#state{glast_ok_ms = Own}) ->
     case {Own, yuzu_gw_guardian_store:upstream_ok_ms()} of
@@ -5084,7 +5084,7 @@ guardian_owed_sweep(#state{gowed_swept_ms = Last} = State) ->
             State
     end.
 
-%% The signal tick (plan v2 3.2, 3.4; yuzu_gw_guardian_signal): holds for the agents that are
+%% The signal tick (#10803; yuzu_gw_guardian_signal): holds for the agents that are
 %% owed and replays for the ones the gate lets go. The gate reading is here because the
 %% breaker, the last success and the failing heads are this process's; the module decides
 %% the rest. A fault in it is logged (at most once a second) and costs this tick's signals,
@@ -5104,7 +5104,7 @@ guardian_signal_tick(#state{gsig = Sig} = State) ->
             State
     end.
 
-%% The reading of the replay gate (plan v3 3.1). A replay may go when all of these hold:
+%% The reading of the replay gate (#10803). A replay may go when all of these hold:
 %%   1. this process is running (not stopping or flushing);
 %%   2. the aggregate breaker is closed, or half_open with a Guardian forward delivered in the last
 %%      30 s (on a single endpoint Guardian traffic can open the breaker and nothing on a quiet

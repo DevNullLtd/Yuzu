@@ -229,7 +229,7 @@ guardian_hold_series_test_() ->
                             prometheus_counter:value(yuzu_gw_guardian_forward_lost_total, [R]))
             || R <- [<<"rejected">>, <<"too_large">>, <<"unavailable">>, <<"no_custody">>,
                      <<"no_custody_refused">>]],
-           %% a reason is on one counter only: the other has no series for it. `poison' (plan v3
+           %% a reason is on one counter only: the other has no series for it. `poison' (#10803
            %% row 5: the gateway's inference, returned and owed) has no `lost' series any more
            [?assertEqual(undefined,
                          prometheus_counter:value(yuzu_gw_guardian_forward_lost_total, [R]))
@@ -285,11 +285,11 @@ guardian_hold_series_test_() ->
            D0 = C(yuzu_gw_guardian_signal_replies_dropped_total, []),
            telemetry:execute([yuzu, gw, guardian, signal_reply_dropped], #{count => 1}, #{}),
            ?assertEqual(D0 + 1, C(yuzu_gw_guardian_signal_replies_dropped_total, [])),
-           %% plan v3 row 4: the acknowledged-hold counter exists at 0 and its event moves it
+           %% #10803: the acknowledged-hold counter exists at 0 and its event moves it
            A0 = C(yuzu_gw_guardian_holds_acked_total, []),
            telemetry:execute([yuzu, gw, guardian, hold_acked], #{count => 1}, #{}),
            ?assertEqual(A0 + 1, C(yuzu_gw_guardian_holds_acked_total, [])),
-           %% plan v3 rows 5, 6, 7: the answers to a replay, by a closed label, and the
+           %% #10803: the answers to a replay, by a closed label, and the
            %% no-custody count
            [?assertNotEqual(undefined, C(yuzu_gw_guardian_replay_answered_total, [Ans]))
             || Ans <- [<<"done">>, <<"unclean">>, <<"busy">>]],
@@ -351,7 +351,7 @@ guardian_hold_series_test_() ->
            telemetry:execute([yuzu, gw, guardian, replay_gate], #{}, #{reason => not_a_reason}),
            ?assertEqual(lists:duplicate(6, 0), Read())
        end},
-      {"plan v3 row 10: the sessions-without-a-peer-key gauge exists at 0 for each closed cause and its event sets both",
+      {"#10803: the sessions-without-a-peer-key gauge exists at 0 for each closed cause and its event sets both",
        fun() ->
            [?assertEqual(0, prometheus_gauge:value(yuzu_gw_guardian_sessions_without_peer_key, [C]))
             || C <- [<<"placeholder">>, <<"unparsed">>]],

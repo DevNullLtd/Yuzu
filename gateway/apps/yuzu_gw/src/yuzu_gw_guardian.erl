@@ -48,10 +48,10 @@
 %% smaller or create a table. `rejected' (the server says the request is wrong) is lost:
 %% sending the same bytes again cannot work. `poison' (the fleet shows the report itself is
 %% the problem) is only the gateway's inference, so it is returned and owed like `attempts':
-%% the gateway never ends a report on its own judgment (plan v3 6, the owner's ruling), and
+%% the gateway never ends a report on its own judgment (#10803, the owner's ruling), and
 %% the label is kept for diagnosis. Only a server refusal or a provable fault is lost.
 %%
-%% `no_custody' and `no_custody_refused' (plan v3 6, decision 3) are never a caller's reason: they
+%% `no_custody' and `no_custody_refused' (#10803, decision 3) are never a caller's reason: they
 %% are what an owing reason becomes when the agent has PROVED it keeps no copy (it answered a
 %% gateway signal with a failure, so its row is `no_custody'): the report is then gone, not
 %% returned. The first is the after-acceptance end (an entry the hold had accepted), the second the
@@ -102,7 +102,7 @@ intercept(AgentId, ResponseFrame) ->
 
 %% @doc intercept/2 for a session that knows its own session id and peer address (Origin,
 %% `#{session => Id, peer => Addr}'): they are stamped on the held entry, so a later
-%% give-up of it says which session it belonged to (plan v3 2.1).
+%% give-up of it says which session it belonged to (#10803).
 -spec intercept(binary(), map(), yuzu_gw_guardian_store:origin()) -> forwarded | passthrough.
 intercept(AgentId, ResponseFrame, Origin) ->
     case is_guardian_frame(ResponseFrame) of
@@ -177,8 +177,8 @@ owed_reasons() -> [R || {R, _, true, _} <- ?GIVE_UPS].
 %% mark it (see below). Every end of a forward except delivery goes through here, so no
 %% site chooses a counter or decides an owed row.
 %%
-%% The marking does not ask the registry whether the agent has a session (plan v3 2.2 row
-%% 1, UP-15): between an owner's death and its successor's registration the registry has
+%% The marking does not ask the registry whether the agent has a session (#10803,
+%% UP-15): between an owner's death and its successor's registration the registry has
 %% none although the stream is alive and the agent will not resend, and a mark skipped then
 %% is a report nobody ever sends again. A row for an agent that has no session, and never
 %% will, costs one small row, which the signal tick deletes after 120 s of absence. The row
@@ -214,14 +214,14 @@ custody_reason(true)  -> no_custody;
 custody_reason(false) -> no_custody_refused.
 
 %% Mark the agent owed, and send it its first hold at once if the mark made a row or returned
-%% one to `owed' (plan v3 row 1): the hold's id is minted here, before the row is written, so
+%% one to `owed' (#10803): the hold's id is minted here, before the row is written, so
 %% the row and the signal name the same one, and no first hold waits for the tick. A mark that
 %% only raised a row already `owed', or that left the row alone, sends nothing. `no_custody' when
 %% the row says the agent keeps no copy (the mark leaves it alone and nothing is sent: the report
-%% is lost, plan v3 decision 3), `ok' for every other outcome.
+%% is lost, #10803), `ok' for every other outcome.
 %%
 %% A give-up of an older session's entry that meets the live session's row leaves the row (the
-%% reconnect resent that entry). The reverse is the race of plan v3 R3: the row is an OLDER
+%% reconnect resent that entry). The reverse is the race of #10803: the row is an OLDER
 %% session's (made by an earlier give-up, its hold cast to the live session's process and not yet
 %% handled, which will delete it) and this entry is the LIVE session's: it is owed under the live
 %% session (the row is replaced, a first hold goes to the live session). This holds for a give-up

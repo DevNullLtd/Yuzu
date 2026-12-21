@@ -1,6 +1,6 @@
 %%%-------------------------------------------------------------------
 %%% @doc EUnit tests for the hold and replay signals the gateway sends its agents
-%%% (plan v2 3.2 to 3.5, 3.11): the tick of yuzu_gw_guardian_signal driven with a
+%%% (#10803): the tick of yuzu_gw_guardian_signal driven with a
 %%% synthetic clock and a gate reading, over the real hold table and the real
 %%% registry, so no test waits for a timer.
 %%%
@@ -35,13 +35,13 @@ guardian_signal_test_() ->
        {timeout, 120, fun ch19_b_the_hold_goes_on_until_the_agent_answers/0}},
       {"a hold carries a new id each time, the row names the current one, and a stale or foreign acknowledgement changes nothing",
        fun the_row_names_the_current_hold/0},
-      {"FLIPPED (plan v3 row 5): hold: none for a give-up that is not owed (too_large, rejected, unavailable); poison is returned and owed, so it is held like ttl",
+      {"FLIPPED (#10803): hold: none for a give-up that is not owed (too_large, rejected, unavailable); poison is returned and owed, so it is held like ttl",
        fun no_hold_for_a_definite_fault/0},
       {"hold: none once the agent is sent its replay, and a hold goes to the agent that is still waiting",
        fun hold_goes_to_the_agents_that_wait/0},
       {"replay: only when the gate is open, and the row becomes asked",
        fun replay_only_when_the_gate_opens/0},
-      {"plan v3 3.1 condition 5: a gate that is shut only by a shared failure lets one probe replay through, at most one in 30 s, to the agent owed longest",
+      {"#10803: a gate that is shut only by a shared failure lets one probe replay through, at most one in 30 s, to the agent owed longest",
        fun a_probe_gate_lets_one_replay_through_per_30_s/0},
       {"replay: waits for NotBeforeMs (a round that ended unclean is held back by its backoff)",
        fun replay_honours_not_before/0},
@@ -61,9 +61,9 @@ guardian_signal_test_() ->
        {timeout, 120, fun an_unanswered_agent_is_asked_within_five_minutes/0}},
       {"an answer (done) ends a round and resets the unanswered count",
        fun an_answer_resets_the_silent_count/0},
-      {"plan v3 row 15: an agent with no session keeps its row and reserves nothing; the row goes after 120 s of unbroken absence, counted",
+      {"#10803: an agent with no session keeps its row and reserves nothing; the row goes after 120 s of unbroken absence, counted",
        fun an_absent_session_keeps_the_row_for_120_s/0},
-      {"plan v3 row 15: the absence clock restarts when the session comes back",
+      {"#10803: the absence clock restarts when the session comes back",
        fun the_absence_clock_restarts_when_the_session_returns/0},
       {"R2 (erl2-1, sec2-2): 250 acknowledged rows of absent agents, all older than a live agent's, do not hold its replay or its hold, and are reaped after 120 s of absence",
        {timeout, 120, fun absent_acked_rows_do_not_take_the_window/0}},
@@ -75,9 +75,9 @@ guardian_signal_test_() ->
        {timeout, 120, fun the_reaper_covers_acked_and_no_custody_rows_of_absent_agents/0}},
       {"R2: the absence clock of an acknowledged row restarts when the session returns, and a registry that is unavailable starts no clock and clears the one running",
        {timeout, 120, fun the_reaper_clock_restarts_and_ignores_an_unavailable_registry/0}},
-      {"plan v3 row 15: the reaper deletes only the row it read",
+      {"#10803: the reaper deletes only the row it read",
        fun the_reaper_deletes_only_the_row_it_read/0},
-      {"plan v3 2.1: every signal carries the session id of the row",
+      {"#10803: every signal carries the session id of the row",
        fun a_signal_carries_the_rows_session/0},
       {"FLIPPED CH-18 (UP-23): a restarted tick adopts nothing and forgets nothing: asked rows time out from their own AskMs, settled rows are asked by nobody",
        fun restart_adopts_replayed_rows/0},
@@ -87,11 +87,11 @@ guardian_signal_test_() ->
        fun no_custody_is_sent_nothing/0},
       {"S2 (reduced): hundreds of owed agents replay through the reservation without the hold ever passing the mark",
        {timeout, 120, fun s2_many_agents_replay_under_the_mark/0}},
-      {"CH-20 (plan v3 row 6): at the lowest per-agent cap (one tail) a whole replay round is admitted and settles; the backoff of the rounds before it did not shrink",
+      {"CH-20 (#10803): at the lowest per-agent cap (one tail) a whole replay round is admitted and settles; the backoff of the rounds before it did not shrink",
        fun ch20_a_whole_round_completes_at_the_lowest_cap/0},
-      {"CH-22 (plan v3 row 7): the peer's held frames take room too, and the off switch skips the check",
+      {"CH-22 (#10803): the peer's held frames take room too, and the off switch skips the check",
        fun a_replay_needs_room_for_the_peers_held_frames/0},
-      {"CH-22 (plan v3 row 7): a replay goes only while the agent's peer has room for another tail on top of its held frames and the tails of its asked rows",
+      {"CH-22 (#10803): a replay goes only while the agent's peer has room for another tail on top of its held frames and the tails of its asked rows",
        fun a_replay_needs_room_in_the_peers_share/0},
       {"COD-R3-04: an older frame time (a frame a repair found later) never moves an agent's replay activity back",
        fun an_older_frame_never_moves_the_stamp_back/0},
@@ -290,7 +290,7 @@ no_hold_for_a_definite_fault() ->
      || {A, R} <- lists:zip(lists:sublist(Agents, 3), [too_large, rejected, unavailable])],
     ?assertEqual(0, yuzu_gw_guardian_store:owed_count()),
     ?assertEqual([], signals()),
-    %% the fourth is `poison': the gateway's own inference, so returned and owed (plan v3 row 5,
+    %% the fourth is `poison': the gateway's own inference, so returned and owed (#10803,
     %% the owner's ruling), held by the call that made its row, like the fifth, a ttl; the
     %% tick a second later has nothing to add
     ok = yuzu_gw_guardian:give_up(lists:nth(4, Agents), poison),
@@ -333,7 +333,7 @@ replay_only_when_the_gate_opens() ->
     _ = tick(3 * ?SEC, ?OPEN, S2),
     ?assertEqual([], signals()).
 
-%% Plan v3 3.1 condition 5. The upstream process reads a shared failure (two failing heads, no
+%% #10803. The upstream process reads a shared failure (two failing heads, no
 %% report delivered after them) as a gate that admits a probe: one replay, to the agent owed
 %% longest, and the next not before 30 s after it. The probe's pace is the tick state's.
 a_probe_gate_lets_one_replay_through_per_30_s() ->
@@ -399,7 +399,7 @@ replay_is_paced_oldest_first() ->
     ?assertEqual(450, yuzu_gw_guardian_store:asked_count()),
     ?assertEqual(0, length(yuzu_gw_guardian_store:owed_rows())).
 
-%% The room (plan v3 3.2, node level): each agent holding a round reserves a full tail, 384
+%% The room (#10803, node level): each agent holding a round reserves a full tail, 384
 %% entries and 768 KiB, and the reservation IS the count of rows in state `asked'. With the
 %% hold already holding some, the room is what is left under half of each bound.
 reservation_bounds_the_replays() ->
@@ -840,7 +840,7 @@ the_reaper_deletes_only_the_row_it_read() ->
     ?assertMatch(#{state := owed, gen := 2}, owed(agent(1))),
     ?assertEqual(0, dropped(absent)).
 
-%% Plan v3 2.1: the cast names the session the row belongs to, so a session that is not that
+%% #10803: the cast names the session the row belongs to, so a session that is not that
 %% one can refuse it. A row made without a session (a test, or an entry admitted without one)
 %% carries `undefined', which no session refuses.
 a_signal_carries_the_rows_session() ->
@@ -952,10 +952,10 @@ note_frame_is_free_for_other_agents() ->
     ?assertEqual(0, yuzu_gw_guardian_signal:reserved(S)).
 
 %%%===================================================================
-%%% S2 at reduced scale (plan v2 section 5)
+%%% S2 at reduced scale (#10803)
 %%%===================================================================
 
-%% CH-20 (plan v3 row 6; UP-18, hp-5). With guardian_hold_max_per_agent at its lowest valid value,
+%% CH-20 (#10803; UP-18, hp-5). With guardian_hold_max_per_agent at its lowest valid value,
 %% 384, the agent's whole tail (384 reports) is admitted by the round the tick asks for, none
 %% refused as agent_full, and the round settles at once: the model agent's answer `done' ends it
 %% clean (Rounds 0). An agent still holding one of its own reports is not asked (it would not fit
@@ -988,7 +988,7 @@ ch20_a_whole_round_completes_at_the_lowest_cap() ->
     _ = S2,
     ?assertEqual(384, yuzu_gw_guardian_store:agent_count(A)).
 
-%% Plan v3 section 5 and 3.2: the peer is a third level of the replay room, after the node and
+%% #10803: the peer is a third level of the replay room, after the node and
 %% the agent. With guardian_hold_max 1000 the peer share is 768 entries: two tails. Three agents
 %% at one address are owed; two are asked, the third waits (a tick, and again) until a round ends,
 %% while an agent at another address is asked at once. The count of asked rows at the peer is
@@ -1044,7 +1044,7 @@ a_replay_needs_room_for_the_peers_held_frames() ->
 %% real admissions to the real table; the drain is a deletion two ticks after admission.
 s2_many_agents_replay_under_the_mark() ->
     N = 600,
-    %% A FULL tail per agent (plan v3 row 10, qe-2): 384 frames of 2 KiB, what the reservation
+    %% A FULL tail per agent (#10803): 384 frames of 2 KiB, what the reservation
     %% (384 entries, 768 KiB) is sized for. With the 20 frames of 4 KiB this test used to send,
     %% a reservation half the size still passed; with these it fails.
     FramesPer = yuzu_gw_guardian_signal:reserve_entries(),
@@ -1197,7 +1197,7 @@ only_the_signal_module_builds_or_sends_signals_test() ->
               binary:match(Bin, Needle) =/= nomatch
           end,
     Allowed = fun(Names) -> lists:sort(Names) end,
-    %% FLIPPED (plan v3 row 6): the two literals now live in the custody constants module, which
+    %% FLIPPED (#10803): the two literals now live in the custody constants module, which
     %% the signal module reads (its patterns keep the literal, pinned against it by
     %% yuzu_gw_guardian_constants_tests). Nothing else may write them, and nothing else may ask the
     %% constants module for the prefix or the actions.
@@ -1215,7 +1215,7 @@ only_the_signal_module_builds_or_sends_signals_test() ->
 
 %%%===================================================================
 %%% CH-15 and sre-8: a decision of the tick never deletes a mark made after it read
-%%% (plan v3 section 2.2, 10 row 1)
+%%% (#10803)
 %%%===================================================================
 
 %% Run Fun with the registry lookup of Agent made to fire ONE re-mark of that agent right
@@ -1317,7 +1317,7 @@ a_lone_owed_agent_is_signalled_when_the_cache_reads_zero() ->
     ?assertEqual([{agent(1), hold, false}], signals()).
 
 %%%===================================================================
-%%% The hold cadence (plan v3 section 2.2 rows 1, 2, 4; section 10 row 3)
+%%% The hold cadence (#10803; section 10 row 3)
 %%%===================================================================
 
 %% CH-14 (ret-5). The first hold of a row used to wait for the tick's fan-out, which on a map

@@ -90,13 +90,13 @@ give_up_table_test() ->
         {rejected,    D(lost,     false, true)},
         {too_large,   D(lost,     false, false)},
         {unavailable, D(lost,     false, false)},
-        %% plan v3 row 9: what an owing reason becomes once the agent has shown it keeps no copy
+        %% #10803: what an owing reason becomes once the agent has shown it keeps no copy
         {no_custody,  D(lost,     false, true)},
         {no_custody_refused, D(lost, false, false)}],
        [{R, yuzu_gw_guardian:disposition(R)} || R <- yuzu_gw_guardian:reasons()]).
 
 %% A report a replay cannot fix is never owed: too large, or refused by the server as a request
-%% fault. No table is a defect. FLIPPED (plan v3 row 5): `poison' is not in this list: the fleet
+%% fault. No table is a defect. FLIPPED (#10803): `poison' is not in this list: the fleet
 %% showing the report to be the problem is the gateway's inference, never a reason to end it.
 what_a_replay_cannot_fix_is_never_owed_test() ->
     [?assertMatch(#{owed := false, counter := lost}, yuzu_gw_guardian:disposition(R))
