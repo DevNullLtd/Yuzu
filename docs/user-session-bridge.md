@@ -273,8 +273,7 @@ install is reached only by an agent built with `adhoc`.
 `com.yuzu.session-helper`, category `lifecycle`: a default-level line when it starts (with its process id)
 and when it ends because the daemon's channel closed or it was idle, and an error-level line for a refused
 argument, a lost session loop and an end with a non-zero exit code. A helper that ends while a form or a
-plugin call is still running writes its exit line at error level before it ends the process, whatever the
-exit code. A helper that could not dial the daemon ends with exit code 4 at error level. Read it as the
+plugin call is still running logs its exit line at error level, whatever the exit code. A helper that could not dial the daemon ends with exit code 4 at error level. Read it as the
 signed-in user, or as root for any user:
 
 ```
