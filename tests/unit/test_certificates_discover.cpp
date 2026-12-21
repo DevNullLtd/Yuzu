@@ -2115,7 +2115,8 @@ TEST_CASE("discover slices: coverage reasons are the closed table, and a reader 
                          "resource_exhausted", "abandoned_call_pending", "call_in_progress", "owner_or_link_refused", ""})
         CHECK(cd::known_reason(r));
     CHECK_FALSE(cd::known_reason("because"));
-    CHECK(sc::kReasons.size() == 74);
+    CHECK(sc::kReasons.size() == 75);
+    CHECK(cd::known_reason("file_busy"));
     for (const auto s : {"complete", "partial", "inaccessible", "unsupported", "not_attempted"})
         CHECK(std::ranges::find(cd::kCoverageStates, std::string_view(s)) != cd::kCoverageStates.end());
 
@@ -4147,6 +4148,14 @@ TEST_CASE("file source: the reader of an image's ranges keeps the cause of a rea
         CHECK(gap->state == cd::CoverageState::partial);
         CHECK(gap->reason.view() == "unreadable_file");
     }
+    // a busy read is partial with its own reason; an I/O failure, a refusal and a refused mount keep theirs
+    const auto busy = cd::detail::read_gap(cd::rd::ReadStatus::busy);
+    REQUIRE(busy.has_value());
+    CHECK(busy->state == cd::CoverageState::partial);
+    CHECK(busy->reason.view() == "file_busy");
+    CHECK(cd::detail::read_gap(cd::rd::ReadStatus::io)->reason.view() == "unreadable_file");
+    CHECK(cd::detail::read_gap(cd::rd::ReadStatus::permission_denied)->reason.view() == "permission_denied");
+    CHECK(cd::detail::read_gap(cd::rd::ReadStatus::mount_refused)->reason.view() == "network_mount");
 }
 
 TEST_CASE("bounded_gap: a bounded call that did not answer is inaccessible with its own cause, and one that did is no gap",
