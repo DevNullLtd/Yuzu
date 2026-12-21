@@ -562,10 +562,10 @@ make_file_mechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter,
 /// and leaves the watch where it is wrote 0 Security-log records with Registry auditing
 /// alone (1 before #9604 for a healthy watch, 7 for an Ancestor-mode watch) and 7.6 with
 /// Handle Manipulation also on (per check about 1 open (4656), 3.8 closes (4658) and 2.8
-/// duplicate-handle records (4690), and no 4663; 8.6 on the code before #9604). A check of a
-/// watch whose chain is partial that repaired it wrote 6 (38.6 with Handle Manipulation) and an
-/// event verification of
-/// the chain 7 (41.3), because both reinstall the chain. A periodic check repairs a partial chain
+/// duplicate-handle records (4690), and no 4663; 8.6 on the code before #9604 for a healthy watch,
+/// 38.6 for an Ancestor-mode watch). A check of a watch whose chain is partial that repaired it
+/// wrote 6 (38.6 with Handle Manipulation) and an event verification of the chain 7 (41.3), because
+/// both reinstall the chain. A periodic check repairs a partial chain
 /// at every check for a transient, stale or install-failed cause, and for a permanent cause only
 /// while the watch's warning is unclaimed, so once; measured on the same box in one run of 46 s: 6
 /// records at that check (repair count inferred) and 0 at every later one with Registry auditing

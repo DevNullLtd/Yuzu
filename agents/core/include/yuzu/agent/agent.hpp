@@ -155,9 +155,10 @@ struct Config {
     // it is wrote 0 Security-log records with Registry auditing alone (1 before #9604 for a
     // healthy watch, 7 for an Ancestor-mode watch) and 7.6 with Handle Manipulation also on (per
     // check about 1 open (4656), 3.8 closes (4658) and 2.8 duplicate-handle records (4690), and no
-    // 4663; 8.6 on the code before #9604). A check of a watch whose chain is partial that repaired
-    // it wrote 6 (38.6 with Handle Manipulation) and an event verification of the chain
-    // 7 (41.3), because both reinstall the chain. A moved shelter or an appeared target
+    // 4663; 8.6 on the code before #9604 for a healthy watch, 38.6 for an Ancestor-mode watch). A
+    // check of a watch whose chain is partial that repaired it wrote 6 (38.6 with Handle
+    // Manipulation) and an event verification of the chain 7 (41.3), because both reinstall the
+    // chain. A moved shelter or an appeared target
     // re-establishes the watch, and a check that faults the watch is followed by a retry that
     // re-establishes it; both write events (by construction from the code, not measured). Real
     // fleet SACLs, many keys and boot-time bursts are not covered; those events can evict older
