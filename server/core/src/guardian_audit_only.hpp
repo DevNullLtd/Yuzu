@@ -45,7 +45,8 @@ enum class AuditOnlyRefusal {
     kUnsupportedAssertion,  ///< an assertion type this predicate does not recognise
     kRegistryTarget,        ///< the registry key (or value) is not on the allow-list
     kFileHashAssertion,     ///< file-hash-equals is never admitted: it hashes any readable path
-    kFileTarget,            ///< a file-exists path of a shape the predicate refuses
+    kFileTarget,            ///< a file-exists path of a shape the predicate refuses, or not on the list
+    kServiceTarget,         ///< a service rule whose (assertion type, service name) is not on the list
 };
 
 struct AuditOnlyVerdict {
@@ -89,11 +90,18 @@ inline constexpr std::string_view kAdmissionMarker = "tier=supervised admission=
 [[nodiscard]] bool registry_target_admitted(std::string_view hive, std::string_view key,
                                             std::string_view value_name);
 
-/// Is this `file-exists` path acceptable? One bit of information leaves the device, so there is
-/// no path list; the shape refusals stand (UNC, device and stream syntax and traversal, for drive and '/'-rooted paths alike, control or
-/// non-ASCII bytes), because a LocalSystem agent that touches a UNC path sends machine-account
-/// NTLM authentication.
+/// Is this `file-exists` path acceptable? Two conditions, both required. The shape must be one the
+/// agent can safely touch (no UNC, device or stream syntax, no traversal, for drive and
+/// '/'-rooted paths alike, no control or non-ASCII bytes), because a LocalSystem agent that
+/// touches a UNC path sends machine-account NTLM authentication. And the path must be on the exact
+/// list (`kFileAllow`, compared without regard to case): a rule reports whether a file exists on
+/// every device in scope, which is a fleet-wide question, so each path is a reviewed entry.
 [[nodiscard]] bool file_exists_path_admitted(std::string_view path);
+
+/// Is this (assertion type, service name) pair on the exact list (`kServiceAllow`)? `type` is
+/// `service-running` or `service-stopped`; the name is compared without regard to case. A service
+/// rule reports a run state on every device in scope, so each pair is a reviewed entry.
+[[nodiscard]] bool service_target_admitted(std::string_view type, std::string_view service_name);
 
 /// The fact for POST /api/v1/guaranteed-state/rules, computed from the RAW body before the gate:
 /// true only when the body is a well-formed structured rule that states `enforcement_mode` as the

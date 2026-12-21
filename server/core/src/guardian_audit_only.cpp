@@ -207,7 +207,34 @@ bool registry_target_admitted(std::string_view hive, std::string_view key,
     });
 }
 
-bool file_exists_path_admitted(std::string_view path) {
+// ── file-exists and service allow-lists ───────────────────────────────────────────────────────
+//
+// DATA, like `kRegistryAllow`: exact entries, lower case, one per posture check. A file-exists
+// rule reads whether the path exists on every device in scope and a service rule reads one run
+// state, so a new entry is a one-line change here and a review of that question, by design.
+constexpr std::array<std::string_view, 2> kFileAllow{{
+    "c:\\program files\\windowsapps\\msteams\\ms-teams.exe",
+    "c:\\program files\\zoom\\bin\\zoom.exe",
+}};
+
+struct ServiceTarget {
+    std::string_view type;
+    std::string_view name;
+};
+constexpr std::array<ServiceTarget, 10> kServiceAllow{{
+    {"service-running", "ccmexec"},
+    {"service-running", "csfalconservice"},
+    {"service-running", "eventlog"},
+    {"service-running", "nessusd"},
+    {"service-running", "sentinelagent"},
+    {"service-running", "w32time"},
+    {"service-running", "windefend"},
+    {"service-running", "wuauserv"},
+    {"service-stopped", "remoteregistry"},
+    {"service-stopped", "spooler"},
+}};
+
+static bool file_path_shape_ok(std::string_view path) {
     if (path.empty() || path.size() > kMaxTargetBytes || !plain_ascii(path))
         return false;
     for (const char c : path)
@@ -245,6 +272,22 @@ bool file_exists_path_admitted(std::string_view path) {
             return false;
     }
     return true;
+}
+
+bool file_exists_path_admitted(std::string_view path) {
+    if (!file_path_shape_ok(path))
+        return false;
+    const std::string lowered = lower_ascii(path);
+    return std::find(kFileAllow.begin(), kFileAllow.end(), std::string_view{lowered}) != kFileAllow.end();
+}
+
+bool service_target_admitted(std::string_view type, std::string_view service_name) {
+    if (service_name.empty() || service_name.size() > kMaxTargetBytes || !plain_ascii(service_name))
+        return false;
+    const std::string lowered = lower_ascii(service_name);
+    return std::any_of(kServiceAllow.begin(), kServiceAllow.end(), [&](const ServiceTarget& e) {
+        return e.type == type && e.name == lowered;
+    });
 }
 
 AuditOnlyVerdict judge_audit_only(std::string_view enforcement_mode, std::string_view spec_json) {
@@ -301,11 +344,13 @@ AuditOnlyVerdict judge_audit_only(std::string_view enforcement_mode, std::string
         return {R::kNone};
     }
     if (type == "service-running" || type == "service-stopped") {
-        // A service rule reads one run-state enum of a charset-limited name (the server's own
-        // authoring check bounds the name): no allow-list.
+        // A service rule reads one run-state enum on every device in scope: the (type, name) pair
+        // must be on the exact list.
         const auto name = text("service_name");
         if (!name || name->empty())
             return {R::kMalformedSpec};
+        if (!service_target_admitted(type, *name))
+            return {R::kServiceTarget};
         return {R::kNone};
     }
     return {R::kUnsupportedAssertion};

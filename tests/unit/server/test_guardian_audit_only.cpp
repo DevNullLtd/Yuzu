@@ -179,8 +179,8 @@ TEST_CASE("audit-only: the mode and the spec shape fail closed", "[guardian][aud
           AuditOnlyRefusal::kUnsupportedAssertion);
 }
 
-TEST_CASE("audit-only: file hashing is never admitted; file-exists and service rules are judged by "
-          "shape",
+TEST_CASE("audit-only: file hashing is never admitted; file-exists and service rules are admitted only "
+          "for exact list entries of an acceptable shape",
           "[guardian][audit_only][security]") {
     const auto file = [](const char* type, const std::string& path) {
         return json{{"assertion", {{"type", type}, {"params", {{"path", path}}}}}}.dump();
@@ -188,8 +188,15 @@ TEST_CASE("audit-only: file hashing is never admitted; file-exists and service r
     CHECK(judge_audit_only("audit", file("file-hash-equals", "C:\\Program Files\\Zoom\\bin\\Zoom.exe")).why ==
           AuditOnlyRefusal::kFileHashAssertion);
     CHECK(judge_audit_only("audit", file("file-exists", "C:\\Program Files\\Zoom\\bin\\Zoom.exe")).admitted());
-    CHECK(judge_audit_only("audit", file("file-exists", "C:/Users/Public/Teams/Update.exe")).admitted());
-    CHECK(judge_audit_only("audit", file("file-exists", "/usr/bin/sudo")).admitted());
+    // The match is exact and ignores case; any other path of an acceptable shape is not on the list.
+    CHECK(judge_audit_only("audit", file("file-exists", "c:\\program files\\zoom\\bin\\ZOOM.EXE")).admitted());
+    CHECK(judge_audit_only("audit", file("file-exists", "C:\\Program Files\\WindowsApps\\MSTeams\\ms-teams.exe")).admitted());
+    for (const char* off_list : {"C:/Users/Public/Teams/Update.exe", "/usr/bin/sudo",
+                                 "C:\\Program Files\\Zoom\\bin\\Zoom.exe.bak",
+                                 "C:/Program Files/Zoom/bin/Zoom.exe", "C:\\Windows\\System32\\cmd.exe"}) {
+        INFO(off_list);
+        CHECK(judge_audit_only("audit", file("file-exists", off_list)).why == AuditOnlyRefusal::kFileTarget);
+    }
     for (const char* bad : {"\\\\host\\c$\\x", "//host/share/x", "\\/host/share/x", "/\\host\\share\\x", "\\\\?\\GLOBALROOT\\Device\\x",
                             "\\\\.\\PhysicalDrive0", "C:\\x::$DATA", "C:\\PROGRA~1\\x", "C:\\a\\..\\b",
                             "C:\\a\\.\\b", "relative\\path", "C:\\a\\nul", "C:\\a\\COM1.txt", "C:\\a\\b.",
@@ -200,11 +207,22 @@ TEST_CASE("audit-only: file hashing is never admitted; file-exists and service r
     }
     CHECK(judge_audit_only("audit", file("file-exists", std::string("C:\\a\0b", 6))).why ==
           AuditOnlyRefusal::kFileTarget);
-    const auto svc = [](const char* type) {
-        return json{{"assertion", {{"type", type}, {"params", {{"service_name", "Spooler"}}}}}}.dump();
+    const auto svc = [](const char* type, const char* name) {
+        return json{{"assertion", {{"type", type}, {"params", {{"service_name", name}}}}}}.dump();
     };
-    CHECK(judge_audit_only("audit", svc("service-running")).admitted());
-    CHECK(judge_audit_only("audit", svc("service-stopped")).admitted());
+    // Exact (assertion type, service name) pairs, the name without regard to case.
+    CHECK(judge_audit_only("audit", svc("service-stopped", "Spooler")).admitted());
+    CHECK(judge_audit_only("audit", svc("service-stopped", "REMOTEREGISTRY")).admitted());
+    CHECK(judge_audit_only("audit", svc("service-running", "wuauserv")).admitted());
+    CHECK(judge_audit_only("audit", svc("service-running", "CSFalconService")).admitted());
+    // The right name under the other assertion type, a service the list does not name, a
+    // near-miss spelling and an empty name are not admitted.
+    CHECK(judge_audit_only("audit", svc("service-running", "Spooler")).why == AuditOnlyRefusal::kServiceTarget);
+    CHECK(judge_audit_only("audit", svc("service-stopped", "wuauserv")).why == AuditOnlyRefusal::kServiceTarget);
+    CHECK(judge_audit_only("audit", svc("service-running", "sshd")).why == AuditOnlyRefusal::kServiceTarget);
+    CHECK(judge_audit_only("audit", svc("service-running", "wuauserv2")).why == AuditOnlyRefusal::kServiceTarget);
+    CHECK(judge_audit_only("audit", svc("service-running", " wuauserv")).why == AuditOnlyRefusal::kServiceTarget);
+    CHECK(judge_audit_only("audit", svc("service-running", "")).why == AuditOnlyRefusal::kMalformedSpec);
     CHECK(judge_audit_only("audit", R"({"assertion":{"type":"service-running","params":{}}})").why ==
           AuditOnlyRefusal::kMalformedSpec);
 }
@@ -386,7 +404,7 @@ TEST_CASE("audit-only: file-exists forms a Windows agent reads differently are r
         INFO(bad);
         CHECK(judge_audit_only("audit", file("file-exists", bad)).why == AuditOnlyRefusal::kFileTarget);
     }
-    CHECK(judge_audit_only("audit", file("file-exists", "/usr/bin/sudo")).admitted());
+    CHECK(judge_audit_only("audit", file("file-exists", "/usr/bin/sudo")).why == AuditOnlyRefusal::kFileTarget); // shape ok, not on the list
 }
 
 TEST_CASE("audit-only: a set a ticket-free call would store or send must be non-empty",
@@ -396,7 +414,7 @@ TEST_CASE("audit-only: a set a ticket-free call would store or send must be non-
     std::vector<GuaranteedStateRuleRow> one(1);
     one[0].rule_id = "a1";
     one[0].enforcement_mode = "audit";
-    one[0].spec_json = R"({"assertion":{"type":"service-running","params":{"service_name":"x"}}})";
+    one[0].spec_json = R"({"assertion":{"type":"service-running","params":{"service_name":"wuauserv"}}})";
     CHECK(audit_set_admitted(one));
     one[0].enforcement_mode = "enforce";
     std::string refused;
@@ -439,7 +457,7 @@ TEST_CASE("audit-only: the push fan-out refuses a send set the admission does no
     std::vector<GuaranteedStateRuleRow> audit(1), mixed(2), none;
     audit[0].rule_id = "a1";
     audit[0].enforcement_mode = "audit";
-    audit[0].spec_json = R"({"assertion":{"type":"service-running","params":{"service_name":"x"}}})";
+    audit[0].spec_json = R"({"assertion":{"type":"service-running","params":{"service_name":"wuauserv"}}})";
     mixed[0] = audit[0];
     mixed[1] = audit[0];
     mixed[1].rule_id = "e1";
