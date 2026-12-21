@@ -1935,8 +1935,14 @@ account policy)"* — this ships **both** halves.
   `POST /login` returns the **same generic 401** as a bad password (no
   "disabled"/"sso-only" wording, no `Retry-After`) so the response BODY carries
   no enumeration/mode/arm-state oracle, and `verify_password` (PBKDF2) is
-  skipped — same posture and accepted *timing* residue as the lockout pre-check.
-  The denial is recorded as a **metric, not a per-attempt audit row**
+  skipped for the rejected names — same posture as the lockout pre-check, with
+  this accepted *timing* residue: during an arm window the armed break-glass name
+  hashes (about 100 ms) and every other name does not, so timing can still show
+  that the account is armed, and while it is armed the same hash identifies WHICH name is the
+  break-glass user (while it is disarmed nothing in timing identifies the name). The arm-state READ is not name-dependent (#8632
+  Step A, part of #8632): every sso-only `/login`, whatever name it submits,
+  runs the same shared refresh of the configured break-glass user's arm state
+  (see "Uniform arm-state read" below). The denial is recorded as a **metric, not a per-attempt audit row**
   (`yuzu_auth_local_disabled_total{target=break_glass|other}`) — a credential
   spray would otherwise grow `audit.db` without bound, the exact amplification
   the lockout *blocked* path avoids; the CC6.3 evidence is the boot-posture
@@ -2138,6 +2144,53 @@ when each shared read starts (the first check carries that sample) and once afte
 gate call, ONLY to refuse (a wall clock that moved backward changes nothing, and wall time
 never admits). It sees a suspend only if the wall clock moves forward across it. Operator
 text: [Authentication](user-manual/authentication.md) and the break-glass runbook.
+
+**Uniform arm-state read (#8632 Step A; part of #8632, which stays open).** In the cached
+single-flight mode under `sso-only`, EVERY gate call, whatever name was submitted, runs the same
+shared refresh (`break_glass_arm_shared_gate`), and the refresh's query argument is always
+`cfg_.break_glass_user`, never the submitted name. Another name is then answered
+`kRefused`/`kNotBreakGlass` without reading or writing anything name-dependent, and it is never
+given `kTransient`. The `cfg_.break_glass_user.empty()` early return (no account, no read) and the
+`kOwnFreshRead` path (still only for the break-glass pending entry) are unchanged. Callers: `/login`
+and the password-change verify function now refresh for every name; the MFA step's two checks are
+reached only with a break-glass pending entry, so their behaviour is unchanged. Consequences, all
+accepted: (a) whichever request first follows a cache expiry pays the read, and the name does not
+predict who pays; (b) any anonymous `/login` can now trigger the arm-state read, so the
+`refresh_busy` refusal is reachable without knowing the name (bounded by the single flight and the
+1 s cache, and the wire answer is the same generic 401); (c) `yuzu_auth_break_glass_arm_gate_total{result}`
+and the "arm-state read failed" warning are now driven by all sso-only login traffic, not only
+traffic naming the break-glass user, so their rate is no longer a signal of break-glass probing
+(`yuzu_auth_local_disabled_total{target=break_glass}` still is); no shipped alert rule keys on them.
+Residual, not closed: during an arm window the armed name hashes (PBKDF2, about 100 ms) and others
+do not. A dummy PBKDF2 for rejected names was rejected: it cannot reach equal work, the lane and
+status differences would create a name oracle of their own, and it imports the #8307 slot
+starvation. An MFA-step dummy verify was rejected too: `mfa_verify_login_code` takes a row lock,
+decrypts and burns a matching code, so it is not side-effect free. Lockout parity at the MFA step
+(a refusal by the arm check reserves nothing, a wrong code is counted) stays the owner-ruled
+residual (ledger `governance.d/wp03-mfa-login.EY418w.jsonl`, rows `r8-r1-breakglass-name-timing-differential`
+and `r10-mfa-step-arm-state-observable-and-lockout-parity`). The maintainers' rationale, pending
+owner confirmation: counting arm refusals toward the second-factor budget would let a holder of a
+break-glass pending token lock the account's second factor while it is disarmed.
+
+Further residuals of Step A, recorded by governance rounds 1 and 2. (0) A refused break-glass attempt (`refresh_busy` or not armed) leaves a metric and a log line but no audit row; an auditor cannot distinguish an anonymous-flood refusal from an operator locked out. This is the long-standing metric-only denial design; adding a row is a production change and is owner decision (e), pending. (0b) The "arm-state read failed" warning is rate-limited per failure episode: during a flapping database it can repeat (a successful read re-arms it), and two threads that both see the first failure can log twice; both are benign and the counter is the authoritative volume. (1) A `refresh_busy` refusal is a
+slightly faster refusal than a hashing one, so, over many samples, it is a weak probabilistic timing
+signal for the break-glass name too; it needs a refresh in flight, which any sso-only traffic can
+cause. (2) Each server replica has its own cache and single flight, so N replicas read the arm state
+up to N times a second, and a disarm can lag by up to one cache window on each. (3) How long can one
+refresh hold the in-flight flag (#8632 UP-4)? The flag is released by RAII (`Done`) when the read
+returns or throws, so it is never held past the read. The read is bounded by the pool acquire
+(`kReadTimeout`, 1.5 s), `lock_timeout` 1 s and `statement_timeout` 1 s, which the SERVER enforces; the
+libpq calls have no client-side timeout. Measured (unless the DSN sets its own `connect_timeout` or `tcp_user_timeout`, in which case `pg_pool.cpp:120-134` skips the injection and the bound is the operator's) from `pg_pool.hpp`/`pg_pool.cpp` (`Options`
+defaults, `connect_one`): `connect_timeout` 10 s, `keepalives_idle` 30 s and `tcp_user_timeout` 10 s,
+and `server.cpp` leaves them at the defaults. So on a DARK path (a dropped socket) the calling thread waits
+at most about `tcp_user_timeout` (10 s on Linux) plus a connect of up to 10 s, then the connection
+fails and the flag is released: bounded, and fail closed (the break-glass name is refused as
+`refresh_busy` meanwhile, and an armed answer is never honoured past 4.5 s). Two cases are NOT
+bounded by this change: macOS, where `tcp_user_timeout` is a no-op (keepalive detection only), and a
+backend or pooler that stays reachable and ACKs at the TCP level but never answers (nothing in libpq
+or the pool times it out). Both hang every store on that pool, not only this gate, so the gate does
+not add a deadline path of its own; the follow-up that moves the refresh to a background worker with
+its own deadline closes it.
 
 Implementation: gate at `auth_routes.cpp` `POST /login` (between the lockout
 pre-check and `verify_password`); accessors `AuthDB::break_glass_status` /
