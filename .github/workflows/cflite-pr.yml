@@ -215,6 +215,60 @@ jobs:
           keep-unaffected-fuzz-targets: ${{ steps.coverage_age.outputs.force_keep_all }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
+      # Corpus by name. run_fuzzers' own lookup lists every artifact in the
+      # repository when the named one is missing, so it is not used for the
+      # corpus: this step asks for each built target's corpus by name (one
+      # request per target), takes the newest unexpired one, and unpacks it
+      # where run_fuzzers expects it. A missing corpus, an API error or a bad
+      # archive is a notice and an empty directory, never a failed job.
+      - name: Fetch fuzz corpora by name
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          python3 - <<'PY'
+          import io, os, re, subprocess, sys, tarfile, zipfile
+          ws = os.environ["GITHUB_WORKSPACE"]
+          repo = os.environ["REPO"]
+          out = os.path.join(ws, "build-out")
+          name_ok = re.compile(r"^fuzz_[a-z0-9_]{1,80}$")
+          def note(msg):
+              print(f"::notice title=cflite corpus::{msg}")
+          def gh(*args):
+              r = subprocess.run(["gh", "api", *args], capture_output=True, timeout=120)
+              return r.returncode, r.stdout
+          def safe(member):
+              parts = member.name.split("/")
+              return (member.isreg() or member.isdir()) and not member.name.startswith("/") and ".." not in parts
+          targets = sorted(f for f in os.listdir(out) if name_ok.match(f) and os.access(os.path.join(out, f), os.X_OK)) if os.path.isdir(out) else []
+          for t in targets:
+              dest = os.path.join(ws, "cifuzz-corpus", t)
+              os.makedirs(dest, exist_ok=True)
+              rc, body = gh(f"repos/{repo}/actions/artifacts?name=cifuzz-corpus-{t}&per_page=1",
+                            "--jq", '[.artifacts[] | select(.expired == false)][0].archive_download_url // empty')
+              url = body.decode().strip()
+              if rc != 0 or not url:
+                  note(f"{t}: no stored corpus (lookup exit {rc}); fuzzing from the seed corpora")
+                  continue
+              rc, blob = gh(url.replace("https://api.github.com/", ""))
+              if rc != 0:
+                  note(f"{t}: corpus download failed; fuzzing from the seed corpora")
+                  continue
+              try:
+                  with zipfile.ZipFile(io.BytesIO(blob)) as z:
+                      inner = f"cifuzz-corpus-{t}.tar"
+                      with z.open(inner) as fh, tarfile.open(fileobj=io.BytesIO(fh.read())) as tar:
+                          members = tar.getmembers()
+                          if not all(safe(m) for m in members):
+                              note(f"{t}: corpus archive has an unsafe member; fuzzing from the seed corpora")
+                              continue
+                          tar.extractall(dest, members=members)
+                  note(f"{t}: corpus restored")
+              except Exception as e:
+                  note(f"{t}: corpus archive unreadable ({type(e).__name__}); fuzzing from the seed corpora")
+          PY
+
       - name: Run fuzzers
         uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
         with:
