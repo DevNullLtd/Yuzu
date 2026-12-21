@@ -9910,6 +9910,163 @@ TEST_CASE("POST /api/product-packs (#9402): an admitted principal installs the P
     CHECK(stored_policies(policies) == 1);
 }
 
+// ── #10614: a pack an item of which is refused by authorization is refused whole ─────────────────
+namespace {
+
+// A definition the pack ships (stored first, by kind order) beside its refusable documents.
+constexpr const char* kPackOwnDefinition =
+    "apiVersion: yuzu.io/v1alpha1\nkind: InstructionDefinition\n"
+    "name: pack-own-def\nplugin: os_info\naction: os_name\n";
+
+std::string pack_of(const std::vector<std::string>& documents) {
+    std::string yaml = "apiVersion: yuzu.io/v1alpha1\nkind: ProductPack\nname: pack-10614\n"
+                       "version: 1.0.0\ndescription: d\n";
+    for (const auto& d : documents)
+        yaml += "---\n" + d;
+    return yaml;
+}
+
+size_t stored_own_definitions(ExecHarness& h) {
+    auto defs = h.instructions->query_definitions({.name_filter = "pack-own-def"});
+    REQUIRE(defs.has_value());
+    return defs->size();
+}
+
+size_t audit_count(const std::vector<ExecHarness::AuditCall>& calls, const std::string& action) {
+    return static_cast<size_t>(std::count_if(calls.begin(), calls.end(),
+                                             [&](const auto& c) { return c.action == action; }));
+}
+
+} // namespace
+
+TEST_CASE("POST /api/product-packs (#10614): a refused fragment refuses the whole pack before "
+          "anything is stored",
+          "[pg][workflow][product_pack][authoring][four_eyes]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    int asks = 0;
+    h.authorize_instruction_fn = [&asks](const httplib::Request&, const std::string&) {
+        ++asks;
+        auto a = pack_authority_refused(403, "instruction pre.existing (os_info.os_name): gate");
+        a.denial_reason = "second_person_required";
+        return a;
+    };
+    auto res = h.sink.Post(
+        "/api/product-packs",
+        pack_of({kPackOwnDefinition, fragment_naming("pre.existing", "pack-frag")}), "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(nlohmann::json::parse(res->body).at("error").value("reason", "") ==
+          "second_person_required");
+    CHECK(res->body.find("compensated") == std::string::npos); // nothing was stored to undo
+    // The definition the pack ships was never stored, and neither was the fragment.
+    CHECK(stored_own_definitions(h) == 0);
+    auto frag = policies.get_fragment("pack-frag");
+    REQUIRE(frag.has_value());
+    CHECK_FALSE(frag->has_value());
+    CHECK(asks == 1); // asked by the pre-check only: the store loop never ran
+    CHECK(audit_count(h.audit_calls, "policy_fragment.create") == 1);
+    const auto* pack = find_audit(h.audit_calls, "product_pack.install");
+    REQUIRE(pack != nullptr);
+    CHECK(pack->result == "denied");
+}
+
+TEST_CASE("POST /api/product-packs (#10614): a Policy on the pack's own fragment is asked over the "
+          "pairs the pre-check authorized, and its refusal stores nothing",
+          "[pg][workflow][product_pack][authoring][four_eyes]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    h.authorize_instruction_fn = [](const httplib::Request&, const std::string&) {
+        yuzu::server::InstructionAuthority a;
+        a.ok = true;
+        a.status = 200;
+        a.plugin = "certificates";
+        a.action = "discover";
+        return a;
+    };
+    std::vector<std::string> seen;
+    h.policy_binding_refusal_fn =
+        [&](const httplib::Request&,
+            const std::string& pairs) -> std::optional<yuzu::server::InstructionAuthority> {
+        seen.push_back(pairs);
+        return yuzu::server::restricted_binding_refusal(&yuzu::server::test::forensics_plugin_set(),
+                                                        pairs, [] { return kBindDenied; });
+    };
+    auto res = h.sink.Post("/api/product-packs",
+                           pack_of({kPackOwnDefinition, fragment_naming("pre.existing", "own-frag"),
+                                    policy_using("own-frag")}),
+                           "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(nlohmann::json::parse(res->body).at("error").value("reason", "") ==
+          "forensics_read_required");
+    REQUIRE(seen.size() == 1); // the pre-check asked, before the fragment existed in the store
+    CHECK(seen.front().find("certificates") != std::string::npos);
+    CHECK(stored_own_definitions(h) == 0);
+    auto frag = policies.get_fragment("own-frag");
+    REQUIRE(frag.has_value());
+    CHECK_FALSE(frag->has_value());
+    CHECK(stored_policies(policies) == 0);
+    CHECK(audit_count(h.audit_calls, "policy.create") == 1);
+}
+
+TEST_CASE("POST /api/product-packs (#10614): an answer that changes after the pre-check stops the "
+          "install and removes what it stored",
+          "[pg][workflow][product_pack][authoring][four_eyes]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    int asks = 0;
+    h.authorize_instruction_fn = [&asks](const httplib::Request&, const std::string&) {
+        if (++asks == 1) { // the pre-check: allowed
+            yuzu::server::InstructionAuthority a;
+            a.ok = true;
+            a.status = 200;
+            a.plugin = "os_info";
+            a.action = "os_name";
+            return a;
+        }
+        auto a = pack_authority_refused(403, "instruction pre.existing (os_info.os_name): gate");
+        a.denial_reason = "second_person_required";
+        return a;
+    };
+    auto res = h.sink.Post(
+        "/api/product-packs",
+        pack_of({kPackOwnDefinition, fragment_naming("pre.existing", "pack-frag")}), "text/x-yaml");
+    REQUIRE(res);
+    CHECK(asks == 2);
+    CHECK(res->status == 403);
+    CHECK(nlohmann::json::parse(res->body).at("error").value("reason", "") ==
+          "second_person_required");
+    // The definition stored before the refused fragment was removed again.
+    CHECK(stored_own_definitions(h) == 0);
+    auto frag = policies.get_fragment("pack-frag");
+    REQUIRE(frag.has_value());
+    CHECK_FALSE(frag->has_value());
+    const auto* pack = find_audit(h.audit_calls, "product_pack.install");
+    REQUIRE(pack != nullptr);
+    CHECK(pack->result == "denied");
+    CHECK(pack->detail.find("compensated 1/1") != std::string::npos);
+    CHECK(audit_count(h.audit_calls, "policy_fragment.create") == 1);
+}
+
+TEST_CASE("POST /api/product-packs (#10614): a document error that is not an authorization answer "
+          "still installs the rest (#3479)",
+          "[pg][workflow][product_pack][authoring]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    h.authorize_instruction_fn = [](const httplib::Request&, const std::string& id) {
+        return pack_authority_refused(400,
+                                      "unknown instruction (or one with no plugin.action): " + id);
+    };
+    auto res = h.sink.Post(
+        "/api/product-packs",
+        pack_of({kPackOwnDefinition, fragment_naming("pre.existing", "pack-frag")}), "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 201);
+    const auto body = nlohmann::json::parse(res->body);
+    CHECK(body.at("installed_count") == 1);
+    CHECK(body.at("total_items") == 2);
+    CHECK(stored_own_definitions(h) == 1);
+    // The unknown instruction is audited once, by the store loop, not again by the pre-check.
+    CHECK(audit_count(h.audit_calls, "policy_fragment.create") == 1);
+}
+
 TEST_CASE("POST /api/product-packs (WP06 F4, C-1): an authoriser that cannot answer is an error in "
           "the audit, never a denial, and the 503 carries a retry hint",
           "[pg][workflow][product_pack][authoring][outage]") {

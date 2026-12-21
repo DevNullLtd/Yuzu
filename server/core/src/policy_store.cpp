@@ -450,6 +450,10 @@ std::string PolicyStore::peek_fragment_name(const std::string& yaml_source) {
     return extract_yaml_value(yaml_source, "id");
 }
 
+std::string PolicyStore::peek_fragment_id(const std::string& yaml_source) {
+    return extract_yaml_value(yaml_source, "id");
+}
+
 std::string PolicyStore::peek_policy_fragment(const std::string& yaml_source) {
     return extract_yaml_value(yaml_source, "fragment");
 }

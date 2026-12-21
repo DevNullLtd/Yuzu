@@ -507,9 +507,10 @@ ProductPackStore::ProductPackStore(pg::PgPool& pool) : pool_(pool) {
 
 // ── Install ─────────────────────────────────────────────────────────────────
 
-std::expected<std::string, std::string> ProductPackStore::install(
-    const std::string& yaml_bundle, ItemInstallFn install_fn, ItemUninstallFn compensate_fn,
-    const std::string& idempotency_key, InstallPartialResult* partial_result) {
+std::expected<std::string, std::string>
+ProductPackStore::install(const std::string& yaml_bundle, ItemInstallFn install_fn,
+                          ItemUninstallFn compensate_fn, const std::string& idempotency_key,
+                          InstallPartialResult* partial_result, ItemPrecheckFn precheck_fn) {
     if (!open_)
         return std::unexpected(std::string(kProductPackDbErrorPrefix) + "database not open");
     if (!install_fn)
@@ -672,9 +673,10 @@ std::expected<std::string, std::string> ProductPackStore::install(
             kind = "InstructionDefinition";
         return kind;
     };
-    // WP06 F4 (D5): install by kind, stably within a kind, so an InstructionDefinition is stored
-    // before a PolicyFragment is authorised against it, and a fragment before a Policy that names
-    // it. A kind this loop does not know goes last (its install_fn refuses it). The compensation
+    // WP06 F4 (D5): install by kind, stably within a kind, so a fragment is stored before a Policy
+    // that names it. (A pack's InstructionDefinition is stored under a generated id, so no fragment
+    // in the same pack can name it: a fragment is authorized against definitions that already
+    // exist, which is what lets the pre-check below run before anything is stored, #10614.) A kind this loop does not know goes last (its install_fn refuses it). The compensation
     // walk below reverses the installed order, so it still undoes policies before fragments before
     // definitions.
     const auto kind_rank = [](const std::string& kind) {
@@ -698,6 +700,25 @@ std::expected<std::string, std::string> ProductPackStore::install(
         }
     std::stable_sort(install_order.begin(), install_order.end(),
                      [&](int a, int b) { return kind_rank(kinds[a]) < kind_rank(kinds[b]); });
+
+    // #10614: the whole pack is checked before the first document is stored, so a refused pack
+    // stores nothing and has nothing to undo. A document with no kind is left to the loop below.
+    if (precheck_fn) {
+        for (const int i : install_order) {
+            if (kinds[i].empty())
+                continue;
+            if (auto checked = precheck_fn(kinds[i], documents[i]); !checked) {
+                if (partial_result) {
+                    partial_result->errors = {kinds[i] + ": " + checked.error()};
+                    partial_result->total_items = static_cast<int>(install_order.size());
+                    partial_result->installed_count = 0;
+                }
+                spdlog::warn("ProductPackStore: pack '{}' refused before any item was stored ({})",
+                             sanitize_for_log(pack_name), kinds[i]);
+                return std::unexpected(std::move(checked.error()));
+            }
+        }
+    }
 
     for (const int i : install_order) {
         const auto& kind = kinds[i];
@@ -746,8 +767,25 @@ std::expected<std::string, std::string> ProductPackStore::install(
                 detail.remove_prefix(kProductPackAuthzDeniedPrefix.size());
             }
             errors.push_back(kind + ": " + std::string(detail));
+            // #10614: an authorization answer refuses the whole pack: install nothing more.
+            if (authz_misconfigured || authz_unavailable || authz_denied)
+                break;
         }
     }
+    const auto join_errors = [&errors] {
+        std::string joined;
+        for (std::size_t i = 0; i < errors.size(); ++i) {
+            if (i > 0)
+                joined += "; ";
+            joined += errors[i];
+        }
+        return joined;
+    };
+    // A misconfiguration wins over an outage (C-g8-4): a retry clears the outage but not it.
+    const std::string_view authz_prefix = authz_misconfigured ? kProductPackAuthzMisconfiguredPrefix
+                                          : authz_unavailable ? kProductPackAuthzUnavailablePrefix
+                                          : authz_denied      ? kProductPackAuthzDeniedPrefix
+                                                              : std::string_view{};
 
     // #3479: populates the caller-supplied out-param, if any, with per-document detail —
     // called at every return point below that carries an install_fn outcome (total failure or
@@ -765,19 +803,8 @@ std::expected<std::string, std::string> ProductPackStore::install(
         // Nothing was ever written to Postgres — no rollback needed.
         // Every document's failure reason, not just the first — a bundle with several
         // independently-wrong documents previously only ever told the caller about one.
-        std::string joined;
-        for (std::size_t i = 0; i < errors.size(); ++i) {
-            if (i > 0)
-                joined += "; ";
-            joined += errors[i];
-        }
         populate_partial_result();
-        // A misconfiguration wins over an outage (C-g8-4): a retry clears the outage but not it.
-        return std::unexpected(std::string(authz_misconfigured ? kProductPackAuthzMisconfiguredPrefix
-                                           : authz_unavailable ? kProductPackAuthzUnavailablePrefix
-                                           : authz_denied      ? kProductPackAuthzDeniedPrefix
-                                                               : std::string_view{}) +
-                               "no items installed: " + joined);
+        return std::unexpected(std::string(authz_prefix) + "no items installed: " + join_errors());
     }
 
     // F031/#3481 (gov Gate 2 finding, security-guardian): factored out so every failure path
@@ -878,6 +905,14 @@ std::expected<std::string, std::string> ProductPackStore::install(
             error_message += std::format(" (compensated {}/{} item(s))", compensated, attempted);
         return std::unexpected(std::move(error_message));
     };
+
+    // #10614: an authorization answer after something was stored (it changed after the pre-check,
+    // or there was no pre-check) refuses the whole pack: what this call stored is removed, and the
+    // error keeps its authorization prefix at byte 0 so the route answers 403 or 503.
+    if (!authz_prefix.empty())
+        return compensate_and_fail("authorization refusal after items were stored",
+                                   std::string(authz_prefix) +
+                                       "pack refused, nothing kept: " + join_errors());
 
     // Gate 8 review (Fable, external): a bundle whose documents assign the same item id
     // twice would otherwise reach the persist transaction below, violate

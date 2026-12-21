@@ -175,6 +175,11 @@ public:
     /// helper because route layers should not own YAML parsing themselves.
     static std::string peek_fragment_name(const std::string& yaml_source);
 
+    /// The `id:` a fragment's YAML gives (the id `create_fragment` stores it under), or "" when it
+    /// gives none and the store generates one. Lets a product pack match a Policy to a fragment
+    /// in the same pack before either is stored.
+    static std::string peek_fragment_id(const std::string& yaml_source);
+
     /// One instruction id a fragment's YAML names, with the section that names it. Two strings,
     /// so a named struct and not a pair: a swapped (role, id) must not compile quietly.
     struct PeekedInstruction {
