@@ -502,7 +502,7 @@ TEST_CASE("T-CON wire: clean success delivers with the reference",
     }
 }
 
-TEST_CASE("T-CON wire: forced timeout is ambiguous (class D)",
+TEST_CASE("T-CON wire: vendor reads the request and closes with no answer is ambiguous (class D)",
           "[outbound_contract][outbound_contract_wire]") {
     for (const auto& s : subjects()) {
         const auto pack = load_pack(s);

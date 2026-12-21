@@ -103,15 +103,16 @@ no rule matched ([sender: what a result does](outbound-sender.md#what-a-result-d
 | `400`, `403`, `404` | `dead`, reason `rejected_by_vendor` | the vendor did not act on it |
 | other `2xx` or `3xx`, or a `201` with no number or an unreadable body | `delivered`, reason `delivered_reference_unknown` | the effect is assumed and flagged; no reference is stored |
 | `405`, `406`, `410`, `411`, `412`, `413`, `414`, `415`, `422`, `428`, `431` | `dead`, reason `rejected_by_vendor` | the engine's table for statuses that mean the vendor did not act |
-| any `1xx`, any other `4xx` (such as `408` or `409`), any `5xx`, a timeout or reset after the request was written | `needs_resolution`, reason `ambiguous_send` | waits for an operator |
+| any `1xx`, any other `4xx` (such as `408` or `409`), any `5xx`, a timeout or reset after the request was written and before a `2xx` status line was read | `needs_resolution`, reason `ambiguous_send` | waits for an operator; a timeout or reset after a `2xx` status line, with the whole request body written, ends `delivered`, reason `delivered_reference_unknown` |
 | not sent (connection refused, name not resolved) | `retry_wait` | sent again after a backoff |
 
 ## Class D in plain words
 
-A timeout, a reset or a `5xx` after the request was written means Yuzu cannot know whether ServiceNow
-created the record. The request goes to `needs_resolution` and **nothing sends it again until an
-operator decides**. The operator searches ServiceNow by hand, then resolves the request as delivered
-(giving the number), sends it again (`confirm_duplicate_risk: true`) or abandons it. **A "send again"
+A timeout or reset after the request was written and before a `2xx` status line was read, or a `5xx`,
+means Yuzu cannot know whether ServiceNow created the record. (A timeout or reset after a `2xx` status
+line, with the whole request body written, is settled as `delivered` instead.) The request goes to
+`needs_resolution` and **nothing sends it again until an operator decides**. The operator searches
+ServiceNow by hand, then resolves the request as delivered (giving the number), sends it again (`confirm_duplicate_risk: true`) or abandons it. **A "send again"
 can create a duplicate record** if the first attempt did arrive. The steps are in the
 [runbook](outbound-runbook.md#walk-through-servicenow-guarantee-class-d). No idempotency key is sent
 to ServiceNow, because a class D definition carries none.
@@ -132,4 +133,5 @@ to ServiceNow, because a class D definition carries none.
 - The vendor behaviour described here (that `sysparm_fields` is honoured, the `201` answer shape, a
   `Retry-After` on `429`, the field length limits, which account rights are needed and whether an
   incident needs more fields) follows ServiceNow's documented Table API. It has not yet been
-  confirmed against a live instance.
+  confirmed against a live instance. Whether ServiceNow can answer `403` or `404` after the insert
+  has committed is also not confirmed; those answers end the request `dead`.
