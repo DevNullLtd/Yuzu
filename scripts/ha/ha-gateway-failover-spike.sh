@@ -330,7 +330,7 @@ PY
 # stream-ended / connection-lost / reconnect lines in its log since the fault. Classification is done later,
 # from these columns; nothing here filters.
 probe_evidence() {
-    local run="$1" label="$2" aid="$3" vip="$4" fiso="$5" sess cont lease node est ends
+    local run="$1" label="$2" aid="$3" vip="$4" fiso="$5" sess cont lease node est ends logs
     IFS='|' read -r sess lease node < <(psql_q "SELECT coalesce(session_id,''), (lease_until > now())::int, coalesce(gateway_node,'') FROM gateway_route_store.agent_routes WHERE agent_id='$aid'" | tr ',' '|')
     # The container is fixed at fault time (sample_containers.csv: agent id -> container), because the session in
     # agent_map.csv is replaced when an agent re-registers, and the lookup would then fail exactly when it matters.
@@ -349,7 +349,12 @@ for l in sys.stdin.read().splitlines()[1:]:
     # 8 hex digits are the same little-endian word. Header lines have a non-hex state and are skipped.
     if len(f) > 3 and f[3] == "01" and f[2].split(":")[0][-8:] == want: n += 1
 print(n)' "$vip" 2>/dev/null)"
-        ends="$(docker logs --since "$fiso" "$cont" 2>&1)" && ends="$(printf '%s\n' "$ends" | grep -acE 'Subscribe stream ended|Connection lost|Reconnecting in')" || ends="na"
+        # grep -c prints 0 and exits 1 on no match: only a failed `docker logs` is na, a zero count is a real 0.
+        if logs="$(docker logs --since "$fiso" "$cont" 2>&1)"; then
+            ends="$(printf '%s\n' "$logs" | grep -acE 'Subscribe stream ended|Connection lost|Reconnecting in')"; ends="${ends:-0}"
+        else
+            ends="na"
+        fi
     fi
     echo "$(ms),$label,$aid,lease=${lease:-na},route_on_victim=$([ "$node" = "$VICTIM_NODE" ] && echo 1 || echo 0),established_to_victim=${est:-na},log_reconnect_lines_since_fault=${ends:-na}" >> "$run/sample_evidence.csv"
 }
@@ -409,7 +414,7 @@ print("delivered=%d status=%s error=%s" % (len(ok), st, bad[0] if bad else "none
 # re-register, for example an expired enrollment token, fails here, not 40 minutes into a batch). The DIRTY and
 # addressing refusals are what make a scenario never recreate the fleet by surprise; SPIKE_ALLOW_SWITCH=1 lifts
 # only those two, so the recreate branch of cmd_scenario stays reachable on purpose. A fleet that is not fully
-# routable is refused either way: repair it first (recreate-agents or settle), the scenario will not.
+# routable is refused unless that recreate branch is about to run, which re-establishes it.
 preflight_rig() {
     local mode="$1" want labels c first
     want="$(readlink -f "$COMPOSE_FILE")"
@@ -427,7 +432,11 @@ preflight_rig() {
         [ "$SPIKE_SERVER_ADDR" = "$first" ] || die "preflight: rig agents use $SPIKE_SERVER_ADDR, not $first for mode $mode; refusing to switch addressing (it recreates the fleet). Set SPIKE_ALLOW_SWITCH=1 to allow it."
     fi
     local n; n="$(compose ps -q agent | wc -l)"
-    [ "$(connected_count)" = "$n" ] || die "preflight: only $(connected_count)/$n agents are routable now; refusing"
+    if [ "${SPIKE_ALLOW_SWITCH:-0}" = 1 ] && { [ -e "$STATE/DIRTY" ] || [ "$SPIKE_SERVER_ADDR" != "$first" ]; }; then
+        note "preflight: the recreate branch will run (SPIKE_ALLOW_SWITCH=1); the routable count is checked after it, not before"
+    else
+        [ "$(connected_count)" = "$n" ] || die "preflight: only $(connected_count)/$n agents are routable now; refusing (repair the fleet first, for example by recreating the agents, or run the harness's settle)"
+    fi
     ok "preflight: compose config matches the running rig, no DIRTY, addressing $first, $n/$n routable"
 }
 
