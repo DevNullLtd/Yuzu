@@ -1,0 +1,412 @@
+#pragma once
+
+/// @file client_key.hpp
+///
+/// The ONE pure resolver for "which client is this login request from" (#8307 part A).
+///
+/// The WP03 login budget and the pre-routing login limiter used to key on the TCP peer
+/// (`req.remote_addr`). Behind a reverse proxy, load balancer or NAT that is ONE key for every
+/// user (so one break-glass slot for the whole population), and an IPv6 client owns a whole /64
+/// of free keys. This unit decides the key. Pure: no httplib, no I/O, no clock, never throws on
+/// input (boot validation returns an error string instead).
+///
+/// The rules mirror the gateway (ADR-0074; `gateway/apps/yuzu_gw/src/yuzu_grpc_origin.erl`
+/// header, `docs/user-manual/gateway.md` "Client addresses behind a proxy"):
+///   - Trust is decided by WHO CONNECTED, never by whether a claim looks right: a peer outside
+///     the boot-time CIDR list is keyed on itself and its `X-Forwarded-For` is never read.
+///   - A trusted peer's claim is the entry `trusted_hops` places from the RIGHT of the header.
+///     Entries to its left (written by the client or by proxies we were not told about) are
+///     never examined. NOTE the numbering differs from the gateway's 0-based `trusted_hops`:
+///     here `trusted_hops` is the NUMBER of trusted proxies, so 1 = the last entry (the one
+///     the nearest proxy appended). A count larger than the real proxy count lets a client
+///     choose the entry.
+///   - An unusable claim from a trusted peer (no header, too few entries, an empty or
+///     non-address entry, a trailing comma) is the single `kUnattributed` bucket. It is NEVER
+///     the proxy's own address: that would vouch for the proxy as the client.
+///
+/// The result is a CANONICAL parsed address, never header text: IPv4-mapped IPv6 collapses to
+/// IPv4, and an IPv6 address is truncated to the fixed /64 (`kIpv6PrefixBits`, deliberately not
+/// a flag: a per-address key would give an attacker 2^64 free keys per allocation).
+///
+/// Scope: this keys the LOGIN bucket of the pre-routing rate limiter and the PBKDF2 budget. The
+/// API rate-limit bucket and the audit `source_ip` stay the TCP peer.
+
+#include <array>
+#include <cstdint>
+#include <expected>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace yuzu::server::client_key {
+
+/// IPv6 prefix length a client is keyed on. Fixed, no flag.
+inline constexpr int kIpv6PrefixBits = 64;
+/// The bucket for a trusted proxy's unusable claim (and an unparseable peer).
+inline constexpr std::string_view kUnattributed = "unattributed";
+/// Upper bound accepted for `--auth-trusted-proxy-hops`.
+inline constexpr int kMaxTrustedHops = 16;
+
+/// Why a key is not simply "the resolved client address". CLOSED set: the metric label.
+enum class Note {
+    kOk,              // a direct peer, or a trusted proxy's usable claim
+    kUntrustedSource, // proxies are configured but the peer is not one: peer keyed, claim ignored
+    kNoClaim,         // trusted peer, no X-Forwarded-For header: unattributed
+    kBadClaim,        // trusted peer, claim unusable (too few entries, not an address): unattributed
+    kBadPeer,         // the peer address itself is not an IP literal: unattributed
+};
+
+[[nodiscard]] constexpr const char* to_string(Note n) noexcept {
+    switch (n) {
+    case Note::kUntrustedSource: return "untrusted_source";
+    case Note::kNoClaim: return "no_claim";
+    case Note::kBadClaim: return "bad_claim";
+    case Note::kBadPeer: return "bad_peer";
+    default: return "ok";
+    }
+}
+
+namespace detail {
+
+/// A parsed address: IPv4 is held as 4 bytes (is_v4), IPv6 as 16.
+struct Ip {
+    std::array<std::uint8_t, 16> b{};
+    bool v4{false};
+};
+
+[[nodiscard]] inline bool parse_v4(std::string_view s, std::array<std::uint8_t, 4>& out) {
+    int part = 0;
+    std::size_t i = 0;
+    while (part < 4) {
+        if (i >= s.size())
+            return false;
+        std::size_t start = i;
+        unsigned v = 0;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+            v = v * 10 + static_cast<unsigned>(s[i] - '0');
+            if (v > 255)
+                return false;
+            ++i;
+        }
+        const std::size_t digits = i - start;
+        if (digits == 0 || digits > 3)
+            return false;
+        if (digits > 1 && s[start] == '0')
+            return false; // no leading zeros: "010" is ambiguous (octal in some parsers)
+        out[static_cast<std::size_t>(part)] = static_cast<std::uint8_t>(v);
+        ++part;
+        if (part < 4) {
+            if (i >= s.size() || s[i] != '.')
+                return false;
+            ++i;
+        }
+    }
+    return i == s.size();
+}
+
+[[nodiscard]] inline int hex_val(char c) {
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+/// A bare IP literal, no brackets, port or zone id. IPv4-mapped IPv6 (::ffff:a.b.c.d, in any
+/// spelling that parses to it) is returned as IPv4. Strict: anything else is a failure.
+[[nodiscard]] inline bool parse_ip(std::string_view s, Ip& out) {
+    out = Ip{};
+    if (s.empty() || s.size() > 45)
+        return false;
+    if (s.find(':') == std::string_view::npos) {
+        std::array<std::uint8_t, 4> v4{};
+        if (!parse_v4(s, v4))
+            return false;
+        out.v4 = true;
+        for (std::size_t i = 0; i < 4; ++i)
+            out.b[i] = v4[i];
+        return true;
+    }
+    // IPv6. Collect up to 8 groups, with at most one "::".
+    std::array<std::uint16_t, 8> head{};
+    std::array<std::uint16_t, 8> tail{};
+    std::size_t nh = 0, nt = 0;
+    bool gap = false;
+    std::size_t i = 0;
+    if (s.starts_with("::")) {
+        gap = true;
+        i = 2;
+    } else if (s[0] == ':') {
+        return false;
+    }
+    while (i < s.size()) {
+        // one group (or a trailing dotted quad)
+        std::size_t j = i;
+        while (j < s.size() && s[j] != ':')
+            ++j;
+        std::string_view g = s.substr(i, j - i);
+        if (g.empty())
+            return false;
+        std::array<std::uint16_t, 2> vals{};
+        std::size_t nvals = 1;
+        if (g.find('.') != std::string_view::npos) {
+            if (j != s.size())
+                return false; // a dotted quad is only valid as the last element
+            std::array<std::uint8_t, 4> v4{};
+            if (!parse_v4(g, v4))
+                return false;
+            vals[0] = static_cast<std::uint16_t>((v4[0] << 8) | v4[1]);
+            vals[1] = static_cast<std::uint16_t>((v4[2] << 8) | v4[3]);
+            nvals = 2;
+        } else {
+            if (g.size() > 4)
+                return false;
+            unsigned v = 0;
+            for (char c : g) {
+                int h = hex_val(c);
+                if (h < 0)
+                    return false;
+                v = v * 16 + static_cast<unsigned>(h);
+            }
+            vals[0] = static_cast<std::uint16_t>(v);
+        }
+        for (std::size_t k = 0; k < nvals; ++k) {
+            auto& arr = gap ? tail : head;
+            auto& n = gap ? nt : nh;
+            if (n >= 8)
+                return false;
+            arr[n++] = vals[k];
+        }
+        i = j;
+        if (i < s.size()) { // at a ':'
+            if (i + 1 < s.size() && s[i + 1] == ':') {
+                if (gap)
+                    return false; // a second "::"
+                gap = true;
+                i += 2;
+                if (i >= s.size())
+                    break; // trailing "::"
+            } else {
+                ++i;
+                if (i >= s.size())
+                    return false; // trailing single ':'
+            }
+        }
+    }
+    const std::size_t total = nh + nt;
+    if (gap ? total > 7 : total != 8)
+        return false;
+    std::array<std::uint16_t, 8> groups{};
+    for (std::size_t k = 0; k < nh; ++k)
+        groups[k] = head[k];
+    for (std::size_t k = 0; k < nt; ++k)
+        groups[8 - nt + k] = tail[k];
+    for (std::size_t k = 0; k < 8; ++k) {
+        out.b[2 * k] = static_cast<std::uint8_t>(groups[k] >> 8);
+        out.b[2 * k + 1] = static_cast<std::uint8_t>(groups[k] & 0xff);
+    }
+    // IPv4-mapped (::ffff:0:0/96) -> IPv4
+    bool mapped = out.b[10] == 0xff && out.b[11] == 0xff;
+    for (std::size_t k = 0; k < 10 && mapped; ++k)
+        mapped = out.b[k] == 0;
+    if (mapped) {
+        Ip v4;
+        v4.v4 = true;
+        for (std::size_t k = 0; k < 4; ++k)
+            v4.b[k] = out.b[12 + k];
+        out = v4;
+    }
+    return true;
+}
+
+/// A boot-time network: an address and a prefix length of at least 1.
+struct Net {
+    Ip ip;
+    int bits{0};
+};
+
+[[nodiscard]] inline bool net_contains(const Net& n, const Ip& a) {
+    if (n.ip.v4 != a.v4)
+        return false;
+    int bits = n.bits;
+    for (std::size_t i = 0; bits > 0; ++i, bits -= 8) {
+        const int take = bits >= 8 ? 8 : bits;
+        const auto mask = static_cast<std::uint8_t>(0xff << (8 - take));
+        if ((n.ip.b[i] & mask) != (a.b[i] & mask))
+            return false;
+    }
+    return true;
+}
+
+[[nodiscard]] inline std::string hex4(unsigned v) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string s;
+    bool started = false;
+    for (int sh = 12; sh >= 0; sh -= 4) {
+        const unsigned d = (v >> sh) & 0xf;
+        if (d != 0 || started || sh == 0) {
+            s.push_back(kHex[d]);
+            started = true;
+        }
+    }
+    return s;
+}
+
+/// The canonical key text: dotted IPv4, or the IPv6 /64 as four unpadded lowercase groups
+/// followed by "::/64". Never a header's own bytes.
+[[nodiscard]] inline std::string canonical_key(const Ip& a) {
+    if (a.v4)
+        return std::to_string(a.b[0]) + "." + std::to_string(a.b[1]) + "." +
+               std::to_string(a.b[2]) + "." + std::to_string(a.b[3]);
+    static_assert(kIpv6PrefixBits == 64, "canonical_key spells exactly four groups");
+    std::string s;
+    for (std::size_t k = 0; k < 4; ++k) {
+        s += hex4((static_cast<unsigned>(a.b[2 * k]) << 8) | a.b[2 * k + 1]);
+        s.push_back(':');
+    }
+    s += ":/64";
+    return s;
+}
+
+[[nodiscard]] inline std::string_view trim(std::string_view s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t'))
+        s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t'))
+        s.remove_suffix(1);
+    return s;
+}
+
+/// The entry `hops` places from the right (1 = the last), or nullopt when the header has fewer.
+/// Scans from the right only, so bytes left of the chosen entry are never examined.
+[[nodiscard]] inline bool entry_from_right(std::string_view h, int hops, std::string_view& out) {
+    std::size_t end = h.size();
+    for (int n = 1; n < hops; ++n) {
+        const auto c = h.rfind(',', end == 0 ? 0 : end - 1);
+        if (end == 0 || c == std::string_view::npos)
+            return false;
+        end = c;
+    }
+    const auto c = end == 0 ? std::string_view::npos : h.rfind(',', end - 1);
+    const std::size_t start = c == std::string_view::npos ? 0 : c + 1;
+    out = h.substr(start, end - start);
+    return true;
+}
+
+} // namespace detail
+
+/// Boot-time trusted-proxy configuration. Default: none trusted (every peer keyed on itself).
+class TrustedProxyConfig {
+public:
+    [[nodiscard]] bool enabled() const noexcept { return hops_ > 0; }
+    [[nodiscard]] int hops() const noexcept { return hops_; }
+    [[nodiscard]] std::size_t network_count() const noexcept { return nets_.size(); }
+    [[nodiscard]] bool is_trusted(const detail::Ip& peer) const {
+        for (const auto& n : nets_)
+            if (detail::net_contains(n, peer))
+                return true;
+        return false;
+    }
+
+    /// Validate and build from the two boot flags. Rules: both unset is "none trusted"; hops > 0
+    /// needs at least one CIDR and a CIDR needs hops > 0; every entry must be a valid address
+    /// or CIDR; a prefix of 0 (0.0.0.0/0, ::/0) is refused (it would trust the whole internet).
+    [[nodiscard]] static std::expected<TrustedProxyConfig, std::string>
+    make(const std::vector<std::string>& cidrs, int hops) {
+        if (hops < 0 || hops > kMaxTrustedHops)
+            return std::unexpected("--auth-trusted-proxy-hops must be 0-" +
+                                   std::to_string(kMaxTrustedHops));
+        if (hops > 0 && cidrs.empty())
+            return std::unexpected("--auth-trusted-proxy-hops " + std::to_string(hops) +
+                                   " needs at least one --auth-trusted-proxy-cidr");
+        if (hops == 0 && !cidrs.empty())
+            return std::unexpected("--auth-trusted-proxy-cidr needs --auth-trusted-proxy-hops "
+                                   "of at least 1 (the number of proxies in front of the server)");
+        TrustedProxyConfig c;
+        c.hops_ = hops;
+        for (const auto& raw : cidrs) {
+            std::string_view s = detail::trim(raw);
+            std::string_view addr = s;
+            int bits = -1;
+            if (auto slash = s.find('/'); slash != std::string_view::npos) {
+                addr = s.substr(0, slash);
+                std::string_view p = s.substr(slash + 1);
+                if (p.empty() || p.size() > 3)
+                    return std::unexpected("--auth-trusted-proxy-cidr '" + raw + "' is not valid");
+                int v = 0;
+                for (char ch : p) {
+                    if (ch < '0' || ch > '9')
+                        return std::unexpected("--auth-trusted-proxy-cidr '" + raw +
+                                               "' is not valid");
+                    v = v * 10 + (ch - '0');
+                }
+                bits = v;
+            }
+            detail::Ip ip;
+            if (!detail::parse_ip(addr, ip))
+                return std::unexpected("--auth-trusted-proxy-cidr '" + raw + "' is not valid");
+            // A /N written on an IPv4-mapped IPv6 network (::ffff:a.b.c.d/N, N >= 96) is that
+            // IPv4 network; parse_ip already folded the address, so fold the length too.
+            const bool spelled_v6 = addr.find(':') != std::string_view::npos;
+            if (ip.v4 && spelled_v6 && bits >= 0) {
+                if (bits < 96)
+                    return std::unexpected("--auth-trusted-proxy-cidr '" + raw +
+                                           "' is an IPv4-mapped range wider than ::ffff:0:0/96");
+                bits -= 96;
+            }
+            const int full = ip.v4 ? 32 : 128;
+            if (bits < 0)
+                bits = full; // a bare address is an exact match
+            if (bits == 0)
+                return std::unexpected("--auth-trusted-proxy-cidr '" + raw +
+                                       "' would trust every address (prefix length 0)");
+            if (bits > full)
+                return std::unexpected("--auth-trusted-proxy-cidr '" + raw +
+                                       "' has a prefix longer than the address");
+            c.nets_.push_back({ip, bits});
+        }
+        return c;
+    }
+
+private:
+    std::vector<detail::Net> nets_;
+    int hops_{0};
+};
+
+struct Result {
+    std::string key; // canonical address, or "unattributed"; never header text
+    Note note{Note::kOk};
+};
+
+/// Resolve the client key. `xff` is read ONLY when the peer is trusted; pass a callable
+/// returning the (already joined) header text so an untrusted request never copies it.
+template <class XffFn>
+[[nodiscard]] Result resolve_client_key_with(std::string_view peer, const TrustedProxyConfig& cfg,
+                                             XffFn&& xff) {
+    detail::Ip p;
+    if (!detail::parse_ip(detail::trim(peer), p))
+        return {std::string(kUnattributed), Note::kBadPeer};
+    if (!cfg.enabled())
+        return {detail::canonical_key(p), Note::kOk};
+    if (!cfg.is_trusted(p))
+        return {detail::canonical_key(p), Note::kUntrustedSource};
+    const std::string header = xff();
+    if (header.empty())
+        return {std::string(kUnattributed), Note::kNoClaim};
+    std::string_view entry;
+    if (!detail::entry_from_right(header, cfg.hops(), entry))
+        return {std::string(kUnattributed), Note::kBadClaim};
+    detail::Ip c;
+    if (!detail::parse_ip(detail::trim(entry), c))
+        return {std::string(kUnattributed), Note::kBadClaim};
+    return {detail::canonical_key(c), Note::kOk};
+}
+
+/// `resolve_client_key(peer, xff_header, TrustedProxyConfig)`: the string-header form.
+[[nodiscard]] inline Result resolve_client_key(std::string_view peer, std::string_view xff_header,
+                                               const TrustedProxyConfig& cfg) {
+    return resolve_client_key_with(peer, cfg, [&] { return std::string(xff_header); });
+}
+
+} // namespace yuzu::server::client_key

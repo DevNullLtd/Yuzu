@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -15,12 +16,18 @@ namespace yuzu::server {
  * Token bucket rate limiter keyed by client IP.
  *
  * Each IP gets a bucket that refills at `rate` tokens/second up to `rate` max.
- * `purge_stale()` drops buckets idle for 60s, but it currently has no production caller,
- * so per-source entries are retained until the server restarts.
+ * `purge_stale()` drops buckets idle for 60s; the server's 15 s sweep calls it on the login and
+ * API limiters (#8307: the login key space is client-chosen, so it must not grow unbounded).
+ * Independently, the map is capped at `kMaxBuckets`: a NEW key arriving at the cap first purges
+ * stale entries, and if the map is still full it is refused (fail closed), so a flood of
+ * distinct keys cannot grow memory without bound between sweeps.
  */
 class RateLimiter {
 public:
-    explicit RateLimiter(int rate_per_second = 100);
+    /// Hard ceiling on tracked keys (~100 bytes each).
+    static constexpr std::size_t kMaxBuckets = std::size_t{1} << 20;
+
+    explicit RateLimiter(int rate_per_second = 100, std::size_t max_buckets = kMaxBuckets);
 
     /// Try to consume a token for the given key. Returns true if allowed.
     bool allow(const std::string& key);
@@ -39,6 +46,8 @@ private:
     };
 
     int rate_;
+    std::size_t max_buckets_;
+    void purge_stale_locked();
     mutable std::mutex mu_;
     std::unordered_map<std::string, Bucket> buckets_;
 };

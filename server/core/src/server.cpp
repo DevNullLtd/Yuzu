@@ -29,6 +29,7 @@
 #include <yuzu/tls_policy.hpp> // #4722: shared TLS 1.2 cipher allow-list
 #include "bundled_content.hpp"
 #include "cert_reloader.hpp"
+#include "client_key_http.hpp" // #8307: resolved login client key (limiter + PBKDF2 budget)
 #include "file_utils.hpp"
 #include "grpc_tls_credentials.hpp"
 #include "web_utils.hpp"
@@ -1193,6 +1194,16 @@ public:
                                            "global_full", "stripe_busy", "stripe_cap"})
                     metrics_.counter("yuzu_auth_pbkdf2_budget_rejected_total",
                                      {{"route", route}, {"class", cls}, {"reason", reason}});
+        metrics_.describe("yuzu_auth_client_key_degraded_total",
+                          "Login-bucket requests whose client key is not a plain resolved client "
+                          "address (label reason: untrusted_source = a proxy is configured and "
+                          "the peer is not one, its header was ignored; no_claim / bad_claim = a "
+                          "trusted proxy sent no usable X-Forwarded-For entry, so the request is "
+                          "in the shared unattributed bucket; bad_peer = the peer is not an IP "
+                          "literal). Never labelled by the key itself",
+                          "counter");
+        for (const char* reason : {"untrusted_source", "no_claim", "bad_claim", "bad_peer"})
+            metrics_.counter("yuzu_auth_client_key_degraded_total", {{"reason", reason}});
         metrics_.describe("yuzu_auth_pbkdf2_budget_in_flight_peak",
                           "Peak password-hash (PBKDF2) slots in use since the previous periodic sweep",
                           "gauge");
@@ -11737,6 +11748,12 @@ public:
                 // this thread's loop or terminate the process: the next tick republishes.
                 try {
                     publish_mfa_binding_gauges(metrics_, auth_db_.get(), session_store_.get());
+                    // #8307: the login limiter's key space is client-chosen (a spread of
+                    // addresses, or X-Forwarded-For entries through a trusted proxy), so its
+                    // map must not grow without bound: drop buckets idle for 60 s. The
+                    // limiters also hard-cap their size.
+                    login_rate_limiter_.purge_stale();
+                    api_rate_limiter_.purge_stale();
                     if (auth_routes_)
                     {
                         // Peak since the last sweep: an instantaneous reading is ~0 for a
@@ -18502,6 +18519,18 @@ private:
             const auto sz = yuzu::server::login_sizing(pool_max, cfg_.auth_pbkdf2_per_source_cap);
             auth_routes_->set_pbkdf2_cap(sz.cap);
             auth_routes_->pbkdf2_budget().set_per_source_cap(cfg_.auth_pbkdf2_per_source_cap);
+            // #8307: ONE validated trusted-proxy config feeds both the pre-routing login
+            // limiter (client_key_cfg_) and the PBKDF2 budget keys (AuthRoutes). main.cpp
+            // validates earlier for a clean exit; embedders that build a Config directly are
+            // refused here, never silently left on the default.
+            if (auto tp = client_key::TrustedProxyConfig::make(cfg_.auth_trusted_proxy_cidrs,
+                                                               cfg_.auth_trusted_proxy_hops);
+                tp.has_value()) {
+                client_key_cfg_ = *tp;
+                auth_routes_->set_client_key_config(*tp);
+            } else {
+                throw std::runtime_error("Invalid login client-key configuration: " + tp.error());
+            }
             auth_routes_->set_stripe_waiter_cap(sz.stripe_waiters);
             metrics_.gauge("yuzu_auth_pbkdf2_budget_capacity").set(static_cast<double>(sz.cap));
             metrics_.gauge("yuzu_auth_login_stripe_waiter_cap")
@@ -19107,7 +19136,19 @@ private:
                        (req.method == "POST" && req.path.starts_with("/api/v1/users/") &&
                         req.path.ends_with("/password"));
             auto& limiter = is_login ? login_rate_limiter_ : api_rate_limiter_;
-            if (!limiter.allow(req.remote_addr)) {
+            // #8307: the LOGIN bucket is keyed on the resolved client (the same helper and
+            // config as AuthRoutes::acquire_pbkdf2, so the limiter and the PBKDF2 budget agree
+            // on who a client is); the API bucket stays the TCP peer.
+            std::string limiter_key = req.remote_addr;
+            if (is_login) {
+                auto client = client_key::resolve_login_client_key(req, client_key_cfg_);
+                if (client.note != client_key::Note::kOk)
+                    metrics_.counter("yuzu_auth_client_key_degraded_total",
+                                     {{"reason", client_key::to_string(client.note)}})
+                        .increment();
+                limiter_key = std::move(client.key);
+            }
+            if (!limiter.allow(limiter_key)) {
                 write_rate_limited_response(res);
                 return httplib::Server::HandlerResponse::Handled;
             }
@@ -29700,6 +29741,8 @@ private:
     // Rate limiting
     RateLimiter api_rate_limiter_;
     RateLimiter login_rate_limiter_;
+    // #8307: boot-validated trusted-proxy config for the login client key (default: none).
+    client_key::TrustedProxyConfig client_key_cfg_;
 
     // Per-principal quota cap (PR 4.4) — gates engine-classed sessions only
     // (stored principal_kind "engine" or an engine_token source), at the

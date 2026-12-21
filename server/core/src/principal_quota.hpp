@@ -246,7 +246,7 @@ class PrincipalQuota {
     /// freshly re-inserted entry.
     ///
     /// NO PRODUCTION CALLER as of the governance hardening round — parity
-    /// with the also-unwired `RateLimiter::purge_stale()`. Deliberate, not
+    /// with the agent-service `RateLimiter`, whose `purge_stale()` is also unwired (the login and API limiters are swept since #8307). Deliberate, not
     /// an oversight: the map is bounded by the count of distinct
     /// authenticated engine principals (a small, operator-provisioned set —
     /// nothing an unauthenticated caller can inflate), so unbounded growth

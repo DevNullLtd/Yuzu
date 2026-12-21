@@ -16,6 +16,7 @@
 #include <string_view>
 
 #include "admin_gate.hpp"
+#include "client_key_http.hpp"
 #include "authz_topology_floor.hpp"
 #include "body_cap_policy.hpp" // resolve_body_cap — path_class label for the service-scope deny metric (#2298 PR 3)
 #include "default_certs.hpp" // detect_hostname — the server name on the landing page's slim bar
@@ -2739,7 +2740,11 @@ void AuthRoutes::count_budget_refusal(const std::string& route, const char* cls,
 Pbkdf2Budget::Slot AuthRoutes::acquire_pbkdf2(Pbkdf2Class cls, const httplib::Request& req,
                                               const std::string& route,
                                               const std::string& principal) {
-    auto slot = pbkdf2_budget_.try_acquire(cls, req.remote_addr, principal);
+    // #8307: the per-source and break-glass keys are the resolved client (canonical address,
+    // IPv6 on its /64, a trusted proxy's X-Forwarded-For claim), not the raw TCP peer. Not
+    // counted here: the pre-routing login limiter counts each login-bucket request once.
+    const auto client = client_key::resolve_login_client_key(req, client_key_cfg_);
+    auto slot = pbkdf2_budget_.try_acquire(cls, client.key, principal);
     if (!slot.ok()) {
         if (auto* m = auth_mgr_.metrics_registry())
             m->counter("yuzu_auth_pbkdf2_budget_rejected_total",

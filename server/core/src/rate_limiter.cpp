@@ -9,12 +9,18 @@
 
 namespace yuzu::server {
 
-RateLimiter::RateLimiter(int rate_per_second) : rate_(std::max(1, rate_per_second)) {}
+RateLimiter::RateLimiter(int rate_per_second, std::size_t max_buckets)
+    : rate_(std::max(1, rate_per_second)), max_buckets_(std::max<std::size_t>(1, max_buckets)) {}
 
 bool RateLimiter::allow(const std::string& key) {
     std::lock_guard lock(mu_);
     auto now = std::chrono::steady_clock::now();
 
+    if (buckets_.size() >= max_buckets_ && !buckets_.contains(key)) {
+        purge_stale_locked();
+        if (buckets_.size() >= max_buckets_)
+            return false; // full of live keys: refuse a NEW one rather than grow without bound
+    }
     auto [it, inserted] = buckets_.try_emplace(key, Bucket{});
     if (inserted) {
         it->second.tokens = static_cast<double>(rate_) - 1.0;
@@ -40,6 +46,10 @@ bool RateLimiter::allow(const std::string& key) {
 
 void RateLimiter::purge_stale() {
     std::lock_guard lock(mu_);
+    purge_stale_locked();
+}
+
+void RateLimiter::purge_stale_locked() {
     auto now = std::chrono::steady_clock::now();
     auto cutoff = now - std::chrono::seconds(60);
 

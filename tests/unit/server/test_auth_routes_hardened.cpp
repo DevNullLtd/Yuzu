@@ -518,6 +518,48 @@ TEST_CASE("break-glass: one slot per source address, taken without waiting",
     CHECK(attempt("198.51.100.9") == PasswordCheckOutcome::kBadCredential); // another source: served
 }
 
+TEST_CASE("break-glass: behind a trusted proxy each client holds its own slot (#8307)",
+          "[pg][auth][hardened][routes][concurrency][stripe][client_key]") {
+    HardenedHarness h("sso-only", "admin");
+    h.enroll_mfa("admin");
+    h.arm("admin");
+    auto& budget = h.auth_routes->pbkdf2_budget();
+    budget.set_cap(66);
+    auto attempt = [&](const char* peer, const char* xff) {
+        httplib::Request req;
+        req.remote_addr = peer;
+        if (*xff)
+            req.headers.emplace("X-Forwarded-For", xff);
+        PasswordCheckOptions opts;
+        opts.lockout_exempt = true;
+        opts.metric_route = "login";
+        return h.auth_routes->verify_password_with_lockout("admin", "WRONGpassword1", req, opts).outcome;
+    };
+    auto cfg = yuzu::server::client_key::TrustedProxyConfig::make({"10.0.0.0/24"}, 1);
+    REQUIRE(cfg.has_value());
+    SECTION("no trusted proxy configured: every client behind the proxy shares ONE slot") {
+        auto held = budget.try_acquire(Pbkdf2Class::kBreakGlass, "10.0.0.1");
+        REQUIRE(held.ok());
+        CHECK(attempt("10.0.0.1", "198.51.100.1") == PasswordCheckOutcome::kBusy);
+        CHECK(attempt("10.0.0.1", "198.51.100.2") == PasswordCheckOutcome::kBusy);
+    }
+    SECTION("trusted proxy configured: the second client is served, the first is not") {
+        h.auth_routes->set_client_key_config(*cfg);
+        auto held = budget.try_acquire(Pbkdf2Class::kBreakGlass, "198.51.100.1");
+        REQUIRE(held.ok());
+        CHECK(attempt("10.0.0.1", "198.51.100.1") == PasswordCheckOutcome::kBusy);
+        CHECK(attempt("10.0.0.1", "198.51.100.2") == PasswordCheckOutcome::kBadCredential);
+        // A spoofed header from a peer outside the range does not move the key.
+        CHECK(attempt("203.0.113.5", "198.51.100.1") == PasswordCheckOutcome::kBadCredential);
+    }
+    SECTION("an IPv6 /64 is ONE source, the next /64 another") {
+        auto held = budget.try_acquire(Pbkdf2Class::kBreakGlass, "2001:db8:1:2::/64");
+        REQUIRE(held.ok());
+        CHECK(attempt("2001:db8:1:2:aaaa::7", "") == PasswordCheckOutcome::kBusy);
+        CHECK(attempt("2001:db8:1:3::7", "") == PasswordCheckOutcome::kBadCredential);
+    }
+}
+
 TEST_CASE("break-glass: an over-length password takes the lane too (no flood bypass)",
           "[pg][auth][hardened][routes][concurrency][stripe]") {
     HardenedHarness h("sso-only", "admin");

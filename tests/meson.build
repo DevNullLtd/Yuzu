@@ -2105,6 +2105,7 @@ if build_server
       'unit/server/test_mfa_disable_owner.cpp', # #6079 PR 2c: MfaDisableOwner one-transaction factor clear + session end + outcome audit row
       'unit/server/test_auto_approve.cpp',
       'unit/server/test_cidr_match.cpp',
+      'unit/server/test_client_key.cpp',       # #8307 part A: login client-key resolver + boot validation + real Pbkdf2Budget/RateLimiter occupancy (no PG)
       'unit/server/test_runtime_config_secret_redaction.cpp',
       'unit/server/test_runtime_config_store.cpp',
       'unit/server/test_nvd.cpp',
@@ -6283,6 +6284,14 @@ test('agent reserved path keys lexical gate',
 test('mfa failure budget wiring lexical gate',
   _python3_test,
   args: [files('test_mfa_budget_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+# #8307: ONE login client-key resolver, two call sites (limiter + PBKDF2 budget), never req.remote_addr
+# for the budget (source-text only, so Python; suite 'docs').
+test('login client key wiring lexical gate',
+  _python3_test,
+  args: [files('test_client_key_wiring_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )

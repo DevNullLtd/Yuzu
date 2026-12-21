@@ -276,9 +276,8 @@ namespace health {
 /// any other path returns true without touching the limiter. On refusal `res` is filled
 /// with the standard 429 (A4 envelope).
 ///
-/// Residual: the limiter keeps one entry per source address and `RateLimiter::purge_stale`
-/// has no production caller, so entries are retained until the server restarts. Purging
-/// them is planned follow-up work.
+/// The limiter keeps one entry per source address; the server's 15 s sweep calls
+/// `RateLimiter::purge_stale` on it (#8307) and the map is hard-capped (`kMaxBuckets`).
 ///
 /// A new credential source added to `AuthRoutes::resolve_session` must also be added to
 /// `request_carries_credential`, otherwise requests using it are neither charged here nor
