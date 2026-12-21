@@ -2,7 +2,7 @@
 
 ## What it is
 
-A fine-grained GitHub personal access token that `.github/workflows/scorecard.yml` passes to `ossf/scorecard-action` as `repo_token`. Upstream says such a token is needed only to read classic Branch Protection settings, and that Repository Rules (rulesets) are readable with the workflow's default token. `main` and `dev` have no classic branch protection (the API answers "Branch not protected"); they are protected by the `Protect Main` and `Protect Dev` rulesets. So the token may no longer change the score. That has not been measured: the published result of 2026-12-14 scored Branch-Protection 8/10 while the secret was set. To find out, delete the secret, let one Scorecard run publish with the default token, and compare: if Branch-Protection holds, retire the token; if it drops, store a token again.
+A fine-grained GitHub personal access token that `.github/workflows/scorecard.yml` passes to `ossf/scorecard-action` as `repo_token`. Upstream says such a token is needed only to read classic Branch Protection settings, and that Repository Rules (rulesets) are readable with the workflow's default token. `main` and `dev` have no classic branch protection (the API answers "Branch not protected"); they are protected by the `Protect Main` and `Protect Dev` rulesets. So the token may no longer change the score. That has not been measured: the published result of 2026-12-14 scored Branch-Protection 8/10 while the secret was set. Measuring it is tracked in #10768.
 
 The secret is optional by design: the workflow falls back to `github.token` when the secret is empty, so fork runs and first-time-setup scans still succeed.
 
@@ -21,21 +21,15 @@ Grant nothing else. Upstream lists `Webhooks: Read-only` only for its experiment
 
 ## Rotation
 
-- **Cadence:** before the token expires, and immediately on any signal of compromise (unexpected workflow run, unauthorised access log, token leak). Give it the same expiry as the other CI tokens (`docs/ci-troubleshooting.md` §9).
-- **Process:**
-  1. On the token's page (Settings → Developer settings → Personal access tokens → Fine-grained tokens) choose **Regenerate token**. It keeps the permissions above. The old value stops working at once.
-  2. Store the new value: `gh secret set SCORECARD_READ_TOKEN --repo DevNullLtd/Yuzu` (it prompts for the value).
-  3. Run Scorecard once: `gh workflow run scorecard.yml --ref main`, and confirm the `analysis` job succeeds and the published Branch-Protection score has not dropped.
-  4. Delete the old token if you replaced it rather than regenerated it (`docs/ci-troubleshooting.md` §9).
-- **Reminder:** set one calendar reminder a week before the shared CI token expiry.
+Rotate it with the other CI tokens: `docs/ci-troubleshooting.md` §9 has the procedure (replace, test, store, watch it work, delete the old one) and where to track its expiry. Rotate at once on any sign of compromise (an unexpected workflow run, an access-log entry you cannot explain, a leak). After storing a new token, `gh workflow run scorecard.yml --ref main` should succeed and the published Branch-Protection score should not drop.
 
 ## Who holds it
 
-The token is held by fjarvis (regenerated 2026-12-21). A shared org account or a GitHub App would be a better long-term home; see below.
+The token is held by fjarvis (2026-12-21). A shared org account or a GitHub App would be a better long-term home; see "Why a PAT and not a GitHub App".
 
 ## Why a PAT and not a GitHub App
 
-The Scorecard action's `repo_token` input expects a bearer token that the action passes to the GitHub API as `Authorization: token <value>`. GitHub App installation tokens are valid bearer values but require a signing-key-based exchange step per run, which `ossf/scorecard-action` does not orchestrate. If Sigstore / OSSF ships a GitHub-App-backed variant of the action in the future, migrate to it — an App key does not expire, so there is less rotation overhead.
+The Scorecard action's `repo_token` input takes any bearer token. An App installation token would work: a step before it can mint one with `actions/create-github-app-token`, as `vcpkg-baseline-update.yml` already does for the bump App, and an App key does not expire. It has not been done because it needs a new App with `Administration: Read-only`, and the token itself may no longer be needed (see "What it is"); decide that first.
 
 ## GitHub token format (stateless `ghs_`) — compatibility confirmed
 

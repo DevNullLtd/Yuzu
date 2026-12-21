@@ -577,11 +577,12 @@ environment's branch rule still applies.
 
 **Setup**, owner actions, in this order: steps 1 to 3 before this change
 reaches `main`, step 4 after it. The workflow change and this setup land
-together. A job that names an environment still reads a repository
-secret of the same name when the environment has none, so until step 4 the
-job reads the repository copy. After step 4 it reads only the environment's,
-and if the environment does not hold the token the job fails, and the CLA
-check is red on every pull request.
+together. A job that names an environment reads the environment's secret
+once the environment holds one, and a repository secret of the same name only
+while it does not. So until step 3 the job reads the repository copy, and
+from step 3 the environment's; step 4 deletes the repository copy, which is
+then no longer read. If the environment does not hold the token after step 4,
+the job fails and the CLA check is red on every pull request.
 
 1. Create the environment `cla` under Settings → Environments. A run creates it on first use too, but then with
    no restrictions, so create it first.
@@ -616,13 +617,18 @@ unless an Actions policy allows it. A blocked run never starts a job: it ends
 in `startup_failure`. `cla.yml` needs that trigger (see the comment on its
 `on:` block). The last pull-request run that got past startup was at
 22:28 UTC on 2026-12-02; from then until the policy below was created on
-2026-12-21 every pull-request run of it was blocked, so no CLA check ran on
-any pull request in that time. Runs started by a comment were not blocked.
-The CLA status is not a required check, so those pull requests could still
-merge.
+2026-12-21 every pull-request run of it was blocked (all 1,027 such runs
+ended `startup_failure`, counted from the Actions API on 2026-12-21),
+so no CLA check ran on any pull request in that time. Runs started by a
+comment were not blocked. The CLA status is not a required check, so those
+pull requests could still merge; checking their authors against the store,
+and making sure an outage like this is noticed, is #10766. The outage itself
+is #9390.
 
-The fix is a repository Actions policy (Settings → Actions → Policies), id
-37346, created on 2026-12-21 by fjarvis (project owner), who approved it:
+The remedy is a repository Actions policy (Settings → Actions → Policies),
+id 37346, created and approved on 2026-12-21 by fjarvis (project owner), with
+no second approver. #9390 stays open until a pull-request run is seen
+working with it:
 
 ```json
 {"name": "CLA bot: allow pull_request_target",
@@ -650,8 +656,10 @@ The fix is a repository Actions policy (Settings → Actions → Policies), id
 **The token.** `CLA_REPO_ACCESS_TOKEN` writes the signatures store
 `Tr3kkR/Yuzu-cla-signatures`, a private repository on the personal account
 (see the header of `cla.yml`). Only an account with write access to that
-repository can make a working token, so rotating it is a job for the store's
-owner, or for a collaborator they add.
+repository can make a working token, and a fine-grained token can reach a
+personal account's repository only when that account creates it, so rotating
+it is a job for the store's owner (`docs/ci-troubleshooting.md` §9 has the
+token's permissions and the procedure).
 
 ### Baseline bump 2026.10.16
 

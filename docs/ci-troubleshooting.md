@@ -699,72 +699,88 @@ GitHub never shows a stored secret's value, so a secret cannot tell you when
 its token expires. The token's owner sees the expiry on their token list
 (Settings → Developer settings → Personal access tokens). `gh secret list
 --repo DevNullLtd/Yuzu` shows only when each secret was last set. Only a
-token's owner can regenerate or replace it, so the table says who to
-ask.
+token's owner can replace it, so the table says who that is.
 
-| Secret | Token and owner | Read by | When it expires |
-|---|---|---|---|
-| `RUNNER_INVENTORY_TOKEN` | Fine-grained, repository access `DevNullLtd/Yuzu` only, `Administration: Read-only`; held by fjarvis (regenerated 2026-12-21) | the runner-control query in `ci.yml`, `nightly.yml`, `sanitizer-tests.yml`, `trusted-fork-ci.yml` and `runner-inventory-sentinel.yml` (§1.1) | every run that queries the runners fails `preflight-gate`, and with it the required `Preflight (runner health)` check; a docs-only run skips the query. The sentinel and the nightly open their issues |
-| `GHCR_PAT` | Classic, `write:packages` only (GitHub Packages accepts only classic tokens), owned by the account named by the variable `GHCR_USERNAME` | image logins in `release.yml`, `pre-release.yml` and `ci-runner-image.yml` | `docker login ghcr.io` fails, so a release or runner-image run publishes nothing and a pre-release check cannot pull; the `\|\| secrets.GITHUB_TOKEN` fallback applies only when the secret is empty, not when its token has expired |
-| `SCORECARD_READ_TOKEN` | Fine-grained, see `docs/security/scorecard-token.md` | `scorecard.yml` | the Scorecard `analysis` job fails; the `\|\| github.token` fallback applies only when the secret is empty |
-| `CLA_REPO_ACCESS_TOKEN` | Needs write access to the contents of the signatures store `Tr3kkR/Yuzu-cla-signatures`, a private repository on that personal account, so it is owned by the store's owner (`cla.yml`'s comment calls it a classic `repo`-scoped token); see `docs/dependency-updates.md`, "The cla environment" and "The Actions policy for the CLA bot" | `cla.yml` | the CLA check fails inside its job on every pull request |
-
-`RUNNER_INVENTORY_TOKEN` is stored twice: as an Actions secret and as a
-Dependabot secret, because a Dependabot pull request's run reads only
-Dependabot secrets. Update both, or Dependabot pull requests alone fail
-preflight.
-
-`CLA_REPO_ACCESS_TOKEN` is meant to live in the `cla` environment, not the
-repository (`docs/dependency-updates.md`, "The cla environment"). Before
-storing it, run `gh secret list --env cla --repo DevNullLtd/Yuzu`: if the
-environment lists it, store the new value there with `--env cla` and never
-re-create the repository copy. An environment secret wins over a repository
-secret of the same name, so a repository copy would not even be read, and it
-would be a second route to the token.
+| Secret | Token and owner | Where it is stored | Read by | When it expires |
+|---|---|---|---|---|
+| `RUNNER_INVENTORY_TOKEN` | Fine-grained, resource owner `DevNullLtd`, repository access `DevNullLtd/Yuzu` only, `Administration: Read-only`. Held by fjarvis (2026-12-21) | Actions secret **and** Dependabot secret (a Dependabot pull request's run reads only Dependabot secrets) | the runner query of `ci.yml`'s `preflight-gate` job, and the runner checks of `nightly.yml`, `sanitizer-tests.yml`, `trusted-fork-ci.yml` and `runner-inventory-sentinel.yml` (§1.1) | in `ci.yml`, `preflight-gate` fails and with it the required `Preflight (runner health)` check (a docs-only run skips the query); the nightly and the sentinel fail and open their issues |
+| `GHCR_PAT` | Classic, `write:packages` only (GitHub Packages accepts only classic tokens), owned by the account in the variable `GHCR_USERNAME` | Actions secret | image logins in `release.yml`, `pre-release.yml` and `ci-runner-image.yml` | `docker login ghcr.io` fails, so a release or runner-image run publishes nothing and a pre-release check cannot pull. The `\|\| secrets.GITHUB_TOKEN` fallback applies only when the secret is empty |
+| `SCORECARD_READ_TOKEN` | Fine-grained, see `docs/security/scorecard-token.md` | Actions secret | `scorecard.yml` | the Scorecard `analysis` job fails; the `\|\| github.token` fallback applies only when the secret is empty |
+| `CLA_REPO_ACCESS_TOKEN` | Writes the signatures store `Tr3kkR/Yuzu-cla-signatures`, a private repository on that personal account. A fine-grained token can reach it only when created by that account, with resource owner `Tr3kkR`, repository access `Yuzu-cla-signatures` only and `Contents: Read and write`; replace the classic `repo`-scoped token `cla.yml`'s comment describes with one of these | the `cla` environment once it holds it, else an Actions secret (`docs/dependency-updates.md`, "The cla environment") | `cla.yml` | the CLA check fails inside its job on every pull request |
 
 `TRUSTED_FORK_CI_GATE` is a shared guard value, not a token, and does not
 expire (§1.2). The bump App's private key, `VCPKG_BASELINE_APP_PRIVATE_KEY`,
 does not expire either; its rotation is in `docs/dependency-updates.md`, "The
 bump App".
-The Windows and macOS signing and notarization secrets that `release.yml`
-reads are not set, so releases are unsigned and there is nothing to rotate;
-a certificate stored later has its own expiry to track.
 
-**Rotate:** replace the token rather than regenerate it, so nothing that
-reads it is ever without a working value.
+The Windows Authenticode and Apple signing and notarization secrets that
+`release.yml` reads are not set, so release binaries carry neither signature
+and there is no certificate to rotate. The keyless cosign signatures and
+attestations use no stored secret.
 
-1. The owner creates a new token with the same permissions as the old one
-   (the table above), and an expiry.
-2. Store it. `gh secret set` prompts for the value, which keeps it out of the
-   shell history:
+**Rotate.** Replace the token rather than regenerate it, so that everything
+that reads it has a working value throughout.
+
+1. The owner creates a new token with the permissions in the table and an
+   expiry, and puts the date in its name (for example `Yuzu runner
+   inventory 2026-12`), so the old and new tokens can be told apart.
+2. Test it before storing it. Each command prompts for the token, so it stays
+   out of the shell history:
+
+   ```bash
+   read -rs T
+   # RUNNER_INVENTORY_TOKEN and SCORECARD_READ_TOKEN (both need Administration: read):
+   GH_TOKEN="$T" gh api repos/DevNullLtd/Yuzu/actions/runners --jq .total_count
+   # CLA_REPO_ACCESS_TOKEN (proves it can read the store; writing is proven
+   # only when the next contributor signs):
+   GH_TOKEN="$T" gh api repos/Tr3kkR/Yuzu-cla-signatures/contents/signatures/cla.json --jq .sha
+   # GHCR_PAT:
+   printf '%s' "$T" | docker login ghcr.io -u <GHCR_USERNAME> --password-stdin && docker logout ghcr.io
+   unset T
+   ```
+
+   A token that fails here is fixed or created again; nothing reads it yet.
+3. Store it in **every** place the table lists. `gh secret set` prompts for
+   the value:
 
    ```bash
    gh secret set <NAME> --repo DevNullLtd/Yuzu
-   # RUNNER_INVENTORY_TOKEN only, the Dependabot copy:
+   # RUNNER_INVENTORY_TOKEN, the Dependabot copy too:
    gh secret set RUNNER_INVENTORY_TOKEN --repo DevNullLtd/Yuzu --app dependabot
-   # CLA_REPO_ACCESS_TOKEN, once the environment holds it (see above):
+   # CLA_REPO_ACCESS_TOKEN: first `gh secret list --env cla --repo DevNullLtd/Yuzu`.
+   # If the environment lists it, store it there and never re-create the
+   # repository copy (an environment secret wins over a repository secret of
+   # the same name, so that copy would not be read, and it would be a second
+   # route to the token). If it does not, store it as a repository secret.
    gh secret set CLA_REPO_ACCESS_TOKEN --env cla --repo DevNullLtd/Yuzu
    ```
 
-   For `GHCR_PAT`, check the value first with `docker login ghcr.io -u
-   <GHCR_USERNAME> --password-stdin`, then `docker logout ghcr.io`.
-3. Check that it works, not only that it was set. `gh secret list` (with
-   `--app dependabot` or `--env cla` as above) shows the new date only. The
-   next `ci.yml` run that queries the runners, or a dispatched
-   `runner-inventory-sentinel.yml`, proves `RUNNER_INVENTORY_TOKEN`; the next
-   image push proves `GHCR_PAT`; `gh workflow run scorecard.yml --ref main`
-   proves `SCORECARD_READ_TOKEN`; the next pull request's CLA run proves
-   `CLA_REPO_ACCESS_TOKEN`.
-4. Then delete the old token on its owner's token list.
+   Check with `gh secret list` (with `--app dependabot` or `--env cla`) that
+   every place shows today's date.
+4. Watch it work: `gh workflow run runner-inventory-sentinel.yml --ref main`
+   for `RUNNER_INVENTORY_TOKEN` (the Dependabot copy is used only by the next
+   Dependabot pull request, so step 3's date check is the proof until then);
+   `gh workflow run scorecard.yml --ref main`; the next pull request's CLA run.
+   `GHCR_PAT` is next used at a release or runner-image push; step 2 is its
+   proof until then. On the owner's token list the new token's "Last used"
+   should start moving.
+5. The same day, delete the old token (the one with the old date). If a
+   reader then fails, step 3 missed a place: store the new token there.
 
-**Regenerate token** on a token's page also keeps its permissions, but the
-old value stops working at once: everything that reads it fails until the
-secret is updated. If you regenerate, store the new value straight away.
+If the owner changes, the new owner creates the token on their account. For
+`GHCR_PAT` also set the variable to the new account: `gh variable set
+GHCR_USERNAME --repo DevNullLtd/Yuzu`.
 
-Set a reminder for each token's expiry, a week ahead. A token that no
-secret holds any more can still have other users: before deleting one whose
-"Last used" has stopped moving, make sure nothing outside the repository
-reads it.
+**Regenerate token** on a token's page keeps its permissions, but the old
+value stops working at once, so everything that reads it fails until every
+place in step 3 holds the new one. Use it only if you can do step 3 straight
+away.
+
+Track each token's expiry where the other maintainers can see it, a week
+ahead: a dated tracking issue, as for the bump App's key. On the token list,
+"Last used" shows only that something used a token: a token read only at
+release time can go weeks unused and still be needed, so match a token to a
+row of the table before deleting it.
 
 ---
 
