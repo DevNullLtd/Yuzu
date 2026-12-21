@@ -1036,12 +1036,6 @@ fresh-timestamp, stale-content artifact (e.g. from a main-ref dispatch)
 would still slip this age check, but `cflite-batch.yml`'s dev ref-guards
 close the known producer of that case. The next healthy batch run regrows
 both the corpus and a fresh coverage report.
-`cflite-pr.yml`'s "Check stored corpora" step (#10137) looks up each built
-target's corpus by name first. If one is missing, or the lookup fails, that
-run downloads no corpora and fuzzes every target from its seeds: upstream's
-own lookup pages through every artifact in the repo and can loop until the
-repo's shared `GITHUB_TOKEN` API quota is used up, which fails unrelated
-workflows. `cflite-batch.yml` still uses the upstream lookup.
 Expiry-by-inactivity files no issue — only a RED run alerts, so a long
 quiet period degrades silently. `prune` is dispatch-only — it replaces the
 corpus wholesale, so it never runs unattended. A red batch run auto-files
@@ -1049,6 +1043,18 @@ a `cflite-batch-broken` issue (the `nightly-broken` pattern, minus the
 merge discipline — it is a repair prompt, not a gate); while it is open,
 coverage staleness silently degrades PR-time pruning **within** the 30-day
 window the age gate above doesn't cover, so treat it as same-week work.
+
+Both workflows fetch corpora themselves, by name, with
+`scripts/ci/cflite_fetch_corpora.py` (#10137), and give `run_fuzzers` a
+placeholder instead of a token. Upstream's own lookup pages through every
+artifact in the repo and, when the one it wants does not exist, can loop until
+the repo's shared `GITHUB_TOKEN` API quota is used up, which fails unrelated
+workflows. A target with no stored corpus is new: it is fuzzed from its seeds,
+with a notice, and its first batch run creates the corpus. If a corpus may exist
+but cannot be fetched, a PR run warns and fuzzes that target from seeds, while
+a batch, coverage or prune run **fails before fuzzing**. That is deliberate:
+continuing would upload a corpus grown from seeds as the newest one. Re-run the
+failed job once the cause (usually the API quota) has cleared.
 
 ### Capability matrix drift gate (`check-capability-matrix.sh`, #2204)
 

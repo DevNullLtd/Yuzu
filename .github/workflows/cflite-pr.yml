@@ -114,9 +114,8 @@ jobs:
       # #3770: a non-empty-but-STALE cifuzz-coverage-latest actively prunes a
       # target that IS affected by this PR (upstream's own fail-open only
       # protects the EMPTY-match case - see docs/ci-architecture.md's
-      # ClusterFuzzLite section). This step re-runs the SAME name-scoped
-      # artifact lookup build_fuzzers itself uses (`actions: read`, already
-      # granted above) and, if the newest match is older than MAX_AGE_DAYS
+      # ClusterFuzzLite section). This step looks the same artifact up by
+      # name (`actions: read`, already granted above) and, if the newest match is older than MAX_AGE_DAYS
       # or its age can't be trusted at all, forces build_fuzzers into
       # keep-all instead of letting it prune off a possibly-stale map. No
       # new permission scope: keep-all only means NOT passing
@@ -154,17 +153,17 @@ jobs:
           }
           artifact=$(gh api "repos/${{ github.repository }}/actions/artifacts?name=cifuzz-coverage-latest&per_page=1" \
             --jq '.artifacts[0] // empty') || fail_safe "could not query the GitHub artifacts API (gh api exit $?)"
+          # Nothing to prune against. Say keep-all explicitly: build_fuzzers
+          # would reach the same answer, but only after paging through every
+          # artifact in the repo for one that is not there (#10137).
           if [ -z "$artifact" ]; then
-            echo "::notice title=cflite coverage age::no cifuzz-coverage-latest artifact found - build_fuzzers will fail open to keep-all on its own (nothing to prune against)."
-            echo "force_keep_all=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=cflite coverage age::no cifuzz-coverage-latest artifact found - keep-all (nothing to prune against)."
+            echo "force_keep_all=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # A matched-but-malformed artifact record (missing/null created_at)
-          # is NOT the same as no artifact: the "not found" branch above is
-          # safe only because build_fuzzers's own lookup will find nothing
-          # either, whereas here an artifact genuinely exists and we just
-          # can't read its age - defaulting that to "prune normally" would
-          # be the least safe of the two, not the most.
+          # is NOT the same as no artifact: an artifact genuinely exists and
+          # we just can't read its age, so warn as well as keeping all.
           created_at=$(jq -r '.created_at // empty' <<< "$artifact")
           if [ -z "$created_at" ]; then
             fail_safe "found a cifuzz-coverage-latest artifact record with no created_at field"
@@ -214,49 +213,36 @@ jobs:
           keep-unaffected-fuzz-targets: ${{ steps.coverage_age.outputs.force_keep_all }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      # #10137: run_fuzzers finds a corpus by paging through EVERY artifact in
-      # the repo, and its loop ignores empty pages: when the target has no
-      # corpus and the list shrinks mid-walk, it requests pages until the
-      # repo's shared API quota is gone (4,850 pages on 2026-12-21). It never
-      # uses the API's name filter, so look each target's corpus up by name
-      # here (one call per target) and, if any is missing or cannot be
-      # checked, give run_fuzzers a token GitHub refuses at once (401). It
-      # then fuzzes every target from its seed corpus instead. That token
-      # also disables run_fuzzers' stored-build lookup, which only ever
-      # suppresses a crash report; this repo stores no builds.
-      - name: Check stored corpora
-        id: corpora
+      # #10137: run_fuzzers looks a corpus up by paging through EVERY artifact
+      # in the repo and never stops on an empty page, so a target with no
+      # corpus can use up the repo's shared API quota (run 50813967458 died at
+      # page 4850). Fetch each corpus by name here instead, and give
+      # run_fuzzers a token GitHub refuses at once, so that lookup ends after
+      # one request. Full reasoning: the script's header.
+      - name: Get the corpus fetch script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: cflite-tools
+          sparse-checkout: scripts/ci/cflite_fetch_corpora.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Fetch stored corpora
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          skip() {
-            echo "::notice title=cflite corpus::$1 - fuzzing from seed corpora only this run (#10137)."
-            echo "download=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          }
-          targets=$(find "$GITHUB_WORKSPACE/build-out" -maxdepth 1 -type f -name 'fuzz_*' ! -name '*.*' | sort) \
-            || skip "could not list the built targets"
-          [ -n "$targets" ] || skip "no built targets found"
-          while IFS= read -r path; do
-            target=${path##*/}
-            live=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=cifuzz-corpus-$target&per_page=100" \
-              --jq '[.artifacts[] | select(.expired == false)] | length' </dev/null) \
-              || skip "could not look up the corpus of $target"
-            [[ "$live" =~ ^[0-9]+$ ]] || skip "unexpected answer looking up the corpus of $target"
-            [ "$live" -gt 0 ] || skip "$target has no stored corpus"
-          done <<< "$targets"
-          echo "download=true" >> "$GITHUB_OUTPUT"
+        run: python3 cflite-tools/scripts/ci/cflite_fetch_corpora.py --on-error seeds
 
       - name: Run fuzzers
         uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
         with:
-          # Not a credential: see "Check stored corpora" above.
-          github-token: ${{ steps.corpora.outputs.download == 'true' && secrets.GITHUB_TOKEN || 'corpus-download-skipped' }}
+          # Not a credential, on purpose: the corpora are already in place (see
+          # above). It also ends the lookup of stored builds that run_fuzzers
+          # makes after a crash. That lookup can only suppress a crash report,
+          # and this repo stores no builds.
+          github-token: not-a-token-corpora-already-fetched
           # Total wall budget split across the retained targets (sequential).
-          # 180s keeps the whole job under ~5.5 min (measured fixed costs:
-          # ~35s image pull + ~68s build + ~37s run-step overhead) - the
-          # operator ceiling is 6 min. parallel-fuzzing runs libFuzzer with
+          # With all 22 targets kept, the whole job took 9m07s and the build
+          # 196s (run 50824118361). parallel-fuzzing runs libFuzzer with
           # one worker per vCPU inside each target's slice, so total
           # executions EXCEED the old 300s single-worker budget (~720
           # core-seconds vs 300 on the 4-vCPU public runners).

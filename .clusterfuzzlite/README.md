@@ -16,9 +16,9 @@ grows a persistent corpus in batch mode, publishes the coverage report the
 PR job prunes against, and (dispatch-only) prunes the corpus. State lives in GHA
 artifacts (`cifuzz-corpus-<target>`, `cifuzz-coverage-latest`, 90-day
 retention); a red run auto-files a `cflite-batch-broken` issue. Two accepted
-limits, both candidly load-bearing: artifact consumption trusts NAMES
+limits, both candidly load-bearing: the coverage artifact is trusted by NAME
 repository-wide, so any workflow run in this repo (including an approved
-fork-PR run) could upload shadow corpus/coverage artifacts — and because
+fork-PR run) could upload a shadow `cifuzz-coverage-latest` — and because
 upstream's filestore untars downloads with an unguarded `tarfile.extractall`
 (a standing upstream TODO), a malicious archive member (`../build-out/...`)
 can overwrite a freshly-built fuzzer and execute attacker-controlled code
@@ -27,11 +27,14 @@ token (the PR fuzz job additionally holds `security-events: write`, so a
 poisoned run there could also tamper with code-scanning alerts); the
 routine-case ceiling is misdirected pruning and crash noise on a
 non-required check. Revisit if the check ever becomes required (tracked on
-#3773/#3775). And every artifact download FAILS OPEN
-(missing/expired corpus → seeds, missing coverage → keep-all), so a
-degraded run is distinguishable from a corpus-fed one only by the
-download-miss warnings in the job logs. In the PR job, one missing corpus
-puts every target on seeds for that run (#10137; the step logs a notice).
+#3773/#3775). Corpora do not share that limit: the workflows fetch them with
+`scripts/ci/cflite_fetch_corpora.py` (#10137), which takes only artifacts from
+this repo's own `dev` runs and refuses archive members that leave the target
+directory. And PR runs FAIL OPEN (missing/expired corpus → seeds, missing
+coverage → keep-all), so a degraded run is distinguishable from a corpus-fed
+one only by the notices and warnings on the run. Batch, coverage and prune runs
+do the opposite when a stored corpus cannot be fetched: they stop, so that a
+corpus grown from seeds never replaces a good one.
 
 ## Current targets (tests/fuzz/)
 
