@@ -1356,6 +1356,20 @@ TEST_CASE("a held file handle is hashed to the known vector and the caller's pos
     CHECK(bytes == "abc");
 }
 
+TEST_CASE("the stamp's volume is the 64-bit volume serial the file id query answers",
+          "[win_file_hash][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_hash_"};
+    const auto path = make_file(dir, "abc.bin", "abc");
+    const TestHandle file{CreateFileW(path.c_str(), GENERIC_READ, kAllShares, nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr)};
+    REQUIRE(file.ok());
+    FILE_ID_INFO id{};
+    REQUIRE(GetFileInformationByHandleEx(file.h, FileIdInfo, &id, sizeof(id)));
+    const auto r = hash_of(file.h);
+    REQUIRE(r.outcome == HandleHashOutcome::ok);
+    CHECK(r.stamp.dev == id.VolumeSerialNumber);
+}
+
 TEST_CASE("an attribute-only handle is enough: the data right is the call's own open",
           "[win_file_hash][bounded_os_call][agent]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_hash_"};

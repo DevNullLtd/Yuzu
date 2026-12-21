@@ -1702,6 +1702,19 @@ void wait_for_clock_tick() {
 
 } // namespace
 
+TEST_CASE("read: the stamp's volume is the 64-bit volume serial the file id query answers",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
+    const auto path = make_ea_file(dir, "abc.bin", "abc");
+    const auto file = open_attribute_only(path);
+    REQUIRE(file.ok());
+    FILE_ID_INFO id{};
+    REQUIRE(GetFileInformationByHandleEx(file.h, FileIdInfo, &id, sizeof(id)));
+    const auto r = read_tag_ea_bounded(file.h, 5s);
+    check_ended(r, FileEaOutcome::absent);
+    CHECK(r.stamp.dev == id.VolumeSerialNumber);
+}
+
 TEST_CASE("write: a tag written through a held handle reads back byte for byte with the stamp the write returns",
           "[win_file_ea][bounded_os_call][agent]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_ea_"};
