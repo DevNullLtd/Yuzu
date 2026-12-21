@@ -1010,7 +1010,7 @@ inventory: `.clusterfuzzlite/README.md`). Not a required status check, and
 deliberately path-gated to the fuzzed compile closure — the parser families under
 `server/core/src/` and `agents/shared/` (the ordered walker is `agents/shared/fs_walk*.hpp`, the mount-table parser `agents/shared/network_fstype*.hpp` and its reader `agents/shared/mount_table_read*.hpp` with `agents/shared/posix_secure_read*.hpp`), the components
 ZIP reader and native-library adapter under `agents/plugins/components/src/`, and the `files` search sources under
-`agents/plugins/files/src/`, plus `tests/fuzz/` and `.clusterfuzzlite/` — so
+`agents/plugins/files/src/`, plus `tests/fuzz/`, `.clusterfuzzlite/` and `scripts/ci/cflite_fetch_corpora.py` — so
 "why did the fuzz check not run on my PR" is almost always "the PR touches
 nothing a harness compiles". The two workflows share one paths list;
 KEEP-IN-SYNC banners in both plus `.clusterfuzzlite/build.sh` bind them.
@@ -1054,10 +1054,15 @@ with a notice, and its first batch run creates the corpus. If a corpus may exist
 but cannot be fetched, a PR run warns and fuzzes that target from seeds, while
 a batch, coverage or prune run **fails before fuzzing**. That is deliberate:
 continuing would upload a corpus grown from seeds as the newest one. To
-recover, read the annotations of the "Fetch stored corpora" step. HTTP 403 (API
-quota) or 5xx clears by itself: re-run the job later. If it says the newest
-copies are unusable, a re-run cannot help: delete the artifacts it names, then
-re-run. Only corpora from this repo's own `dev` runs are used.
+recover, read the annotations of the "Fetch stored corpora" step. If it names
+damaged artifacts, a re-run cannot help: delete those first. If the time budget
+is spent on every run, the corpora have outgrown it: raise it in the script.
+For anything else (HTTP 403 is usually the API quota, which resets hourly), use
+"Re-run failed jobs" later, unless a newer run is already green, and
+investigate if it fails again. Only corpora from this repo's own `dev` runs are
+used. When the quota is what failed, the alert job's own API call can fail too,
+so the red run may be the only sign. `build_fuzzers` still pages for the
+coverage report, but only when a live one exists, so that walk ends.
 
 ### Capability matrix drift gate (`check-capability-matrix.sh`, #2204)
 

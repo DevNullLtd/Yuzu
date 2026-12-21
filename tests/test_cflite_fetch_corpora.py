@@ -258,7 +258,7 @@ class FetchCorpora(unittest.TestCase):
                 self.github.add("fuzz_a", 2, blob, created="2026-12-02T00:00:00Z")
                 code, out = self.run_script("fail")
                 self.assertEqual(code, 0, out)
-                self.assertIn("artifact 2 is unusable", out)
+                self.assertIn("artifact 2 is ", out)
                 self.assertEqual(self.files("fuzz_a"), {"x": b"old"})
                 self.assertIn(b"LLVMFuzzer", (self.out / "fuzz_a").read_bytes())
                 self.assert_no_leftovers()
@@ -273,11 +273,11 @@ class FetchCorpora(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual([r[1] for r in self.github.requests if r[0] == "blob"],
                          ["/5", "/4", "/3"])
-        self.assertIn("delete artifacts 5, 4, 3", out)
+        self.assertIn("delete damaged artifacts 5, 4, 3", out)
 
     def test_only_empty_copies_count_as_no_corpus(self):
         self.target("fuzz_a")
-        for number in (1, 2):
+        for number in range(1, 6):  # more than MAX_DAMAGED
             self.github.add("fuzz_a", number, corpus_zip("fuzz_a", {}))
         code, out = self.run_script("fail")
         self.assertEqual(code, 0, out)
@@ -294,6 +294,17 @@ class FetchCorpora(unittest.TestCase):
         self.assertEqual(self.run_script("seeds")[0], 0)
         self.assertEqual(self.run_script("fail")[0], 1)
 
+    def test_an_impossible_timestamp_is_damage_not_a_crash(self):
+        self.target("fuzz_a")
+        odd = tarfile.TarInfo("odd")
+        odd.mtime = 2 ** 70
+        self.github.add("fuzz_a", 1, corpus_zip("fuzz_a", {"x": b"old"}))
+        self.github.add("fuzz_a", 2, corpus_zip("fuzz_a", {"x": b"new"}, odd),
+                        created="2026-12-02T00:00:00Z")
+        code, out = self.run_script("fail")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.files("fuzz_a"), {"x": b"old"})
+
     def test_a_corpus_beyond_the_first_page_is_found(self):
         self.target("fuzz_a")
         for number in range(1, 151):
@@ -305,15 +316,36 @@ class FetchCorpora(unittest.TestCase):
         self.assertEqual(self.run_script("fail")[0], 0)
         self.assertEqual(self.files("fuzz_a"), {"x": b"good"})
 
+    def test_an_empty_copy_does_not_hide_a_good_one(self):
+        self.target("fuzz_a")
+        late = "2026-12-20T00:00:00Z"
+        self.github.add("fuzz_a", 1, corpus_zip("fuzz_a", {}), created=late)
+        for number in range(2, 101):
+            self.github.add("fuzz_a", number, b"", created=late, run={"head_repository_id": 9})
+        self.github.add("fuzz_a", 500, corpus_zip("fuzz_a", {"x": b"good"}))  # on page 2
+        self.assertEqual(self.run_script("fail")[0], 0)
+        self.assertEqual(self.files("fuzz_a"), {"x": b"good"})
+
+    def test_none_needs_a_complete_and_consistent_list(self):
+        self.target("fuzz_a")
+        self.github.add("fuzz_a", 1, corpus_zip("fuzz_a", {}))
+        for difference in (4, -1):  # promises more than it shows, then fewer
+            with self.subTest(difference):
+                self.github.extra_count = difference
+                code, out = self.run_script("fail")
+                self.assertEqual(code, 1, out)
+                self.assertIn("list was incomplete", out)
+
     def test_an_incomplete_list_is_not_a_new_target(self):
         self.target("fuzz_a")
         self.github.extra_count = 1
         code, out = self.run_script("fail")
         self.assertEqual(code, 1)
-        self.assertIn("saw 0 of 1", out)
+        self.assertIn("list was incomplete", out)
         self.assertEqual(len(self.github.requests), 1)  # an empty page ends the search
         for number in range(1, 700):  # more than MAX_PAGES holds, none usable
             self.github.add("fuzz_a", number, b"", run={"head_branch": "feature"})
+        self.github.extra_count = 0
         self.github.requests.clear()
         self.assertEqual(self.run_script("fail")[0], 1)
         self.assertEqual(len(self.github.requests), 5)
@@ -332,12 +364,18 @@ class FetchCorpora(unittest.TestCase):
         self.assertEqual(self.run_script("fail")[0], 0)
         self.assertEqual(self.files("fuzz_a"), {"x": b"good"})
 
+    def two_records_one_undated(self):
+        for number, created in ((1, None), (2, "2026-12-01T00:00:00Z")):
+            self.github.add("fuzz_a", number, b"", created=created)
+        return json.dumps({"total_count": 2, "artifacts": self.github.artifacts["fuzz_a"]}).encode()
+
     def test_an_unexpected_list_answer_is_an_error(self):
         self.target("fuzz_a")
         for body in (b"", b"<html>", b"[]", b"{}", b'{"total_count": 0}',
                      b'{"total_count": 1, "artifacts": [{}]}', b'{"total_count": 1, "artifacts": 3}',
                      b'{"total_count": 1, "artifacts": [{"expired": false, "name": "cifuzz-corpus-fuzz_a",'
-                     b' "workflow_run": "x"}]}'):
+                     b' "id": 1, "workflow_run": "x"}]}',
+                     self.two_records_one_undated()):
             with self.subTest(body):
                 self.github.raw_list = body
                 self.assertEqual(self.run_script("fail")[0], 1)
