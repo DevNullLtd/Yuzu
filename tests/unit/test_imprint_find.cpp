@@ -1096,7 +1096,7 @@ TEST_CASE("imprint not-indexed: a row that is not exactly the one row reads unkn
         twice.insert(twice.begin() + static_cast<std::ptrdiff_t>(at), std::string{kNotIndexed});
         CHECK_FALSE(answer_state(twice).known);
         CHECK_FALSE(answer_state(recounted(twice)).known);
-        // the row deleted: the trailer's count of rows no longer agrees
+        // the row deleted: the trailer's count of rows differs from the rows present
         auto deleted = rows;
         deleted.erase(deleted.begin() + static_cast<std::ptrdiff_t>(at));
         CHECK_FALSE(answer_state(deleted).known);
