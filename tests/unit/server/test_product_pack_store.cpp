@@ -27,6 +27,7 @@
  */
 
 #include "instruction_referrers.hpp" // make_definition_pack_advisory_fn / pack_advisory_note (N1-6d)
+#include "product_pack_model.hpp"
 #include "product_pack_store.hpp"
 
 #include "pg/pg_exec.hpp"
@@ -1362,6 +1363,31 @@ TEST_CASE("REST: a genuine DB error never reaches the response body or the audit
     CHECK(detail.find("not open") == std::string::npos);
 }
 
+TEST_CASE("product_pack_db_error_text keeps only the undo count of a database error (Gate 8 v)",
+          "[product_pack_store]") {
+    using yuzu::server::product_pack_client_message;
+    using yuzu::server::product_pack_compensation_suffix;
+    using yuzu::server::product_pack_db_error_text;
+    const std::string db{yuzu::server::kProductPackDbErrorPrefix};
+    // The raw database text never survives; the count compensate_and_fail appends does.
+    CHECK(product_pack_db_error_text("t", db + "failed: host=10.0.0.1 port=5432") ==
+          "service unavailable");
+    CHECK(product_pack_db_error_text("t", db + "connection lost (compensated 1/2 item(s))") ==
+          "service unavailable (compensated 1/2 item(s))");
+    CHECK(product_pack_client_message("t", db + "x (compensated 0/3 item(s))") ==
+          "service unavailable (compensated 0/3 item(s))");
+    // Anything not exactly that form is dropped with the rest of the database text.
+    CHECK(product_pack_db_error_text("t", db + "x (compensated a/b item(s))") ==
+          "service unavailable");
+    CHECK(product_pack_db_error_text("t", db + "x (compensated 1/ item(s))") ==
+          "service unavailable");
+    CHECK(product_pack_db_error_text("t", db + "x (compensated 1/2 items)") ==
+          "service unavailable");
+    CHECK(product_pack_compensation_suffix("no count here").empty());
+    CHECK(product_pack_compensation_suffix("a (compensated 2/2 item(s))") ==
+          " (compensated 2/2 item(s))");
+}
+
 TEST_CASE("REST: a not-found rejection is echoed verbatim in both the response and the audit "
           "trail",
           "[product_pack_store][pg]") {
@@ -1891,6 +1917,68 @@ TEST_CASE(
     CHECK(removed == std::vector<std::string>{"item-bad-a"}); // item-ok was not tried
 }
 
+TEST_CASE("ProductPackStore::install: the undo walk goes past a failed undo that is not a "
+          "database error and stops at one that is (Gate 8 v)",
+          "[product_pack_store][pg]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, product_pack_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ProductPackStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_require_signed_packs(false);
+    const std::string db_error{yuzu::server::kProductPackDbErrorPrefix};
+
+    constexpr const char* kFiveDefinitions = R"(apiVersion: yuzu.io/v1alpha1
+kind: ProductPack
+name: test-undo-walk
+version: 1.0.0
+description: four stored, the fifth meets a database error
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+name: d1
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+name: d2
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+name: d3
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+name: d4
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+name: d5
+)";
+    auto install_fn = [&](const std::string&,
+                          const std::string& yaml) -> std::expected<std::string, std::string> {
+        const auto name = ProductPackStore::extract_yaml_value(yaml, "name");
+        if (name == "d5")
+            return std::unexpected(db_error + "connection lost");
+        return name;
+    };
+    // The walk is reverse order: d4 fails (not a database error, the walk goes on), d3 is
+    // removed, d2 meets a database error (the walk stops), d1 is not tried.
+    std::vector<std::string> asked;
+    auto compensate = [&](const std::string&,
+                          const std::string& id) -> std::expected<void, std::string> {
+        asked.push_back(id);
+        if (id == "d4")
+            return std::unexpected("not_found: still used by a policy");
+        if (id == "d2")
+            return std::unexpected(db_error + "still down");
+        return {};
+    };
+    auto r = store.install(kFiveDefinitions, install_fn, compensate);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().starts_with(db_error));
+    CHECK(r.error().find("compensated 1/4") != std::string::npos);
+    CHECK(asked == std::vector<std::string>{"d4", "d3", "d2"});
+}
+
 TEST_CASE("ProductPackStore::install (#10614): a pre-check refusal stores nothing and never calls "
           "install_fn",
           "[product_pack_store][pg][four_eyes]") {
@@ -1949,6 +2037,21 @@ TEST_CASE("ProductPackStore::install (#10614): a pre-check refusal stores nothin
         store.install(kThreeItemPartialFailureYaml, install_fn, compensate, {}, nullptr, allow);
     CHECK(ok.has_value());
     CHECK(installs == 3);
+
+    // A misconfigured authorizer keeps its own prefix through the pre-check shape (a 503 with no
+    // retry hint at the route, never a 400).
+    const std::string misconfigured{yuzu::server::kProductPackAuthzMisconfiguredPrefix};
+    yuzu::server::ItemPrecheckFn misconfigured_check =
+        [&](const std::string&, const std::string&) -> std::expected<void, std::string> {
+        return std::unexpected(misconfigured + "no authoriser wired");
+    };
+    installs = 0;
+    auto mis = store.install(kThreeItemPartialFailureYaml, install_fn, compensate, {}, nullptr,
+                             misconfigured_check);
+    REQUIRE_FALSE(mis.has_value());
+    CHECK(mis.error().starts_with(misconfigured));
+    CHECK(mis.error().find("pack refused, nothing stored: ") == misconfigured.size());
+    CHECK(installs == 0);
 
     // A pack refused for its signature never reaches the pre-check.
     checked.clear();

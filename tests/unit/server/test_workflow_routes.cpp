@@ -10001,7 +10001,9 @@ TEST_CASE("POST /api/product-packs (#10614): a Policy's binding outage at the pr
           "[pg][workflow][product_pack][authoring][outage]") {
     WP06_PACK_FRAGMENT_HARNESS(h, policies);
     const auto stored = pack_policy_on_fragment(policies, "certificates", "discover");
-    h.policy_binding_refusal_fn = [](const httplib::Request&, const std::string& pairs) {
+    int asks = 0;
+    h.policy_binding_refusal_fn = [&asks](const httplib::Request&, const std::string& pairs) {
+        ++asks;
         return yuzu::server::restricted_binding_refusal(&yuzu::server::test::forensics_plugin_set(),
                                                         pairs, [] { return kBindUnavailable; });
     };
@@ -10010,6 +10012,7 @@ TEST_CASE("POST /api/product-packs (#10614): a Policy's binding outage at the pr
                     pack_of({kPackOwnDefinition, policy_using(stored.fragment_id)}), "text/x-yaml");
     REQUIRE(res);
     CHECK(res->status == 503);
+    CHECK(asks == 1); // the pre-check only
     CHECK(nlohmann::json::parse(res->body).at("error").at("retry_after_ms") == 5000);
     CHECK(res->body.find("compensated") == std::string::npos);
     CHECK(stored_own_definitions(h) == 0);
@@ -10085,7 +10088,8 @@ TEST_CASE("POST /api/product-packs (#10614): a pack fragment reusing a stored fr
     CHECK(stored_policies(policies) == 0);
     auto still = policies.get_fragment(stored.fragment_id);
     REQUIRE(still.has_value());
-    CHECK(still->has_value()); // the stored fragment is untouched
+    REQUIRE(still->has_value()); // the stored fragment is untouched, its snapshot too
+    CHECK((*still)->instruction_pairs.find("certificates") != std::string::npos);
     const auto* pack = find_audit(h.audit_calls, "product_pack.install");
     REQUIRE(pack != nullptr);
     CHECK(pack->detail.find("compensated 1/1") != std::string::npos);
