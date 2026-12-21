@@ -535,7 +535,7 @@ trailer.
 
 **Reading an answer.** An answer is whole when its trailer reads `ok` and every count in it equals the rows
 the reader holds, `rows=` included. A reader that holds a different number holds a cut answer, and reads it as
-unknown, never as "not found". An answer with no match row means the digest is not held only when the `coverage`
+unknown, never as "not found". A row of a kind the reader does not know, and a trailer that states one count twice (whether or not the two agree), also read the answer unknown. An answer with no match row means the digest is not held only when the `coverage`
 row reads `complete`; while it reads `partial`, the `gap` rows say what a search of the index would still have
 to walk: excluded, placeholder, evicted, unadmitted, unsupported, reconciling, failed and pending scopes and
 files. A volume still being walked, or one the index does not cover, is one volume-wide `gap` row with its
