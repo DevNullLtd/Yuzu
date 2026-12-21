@@ -25533,6 +25533,86 @@ TEST_CASE("MCP #3685: supervised-tier execute_instruction fails closed at the C8
     CHECK_FALSE(dispatched);
 }
 
+// A service-scoped session is refused at the Execution:Execute gate BEFORE the C8 approval block can
+// mint a ticket or spend one: the pending approval would be filed under the creating account's
+// name, count against that account's cap, and then be refused by the handler's own gate anyway.
+// The refusing perm_fn here stands in for the production service-scoped branch (the pair is not on
+// the empty kServiceScopeGlobalSafe). The control run proves the check keys on the service scope,
+// not on the tool: the same call from an ordinary supervised session still mints.
+TEST_CASE("MCP execute_instruction: a service-scoped supervised session is refused before an "
+          "approval ticket is minted",
+          "[mcp][pg][integration][execute][security][service_scope][approval]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    constexpr auto kCall =
+        R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"execute_instruction","arguments":{"plugin":"os_info","action":"version","agent_ids":["dev-1"]}}})";
+    constexpr auto kEchoCall =
+        R"({"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"create_result_set_from_echo_query","arguments":{"sql":"SELECT 1"}}})";
+    bool dispatched = false;
+    const auto dispatch = [&](const std::string&, const std::string&, const std::vector<std::string>&,
+                              const std::string&,
+                              const std::unordered_map<std::string, std::string>&,
+                              const std::string&, const yuzu::server::DispatchCaller&)
+        -> yuzu::server::ConfinedDispatchOutcome {
+        dispatched = true;
+        return {.sent = 1, .command_id = "cmd"};
+    };
+
+    {
+        McpTestServer ts;
+        ts.approval_manager_for_test = &appr;
+        ts.mock_token_scope_service = "svc";
+        int gate_calls = 0;
+        ts.real_perm_fn_for_test = [&gate_calls](const httplib::Request&, httplib::Response& res,
+                                                 const std::string& securable,
+                                                 const std::string& operation) -> bool {
+            if (securable == "Execution" && operation == "Execute")
+                ++gate_calls;
+            res.status = 403;
+            res.set_content(R"({"error":"forbidden"})", "application/json");
+            return false;
+        };
+        ts.start_with_dispatch(dispatch, "supervised");
+
+        const auto res = ts.call(kCall);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->body.find("approval_id") == std::string::npos);
+        CHECK(gate_calls == 1);          // refused at the pre-mint gate, once
+        CHECK(appr.pending_count() == 0); // nothing minted under the creating account
+        CHECK_FALSE(dispatched);
+
+        // The other tool whose handler opens with the same global gate.
+        const auto echo = ts.call(kEchoCall);
+        REQUIRE(echo);
+        CHECK(echo->status == 403);
+        CHECK(echo->body.find("approval_id") == std::string::npos);
+        CHECK(gate_calls == 2);
+        CHECK(appr.pending_count() == 0);
+    }
+
+    {
+        McpTestServer ts; // control: no service scope, so the same call is approval-gated
+        ts.approval_manager_for_test = &appr;
+        ts.start_with_dispatch(dispatch, "supervised");
+
+        const auto res = ts.call(kCall);
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kApprovalRequired);
+        CHECK(appr.pending_count() == 1);
+        CHECK_FALSE(dispatched);
+
+        const auto echo = ts.call(kEchoCall); // control: the sibling tool is approval-gated too
+        REQUIRE(echo);
+        const auto echo_body = nlohmann::json::parse(echo->body);
+        REQUIRE(echo_body.contains("error"));
+        CHECK(echo_body["error"]["code"] == yuzu::server::mcp::kApprovalRequired);
+        CHECK(appr.pending_count() == 2);
+    }
+}
+
 // ── #4990: ForensicsAnalyst alone cannot dispatch a Forensics-class plugin, ticket or not ─────────
 //
 // Forensics:Read is also the RBAC pair `classify_and_authorize_dispatch` asks of a Forensics-class

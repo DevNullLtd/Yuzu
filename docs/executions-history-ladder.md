@@ -1089,7 +1089,7 @@ The counter is `yuzu_server_sse_stream_closes_total{surface,reason}`: `surface` 
 `dashboard_exec` or `legacy_events`, and `reason` is the four wire reasons plus `client_disconnect`, which
 exists on the counter only (never on the wire, never audited). It counts each close the server decides,
 before the frame is written, and each client departure that a failed write notices; a departure that is
-not noticed, and a stream ended by server shutdown, are not counted. No alert rule ships for it. The
+not noticed, and a stream ended by server shutdown, are not counted. Only `reason="auth_unavailable"` has an alert, `YuzuSseStreamAuthUnavailable` (any increase within 10 minutes, held for 5); the other reasons have none. The
 design of the row suppression and of the session injection behind it is recorded in
 `docs/security-reviews/sse-stream-revalidation-injection-2026-12.md`.
 

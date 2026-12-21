@@ -151,6 +151,10 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 Each of these audit details ends with `; token=<token id>; permission=<Securable>:<Operation>`.
 
+Two `warning` alerts ship for this change, in the `yuzu-mcp` group of `docs/prometheus/yuzu-alerts.yml`, so route or silence them in your Alertmanager configuration: `YuzuServiceTokenMinterReadDegraded` (the `read_degraded` refusal counters rose within the last 10 minutes, held for 5) and `YuzuSseStreamAuthUnavailable` (an event stream closed with `reason=auth_unavailable` within the last 10 minutes, held for 5). Both resolve about 10 minutes after the last event, and neither has a `runbook_url`; their descriptions name the counters to read next. The token id is the 24-character display id the dashboard's access-tokens page shows to administrators.
+
+A supervised-tier MCP token that also carries a service scope no longer creates an approval for `execute_instruction` or `create_result_set_from_echo_query`: the call is refused at the `Execution:Execute` gate first.
+
 Refusals on the creating account are counted in `yuzu_auth_service_token_minter_refused_total{reason}` (`grant_missing`, `account_inactive`, `read_degraded`). A fleet-wide read that the account's grants refuse, or whose grant read fails, keeps the ordinary fleet-read answer and audit detail and is not counted there.
 
 **What to do.** For `minter_grant_missing`, give the creating account the named permission on the service's devices (a fleet-wide role, or `Operator` or `Viewer` on a management group that contains them, whichever holds it) and remove any deny rule that covers it, or create the token from an account that holds it. `Infrastructure:Read` and `Decommission:Delete` are held by neither `Operator` nor `Viewer`: of the assignable roles only a fleet-wide `Administrator` has them. An account that creates a service-scoped token also needs the global `ManagementGroup:Write` permission, which among the assignable roles only `Administrator` holds. For `minter_account_inactive`, revoke the token and create a new one from an active account.

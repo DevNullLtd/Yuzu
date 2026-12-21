@@ -317,6 +317,9 @@ class Gate:
         if refusal is not None:
             self.has("g2-refusal-responds", refusal, "refuse_service_minter(",
                      "the refusal must write the response")
+            self.has("g2-refusal-names-token", refusal,
+                     "authz::MinterRefusalForm::kGate, session->api_token_id);",
+                     "the fleet-read refusal must pass the refused token's id, not a username or an empty string")
             self.ends("g2-refusal-returns", refusal,
                       "return std::unexpected(unavailable ? authz::GateFailure::Degraded "
                       ": authz::GateFailure::Forbidden);",

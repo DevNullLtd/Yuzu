@@ -46,6 +46,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -2357,6 +2358,28 @@ TEST_CASE("require_fleet_read: service token - a removed minting account is refu
     check_fleet_minter_inactive(r, svc);
     CHECK(count_rows(r, "auth.fleet_read_required", "denied",
                      "service-scoped token blocked: minting account is not active") == 1);
+    {
+        // The whole detail, not a prefix: the fleet-read refusal names the refused token (its
+        // 24-hex display id, never the username or an empty string) and the permission asked.
+        const std::string head = "service-scoped token blocked: minting account is not active; token=";
+        const std::string tail = "; permission=Response:Read";
+        auto rows = r.audit_store.query({});
+        REQUIRE(rows.has_value());
+        int matched = 0;
+        for (const auto& row : *rows) {
+            if (row.action != "auth.fleet_read_required" || !row.detail.starts_with(head))
+                continue;
+            ++matched;
+            REQUIRE(row.detail.size() == head.size() + 24 + tail.size());
+            const auto id = row.detail.substr(head.size(), 24);
+            CHECK(std::all_of(id.begin(), id.end(), [](unsigned char c) {
+                return std::isxdigit(c) != 0 && !std::isupper(c);
+            }));
+            CHECK(row.detail.ends_with(tail));
+            CHECK(row.detail.find("minter") == std::string::npos); // never the username
+        }
+        CHECK(matched == 1);
+    }
     CHECK(minter_refused(metrics, "account_inactive") == 1.0);
     {
         auto req = bearer_request(plain);

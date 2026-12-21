@@ -11440,6 +11440,22 @@ McpServer::HandlerFn McpServer::build_handler(
                 // kApprovalExemptTools list (each name and its owner ruling are recorded there);
                 // every other tool is unchanged.
                 if (requires_approval_for_tool(tier, tool_name, sec_type, sec_op)) {
+                    // A service-scoped session can never run execute_instruction or
+                    // create_result_set_from_echo_query: each handler's first gate is the global
+                    // Execution:Execute check, which refuses it (the pair is not on the empty
+                    // kServiceScopeGlobalSafe). That gate sits below this block, so without this
+                    // check the call would mint a pending approval, or spend a ticket, under the
+                    // creating account's name and then be refused. Run the SAME gate first; it
+                    // writes its own refusal row and body, and the handler keeps its check as
+                    // defence in depth. Not applied to the tools whose handler gates per target
+                    // (execute_bundle, delete_tag, quarantine_device): a service-scoped token can
+                    // pass those, so an approval for them is a real request. A tool added here
+                    // must have that global gate as its handler's first check.
+                    if ((tool_name == "execute_instruction" ||
+                         tool_name == "create_result_set_from_echo_query") &&
+                        !session->token_scope_service.empty() &&
+                        !perm_fn(req, res, std::string(sec_type), std::string(sec_op)))
+                        return;
                     // ── Approval ticket flow (#289 / Issue 13.5, design D1) ──
                     // ticket-then-recall: the first call MINTS a pollable
                     // approval and returns kApprovalRequired (-32006) with

@@ -1609,8 +1609,9 @@ private:
 
     /// THE one response for a refusing `authz::MinterResult`, shared by the per-device gate,
     /// the fleet-read gate and `require_permission`'s allow-list branch: counts
-    /// `yuzu_auth_service_token_minter_refused_total{reason}`, writes one audit row (fixed text,
-    /// no username and no scope value) and answers 403, or 503 through
+    /// `yuzu_auth_service_token_minter_refused_total{reason}`, writes one audit row (a fixed
+    /// text per verdict, no username and no scope value; the refused token's id and the
+    /// permission are appended) and answers 403, or 503 through
     /// `respond_authority_degraded` for `Degraded`. The caller passes a refusing verdict and
     /// still refuses the request itself. `token_id` is the refused token's display id
     /// (`Session::api_token_id`); it and the permission pair go on the audit row, so a refusal
