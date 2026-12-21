@@ -61,6 +61,9 @@ struct CursorState {
     std::string key;
     std::string kind;
     std::array<unsigned char, 8> done_digest{};
+    /// A digest of the keys of every source of the stage's plan the cursor was issued over. A plan read that does not
+    /// answer on the next slice and gives another list than this one answers busy: what it did not answer is asked again.
+    std::array<unsigned char, 8> plan_digest{};
     /// Consecutive slices that ended in this source with nothing moved: its key, position, pending row and miss flag
     /// as they were.
     std::uint8_t stalls = 0;
@@ -105,10 +108,10 @@ inline constexpr unsigned kFlagPlanSet = 1, kFlagSourceCounted = 2, kFlagMissed 
 } // namespace detail
 
 /// The bytes of a body whose key, kind and position take the given lengths: the fixed part is the version, stage and
-/// flags (3), the query (16), the sequence (8), the generation, the two prior counts (12), the digest (8), the stall
-/// count (1), the three lengths (2 + 1 + 2) and the pending occurrence and row (16 + 4).
+/// flags (3), the query (16), the sequence (8), the generation, the two prior counts (12), the two digests (8 + 8), the
+/// stall count (1), the three lengths (2 + 1 + 2) and the pending occurrence and row (16 + 4).
 [[nodiscard]] constexpr std::size_t cursor_body_bytes(std::size_t key, std::size_t kind, std::size_t position) noexcept {
-    return 73 + key + kind + position;
+    return 81 + key + kind + position;
 }
 
 /// The bytes of the token that seals a body of `body` bytes: the prefix, a dot, the padded base64 of the sealed body, a
@@ -133,6 +136,7 @@ inline constexpr unsigned kFlagPlanSet = 1, kFlagSourceCounted = 2, kFlagMissed 
     detail::put_be(body, c.prior_gaps, 4);
     detail::put_be(body, c.prior_not_attempted, 4);
     body.append(reinterpret_cast<const char*>(c.done_digest.data()), c.done_digest.size());
+    body.append(reinterpret_cast<const char*>(c.plan_digest.data()), c.plan_digest.size());
     body += static_cast<char>(c.stalls);
     detail::put_be(body, c.key.size(), 2);
     body += c.key;
@@ -180,7 +184,7 @@ inline constexpr unsigned kFlagPlanSet = 1, kFlagSourceCounted = 2, kFlagMissed 
     const auto gen = detail::get_be(body, at, 4);
     const auto gaps = detail::get_be(body, at, 4);
     const auto untried = detail::get_be(body, at, 4);
-    if (!seq || !gen || !gaps || !untried || body.size() - at < c.done_digest.size())
+    if (!seq || !gen || !gaps || !untried || body.size() - at < c.done_digest.size() + c.plan_digest.size())
         return std::nullopt;
     c.sequence = *seq;
     c.generation = static_cast<std::uint32_t>(*gen);
@@ -188,6 +192,8 @@ inline constexpr unsigned kFlagPlanSet = 1, kFlagSourceCounted = 2, kFlagMissed 
     c.prior_not_attempted = static_cast<std::uint32_t>(*untried);
     std::copy_n(body.data() + at, c.done_digest.size(), c.done_digest.begin());
     at += c.done_digest.size();
+    std::copy_n(body.data() + at, c.plan_digest.size(), c.plan_digest.begin());
+    at += c.plan_digest.size();
     const auto stalls = detail::get_be(body, at, 1);
     const auto key_len = detail::get_be(body, at, 2);
     if (!stalls || !key_len || *key_len > kMaxSourceKeyBytes || body.size() - at < *key_len)
@@ -212,7 +218,8 @@ inline constexpr unsigned kFlagPlanSet = 1, kFlagSourceCounted = 2, kFlagMissed 
         return std::nullopt;
     c.pending_row = static_cast<std::uint32_t>(*row);
     if (!c.plan_set && (c.source_counted || c.missed || !c.key.empty() || !c.kind.empty() || !detail::all_zero(c.done_digest) ||
-                        c.stalls != 0 || !c.position.empty() || !detail::all_zero(c.pending_occ) || c.pending_row != 0))
+                        !detail::all_zero(c.plan_digest) || c.stalls != 0 || !c.position.empty() ||
+                        !detail::all_zero(c.pending_occ) || c.pending_row != 0))
         return std::nullopt; // a stage whose plan was not built has no source, digest, position or pending row
     return c;
 }

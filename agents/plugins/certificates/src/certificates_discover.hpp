@@ -1982,11 +1982,12 @@ struct PlanPlace {
     return PlanPlace{index, end > index, done_digest(plan, index) == cur.done_digest, end - index > 1};
 }
 
-/// The one place a plan index is written into a cursor: `next` will stand in `plan[index]`.
+/// The one place a plan index is written into a cursor: `next` will stand in `plan[index]`, issued over the whole of `plan`.
 inline void stand_in(CursorState& next, std::span<const Source> plan, std::size_t index) {
     next.key = cursor_key(plan[index].id);
     next.kind = plan[index].kind;
     next.done_digest = done_digest(plan, index);
+    next.plan_digest = done_digest(plan, plan.size());
 }
 
 } // namespace detail
@@ -2403,6 +2404,7 @@ inline void park_before_stage(SliceRun& s, std::size_t sg) {
     s.next.key.clear();
     s.next.kind.clear();
     s.next.done_digest = {};
+    s.next.plan_digest = {};
     s.next.stalls = 0;
     s.next.position.clear();
     s.next.pending_occ = {};
@@ -2539,7 +2541,9 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
         bool resumed_source = false; // the source at `first` is the one the cursor stands in
         if (resumed_stage) {
             const detail::PlanPlace at = detail::locate(cur, plan);
-            if ((!at.present || !at.digest_matches) && !plan_unanswered.empty()) { // the read behind the difference did not answer: ask again
+            // a read that did not answer may have dropped any source, a later one included: unless the plan is the list the
+            // cursor was issued over, ask again
+            if (!plan_unanswered.empty() && detail::done_digest(plan, plan.size()) != cur.plan_digest) {
                 write(sc::cursor_row(req.cursor));
                 ans.trailer("busy", plan_unanswered, cur.sequence, ans.carried(cur)); // nothing was read
                 return ans.result;

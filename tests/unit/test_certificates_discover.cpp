@@ -817,6 +817,7 @@ TEST_CASE("discover cursor: a sealed token round-trips, and a flipped byte, anot
     cd::CursorState c;
     c.query = request_of({{"issuer", "x"}}).query_hash;
     c.done_digest = {1, 2, 3, 4, 5, 6, 7, 8};
+    c.plan_digest = {8, 7, 6, 5, 4, 3, 2, 1};
     c.sequence = 77;
     c.generation = 3;
     c.prior_gaps = 5;
@@ -836,6 +837,7 @@ TEST_CASE("discover cursor: a sealed token round-trips, and a flipped byte, anot
     REQUIRE(back.has_value());
     CHECK(back->query == c.query);
     CHECK(back->done_digest == c.done_digest);
+    CHECK(back->plan_digest == c.plan_digest);
     CHECK(back->sequence == 77);
     CHECK(back->generation == 3);
     CHECK(back->prior_gaps == 5);
@@ -1475,12 +1477,16 @@ TEST_CASE("discover slices: a resumed stage whose plan an unanswered read change
     CHECK(after.trailer().starts_with("discover|ok|-|seq=2|"));
     CHECK(after.count("cert") > 0);
 
-    // `source_kinds` drops the status source itself: the sources before the cursor's are the ones it saw, so the run goes on
+    // `source_kinds` drops the status source itself, and the plan is still not the list the cursor was issued over: the read is
+    // asked again, and once it answers the run goes on
     const auto kind_req = request_of({{"source_kinds", "machine"}});
     const Answer kind_first = run(env(kind_req, &settled), kind_req);
     REQUIRE_FALSE(kind_first.cursor().empty());
     const auto kind_next = request_of({{"source_kinds", "machine"}, {"cursor", kind_first.cursor()}});
-    const Answer kind_run = run(env(kind_next, &degraded), kind_next);
+    const Answer kind_busy = run(env(kind_next, &degraded), kind_next);
+    CHECK(kind_busy.cursor() == kind_first.cursor());
+    CHECK(kind_busy.trailer().starts_with("discover|busy|deadline_exceeded|"));
+    const Answer kind_run = run(env(kind_next, &settled), kind_next);
     CHECK(kind_run.trailer().starts_with("discover|ok|"));
     CHECK(kind_run.count("cert") > 0);
 
@@ -2688,6 +2694,55 @@ TEST_CASE("discover slices: a source added below the cursor is reported once, no
     CHECK(run(env_for(again, &grown, 96u << 10, 24u << 10), again).rows == rest.front().rows);
 }
 
+TEST_CASE("discover slices: a plan read that did not answer and dropped only a later source is busy, and reads on when the plan is the "
+          "cursor's or the read answers",
+          "[certificates_discover]") {
+    FakeStore c = store_of("c", 400), d = store_of("d", 5);
+    cd::Source missed; // sorts after win:D: the cursor's source and every source before it are as they were
+    missed.id = "win:users";
+    missed.kind = "user";
+    missed.unanswered = "deadline_exceeded";
+    missed.read = [](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk ch;
+        ch.ok = false;
+        ch.failure = {cd::CoverageState::inaccessible, "deadline_exceeded"};
+        return ch;
+    };
+    std::vector<cd::Source> settled = {keyed("win:C", "machine", c), keyed("win:D", "machine", d)};
+    std::vector<cd::Source> unanswered = {keyed("win:C", "machine", c), missed}; // D is not in a plan the read did not answer
+    const auto req = request_of();
+    const auto env = [](const cd::Request& r, std::vector<cd::Source>* plan) { return env_for(r, plan, 96u << 10, 24u << 10); };
+
+    // issued over the settled plan, resumed over the plan that read did not answer: nothing is read, the cursor comes back
+    const Answer first = run(env(req, &settled), req);
+    REQUIRE_FALSE(first.cursor().empty());
+    REQUIRE(cd::decode_cursor(first.cursor(), test_key())->key == "win:C");
+    const auto next = request_of({{"cursor", first.cursor()}});
+    c.page_calls = 0;
+    const Answer busy = run(env(next, &unanswered), next);
+    CHECK(busy.cursor() == first.cursor());
+    CHECK(busy.trailer().starts_with("discover|busy|deadline_exceeded|"));
+    CHECK(busy.count("coverage") == 0);
+    CHECK_FALSE(busy.result.slice_gap);
+    CHECK(c.page_calls == 0);
+
+    // the same plan at issue and at resume: the read is not asked again, the source is read on
+    const Answer same_first = run(env(req, &unanswered), req);
+    REQUIRE_FALSE(same_first.cursor().empty());
+    const auto same_next = request_of({{"cursor", same_first.cursor()}});
+    c.page_calls = 0;
+    const Answer same = run(env(same_next, &unanswered), same_next);
+    CHECK(same.trailer().starts_with("discover|ok|"));
+    CHECK(c.page_calls > 0);
+
+    // issued over the plan that read did not answer, resumed once it answers: D is above the cursor, so it is read
+    const auto rest = finish_over(settled, same_first.cursor());
+    REQUIRE_FALSE(rest.empty());
+    CHECK(coverage_rows_of(rest, "win:D") == 1);
+    CHECK(coverage_rows_of(rest, "plan") == 0);
+    CHECK(rest.back().trailer().starts_with("discover|ok|"));
+}
+
 TEST_CASE("discover slices: a source added above the cursor is read and the run ends complete", "[certificates_discover]") {
     FakeStore a = store_of("a", 3), c = store_of("c", 400), d = store_of("d", 5), e = store_of("e", 6);
     std::vector<cd::Source> settled = {keyed("win:A", "machine", a), keyed("win:C", "machine", c), keyed("win:D", "machine", d)};
@@ -2953,6 +3008,7 @@ TEST_CASE("discover cursor: a stage with no plan set carries no source, digest, 
         CHECK_FALSE(cd::decode_cursor(cd::encode_cursor(bad, test_key()), test_key()).has_value());
     };
     refused([](cd::CursorState& s) { s.done_digest = {1, 0, 0, 0, 0, 0, 0, 0}; });
+    refused([](cd::CursorState& s) { s.plan_digest = {0, 0, 0, 0, 0, 0, 0, 1}; });
     refused([](cd::CursorState& s) { s.key = "win:A"; });
     refused([](cd::CursorState& s) { s.kind = "machine"; });
     refused([](cd::CursorState& s) { s.stalls = 1; });

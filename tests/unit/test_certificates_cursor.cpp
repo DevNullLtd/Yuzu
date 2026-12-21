@@ -7,7 +7,7 @@
  *  - body: a field the encoder writes and the decoder reads in another place or width, or a body that carries
  *    a trailing byte and still decodes, fails the round-trip case.
  *  - refusals: another version, a flag bit the codec does not know, a key, kind or position over its bound, a
- *    stage with no plan built that carries a source, a digest or a stall count, each fails the refusal case; a
+ *    stage with no plan built that carries a source, either digest or a stall count, each fails the refusal case; a
  *    length read after the bytes it names are copied fails the length case (a body that declares more than it holds).
  *  - size: a size function that is not the encoder's fails the size case, and with it the static_asserts of the
  *    walk and protocols cursor bounds that are built on it.
@@ -54,6 +54,7 @@ cd::CursorState populated() {
     c.key = "win:CurrentUser";
     c.kind = "user";
     c.done_digest = {9, 8, 7, 6, 5, 4, 3, 2};
+    c.plan_digest = {1, 3, 5, 7, 9, 11, 13, 15};
     c.stalls = 2;
     c.position = "a position";
     c.pending_occ = {16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
@@ -83,6 +84,7 @@ void check_same(const cd::CursorState& a, const cd::CursorState& b) {
     CHECK(a.key == b.key);
     CHECK(a.kind == b.kind);
     CHECK(a.done_digest == b.done_digest);
+    CHECK(a.plan_digest == b.plan_digest);
     CHECK(a.stalls == b.stalls);
     CHECK(a.position == b.position);
     CHECK(a.pending_occ == b.pending_occ);
@@ -91,7 +93,7 @@ void check_same(const cd::CursorState& a, const cd::CursorState& b) {
 
 constexpr std::size_t kVersionAt = 0;
 constexpr std::size_t kFlagsAt = 2;
-constexpr std::size_t kKeyLenAt = 48; // the byte after the version, stage, flags, query, sequence, counts, digest and stalls
+constexpr std::size_t kKeyLenAt = 56; // the byte after the version, stage, flags, query, sequence, counts, both digests and stalls
 
 } // namespace
 
@@ -155,6 +157,26 @@ TEST_CASE("cursor codec: a length is checked against what the body holds before 
         bad[kKeyLenAt + 1] = static_cast<char>(declared.second);
         CHECK_FALSE(cd::decode_cursor_body(bad).has_value());
     }
+    for (const std::size_t cut : {std::size_t{39}, std::size_t{47}, std::size_t{50}, std::size_t{55}}) // inside the two digests and the stall count
+        CHECK_FALSE(cd::decode_cursor_body(body.substr(0, cut)).has_value());
+}
+
+TEST_CASE("cursor codec: a key over 256 bytes and a kind over 64 are refused by the decoder when every byte they name is present",
+          "[certificates_discover]") {
+    // the encoder refuses to write one, so the body is spliced from one it wrote: key and kind of one byte each
+    cd::CursorState c = populated();
+    c.key = "k";
+    c.kind = "d";
+    const std::string body = cd::encode_cursor_body(c);
+    const auto with = [&](std::size_t key_len, std::size_t kind_len) {
+        return body.substr(0, kKeyLenAt) + std::string{static_cast<char>(key_len >> 8), static_cast<char>(key_len & 0xFF)} +
+               std::string(key_len, 'k') + std::string{static_cast<char>(kind_len)} + std::string(kind_len, 'd') +
+               body.substr(kKeyLenAt + 2 + 1 + 1 + 1);
+    };
+    REQUIRE(cd::decode_cursor_body(with(1, 1)).has_value()); // the splice itself is a body
+    CHECK(cd::decode_cursor_body(with(cd::kMaxSourceKeyBytes, cd::kMaxSourceKindBytes)).has_value());
+    CHECK_FALSE(cd::decode_cursor_body(with(cd::kMaxSourceKeyBytes + 1, 1)).has_value());
+    CHECK_FALSE(cd::decode_cursor_body(with(1, cd::kMaxSourceKindBytes + 1)).has_value());
 }
 
 TEST_CASE("cursor codec: a stage with no plan built carries no source, digest, stall count, position or pending row",
@@ -167,6 +189,7 @@ TEST_CASE("cursor codec: a stage with no plan built carries no source, digest, s
     refused([](cd::CursorState& c) { c.key = "win:A"; });
     refused([](cd::CursorState& c) { c.kind = "machine"; });
     refused([](cd::CursorState& c) { c.done_digest[7] = 1; });
+    refused([](cd::CursorState& c) { c.plan_digest[0] = 1; });
     refused([](cd::CursorState& c) { c.stalls = 1; });
     refused([](cd::CursorState& c) { c.source_counted = true; });
     refused([](cd::CursorState& c) { c.missed = true; });
