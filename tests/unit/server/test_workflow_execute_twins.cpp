@@ -173,6 +173,9 @@ struct Fx {
     /// `on_interrupted`, makes no retry and skips the later steps (the refusal stays the step's
     /// last announced attempt).
     bool interrupt_during_retry_wait{false};
+    /// As the real engine on a DRAINING server at a retry decision (#10617): the retry is not
+    /// made and nothing is interrupted (`on_interrupted` is not called); the step's refusal stands.
+    bool drain_during_retry_wait{false};
     /// Retry attempts the stand-in engine makes for a step whose dispatch failed non-permanently
     /// (each asks `before_attempt` again, as the real engine does after its retry sleep).
     int engine_retries{0};
@@ -456,6 +459,8 @@ struct Fx {
                         stopped = true;
                         break;
                     }
+                    if (drain_during_retry_wait)
+                        break;
                 }
                 row.status = ok ? "success" : "failed";
                 row.result_json = last;
@@ -1909,6 +1914,50 @@ TEST_CASE("workflow execute: a shutdown during a four-eyes retry wait with nothi
     CHECK(out.run_outcome == WorkflowRunOutcome::kAborted);
     CHECK(out.status == WorkflowExecuteStatus::kNoAgentsReached);
     CHECK(out.reason == "four_eyes_state_unknown");
+    CHECK(f.audit_details.back().find(" reason=four_eyes_state_unknown") != std::string::npos);
+    CHECK(f.run_outcomes.size() == 1);
+    CHECK(f.run_outcomes.front() ==
+          std::pair<std::string, std::string>{"aborted", "four_eyes_state_unknown"});
+}
+
+// #10617: a DRAIN (not a stop) at the retry decision after a four_eyes_state_unknown refusal. The
+// retry is not made, so the refused attempt is the step's last announced one: the refusal stands,
+// the later step is skipped, and the answer is the aborted class with the token (a server stop
+// would have outranked it, see "a server stop outranks a four-eyes stop").
+TEST_CASE("workflow execute: a drain during a four-eyes retry wait ends the run aborted with the "
+          "refusal's token (#10617)",
+          "[workflow][twin][security][authorize][four_eyes][drain]") {
+    Fx f;
+    f.step_ids = {"i-ro", "i-change", "i-ro2"};
+    f.defs["i-change"] = def("i-change", "files", "create_temp");
+    f.defs["i-ro2"] = def("i-ro2", "os_info", "os_version");
+    f.step_retries = {{0, 0}, {1, 0}, {0, 0}};
+    f.engine_retries = 1;
+    f.drain_during_retry_wait = true;
+    int change_calls = 0;
+    f.dispatch_override = [&](const WorkflowStepInstruction& d, const std::vector<std::string>&,
+                              const DispatchCaller&) -> ConfinedDispatchOutcome {
+        if (d.id == "i-change") {
+            ++change_calls;
+            return {.denied =
+                        detail::DispatchDenial{detail::DispatchDenialReason::FourEyesStateUnknown,
+                                               "Infrastructure", authz::Operation::Write}};
+        }
+        return {.sent = 1, .command_id = "cmd-" + d.id};
+    };
+    auto request = f.request();
+    request.caller.principal_is_admin = true;
+    const auto out = f.run(request);
+    CAPTURE(f.events, f.audit_details);
+    REQUIRE(out.status == WorkflowExecuteStatus::kRunIncomplete);
+    CHECK(change_calls == 1); // the retry was not made
+    CHECK_FALSE(out.interrupted);
+    CHECK(out.late_denied);
+    CHECK(out.run_outcome == WorkflowRunOutcome::kAborted);
+    CHECK(out.four_eyes_stop == "four_eyes_state_unknown");
+    CHECK(out.reason == "four_eyes_state_unknown");
+    CHECK(std::count(f.events.begin(), f.events.end(), "dispatch:i-ro2") == 0);
+    CHECK(f.events.back() == "audit:failure");
     CHECK(f.audit_details.back().find(" reason=four_eyes_state_unknown") != std::string::npos);
     CHECK(f.run_outcomes.size() == 1);
     CHECK(f.run_outcomes.front() ==

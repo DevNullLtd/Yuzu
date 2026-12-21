@@ -161,8 +161,8 @@ public:
     void tick();
 
     /// Called by the owner's loop on a tick it is NOT the leader for: drops every arming hold and
-    /// zeroes `yuzu_schedule_due_held` so a demoted replica does not keep reporting held work it is
-    /// no longer responsible for. Same thread as tick().
+    /// every four-eyes hold, and zeroes `yuzu_schedule_due_held` so a demoted replica does not keep
+    /// reporting held work it is no longer responsible for. Same thread as tick().
     void on_demoted();
 
 private:

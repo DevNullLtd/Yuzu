@@ -129,7 +129,7 @@ with four-eyes not enforcing all five behave as before.
 | Workflows (`POST /api/workflows/{id}/execute`, `POST /api/v1/workflows/{id}/execute`, MCP `execute_workflow`) | Refused before step one, and before an execution is created, when any step changes a device. A caller who may not run that step at all is told so instead (for example `forbidden`). | The refusal's token in `error.reason`, and a `workflow.execute` `denied` row; on the dashboard route its detail ends `step=<instruction id> action=<plugin>.<action> sent=none`. |
 
 When the server cannot read its four-eyes state (`four_eyes_state_unknown`), no stop is final and
-no device status is written: a schedule is held and tried again at the next tick without moving on
+no device status is written: a schedule is held for 90 seconds and then asked again, without moving on
 (a warning names it in the server log; there is no audit row), a queued occurrence is retried with
 back-off (and is not counted below), a remediation answers a retryable `503` (its
 `policy.remediate` row is `error`), a scheduled or forced policy check that changes a device is held and its

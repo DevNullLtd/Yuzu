@@ -2524,13 +2524,43 @@ TEST_CASE("ScheduleRunner: four-eyes P2: a four-eyes hold is its own, outside th
         ++asks;
         return Reason::FourEyesStateUnknown;
     };
-    (void)h.make_due("test.def", "interval");
+    const auto unknown_count = [&metrics] {
+        return metrics
+            .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                     {{"automation", "schedule"}, {"reason", "four_eyes_state_unknown"}})
+            .value();
+    };
+    const auto id = h.make_due("test.def", "interval");
     h.runner.tick();
     REQUIRE(asks == 1);
+    // A second tick inside the hold: the arming hold's skip would count a deferral here, so a
+    // zero deferral count and gauge show the schedule sits in the four-eyes hold, not that one.
+    clock += 30;
+    h.runner.tick();
+    CHECK(asks == 1);
     CHECK(metrics.gauge("yuzu_schedule_due_held").value() == 0.0);
     CHECK(metrics.counter("yuzu_schedule_arming_deferred_total").value() == 0.0);
 
-    h.runner.on_demoted(); // a demoted replica drops the hold: the next leader tick asks at once
+    // The hold lapses with the state still unknown: asked again, held again, counted again.
+    clock += yuzu::server::kArmingHoldSeconds;
     h.runner.tick();
     CHECK(asks == 2);
+    CHECK(unknown_count() == 2.0);
+    CHECK(h.enqueues.empty());
+
+    // A held schedule that stops being due is pruned: due again inside what was its hold, it is
+    // asked at once.
+    h.force_due_at(id, 4'000'000'000);
+    clock += 10;
+    h.runner.tick();
+    CHECK(asks == 2);
+    h.force_due(id);
+    clock += 10;
+    h.runner.tick();
+    CHECK(asks == 3);
+
+    h.runner.on_demoted(); // a demoted replica drops the hold: the next leader tick asks at once
+    clock += 10;
+    h.runner.tick();
+    CHECK(asks == 4);
 }

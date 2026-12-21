@@ -1198,8 +1198,8 @@ TEST_CASE("WorkflowEngine: a DRAINING server abandons a retry sleep but keeps di
 // #10617: a DRAINING server abandons the retry of a step refused four_eyes_state_unknown, but the
 // refusal stands (the drain does not turn it into an ordinary on_failure=continue failure): one
 // dispatch, no retry, the later step skipped with the refusal's token and the run failed. The
-// answer the twins derive from a standing refusal (aborted, reason = the token) is pinned in
-// test_workflow_execute_twins.cpp ("a refusal a retry got past, then a refusal that stands").
+// answer the twins derive from it (aborted, reason = the token) is pinned in
+// test_workflow_execute_twins.cpp ("a drain during a four-eyes retry wait ends the run aborted").
 TEST_CASE("WorkflowEngine: a drain during a four-eyes retry wait leaves the refusal standing "
           "(#10617)",
           "[workflow_engine][pg][execute][shutdown][drain][four_eyes]") {
