@@ -134,6 +134,11 @@ TagKeyReason create(const TagKeyOps& ops, const std::filesystem::path& data_dir,
         const auto blob = ops.wrap(payload.view());
         if (!blob)
             return TagKeyReason::io_error;
+        // What is published must load back as this key: a wrap that does not unwrap to the payload is refused
+        // before any file is written.
+        const auto back = ops.unwrap(blob->view());
+        if (!back || back->view() != payload.view())
+            return TagKeyReason::io_error;
         envelope = tk::encode_envelope(blob->view());
         to_write = envelope.view();
     }

@@ -842,6 +842,29 @@ TEST_CASE("tag key store: a remove_temp that throws after a failed publish is io
     CHECK_FALSE(fs.files.contains(std::string(ag::kTagKeyFileName)));
 }
 
+TEST_CASE("tag key store: a wrap that does not unwrap to the key publishes nothing", "[tag_key][store]") {
+    for (const bool unwrap_answers_nothing : {false, true}) {
+        INFO((unwrap_answers_nothing ? "unwrap answers nothing" : "unwrap answers other bytes"));
+        FakeFiles fs;
+        fs.wrapped = true;
+        auto ops = fs.ops();
+        ops.unwrap = [unwrap_answers_nothing](std::string_view blob) -> std::optional<yuzu::shared::SecretBytes> {
+            if (unwrap_answers_nothing)
+                return std::nullopt;
+            yuzu::shared::SecretBytes other;
+            other.assign(std::string(blob.size(), 'x')); // the right length, not the key
+            return other;
+        };
+        const auto opened = ag::TagKey::open_or_create_for_test(kDir, ops);
+        CHECK(opened.status == ag::TagKeyStatus::unavailable);
+        CHECK(opened.reason == TagKeyReason::io_error);
+        CHECK_FALSE(opened.key.has_value());
+        CHECK(fs.writes == 0);
+        CHECK(fs.publishes == 0);
+        CHECK(fs.files.empty());
+    }
+}
+
 TEST_CASE("tag key store: an operation set with an empty field is refused before any call", "[tag_key][store]") {
     enum class Empty { read_file, random, write_temp, publish, remove_temp, wrap_only, unwrap_only };
     for (const Empty which : {Empty::read_file, Empty::random, Empty::write_temp, Empty::publish, Empty::remove_temp,
@@ -877,14 +900,14 @@ TEST_CASE("tag key store: the create path holds its payload, wrapped blob and en
         bool wrapped;
         bool wrap_fails;
         TagKeyReason write_fails;
-        std::size_t blocks; ///< payload; wrapped adds blob and envelope; a created key is read back (and unwrapped)
+        std::size_t blocks; ///< payload; wrapped adds blob, the blob unwrapped for the pairing check, and envelope; a created key is read back (and unwrapped)
     };
     const std::vector<Case> cases = {
         {"created, unwrapped", false, false, TagKeyReason::none, 2},
-        {"created, wrapped", true, false, TagKeyReason::none, 5},
+        {"created, wrapped", true, false, TagKeyReason::none, 6},
         {"a failed wrap", true, true, TagKeyReason::none, 1},
         {"a failed write, unwrapped", false, false, TagKeyReason::io_error, 1},
-        {"a failed write, wrapped", true, false, TagKeyReason::io_error, 3},
+        {"a failed write, wrapped", true, false, TagKeyReason::io_error, 4},
     };
     for (const auto& c : cases) {
         const yuzu::test::WipeProbe probe;
