@@ -264,11 +264,11 @@ programs and not with the shipped helper. The Linux figures come from containers
   duplicate-command store never holds an answer. The live output feed carries nothing for these
   frames. Answers and account names are never logged above debug level, and never appear in metrics,
   the heartbeat or the daily sync.
-- **The delivery trail** records, for each person, when the form was shown, shown again, and closed
+- **The delivery trail** records, for each person, when the form was requested, requested again, and closed
   and why (`answered`, `suppressed`, `declined`, `cancelled`, `retry`, `disconnect`, `window_end`).
-  It is written before a form is shown, so support can tell "never shown" from "shown and ignored".
-  A person's trail keeps at most 16 entries; past that the second entry is folded into a count, so
-  the first time a form was shown is always kept.
+  It is written before the helper is asked to show a form, so support can tell "never requested" from
+  "requested and ignored". A request does not prove a draw. A person's trail keeps at most 16 entries; past that the
+  second entry is folded into a count, so the first time a form was requested is always kept.
 - **Limits.** At most 16 surveys open at once, 500 kept and 32 MiB of records in all. A survey that
   does not fit is **refused with the limit named**. Nothing unread is ever deleted to make room.
 - **An answer the store has not taken.** The form closes when the person submits; the agent writes
@@ -400,7 +400,7 @@ Who may do what through Yuzu:
 | Helper program and how it starts | Built; the installer registers a scheduled task | Built; the package installs the helper and a LaunchAgent | Built; the `.deb` and `.rpm` packages install the helper and two systemd user units |
 | `notify` | Through the helper (balloon) | Through the helper (a transient panel) | Through the helper (`notify-send` in the person's session) |
 | `message_box`, `input`, `survey` (ask now) | Through the helper, native form | Through the helper, native AppKit panel | Through the helper (`zenity` in the person's session) |
-| Answer-later survey, `survey_result`, `survey_cancel` | Built | Built; a person who signs in later is reached within five minutes | Not built: `answer_window_minutes` is refused and the other two answer `status\|error\|answer-later surveys are not available on this OS` |
+| Answer-later survey, `survey_result`, `survey_cancel` | Built | Built; a person who signs in later is reached when the console user changes, and the five-minute relist is the backstop | Not built: `answer_window_minutes` is refused and the other two answer `status\|error\|answer-later surveys are not available on this OS` |
 | `set_dnd` | Works | Works | Works |
 
 - **Built on Windows:** the bridge and its helper, the native forms, answer-later surveys, result
@@ -414,8 +414,10 @@ Who may do what through Yuzu:
   to their own session; a call that names nobody, and every survey, ask the console person only.
   The agent only accepts a helper signed with Yuzu's release identity: a build made without that
   identity refuses every helper, so the four actions answer `status|not_reachable` on macOS until the
-  release carries it (`macos:peer_identity_unset`). The macOS package that ships as the bundle lane
-  has no helper, so the release ships the loose-lane package.
+  release carries it (`macos:peer_identity_unset`). Both macOS package lanes install the helper. The bundle
+  lane's copy is signed with a development identity, so it meets the requirement of an agent built with the
+  development peer identity only; an agent built with a Team ID refuses it and the four actions answer
+  `status|not_reachable`. The release ships the loose-lane package.
 - **Not checked on a real Mac by the author of this change:** fast user switching, two sessions of
   one user, a second user's helper, the keyboard and VoiceOver rows, and the signing and notarization
   of a release (measured on one Mac with stand-in programs, and by unit tests).

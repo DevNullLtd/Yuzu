@@ -1515,9 +1515,7 @@ agent library's own wait driven by a small program in place of the daemon, and a
   the unit and the tools; `hidepid=2` on `/proc` without `CAP_SYS_PTRACE`; the helper's memory and wake-ups
   (section 14); and a user whose manager is not reachable at install (served at the next sign-in, unmeasured).
 - **Not built:** answer-later surveys on Linux (no stream collector, so `answer_window_minutes` is refused);
-  a macOS helper in the bundle-lane package (the release ships the
-  loose lane, and the bundle lane delivers no helper); a macOS session-change notification (a waiting
-  survey member is reached at the next five-minute relist); the daemon's own plugin scan on macOS
+  the daemon's own plugin scan on macOS
   loads by path (only the helper loads by descriptor); a scoped (per management group) `Forensics:Read` for
   interaction results; any provision for a Windows agent whose files come only from self-update (which
   replaces only `yuzu-agent.exe` and places neither the task nor the helper, #8934; a supported agent
