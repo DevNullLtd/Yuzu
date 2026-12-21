@@ -30,7 +30,8 @@ non-required check. Revisit if the check ever becomes required (tracked on
 #3773/#3775). And every artifact download FAILS OPEN
 (missing/expired corpus → seeds, missing coverage → keep-all), so a
 degraded run is distinguishable from a corpus-fed one only by the
-download-miss warnings in the job logs.
+download-miss warnings in the job logs. In the PR job, one missing corpus
+puts every target on seeds for that run (#10137; the step logs a notice).
 
 ## Current targets (tests/fuzz/)
 

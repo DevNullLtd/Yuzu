@@ -1036,6 +1036,12 @@ fresh-timestamp, stale-content artifact (e.g. from a main-ref dispatch)
 would still slip this age check, but `cflite-batch.yml`'s dev ref-guards
 close the known producer of that case. The next healthy batch run regrows
 both the corpus and a fresh coverage report.
+`cflite-pr.yml`'s "Check stored corpora" step (#10137) looks up each built
+target's corpus by name first. If one is missing, or the lookup fails, that
+run downloads no corpora and fuzzes every target from its seeds: upstream's
+own lookup pages through every artifact in the repo and can loop until the
+repo's shared `GITHUB_TOKEN` API quota is used up, which fails unrelated
+workflows. `cflite-batch.yml` still uses the upstream lookup.
 Expiry-by-inactivity files no issue — only a RED run alerts, so a long
 quiet period degrades silently. `prune` is dispatch-only — it replaces the
 corpus wholesale, so it never runs unattended. A red batch run auto-files

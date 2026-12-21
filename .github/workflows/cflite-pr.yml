@@ -214,10 +214,45 @@ jobs:
           keep-unaffected-fuzz-targets: ${{ steps.coverage_age.outputs.force_keep_all }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
+      # #10137: run_fuzzers finds a corpus by paging through EVERY artifact in
+      # the repo, and its loop ignores empty pages: when the target has no
+      # corpus and the list shrinks mid-walk, it requests pages until the
+      # repo's shared API quota is gone (4,850 pages on 2026-12-21). It never
+      # uses the API's name filter, so look each target's corpus up by name
+      # here (one call per target) and, if any is missing or cannot be
+      # checked, give run_fuzzers a token GitHub refuses at once (401). It
+      # then fuzzes every target from its seed corpus instead. That token
+      # also disables run_fuzzers' stored-build lookup, which only ever
+      # suppresses a crash report; this repo stores no builds.
+      - name: Check stored corpora
+        id: corpora
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          skip() {
+            echo "::notice title=cflite corpus::$1 - fuzzing from seed corpora only this run (#10137)."
+            echo "download=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          targets=$(find "$GITHUB_WORKSPACE/build-out" -maxdepth 1 -type f -name 'fuzz_*' ! -name '*.*' | sort) \
+            || skip "could not list the built targets"
+          [ -n "$targets" ] || skip "no built targets found"
+          while IFS= read -r path; do
+            target=${path##*/}
+            live=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=cifuzz-corpus-$target&per_page=100" \
+              --jq '[.artifacts[] | select(.expired == false)] | length' </dev/null) \
+              || skip "could not look up the corpus of $target"
+            [[ "$live" =~ ^[0-9]+$ ]] || skip "unexpected answer looking up the corpus of $target"
+            [ "$live" -gt 0 ] || skip "$target has no stored corpus"
+          done <<< "$targets"
+          echo "download=true" >> "$GITHUB_OUTPUT"
+
       - name: Run fuzzers
         uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
         with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+          # Not a credential: see "Check stored corpora" above.
+          github-token: ${{ steps.corpora.outputs.download == 'true' && secrets.GITHUB_TOKEN || 'corpus-download-skipped' }}
           # Total wall budget split across the retained targets (sequential).
           # 180s keeps the whole job under ~5.5 min (measured fixed costs:
           # ~35s image pull + ~68s build + ~37s run-step overhead) - the
