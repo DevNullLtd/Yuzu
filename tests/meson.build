@@ -7059,6 +7059,21 @@ test('software read wiring lexical',
   suite: 'docs',
   timeout: 30,
 )
+# #10137: every workflow upload sets a short retention-days, the PR fuzz job runs with the no-op
+# ClusterFuzz deployment, and no script lists repository artifacts without name=. Both also run in
+# .github/workflows/docs-lint.yml.
+test('workflow artifact bounds',
+  _python3_test,
+  args: [files('test_workflow_artifact_bounds.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+test('workflow artifact bounds selftest',
+  _python3_test,
+  args: [files('test_workflow_artifact_bounds_selftest.py')],
+  suite: 'docs',
+  timeout: 30,
+)
 test('forensics tier wiring lexical selftest',
   _python3_test,
   args: [files('test_forensics_tier_wiring_lexical_selftest.py')],
