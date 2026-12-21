@@ -609,6 +609,42 @@ one policy, with `"name": "main"` and `"type": "branch"`), `gh secret list
 --env cla --repo DevNullLtd/Yuzu` (it lists `CLA_REPO_ACCESS_TOKEN`), and
 the two listings in steps 4 and 5.
 
+### The Actions policy for the CLA bot
+
+Since 2026-12-02 GitHub blocks `pull_request_target` in public repositories
+unless an Actions policy allows it. A blocked run never starts a job: it ends
+in `startup_failure`. `cla.yml` needs that trigger (see the comment on its
+`on:` block), and from 2026-12-02 to 2026-12-21 every pull-request run of it
+was blocked, so no CLA check ran on any pull request in that time. Runs
+started by a comment were not blocked.
+
+The fix is a repository Actions policy (Settings → Actions → Policies), created
+on 2026-12-21:
+
+```json
+{"name": "CLA bot: allow pull_request_target",
+ "enforcement": "active",
+ "conditions": {"workflow_path": {"include": [".github/workflows/cla.yml"], "exclude": []}},
+ "rules": [{"type": "restrict_action_events",
+            "parameters": {"allowed_events": ["pull_request_target", "issue_comment"]}}]}
+```
+
+- It covers `cla.yml` alone; every other workflow keeps GitHub's default
+  block.
+- An event rule limits the workflows it covers to the events it lists, so
+  `issue_comment` must stay in the list or the `recheck` and signing comments
+  stop working. A new trigger in `cla.yml` needs adding here too, and a
+  rename of the file needs the path changed.
+- Check it with `gh api -H 'X-GitHub-Api-Version: 2026-03-10'
+  repos/DevNullLtd/Yuzu/actions/policies`. A repository administrator can
+  change it.
+
+**The token.** `CLA_REPO_ACCESS_TOKEN` writes the signatures store
+`Tr3kkR/Yuzu-cla-signatures`, a private repository on the personal account
+(see the header of `cla.yml`). Only an account with write access to that
+repository can make a working token, so rotating it is a job for the store's
+owner, or for a collaborator they add.
+
 ### Baseline bump 2026.10.16
 
 `builtin-baseline` moved from `4b77da7fed37` to `9eec002df1cd` (short SHAs; the full

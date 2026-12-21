@@ -43,7 +43,7 @@ Companion docs:
 **Triage:**
 
 ```bash
-gh api repos/Tr3kkR/Yuzu/actions/runners \
+gh api repos/DevNullLtd/Yuzu/actions/runners \
   --jq '.runners[] | [.name, .status, (.labels | map(.name) | join(","))] | @tsv'
 gh run view <run-id> --log-failed
 ```
@@ -60,8 +60,11 @@ not be remediated by creating a new PAT; wait for the limit to clear and check
 the failing run again.
 
 For an authentication failure, verify that the repository secret exists and
-that `RUNNER_INVENTORY_TOKEN` is a fine-grained token scoped to `Tr3kkR/Yuzu`
-with `Administration: read`. Do not put that token in a self-hosted job.
+that `RUNNER_INVENTORY_TOKEN` is a fine-grained token scoped to
+`DevNullLtd/Yuzu` with `Administration: read`, and that it has not expired
+(§9 below). A Dependabot pull request reads the Dependabot copy of the secret,
+not the Actions copy, so a failure on Dependabot pull requests alone points at
+that copy. Do not put that token in a self-hosted job.
 
 For a pool outage, inspect the runner service and host directly using the
 platform-specific sections below. Required-pool outages are intentionally red
@@ -684,6 +687,60 @@ selects server suites against an agent-only build dir. That cannot happen
 with the renamed dirs; if it does, a build dir was copied or a
 `-Dbuild_server` or `-Dserver` value was set by hand — delete that build dir
 (`rm -rf`; `--wipe` replays the stored options and does not clear it) and configure again.
+
+---
+
+## 9. Rotating the CI tokens
+
+**Symptom:** GitHub e-mails that a personal access token expires soon, or a
+job that logs in with one starts failing on authentication.
+
+GitHub does not show a secret's value or its token's expiry, so the token
+list under your account's Settings → Developer settings → Personal access
+tokens is the only place to see when each expires. `gh secret list --repo
+DevNullLtd/Yuzu` shows when each secret was last set.
+
+| Secret | Token | Read by | When it expires |
+|---|---|---|---|
+| `RUNNER_INVENTORY_TOKEN` | Fine-grained, repository access `DevNullLtd/Yuzu` only, `Administration: Read-only` | the runner-control query in `ci.yml`, `nightly.yml`, `sanitizer-tests.yml`, `trusted-fork-ci.yml` and `runner-inventory-sentinel.yml` (§1.1) | every CI run fails `preflight-gate`, and with it the required `Preflight (runner health)` check |
+| `GHCR_PAT` | Classic, `write:packages` only (GitHub Packages accepts only classic tokens), on the account named by the variable `GHCR_USERNAME` | image logins in `release.yml`, `pre-release.yml` and `ci-runner-image.yml` | `docker login ghcr.io` fails and no image is published; the `\|\| secrets.GITHUB_TOKEN` fallback applies only when the secret is empty, not when its token has expired |
+| `SCORECARD_READ_TOKEN` | Fine-grained, see `docs/security/scorecard-token.md` | `scorecard.yml` | the Scorecard `analysis` job fails; the `\|\| github.token` fallback applies only when the secret is empty |
+| `CLA_REPO_ACCESS_TOKEN` | Writes the signatures store `Tr3kkR/Yuzu-cla-signatures`, see `docs/dependency-updates.md`, "The cla environment" | `cla.yml` | the CLA check fails inside its job on every pull request |
+
+`RUNNER_INVENTORY_TOKEN` is stored twice: as an Actions secret and as a
+Dependabot secret, because a Dependabot pull request's run reads only
+Dependabot secrets. Update both, or Dependabot pull requests alone fail
+preflight.
+
+`TRUSTED_FORK_CI_GATE` is a shared guard value, not a token, and does not
+expire (§1.2). The bump App's private key, `VCPKG_BASELINE_APP_PRIVATE_KEY`,
+does not expire either; its rotation is in `docs/dependency-updates.md`, "The
+bump App".
+
+**Rotate:**
+
+1. On the token's page choose **Regenerate token**. It keeps the token's
+   permissions and asks for a new expiry. The old value stops working at
+   once, so do the next step straight away.
+2. Store the new value. `gh secret set` prompts for it, which keeps it out of
+   the shell history:
+
+   ```bash
+   gh secret set <NAME> --repo DevNullLtd/Yuzu
+   # RUNNER_INVENTORY_TOKEN only, the Dependabot copy:
+   gh secret set RUNNER_INVENTORY_TOKEN --repo DevNullLtd/Yuzu --app dependabot
+   ```
+
+   For `GHCR_PAT`, check the value first with `docker login ghcr.io -u
+   <GHCR_USERNAME> --password-stdin`.
+3. Check: `gh secret list --repo DevNullLtd/Yuzu` (and `--app dependabot`)
+   shows the new dates. The next `ci.yml` run's `preflight-gate` proves
+   `RUNNER_INVENTORY_TOKEN`; the next image push proves `GHCR_PAT`.
+
+Give the tokens one expiry date and set one reminder a week before it. Two
+tokens with similar names are worth checking for on the token list: a
+token's "Last used" that does not move after a rotation means nothing reads
+it any more.
 
 ---
 

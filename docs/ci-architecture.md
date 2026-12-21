@@ -4717,7 +4717,8 @@ silently turning its required jobs into successful skips. The control interface 
 runner drift from authentication, API/transport, and malformed-response
 failures; missing evidence is a failure, never an inferred healthy state.
 The query requires the `RUNNER_INVENTORY_TOKEN` PAT secret (fine-grained,
-Administration:read on Tr3kkR/Yuzu). Expected failures publish a typed
+Administration:read on DevNullLtd/Yuzu; rotation: `docs/ci-troubleshooting.md`
+§9). Expected failures publish a typed
 `failure_kind` and `failure_report`; an unexpected crash before those outputs
 still takes the sentinel's fallback issue path.
 
