@@ -55,8 +55,28 @@ no_env = "\n".join(l for l in real.splitlines() if "NO_CLUSTERFUZZ_DEPLOYMENT" n
 expect(len(g.check_run_fuzzers("cflite-pr.yml", no_env)) == 1, "cflite-pr.yml without NO_CLUSTERFUZZ_DEPLOYMENT is refused")
 false_env = real.replace("NO_CLUSTERFUZZ_DEPLOYMENT: 'true'", "NO_CLUSTERFUZZ_DEPLOYMENT: 'false'")
 expect(len(g.check_run_fuzzers("cflite-pr.yml", false_env)) == 1, "NO_CLUSTERFUZZ_DEPLOYMENT set to false is refused")
-expect(not g.check_run_fuzzers("cflite-batch.yml", no_env), "cflite-batch.yml is the named exception")
 expect(len(g.check_run_fuzzers("other.yml", no_env)) == 1, "a new workflow that runs run_fuzzers needs the variable")
+# A file that needs the real deployment: fetch first, and no real token on run_fuzzers.
+batch = open(os.path.join(g.ROOT, g.WORKFLOWS, "cflite-batch.yml"), encoding="utf-8").read()
+n_run = len(g.RUN_FUZZERS.findall(batch))
+expect(n_run == 3, "cflite-batch.yml has its three run_fuzzers steps")
+expect(not g.check_run_fuzzers("cflite-batch.yml", batch), "the real cflite-batch.yml run_fuzzers steps pass")
+real_token = batch.replace("github-token: not-a-token-corpora-already-fetched", "github-token: ${{ secrets.GITHUB_TOKEN }}")
+expect(len(g.check_run_fuzzers("cflite-batch.yml", real_token)) == n_run, "a real token on a batch run_fuzzers step is refused")
+no_token = "\n".join(l for l in batch.splitlines() if "not-a-token-corpora-already-fetched" not in l)
+expect(len(g.check_run_fuzzers("cflite-batch.yml", no_token)) == n_run, "a batch run_fuzzers step with no github-token is refused")
+no_fetch = "\n".join(l for l in batch.splitlines() if not g.FETCH_RUN.search(l))
+expect(len(g.check_run_fuzzers("cflite-batch.yml", no_fetch)) == n_run, "a batch run_fuzzers step with no fetch step before it is refused")
+one_fetch = batch.replace("run: python3 cflite-tools/scripts/ci/" + g.FETCH_SCRIPT, "run: true", 1)
+expect(len(g.check_run_fuzzers("cflite-batch.yml", one_fetch)) == 1, "each batch run_fuzzers step needs its own fetch step")
+
+# Rule 4: build_fuzzers keeps all targets, or follows the coverage-age step.
+expect(not g.check_build_fuzzers("cflite-pr.yml", real), "the real cflite-pr.yml build_fuzzers step passes")
+expect(not g.check_build_fuzzers("cflite-batch.yml", batch), "the real cflite-batch.yml build_fuzzers steps pass")
+no_keep = "\n".join(l for l in batch.splitlines() if "keep-unaffected-fuzz-targets" not in l)
+expect(len(g.check_build_fuzzers("cflite-batch.yml", no_keep)) == 3, "a build_fuzzers step without keep-unaffected-fuzz-targets is refused")
+keep_false = batch.replace("keep-unaffected-fuzz-targets: true", "keep-unaffected-fuzz-targets: false")
+expect(len(g.check_build_fuzzers("cflite-batch.yml", keep_false)) == 3, "keep-unaffected-fuzz-targets: false is refused")
 
 # Rule 3: artifact listings.
 expect(len(g.check_listings("f", 'gh api "repos/$R/actions/artifacts?per_page=100"')) == 1, "a listing without name= is refused")
@@ -65,6 +85,9 @@ expect(len(g.check_listings("f", "gh api repos/$R/actions/runs/123/artifacts")) 
 expect(not g.check_listings("f", 'gh api "repos/$R/actions/artifacts?name=x&per_page=1"'), "a listing with name= is accepted")
 expect(not g.check_listings("f", "gh api repos/$R/actions/artifacts/123/zip"), "one artifact by id is not a listing")
 expect(not g.check_listings("f", "echo hello"), "a line with no artifact path is accepted")
+expect(not g.check_listings("f", 'get(f"{api}/repos/{repo}/actions/artifacts/{artifact_id}/zip")'), "one artifact by a placeholder id is not a listing")
+expect(len(g.check_listings("f", 'get(f"{api}/repos/{repo}/actions/artifacts?{query}")')) == 1, "a listing whose name= is not in the text is refused")
+expect(len(g.check_listings("f", 'get(f"{api}/repos/{repo}/actions/artifacts/{a}{b}")')) == 1, "two placeholders after the slash are not an id")
 # The step parser: a step ends at the next step or at the next key of its job, and a second job's
 # steps are read on their own.
 two_jobs = ("jobs:\n  a:\n    steps:\n      - name: One\n" + UP + "          retention-days: 7\n"

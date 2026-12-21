@@ -2307,12 +2307,14 @@ if build_server
       'unit/server/test_outbound_outcome_rules.cpp', # outbound REST engine (PR 1.1c-2): response rules, unmatched tables, A3 (pure, no PG)
       'unit/server/test_outbound_extraction.cpp', # outbound REST engine (PR 1.1c-2): value and header extraction (pure, no PG)
       'unit/server/test_outbound_pack.cpp', # outbound REST engine (PR 1.2): pack format v1, caps, evidence, boot-load refusal (pure, no PG)
+      'unit/server/outbound_contract/test_outbound_contract.cpp', # outbound REST engine (PR 1.11): vendor contract suite, pure layer and loopback wire layer (no PG)
       'unit/server/test_outbound_connection.cpp', # outbound REST engine (PR 1.3): connection types and write rules (pure, no PG)
       'unit/server/test_outbound_connection_store.cpp', # outbound REST engine (PR 1.3): connection store, [pg][outbound_connection] (one case needs no PG)
       'unit/server/test_outbound_request.cpp', # outbound REST engine (PR 1.5): request state table, refusals, digests (pure, no PG)
       'unit/server/test_outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service over a fake backend (no PG)
       'unit/server/test_outbound_sender.cpp', # outbound REST engine (PR 1.6): the sender over fakes (no PG)
       'unit/server/test_outbound_submitter_authority.cpp', # outbound REST engine (PR 1.8): the send-time submitter check over fakes (no PG)
+      'unit/server/test_outbound_submitter_authority_reads.cpp', # outbound REST engine (PR 1.8): the production reads behind that check over a real AuthDB + RbacStore, [pg][auth_db][outbound_authority_reads]
       'unit/server/test_outbound_backoff.cpp', # outbound REST engine (PR 1.7): retry delay (pure, no PG)
       'unit/server/test_outbound_send_pacer.cpp', # outbound REST engine (PR 1.7): per-connection spacing (pure, no PG)
       'unit/server/test_outbound_audit_reconciler.cpp', # outbound REST engine (PR 1.7): audit_owed reconciler over a fake store (no PG)
@@ -4987,6 +4989,15 @@ test('disk_actions definition columns',
   timeout: 30,
 )
 
+# The gateway registry-cost EUnit suite registers an agent with every plugin directory of
+# agents/plugins: its plugin list and the directories must agree.
+test('gateway registry-cost plugin list',
+  _python3_test,
+  args: [files('test_gateway_registry_cost_plugins.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # san_inventory's definition-column contract (content/definitions/san_inventory.yaml): the two
 # on-demand definitions (no gather block, row_kind first, the action row in wire order; the test
 # holds the expected literals; it does not read the C++).
@@ -5163,6 +5174,15 @@ test('workflow step extractor selftest',
   args: [files('test_extract_run_block.py')],
   suite: 'docs',
   timeout: 30,
+)
+
+# #10137: the cflite workflows fetch corpora by name, and batch stops rather than
+# overwrite a good one. Runs the real script against a local fake GitHub.
+test('cflite corpus fetch',
+  _python3_test,
+  args: [files('test_cflite_fetch_corpora.py')],
+  suite: 'docs',
+  timeout: 60,
 )
 
 # #4800: pins scripts/test_gateway.py's summary/deadline guards and CT directory.
@@ -5588,6 +5608,16 @@ test('agent outbound destination guard wiring lexical gate (#8277)',
 test('outbound REST engine seam lexical gate (PR 1.1a)',
   _python3_test,
   args: [files('test_outbound_seam_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# The shipped outbound packs' content rules (PR 1.11): strict JSON, every mutation declares class
+# none with no repeat_safe, no credential-named key or URL in a pack, plain path segments. Lexical;
+# carries its own self-tests.
+test('outbound REST engine pack content lexical gate (PR 1.11)',
+  _python3_test,
+  args: [files('test_outbound_pack_content_lexical.py')],
   suite: 'docs',
   timeout: 60,
 )

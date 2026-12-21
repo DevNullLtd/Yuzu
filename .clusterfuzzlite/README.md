@@ -4,7 +4,7 @@
 touching the fuzzed compile closure — the parser families under `server/core/src/`
 and `agents/shared/` (the ordered walker, `fs_walk*.hpp`, among them), the components ZIP reader and native-library (ELF and Mach-O) adapter under
 `agents/plugins/components/src/`, and the file_search sources under
-`agents/plugins/files/src/`, plus `tests/fuzz/` and `.clusterfuzzlite/` (see the
+`agents/plugins/files/src/`, plus `tests/fuzz/`, `.clusterfuzzlite/` and the corpus fetch script (see the
 workflow's `paths:`) — and fuzzes **what the PR changed** for a short budget
 (code-change mode, ASan). Findings surface as the workflow's SARIF / crash
 artifacts — file them as issues; don't fix them inside unrelated PRs.
@@ -16,26 +16,23 @@ grows a persistent corpus in batch mode, publishes the coverage report the
 PR job prunes against, and (dispatch-only) prunes the corpus. State lives in GHA
 artifacts (`cifuzz-corpus-<target>`, `cifuzz-coverage-latest`, 90-day
 retention); a red run auto-files a `cflite-batch-broken` issue. Two accepted
-limits, both candidly load-bearing: artifact consumption trusts NAMES
+limits, both candidly load-bearing: the coverage artifact is trusted by NAME
 repository-wide, so any workflow run in this repo (including an approved
-fork-PR run) could upload shadow corpus/coverage artifacts — and because
-upstream's filestore untars downloads with an unguarded `tarfile.extractall`
-(a standing upstream TODO), a malicious archive member (`../build-out/...`)
-can overwrite a freshly-built fuzzer and execute attacker-controlled code
-inside the fuzz job, bounded by the ephemeral runner and its read-scoped
-token (the PR fuzz job additionally holds `security-events: write`, so a
-poisoned run there could also tamper with code-scanning alerts); the
+fork-PR run) could upload a shadow `cifuzz-coverage-latest`; the
 routine-case ceiling is misdirected pruning and crash noise on a
 non-required check. Revisit if the check ever becomes required (tracked on
-#3773/#3775). The PR job asks for each built target's corpus by name (a lookup and a download
-per target; the "Fetch fuzz corpora by name" step), unpacks only
-regular files with relative member names, and runs the fuzzers with the no-op
-ClusterFuzz deployment, so the run step makes no artifact request of its own;
-because that deployment skips the crash upload, a failed run uploads
-`out/artifacts` as the `cflite-pr-crashes` workflow artifact. Every artifact
-download FAILS OPEN (missing/expired corpus → seeds, missing coverage →
-keep-all), so a degraded run is distinguishable from a corpus-fed one only by
-the `cflite corpus` notices in the job logs.
+#3773/#3775). Corpora do not share that limit: the workflows fetch them with
+`scripts/ci/cflite_fetch_corpora.py` (#10137), which takes only artifacts from
+this repo's own `dev` runs and refuses archive members that leave the target
+directory. And PR runs FAIL OPEN (missing/expired corpus → seeds, missing
+coverage → keep-all), so a degraded run is distinguishable from a corpus-fed
+one only by the notices and warnings on the run. Batch, coverage and prune runs
+do the opposite when a stored corpus cannot be fetched: they stop, so that a
+corpus grown from seeds never replaces a good one.
+The PR job runs the fuzzers with the no-op ClusterFuzz deployment, so the
+run step makes no artifact request of its own; because that deployment skips
+the crash upload, a failed run uploads `out/artifacts` as the
+`cflite-pr-crashes` workflow artifact.
 
 ## Current targets (tests/fuzz/)
 

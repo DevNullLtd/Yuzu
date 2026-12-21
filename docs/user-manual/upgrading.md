@@ -74,8 +74,12 @@ and `get_outbound_request`. See [outbound requests](outbound-requests.md). What 
   id of the API token that submitted a request, a `submit_audit_owed` column, and three indexes (the list order, the per-submitter queue count and
   the pending submit-audit repair). The migration is additive.
 - **The sender's submitter check changes.** It no longer asks for the Administrator role: a queued
-  request is sent only while its submitter still holds `OutboundRequest:Execute` and, for a local
-  user, an active account. A request whose submitter is a federated principal (an id with a colon)
+  request is sent only while its submitter still holds `OutboundRequest:Execute` (with RBAC
+  enforcement off, while the account's role is still admin, the role submit admission reads) and,
+  for a local user, an active account. With enforcement on, removing the account's grant or
+  deactivating it stops its queued requests, and changing the role alone does not; with
+  enforcement off, demoting or deactivating it does. A request whose submitter is a federated
+  principal (an id with a colon)
   ends `dead` with `submitter_not_permitted`. Only local administrators can submit.
 - **A request submit needs MFA step-up on a browser session**, and the REST body cap for
   `/api/v1/outbound/requests` is 1 MiB.
@@ -83,7 +87,9 @@ and `get_outbound_request`. See [outbound requests](outbound-requests.md). What 
   Protect it like an administrator credential. Revoking a token does not recall requests it already
   queued.
 - **Three new OpenAPI operations.** The document gains `postOutboundRequests`, `getOutboundRequests` and `getOutboundRequestsById`, all typed. No existing `operationId` changed, so a generated client only gains three methods.
-- No outbound pack ships in this release, so there is nothing to submit until one is installed.
+- One outbound pack ships ([ServiceNow](../outbound-servicenow-pack.md)). Data leaves only when an account holding `OutboundConnection:Write`
+  creates a connection that allows one of its definitions and a local account holding
+  `OutboundRequest:Execute` (an Administrator by default) submits a request for it.
 
 ## Behaviour change: operators can cancel and resolve outbound requests (REST and MCP)
 
@@ -2513,7 +2519,7 @@ Lowering `db_budget_bytes` later deletes history the same way, within 15 minutes
 
 ## Behaviour change: agents send the versioned device-identity record
 
-**What changed.** The agent's daily device-identity report (`device_ci`) is the versioned record: chassis, baseboard and a hashed machine id, plus typed rows for CPUs, DIMMs, disks, swap, volumes, partitions and storage topology, each section with its own status. It is sent by every agent of this build; there is no flag that selects another format, and `--inventory-disable` still stops the collection. A section the host cannot produce is reported as unavailable instead of stopping the report. On Windows agents the chassis, baseboard, swap and machine-id sections carry data, and the CPU and DIMM rows fill their socket, stepping and DIMM identity columns. Linux reports `linux:planned` for those four. A Mac reports swap, and reports chassis, baseboard and machine id as unavailable (`macos:public_smbios_api:absent`, `macos:os_machine_id:absent`).
+**What changed.** The agent's daily device-identity report (`device_ci`) is the versioned record: chassis, baseboard and a hashed machine id, plus typed rows for CPUs, DIMMs, disks, swap, volumes, partitions and storage topology, each section with its own status. It is sent by every agent of this build; there is no flag that selects another format, and `--inventory-disable` still stops the collection. A section the host cannot produce is reported as unavailable instead of stopping the report. On Windows and Linux agents the chassis, baseboard, swap and machine-id sections carry data, and the CPU and DIMM rows fill their socket, stepping and DIMM identity columns. A Mac reports one swap row, whose `total_mb` reads null, and reports chassis, baseboard and machine id as unavailable (`macos:public_smbios_api:absent`, `macos:os_machine_id:absent`).
 
 **What the record leaves out.** Partition coverage is per OS: Windows reads the partition table (the Win32_DiskPartition view; it does not list the Microsoft Reserved partition or folder mount points), macOS lists the partitions of internal physical disks, and its `topology` section lists the APFS containers on them; on Linux the `partition` section is read from the mount table and sysfs and its `topology` section lists LVM, md and multipath layers from sysfs; the `topology` section carries a single `windows:planned` status on Windows, meaning not read, not "no topology". On Windows the volume rows come from a read that runs in the agent core under a 15-second deadline; a read that does not complete skips that day's report and the record the server holds stands. A mount point under a user profile, under `/Volumes`, `/media` or `/run/media` is replaced with `[redacted]` and its section is reported `constrained` (`agent:mount_points_redacted`).
 
