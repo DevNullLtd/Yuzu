@@ -63,13 +63,6 @@ int product_pack_error_status(const std::string& err) {
     return 400;
 }
 
-// Mirrors rest_api_v1.cpp's sw_deploy_client_message/device_token_client_message:
-// a kProductPackDbErrorPrefix error carries a raw PQerrorMessage() fragment
-// (connection string detail, occasionally host:port) that is internal
-// implementation detail, not caller-actionable feedback. Logs the real error
-// server-side and returns a generic constant instead. A not_found/validation
-// error (never carries the prefix) is safe to echo verbatim — it's
-// operator-authored request feedback, not database internals.
 std::string_view product_pack_compensation_suffix(std::string_view err) {
     // The exact form compensate_and_fail appends: " (compensated <digits>/<digits> item(s))".
     constexpr std::string_view kHead = " (compensated ";
@@ -98,6 +91,13 @@ std::string product_pack_db_error_text(const char* op, const std::string& err) {
     return "service unavailable" + std::string(product_pack_compensation_suffix(err));
 }
 
+// Mirrors rest_api_v1.cpp's sw_deploy_client_message/device_token_client_message:
+// a kProductPackDbErrorPrefix error carries a raw PQerrorMessage() fragment
+// (connection string detail, occasionally host:port) that is internal
+// implementation detail, not caller-actionable feedback. Logs the real error
+// server-side and returns "service unavailable" (plus the undo count, if any) instead. A
+// not_found/validation error (never carries the prefix) is safe to echo verbatim — it's
+// operator-authored request feedback, not database internals.
 std::string product_pack_client_message(const char* op, const std::string& err) {
     if (err.starts_with(yuzu::server::kProductPackDbErrorPrefix))
         return product_pack_db_error_text(op, err);

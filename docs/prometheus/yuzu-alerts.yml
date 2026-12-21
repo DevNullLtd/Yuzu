@@ -7775,8 +7775,8 @@ groups:
         # sibling delete itself failed (referential-integrity refusal outside
         # the bundle's own dependency chain), compensate_fn threw, or an
         # undo met a database error and the items after it were not tried
-        # ("NOT TRIED" log lines). Either
-        # way this is a KNOWN, NOT auto-retried gap (see the changelog
+        # ("NOT TRIED" log lines). In every case
+        # this is a KNOWN, NOT auto-retried gap (see the changelog
         # fragment and product_pack_store.hpp) — a residual orphan needs
         # manual/operator cleanup via that sibling store's own DELETE route
         # (no bulk reconciliation sweep exists). RELIES ON THE PRE-SEED in
@@ -7801,8 +7801,8 @@ groups:
             it distinguishes the two shapes. If it names a specific kind/item
             id ("compensation FAILED for <kind> '<item_id>'" or "compensation
             NOT TRIED for <kind> '<item_id>'"; one attempt can log several),
-            each item named is a confirmed orphan: delete it directly through that sibling store's
-            own route (DELETE /api/instructions/{id}, /api/policies/{id} or
+            each item named is a confirmed orphan: delete it directly
+            through that sibling store's own route (DELETE /api/instructions/{id}, /api/policies/{id} or
             /api/policy-fragments/{id}, /api/workflows/{id}); delete the
             schedules, workflows and fragments that name an orphan definition first,
             because its DELETE answers 409 while they exist. If it instead

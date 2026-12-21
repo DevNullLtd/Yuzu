@@ -54,10 +54,10 @@ int product_pack_error_status(const std::string& err);
 
 /// Caller-facing message for a `ProductPackStore` `std::expected` failure —
 /// a `kProductPackDbErrorPrefix` error is logged server-side and replaced
-/// with a generic "service unavailable" (it carries raw PQ driver detail,
-/// not caller-actionable feedback); anything else (never carries the prefix)
-/// is operator-authored request feedback and safe to echo verbatim. Hoisted
-/// from workflow_routes.cpp's file-local `product_pack_client_message`.
+/// with a generic "service unavailable", plus the undo count when present (it
+/// carries raw PQ driver detail, not caller-actionable feedback); anything else (never carries the
+/// prefix) is operator-authored request feedback and safe to echo verbatim. Hoisted from
+/// workflow_routes.cpp's file-local `product_pack_client_message`.
 std::string product_pack_client_message(const char* op, const std::string& err);
 
 /// The trailing " (compensated N/M item(s))" an install error carries when its undo ran, or an
