@@ -49,6 +49,7 @@
 
 #include "test_helpers.hpp"
 #include "test_log_capture.hpp"
+#include "win_junction_test_support.hpp" // empty off Windows
 
 #include <base64.hpp>
 #include <tag_key_format.hpp>
@@ -1195,6 +1196,60 @@ TEST_CASE("tag key store (Windows): a directory at the key name is not_regular a
     CHECK_FALSE(refused.key.has_value());
     CHECK(std::filesystem::is_directory(file));
     CHECK(entries_in(dir.path) == 1);
+}
+
+TEST_CASE("tag key store (Windows): a junction, a file link or a directory link at the key name is not_regular and "
+          "is left in place",
+          "[tag_key][store][windows]") {
+    enum class Kind { junction, file_link, directory_link };
+    for (const Kind kind : {Kind::junction, Kind::file_link, Kind::directory_link}) {
+        const char* const name =
+            kind == Kind::junction ? "junction" : (kind == Kind::file_link ? "file link" : "directory link");
+        INFO(name);
+        const yuzu::test::TempDir dir("yuzu_test_tagkey_");
+        const yuzu::test::TempDir outside("yuzu_test_tagkey_target_");
+        std::filesystem::create_directories(dir.path);
+        std::filesystem::create_directories(outside.path);
+        const auto target = outside.path / (kind == Kind::file_link ? "target.bin" : "target_dir");
+        if (kind == Kind::file_link)
+            write_all(target, "not a key");
+        else
+            std::filesystem::create_directory(target);
+        const auto link = key_file_in(dir.path);
+        std::error_code ec;
+        bool made = false;
+        switch (kind) {
+        case Kind::junction:
+            made = yuzu::test::create_junction(link, target);
+            if (!made)
+                ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+            break;
+        case Kind::file_link:
+            std::filesystem::create_symlink(target, link, ec);
+            made = !ec;
+            break;
+        case Kind::directory_link:
+            std::filesystem::create_directory_symlink(target, link, ec);
+            made = !ec;
+            break;
+        }
+        // A link this account cannot make fails the case with the cause: a skipped row would pass for nothing.
+        if (!made)
+            FAIL("cannot create a " << name << " at the key name: " << ec.message());
+
+        const auto refused = ag::TagKey::open_or_create(dir.path);
+        CHECK(refused.status == ag::TagKeyStatus::unavailable);
+        CHECK(refused.reason == TagKeyReason::not_regular);
+        CHECK_FALSE(refused.key.has_value());
+        const DWORD attributes = GetFileAttributesW(link.c_str());
+        REQUIRE(attributes != INVALID_FILE_ATTRIBUTES);
+        CHECK((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0); // the entry is the link it was
+        CHECK(entries_in(dir.path) == 1);
+        if (kind == Kind::file_link)
+            CHECK(read_all(target) == "not a key"); // the target is never read as a key or written
+        else
+            CHECK(entries_in(target) == 0);
+    }
 }
 
 #endif // _WIN32
