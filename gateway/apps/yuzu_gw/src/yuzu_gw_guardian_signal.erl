@@ -15,7 +15,7 @@
 %%% live session for (the registry's local table), by the agent id the gateway
 %%% asserted at registration. The command id is non-empty and gateway-minted, and that
 %%% is load-bearing: a reply to a command with an empty id is read as a Guardian event
-%%% and forwarded to the server (yuzu_gw_guardian:is_guardian_frame/1), so an old agent
+%%% and forwarded to the server (yuzu_gw_guardian:is_guardian_frame/1), so an agent
 %%% that answers "unknown __guard__ action" would send that answer upstream as an
 %%% event. With the id it is read in the session (`is_signal_reply/1'), applied to the row when
 %%% it answers the row's current signal, counted dropped when it changes nothing, and never
@@ -180,8 +180,8 @@ field(Key, Frame) ->
     maps:get(atom_to_binary(Key, utf8), Frame, maps:get(Key, Frame, undefined)).
 
 %% @doc Whether a command id is one the gateway minted for a signal: a reply carrying it
-%% is the agent's answer to a signal (held, done, busy, or a failure such as an old agent's
-%% "unknown action"), read in the session and never forwarded to the server.
+%% is the agent's answer to a signal (held, done, busy, or a failure such as the
+%% "unknown action" every agent answers today), read in the session and never forwarded to the server.
 -spec is_signal_reply(term()) -> boolean().
 is_signal_reply(<<"gwg-", _/binary>>) -> true;
 is_signal_reply(_)                    -> false.

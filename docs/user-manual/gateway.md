@@ -2638,9 +2638,7 @@ Prometheus: restricting both to loopback alone would break both.
 ### Guardian forward hold
 
 A Guardian drift event that an agent sends is forwarded by the gateway to the server with a
-`ForwardGuardianMessage` call. Earlier gateways dropped and counted a forward when
-all 50 slots were busy or the circuit breaker was not closed, and never retried a forward whose call
-failed. The gateway now **holds** every forward it admits in a bounded in-memory store, sends it with
+`ForwardGuardianMessage` call. The gateway **holds** every forward it admits in a bounded in-memory store, sends it with
 a retry, and counts every event it gives up on, by reason, as **returned** (the agent can send it
 again) or **lost** (it cannot). The hold lives in gateway memory only:
 read "What can still be lost" below before you rely on it.
@@ -2800,8 +2798,8 @@ read "What can still be lost" below before you rely on it.
     no answer says nothing about whether the agent keeps a copy. (An agent that never answers is
     therefore asked again, at intervals that grow to 5 minutes, for as long as its session lasts; an agent of an old
     build does not do this, because it answers, with a failure.)
-  - **Old agents.** An agent build that does not know the actions answers with a failure ("unknown
-    __guard__ action"). A reply to a signal is recognised by its command id (it starts `gwg-`, which
+  - **Agents that keep no copy.** An agent that does not know the actions (every agent today)
+    answers with a failure ("unknown __guard__ action"). A reply to a signal is recognised by its command id (it starts `gwg-`, which
     the gateway mints only for these two commands, and a Guardian event carries no command id); it is
     never forwarded to the server and never logged as an orphan. A failure means the agent keeps no
     copy for the gateway to ask for only when ALL of these hold: it names the CURRENT hold or replay
@@ -3131,7 +3129,7 @@ at the server before the agent. Each counter's `reason` label mixes refusals at 
 and give-ups after acceptance, and an alert should name the reasons it means (the metrics table
 lists which is which). The old
 `yuzu_gw_guardian_forward_dropped_total` is retired: it stays at 0, so an alert on it never fires.
-`yuzu_gw_guardian_owed_agents` and `yuzu_gw_guardian_owed_oldest_age_seconds` now fall as agents are
+`yuzu_gw_guardian_owed_agents` and `yuzu_gw_guardian_owed_oldest_age_seconds` fall as agents are
 asked and answer, so a rule on the oldest age is meaningful, but a short rise at every server outage is
 normal, and no alert ships for any of these series yet.
 
@@ -3184,9 +3182,9 @@ hold's TTL; the `hold` freeze is the other protection, and neither is exercised 
 agent yet).
 
 **So the rate is
-slots or window over the tail, not slots over a fixed slot life**: small tails go much faster than the
-first version of this table said, and a full tail through a server that takes 20 ms a forward is far
-slower than it said. A silent agent's counted tail stays for 60 to 180 s before the replay times out,
+slots or window over the tail, not slots over a fixed slot life**: small tails go much faster than a
+fixed slot life suggests, and a full tail through a server that takes 20 ms a forward is far
+slower. A silent agent's counted tail stays for 60 to 180 s before the replay times out,
 which lowers the rate by its share of the slots. **These are not promises.** They did not measure
 the server's own ingest of the tails, nor the cost of the stream writes to a real agent (the
 simulated agents are processes, not connections), nor a device client (none exists yet). Measure your
@@ -3262,7 +3260,7 @@ What the first deployment of the hold and replay should expect, stated plainly:
   start, so that needs a gateway restart, which discards the hold and the owed rows: do it only if the
   node's agents can take the disconnect (agents without the #5183 fix stay wedged after a gateway restart); a rise of `returned{reason="peer_full"}` with nearly all sessions at
   one address is the sign.
-- **Old agents are `no_custody`.** Every released agent answers a signal with a failure, so every
+- **Agents that keep no copy are `no_custody`.** Every released agent answers a signal with a failure, so every
   give-up for them is lost (`no_custody`), and is the expected state of a fleet until an agent that
   keeps a copy is released.
 - **Mass rejection is not defended** (see "Mass rejection is not defended at the gateway yet"):

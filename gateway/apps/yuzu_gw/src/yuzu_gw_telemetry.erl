@@ -1269,7 +1269,7 @@ metric_specs() ->
             {labels, []},
             {help, "Agents that answered the current hold or replay of their row with a "
                    "failure that says they keep no copy (an unknown __guard__ action, or no "
-                   "guardian engine): an older agent build that keeps no copy of its reports "
+                   "guardian engine), as every agent does today: it keeps no copy of its reports "
                    "for the gateway to ask for. The gateway stops sending that agent signals "
                    "for the session"}]},
         {gauge, [

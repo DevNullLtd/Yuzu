@@ -1197,7 +1197,7 @@ place; none of it is built):
 | Reply to `hold` | one `CommandResponse`: the command's id, `SUCCESS`, exit code 0, output `held`, no payload |
 | Reply to `replay` | at the end of the round `done`; if the last honoured replay was under 30 s ago `busy` and nothing resent; if a write fails mid-round no reply (the stream is ending) |
 | Freeze | two counters: holds received, and the count taken at the START of a resend (replay round or reconnect drip). A resend that completes releases only the holds it started with, so a hold that arrives during a drip is kept |
-| Replay cap | no drop of a current verdict for being replayed: an entry replayed eight or more times is counted in the `replay_stuck` gauge (which replaces `replay_exhausted`), and only an entry that is no longer the current verdict of its rule may be dropped after eight replays. A report that is truly bad then cycles, one replay of the tail every 11 minutes, until the server refuses it as permanent (7.4), a newer verdict supersedes it, or an operator acts |
+| Replay cap | no drop of a current verdict for being replayed: an entry replayed eight or more times is counted in the `replay_stuck` gauge, and only an entry that is no longer the current verdict of its rule may be dropped after eight replays. A report that is truly bad then cycles, one replay of the tail every 11 minutes, until the server refuses it as permanent (7.4), a newer verdict supersedes it, or an operator acts |
 | Heartbeat tags | four: `resent`, `evicted_current`, `replay_stuck`, `frozen` |
 | Freeze-exception wording | the agent's no-reply-while-frozen rule is amended to "writing exactly one fixed reply per signal, with the signal's own command id and no payload" |
 | Open at the PR 4 gate | UP-27 (a resend on the command-reading thread can delay other commands) and CH-23 |
@@ -1205,7 +1205,7 @@ place; none of it is built):
 The replies are safe from any sender: a fixed word, the caller's id, no parameter read. A non-empty
 id keeps them out of the Guardian event path.
 
-**Old agents.** An agent that answers a signal with one of the two no-copy failures is recorded
+**Agents that keep no copy.** An agent that answers a signal with one of the two no-copy failures is recorded
 `no_custody` for the session (a row that named no session is bound to the session that answered, so its end
 deletes the row); what the gateway gives up on for it afterwards is counted lost
 (`no_custody`, `no_custody_refused`), because there is no copy to ask for. Those two reasons are kept
