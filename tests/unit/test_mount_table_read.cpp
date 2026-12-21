@@ -17,6 +17,8 @@
 
 #if !defined(_WIN32)
 
+#include <unistd.h>
+
 using namespace yuzu::shared;
 using namespace yuzu::shared::fs_walk;
 
@@ -371,6 +373,11 @@ TEST_CASE("whole_mounts: an incomplete read answers nothing, a complete one its 
 // ---- the host's own table ----
 
 TEST_CASE("read_mount_table and read_strict_network_mounts: the host's table lists its root mount", "[mount_table_read][host]") {
+#if defined(__linux__)
+    // The probe is independent of the reader under test: a host that exposes no table is a skip, not a failure.
+    if (::access("/proc/self/mountinfo", R_OK) != 0)
+        SKIP("this host exposes no /proc/self/mountinfo");
+#endif
     const auto all = read_mount_table({});
     REQUIRE(all.has_value());
     CHECK(std::any_of(all->entries.begin(), all->entries.end(), [](const MountEntry& e) { return e.mount_point == "/"; }));
