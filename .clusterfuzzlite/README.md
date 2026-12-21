@@ -29,15 +29,10 @@ coverage → keep-all), so a degraded run is distinguishable from a corpus-fed
 one only by the notices and warnings on the run. Batch, coverage and prune runs
 do the opposite when a stored corpus cannot be fetched: they stop, so that a
 corpus grown from seeds never replaces a good one.
-#3773/#3775). The PR job asks for each built target's corpus by name (a lookup and a download
-per target; the "Fetch fuzz corpora by name" step), unpacks only
-regular files with relative member names, and runs the fuzzers with the no-op
-ClusterFuzz deployment, so the run step makes no artifact request of its own;
-because that deployment skips the crash upload, a failed run uploads
-`out/artifacts` as the `cflite-pr-crashes` workflow artifact. Every artifact
-download FAILS OPEN (missing/expired corpus → seeds, missing coverage →
-keep-all), so a degraded run is distinguishable from a corpus-fed one only by
-the `cflite corpus` notices in the job logs.
+The PR job runs the fuzzers with the no-op ClusterFuzz deployment, so the
+run step makes no artifact request of its own; because that deployment skips
+the crash upload, a failed run uploads `out/artifacts` as the
+`cflite-pr-crashes` workflow artifact.
 
 ## Current targets (tests/fuzz/)
 
