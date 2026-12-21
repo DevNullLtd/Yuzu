@@ -10,6 +10,12 @@ The unit tests drive the pure formatters directly, so a plugin leg reverted to a
   * network_config_plugin.cpp: two format_bypass_row sites and no raw `std::format("bypass|`;
     network_config_parsers.hpp's `ie_proxy_rows` (the Windows proxy rows) one format_bypass_row and
     two format_proxy_address_row sites;
+  * network_config_plugin.cpp and network_config_parsers.hpp: every adapter, ip, dns, arp,
+    cache_entry and dns_stats row is built by its formatter (call counts below), and the only
+    `std::format("<row>|` left is the formatter bodies in the header (#8152);
+  * network_config_plugin.cpp: emit_windows_dns_cache_failure at the three Windows dns_cache failure
+    sites and emit_adapter_list_failure once, with the Linux leg's `dns_cache|not_available` the only
+    sentinel literal left in the file (#9156, #8881);
   * installed_apps_plugin.cpp: format_query_row once and format_user_app_row at the three
     list_per_user legs (Windows, Linux, macOS system; the macOS brew leg is removed, WP13/F19), no raw `"user_app|` format;
   * network_config_plugin.cpp: TWO format_proxy_address_row sites (the credential chokepoint:
@@ -71,6 +77,37 @@ def check(files: dict) -> list:
         errs.append("network_config_parsers.hpp: expected 2 x rows.push_back(format_proxy_address_row( in ie_proxy_rows")
     if re.search(r'(?:std|fmt)::format\(\s*"proxy_address\|', nc):
         errs.append('network_config_plugin.cpp: raw std::format("proxy_address|...") row (credential leak)')
+    # (formatter, calls in the plugin TU, calls in the parsers header's Windows row builders)
+    for name, in_plugin, in_parsers in (("format_adapter_row", 2, 1), ("format_ip_row", 3, 1),
+                                        ("format_dns_row", 2, 1), ("format_arp_row", 3, 0),
+                                        ("format_cache_entry_row", 1, 0),
+                                        ("format_cache_line_row", 1, 0),
+                                        ("format_dns_stats_row", 1, 0)):
+        got = nc.count("yuzu::network_config::" + name + "(")
+        if got != in_plugin:
+            errs.append(f"network_config_plugin.cpp: expected {in_plugin} x {name}, got {got}")
+        got = len(re.findall(r"out\.rows\.push_back\(\s*" + name + r"\(", ncp))
+        if got != in_parsers:
+            errs.append(f"network_config_parsers.hpp: expected {in_parsers} x out.rows.push_back({name}(, got {got}")
+    for row, bodies in (("adapter", 1), ("ip", 1), ("dns", 1), ("arp", 1), ("cache_entry", 2),
+                        ("dns_stats", 1)):
+        raw = r'(?:std|fmt)::format\(\s*"' + row + r'\|'
+        if re.search(raw, nc):
+            errs.append(f'network_config_plugin.cpp: raw std::format("{row}|...") row')
+        if len(re.findall(raw, ncp)) != bodies:
+            errs.append(f'network_config_parsers.hpp: expected {bodies} x std::format("{row}|...") (the formatter bodies)')
+    # the Windows dns_cache failures (#9156) and the adapter-list failure (#8881): one writer each, so
+    # a branch cannot write its sentinel without declaring the status
+    got = nc.count("yuzu::network_config::emit_windows_dns_cache_failure(")
+    if got != 3:
+        errs.append(f"network_config_plugin.cpp: expected 3 x emit_windows_dns_cache_failure, got {got}")
+    got = nc.count("yuzu::network_config::emit_adapter_list_failure(")
+    if got != 1:
+        errs.append(f"network_config_plugin.cpp: expected 1 x emit_adapter_list_failure, got {got}")
+    got = nc.count("dns_cache|not_available")
+    if got != 1:
+        errs.append(f"network_config_plugin.cpp: expected exactly one dns_cache|not_available literal "
+                    f"(the Linux leg's), got {got}")
     pf = files["procfetch"]
     if pf.count("yuzu::procfetch::format_row(") != 3:
         errs.append(f"procfetch_plugin.cpp: expected 3 x format_row, got {pf.count('yuzu::procfetch::format_row(')}")
@@ -121,6 +158,18 @@ def main() -> int:
     bad = dict(files)
     bad["network_config_parsers"] = files["network_config_parsers"].replace("rows.push_back(format_proxy_address_row(", "rows.push_back(std::format(", 1)
     assert check(bad), "self-check: reverted ie_proxy_rows site not caught"
+    bad = dict(files)
+    bad["network_config"] = files["network_config"].replace("yuzu::network_config::format_arp_row(", "std::format(\"arp|{}\", ", 1)
+    assert check(bad), "self-check: reverted network_config arp site not caught"
+    bad = dict(files)
+    bad["network_config_parsers"] = re.sub(r"out\.rows\.push_back\(\s*format_ip_row\(", "out.rows.push_back(std::format(\"ip|{}\", ", files["network_config_parsers"], count=1)
+    assert check(bad), "self-check: reverted windows ip row site not caught"
+    bad = dict(files)
+    bad["network_config"] = files["network_config"].replace("yuzu::network_config::emit_windows_dns_cache_failure(", "ctx.write_output(\"dns_cache|not_available|x\"); (", 1)
+    assert check(bad), "self-check: an inline Windows dns_cache sentinel write not caught"
+    bad = dict(files)
+    bad["network_config"] = files["network_config"].replace("yuzu::network_config::emit_adapter_list_failure(", "(", 1)
+    assert check(bad), "self-check: a dropped adapter-list failure writer not caught"
     bad = dict(files)
     bad["installed_apps"] = files["installed_apps"].replace("parsers::format_user_app_row(", "std::format(\"user_app|{}\", ", 1)
     assert check(bad), "self-check: reverted user_app leg not caught"

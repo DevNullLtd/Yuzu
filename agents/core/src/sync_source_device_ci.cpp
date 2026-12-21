@@ -59,12 +59,14 @@ std::vector<std::string_view> split_lines(std::string_view out) {
 }
 
 // `unescaped_only` splits only on a '|' that is not preceded by a backslash. The plugins write a
-// literal pipe as `\|` and fold every literal backslash to '/' (yuzu::util::safe_output_field), so
-// a backslash before a '|' is always the escape. Tokens stay escaped; unescape_pipes undoes it.
-// The v1 cpu and dimm aggregations use the unescaped split (#7040): a pipe inside a CPU model or a
-// DIMM locator no longer shifts the core, thread or size columns. The other v1 positions (disks,
-// adapters, the key|value scalars) keep the raw split; their bytes are frozen (see the pin in
-// test_device_ci_sync.cpp).
+// literal pipe as `\|`. A field written through yuzu::util::safe_output_field has every literal
+// backslash folded to '/'; one written through yuzu::shared::row_field (the adapter rows) keeps
+// interior backslashes but never ends in one. Either way a delimiter '|' follows a non-backslash,
+// so a backslash before a '|' is always the escape. Tokens stay escaped; unescape_pipes undoes it.
+// The v1 cpu, dimm and adapter aggregations use the unescaped split (#7040, #8152): a pipe inside a
+// CPU model, a DIMM locator or an adapter name does not shift the core, thread, size or MAC
+// column. The other v1 positions (disks, the key|value scalars) keep the raw split; their bytes
+// are frozen (see the pin in test_device_ci_sync.cpp).
 std::vector<std::string_view> split_pipe(std::string_view line, bool unescaped_only = false) {
     std::vector<std::string_view> tok;
     std::size_t fp = 0;
@@ -583,11 +585,12 @@ CiRecord build_device_ci_record(const CiPluginOutputs& out) {
         rec.disks_summary += disk_strs[i];
     }
 
-    // adapters: `adapter|<name>|<mac>|<speed>|<status>` — collect meaningful MACs,
-    // dedup + sort (deterministic). primary = first sorted.
+    // adapters: `adapter|<name>|<mac>|<speed>|<status>|<kind>` — collect meaningful MACs,
+    // dedup + sort (deterministic). primary = first sorted. The name is escaped, so the split
+    // honours `\|`; the kind column is not read.
     std::vector<std::string> macs;
     for (auto line : split_lines(out.adapters)) {
-        auto t = split_pipe(line);
+        auto t = split_pipe(line, /*unescaped_only=*/true);
         if (t.size() >= 3 && t[0] == "adapter" && meaningful_mac(t[2]))
             macs.emplace_back(t[2]);
     }
