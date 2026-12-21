@@ -289,3 +289,14 @@ jobs:
           mode: code-change
           sanitizer: address
           output-sarif: true
+
+      # The no-op deployment above skips the crash upload, so keep the crash
+      # inputs here.
+      - name: Upload crash inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cflite-pr-crashes
+          path: out/artifacts
+          if-no-files-found: ignore
+          retention-days: 14
