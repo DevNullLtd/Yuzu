@@ -271,6 +271,10 @@ jobs:
 
       - name: Run fuzzers
         uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        env:
+          # Selects the no-op deployment: it keeps the corpus directory the
+          # step above filled and makes no artifact API call of its own.
+          NO_CLUSTERFUZZ_DEPLOYMENT: 'true'
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           # Total wall budget split across the retained targets (sequential).
