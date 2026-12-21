@@ -45,7 +45,10 @@ signs the helper under the identifier `com.yuzu.session-helper` and proves the
 signature against the same requirement. A build with the option empty (the
 default) refuses every helper, so the four interaction actions answer
 `status|not_reachable` on macOS. A package built from such a build still
-installs; it reaches no user until the agent is built with the identity.
+installs; it reaches no user until the agent is built with the identity. The bundle lane's helper is signed
+with a development identity, which meets the requirement of an agent built with the development peer identity
+(a debug or debugoptimized build) and not the Team ID requirement, so an agent built with a Team ID refuses it
+and the four interaction actions answer `status|not_reachable`.
 
 Both lanes run root code from below `/usr/local`, a tree the package shares
 with other tools and never re-owns: plugins from `/usr/local/lib/yuzu`, and in

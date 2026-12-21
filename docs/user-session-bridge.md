@@ -166,7 +166,9 @@ service was accepted.
 **What is installed.** The loose-lane package (the macOS package the release ships) puts the helper at
 `/usr/local/bin/yuzu-session-helper`; the bundle-lane package carries it inside the signed app at
 `/Library/Application Support/YuzuAgent/YuzuAgent.app/Contents/MacOS/yuzu-session-helper`, signed under
-`com.yuzu.session-helper`. Both lanes put its LaunchAgent at
+`com.yuzu.session-helper` with the development identity the bundle builder accepts: that copy meets the
+identifier-only requirement of an agent built with `adhoc` and not the Team ID requirement (section 3.2, the
+peer identity). Both lanes put its LaunchAgent at
 `/Library/LaunchAgents/com.yuzu.session-helper.plist`, root-owned and not writable by another
 account, with `ProgramArguments` naming the lane's helper. The plist holds four keys: `Label`, `ProgramArguments` (the helper, no argument),
 `LimitLoadToSessionType` `Aqua` and `ThrottleInterval` `1`. It has no `RunAtLoad`, no `KeepAlive`, no
@@ -262,7 +264,10 @@ build option `macos_session_peer_identity`:
 does not bind the embedded Info.plist) and proves the signed file against the same requirement with
 `codesign --verify -R`; the route gate pins that the two requirement texts are one. A build whose
 signing secrets are absent carries no Team ID, so its agent refuses every helper and the four
-interaction actions answer `not_reachable` (`macos:peer_identity_unset`) on macOS.
+interaction actions answer `not_reachable` (`macos:peer_identity_unset`) on macOS. The bundle lane's helper is
+signed with a development identity, so it meets the `adhoc` row and never the Team ID row: an agent built with a
+Team ID refuses it (the listener refuses the peer and the start ends `macos:helper_connect_timeout`), and a bundle
+install is reached only by an agent built with `adhoc`.
 
 **The helper's log.** The helper writes its lifecycle to the unified log, subsystem
 `com.yuzu.session-helper`, category `lifecycle`: a default-level line when it starts (with its process id)
