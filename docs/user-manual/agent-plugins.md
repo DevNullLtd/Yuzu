@@ -56,7 +56,7 @@ The `echo` plugin was named `tar` before 2026-10 (`tar.dll`, `tar.so`, `tar.dyli
 | `network_actions` | ✅ ✅ ✅ | Network actions — DNS flush and ping | [README](../../agents/plugins/network_actions/README.md) |
 | `network_config` | ✅ ✅ ✅ | Reports network adapter configuration, IP addresses, DNS servers, proxy settings, and the routing table | [README](../../agents/plugins/network_config/README.md) |
 | `network_diag` | ✅ ✅ ✅ | Network diagnostics — listening ports and established connections | [README](../../agents/plugins/network_diag/README.md) |
-| `os_info` | ✅ ✅ ✅ | Reports OS name, version, build, architecture, and system uptime | [README](../../agents/plugins/os_info/README.md) |
+| `os_info` | ✅ ✅ ✅ | Reports OS name, version, build, architecture, system uptime, display version, time zone, last boot and install date | [README](../../agents/plugins/os_info/README.md) |
 | `peripherals` | ✅ ✅ ✅ | USB, PCI and Thunderbolt/USB4 device inventory | [README](../../agents/plugins/peripherals/README.md) |
 | `pkg_inventory` | ✅ ✅ ✅ | Package-manager inventory (managers, packages and store_packages); macOS packages include Homebrew install receipts and user-owned Homebrew prefixes; other per-user package stores are out of scope, deferred to the user-session helper | [README](../../agents/plugins/pkg_inventory/README.md) |
 | `platform_security` | ✅ ✅ ✅ | Secure Boot and code-integrity enforcement posture (read-only) | [README](../../agents/plugins/platform_security/README.md) |

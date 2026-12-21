@@ -28,6 +28,7 @@
 #include "test_route_sink.hpp"
 
 #include "../test_helpers.hpp"
+#include "../test_getenv.hpp"
 
 #include <yuzu/server/auth.hpp>
 #include <yuzu/server/server.hpp>
@@ -2947,7 +2948,7 @@ namespace {
 std::filesystem::path find_repo_file_for_ca(const std::string& relative) {
     namespace fs = std::filesystem;
     std::vector<fs::path> candidates;
-    if (auto* root = std::getenv("MESON_SOURCE_ROOT"))
+    if (auto* root = yuzu::test::get_env("MESON_SOURCE_ROOT"))
         candidates.emplace_back(fs::path{root} / relative);
     candidates.emplace_back(fs::path{relative});
     std::error_code ec;

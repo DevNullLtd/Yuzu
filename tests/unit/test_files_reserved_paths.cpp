@@ -14,8 +14,10 @@
 #include "filesystem_stdio_identity.hpp"
 #include "local_dispatcher.hpp"
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <sha256.hpp>
+#include <utf8_path.hpp>
 
 #include <array>
 #include <cerrno>
@@ -382,6 +384,62 @@ TEST_CASE("files plugin: read/search/file_hash/get_acl refuse the agent's own pa
     // the refusals there are the reserved-path guard and not the action failing for every path.
     CHECK(dispatch("get_acl", ok_file).rc == 0);
 #endif
+
+    handle->descriptor()->shutdown(ctx.get());
+}
+
+// The agent publishes `agent.data_dir` as UTF-8 text. A data directory named outside ASCII must be
+// refused under that name: the narrow path constructor reads those bytes as the active code page on
+// Windows and reserves a different (mojibake) directory, so the key beneath it would stay readable.
+TEST_CASE("files plugin: a data directory named outside ASCII is refused under its own name",
+          "[agent][filesystem_plugin][reserved][utf8]") {
+    const auto plugin_path = sup::find_plugin();
+    if (plugin_path.empty()) {
+        SKIP("filesystem plugin library not found");
+    }
+    auto handle = yuzu::agent::PluginHandle::load(plugin_path);
+    if (!handle.has_value() || !handle->descriptor()) {
+        SKIP("filesystem plugin did not load");
+    }
+
+    CanonicalDir root{"yuzu_test_fs_reserved_utf8_"};
+    std::error_code ec;
+    // e-acute: one character outside ASCII that every Western code page also spells, so the request
+    // below can name the directory through the narrow spelling the action parameters use.
+    const auto data_dir = root.path / yuzu::shared::path_from_utf8("d\xc3\xa9");
+    const auto other = root.path / "other";
+    fs::create_directories(data_dir / "certs", ec);
+    REQUIRE_FALSE(ec);
+    fs::create_directories(other, ec);
+    REQUIRE_FALSE(ec);
+    const auto key = data_dir / "certs" / "agent-client.key";
+    const auto ok_file = other / "ok.txt";
+    for (const auto& f : {key, ok_file}) {
+        std::ofstream o(f);
+        o << "SECRET-SENTINEL\n";
+    }
+
+    yuzu::agent::StandalonePluginContext ctx{
+        "files", {{"agent.data_dir", yuzu::shared::path_to_utf8(data_dir)}}};
+    REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
+
+    auto dispatch = [&](const char* action, const fs::path& p) {
+        const std::string ps = p.string();
+        const std::array<YuzuParam, 2> params{{{"path", ps.c_str()}, {"pattern", "SECRET"}}};
+        yuzu::agent::LocalDispatcher d;
+        return d.run(handle->descriptor(), action, params);
+    };
+    for (const char* action : {"read", "search_content", "file_hash"}) {
+        INFO(action);
+        auto refused = dispatch(action, key);
+        CHECK(refused.rc != 0);
+        CHECK(refused.captured.find("SECRET-SENTINEL") == std::string::npos);
+    }
+    // Negative control: a path outside the data directory is answered, so the refusals above are
+    // the reserved-path guard and not the action failing for every path.
+    auto good = dispatch("read", ok_file);
+    CHECK(good.rc == 0);
+    CHECK(good.captured.find("SECRET-SENTINEL") != std::string::npos);
 
     handle->descriptor()->shutdown(ctx.get());
 }
@@ -1169,8 +1227,8 @@ struct HomeGuard {
     std::string old_home, old_xdg;
     bool had_home = false, had_xdg = false;
     explicit HomeGuard(const fs::path& home) {
-        if (const char* v = std::getenv("HOME")) { had_home = true; old_home = v; }
-        if (const char* v = std::getenv("XDG_DATA_HOME")) { had_xdg = true; old_xdg = v; }
+        if (const char* v = yuzu::test::get_env("HOME")) { had_home = true; old_home = v; }
+        if (const char* v = yuzu::test::get_env("XDG_DATA_HOME")) { had_xdg = true; old_xdg = v; }
         ::setenv("HOME", home.c_str(), 1);
         ::setenv("XDG_DATA_HOME", (home / "xdg").c_str(), 1);
     }

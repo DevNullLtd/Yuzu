@@ -30,6 +30,7 @@
 #include <yuzu/plugin.h>
 
 #include "session_bridge_route.hpp" // session_declarations (ABI 5)
+#include "test_getenv.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -111,7 +112,7 @@ fs::path find_fixture(std::string_view base_name) {
         if (!exe.empty())
             candidates.emplace_back(exe.parent_path() / lib_name);
     }
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT")) {
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT")) {
         candidates.emplace_back(fs::path{build_root} / "tests" / lib_name);
     }
     // Meson launches tests with CWD=build root; tests/ sits alongside the exe.

@@ -85,6 +85,7 @@
 #include "pg/pg_raii.hpp"
 #include "../test_helpers.hpp"
 #include "../test_log_capture.hpp"
+#include "../test_getenv.hpp"
 
 #include <yuzu/metrics.hpp>
 
@@ -1441,11 +1442,11 @@ int checked_env_int(const char* name, const char* text) {
 }
 
 std::pair<int, int> seed_range() {
-    if (const char* only = std::getenv("YUZU_TEST_PAIR_HARNESS_ONLY"); only && *only) {
+    if (const char* only = yuzu::test::get_env("YUZU_TEST_PAIR_HARNESS_ONLY"); only && *only) {
         const int seed = checked_env_int("YUZU_TEST_PAIR_HARNESS_ONLY", only);
         return {seed, seed + 1};
     }
-    if (const char* n = std::getenv("YUZU_TEST_PAIR_HARNESS_SEEDS"); n && *n) {
+    if (const char* n = yuzu::test::get_env("YUZU_TEST_PAIR_HARNESS_SEEDS"); n && *n) {
         const int count = checked_env_int("YUZU_TEST_PAIR_HARNESS_SEEDS", n);
         if (count == 0)
             throw std::runtime_error("YUZU_TEST_PAIR_HARNESS_SEEDS=0 would run no seeds");
@@ -1455,7 +1456,7 @@ std::pair<int, int> seed_range() {
 }
 
 bool labels_enabled() {
-    const char* v = std::getenv("YUZU_TEST_PAIR_HARNESS_DECISIONS");
+    const char* v = yuzu::test::get_env("YUZU_TEST_PAIR_HARNESS_DECISIONS");
     return v == nullptr || std::string(v) != "0";
 }
 

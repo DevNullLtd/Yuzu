@@ -22,6 +22,8 @@
 
 `summary` and `last_used` first check that the file opens and passes a quick integrity check (`foreground` opens nothing), then read the `usage_enabled` setting and the `usage_daily` table, and reports a typed reason instead of an empty result when the source is off, mis-set or missing. It is deliberately not a monitor: it never writes `echo.db`, never selects a pid, command line or user name (users appear only as a count), and never accepts a database path from the caller.
 
+The `echo` plugin names `echo.db` under the UTF-8 form of `agent.data_dir`, and this plugin opens it under that same name, so a data directory with a non-ASCII name still opens the file; the `<path>` in an `echo_db_unavailable` row is that UTF-8 name.
+
 ```mermaid
 flowchart LR
   OP["Operator or workflow"] --> SRV["Server: Forensics Read, AdminOrApproval"]
