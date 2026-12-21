@@ -2250,6 +2250,24 @@ TEST_CASE("fs_walk_win leg: a failed root open is tried again by the next call",
     CHECK(asked == 3);
 }
 
+TEST_CASE("fs_walk_win leg: a directory cannot be renamed while the leg holds a handle below it", "[fs_walk][fs_win][leg]") {
+    WinTree t;
+    REQUIRE(fs::create_directories(t.root / "d" / "sub"));
+    REQUIRE(fs::create_directory(t.root / "s"));
+    const auto leg = leg_over(t.root);
+    REQUIRE_FALSE(leg->list(walk_of(t.root / "d" / "sub"), 10).error);
+    std::error_code ec;
+    fs::rename(t.root / "d", t.root / "d2", ec);
+    CHECK(ec); // the leg holds d and d/sub
+
+    // Control: a call that moves off the path releases the frames below the common prefix, with the leg still alive.
+    REQUIRE_FALSE(leg->list(walk_of(t.root / "s"), 10).error);
+    ec.clear();
+    fs::rename(t.root / "d", t.root / "d2", ec);
+    REQUIRE_FALSE(ec);
+    CHECK(fs::exists(t.root / "d2" / "sub"));
+}
+
 TEST_CASE("fs_walk_win leg: a spelling the leg does not serve opens nothing and asks nothing",
           "[fs_walk][fs_win][leg]") {
     WinTree t;

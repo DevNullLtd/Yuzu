@@ -45,7 +45,7 @@
  * optical or RAM drive is dropped and counted (roots_network_skipped, informational), a root whose drive type
  * cannot be told is dropped and constrains the answer (mount_table_unreadable), and so does a known-folder path
  * that names no walkable directory; a UNC path is counted like a network drive. The drive type is asked when a
- * volume's leg opens its root (anything but DriveClass::fixed refuses every call of that leg) and again before
+ * volume's leg tries to open its root (anything but DriveClass::fixed refuses every call of that leg) and again before
  * every file open (volume_is_fixed; the content open asks it once, for its two opens), because a drive letter
  * can be re-pointed inside the scan window: a drive that has stopped being fixed is a refused open, which the walk
  * reports as dir_unreadable or a changed archive, never as an empty directory. A directory is listed from the
@@ -66,6 +66,11 @@
  *    the read answers `refused`, never `not_found`.
  *  - last-write time is compared at 100 ns resolution on the same handle, but a writer that rewrites
  *    a file and restores its size and time cannot be told from no change (the POSIX leg's residual).
+ *  - A directory cannot be renamed while the leg holds a handle to a directory below it (a leg case pins it). What the
+ *    leg holds: the directories of the current path, each released when a later call moves off that path (acquire
+ *    closes the frames that leave it); the walk root (frame 0), until the leg is destroyed; and the directory of a
+ *    pass the stop hook cut (KeptScan), until that pass is continued or dropped. Every directory is opened relative to
+ *    the handle of its parent, so these handles are the leg's confinement and are not released to free a rename.
  *  - Every listing and page reports the identity of the held handle (ListResult::dev, file_id and birth): the
  *    64-bit volume serial, the file id and the creation stamp. The device of a file's stamp (content_stamp) is the
  *    same value, from the one `win_detail::device_of`, so a stamp and the listing of its directory name one volume
@@ -1241,7 +1246,8 @@ open_for_content(const std::string& walk_path, const DriveClassTest& drive_class
 /// for that drive, and the refusal is kept), because everything below the held root handle is opened relative to it, so a drive letter
 /// re-pointed afterwards cannot move a listing. Every call takes the volume's lock: a leg is one walk's, and this is
 /// as safe to call from two threads as the stateless leg it replaces. The handles of the current path stay open
-/// (kMaxPositionDepth + 1 per volume at most) until the destructor.
+/// (kMaxPositionDepth + 1 per volume at most) until a later call moves off that path, the walk root's until the
+/// destructor.
 class WinVolumeLegs {
 public:
     explicit WinVolumeLegs(DriveClassTest drive_class,
