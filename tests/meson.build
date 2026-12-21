@@ -4076,8 +4076,8 @@ test('macOS Endpoint Security app packaging',
   _python3_test,
   args: [files('test_macos_app_packaging.py')],
   suite: 'agent',
-  # ~25 s on the macOS CI runner with 81 cases; more since (governance bci-2).
-  timeout: 90,
+  # 157 cases: 86 s measured on a Mac at load average 22; the bound leaves room for a loaded CI runner.
+  timeout: 240,
 )
 # The user-session bridge's Objective-C++ targets must carry the project's deployment target (their
 # link needs apple_objcpp_link_args, which the loose-lane package builder does not check): agent-core,
