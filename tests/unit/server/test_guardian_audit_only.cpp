@@ -363,6 +363,8 @@ TEST_CASE("audit-only: the allow-list is exact (key, value) pairs, never a subtr
     // drift, so the value is the thing admitted.
     CHECK_FALSE(admitted("SYSTEM\\CurrentControlSet\\Control\\Lsa", "Notification Packages"));
     CHECK_FALSE(admitted("SYSTEM\\CurrentControlSet\\Control\\Lsa", ""));
+    CHECK_FALSE(admitted("SYSTEM\\CurrentControlSet\\Control\\Lsa", "RunAsPPL2"));
+    CHECK_FALSE(admitted("SYSTEM\\CurrentControlSet\\Control\\Lsa", "RunAsPP"));
     CHECK_FALSE(admitted("SOFTWARE\\Policies\\Microsoft\\Windows Defender", "DisableAntiSpyware"));
     // A key beneath an admitted policy area, and a sibling the list does not name.
     CHECK_FALSE(admitted("SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Policy Manager", "PUAProtection"));

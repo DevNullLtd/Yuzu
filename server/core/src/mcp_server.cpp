@@ -2036,14 +2036,16 @@ static const ToolDef kTools[] = {
     {"pin_result_set",
      "Pin a result set, exempting it from TTL expiry. Idempotent — pinning an already-pinned "
      "set is a no-op success, same end state. Owner-scoped; capped at 50 pinned sets per "
-     "owner. REST v1 twin: POST /api/v1/result-sets/{id}/pin.",
+     "owner. REST v1 twin: POST /api/v1/result-sets/{id}/pin."
+     " Approval-gated at the supervised tier: the first call returns approval_required (-32006) with an approval_id and changes nothing; once an administrator approves it, repeat the identical call with that approval_id.",
      R"({"type":"object","properties":{"approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"id":{"type":"string","minLength":1,"maxLength":64}},"required":["id"]})",
      R"j({"type":"object","properties":{)j" YUZU_MCP_RESULT_SET_ROW_PROPS
      R"j(},"required":[)j" YUZU_MCP_RESULT_SET_ROW_REQUIRED R"j(]})j"},
 
     {"unpin_result_set",
      "Unpin a result set, restoring its normal TTL. Idempotent — unpinning an already-unpinned "
-     "set is a no-op success. Owner-scoped. REST v1 twin: POST /api/v1/result-sets/{id}/unpin.",
+     "set is a no-op success. Owner-scoped. REST v1 twin: POST /api/v1/result-sets/{id}/unpin."
+     " Approval-gated at the supervised tier: the first call returns approval_required (-32006) with an approval_id and changes nothing; once an administrator approves it, repeat the identical call with that approval_id.",
      R"({"type":"object","properties":{"approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"id":{"type":"string","minLength":1,"maxLength":64}},"required":["id"]})",
      R"j({"type":"object","properties":{)j" YUZU_MCP_RESULT_SET_ROW_PROPS
      R"j(},"required":[)j" YUZU_MCP_RESULT_SET_ROW_REQUIRED R"j(]})j"},
@@ -2337,7 +2339,7 @@ static const ToolDef kTools[] = {
      "fleet. A write bumps the policy generation, and one that would take the enabled rules past "
      "the 3670016-byte push limit (an estimate) is refused with -32602 and nothing stored: a "
      "disable, a delete and an update that does not grow a rule are never refused on size. "
-     "Every length in this description is in bytes, not characters. "
+     "Every length in this description is in bytes, not characters."
      " Approval-gated at the supervised tier: the first call returns approval_required (-32006) with an approval_id and changes nothing; once an administrator approves it, repeat the identical call with that approval_id.",
      R"j({"type":"object","properties":{)j"
      R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"rule_id":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9._-]+$","description":"Unique Guard identifier"},)j"
@@ -2375,8 +2377,7 @@ static const ToolDef kTools[] = {
      "equals the row this call read: a rule changed by another request in between is "
      "invalid params (rule changed since it was read; read it again and retry) with "
      "nothing written. There is no client-supplied precondition (tracked #4303). "
-     "Marked Destructive but NOT currently approval-gated despite that (tracked #4305) — "
-     "do not assume a confirmation step exists. Fleet-wide; requires GuaranteedState:Write, "
+     "Marked Destructive. Fleet-wide; requires GuaranteedState:Write, "
      "denied outright to a service-scoped API token. REST's twin applies an MFA step-up "
      "check; MCP applies none. Requires a tiered bearer token (a tierless credential is "
      "refused at /mcp/v1/ admission). "
@@ -4088,7 +4089,8 @@ static const ToolDef kTools[] = {
      "principal) is no longer allowed to issue credentials - terminal, ask an administrator, "
      "never retry; and a retryable kInternalError carrying retry_after_ms when the token store is "
      "briefly unavailable. Mirrors POST "
-     "/api/v1/tokens/{id}/rotate. Destructive — requires ApiToken:Rotate.",
+     "/api/v1/tokens/{id}/rotate. Destructive — requires ApiToken:Rotate."
+     " If the response is lost after the ticket was spent, the retry needs a NEW ticket and the 120-second re-serve will usually have lapsed: the predecessor stays valid until its own expiry, so revoke the successor over REST or the dashboard (no ticket) and rotate again.",
      R"j({"type":"object","properties":{)j"
      R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"token_id":{"type":"string","minLength":1,"maxLength":64,"description":"The token_id of the predecessor token being rotated — must be owned by the calling principal"},)j"
      R"j("overlap_days":{"type":"integer","default":7,"minimum":1,"maximum":3650,"description":"Overlap window before the predecessor auto-revokes; rejected outright (never truncated) if it would fall below the 24h floor"})j"
@@ -7217,9 +7219,9 @@ static const ToolSecurityEntry kToolSecurityRows[] = {
     // `operation == "Delete"` rule) — no bespoke policy change needed here.
     // Infrastructure, the securable of the REST routes these mirror. The default service scope
     // (denied) is deliberate: runtime config is platform-wide, so a service-scoped token has no
-    // confined view of it. Not approval-gated on the supervised tier (mcp_policy.hpp), like
-    // Infrastructure:Write on set_crypto_dashboard_layout; the per-key refusal is
-    // config::write_refusal's, not this row's.
+    // confined view of it. Approval-gated on the supervised tier (mcp_policy.hpp: every pair
+    // whose operation is not Read needs a ticket, Infrastructure:Write included); the per-key
+    // refusal is config::write_refusal's, not this row's.
     {"get_runtime_config", {"Infrastructure", "Read"}},
     {"set_runtime_config", {"Infrastructure", "Write"}},
     {"get_plugin_config", {"PluginConfig", "Read"}},
@@ -10926,10 +10928,24 @@ McpServer::HandlerFn McpServer::build_handler(
                     a.erase("approval_id");
                 std::string_view extra_secret_key;
                 if (tool_name == "set_runtime_config" && a.is_object()) {
+                    // The ticket is minted before the handler validates the key, so a spelling
+                    // the handler would refuse (another case, surrounding blanks) must not carry a
+                    // credential into the subject: judge the key lower-cased and trimmed, and a
+                    // key that is not a string masks the value too.
                     const auto k = a.find("key");
-                    if (k != a.end() && k->is_string() &&
-                        yuzu::server::is_secret_config_key(k->get_ref<const std::string&>()))
+                    if (k != a.end() && !k->is_string()) {
                         extra_secret_key = "value";
+                    } else if (k != a.end()) {
+                        std::string key = k->get<std::string>();
+                        const auto first = key.find_first_not_of(" \t\r\n");
+                        const auto last = key.find_last_not_of(" \t\r\n");
+                        key = first == std::string::npos ? std::string{}
+                                                         : key.substr(first, last - first + 1);
+                        for (auto& c : key)
+                            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                        if (yuzu::server::is_secret_config_key(key))
+                            extra_secret_key = "value";
+                    }
                 }
                 auto red = yuzu::server::redact_tool_args_for_ticket(tool_name, std::move(a),
                                                                       over_depth, extra_secret_key);
@@ -14089,8 +14105,9 @@ McpServer::HandlerFn McpServer::build_handler(
             // (readonly/operator refused for every write), the approval ticket (C8, for the
             // definition writes and every delete) and the service-scope default-deny all ran in
             // the generic C8 block above; tier_allows/perm_fn here are the defence-in-depth pair
-            // every sibling tool carries. The ungated create_instruction_set and the Read tools got
-            // NO C8 schema check, so the helper validates every argument itself.
+            // every sibling tool carries. The Read tools get NO C8 schema check (create_instruction_set,
+            // InstructionSet:Write, is ticketed at the supervised tier and is checked there), so
+            // the helper validates every argument itself.
             namespace iauth = yuzu::server::mcp::instruction_authoring;
             auto run_instruction_authoring =
                 [&](const std::function<iauth::Result(const iauth::Ports&)>& op) {
@@ -20055,15 +20072,12 @@ McpServer::HandlerFn McpServer::build_handler(
                 //     belt -- was a SEPARATE question when this was written;
                 //     /mcp/v1/ admission (mcp_admission.hpp, #4309) now
                 //     refuses every empty-tier caller before any tool runs.
-                // (b) Infrastructure:Write is never approval-gated at ANY
-                //     tier (see the #4353 comment just below: it is absent
-                //     from requires_approval()'s Delete/Execution:Execute/
-                //     Policy:Write/Security:Write|Execute/UserManagement:
-                //     Write/ManagementGroup:Write/Workflow:Execute/ApiToken:Write list), and
-                //     tier_allows() already confines operator tier out of
-                //     Infrastructure:Write entirely -- so a supervised-tier
-                //     caller of THIS tool never needed a ticket in the first
-                //     place.
+                // (b) Infrastructure:Write is approval-gated at the
+                //     supervised tier (requires_approval() tickets every
+                //     pair whose operation is not Read), and tier_allows()
+                //     confines the operator tier out of Infrastructure:Write
+                //     entirely -- so a supervised-tier caller of THIS tool
+                //     needs a ticket, and no other tier reaches it.
                 // (c) REST result-set routes carry no step_up_fn (MFA
                 //     step-up), so the deny-and-redirect-to-REST pattern
                 //     other empty-tier-affected tools use for their OWN gap
@@ -20102,10 +20116,11 @@ McpServer::HandlerFn McpServer::build_handler(
                 // conventional name.
                 nlohmann::json req_payload =
                     args.contains("source_payload") ? args["source_payload"] : nlohmann::json::object();
-                // #4353 follow-up: this tool is never approval-gated (Write, but
-                // no ManagementGroup/UserManagement/Security/Policy/Execution
-                // securable_type here - see requires_approval()), so the
-                // schema's maxLength was pure advice until now. Checked ahead
+                // #4353 follow-up: this tool was not approval-gated when this was
+                // written (Infrastructure:Write is now ticketed at the supervised
+                // tier, see requires_approval()), so the schema's maxLength was
+                // pure advice until now. The check stays as defence in depth.
+                // Checked ahead
                 // of the store-availability gate below - a malformed request
                 // is a client error regardless of backend availability.
                 // #4353 follow-up, Gate 3 consistency-auditor/cpp-expert
@@ -20456,9 +20471,11 @@ McpServer::HandlerFn McpServer::build_handler(
                                             "application/json");
                             return;
                         }
-                        // #4353 follow-up: this tool is never approval-gated
-                        // (Inventory:Read, via fleet_read_fn_ above), so the
-                        // schema's maxLength was pure advice until now.
+                        // #4353 follow-up: this tool was not approval-gated when this
+                        // was written (its pair is now Inventory:Write, ticketed at the
+                        // supervised tier; the handler's read gate is Inventory:Read via
+                        // fleet_read_fn_ above), so the schema's maxLength was pure
+                        // advice until now. The check stays as defence in depth.
                         if (cond.plugin.size() > kInventoryQueryPluginMaxLen ||
                             cond.field.size() > kInventoryQueryFieldMaxLen ||
                             cond.op.size() > kInventoryQueryOpMaxLen ||
@@ -20500,8 +20517,10 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                // #4353 follow-up: this tool is never approval-gated, so the
-                // schema's maxLength was pure advice until now. Checked ahead
+                // #4353 follow-up: this tool was not approval-gated when this was
+                // written (its pair is now Inventory:Write, ticketed at the
+                // supervised tier), so the schema's maxLength was pure advice until
+                // now. The check stays as defence in depth. Checked ahead
                 // of the store-availability gates below - a malformed request
                 // is a client error regardless of backend availability (same
                 // reordering rationale as the conditions/parent_id-shape
@@ -21530,8 +21549,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 // #5047 AC2 — see create_result_set's identical comment
                 // above for the full (a)-(d) rationale: (a) the empty-tier
                 // gap is closed at /mcp/v1/ admission (#4309); (b) Infrastructure:Write
-                // is never approval-gated at any tier (confirmed by the
-                // #4353 comment just below); (c) no step_up_fn exists on
+                // is ticketed at the supervised tier and unreachable at the operator
+                // tier (see create_result_set above); (c) no step_up_fn exists on
                 // this route family, so the deny-and-redirect-to-REST
                 // pattern used elsewhere is deliberately not applied; (d)
                 // this fix closes the cross-transport gap for a TIERED
@@ -21590,8 +21609,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 // #5047 AC2 — see create_result_set's identical comment
                 // above for the full (a)-(d) rationale: (a) the empty-tier
                 // gap is closed at /mcp/v1/ admission (#4309); (b) Infrastructure:Write
-                // is never approval-gated at any tier (confirmed by the
-                // #4353 comment just below); (c) no step_up_fn exists on
+                // is ticketed at the supervised tier and unreachable at the operator
+                // tier (see create_result_set above); (c) no step_up_fn exists on
                 // this route family, so the deny-and-redirect-to-REST
                 // pattern used elsewhere is deliberately not applied; (d)
                 // this fix closes the cross-transport gap for a TIERED
@@ -37617,8 +37636,9 @@ McpServer::HandlerFn McpServer::build_handler(
             // a supervised token cannot self-mint a fresh credential without a
             // human four-eyes approval, closing the self-mint-then-persist risk
             // step-up exists to prevent. This is a DIFFERENT posture from
-            // rotate_api_token/unlock_account below: rotate_api_token stays
-            // deliberately ungated for the three structural reasons documented at
+            // rotate_api_token/unlock_account below: rotate_api_token is ticket-free
+            // at the operator tier (tier_allows() admits ApiToken:Rotate there) and
+            // ticketed at the supervised tier, for the structural reasons documented at
             // mcp_policy.hpp's ApiToken:Rotate comment (self-service,
             // authority-inheriting, lifetime-neutral -- none of which hold for a
             // freshly-minted token), and unlock_account IS approval-gated via the

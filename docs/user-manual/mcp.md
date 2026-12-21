@@ -404,7 +404,7 @@ as defence in depth; a tier-less caller no longer reaches them.
 The approval column has two exceptions, both closed lists: the tools `cancel_execution`,
 `create_file_search_job` and `cancel_file_search_job`, and the two permission pairs
 `AccessReview:Attest` and `Approval:Approve` (`approve_request` and `reject_request` are refused
-over MCP for a different reason, see their rows). A supervised token calls the two pairs, `cancel_execution` and `cancel_file_search_job` with no ticket.
+over MCP for a different reason, see their rows). A supervised token calls `cancel_execution` and `cancel_file_search_job` with no ticket, and so it does the tools on the `AccessReview:Attest` pair.
 `create_file_search_job` takes no MCP ticket and runs under the file search job's own approval. Over REST, five
 Guardian routes admit a call that creates, stores or sends only audit-mode rules on allow-listed targets
 without a ticket for a supervised token (see "Supervised-tier tokens" under Guaranteed State in

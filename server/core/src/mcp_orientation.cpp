@@ -423,7 +423,7 @@ constexpr std::array<ToolFamily, 45> kFamilies{{
     {"DEX signals",
      "digital-employee-experience reliability signals and their scope/detail, plus the customer "
      "score policy (get_dex_score_policy; set_dex_score_policy and reset_dex_score_policy are "
-     "supervised-tier writes, reset also approval-gated), and fleet application usage "
+     "supervised-tier writes, both approval-gated), and fleet application usage "
      "(get_dex_apps_usage: Forensics:Read as well, audited before the read)",
      kDexSignals},
     {"DEX performance",

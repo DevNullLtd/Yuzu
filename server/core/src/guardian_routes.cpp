@@ -1746,14 +1746,25 @@ void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
     b.updated_by = session->username;
     if (!admission_audit_ok(audit_fn_, req, res, "guaranteed_state.baseline.create", ""))
         return; // admitted without a ticket and the audit row could not be stored: 503, no change
+    // After the `attempted` row of an admission without a ticket, every failure writes its own
+    // outcome row, so the trail never stops at "attempted".
+    const auto fail_after_attempt = [&](const std::string& target, const std::string& msg) {
+        if (guardian::admitted_without_ticket())
+            (void)detail::emit_behavioral_audit(audit_fn_, req, res,
+                                                "guaranteed_state.baseline.create", "failure",
+                                                "GuaranteedState", target, "name=" + name);
+        fail(msg);
+    };
     auto created = baseline_store_->create_baseline(b);
     if (!created)
-        return fail("Create failed: " + std::string(strip_conflict_prefix(created.error())));
+        return fail_after_attempt(
+            "", "Create failed: " + std::string(strip_conflict_prefix(created.error())));
     const std::string id = *created;
 
     if (!member_ids.empty())
         if (auto r = baseline_store_->set_members(id, member_ids); !r)
-            return fail("Baseline created, but adding Guards failed: " + r.error());
+            return fail_after_attempt(id,
+                                      "Baseline created, but adding Guards failed: " + r.error());
 
     (void)detail::emit_behavioral_audit(
         audit_fn_, req, res, "guaranteed_state.baseline.create", "success", "GuaranteedState", id,
@@ -1860,6 +1871,45 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     // The row as it stands now, kept so an admitted deploy can be put back exactly if the set it
     // wrote turns out not to be an audit set (see the re-judgement after the write below).
     const Baseline prior = *b;
+    enum class PutBack { kRestored, kSuperseded, kFailed };
+    // Put the row back to `prior` after an admission refused what this request just wrote. It
+    // restores only while the row still holds what THIS request wrote: a concurrent edit or deploy
+    // of the same Baseline is not overwritten with the older copy (that request's own judgement
+    // stands). One retry on a store fault; the generation moves again so the reconcile converges
+    // the agents to the restored set. The write itself cannot be made conditional without a
+    // BaselineStore change, so the check-then-write window is a few milliseconds, not zero.
+    const auto put_back = [&]() -> PutBack {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const auto stored = baseline_store_->get_baseline(baseline_id);
+            if (!stored)
+                continue;
+            if (stored->deployed_snapshot != b->deployed_snapshot ||
+                stored->deployed_at != b->deployed_at)
+                return PutBack::kSuperseded;
+            if (baseline_store_->update_baseline(prior).has_value()) {
+                if (store_)
+                    store_->bump_policy_generation();
+                return PutBack::kRestored;
+            }
+        }
+        spdlog::error("Guardian deploy: Baseline {} could not be put back after an audit-only "
+                      "refusal; its stored snapshot is not covered by the admission",
+                      ::yuzu::log_key_token(baseline_id));
+        return PutBack::kFailed;
+    };
+    const auto put_back_words = [](PutBack r) -> std::string {
+        switch (r) {
+        case PutBack::kRestored:
+            return "the Baseline was put back";
+        case PutBack::kSuperseded:
+            return "the Baseline was changed by another request meanwhile and was left as that "
+                   "request set it";
+        case PutBack::kFailed:
+            break;
+        }
+        return "RESTORE FAILED: the stored snapshot is not covered by the admission, re-deploy "
+               "with a ticket or delete the Baseline";
+    };
 
     // Mark deployed (lifecycle + deploy stamps). Re-deploy just refreshes them.
     b->lifecycle = kBaselineDeployed;
@@ -1891,23 +1941,25 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
 
     // An audit-only admission is judged once more on what is now STORED, before the generation
     // moves and before anything is sent: a rule that became an enforce rule between the first
-    // look and the write is caught here, and the row is put back, so the snapshot the heartbeat
-    // reconcile reads never holds a set the admission did not cover. (The reconcile has no
-    // caller to judge; the write is the one place the judgement can sit.)
+    // look and the write is caught here and the row is put back. This narrows the time the
+    // stored snapshot can hold a set the admission did not cover to the few statements between
+    // the write and the put-back; it does not remove it (the reconcile has no caller to judge,
+    // so the write is the one place the judgement can sit).
     if (const auto* admission = guardian::AuditOnlyAdmissionScope::current();
         admission != nullptr && admission->audit_only() && !deploy_set_is_audit_only(baseline_id)) {
-        const bool restored = baseline_store_->update_baseline(prior).has_value();
+        const PutBack result = put_back();
         (void)detail::emit_behavioral_audit(
-            audit_fn_, req, res, "guaranteed_state.baseline.deploy", "denied", "GuaranteedState",
-            baseline_id,
-            std::string("audit-only admission refused the stored set; ") +
-                (restored ? "the Baseline was put back" : "RESTORE FAILED: re-deploy or delete it"));
-        res.set_content(panel(restored ? "Deploy refused: a rule in the set to deploy is not an "
-                                         "audit-mode rule on an ordinary target. The Baseline was "
-                                         "left as it was."
-                                       : "Deploy refused, and the Baseline could not be put back. "
-                                         "Re-deploy it or delete it."),
-                        "text/html; charset=utf-8");
+            audit_fn_, req, res, "guaranteed_state.baseline.deploy",
+            result == PutBack::kFailed ? "failure" : "denied", "GuaranteedState", baseline_id,
+            "audit-only admission refused the stored set; " + put_back_words(result));
+        res.set_content(
+            panel(result == PutBack::kFailed
+                      ? "Deploy refused, and the Baseline could not be put back: its stored set "
+                        "is not covered by the ticket-free admission. Re-deploy it with a ticket "
+                        "or delete it."
+                      : "Deploy refused: a rule in the set to deploy is not an audit-mode rule on "
+                        "an ordinary target. Nothing was sent."),
+            "text/html; charset=utf-8");
         return;
     }
 
@@ -1929,22 +1981,21 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     // is not an audit rule on an allow-listed target (the rules changed after the pre-persist
     // judgement above). Nothing was sent; say so instead of "push not wired".
     if (pushed == guardian::kPushAuditOnlyRefused) {
-        // The generation has already moved, so put the row back and move it again: the reconcile
-        // then converges the agents to the set that was in force before this deploy.
-        const bool restored = baseline_store_->update_baseline(prior).has_value();
-        if (restored && store_)
-            store_->bump_policy_generation();
+        // The generation has already moved, so the put-back moves it again: the reconcile then
+        // converges the agents to the set that was in force before this deploy.
+        const PutBack result = put_back();
         (void)detail::emit_behavioral_audit(
-            audit_fn_, req, res, "guaranteed_state.baseline.deploy", "denied", "GuaranteedState",
-            baseline_id,
-            std::string("audit-only admission refused the send set; nothing sent; ") +
-                (restored ? "the Baseline was put back" : "RESTORE FAILED: re-deploy or delete it"));
-        res.set_content(panel(restored ? "Deploy refused and nothing was sent: the set to send "
-                                         "holds a rule that is not an audit-mode rule on an "
-                                         "ordinary target. The Baseline was left as it was."
-                                       : "Deploy refused and nothing was sent, but the Baseline "
-                                         "could not be put back. Re-deploy it or delete it."),
-                        "text/html; charset=utf-8");
+            audit_fn_, req, res, "guaranteed_state.baseline.deploy",
+            result == PutBack::kFailed ? "failure" : "denied", "GuaranteedState", baseline_id,
+            "audit-only admission refused the send set; nothing sent; " + put_back_words(result));
+        res.set_content(
+            panel(result == PutBack::kFailed
+                      ? "Deploy refused and nothing was sent, but the Baseline could not be put "
+                        "back: its stored set is not covered by the ticket-free admission. "
+                        "Re-deploy it with a ticket or delete it."
+                      : "Deploy refused and nothing was sent: the set to send holds a rule that "
+                        "is not an audit-mode rule on an ordinary target."),
+            "text/html; charset=utf-8");
         return;
     }
 
@@ -2040,10 +2091,19 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
     b->updated_by = session->username;
     if (!admission_audit_ok(audit_fn_, req, res, "guaranteed_state.baseline.update", baseline_id))
         return; // admitted without a ticket and the audit row could not be stored: 503, no change
+    // After the `attempted` row of an admission without a ticket, every failure writes its own
+    // outcome row, so the trail never stops at "attempted".
+    const auto fail_after_attempt = [&](const std::string& msg) {
+        if (guardian::admitted_without_ticket())
+            (void)detail::emit_behavioral_audit(audit_fn_, req, res,
+                                                "guaranteed_state.baseline.update", "failure",
+                                                "GuaranteedState", baseline_id, "name=" + name);
+        fail(msg);
+    };
     if (auto r = baseline_store_->update_baseline(*b); !r)
-        return fail("Save failed: " + std::string(strip_conflict_prefix(r.error())));
+        return fail_after_attempt("Save failed: " + std::string(strip_conflict_prefix(r.error())));
     if (auto r = baseline_store_->set_members(baseline_id, member_ids); !r)
-        return fail("Saved name, but updating Guards failed: " + r.error());
+        return fail_after_attempt("Saved name, but updating Guards failed: " + r.error());
 
     const bool deployed = b->lifecycle == kBaselineDeployed;
     (void)detail::emit_behavioral_audit(

@@ -3230,9 +3230,11 @@ TEST_CASE("audit-only fragments: a rule that becomes an enforce rule between the
     auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl-ok/deploy", "",
                                "application/x-www-form-urlencoded");
     REQUIRE(res != nullptr);
-    CHECK(res->body.find("left as it was") != std::string::npos);
+    CHECK(res->body.find("Nothing was sent") != std::string::npos);
     CHECK(h.baselines->get_baseline("bl-ok")->lifecycle == kBaselineDraft);
     CHECK(h.baselines->get_baseline("bl-ok")->deployed_snapshot.empty());
+    CHECK(h.baselines->get_baseline("bl-ok")->deployed_by.empty());
+    CHECK(h.baselines->get_baseline("bl-ok")->deployed_at == 0);
     const auto deployed = h.baselines->deployed_member_rule_ids();
     REQUIRE(deployed.has_value());
     CHECK(deployed->empty()); // what the heartbeat reconcile reads
@@ -3249,12 +3251,17 @@ TEST_CASE("audit-only fragments: a fan-out refusal after the write puts the Base
     h.seed_rule(make_audit_rule("a1", "AuditOne"));
     h.seed_baseline("bl-ok", "BLOk", {"a1"});
     h.push_result = yuzu::server::guardian::kPushAuditOnlyRefused;
+    const auto generation_before = h.store->current_policy_generation().value_or(0);
 
     auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl-ok/deploy", "",
                                "application/x-www-form-urlencoded");
     REQUIRE(res != nullptr);
-    CHECK(res->body.find("left as it was") != std::string::npos);
+    CHECK(res->body.find("nothing was sent") != std::string::npos);
     CHECK(h.baselines->get_baseline("bl-ok")->lifecycle == kBaselineDraft);
+    // The deploy moved the generation and the put-back moved it again, so a reconcile converges
+    // the agents to the set that was in force before.
+    CHECK(h.store->current_policy_generation().value_or(0) >= generation_before + 2);
+    CHECK(h.audit_count("guaranteed_state.baseline.deploy", "denied") == 1);
     const auto deployed = h.baselines->deployed_member_rule_ids();
     REQUIRE(deployed.has_value());
     CHECK(deployed->empty());
@@ -3328,6 +3335,7 @@ TEST_CASE("audit-only fragments: an empty or all-dangling set is not admitted, a
     auto d1 = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl-ok/deploy", "",
                               "application/x-www-form-urlencoded");
     REQUIRE(d1 != nullptr);
+    REQUIRE(h.baselines->get_baseline("bl-ok")->lifecycle == kBaselineDeployed); // the union is not empty
     h.session_mcp_tier = "supervised";
     auto d2 = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl-empty/deploy", "",
                               "application/x-www-form-urlencoded");
@@ -3351,6 +3359,7 @@ TEST_CASE("audit-only fragments: an edit is judged on the Baseline's own members
     auto d = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl-enf/deploy", "",
                              "application/x-www-form-urlencoded");
     REQUIRE(d != nullptr);
+    REQUIRE(h.baselines->get_baseline("bl-enf")->lifecycle == kBaselineDeployed);
     h.session_mcp_tier = "supervised";
 
     // bl-enf is deployed and holds an enforce rule: its edit still needs a ticket, since the edit
@@ -3366,4 +3375,29 @@ TEST_CASE("audit-only fragments: an edit is judged on the Baseline's own members
     REQUIRE(edit_ok != nullptr);
     CHECK(edit_ok->status == 200);
     CHECK(h.baselines->get_baseline("bl-ok")->name == "BLOk2");
+}
+
+TEST_CASE("audit-only fragments: a store failure after the `attempted` row writes a failure outcome "
+          "row, so the trail never stops at attempted",
+          "[pg][guardian_routes][baseline][audit_only][security]") {
+    Harness h;
+    h.mirror_supervised_gate = true;
+    h.session_mcp_tier = "supervised";
+    h.seed_rule(make_audit_rule("a1", "AuditOne"));
+    h.seed_baseline("bl-ok", "BLOk", {"a1"});
+    h.seed_baseline("bl-other", "BLOther", {"a1"});
+
+    // A rename onto an existing name conflicts in the store, after the admission's row.
+    auto edit = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl-ok",
+                                "name=BLOther&guards=AuditOne", "application/x-www-form-urlencoded");
+    REQUIRE(edit != nullptr);
+    CHECK(h.audit_count("guaranteed_state.baseline.update", "attempted") == 1);
+    CHECK(h.audit_count("guaranteed_state.baseline.update", "failure") == 1);
+    CHECK(h.audit_count("guaranteed_state.baseline.update", "success") == 0);
+
+    auto create = h.sink.dispatch("POST", "/fragments/guardian/baselines",
+                                  "name=BLOther&guards=AuditOne", "application/x-www-form-urlencoded");
+    REQUIRE(create != nullptr);
+    CHECK(h.audit_count("guaranteed_state.baseline.create", "attempted") == 1);
+    CHECK(h.audit_count("guaranteed_state.baseline.create", "failure") == 1);
 }

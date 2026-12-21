@@ -5934,8 +5934,8 @@ this section does not restate them.
   successor inherits the sibling's own tier/scope, never the attacker's — so
   this stays an availability/credential-capture residual, not an
   authorization one, and the disposition is unchanged: `ApiToken:Rotate`
-  remains deliberately not approval-gated (see above), and this is accepted,
-  not fixed, by this decision.
+  remains deliberately not approval-gated at the operator tier (the supervised tier
+  asks for a ticket, see above), and this is accepted, not fixed, by this decision.
 - **The guard's blocking of the DE-escalating direction was decided and
   fixed by #2963 — a single full-authority exception, not a tier lattice.**
   The guard was originally bare equality, not "no broader than": a cookie

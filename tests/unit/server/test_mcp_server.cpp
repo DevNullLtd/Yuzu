@@ -5964,6 +5964,8 @@ TEST_CASE("MCP approval ticket: set_plugin_secret, create_offload_target and act
          "auth_credential"},
         {"activate_platform_license", {{"organization", "o"}, {"license_key", kSecret}},
          "license_key"},
+        // set_runtime_config: the value is a credential for a secret key.
+        {"set_runtime_config", {{"key", "oidc_client_secret"}, {"value", kSecret}}, "value"},
     };
     for (const auto& c : cases) {
         INFO(c.tool);
@@ -5984,6 +5986,21 @@ TEST_CASE("MCP approval ticket: set_plugin_secret, create_offload_target and act
         // The rest of the subject stays readable to the approver.
         CHECK(row->scope_expression.find(c.secret_key) != std::string::npos);
     }
+
+    // A spelling of the key the schema refuses mints no ticket at all, so the credential never
+    // reaches a ticket subject by that route either.
+    nlohmann::json bad = {{"jsonrpc", "2.0"},
+                          {"method", "tools/call"},
+                          {"id", 2},
+                          {"params",
+                           {{"name", "set_runtime_config"},
+                            {"arguments", {{"key", " OIDC_Client_Secret "}, {"value", kSecret}}}}}};
+    auto refused = ts.call(bad.dump());
+    REQUIRE(refused);
+    const auto refused_body = nlohmann::json::parse(refused->body);
+    REQUIRE(refused_body.contains("error"));
+    CHECK(refused_body["error"]["code"].get<int>() == -32602);
+    CHECK_FALSE(refused_body["error"]["data"].contains("approval_id"));
 }
 
 TEST_CASE("MCP approval ticket: the bound subject never holds a raw secret argument, and the "

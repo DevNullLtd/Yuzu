@@ -121,8 +121,8 @@ def problems() -> list[str]:
 
     srv = read("server.cpp")
     if len(re.findall(r"AuditOnlyAdmissionScope::current\(\)", srv)) != 0:
-        out.append("server.cpp: the push fan-out must ask guardian::push_set_refused_by_admission(, "
-                   "not read the scope itself")
+        out.append("server.cpp: the push fan-out must ask guardian::push_set_refused_by_admission() "
+                   "and must not read the scope itself")
     calls = [m.start() for m in re.finditer(r"guardian::push_set_refused_by_admission\(", srv)]
     refusals = [m.start() for m in re.finditer(r"return guardian::kPushAuditOnlyRefused;", srv)]
     if len(calls) != 1 or len(refusals) != 1:

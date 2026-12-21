@@ -250,18 +250,21 @@ std::string approval_gated_remediation(std::string_view securable_type, std::str
                                        std::string_view method, std::string_view path,
                                        const AuthRoutes::ApprovalGatedToolsFn& tools_for_pair) {
     // The five Guardian routes that admit an audit-only call without a ticket. A refused call on
-    // one of them held an enforce rule, or an audit rule outside the allow-list, or something the
-    // server could not read; there is no ticket flow on the route for it.
+    // one of them held an enforce rule, an audit rule outside the allow-list, an empty set
+    // (nothing to send or store), or something the server could not read; there is no ticket
+    // flow on the route for it.
     if (securable_type == "GuaranteedState" && guardian::is_audit_only_route(method, path))
         return "this call is approval-gated for the supervised MCP tier and this route has no "
                "ticket flow for it. A supervised token needs no ticket when everything the call "
                "creates, stores or sends is an audit-mode rule on an ordinary target (a policy "
                "flag, a service state or a file existence check); this call held an enforce-mode "
                "rule, an audit rule whose target is outside that allow-list (for example a file "
-               "hash or a registry key that is not a policy area), or a set the server could not "
-               "read. Use audit-mode rules on ordinary targets, a credential without an MCP "
-               "tier, or the MCP tools create_guardian_rule, update_guardian_rule and "
-               "push_guardian_rules (ticket-then-recall)";
+               "hash, or a registry key and value name that is not on the exact list), an empty "
+               "set, or a set the server could not read. Use audit-mode rules on ordinary "
+               "targets or a credential without an MCP tier; a rule create or update and a push "
+               "(not the Baseline routes, which have no MCP twin) can instead use the MCP tools "
+               "create_guardian_rule, update_guardian_rule and push_guardian_rules "
+               "(ticket-then-recall)";
     if (securable_type == "Workflow" && operation == "Execute")
         return "this operation is approval-gated for the supervised MCP tier; call the MCP "
                "execute_workflow tool (POST /mcp/v1/) with an idempotency_key: the first call "

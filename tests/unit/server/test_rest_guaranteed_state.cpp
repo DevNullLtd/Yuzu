@@ -14816,3 +14816,66 @@ TEST_CASE("REST gs.push: a supervised token needs no ticket when every deployed 
     REQUIRE(cookie);
     CHECK(cookie->status == 202);
 }
+
+TEST_CASE("REST gs.rules create and push: an admitted ticket-free call writes its attempted row "
+          "with the admission marker first, is refused when that row cannot be stored, and an "
+          "empty deployed set is not admitted",
+          "[pg][rest][guaranteed_state][create][push][audit_only][security]") {
+    RestGsHarness h;
+    h.mirror_supervised_gate = true;
+    REQUIRE(h.baseline_store != nullptr);
+    const auto marked = [&](const char* action) {
+        for (const auto& r : h.audit_log)
+            if (r.action == action && r.result == "attempted" &&
+                r.detail.find("admission=audit_only_no_ticket") != std::string::npos)
+                return true;
+        return false;
+    };
+
+    // Create: the marker row is written, and the rule is stored.
+    h.session_mcp_tier = "supervised";
+    auto ok = h.sink.Post("/api/v1/guaranteed-state/rules", audit_rule_body("r-a", "A").dump());
+    REQUIRE(ok);
+    CHECK(ok->status == 201);
+    CHECK(marked("guaranteed_state.rule.create"));
+
+    // Create with a failing audit store: 503 and nothing stored.
+    h.audit_succeeds = false;
+    auto refused = h.sink.Post("/api/v1/guaranteed-state/rules", audit_rule_body("r-b", "B").dump());
+    REQUIRE(refused);
+    CHECK(refused->status == 503);
+    auto none = h.store->get_rule("r-b");
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none->has_value());
+    h.audit_succeeds = true;
+
+    // Push with nothing deployed: not admitted (an empty set would converge agents to no guards).
+    nlohmann::json push = {{"full_sync", true}};
+    auto empty = h.sink.Post("/api/v1/guaranteed-state/push", push.dump());
+    REQUIRE(empty);
+    CHECK(empty->status == 403);
+
+    // Push of an audit-only deployed set carries the marker on its attempted row.
+    Baseline b;
+    b.baseline_id = "bl-audit";
+    b.name = "bl-audit";
+    REQUIRE(h.baseline_store->create_baseline(b));
+    REQUIRE(h.baseline_store->set_members("bl-audit", {"r-a"}));
+    auto got = h.baseline_store->get_baseline("bl-audit");
+    REQUIRE(got.has_value());
+    got->lifecycle = kBaselineDeployed;
+    got->deployed_snapshot = nlohmann::json(std::vector<std::string>{"r-a"}).dump();
+    REQUIRE(h.baseline_store->update_baseline(*got));
+    auto pushed = h.sink.Post("/api/v1/guaranteed-state/push", push.dump());
+    REQUIRE(pushed);
+    CHECK(pushed->status == 202);
+    CHECK(marked("guaranteed_state.push"));
+
+    // An operator-tier-free caller (untiered) writes no marker row.
+    h.audit_log.clear();
+    h.session_mcp_tier.clear();
+    auto cookie = h.sink.Post("/api/v1/guaranteed-state/push", push.dump());
+    REQUIRE(cookie);
+    CHECK(cookie->status == 202);
+    CHECK_FALSE(marked("guaranteed_state.push"));
+}

@@ -3332,6 +3332,8 @@ TEST_CASE("AuthRoutes::require_scoped_permission_outcome - the second mirror sit
     // exactly as an untiered token of the same user is.
     yuzu::server::guardian::AuditOnlyAdmissionScope scope(
         yuzu::server::guardian::AuditOnlyRoute::kRuleCreate, true);
+    const auto admin_untiered = gate(bearer("test_user", ""), "/api/v1/guaranteed-state/rules");
+    CHECK(admin_untiered.first == ScopedGateOutcome::Admitted); // the baseline the comparison rests on
     const auto plain_untiered = gate(bearer("plain_user", ""), "/api/v1/guaranteed-state/rules");
     const auto plain_supervised =
         gate(bearer("plain_user", "supervised"), "/api/v1/guaranteed-state/rules");
