@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstring>
@@ -144,16 +145,20 @@ FileEaResult read_flow(const FileEaOps& ops, Clock::time_point stop_at) {
 struct WriteRequest {
     std::string value;
     fr::FileStamp expected;
+    std::shared_ptr<const std::atomic<bool>> cancel; ///< the caller's stop flag: a copy the worker owns; null never cancels
 };
 
 /// The one set of one record, then the stamp again. The call's own stop point is checked first: a worker that
 /// the driver has already given up on sets nothing. The set moves the change time, so the stamp after it holds
 /// when the file is still the one that was hashed (volume, id, size and last-write time as `expected` had them).
 FileEaResult set_flow(const FileEaOps& ops, std::string_view record, const fr::FileStamp& expected,
-                      Clock::time_point stop_at) {
+                      Clock::time_point stop_at, const std::atomic<bool>* cancel) {
     namespace ea = yuzu::shared::ntfs_ea;
     if (Clock::now() >= stop_at)
         return answer(Outcome::timeout);
+    // The caller's stop flag, read immediately before the one set. A set already issued to the OS completes.
+    if (cancel != nullptr && cancel->load())
+        return answer(Outcome::cancelled);
     const auto status = ops.set(record);
     switch (ea::classify_ea_status(status)) {
     case ea::EaStatus::success:
@@ -214,7 +219,7 @@ FileEaResult write_flow(const FileEaOps& ops, const WriteRequest& request, Clock
     const auto record = yuzu::shared::ntfs_ea::encode_full_ea(kFileTagEaName, request.value);
     if (!record)
         return answer(Outcome::invalid_value);
-    return set_flow(ops, *record, request.expected, stop_at);
+    return set_flow(ops, *record, request.expected, stop_at, request.cancel.get());
 }
 
 /// One call, built on the calling thread. The worker owns it: it can outlive the call.
@@ -241,6 +246,7 @@ FileEaResult run_flow(const Call& call, Clock::time_point stop_at) {
 struct WriteView {
     std::string_view value;
     const fr::FileStamp& expected;
+    std::shared_ptr<const std::atomic<bool>> cancel;
 };
 
 /// The one flow behind the exported functions and the test seams. The driver is instantiated here so every
@@ -257,7 +263,7 @@ FileEaResult run(SingleFlightSlot& slot, Make&& make, const WriteView* write, st
     auto call = bounded_run::contained_setup([&make, write] {
         Call built{make(), std::nullopt};
         if (write)
-            built.write = WriteRequest{std::string(write->value), write->expected};
+            built.write = WriteRequest{std::string(write->value), write->expected, write->cancel};
         return built;
     });
     if (!call || !call->ops)
@@ -458,11 +464,12 @@ FileEaResult read_tag_ea_bounded([[maybe_unused]] void* file_handle,
 
 FileEaResult write_tag_ea_bounded([[maybe_unused]] void* file_handle, std::string_view value,
                                   [[maybe_unused]] const fr::FileStamp& expected,
+                                  [[maybe_unused]] std::shared_ptr<const std::atomic<bool>> cancel,
                                   [[maybe_unused]] std::chrono::milliseconds deadline) {
     if (auto refused = refuse_value(value))
         return *refused;
 #ifdef _WIN32
-    const WriteView write{value, expected};
+    const WriteView write{value, expected, std::move(cancel)};
     return run_on_handle(file_handle, EaAccess::write, &write, deadline);
 #else
     return no_handle_here();
@@ -480,10 +487,11 @@ FileEaResult read_tag_ea_unexposed_for_test(SingleFlightSlot& slot, const FileEa
 }
 
 FileEaResult write_tag_ea_for_test(SingleFlightSlot& slot, const FileEaSetup& setup, std::string_view value,
-                                   const fr::FileStamp& expected, std::chrono::milliseconds deadline) {
+                                   const fr::FileStamp& expected, std::shared_ptr<const std::atomic<bool>> cancel,
+                                   std::chrono::milliseconds deadline) {
     if (auto refused = refuse_value(value))
         return *refused;
-    const WriteView write{value, expected};
+    const WriteView write{value, expected, std::move(cancel)};
     return run(slot, setup, &write, deadline, nullptr);
 }
 

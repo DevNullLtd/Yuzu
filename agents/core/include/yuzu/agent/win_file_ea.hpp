@@ -103,8 +103,9 @@
  * runs and the duplicate is closed on the calling thread. A duplicate that cannot be made (a null or invalid
  * handle, or an OS error from DuplicateHandle) is not a setup that failed: the call answers `Completed` with
  * `unknown` or the mapped refusal and the OS code, before any slot is taken. A throw inside the worker answers `Completed` with
- * outcome `unknown`, never `TimedOut`. The write has no cancel flag: one short call under a ceiling checks its
- * own stop point before the set.
+ * outcome `unknown`, never `TimedOut`. The write takes the caller's stop flag and reads it with its own stop
+ * point immediately before the one set (`cancelled`, nothing written); a set already issued to the OS completes,
+ * and the read has no flag: one short call under a ceiling checks its own stop point.
  *
  * WHO CLOSES THE HANDLES. The duplicate is made on the calling thread, the only thread on which the caller's
  * handle is known to be open, and handed to the worker: once a call is admitted the worker is the sole owner
@@ -126,6 +127,7 @@
  * every OS), and every other call is `unsupported`.
  */
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -167,6 +169,7 @@ enum class FileEaOutcome {
     unchanged,         ///< write: the attribute already held exactly these bytes; nothing was written
     changed,           ///< the stamp differs from `expected`, moved during the call, or the attribute handle is another file
     timeout,           ///< the call's own stop point passed before the set; nothing was written
+    cancelled,         ///< write: the caller's stop flag was set before the set; nothing was written
     not_regular,       ///< a directory, a device or not a disk file
     link,              ///< a reparse point that is not a placeholder
     placeholder,       ///< an offline or recall-on-open or recall-on-data-access file
@@ -222,10 +225,14 @@ YUZU_EXPORT FileEaResult read_tag_ea_bounded(void* file_handle, std::chrono::mil
 
 /// Writes `value` (1 to kFileTagEaMaxValueBytes bytes: anything else is `invalid_value` with no OS call) as the
 /// one attribute of the file the caller holds `file_handle` on, if the file still has the stamp `expected`
-/// (what `changed` means, above). No default arguments. A build with no such handle answers Completed with
-/// `invalid_value` for an empty or over-cap value and `unsupported` otherwise.
+/// (what `changed` means, above). `cancel` is the caller's stop flag (a flag from make_hash_cancel_flag(), whose
+/// control block is agent-core's): the worker holds a copy and reads it immediately before the one set, and a set
+/// seen with the flag raised is `cancelled` with nothing written; a null `cancel` never cancels. No default
+/// arguments. A build with no such handle answers Completed with `invalid_value` for an empty or over-cap value
+/// and `unsupported` otherwise.
 YUZU_EXPORT FileEaResult write_tag_ea_bounded(void* file_handle, std::string_view value,
                                               const yuzu::shared::fs_read::FileStamp& expected,
+                                              std::shared_ptr<const std::atomic<bool>> cancel,
                                               std::chrono::milliseconds deadline);
 
 /// Test seams: the same driver, flows and results as the two calls, over ops built by `setup` on the calling
@@ -240,6 +247,7 @@ YUZU_EXPORT FileEaResult read_tag_ea_unexposed_for_test(SingleFlightSlot& slot, 
 YUZU_EXPORT FileEaResult write_tag_ea_for_test(SingleFlightSlot& slot, const FileEaSetup& setup,
                                                std::string_view value,
                                                const yuzu::shared::fs_read::FileStamp& expected,
+                                               std::shared_ptr<const std::atomic<bool>> cancel,
                                                std::chrono::milliseconds deadline);
 
 } // namespace yuzu::agent::win

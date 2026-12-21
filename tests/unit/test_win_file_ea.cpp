@@ -294,7 +294,7 @@ FileEaResult write_over(const std::shared_ptr<Calls>& calls, std::string_view va
                         std::optional<std::string_view> current, const FileStamp& expected) {
     const auto reply = [&](std::uint32_t nt_status, std::uint64_t returned, std::shared_ptr<Buffer> buffer) {
         return write_tag_ea_for_test(
-            fresh_slot(), [=] { return replying_ops(calls, nt_status, returned, buffer); }, value, expected,
+            fresh_slot(), [=] { return replying_ops(calls, nt_status, returned, buffer); }, value, expected, nullptr,
             kNeverHit);
     };
     if (!current)
@@ -491,7 +491,7 @@ TEST_CASE("read and write: a setup that outlasts the call's deadline is TimedOut
             never.wait_until(lock, std::chrono::steady_clock::now() + 5ms, [] { return false; });
             return counted_ops(calls, regular_file());
         };
-        const auto r = write ? write_tag_ea_for_test(slot, slow, "tag", regular_file().stamp, 1ms)
+        const auto r = write ? write_tag_ea_for_test(slot, slow, "tag", regular_file().stamp, nullptr, 1ms)
                              : read_tag_ea_for_test(slot, slow, 1ms);
         CHECK(r.status == BoundedStatus::TimedOut);
         CHECK(r.value.empty());
@@ -968,7 +968,7 @@ TEST_CASE("write: an empty or over-cap value is invalid_value before any setup o
                 ++setups;
                 return counted_ops(std::make_shared<Calls>(), regular_file());
             },
-            value, regular_file().stamp, kNeverHit);
+            value, regular_file().stamp, nullptr, kNeverHit);
         CHECK(r.status == BoundedStatus::Completed);
         CHECK(r.outcome == FileEaOutcome::invalid_value);
         CHECK(setups == 0);
@@ -1001,7 +1001,7 @@ TEST_CASE("write: a setup that throws std::bad_alloc is Rejected, runs no op and
     };
     FileEaResult r;
     yuzu::test::must_return_within(10s, "tag write with a setup that throws", [&] {
-        r = write_tag_ea_for_test(slot, throwing, "payload", regular_file().stamp, kNeverHit);
+        r = write_tag_ea_for_test(slot, throwing, "payload", regular_file().stamp, nullptr, kNeverHit);
     });
     CHECK(r.status == BoundedStatus::Rejected);
     CHECK(r.value.empty());
@@ -1014,7 +1014,7 @@ TEST_CASE("write: a setup that throws std::bad_alloc is Rejected, runs no op and
 
     // Ops that are not there are a setup that failed too.
     const auto none = write_tag_ea_for_test(slot, [] { return std::unique_ptr<FileEaOps>{}; }, "payload",
-                                            regular_file().stamp, kNeverHit);
+                                            regular_file().stamp, nullptr, kNeverHit);
     CHECK(none.status == BoundedStatus::Rejected);
 }
 
@@ -1050,7 +1050,7 @@ TEST_CASE("write: an op that throws on the worker is Completed/unknown, never Ti
                     }
                     return ops;
                 },
-                "payload", regular_file().stamp, kNeverHit);
+                "payload", regular_file().stamp, nullptr, kNeverHit);
             check_ended(r, FileEaOutcome::unknown);
             CHECK(calls->set == (at_set ? 1 : 0)); // a throw before the set makes none
             CHECK(slot_recovered(slot));
@@ -1090,7 +1090,7 @@ TEST_CASE("write: a refusal of the held handle is answered before the stamp is c
     facts.attributes = kAttrOffline;
     auto other = regular_file().stamp;
     other.size += 1;
-    const auto r = write_tag_ea_for_test(fresh_slot(), setup_of(calls, facts), "tag", other, kNeverHit);
+    const auto r = write_tag_ea_for_test(fresh_slot(), setup_of(calls, facts), "tag", other, nullptr, kNeverHit);
     check_ended(r, FileEaOutcome::placeholder);
     CHECK(calls->reopen == 0);
     CHECK(calls->set == 0);
@@ -1112,7 +1112,7 @@ TEST_CASE("write: an attribute handle that shows another file or another stamp i
                 };
                 return ops;
             },
-            "tag", regular_file().stamp, kNeverHit);
+            "tag", regular_file().stamp, nullptr, kNeverHit);
         check_ended(r, FileEaOutcome::changed);
         CHECK(calls->reopen == 1);
         CHECK(calls->query == 0);
@@ -1147,7 +1147,7 @@ TEST_CASE("write: a stamp that moves during the comparison read is changed or it
                     };
                     return ops;
                 },
-                "tag", regular_file().stamp, kNeverHit);
+                "tag", regular_file().stamp, nullptr, kNeverHit);
             CHECK(calls->set == 0);
             return r;
         };
@@ -1211,7 +1211,7 @@ TEST_CASE("write: an absent, a different or an over-cap stored value continues t
     auto calls = std::make_shared<Calls>();
     const auto r = write_tag_ea_for_test(
         fresh_slot(), [&] { return replying_ops(calls, 0x80000005, 0, buffer_with("")); }, "payload",
-        regular_file().stamp, kNeverHit);
+        regular_file().stamp, nullptr, kNeverHit);
     CHECK(r.outcome == FileEaOutcome::ok);
     CHECK(calls->set == 1);
 }
@@ -1222,7 +1222,7 @@ TEST_CASE("write: a query that cannot say what is stored ends the call with no s
         auto calls = std::make_shared<Calls>();
         auto r = write_tag_ea_for_test(
             fresh_slot(), [=] { return replying_ops(calls, nt_status, returned, buffer); }, "payload",
-            regular_file().stamp, kNeverHit);
+            regular_file().stamp, nullptr, kNeverHit);
         CHECK(calls->set == 0);
         return r;
     };
@@ -1249,7 +1249,7 @@ TEST_CASE("write: a failed set keeps its status", "[win_file_ea][bounded_os_call
             };
             return ops;
         },
-        "payload", regular_file().stamp, kNeverHit);
+        "payload", regular_file().stamp, nullptr, kNeverHit);
     check_ended(r, FileEaOutcome::set_failed);
     CHECK(r.nt_status == 0xC0000001);
 }
@@ -1283,7 +1283,7 @@ TEST_CASE("write: each status the set answers has its own outcome and keeps its 
                 };
                 return ops;
             },
-            "payload", regular_file().stamp, kNeverHit);
+            "payload", regular_file().stamp, nullptr, kNeverHit);
         check_ended(r, row.why);
         CHECK(r.nt_status == row.nt_status);
         CHECK(calls->set == 1);
@@ -1306,7 +1306,7 @@ TEST_CASE("write: ok carries the stamp taken after the set; the moved change tim
             };
             return ops;
         },
-        "payload", regular_file().stamp, kNeverHit);
+        "payload", regular_file().stamp, nullptr, kNeverHit);
     check_ended(r, FileEaOutcome::ok);
     CHECK(calls->set == 1);
     CHECK(r.stamp.ctime_s == regular_file().stamp.ctime_s + 5);
@@ -1329,7 +1329,7 @@ TEST_CASE("write: a file that is not the one hashed after the set is changed, or
                 };
                 return ops;
             },
-            "payload", regular_file().stamp, kNeverHit);
+            "payload", regular_file().stamp, nullptr, kNeverHit);
         CHECK(calls->set == 1);
         return r;
     };
@@ -1370,10 +1370,66 @@ TEST_CASE("write: a same-size rewrite inside the comparison-to-set window, last-
             };
             return ops;
         },
-        "payload", regular_file().stamp, kNeverHit);
+        "payload", regular_file().stamp, nullptr, kNeverHit);
     check_ended(r, FileEaOutcome::ok);
     CHECK(calls->set == 1);
     CHECK(r.stamp == moved.stamp); // the stamp read after the set, whatever the bytes the tag now covers
+}
+
+TEST_CASE("write: a stop flag set during the comparison read is cancelled and the set is never called",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const auto cancel = std::make_shared<std::atomic<bool>>(false);
+    auto calls = std::make_shared<Calls>();
+    const auto r = write_tag_ea_for_test(
+        fresh_slot(),
+        [calls, cancel] {
+            auto ops = counted_ops(calls, regular_file());
+            ops->query = [calls, cancel]() -> EaQueryReply {
+                ++calls->query;
+                *cancel = true; // the stop comes while the stored bytes are read
+                return EaQueryReply{0xC0000052, 0, {}};
+            };
+            return ops;
+        },
+        "payload", regular_file().stamp, cancel, kNeverHit);
+    check_ended(r, FileEaOutcome::cancelled);
+    CHECK(calls->query == 1);
+    CHECK(calls->set == 0);
+}
+
+TEST_CASE("write: a stop flag set inside the set op is too late: the set completes and answers ok",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const auto cancel = std::make_shared<std::atomic<bool>>(false);
+    auto calls = std::make_shared<Calls>();
+    const auto r = write_tag_ea_for_test(
+        fresh_slot(),
+        [calls, cancel] {
+            auto ops = counted_ops(calls, regular_file());
+            ops->set = [calls, cancel](std::string_view) -> std::uint32_t {
+                ++calls->set;
+                *cancel = true; // the set is already issued to the OS
+                return 0;
+            };
+            return ops;
+        },
+        "payload", regular_file().stamp, cancel, kNeverHit);
+    check_ended(r, FileEaOutcome::ok);
+    CHECK(calls->set == 1);
+}
+
+TEST_CASE("write: a stop flag already set before the call makes no set; a null flag writes",
+          "[win_file_ea][bounded_os_call][agent]") {
+    const auto raised = std::make_shared<std::atomic<bool>>(true);
+    auto stopped = std::make_shared<Calls>();
+    check_ended(write_tag_ea_for_test(fresh_slot(), setup_of(stopped, regular_file()), "payload",
+                                      regular_file().stamp, raised, kNeverHit),
+                FileEaOutcome::cancelled);
+    CHECK(stopped->set == 0);
+    auto free = std::make_shared<Calls>();
+    check_ended(write_tag_ea_for_test(fresh_slot(), setup_of(free, regular_file()), "payload",
+                                      regular_file().stamp, nullptr, kNeverHit),
+                FileEaOutcome::ok);
+    CHECK(free->set == 1);
 }
 
 TEST_CASE("write: a gate guard that leaves scope unopened releases the worker it blocked",
@@ -1385,7 +1441,7 @@ TEST_CASE("write: a gate guard that leaves scope unopened releases the worker it
         // The guard of the two late-landing cases below, left to run without the test opening the gate.
         const yuzu::test::ScopeExit open_gate{[&file] { file->gate.open(); }};
         const auto r = write_tag_ea_for_test(slot, setup_over(file, std::make_shared<Calls>()), "payload",
-                                             file->stamp(), kStallDeadline);
+                                             file->stamp(), nullptr, kStallDeadline);
         CHECK(r.status == BoundedStatus::TimedOut);
         REQUIRE(entered_f.wait_for(5s) == std::future_status::ready); // the worker is inside the set
     }
@@ -1413,7 +1469,7 @@ TEST_CASE("write: a worker released past its deadline from a stalled query sets 
                 };
                 return ops;
             },
-            "payload", regular_file().stamp, kStallDeadline);
+            "payload", regular_file().stamp, nullptr, kStallDeadline);
     });
     CHECK(r.status == BoundedStatus::TimedOut);
     CHECK(r.value.empty());
@@ -1436,7 +1492,7 @@ TEST_CASE("write: a set that lands after TimedOut leaves the retry changed, then
 
     FileEaResult first;
     yuzu::test::must_return_within(10s, "tag write, blocked in the set", [&] {
-        first = write_tag_ea_for_test(slot, setup_over(file, std::make_shared<Calls>()), "payload", hashed,
+        first = write_tag_ea_for_test(slot, setup_over(file, std::make_shared<Calls>()), "payload", hashed, nullptr,
                                       kStallDeadline);
     });
     CHECK(first.status == BoundedStatus::TimedOut);
@@ -1445,7 +1501,7 @@ TEST_CASE("write: a set that lands after TimedOut leaves the retry changed, then
 
     // The worker is still inside the OS call: the next call is answered Abandoned and touches nothing.
     auto blocked = std::make_shared<Calls>();
-    const auto second = write_tag_ea_for_test(slot, setup_over(file, blocked), "payload", hashed, kNeverHit);
+    const auto second = write_tag_ea_for_test(slot, setup_over(file, blocked), "payload", hashed, nullptr, kNeverHit);
     CHECK(second.status == BoundedStatus::Abandoned);
     CHECK(blocked->held + blocked->attribute_calls() == 0);
 
@@ -1456,7 +1512,7 @@ TEST_CASE("write: a set that lands after TimedOut leaves the retry changed, then
 
     // A retry with the stamp from before the write: the file is not the one that was hashed.
     auto retry = std::make_shared<Calls>();
-    const auto changed = write_tag_ea_for_test(slot, setup_over(file, retry), "payload", hashed, kNeverHit);
+    const auto changed = write_tag_ea_for_test(slot, setup_over(file, retry), "payload", hashed, nullptr, kNeverHit);
     check_ended(changed, FileEaOutcome::changed);
     CHECK(retry->held == 1);
     CHECK(retry->reopen == 0);
@@ -1471,7 +1527,7 @@ TEST_CASE("write: a set that lands after TimedOut leaves the retry changed, then
     CHECK(seen.value == "payload");
     CHECK(seen.stamp.ctime_s == hashed.ctime_s + 1);
     auto again = std::make_shared<Calls>();
-    const auto same = write_tag_ea_for_test(slot, setup_over(file, again), "payload", seen.stamp, kNeverHit);
+    const auto same = write_tag_ea_for_test(slot, setup_over(file, again), "payload", seen.stamp, nullptr, kNeverHit);
     check_ended(same, FileEaOutcome::unchanged);
     CHECK(same.stamp == seen.stamp);
     CHECK(again->set == 0);
@@ -1488,7 +1544,7 @@ TEST_CASE("write: a set that fails after TimedOut stores nothing, and the retry 
     auto entered_f = file->entered.get_future();
 
     const auto first = write_tag_ea_for_test(slot, setup_over(file, std::make_shared<Calls>()), "payload", hashed,
-                                             kStallDeadline);
+                                             nullptr, kStallDeadline);
     CHECK(first.status == BoundedStatus::TimedOut);
     REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
     file->gate.open();
@@ -1502,7 +1558,7 @@ TEST_CASE("write: a set that fails after TimedOut stores nothing, and the retry 
         const std::lock_guard<std::mutex> lock(file->mu);
         file->set_status = 0;
     }
-    const auto written = write_tag_ea_for_test(slot, setup_over(file, retry), "payload", hashed, kNeverHit);
+    const auto written = write_tag_ea_for_test(slot, setup_over(file, retry), "payload", hashed, nullptr, kNeverHit);
     check_ended(written, FileEaOutcome::ok);
     CHECK(retry->set == 1);
     CHECK(file->value() == "payload");
@@ -1525,7 +1581,7 @@ TEST_CASE("write: the exported call refuses an empty or over-cap value on every 
           "[win_file_ea][bounded_os_call][agent]") {
     for (const std::string& value : {std::string{}, std::string(yuzu::agent::win::kFileTagEaMaxValueBytes + 1, 'v')}) {
         INFO(value.size());
-        const auto r = write_tag_ea_bounded(nullptr, value, regular_file().stamp, 5s);
+        const auto r = write_tag_ea_bounded(nullptr, value, regular_file().stamp, nullptr, 5s);
         CHECK(r.status == BoundedStatus::Completed);
         CHECK(r.outcome == FileEaOutcome::invalid_value);
         CHECK(r.os_error == 0);
@@ -1535,7 +1591,7 @@ TEST_CASE("write: the exported call refuses an empty or over-cap value on every 
 #ifndef _WIN32
 TEST_CASE("write: a build with no handle to write answers unsupported, with no worker",
           "[win_file_ea][bounded_os_call][agent]") {
-    const auto r = write_tag_ea_bounded(nullptr, "tag", regular_file().stamp, 5s);
+    const auto r = write_tag_ea_bounded(nullptr, "tag", regular_file().stamp, nullptr, 5s);
     CHECK(r.status == BoundedStatus::Completed);
     CHECK(r.outcome == FileEaOutcome::unsupported);
     CHECK(r.os_error == 0);
@@ -1696,7 +1752,7 @@ TEST_CASE("read and write: a handle value that is not open in the process is unk
     const auto read = read_tag_ea_bounded(stale, 5s);
     check_ended(read, FileEaOutcome::unknown);
     CHECK(read.os_error == static_cast<std::uint32_t>(ERROR_INVALID_HANDLE));
-    const auto write = write_tag_ea_bounded(stale, "tag", regular_file().stamp, 5s);
+    const auto write = write_tag_ea_bounded(stale, "tag", regular_file().stamp, nullptr, 5s);
     check_ended(write, FileEaOutcome::unknown);
     CHECK(write.os_error == static_cast<std::uint32_t>(ERROR_INVALID_HANDLE));
 
@@ -1716,7 +1772,7 @@ TEST_CASE("read and write: a handle that is not a disk file (a pipe) is unknown 
     const auto read = read_tag_ea_bounded(reader.h, 5s);
     check_ended(read, FileEaOutcome::unknown);
     CHECK(read.os_error != 0);
-    const auto write = write_tag_ea_bounded(writer.h, "tag", regular_file().stamp, 5s);
+    const auto write = write_tag_ea_bounded(writer.h, "tag", regular_file().stamp, nullptr, 5s);
     check_ended(write, FileEaOutcome::unknown);
     CHECK(write.os_error != 0);
 }
@@ -1839,7 +1895,7 @@ TEST_CASE("write: a tag written through a held handle reads back byte for byte w
     const auto named_before = stamp_by_name(path);
 
     const std::string tag = tag_bytes();
-    const auto written = write_tag_ea_bounded(file.h, tag, before.stamp, 5s);
+    const auto written = write_tag_ea_bounded(file.h, tag, before.stamp, nullptr, 5s);
     check_ended(written, FileEaOutcome::ok);
     CHECK(written.stamp.id == before.stamp.id);
     CHECK(written.stamp.size == before.stamp.size);
@@ -1876,25 +1932,25 @@ TEST_CASE("write: the same bytes again are unchanged, and a stamp from before th
     wait_for_clock_tick();
 
     const std::string tag = tag_bytes();
-    const auto written = write_tag_ea_bounded(file.h, tag, before.stamp, 5s);
+    const auto written = write_tag_ea_bounded(file.h, tag, before.stamp, nullptr, 5s);
     check_ended(written, FileEaOutcome::ok);
 
     // The stamp the write returned names the file as it is: the same bytes are already there.
-    const auto same = write_tag_ea_bounded(file.h, tag, written.stamp, 5s);
+    const auto same = write_tag_ea_bounded(file.h, tag, written.stamp, nullptr, 5s);
     check_ended(same, FileEaOutcome::unchanged);
     CHECK(same.stamp == written.stamp);
     CHECK(stamp_by_name(path) == written.stamp); // and nothing was set: the change time did not move
 
     // The stamp from before the write names a file the write changed: changed, even for the same bytes
     // and for other ones, and nothing is written.
-    check_ended(write_tag_ea_bounded(file.h, tag, before.stamp, 5s), FileEaOutcome::changed);
-    check_ended(write_tag_ea_bounded(file.h, "other", before.stamp, 5s), FileEaOutcome::changed);
+    check_ended(write_tag_ea_bounded(file.h, tag, before.stamp, nullptr, 5s), FileEaOutcome::changed);
+    check_ended(write_tag_ea_bounded(file.h, "other", before.stamp, nullptr, 5s), FileEaOutcome::changed);
     const auto back = read_tag_ea_bounded(file.h, 5s);
     CHECK(back.outcome == FileEaOutcome::ok);
     CHECK(back.value == tag);
 
     // Other bytes with the current stamp replace the attribute.
-    const auto replaced = write_tag_ea_bounded(file.h, "other", written.stamp, 5s);
+    const auto replaced = write_tag_ea_bounded(file.h, "other", written.stamp, nullptr, 5s);
     check_ended(replaced, FileEaOutcome::ok);
     CHECK(read_tag_ea_bounded(file.h, 5s).value == "other");
 }
@@ -1911,7 +1967,7 @@ TEST_CASE("write: a file that grew after it was hashed is changed and keeps no a
         std::ofstream more(path, std::ios::binary | std::ios::app);
         more.write("def", 3);
     }
-    check_ended(write_tag_ea_bounded(file.h, tag_bytes(), hashed.stamp, 5s), FileEaOutcome::changed);
+    check_ended(write_tag_ea_bounded(file.h, tag_bytes(), hashed.stamp, nullptr, 5s), FileEaOutcome::changed);
     check_ended(read_tag_ea_bounded(file.h, 5s), FileEaOutcome::absent);
 }
 
@@ -1927,12 +1983,12 @@ TEST_CASE("write: a directory handle and an offline file are refused with nothin
     const TestHandle directory{CreateFileW(dir.path.c_str(), GENERIC_READ, kAllShares, nullptr, OPEN_EXISTING,
                                            FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
     REQUIRE(directory.ok());
-    check_ended(write_tag_ea_bounded(directory.h, tag_bytes(), hashed.stamp, 5s), FileEaOutcome::not_regular);
+    check_ended(write_tag_ea_bounded(directory.h, tag_bytes(), hashed.stamp, nullptr, 5s), FileEaOutcome::not_regular);
 
     REQUIRE(SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_OFFLINE));
     const auto offline = open_for_read(path);
     REQUIRE(offline.ok());
-    check_ended(write_tag_ea_bounded(offline.h, tag_bytes(), hashed.stamp, 5s), FileEaOutcome::placeholder);
+    check_ended(write_tag_ea_bounded(offline.h, tag_bytes(), hashed.stamp, nullptr, 5s), FileEaOutcome::placeholder);
     REQUIRE(SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL));
     check_ended(read_tag_ea_bounded(file.h, 5s), FileEaOutcome::absent);
 }
@@ -1947,7 +2003,7 @@ TEST_CASE("write: when the call returns every handle it opened is closed: a shar
         const auto hashed = read_tag_ea_bounded(file.h, 5s);
         check_ended(hashed, FileEaOutcome::absent);
         wait_for_clock_tick();
-        check_ended(write_tag_ea_bounded(file.h, tag_bytes(), hashed.stamp, 5s), FileEaOutcome::ok);
+        check_ended(write_tag_ea_bounded(file.h, tag_bytes(), hashed.stamp, nullptr, 5s), FileEaOutcome::ok);
     }
     const TestHandle exclusive{CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
                                            FILE_ATTRIBUTE_NORMAL, nullptr)};
@@ -2042,7 +2098,7 @@ TEST_CASE("read: a value over the cap or over the buffer is truncated with no by
         check_ended(seen, FileEaOutcome::truncated);
         CHECK(seen.stamp.size == 3);
 
-        const auto written = write_tag_ea_bounded(file.h, tag, seen.stamp, 5s);
+        const auto written = write_tag_ea_bounded(file.h, tag, seen.stamp, nullptr, 5s);
         check_ended(written, FileEaOutcome::ok);
         const auto back = read_tag_ea_bounded(file.h, 5s);
         CHECK(back.outcome == FileEaOutcome::ok);
@@ -2059,14 +2115,14 @@ TEST_CASE("write: a write behind a refusal leaves the attribute and the file as 
     const std::string tag = tag_bytes();
     const auto first = read_tag_ea_bounded(file.h, 5s);
     check_ended(first, FileEaOutcome::absent);
-    check_ended(write_tag_ea_bounded(file.h, tag, first.stamp, 5s), FileEaOutcome::ok);
+    check_ended(write_tag_ea_bounded(file.h, tag, first.stamp, nullptr, 5s), FileEaOutcome::ok);
 
     REQUIRE(SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_OFFLINE));
     const auto offline = open_for_read(path);
     REQUIRE(offline.ok());
     const auto held_back = read_tag_ea_bounded(offline.h, 5s);
     check_ended(held_back, FileEaOutcome::placeholder);
-    check_ended(write_tag_ea_bounded(offline.h, "other", held_back.stamp, 5s), FileEaOutcome::placeholder);
+    check_ended(write_tag_ea_bounded(offline.h, "other", held_back.stamp, nullptr, 5s), FileEaOutcome::placeholder);
 
     REQUIRE(SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL));
     CHECK(get_ea_by_hand(path, yuzu::agent::win::kFileTagEaName) == tag);
@@ -2109,7 +2165,7 @@ TEST_CASE("read and write: a junction or a file symbolic link opened as the repa
         REQUIRE(link.ok());
         const auto shown = stamp_of(link.h);
         check_ended(read_tag_ea_bounded(link.h, 5s), row.why);
-        check_ended(write_tag_ea_bounded(link.h, tag, shown, 5s), row.why);
+        check_ended(write_tag_ea_bounded(link.h, tag, shown, nullptr, 5s), row.why);
         // The refusal comes before any attribute-right open (the injected cases count the opens); here the
         // observable is that neither the link itself nor what it points at holds the attribute afterwards.
         CHECK(holds_no_tag(row.link, row.link_flags));
@@ -2182,13 +2238,13 @@ TEST_CASE("write: another attribute of the file is byte-identical after the writ
     check_ended(hashed, FileEaOutcome::absent);
 
     const std::string tag = tag_bytes();
-    check_ended(write_tag_ea_bounded(file.h, tag, hashed.stamp, 5s), FileEaOutcome::ok);
+    check_ended(write_tag_ea_bounded(file.h, tag, hashed.stamp, nullptr, 5s), FileEaOutcome::ok);
     CHECK(get_ea_by_hand(path, "OTHER.ATTR") == other);
     CHECK(get_ea_by_hand(path, yuzu::agent::win::kFileTagEaName) == tag);
 
     // A second write replaces only the tag.
     const auto seen = read_tag_ea_bounded(file.h, 5s);
-    check_ended(write_tag_ea_bounded(file.h, "other tag", seen.stamp, 5s), FileEaOutcome::ok);
+    check_ended(write_tag_ea_bounded(file.h, "other tag", seen.stamp, nullptr, 5s), FileEaOutcome::ok);
     CHECK(get_ea_by_hand(path, "OTHER.ATTR") == other);
     CHECK(get_ea_by_hand(path, yuzu::agent::win::kFileTagEaName) == "other tag");
 }
@@ -2204,7 +2260,7 @@ TEST_CASE("write: a file whose attribute space is full answers ea_limit and noth
     const auto hashed = read_tag_ea_bounded(file.h, 5s);
     check_ended(hashed, FileEaOutcome::absent);
 
-    const auto r = write_tag_ea_bounded(file.h, tag_bytes(), hashed.stamp, 5s);
+    const auto r = write_tag_ea_bounded(file.h, tag_bytes(), hashed.stamp, nullptr, 5s);
     check_ended(r, FileEaOutcome::ea_limit);
     INFO(r.nt_status);
     CHECK(get_ea_by_hand(path, "FILLER.ATTR") == std::string(filler, 'f'));
@@ -2221,7 +2277,7 @@ TEST_CASE("write: a deny entry for attribute writes answers access_denied at the
     const auto hashed = read_tag_ea_bounded(file.h, 5s);
     check_ended(hashed, FileEaOutcome::absent);
 
-    const auto r = write_tag_ea_bounded(file.h, tag_bytes(), hashed.stamp, 5s);
+    const auto r = write_tag_ea_bounded(file.h, tag_bytes(), hashed.stamp, nullptr, 5s);
     check_ended(r, FileEaOutcome::access_denied);
     CHECK(r.os_error == static_cast<std::uint32_t>(ERROR_ACCESS_DENIED));
     CHECK(r.nt_status == 0); // refused by the open, before any attribute call
@@ -2295,7 +2351,7 @@ TEST_CASE("read and write: a handle on a named stream answers query_failed and l
     REQUIRE(read.outcome == FileEaOutcome::query_failed);
     REQUIRE(read.nt_status == kStatusInvalidParameter);
     REQUIRE(read.value.empty());
-    const auto write = write_tag_ea_bounded(on_stream.h, tag_bytes(), expected, 5s);
+    const auto write = write_tag_ea_bounded(on_stream.h, tag_bytes(), expected, nullptr, 5s);
     REQUIRE(write.status == BoundedStatus::Completed);
     REQUIRE(write.outcome == FileEaOutcome::query_failed);
     REQUIRE(write.nt_status == kStatusInvalidParameter);
@@ -2370,7 +2426,7 @@ TEST_CASE("time of the tag attribute read and write on a held handle", "[.][win_
         std::string value = tag_bytes();
         value[0] = static_cast<char>(i); // a different value each round, so every write sets
         const auto write_start = std::chrono::steady_clock::now();
-        const auto written = write_tag_ea_bounded(file.h, value, seen.stamp, yuzu::agent::win::kFileEaDeadline);
+        const auto written = write_tag_ea_bounded(file.h, value, seen.stamp, nullptr, yuzu::agent::win::kFileEaDeadline);
         writes.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - write_start).count());
         INFO(describe(written));
         REQUIRE(written.status == BoundedStatus::Completed);
@@ -2413,7 +2469,7 @@ TEST_CASE("the tag attribute calls on a chosen volume", "[.][win_file_ea_volume]
     const std::string tag = tag_bytes();
     const auto first = read_tag_ea_bounded(file.h, yuzu::agent::win::kFileEaDeadline);
     WARN("file_ea_volume read " << describe(first));
-    const auto written = write_tag_ea_bounded(file.h, tag, expected, yuzu::agent::win::kFileEaDeadline);
+    const auto written = write_tag_ea_bounded(file.h, tag, expected, nullptr, yuzu::agent::win::kFileEaDeadline);
     WARN("file_ea_volume write " << describe(written));
     const auto back = read_tag_ea_bounded(file.h, yuzu::agent::win::kFileEaDeadline);
     WARN("file_ea_volume read after the write " << describe(back) << " value_bytes=" << back.value.size());

@@ -758,9 +758,9 @@ class BoundedOsCall(unittest.TestCase):
             ("certificates/src/certificates_walk_win.cpp", "auto h = yuzu::win::enumerate_hku_subkeys_checked();",
              "names enumerate_hku_subkeys_checked"),
             (new, "auto r = yuzu::agent::win::read_tag_ea_bounded(h, d);", "names read_tag_ea_bounded"),
-            (new, "auto r = yuzu::agent::win::write_tag_ea_bounded(h, v, s, d);", "names write_tag_ea_bounded"),
+            (new, "auto r = yuzu::agent::win::write_tag_ea_bounded(h, v, s, c, d);", "names write_tag_ea_bounded"),
             (new, "auto r = yuzu::agent::win::read_tag_ea_for_test(s, f, d);", "seam for test binaries"),
-            (new, "auto r = yuzu::agent::win::write_tag_ea_for_test(s, f, v, e, d);", "seam for test binaries"),
+            (new, "auto r = yuzu::agent::win::write_tag_ea_for_test(s, f, v, e, c, d);", "seam for test binaries"),
             (new, "auto r = yuzu::agent::win::hash_file_handle_setup_for_test(s, f, 1, d, c);",
              "seam for test binaries"),
             # a second plugin caller of the firmware read: any certificates file but the Linux discover shell
