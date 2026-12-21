@@ -281,8 +281,9 @@ public:
     /// refusal) it is the UPSERT, since the first refusal for an agent may be its first row.
     ///
     /// UNCLAIMED-ONLY when `unclaimed_stale_seconds` is set (a refusal recorded WITHOUT a claim,
-    /// such as a four-eyes refusal of a fix): no row is added for a device that has none at call time, and an
-    /// existing row is overwritten only when its status is `non_compliant` or `blocked` (so a
+    /// such as a four-eyes refusal of a fix): no row is added for a device that has none at call
+    /// time, and an existing row is overwritten only when its status is `non_compliant` or
+    /// `blocked` (so a
     /// compliant, unknown, error or unchecked device keeps its status: nothing was sent), its
     /// remediation claim is free or older than `unclaimed_stale_seconds`, and its
     /// `fix_attempt_count` is below the retry cap. The guard is in the statement's own `ON CONFLICT

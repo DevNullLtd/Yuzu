@@ -58,7 +58,7 @@ switch are checked; a fix that is missing, or that the dispatch gate refuses, ke
 Creating or approving a policy fragment, and installing a product pack, that names a Mutating or
 Destructive instruction is refused `403 second_person_required` at that moment, while four-eyes
 is enforcing, not only when the instruction is later sent. The fragment or pack is not stored. The
-token is in `error.reason`. An instruction whose plugin the kill switch has switched off for every
+token is in `error.reason`. An instruction whose action the kill switch has switched off for every
 OS answers `kill_switched` instead, as the dry run does. If the server cannot read its four-eyes state at that moment (`four_eyes_state_unknown`), authoring answers `503` with `error.reason` `authorization_unavailable`, which is retryable, and not a `second_person_required`.
 
 ### Who sees a refusal
