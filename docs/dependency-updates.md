@@ -584,9 +584,8 @@ from step 3 the environment's; step 4 deletes the repository copy, which is
 then no longer read. If the environment does not hold the token after step 4,
 the job fails and the CLA check is red on every pull request.
 
-State on 2026-12-21: the environment exists (a run created it on
-2026-11-28) with no branch rule and no secret, and the token is still a
-repository secret. Steps 2 to 4 are still to do.
+Whether these steps have been done, and the token's current state, are
+tracked on #10766 and #9390, not here.
 
 1. Create the environment `cla` under Settings → Environments. A run creates it on first use too, but then with
    no restrictions, so create it first.

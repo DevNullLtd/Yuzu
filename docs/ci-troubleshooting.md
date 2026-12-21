@@ -706,7 +706,7 @@ token's owner can replace it, so the table says who that is.
 | `RUNNER_INVENTORY_TOKEN` | Fine-grained, resource owner `DevNullLtd`, repository access `DevNullLtd/Yuzu` only, `Administration: Read-only`. Held by fjarvis (2026-12-21) | Actions secret **and** Dependabot secret (a Dependabot pull request's run reads only Dependabot secrets) | the runner query of `ci.yml`'s `preflight-gate` job, and the runner checks of `nightly.yml`, `sanitizer-tests.yml`, `trusted-fork-ci.yml` and `runner-inventory-sentinel.yml` (§1.1) | in `ci.yml`, `preflight-gate` fails and with it the required `Preflight (runner health)` check (a docs-only run skips the query); the nightly and the sentinel fail and open their issues |
 | `GHCR_PAT` | Classic, `write:packages` only (GitHub Packages accepts only classic tokens), owned by the account in the variable `GHCR_USERNAME` | Actions secret | image logins in `release.yml`, `pre-release.yml` and `ci-runner-image.yml` | `docker login ghcr.io` fails, so a release or runner-image run publishes nothing and a pre-release check cannot pull. The `\|\| secrets.GITHUB_TOKEN` fallback applies only when the secret is empty |
 | `SCORECARD_READ_TOKEN` | Fine-grained, see `docs/security/scorecard-token.md` | Actions secret | `scorecard.yml` | the Scorecard `analysis` job fails; the `\|\| github.token` fallback applies only when the secret is empty |
-| `CLA_REPO_ACCESS_TOKEN` | Writes the signatures store `Tr3kkR/Yuzu-cla-signatures`, a private repository on that personal account. A fine-grained token can reach it only when created by that account, with resource owner `Tr3kkR`, repository access `Yuzu-cla-signatures` only and `Contents: Read and write`. On 2026-12-21 the secret still held the token set on 2026-09-18, which `cla.yml`'s comment calls a classic `repo`-scoped token; replace it with a fine-grained one at its next rotation | on 2026-12-21 an Actions secret; the `cla` environment once it holds it (`docs/dependency-updates.md`, "The cla environment") | `cla.yml` | the CLA check fails inside its job on every pull request |
+| `CLA_REPO_ACCESS_TOKEN` | Writes the signatures store `Tr3kkR/Yuzu-cla-signatures`, a private repository on that personal account. A fine-grained token can reach it only when created by that account, with resource owner `Tr3kkR`, repository access `Yuzu-cla-signatures` only and `Contents: Read and write`. Only that account can create it, and it has no delegate. `cla.yml`'s comment describes a classic `repo`-scoped token; replace that with a fine-grained one. The token's current state is on #9390 and #10769 | an Actions secret until the `cla` environment holds it, then the environment (`docs/dependency-updates.md`, "The cla environment") | `cla.yml` | the CLA check fails inside its job on every pull request |
 
 `TRUSTED_FORK_CI_GATE` is a shared guard value, not a token, and does not
 expire (§1.2). The bump App's private key, `VCPKG_BASELINE_APP_PRIVATE_KEY`,
@@ -753,9 +753,8 @@ that reads it has a working value throughout.
    # the same name, so that copy would not be read, and it would be a second
    # route to the token):
    gh secret set CLA_REPO_ACCESS_TOKEN --env cla --repo DevNullLtd/Yuzu
-   # If the environment does not list it (the case on 2026-12-21), the
-   # repository secret is the one read:
-   gh secret set CLA_REPO_ACCESS_TOKEN --repo DevNullLtd/Yuzu
+   # Otherwise (environment empty), instead:
+   #   gh secret set CLA_REPO_ACCESS_TOKEN --repo DevNullLtd/Yuzu
    ```
 
    Check with `gh secret list` (with `--app dependabot` or `--env cla`) that
@@ -768,6 +767,8 @@ that reads it has a working value throughout.
    `GHCR_PAT` is next used at a release or runner-image push; step 2 is its
    proof until then. On the owner's token list the new token's "Last used"
    should start moving.
+   If the old token has already expired or been revoked, steps 1 to 4 are
+   the recovery: there is nothing to wait for in step 5 but deleting it.
 5. Delete the old token (the one with the old date) once every reader has
    run with the new one, or at the old token's expiry, whichever comes first.
    Before deleting, check that its "Last used" has stopped moving: if it
