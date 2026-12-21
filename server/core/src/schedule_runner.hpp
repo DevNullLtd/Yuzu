@@ -180,6 +180,11 @@ private:
     // that needs no auth-store read - was starved for the whole outage. Erased on any answer and
     // pruned of ids no longer due. Touched only by the single tick thread.
     std::unordered_map<std::string, std::int64_t> arming_held_until_;
+    // Per-schedule hold on an UNKNOWN four-eyes state (four-eyes P2, F5): the schedule is not asked
+    // again until this epoch second. Separate from arming_held_until_ so yuzu_schedule_due_held and
+    // YuzuScheduleDueHeld keep meaning the auth store. Pruned, cleared on demotion and touched only
+    // by the tick thread, as the arming hold is.
+    std::unordered_map<std::string, std::int64_t> four_eyes_held_until_;
     [[nodiscard]] std::int64_t now_secs() const;
 
     // Fire one due schedule: approval gate, tracked dispatch, advance.

@@ -61,15 +61,17 @@ void ScheduleRunner::tick() {
     auto due = std::move(*due_res);
     const std::int64_t now = now_secs();
     // Forget holds for schedules that are no longer due (fired, deleted, disabled) or have lapsed.
-    if (!arming_held_until_.empty()) {
+    if (!arming_held_until_.empty() || !four_eyes_held_until_.empty()) {
         std::unordered_set<std::string> due_ids;
         for (const auto& s : due)
             due_ids.insert(s.id);
-        for (auto it = arming_held_until_.begin(); it != arming_held_until_.end();) {
-            if (it->second <= now || !due_ids.contains(it->first))
-                it = arming_held_until_.erase(it);
-            else
-                ++it;
+        for (auto* held : {&arming_held_until_, &four_eyes_held_until_}) {
+            for (auto it = held->begin(); it != held->end();) {
+                if (it->second <= now || !due_ids.contains(it->first))
+                    it = held->erase(it);
+                else
+                    ++it;
+            }
         }
     }
     // Start after the last schedule asked unavailable (round-robin), so a lapsed hold at the head
@@ -90,6 +92,10 @@ void ScheduleRunner::tick() {
             count("yuzu_schedule_arming_deferred_total");
             continue;
         }
+        // A schedule held on an UNKNOWN four-eyes state is skipped the same way, until its hold
+        // lapses: no definition read, no arming check, no log line and no count each tick.
+        if (four_eyes_held_until_.contains(s.id))
+            continue;
         // The arming read is evidently failing: stop spending the shared tick thread on it. The
         // rest stay due and the cursor resumes after the last one asked.
         if (arming_unavailable_this_tick_ >= kMaxArmingUnavailablePerTick) {
@@ -130,6 +136,7 @@ void ScheduleRunner::tick() {
 
 void ScheduleRunner::on_demoted() {
     arming_held_until_.clear();
+    four_eyes_held_until_.clear();
     arming_cursor_.clear();
     if (d_.metrics)
         d_.metrics->gauge("yuzu_schedule_due_held").set(0.0);
@@ -220,14 +227,18 @@ void ScheduleRunner::fire(const InstructionSchedule& s) {
     // is submitted, an execution row is created or an outbox row is queued. The chokepoint would
     // refuse it at delivery anyway; refusing here records a typed answer instead of an occurrence
     // that reached no agent. The schedule advances, as for an arming denial, so it does not spin.
-    // While the four-eyes state is unknown nothing is advanced: the occurrence is asked again on
-    // the next tick (no I/O is spent on the question) and fires once the state reads again.
+    // While the four-eyes state is unknown nothing is advanced: the schedule is held for
+    // kArmingHoldSeconds (its own hold, not the arming one: the arming gauge and alert point at the
+    // auth store) and asked again once the hold lapses, so it fires at the first ask after the
+    // state reads again. Without the hold every tick re-read the definition and re-ran the arming
+    // check for each such schedule.
     if (const auto four_eyes = ask_four_eyes(d_.four_eyes_refusal, def.plugin, def.action)) {
         count_four_eyes_automation_refusal(d_.metrics, "schedule", *four_eyes);
         if (*four_eyes == detail::DispatchDenialReason::FourEyesStateUnknown) {
+            four_eyes_held_until_[s.id] = now_secs() + kArmingHoldSeconds;
             spdlog::warn("schedule_runner: schedule '{}' (id={}) not fired: four-eyes state "
-                         "unknown for {}.{}; asked again next tick",
-                         s.name, s.id, def.plugin, def.action);
+                         "unknown for {}.{}; held, asked again in {} s",
+                         s.name, s.id, def.plugin, def.action, kArmingHoldSeconds);
             return;
         }
         spdlog::warn("schedule_runner: schedule '{}' (id={}) refused: four-eyes is enforcing and "
