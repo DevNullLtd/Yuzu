@@ -180,10 +180,11 @@ def require_es_sdk() -> None:
 
 
 def find_first(paths: Iterable[Path]) -> Path:
-    for path in paths:
+    candidates = list(paths)
+    for path in candidates:
         if path.is_file():
             return path
-    raise BundleError("required agent executable or core library was not found in --bin-dir")
+    raise BundleError(f"required {candidates[0].name} was not found in --bin-dir")
 
 
 def find_plugins(bin_dir: Path) -> list[Path]:

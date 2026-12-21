@@ -2315,6 +2315,27 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
             scanned = [path.name for path in patched["ensure_no_build_paths"].call_args.args[0]]
             self.assertIn("yuzu-session-helper", scanned)
 
+    def test_bundle_build_names_the_missing_helper(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_macos_bundle_no_helper_") as temporary:
+            root = Path(temporary)
+            bin_dir = root / "bin"
+            (bin_dir / "agents/core").mkdir(parents=True)
+            for name in ("yuzu-agent", "libyuzu_agent_core.dylib"):
+                (bin_dir / "agents/core" / name).write_bytes(b"x")
+            profile = root / "profile.provisionprofile"
+            profile.write_bytes(b"profile")
+            args = type("Args", (), {
+                "bin_dir": str(bin_dir), "profile": str(profile), "output_dir": str(root / "out"),
+                "bundle_id": "com.example.yuzu", "sign_identity": "unused", "version": "1.0",
+                "final_plugin_sig_dir": None, "plugin_trust_bundle": None,
+                "runtime_plugin_trust_bundle": None,
+            })()
+            with mock.patch.multiple(bundle, parse_profile=mock.DEFAULT, validate_profile=mock.DEFAULT,
+                                     local_device_id=mock.DEFAULT, require_es_sdk=mock.DEFAULT), \
+                    mock.patch.object(bundle, "select_identity", return_value=("fp", "ID")):
+                with self.assertRaisesRegex(bundle.BundleError, "required yuzu-session-helper was not found"):
+                    bundle.build(args)
+
     def test_otool_dependency_parser_excludes_an_id_by_load_command_type(self) -> None:
         output = (
             "libyuzu_agent_core.dylib:\n"
