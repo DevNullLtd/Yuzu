@@ -1927,6 +1927,10 @@ TEST_CASE("workflow execute: a shutdown during a four-eyes retry wait with nothi
 TEST_CASE("workflow execute: a drain during a four-eyes retry wait ends the run aborted with the "
           "refusal's token (#10617)",
           "[workflow][twin][security][authorize][four_eyes][drain]") {
+    // What this pins is the twin's answer to the stand-in's drain shape (the retry loop left
+    // early, no interruption): aborted with the refusal's token. The stand-in itself decides to
+    // stop after one attempt, so this case does not prove the engine stops on a drain; the
+    // engine case for #10617 in test_workflow_engine.cpp does.
     Fx f;
     f.step_ids = {"i-ro", "i-change", "i-ro2"};
     f.defs["i-change"] = def("i-change", "files", "create_temp");

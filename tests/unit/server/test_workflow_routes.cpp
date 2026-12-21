@@ -9968,6 +9968,127 @@ TEST_CASE("POST /api/product-packs (#10614): a refused fragment refuses the whol
     const auto* pack = find_audit(h.audit_calls, "product_pack.install");
     REQUIRE(pack != nullptr);
     CHECK(pack->result == "denied");
+    CHECK(pack->detail.find("pack refused, nothing stored: PolicyFragment: ") != std::string::npos);
+}
+
+TEST_CASE("POST /api/product-packs (#10614): an authoriser outage at the pre-check is a retryable "
+          "503 and stores nothing",
+          "[pg][workflow][product_pack][authoring][outage]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    int asks = 0;
+    h.authorize_instruction_fn = [&asks](const httplib::Request&, const std::string&) {
+        ++asks;
+        return pack_authority_refused(503, "instruction store degraded, try again");
+    };
+    auto res = h.sink.Post(
+        "/api/product-packs",
+        pack_of({kPackOwnDefinition, fragment_naming("pre.existing", "pack-frag")}), "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    const auto err = nlohmann::json::parse(res->body).at("error");
+    CHECK(err.at("retry_after_ms") == 5000);
+    CHECK(err.value("reason", "") == "authorization_unavailable");
+    CHECK(res->body.find("compensated") == std::string::npos);
+    CHECK(asks == 1);
+    CHECK(stored_own_definitions(h) == 0);
+    const auto* pack = find_audit(h.audit_calls, "product_pack.install");
+    REQUIRE(pack != nullptr);
+    CHECK(pack->result == "error");
+}
+
+TEST_CASE("POST /api/product-packs (#10614): a Policy's binding outage at the pre-check is a "
+          "retryable 503 and stores nothing",
+          "[pg][workflow][product_pack][authoring][outage]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    const auto stored = pack_policy_on_fragment(policies, "certificates", "discover");
+    h.policy_binding_refusal_fn = [](const httplib::Request&, const std::string& pairs) {
+        return yuzu::server::restricted_binding_refusal(&yuzu::server::test::forensics_plugin_set(),
+                                                        pairs, [] { return kBindUnavailable; });
+    };
+    auto res =
+        h.sink.Post("/api/product-packs",
+                    pack_of({kPackOwnDefinition, policy_using(stored.fragment_id)}), "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(nlohmann::json::parse(res->body).at("error").at("retry_after_ms") == 5000);
+    CHECK(res->body.find("compensated") == std::string::npos);
+    CHECK(stored_own_definitions(h) == 0);
+    CHECK(stored_policies(policies) == 0);
+}
+
+TEST_CASE("POST /api/product-packs (#10614): a Policy on a stored fragment is asked by the "
+          "pre-check over the stored pairs, and its refusal stores nothing",
+          "[pg][workflow][product_pack][authoring]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    const auto stored = pack_policy_on_fragment(policies, "certificates", "discover");
+    std::vector<std::string> seen;
+    h.policy_binding_refusal_fn =
+        [&](const httplib::Request&,
+            const std::string& pairs) -> std::optional<yuzu::server::InstructionAuthority> {
+        seen.push_back(pairs);
+        return yuzu::server::restricted_binding_refusal(&yuzu::server::test::forensics_plugin_set(),
+                                                        pairs, [] { return kBindDenied; });
+    };
+    auto res =
+        h.sink.Post("/api/product-packs",
+                    pack_of({kPackOwnDefinition, policy_using(stored.fragment_id)}), "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(nlohmann::json::parse(res->body).at("error").value("reason", "") ==
+          "forensics_read_required");
+    REQUIRE(seen.size() == 1); // the pre-check only: the definition was never stored
+    CHECK(seen.front().find("certificates") != std::string::npos);
+    CHECK(res->body.find("compensated") == std::string::npos);
+    CHECK(stored_own_definitions(h) == 0);
+    CHECK(stored_policies(policies) == 0);
+}
+
+TEST_CASE("POST /api/product-packs (#10614): a pack fragment reusing a stored fragment's id does "
+          "not let its Policy bind the stored fragment on the pack's pairs",
+          "[pg][workflow][product_pack][authoring]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    // Stored: fragment "pack-pol-frag" whose snapshot names a Forensics plugin.
+    const auto stored = pack_policy_on_fragment(policies, "certificates", "discover");
+    h.authorize_instruction_fn = [](const httplib::Request&, const std::string&) {
+        yuzu::server::InstructionAuthority a;
+        a.ok = true;
+        a.status = 200;
+        a.plugin = "os_info";
+        a.action = "os_name";
+        return a;
+    };
+    std::vector<std::string> seen;
+    h.policy_binding_refusal_fn =
+        [&](const httplib::Request&,
+            const std::string& pairs) -> std::optional<yuzu::server::InstructionAuthority> {
+        seen.push_back(pairs);
+        return yuzu::server::restricted_binding_refusal(&yuzu::server::test::forensics_plugin_set(),
+                                                        pairs, [] { return kBindDenied; });
+    };
+    // The pack carries its own fragment under the same id (pairs os_info, which the pre-check
+    // allows) and a Policy naming that id.
+    auto res = h.sink.Post(
+        "/api/product-packs",
+        pack_of({kPackOwnDefinition, fragment_naming("pre.existing", stored.fragment_id),
+                 policy_using(stored.fragment_id)}),
+        "text/x-yaml");
+    REQUIRE(res);
+    // The pack's fragment is not stored (its id is taken), and the Policy is asked again over the
+    // fragment it would really bind, the stored one: refused, and what was stored is removed.
+    CHECK(res->status == 403);
+    CHECK(nlohmann::json::parse(res->body).at("error").value("reason", "") ==
+          "forensics_read_required");
+    REQUIRE(seen.size() == 2);
+    CHECK(seen[0].find("os_info") != std::string::npos);      // pre-check: the pack's pairs
+    CHECK(seen[1].find("certificates") != std::string::npos); // install: the stored pairs
+    CHECK(stored_own_definitions(h) == 0);
+    CHECK(stored_policies(policies) == 0);
+    auto still = policies.get_fragment(stored.fragment_id);
+    REQUIRE(still.has_value());
+    CHECK(still->has_value()); // the stored fragment is untouched
+    const auto* pack = find_audit(h.audit_calls, "product_pack.install");
+    REQUIRE(pack != nullptr);
+    CHECK(pack->detail.find("compensated 1/1") != std::string::npos);
 }
 
 TEST_CASE("POST /api/product-packs (#10614): a Policy on the pack's own fragment is asked over the "
@@ -10000,6 +10121,14 @@ TEST_CASE("POST /api/product-packs (#10614): a Policy on the pack's own fragment
           "forensics_read_required");
     REQUIRE(seen.size() == 1); // the pre-check asked, before the fragment existed in the store
     CHECK(seen.front().find("certificates") != std::string::npos);
+    // Refused by the pre-check over the pack's own pairs, not stored and then undone: without the
+    // in-pack lookup the pre-check would find no stored fragment and pass, and the loop would
+    // store the definition and the fragment and then compensate them.
+    CHECK(res->body.find("compensated") == std::string::npos);
+    const auto* pack_row = find_audit(h.audit_calls, "product_pack.install");
+    REQUIRE(pack_row != nullptr);
+    CHECK(pack_row->detail.find("compensated") == std::string::npos);
+    CHECK(pack_row->detail.find("pack refused, nothing stored: Policy: ") != std::string::npos);
     CHECK(stored_own_definitions(h) == 0);
     auto frag = policies.get_fragment("own-frag");
     REQUIRE(frag.has_value());

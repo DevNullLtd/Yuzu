@@ -2564,3 +2564,36 @@ TEST_CASE("ScheduleRunner: four-eyes P2: a four-eyes hold is its own, outside th
     h.runner.tick();
     CHECK(asks == 4);
 }
+
+TEST_CASE("ScheduleRunner: four-eyes P2: a backward clock step cannot stretch a hold past its "
+          "own length (G8U-UP-8)",
+          "[schedule][runner][four_eyes][pg]") {
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    yuzu::MetricsRegistry metrics;
+    Harness h([](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              nullptr, &metrics);
+    std::int64_t clock = 1'000'000;
+    h.now_hook = [&] {
+        return clock;
+    };
+    int asks = 0;
+    h.four_eyes_hook = [&asks](const std::string&, const std::string&) -> std::optional<Reason> {
+        ++asks;
+        return Reason::FourEyesStateUnknown;
+    };
+    const auto id = h.make_due("test.def", "interval");
+    h.runner.tick();
+    REQUIRE(asks == 1); // held until clock + 90
+
+    // The clock steps back an hour. The hold now ends 3690 s away, past its own 90 s: forgotten,
+    // so the schedule is asked at the next tick rather than an hour and a half later.
+    clock -= 3600;
+    h.force_due(id);
+    h.runner.tick();
+    CHECK(asks == 2);
+    // The new hold is an ordinary one: a tick inside it does not ask.
+    clock += 30;
+    h.runner.tick();
+    CHECK(asks == 2);
+}

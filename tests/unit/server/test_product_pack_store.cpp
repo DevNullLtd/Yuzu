@@ -1796,6 +1796,9 @@ name: frag-b
     auto r1 = store.install(kTwoFragments, both_denied);
     REQUIRE_FALSE(r1.has_value());
     CHECK(r1.error().starts_with(denied));
+    // Nothing was stored: the message says so, and names the refused document's kind.
+    CHECK(r1.error() ==
+          denied + "pack refused, nothing stored: PolicyFragment: fragment not authorized");
 
     // #10614: the first authorization answer stops the install, so the second document is never
     // asked and the error carries the first answer's class.
@@ -1862,6 +1865,30 @@ TEST_CASE(
     CHECK(r2.error().starts_with(db_error));
     CHECK(r2.error().find("compensated") == std::string::npos);
     CHECK(removed.empty());
+
+    // The undo itself meets a database error: the walk stops there, and the item it did not try
+    // still counts, so the answer reads 0/2 rather than claiming a clean undo.
+    installed.clear();
+    removed.clear();
+    auto last_fails = [&](const std::string&,
+                          const std::string& yaml) -> std::expected<std::string, std::string> {
+        const auto name = ProductPackStore::extract_yaml_value(yaml, "name");
+        installed.push_back(name);
+        if (name == "item-bad-b")
+            return std::unexpected(db_error + "connection lost");
+        return name;
+    };
+    auto undo_db_down = [&removed,
+                         &db_error](const std::string&,
+                                    const std::string& id) -> std::expected<void, std::string> {
+        removed.push_back(id);
+        return std::unexpected(db_error + "still down");
+    };
+    auto r3 = store.install(kThreeItemPartialFailureYaml, last_fails, undo_db_down);
+    REQUIRE_FALSE(r3.has_value());
+    CHECK(r3.error().starts_with(db_error));
+    CHECK(r3.error().find("compensated 0/2") != std::string::npos);
+    CHECK(removed == std::vector<std::string>{"item-bad-a"}); // item-ok was not tried
 }
 
 TEST_CASE("ProductPackStore::install (#10614): a pre-check refusal stores nothing and never calls "
@@ -1901,8 +1928,12 @@ TEST_CASE("ProductPackStore::install (#10614): a pre-check refusal stores nothin
         store.install(kThreeItemPartialFailureYaml, install_fn, compensate, {}, &partial, precheck);
     REQUIRE_FALSE(r.has_value());
     CHECK(r.error().starts_with(denied));
+    CHECK(r.error().find("pack refused, nothing stored: ") == denied.size());
+    CHECK(r.error().find("compensated") == std::string::npos);
     CHECK(installs == 0);
     CHECK(compensations == 0);
+    // item-bad-b is the last document in install order (one kind, a stable sort keeps the
+    // bundle order), so all three were checked before the refusal.
     CHECK(checked.size() == 3);
     CHECK(partial.installed_count == 0);
     auto packs = store.list();
@@ -1917,7 +1948,15 @@ TEST_CASE("ProductPackStore::install (#10614): a pre-check refusal stores nothin
     auto ok =
         store.install(kThreeItemPartialFailureYaml, install_fn, compensate, {}, nullptr, allow);
     CHECK(ok.has_value());
-    CHECK(installs > 0);
+    CHECK(installs == 3);
+
+    // A pack refused for its signature never reaches the pre-check.
+    checked.clear();
+    store.set_require_signed_packs(true);
+    auto unsigned_pack =
+        store.install(kThreeItemPartialFailureYaml, install_fn, compensate, {}, nullptr, precheck);
+    REQUIRE_FALSE(unsigned_pack.has_value());
+    CHECK(checked.empty());
 }
 
 TEST_CASE("ProductPackStore::install (#10614): an authorization refusal after an item was stored "
@@ -1969,12 +2008,50 @@ plugin: os_info
         auto r = store.install(kDefThenTwoFragments, install_fn, compensate);
         REQUIRE_FALSE(r.has_value());
         CHECK(r.error().starts_with(denied)); // the class survives the compensation suffix
+        CHECK(r.error().find("pack refused: PolicyFragment: ") == denied.size());
+        CHECK(r.error().find("nothing stored") == std::string::npos);
         CHECK(r.error().find("compensated 1/1") != std::string::npos);
         CHECK(installed == std::vector<std::string>{"def-1", "frag-a"}); // frag-b never tried
         CHECK(removed == std::vector<std::string>{"def-1"});
         auto packs = store.list();
         REQUIRE(packs.has_value());
         CHECK(packs->empty());
+    }
+    SECTION("an unavailable answer after a stored item keeps its prefix") {
+        const std::string unavailable{yuzu::server::kProductPackAuthzUnavailablePrefix};
+        auto install_fn = [&](const std::string&,
+                              const std::string& yaml) -> std::expected<std::string, std::string> {
+            const auto name = ProductPackStore::extract_yaml_value(yaml, "name");
+            installed.push_back(name);
+            if (name == "frag-a")
+                return std::unexpected(unavailable + "authorizer unavailable");
+            return name;
+        };
+        auto r = store.install(kDefThenTwoFragments, install_fn, compensate);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().starts_with(unavailable)); // still a retryable 503 at the route
+        CHECK(r.error().find("compensated 1/1") != std::string::npos);
+        CHECK(removed == std::vector<std::string>{"def-1"});
+    }
+    SECTION("an undo that fails leaves N < M and keeps the prefix") {
+        auto install_fn = [&](const std::string&,
+                              const std::string& yaml) -> std::expected<std::string, std::string> {
+            const auto name = ProductPackStore::extract_yaml_value(yaml, "name");
+            installed.push_back(name);
+            if (name == "frag-a")
+                return std::unexpected(denied + "fragment not authorized");
+            return name;
+        };
+        auto refuse_undo = [&removed](const std::string&,
+                                      const std::string& id) -> std::expected<void, std::string> {
+            removed.push_back(id);
+            return std::unexpected("not_found: still used by a policy");
+        };
+        auto r = store.install(kDefThenTwoFragments, install_fn, refuse_undo);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().starts_with(denied));
+        CHECK(r.error().find("compensated 0/1") != std::string::npos);
+        CHECK(removed == std::vector<std::string>{"def-1"});
     }
     SECTION("a validation error keeps the partial install") {
         auto install_fn = [&](const std::string&,
