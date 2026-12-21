@@ -1678,14 +1678,22 @@ TEST_CASE("fs_walk_win: a file's stamp and its directory's listing name the devi
     CHECK(page.dev == stamp->dev);
 }
 
-TEST_CASE("fs_walk_win: a directory replaced between two slices of a paged walk is walked again from its start (P2)",
-          "[fs_walk][fs_win]") {
-    WinTree t;
-    // The walker pages only a directory whose volume reports stable ids (NTFS: win_rules::fs_has_stable_ids); on any
-    // other filesystem a truncated page is skipped as dir_truncated and the slice ends complete, so there is no
-    // row-cap stop to observe.
-    if (!volume_says(t.root).stable)
-        SKIP("the temporary directory is not on a volume with stable listing ids (not NTFS)");
+namespace {
+/// FsOps over ONE Windows leg, as the walker uses a leg: list, list_page and the clock. Nothing is opened as a file.
+[[nodiscard]] FsOps ops_over(std::shared_ptr<WinDirLeg> leg) {
+    FsOps ops;
+    ops.list = [leg](const std::string& dir, std::size_t cap) { return leg->list(dir, cap); };
+    ops.list_page = [leg](const std::string& dir, const ListFloor& floor, std::size_t cap,
+                          const std::function<bool()>& stop) { return leg->list_page(dir, floor, cap, stop); };
+    ops.now = [] { return std::chrono::steady_clock::now(); };
+    return ops;
+}
+
+/// The paged-replacement walk (P2): the first slice of a 30-entry directory stops at its row cap with 8 visits; the
+/// directory is then replaced by another with the same name, and the second slice, on the FsOps of a new leg, walks
+/// it again from its start (restarted, 30 visits). `make_ops` builds the FsOps of one slice; the first slice's leg is
+/// gone before the directory is replaced. `real_ids` asks that the first position carries the volume's own file id.
+void check_paged_walk_restarts_on_replacement(WinTree& t, const std::function<FsOps()>& make_ops, bool real_ids) {
     const auto make = [&](const char* prefix) {
         REQUIRE(fs::create_directory(t.root / "d"));
         for (int i = 0; i < 30; ++i) {
@@ -1695,7 +1703,6 @@ TEST_CASE("fs_walk_win: a directory replaced between two slices of a paged walk 
         }
     };
     make("n");
-    const FsOps ops = real_ops();
     const std::string root = walk_of(t.root / "d");
     std::vector<std::string> visits;
     const OrderedVisit visit = [&](const std::string& dir, const DirEntry& e, std::uint64_t) {
@@ -1706,22 +1713,56 @@ TEST_CASE("fs_walk_win: a directory replaced between two slices of a paged walk 
     lim.paged_dirs = true;
     lim.max_dir_entries = 8;
     lim.max_rows = 8;
-    const auto first = walk_ordered(root, {}, lim, ops, std::chrono::steady_clock::now() + std::chrono::hours{1}, visit);
+    const auto first = [&] {
+        const FsOps ops = make_ops();
+        return walk_ordered(root, {}, lim, ops, std::chrono::steady_clock::now() + std::chrono::hours{1}, visit);
+    }();
     REQUIRE(first.stop == Stop::section_rows);
     REQUIRE(visits.size() == 8);
-    REQUIRE(first.position.root_file_id != 0); // the real shell reports the identity, not an injected one
+    if (real_ids)
+        REQUIRE(first.position.root_file_id != 0); // the real shell reports the identity, not an injected one
 
     fs::rename(t.root / "d", t.root / "d_old");
     make("a"); // every name sorts below the stale floor
     visits.clear();
     lim.max_rows = 1000;
-    // The second slice is a new walk, so it builds a new leg (the first one holds the directory it opened) and meets
-    // the newcomer, whose identity is not the position's.
-    const FsOps next = real_ops();
+    // The second slice is a new walk, so it builds a new leg and meets the newcomer, whose identity is not the
+    // position's.
+    const FsOps next = make_ops();
     const auto second = walk_ordered(root, first.position, lim, next, std::chrono::steady_clock::now() + std::chrono::hours{1}, visit);
     CHECK(second.stop == Stop::complete);
     CHECK(second.restarted);
     CHECK(visits.size() == 30);
+}
+} // namespace
+
+TEST_CASE("fs_walk_win: a directory replaced between two slices of a paged walk is walked again from its start (P2)",
+          "[fs_walk][fs_win]") {
+    WinTree t;
+    // The walker pages only a directory whose volume reports stable ids (NTFS: win_rules::fs_has_stable_ids); on any
+    // other filesystem a truncated page is skipped as dir_truncated and the slice ends complete, so there is no
+    // row-cap stop to observe. The next case runs the same walk on every volume.
+    if (!volume_says(t.root).stable)
+        SKIP("the temporary directory is not on a volume with stable listing ids (not NTFS)");
+    check_paged_walk_restarts_on_replacement(t, [] { return real_ops(); }, true);
+}
+
+TEST_CASE("fs_walk_win: the paged walk reaches its row cap and restarts on a replaced directory on any volume (P2)",
+          "[fs_walk][fs_win]") {
+    WinTree t;
+    int built = 0;
+    check_paged_walk_restarts_on_replacement(
+        t,
+        [&] {
+            const std::uint64_t id = 7 + static_cast<std::uint64_t>(built++); // the replaced directory has another id
+            WinDirLegOptions options;
+            options.fs_name = "NTFS"; // the name decides that ids are stable, on whatever volume the test drive is
+            options.identity = [id](const std::string&, const ListedIdentity& read) {
+                return ListedIdentity{read.dev, id, read.birth};
+            };
+            return ops_over(std::shared_ptr<WinDirLeg>(leg_over(t.root, std::move(options))));
+        },
+        false);
 }
 
 namespace {
