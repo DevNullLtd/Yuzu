@@ -598,13 +598,13 @@ Measurement for `read_tag_ea_bounded` and `write_tag_ea_bounded` (2026-12-15, on
 
 The walk reads of the Imprint baseline (`yuzu::agent`, `walk_read.hpp`, ADR-3019) run on the same driver on
 every OS. Each takes the caller's stop flag: once it is set, the wait ends within `kGiveUpGrace` (2000 ms) and
-the call reads `TimedOut`. The page, stamp and hash reads below have one slot per volume each, keyed by the volume's walk root, so a call that never returns holds its own volume's slot only; past 384 distinct (read, root) pairs the later roots share one slot per read.
+the call reads `TimedOut`. The page, stamp and hash reads below have one slot per volume each, keyed by the volume's walk root, so a call that never returns holds its own volume's slot only; past 384 distinct (read, root) pairs the later roots share one slot per read. Windows holds four slots for a root (page, stamp, hash and the handle hash inside it), so 96 roots fit before slots are shared; the other systems hold three, 128 roots.
 
 | Function (`yuzu::agent`) | Constant | Deadline | Slot | One deadline covers |
 |---|---|---|---|---|
 | `read_walk_page` | `kWalkPageDeadline` | 60000 ms | one per volume | one directory acquired hop by hop (Windows: the volume root and each directory below it) and one page of at most the caller's cap of names |
 | `read_walk_stamp` | `kWalkStampDeadline` | 10000 ms | one per volume | the no-follow open of one entry and its stamp; no byte is read |
-| `hash_walk_file` | the caller's deadline plus `kWalkStampDeadline` | Imprint: `handle_hash_deadline(size)` times 100/50 (its duty percent), at most 3590000 ms, plus 10000 ms | one per volume | the open, the two stamps and the reads of one file; on Windows the reads are `hash_file_handle_bounded`, whose own ceiling applies |
+| `hash_walk_file` | the caller's deadline plus `kWalkStampDeadline` | Imprint: `handle_hash_deadline(size)` times 100/50 (its duty percent), at most 3590000 ms, plus 10000 ms | one per volume | the open, the two stamps and the reads of one file; on Windows the reads are `hash_file_handle_bounded` under a second per-volume slot of its own, whose own ceiling applies |
 | `read_walk_mounts` (Linux, macOS) | `kWalkMountsDeadline` | 10000 ms | `g_mounts_slot` | the whole mount table |
 | `read_free_space` | `kWalkSpaceDeadline` | 5000 ms | `g_space_slot` | one free-space query of the volume holding one directory |
 | `walk_thread_scope` | none | none | none | the calling thread's priority and cloud-file settings; no file or device is read |
@@ -614,8 +614,39 @@ Measurement for the walk reads (2026-12-15, one Mac, macOS 27.2.1, arm64, 10 cor
 cache, not guaranteed idle; a temporary test case, not committed): `read_walk_page` of a directory of 50,000
 files, worst of 10 calls, 211 ms; `read_walk_stamp`, worst of 50,000 calls, 3.4 ms; `read_walk_mounts`, worst of
 100 calls, 1.2 ms; `hash_walk_file` at duty 50, a 1 GiB file, worst of 3 calls, 36.4 s, and a 1-byte file, worst
-of 1,000 calls, 0.26 ms; `read_free_space` of the temporary directory, worst of 1,000 calls, 0.27 ms. Linux:
-not measured. Windows: not measured. A cold file and a spinning disk are not measured.
+of 1,000 calls, 0.26 ms; `read_free_space` of the temporary directory, worst of 1,000 calls, 0.27 ms. A cold
+file and a spinning disk are not measured there.
+
+Measurement on Windows (2026-12-18, one Windows 11 host, native MSVC debug build, SYSTEM account, an NTFS
+volume on a virtual disk, warm cache unless stated; probe programs, not committed; the stamp and hash figures
+were taken at commit 1b3665a84b): `read_walk_page` of a directory of 50,000 names, 405 ms on the first read and about
+366 ms warm (deadline 60,000 ms); `read_walk_stamp`, worst of 20 calls, 0.61 ms (deadline 10,000 ms); `hash_walk_file`
+at duty 50, a 1 GiB file, 33.3 s and 33.6 s in two runs; a directory of 100,000 names, 1.17 s for its raw listing in
+two pages of 50,000, and 604.7 s for the baseline's enumeration of the tree holding it (real boundary, duty-paced
+with real naps, 103,609 entries over 260 steps). Store calls at the default 4 GiB budget, on a store filled to
+10,700,000 files (a 3.5 GB file): `ImprintDb::open`, integrity check included, 362.8 s against the 515 s deadline
+computed for that file size (a ratio of 1.42, below four times). Owner ruling 2026-12-19: the ratio stays recorded as
+measured and the constant is unchanged; the integrity check alone was not timed. The slowest store call, `evict_coldest`
+of a batch of 1,000, 4.93 s against its 30 s deadline.
+
+Measurement on Linux (2026-12-18, one Linux host: WSL2, ext4 on a virtual disk, root, debug build, load average 0.4 at
+the start and the Windows run above going on beside it; a probe program, not committed; "cold" is the guest's page
+cache dropped, the Windows host's cache was not): `read_walk_page` of 50,000 names, worst of 10 calls, 178 ms warm and
+228 ms cold; of a directory of 100,000 names, one page of 50,000 378 ms warm and 449 ms cold, and the whole directory
+in three pages 584 ms warm and 616 ms cold; `read_walk_stamp`, worst of 50,000 calls, 13.3 ms warm and 2.1 ms cold;
+`hash_walk_file` at duty 50, a 1 GiB file, worst of 3 calls, 27.4 s warm and 27.5 s cold. Under a cgroup `io.max`
+limit of 100 MB/s and 150 IOPS on the disk (an emulation of a slow disk on a virtual one, not a rotating disk), the
+page of 50,000 names took at worst 267 ms and the hash 27.3 s; the paced hash reads about 39 MiB/s, below that limit,
+so the limit did not slow it.
+
+Not measured: a physical rotating disk, a Windows cold cache, the length of a reconcile pass, a network
+filesystem, a 4 GiB file, a saturating concurrent load, a release build, and a non-root uid.
+
+The Imprint hash is paced: the pacer reads the device's load between reads and naps so that the file is read
+for the duty percent of the time (Imprint passes 50), which is why the deadline above is the handle hash's
+deadline stretched by 100/duty. The deadline and the stretch come from one pace limit, so a change to the duty
+changes both. Owner ruling 2026-12-18: the walk and hash deadlines on a real rotating disk, and on a Windows
+cold cache, stay unmeasured and are recorded as such; the D6 four-times rule is not shown for them.
 
 ### D7. Not covered; stays in #3925
 

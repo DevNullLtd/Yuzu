@@ -1,6 +1,7 @@
 # Outbound requests
 
-An administrator can submit an outbound request over REST or MCP and read the queue back. A request
+An administrator can submit an outbound request over REST or MCP, read the queue back, and cancel a
+request or resolve one whose outcome is unknown. A request
 is a call to a configured [outbound connection](outbound-connections.md) that the server's sender
 sends. There is no dashboard page. The rules of the queue are described for developers in
 [`docs/outbound-requests.md`](../outbound-requests.md).
@@ -28,6 +29,8 @@ sends. There is no dashboard page. The rules of the queue are described for deve
 | `POST /api/v1/outbound/requests` | `submit_outbound_request` | `OutboundRequest:Execute` |
 | `GET /api/v1/outbound/requests` | `list_outbound_requests` | `OutboundRequest:Read` |
 | `GET /api/v1/outbound/requests/{id}` | `get_outbound_request` | `OutboundRequest:Read` |
+| `POST /api/v1/outbound/requests/{id}/cancel` | `cancel_outbound_request` | `OutboundRequest:Write` |
+| `POST /api/v1/outbound/requests/{id}/resolve` | `resolve_outbound_request` | `OutboundRequest:Write` |
 
 Fields, states, answers and retry hints are in [REST API](rest-api.md#outbound-requests). The
 body is `connection_id`, `pack`, `definition_id`, `variables` (string values) and optionally
@@ -36,23 +39,47 @@ complete duplicate guard (a fresh key queues a second request). A `429` (queue f
 carry `Retry-After`; a queue held by stuck requests needs an operator, not a retry. A `503` with
 `outcome_unknown` means the request may be queued: repeat it with the same caller key only.
 
+## Cancel and resolve
+
+- **Cancel** ends a queued request (`pending` or `retry_wait`) before it is sent. A request that is
+  being sent cannot be cancelled; wait for the attempt to finish.
+- **Resolve** acts on a request in `needs_resolution` (the outcome is unknown). Choose `delivered`
+  (you found the record in the vendor; give its reference if you have it), `send_again` or `abandon`.
+  Every resolve names the attempt number you read (`expected_attempt_no`), so a request that has moved
+  on since you looked is refused, not changed.
+- **Sending again can deliver the request twice.** If the first attempt reached the vendor, the
+  vendor may already have acted on it. You must confirm this (`confirm_duplicate_risk: true`), and a
+  browser session needs MFA step-up. Over MCP the call is held for an approval ticket (supervised
+  tier); operator-tier tokens cannot cancel or resolve.
+- Yuzu does not check your "delivered": the request is marked as resolved by an operator.
+- A request in `needs_resolution` holds a queue slot until you act. Nothing resolves it automatically.
+- A cancelled, abandoned, dead or expired request keeps its caller key; use a new key to send the
+  same payload again. There is no replay of a `dead` request.
+
+How to decide, with the ServiceNow walk-through, is in the [operator runbook](../outbound-runbook.md).
+Each action is audited as `outbound.request.cancel` or `outbound.request.resolve`; the note you
+may add and the reference you give are not shown in logs or metrics, and the reference is not
+written to the audit row.
+
 ## What you will see
 
 - The server creates the Postgres schema `outbound_request_store` at start-up and refuses to start
   if it cannot open it.
 - `/metrics` shows `yuzu_server_outbound_requests_total{state}`,
   `yuzu_server_outbound_queue_depth{state}`, `yuzu_server_outbound_queue_bytes` and
-  `yuzu_server_outbound_submit_refused_total{reason}` (see [metrics](metrics.md)).
-- The audit action `outbound.request.submit` is written for each submit (see [audit log](audit-log.md)).
+  `yuzu_server_outbound_submit_refused_total{reason}`, and the backlog gauges
+  `yuzu_server_outbound_needs_resolution` and
+  `yuzu_server_outbound_needs_resolution_oldest_age_seconds` (see [metrics](metrics.md)).
+- The audit actions `outbound.request.submit`, `outbound.request.cancel` and `outbound.request.resolve` are written for each submit, cancel and resolve (see [audit log](audit-log.md)).
 - A read shows `audit_pending`: the audit row for the latest finished attempt is not yet confirmed.
   It is advisory, not a delivery state.
 
 ## Limits
 
-- Requests waiting for an operator hold queue slots until a later release adds cancel and resolve.
+- Requests waiting for an operator hold queue slots until an operator cancels, resolves or abandons them.
 - Revoking a token does not recall requests it already queued.
 - A pack change after a request is queued ends the request `dead`; resubmitting with the same
-  caller key then conflicts, so use a new key. A `dead` or `expired` request keeps its caller key.
+  caller key then conflicts, so use a new key. A `dead`, `expired`, `cancelled` or `abandoned` request keeps its caller key.
 - No outbound pack ships in this release, so there is nothing to submit until one is installed.
 
 ## Data kept

@@ -3,7 +3,7 @@ status: proposed
 date: 2026-06-22
 owner: Alex Young
 deciders: pending HITL review
-sibling: docs/adr/0012-prediction-engine.md (the probabilistic reliability counterpart;
+sibling: docs/adr/3015-prediction-engine.md (the probabilistic reliability counterpart;
   shares routing/validation seams, not a core)
 builds-on: docs/adr/0002-reachability-graph-data-model.md (host/service nodes, edge classes),
   docs/adr/0005-attack-path-and-chokepoint-scoring.md (attack paths; "local proposes, server confirms"),
@@ -40,7 +40,7 @@ and a fleet-wide encryption event.
 
 This is a **deterministic correlation** problem (did this chain of observed techniques occur, in
 this order, across these hosts), not a probabilistic forecast. It is therefore a *different feature*
-from the reliability Prediction Engine (ADR-0012): different kernel (sequence/graph matching vs
+from the reliability Prediction Engine (ADR-3015): different kernel (sequence/graph matching vs
 regression), different compute location (cross-host server-side vs per-device edge), different data
 and privacy posture (identity-bearing vs machine-health), and a different buyer (SecOps vs IT ops).
 The two are deliberately decided separately. **This ADR deliberately does not call its output a
@@ -109,7 +109,7 @@ correlated kill chain."
 A campaign is surfaced as a structured *fact* — the ordered observed-technique chain, the
 per-phase position, the hosts and graph edges involved, and the evidence behind each link —
 uniformly `info`, routed (not alerted) through the existing `dex_alert_router` /
-`dex_blast_radius` / gauge seams (the **only** machinery shared with ADR-0012; reuse, not a shared
+`dex_blast_radius` / gauge seams (the **only** machinery shared with ADR-3015; reuse, not a shared
 core). Remediation is **manual / operator-gated only** (a campaign may *propose* — isolate the host
 cluster, kill the exfil flow, quarantine — but never auto-acts). The agentic closed-loop is a
 separate track; the existing `quarantine` plugin and Guardian enforcement are the obvious
@@ -133,7 +133,7 @@ macOS-ESF note and the works-council posture warn about. Campaign data therefore
 **distinct authority/consent gate** (a security-team role + a separate documented legal basis),
 **never** the general DEX lens. The same telemetry being privacy-sensitive for DEX yet necessary
 for security is a first-class constraint, and is a primary reason this is a separate feature from
-ADR-0012.
+ADR-3015.
 
 ## Business value
 
@@ -166,7 +166,7 @@ the response loop closed through Guardian.
 
 ## Options considered
 
-- **Call it "forecasting" and fold into ADR-0012 (rejected).** The durable value is deterministic
+- **Call it "forecasting" and fold into ADR-3015 (rejected).** The durable value is deterministic
   chain reconstruction; "forecasting" oversells it (adversary *velocity* is not a trustworthy
   quantity) and would couple it to an opposite privacy model and a different buyer. The shared
   routing/validation plumbing is reuse, not a reason to merge.

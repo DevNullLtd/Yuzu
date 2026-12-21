@@ -17,6 +17,7 @@
 #include "local_dispatcher.hpp"
 
 #include "../../agents/plugins/app_control/src/app_control_parsers.hpp"
+#include "test_getenv.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -59,7 +60,7 @@ std::size_t count_prefix(const std::vector<std::string>& rows, std::string_view 
 
 // Under `meson test` a missing plugin means the build is broken -- never "All tests passed".
 void require_plugin_or_skip() {
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
         FAIL("app_control plugin library not found under meson test -- the plugin did not "
              "build, or link_depends is not forcing it to build before this test runs");
     WARN("app_control plugin library not found -- skipping (run from the build root, or via "
@@ -75,7 +76,7 @@ std::optional<LoadedPlugin> load_app_control_plugin() {
     const fs::path rel =
         fs::path{"agents"} / "plugins" / "app_control" / (std::string{"app_control"} + kPluginExt);
     std::vector<fs::path> candidates;
-    if (auto* root = std::getenv("MESON_BUILD_ROOT"))
+    if (auto* root = yuzu::test::get_env("MESON_BUILD_ROOT"))
         candidates.push_back(fs::path{root} / rel);
     for (const char* dir : {".", "..", "build-macos", "build-windows", "build-linux"})
         candidates.push_back(fs::path{dir} / rel);
