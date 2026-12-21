@@ -94,7 +94,7 @@
 %%% between a write and its update could leave short for the life of the node.
 %%%
 %%% The rules (#10803): `mark_owed/2,3' and `mark/4' create a row `owed', raise `Gen' of
-%%% a row that is `owed' or `asked' (the reservation of a round that is out is kept), and
+%%% a row that is `owed' or `asked' (the counted tail of a round that is out is kept), and
 %%% return a `settled' row to `owed'. Within 20 minutes of its last round that is the same
 %%% episode (Rounds + 1, held back until now plus `backoff_ms/1', SinceMs kept); later it is
 %%% a new one. `ask/3' asks an `owed' agent to replay (the row becomes `asked' and carries
@@ -108,7 +108,7 @@
 %%% the reset let a partial admission pin the backoff at its first step); Rounds is forgotten only
 %%% when a `settled' row is swept. `sweep_owed/1' deletes a `settled' row whose last round is 30 minutes
 %%% old. The gauges' counts (`owed_count/0' is owed + asked, `asked_count/0' is the
-%%% reservation) are read from the rows. All times are the caller's monotonic milliseconds,
+%%% replays out) are read from the rows. All times are the caller's monotonic milliseconds,
 %%% so a wall clock step cannot move a row.
 %%%
 %%% Bounds are optional application environment keys with in-code defaults,
@@ -744,7 +744,7 @@ marked(#{session := RowSession} = Row, Origin, NowMs, HoldId) ->
 marked(#{state := owed, gen := Gen} = Row, _NowMs, _HoldId) ->
     {Row#{gen := Gen + 1}, raised};
 marked(#{state := asked, gen := Gen} = Row, _NowMs, _HoldId) ->
-    %% A round is out and holds its reservation: the mark only says the agent has one more
+    %% A round is out and its tail is counted: the mark only says the agent has one more
     %% report the gateway gave up on (done, answered with this Gen, would not cover it).
     {Row#{gen := Gen + 1}, raised};
 marked(#{state := settled, gen := Gen, since_ms := Since, rounds := Rounds,
@@ -770,7 +770,7 @@ backoff_ms(Rounds) when is_integer(Rounds), Rounds >= 0 ->
     min(?BACKOFF_MAX_MS, ?BACKOFF_BASE_MS bsl min(Rounds, 6)).
 
 %% @doc The agent is asked to replay, with id AskId, as of NowMs: an `owed' row becomes
-%% `asked' (it now holds a reservation), takes the id, AskMs NowMs and AskGen = Gen, and its
+%% `asked' (its tail is now counted), takes the id, AskMs NowMs and AskGen = Gen, and its
 %% hold is no longer acknowledged (an agent that sent its copy again may unfreeze). The time
 %% is also the round's (LastRoundMs, the start of the 20 minute episode). `gone' when there
 %% is no row, `skip' for a row that is not `owed' (someone else moved it first). The row as it
@@ -853,7 +853,7 @@ ask_timeout(_NotAnAskedRow, _NowMs, _HoldId) ->
 %% @doc The agent answered a signal with a failure that says it keeps no copy of its reports
 %% (#10803; the session decides by the reply's text, yuzu_gw_guardian_signal:reply/1):
 %% there is nothing to ask. The row, in any state, becomes `no_custody' (nothing asks or holds
-%% it again; it ends with the session) and its reservation is gone. `no_custody/1' is
+%% it again; it ends with the session) and its counted tail is gone. `no_custody/1' is
 %% unconditional: for a caller that is itself the proof (a test, never a reply).
 -spec no_custody(term()) -> {ok, owed_row()} | skip | gone.
 no_custody(AgentId) ->
@@ -979,7 +979,7 @@ owed(AgentId) ->
 owed_count() ->
     count(#{state => owed}) + count(#{state => asked}).
 
-%% @doc The agents holding a reservation: the rows in state `asked'.
+%% @doc The agents whose replay is out (their tail is counted): the rows in state `asked'.
 -spec asked_count() -> non_neg_integer().
 asked_count() ->
     count(#{state => asked}).

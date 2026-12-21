@@ -48,7 +48,7 @@ report_cap_bytes() -> 131072.
 -spec frame_allowance_bytes() -> pos_integer().
 frame_allowance_bytes() -> 4096.
 
-%% @doc The entries of one replay tail (the agent's copy), and what a full one reserves in bytes.
+%% @doc The entries of one replay tail (the agent's copy), and what a full one counts in bytes.
 -spec tail_entries() -> pos_integer().
 tail_entries() -> 384.
 

@@ -51,7 +51,7 @@
 %%%   the last condition fails the gate is a probe: one replay, and no other within 30 s of it
 %%%   (`probe => true'). A tail is 384 entries, 768 KiB.
 %%%   Room is the node's (`held + (asked + 1) tails' within half the entry cap and half the
-%%%   byte budget, `asked' being the count of rows in that state: the reservation) and the
+%%%   byte budget, `asked' being the count of rows in that state: the counted tails) and the
 %%%   agent's (its own held entries and bytes plus a tail within its own bounds). An agent
 %%%   whose own frames are still draining waits.
 %%% - The answer to a replay is the agent's reply `done' with the ask's id, read by the
@@ -80,7 +80,7 @@
 
 -type signal() :: hold | replay.
 %% The gate reading of one tick: `closed' (no replay), or the open gate with the hold's
-%% counts and bounds the reservation is measured against.
+%% counts and bounds the counted tails are measured against.
 %% With `probe => true' only one replay may go, and not within 30 s of the last one (#10803
 %% condition 5: the gate is shut only by a failure the node shares).
 -type gate() :: closed | #{held := non_neg_integer(), bytes := non_neg_integer(),
@@ -118,7 +118,7 @@
 -define(PROBE_INTERVAL_MS, 30000).
 %% New replays in one tick.
 -define(REPLAYS_PER_TICK, 200).
-%% One replaying agent reserves a full tail: 384 entries (256 rule reports and 128 DEX
+%% One replaying agent counts as a full tail (counted, not set aside at admission): 384 entries (256 rule reports and 128 DEX
 %% observations, the agent's copy) and 768 KiB.
 -define(RESERVE_ENTRIES, yuzu_gw_guardian_constants:tail_entries()).
 -define(RESERVE_BYTES, yuzu_gw_guardian_constants:tail_bytes()).
@@ -212,7 +212,7 @@ replays_per_tick() -> ?REPLAYS_PER_TICK.
 reserve_entries()  -> ?RESERVE_ENTRIES.
 reserve_bytes()    -> ?RESERVE_BYTES.
 
-%% @doc The number of agents holding a reservation (the `replay_reserved' gauge): the rows
+%% @doc The number of agents whose replay is out (the `replay_reserved' gauge): the rows
 %% in state `asked', counted from the table, so a restart, a late give-up or a lost message
 %% cannot make it drift (#10803, UP-22). The state argument is for the callers that
 %% hold one.
@@ -243,7 +243,7 @@ note_frame(AgentId, _Seq, Now, #sig{frames = Frames} = Sig) ->
     end.
 
 %% @doc One tick at Now (monotonic ms): time out the replays that got no answer, send the
-%% replays the gate and the room allow, then the holds; report the reservations. Never
+%% replays the gate and the room allow, then the holds; report the counted replays. Never
 %% blocks: every send is a cast to the agent's session process.
 -spec tick(integer(), gate(), state()) -> state().
 tick(Now, Gate, Sig0) ->
@@ -310,7 +310,7 @@ replay(Now, #{held := Held, bytes := Bytes, max := Max, max_bytes := MaxBytes} =
         Room when Room >= 1 ->
             Limits = yuzu_gw_guardian_store:limits(),
             %% The peer is the third level of the room (#10803): its limits and the
-            %% tails its asked rows already reserve, counted once and raised as each ask is made.
+            %% tails its asked rows already count, counted once and raised as each ask is made.
             PeerCtx0 = peer_context(),
             {Left, Sig1} = replay_each(yuzu_gw_guardian_store:owed_ready(Now, infinity), Room,
                                        Now, Limits, PeerCtx0, Sig),
@@ -395,7 +395,7 @@ peer_key_of(Agent) ->
         _               -> none
     end.
 
-%% Whether the peer's held frames and the tails its asked rows reserve, plus one more tail, fit
+%% Whether the peer's held frames and the tails its asked rows count, plus one more tail, fit
 %% in its share. Held entries are read live: an agent of the peer still draining lowers the room.
 peer_has_room(_Key, off) ->
     true;

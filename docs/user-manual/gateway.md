@@ -2777,7 +2777,7 @@ read "What can still be lost" below before you rely on it.
     and a replayed report then refused (`agent_full`, `peer_full`, `queue_full` or `bytes_full`) is returned and the agent
     is owed again. A replay goes only while the held reports plus the counted tails (and
     one more tail) stay under half of the entry cap and half of the byte budget
-    (`yuzu_gw_guardian_replay_reserved` counts the agents reserving), and while the agent's own held
+    (`yuzu_gw_guardian_replay_reserved` counts the agents whose replay is out), and while the agent's own held
     reports and bytes plus a tail fit in its own per-agent bounds: an agent whose own frames are still
     draining waits a tick. At the 8 MiB minimum budget that leaves room for about 5 agents replaying
     at once; the default 256 MiB leaves room for about 170 (the byte half is the tighter bound). The
@@ -3140,8 +3140,9 @@ how many replays may be out at once (the slots), how fast the server answers (th
 the round trip and the length of the tail), and the per-address share when the agents share an
 address.
 
-**Slots (arithmetic, from the bounds).** A replay counts as a full tail (384 entries, 768 KiB), and the
-hold plus its counted tails stays under half of each limit, so the number of replays out at once is
+**Slots (arithmetic, from the bounds).** A replay counts as a full tail (384 entries, 768 KiB), and a
+replay starts only while the hold plus the counted tails is under half of each limit, so the most replays
+out at once (a ceiling, not a promise that each tail is admitted) is
 the smaller of `(guardian_hold_max_bytes / 2) / 768 KiB` and `(guardian_hold_max / 2) / 384`, rounded
 down. A slot is freed when the agent answers `done` (or the replay times out), and the gateway asks for
 new replays once a second, at most 200 a tick, so a freed slot is used again at the next tick. One
