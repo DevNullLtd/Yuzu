@@ -1124,8 +1124,8 @@ TEST_CASE("request store[pg]: migration v3 adds the tombstone, the trigger, the 
     CHECK(f.value("SELECT indexdef LIKE '% WHERE %' FROM pg_indexes WHERE schemaname = "
                   "'outbound_request_store' AND indexname = 'request_prune_idx'") == "t");
     // Before delete, once per row, enabled for ordinary sessions, on `request`.
-    CHECK(f.value("SELECT g.tgenabled || ':' || (g.tgtype & 127)::text FROM pg_trigger g WHERE "
-                  "g.tgrelid = 'outbound_request_store.request'::regclass AND g.tgname = "
+    CHECK(f.value("SELECT g.tgenabled::text || ':' || (g.tgtype & 127)::text FROM pg_trigger g "
+                  "WHERE g.tgrelid = 'outbound_request_store.request'::regclass AND g.tgname = "
                   "'request_keep_tombstone' AND NOT g.tgisinternal") == "O:11");
     // The function's names resolve in pg_catalog and never in the caller's schemas.
     CHECK(f.value("SELECT array_to_string(p.proconfig, ',') FROM pg_proc p JOIN pg_namespace n ON "

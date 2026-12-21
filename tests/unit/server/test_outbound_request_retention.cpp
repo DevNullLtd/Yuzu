@@ -331,7 +331,7 @@ TEST_CASE("request retention[pg]: an ended request goes 30 days after it ended, 
                       "encode(namespace_key, 'hex') = repeat('bb', 32)) FROM "
                       "outbound_request_store.dedup_tombstone WHERE caller_key = 'old-" +
                       state + "'") ==
-              old_ids[i] + "|" + state + "|ok|seeded_reason|ref-" + state + "|true|true");
+              old_ids[i] + "|" + state + "|ok|seeded_reason|ref-" + state + "|t|t");
     }
     // A tombstone's own clock is the delete's: it dates from this pass.
     CHECK(f.tombstones("abs(pruned_at_ms - " + std::to_string(f.now_ms()) + ") < 60000") == "5");
