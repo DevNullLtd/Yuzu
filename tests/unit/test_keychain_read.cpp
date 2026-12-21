@@ -29,12 +29,15 @@
 #include <yuzu/agent/keychain_read.hpp>
 
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -42,7 +45,7 @@
 
 #include <bounded_wait.hpp> // yuzu::shared::detail::{g_outstanding_bounded_calls,kMaxOutstandingBoundedCalls,OutstandingCallGuard}
 
-#include <cstdlib> // std::getenv
+#include <cstdlib> // yuzu::test::get_env
 
 using namespace std::chrono_literals;
 using yuzu::agent::classify_empty_query;
@@ -354,7 +357,7 @@ TEST_CASE("the bounded keychain read reports OpenFailed for a non-keychain file"
 // copy at WS-B wave-1 integration to fill in the measured-bits comment in
 // keychain_read.cpp -- see the WS-B integration plan. Asserts nothing.
 TEST_CASE("keychain-probe: manual read of YUZU_KEYCHAIN_PROBE_PATH", "[.][keychain-probe]") {
-    const char* path = std::getenv("YUZU_KEYCHAIN_PROBE_PATH");
+    const char* path = yuzu::test::get_env("YUZU_KEYCHAIN_PROBE_PATH");
     if (!path) {
         WARN("YUZU_KEYCHAIN_PROBE_PATH not set -- nothing to probe");
         return;
@@ -488,6 +491,46 @@ TEST_CASE("keychain page plan: ids above an exclusive floor, in order, whole run
     auto fits = plan_page(heavy, "", 10, 10000);
     CHECK(fits.selected.size() == 2);
     CHECK(fits.more);
+}
+
+TEST_CASE("keychain second copy: a failed copy leaves the item untouched and is never an id of no bytes",
+          "[keychain][agent][cert_store]") {
+    using yuzu::agent::TrustSettingsItem;
+    using yuzu::agent::detail::take_certificate_copy;
+    const std::vector<unsigned char> der = {0x30, 0x03, 0x02, 0x01, 0x05};
+
+    // a copy that failed: false, and nothing of the item is set (the caller leaves it out and reports the page changed)
+    KeychainItem failed;
+    CHECK_FALSE(take_certificate_copy(failed, std::nullopt, "ab", 3));
+    CHECK(failed.id.empty());
+    CHECK(failed.der.empty());
+    CHECK(failed.der_len == 0);
+    CHECK(failed.dup_index == 0);
+    CHECK_FALSE(failed.over_object_bound);
+
+    // a copy that answered: the id the caller hashed, the length, the bytes and the run position
+    KeychainItem item;
+    CHECK(take_certificate_copy(item, std::optional<std::span<const unsigned char>>(std::span<const unsigned char>(der)), "cd", 2));
+    CHECK(item.id == "cd");
+    CHECK(item.der == der);
+    CHECK(item.der_len == der.size());
+    CHECK(item.dup_index == 2);
+    CHECK_FALSE(item.over_object_bound);
+
+    // the trust-settings item takes the same copy
+    TrustSettingsItem trust;
+    CHECK_FALSE(take_certificate_copy(trust, std::nullopt, "ef", 0));
+    CHECK(trust.id.empty());
+    CHECK(take_certificate_copy(trust, std::optional<std::span<const unsigned char>>(std::span<const unsigned char>(der)), "ef", 1));
+    CHECK(trust.der == der);
+
+    // over the object bound: measured and named, never copied
+    const std::vector<unsigned char> big(yuzu::agent::kMaxKeychainObjectBytes + 1, 0x41);
+    KeychainItem over;
+    CHECK(take_certificate_copy(over, std::optional<std::span<const unsigned char>>(std::span<const unsigned char>(big)), "ff", 0));
+    CHECK(over.over_object_bound);
+    CHECK(over.der.empty());
+    CHECK(over.der_len == big.size());
 }
 
 TEST_CASE("keychain page plan: identical certificates are one run, never split, and a run over the page is reported",

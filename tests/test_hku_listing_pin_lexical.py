@@ -245,14 +245,14 @@ class HkuListingPin(unittest.TestCase):
             "status check removed": mutate(src, GAP, "true"),
             "status check moved after a field": mutate(src, "if (const auto gap = bounded_gap(listing.status)) {",
                                                        "(void)listing.root_rc; if (const auto gap = bounded_gap(listing.status)) {"),
-            "no return after a failed status": mutate(src, "plan.push_back(failing_source(\"win:profiles\", \"user\", *gap));\n        return plan;",
-                                                      "plan.push_back(failing_source(\"win:profiles\", \"user\", *gap));"),
+            "no return after a failed status": mutate(src, "plan.push_back(status_source(\"win:profiles\", \"user\", *gap));\n        return plan;",
+                                                      "plan.push_back(status_source(\"win:profiles\", \"user\", *gap));"),
             "listing check removed": mutate(src, LIST_CHECK, "true"),
             "listing token dropped": mutate(src, TOKEN, "hku_list_ok"),
             "names read before the check": mutate(src, LIST_CHECK, f"(void){LIST_NAMES}, {LIST_CHECK}", "first"),
             "polarity flipped": mutate(src, LIST_CHECK, "listing.hku_error.empty()"),
-            "refusal does not return": mutate(src, "failing_source(\"win:profiles\", \"user\", {\"inaccessible\", \"hku_list_incomplete\"}));\n        return plan;",
-                                              "failing_source(\"win:profiles\", \"user\", {\"inaccessible\", \"hku_list_incomplete\"}));"),
+            "refusal does not return": mutate(src, "status_source(\"win:profiles\", \"user\", {CoverageState::inaccessible, \"hku_list_incomplete\"}));\n        return plan;",
+                                              "status_source(\"win:profiles\", \"user\", {CoverageState::inaccessible, \"hku_list_incomplete\"}));"),
         }
         for name, mutated in cases.items():
             with self.subTest(mutation=name):
@@ -281,7 +281,7 @@ class HkuListingPin(unittest.TestCase):
             with self.subTest(mutation=name):
                 self.assertNotEqual(ssh_source_problems(mutated), [], f"mutation not caught: {name}")
 
-    def test_the_key_sources_go_through_the_one_failing_source_function(self):
+    def test_the_key_sources_go_through_the_one_status_source_function(self):
         for rel in KEY_SHELLS:
             with self.subTest(file=rel):
                 self.assertEqual(key_source_problems(rel, (ROOT / rel).read_text(encoding="utf-8")), [], HINT)

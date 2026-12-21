@@ -4,7 +4,7 @@
 // everything they hand over is judged here, on every OS.
 //
 // THE STAGES, in this order, one cursor, one sealed token under its own label:
-//   1. `discover`'s plan, 2. `scan`'s plan (both bound: the cursor carries their plan hash), 3. the notes (unbound: a
+//   1. `discover`'s plan, 2. `scan`'s plan (both bound: read in key order, the cursor names the source it stands in), 3. the notes (unbound: a
 //   mount the walk refuses, a user directory it leaves, a disk list it could not read), 4. one `disk` unit per local
 //   mount, or per fixed drive on Windows (bound). A stage's plan is built when a slice reaches it.
 //
@@ -97,23 +97,25 @@ static_assert(cd::kListDeadline + cd::kFileReadDeadline <= kWalkActionBudget,
 /// A mount point, and so a source id `walk:<mount point>`, over this is not walked or named: one note says so.
 inline constexpr std::size_t kMaxWalkPathBytes = 240;
 
-/// The sealed token of the deepest position of `depth` directories of the longest names: the file position
-/// `<walker token>|<skip>|<stamp>|<count>|<tries>` (skip and count at most 20 digits, a stamp of seven 64-bit fields at
-/// most 20 characters each and six colons, tries one digit below kMaxReadTries) inside the cursor body, sealed and
-/// encoded. Mirrors the layouts in file_search_cursor.hpp and certificates_discover.hpp; the walk tests seal the real
-/// thing.
-[[nodiscard]] constexpr std::size_t sealed_bytes_of_deepest_position(std::size_t depth) noexcept {
+/// The longest source id of the disks stage, `walk:<mount point>`: the key the cursor of a unit names it by.
+inline constexpr std::size_t kMaxWalkUnitIdBytes = 5 + kMaxWalkPathBytes;
+
+/// The sealed token of the deepest position of `depth` directories of the longest names, in a unit of the longest id: the
+/// file position `<walker token>|<skip>|<stamp>|<count>|<tries>` (skip and count at most 20 digits, a stamp of seven 64-bit
+/// fields at most 20 characters each and six colons, tries one digit below kMaxReadTries) inside the cursor body, sealed
+/// and encoded. Mirrors the layout in file_search_cursor.hpp; the walk tests seal the real thing.
+[[nodiscard]] constexpr std::size_t sealed_bytes_of_deepest_walk_cursor(std::size_t depth) noexcept {
     const std::size_t walker_token =
         4 + 4 * ((57 + depth * (2 + fsr::kMaxNameBytes + 23) + 2 + fsr::kMaxNameBytes + 2) / 3);
     const std::size_t position = walker_token + 1 + 20 + 1 + (7 * 20 + 6) + 1 + 20 + 1 + 1;
-    const std::size_t body = 3 + 16 + 8 + 8 + 4 + 4 + 4 + 2 + position + 16 + 4;
-    return 4 + 4 * ((body + 2) / 3) + 1 + 32;
+    return cd::sealed_cursor_bytes(cd::cursor_body_bytes(kMaxWalkUnitIdBytes, kDiskKind.size(), position));
 }
+static_assert(kMaxWalkUnitIdBytes <= cd::kMaxSourceKeyBytes, "a unit id is its own cursor key");
 static_assert(kWalkMaxPositionBytes <= 0xFFFF, "the position length is two bytes of the cursor body");
 static_assert(fsr::kMaxCursorTokenBytes == kWalkMaxCursorBytes, "the walk cursor is the parameter limit");
-static_assert(sealed_bytes_of_deepest_position(kWalkDiskDepth) <= kWalkMaxCursorBytes,
+static_assert(sealed_bytes_of_deepest_walk_cursor(kWalkDiskDepth) <= kWalkMaxCursorBytes,
               "the deepest position of the walk's depth must seal within the cursor bound");
-static_assert(sealed_bytes_of_deepest_position(kWalkDiskDepth + 1) > kWalkMaxCursorBytes,
+static_assert(sealed_bytes_of_deepest_walk_cursor(kWalkDiskDepth + 1) > kWalkMaxCursorBytes,
               "kWalkDiskDepth is the deepest the cursor holds");
 
 // ---- the plan of the disks ----
@@ -122,6 +124,9 @@ struct WalkUnit {
     std::string path;      ///< the mount point (`X:/` on Windows): the source id is `walk:<path>`
     std::string walk_root; ///< where the walk starts
     std::vector<std::string> prune; ///< mount points strictly below walk_root, never entered
+    /// The network spellings strictly below walk_root (Unit::network): the leg compares them in the plan's folded spelling,
+    /// so a share met in another case or normalisation is still refused.
+    std::vector<std::string> network{};
 };
 
 struct WalkNote {
@@ -163,6 +168,24 @@ using scan::without_volume;
     return in_user_dir(fsw::walk_detail::join(dir, name), v);
 }
 
+/// The mount points a unit's walk never enters, in the spelling the walk builds. The system lists a mount it creates on
+/// macOS (autofs's `/home`) under the Data volume (`/System/Volumes/Data/home`), and a walk that starts outside the Data
+/// volume meets the same directory as `/home` through its firmlink, so such an entry is pruned as `/home`. The walk of the
+/// Data volume itself builds the Data spelling, and the volume's own mount point has no other spelling.
+[[nodiscard]] inline std::vector<std::string> walked_prune(const fsr::Unit& u, fsr::Os os) {
+    const bool fold = os == fsr::Os::macos && !yuzu::shared::on_macos_data_volume(u.walk_root);
+    std::vector<std::string> out;
+    out.reserve(u.prune.size());
+    for (const std::string& mount : u.prune) {
+        auto alias = fold ? yuzu::shared::macos_data_volume_alias(mount) : std::nullopt;
+        out.push_back(alias ? std::move(*alias) : mount);
+    }
+    std::ranges::sort(out);
+    const auto twice = std::ranges::unique(out);
+    out.erase(twice.begin(), twice.end());
+    return out;
+}
+
 /// The units and notes of a POSIX mount table, read through the shared plan. A unit whose root is in a user directory
 /// is no unit and a refused mount there gets no note (build_plan gives a local volume mounted at /Users/jsmith/Documents
 /// a unit of its own, and pruning entries cannot stop a root): the one `walk:user_directories` note covers both.
@@ -171,7 +194,7 @@ using scan::without_volume;
     WalkVolumes v;
     v.os = os;
     if (!plan || !plan->valid) {
-        v.notes.push_back({"walk:mounts", {"inaccessible", "read_failed"}});
+        v.notes.push_back({"walk:mounts", {cd::CoverageState::inaccessible, "read_failed"}});
     } else {
         bool dropped = plan->volumes_dropped != 0;
         for (const fsr::Unit* tree : fsr::trees(*plan)) { // every tree of a container is a disk source of its own
@@ -182,7 +205,7 @@ using scan::without_volume;
                 dropped = true;
                 continue;
             }
-            v.units.push_back({u.mount_point, u.walk_root, u.prune});
+            v.units.push_back({u.mount_point, u.walk_root, walked_prune(u, os), u.network});
         }
         for (const fsr::Refused& r : plan->refused) {
             if (in_user_dir(r.mount_point, v))
@@ -192,13 +215,14 @@ using scan::without_volume;
                 continue;
             }
             v.notes.push_back({"walk:" + r.mount_point,
-                               {r.reason == fsr::Reason::firmlinks_only ? "partial" : "not_attempted", fsr::to_token(r.reason)}});
+                               {r.reason == fsr::Reason::firmlinks_only ? cd::CoverageState::partial : cd::CoverageState::not_attempted,
+                                cd::reason_of(fsr::to_token(r.reason))}});
         }
         if (dropped)
-            v.notes.push_back({"walk:volumes", {"partial", "walk_budget"}});
+            v.notes.push_back({"walk:volumes", {cd::CoverageState::partial, "walk_budget"}});
     }
     if (os != fsr::Os::linux_os)
-        v.notes.push_back({"walk:user_directories", {"not_attempted", "user_dir_unmeasured"}});
+        v.notes.push_back({"walk:user_directories", {cd::CoverageState::not_attempted, "user_dir_unmeasured"}});
     return v;
 }
 
@@ -207,10 +231,26 @@ using scan::without_volume;
 /// mount the walk did not see could be a network mount, so it plans nothing and volumes_of gives the one failed note;
 /// otherwise the plan is built from "/" and judged by volumes_of. Both POSIX shells make this one call over
 /// fsw::read_mount_table.
-[[nodiscard]] inline WalkVolumes volumes_of_table(const std::optional<yuzu::shared::MountTable>& table, fsr::Os os) {
+///
+/// On Linux a bind mount of one FILE (a container's /etc/hosts, a CA bundle mounted into it) is no volume: it would be a
+/// unit whose root is no directory, and its mount point would be pruned from the unit that holds it, so the file is read by
+/// nobody. `is_file_mount` (the shell's answer for a mount point, by the walk's own root state) drops such a mount of a
+/// local filesystem from the table before the plan is built, and the unit that holds the file reads it like any other file.
+/// A mount of a type the plan refuses stays in the table: its note and its prune are what keep the walk off it.
+[[nodiscard]] inline WalkVolumes volumes_of_table(const std::optional<yuzu::shared::MountTable>& table, fsr::Os os,
+                                                  const std::function<bool(const std::string& mount_point)>& is_file_mount = {}) {
     std::optional<fsr::VolumePlan> plan;
-    if (table && table->malformed == 0)
-        plan = fsr::build_plan(*table, "/", os);
+    if (table && table->malformed == 0) {
+        if (os == fsr::Os::linux_os && is_file_mount) {
+            yuzu::shared::MountTable kept = *table;
+            std::erase_if(kept.entries, [&](const yuzu::shared::MountEntry& e) {
+                return yuzu::shared::is_searchable_local_fstype(e.fstype) && is_file_mount(e.mount_point);
+            });
+            plan = fsr::build_plan(kept, "/", os);
+        } else {
+            plan = fsr::build_plan(*table, "/", os);
+        }
+    }
     return volumes_of(plan, os);
 }
 
@@ -226,16 +266,21 @@ using scan::profile_label;
 using scan::WinDrive;
 
 /// The units and notes of a Windows device. The profile list is judged WHOLE, before any record is dropped: a list that
-/// could not be read in full, or one whose profile directory is, or is reached through, a link or a mount point (its
-/// label does not name where it is, so another drive would walk it), walks no drive. Otherwise each fixed drive is a
-/// unit, and the profile directories are the user roots the walk leaves.
-[[nodiscard]] inline WalkVolumes windows_volumes(std::span<const WinDrive> drives, const ProfileListFacts& facts) {
+/// could not be read in full, a volume listing that did not answer (`volumes_cause`), or a list whose profile directory is,
+/// or is reached through, a link or a mount point (its label does not name where it is, so another drive would walk it),
+/// walks no drive. Otherwise a volume is one unit, walked from the first fixed letter that names it (a later letter of the
+/// same volume is a `duplicate_mount` note, and a fixed letter no volume names is `volume_unidentified`), and the profile
+/// directories, spelled onto their unit's letter, are the user roots the walk leaves.
+[[nodiscard]] inline WalkVolumes windows_volumes(std::span<const WinDrive> drives, const ProfileListFacts& facts,
+                                                 std::string_view volumes_cause = {}) {
     WalkVolumes v;
     v.os = fsr::Os::windows;
-    scan::ProfileJudgement judged = scan::judge_profile_list(drives, facts);
-    v.unanswered = facts.cause;
-    if (drives.empty()) // a running Windows device has a system drive: no letter is a drive list that could not be read
-        v.notes.push_back({"walk:disks", {"inaccessible", "read_failed"}});
+    scan::ProfileJudgement judged = scan::judge_profile_list(drives, facts, volumes_cause);
+    v.unanswered = facts.cause.empty() ? std::string(volumes_cause) : facts.cause;
+    // a running Windows device has a system drive: no letter is a drive list that could not be read (when the list's
+    // own read did not answer, the disk stage's `walk:disks` row carries that cause instead)
+    if (drives.empty() && v.unanswered.empty())
+        v.notes.push_back({"walk:disks", {cd::CoverageState::inaccessible, "read_failed"}});
     if (const auto status = judged.status()) {
         v.notes.push_back({"walk:profiles", *status});
     } else {
@@ -243,13 +288,22 @@ using scan::WinDrive;
         for (const WinDrive& d : drives) {
             const std::string root = std::string(1, d.letter) + ":/";
             switch (d.cls) {
-            case DriveClass::fixed: v.units.push_back({root, root, {}}); break;
-            case DriveClass::not_fixed: v.notes.push_back({"walk:" + root, {"not_attempted", "fstype_not_allowed"}}); break;
-            case DriveClass::unknown: v.notes.push_back({"walk:" + root, {"inaccessible", "read_failed"}}); break;
+            case DriveClass::fixed: {
+                const char unit = scan::unit_letter_of(drives, d);
+                if (unit == '\0')
+                    v.notes.push_back({"walk:" + root, {cd::CoverageState::not_attempted, "volume_unidentified"}});
+                else if (unit != d.letter)
+                    v.notes.push_back({"walk:" + root, {cd::CoverageState::not_attempted, "duplicate_mount"}});
+                else
+                    v.units.push_back({root, root, {}});
+                break;
+            }
+            case DriveClass::not_fixed: v.notes.push_back({"walk:" + root, {cd::CoverageState::not_attempted, "fstype_not_allowed"}}); break;
+            case DriveClass::unknown: v.notes.push_back({"walk:" + root, {cd::CoverageState::inaccessible, "read_failed"}}); break;
             }
         }
     }
-    v.notes.push_back({"walk:user_directories", {"not_attempted", "user_dir_unmeasured"}});
+    v.notes.push_back({"walk:user_directories", {cd::CoverageState::not_attempted, "user_dir_unmeasured"}});
     return v;
 }
 
@@ -279,9 +333,7 @@ inline void retype_pruned(const std::string& dir, std::vector<fsw::DirEntry>& en
 
 /// A source that answers with a coverage status of the walk itself: a note.
 [[nodiscard]] inline cd::Source note_source(const WalkNote& note) {
-    cd::Source s = scan::status_source(note.id, note.status);
-    s.kind = std::string(kDiskKind);
-    return s;
+    return cd::status_source(note.id, std::string(kDiskKind), note.status);
 }
 
 /// One unit: the walk of its root with the scan's candidate rule, key-directory rule, sniff, parser and integrity
@@ -290,13 +342,14 @@ inline void retype_pruned(const std::string& dir, std::vector<fsw::DirEntry>& en
 [[nodiscard]] inline cd::Source disk_source(const WalkUnit& unit, const cd::FileLeg& leg, bool links_are_gaps) {
     const std::string id = "walk:" + unit.path;
     if (!fsw::is_drive_root_walk_path(unit.walk_root) && !scan::valid_root(unit.walk_root))
-        return note_source({id, {"inaccessible", "read_failed"}});
+        return note_source({id, {cd::CoverageState::inaccessible, "read_failed"}});
     cd::FileRoot fr;
     fr.id = id;
     fr.kind = std::string(kDiskKind);
     fr.root = unit.walk_root;
     fr.store_id = unit.walk_root;
     fr.parse = scan::scan_parser(nullptr); // the walk names no secret (only `scan` declares keystore_secret_ref)
+    fr.reader = cd::Reader::scan;
     fr.depth = kWalkDiskDepth;
     fr.admit = scan::candidate;
     // a `.ssh` or `.gnupg` directory on a disk, the unit's root included (a disk mounted in or below one), is read by
@@ -316,7 +369,7 @@ inline void retype_pruned(const std::string& dir, std::vector<fsw::DirEntry>& en
 }
 
 struct WalkCtx {
-    cd::PlatformCtx platform;      ///< the slice's stop predicate and pace hook
+    cd::PlatformCtx platform;      ///< the slice's stop predicate, pace hook and load-cut predicate
     bool view_ok = true;           ///< the thread's view of the disks (placeholders, error mode) is in place
     bool links_are_gaps = false;   ///< Windows: a reparse point the walk skipped is a gap
 };
@@ -324,17 +377,18 @@ struct WalkCtx {
 /// `plan` with `pace` run before every read of every source. A store or a keychain has no leg to pace, and a file source
 /// also paces its own listings and reads (its shell builds its leg through `cd::paced`). A read the stop cuts after the pace
 /// is not made, and one whose pace threw is not made either: both answer an interrupted chunk at the position they were
-/// asked for, so the slice ends there and the next one reads it (#9682).
+/// asked for, so the slice ends there and the next one reads it (#9682). The plan shares one latch: a hook that threw is
+/// not run again by any source of it.
 [[nodiscard]] inline std::vector<cd::Source> paced_sources(std::vector<cd::Source> plan, const std::function<void()>& pace,
                                                            const std::function<bool()>& stop) {
     if (!pace)
         return plan;
+    const auto halted = std::make_shared<bool>(false);
     for (cd::Source& s : plan)
         if (s.read) {
-            const bool content_reader = s.read.content_reader; // the wrapper is the same kind of read as what it wraps
-            s.read = [inner = std::move(s.read), pace, stop](const std::string& position, std::size_t max_items, std::size_t max_bytes) {
-                bool halted = false;
-                if (!cd::pace_allows(pace, stop, halted)) {
+            s.read = [inner = std::move(s.read), pace, stop, halted](const std::string& position, std::size_t max_items,
+                                                                    std::size_t max_bytes) {
+                if (*halted || !cd::pace_allows(pace, stop, *halted)) {
                     cd::Chunk cut;
                     cut.finished = false;
                     cut.interrupted = true;
@@ -343,7 +397,6 @@ struct WalkCtx {
                 }
                 return inner(position, max_items, max_bytes);
             };
-            s.read.content_reader = content_reader;
         }
     return plan;
 }
@@ -391,16 +444,16 @@ using LegFn = std::function<cd::FileLeg(const WalkUnit&, const std::function<boo
     stages.push_back({[ctx, volumes, leg_for = std::move(leg_for)] {
                           std::vector<cd::Source> plan;
                           if (!ctx.view_ok) { // the thread's view of the disks is not in place: nothing is walked
-                              plan.push_back(note_source({"walk:disks", {"inaccessible", "read_failed"}}));
+                              plan.push_back(note_source({"walk:disks", {cd::CoverageState::inaccessible, "read_failed"}}));
                               return plan;
                           }
                           const auto all = volumes();
                           if (!all->unanswered.empty()) { // no unit: the disks were not walked, and why is the read's cause
-                              plan.push_back(note_source({"walk:disks", {"inaccessible", all->unanswered}}));
+                              plan.push_back(note_source({"walk:disks", {cd::CoverageState::inaccessible, cd::reason_of(all->unanswered)}}));
                               return plan;
                           }
                           for (const WalkUnit& unit : all->units)
-                              plan.push_back(disk_source(unit, cd::paced(pruned(leg_for(unit, ctx.platform.stop), all), ctx.platform.pace),
+                              plan.push_back(disk_source(unit, cd::paced(pruned(leg_for(unit, ctx.platform.stop), all), ctx.platform.pace, ctx.platform.yielding),
                                                          ctx.links_are_gaps));
                           return plan;
                       },

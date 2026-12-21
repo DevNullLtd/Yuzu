@@ -24,8 +24,9 @@
 
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
-#include "win_bounded_run.hpp" // agents/core/src
+#include "bounded_run.hpp" // agents/core/src
 #include "win_junction_test_support.hpp" // empty off Windows
+#include "test_getenv.hpp"
 
 #include <ntfs_ea_parsers.hpp>
 
@@ -161,7 +162,7 @@ FileEaSetup setup_of(const std::shared_ptr<Calls>& calls, const HandleHashFacts&
 
 /// A slot of the case's own, never destroyed: an abandoned worker may outlive the case.
 SingleFlightSlot& fresh_slot() {
-    return yuzu::agent::win::detail::new_slot();
+    return yuzu::agent::bounded_run::new_slot();
 }
 
 /// True once the slot admits and completes a call again.
@@ -2255,7 +2256,7 @@ TEST_CASE("time of the tag attribute read and write on a held handle", "[.][win_
 // no extended attributes answers `unsupported` to all three calls, with no value (never `ok` or `absent`); any
 // other volume answers the round trip.
 TEST_CASE("the tag attribute calls on a chosen volume", "[.][win_file_ea_volume]") {
-    const char* const root = std::getenv("YUZU_TEST_FILE_EA_DIR");
+    const char* const root = yuzu::test::get_env("YUZU_TEST_FILE_EA_DIR");
     if (root == nullptr || *root == '\0')
         SKIP("YUZU_TEST_FILE_EA_DIR names a directory on the volume to measure");
     const auto salted = yuzu::test::unique_temp_path("yuzu_test_file_ea_volume_");

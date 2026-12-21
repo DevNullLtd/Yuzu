@@ -51,8 +51,9 @@ namespace yuzu::imprint {
     namespace ya = yuzu::agent;
     const auto vol = std::make_shared<const ya::WalkVolume>(std::move(volume));
     const auto missed = std::make_shared<Unanswered>(Unanswered::none); // the calling thread only
+    // The worst miss of the unit's reads stands: one past its deadline is not hidden by one that never started.
     const auto note_missed = [missed](ya::BoundedStatus status) {
-        if (*missed == Unanswered::none)
+        if (*missed != Unanswered::timed_out)
             *missed = status == ya::BoundedStatus::TimedOut ? Unanswered::timed_out : Unanswered::not_asked;
     };
     const auto page = [vol, cancel, note_missed](const std::string& dir, const fsw::ListFloor& floor, std::size_t cap) {
@@ -84,7 +85,7 @@ namespace yuzu::imprint {
     fs.hash = [vol, cancel](const std::string& path, std::chrono::milliseconds deadline) {
         HashAnswer answer; // read_failure until something better is known
         const ya::WalkHashRead r =
-            ya::hash_walk_file(*vol, path, yuzu::shared::file_search::GovernorLimits{}, cancel, deadline);
+            ya::hash_walk_file(*vol, path, pace_limits(), cancel, deadline);
         if (r.status != ya::BoundedStatus::Completed) {
             answer.kind = r.status == ya::BoundedStatus::TimedOut ? HashKind::timeout : HashKind::busy;
             return answer;

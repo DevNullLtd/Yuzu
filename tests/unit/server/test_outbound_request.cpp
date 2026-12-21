@@ -206,3 +206,24 @@ TEST_CASE("queue counts add only the queued states", "[outbound_request]") {
     counts.by_state[static_cast<std::size_t>(S::Expired)] = 7;
     CHECK(counts.queued_requests() == 10);
 }
+
+TEST_CASE("derive_wire_key: 32 lower-case hex characters, stable, bound to the id and generation",
+          "[outbound_request]") {
+    const std::string id = "11111111-2222-3333-4444-555555555555";
+    const auto key = derive_wire_key(id, 1);
+    REQUIRE(key.has_value());
+    CHECK(key->size() == 32);
+    CHECK(key->find_first_not_of("0123456789abcdef") == std::string::npos);
+    CHECK(*derive_wire_key(id, 1) == *key);
+    CHECK(*derive_wire_key(id, 2) != *key);
+    CHECK(*derive_wire_key("11111111-2222-3333-4444-555555555556", 1) != *key);
+    CHECK(*key != to_hex(*sha256_bytes(id)).substr(0, 32));
+}
+
+TEST_CASE("sender constants: the claim outlasts a send, its drain and the margin",
+          "[outbound_request]") {
+    CHECK(kClaimTtl > kSendDeadline + kTransportDrainAllowance + kClaimMargin);
+    CHECK(kClaimTtl == std::chrono::seconds{120});
+    CHECK(kSendDeadline == std::chrono::seconds{30});
+    CHECK(kHeldCheckDelay == std::chrono::seconds{60});
+}

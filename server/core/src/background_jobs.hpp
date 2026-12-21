@@ -94,7 +94,7 @@ struct BackgroundJobDecl {
     std::string_view mechanism;     ///< why the class holds (the recorded rationale)
 };
 
-/// The exhaustive inventory (60 passes). Verified against the source sweep
+/// The exhaustive inventory (61 passes). Verified against the source sweep
 /// 2026-09-07 per the SWEEP METHODOLOGY above (plus the WS-4 4.2a addition of
 /// `gateway_route_store.reap_stale_routes`, 2026-09-11, the HA WS-8 addition
 /// of `pg_reachability_probe.tick`, 2026-09-24, and the #4982 Part B addition
@@ -112,7 +112,8 @@ struct BackgroundJobDecl {
 /// addition of `device_inventory_store.run_retention_prune_removals`, and the addition of
 /// `file_search_job.tick`, and the file search job rows' retention prune
 /// `file_search_job_store.run_retention_prune`, and the four-eyes state refresh
-/// `four_eyes_state.refresh`); keep the count
+/// `four_eyes_state.refresh`, and the outbound resolution gauge refresh
+/// `outbound_request.refresh_resolution_gauges`); keep the count
 /// tripwire in `test_background_jobs.cpp` in step with any add/remove here.
 inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
     // ---- result_set_maint_thread_ (2s tick) ----
@@ -255,6 +256,25 @@ inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
      "side-effecting wire dispatch of pending command-outbox occurrences (WS-3 3.3); "
      "effectively-once holds via the stable command_id + agent dedup, but the leader gate keeps a "
      "second replica from redundantly re-driving"},
+    // ---- outbound_sender_thread_ (1 s idle tick; a send can hold it for the whole deadline) ----
+    {"outbound_request.deliver", "outbound_sender_thread_", BackgroundJobClass::FencedLeaderOnly,
+     "side-effecting outbound HTTP send of queued requests (PR 1.6, ADR-0079): a claim, a send "
+     "intent, a settle and a reclaim are each one write fenced on the leader epoch "
+     "(OutboundRequestStore embeds LeaderElector::epoch_fence_sql), so a stale ex-leader claims, "
+     "records and settles nothing; it has its own thread because a send holds the worker for the "
+     "whole send deadline and schedule_tick_thread_ would stall the schedules behind it"},
+    // ---- outbound_reconcile_thread_ (30 s pass) ----
+    {"outbound_request.audit_reconcile", "outbound_reconcile_thread_",
+     BackgroundJobClass::FencedLeaderOnly,
+     "writes the outcome audit row of an outbound request that has none and clears its audit_owed "
+     "flag (PR 1.7, ADR-0079); it never sends and never changes a request's state, so no path "
+     "from an audit failure leads to a second send; it is leader-only so two replicas do not "
+     "both write the same owed row, and the flag clear is not epoch-fenced because it only lowers "
+     "a flag; a crash between the row and the clear writes the row once more, marked reconciled"},
+    {"outbound_request.refresh_resolution_gauges", "result_set_maint_thread_",
+     BackgroundJobClass::ReplicaSafe,
+     "read-only gauges of the requests waiting for an operator (PR 1.9): one count and oldest-age "
+     "query, per-replica, no write and no claim; a failed read leaves the gauges as they were"},
     {"file_search_job.tick", "schedule_tick_thread_", BackgroundJobClass::FencedLeaderOnly,
      "side-effecting file search job dispatch: a slice is sent only after its device claim, one "
      "UPDATE fenced on the leader epoch (FileSearchJobStore::claim_for_dispatch embeds "

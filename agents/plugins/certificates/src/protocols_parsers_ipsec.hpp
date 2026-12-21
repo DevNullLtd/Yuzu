@@ -16,6 +16,7 @@
 #include "protocols_model.hpp"
 #include "protocols_parsers_servers.hpp"
 #include "protocols_parsers_tls.hpp"
+#include "protocols_registry.hpp"
 
 #include <ini_parse.hpp>
 #include <sshd_config_lex.hpp>
@@ -125,15 +126,10 @@ inline bool parse_swanctl_conf(std::string_view text, const FileCtx& f, SwanctlS
             return true;
         }
         if (line.starts_with("include") && line.size() > 7 && (line[7] == ' ' || line[7] == '\t')) {
-            if (!inc) { // no include function: the file is not read, and the source says so
-                out.end().partial(reason::include_unsupported);
-                return true;
-            }
-            return inc(detail::unquote(trim(line.substr(7))), [&](std::string_view sub, std::string_view path) {
-                FileCtx child = f;
-                child.path = std::string(path);
-                return parse_swanctl_conf(sub, child, st, out, inc);
-            });
+            return follow_include(inc, detail::unquote(trim(line.substr(7))), f, out,
+                                  [&](std::string_view sub, const FileCtx& child) {
+                                      return parse_swanctl_conf(sub, child, st, out, inc);
+                                  });
         }
         const auto kv = detail::split_kv(line);
         if (!kv || st.path.size() < 2 || st.path[0] != "connections")
@@ -191,13 +187,7 @@ inline bool ipsec_conf_lines(std::string_view text, const FileCtx& f, Emitter& o
             return true;
         }
         if (first == "include" && !has_eq_first) {
-            if (!inc) { // no include function: the file is not read, and the source says so
-                out.end().partial(reason::include_unsupported);
-                return true;
-            }
-            return inc(unquote(trim(line.substr(7))), [&](std::string_view sub, std::string_view path) {
-                FileCtx child = f;
-                child.path = std::string(path);
+            return follow_include(inc, unquote(trim(line.substr(7))), f, out, [&](std::string_view sub, const FileCtx& child) {
                 return ipsec_conf_lines(sub, child, out, inc, scope);
             });
         }
@@ -241,12 +231,20 @@ inline constexpr std::array<std::string_view, 7> kOpenvpnKeys = {"tls-version-mi
 
 namespace detail {
 
-/// client if the file says `client` or `remote`, server if `server`, `server-bridge` or `mode server`,
-/// both if it says both, else unknown. Inline blocks are not looked into.
-inline Role openvpn_role(std::string_view text) {
-    bool client = false, server = false;
+/// How a walk over an OpenVPN file ended: `ok` is false when the callback stopped it, `block_open` when an inline
+/// block never closed and swallowed the rest of the file.
+struct OpenvpnScan {
+    bool ok = true;
+    bool block_open = false;
+};
+
+/// The one walk over an OpenVPN file: `fn(line_no, line)` sees every directive line outside an inline block
+/// (`<key>` ... `</key>`); blank and comment lines and the blocks are never offered, and the blocks are not read.
+template <typename Fn>
+inline OpenvpnScan for_each_openvpn_directive(std::string_view text, Fn&& fn) {
     std::string skip;
-    for_each_line(text, [&](std::size_t, std::string_view raw) {
+    OpenvpnScan scan;
+    scan.ok = for_each_line(text, [&](std::size_t no, std::string_view raw) {
         const auto line = trim(raw);
         if (line.empty() || line[0] == '#' || line[0] == ';')
             return true;
@@ -260,6 +258,17 @@ inline Role openvpn_role(std::string_view text) {
             skip = "</" + std::string(line.substr(1, close == std::string_view::npos ? 0 : close - 1)) + ">";
             return true;
         }
+        return fn(no, line);
+    });
+    scan.block_open = !skip.empty();
+    return scan;
+}
+
+/// client if the file says `client` or `remote`, server if `server`, `server-bridge` or `mode server`,
+/// both if it says both, else unknown. Inline blocks are not looked into.
+inline Role openvpn_role(std::string_view text) {
+    bool client = false, server = false;
+    for_each_openvpn_directive(text, [&](std::size_t, std::string_view line) {
         const auto word = lower_ascii(line.substr(0, line.find_first_of(" \t")));
         client |= word == "client" || word == "remote";
         server |= word == "server" || word == "server-bridge" || (word == "mode" && lower_ascii(line).find("server") != std::string::npos);
@@ -282,21 +291,7 @@ inline bool parse_openvpn_conf(std::string_view text, const FileCtx& f, Emitter&
     const Role role = detail::openvpn_role(text);
     const std::string dir = detail::dirname_of(f.path);
     bool saw_min = false;
-    std::string skip;
-    const bool ok = for_each_line(text, [&](std::size_t no, std::string_view raw) {
-        const auto line = trim(raw);
-        if (line.empty() || line[0] == '#' || line[0] == ';')
-            return true;
-        if (!skip.empty()) {
-            if (line == skip)
-                skip.clear();
-            return true;
-        }
-        if (line[0] == '<') {
-            const auto close = line.find('>');
-            skip = "</" + std::string(line.substr(1, close == std::string_view::npos ? 0 : close - 1)) + ">";
-            return true;
-        }
+    const auto scan = detail::for_each_openvpn_directive(text, [&](std::size_t no, std::string_view line) {
         const auto words = yuzu::shared::sshd_lex::argv_split(line, true);
         if (!words) { // an unterminated quote: the line is dropped, and the source says so
             out.end().partial(reason::malformed_config);
@@ -320,9 +315,9 @@ inline bool parse_openvpn_conf(std::string_view text, const FileCtx& f, Emitter&
                                                  key == "cert" ? Use::presented : Use::trust_anchor));
         return true;
     });
-    if (!ok)
+    if (!scan.ok)
         return false;
-    if (!skip.empty()) { // a block that never closes swallowed the rest of the file
+    if (scan.block_open) { // a block that never closes swallowed the rest of the file
         out.end().partial(reason::malformed_config);
         return true;
     }

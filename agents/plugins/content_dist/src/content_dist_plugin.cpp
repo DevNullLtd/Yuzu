@@ -21,6 +21,7 @@
 #include "content_dist_exec_parsers.hpp"
 #include "content_dist_exec_seam.hpp"
 #include "content_dist_upload_parsers.hpp"
+#include <utf8_path.hpp>
 
 #include <yuzu/agent/runner_status.hpp>     // yuzu::agent::forward_runner_failure (ABI4 result-status seam, ADR-3002)
 #include <yuzu/agent/subprocess_runner.hpp>
@@ -73,7 +74,7 @@ fs::path staging_dir() {
     yuzu::PluginContext pctx{g_ctx};
     auto data_dir = pctx.get_config("agent.data_dir");
     fs::path dir = data_dir.empty() ? fs::temp_directory_path() / "yuzu-staged"
-                                    : fs::path{std::string{data_dir}} / "staged";
+                                    : yuzu::shared::path_from_utf8(data_dir) / "staged";
     std::error_code ec;
     fs::create_directories(dir, ec);
 #ifndef _WIN32

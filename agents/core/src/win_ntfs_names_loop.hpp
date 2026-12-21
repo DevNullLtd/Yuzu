@@ -4,7 +4,7 @@
  * win_ntfs_names_loop.hpp -- the per-id loop of read_file_names_by_id, the answer for a whole call
  * that fails, and the link-path join of one entry. Internal to agent-core. Portable, with no
  * Windows type, so the completeness contract of FileNames is tested on every OS (the precedent is
- * the page loop in win_bounded_run.hpp).
+ * the page loop in bounded_run.hpp).
  */
 
 #include <chrono>
@@ -31,17 +31,6 @@ inline FileNames whole_call_failed(std::size_t id_count, std::uint32_t code) {
     for (FileNameEntry& entry : out.entries)
         entry.win_error = code;
     return out;
-}
-
-/// True once three quarters of `deadline`, counted from `started`, have elapsed: the point after
-/// which the names worker takes no new id, so the partial answer returns inside the caller's wait
-/// instead of being thrown away as TimedOut. Written as `elapsed >= deadline - deadline / 4`, so it
-/// multiplies nothing and converts nothing to a finer period: no deadline overflows it.
-[[nodiscard]] constexpr bool names_budget_spent(std::chrono::steady_clock::time_point started,
-                                                std::chrono::milliseconds deadline,
-                                                std::chrono::steady_clock::time_point now) noexcept {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(now - started) >=
-           deadline - deadline / 4;
 }
 
 /// Resolves `ids` one by one into a Completed FileNames. ALWAYS returns ids.size() entries, in

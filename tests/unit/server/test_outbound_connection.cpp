@@ -328,3 +328,16 @@ TEST_CASE("connection: every error has its own name", "[outbound_connection]") {
     CHECK_FALSE(names.contains("unknown"));
     CHECK(connection_error_name(Err::kCount) == "unknown");
 }
+
+TEST_CASE("connection: allows is exact on pack and id, and an empty list allows nothing",
+          "[outbound_connection]") {
+    Connection c;
+    c.spec = base();
+    c.spec.allowed = {{"example_api", "create_record"}};
+    CHECK(c.allows("example_api", "create_record"));
+    CHECK_FALSE(c.allows("example_api", "ping"));
+    CHECK_FALSE(c.allows("other_api", "create_record"));
+    CHECK_FALSE(c.allows("example_api", ""));
+    c.spec.allowed.clear();
+    CHECK_FALSE(c.allows("example_api", "create_record"));
+}

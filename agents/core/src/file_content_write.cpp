@@ -6,7 +6,7 @@
 
 #include <yuzu/agent/file_content_write.hpp>
 
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -31,7 +31,7 @@ namespace yuzu::agent {
 namespace {
 
 // Process-wide: one write in flight.
-SingleFlightSlot& g_write_slot = win::detail::new_slot();
+SingleFlightSlot& g_write_slot = bounded_run::new_slot();
 
 std::atomic<detail::FileWriteFn> g_test_write{nullptr};
 std::atomic<void (*)(std::chrono::steady_clock::time_point&)> g_test_setup{nullptr};
@@ -260,7 +260,7 @@ void set_file_write_setup_for_test(void (*setup)(std::chrono::steady_clock::time
 
 FileWrite write_file_content(FileWriteRequest request, std::chrono::milliseconds deadline) {
     // On the calling thread, contained (ADR-3008 D2): a setup that throws is Rejected and starts no worker.
-    auto worker = win::detail::contained_setup([&request, deadline] {
+    auto worker = bounded_run::contained_setup([&request, deadline] {
         auto stop_at = std::chrono::steady_clock::now() + deadline * 3 / 4;
         if (const auto hook = g_test_setup.load())
             hook(stop_at);

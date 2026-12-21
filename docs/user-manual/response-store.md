@@ -353,6 +353,13 @@ operator-visible notes:
     pair can carry two marked rows. The marker is one extra line in the stored output, so a
     line-counting reader (the `echo_rows_ge` matcher's fallback) counts it, as it already does the
     byte-cap marker. Raise the flag for such commands.
+  - **Certificate answers.** One slice of a `certificates` answer (`discover`, `scan`, `walk` or
+    `protocols`) is at most 8 MiB of rows, so it stores up to 128 frames of at least 64 KiB, one
+    frame for the remainder and the terminal frame: 130 rows. Below 130 the newest frames of a slice
+    are refused, and the last of them carry its cursor row and its coverage trailer, so the stored
+    answer has no trailer and cannot be told from a truncated one. The server logs a warning at
+    startup when the flag is below 130 and leaves the value as given. The default of 256 holds a
+    whole slice.
   - **Terminal frame.** The cap bounds total rows. At the cap, one extra terminal-status row is still
     admitted, and only while no terminal row exists for that command and device, so a capped command
     still shows its outcome. A terminal frame with no output instead finalizes the retained rows in

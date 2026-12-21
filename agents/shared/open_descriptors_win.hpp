@@ -16,6 +16,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -99,8 +100,11 @@ constexpr bool handle_value_is_plain(std::uint64_t value) {
 
 /// The File handles of one snapshot, sorted by pid and then value. `listed` false: the snapshot is
 /// not a listing, or lacks the probe handle that names the File type; there are no entries then.
+/// `error` is then the Win32 code of the call that could not fetch it (0: it was fetched and is not
+/// a listing).
 struct WinFileHandles {
     bool listed{false};
+    std::uint32_t error{0};
     std::vector<WinHandleEntry> entries;
 };
 static_assert(kMaxSystemHandleSnapshotBytes / syshandle::kEntrySize * sizeof(WinHandleEntry) <=
@@ -151,12 +155,29 @@ inline constexpr std::uint32_t kWinDevCdRom = 0x02, kWinDevCdRomFs = 0x03, kWinD
                                kWinDevNamedPipe = 0x11, kWinDevNetworkFs = 0x14,
                                kWinDevUnknown = 0x22, kWinDevVirtualDisk = 0x24;
 
+/// FILE_REMOTE_DEVICE, in the characteristics the device type query answers with.
+inline constexpr std::uint32_t kWinFileRemoteDevice = 0x10;
+
+/// FILE_INTERNAL_INFORMATION (FileInternalInformation, class 6): one 8-byte IndexNumber, the file index.
+namespace file_internal_information {
+inline constexpr std::size_t kIndexNumber = 0, kSize = 8;
+} // namespace file_internal_information
+
+/// The file index in a FileInternalInformation answer, decoded from the bytes the call RETURNED (the
+/// status block's length), never from the buffer it was given: 0 for an answer that is not the whole
+/// 8-byte record, which reads as "no file index".
+[[nodiscard]] inline std::uint64_t decode_file_index(std::span<const unsigned char> answer) noexcept {
+    namespace fi = file_internal_information;
+    return answer.size() == fi::kSize ? detail::load_at<std::uint64_t>(answer, fi::kIndexNumber) : 0;
+}
+
 /// What the queries on one duplicated handle answered: each query's raw NTSTATUS and its Win32
 /// code. The name is asked for only when the type query answered. A query not made reads as failed.
 struct WinFileFacts {
     std::uint32_t device_status{kNtUnsuccessful}; ///< the device type query
     std::uint32_t device_win32{0};
     std::uint32_t device_type{0};
+    std::uint32_t device_characteristics{0}; ///< FILE_REMOTE_DEVICE and the like
     std::uint32_t standard_status{kNtUnsuccessful}; ///< the standard information query
     std::uint32_t standard_win32{0};
     bool directory{false};
@@ -165,6 +186,7 @@ struct WinFileFacts {
     std::uint32_t name_status{kNtUnsuccessful}; ///< the object name query
     std::uint32_t name_win32{0};
     std::u16string name{}; ///< owned: it outlives the probe that read it
+    std::uint64_t file_id{0}; ///< a disk file's file index (class 6); 0 when not asked, refused or short
 };
 
 /// The kind from numbers only, never from the name. A socket is the named-pipe device type whose
@@ -199,10 +221,41 @@ constexpr DescriptorKind win_kind_of(const WinFileFacts& facts) {
     }
 }
 
+/// x64 UNICODE_STRING, the head of an ObjectNameInformation answer: the byte length of the text at
+/// 0 and the absolute address of its first character at 8.
+namespace unicode_string {
+inline constexpr std::size_t kLength = 0, kBuffer = 8, kSize = 16;
+} // namespace unicode_string
+
+/// The name of an ObjectNameInformation answer, copied into `out` (empty for an object with no
+/// name). `answer` is the bytes the call RETURNED, never the buffer it was given: nothing past them
+/// is read. `base` is the address of `answer`'s first byte, since the string's pointer is absolute.
+/// False, with `out` untouched, when the text is of odd length or does not lie wholly inside
+/// `answer` after the string header. The caller reserves `out`, so this allocates nothing.
+inline bool copy_object_name(std::span<const unsigned char> answer, std::uint64_t base,
+                             std::u16string& out) noexcept {
+    namespace us = unicode_string;
+    if (answer.size() < us::kSize)
+        return false;
+    const auto length = detail::load_at<std::uint16_t>(answer, us::kLength);
+    if (length == 0) {
+        out.clear();
+        return true;
+    }
+    const auto text = detail::load_at<std::uint64_t>(answer, us::kBuffer);
+    if (length % sizeof(char16_t) != 0 || length > answer.size() - us::kSize || text < base ||
+        text - base < us::kSize || text - base > answer.size() - length)
+        return false;
+    out.resize(length / sizeof(char16_t));
+    std::memcpy(out.data(), answer.data() + (text - base), length);
+    return true;
+}
+
 /// One row from a handle's facts. A name past the name cap in UTF-8, or one that overflowed the
 /// query's buffer, is `oversized` and marks the account. An anonymous pipe has no name, and a pipe
 /// client whose server closed answers the name query with the same status: both read the empty name.
-/// There is no object id: the kernel object address is not one to report.
+/// The object id of a disk file is its file index, when its query answered; every other kind has none: the
+/// kernel object address is not one to report.
 inline OpenDescriptor settle_windows_row(std::uint64_t number, const WinFileFacts& facts,
                                          detail::RowAccount& account) {
     OpenDescriptor row;
@@ -215,6 +268,8 @@ inline OpenDescriptor settle_windows_row(std::uint64_t number, const WinFileFact
     if (row.kind == DescriptorKind::file || row.kind == DescriptorKind::directory)
         row.link_state =
             facts.delete_pending || facts.links == 0 ? LinkState::unlinked : LinkState::linked;
+    if (row.kind == DescriptorKind::file)
+        row.object_id = facts.file_id;
 
     bool oversized = facts.name_status == kNtBufferOverflow ||
                      facts.name_status == kNtBufferTooSmall ||
@@ -274,18 +329,27 @@ struct WinTableLayout {
     std::size_t row, address_bytes, local_addr, local_port, pid;
     bool tcp;
     std::size_t remote_addr, remote_port, state;
+    std::size_t local_scope, remote_scope; ///< the IPv6 zone ids; unread for a 4-byte address
 };
 inline constexpr std::array<WinTableLayout, 4> kWinTables{{
-    {"tcp", 24, 4, 4, 8, 20, true, 12, 16, 0},
-    {"tcp6", 56, 16, 0, 20, 52, true, 24, 44, 48},
-    {"udp", 12, 4, 0, 4, 8, false, 0, 0, 0},
-    {"udp6", 28, 16, 0, 20, 24, false, 0, 0, 0},
+    {"tcp", 24, 4, 4, 8, 20, true, 12, 16, 0, 0, 0},
+    {"tcp6", 56, 16, 0, 20, 52, true, 24, 44, 48, 16, 40},
+    {"udp", 12, 4, 0, 4, 8, false, 0, 0, 0, 0, 0},
+    {"udp6", 28, 16, 0, 20, 24, false, 0, 0, 0, 16, 0},
 }};
 
 } // namespace detail
 
 /// Renders the 4 or 16 address bytes of a row.
 using WinAddressText = std::function<std::string(std::span<const unsigned char>)>;
+
+/// An IPv6 address as text with its zone: `%<scope id>` for a non-zero scope, so two link-local
+/// endpoints on different interfaces are not equal. A zero scope adds nothing.
+inline std::string win_zoned_address(std::string text, std::uint32_t scope) {
+    if (scope != 0)
+        text += '%' + std::to_string(scope);
+    return text;
+}
 
 /// `tables` in the order TCP, TCP6, UDP, UDP6; an empty span is a table that could not be read.
 inline WinEndpointTables
@@ -313,7 +377,12 @@ parse_win_endpoint_tables(const std::array<std::span<const unsigned char>, 4>& t
             WinEndpoint found;
             found.pid = detail::load_at<std::uint32_t>(row, at.pid);
             found.endpoint.proto = at.proto;
+            const bool ipv6 = at.address_bytes == 16;
             found.endpoint.local_addr = text(row.subspan(at.local_addr, at.address_bytes));
+            if (ipv6)
+                found.endpoint.local_addr = win_zoned_address(
+                    std::move(found.endpoint.local_addr),
+                    detail::load_at<std::uint32_t>(row, at.local_scope));
             found.endpoint.local_port = port(at.local_port);
             // A UDP row leaves the remote empty: its table has none.
             if (at.tcp) {
@@ -325,6 +394,10 @@ parse_win_endpoint_tables(const std::array<std::span<const unsigned char>, 4>& t
                 found.endpoint.remote_addr =
                     text(listening ? std::span<const unsigned char>{kNoPeer}.first(at.address_bytes)
                                    : row.subspan(at.remote_addr, at.address_bytes));
+                if (ipv6 && !listening)
+                    found.endpoint.remote_addr = win_zoned_address(
+                        std::move(found.endpoint.remote_addr),
+                        detail::load_at<std::uint32_t>(row, at.remote_scope));
                 found.endpoint.remote_port = listening ? 0 : port(at.remote_port);
             }
             out.rows.push_back(std::move(found));
@@ -368,7 +441,7 @@ struct WinErrorLog {
 struct WinLife {
     std::uint32_t err{0};
     std::uint64_t created{0};
-    std::uint64_t exited{0}; ///< 0 while it runs: the reader zeroes it before the call
+    std::uint64_t exited{0}; ///< 0 while it runs, by the exit code; never 0 for a process that exited
 };
 
 /// What one handle answered. `stalled`: the describe gave no answer, so `facts` is not read.
@@ -397,8 +470,10 @@ struct WinHandleSource {
 //                                                         is described, all from one duplicate
 //   W8  the duplicate is refused                          no row, refused, a partial outcome
 //   W9  the describe does not answer                      a row of kind other, stalled
-//   W10 the process exits or changes before the closing sample   changed_during_read, no rows
-//   W11 a handle opens after the handle snapshot          not listed
+//   W10 the process exits or changes before the closing sample   changed_during_read, no rows, no
+//                                                         refused count
+//   W11 a handle opens after the handle snapshot          not listed (the snapshot is the only
+//                                                         input of the walk: no case can show it)
 //   W12 the pid is not in the process snapshot            exited
 // The endpoint tables are read after the process snapshot and before any closing sample, so an
 // entry of a pid whose identity holds is that process's.
@@ -420,7 +495,9 @@ assemble_windows_descriptors(std::uint32_t pid, std::optional<std::uint64_t> lis
     const auto finish = [&](ProcessOutcome outcome) {
         out.outcome = outcome;
         out.error = static_cast<int>(errors.first);
-        out.refused = errors.refused;
+        // A refusal during the walk of a process that then changed or exited is not a fact about
+        // its descriptors: only an outcome with rows, or the open's own refusal, carries the count.
+        out.refused = outcome_has_rows(outcome) || outcome == refused ? errors.refused : 0;
         if (!outcome_has_rows(outcome)) {
             account.give_back();
             out.rows.clear();
@@ -431,7 +508,7 @@ assemble_windows_descriptors(std::uint32_t pid, std::optional<std::uint64_t> lis
                 join.endpoints.push_back(own.endpoint);
             }
         }
-        return std::move(out);
+        return std::move(out); // `out` is a by-reference capture: a plain return would copy the rows
     };
     const auto after_failure = [&](std::uint32_t err) {
         errors.note(err);
@@ -549,7 +626,8 @@ inline WinListedPids settle_windows_pids(const SysProcWalk& walk,
 }
 
 /// The whole listing. `created` is the process snapshot's creation stamps by pid. A handle snapshot
-/// that was not a listing answers `failed` with no process, never processes with nothing open.
+/// that was not a listing answers `failed` with no process, never processes with nothing open, and
+/// so does an enumeration with no pid; each carries a Win32 code.
 inline OpenDescriptorList
 assemble_windows_descriptor_list(const PidEnumeration& pids,
                                  const std::unordered_map<std::uint32_t, std::uint64_t>& created,
@@ -557,7 +635,12 @@ assemble_windows_descriptor_list(const PidEnumeration& pids,
                                  const WinHandleSource& source, DescriptorBudget budget) {
     if (!files.listed) {
         OpenDescriptorList out;
-        out.list_error = kWinInvalidData;
+        out.list_error = static_cast<int>(files.error != 0 ? files.error : kWinInvalidData);
+        return out;
+    }
+    if (pids.error == 0 && pids.pids.empty()) { // this process is one: an empty list is a failure
+        OpenDescriptorList out;
+        out.list_error = static_cast<int>(kWinGenFailure);
         return out;
     }
     EndpointJoin join;

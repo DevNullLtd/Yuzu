@@ -61,6 +61,7 @@
 #include "guardian_legacy_sink_executor.hpp" // LegacySendOutcome, legacy_sink_executor_for_test()'s type
 
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <spdlog/spdlog.h>
@@ -93,7 +94,7 @@ namespace {
 
 std::string uid_suffix() {
 #ifdef _WIN32
-    if (const char* u = std::getenv("USERNAME")) return std::string("_") + u;
+    if (const char* u = yuzu::test::get_env("USERNAME")) return std::string("_") + u;
     return "_unknown";
 #else
     return "_" + std::to_string(static_cast<unsigned long>(::geteuid()));

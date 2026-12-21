@@ -1,6 +1,6 @@
 /**
  * test_action_slot.cpp -- yuzu::agent::try_hold_action_slot (agent-core): the process-wide slot of each certificates
- * action family and the RAII hold that releases it.
+ * action family, the RAII hold that releases it, and the token a release must name.
  *
  * The slots are the production ones, shared by every case of the image, so each case lets go of every hold it takes
  * before it ends. No thread, clock or I/O: admission is one in-memory state change.
@@ -11,6 +11,7 @@
 #include <yuzu/agent/action_slot.hpp>
 
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <stdexcept>
 #include <type_traits>
@@ -98,4 +99,56 @@ TEST_CASE("action slot: a value outside the families is refused and releases not
     CHECK_FALSE(stranger);
     const ActionSlotHold real = try_hold_action_slot(ActionSlotId::certificates_walk);
     CHECK(real);
+}
+
+TEST_CASE("action slot: a release that names another token frees nothing", "[action_slot][agent]") {
+    namespace detail = yuzu::agent::detail;
+    for (const ActionSlotId id : kFamilies) {
+        const std::uint64_t token = detail::acquire_action_slot(id);
+        REQUIRE(token != 0);
+        CHECK_FALSE(detail::release_action_slot(id, 0));
+        CHECK_FALSE(detail::release_action_slot(id, token + 1));
+        CHECK_FALSE(try_hold_action_slot(id)); // still held by the token's owner
+        CHECK(detail::release_action_slot(id, token));
+        CHECK_FALSE(detail::release_action_slot(id, token)); // a second release of the same hold is a stale one
+        const ActionSlotHold next = try_hold_action_slot(id);
+        CHECK(next);
+    }
+}
+
+TEST_CASE("action slot: a stale token cannot free the hold that followed it", "[action_slot][agent]") {
+    namespace detail = yuzu::agent::detail;
+    const ActionSlotId id = ActionSlotId::certificates_walk;
+    const std::uint64_t first = detail::acquire_action_slot(id);
+    REQUIRE(first != 0);
+    REQUIRE(detail::release_action_slot(id, first));
+    const std::uint64_t second = detail::acquire_action_slot(id);
+    REQUIRE(second != 0);
+    CHECK(second != first);
+    CHECK_FALSE(detail::release_action_slot(id, first)); // the first owner, late
+    CHECK_FALSE(try_hold_action_slot(id));               // the second hold is intact
+    CHECK(detail::release_action_slot(id, second));
+}
+
+TEST_CASE("action slot: a release for a slot nobody holds changes nothing", "[action_slot][agent]") {
+    namespace detail = yuzu::agent::detail;
+    for (const ActionSlotId id : kFamilies) {
+        CHECK_FALSE(detail::release_action_slot(id, 1));
+        const ActionSlotHold held = try_hold_action_slot(id);
+        CHECK(held); // the free slot was admitted afterwards as it would have been before
+    }
+    CHECK(detail::acquire_action_slot(static_cast<ActionSlotId>(200)) == 0); // a value outside the enum
+    CHECK_FALSE(detail::release_action_slot(static_cast<ActionSlotId>(200), 1));
+}
+
+TEST_CASE("action slot: a moved hold releases once, from its new owner", "[action_slot][agent]") {
+    ActionSlotHold from = try_hold_action_slot(ActionSlotId::certificates_protocols);
+    REQUIRE(from);
+    {
+        ActionSlotHold to = std::move(from);
+        CHECK_FALSE(from); // NOLINT(bugprone-use-after-move): the moved-from hold is empty by contract
+        CHECK(to);
+    } // `to` ends: the slot is free
+    const ActionSlotHold next = try_hold_action_slot(ActionSlotId::certificates_protocols);
+    CHECK(next);
 }

@@ -55,7 +55,7 @@ namespace yuzu::shared::cert {
     if (!facts)
         return rec;
     rec.decode = DecodeStatus::ok;
-    rec.walked_as_certificate = true;
+    rec.walked_as_object = true;
     rec.kind = facts->cert ? Kind::ssh_cert : Kind::ssh_key;
     rec.key_alg = sb::plain_type_name(facts->info);
     rec.key_bits = facts->bits;

@@ -105,10 +105,14 @@ class ContractShapedParameters(unittest.TestCase):
         params = ir.synthesise_params(self.real("security.certificates.protocols").parameters,
                                       def_id="security.certificates.protocols")
         self.assertEqual(params, {"family": "all"})
-        action = (ROOT / "agents" / "plugins" / "certificates" / "src" / "protocols_action.hpp").read_text(encoding="utf-8")
-        # every spelling the parser compares against, read from the source with no seed: removing `all` from
-        # parse_protocols_request (the `family == "all"` line) turns this red
-        accepted = set(re.findall(r'family (?:==|!=) "(\w+)"', action))
+        src = ROOT / "agents" / "plugins" / "certificates" / "src"
+        action = (src / "protocols_action.hpp").read_text(encoding="utf-8")
+        model = (src / "protocols_model.hpp").read_text(encoding="utf-8")
+        # every spelling the parser takes, read from the source with no seed: `all` from parse_protocols_request
+        # (the `family == "all"` line, removing it turns this red) and the rest from the one token(Family) table
+        table = re.search(r"constexpr std::string_view token\(Family \w+\) \{(.*?)\n\}", model, re.S)
+        self.assertIsNotNone(table)
+        accepted = set(re.findall(r'family == "(\w+)"', action)) | set(re.findall(r'case Family::\w+:\s*return "(\w+)";', table.group(1)))
         self.assertEqual(accepted, {"all", "tls", "ssh", "ipsec"})
         self.assertIn(params["family"], accepted)
 

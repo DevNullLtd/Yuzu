@@ -327,7 +327,7 @@ bool accepted(const cert::ObjectRecord& r) {
 
 /// True when the decode is refused: failed, no certificate walked, no field.
 bool refused(const cert::ObjectRecord& r) {
-    return r.decode == cert::DecodeStatus::failed && !r.walked_as_certificate && r.fields.empty();
+    return r.decode == cert::DecodeStatus::failed && !r.walked_as_object && r.fields.empty();
 }
 
 } // namespace
@@ -338,7 +338,7 @@ TEST_CASE("decode_ctl: a trust list decodes with every field", "[cert][cms][ctl]
     const Bytes der = fx::ctl_token(3);
     const auto rec = cert::decode_ctl(span_of(der));
     REQUIRE(accepted(rec));
-    CHECK(rec.walked_as_certificate);
+    CHECK(rec.walked_as_object);
     CHECK(rec.kind == cert::Kind::x509); // the caller sets the kind
     CHECK(rec.id == cert::object_id(span_of(der)));
     CHECK(field(rec, "ctl.usage") == "1.3.6.1.5.5.7.3.3,1.3.6.1.5.5.7.3.8");
@@ -377,7 +377,7 @@ TEST_CASE("decode_timestamp_token: a timestamp token decodes with every field", 
     const Bytes der = fx::tst_token();
     const auto rec = cert::decode_timestamp_token(span_of(der));
     REQUIRE(accepted(rec));
-    CHECK(rec.walked_as_certificate);
+    CHECK(rec.walked_as_object);
     CHECK(rec.kind == cert::Kind::x509);
     CHECK(rec.id == cert::object_id(span_of(der)));
     CHECK(field(rec, "tst.policy") == "1.2.3.4.1");
@@ -436,7 +436,7 @@ TEST_CASE("decode_ctl and decode_timestamp_token: a budget the caller stopped re
     CHECK(refused(cert::decode_ctl(span_of(fx::ctl_token()), exhausted)));
     CHECK(exhausted.stopped() == cert::BudgetStop::steps);
     // the control: the production budget reads the same token
-    cert::Budget production = cert::production_budget({}, {});
+    cert::Budget production = cert::production_budget({});
     CHECK(accepted(cert::decode_ctl(span_of(fx::ctl_token()), production)));
     CHECK(production.ok());
 }
@@ -451,14 +451,14 @@ TEST_CASE("decode_ctl and decode_timestamp_token: a SignedData of another conten
         fx::cat({fx::integer({3}), fx::tlv(0x31, Bytes{}), encap, fx::tlv(0xA0, carried), fx::tlv(0x31, Bytes{})}));
     const Bytes der = fx::sequence(fx::cat({fx::oid("1.2.840.113549.1.7.2"), fx::tlv(0xA0, sd)}));
     // the control: a reader that names no type takes it and admits the two certificates
-    cert::Budget any = cert::production_budget({}, {});
+    cert::Budget any = cert::production_budget({});
     REQUIRE(cms::read_signed_data(span_of(der), any));
     CHECK(any.objects() == 2);
-    cert::Budget ctl = cert::production_budget({}, {});
+    cert::Budget ctl = cert::production_budget({});
     CHECK(refused(cert::decode_ctl(span_of(der), ctl)));
     CHECK(ctl.objects() == 0);
     CHECK(ctl.ok());
-    cert::Budget tst = cert::production_budget({}, {});
+    cert::Budget tst = cert::production_budget({});
     CHECK(refused(cert::decode_timestamp_token(span_of(der), tst)));
     CHECK(tst.objects() == 0);
     CHECK(tst.ok());

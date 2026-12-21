@@ -1,11 +1,13 @@
 #pragma once
 
 /**
- * win_bounded_run.hpp -- the shell the agent-core Windows reads (win_*.cpp) put around
- * detail::bounded_single_flight, and the one page loop their Net* enumerations share. Internal to
- * agent-core. Portable, with no Windows type, so both are tested on every OS.
+ * bounded_run.hpp -- the shell every agent-core bounded read (the Windows win_*.cpp reads, the macOS and
+ * Linux session and keychain reads) puts around detail::bounded_single_flight, and the one page loop the
+ * Windows Net* enumerations share. Internal to agent-core. Portable, with no Windows type, so both are
+ * tested on every OS.
  */
 
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -20,12 +22,17 @@
 
 #include <yuzu/agent/bounded_single_flight.hpp>
 
-namespace yuzu::agent::win::detail {
+namespace yuzu::agent::bounded_run {
 
 /// A slot that is never destroyed, so an abandoned worker's release never touches a destroyed
 /// mutex. For a namespace-scope reference, one per read.
 inline SingleFlightSlot& new_slot() {
     return *new SingleFlightSlot;
+}
+
+/// errno of a call that failed or answered short; EIO when it set none.
+inline int failed_errno() noexcept {
+    return errno != 0 ? errno : EIO;
 }
 
 /// The line a read writes when it returns after its caller gave up on it, so an operator can tell
@@ -143,4 +150,4 @@ Drained<T> drain_net_pages(std::size_t max_entries, PageFn next_page) {
     }
 }
 
-} // namespace yuzu::agent::win::detail
+} // namespace yuzu::agent::bounded_run

@@ -15,7 +15,8 @@
 // withholds the whole value as `-`.
 
 #include "protocols_model.hpp"
-#include "protocols_parsers_tls.hpp" // the shared registry readers: reg_probe, reg_number, reg_sha1
+#include "protocols_parsers_tls.hpp"
+#include "protocols_registry.hpp" // the shared registry readers: reg_probe, reg_number, reg_sha1
 
 #include <yuzu/agent/win_registry_read.hpp>
 
@@ -301,14 +302,8 @@ inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState
         if (name == "include") {
             if (args.empty())
                 continue;
-            if (!inc) { // no include function: the file is not read, and the source says so
-                out.end().partial(reason::include_unsupported);
-                continue;
-            }
             const auto depth = st.blocks.size();
-            const bool more = inc(args[0], [&](std::string_view sub, std::string_view path) {
-                FileCtx child = f;
-                child.path = std::string(path);
+            const bool more = follow_include(inc, args[0], f, out, [&](std::string_view sub, const FileCtx& child) {
                 return parse_nginx_conf(sub, child, st, out, inc);
             });
             if (!more)
@@ -513,17 +508,14 @@ inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheSta
         const std::string scope = vh ? "vhost:" + std::to_string(vh->ordinal) : "global";
         if (name == "serverroot" && !args.empty()) {
             st.server_root = args[0];
-        } else if ((name == "include" || name == "includeoptional") && !args.empty() && !inc) {
-            out.end().partial(reason::include_unsupported); // no include function: the file is not read
         } else if ((name == "include" || name == "includeoptional") && !args.empty()) {
             const auto depth = st.sections.size();
             // A relative Include resolves against the ServerRoot in force at this line: the include function was
             // built on the seeded root, so a later ServerRoot would otherwise be ignored and the file never read.
-            const bool more = inc(detail::join_ref(st.server_root, args[0]), [&](std::string_view sub, std::string_view path) {
-                FileCtx child = f;
-                child.path = std::string(path);
-                return parse_apache_conf(sub, child, st, out, inc);
-            });
+            const bool more = follow_include(inc, detail::join_ref(st.server_root, args[0]), f, out,
+                                             [&](std::string_view sub, const FileCtx& child) {
+                                                 return parse_apache_conf(sub, child, st, out, inc);
+                                             });
             if (!more)
                 return false;
             if (st.sections.size() != depth)
@@ -571,7 +563,7 @@ struct HttpSysRecord {
     std::string app_id;
     bool hash_invalid = false; ///< SslCertHash is there but is not a SHA-1 (wrong type, size or digits)
     bool unreadable = false;   ///< its key, or one of its values, could not be read: no certificate is claimed
-    std::uint32_t key_error = 0; ///< the error its key answered when it was refused (else 0)
+    std::uint32_t key_error = 0; ///< the error its key, or its first refused value, answered (else 0)
 };
 
 /// Reads the HTTP.sys records of `SslBindingInfo` (`sni == false`) or `SslSniBindingInfo`. A record deleted
@@ -596,6 +588,9 @@ struct HttpSysRecord {
         const auto app = detail::reg_probe(k, "AppId");
         r.unreadable = hash.state == detail::RegState::unreadable || store.state == detail::RegState::unreadable ||
                        app.state == detail::RegState::unreadable;
+        for (const std::uint32_t error : {hash.win_error, store.win_error, app.win_error}) // the first refused value names the reason
+            if (r.key_error == 0)
+                r.key_error = error;
         r.hash_invalid = hash.state == detail::RegState::invalid;
         r.sha1 = hash.hex;
         if (store.state == detail::RegState::value && store.value->type == detail::kRegSz)
@@ -659,30 +654,19 @@ inline bool parse_rdp(const FileCtx& f, const yuzu::agent::win::RegKeyValues& ke
     const auto emit_num = [&](std::string_view value_name, std::string_view k, auto&& words) {
         FileCtx where = f;
         where.path = f.path + "\\" + std::string(value_name);
-        const auto n = detail::reg_number(key, value_name);
-        switch (n.state) {
-        case detail::RegState::value:
-            return out.emit(make_setting(where, Role::server, Origin::explicit_, 0, "rdp-tcp", std::string(k), words(n.n)));
-        case detail::RegState::invalid:
-            return out.emit(make_setting(where, Role::server, Origin::unknown, 0, "rdp-tcp", std::string(k), "invalid_type"));
-        case detail::RegState::unreadable:
-            return detail::emit_unreadable(out, where, Role::server, "rdp-tcp", std::string(k));
-        case detail::RegState::absent:
-            break;
-        }
-        return out.emit(make_default(where, Role::server, "rdp-tcp", std::string(k), kOsDefault));
+        return detail::emit_reg_number(out, where, Role::server, "rdp-tcp", k, detail::reg_number(key, value_name), words,
+                                       kOsDefault);
     };
     const auto layer = [](std::uint64_t n) -> std::string {
         return n == 0 ? "rdp" : n == 1 ? "negotiate" : n == 2 ? "tls" : "unknown:" + std::to_string(n);
     };
     const auto number = [](std::uint64_t n) { return std::to_string(n); };
-    const auto nla = [](std::uint64_t n) -> std::string { return n == 0 ? "no" : "yes"; };
     if (!emit_num("SecurityLayer", "security_layer", layer) || !emit_num("MinEncryptionLevel", "min_encryption_level", number) ||
-        !emit_num("UserAuthentication", "user_authentication", nla))
+        !emit_num("UserAuthentication", "user_authentication", detail::yes_no_of))
         return false;
     const auto hash = detail::reg_sha1(key, "SSLCertificateSHA1Hash");
     if (hash.state == detail::RegState::unreadable) {
-        out.end().note(CoverageState::inaccessible, reason::unreadable);
+        out.end().note(CoverageState::inaccessible, detail::refusal_reason(hash.win_error));
         return true;
     }
     if (hash.state == detail::RegState::absent)
@@ -697,9 +681,11 @@ inline bool parse_rdp(const FileCtx& f, const yuzu::agent::win::RegKeyValues& ke
 [[nodiscard]] inline bool valid_sql_instance_key(std::string_view k) {
     if (k.empty() || k.size() > 64 || k.front() == '.' || k.back() == '.' || k.find("..") != std::string_view::npos)
         return false;
-    for (const char c : k)
-        if (std::isalnum(static_cast<unsigned char>(c)) == 0 && c != '_' && c != '.' && c != '$')
+    for (const char c : k) { // ASCII letters and digits only, whatever the C locale
+        const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (!alnum && c != '_' && c != '.' && c != '$')
             return false;
+    }
     return true;
 }
 
@@ -712,28 +698,12 @@ inline bool parse_sql_server(const FileCtx& f, std::string_view instance, const 
     const std::string scope = "instance=" + std::string(instance);
     FileCtx where = f;
     where.path = f.path + "\\ForceEncryption";
-    const auto n = detail::reg_number(key, "ForceEncryption");
-    bool ok = false;
-    switch (n.state) {
-    case detail::RegState::value:
-        ok = out.emit(make_setting(where, Role::server, Origin::explicit_, 0, scope, "force_encryption",
-                                   n.n == 0 ? "no" : "yes"));
-        break;
-    case detail::RegState::invalid:
-        ok = out.emit(make_setting(where, Role::server, Origin::unknown, 0, scope, "force_encryption", "invalid_type"));
-        break;
-    case detail::RegState::unreadable:
-        ok = detail::emit_unreadable(out, where, Role::server, scope, "force_encryption");
-        break;
-    case detail::RegState::absent:
-        ok = out.emit(make_default(where, Role::server, scope, "force_encryption", kImplementationDefault));
-        break;
-    }
-    if (!ok)
+    if (!detail::emit_reg_number(out, where, Role::server, scope, "force_encryption", detail::reg_number(key, "ForceEncryption"),
+                                 detail::yes_no_of, kImplementationDefault))
         return false;
     const auto hash = detail::reg_sha1(key, "Certificate");
     if (hash.state == detail::RegState::unreadable) {
-        out.end().note(CoverageState::inaccessible, reason::unreadable);
+        out.end().note(CoverageState::inaccessible, detail::refusal_reason(hash.win_error));
         return true;
     }
     if (hash.state == detail::RegState::absent)

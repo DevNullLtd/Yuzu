@@ -153,7 +153,7 @@ TEST_CASE("cert_ssh: parity with ssh-keygen -lf for every key fixture", "[cert_s
         const auto rec = cert::decode_ssh(as_span(blob));
         CHECK(rec.decode == cert::DecodeStatus::ok);
         CHECK(rec.kind == cert::Kind::ssh_key);
-        CHECK(rec.walked_as_certificate);
+        CHECK(rec.walked_as_object);
         CHECK(one(rec, "ssh.fingerprint") == k.fingerprint);
         CHECK(one(rec, "ssh.key.bits") == std::to_string(k.bits));
         CHECK(one(rec, "ssh.key.type") == k.type);
@@ -546,7 +546,7 @@ TEST_CASE("cert_ssh: the budget ends the read: the cap is the budget's, a step l
         CHECK(budget.stopped() == cert::BudgetStop::steps);
     }
     SECTION("an action stop before the first line reads nothing and says so") {
-        auto budget = cert::production_budget({}, [] { return true; });
+        auto budget = cert::production_budget([] { return true; });
         const auto r = cert::parse_ssh_text(text, cert::SshGrammar::bare_keys, budget);
         CHECK(r.objects.empty());
         CHECK(r.capped);
