@@ -92,7 +92,13 @@ written to the audit row.
 - Revoking a token does not recall requests it already queued.
 - A pack change after a request is queued ends the request `dead`; resubmitting with the same
   caller key then conflicts, so use a new key. A `dead`, `expired`, `cancelled` or `abandoned` request keeps its caller key.
-- No outbound pack ships in this release, so there is nothing to submit until one is installed.
+- One outbound pack ships ([ServiceNow](../outbound-servicenow-pack.md)). Data leaves only when an account holding `OutboundConnection:Write`
+  creates a connection that allows one of its definitions and a local account holding
+  `OutboundRequest:Execute` (an Administrator by default) submits a request for it.
+- Any caller allowed to submit (see the rules at the top of this page) can submit against every
+  definition the connection allows,
+  with the connection's service account rights. Today only the connection's allowed-definitions list
+  narrows that; a finer submit scope is planned.
 
 ## Data kept
 
