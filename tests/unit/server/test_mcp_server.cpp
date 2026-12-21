@@ -23097,12 +23097,31 @@ TEST_CASE("MCP get_execution_targets: a degraded read is a retryable error, alik
         CHECK(degraded("get_execution") == 0.0);
         CHECK(degraded("get_targets") == 0.0);
     }
-    // Every degraded answer leaves the generic failure row and no domain or success row.
-    REQUIRE_FALSE(rig.ts.audit_log.empty());
-    for (const auto& row : rig.ts.audit_log)
-        CHECK(row == "mcp.get_execution_targets|failure");
-    for (const auto& detail : rig.ts.audit_details)
-        CHECK(detail.starts_with("cid="));
+    // Every degraded answer leaves the generic failure row and no domain row. The one page that was served, the
+    // unconfined call made under the status fault, leaves its two success rows (the domain row, then the generic
+    // one) with one correlation id between them. expect_degraded makes three calls each time it runs: twice under
+    // each of the first two faults, which is twelve failure rows before the page, and once under the third, which
+    // is three after it.
+    constexpr std::size_t failures_before_page = 12;
+    constexpr std::size_t failures_after_page = 3;
+    const auto& log = rig.ts.audit_log;
+    const auto& details = rig.ts.audit_details;
+    REQUIRE(log.size() == failures_before_page + 2 + failures_after_page);
+    REQUIRE(details.size() == log.size());
+    for (std::size_t i = 0; i < log.size(); ++i) {
+        INFO("audit row " << i << ": " << log[i] << " " << details[i]);
+        if (i == failures_before_page) {
+            CHECK(log[i] == "execution.targets.fetch|success");
+            CHECK(details[i].starts_with("surface=mcp rows=1 cid="));
+        } else if (i == failures_before_page + 1) {
+            CHECK(log[i] == "mcp.get_execution_targets|success");
+            CHECK(details[i].starts_with("cid="));
+            CHECK(details[i - 1].ends_with(details[i]));
+        } else {
+            CHECK(log[i] == "mcp.get_execution_targets|failure");
+            CHECK(details[i].starts_with("cid="));
+        }
+    }
 }
 
 TEST_CASE("MCP get_execution_targets: an unresolved identity under a confined scope fails closed",
@@ -74483,10 +74502,16 @@ TEST_CASE("MCP inventory tools (real gate): a degraded RBAC read is a 503 with r
         INFO(tool);
         auto res = rig.call(tool, args);
         REQUIRE(res);
+        // The gate's 503 stays the HTTP status and answers as the JSON-RPC error of the request, with the retry hint
+        // and a correlation id under error.data (#10560).
         CHECK(res->status == 503);
         const auto body = nlohmann::json::parse(res->body, nullptr, false);
         REQUIRE(body.is_object());
-        CHECK(body.at("error").at("retry_after_ms") == 5000);
+        CHECK(body.at("id") == 7);
+        CHECK(body.at("error").at("code") == yuzu::server::mcp::kInternalError);
+        const auto& data = body.at("error").at("data");
+        CHECK(data.at("retry_after_ms") == 5000);
+        CHECK_FALSE(data.at("correlation_id").get<std::string>().empty());
         CHECK(res->body.find("MARK-") == std::string::npos);
     }
 }
