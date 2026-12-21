@@ -23278,6 +23278,8 @@ TEST_CASE("MCP tools behind the fleet-read gate: an unwired gate answers an A4 e
         // The rest of the tools whose first act is the fleet-read gate. Each answers through `a4_error` before it
         // reads an argument, so no argument is needed; the id is passed where a tool names one. `summarize_working_set`
         // meets its gate only for the execution kind with a tracker behind it: its own test above pins that answer.
+        // `create_result_set_from_inventory_query` is an Inventory:Write tool, so the operator tier refuses it before
+        // its handler runs: the test after this one pins the handler's answer under a supervised token.
         {"list_echo_process_tree_devices", nlohmann::json::object()},
         {"list_echo_capture_sources_devices", nlohmann::json::object()},
         {"list_echo_retention_paused", nlohmann::json::object()},
@@ -23291,7 +23293,6 @@ TEST_CASE("MCP tools behind the fleet-read gate: an unwired gate answers an A4 e
         {"get_workflow_execution", {{"execution_id", "exec-1"}}},
         {"list_workflow_executions", nlohmann::json::object()},
         {"preview_scope_targets", nlohmann::json::object()},
-        {"create_result_set_from_inventory_query", nlohmann::json::object()},
         {"list_dex_app_perf_devices", nlohmann::json::object()},
         {"get_execution_statistics_by_agent", nlohmann::json::object()},
         {"cancel_execution", {{"execution_id", "exec-1"}}},
@@ -23314,6 +23315,30 @@ TEST_CASE("MCP tools behind the fleet-read gate: an unwired gate answers an A4 e
         // An unwired gate cannot succeed on a retry.
         CHECK(data.at("retry_after_ms").is_null());
     }
+}
+
+// Inventory:Write is outside the operator tier, so the tier ladder answers before the handler's own guard; the
+// supervised tier admits the pair with no approval ticket (mcp_policy.hpp), which is where the guard is reached.
+TEST_CASE("MCP create_result_set_from_inventory_query: an unwired gate answers an A4 error with error.data",
+          "[mcp][gate][unwired][10560]") {
+    McpTestServer ts;
+    ts.fleet_read_fn_for_test = {}; // genuinely empty, the unwired state
+    ts.start("supervised");
+    const nlohmann::json request{{"jsonrpc", "2.0"},
+                                 {"method", "tools/call"},
+                                 {"id", 4243},
+                                 {"params", {{"name", "create_result_set_from_inventory_query"},
+                                             {"arguments", nlohmann::json::object()}}}};
+    const auto res = ts.call(request.dump());
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body.at("id") == 4243);
+    CHECK(body.at("error").at("code") == kInternalError);
+    const auto& data = body.at("error").at("data");
+    CHECK_FALSE(data.at("correlation_id").get<std::string>().empty());
+    // An unwired gate cannot succeed on a retry.
+    CHECK(data.at("retry_after_ms").is_null());
 }
 
 TEST_CASE("MCP get_execution_targets: the read tier and read-only mode serve it, and tools/list "
