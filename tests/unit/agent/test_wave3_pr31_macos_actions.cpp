@@ -58,20 +58,25 @@
 #include <yuzu/plugin.h>
 
 #include "local_dispatcher.hpp"
+#include <os_info_parsers.hpp>
 #include "../plugin_pin.hpp"
 #include "../test_getenv.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -298,6 +303,93 @@ TEST_CASE("os_info plugin: os_name/os_version/os_build read the real host plist/
         auto result = dispatcher.run(plugin.descriptor, "os_build");
         CHECK(result.rc == 0);
         CHECK(result.captured.find("os_build|" + expected_build) != std::string::npos);
+    }
+}
+
+namespace {
+
+// A fact action answers with rc 0, exactly one `key|value` row and a typed status (never
+// undeclared). Returns the row's value.
+std::string run_fact_action(std::string_view action, std::string_view key) {
+    auto plugin = load_plugin("os_info");
+    yuzu::agent::LocalDispatcher dispatcher;
+    auto result = dispatcher.run(plugin.descriptor, action);
+    CHECK(result.rc == 0);
+    while (!result.captured.empty() && result.captured.back() == '\n')
+        result.captured.pop_back();
+    CHECK(result.captured.find('\n') == std::string::npos);
+    const std::string prefix = std::string(key) + "|";
+    REQUIRE(result.captured.starts_with(prefix));
+    CHECK((result.result_status == YUZU_RESULT_STATUS_OK ||
+           result.result_status == YUZU_RESULT_STATUS_CONSTRAINED));
+    return result.captured.substr(prefix.size());
+}
+
+} // namespace
+
+TEST_CASE("os_info plugin: os_display_version reads the real product version",
+          "[agent][os_info][wave3_pr31]") {
+    const auto expected = sysctl_string("kern.osproductversion");
+    const auto value = run_fact_action("os_display_version", "os_display_version");
+    if (expected.empty()) {
+        WARN("sysctlbyname(kern.osproductversion) unavailable on this host -- skipping content cross-check");
+        return;
+    }
+    CHECK(value == expected);
+}
+
+TEST_CASE("os_info plugin: timezone reads the /etc/localtime link target",
+          "[agent][os_info][wave3_pr31]") {
+    char buf[PATH_MAX];
+    const auto n = ::readlink("/etc/localtime", buf, sizeof(buf));
+    const auto value = run_fact_action("timezone", "timezone");
+    if (n <= 0) {
+        WARN("/etc/localtime is not a link on this host -- skipping content cross-check");
+        return;
+    }
+    const auto expected =
+        yuzu::os_info::zone_from_localtime_target(std::string_view(buf, static_cast<std::size_t>(n)));
+    REQUIRE_FALSE(expected.empty());
+    CHECK(value == expected);
+}
+
+TEST_CASE("os_info plugin: last_boot is the kernel boot time and does not move between calls",
+          "[agent][os_info][wave3_pr31]") {
+    struct timeval boottime{};
+    size_t len = sizeof(boottime);
+    int mib[2] = {CTL_KERN, KERN_BOOTTIME};
+    REQUIRE(sysctl(mib, 2, &boottime, &len, nullptr, 0) == 0);
+    const auto first = run_fact_action("last_boot", "last_boot_epoch");
+    CHECK(first == std::to_string(boottime.tv_sec));
+    CHECK(run_fact_action("last_boot", "last_boot_epoch") == first);
+}
+
+TEST_CASE("os_info plugin: install_date is the birth time of the setup marker",
+          "[agent][os_info][wave3_pr31]") {
+    struct stat st{};
+    const bool marker_present = ::stat("/var/db/.AppleSetupDone", &st) == 0;
+    const auto value = run_fact_action("install_date", "install_date_epoch");
+    if (!marker_present) {
+        WARN("/var/db/.AppleSetupDone is absent on this host -- skipping content cross-check");
+        return;
+    }
+    CHECK(value == std::to_string(st.st_birthtimespec.tv_sec));
+}
+
+TEST_CASE("os_info plugin: os_name, os_version, os_build, os_arch and uptime answer their keys and row counts",
+          "[agent][os_info][wave3_pr31]") {
+    auto plugin = load_plugin("os_info");
+    yuzu::agent::LocalDispatcher dispatcher;
+    for (const auto& [action, key, rows] :
+         {std::tuple{"os_name", "os_name|", 1}, std::tuple{"os_version", "os_version|", 2},
+          std::tuple{"os_build", "os_build|", 1}, std::tuple{"os_arch", "os_arch|", 1},
+          std::tuple{"uptime", "uptime_seconds|", 2}}) {
+        auto result = dispatcher.run(plugin.descriptor, action);
+        CHECK(result.rc == 0);
+        CHECK(result.captured.find(key) != std::string::npos);
+        CHECK(std::count(result.captured.begin(), result.captured.end(), '\n') + 1 -
+                  (result.captured.ends_with('\n') ? 1 : 0) ==
+              rows);
     }
 }
 
