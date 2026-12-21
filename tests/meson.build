@@ -623,6 +623,7 @@ agent_test_exe = executable(
     'unit/test_certificates_governor.cpp',    # cert actions: the one admission rule (the family slot first, the device-load check second), pure
     'unit/test_certificates_pipeline_table.cpp', # cert actions: every source state through discover, scan, walk and protocols, one verdict column, pure
     'unit/test_sealed_token.cpp',             # cert discover: the keyed mac, keystream and whole-token seal (agents/shared/sealed_token.hpp), pure
+    'unit/test_certificates_cursor.cpp',      # cert actions: the sealed cursor (certificates_cursor.hpp), the body codec apart from the seal, pure
     'unit/test_tag_key_store.cpp',            # Imprint tag key custody: the key file format (agents/shared/tag_key_format.hpp) and the key store (agents/core) over injected and real file operations
     'unit/test_file_tag_codec.cpp',           # Imprint file tag: the 50-byte tag layout and the keyed MAC binding (agents/shared/file_tag_codec.hpp), pure
     'unit/test_ntfs_ea_parsers.cpp',          # NTFS extended attribute record encode and decode, the returned-count rule and the status table (agents/shared/ntfs_ea_parsers.hpp), pure
@@ -657,6 +658,7 @@ agent_test_exe = executable(
                                                 # (netstat_parsers.hpp, portable, every host)
     'unit/test_proc_net_sockets.cpp',         # /proc/net address, port and TCP-state helpers (agents/shared/proc_net_sockets.hpp), [open_descriptors][agent], POSIX (no-op TU on Windows)
     'unit/test_os_info_macos.cpp',            # Wave 3 PR3.1: os_info_macos.hpp SystemVersion.plist extractor (pure, every host)
+    'unit/test_os_info_parsers.cpp',          # os_info_parsers.hpp: registry field states, zone/btime/FILETIME parsers, fact rows (pure, every host)
     'unit/agent/test_wave3_pr31_macos_actions.cpp', # Wave 3 PR3.1 remediation: real os_info/processes/
                                                 # network_diag/ioc .dylib driven end to end via
                                                 # LocalDispatcher (Darwin-only, self-gated) -- same
@@ -7113,6 +7115,21 @@ test('software lookup wiring lexical',
 test('software read wiring lexical',
   _python3_test,
   args: [files('test_software_read_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+# #10137: every workflow upload sets a short retention-days, the PR fuzz job runs with the no-op
+# ClusterFuzz deployment, and no script lists repository artifacts without name=. Both also run in
+# .github/workflows/docs-lint.yml.
+test('workflow artifact bounds',
+  _python3_test,
+  args: [files('test_workflow_artifact_bounds.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+test('workflow artifact bounds selftest',
+  _python3_test,
+  args: [files('test_workflow_artifact_bounds_selftest.py')],
   suite: 'docs',
   timeout: 30,
 )

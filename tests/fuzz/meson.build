@@ -102,6 +102,13 @@ fuzz_targets = {
       '../../agents/plugins/files/src',
     )],
   },
+  # The sealed cursor of the certificates actions: certificates_cursor.hpp (agents/plugins/certificates/src) over the
+  # sealed token (agents/shared, found through server_src_inc). Mirror this -I path in .clusterfuzzlite/build.sh.
+  'fuzz_cert_cursor': {
+    'sources': files('fuzz_cert_cursor.cpp'),
+    'deps': [],
+    'inc': [include_directories('../../agents/plugins/certificates/src')],
+  },
   'fuzz_ntfs_usn': {
     'sources': files('fuzz_ntfs_usn.cpp'),
     'deps': [],

@@ -669,6 +669,16 @@ cold cache, stay unmeasured and are recorded as such; the D6 four-times rule is 
   caller's thread with no deadline; `read_account_names` does not bound them.
 - `device_identity.ou` (`GetComputerObjectNameA`), which the daily sync runs right after the
   bounded `domain` read.
+- Reads of a fixed local path no operator or caller named, on the plugin's action thread with no deadline.
+  The `os_info` plugin makes these: the `/etc/localtime` link read (Linux and macOS), and on Linux
+  `/etc/os-release`, `/etc/timezone`, `/proc/version`, `/proc/uptime`, `/proc/stat` and the `statx` of `/` for
+  the install date; on macOS the `/System/Library/CoreServices/SystemVersion.plist` read and the
+  `/var/db/.AppleSetupDone` stat. They are files of the kernel or the base system, not network mounts, so the
+  residual is the one #4875 tracks for a hang on a local filesystem. `os-release`, `timezone` and `proc/stat`
+  go through the byte-capped shared readers (`read_file`, `read_file_no_follow`); the `proc/version`,
+  `proc/uptime` and `SystemVersion.plist` reads are plain stream reads with no byte cap. A new fixed-path
+  read of the same kind joins this entry only when the file belongs to the kernel or the base system and no
+  path comes from a caller; any other path needs its own agent-core function (D1).
 - The frozen plugin-local `bounded_call` sites (the gate's table; a wrapper definition counts):
 
 | File under `agents/plugins/` | Sites |
