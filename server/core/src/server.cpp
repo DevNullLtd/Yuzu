@@ -9227,8 +9227,10 @@ public:
                 }
                 metrics_.describe("yuzu_server_product_pack_install_compensation_total",
                                   "#3481: best-effort rollback of already-installed sibling-store "
-                                  "content after a late install() failure (final persist or "
-                                  "duplicate-item-id), by result (ok = every already-installed "
+                                  "content after an install() failure that came after an item "
+                                  "was stored (final persist, duplicate item id, a database "
+                                  "error on a later document, or a later authorization "
+                                  "refusal, #10614), by result (ok = every already-installed "
                                   "item was compensated; partial = at least one was not and "
                                   "requires manual/operator cleanup - see rest-api.md's "
                                   "POST /api/product-packs 503 note). Only emitted when a "

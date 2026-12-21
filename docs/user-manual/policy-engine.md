@@ -420,8 +420,8 @@ What this means in use:
   as `503`. Nothing is stored or sent either way, and the same request answered after the store
   recovers gets the correct answer. A product pack's fragments are stored the
   same way, by the person installing the pack (see the [REST API](rest-api.md) product-packs
-  section): pack documents install by kind, definitions first, so a pack's fragment can name a
-  definition the same pack carries.
+  section). A pack's instruction definitions are stored under new generated ids, so a pack's
+  fragment cannot name a definition the same pack carries: it names one that is already stored.
 - Creating a fragment or a policy, and enabling a policy, also runs the dispatch check above on
   each instruction and answers `400` for a pair it refuses (and `503` when the lookup cannot be
   answered, with `retry_after_ms` 5000 if the instruction store failed and `null` if the

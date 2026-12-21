@@ -330,14 +330,17 @@ public:
     /// `install_fn` is invoked with NO `pool_` lease of ours held (see the file header) — it is
     /// free to call into its own sibling stores without risking pool starvation.
     ///
-    /// `compensate_fn` (F031/#3481): if the final persist transaction fails AFTER one or more
-    /// documents were already installed via `install_fn`, this callback is invoked once per
-    /// already-installed item, in REVERSE install order, to best-effort undo it — same
+    /// `compensate_fn` (F031/#3481): if the install fails AFTER one or more documents were already
+    /// installed via `install_fn` (the final persist transaction or the duplicate-item-id check
+    /// fails, a later document meets a database error, or a later document is refused for
+    /// authorization, #10614), this callback is invoked once per already-installed item, in
+    /// REVERSE install order, to best-effort undo it — same
     /// `bool(kind, item_id)` shape as `uninstall_fn` (in practice callers pass the identical
     /// per-kind delete dispatch). A single item's compensation failing is logged and does not
-    /// abort compensating the rest. Defaults to an empty callback (no compensation attempted) —
-    /// existing callers are unaffected until they opt in. See the file header for the full
-    /// rationale and the reverse-order requirement.
+    /// abort compensating the rest, except a failure that is a database error: the walk stops
+    /// there and the items after it are logged as not tried. Defaults to an empty callback (no
+    /// compensation attempted) — existing callers are unaffected until they opt in. See the file
+    /// header for the full rationale and the reverse-order requirement.
     ///
     /// `idempotency_key` (F033/#3481): when non-empty, a prior successful install with the SAME
     /// key and an IDENTICAL `yaml_bundle` short-circuits before `install_fn` is invoked at all,

@@ -44,8 +44,8 @@ refused for authorization (`second_person_required` while four-eyes is enforcing
 four-eyes off too. Other document errors (an invalid approval mode, an unknown fragment) still give a
 partial install, as before.
 
-They return in a later release that records a second person's approval for an automated run. New
-metric `yuzu_four_eyes_automation_refused_total{automation,reason}` and alert
+The five automations return in a later release that records a second person's approval for an
+automated run. New metric `yuzu_four_eyes_automation_refused_total{automation,reason}` and alert
 `YuzuFourEyesAutomationRefused` (warning), which fires for about 15 minutes after each refusal. What to do depends on its `automation` label: see [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing).
 
 ## Behaviour change: the four-eyes preview flag, a new database table, and two new ways a server refuses (#6498)

@@ -7769,8 +7769,9 @@ groups:
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/upgrading.md#product-packs-migrate-to-postgres-productpackstore-adr-0054"
       - alert: YuzuProductPackCompensationPartial
         # #3481: install()'s best-effort compensating rollback (undoing
-        # already-installed sibling-store content after a late persist or
-        # duplicate-item-id failure) did not fully succeed at least once — a
+        # already-installed sibling-store content after a late persist,
+        # duplicate-item-id, later database error or later authorization
+        # refusal, #10614) did not fully succeed at least once — a
         # sibling delete itself failed (referential-integrity refusal outside
         # the bundle's own dependency chain) or compensate_fn threw. Either
         # way this is a KNOWN, NOT auto-retried gap (see the changelog
