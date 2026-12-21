@@ -217,8 +217,10 @@ opens a credential, resolves a name or sends.
 The get view lists the actions a request accepts (`accepted_actions`) and marks a request an operator
 ended or moved (`resolved_by_operator`). For a request in `needs_resolution` it also lists the attempts
 (number, when the send started, result, when it settled, and whether a result arrived late). A row the
-server cannot read answers `422` `unreadable_row` instead of a server fault; cancel and abandon still
-work on it.
+server cannot read answers `422` `unreadable_row` instead of a server fault. Cancel and abandon read only the row's classifying columns and work on such a
+row, except when it still owes its sender audit row: the server must then read the whole record to write that
+row and answers `503` with a retry hint until the row is readable or the audit debt is cleared (a known limit;
+the mitigation is to contact the administrator of the platform).
 
 ## The queue cap
 

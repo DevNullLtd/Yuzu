@@ -14836,7 +14836,7 @@ A single get also returns `accepted_actions` (`["cancel"]` for `pending` and `re
 an operator ended or moved the request). For a request in `needs_resolution` it returns `attempts`:
 each with `attempt_no`, `send_intent_at_ms`, `late_result` and, when set, `result` and `settled_at_ms`,
 so the operator can decide. A stored row the server cannot read answers `422` with the reason
-`unreadable_row`, not a server fault; cancel and abandon still work on it.
+`unreadable_row`, not a server fault. Cancel and abandon read only the row's classifying columns and work on such a row, except when it still owes its sender audit row: the server must then read the whole record to write that row and answers `503` with a retry hint until the row is readable or the audit debt is cleared (a known limit; contact the administrator of the platform).
 
 #### `POST /api/v1/outbound/requests/{id}/cancel`
 

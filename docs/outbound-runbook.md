@@ -53,8 +53,9 @@ Two things to know:
 - The audit row for the sender's own outcome may still be owed (`audit_pending` in the view). When
   you resolve such a request, the server first writes that owed row for the earlier attempt (marked
   `reconciled=true`, with the state and reason the request had before your action) and then makes
-  your change, so the trail shows the sender's row for the earlier attempt first, then yours. If the
-  owed row cannot be stored, nothing is changed and the call answers `503`: retry it.
+  your change. The trail then reads: your `attempted` row, the sender's owed row for the earlier
+  attempt, then your outcome row. If the owed row cannot be stored, nothing is changed and the call
+  answers `503`: retry it.
 
 ## How to decide: delivered or not delivered
 
@@ -88,7 +89,7 @@ resolved by an operator.
   kept. Without it the request would expire at once.
 - The attempt number keeps counting, so the evidence of earlier attempts stays.
 - The request keeps its original submitter. At send time that submitter's permission is checked as for any
-  request; if they have lost it, the request ends `dead` with the reason `authorization_revoked`.
+  request; if they have lost it, the request ends `dead` with the reason `submitter_not_permitted` (the audit action is `outbound.request.authorization_revoked`).
   Your identity is not substituted for theirs.
 - It needs `confirm_duplicate_risk: true`, and on a browser session, MFA step-up. Over MCP it needs an
   approval ticket.
@@ -155,8 +156,13 @@ written to the audit row (only whether one was given and its length). See the
 - Yuzu cannot verify an operator's "delivered" or "not delivered".
 - Sending again accepts a possible duplicate (class D).
 - A request that still owes the sender's outcome row when you act gets that row written first, so
-  the earlier attempt's row precedes yours. The background job can write the same row at the same
+  the owed row is written after your `attempted` row and before your outcome row. The background job can write the same row at the same
   moment, which leaves two rows for one attempt (both marked `reconciled=true`).
+- Cancel and abandon read only the row's classifying columns, so they work on a row the normal read
+  cannot parse (`422` `unreadable_row`). The exception is a row that still owes its sender audit row:
+  the server must read the whole record to write that row, so the call answers `503` with a retry
+  hint until the row is readable or the audit debt is cleared. Mitigation: contact the administrator
+  of the platform.
 - A cancelled, abandoned, dead or expired request keeps its caller key; a retry needs a new key.
 - No replay of `dead` requests.
 - `needs_resolution` requests hold queue capacity until an operator acts. Nothing resolves them
