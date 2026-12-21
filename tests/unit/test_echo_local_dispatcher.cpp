@@ -1256,6 +1256,55 @@ std::uint32_t current_pid() {
 #endif
 }
 
+// The tcp tier's rows for one loopback remote endpoint, every process's. The tier keeps neither the
+// local port nor the pid, so the endpoint alone cannot single out a socket of this process: other
+// sockets on the host can share it (#7872). The first tick of a fresh database diffs against an
+// empty baseline, so every socket the host has open at that moment is recorded, live or closing,
+// and one whose peer is 127.0.0.1:<port> is a row on the same endpoint. Such a socket is often
+// unnamed: a closing socket no process owns any more (TIME_WAIT and the like), or one whose
+// owner's descriptors this user cannot read. Port numbers are shared too: a closed connection's
+// peer leaves a TIME_WAIT socket naming the port after the port itself is free to bind again, and
+// on Linux an auto-bound connect can be handed a port this process still holds, for a different
+// destination. Columns: process_name, then each name in `extra`.
+std::vector<std::vector<std::string>> loopback_tcp_rows(const fs::path& db_path, int remote_port,
+                                                        const std::string& extra = {}) {
+    return raw_sql(db_path, std::format("SELECT process_name{}{} FROM tcp_hourly WHERE remote_addr = "
+                                        "'127.0.0.1' AND remote_port = {} ORDER BY process_name",
+                                        extra.empty() ? "" : ", ", extra, remote_port));
+}
+
+// The rows a failed count prints, one per line, cells separated by '|'.
+std::string dump_rows(const std::vector<std::vector<std::string>>& rows) {
+    std::string out;
+    for (const auto& row : rows) {
+        for (const auto& cell : row)
+            out += cell + "|";
+        out += "\n";
+    }
+    return out;
+}
+
+// On Linux, the kernel's own lines naming the port (as either end), so a failed count shows each
+// socket's state, local and peer endpoints, uid and inode (inode 0: no process owns it), which the
+// tier does not keep. Elsewhere, and if the table cannot be read, a note saying so.
+std::string socket_table_lines_for_port(int port) {
+#ifdef __linux__
+    std::ifstream in("/proc/net/tcp");
+    if (!in)
+        return "(/proc/net/tcp unreadable)\n";
+    const auto needle = std::format(":{:04X} ", port);
+    std::string line;
+    std::string out;
+    while (std::getline(in, line))
+        if (line.find(needle) != std::string::npos)
+            out += line + "\n";
+    return out.empty() ? "(no /proc/net/tcp line names the port)\n" : out;
+#else
+    (void)port;
+    return "(socket table not captured on this platform)\n";
+#endif
+}
+
 // Two ESTABLISHED loopback sockets owned by this process: a listener on 127.0.0.1 (kernel-chosen
 // port, so no fixed port), a client connected to it and the accepted end. All in this thread, no
 // process spawned: connect completes in the kernel before accept is called.
@@ -1543,15 +1592,15 @@ TEST_CASE("echo plugin: a polled tcp row is named by the process source, and sta
         SKIP("process enumeration cannot name this process (restricted environment)");
     }
 
-    // The client end of a pair: the row whose remote port is the listener's. The listening socket
-    // itself folds into the same tier as remote_addr='*', so the filter takes the loopback address
-    // only, which also leaves out any other address's row on the same port. The tier
-    // keeps no pid or local port: the process name is the key that carries the attribution.
-    const auto stored_row = [&](const LoopbackPair& pair) {
-        return raw_sql(db_path,
-                       std::format("SELECT process_name FROM tcp_hourly WHERE remote_port = {} "
-                                   "AND remote_addr = '127.0.0.1'",
-                                   pair.listener_port));
+    // The client end of a pair: its remote port is the listener's. The listening socket itself
+    // folds into the same tier as remote_addr='*', so the read takes the loopback address only,
+    // which also leaves out any other address's row on the same port. The tier keeps no pid or
+    // local port: the process name is the key that carries the attribution, and other sockets on
+    // the host can share the endpoint (`loopback_tcp_rows`), so the legs count rows by name rather
+    // than all rows on the endpoint (#7872).
+    const auto rows_named = [](const std::vector<std::vector<std::string>>& rows,
+                               const std::string& name) {
+        return std::ranges::count_if(rows, [&](const auto& row) { return row[0] == name; });
     };
 
     LoopbackPair first;
@@ -1559,9 +1608,11 @@ TEST_CASE("echo plugin: a polled tcp row is named by the process source, and sta
     {
         const auto r = d.run(desc, "collect_fast");
         INFO(r.captured);
-        const auto rows = stored_row(first);
-        REQUIRE(rows.size() == 1);
-        CHECK(rows[0][0] == expected);
+        const auto rows = loopback_tcp_rows(db_path, first.listener_port);
+        INFO("rows for remote_port " << first.listener_port << ":\n"
+                                     << dump_rows(rows) << "socket table:\n"
+                                     << socket_table_lines_for_port(first.listener_port));
+        CHECK(rows_named(rows, expected) == 1);
     }
 
     // A confirmed disable forgets the map: a socket opened afterwards is stored unnamed rather
@@ -1574,9 +1625,14 @@ TEST_CASE("echo plugin: a polled tcp row is named by the process source, and sta
     {
         const auto r = d.run(desc, "collect_fast");
         INFO(r.captured);
-        const auto rows = stored_row(second);
-        REQUIRE(rows.size() == 1);
-        CHECK(rows[0][0].empty());
+        // Every socket is unnamed now, so another socket on the endpoint folds into the same
+        // unnamed row; one the map had named under this process's name is the failure.
+        const auto rows = loopback_tcp_rows(db_path, second.listener_port);
+        INFO("rows for remote_port " << second.listener_port << ":\n"
+                                     << dump_rows(rows) << "socket table:\n"
+                                     << socket_table_lines_for_port(second.listener_port));
+        CHECK(rows_named(rows, "") == 1);
+        CHECK(rows_named(rows, expected) == 0);
     }
 
     // The unwind the restore above exists for, taken on purpose: a second session pauses the source
@@ -1614,8 +1670,16 @@ TEST_CASE("echo plugin: a closing tcp socket whose insert failed is recorded on 
     // closing socket in front of it. No process, no timing assumption (the CLOSE_WAIT state is
     // reached by a recv for the peer's FIN, bounded at 5 s so a missing FIN fails the case rather
     // than hanging it). The client is half-closed, not closed: it sends its FIN but this process
-    // keeps owning the client port, so no other process can be handed it and have its row confused
-    // with ours. As root on macOS the nstat stream is the
+    // keeps the client socket, and with it the port, for the whole case.
+    //
+    // The row is this process's row on the endpoint, not every row on it. Other sockets on the host
+    // can name the same remote endpoint (`loopback_tcp_rows`), and this first tick diffs against an
+    // empty baseline, so each of them is a row too: on loaded shared runners an unnamed one was
+    // the second row of #7872. Residual: a socket of ANOTHER process with this binary's name whose
+    // peer is 127.0.0.1:<client port> folds into this row and makes its count 2 (a concurrent run
+    // of this binary accepting a loopback connection from that port number).
+    //
+    // As root on macOS the nstat stream is the
     // primary tcp source and bypasses the poll leg under test, so the case is skipped there.
 #ifdef __APPLE__
     if (::geteuid() == 0) {
@@ -1645,14 +1709,16 @@ TEST_CASE("echo plugin: a closing tcp socket whose insert failed is recorded on 
     auto& d = session.d;
     const auto db_path = dir_guard.path / "echo.db";
 
-    // A sandbox or container that denies process listing also denies the collector sight of this
-    // process's sockets: nothing to check there. Same idiom as the process-name case.
-    bool lists_own_process = false;
+    // The name the process enumeration reports for this very process: the poll names this
+    // process's sockets with it, so it is what singles out this process's row. A sandbox or
+    // container that denies process listing also denies the collector sight of this process's
+    // sockets: nothing to check there. Same idiom as the process-name case.
+    std::string own_name;
     for (const auto& p : yuzu::agent::enumerate_processes())
         if (p.pid == current_pid())
-            lists_own_process = true;
-    if (!lists_own_process) {
-        SKIP("process enumeration cannot see this process (restricted environment)");
+            own_name = p.name;
+    if (own_name.empty()) {
+        SKIP("process enumeration cannot name this process (restricted environment)");
     }
 
     // The accepted end becomes CLOSE_WAIT once the client closes and its FIN has arrived; that
@@ -1664,11 +1730,9 @@ TEST_CASE("echo plugin: a closing tcp socket whose insert failed is recorded on 
 
     // The accepted end's row: its remote port is the client's. A first sighting already closing
     // is recorded as a connection (connect_count 1).
-    // Filtered on the loopback address as well as the port, so no other address's row can match.
-    const auto closing_rows = [&] {
-        return raw_sql(db_path, std::format("SELECT connect_count, process_name FROM tcp_hourly WHERE "
-                                            "remote_addr = '127.0.0.1' AND remote_port = {}",
-                                            pair.client_port));
+    // Read on the loopback address as well as the port, so no other address's row can match.
+    const auto endpoint_rows = [&] {
+        return loopback_tcp_rows(db_path, pair.client_port, "connect_count");
     };
 
     (void)raw_sql(db_path, "CREATE TRIGGER yuzu_test_block_tcp BEFORE INSERT ON tcp_hourly_r "
@@ -1678,7 +1742,9 @@ TEST_CASE("echo plugin: a closing tcp socket whose insert failed is recorded on 
         INFO(r.captured);
         CHECK(r.rc == 1);
     }
-    CHECK(closing_rows().empty());
+    // Every row on the endpoint, not only this process's: the trigger refuses every insert, so the
+    // failed tick can have stored none at all.
+    CHECK(endpoint_rows().empty());
     (void)raw_sql(db_path, "DROP TRIGGER yuzu_test_block_tcp;");
 
     {
@@ -1686,23 +1752,25 @@ TEST_CASE("echo plugin: a closing tcp socket whose insert failed is recorded on 
         INFO(r.captured);
         CHECK(r.rc == 0);
     }
-    const auto rows = closing_rows();
+    const auto rows = endpoint_rows();
+    std::vector<std::vector<std::string>> own;
+    for (const auto& row : rows)
+        if (row[0] == own_name)
+            own.push_back(row);
     {
-        // The rows themselves, so a recurrence of "got 2 rows" shows which ones (#7872).
-        std::string dump;
-        for (const auto& row : rows) {
-            for (const auto& cell : row)
-                dump += cell + "|";
-            dump += "\n";
-        }
-        INFO("rows for remote_port " << pair.client_port << ":\n" << dump);
-        REQUIRE(rows.size() == 1);
+        // Every row on the endpoint and, on Linux, the kernel's view of the port, so a recurrence
+        // shows which sockets the rows came from (#7872).
+        INFO("rows for remote_port " << pair.client_port << " (process_name|connect_count):\n"
+                                     << dump_rows(rows) << "socket table:\n"
+                                     << socket_table_lines_for_port(pair.client_port));
+        REQUIRE(own.size() == 1);
     }
-    CHECK(rows[0][0] == "1");
+    CHECK(own[0][1] == "1");
 
     // The half-closed client is still this process's and still on its port. A close_sock instead of
-    // the half-close would free the port for another process to reuse, the cause the half-close is
-    // here to remove, and getsockname on the closed socket would fail.
+    // the half-close would free the port for another socket to bind (holding it does not stop every
+    // sharing of the number, see `loopback_tcp_rows`), and getsockname on the closed socket would
+    // fail.
     sockaddr_in local{};
     SockLen local_len = sizeof local;
     REQUIRE(pair.client != kNoSock);
