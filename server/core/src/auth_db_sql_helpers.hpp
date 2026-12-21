@@ -249,23 +249,26 @@ inline constexpr const char* kReserveMfaAttemptSql =
 /// timestamp. A live lock changes nothing. Otherwise the count restarts at 1 when a lock that was
 /// set has EXPIRED (the same restart rule `record_failed_login` had), else increments; the lock
 /// arms (DB `now()`, #3715) when the count reaches the threshold. No row (unknown/inactive user)
-/// returns zero rows. The caller verifies only when `reserved`, and gives the reservation back
-/// with `kRefundPasswordAttemptSql` when the password turns out right.
+/// returns zero rows. The write is scoped to the NOT-yet-locked case (`AND NOT pre.was_locked`):
+/// a live lock changes nothing, not even a rewritten tuple, and still returns the row's state.
+/// The caller verifies only when `reserved`, and gives the reservation back with
+/// `kRefundPasswordAttemptSql` when the password turns out right.
 inline constexpr const char* kReservePasswordAttemptSql =
-    "WITH pre AS (SELECT id, (locked_until IS NOT NULL AND locked_until > now()) AS was_locked, "
+    "WITH pre AS (SELECT id, failed_login_count AS c0, locked_until AS lu0, "
+    "             (locked_until IS NOT NULL AND locked_until > now()) AS was_locked, "
     "             (locked_until IS NOT NULL AND locked_until <= now()) AS lock_expired "
-    "             FROM auth.users WHERE username = $3 AND is_active = TRUE FOR UPDATE) "
-    "UPDATE auth.users u SET "
-    "failed_login_count = CASE WHEN pre.was_locked THEN u.failed_login_count "
-    "    WHEN pre.lock_expired THEN 1 ELSE u.failed_login_count + 1 END, "
-    "last_failed_login_at = CASE WHEN pre.was_locked THEN u.last_failed_login_at "
-    "    ELSE now() END, "
-    "locked_until = CASE WHEN pre.was_locked THEN u.locked_until "
-    "    WHEN (CASE WHEN pre.lock_expired THEN 1 ELSE u.failed_login_count + 1 END) >= $1::int "
-    "    THEN now() + make_interval(secs => $2::int) ELSE NULL END "
-    "FROM pre WHERE u.id = pre.id "
-    "RETURNING u.failed_login_count, (NOT pre.was_locked) AS reserved, "
-    "(u.locked_until IS NOT NULL AND u.locked_until > now()) AS locked";
+    "             FROM auth.users WHERE username = $3 AND is_active = TRUE FOR UPDATE), "
+    "upd AS (UPDATE auth.users u SET "
+    "  failed_login_count = CASE WHEN pre.lock_expired THEN 1 ELSE u.failed_login_count + 1 END, "
+    "  last_failed_login_at = now(), "
+    "  locked_until = CASE WHEN (CASE WHEN pre.lock_expired THEN 1 "
+    "                           ELSE u.failed_login_count + 1 END) >= $1::int "
+    "                 THEN now() + make_interval(secs => $2::int) ELSE NULL END "
+    "  FROM pre WHERE u.id = pre.id AND NOT pre.was_locked "
+    "  RETURNING u.id, u.failed_login_count AS c1, u.locked_until AS lu1) "
+    "SELECT COALESCE(upd.c1, pre.c0), (NOT pre.was_locked) AS reserved, "
+    "COALESCE(upd.lu1, pre.lu0) IS NOT NULL AND COALESCE(upd.lu1, pre.lu0) > now() AS locked "
+    "FROM pre LEFT JOIN upd ON upd.id = pre.id";
 
 /// #8215 (PR A): give back a password reservation after the password verified. $1 = the count the
 /// reserve returned (everything this attempt and the failures before it had accumulated, which a

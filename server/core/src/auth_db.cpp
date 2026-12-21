@@ -1707,8 +1707,9 @@ namespace {
 /// The row-lock wait of the password reserve / refund. SHORT on purpose: the pool's per-connection
 /// `lock_timeout` is 10 s, and a long wait on a contended `auth.users` row pins a PBKDF2 slot AND
 /// an httplib worker for that long. Healthy holders keep the row for microseconds (one SELECT FOR
-/// UPDATE, one UPDATE), so this only fires behind a stalled writer.
-constexpr std::chrono::milliseconds kPasswordAttemptLockWait{500};
+/// UPDATE, one UPDATE; measured microseconds), so 150 ms is orders of magnitude above a healthy
+/// hold and it only fires behind a stalled writer. It is transaction-local (set_config, true).
+constexpr std::chrono::milliseconds kPasswordAttemptLockWait{150};
 } // namespace
 
 std::expected<AuthDB::PasswordReservation, AuthDBError>
@@ -1722,8 +1723,8 @@ AuthDB::reserve_password_attempt(const std::string& username, int threshold, int
     // state read under that lock. It runs in a one-statement transaction only so the row-lock
     // wait can be bounded by a transaction-scoped lock_timeout (set_config, bound parameter, as
     // recheck_role_locked does); a single un-retried bounded acquire, so nothing here retries.
-    // StoreBusy covers an empty lease AND a lock_timeout expiry (SQLSTATE 55P03): both are the
-    // store being too busy to count the attempt, and both fail the login CLOSED (503).
+    // An empty lease is StoreBusy; a lock_timeout expiry (SQLSTATE 55P03) is RowLockTimeout, so the
+    // 503's degrade label tells a stalled row from an exhausted pool. Both fail the login CLOSED.
     AuthDBError err = AuthDBError::StoreBusy;
     std::optional<PasswordReservation> got;
     const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
@@ -1739,7 +1740,7 @@ AuthDB::reserve_password_attempt(const std::string& username, int threshold, int
             std::vector<std::string>{std::to_string(threshold), std::to_string(window_secs),
                                      username});
         if (res.status() != PGRES_TUPLES_OK) {
-            err = sqlstate_of(res) == "55P03" ? AuthDBError::StoreBusy : AuthDBError::WriteFailed;
+            err = sqlstate_of(res) == "55P03" ? AuthDBError::RowLockTimeout : AuthDBError::WriteFailed;
             return false;
         }
         PasswordReservation r;
@@ -1747,7 +1748,10 @@ AuthDB::reserve_password_attempt(const std::string& username, int threshold, int
             r.failed_count = static_cast<int>(to_i64(col(res.get(), 0, 0)));
             r.reserved = to_bool(col(res.get(), 0, 1));
             r.locked = to_bool(col(res.get(), 0, 2));
-            r.just_locked = r.reserved && r.locked && r.failed_count == threshold;
+            // THIS statement armed the lock: `reserved` is NOT was_locked, so a locked answer with
+            // reserved set was armed here. Never `count == threshold`: the SQL arms on `>=`, and an
+            // operator who lowers the threshold below an existing count would arm with no row.
+            r.just_locked = r.reserved && r.locked;
         }
         got = r;
         return true;
@@ -1779,7 +1783,7 @@ AuthDB::refund_password_attempt(const std::string& username, int count, int thre
             conn, auth_sql::kRefundPasswordAttemptSql,
             std::vector<std::string>{std::to_string(count), std::to_string(threshold), username});
         if (res.status() != PGRES_COMMAND_OK) {
-            err = sqlstate_of(res) == "55P03" ? AuthDBError::StoreBusy : AuthDBError::WriteFailed;
+            err = sqlstate_of(res) == "55P03" ? AuthDBError::RowLockTimeout : AuthDBError::WriteFailed;
             return false;
         }
         return true;
@@ -1859,7 +1863,7 @@ AuthDB::reserve_mfa_attempt(const std::string& username, int threshold, int wind
     out.failed_count = static_cast<int>(to_i64(col(res.get(), 0, 0)));
     out.reserved = to_bool(col(res.get(), 0, 1));
     out.locked = to_bool(col(res.get(), 0, 2));
-    out.just_locked = out.reserved && out.locked && out.failed_count == threshold;
+    out.just_locked = out.reserved && out.locked; // armed by THIS statement; the SQL arms on >=
     return out;
 }
 

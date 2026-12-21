@@ -8,6 +8,7 @@
 | Driver | `/auth-and-authz` gap matrix P0 #2 |
 | Reviewer | governance pipeline (Gate 2 security-guardian + authdb; Gate 3 cpp-safety/cpp-expert/architect/quality-engineer; Gate 4 happy/unhappy/consistency; Gate 6 compliance/sre/enterprise-readiness); Codex + Claude two-phase adversarial; Hermes cyber-security (Anthropic-Cybersecurity skills) — **all PASS, no CRITICAL/HIGH**, hardening folded in. |
 | Status | Implemented; governance + adversarial + Hermes cyber-security all PASS |
+| Superseded in part | #8215 PR A replaced the check-then-act pre-check, the per-process stripe and `record_failed_login` / `clear_failed_logins` on the login path with a database reservation (`reserve_password_attempt` / `refund_password_attempt`). Sections below that describe the pre-check, the stripe, the accessors and finding F4 record the 2026-06-12 design; the current mechanism is `docs/auth-architecture.md` "Account lockout". |
 
 ## Purpose
 
@@ -23,7 +24,7 @@ own rate-limit.
 | Element | Location |
 |---|---|
 | State (3 columns on `users`, migration v3) | `server/core/src/auth_db.cpp` (`kMigrations` `{3,...}`) |
-| Accessors (`lockout_status`/`record_failed_login`/`clear_failed_logins`) | `auth_db.{cpp,hpp}` |
+| Accessors (`reserve_password_attempt`/`refund_password_attempt` on the login path; `lockout_status`/`record_failed_login`/`clear_failed_logins` are test-only seams) | `auth_db.{cpp,hpp}` |
 | Login gate (pre-check / record / clear) | `server/core/src/auth_routes.cpp` `POST /login` |
 | Admin unlock `POST /api/v1/users/<name>/unlock` | `server/core/src/rest_api_v1.cpp` (`UserManagement:Write` + step-up) |
 | Config + boot posture log | `server/core/include/yuzu/server/server.hpp`, `main.cpp` |
@@ -40,7 +41,7 @@ own rate-limit.
   never a permanent flag, so an attacker cannot weaponise lockout to
   permanently DoS a legitimate principal. An expired window starts a fresh
   attempt budget.
-- **No row for a non-existent user** — `record_failed_login` is scoped
+- **No row for a non-existent user** — the reservation (originally `record_failed_login`) is scoped
   `WHERE username = ? AND is_active = 1`, so spraying random usernames neither
   locks nor creates an account and cannot grow storage.
 - **Audit without flood-amplification** — `auth.lockout.applied` fires once on
@@ -148,7 +149,7 @@ anti-enumeration design. Findings:
   `_applied_total` is the brute-force-against-a-locked-account shape). Recorded
   as an explicit accepted trade-off, not an oversight; SIEM rules must not key
   solely on `auth.login_failed`.
-- **F4 (LOW) — FIXED.** A failed pre-check `lockout_status` read left
+- **F4 (LOW) — FIXED, then superseded by #8215 (a failed reservation is a fail-closed 503, no fail-open read remains).** A failed pre-check `lockout_status` read left
   `prior_failed_count = 0`, so a later successful login skipped the counter
   clear. The pre-check now records `lockout_read_failed` (and logs the fail-open
   degradation, no longer silent), and the success path clears defensively when

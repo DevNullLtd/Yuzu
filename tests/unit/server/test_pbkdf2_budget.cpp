@@ -251,6 +251,7 @@ TEST_CASE("login_sizing at the real pool sizes: caps, lanes and the boot warning
     };
     // per-source cap 4 (the default): covers the lane while the lane is <= 4.
     const Row rows[] = {
+        {4, 4, 1, 2, 1, true, true, true}, // cap >= pool: the one row where pool_crowded is TRUE
         {6, 4, 1, 2, 1, true, true, false},
         {10, 5, 1, 2, 2, true, true, false},
         {16, 8, 2, 3, 3, true, true, false},

@@ -288,10 +288,12 @@ scope here.
   `last_failed_login_at`, `locked_until` (`NULL` = not locked). A non-existent
   username has no row, so spraying random usernames neither locks a
   non-existent account nor grows storage (anti-enumeration). All three
-  accessors (`AuthDB::lockout_status` / `record_failed_login` /
-  `clear_failed_logins`) are parameterised via `pg::exec_params` and use
-  `RETURNING` (the SQLite-era `sqlite3_changes()` race, #1033, does not apply
-  on Postgres — `RETURNING` was already the idiom here).
+  login-path accessors (`AuthDB::reserve_password_attempt` /
+  `refund_password_attempt`) are parameterised via `pg::exec_params` (the
+  reserve is one CTE statement, the refund one UPDATE); `lockout_status`,
+  `record_failed_login` and `clear_failed_logins` are test-only / admin seams
+  with no login-route caller (`clear_account_lockouts` is the operator unlock).
+  No `sqlite3_changes()` race (#1033) applies on Postgres.
 - **Policy** is config, not schema, so operators retune without a migration:
   - `--auth-lockout-threshold` (`YUZU_AUTH_LOCKOUT_THRESHOLD`, default `5`,
     `0` disables) — consecutive failures before lock.
@@ -335,7 +337,7 @@ scope here.
   zero rows and takes the dummy-hash path; **a reserve error is fail CLOSED
   (`503`, nothing verified)**, where the pre-reservation code failed open on a
   lockout read error. The reserve's row-lock wait is bounded by a
-  transaction-scoped `lock_timeout` (500 ms, mapped to `StoreBusy`), because the
+  transaction-scoped `lock_timeout` (150 ms, mapped to `RowLockTimeout`, whose 503 degrade label is `row_lock_timeout`, distinct from `pool_acquire_timeout`), because the
   pool's own 10 s `lock_timeout` would pin a PBKDF2 slot and a worker. There is
   no per-process lock, so nothing waits on another request for the same name.
   **Refund:** a verified password subtracts the count the reserve returned
@@ -345,8 +347,11 @@ scope here.
   metric) is emitted only after the verify of the attempt that armed the lock
   has FAILED, so a correct password on the threshold-th attempt writes no lock
   row; `auth.lockout.cleared` only when the returned count was above 1.
-  **Residuals:** a failed refund, or a crash between reserve and refund, leaves a
-  correct-password attempt counted, so a database brownout can lock an account
+  An exception between the reserve and the verdict refunds exactly 1 through a
+  scope guard (`ReservationGuard`); a verified wrong password keeps its strike.
+  **Residuals:** a failed refund (reason `lockout_refund_failed`), or a crash
+  between reserve and refund, leaves a correct-password attempt counted (and an
+  arming attempt whose refund fails leaves a lock with no `applied` row), so a database brownout can lock an account
   with no wrong password sent; a success racing the arming failure lifts the lock
   its failure armed. Per-source lane budgets (`Pbkdf2Budget`) stay per process.
   Denial of an account from any address still works (the counter is per account;
@@ -356,8 +361,10 @@ scope here.
     armed `locked_until` on the threshold-th attempt. A window that has **fully
     expired** starts a fresh attempt budget (the waited-out user gets their
     attempts back).
-  - *On success*: `clear_failed_logins` resets the counter (covers all three
-    success exits — no-MFA mint, MFA challenge, enforced enrollment).
+  - *On success*: `refund_password_attempt` subtracts the count the reserve
+    returned (never a reset; clamped at 0; the lock lifts only if the result is
+    under the threshold), covering all three success exits — no-MFA mint, MFA
+    challenge, enforced enrollment.
 - **Admin unlock** — `POST /api/v1/users/<name>/unlock`, gated by
   `UserManagement:Write` and the MFA step-up gate. Self-target is permitted
   (recoverable, same reasoning as session self-revoke). The operability path
@@ -2151,8 +2158,8 @@ gate call, ONLY to refuse (a wall clock that moved backward changes nothing, and
 never admits). It sees a suspend only if the wall clock moves forward across it. Operator
 text: [Authentication](user-manual/authentication.md) and the break-glass runbook.
 
-Implementation: gate at `auth_routes.cpp` `POST /login` (between the lockout
-pre-check and `verify_password`); accessors `AuthDB::break_glass_status` /
+Implementation: the gate runs first inside `verify_password_with_lockout`
+(order: gate, PBKDF2 slot, reserve, verify, refund); accessors `AuthDB::break_glass_status` /
 `arm_break_glass` (single `UPDATE ... RETURNING`, no `sqlite3_changes()` —
 #1033); the boot guard's testable core is `sso_only_boot_guard_ok`
 (`sso_boot_guard.{hpp,cpp}`, shared with `server.cpp` via `saml_config_complete`),
@@ -6477,9 +6484,9 @@ loads them on any change to `auth_db.{hpp,cpp}` / `auth_routes.{hpp,cpp}` /
 ### Availability coupling and the transient-blip ride-out (#2396)
 
 Every password login makes several PostgreSQL-backed AuthDB calls — the
-lockout pre-check, `record_failed_login`/`clear_failed_logins`, and
-`mfa_status`. Under ADR-0006 the auth substrate is **fail-closed with no
-SQLite fallback**, so a store error on the MFA read (or the lockout write)
+lockout reserve/refund (`reserve_password_attempt`/`refund_password_attempt`),
+and `mfa_status`. Under ADR-0006 the auth substrate is **fail-closed with no
+SQLite fallback**, so a store error on the MFA read or the lockout reserve
 returns a `503` and mints no session — deliberately, because collapsing an
 unreadable enrolled-MFA state to "not enrolled" would silently strip a
 privileged account of its second factor (see "MFA / TOTP" above). The cost is

@@ -75,6 +75,8 @@ constexpr std::size_t kMaxJustificationLength = 1024;
     switch (e) {
     case AuthDBError::StoreBusy:
         return "pool_acquire_timeout"; // matches the yuzu_*_read_degrade_total family
+    case AuthDBError::RowLockTimeout:
+        return "row_lock_timeout"; // #8215: a stalled row holder, NOT an exhausted pool
     case AuthDBError::SecretUnavailable:
         return "secret_unavailable";
     default:
@@ -2446,7 +2448,8 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
     // distinguishable 429), so the busy lane does not tell a caller which name is the break-glass
     // user. Every other attempt takes its ordinary lane slot BEFORE the reservation below, so a
     // full budget answers 429 the same for a locked and an unlocked account (no lock-state
-    // oracle) and the slot is held across the reservation's one statement and the hash, the work
+    // oracle there; NOTE the 401 for a locked account skips PBKDF2, so its latency still shows lock
+    // state, exactly as before) and the slot is held across the reservation's one statement and the hash, the work
     // it bounds. Full => no hash, no strike. The slot is taken even when the password is
     // over-length (its hash is skipped): the request still does a database statement, so it
     // counts against the lane (a flood of unique unknown names with over-length passwords must
@@ -2531,25 +2534,58 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
 
     // Give this attempt's reservation back (success, or a fault that proved nothing). A failed
     // refund leaves the attempt counted (errs toward counting): see the docs' honest limits.
+    // A failed refund is its OWN degrade reason (`lockout_refund_failed`): the login itself may
+    // have succeeded, so it must not read as a pool or row-lock refusal of a request.
+    const auto count_refund_failure = [&] {
+        if (auto* m = auth_mgr_.metrics_registry())
+            m->counter("yuzu_auth_read_degrade_total",
+                       {{"route", opts.metric_route}, {"reason", "lockout_refund_failed"}})
+                .increment();
+    };
     const auto refund = [&](int count) -> bool {
         if (reserved_count <= 0)
             return true;
         auto* db = auth_mgr_.auth_db_ptr();
-        if (!db)
+        if (!db) {
+            count_refund_failure();
             return false;
+        }
         if (auto r = db->refund_password_attempt(username, count, cfg_.auth_lockout_threshold);
             !r) {
             spdlog::warn("refund_password_attempt failed for '{}': error={} - the attempt stays "
                          "counted toward lockout",
                          ::yuzu::log_key_token(username), static_cast<int>(r.error()));
-            if (auto* m = auth_mgr_.metrics_registry())
-                m->counter("yuzu_auth_read_degrade_total",
-                           {{"route", opts.metric_route}, {"reason", degrade_reason(r.error())}})
-                    .increment();
+            count_refund_failure();
             return false;
         }
         return true;
     };
+
+    // The ONE release point of the reservation on an abnormal exit. An exception between the
+    // reserve and the verdict (verify_password, PBKDF2, an allocation) would otherwise leave a
+    // correct-password attempt counted and, if it was the arming attempt, a lock with no
+    // `auth.lockout.applied` row. While UNRESOLVED the guard refunds exactly 1 on unwinding (no
+    // verdict was reached, so no guess was evaluated); every branch below that reaches a verdict
+    // calls resolve(): a verified WRONG password keeps its strike even if a later audit write
+    // throws, and a success/transient branch has already refunded. Never throws.
+    struct ReservationGuard {
+        const decltype(refund)& release;
+        bool unresolved;
+        ReservationGuard(const decltype(refund)& r, bool u) noexcept : release(r), unresolved(u) {}
+        ReservationGuard(const ReservationGuard&) = delete;
+        ReservationGuard& operator=(const ReservationGuard&) = delete;
+        ~ReservationGuard() noexcept {
+            if (!unresolved)
+                return;
+            try {
+                (void)release(1);
+            } catch (...) {
+            }
+        }
+        void resolve() noexcept { unresolved = false; }
+    } reservation_guard{refund, reserved_count > 0};
+    if (after_reserve_hook_for_test_)
+        after_reserve_hook_for_test_();
 
     // #5342: an over-max password can never match a stored hash (no setting
     // site accepts one), so it is answered exactly like a wrong password - same
@@ -2560,8 +2596,9 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
         verified = auth_mgr_.verify_password(username, password);
     if (!verified && auth::is_transient(verified.error())) {
         // #5342 Gate 7 (sec-3): the password was never VERIFIED against the CURRENT credential
-        // - an AuthDB read failed, or the stored credential changed under the row lock (a
-        // concurrent password change). Not a guess: no on_bad_credential (no "login failed"
+        // - an AuthDB read failed (before the compare, `find_user_or_hydrate`, or after a match,
+        // the row recheck), or the stored credential changed under the row lock (a concurrent
+        // password change). Not a guess: no on_bad_credential (no "login failed"
         // evidence row). The caller answers a retryable 503. A store read failure moves the
         // same two degrade series the reserve 503 above does, so an alert on the coarse series
         // sees every store-driven 503 on this path; a credential change is counted by
@@ -2575,6 +2612,7 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
         // is the same for every transient, so it adds no oracle a brownout did not already
         // give.
         (void)refund(1);
+        reservation_guard.resolve();
         if (verified.error() == auth::VerifyFailure::kStoreUnavailable) {
             if (auto* m = auth_mgr_.metrics_registry()) {
                 m->counter("yuzu_auth_secret_unavailable_total", {{"route", opts.metric_route}})
@@ -2597,6 +2635,8 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
         return {PasswordCheckOutcome::kTransient, std::nullopt, {}};
     }
     if (!verified) {
+        // A verdict was reached: the strike stands whatever happens to the evidence below.
+        reservation_guard.resolve();
         if (opts.on_bad_credential)
             opts.on_bad_credential();
         // The failure is ALREADY counted (the reservation above): nothing more to write. Only
@@ -2637,7 +2677,9 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
     // counter write nothing, so they do not spam the audit log. A failed refund does not fail
     // the login (the password is right); the attempt stays counted.
     if (lockout_active && reserved_count > 0) {
-        if (refund(reserved_count) && reserved_count > 1) {
+        const bool refunded = refund(reserved_count);
+        reservation_guard.resolve();
+        if (refunded && reserved_count > 1) {
             if (!audit_log_for_principal(req, "auth.lockout.cleared", "ok", username,
                                          auth::role_to_string(verified->role), "User", username,
                                          opts.cleared_detail)) {
@@ -2760,11 +2802,11 @@ PasswordVerifyFn AuthRoutes::password_change_verify_fn() {
         opts.lockout_exempt = cfg_.auth_mode == "sso-only" && !cfg_.break_glass_user.empty() &&
                               username == cfg_.break_glass_user;
         // #5342 Gate 7 (C8): the SAME hardened-mode gate /login runs, at the
-        // same point (before any PBKDF2 slot and before the lockout pre-check). Under
+        // same point (before any PBKDF2 slot and before the lockout reservation). Under
         // sso-only only an ARMED break-glass account may have its password
         // evaluated; once disarmed, a still-live break-glass session cannot
         // use this route as a guessing oracle (no PBKDF2) or to lock the
-        // account (no record_failed_login). The route answers kGateRejected
+        // account (no reservation, no lockout write). The route answers kGateRejected
         // with 403 sso_only_local_disabled; this lambda writes nothing.
         opts.pre_verify_gate = [this, &username]() {
             return sso_only_local_password_gate(username).admits_password_evaluation();
@@ -3113,7 +3155,7 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
 
         // The configured break-glass account is EXEMPT from failed-login lockout
         // while in hardened mode (governance Hermes-F / UP-13 / security-LOW): the
-        // lockout pre-check runs first, so without this an attacker who learns the
+        // lockout reservation runs first, so without this an attacker who learns the
         // break-glass username could spray wrong passwords to keep `locked_until`
         // armed and render the escape hatch unreachable during the exact IdP
         // outage it exists for — a denial of *availability* of the recovery path.
@@ -3155,17 +3197,17 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         // runs PBKDF2 (slow) while every other username short-circuits (fast),
         // so timing can reveal that the break-glass account is currently armed
         // (and, separately, that the deployment is in sso-only mode) —
-        // identical in kind to the lockout pre-check's accepted timing residue,
+        // identical in kind to the lockout reservation's accepted timing residue (a locked account skips the hash),
         // and it discloses at most "armed"/"mode", never a credential (the
         // attacker still needs the password AND a second factor). A constant-time
         // floor (dummy PBKDF2 / sleep on the reject path) was DELIBERATELY NOT
         // added: it would re-introduce exactly the PBKDF2-cost amplification DoS
         // the skip exists to avoid — every sprayed sso-only reject would burn
         // ~100 ms of server CPU — for a residue that leaks only operational
-        // state, never a secret. Same trade-off the shipped lockout pre-check
+        // state, never a secret. Same trade-off the shipped lockout reservation
         // already makes (see docs/auth-architecture.md "Account lockout").
         // Runs inside verify_password_with_lockout BEFORE any PBKDF2 slot is taken and BEFORE
-        // the lockout pre-check (a refused attempt never hashes, so it never needs a slot;
+        // the lockout reservation (a refused attempt never hashes, so it never needs a slot;
         // the 401 is the same generic body either way).
         // The arm-state decision itself is the shared, response-free
         // sso_only_local_password_gate (#5342 Gate 7, C8 — the self-service

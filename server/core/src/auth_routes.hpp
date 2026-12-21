@@ -182,9 +182,9 @@ struct PasswordCheckOptions {
     /// Return false to refuse (having written the
     /// response) → `kGateRejected`. `/login` uses this for its sso-only gate.
     std::function<bool()> pre_verify_gate;
-    /// Runs on a bad credential BEFORE the lockout accounting, so a route's
-    /// own failure evidence precedes any `auth.lockout.applied` row (the
-    /// historical `/login` ordering).
+    /// Runs on a bad credential (the attempt is already counted at its reservation), BEFORE the
+    /// `auth.lockout.applied` row, so a route's own failure evidence precedes it (the historical
+    /// `/login` ordering).
     std::function<void()> on_bad_credential;
     /// `route` label for the store-unavailable counters
     /// (`yuzu_auth_secret_unavailable_total`, `yuzu_auth_read_degrade_total`).
@@ -363,6 +363,11 @@ public:
     void set_break_glass_after_cache_miss_hook_for_test(std::function<void()> fn) {
         std::lock_guard lk(bg_arm_mu_);
         bg_arm_after_cache_miss_hook_for_test_ = std::move(fn);
+    }
+    /// Test seam: a hook run right after the reservation succeeds (throw from it to drive the
+    /// reservation guard). Set it before any request; never set in production.
+    void set_after_reserve_hook_for_test(std::function<void()> fn) {
+        after_reserve_hook_for_test_ = std::move(fn);
     }
     /// Test seam: freeze the clock the arm gate and the MFA step's re-checks read, at `ms` after
     /// the steady-clock epoch, and move it by hand. Atomic, so a test may advance it while request
@@ -1617,6 +1622,9 @@ private:
     [[nodiscard]] SsoOnlyGateResult break_glass_arm_own_read(const std::string& username);
     void count_arm_gate(const char* result);
     std::function<void()> bg_arm_after_cache_miss_hook_for_test_;  ///< guarded by bg_arm_mu_
+    /// Test seam: runs right after a successful reservation, inside `verify_password_with_lockout`
+    /// (a throw here exercises the reservation guard). Never set in production.
+    std::function<void()> after_reserve_hook_for_test_;
     std::atomic<std::int64_t> arm_clock_test_ms_{-1};
     std::atomic<std::int64_t> arm_wall_clock_test_ms_{-1}; ///< -1: the real wall clock
     void count_budget_refusal(const std::string& route, const char* cls, const char* reason);

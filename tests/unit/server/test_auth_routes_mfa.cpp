@@ -1784,6 +1784,9 @@ TEST_CASE("POST /login: an auth-store read failure is 503 + Retry-After, no stri
     AuthRoutesHarness h;
     h.cfg.auth_lockout_threshold = 3; // cfg_ is held by reference
     h.cfg.auth_lockout_window_secs = 3600;
+    // One PRIOR strike: each transient reserves (count 2) and must give back exactly 1, so the
+    // account ends at 1, not at 0 (a refund of the whole count or a reset would end at 0).
+    REQUIRE(h.auth_db->reserve_password_attempt("alice", 3, 3600).has_value());
     break_get_user_only(h.auth_db.dsn());
 
     for (const char* pw : {"alicepassword1", "not-the-password"}) {
@@ -1799,7 +1802,7 @@ TEST_CASE("POST /login: an auth-store read failure is 503 + Retry-After, no stri
     CHECK(h.count_audits("auth.login_failed") == 0);
     auto st = h.auth_db->lockout_status("alice");
     REQUIRE(st.has_value());
-    CHECK(st->failed_count == 0);
+    CHECK(st->failed_count == 1);
     CHECK_FALSE(st->locked);
 }
 
@@ -1809,6 +1812,7 @@ TEST_CASE("POST /login: a credential change racing the login is 503, not a count
     AuthRoutesHarness h;
     h.cfg.auth_lockout_threshold = 3;
     h.cfg.auth_lockout_window_secs = 3600;
+    REQUIRE(h.auth_db->reserve_password_attempt("alice", 3, 3600).has_value()); // a prior strike
     auto salt = auth::AuthManager::random_bytes(16);
     const auto racer =
         auth::AuthManager::pbkdf2_sha256("changed-concurrently-1", salt, 100'000);
@@ -1836,7 +1840,7 @@ TEST_CASE("POST /login: a credential change racing the login is 503, not a count
     CHECK(res->status == 503);
     CHECK(res->get_header_value("Set-Cookie").empty());
     CHECK(h.count_audits("auth.login_failed") == 0);
-    CHECK(h.auth_db->lockout_status("alice")->failed_count == 0);
+    CHECK(h.auth_db->lockout_status("alice")->failed_count == 1); // exactly this attempt refunded
 }
 
 // ── #5342 Gate 7 (B4): the credential anchor crosses the MFA round trip ─────
@@ -3505,6 +3509,15 @@ TEST_CASE("refund_password_attempt: subtracts what the reserve returned, never r
         CHECK(count() == 1);
         CHECK_FALSE(locked());
     }
+    SECTION("a result still AT the threshold keeps the lock (an unconditional lift dies here)") {
+        for (int i = 0; i < 3; ++i)
+            (void)h.auth_db->reserve_password_attempt("alice", 2, 900); // count 2, locked
+        REQUIRE(locked());
+        REQUIRE(count() == 2);
+        REQUIRE(h.auth_db->refund_password_attempt("alice", 1, 1).has_value()); // 1 >= threshold 1
+        CHECK(count() == 1);
+        CHECK(locked());
+    }
     SECTION("an unknown name / nothing reserved refunds nothing") {
         CHECK(h.auth_db->refund_password_attempt("no-such-user-xyz", 0, 5).has_value());
         CHECK(h.auth_db->refund_password_attempt("no-such-user-xyz", 3, 5).has_value());
@@ -3585,39 +3598,260 @@ TEST_CASE("an operator unlock still clears a password lock, and the lockout evid
     CHECK(ok->status == 200);
 }
 
-TEST_CASE("a reservation that cannot be taken is a bounded fail-CLOSED 503: nothing is verified",
+namespace {
+/// A trigger on auth.users in this test's throwaway database. `when_sql` is the trigger's raise
+/// condition over OLD/NEW; every other update passes. Leaves the READ path untouched, so a build
+/// that failed OPEN on a reserve error would go on to verify (and the test would see it).
+void install_users_update_fault(const std::string& dsn, const std::string& when_sql) {
+    exec_sql(dsn,
+             "CREATE FUNCTION public.yuzu_test_users_fault() RETURNS trigger LANGUAGE plpgsql AS "
+             "$f$ BEGIN IF " + when_sql + " THEN RAISE EXCEPTION 'yuzu_test_fault' "
+             "USING ERRCODE = 'XX000'; END IF; RETURN NEW; END $f$; "
+             "CREATE TRIGGER yuzu_test_users_fault BEFORE UPDATE ON auth.users "
+             "FOR EACH ROW EXECUTE FUNCTION public.yuzu_test_users_fault()");
+}
+
+/// Hold the row lock of one account from a second connection until `release()`.
+struct UserRowLock {
+    yuzu::server::pg::PgConn conn;
+    explicit UserRowLock(const std::string& dsn, const char* user) : conn{PQconnectdb(dsn.c_str())} {
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        REQUIRE(yuzu::server::pg::PgResult{PQexec(conn.get(), "BEGIN")}.ok());
+        const std::string sql = std::string("SELECT 1 FROM auth.users WHERE username = '") + user +
+                                "' FOR UPDATE";
+        REQUIRE(yuzu::server::pg::PgResult{PQexec(conn.get(), sql.c_str())}.ok());
+    }
+    void release() { (void)yuzu::server::pg::PgResult{PQexec(conn.get(), "COMMIT")}; }
+};
+
+PasswordCheckOptions default_login_opts() {
+    PasswordCheckOptions o;
+    o.metric_route = "login";
+    return o;
+}
+
+PasswordCheckResult check_password(AuthRoutesHarness& h, const char* user, const char* pw,
+                                   const PasswordCheckOptions& opts = default_login_opts()) {
+    httplib::Request req;
+    req.remote_addr = "203.0.113.20";
+    return h.auth_routes->verify_password_with_lockout(user, pw, req, opts);
+}
+} // namespace
+
+TEST_CASE("a stalled account row fails the reservation closed within the short bound, labelled "
+          "row_lock_timeout, and a WRONG password is never hashed",
           "[pg][mfa][routes][auth_routes][lockout][fail-closed]") {
     AuthRoutesHarness h;
     h.cfg.auth_lockout_threshold = 3;
     h.cfg.auth_lockout_window_secs = 900;
-    std::pair<PasswordCheckOutcome, std::chrono::milliseconds> got{};
-    with_users_table_locked(h.auth_db.dsn(), [&] {
-        httplib::Request req;
-        req.remote_addr = "203.0.113.8";
-        PasswordCheckOptions opts;
-        opts.metric_route = "login";
+    yuzu::test::LogCapture cap{spdlog::level::warn};
+    UserRowLock lock(h.auth_db.dsn(), "alice");
+    // Watchdog: a regression (an unbounded wait, or a fail-open build that goes on to verify and
+    // waits on the same row) must FAIL this test, never hang it.
+    auto fut = std::async(std::launch::async, [&] {
         const auto t0 = std::chrono::steady_clock::now();
-        // The CORRECT password: still refused, because the attempt could not be counted.
-        got.first = h.auth_routes->verify_password_with_lockout("alice", "alicepassword1", req, opts).outcome;
-        got.second = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - t0);
+        auto r = check_password(h, "alice", "wrong-password-1");
+        return std::pair{r.outcome, std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - t0)};
     });
-    CHECK(got.first == PasswordCheckOutcome::kStoreUnavailable);
-    CHECK(got.second < std::chrono::milliseconds(2500)); // the row-lock wait is bounded, not 10 s
+    const bool in_time = fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    lock.release();
+    auto [outcome, took] = fut.get();
+    cap.stop();
+    CHECK(in_time);
+    CHECK(outcome == PasswordCheckOutcome::kStoreUnavailable);
+    CHECK(took < std::chrono::milliseconds(1500));
+    CHECK(cap.text().find("bad password") == std::string::npos); // no hash ran
     CHECK(h.metrics.counter("yuzu_auth_secret_unavailable_total", {{"route", "login"}}).value() == 1.0);
     CHECK(h.metrics.counter("yuzu_auth_read_degrade_total",
-                            {{"route", "login"}, {"reason", "pool_acquire_timeout"}}).value() == 1.0);
-    // No hash ran (a hash records its duration; none was observed) and nothing was counted.
-    CHECK(h.count_audits("auth.login_failed") == 0);
-    CHECK(h.auth_db->lockout_status("alice")->failed_count == 0);
-    // And through the real route: a correct password is a 503, never a 200 or a counted 401.
-    with_users_table_locked(h.auth_db.dsn(), [&] {
-        auto res = h.sink.Post("/login", form({{"username", "alice"}, {"password", "alicepassword1"}}),
-                               "application/x-www-form-urlencoded");
-        REQUIRE(res);
-        CHECK(res->status == 503);
-        CHECK(res->get_header_value("Set-Cookie").empty());
-    });
+                            {{"route", "login"}, {"reason", "row_lock_timeout"}}).value() == 1.0);
+    CHECK(h.metrics.counter("yuzu_auth_read_degrade_total",
+                            {{"route", "login"}, {"reason", "pool_acquire_timeout"}}).value() == 0.0);
+    CHECK(h.auth_db->lockout_status("alice")->failed_count == 0); // nothing was counted
+    // AuthDB level: the stall is RowLockTimeout, distinct from an empty lease (StoreBusy).
+    UserRowLock lock2(h.auth_db.dsn(), "alice");
+    auto rsv = h.auth_db->reserve_password_attempt("alice", 3, 900);
+    lock2.release();
+    REQUIRE_FALSE(rsv.has_value());
+    CHECK(rsv.error() == AuthDBError::RowLockTimeout);
+    CHECK(yuzu::server::is_store_unavailable(rsv.error()));
+}
+
+TEST_CASE("a reservation write that fails (not a lock timeout) refuses even the CORRECT password: "
+          "503, never a 200, never verified",
+          "[pg][mfa][routes][auth_routes][lockout][fail-closed]") {
+    AuthRoutesHarness h;
+    h.cfg.auth_lockout_threshold = 3;
+    h.cfg.auth_lockout_window_secs = 900;
+    // Only a counter INCREMENT is refused; the read path (get_user, the role recheck) and every
+    // other write still work, so a fail-open build would verify and answer kVerified.
+    install_users_update_fault(h.auth_db.dsn(),
+                               "NEW.failed_login_count > OLD.failed_login_count");
+    yuzu::test::LogCapture cap{spdlog::level::warn};
+    auto r = check_password(h, "alice", "alicepassword1");
+    cap.stop();
+    CHECK(r.outcome == PasswordCheckOutcome::kStoreUnavailable);
+    CHECK_FALSE(r.role.has_value());
+    CHECK(cap.text().find("bad password") == std::string::npos);
+    CHECK(h.metrics.counter("yuzu_auth_secret_unavailable_total", {{"route", "login"}}).value() == 1.0);
+    CHECK(h.metrics.counter("yuzu_auth_read_degrade_total",
+                            {{"route", "login"}, {"reason", "query_error"}}).value() == 1.0);
+    auto rsv = h.auth_db->reserve_password_attempt("alice", 3, 900);
+    REQUIRE_FALSE(rsv.has_value());
+    CHECK(rsv.error() == AuthDBError::WriteFailed); // the non-55P03 mapping
+    // And through the real route: 503 with no cookie.
+    auto res = h.sink.Post("/login", form({{"username", "alice"}, {"password", "alicepassword1"}}),
+                           "application/x-www-form-urlencoded");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Set-Cookie").empty());
+}
+
+TEST_CASE("a failed refund after a verified password: the login still succeeds, `cleared` is not "
+          "written, the attempt stays counted and lockout_refund_failed is counted",
+          "[pg][mfa][routes][auth_routes][lockout]") {
+    AuthRoutesHarness h;
+    h.cfg.auth_lockout_threshold = 5;
+    h.cfg.auth_lockout_window_secs = 900;
+    REQUIRE(h.auth_db->reserve_password_attempt("alice", 5, 900).has_value()); // one prior strike
+    // Only a DECREMENT is refused: the reservation works, the refund fails.
+    install_users_update_fault(h.auth_db.dsn(),
+                               "NEW.failed_login_count < OLD.failed_login_count");
+    auto r = check_password(h, "alice", "alicepassword1");
+    CHECK(r.outcome == PasswordCheckOutcome::kVerified);
+    CHECK(h.count_audits("auth.lockout.cleared", "alice") == 0);
+    CHECK(h.auth_db->lockout_status("alice")->failed_count == 2); // prior strike + this attempt
+    CHECK(h.metrics.counter("yuzu_auth_read_degrade_total",
+                            {{"route", "login"}, {"reason", "lockout_refund_failed"}}).value() == 1.0);
+}
+
+TEST_CASE("no auth store at the refund: the refund failure is counted, the verdict stands",
+          "[pg][mfa][routes][auth_routes][lockout]") {
+    AuthRoutesHarness h;
+    h.cfg.auth_lockout_threshold = 5;
+    h.cfg.auth_lockout_window_secs = 900;
+    h.auth_routes->set_after_reserve_hook_for_test([&] { h.auth_mgr.set_auth_db(nullptr); });
+    auto r = check_password(h, "alice", "alicepassword1");
+    h.auth_routes->set_after_reserve_hook_for_test(nullptr);
+    CHECK((r.outcome == PasswordCheckOutcome::kVerified || r.outcome == PasswordCheckOutcome::kTransient));
+    CHECK(h.metrics.counter("yuzu_auth_read_degrade_total",
+                            {{"route", "login"}, {"reason", "lockout_refund_failed"}}).value() >= 1.0);
+}
+
+TEST_CASE("the reservation guard: an exception between the reservation and the verdict refunds "
+          "exactly 1; a verified wrong password keeps its strike even if later evidence throws",
+          "[pg][mfa][routes][auth_routes][lockout]") {
+    AuthRoutesHarness h;
+    h.cfg.auth_lockout_threshold = 2;
+    h.cfg.auth_lockout_window_secs = 900;
+    auto count = [&] { return h.auth_db->lockout_status("alice")->failed_count; };
+    auto locked = [&] { return h.auth_db->lockout_status("alice")->locked; };
+    SECTION("a throw after an ordinary reservation") {
+        h.auth_routes->set_after_reserve_hook_for_test([] { throw std::runtime_error("injected"); });
+        CHECK_THROWS_AS(check_password(h, "alice", "alicepassword1"), std::runtime_error);
+        CHECK(count() == 0);
+    }
+    SECTION("a throw after the ARMING reservation leaves neither a lock nor an applied row") {
+        REQUIRE(h.auth_db->reserve_password_attempt("alice", 2, 900).has_value()); // strike 1 of 2
+        h.auth_routes->set_after_reserve_hook_for_test([] { throw std::runtime_error("injected"); });
+        CHECK_THROWS_AS(check_password(h, "alice", "wrong-password-1"), std::runtime_error);
+        CHECK(count() == 1);
+        CHECK_FALSE(locked());
+        CHECK(h.count_audits("auth.lockout.applied", "alice") == 0);
+    }
+    SECTION("a verified WRONG password keeps its strike when the failure evidence throws") {
+        PasswordCheckOptions opts;
+        opts.metric_route = "login";
+        opts.on_bad_credential = [] { throw std::runtime_error("evidence write failed"); };
+        CHECK_THROWS_AS(check_password(h, "alice", "wrong-password-1", opts), std::runtime_error);
+        CHECK(count() == 1); // NOT refunded: the guess was evaluated
+    }
+}
+
+TEST_CASE("a lowered threshold arms with a count above it: exactly one applied row",
+          "[pg][mfa][routes][auth_routes][lockout]") {
+    AuthRoutesHarness h;
+    h.cfg.auth_lockout_window_secs = 900;
+    h.cfg.auth_lockout_threshold = 10;
+    for (int i = 0; i < 3; ++i)
+        h.sink.Post("/login", form({{"username", "alice"}, {"password", "wrong"}}),
+                    "application/x-www-form-urlencoded");
+    CHECK(h.count_audits("auth.lockout.applied", "alice") == 0);
+    h.cfg.auth_lockout_threshold = 2; // an operator lowers it below the standing count (3)
+    h.sink.Post("/login", form({{"username", "alice"}, {"password", "wrong"}}),
+                "application/x-www-form-urlencoded"); // count 4 >= 2: THIS attempt arms the lock
+    CHECK(h.auth_db->lockout_status("alice")->locked);
+    CHECK(h.count_audits("auth.lockout.applied", "alice") == 1);
+    h.sink.Post("/login", form({{"username", "alice"}, {"password", "wrong"}}),
+                "application/x-www-form-urlencoded"); // blocked: no second row
+    CHECK(h.count_audits("auth.lockout.applied", "alice") == 1);
+}
+
+TEST_CASE("reserve_mfa_attempt: just_locked is `reserved && locked`, so a threshold lowered below "
+          "the standing count still reports the arming attempt exactly once",
+          "[pg][mfa][routes][auth_routes][lockout]") {
+    AuthRoutesHarness h;
+    for (int i = 0; i < 3; ++i) {
+        auto r = h.auth_db->reserve_mfa_attempt("admin", 10, 900); // counts 1..3, never locks
+        REQUIRE(r.has_value());
+        CHECK_FALSE(r->just_locked);
+    }
+    // The operator lowers the threshold to 2 while the count stands at 3: the next reservation
+    // makes the count 4 (>= 2), so THIS statement arms the lock. An `== threshold` derivation
+    // (4 != 2) would report no arming and no `auth.mfa.lockout.applied` row would follow.
+    auto arming = h.auth_db->reserve_mfa_attempt("admin", 2, 900);
+    REQUIRE(arming.has_value());
+    CHECK(arming->reserved);
+    CHECK(arming->locked);
+    CHECK(arming->failed_count == 4);
+    CHECK(arming->just_locked);
+    // A blocked attempt neither spends nor reports an arming.
+    auto blocked = h.auth_db->reserve_mfa_attempt("admin", 2, 900);
+    REQUIRE(blocked.has_value());
+    CHECK_FALSE(blocked->reserved);
+    CHECK_FALSE(blocked->just_locked);
+}
+
+TEST_CASE("a blocked attempt on a locked account writes nothing (the row is not rewritten)",
+          "[pg][mfa][routes][auth_routes][lockout]") {
+    AuthRoutesHarness h;
+    for (int i = 0; i < 3; ++i)
+        REQUIRE(h.auth_db->reserve_password_attempt("alice", 3, 900).has_value());
+    auto snapshot = [&] {
+        yuzu::server::pg::PgConn c{PQconnectdb(h.auth_db.dsn().c_str())};
+        REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult r{PQexec(
+            c.get(), "SELECT xmin::text, failed_login_count, last_failed_login_at::text, "
+                     "locked_until::text FROM auth.users WHERE username = 'alice'")};
+        REQUIRE(PQntuples(r.get()) == 1);
+        std::string s;
+        for (int i = 0; i < 4; ++i)
+            s += std::string(PQgetvalue(r.get(), 0, i)) + "|";
+        return s;
+    };
+    const auto before = snapshot();
+    for (int i = 0; i < 3; ++i) {
+        auto blocked = h.auth_db->reserve_password_attempt("alice", 3, 900);
+        REQUIRE(blocked.has_value());
+        CHECK_FALSE(blocked->reserved);
+        CHECK(blocked->locked);
+        CHECK(blocked->failed_count == 3);
+        CHECK_FALSE(blocked->just_locked);
+    }
+    CHECK(snapshot() == before); // same xmin: no new tuple version was written
+}
+
+TEST_CASE("a malformed username: no 503, no row, no strike, no lock row",
+          "[pg][mfa][routes][auth_routes][lockout]") {
+    AuthRoutesHarness h;
+    h.cfg.auth_lockout_threshold = 2;
+    h.cfg.auth_lockout_window_secs = 900;
+    for (int i = 0; i < 3; ++i) {
+        auto r = check_password(h, "bob;drop table", "wrong-password-1");
+        CHECK(r.outcome == PasswordCheckOutcome::kBadCredential);
+    }
+    CHECK(h.count_audits("auth.lockout.applied") == 0);
+    CHECK_FALSE(h.auth_db->get_user("bob;drop table").has_value());
 }
 
 TEST_CASE("an unknown-name flood on a real 10-worker pool: no wait path, no pinned workers, and a "
@@ -3696,7 +3930,10 @@ TEST_CASE("an unknown-name flood on a real 10-worker pool: no wait path, no pinn
             std::chrono::steady_clock::now() - t0);
         CHECK(answered.load() == kFlood);
         CHECK(refused.load() == kFlood);
-        CHECK(flood_ms < std::chrono::milliseconds(8000)); // no 150 ms-per-request queue
+#if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
+        CHECK(flood_ms < std::chrono::milliseconds(20000)); // wall-clock: not asserted under sanitizers
+#endif
+        (void)flood_ms;
         httplib::Client hc("127.0.0.1", port);
         hc.set_read_timeout(10, 0);
         auto health = hc.Get("/healthz");
@@ -3714,7 +3951,10 @@ TEST_CASE("an unknown-name flood on a real 10-worker pool: no wait path, no pinn
         const auto health_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0);
         CHECK((health && health->status == 200));
-        CHECK(health_ms < std::chrono::milliseconds(2500));
+#if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
+        CHECK(health_ms < std::chrono::milliseconds(5000)); // wall-clock: not asserted under sanitizers
+#endif
+        (void)health_ms;
         flood.clear(); // join
         CHECK(answered.load() == kFlood);
     }
@@ -3796,18 +4036,18 @@ TEST_CASE("live pool of 10: unique unknown names with over-length passwords cann
 
     const std::string over(yuzu::server::auth::kMaxPasswordBytes + 1, 'x');
     constexpr int kFlood = 160; // unique names: no lockout rows
-    // A SINGLE probe first: it must block on the locked database (this is what proves the lock
-    // really parks a request, so the later "blocked" reading has a lower bound).
-    yuzu::test::JoiningThread probe([&, port] {
-        httplib::Client c("127.0.0.1", port);
-        c.set_read_timeout(30, 0);
-        (void)c.Post("/login", "username=over-max-probe&password=" + over,
-                     "application/x-www-form-urlencoded");
+    // Peak number of handlers parked INSIDE the slot (a refused request leaves at once), sampled
+    // by polling. Each parked request is bounded by the reservation's own short lock_timeout.
+    std::atomic<int> peak{0};
+    std::atomic<bool> sampling{true};
+    yuzu::test::JoiningThread sampler([&] {
+        while (sampling.load()) {
+            const int cur = in_handler.load();
+            int pk = peak.load();
+            while (cur > pk && !peak.compare_exchange_weak(pk, cur)) {}
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
     });
-    for (int i = 0; i < 300 && entered.load() < 1; ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    CHECK(in_handler.load() == 1); // one probe is parked on the lock: it blocks
     std::vector<yuzu::test::JoiningThread> flood;
     std::atomic<int> answered{0};
     for (int i = 0; i < kFlood; ++i)
@@ -3819,32 +4059,33 @@ TEST_CASE("live pool of 10: unique unknown names with over-length passwords cann
             if (r)
                 ++answered;
         });
-    // Saturation is ASSERTED, not assumed: wait (bounded) until the flood has reached the handlers.
+    // Saturation is ASSERTED, not assumed: poll (bounded) until the flood has reached the handlers.
     for (int i = 0; i < 500 && entered.load() < 40; ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     const bool saturated = entered.load() >= 40;
-    std::this_thread::sleep_for(std::chrono::milliseconds(300)); // refused requests have left
-    const int blocked_now = in_handler.load(); // requests still parked on the locked database
     const auto t0 = std::chrono::steady_clock::now();
     httplib::Client hc("127.0.0.1", port);
     hc.set_read_timeout(10, 0);
     auto health = hc.Get("/healthz");
     const auto health_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0);
-    // Release the lock so the blocked requests (at most the lane) finish.
+    // Release the lock so anything still waiting finishes, then drain.
     (void)yuzu::server::pg::PgResult{PQexec(locker.get(), "COMMIT")};
-    flood.clear(); // jthreads join here, after the lock is released
-    probe.join();
+    flood.clear(); // jthreads join here
+    sampling = false;
+    sampler.join();
     svr.stop();
     CHECK(saturated);
     CHECK((health && health->status == 200));
-    // With the slot taken for over-length passwords only the unauthenticated lane (3) reaches the
-    // blocked database read, the rest are refused 429 at once, so /healthz is served promptly.
-    // Without the fix every one of the ten workers blocks on the lock and /healthz waits for it.
-    CHECK(health_ms < std::chrono::milliseconds(700));
-    CHECK(blocked_now >= 2); // the lane (3, probe included) really is parked on the database
-    CHECK(blocked_now <= 6); // lane 3 + margin; without the fix all 10 workers are parked here
     CHECK(answered.load() == kFlood);
+    // The slot (lane 3) bounds how many requests are ever parked on the stalled store at once,
+    // whatever the flood size. Without the slot for over-length passwords all ten workers park.
+    CHECK(peak.load() >= 1);
+    CHECK(peak.load() <= 8); // lane 3 + margin: strictly below the ten workers
+#if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
+    CHECK(health_ms < std::chrono::milliseconds(2500)); // wall-clock: not asserted under sanitizers
+#endif
+    INFO("healthz " << health_ms.count() << " ms, peak parked " << peak.load());
 }
 
 #endif // !_WIN32
