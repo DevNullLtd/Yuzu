@@ -332,7 +332,9 @@ PY
 probe_evidence() {
     local run="$1" label="$2" aid="$3" vip="$4" fiso="$5" sess cont lease node est ends
     IFS='|' read -r sess lease node < <(psql_q "SELECT coalesce(session_id,''), (lease_until > now())::int, coalesce(gateway_node,'') FROM gateway_route_store.agent_routes WHERE agent_id='$aid'" | tr ',' '|')
-    cont="$(awk -F, -v s="$sess" '$3==s && s!="" {print $2}' "$run/agent_map.csv" | head -1)"
+    # The container is fixed at fault time (sample_containers.csv: agent id -> container), because the session in
+    # agent_map.csv is replaced when an agent re-registers, and the lookup would then fail exactly when it matters.
+    cont="$(awk -F, -v a="$aid" '$1==a {print $2}' "$run/sample_containers.csv" 2>/dev/null | head -1)"
     est="na"; ends="na"
     if [ -n "$cont" ]; then
         est="$(docker exec "$cont" sh -c 'cat /proc/net/tcp /proc/net/tcp6' 2>/dev/null | python3 -I -c '
@@ -845,6 +847,14 @@ cmd_scenario() {
     # "victim-sample" label), one other-node agent, and up to two agents that have re-attached elsewhere.
     local probed=0 sample=""
     sample="$(sample_victim_agents "$run" "$SEED" "${SPIKE_SAMPLE_N:-3}")"
+    # fault-time agent id -> container, for the sample and the in-flight agent (the route row still names the
+    # pre-fault session here)
+    for aid in $sample $(sample_victim_agents "$run" "$SEED" "$(( ${SPIKE_SAMPLE_N:-3} + 1 ))" | tail -1); do
+        local fs fc
+        fs="$(psql_q "SELECT session_id FROM gateway_route_store.agent_routes WHERE agent_id='$aid'")"
+        fc="$(awk -F, -v s="$fs" '$3==s && s!="" {print $2}' "$run/agent_map.csv" | head -1)"
+        echo "$aid,$fc" >> "$run/sample_containers.csv"
+    done
     echo "sample_seed=$SEED sample_n=${SPIKE_SAMPLE_N:-3} sample=$(echo $sample | tr ' ' '+') churn=off" >> "$run/meta.txt"
     for at in 10 120 300; do
         [ "$at" -lt "$window" ] || continue
