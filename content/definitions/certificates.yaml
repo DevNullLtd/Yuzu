@@ -424,7 +424,8 @@ metadata:
     A later call with a cursor is also answered busy, with the reason deadline_exceeded, call_in_progress or
     abandoned_call_pending, when a read its list of sources needs did not answer and the list differs from the
     cursor's: it reads nothing and returns the cursor it was given. Start again with no cursor if that persists;
-    a cursor made while such a read was unanswered is refused with bad_cursor once the read answers.
+    a cursor made while such a read was unanswered is read against the list the answered read gives, and the
+    difference is reported as plan_changed.
     Every answer ends with one discover
     row stating whether the slice ran, and every source read carries a coverage row stating whether
     all of it was read, so an empty result is never confusable with an unread one; a cursor is valid
@@ -807,12 +808,12 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_1
         type: string
-        description: 'proto and binding: the family (tls, ssh or ipsec). coverage: the source id. cursor: the token to pass back as the cursor parameter. protocols: the status, ok, invalid, busy or internal_error.'
+        description: 'proto and binding: the family (tls, ssh or ipsec). coverage: the source id, or plan for the one row a plan that changed since the cursor was issued gets. cursor: the token to pass back as the cursor parameter. protocols: the status, ok, invalid, busy or internal_error.'
         example: tls
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'proto and binding: the implementation (the software the source is the configuration of). coverage: the source kind (file, registry or unsupported). protocols: the reason, or "-" (bad_family, unknown_implementation, bad_cursor, device_busy, action_in_progress, key_unavailable, plan_failed, slice_failed, cursor_unavailable, action_failed, or no_source_here, whose trailer reads coverage=complete because no source of that implementation exists on this OS).'
+        description: 'proto and binding: the implementation (the software the source is the configuration of). coverage: the source kind (file, registry or unsupported), or plan on the plan row. protocols: the reason, or "-" (bad_family, unknown_implementation, bad_cursor, device_busy, action_in_progress, key_unavailable, plan_failed, slice_failed, cursor_unavailable, action_failed, or no_source_here, whose trailer reads coverage=complete because no source of that implementation exists on this OS).'
         example: nginx
         platforms: [windows, linux, darwin]
       - name: field_3
@@ -822,7 +823,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_4
         type: string
-        description: 'proto: the origin (explicit when the source sets it, default when it does not, or unknown). binding: the source id. coverage: the reasons the source met in this slice, in the order met (at most eight, each followed by *<count> when met more than once, then more_reasons; each reason is one of the closed set after the dash), or "-": absent, unreadable, refused_mount, mount_table_unreadable, link_not_followed, not_regular, config_over_parse_bound, value_over_bound, include_depth, include_files, include_entries, include_unsupported, include_path_refused, unsupported_layout, named_file_absent, unsupported_encoding, registry_child_cap, malformed_config, malformed_xml, block_ref_cap, path_unresolved, binary_plist_unsupported, no_fixed_location, implicit_certificate_selection, no_system_policy_file, ipsec_policy_format, profiles_not_readable, winrm_listener_format, permission_denied, changed, source_row_cap, binding_unresolved, source_changed, source_work_budget, source_failed, no_source_here, deadline_exceeded, call_in_progress or abandoned_call_pending. protocols: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
+        description: 'proto: the origin (explicit when the source sets it, default when it does not, or unknown). binding: the source id. coverage: the reasons the source met in this slice, in the order met (at most eight, each followed by *<count> when met more than once, then more_reasons; each reason is one of the closed set after the dash, or plan_changed, on the row of a source or of the plan that changed since the cursor was issued, or no_progress, on the row of a source that three slices in a row left where they found it), or "-": absent, unreadable, refused_mount, mount_table_unreadable, link_not_followed, not_regular, config_over_parse_bound, value_over_bound, include_depth, include_files, include_entries, include_unsupported, include_path_refused, unsupported_layout, named_file_absent, unsupported_encoding, registry_child_cap, malformed_config, malformed_xml, block_ref_cap, path_unresolved, binary_plist_unsupported, no_fixed_location, implicit_certificate_selection, no_system_policy_file, ipsec_policy_format, profiles_not_readable, winrm_listener_format, permission_denied, changed, source_row_cap, binding_unresolved, source_changed, source_work_budget, source_failed, no_source_here, deadline_exceeded, call_in_progress or abandoned_call_pending. protocols: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
         example: explicit
         platforms: [windows, linux, darwin]
       - name: field_5
@@ -1021,7 +1022,8 @@ metadata:
     A later call with a cursor is also answered busy, with the reason deadline_exceeded, call_in_progress or
     abandoned_call_pending, when a read its list of sources needs did not answer and the list differs from the
     cursor's: it reads nothing and returns the cursor it was given. Start again with no cursor if that persists;
-    a cursor made while such a read was unanswered is refused with bad_cursor once the read answers.
+    a cursor made while such a read was unanswered is read against the list the answered read gives, and the
+    difference is reported as plan_changed.
     Every answer ends with one discover row (the row kind both actions end with) stating whether the slice ran, and every root read carries a coverage
     row stating whether all of it was read, so an empty result is never confusable with an unread one; a
     cursor is valid only in the agent process that issued it and names the root it stands in: a root added or
@@ -1413,7 +1415,8 @@ metadata:
     approval consumes none). A later slice is also answered busy, with the reason deadline_exceeded, call_in_progress or
     abandoned_call_pending, when a read its list of sources needs did not answer and the list differs from the
     cursor's: it reads nothing and returns the cursor it was given. Start again with no cursor if that persists;
-    a cursor made while such a read was unanswered is refused as invalid once the read answers.
+    a cursor made while such a read was unanswered is read against the list the answered read gives, and the
+    difference is reported as plan_changed.
     A slice ends after 60 seconds: a file the clock cut as the first read of a slice is read again by the next
     slice, and its third such cut is partial with deadline_exceeded (a cut after other files of the slice were read,
     and one the device's load made, spends no try); a directory whose listing cannot finish in
