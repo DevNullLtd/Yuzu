@@ -162,7 +162,7 @@ gateway-2) and `run-F2-dns-130350` (victim gateway-3), both with management on g
 - **Attempts [measured].** 7 attempts, **6 valid (3 per victim, gateway-2 and gateway-3) and 1 INVALID**. The
   invalid one, `run-F3-vip-134125` (victim gateway-3), was marked because the management holder moved from gateway-3 to
   gateway-1 during the run: the F2 placement check fires when the victim is the holder. It is reported here, not
-  dropped; its probes were all delivered (3/3, 1/1 and 2/2 at each time, recovery 25 s) but it is excluded from every count because placement changed, and I did not change the harness mid-batch to excuse it.
+  dropped; its probes were all delivered (victim-sample 3/3 and other-node 1/1 at +10, +120 and +300 s, re-attached 2/2 at +120 and +300 s; recovery 25 s) but it is excluded from every count because placement changed, and I did not change the harness mid-batch to excuse it.
 - **Placement [measured].** In all 6 valid runs the management connection was on **gateway-1** at the start and the
   end, so the victim never held it. This F3 data therefore says nothing about management on the victim.
 
@@ -247,7 +247,7 @@ before each recreate and cleared after 100 of 100 are routable.
 ## State left
 
 **An interrupted run leaves its fault applied.** The harness deliberately does not undo an injected fault on Ctrl-C or
-`die` (`scenario_cleanup`): the victim keeps its iptables DROP rules, a `--inflight` chargen keeps running, and the next
+`die` (`scenario_cleanup`): the victim keeps its iptables DROP rules, a `--inflight` chargen may keep running, and the next
 scenario's preflight refuses until the fleet is routable again; run the harness's `settle` or `restore` first. The enrollment
 token minted for section 4 has a 72 h life and will expire again, and nothing in the harness checks its age. The features-on
 compose override used for section 3 is not in the repository.
