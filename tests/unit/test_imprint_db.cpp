@@ -4052,7 +4052,7 @@ TEST_CASE("imprint db: the snapshot's volumes, facts, remainder and settings equ
     stored_file(s, 1, 5, {"p"}, 1, "pending");
     const auto settings_change = [] {
         SettingsChange c;
-        c.excluded_dirs = std::vector<std::string>{"/zzz"};
+        c.excluded_dirs = std::vector<std::string>{host_dir("/zzz")};
         return c;
     }();
     REQUIRE(s.db->update_settings(settings_change).has_value());
