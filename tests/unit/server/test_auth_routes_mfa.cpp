@@ -3660,7 +3660,7 @@ TEST_CASE("a stalled account row fails the reservation closed within the short b
     cap.stop();
     CHECK(in_time);
     CHECK(outcome == PasswordCheckOutcome::kStoreUnavailable);
-    CHECK(took < std::chrono::milliseconds(1500));
+    CHECK(took < std::chrono::milliseconds(1500) * yuzu::test::kSpinScale);
     CHECK(cap.text().find("bad password") == std::string::npos); // no hash ran
     CHECK(h.metrics.counter("yuzu_auth_secret_unavailable_total", {{"route", "login"}}).value() == 1.0);
     CHECK(h.metrics.counter("yuzu_auth_read_degrade_total",
@@ -3765,6 +3765,133 @@ TEST_CASE("the reservation guard: an exception between the reservation and the v
         opts.on_bad_credential = [] { throw std::runtime_error("evidence write failed"); };
         CHECK_THROWS_AS(check_password(h, "alice", "wrong-password-1", opts), std::runtime_error);
         CHECK(count() == 1); // NOT refunded: the guess was evaluated
+    }
+}
+
+TEST_CASE("an ARMING attempt with the correct password whose refund fails still writes the applied "
+          "row (with a marker): the lock stands and must leave evidence",
+          "[pg][mfa][routes][auth_routes][lockout]") {
+    AuthRoutesHarness h;
+    h.cfg.auth_lockout_threshold = 2;
+    h.cfg.auth_lockout_window_secs = 900;
+    REQUIRE(h.auth_db->reserve_password_attempt("alice", 2, 900).has_value()); // strike 1 of 2
+    install_users_update_fault(h.auth_db.dsn(),
+                               "NEW.failed_login_count < OLD.failed_login_count");
+    auto r = check_password(h, "alice", "alicepassword1"); // reserve arms (count 2), refund fails
+    CHECK(r.outcome == PasswordCheckOutcome::kVerified);
+    CHECK(h.auth_db->lockout_status("alice")->locked);
+    CHECK(h.count_audits("auth.lockout.applied", "alice") == 1);
+    AuditQuery q;
+    q.action = "auth.lockout.applied";
+    auto rows = h.audit_store->query(q);
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 1);
+    CHECK((*rows)[0].detail.find("refund failed, lock stands") != std::string::npos);
+    CHECK(h.metrics.counter("yuzu_auth_lockout_applied_total").value() == 1.0);
+    CHECK(h.metrics.counter("yuzu_auth_read_degrade_total",
+                            {{"route", "login"}, {"reason", "lockout_refund_failed"}}).value() == 1.0);
+    CHECK(h.count_audits("auth.lockout.cleared", "alice") == 0); // nothing was cleared
+}
+
+TEST_CASE("a NON-arming attempt whose refund fails writes no applied row",
+          "[pg][mfa][routes][auth_routes][lockout]") {
+    AuthRoutesHarness h;
+    h.cfg.auth_lockout_threshold = 5;
+    h.cfg.auth_lockout_window_secs = 900;
+    REQUIRE(h.auth_db->reserve_password_attempt("alice", 5, 900).has_value());
+    install_users_update_fault(h.auth_db.dsn(),
+                               "NEW.failed_login_count < OLD.failed_login_count");
+    auto r = check_password(h, "alice", "alicepassword1");
+    CHECK(r.outcome == PasswordCheckOutcome::kVerified);
+    CHECK_FALSE(h.auth_db->lockout_status("alice")->locked);
+    CHECK(h.count_audits("auth.lockout.applied", "alice") == 0);
+}
+
+TEST_CASE("refund ordering and the one bounded retry: the guard is resolved before the refund; "
+          "only the success branch retries, once, and only for StoreBusy / RowLockTimeout",
+          "[pg][mfa][routes][auth_routes][lockout]") {
+    AuthRoutesHarness h;
+    h.cfg.auth_lockout_threshold = 5;
+    h.cfg.auth_lockout_window_secs = 900;
+    auto count = [&] { return h.auth_db->lockout_status("alice")->failed_count; };
+    auto seed = [&](int n) {
+        for (int i = 0; i < n; ++i)
+            REQUIRE(h.auth_db->reserve_password_attempt("alice", 5, 900).has_value());
+    };
+    auto failed_refunds = [&] {
+        return h.metrics.counter("yuzu_auth_read_degrade_total",
+                                 {{"route", "login"}, {"reason", "lockout_refund_failed"}}).value();
+    };
+    SECTION("a refund that throws after its SQL committed is NOT refunded again by the guard") {
+        seed(2); // the attempt reserves count 3
+        h.auth_routes->set_refund_hook_for_test([&](int) -> std::optional<AuthDBError> {
+            // The refund's SQL commits (gives back ONE of the three) and then the call throws.
+            REQUIRE(h.auth_db->refund_password_attempt("alice", 1, 5).has_value());
+            throw std::runtime_error("injected after commit");
+        });
+        CHECK_THROWS_AS(check_password(h, "alice", "alicepassword1"), std::runtime_error);
+        h.auth_routes->set_refund_hook_for_test(nullptr);
+        CHECK(count() == 2); // 3 - 1: a guard that refunded again would leave 1
+    }
+    SECTION("the success branch retries a RowLockTimeout once and the retry lands") {
+        seed(1); // the attempt reserves count 2
+        std::atomic<int> calls{0};
+        h.auth_routes->set_refund_hook_for_test([&](int attempt) -> std::optional<AuthDBError> {
+            ++calls;
+            if (attempt == 0)
+                return AuthDBError::RowLockTimeout;
+            return std::nullopt; // the real refund runs
+        });
+        auto r = check_password(h, "alice", "alicepassword1");
+        h.auth_routes->set_refund_hook_for_test(nullptr);
+        CHECK(r.outcome == PasswordCheckOutcome::kVerified);
+        CHECK(calls.load() == 2);
+        CHECK(count() == 0);
+        CHECK(failed_refunds() == 0.0); // counted only if the retry fails too
+    }
+    SECTION("a retry that fails too is counted once; the attempt stays counted") {
+        seed(1);
+        std::atomic<int> calls{0};
+        h.auth_routes->set_refund_hook_for_test([&](int) -> std::optional<AuthDBError> {
+            ++calls;
+            return AuthDBError::StoreBusy;
+        });
+        auto r = check_password(h, "alice", "alicepassword1");
+        h.auth_routes->set_refund_hook_for_test(nullptr);
+        CHECK(r.outcome == PasswordCheckOutcome::kVerified);
+        CHECK(calls.load() == 2); // exactly one retry, never more
+        CHECK(count() == 2);
+        CHECK(failed_refunds() == 1.0);
+    }
+    SECTION("a non-retriable failure is not retried") {
+        seed(1);
+        std::atomic<int> calls{0};
+        h.auth_routes->set_refund_hook_for_test([&](int) -> std::optional<AuthDBError> {
+            ++calls;
+            return AuthDBError::WriteFailed;
+        });
+        auto r = check_password(h, "alice", "alicepassword1");
+        h.auth_routes->set_refund_hook_for_test(nullptr);
+        CHECK(r.outcome == PasswordCheckOutcome::kVerified);
+        CHECK(calls.load() == 1);
+        CHECK(failed_refunds() == 1.0);
+    }
+    SECTION("a transient verify failure never retries its refund") {
+        seed(1);
+        std::atomic<int> calls{0};
+        h.auth_routes->set_refund_hook_for_test([&](int) -> std::optional<AuthDBError> {
+            ++calls;
+            return AuthDBError::StoreBusy;
+        });
+        h.auth_routes->set_after_reserve_hook_for_test([&] {
+            // Break the credential read so the verify is transient (a store fault).
+            exec_sql(h.auth_db.dsn(), "ALTER TABLE auth.users DROP COLUMN identity_source");
+        });
+        auto r = check_password(h, "alice", "alicepassword1");
+        h.auth_routes->set_refund_hook_for_test(nullptr);
+        h.auth_routes->set_after_reserve_hook_for_test(nullptr);
+        CHECK(r.outcome == PasswordCheckOutcome::kTransient);
+        CHECK(calls.load() == 1);
     }
 }
 
@@ -3930,10 +4057,8 @@ TEST_CASE("an unknown-name flood on a real 10-worker pool: no wait path, no pinn
             std::chrono::steady_clock::now() - t0);
         CHECK(answered.load() == kFlood);
         CHECK(refused.load() == kFlood);
-#if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
-        CHECK(flood_ms < std::chrono::milliseconds(20000)); // wall-clock: not asserted under sanitizers
-#endif
-        (void)flood_ms;
+        if (yuzu::test::kSpinScale == 1) // wall-clock: not asserted under any sanitizer (GCC or Clang)
+            CHECK(flood_ms < std::chrono::milliseconds(20000));
         httplib::Client hc("127.0.0.1", port);
         hc.set_read_timeout(10, 0);
         auto health = hc.Get("/healthz");
@@ -3951,10 +4076,8 @@ TEST_CASE("an unknown-name flood on a real 10-worker pool: no wait path, no pinn
         const auto health_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0);
         CHECK((health && health->status == 200));
-#if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
-        CHECK(health_ms < std::chrono::milliseconds(5000)); // wall-clock: not asserted under sanitizers
-#endif
-        (void)health_ms;
+        if (yuzu::test::kSpinScale == 1) // wall-clock: not asserted under any sanitizer (GCC or Clang)
+            CHECK(health_ms < std::chrono::milliseconds(5000));
         flood.clear(); // join
         CHECK(answered.load() == kFlood);
     }
@@ -4048,6 +4171,12 @@ TEST_CASE("live pool of 10: unique unknown names with over-length passwords cann
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
     });
+    // Declared AFTER the sampler, so it is destroyed BEFORE the sampler's join: `sampling` goes
+    // false on every path out of this test (a REQUIRE or an exception included).
+    struct StopSampling {
+        std::atomic<bool>& flag;
+        ~StopSampling() { flag = false; }
+    } stop_sampling{sampling};
     std::vector<yuzu::test::JoiningThread> flood;
     std::atomic<int> answered{0};
     for (int i = 0; i < kFlood; ++i)
@@ -4082,9 +4211,8 @@ TEST_CASE("live pool of 10: unique unknown names with over-length passwords cann
     // whatever the flood size. Without the slot for over-length passwords all ten workers park.
     CHECK(peak.load() >= 1);
     CHECK(peak.load() <= 8); // lane 3 + margin: strictly below the ten workers
-#if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
-    CHECK(health_ms < std::chrono::milliseconds(2500)); // wall-clock: not asserted under sanitizers
-#endif
+    if (yuzu::test::kSpinScale == 1) // wall-clock: not asserted under any sanitizer (GCC or Clang)
+        CHECK(health_ms < std::chrono::milliseconds(2500));
     INFO("healthz " << health_ms.count() << " ms, peak parked " << peak.load());
 }
 

@@ -103,7 +103,7 @@ high-value items were folded into the commit (hardening round):
 A two-reviewer adversarial pass split on one finding; the orchestrator
 adjudicated and folded the proportionate fixes into the commit:
 
-- **C1 — concurrent check-then-act race (Codex HIGH/BLOCK, Claude MEDIUM).**
+- **C1 — concurrent check-then-act race (Codex HIGH/BLOCK, Claude MEDIUM). Historical record of 2026-06-12; superseded by #8215 (the stripe named here no longer exists).**
   Initially adjudicated MEDIUM/non-blocking, then **CLOSED in code** at the
   operator's direction before merge. A synchronized burst could verify more than
   `threshold` passwords before the lock armed (the per-IP rate-limit does not

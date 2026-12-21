@@ -343,17 +343,28 @@ scope here.
   **Refund:** a verified password subtracts the count the reserve returned
   (never resets, so failures reserved afterwards stay counted), clamped at 0,
   lifting the lock only when the result is under the threshold; a transient
-  verify failure refunds exactly 1. `auth.lockout.applied` (audit, event,
-  metric) is emitted only after the verify of the attempt that armed the lock
-  has FAILED, so a correct password on the threshold-th attempt writes no lock
-  row; `auth.lockout.cleared` only when the returned count was above 1.
+  verify failure refunds exactly 1 (also a store error returned AFTER the
+  hash matched: reachable only after a match, so accounting leniency). The guard
+  is resolved BEFORE the refund, so a refund that throws after its SQL committed
+  is never refunded a second time; a correct password retries a failed refund
+  once (StoreBusy / RowLockTimeout, no sleep). `auth.lockout.applied` (audit,
+  event, metric) is emitted after the verify of the attempt that armed the lock
+  has FAILED, or (marker `refund failed, lock stands`) when that attempt's
+  password was correct but its refund failed and the lock is therefore in force;
+  a correct password on the threshold-th attempt whose refund succeeds writes no
+  lock row; `auth.lockout.cleared` only when the returned count was above 1.
   An exception between the reserve and the verdict refunds exactly 1 through a
   scope guard (`ReservationGuard`); a verified wrong password keeps its strike.
   **Residuals:** a failed refund (reason `lockout_refund_failed`), or a crash
   between reserve and refund, leaves a correct-password attempt counted (and an
-  arming attempt whose refund fails leaves a lock with no `applied` row), so a database brownout can lock an account
+  arming attempt that crashes before writing its `applied` row leaves a lock
+  with no row), so a database brownout can lock an account
   with no wrong password sent; a success racing the arming failure lifts the lock
   its failure armed. Per-source lane budgets (`Pbkdf2Budget`) stay per process.
+  The "at most threshold attempts reach the hash" bound holds for an account with
+  no owner successes in between: an owner success refunds a count that includes
+  an attacker's earlier failures, so interleaving buys up to about threshold more
+  guesses per owner login (the exposure the old clear-on-success had).
   Denial of an account from any address still works (the counter is per account;
   the `(user, source)` tier is PR B of #8215). `login_rate_limit` remains the
   companion control for the distributed vector.

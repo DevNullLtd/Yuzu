@@ -4,6 +4,7 @@
 #include <thread>
 #include <algorithm>
 #include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_db.hpp> // AuthDBError (the refund test seam)
 
 #include "analytics_event.hpp"
 #include "analytics_event_store.hpp"
@@ -368,6 +369,9 @@ public:
     /// reservation guard). Set it before any request; never set in production.
     void set_after_reserve_hook_for_test(std::function<void()> fn) {
         after_reserve_hook_for_test_ = std::move(fn);
+    }
+    void set_refund_hook_for_test(std::function<std::optional<AuthDBError>(int)> fn) {
+        refund_hook_for_test_ = std::move(fn);
     }
     /// Test seam: freeze the clock the arm gate and the MFA step's re-checks read, at `ms` after
     /// the steady-clock epoch, and move it by hand. Atomic, so a test may advance it while request
@@ -1625,6 +1629,10 @@ private:
     /// Test seam: runs right after a successful reservation, inside `verify_password_with_lockout`
     /// (a throw here exercises the reservation guard). Never set in production.
     std::function<void()> after_reserve_hook_for_test_;
+    /// Test seam: runs before each refund attempt (0 = first, 1 = the success branch's one retry).
+    /// Returning an error replaces that attempt's database call with that failure; throwing
+    /// simulates a refund that throws. Never set in production.
+    std::function<std::optional<AuthDBError>(int)> refund_hook_for_test_;
     std::atomic<std::int64_t> arm_clock_test_ms_{-1};
     std::atomic<std::int64_t> arm_wall_clock_test_ms_{-1}; ///< -1: the real wall clock
     void count_budget_refusal(const std::string& route, const char* cls, const char* reason);

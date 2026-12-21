@@ -2472,14 +2472,16 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
     // design). One row-locked statement checks the lock, counts this attempt and arms the lock at
     // the threshold, on the database clock, so it is correct across replicas: at most
     // `threshold` attempts per account ever reach the hash before the lock arms, however many
-    // requests race. `reserved == false` (the account is locked) answers the same generic
-    // rejection as a bad password with NO hash and NO strike, so a locked account is not a
-    // lock-state oracle and burns no PBKDF2. An unknown or inactive name returns zero rows
-    // (reserved, count 0): it goes on to the dummy-hash verify, so it costs the same as a known
-    // one and creates no row. FAIL CLOSED: any error means the attempt could not be counted, so
-    // nothing is verified and the caller answers a retryable 503 (an uncounted attempt would be a
-    // free guess while the store is degraded). The row-lock wait is bounded (AuthDB maps a
-    // lock_timeout to StoreBusy); there is no per-process lock and no wait path here.
+    // requests race (for an account with no owner successes in between: each owner success
+    // refunds a count that includes earlier failures). `reserved == false` (the account is
+    // locked) answers the same generic 401 as a bad password with NO hash and NO strike and
+    // burns no PBKDF2 (the latency differs: an accepted residue). An unknown or inactive name
+    // returns zero rows (reserved, count 0): it goes on to the dummy-hash verify, so it costs
+    // the same hash work as a known one and creates no row. FAIL CLOSED: any error means the
+    // attempt could not be counted, so nothing is verified and the caller answers a retryable
+    // 503 (an uncounted attempt would be a free guess while the store is degraded). The
+    // row-lock wait is bounded (AuthDB maps a 55P03 lock_timeout to RowLockTimeout, an empty
+    // lease to StoreBusy); there is no per-process lock and no wait path here.
     // Skipped for a lockout-exempt attempt (the break-glass account) and when lockout is off.
     int reserved_count = 0;  // the count THIS reservation returned (0: nothing reserved)
     bool armed_the_lock = false;
@@ -2542,7 +2544,10 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
                        {{"route", opts.metric_route}, {"reason", "lockout_refund_failed"}})
                 .increment();
     };
-    const auto refund = [&](int count) -> bool {
+    // `retry_once` (the SUCCESS branch only: a verified correct password) retries a refund that
+    // failed with StoreBusy / RowLockTimeout exactly once, no sleep; the failure is counted only
+    // if the retry fails too. Every other refund is a single attempt.
+    const auto refund = [&](int count, bool retry_once) -> bool {
         if (reserved_count <= 0)
             return true;
         auto* db = auth_mgr_.auth_db_ptr();
@@ -2550,15 +2555,28 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
             count_refund_failure();
             return false;
         }
-        if (auto r = db->refund_password_attempt(username, count, cfg_.auth_lockout_threshold);
-            !r) {
+        const int max_attempts = retry_once ? 2 : 1;
+        for (int attempt = 0; attempt < max_attempts; ++attempt) {
+            std::optional<AuthDBError> err;
+            if (refund_hook_for_test_)
+                err = refund_hook_for_test_(attempt); // may throw (a refund that throws)
+            if (!err) {
+                auto r = db->refund_password_attempt(username, count, cfg_.auth_lockout_threshold);
+                if (r)
+                    return true;
+                err = r.error();
+            }
+            const bool retriable =
+                *err == AuthDBError::StoreBusy || *err == AuthDBError::RowLockTimeout;
+            if (retriable && attempt + 1 < max_attempts)
+                continue;
             spdlog::warn("refund_password_attempt failed for '{}': error={} - the attempt stays "
                          "counted toward lockout",
-                         ::yuzu::log_key_token(username), static_cast<int>(r.error()));
+                         ::yuzu::log_key_token(username), static_cast<int>(*err));
             count_refund_failure();
             return false;
         }
-        return true;
+        return false;
     };
 
     // The ONE release point of the reservation on an abnormal exit. An exception between the
@@ -2578,7 +2596,7 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
             if (!unresolved)
                 return;
             try {
-                (void)release(1);
+                (void)release(1, false);
             } catch (...) {
             }
         }
@@ -2611,8 +2629,10 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
         // class a success refunds anyway; no wrong guess reaches the recheck. The 503 itself
         // is the same for every transient, so it adds no oracle a brownout did not already
         // give.
-        (void)refund(1);
+        // Resolve BEFORE the refund: a refund that throws after its SQL committed must not be
+        // refunded a second time by the guard (it simply loses the refund: the fail-safe way).
         reservation_guard.resolve();
+        (void)refund(1, false);
         if (verified.error() == auth::VerifyFailure::kStoreUnavailable) {
             if (auto* m = auth_mgr_.metrics_registry()) {
                 m->counter("yuzu_auth_secret_unavailable_total", {{"route", opts.metric_route}})
@@ -2634,6 +2654,29 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
                      req.remote_addr);
         return {PasswordCheckOutcome::kTransient, std::nullopt, {}};
     }
+    // The lock evidence (audit row, event, metric). Only ever called AFTER verify_password: by the
+    // attempt that armed the lock when its password failed, or when it succeeded but its refund
+    // failed (the lock then really is in force, so the row is truthful; `note` says so).
+    const auto emit_lock_applied = [&](const char* note) {
+        // result uses the canonical ok|denied|error envelope vocabulary (the lock was applied
+        // successfully); the warning *severity* is carried by the emit_event + metric, not the
+        // audit result token. The applied row is the primary CC6.3 lock evidence, so a lost
+        // write is surfaced (governance UP-14 / compliance SHOULD-1).
+        if (!audit_log_for_principal(
+                req, "auth.lockout.applied", "ok", username, "", "User", username,
+                "threshold=" + std::to_string(cfg_.auth_lockout_threshold) +
+                    " window_secs=" + std::to_string(cfg_.auth_lockout_window_secs) + note)) {
+            spdlog::error("audit emission FAILED for auth.lockout.applied user='{}' "
+                          "- CC6.3 lock-event evidence lost",
+                          ::yuzu::log_key_token(username));
+        }
+        emit_event("auth.lockout.applied", req,
+                   {{"source_ip", req.remote_addr}, {"username", username}}, {}, Severity::kWarn);
+        if (auto* m = auth_mgr_.metrics_registry())
+            m->counter("yuzu_auth_lockout_applied_total").increment();
+        spdlog::warn("Account '{}' locked after {} failed login attempts",
+                     ::yuzu::log_key_token(username), cfg_.auth_lockout_threshold);
+    };
     if (!verified) {
         // A verdict was reached: the strike stands whatever happens to the evidence below.
         reservation_guard.resolve();
@@ -2644,27 +2687,8 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
         // verify failed - never at reserve time, so a correct password on the threshold-th
         // attempt (refunded below) does not write a false CC6.3 lock row. Subsequent blocked
         // attempts are counted via the metric above, NOT audited.
-        if (armed_the_lock) {
-            // result uses the canonical ok|denied|error envelope vocabulary (the lock was
-            // applied successfully); the warning *severity* is carried by the emit_event +
-            // metric, not the audit result token. The applied row is the primary CC6.3 lock
-            // evidence, so a lost write is surfaced (governance UP-14 / compliance SHOULD-1).
-            if (!audit_log_for_principal(
-                    req, "auth.lockout.applied", "ok", username, "", "User", username,
-                    "threshold=" + std::to_string(cfg_.auth_lockout_threshold) +
-                        " window_secs=" + std::to_string(cfg_.auth_lockout_window_secs))) {
-                spdlog::error("audit emission FAILED for auth.lockout.applied user='{}' "
-                              "- CC6.3 lock-event evidence lost",
-                              ::yuzu::log_key_token(username));
-            }
-            emit_event("auth.lockout.applied", req,
-                       {{"source_ip", req.remote_addr}, {"username", username}}, {},
-                       Severity::kWarn);
-            if (auto* m = auth_mgr_.metrics_registry())
-                m->counter("yuzu_auth_lockout_applied_total").increment();
-            spdlog::warn("Account '{}' locked after {} failed login attempts",
-                         ::yuzu::log_key_token(username), cfg_.auth_lockout_threshold);
-        }
+        if (armed_the_lock)
+            emit_lock_applied("");
         return {PasswordCheckOutcome::kBadCredential, std::nullopt, {}};
     }
 
@@ -2677,8 +2701,15 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
     // counter write nothing, so they do not spam the audit log. A failed refund does not fail
     // the login (the password is right); the attempt stays counted.
     if (lockout_active && reserved_count > 0) {
-        const bool refunded = refund(reserved_count);
+        // Resolve BEFORE the refund (see the transient branch), then one bounded retry.
         reservation_guard.resolve();
+        const bool refunded = refund(reserved_count, true);
+        // The attempt that ARMED the lock and then could not refund leaves a lock in force that
+        // no failed attempt will ever write evidence for: write it here, with a marker (no new
+        // audit verb). The CRASH between the reserve and this write still leaves a lock with no
+        // row: a disclosed residual.
+        if (armed_the_lock && !refunded)
+            emit_lock_applied(" refund failed, lock stands");
         if (refunded && reserved_count > 1) {
             if (!audit_log_for_principal(req, "auth.lockout.cleared", "ok", username,
                                          auth::role_to_string(verified->role), "User", username,
