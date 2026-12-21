@@ -902,7 +902,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                         root = Path(temporary)
                         recovery = self._recovery_layout(root, loose=loose)
                         (recovery / "LaunchAgents").mkdir()
-                        (recovery / "LaunchAgents/com.yuzu.session-helper.plist").write_text("previous plist")
+                        (recovery / "LaunchAgents/com.yuzu.session-helper.plist").write_text("snapshot plist")
                         if fault == "group-writable":
                             (root / "LaunchAgents").mkdir()
                             (root / "LaunchAgents/com.yuzu.session-helper.plist").write_text("new plist")
@@ -922,7 +922,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                         self.assertEqual(live.read_text(), "new plist")
                         self.assertTrue((root / "state/current-recovery").exists())
                         self.assertEqual((recovery / "LaunchAgents/com.yuzu.session-helper.plist").read_text(),
-                                         "previous plist")
+                                         "snapshot plist")
                         self.assertEqual(self._launchctl_log(root), "")
 
     @posix_shell
@@ -940,12 +940,12 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                     plist.write_text("new plist")
                     if had_plist:
                         (recovery / "LaunchAgents").mkdir()
-                        (recovery / "LaunchAgents/com.yuzu.session-helper.plist").write_text("previous plist")
+                        (recovery / "LaunchAgents/com.yuzu.session-helper.plist").write_text("snapshot plist")
                     result = self._restore(root, script, recovery)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn("RESTORED", result.stdout)
                     self.assertEqual(plist.read_text() if had_plist else plist.exists(),
-                                     "previous plist" if had_plist else False)
+                                     "snapshot plist" if had_plist else False)
 
     @posix_shell
     def test_preinstall_prepared_branch_refuses_an_untrusted_launch_agent_directory(self) -> None:
@@ -4116,8 +4116,8 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                 root = Path(temporary)
                 for folder in ("ul/bin", "LaunchAgents", "app/.YuzuAgent.incoming.app", "ul/lib/yuzu"):
                     (root / folder).mkdir(parents=True)
-                (root / "ul/bin/yuzu-session-helper").write_text("previous loose helper")
-                (root / "LaunchAgents/com.yuzu.session-helper.plist").write_text("previous plist")
+                (root / "ul/bin/yuzu-session-helper").write_text("snapshot loose helper")
+                (root / "LaunchAgents/com.yuzu.session-helper.plist").write_text("snapshot plist")
                 (root / "LaunchAgents/.com.yuzu.session-helper.incoming.plist").write_text("incoming plist")
                 (root / "ul/bin/.yuzu-agent.incoming").write_text("agent")
                 (root / "ul/bin/.yuzu-session-helper.incoming").write_text("incoming helper")
@@ -4176,7 +4176,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
             self.assertEqual([path.exists() for path in plists], [False, False])
             self.assertTrue(kept.exists())
 
-    # ── A lane switch reaches the signed-in users' helper jobs (#10081) ────────
+    # ── The install, restore and uninstall reach the signed-in users' helper jobs (#10081) ────
     LOGINWINDOW = "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"
 
     def _two_sessions(self) -> str:
@@ -4197,40 +4197,40 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                              ["bootout gui/501/com.yuzu.session-helper", "bootout gui/1234/com.yuzu.session-helper"])
         post = (BUILD_PKG.parent / "postinstall").read_text()
         self.assertIn(f'HELPER_LABEL="{self._rules_constant("kMacHelperLabel")}"', post)
-        # After the daemon has stopped and before any file the old job points at changes.
+        # The call follows the daemon's stop.
         self.assertIn("\nrequire_stopped\nboot_out_session_helpers\nremove_managed_plugins", post)
 
     @posix_shell
-    def test_a_lane_switch_leaves_one_plist_and_unloads_the_old_job(self) -> None:
+    def test_an_install_leaves_one_plist_and_boots_the_helper_job_out(self) -> None:
         post = (BUILD_PKG.parent / "postinstall").read_text()
         start = post.index("require_stopped\nboot_out_session_helpers\n")
         end = post.index('mv "$INCOMING_HELPER_PLIST" "$HELPER_PLIST"\n', start) + len('mv "$INCOMING_HELPER_PLIST" "$HELPER_PLIST"\n')
         block = post[start:end]
         bundle = "/Library/Application Support/YuzuAgent/YuzuAgent.app/Contents/MacOS/yuzu-session-helper"
         loose = "/usr/local/bin/yuzu-session-helper"
-        for previous, incoming in (("loose", "bundle"), ("bundle", "loose"), ("bundle", "bundle"), ("loose", "loose")):
-            with self.subTest(previous=previous, incoming=incoming), \
-                    tempfile.TemporaryDirectory(prefix="yuzu_test_lane_switch_") as temporary:
+        for live_lane, incoming in (("loose", "bundle"), ("bundle", "loose"), ("bundle", "bundle"), ("loose", "loose")):
+            with self.subTest(live=live_lane, incoming=incoming), \
+                    tempfile.TemporaryDirectory(prefix="yuzu_test_install_boot_") as temporary:
                 root = Path(temporary)
                 for folder in ("ul/bin", "LaunchAgents", "app/.YuzuAgent.incoming.app", "ul/lib/yuzu", "ul/lib/yuzu/plugins"):
                     (root / folder).mkdir(parents=True)
                 paths = {"bundle": bundle, "loose": loose.replace("/usr/local", str(root / "ul"))}
                 live = root / "LaunchAgents/com.yuzu.session-helper.plist"
                 live.write_bytes(plistlib.dumps({"Label": "com.yuzu.session-helper",
-                                                 "ProgramArguments": [paths[previous]]}))
+                                                 "ProgramArguments": [paths[live_lane]]}))
                 (root / "LaunchAgents/.com.yuzu.session-helper.incoming.plist").write_bytes(
                     plistlib.dumps({"Label": "com.yuzu.session-helper", "ProgramArguments": [paths[incoming]]}))
-                if previous == "loose":
-                    (root / "ul/bin/yuzu-session-helper").write_text("previous helper")
+                if live_lane == "loose":
+                    (root / "ul/bin/yuzu-session-helper").write_text("live helper")
                 (root / "ul/bin/.yuzu-agent.incoming").write_text("agent")
                 (root / "ul/bin/.yuzu-session-helper.incoming").write_text("incoming helper")
                 (root / "ul/lib/yuzu/.bundle-contents.incoming.zip").write_text("archive")
-                # Both lanes' jobs are loaded for uid 501 from the previous plist; uid 0 has none.
-                (root / "helper-job.501").write_text(paths[previous])
+                # The job is loaded for uid 501 from the live plist; uid 0 has none.
+                (root / "helper-job.501").write_text(paths[live_lane])
                 stubs = (self._two_sessions() + f"MODE={incoming}\nHELPER_LABEL=com.yuzu.session-helper\n"
                          'require_stopped() { :; }\nremove_managed_plugins() { :; }\n')
                 result = self._installer_harness(root, "postinstall", ("boot_out_session_helpers",),
-                                                 block + "echo SWITCHED\n", stubs=stubs)
+                                                 block + "echo PROMOTED\n", stubs=stubs)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 log = self._launchctl_log(root).splitlines()
                 self.assertEqual(log, ["bootout gui/501/com.yuzu.session-helper",
