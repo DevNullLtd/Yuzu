@@ -471,7 +471,7 @@ secret; this is the one place a credential is put into a request.
   as to an `https` one. A connection has no scheme field and is `https` by rule
   (`docs/outbound-connections.md`); a sender must build its URL that way, and nothing enforces
   that: the sender builds every URL `https` (`outbound_sender.cpp`). The sender is reached only
-  through the submit surface: data leaves only when an administrator creates a connection that
+  through the submit surface: data leaves only when an account holding `OutboundConnection:Write` creates a connection that
   allows a definition from a loaded pack and a local account holding `OutboundRequest:Execute`
   (an Administrator by default) submits a request for it.
 

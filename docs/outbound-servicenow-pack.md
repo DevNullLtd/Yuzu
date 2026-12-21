@@ -63,8 +63,9 @@ Create the connection as an administrator ([connection fields](outbound-connecti
 - **The allowed list is the Yuzu-side control over what a connection can send.** The credential has
   whatever rights its ServiceNow account has, and the allowed list decides which definitions may use
   it. A holder of `OutboundConnection:Write` can widen the list.
-- **Submitting is not narrowed per definition.** Any holder of `OutboundRequest:Execute` (an
-  Administrator by default) can submit against every definition the connection allows, with the
+- **Submitting is not narrowed per definition.** Any caller allowed to submit (see
+  [who may submit](user-manual/outbound-requests.md)) can submit against every definition the
+  connection allows, with the
   service account's rights in ServiceNow. Today only the connection's allowed list narrows that; a
   finer submit scope is planned.
 - The destination must be a public HTTPS address (see [destination rules](outbound-connections.md#destination-rules)).
@@ -141,7 +142,8 @@ to ServiceNow, because a class D definition carries none.
   `Retry-After` on `429`, the field length limits, which account rights are needed and whether an
   incident needs more fields) follows ServiceNow's documented Table API. It has not yet been
   confirmed against a live instance. The pack reads `400`, `401`, `403`, `404` and `429` as
-  "ServiceNow did not act on it". `401` and `429` are sent again after the wait; `400`, `403` and
+  "ServiceNow did not act on it". `401` and `429` are sent again after the wait (a `429` whose wait runs past the
+  request's life ends `dead` instead); `400`, `403` and
   `404` end the request `dead`. Whether ServiceNow can send any of these after the record was
   created is not confirmed against a live instance, and an end-to-end run will confirm it.
 - Restoring a backup or promoting a lagging standby can bring back a request that was already sent

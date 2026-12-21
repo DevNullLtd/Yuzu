@@ -83,8 +83,8 @@ and `get_outbound_request`. See [outbound requests](outbound-requests.md). What 
   Protect it like an administrator credential. Revoking a token does not recall requests it already
   queued.
 - **Three new OpenAPI operations.** The document gains `postOutboundRequests`, `getOutboundRequests` and `getOutboundRequestsById`, all typed. No existing `operationId` changed, so a generated client only gains three methods.
-- One outbound pack ships ([ServiceNow](../outbound-servicenow-pack.md)). Data leaves only when an
-  administrator creates a connection that allows one of its definitions and a local account holding
+- One outbound pack ships ([ServiceNow](../outbound-servicenow-pack.md)). Data leaves only when an account holding `OutboundConnection:Write`
+  creates a connection that allows one of its definitions and a local account holding
   `OutboundRequest:Execute` (an Administrator by default) submits a request for it.
 
 ## Behaviour change: operators can cancel and resolve outbound requests (REST and MCP)

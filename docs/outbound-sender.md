@@ -10,8 +10,8 @@ read that failed, a not-sent, a refused-credential or a throttled answer waits a
 see "What a result does").
 
 Requests reach the queue through the submit surface ([outbound requests](outbound-requests.md)).
-The sender only sends what a local administrator submitted. One outbound pack ships
-([ServiceNow](outbound-servicenow-pack.md)), so data leaves only when an administrator creates a
+The sender only sends what was submitted there. One outbound pack ships
+([ServiceNow](outbound-servicenow-pack.md)), so data leaves only when an account holding `OutboundConnection:Write` creates a
 connection that allows one of its definitions and a local account holding `OutboundRequest:Execute`
 (an Administrator by default) submits a request for it.
 
