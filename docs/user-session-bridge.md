@@ -176,9 +176,8 @@ replaces a running instance: 10.03 s under launchd's default interval and 1.04 s
 measurement, `kickstart -k`, ten runs each, the same whether the old process exits at once or ignores
 its stop). The install and uninstall scripts treat both files like the agent's own (section 16).
 
-**The job is unloaded at install, at restore and at uninstall.** launchd keeps a loaded definition, so a
-job loaded from the previous lane's plist would go on starting the previous helper path after the files
-change. The install, a restore after a failed or interrupted install, and the uninstall each boot the job
+**The job is unloaded at install, at restore and at uninstall.** launchd keeps a loaded definition, so the
+install, a restore after a failed or interrupted install, and the uninstall each boot the job
 out of the graphical session of every uid that owns a `loginwindow` process (uid 0 is no session), and
 the daemon's next call loads the plist now on disk: it answers launchd's "not loaded" with one
 `launchctl bootstrap`, as above.
