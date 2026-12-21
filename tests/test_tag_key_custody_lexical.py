@@ -17,8 +17,8 @@ not caught. Checks:
      shared opener (agents/shared/win_no_reparse_open.hpp) is not one of them, and it passes the backup
      semantics flag on its drive-root directory open, which every directory open needs;
   4. consumers: no file under agents/, server/, common/ or sdk/ outside the key's own files names the key
-     store (tag_key_store, tag_key_format, TagKey and its companion types). CONSUMERS is empty; a later change
-     that reads the key adds its file here on purpose, in the same change as its own review;
+     store (tag_key_store, tag_key_format, TagKey and its companion types) except the files in CONSUMERS; a
+     change that reads the key adds its file there on purpose, in the same change as its own review;
   5. verify answers: `TagMacCheck` has exactly the two enumerators, so no "trusted" value can appear;
   6. create-side protection (Windows): every `CreateFileW` that asks for CREATE_NEW passes `dacl.sa()`, so the
      key file exists with the owner-only descriptor from its first moment, and `dacl.apply(` comes before the
@@ -45,8 +45,8 @@ MACOS_TU = "agents/core/src/tag_key_store_mac.cpp"
 KEY_FILES = (HEADER, FORMAT, RANDOM, COMMON_TU, WINDOWS_TU, MACOS_TU)
 # Files that name the key store without being a consumer of it: the key's own files and the build list.
 OWNING = set(KEY_FILES) | {"agents/core/meson.build"}
-# Files that may read the key. Empty: the first consumer adds its file here, on purpose.
-CONSUMERS: set[str] = set()
+# Files that may read the key, each added on purpose with its own review: the walk's pure tag rules.
+CONSUMERS: set[str] = {"agents/core/include/yuzu/agent/walk_tag.hpp"}
 CONSUMER_ROOTS = ("agents", "server", "common", "sdk")
 SKIPPED_DIRS = {".git", "vcpkg_installed", "subprojects", "node_modules", "__pycache__"}
 
@@ -338,6 +338,8 @@ def self_check():
     expect("a server file naming it in a comment", check_consumer("server/core/src/a.cpp", "// reads TagKey"), True)
     expect("an unrelated tag key name", check_consumer("server/core/src/a.cpp", "constexpr auto kMaxTagKeyLength = 64; kTagKeyword"), False)
     expect("an owning file", check_consumer(COMMON_TU, "TagKey"), False)
+    expect("a listed consumer", check_consumer("agents/core/include/yuzu/agent/walk_tag.hpp", "TagKey"), False)
+    expect("a file beside the listed consumer", check_consumer("agents/core/include/yuzu/agent/walk_tag2.hpp", "TagKey"), True)
     return errs
 
 

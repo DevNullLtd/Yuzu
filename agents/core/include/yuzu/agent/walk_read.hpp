@@ -117,6 +117,31 @@ enum class WalkHashKind {
     read_failure,
 };
 
+/// How a file's tag call ended, on either side. A write (after a hash): `written` (the tag was set), `kept` (the
+/// attribute already held the right bytes, no set), `changed` (the file moved under the call), `interrupted`
+/// (the stop flag was seen before the set), `timeout`, `busy`, `access_denied`, `read_only`, `ea_limit`,
+/// `unsupported` (a refusal of that kind, per file), `failed` (anything else, a throw included). A read (with a
+/// stamp): `lead` (a tag whose MAC verifies for this file under the held key), `absent` (the file carries no
+/// tag), `mismatch` (a tag that does not verify: another file, another key, damaged bytes), `failed`. `none`:
+/// no tag call was made (no key, or reads off).
+enum class WalkTagKind {
+    none,
+    written,
+    kept,
+    changed,
+    interrupted,
+    timeout,
+    busy,
+    access_denied,
+    read_only,
+    ea_limit,
+    unsupported,
+    failed,
+    lead,
+    absent,
+    mismatch,
+};
+
 struct WalkHashRead {
     BoundedStatus status{BoundedStatus::Rejected};
     WalkHashKind kind{WalkHashKind::read_failure};
