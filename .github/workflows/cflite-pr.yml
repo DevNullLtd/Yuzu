@@ -62,6 +62,7 @@ on:
       - 'agents/shared/cert_signed_relatives*'
       - 'agents/shared/cert_efi_siglist*'
       - 'agents/plugins/certificates/src/certificates_keystore_*'
+      - 'agents/plugins/certificates/src/certificates_cursor*'
       - 'agents/shared/cert_jwk*'
       - 'agents/shared/cert_budget*'
       - 'agents/shared/network_fstype*'
