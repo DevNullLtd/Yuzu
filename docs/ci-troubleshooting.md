@@ -726,6 +726,9 @@ would be a second route to the token.
 expire (§1.2). The bump App's private key, `VCPKG_BASELINE_APP_PRIVATE_KEY`,
 does not expire either; its rotation is in `docs/dependency-updates.md`, "The
 bump App".
+The Windows and macOS signing and notarization secrets that `release.yml`
+reads are not set, so releases are unsigned and there is nothing to rotate;
+a certificate stored later has its own expiry to track.
 
 **Rotate:** replace the token rather than regenerate it, so nothing that
 reads it is ever without a working value.
