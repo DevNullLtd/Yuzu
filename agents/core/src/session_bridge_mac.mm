@@ -411,8 +411,8 @@ private:
         const bool accepted =
             xpc_connection_set_peer_code_signing_requirement(listener.get(), requirement.c_str()) == 0;
         if (!accepted) {
-            // Broken, and never activated: no peer reaches a start through a listener with no
-            // requirement. The handle cancels it on the way out.
+            // Broken, and cancelled before it accepts a connection: no peer reaches a start through a
+            // listener with no requirement. The handle cancels it on the way out.
             core_->broken.store(true);
             spdlog::error("session bridge: the peer code-signing requirement was refused");
             return false;
