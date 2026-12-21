@@ -209,7 +209,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 Each of these audit details ends with `; token=<token id>; permission=<Securable>:<Operation>`.
 
-On the MCP surface a fleet-wide read refused for one of these causes is answered as a JSON-RPC error (`-32003` for the `403` rows, `-32603` for the `503` row) with the same HTTP status, and `error.data` carries `reason`, `permission` and `retry_after_ms`; the per-device gate (for example `execute_bundle`) still answers with the REST body above.
+On the MCP surface a fleet-wide read refused for one of these causes is answered as a JSON-RPC error with the same HTTP status: an inactive account is `-32003` with `error.data.reason` `minter_account_inactive`, and an unreadable account or grant read is `-32603` with `error.data.retry_after_ms` 5000. A fleet-wide read never names a permission, because `minter_grant_missing` and its `permission` come only from the per-device gate. Whether a per-device tool answers with the REST body above or as a JSON-RPC error depends on the tool: `execute_bundle` answers with the REST body.
 
 Two `warning` alerts ship for this change, in the `yuzu-mcp` group of `docs/prometheus/yuzu-alerts.yml`, so route or silence them in your Alertmanager configuration: `YuzuServiceTokenMinterReadDegraded` (the `read_degraded` refusal counters rose within the last 10 minutes, held for 5) and `YuzuSseStreamAuthUnavailable` (an event stream closed with `reason=auth_unavailable` within the last 10 minutes, held for 5). Both resolve about 10 minutes after the last event, and neither has a `runbook_url`; their descriptions name the counters to read next. The token id is the 24-character display id the dashboard's access-tokens page shows to administrators.
 
