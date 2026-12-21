@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -60,18 +61,26 @@ bool RateLimiter::purge_batch_locked(Clock::time_point now) {
     purge_batches_.fetch_add(1, std::memory_order_relaxed);
     const auto cutoff = now - kStaleAfter;
     const std::size_t nb = buckets_.bucket_count();
+    // Bounded by BOTH entries visited and buckets walked: a sparse map (after a flood) has far
+    // more buckets than entries, and walking empty buckets is work under the mutex too.
     std::size_t visited = 0;
+    std::size_t walked = 0;
     std::vector<std::string> stale;
-    while (purge_cursor_ < nb && visited < kPurgeBatch) {
+    while (purge_cursor_ < nb && visited < kPurgeBatch && walked < kPurgeBucketWalk) {
         for (auto it = buckets_.begin(purge_cursor_); it != buckets_.end(purge_cursor_); ++it) {
             ++visited;
             if (it->second.last_used < cutoff)
                 stale.push_back(it->first);
         }
         ++purge_cursor_;
+        ++walked;
     }
     for (const auto& k : stale)
-        buckets_.erase(k); // erase never rehashes, so the cursor stays meaningful
+        buckets_.erase(k);
+    // The cursor is a bucket index. An insert between batches can rehash and change the bucket
+    // count, so a pass is best-effort: it can skip or revisit entries, and what it misses is
+    // caught by the next sweep (15 s later) or the next at-cap batch. Nothing depends on a pass
+    // being exact; only on every batch being short.
     if (purge_cursor_ >= nb) {
         purge_cursor_ = 0;
         return true;
@@ -85,9 +94,15 @@ void RateLimiter::purge_stale() {
         purge_cursor_ = 0;
     }
     for (;;) {
-        std::lock_guard lock(mu_); // released at the end of each iteration: other requests run
-        if (purge_batch_locked(now_()))
-            return;
+        {
+            std::lock_guard lock(mu_);
+            if (purge_batch_locked(now_()))
+                return;
+        }
+        // std::mutex is not fair: re-taking it at once would starve request threads for the
+        // whole pass. Hand it over with a short pause. SWEEP PATH ONLY: the inline at-cap batch
+        // (allow()) never sleeps, it holds a request thread.
+        std::this_thread::sleep_for(kSweepGap);
     }
 }
 

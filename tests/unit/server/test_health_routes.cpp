@@ -32,6 +32,7 @@
 #include "pg/secret_codec.hpp"
 #include "health_routes.hpp"
 #include "http_route_sink.hpp"
+#include "test_fake_clock.hpp"
 #include "key_provider.hpp"
 #include "leader_elector.hpp"
 #include "leader_metrics.hpp"
@@ -2705,6 +2706,27 @@ TEST_CASE("health_routes: a request with no credential header is never charged a
     httplib::Response bare;
     CHECK(health::admit_probe_request(
         limiter, probe_request("/health", "10.3.0.1", /*credential=*/false), bare));
+}
+
+TEST_CASE("health_routes: the probe budget is per IPv6 /64, and a credential-less probe is never charged",
+          "[server][routes][health_routes][ratelimit][8307]") {
+    yuzu::test::FakeClock clk;
+    RateLimiter limiter(1, RateLimiter::kMaxBuckets, clk.fn());
+    httplib::Response r1;
+    CHECK(health::admit_probe_request(limiter, probe_request("/health", "2001:db8:1:2::1"), r1));
+    // Another address of the SAME /64 draws on the same budget...
+    httplib::Response r2;
+    CHECK_FALSE(health::admit_probe_request(
+        limiter, probe_request("/health", "2001:db8:1:2:aaaa:bbbb:cccc:dddd"), r2));
+    CHECK(r2.status == 429);
+    // ...the next /64 has its own...
+    httplib::Response r3;
+    CHECK(health::admit_probe_request(limiter, probe_request("/health", "2001:db8:1:3::1"), r3));
+    // ...and a credential-less probe from the spent /64 is still never charged or refused.
+    httplib::Response r4;
+    CHECK(health::admit_probe_request(
+        limiter, probe_request("/health", "2001:db8:1:2::9", /*credential=*/false), r4));
+    CHECK(limiter.bucket_count() == 2);
 }
 
 TEST_CASE("health_routes: each credential source counts as a credential for the probe budget",

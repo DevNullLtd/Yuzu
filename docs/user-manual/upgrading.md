@@ -11,6 +11,14 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## ⚠️ Breaking: login rate limits and the password-hash budget key on the client; IPv6 clients in one /64 now share them (#8307)
+
+With NO flag set, every IPv6 client inside one /64 now shares ONE login rate-limit bucket, ONE per-source password-hash cap and ONE break-glass slot (before, each address was its own key). The general API and health-probe rate limits also collapse an IPv6 address to its /64. The /64 is fixed and is not a flag. A site that hands a /64 to many users sees those users share the budgets.
+
+Behind a reverse proxy, load balancer or NAT the key is still the proxy's address until you declare the proxy: set `--auth-trusted-proxy-cidr` (the proxy addresses) and `--auth-trusted-proxy-count` (the number of proxies in front of the server; 1 = the last `X-Forwarded-For` entry; not the gateway's 0-based `trusted_hops`). Then each client behind the proxy gets its own login bucket, per-source cap and break-glass slot. A trusted proxy's request with no usable client entry (a health check that sends no `X-Forwarded-For`, a port-suffixed or bracketed entry) shares ONE `unattributed` key, including ONE break-glass slot. Audit `source_ip` still names the TCP peer. The flags are read at start and need a restart; each replica keys on its own flags.
+
+The login and API limiters also hold at most 1,048,576 keys each; beyond that new clients share one overflow bucket per replica and are answered `429` once it is spent (near-total denial for new clients while a many-address flood lasts; clients active in the last 60 seconds are unaffected). New counters: `yuzu_auth_client_key_degraded_total{reason}` and `yuzu_rate_limiter_overflow_total{limiter}`. A flood from many distinct addresses can still fill the unauthenticated login lane (#8307 stays open). See [Authentication](authentication.md) "The client key".
+
 ## Behaviour change: the four-eyes preview flag, a new database table, and two new ways a server refuses (#6498)
 
 This release adds `--four-eyes-mandatory` (`YUZU_FOUR_EYES_MANDATORY`), a preview flag that is **off by

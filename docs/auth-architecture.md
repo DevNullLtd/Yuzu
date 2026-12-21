@@ -2072,15 +2072,17 @@ account policy)"* — this ships **both** halves.
   pure resolver (`resolve_client_key`; httplib glue in `client_key_http.hpp`) of "which
   client is this login request". It keys three things and nothing else: the LOGIN bucket of
   the pre-routing per-address rate limiter (`server.cpp`), and the per-source and
-  break-glass keys of `AuthRoutes::acquire_pbkdf2` (all four callers). The API rate-limit
-  bucket, the health-probe bucket and every audit `source_ip` stay the TCP peer
-  (`req.remote_addr`). The result is a canonical parsed address only, never header text:
+  break-glass keys of `AuthRoutes::acquire_pbkdf2` (all four callers). The API and
+  health-probe rate-limit buckets do NOT use the trust-resolved key: they use the pure
+  `canonical_peer_key` (the same IPv6 /64 collapse of the TCP peer, no trust logic, the header
+  is never read), and every audit `source_ip` stays the raw TCP peer (`req.remote_addr`). The result is a canonical parsed address only, never header text:
   IPv4-mapped IPv6 collapses to IPv4, IPv6 is truncated to a fixed /64
   (`kIpv6PrefixBits`, deliberately not a flag). Trust mirrors the gateway origin rules
   (ADR-0074; `yuzu_grpc_origin.erl`): decided by WHO CONNECTED. With nothing configured
   the header is never read. A peer inside a boot-time `--auth-trusted-proxy-cidr` list is
   a trusted proxy and its key is the `X-Forwarded-For` entry `--auth-trusted-proxy-count`
-  places from the right (`--auth-trusted-proxy-count`: the number of proxies, 1 = the last entry; the gateway's `trusted_hops` is 0-based, which is why this flag is not called hops); entries to
+  places from the right (the NUMBER of proxies, 1 = the last entry; the gateway's
+  `trusted_hops` is 0-based, which is why this flag is not called `hops`); entries to
   its left are never examined. A trusted peer's missing, short, empty-last-entry or
   non-IP claim is the single `unattributed` bucket, NEVER the proxy's own address. A peer
   outside the list is keyed on itself (counted `untrusted_source`) and its claim ignored.

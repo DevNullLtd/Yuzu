@@ -57,13 +57,15 @@ enum class Note {
     kNoClaim,         // trusted peer, no X-Forwarded-For header: unattributed
     kBadClaim,        // trusted peer, claim unusable (too few entries, not an address): unattributed
     kBadPeer,         // the peer address itself is not an IP literal: unattributed
+    kCount_,          // SENTINEL, always last: add a new Note ABOVE it
 };
 /// Number of `Note` values. A new Note must be added to `to_string` (no default arm: the switch
 /// is exhaustive, -Wswitch catches a miss) AND counted here, which a test pins against the
 /// metric's pre-seeded label set.
-inline constexpr int kNoteCount = 5;
-static_assert(static_cast<int>(Note::kBadPeer) + 1 == kNoteCount,
-              "a new Note needs a to_string arm, a metric label and a kNoteCount bump");
+inline constexpr int kNoteCount = static_cast<int>(Note::kCount_);
+static_assert(kNoteCount == 5,
+              "a new Note (added above kCount_) needs a to_string arm, a metric label, the "
+              "pre-seeded counter series and this count bumped");
 
 /// The metric label of a Note. Exhaustive on purpose (no `default`): a new Note must never be
 /// silently labelled "ok".
@@ -74,8 +76,9 @@ static_assert(static_cast<int>(Note::kBadPeer) + 1 == kNoteCount,
     case Note::kNoClaim: return "no_claim";
     case Note::kBadClaim: return "bad_claim";
     case Note::kBadPeer: return "bad_peer";
+    case Note::kCount_: break;
     }
-    return "ok"; // unreachable for a valid enumerator; keeps -Wreturn-type quiet
+    return "invalid"; // only the kCount_ sentinel or a garbage value; never labelled "ok"
 }
 
 namespace detail {

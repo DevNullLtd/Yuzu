@@ -25,8 +25,9 @@ namespace yuzu::server {
  * map is bounded in three independent ways, none of which holds the limiter mutex for a scan of
  * the whole map:
  *   - `purge_stale()` (called from the server's 15 s sweep) drops buckets idle for 60 s, in
- *     batches of `kPurgeBatch` visited entries with the mutex RELEASED between batches, so a
- *     request never waits behind more than one short batch.
+ *     batches (`kPurgeBatch` entries / `kPurgeBucketWalk` buckets each) with the mutex RELEASED
+ *     and a short pause (`kSweepGap`) between them, so a request waits behind at most one
+ *     short batch (see docs for the measured figures).
  *   - At `max_buckets` keys, a request from a NEW key first triggers at most ONE batch of the
  *     same purge, and at most once per `kInlinePurgeInterval`; it never rescans on every miss.
  *   - If the map is still full, the NEW key is served from ONE shared overflow bucket (this
@@ -47,8 +48,12 @@ public:
     /// heap-allocates), so roughly 150 MB per limiter and about 300 MB for the login and API
     /// limiters together at the ceiling.
     static constexpr std::size_t kMaxBuckets = std::size_t{1} << 20;
-    /// Map entries visited per mutex hold during a purge (about a millisecond).
+    /// Per mutex hold, a purge batch visits at most this many entries AND walks at most
+    /// `kPurgeBucketWalk` buckets (the second bound matters for a sparse map).
     static constexpr std::size_t kPurgeBatch = 4096;
+    static constexpr std::size_t kPurgeBucketWalk = 4096;
+    /// Pause between sweep batches so request threads can take the (unfair) mutex.
+    static constexpr std::chrono::microseconds kSweepGap{150};
     /// A bucket idle this long is dropped by a purge.
     static constexpr std::chrono::seconds kStaleAfter{60};
     /// An at-cap miss runs at most one purge batch per this interval.
@@ -60,8 +65,9 @@ public:
     /// Try to consume a token for the given key. Returns true if allowed.
     bool allow(const std::string& key);
 
-    /// Drop buckets idle for `kStaleAfter`: one full pass over the map in batches of
-    /// `kPurgeBatch` entries, releasing the mutex between batches.
+    /// Drop buckets idle for `kStaleAfter`: one best-effort pass over the map in short batches,
+    /// releasing the mutex and pausing `kSweepGap` between them (a concurrent insert that
+    /// rehashes can make a pass skip or revisit entries; the next sweep catches them).
     void purge_stale();
 
     /// Number of tracked keys (for monitoring).
@@ -75,6 +81,7 @@ public:
     std::uint64_t purge_batches_run() const { return purge_batches_.load(); }
 
 private:
+    friend struct RateLimiterTestAccess; // tests drive single purge batches (test_client_key.cpp)
     struct Bucket {
         double tokens;
         Clock::time_point last_refill;

@@ -11755,12 +11755,13 @@ public:
                 // Bounded: purge_stale() walks the map in short batches, releasing the limiter
                 // mutex between them, so no request waits behind a long scan. It runs on this
                 // thread before the revocation sweep, hence the batch bound.
-                try {
-                    login_rate_limiter_.purge_stale();
-                    api_rate_limiter_.purge_stale();
-                    for (const auto& [name, lim] :
-                         {std::pair<const char*, RateLimiter*>{"login", &login_rate_limiter_},
-                          std::pair<const char*, RateLimiter*>{"api", &api_rate_limiter_}}) {
+                // Each limiter has its OWN try, so a throw on the login limiter cannot skip the
+                // API limiter's purge.
+                for (const auto& [name, lim] :
+                     {std::pair<const char*, RateLimiter*>{"login", &login_rate_limiter_},
+                      std::pair<const char*, RateLimiter*>{"api", &api_rate_limiter_}}) {
+                    try {
+                        lim->purge_stale();
                         const auto over = lim->take_overflow_count();
                         if (over > 0) {
                             metrics_.counter("yuzu_rate_limiter_overflow_total",
@@ -11774,11 +11775,11 @@ public:
                                          "flood; this replica only.",
                                          name, RateLimiter::kMaxBuckets, over);
                         }
+                    } catch (const std::exception& e) {
+                        spdlog::warn("rate limiter sweep failed ({}): {}", name, e.what());
+                    } catch (...) {
+                        spdlog::warn("rate limiter sweep failed ({}): unknown exception", name);
                     }
-                } catch (const std::exception& e) {
-                    spdlog::warn("rate limiter sweep failed: {}", e.what());
-                } catch (...) {
-                    spdlog::warn("rate limiter sweep failed: unknown exception");
                 }
                 // #6079: two atomic flag reads. The flags flip only when a request-driven
                 // validation observes the fault (AuthDB::mfa_status, SessionStore::find).

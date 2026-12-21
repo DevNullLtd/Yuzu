@@ -69,6 +69,12 @@ def check(files):
             errs.append("server.cpp must key the limiter on the limiter_key_for result's .key")
         if not re.search(r"count_degraded\(\s*metrics_\s*,\s*" + name + r"\.note\s*\)", s):
             errs.append("server.cpp must count the limiter_key_for result's .note")
+    if not re.search(r"auto&\s+limiter\s*=\s*is_login\s*\?\s*login_rate_limiter_\s*:\s*api_rate_limiter_\s*;", s):
+        errs.append("server.cpp must select the limiter as `is_login ? login_rate_limiter_ : api_rate_limiter_`")
+    if not re.search(r"take_overflow_count\(\)", s) or not re.search(r"counter\(\s*\"yuzu_rate_limiter_overflow_total\"\s*,\s*\{\{\"limiter\",\s*name\}\}\s*\)\s*\.increment\(\s*static_cast<double>\(\s*over\s*\)\s*\)", s):
+        errs.append("the 15 s sweep must call take_overflow_count() and publish yuzu_rate_limiter_overflow_total")
+    if not re.search(r"lim->purge_stale\(\)", s):
+        errs.append("the 15 s sweep must purge each limiter (lim->purge_stale()) in its own try")
     if re.search(r"limiter\.allow\(\s*req\.remote_addr", s):
         errs.append("server.cpp must never key the limiter on req.remote_addr directly")
 
@@ -110,6 +116,10 @@ def main():
         "acquire resolves the raw peer": ("auth_routes.cpp", "resolve_login_client_key(req, client_key_cfg_)", "req.remote_addr"),
         "budget keyed on the peer": ("auth_routes.cpp", "cls, client.key,", "cls, req.remote_addr,"),
         "limiter keyed on the peer": ("server.cpp", "limiter.allow(limiter_key.key)", "limiter.allow(req.remote_addr)"),
+        "API limiter forced for the login bucket": ("server.cpp", "is_login ? login_rate_limiter_ : api_rate_limiter_", "api_rate_limiter_"),
+        "overflow never drained": ("server.cpp", "lim->take_overflow_count()", "0"),
+        "overflow counter dropped": ("server.cpp", ".increment(static_cast<double>(over))", ".increment(0.0)"),
+        "sweep purge dropped": ("server.cpp", "lim->purge_stale();", ""),
         "assignment deleted": ("server.cpp", "const auto limiter_key = client_key::limiter_key_for(req, is_login, client_key_cfg_);", ""),
         "note not counted": ("server.cpp", "client_key::count_degraded(metrics_, limiter_key.note);", ""),
         "is_login guard dropped": ("client_key_http.hpp", "if (is_login)\n        return resolve_login_client_key(req, cfg);", "return resolve_login_client_key(req, cfg);"),

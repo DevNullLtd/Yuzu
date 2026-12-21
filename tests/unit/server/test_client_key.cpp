@@ -5,20 +5,40 @@
  * break-glass lane) is covered in test_auth_routes_hardened.cpp.
  */
 
-#include "client_key_http.hpp"
-#include <yuzu/metrics.hpp>
-#include "pbkdf2_budget.hpp"
-#include "rate_limiter.hpp"
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <cstdio>
-#include <atomic>
-#include <chrono>
-#include <set>
-#include <thread>
-#include <string>
-#include <vector>
+#include <yuzu/metrics.hpp>
+
+#include "client_key_http.hpp"
+#include "pbkdf2_budget.hpp"
+#include "rate_limiter.hpp"
+#include "test_fake_clock.hpp"
+
+namespace yuzu::server {
+/// Test seam (a friend of RateLimiter): drives ONE purge batch under the limiter's own mutex.
+struct RateLimiterTestAccess {
+    static bool batch(RateLimiter& l) {
+        std::lock_guard lock(l.mu_);
+        return l.purge_batch_locked(l.now_());
+    }
+    static std::size_t cursor(RateLimiter& l) {
+        std::lock_guard lock(l.mu_);
+        return l.purge_cursor_;
+    }
+    static std::size_t buckets(RateLimiter& l) {
+        std::lock_guard lock(l.mu_);
+        return l.buckets_.bucket_count();
+    }
+};
+} // namespace yuzu::server
 
 using namespace yuzu::server;
 using namespace yuzu::server::client_key;
@@ -395,18 +415,7 @@ httplib::Request make_req(const char* peer, const char* xff = "") {
         req.headers.emplace("X-Forwarded-For", xff);
     return req;
 }
-/// A frozen, advanceable clock: refill and staleness never depend on real time.
-struct FakeClock {
-    std::atomic<std::int64_t> ns{1'000'000'000'000};
-    RateLimiter::NowFn fn() {
-        return [this] {
-            return RateLimiter::Clock::time_point(std::chrono::nanoseconds(ns.load()));
-        };
-    }
-    void advance(std::chrono::seconds s) {
-        ns += std::chrono::duration_cast<std::chrono::nanoseconds>(s).count();
-    }
-};
+using yuzu::test::FakeClock;
 } // namespace
 
 TEST_CASE("limiter_key_for: the LOGIN bucket is trust-resolved, every other bucket is the /64 peer",
@@ -537,7 +546,106 @@ TEST_CASE("rate limiter: a sweep over a large map runs in many short batches",
     CHECK(limiter.purge_batches_run() - before >= kKeys / RateLimiter::kPurgeBatch);
 }
 
-TEST_CASE("rate limiter: allow() racing purge_stale() from other threads is consistent",
+TEST_CASE("rate limiter: a sweep over a MIX of live and stale keys erases exactly the stale ones",
+          "[client_key][8307][rate_limiter]") {
+    FakeClock clk;
+    RateLimiter limiter(5, RateLimiter::kMaxBuckets, clk.fn());
+    constexpr int kKeys = 12000; // three or more batches
+    for (int i = 0; i < kKeys; ++i)
+        REQUIRE(limiter.allow("k" + std::to_string(i)));
+    clk.advance(std::chrono::seconds(120));
+    for (int i = 0; i < kKeys; i += 2)
+        REQUIRE(limiter.allow("k" + std::to_string(i))); // the even keys are live again
+    const auto before = limiter.purge_batches_run();
+    limiter.purge_stale();
+    CHECK(limiter.purge_batches_run() - before >= 3);
+    REQUIRE(limiter.bucket_count() == static_cast<std::size_t>(kKeys / 2));
+    // A live key's budget is UNCHANGED by the sweep: after the 120 s it refilled to 5 and the
+    // touch took one (4 left), so exactly 4 more admissions on the frozen clock. A cursor bug
+    // that erased a live key would hand it a fresh bucket (5 admissions).
+    int wrong = 0;
+    for (int i = 0; i < kKeys; i += 2) {
+        const auto k = "k" + std::to_string(i);
+        for (int n = 0; n < 4; ++n)
+            wrong += limiter.allow(k) ? 0 : 1;
+        wrong += limiter.allow(k) ? 1 : 0;
+    }
+    CHECK(wrong == 0);
+    // A stale key was erased: it re-enters as a NEW key with a full bucket.
+    CHECK(limiter.allow("k1"));
+}
+
+TEST_CASE("rate limiter: a key inserted between purge batches survives the pass with its budget",
+          "[client_key][8307][rate_limiter]") {
+    FakeClock clk;
+    RateLimiter limiter(5, RateLimiter::kMaxBuckets, clk.fn());
+    for (int i = 0; i < 10000; ++i)
+        (void)limiter.allow("old" + std::to_string(i));
+    clk.advance(std::chrono::seconds(120));
+    REQUIRE_FALSE(RateLimiterTestAccess::batch(limiter)); // the pass is not finished
+    REQUIRE(limiter.allow("late"));                       // inserted mid-pass (may rehash)
+    int guard = 0;
+    while (!RateLimiterTestAccess::batch(limiter) && ++guard < 100000) {
+    }
+    REQUIRE(guard < 100000);
+    // The mid-pass key is live and was never erased, and its budget is intact (4 left).
+    int admitted = 0;
+    for (int i = 0; i < 10; ++i)
+        admitted += limiter.allow("late") ? 1 : 0;
+    CHECK(admitted == 4);
+}
+
+TEST_CASE("rate limiter: one purge batch over a sparse map is bounded by buckets walked",
+          "[client_key][8307][rate_limiter]") {
+    FakeClock clk;
+    RateLimiter limiter(5, RateLimiter::kMaxBuckets, clk.fn());
+    for (int i = 0; i < 100000; ++i)
+        (void)limiter.allow("flood" + std::to_string(i));
+    clk.advance(std::chrono::seconds(120));
+    limiter.purge_stale();
+    REQUIRE(limiter.bucket_count() == 0);
+    // Erasing leaves the bucket array large and EMPTY: the post-flood sparse map.
+    REQUIRE(RateLimiterTestAccess::buckets(limiter) > 4 * RateLimiter::kPurgeBucketWalk);
+    CHECK_FALSE(RateLimiterTestAccess::batch(limiter)); // restarted from the cursor, not finished
+    // Zero entries were visited, so ONLY the bucket cap stopped this batch.
+    CHECK(RateLimiterTestAccess::cursor(limiter) == RateLimiter::kPurgeBucketWalk);
+}
+
+TEST_CASE("rate limiter: request threads make progress DURING a sweep pass, and nothing is lost",
+          "[client_key][8307][rate_limiter][concurrency]") {
+    // The sweep runs its REAL production loop (including the pause between batches) with NO
+    // test-side yield: this is the starvation regression (an unfair std::mutex re-taken at once
+    // kept requests out for the whole pass). The stale keys are made stale with the injected
+    // clock; the request threads hammer other keys while the pass runs.
+    FakeClock clk;
+    RateLimiter limiter(1000, 1u << 20, clk.fn());
+    for (int i = 0; i < 150000; ++i)
+        (void)limiter.allow("stale" + std::to_string(i));
+    clk.advance(std::chrono::seconds(120));
+    std::atomic<bool> sweeping{true};
+    std::atomic<long> during{0};
+    std::atomic<long> total{0};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 3; ++t)
+        workers.emplace_back([&, t] {
+            int i = 0;
+            while (sweeping.load()) {
+                (void)limiter.allow("hot" + std::to_string(t) + "-" + std::to_string(i++ % 32));
+                ++during;
+            }
+            total += i;
+        });
+    const auto before = limiter.purge_batches_run();
+    limiter.purge_stale();
+    sweeping = false;
+    for (auto& w : workers)
+        w.join();
+    CHECK(limiter.purge_batches_run() - before > 20); // a multi-batch pass...
+    CHECK(during.load() > 20);                       // ...during which requests were served
+    CHECK(limiter.bucket_count() <= 3 * 32);         // every stale key gone, only hot keys left
+}
+
+TEST_CASE("rate limiter: allow() racing purge_stale() and the key cap: no crash, cap holds, progress",
           "[client_key][8307][rate_limiter][concurrency]") {
     RateLimiter limiter(1000, 256); // real clock; a small cap forces the overflow path too
     std::atomic<bool> stop{false};
@@ -550,10 +658,8 @@ TEST_CASE("rate limiter: allow() racing purge_stale() from other threads is cons
                     ++admitted;
         });
     std::thread sweeper([&] {
-        while (!stop.load()) {
-            limiter.purge_stale();
-            std::this_thread::yield(); // std::mutex is unfair: a tight re-lock loop would starve the workers
-        }
+        while (!stop.load())
+            limiter.purge_stale(); // the production loop, with its inter-batch pause
     });
     for (auto& w : workers)
         w.join();
