@@ -246,7 +246,8 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
 - **Submit checks are advisory** (above).
 - **Nothing is sent unless an administrator sets it up.** One outbound pack ships
   ([ServiceNow](outbound-servicenow-pack.md)). Data leaves only when an administrator creates a
-  connection that allows one of its definitions and an administrator submits a request for it.
+  connection that allows one of its definitions and a local account holding `OutboundRequest:Execute`
+  (an Administrator by default) submits a request for it.
 - **Requests waiting for an operator hold queue slots** until an operator acts. Nothing resolves or
   expires a `needs_resolution` request automatically; the gauges
   `yuzu_server_outbound_needs_resolution` and

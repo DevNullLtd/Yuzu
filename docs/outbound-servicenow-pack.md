@@ -7,8 +7,8 @@ embedded in the server at build time. It declares **guarantee class D** (`none`)
 look a record up or de-duplicate by key, so every ambiguous send waits for an operator.
 
 Background: [outbound connections](outbound-connections.md), [outbound requests](outbound-requests.md),
-[operator runbook](outbound-runbook.md). The pack is at `version` 1; any later change to its bytes
-raises the version, and a request queued under an older version ends `dead` (`pack_changed`).
+[operator runbook](outbound-runbook.md). The pack is at `version` 1. Any change to the pack's bytes (its digest) ends a request queued
+under the older bytes `dead`, reason `pack_changed`.
 
 ## Definitions
 
@@ -63,6 +63,10 @@ Create the connection as an administrator ([connection fields](outbound-connecti
 - **The allowed list is the Yuzu-side control over what a connection can send.** The credential has
   whatever rights its ServiceNow account has, and the allowed list decides which definitions may use
   it. A holder of `OutboundConnection:Write` can widen the list.
+- **Submitting is not narrowed per definition.** Any holder of `OutboundRequest:Execute` (an
+  Administrator by default) can submit against every definition the connection allows, with the
+  service account's rights in ServiceNow. Today only the connection's allowed list narrows that; a
+  finer submit scope is planned.
 - The destination must be a public HTTPS address (see [destination rules](outbound-connections.md#destination-rules)).
   An instance that is only reachable on a private network is refused. Only Basic authentication is
   described here.
@@ -82,6 +86,9 @@ Then submit a request ([submit surface](user-manual/outbound-requests.md)):
   }
 }
 ```
+
+The MCP tool `submit_outbound_request` also requires a `caller_key`; submitting again with the same
+key (and the same payload) returns the stored request instead of queuing another.
 
 ## What comes back
 
@@ -104,7 +111,7 @@ no rule matched ([sender: what a result does](outbound-sender.md#what-a-result-d
 | other `2xx` or `3xx`, or a `201` with no number or an unreadable body | `delivered`, reason `delivered_reference_unknown` | the effect is assumed and flagged; no reference is stored |
 | `405`, `406`, `410`, `411`, `412`, `413`, `414`, `415`, `422`, `428`, `431` | `dead`, reason `rejected_by_vendor` | the engine's table for statuses that mean the vendor did not act |
 | any `1xx`, any other `4xx` (such as `408` or `409`), any `5xx`, a timeout or reset after the request was written and before a `2xx` status line was read | `needs_resolution`, reason `ambiguous_send` | waits for an operator; a timeout or reset after a `2xx` status line, with the whole request body written, ends `delivered`, reason `delivered_reference_unknown` |
-| not sent (connection refused, name not resolved) | `retry_wait` | sent again after a backoff |
+| not sent (connection refused, name not resolved) | `retry_wait`, reason `not_sent` | sent again after a backoff |
 
 ## Class D in plain words
 
@@ -133,5 +140,10 @@ to ServiceNow, because a class D definition carries none.
 - The vendor behaviour described here (that `sysparm_fields` is honoured, the `201` answer shape, a
   `Retry-After` on `429`, the field length limits, which account rights are needed and whether an
   incident needs more fields) follows ServiceNow's documented Table API. It has not yet been
-  confirmed against a live instance. Whether ServiceNow can answer `403` or `404` after the insert
-  has committed is also not confirmed; those answers end the request `dead`.
+  confirmed against a live instance. The pack reads `400`, `401`, `403`, `404` and `429` as
+  "ServiceNow did not act on it". `401` and `429` are sent again after the wait; `400`, `403` and
+  `404` end the request `dead`. Whether ServiceNow can send any of these after the record was
+  created is not confirmed against a live instance, and an end-to-end run will confirm it.
+- Restoring a backup or promoting a lagging standby can bring back a request that was already sent
+  (see [the sender's operator notes](outbound-sender.md#for-the-operator)); check ServiceNow before
+  sending such a request again.
