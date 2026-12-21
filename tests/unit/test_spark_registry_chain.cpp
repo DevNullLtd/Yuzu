@@ -2373,8 +2373,9 @@ TEST_CASE("Registry chain L11: a missing wait is repaired under a permanent caus
     // input (wait_missing) is what still repairs it. The model restates the install's wait
     // adoption (install_replacement's `wait_created`); the production wiring is covered by the
     // Windows case "a permanent cause hides a failed wait creation (#9604)" in
-    // test_spark_mechanism.cpp. Mutation: dropping the third input from want_chain_locked, or from
-    // periodic_wants_chain, turns the first two checks red.
+    // test_spark_mechanism.cpp. Mutation: dropping the third input from periodic_wants_chain turns
+    // the first two checks red here; dropping it from want_chain_locked is caught only by the
+    // Windows case.
     constexpr int kChecks = 6;
     for (const auto cause : {ChainCause::top_unreadable, ChainCause::denied_pair}) {
         INFO("permanent cause " << static_cast<int>(cause));
