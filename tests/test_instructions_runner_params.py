@@ -136,6 +136,15 @@ class ContractShapedParameters(unittest.TestCase):
         self.assertIn(walk["source_kinds"], accepted)
         self.assertNotIn(walk["source_kinds"], ("disk", ""))
 
+    def test_imprint_find_gets_one_valid_sha256_digest(self):
+        # parse_find_request refuses any non-hex character with bad_digests, which the free-text default ("x")
+        # hit; the real definition's `digests` is one 64-hex digest, the seeded file's when there is a seed.
+        d = self.real("crossplatform.imprint.find")
+        params = ir.synthesise_params(d.parameters, def_id=d.id)
+        self.assertEqual(params, {"digests": "0" * 64})
+        with mock.patch.dict(ir._SEED, {"sha256": "ab" * 32}):
+            self.assertEqual(ir.synthesise_params(d.parameters, def_id=d.id), {"digests": "ab" * 32})
+
     def test_no_rule_synthesises_a_budget_value_for_echo_configure(self):
         # Any db_budget_bytes value is a real write of the agent's Echo budget (the documented
         # default included), so the row is skipped by name instead and no rule may invent one.
