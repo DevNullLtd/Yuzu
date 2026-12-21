@@ -10,6 +10,7 @@
 
 #include "imprint_db.hpp"
 #include "imprint_exclusions.hpp"
+#include "imprint_find.hpp"
 #include "imprint_maintenance.hpp"
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
@@ -2505,13 +2506,103 @@ TEST_CASE("imprint db: pending files are read smallest first and resume after th
     CHECK(s.db->pending_batch(9, all.back().file_row, 5)->empty());
 }
 
+TEST_CASE("imprint db: the pending files of named sizes and rows are read by index and resume after a position",
+          "[imprint][db][digest]") {
+    Store s{"yuzu_test_imprint_pending_sizes_"};
+    const auto fence = fence_now(*s.db);
+    std::vector<EnumeratedFile> entries{enumerated("d", "five-a", 1, 5), enumerated("d", "five-b", 2, 5),
+                                        enumerated("d", "three", 3, 3),  enumerated("e", "nine", 4, 9),
+                                        enumerated("e", "hashed", 5, 5)};
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, entries, {}, position(fence, "c"), 1) ==
+            EnumerationStore::stored);
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "UPDATE files SET hash_state = 'hashed', sha256 = zeroblob(32) WHERE file_id = (SELECT file_id FROM files ORDER BY file_row DESC LIMIT 1)");
+    }
+    const auto names = [](const std::vector<PendingFile>& v) {
+        std::string out;
+        for (const auto& f : v)
+            out += (out.empty() ? "" : ",") + std::to_string(f.size) + ":" + f.path.substr(f.path.rfind('/') + 1);
+        return out;
+    };
+    // The sizes may be named in any order and twice; a size with nothing pending adds nothing, and the hashed
+    // file of size 5 is not offered.
+    const std::vector<int64_t> sizes{9, 5, 5, 4};
+    const auto all = *s.db->pending_of_sizes(sizes, -1, 0, 100);
+    CHECK(names(all) == "5:five-a,5:five-b,9:nine");
+    CHECK(all[0].path == "/vol/a/d/five-a");
+    // The limit holds, and the position resumes inside a size and across sizes without losing or repeating one.
+    CHECK(names(*s.db->pending_of_sizes(sizes, -1, 0, 1)) == "5:five-a");
+    CHECK(names(*s.db->pending_of_sizes(sizes, 5, all[0].file_row, 100)) == "5:five-b,9:nine");
+    CHECK(names(*s.db->pending_of_sizes(sizes, 5, all[1].file_row, 100)) == "9:nine");
+    CHECK(s.db->pending_of_sizes(sizes, 9, all[2].file_row, 100)->empty());
+    CHECK(s.db->pending_of_sizes({}, -1, 0, 100)->empty());
+    // By row: in the order asked, a row that is gone or does not read pending is left out.
+    const std::vector<int64_t> rows{all[2].file_row, 99999, all[0].file_row};
+    CHECK(names(*s.db->pending_of_rows(rows)) == "9:nine,5:five-a");
+    CHECK(s.db->pending_of_rows({})->empty());
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), ("UPDATE files SET hash_state = 'skipped', hash_reason = 'link' WHERE file_row = " + std::to_string(all[0].file_row)).c_str());
+    }
+    CHECK(names(*s.db->pending_of_rows(rows)) == "9:nine");
+    // A pending row with no name is passed over, as in the batch.
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "DELETE FROM paths");
+    }
+    CHECK(s.db->pending_of_sizes(sizes, -1, 0, 100)->empty());
+    CHECK(s.db->pending_of_rows(rows)->empty());
+}
+
+TEST_CASE("imprint db: a hashed file is re-armed for the digest it holds and for no other", "[imprint][db][digest]") {
+    Store s{"yuzu_test_imprint_rearm_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume,
+                                     std::vector{enumerated("d", "a", 1, 5), enumerated("d", "b", 2, 5)}, {},
+                                     position(fence, "c"), 1) == EnumerationStore::stored);
+    const auto both = *s.db->pending_batch(-1, 0, 10);
+    REQUIRE(both.size() == 2);
+    Sha256Digest one{};
+    one.fill(0x11);
+    Sha256Digest other{};
+    other.fill(0x22);
+    for (const auto& f : both)
+        REQUIRE(*s.db->record_digest(fence, f.file_row, f.size, f.mtime_ns, one, f.continuity,
+                                     {f.size, f.file_row}, 7) == DigestRecord::recorded);
+    const auto cursor = *s.db->digest_cursor();
+    REQUIRE(s.db->pending_batch(-1, 0, 10)->empty());
+    // another digest than the one stored: nothing is written
+    CHECK(*s.db->rearm_hashed(fence, both[0].file_row, other) == Rearm::not_matching);
+    CHECK(s.db->pending_batch(-1, 0, 10)->empty());
+    // the stored digest: the row reads pending again with no digest, and its neighbour is untouched
+    CHECK(*s.db->rearm_hashed(fence, both[0].file_row, one) == Rearm::rearmed);
+    const auto again = *s.db->pending_batch(-1, 0, 10);
+    REQUIRE(again.size() == 1);
+    CHECK(again[0].file_row == both[0].file_row);
+    CHECK(again[0].continuity == both[0].continuity); // the stamp is kept: the next hash is judged against it
+    CHECK(count_of(s, "SELECT count(*) FROM files WHERE sha256 IS NOT NULL") == "1");
+    CHECK(*s.db->digest_cursor() == cursor);
+    // a row that is pending already, or gone, is not re-armed
+    CHECK(*s.db->rearm_hashed(fence, both[0].file_row, one) == Rearm::not_matching);
+    CHECK(*s.db->rearm_hashed(fence, 99999, one) == Rearm::not_matching);
+    // a stale fence writes nothing
+    SettingsChange change;
+    change.budget_bytes = 8LL << 30;
+    REQUIRE(s.db->update_settings(change).has_value());
+    CHECK(*s.db->rearm_hashed(fence, both[1].file_row, one) == Rearm::stale);
+    CHECK(count_of(s, "SELECT count(*) FROM files WHERE sha256 IS NOT NULL") == "1");
+}
+
 TEST_CASE("imprint db: the pending and child directory selections use no temporary b-tree",
           "[imprint][db][digest]") {
     Store s{"yuzu_test_imprint_pending_plan_"};
     const auto fence = fence_now(*s.db);
     REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{enumerated("d", "a", 1, 1)}, {},
                                      position(fence, "c"), 1) == EnumerationStore::stored);
-    for (const std::string& sql : {std::string{kPendingBatchSql}, std::string{kFirstNameSql}, std::string{kChildDirsPageSql}}) {
+    for (const std::string& sql : {std::string{kPendingBatchSql}, std::string{kPendingOfSizeSql},
+                                   std::string{kPendingOfRowSql}, std::string{kFirstNameSql},
+                                   std::string{kChildDirsPageSql}}) {
         std::string text = sql;
         for (const char* param : {"?1", "?2", "?3"}) {
             for (auto at = text.find(param); at != std::string::npos; at = text.find(param))
@@ -2522,6 +2613,9 @@ TEST_CASE("imprint db: the pending and child directory selections use no tempora
         CHECK(plan.find("TEMP B-TREE") == std::string::npos);
         CHECK(plan.find("SEARCH") != std::string::npos);
     }
+    CHECK(explain(s, "SELECT file_row FROM files WHERE hash_state = 'pending' AND size = 1 AND file_row > 1 "
+                     "ORDER BY file_row LIMIT 1")
+              .find("files_pending_by_size") != std::string::npos);
     CHECK(explain(s, "SELECT file_row FROM files WHERE hash_state = 'pending' AND (size, file_row) > (1, 1) "
                      "ORDER BY size, file_row LIMIT 1")
               .find("files_pending_by_size") != std::string::npos);
@@ -3755,4 +3849,252 @@ TEST_CASE("imprint worker: a tick that naps for an hour returns as soon as a sto
     worker.request_stop();
     yuzu::test::must_return_within(10s, "the worker joins out of the nap", [&] { worker.join(); });
     CHECK(nap_saw_stop);
+}
+
+// ---- answer_snapshot: the one read an imprint.find / imprint.status answer is built from ----
+
+namespace {
+
+Sha256Digest digest_of_byte(unsigned b) {
+    Sha256Digest d{};
+    d.fill(static_cast<std::uint8_t>(b));
+    return d;
+}
+
+/// A file of `size` with one name per entry of `names` under the root, held as `state` with the digest `b`
+/// (set even for a state that keeps none, to prove a stale digest never matches).
+int64_t stored_file(Store& s, uint8_t id, int64_t size, std::vector<std::string> names, unsigned b,
+                    const std::string& state = "hashed", int64_t hashed_at = 500) {
+    FileInfo f;
+    f.volume_id = s.volume;
+    f.file_id[0] = id;
+    f.incarnation_known = true;
+    f.incarnation = 1;
+    f.size = size;
+    const auto row = *s.db->put_file(f);
+    for (const auto& name : names)
+        REQUIRE(s.db->add_path(row, s.root, name).has_value());
+    auto raw = raw_open(s.db_path());
+    const auto sha = digest_of_byte(b);
+    std::string hex;
+    for (const auto byte : sha)
+        hex += std::format("{:02x}", byte);
+    raw_exec(raw.get(), std::format("UPDATE files SET hash_state = '{}', sha256 = x'{}', hashed_at = {} "
+                                    "WHERE file_row = {}",
+                                    state, hex, hashed_at, row)
+                            .c_str());
+    return row;
+}
+
+std::vector<Sha256Digest> asked(std::initializer_list<unsigned> bytes) {
+    std::vector<Sha256Digest> out;
+    for (const auto b : bytes)
+        out.push_back(digest_of_byte(b));
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("imprint db: a lookup matches only files the store holds as hashed", "[imprint][db][find]") {
+    Store s{"yuzu_test_imprint_snapshot_hashed_"};
+    const auto hashed = stored_file(s, 1, 10, {"ok"}, 7);
+    for (const char* state : {"pending", "unstable", "unreadable", "skipped"})
+        stored_file(s, static_cast<uint8_t>(10 + std::string_view{state}.size()), 10, {std::string{"n_"} + state}, 7, state);
+    const auto digests = asked({7});
+    const auto snap = s.db->answer_snapshot(digests, {.quota = 10});
+    REQUIRE(snap.has_value());
+    REQUIRE(snap->matches.size() == 1);
+    REQUIRE(snap->matches[0].size() == 1);
+    CHECK(snap->matches[0][0].file_row == hashed);
+    CHECK(snap->matches[0][0].path == "/vol/a/ok");
+    CHECK(snap->matches[0][0].size == 10);
+    CHECK(snap->matches[0][0].hashed_at == 500);
+    CHECK(snap->matches[0][0].volume_id == s.volume);
+}
+
+TEST_CASE("imprint db: a file with three names answers three matches in (file row, path row) order, cut one past the quota",
+          "[imprint][db][find]") {
+    Store s{"yuzu_test_imprint_snapshot_names_"};
+    stored_file(s, 1, 5, {"a", "b", "c"}, 3);
+    const auto digests = asked({3, 4});
+    auto snap = s.db->answer_snapshot(digests, {.quota = 5});
+    REQUIRE(snap.has_value());
+    REQUIRE(snap->matches.size() == 2);
+    REQUIRE(snap->matches[0].size() == 3);
+    CHECK(snap->matches[1].empty());
+    CHECK(snap->matches[0][0].path == "/vol/a/a");
+    CHECK(snap->matches[0][1].path_row > snap->matches[0][0].path_row);
+    CHECK(snap->matches[0][2].path == "/vol/a/c");
+
+    snap = s.db->answer_snapshot(digests, {.quota = 2}); // reads quota + 1
+    CHECK(snap->matches[0].size() == 3);
+    snap = s.db->answer_snapshot(digests, {.quota = 1});
+    CHECK(snap->matches[0].size() == 2);
+}
+
+TEST_CASE("imprint db: the digest match read is an index scan on files_by_sha256 with no temporary b-tree",
+          "[imprint][db][find]") {
+    Store s{"yuzu_test_imprint_snapshot_plan_"};
+    stored_file(s, 1, 5, {"a"}, 3);
+    std::string text = kDigestMatchSql;
+    text.replace(text.find("?1"), 2, "x'00'");
+    text.replace(text.find("?2"), 2, "5");
+    for (auto at = text.find("?3"); at != std::string::npos; at = text.find("?3"))
+        text.replace(at, 2, "7");
+    text.replace(text.find("?4"), 2, "1");
+    const auto plan = explain(s, text.c_str());
+    INFO(plan);
+    CHECK(plan.find("files_by_sha256") != std::string::npos);
+    CHECK(plan.find("TEMP B-TREE") == std::string::npos);
+}
+
+TEST_CASE("imprint db: a lookup resumes after a position by keyset, past a file's earlier names and earlier files",
+          "[imprint][db][find]") {
+    Store s{"yuzu_test_imprint_snapshot_after_"};
+    const auto first = stored_file(s, 1, 10, {"a", "b", "c"}, 7);
+    const auto second = stored_file(s, 2, 10, {"d", "e"}, 7);
+    const auto digests = asked({7});
+    const auto all = s.db->answer_snapshot(digests, {.quota = 10});
+    REQUIRE(all.has_value());
+    REQUIRE(all->matches[0].size() == 5);
+    const auto name = [](const DigestMatch& m) { return m.path.substr(m.path.rfind('/') + 1); };
+
+    // after the second name of the first file
+    const auto mid = s.db->answer_snapshot(
+        digests, {.quota = 10, .after_file = first, .after_path = all->matches[0][1].path_row});
+    REQUIRE(mid.has_value());
+    REQUIRE(mid->matches[0].size() == 3);
+    CHECK(name(mid->matches[0][0]) == "c");
+    CHECK(name(mid->matches[0][1]) == "d");
+    CHECK(name(mid->matches[0][2]) == "e");
+
+    // after the last name of a file: the next file's names
+    const auto next = s.db->answer_snapshot(
+        digests, {.quota = 10, .after_file = first, .after_path = all->matches[0][2].path_row});
+    REQUIRE(next.has_value());
+    REQUIRE(next->matches[0].size() == 2);
+    CHECK(next->matches[0][0].file_row == second);
+
+    // after the last name of all: nothing
+    const auto end = s.db->answer_snapshot(
+        digests, {.quota = 10, .after_file = second, .after_path = all->matches[0][4].path_row});
+    REQUIRE(end.has_value());
+    CHECK(end->matches[0].empty());
+}
+
+TEST_CASE("imprint db: one digest with 450 names is read whole in three requests, each after the last row shown",
+          "[imprint][db][find]") {
+    Store s{"yuzu_test_imprint_snapshot_450_"};
+    std::vector<std::string> names;
+    for (int i = 0; i < 450; ++i)
+        names.push_back(std::format("n{:03}", i));
+    stored_file(s, 1, 10, names, 7);
+    std::string digest_hex;
+    for (int i = 0; i < 32; ++i)
+        digest_hex += "07";
+    std::vector<std::string> seen;
+    std::string after;
+    int requests = 0;
+    for (; requests < 10; ++requests) {
+        const auto request = parse_find_request(digest_hex, after);
+        REQUIRE(request.has_value());
+        const auto snapshot = s.db->answer_snapshot(request->digests, answer_read_of(*request));
+        const auto answer = answer_find(*request, snapshot, [](const std::string&) { return false; });
+        REQUIRE_FALSE(answer.failed);
+        std::string last_at;
+        bool more = false;
+        for (const auto& row : answer.rows) {
+            if (row.rfind("match|", 0) != 0)
+                continue;
+            const auto parts = detail::split_fields(row);
+            REQUIRE(parts.size() == 10);
+            seen.push_back(std::string{parts[2]});
+            last_at = std::string{parts[7].substr(3)};
+            more = parts[9] == "more=1";
+        }
+        if (!more)
+            break;
+        after = last_at;
+    }
+    CHECK(requests == 2); // the third request is the last: no row of it carries more
+    REQUIRE(seen.size() == 450);
+    for (std::size_t i = 0; i < seen.size(); ++i)
+        CHECK(seen[i] == std::format("/vol/a/n{:03}", i));
+}
+
+TEST_CASE("imprint db: the snapshot names each scope a walk met an operator exclusion at, once, when asked",
+          "[imprint][db][find]") {
+    Store s{"yuzu_test_imprint_snapshot_seen_"};
+    const auto second = *s.db->upsert_volume("vol-b", "/vol/b", "ext4", false, 1);
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/skip", CoverageKind::excluded, "operator_excluded", 1, 10).has_value());
+    REQUIRE(s.db->record_coverage(second, "/vol/a/skip", CoverageKind::excluded, "operator_excluded", 1, 10).has_value());
+    REQUIRE(s.db->record_coverage(second, "/vol/b", CoverageKind::excluded, "operator_excluded", 1, 10).has_value());
+    // other rows are not an exclusion the operator named
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/net", CoverageKind::excluded, "network_mount", 1, 10).has_value());
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/bad", CoverageKind::failed, "operator_excluded", 1, 10).has_value());
+    const auto digests = asked({1});
+
+    const auto without = s.db->answer_snapshot(digests, {.quota = 1});
+    REQUIRE(without.has_value());
+    CHECK(without->seen_exclusions.empty());
+
+    const auto asked_for = s.db->answer_snapshot(digests, {.quota = 1, .seen_exclusions = true});
+    REQUIRE(asked_for.has_value());
+    CHECK(asked_for->seen_exclusions == std::vector<std::string>{"/vol/a/skip", "/vol/b"});
+}
+
+TEST_CASE("imprint db: the snapshot's volumes, facts, remainder and settings equal the separate reads",
+          "[imprint][db][find]") {
+    Store s{"yuzu_test_imprint_snapshot_facts_"};
+    REQUIRE(s.db->set_volume_state(s.volume, VolumeState::current, 100).has_value());
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/x", CoverageKind::failed, "walk_stalled", 3, 10).has_value());
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/y", CoverageKind::evicted, "", 4, 10).has_value());
+    stored_file(s, 1, 5, {"p"}, 1, "pending");
+    const auto settings_change = [] {
+        SettingsChange c;
+        c.excluded_dirs = std::vector<std::string>{host_dir("/zzz")};
+        return c;
+    }();
+    REQUIRE(s.db->update_settings(settings_change).has_value());
+
+    const auto snap = s.db->answer_snapshot({}, {.quota = 1});
+    REQUIRE(snap.has_value());
+    const auto volumes = *s.db->volumes();
+    REQUIRE(snap->volumes.size() == volumes.size());
+    CHECK(snap->volumes[0].mount_path == volumes[0].mount_path);
+    CHECK(snap->volumes[0].state == VolumeState::current);
+    REQUIRE(snap->remainders.size() == 1);
+    CHECK(snap->remainders[0].total == 2);
+    const auto stored = *s.db->coverage(s.volume);
+    REQUIRE(snap->remainders[0].rows.size() == stored.size());
+    CHECK(snap->remainders[0].rows[0].scope_path == stored[0].scope_path);
+    const auto facts = *s.db->device_facts();
+    CHECK(snap->facts.counted == facts.counted);
+    CHECK(snap->facts.volumes == facts.volumes);
+    const auto fenced = *s.db->fenced_settings();
+    CHECK(snap->settings == fenced.settings);
+    CHECK(snap->fence.policy == fenced.fence.policy);
+    CHECK(snap->fence.generation == fenced.fence.generation);
+}
+
+TEST_CASE("imprint db: a volume's stored remainder is read one past what an answer states, with its count",
+          "[imprint][db][find]") {
+    Store s{"yuzu_test_imprint_snapshot_remainder_"};
+    REQUIRE(s.db->set_volume_state(s.volume, VolumeState::current, 100).has_value());
+    for (int i = 0; i < 30; ++i)
+        REQUIRE(s.db->record_coverage(s.volume, std::format("/vol/a/d{:02}", i), CoverageKind::failed, "walk_stalled",
+                                      1, 10)
+                    .has_value());
+    const auto snap = s.db->answer_snapshot({}, {.quota = 1});
+    REQUIRE(snap.has_value());
+    CHECK(snap->remainders[0].rows.size() == kStoredRemainderRows);
+    CHECK(snap->remainders[0].total == 30);
+}
+
+TEST_CASE("imprint db: a store that cannot be read answers an error, never an empty snapshot", "[imprint][db][find]") {
+    Store s{"yuzu_test_imprint_snapshot_stop_"};
+    s.db->request_stop();
+    const auto snap = s.db->answer_snapshot(asked({1}), {.quota = 1});
+    REQUIRE_FALSE(snap.has_value());
+    CHECK(snap.error().find("refused") != std::string::npos);
 }

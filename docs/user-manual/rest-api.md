@@ -6755,9 +6755,9 @@ field rather than a header/status code.
 
 **Forensics-tier checks.** The one case where `check_result` is not the check's output: when
 the check instruction runs a Forensics-tier plugin (`app_usage`, `browser_inventory`,
-`certificates`, `execution_artifacts`, `interaction`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), policy evaluation refuses it when the action carries an execute gate (every action of the tier except `interaction`'s `survey_result` and `survey_cancel`, which carry none (below), and the read actions `list`, `details`, `discover` and `protocols` of `certificates`; `certificates.scan`, `certificates.walk` and `certificates.delete` carry one), so the
+`certificates`, `execution_artifacts`, `imprint`, `interaction`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), policy evaluation refuses it when the action carries an execute gate (every action of the tier except `interaction`'s `survey_result` and `survey_cancel`, which carry none (below), `imprint`'s `status`, and the read actions `list`, `details`, `discover` and `protocols` of `certificates`; `certificates.scan`, `certificates.walk` and `certificates.delete` carry one), so the
 check is not sent and the agent's `status` is `blocked` with a `check_result` of
-`{"phase":"check","result":"blocked","reason":"gated","plugin":...,"action":...}`. A check on a `certificates` read action (`list`, `details`, `discover` or `protocols`) or on `interaction.survey_result` has no
+`{"phase":"check","result":"blocked","reason":"gated","plugin":...,"action":...}`. A check on a `certificates` read action (`list`, `details`, `discover` or `protocols`), on `imprint.status` or on `interaction.survey_result` has no
 execute gate: it is dispatched and scored. The agent's `status` is the verdict the policy's compliance expression gives
 (`compliant` or `non_compliant`, `error` when the response cannot be evaluated or the plugin fails, `unknown` when the
 device did not answer in the grace window), and its `check_result` is the fixed token

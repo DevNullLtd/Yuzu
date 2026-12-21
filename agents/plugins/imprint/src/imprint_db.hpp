@@ -28,6 +28,7 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -35,6 +36,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <vector>
 
 struct sqlite3;
@@ -229,6 +231,19 @@ enum class MakeRoom { evicted, nothing_to_evict, not_capped, checkpointed, stale
 /// A SHA-256 digest: 32 raw bytes.
 using Sha256Digest = std::array<std::uint8_t, 32>;
 
+/// The 32 bytes a 64-character hex digest names; nullopt when the text is not 64 characters long. The characters
+/// themselves are not checked and are taken as lower case: the bounded hasher's own text is, and a caller's text
+/// is checked before it gets here.
+[[nodiscard]] inline std::optional<Sha256Digest> digest_of_hex(const std::string& hex) noexcept {
+    if (hex.size() != 2 * std::tuple_size_v<Sha256Digest>)
+        return std::nullopt;
+    const auto nibble = [](char c) { return c >= 'a' ? c - 'a' + 10 : c - '0'; };
+    Sha256Digest out{};
+    for (std::size_t i = 0; i < out.size(); ++i)
+        out[i] = static_cast<std::uint8_t>(nibble(hex[2 * i]) << 4 | nibble(hex[2 * i + 1]));
+    return out;
+}
+
 /// Where the digest pass stands: the next pending file is the first after (after_size, after_row).
 struct DigestPosition {
     int64_t after_size{0};
@@ -238,6 +253,10 @@ struct DigestPosition {
 /// What record_digest did. `not_matching`: the row does not read pending with the size and time
 /// that were hashed (a refresh re-armed it), so the digest describes other bytes and is not kept.
 enum class DigestRecord { recorded, not_matching, stale };
+
+/// What rearm_hashed did. `not_matching`: the row does not read hashed under the digest asked (it was hashed
+/// again, evicted or changed since the lookup read it), so nothing was written.
+enum class Rearm { rearmed, not_matching, stale };
 
 /// The two stamps of a digest pass: when it began and when it ran off the end of the pending files.
 enum class DigestPass { started, completed };
@@ -299,6 +318,52 @@ struct PendingFile {
     int64_t mtime_ns{0};
     std::vector<std::uint8_t> continuity; ///< what its last sighting stored (`continuity_of`); empty: none
     std::string path;
+};
+
+/// One stored name of a file whose stored digest is one asked for, from a file the store holds as `hashed`.
+struct DigestMatch {
+    Sha256Digest digest{};
+    int64_t file_row{0};
+    int64_t path_row{0};
+    int64_t size{0};
+    int64_t hashed_at{0};
+    int64_t volume_id{0};
+    std::string path; ///< the mount path followed by the names under it, in the walk's spelling
+};
+
+/// Stored coverage rows an answer reads for one volume: one past the gap rows it can state (kMaxGapRows,
+/// imprint_rows.hpp, asserts it), so the answer can tell the volume holds more.
+inline constexpr std::size_t kStoredRemainderRows = 25;
+
+/// The stored coverage rows of one volume, the first kStoredRemainderRows (the remainder an answer states), and how
+/// many the volume holds.
+struct VolumeRemainder {
+    std::vector<CoverageRow> rows;
+    int64_t total{0};
+};
+
+/// What an answer reads from the store besides the digests: how many matches each digest may show.
+struct AnswerRead {
+    std::size_t quota{0}; ///< a digest's read stops one past it, so the answer can tell that it was cut
+    int64_t after_file{0}; ///< each digest's read resumes after the name at (after_file, after_path): 0 and 0 start
+    int64_t after_path{0};
+    /// Also read the paths the operator's exclusions have been met at (`AnswerSnapshot::seen_exclusions`).
+    bool seen_exclusions{false};
+};
+
+/// Everything an answer is built from, read in ONE store call, so the rows, the verdict, the switch and the
+/// trailer all come from the same facts.
+struct AnswerSnapshot {
+    Settings settings;
+    WriteFence fence;
+    std::vector<VolumeRecord> volumes;
+    std::vector<VolumeRemainder> remainders; ///< one per volume, in the same order
+    DeviceFacts facts;
+    std::vector<std::vector<DigestMatch>> matches; ///< one list per digest asked for, in the same order
+    /// Each distinct scope a walk recorded as `operator_excluded`, in order: read only when `AnswerRead::seen_exclusions`.
+    /// A walk records one per excluded directory it met on a volume (a whole-volume exclusion is the mount), so the
+    /// count is bounded by the exclusion list's 256 directories for each volume.
+    std::vector<std::string> seen_exclusions;
 };
 
 /// A stored directory below a parent.
@@ -404,6 +469,25 @@ inline constexpr const char* kCoalesceNameCountSql =
 inline constexpr const char* kPendingBatchSql =
     "SELECT file_row, volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, continuity FROM files "
     "WHERE hash_state = 'pending' AND (size, file_row) > (?1, ?2) ORDER BY size, file_row LIMIT ?3";
+/// The pending files of one size past a file row, in file row order: the same columns as kPendingBatchSql. ?1 the
+/// size, ?2 the file row to read after, ?3 the limit. The pending index holds each size's files in file row order,
+/// so no temporary b-tree is built.
+inline constexpr const char* kPendingOfSizeSql =
+    "SELECT file_row, volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, continuity FROM files "
+    "WHERE hash_state = 'pending' AND size = ?1 AND file_row > ?2 ORDER BY file_row LIMIT ?3";
+/// One file by row, when it reads pending: the same columns. ?1 the file row.
+inline constexpr const char* kPendingOfRowSql =
+    "SELECT file_row, volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, continuity FROM files "
+    "WHERE file_row = ?1 AND hash_state = 'pending'";
+/// The names of the files the store holds as `hashed` under one digest, in (file row, path row) order: an index
+/// scan on files_by_sha256 and paths_by_file, resumed after a position by keyset (the file row bounds the index range,
+/// the pair orders the rest; there is no OFFSET). ?1 the digest, ?2 the limit, ?3 and ?4 the file row and path row
+/// of the last name already read (0 and 0 read from the start).
+inline constexpr const char* kDigestMatchSql =
+    "SELECT f.file_row, p.path_row, f.size, f.hashed_at, f.volume_id, p.dir_row, p.name "
+    "FROM files f JOIN paths p ON p.file_row = f.file_row "
+    "WHERE f.sha256 = ?1 AND f.hash_state = 'hashed' AND f.file_row >= ?3 AND (f.file_row, p.path_row) > (?3, ?4) "
+    "ORDER BY f.file_row, p.path_row LIMIT ?2";
 /// One page of a directory's child directories in name order, resumed after the last name read: an
 /// index scan on the dirs table's UNIQUE (volume_id, parent_dir_row, name). ?1 volume, ?2 parent
 /// row, ?3 the name to resume after (empty for the first page), ?4 the limit.
@@ -564,6 +648,15 @@ public:
     /// several names answers one path. A pending row with no name is passed over.
     [[nodiscard]] std::expected<std::vector<PendingFile>, std::string>
     pending_batch(int64_t after_size, int64_t after_row, int64_t limit);
+    /// Up to `limit` pending files of exactly the sizes named, smallest size first, resumed after the position
+    /// (`after_size`, `after_row`) as pending_batch is. Each size reads the pending index in file row order, so a
+    /// lookup's files are found without reading any other. A pending row with no name is passed over.
+    [[nodiscard]] std::expected<std::vector<PendingFile>, std::string>
+    pending_of_sizes(std::span<const int64_t> sizes, int64_t after_size, int64_t after_row, int64_t limit);
+    /// The files named by row that read pending, in the order asked, each with its name; a row that is not pending,
+    /// is gone or has no name is left out.
+    [[nodiscard]] std::expected<std::vector<PendingFile>, std::string>
+    pending_of_rows(std::span<const int64_t> file_rows);
     /// Keeps the digest of the file as it was hashed, and moves the digest position, in one
     /// transaction. Only a row that still reads pending with this `size` and `mtime_ns` takes it
     /// (`not_matching` otherwise, and the position moves all the same so the pass goes on); a stale
@@ -585,6 +678,12 @@ public:
     /// one transaction. A stale fence stores nothing and leaves the position.
     [[nodiscard]] std::expected<FencedWrite, std::string>
     refresh_file(const WriteFence& fence, const FileInfo& file, const DigestPosition& next);
+    /// Returns a file the store holds as `hashed` under `sha256` to `pending`, so the next hash of it is read again
+    /// from the file (ADR-3019 D12). Its stamp is kept, so the hash is judged against what the row last saw, and the
+    /// digest position is not touched. A row that holds another digest, or none, is left as it is; a stale fence
+    /// stores nothing.
+    [[nodiscard]] std::expected<Rearm, std::string> rearm_hashed(const WriteFence& fence, int64_t file_row,
+                                                                  const Sha256Digest& sha256);
     /// Stamps the digest pass with `now` (epoch seconds), behind the fence. `completed` also returns
     /// the position to the start, so the next pass begins at the smallest pending file.
     [[nodiscard]] std::expected<FencedWrite, std::string>
@@ -642,6 +741,13 @@ public:
     /// What the whole device holds, for an answer's verdict (`verdict_of`): every volume by state, and the coverage
     /// rows and file states of the volumes the index walks, each under its D13 reason.
     [[nodiscard]] std::expected<DeviceFacts, std::string> device_facts();
+
+    /// What an answer to a lookup is built from, read in one store call: for each digest the names of the files the
+    /// store holds as `hashed` under it, in (file row, path row) order and up to `read.quota + 1` of them; the
+    /// volumes; each walked volume's stored coverage rows; the device facts; and the settings with their write
+    /// fence.
+    [[nodiscard]] std::expected<AnswerSnapshot, std::string>
+    answer_snapshot(std::span<const Sha256Digest> digests, const AnswerRead& read);
 
     /// Records (or refreshes) one uncovered scope. One row per volume, scope, kind and reason. `pass` stamps the row
     /// (0 is a standing row, written by the policy or the plan, which a row of a pass never takes over); a count
@@ -740,6 +846,17 @@ private:
                                                              int64_t now);
     std::expected<std::optional<VolumeRecord>, std::string> find_volume_locked(std::string_view volume_key);
     std::expected<VolumeRecord, std::string> volume_locked(int64_t volume_id);
+    /// The bodies of volumes(), coverage() and device_facts(), for a caller that holds the store call.
+    std::expected<std::vector<VolumeRecord>, std::string> volumes_locked();
+    std::expected<std::vector<CoverageRow>, std::string> coverage_locked(int64_t volume_id);
+    std::expected<DeviceFacts, std::string> device_facts_locked();
+    std::expected<FencedSettings, std::string> fenced_read_locked();
+    std::expected<std::vector<DigestMatch>, std::string>
+    digest_matches_locked(const Sha256Digest& digest, std::size_t limit, const AnswerRead& read,
+                          const std::map<int64_t, std::string>& mounts);
+    std::expected<VolumeRemainder, std::string> volume_remainder_locked(int64_t volume_id);
+    /// Gives each selected file its first name's path; a file with no name is dropped.
+    std::expected<std::vector<PendingFile>, std::string> name_pending_locked(std::vector<PendingFile> selected);
     IndexingState indexing_state_locked(const Settings& settings,
                                         std::optional<int64_t> free_disk_bytes);
     std::expected<int64_t, std::string> apply_budget_locked(int64_t budget_bytes);
