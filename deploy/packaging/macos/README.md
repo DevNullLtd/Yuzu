@@ -33,10 +33,10 @@ restored and removed with the agent's, and `/Library/LaunchAgents` is held to th
 same root-owned, not group- or world-writable bar as `/usr/local/bin` in the
 loose lane, on both lanes, at install and in recovery. The package does not
 load the job: the agent loads it on demand with `launchctl bootstrap`, and a
-restart of the agent ends every running helper. At install and at restore the
-package boots the job out of the graphical session of each user who is signed in,
-because launchd keeps a loaded definition and a lane switch changes the helper's
-path; the agent's next call loads the plist now on disk.
+restart of the agent ends every running helper. At install, at restore and at
+uninstall the package boots the job out of the graphical session of each user who is signed in:
+launchd keeps a loaded definition, so the agent's next call loads the plist now on
+disk.
 
 **The peer identity.** The agent accepts a helper only when its code meets a
 code-signing requirement compiled into the build from the meson option
