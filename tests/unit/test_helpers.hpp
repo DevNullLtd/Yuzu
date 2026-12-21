@@ -154,6 +154,27 @@ struct TempDir {
     TempDir& operator=(const TempDir&) = delete;
 };
 
+/// Whether CI requires the cases whose fixture needs a filesystem or volume feature to run:
+/// YUZU_REQUIRE_OVERSIZE_IMAGE_TESTS set to a non-empty value other than "0". The oversize-image cases (a sparse
+/// executable over the cap) use it, and so do the descriptor hash's cases that need a trusted filesystem stamp or
+/// alternate data streams. The Linux, macOS and Windows unit-test steps of ci.yml set it.
+inline bool oversize_image_tests_required() noexcept {
+    const char* req = std::getenv("YUZU_REQUIRE_OVERSIZE_IMAGE_TESTS");
+    return req != nullptr && req[0] != '\0' && std::string_view{req} != "0";
+}
+
+/// A case whose fixture cannot be made or run here (no sparse file, no exec from the temp directory, a
+/// filesystem or volume outside the trusted list, no alternate data streams) SKIPs with `why`, unless CI
+/// requires it: then it FAILs with the same reason, so a skipped proof is red on the legs that set the
+/// variable and never silently green. SKIP and FAIL throw, so the statement after the macro is reached by neither.
+#define YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE(why)                                                      \
+    do {                                                                                           \
+        if (yuzu::test::oversize_image_tests_required()) {                                         \
+            FAIL(std::string(why) + " (YUZU_REQUIRE_OVERSIZE_IMAGE_TESTS is set)");                \
+        }                                                                                          \
+        SKIP(why);                                                                                 \
+    } while (0)
+
 /// RAII guard for a per-test SQLite database file. Cleans up the base
 /// `.db` plus the `-wal`, `-shm` and `-journal` companion files on destruction. Declare
 /// this as the FIRST member of any test harness that opens SQLite so the

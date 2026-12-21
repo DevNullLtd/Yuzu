@@ -1176,6 +1176,98 @@ TEST_CASE("AuthRoutes::require_permission - supervised MCP token gets approval_r
     }
 }
 
+// PR 1.8: OutboundRequest:Execute joined the supervised-tier requires_approval() list. A submit
+// queues a call to an external service, so a supervised MCP token held by an administrator must
+// not use POST /api/v1/outbound/requests to skip the ticket the MCP tool asks for. On a REST
+// transport require_permission applies the same predicate and answers 403, and the answer names
+// the MCP tool, the caller key and the approver. The operator and readonly tiers are refused by the
+// tier policy itself (Execute is not Read). The reads are untouched. PR 1.9 added OutboundRequest:Write (cancel and resolve) to the same list.
+TEST_CASE("AuthRoutes::require_permission - a supervised MCP token cannot submit an outbound "
+          "request over REST, and is pointed at the MCP tool",
+          "[pg][auth_routes][scope][mcp]") {
+    AuthRoutesFixture fix;
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+                   .count();
+    auto sup =
+        fix.api_tokens->create_token("mcp-ob-sup", "test_user", now + 3600, "", "supervised");
+    auto op = fix.api_tokens->create_token("mcp-ob-op", "test_user", now + 3600, "", "operator");
+    auto ro = fix.api_tokens->create_token("mcp-ob-ro", "test_user", now + 3600, "", "readonly");
+    REQUIRE(sup.has_value());
+    REQUIRE(op.has_value());
+    REQUIRE(ro.has_value());
+
+    {
+        auto req = request_with_header("Authorization", "Bearer " + *sup);
+        req.method = "POST";
+        req.path = "/api/v1/outbound/requests"; // a REST (non-MCP) transport
+        httplib::Response res;
+        CHECK_FALSE(fix.ar->require_permission(req, res, "OutboundRequest", "Execute"));
+        CHECK(res.status == 403);
+        CHECK(res.body.find("approval") != std::string::npos);
+        CHECK(res.body.find("submit_outbound_request") != std::string::npos);
+        CHECK(res.body.find("caller_key") != std::string::npos);
+    }
+    for (const auto* raw : {&*op, &*ro}) {
+        auto req = request_with_header("Authorization", "Bearer " + *raw);
+        req.method = "POST";
+        req.path = "/api/v1/outbound/requests";
+        httplib::Response res;
+        CHECK_FALSE(fix.ar->require_permission(req, res, "OutboundRequest", "Execute"));
+        CHECK(res.status == 403);
+    }
+    {
+        // The reads are not approval-gated by the policy table.
+        auto req = request_with_header("Authorization", "Bearer " + *sup);
+        req.path = "/api/v1/outbound/requests";
+        httplib::Response res;
+        CHECK(fix.ar->require_permission(req, res, "OutboundRequest", "Read"));
+        CHECK(res.body.find("approval") == std::string::npos);
+    }
+}
+
+// PR 1.9: OutboundRequest:Write (cancel and resolve) is on the same list. A supervised MCP-tier
+// token held by an administrator must not end or resolve a request over REST with no ticket; an
+// operator or readonly MCP-tier token never reaches Write; a service-scoped token is refused by
+// the service-scope default-deny. The submit permission (Execute) and the reads keep their rules.
+TEST_CASE("AuthRoutes::require_permission - MCP-tier and service-scoped tokens cannot cancel or "
+          "resolve an outbound request over REST",
+          "[pg][auth_routes][scope][mcp]") {
+    AuthRoutesFixture fix;
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+    auto sup = fix.api_tokens->create_token("mcp-obw-sup", "test_user", now + 3600, "", "supervised");
+    auto op = fix.api_tokens->create_token("mcp-obw-op", "test_user", now + 3600, "", "operator");
+    auto ro = fix.api_tokens->create_token("mcp-obw-ro", "test_user", now + 3600, "", "readonly");
+    auto svc = fix.api_tokens->create_token("obw-svc", "test_user", now + 3600, "svc-outbound", "");
+    REQUIRE(sup.has_value());
+    REQUIRE(op.has_value());
+    REQUIRE(ro.has_value());
+    REQUIRE(svc.has_value());
+
+    for (const auto* path : {"/api/v1/outbound/requests/0b9b1f0e-6f0a/cancel",
+                             "/api/v1/outbound/requests/0b9b1f0e-6f0a/resolve"}) {
+        INFO(path);
+        {
+            auto req = request_with_header("Authorization", "Bearer " + *sup);
+            req.method = "POST";
+            req.path = path; // a REST (non-MCP) transport
+            httplib::Response res;
+            CHECK_FALSE(fix.ar->require_permission(req, res, "OutboundRequest", "Write"));
+            CHECK(res.status == 403);
+            CHECK(res.body.find("approval") != std::string::npos);
+        }
+        for (const auto* raw : {&*op, &*ro, &*svc}) {
+            auto req = request_with_header("Authorization", "Bearer " + *raw);
+            req.method = "POST";
+            req.path = path;
+            httplib::Response res;
+            CHECK_FALSE(fix.ar->require_permission(req, res, "OutboundRequest", "Write"));
+            CHECK(res.status == 403);
+        }
+    }
+}
+
 // Complement of the above: on the MCP JSON-RPC transport the C8 gate in
 // mcp_server.cpp is the authoritative approval gate for create_api_token
 // (ticket-then-recall, #289), so require_permission must NOT re-deny it here.

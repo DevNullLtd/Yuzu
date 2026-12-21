@@ -336,17 +336,28 @@ TEST_CASE("network_config plugin: adapters lists at least one real interface via
             saw_lo0 = true;
     }
     CHECK(saw_lo0); // do_adapters must NOT filter loopback on macOS
-#endif
 
-    // Shape contract, portable: every row is `adapter|name|mac|speed|status`
-    // with a non-empty name and a status drawn from the known set. A leg that
-    // emits a wrong field count or an unmapped status fails here.
+    // A bridge's own interface type is IFT_BRIDGE; its link-layer address type reads as
+    // Ethernet. Where the host has a bridge<N>, the kind comes from the interface type.
     for (const auto& r : rows) {
         const auto f = split_fields(r);
-        CHECK(f.size() == 5);
-        if (f.size() == 5) {
+        if (f.size() == 6 && f[1].rfind("bridge", 0) == 0)
+            CHECK(f[5] == "virtual");
+    }
+#endif
+
+    // Shape contract, portable: every row is `adapter|name|mac|speed|status|kind`
+    // with a non-empty name, a status drawn from the known set and a kind from the
+    // closed vocabulary. A leg that emits a wrong field count, an unmapped status
+    // or an unlisted kind fails here.
+    for (const auto& r : rows) {
+        const auto f = split_fields(r);
+        CHECK(f.size() == 6);
+        if (f.size() == 6) {
             CHECK_FALSE(f[1].empty());
             CHECK((f[4] == "up" || f[4] == "down" || f[4] == "unknown"));
+            CHECK((f[5] == "ethernet" || f[5] == "loopback" || f[5] == "tunnel" ||
+                   f[5] == "vpn" || f[5] == "ppp" || f[5] == "virtual" || f[5] == "other"));
         }
     }
 }

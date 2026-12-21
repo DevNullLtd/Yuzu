@@ -6,10 +6,11 @@ shipped pack, [`outbound-pack-format.md`](outbound-pack-format.md)) to send, to 
 Postgres (schema `outbound_request_store`, [ADR-0078](adr/0078-outbound-request-store.md)) and
 queues them through one door, the enqueue service.
 
-There is no way to submit a request yet: the submit surface is a later release. The sender takes a
-queued request, repeats the checks below and sends it ([outbound sender](outbound-sender.md)), but
-with nothing to submit, a running server sends nothing. This page describes what a queued request is
-and the rules the queue keeps.
+An administrator submits a request over REST (`POST /api/v1/outbound/requests`) or MCP
+(`submit_outbound_request`), cancels or resolves one ([Cancel and resolve](#cancel-and-resolve)), and reads requests back over `GET /api/v1/outbound/requests` and the
+two MCP read tools. The sender takes a queued request, repeats the checks below and sends it
+([outbound sender](outbound-sender.md)). This page describes how to submit, what a queued request
+is, and the rules the queue keeps.
 
 ## States
 
@@ -18,16 +19,107 @@ and the rules the queue keeps.
 | `pending` | queued, not yet claimed |
 | `sending` | claimed by the sender: it holds an attempt token and a claim that ends two minutes after it began |
 | `retry_wait` | not sent or not delivered; waits to be tried again (the sender moves a request here, [outbound sender](outbound-sender.md)) |
-| `needs_resolution` | the outcome is unknown; the sender puts a request here, and no operator action to resolve it ships before a later release |
+| `needs_resolution` | the outcome is unknown; the sender puts a request here, and only an operator moves it on (resolve, below). It never expires |
 | `delivered`, `dead` | finished (the sender settles a request into one of these) |
-| `cancelled`, `abandoned` | finished (later release: nothing moves a request here yet) |
+| `cancelled`, `abandoned` | finished by an operator: `cancelled` before a send, `abandoned` from `needs_resolution` |
 | `expired` | finished unsent: it was not sent before its expiry |
 
 A new request is `pending`, and the store's `expire_due` turns a `pending` or `retry_wait` request whose
 expiry has passed into `expired` with the reason `expired_unsent` (a request whose outcome audit row is still owed keeps the stored reason of that outcome); the sender's tick calls it. A request that is `sending` never expires: its attempt
-finishes first. The sender ([outbound sender](outbound-sender.md)) makes the other moves: it claims a
+finishes first. An operator makes the moves in [Cancel and resolve](#cancel-and-resolve). The sender ([outbound sender](outbound-sender.md)) makes the other moves: it claims a
 request (`sending`), settles it, releases an unsent claim and reclaims an expired one. The full table of allowed moves is in
 `outbound_request.hpp` and is checked by a test over every pair of states.
+
+## How to submit
+
+Who can submit: a **local** administrator, that is a user with `OutboundRequest:Execute` (seeded to
+the Administrator role only). A user who signed in through SAML or OIDC (their id contains a
+colon) cannot submit over REST or MCP, and neither can a token owned by one, and neither can an
+engine principal. The sender also refuses to send a queued request whose submitter is such a
+principal: it ends it `dead` with the reason `submitter_not_permitted` and one audit row. The
+workaround is a separate local administrator account used for outbound requests. Service-scoped
+tokens are refused.
+
+**REST.** `POST /api/v1/outbound/requests` with a JSON body. Variable values are strings on the wire.
+
+| Field | Required | Meaning |
+|---|---|---|
+| `connection_id` | yes | the id of the [connection](outbound-connections.md) to send through, a positive integer |
+| `pack` | yes | the pack name |
+| `definition_id` | yes | the request definition in that pack; it must be on the connection's allowed list |
+| `variables` | yes | an object of string values, as the definition declares them (at most the definition's limit; may be empty) |
+| `caller_key` | no | 1 to 128 characters of letters, digits and `. _ : -` (see below) |
+| `ttl_seconds` | no | lifetime in seconds as an integer, 1 second to 7 days (default 24 hours) |
+
+The body is parsed strictly: an unknown key, a duplicate key, a value of the wrong type or a body
+over 1 MiB (`413`) is refused. The submit needs MFA step-up on a browser session. An API token can submit
+without MFA and without an approval, as for connections: protect an API token that holds
+`OutboundRequest:Execute` like an administrator credential.
+
+**MCP.** `submit_outbound_request` takes the same fields plus a mandatory `caller_key`, and the
+call is held for an approval ticket (supervised tier). The ticket approves the submit, not the
+send; a re-call without the approval id returns the pending ticket for the same arguments, or mints a new one. The ticket names the connection, pack,
+definition, the lifetime, that a caller key was given, and the name and length of each variable,
+never a value. The lifetime of an MCP submit defaults to, and is at most, 24 hours, counted from the creation of the
+ticket; a larger value is refused, not shortened. The approver must hold
+`OutboundRequest:Execute` and, because an approver cannot be the requester, a second administrator
+with MFA is needed. A call that would be refused anyway (paused connection, queue full, audit
+store down, key conflict, unknown definition, bad variables) is refused before a ticket is made,
+and again before the approval is used, so a refusal does not use up an approval. An approval
+older than the lifetime asked for is refused the same way. The checks are advisory: the submit
+decides again, and a refusal it makes after the approval is consumed (the queue filled, the caller
+key was taken by a concurrent request, the connection was paused, the audit store failed) does use
+the approval up; retry with the same caller key, which answers the stored request if one was made.
+A lost commit (`outcome_unknown`) writes a `failure` audit row although the request may exist; the
+same caller key answers it. Operator-tier
+tokens cannot submit; a supervised tier token that calls the REST submit is refused with
+a `403` that names the MCP tool; operator and readonly tier tokens are refused by the tier policy.
+
+**Reading.** `GET /api/v1/outbound/requests` lists newest first, 100 at most per page, with the
+filters `state` and `connection_id`, a `limit` (default 50) and a cursor made of the creation
+time in milliseconds and the id. `GET /api/v1/outbound/requests/{id}` returns one request. `list_outbound_requests` and
+`get_outbound_request` are the MCP twins. All reads need `OutboundRequest:Read` (Administrator
+only by default) and are snapshots, not live.
+
+What a list entry shows: id, connection id and slug, pack, definition, state, outcome, a neutral
+outcome reason, the attempt number, the created, updated, expiry and next-attempt times in
+milliseconds since the epoch (`created_at_ms` and so on) and whether a vendor reference is held. A
+single get adds the submitter, the generation, the pack version, whether a caller key was given,
+the first 16 characters of the payload digest, the `audit_pending` flag and the vendor reference
+(`external_ref`, which is untrusted vendor data: show it as text only). It never shows the
+variables, the caller key, the attempt token or vendor text. The credential reasons (unavailable,
+mismatch, missing) are all shown as one neutral reason.
+
+`attempt_no` counts every claim by the sender, including claims given back for pacing.
+`audit_pending` means the audit row for the latest finished attempt is not yet confirmed; rows for
+earlier attempts may be missing. It is advisory and is not a delivery state.
+
+### Answers
+
+| Status | Meaning | Retry |
+|---|---|---|
+| `202` | queued (`existing: false`) | |
+| `200` | the same caller key and payload returned the first request (`existing: true`) | |
+| `400` | a caller fault: a malformed body (`bad_body`), a bad query, unknown definition, bad variables, bad key, bad lifetime, unknown connection (a reason token says which) | fix the request |
+| `413` | the body is over 1 MiB | |
+| `403` | the caller lacks `OutboundRequest:Execute`, is a federated principal (`federated_principal`), or is a lower-tier token | |
+| `404` | no such request (get) | |
+| `409` | the key was used with a different payload, the connection is paused, or the definition is not on the connection's list | change the key, or fix the connection |
+| `429` | the queue is full | `Retry-After: 30` and `retry_after_ms: 30000`, a fixed value |
+| `503` | the audit store or the request store is unavailable, or the store is busy | `Retry-After: 5`, `retry_after_ms: 5000`, a fixed value |
+| `503` `outcome_unknown` | the commit was lost: the request may or may not be queued; the audit row is `failure` although the request may exist | no hint: repeat with the same caller key only |
+
+A queue held by stuck rows (requests waiting for an operator) needs an operator, not a retry. A
+submit whose success audit row could not be stored still answers `202` or `200`, with
+`audit_persisted: false`; the request is queued and the missing row is repaired later: the
+reconciler writes an `outbound.request.submit` `success` row for it (`reconciled=true`, with the
+submitter named), whatever state the request has reached by then, once it is no longer sending. This repair is for a new request
+only: the lost row of an `existing: true` re-post is not repaired, and the first submit's own row
+stands for that request.
+
+Every `429`, and every `503` in the table except `outcome_unknown`, carries the `Retry-After`
+header and the same value in the body (a `503` answered because a gate is not wired carries none); the MCP
+tools carry `retry_after_ms` on a store fault, and a caller fault is an invalid-params error.
 
 ## What a submit checks
 
@@ -50,7 +142,7 @@ sender](outbound-sender.md#what-is-checked-at-send-time)). Nothing here opens a 
 
 ## Caller key and deduplication
 
-A caller key is optional. It is scoped to the submitter, the connection and the definition, so two
+A caller key is optional over REST and mandatory over MCP. It is scoped to the submitter, the connection and the definition, so two
 submitters can use the same key, and one cannot learn that another used it. A request with a key
 is bound to its payload: the pack name, version and a SHA-256 of the pack document, the definition,
 the connection, the registry version and the canonical variable bytes.
@@ -63,14 +155,79 @@ the connection, the registry version and the canonical variable bytes.
 - The same key and another payload is refused as `key_conflict`.
 - A pack edited without a version bump is another pack (its digest differs), so a key does not
   return a request made against the old text.
-- A finished request keeps its key: to try again after `dead` or `expired`, use a new key.
+- A finished request keeps its key: to try again after `dead`, `expired`, `cancelled` or `abandoned`,
+  use a new key.
+- A caller key is **not a complete duplicate guard**: a new key for the same payload queues a second
+  request, and after a pack upgrade the same key with the same variables is a conflict.
+- Over MCP the key is looked up, read-only, before a ticket is made: the same key and payload
+  answers with the existing request and no ticket, and a different payload answers `key_conflict`.
+- A retry after `outcome_unknown` or a timeout must use the same key.
+
+## Cancel and resolve
+
+Two operator actions end or move a request. Both need `OutboundRequest:Write` (Administrator only by
+default). An engine principal, a service-scoped token and an MCP operator-tier or read-only
+token are refused. A browser session also needs MFA step-up. The steps an operator
+follows are in the [operator runbook](outbound-runbook.md).
+
+Unlike a submit, cancel and resolve do not refuse a federated principal: one that holds
+`OutboundRequest:Write` may act. The audit row records the principal as given.
+
+**Cancel.** `POST /api/v1/outbound/requests/{id}/cancel` (MCP `cancel_outbound_request`) ends a
+`pending` or `retry_wait` request as `cancelled` (reason `operator_cancelled`). A request that is
+`sending` is refused with `409` `in_flight`: its attempt finishes first. Any other state is `409`
+`wrong_state`, naming the current state. Cancelling never calls the vendor.
+
+**Resolve.** `POST /api/v1/outbound/requests/{id}/resolve` (MCP `resolve_outbound_request`) acts on a
+`needs_resolution` request. The body is strict JSON (an unknown or repeated key is refused):
+
+| Field | Required | Meaning |
+|---|---|---|
+| `action` | yes | `delivered`, `send_again` or `abandon` |
+| `expected_attempt_no` | yes | the attempt number the operator read in the request view; a different current value is `409` `attempt_mismatch` and nothing changes |
+| `external_ref` | no | `delivered` only: the vendor's reference to the record, at most 256 bytes |
+| `confirm_duplicate_risk` | `send_again` only | must be `true` (see below), otherwise `422` `duplicate_risk_unconfirmed` and nothing changes |
+| `note` | no | free text, at most 256 bytes; stored in the audit row only |
+
+- `delivered`: the request ends `delivered` with reason `operator_delivered`, and `external_ref` if given.
+- `send_again`: the request returns to `pending` with its generation raised by one, so the wire key the
+  vendor sees changes. It gets a fresh lifetime of the default length (the original lifetime is not
+  kept), its attempt number keeps counting, and it keeps its original submitter, whose permission is
+  checked at send time as for any request. Reason `operator_resend`.
+- `abandon`: the request ends `abandoned` with reason `operator_abandoned`, which frees its queue slot.
+
+**Sending again can deliver the request twice.** If the first attempt reached the vendor, the vendor
+may already have acted on it, and a second send is a second effect. Yuzu cannot tell. The guard is
+the explicit `confirm_duplicate_risk`, MFA step-up (REST) or an approval ticket (MCP), and that the
+request is in `needs_resolution`.
+
+The MCP approval ticket of `cancel_outbound_request` and `resolve_outbound_request` shows the request
+id, the action, `expected_attempt_no` and `confirm_duplicate_risk`. It shows `note` and `external_ref`
+only as present or absent with a length in bytes, never their text; the ticket binds their exact bytes
+by a SHA-256 digest, so a call that changes either does not use the approval.
+
+A repeat of an action that already took effect on the request (same end state) answers `200` and changes
+nothing; a different action on a finished request is `409` `wrong_state`. Both routes write the audit
+row `attempted` before the change (no row, no change: `503`) and the outcome row after. When the request
+still owes the sender's outcome row for its earlier attempt, that row is written between the two (from the
+state and reason before the change) and its flag is cleared first; if it cannot be stored, nothing changes
+(`503`). Neither route
+opens a credential, resolves a name or sends.
+
+The get view lists the actions a request accepts (`accepted_actions`) and marks a request an operator
+ended or moved (`resolved_by_operator`). For a request in `needs_resolution` it also lists the attempts
+(number, when the send started, result, when it settled, and whether a result arrived late). A row the
+server cannot read answers `422` `unreadable_row` instead of a server fault. Cancel and abandon read only the row's classifying columns and work on such a
+row, except when it still owes its sender audit row: the server must then read the whole record to write that
+row and answers `503` with a retry hint until the row is readable or the audit debt is cleared (a known limit;
+the mitigation is to contact the administrator of the platform).
 
 ## The queue cap
 
-One global cap, no per-connection quota: at most 10,000 requests in `pending`, `sending`,
+One global cap, plus a bound of 2,500 queued requests per submitter (one submitter cannot take the whole queue): at most 10,000 requests in `pending`, `sending`,
 `retry_wait` or `needs_resolution`, holding at most 64 MiB of rendered body bytes. A submit over
 the cap is refused as `queue_full` (retry after 30 seconds). A request waiting for an operator
-holds capacity until the operator acts. The cap check and the insert run under one advisory lock,
+holds capacity until an operator cancels, resolves or abandons it. The cap check and the insert run under one advisory lock,
 so the cap is never exceeded by concurrent submits; the cost is that submits take turns, which is
 acceptable for the rate of an administrator-only queue. A submit that cannot get the lock or run
 its statements within 2 and 5 seconds is refused as `busy`.
@@ -87,15 +244,42 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
 - **Queued requests of a deleted connection** are not removed with it (there is no foreign key
   between the two stores). The sender ends each as `dead` with the reason `connection_removed`.
 - **Submit checks are advisory** (above).
-- **Nothing submits yet**, so nothing is sent ([outbound sender](outbound-sender.md)).
-- **A `dead` or `expired` request keeps its caller key.** To try the same payload again after one, the
-  submitter uses a new caller key: a repeat of the old key returns the first request.
+- **Nothing is sent without a pack.** No outbound pack ships in this release, so a fresh server has
+  no definition to submit.
+- **Requests waiting for an operator hold queue slots** until an operator acts. Nothing resolves or
+  expires a `needs_resolution` request automatically; the gauges
+  `yuzu_server_outbound_needs_resolution` and
+  `yuzu_server_outbound_needs_resolution_oldest_age_seconds` show the backlog.
+- **Revoking a token does not recall its queued requests.** The row records the id of the token
+  that submitted it, for the audit trail only; the send-time check is on the submitting user.
+- **A pack change after a request is queued ends it `dead`** (`pack_changed`). A resubmit with the
+  same caller key is then a key conflict: use a new key.
+- **Local administrators only.** A federated principal cannot submit (see How to submit).
+- **A caller key is not a complete duplicate guard** (see above).
+- **A `dead`, `expired`, `cancelled` or `abandoned` request keeps its caller key.** To try the same
+  payload again after one, the submitter uses a new caller key: a repeat of the old key returns the
+  first request.
+- **No replay of a `dead` request.** A `dead` or `expired` request is tried again by a new submit with a
+  new caller key.
+- **An operator's "delivered" is not verified.** Yuzu records the operator's word and marks the request
+  as resolved by an operator.
+- **Sending again can deliver the request twice** (see Cancel and resolve).
 
 ## Audit
 
+Cancel and resolve write `outbound.request.cancel` and `outbound.request.resolve` rows: `attempted`
+first, then the outcome. The detail names the request id, generation, the states before and after, the
+attempt number, the surface and the note; it holds whether a reference was given and its length,
+never the reference. A failure to store the outcome row after the change is counted in
+`yuzu_server_outbound_audit_failures_total` and does not undo the change.
+
+The REST and MCP surfaces, not the service, refuse a federated principal (an id containing a
+colon).
+
 A submit writes `outbound.request.submit` rows: `attempted` first, then `success` or `failure`.
-The detail names the connection id, pack, definition and the first 16 characters of the payload
-digest, and, on success, the state and whether the request already existed. It never holds a
+The detail names the connection id, pack, definition and the first 16
+characters of the payload digest, the surface (`rest` or `mcp`), the id of the API token and the approval id when there are any, and, on
+success, the state and whether the request already existed. The principal on the row is cut to 128 bytes. A submit refused before it is stored by the route (a federated principal, a malformed body) writes one `denied` row. It never holds a
 variable value or the caller key (only whether there was one).
 
 ## Start-up and observability
@@ -104,7 +288,10 @@ The server refuses to start if it cannot migrate the schema or if a table, colum
 unique anchor, the `id` default or the `audit_owed` index is missing. Metrics (no label names a
 connection, pack or definition): `yuzu_server_outbound_requests_total{state}`,
 `yuzu_server_outbound_queue_depth{state}`, `yuzu_server_outbound_queue_bytes` and
-`yuzu_server_outbound_submit_refused_total{reason}`. A read of the store that fails (`get`,
+`yuzu_server_outbound_submit_refused_total{reason}`, plus the gauges
+`yuzu_server_outbound_needs_resolution` and
+`yuzu_server_outbound_needs_resolution_oldest_age_seconds` and the counter
+`yuzu_server_outbound_operator_actions_total{action,result}`. A read of the store that fails (`get`,
 `list_by_state`, `count_queue`) is counted in
 `yuzu_server_outbound_request_read_degrade_total{reason}` (`store_not_open`, `pool_acquire_timeout`
 or `query_error`, pre-seeded at 0). `/health` and `/readyz` report the store as

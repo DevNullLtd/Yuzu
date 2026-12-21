@@ -5,6 +5,13 @@
 /// row may be missing: the audit store was down, or the process stopped between the settle and the
 /// audit write. The request keeps `audit_owed` set; this writes the row and clears the flag.
 ///
+/// A new request carries a second flag, `submit_audit_owed`, set by its insert and cleared once its
+/// submit success row is stored; one still set was lost (or the process stopped before the clear),
+/// whatever the request's state is once it is no longer sending. It is independent of `audit_owed`:
+/// this writes the `outbound.request.submit` success row (`reconciled=true`) for it and clears only
+/// that flag, so a request that is sent, held or settled in the meantime still gets its submit row
+/// and the sender's own flag and attempt guard are untouched.
+///
 /// It never changes a request's state and never sends, and it has no transport, so no path from an
 /// audit failure leads to a second send. A pass handles at most kReconcileBatch requests, oldest
 /// first, and stops at the first audit write that fails (the next pass tries again). It leaves
@@ -19,15 +26,15 @@
 /// A request whose stored columns cannot be built into a row (a state with no outcome, no
 /// reason) is counted and skipped: it is never deleted and its flag is never cleared.
 ///
-/// A request holds one flag, not one per attempt. If an attempt ends in `retry_wait` and its audit
-/// write fails, the next claim can be held (`paced`, `audit_unavailable`, claim lost) before a
-/// pass runs. A give-back to `retry_wait`, a reclaim of an expired claim that sent nothing and the
-/// expiry of the request keep the stored reason while the flag is set, so the reconciler writes
-/// ONE row, from the stored columns, with the earlier attempt's reason; its attempt number is the
-/// later claim's, and the earlier attempt gets no row of its own. A later claim that ends `dead` or
-/// `needs_resolution` writes its own reason, and the row describes that outcome. Delivered, dead
-/// and needs-resolution rows are never claimed again, so their rows are exact. No send and no state
-/// change follows from the reconciler.
+/// For the outcome row, a request holds one flag, not one per attempt. If an attempt ends in
+/// `retry_wait` and its audit write fails, the next claim can be held (`paced`,
+/// `audit_unavailable`, claim lost) before a pass runs. A give-back to `retry_wait`, a reclaim of
+/// an expired claim that sent nothing and the expiry of the request keep the stored reason while
+/// the flag is set, so the reconciler writes ONE row, from the stored columns, with the earlier
+/// attempt's reason; its attempt number is the later claim's, and the earlier attempt gets no row
+/// of its own. A later claim that ends `dead` or `needs_resolution` writes its own reason, and the
+/// row describes that outcome. Delivered, dead and needs-resolution rows are never claimed again,
+/// so their rows are exact. No send and no state change follows from the reconciler.
 ///
 /// The job runs on the leader only (background_jobs.hpp). The row is built only from stored
 /// columns: ids, names, state, reason, attempt number and whether a reference is held, never the
@@ -38,6 +45,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -57,9 +65,16 @@ inline constexpr std::chrono::seconds kReconcileInterval{30};
 inline constexpr std::size_t kReconcileBatch = 100;
 inline constexpr std::chrono::seconds kReconcileMinAge{10};
 
+/// The outcome row of one request, from its stored columns only; nullopt when the columns do not
+/// say what to record (a request that is `pending` or `sending`, or one with no reason). The one
+/// builder of this row: the reconciler writes it, and the operator resolution service writes it
+/// for an owed row just before an operator action would change the columns it is built from.
+[[nodiscard]] std::optional<SubmitAuditRow> build_outcome_row(const RequestRecord& request);
+
 /// What one pass did.
 struct ReconcileCounts {
-    std::size_t written = 0;  ///< outcome rows stored (the flag was cleared, or was already clear)
+    std::size_t written =
+        0; ///< rows stored, outcome or submit (the flag was cleared or already clear)
     std::size_t skipped = 0;  ///< could not be built into a row; flag kept
     std::size_t failed = 0;   ///< audit write failed (the pass stopped), or the flag stayed set
     bool store_error = false; ///< the owed list could not be read
@@ -75,6 +90,8 @@ public:
     list_audit_owed(std::size_t limit, std::chrono::seconds min_age) = 0;
     [[nodiscard]] virtual RequestResult<bool> mark_audit_written(std::string_view id,
                                                                  std::int32_t attempt_no) = 0;
+    /// Clears `submit_audit_owed` once the submit row is stored (false: it was already clear).
+    [[nodiscard]] virtual RequestResult<bool> mark_submit_audit_written(std::string_view id) = 0;
 };
 
 class StoreReconcilerBackend final : public ReconcilerBackend {
@@ -85,6 +102,7 @@ public:
     list_audit_owed(std::size_t limit, std::chrono::seconds min_age) override;
     [[nodiscard]] RequestResult<bool> mark_audit_written(std::string_view id,
                                                          std::int32_t attempt_no) override;
+    [[nodiscard]] RequestResult<bool> mark_submit_audit_written(std::string_view id) override;
 
 private:
     OutboundRequestStore& requests_;

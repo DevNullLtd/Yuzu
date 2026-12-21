@@ -9,9 +9,9 @@ repeating a mutation whose send may already have started (an ambiguous send is n
 read that failed, a not-sent, a refused-credential or a throttled answer waits and is sent again,
 see "What a result does").
 
-**Nothing can submit a request yet.** The submit surface arrives with a later release, so a running
-server has an empty queue and sends nothing. This page describes the code that will run once it
-does.
+Requests reach the queue through the submit surface ([outbound requests](outbound-requests.md)).
+The sender only sends what a local administrator submitted, and no outbound pack ships in this
+release, so a fresh server has nothing to send until a pack is installed.
 
 Four things build on that claim and recovery: at most one request is in flight per connection and
 a small pool of workers serves the queue, a request that was not sent waits a backoff (and a
@@ -54,7 +54,7 @@ backoff below). A **denial** ends it
 
 | Check | Outcome |
 |---|---|
-| The submitter is no longer permitted (it no longer holds the Administrator role, or its account is deactivated) | denial `submitter_not_permitted` |
+| The submitter is no longer permitted (it no longer holds `OutboundRequest:Execute`, its account is deactivated, or it is a federated principal) | denial `submitter_not_permitted` |
 | The submitter check could not be answered | hold `authority_unavailable` |
 | The connection no longer exists | denial `connection_removed` |
 | The connection could not be read | hold `store_unavailable` |
@@ -73,15 +73,20 @@ backoff below). A **denial** ends it
 | The intent audit row could not be stored | hold `audit_unavailable` |
 | An exception before the intent (nothing was sent) | hold `internal_error` |
 
-The submitter check in this release is "the principal still holds the Administrator role on an
-active account"; the first release of the engine is administrator-only. A grant row survives a
-deactivation, so the account must also be active (the same active-only account check that sign-in
-sessions use); a federated principal id, which has no local account row, is answered by the grant
-alone. It fails closed: when the grant or the account state cannot be read the request is held, not
-sent. The check reads the RBAC grant row, not the `role` column of the account, so it gives the same answer whether RBAC enforcement is on or off: a role-column change that leaves the grant row in place does not stop a queued send, so remove the grant. The principal is looked up byte for byte as a `user` principal id. A principal with no
-Administrator grant row is denied, whether or not RBAC enforcement is on: a legacy administrator
-account that has no grant row is denied too. PR 1.8 replaces this check with
-`OutboundRequest:Execute`.
+The submitter check is "the submitter still holds `OutboundRequest:Execute` and, for a local user,
+has an active account". A grant row survives a deactivation, so the local account must also still exist
+and be active. A submitter whose id contains a colon
+(a federated principal, which has no local account row) is refused without asking: the request ends
+`dead` with `submitter_not_permitted` and one audit row, and the same goes for an empty submitter.
+The submit surface never stores such a row; the rule covers one that reached the queue another way.
+The check fails closed: when the grant or the account state cannot be read, the request is held
+(`authority_unavailable`), not sent. With RBAC enforcement on, the grant is the error-aware
+permission read of `OutboundRequest:Execute`. With enforcement off, nothing grants the securable, so
+the check falls back to "holds the Administrator role" (the role the securable is seeded to), read
+from the grant row. When the enforcement state itself cannot be confirmed (a degraded view), the
+request is held. Removing the grant while a request is queued stops its send: it ends `dead`. The
+principal is looked up byte for byte as a `user` principal id. The decision is in
+`outbound_submitter_authority.hpp`.
 
 ## What a result does
 
@@ -203,8 +208,7 @@ A claim lasts two minutes. When it expires, the request is taken back:
 
 - **An `attempt` row exists** (the intent was written, so the request may have been sent): the
   request goes to `needs_resolution` with the reason `claim_lost_after_intent` and `audit_owed` set.
-  It waits for an operator, but no operator action to resolve it ships before PR 1.9 (see the known
-  limits). The attempt's result stays empty, so a late result can still be stored.
+  It waits for an operator, who resolves it ([operator runbook](outbound-runbook.md)). The attempt's result stays empty, so a late result can still be stored.
 - **No `attempt` row**: the request goes back to `retry_wait`, due now, with the reason
   `claim_lost_before_intent` (the stored reason is kept when an audit row is still owed). Nothing was
   sent.
@@ -236,7 +240,7 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
   operator, whatever the guarantee class: the class A re-send inside the vendor's dedup window and
   the probes that class B and C need are not built, because the one pack in this release is class D.
   Resending after a lost reply on 404, 410 or 412 (a vendor that answers a repeat with those) is part
-  of that later work. No operator action to resolve a `needs_resolution` request ships before PR 1.9.
+  of that later work. An operator resolves a `needs_resolution` request ([operator runbook](outbound-runbook.md)).
 - **A refused credential holds the connection for 15 minutes.** A request that gets a 401 waits in
   `retry_wait` (its own expiry still bounds it) and the whole connection is held for the same time,
   so a wrong or rotated credential delays every request queued behind it until an operator fixes it
@@ -268,10 +272,9 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
   row. Only the pre-send holds are throttled. A vendor that keeps failing therefore gets two audit
   rows and an `attempt` row per request for each retry until the request expires. No retention
   applies to attempt rows until PR 1.10.
-- **No alert rule and no operator action or inspection query ship with this release.** The
-  metrics and the audit rows are the only signals. The cancel and resolve actions for a stuck or
-  `needs_resolution` request are planned for PR 1.9. Nothing can submit a request yet, so the
-  series stay 0.
+- **No alert rule ships with this release.** The metrics and the audit rows are the signals; an
+  operator cancels or resolves a stuck or `needs_resolution` request through the REST routes or MCP
+  tools described in [outbound requests](outbound-requests.md#cancel-and-resolve). A request waiting for an operator holds queue slots until then.
 - **A send in flight is not stopped.** Pausing or deleting a connection lands for the next request,
   not the current one (up to 30 seconds). The transport has no cancel.
 - **A delayed former leader can still finish an HTTP request.** The fence and the attempt token stop
@@ -320,8 +323,8 @@ What the sender and its wiring borrow, and what is cleared or joined before the 
   database, so a restore reverts it and pausing the connections first does not help). Expect requests
   sent after the backup point to be sent again and check the vendor side. Synchronous commit applies
   to failover only: it lowers the chance that a standby lacks the last commits, and does nothing for
-  a restore. Nothing can submit a
-  request before PR 1.8, so this matters from that release; it is a prerequisite to settle there.
+  a restore. Requests can be
+  submitted from this release, so this matters now.
 - **Upgrading a fleet**: the deployment contract is a hard cutover (a fresh deployment; no
   in-place, rolling or mixed-version upgrade), so no drain procedure is given. A replica whose pack digest or definition set differs becomes the leader, ends every queued
   request of that pack `dead` (a changed digest or a definition change is a denial), and the caller
