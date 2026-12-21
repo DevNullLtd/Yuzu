@@ -1689,12 +1689,18 @@ TEST_CASE("echo plugin: a closing tcp socket whose insert failed is recorded on 
     // The row is this process's row on the endpoint, not every row on it. Other sockets on the host
     // can name the same remote endpoint (`loopback_tcp_rows`), and this first tick diffs against an
     // empty baseline, so each of them is a row too: on loaded shared runners an unnamed one was
-    // the second row of #7872. Residual: a socket of ANOTHER process with this binary's name whose
-    // peer is 127.0.0.1:<client port> folds into this row and makes its count 2 (a parallel shard of
-    // this binary accepting a loopback connection from that port number, which on Linux an
-    // auto-bound connect can share). And on a host with more closing sockets than the plugin's
-    // hourly set holds (20,000), the set clears itself and records every key again, so there this
-    // case passes whether or not a failed insert consumes the key.
+    // the second row of #7872. A socket of ANOTHER process with this binary's name whose peer is
+    // 127.0.0.1:<client port> folds into this very row (a parallel shard of this binary accepting a
+    // loopback connection from that port number, which on Linux an auto-bound connect can share),
+    // so the row's count is checked to be at least one, not exactly one: that each socket is
+    // recorded once is the synthetic diff cases' to prove ("closing-state rule matrix",
+    // test_echo_diff.cpp), not a live socket table's.
+    //
+    // Limits. The plugin's hourly set belongs to the process, not to this database: it outlives
+    // this session, so an earlier echo tick in this process and hour that admitted this row's key
+    // would leave the row unrecorded here (a false red). And once the set has taken more than its
+    // 20,000 keys in this process and hour it clears itself and records every key again, so past
+    // that this case passes whether or not a failed insert consumes the key (a false green).
     //
     // As root on macOS the nstat stream is the
     // primary tcp source and bypasses the poll leg under test, so the case is skipped there.
@@ -1746,7 +1752,7 @@ TEST_CASE("echo plugin: a closing tcp socket whose insert failed is recorded on 
     REQUIRE(wait_for_peer_fin(pair.server) == "fin");
 
     // The accepted end's row: its remote port is the client's. A first sighting already closing
-    // is recorded as a connection (connect_count 1).
+    // is recorded as a connection.
     // Read on the loopback address as well as the port, so no other address's row can match.
     const auto endpoint_rows = [&] {
         return loopback_tcp_rows(db_path, pair.client_port, "connect_count");
@@ -1777,12 +1783,14 @@ TEST_CASE("echo plugin: a closing tcp socket whose insert failed is recorded on 
     {
         // Every row on the endpoint and, on Linux, the kernel's view of the port, so a recurrence
         // shows which sockets the rows came from (#7872).
+        const bool counted = own.size() == 1 && !own[0][1].empty() && own[0][1] != "0" &&
+                             own[0][1].find_first_not_of("0123456789") == std::string::npos;
         INFO("rows for remote_port " << pair.client_port << " (process_name|connect_count):\n"
                                      << dump_rows(rows) << "socket table:\n"
-                                     << table_if(own.size() != 1, pair.client_port));
+                                     << table_if(!counted, pair.client_port));
         REQUIRE(own.size() == 1);
+        CHECK(counted);
     }
-    CHECK(own[0][1] == "1");
 
     // The half-closed client is still this process's and still on its port. A close_sock instead of
     // the half-close would free the port for another socket to bind (holding it does not stop every
