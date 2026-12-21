@@ -1692,15 +1692,18 @@ TEST_CASE("echo plugin: a closing tcp socket whose insert failed is recorded on 
     // the second row of #7872. A socket of ANOTHER process with this binary's name whose peer is
     // 127.0.0.1:<client port> folds into this very row (a parallel shard of this binary accepting a
     // loopback connection from that port number, which on Linux an auto-bound connect can share),
-    // so the row's count is checked to be at least one, not exactly one: that each socket is
-    // recorded once is the synthetic diff cases' to prove ("closing-state rule matrix",
-    // test_echo_diff.cpp), not a live socket table's.
+    // so the row's count is checked to be at least one, not exactly one; such a socket can also
+    // supply the row when this socket's own was lost (a false green, as with any count). That one diff of a socket
+    // first seen closing yields one event is the synthetic diff cases' to prove ("closing-state
+    // rule matrix", test_echo_diff.cpp); that the retry tick records the row once, not twice, is
+    // checked by no case now.
     //
-    // Limits. The plugin's hourly set belongs to the process, not to this database: it outlives
-    // this session, so an earlier echo tick in this process and hour that admitted this row's key
-    // would leave the row unrecorded here (a false red). And once the set has taken more than its
-    // 20,000 keys in this process and hour it clears itself and records every key again, so past
-    // that this case passes whether or not a failed insert consumes the key (a false green).
+    // Limits. The plugin's hourly set belongs to the loaded plugin, not to this database: while
+    // the library stays mapped (on Linux it does) it outlives this session, so an earlier echo
+    // tick in this process and hour that admitted this row's key would leave the row unrecorded
+    // here (a false red). And the set clears itself when the hour changes and when it is full
+    // (20,000 keys), so a clear between the two ticks lets this case pass even if a failed insert
+    // consumed the key (a false green).
     //
     // As root on macOS the nstat stream is the
     // primary tcp source and bypasses the poll leg under test, so the case is skipped there.
