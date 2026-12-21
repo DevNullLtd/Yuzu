@@ -119,9 +119,10 @@ def find_artifacts(api, repo, token, target, give_up_at):
     name = f"cifuzz-corpus-{target}"
     seen, totals, usable, unclear = set(), set(), [], False
     for page in range(1, MAX_PAGES + 1):
-        query = urllib.parse.urlencode({"name": name, "per_page": 100, "page": page})
+        paging = urllib.parse.urlencode({"per_page": 100, "page": page})
         with tempfile.TemporaryFile() as body:
-            get(f"{api}/repos/{repo}/actions/artifacts?{query}", token, body, give_up_at)
+            get(f"{api}/repos/{repo}/actions/artifacts?name={urllib.parse.quote(name)}&{paging}",
+                token, body, give_up_at)
             try:
                 answer = json.load(body)
                 total, records = int(answer["total_count"]), answer["artifacts"]
