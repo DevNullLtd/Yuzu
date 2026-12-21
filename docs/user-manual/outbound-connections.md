@@ -2,7 +2,9 @@
 
 An outbound connection is one HTTPS destination the server may send requests to, with the
 authentication it uses and the request definitions that may be sent through it. **Requests are submitted
-separately** ([outbound requests](outbound-requests.md)). This page covers administering connections. There is no dashboard page.
+separately** ([outbound requests](outbound-requests.md)). This page covers administering connections. There is no dashboard page. For a ServiceNow
+connection (host, authentication and which definitions to allow), see
+[the ServiceNow pack](../outbound-servicenow-pack.md).
 
 ## Permissions
 
