@@ -65,7 +65,8 @@
  *      each; a hop that probes as a link is `link`;
  *   4. the leaf is typed with fstatat(AT_SYMLINK_NOFOLLOW): a link is `link`; in the default mode a leaf that is not
  *      a regular file is `not_regular` and is not opened then (a device node can act on open: /dev/watchdog);
- *   5. the leaf is opened O_NOFOLLOW|O_NONBLOCK (OpenMode::path_only: any type, kPathFlag as in step 3, never read).
+ *   5. the leaf is opened O_NOFOLLOW|O_NONBLOCK (OpenMode::path_only: any type, kPathFlag as in step 3, never read;
+ *      a descriptor that fstat shows is a link, which O_PATH opens, is `link`).
  *      A FIFO, device node or directory swapped in between the typing and the open IS opened non-blocking and
  *      refused on its descriptor with no read; a socket's open fails and reads `io`. Each needs write access to the
  *      parent and a race;
@@ -556,6 +557,10 @@ namespace posix_detail {
     if (::fstat(file.fd(), &st) != 0) {
         out.err = errno;
         out.error = shared::ReadError::io;
+        return out;
+    }
+    if (S_ISLNK(st.st_mode)) { // O_PATH|O_NOFOLLOW lands on a link where O_RDONLY|O_NOFOLLOW answers ELOOP
+        out.error = shared::ReadError::symlink_refused;
         return out;
     }
     out.size = static_cast<std::uint64_t>(st.st_size);
