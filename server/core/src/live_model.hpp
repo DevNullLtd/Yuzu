@@ -121,7 +121,8 @@ struct LiveOsShape {
 /// construction), never positionally: a positional bool added after `columns` would
 /// silently bind to `rest_v1` (the hazard raised in review of #8122, which appended a
 /// positional `bool escaped_rows`). The `rest == {the served kinds}` and
-/// `escaped == {hw_memory, hw_processors, thermal, smart, volumes, wifi}` pins in
+/// `escaped == {hw_memory, hw_processors, thermal, smart, volumes, wifi, adapters, netconfig, arp,
+/// dns_cache}` pins in
 /// test_live_model.cpp are the tripwires for such a mis-port.
 struct LiveKind {
     std::string plugin;
@@ -153,8 +154,10 @@ struct LiveKind {
     bool rest_v1{false};
     /// True only for a kind whose producing action writes every free-text field of the row through
     /// yuzu::util::safe_output_field (a literal pipe becomes `\|`, a literal backslash is folded to
-    /// `/`; the remaining columns are numbers, a fixed enum, or pre-cleaned identity fields), so
-    /// parse_generic_rows() may split it on an UNESCAPED pipe and unescape (#7040). Leave it false
+    /// `/`) or yuzu::shared::row_field (a literal pipe becomes `\|`, interior backslashes are kept
+    /// and a trailing one is written as `/`, so a field never ends in a backslash); the remaining
+    /// columns are numbers, a fixed enum, or pre-cleaned identity fields. parse_generic_rows() may
+    /// then split it on an UNESCAPED pipe and unescape (#7040, #8152). Leave it false
     /// for any kind whose action writes raw text: a field ending in a backslash would then swallow
     /// the next separator. Set BY NAME beside each kind in the table. A kind whose producing action
     /// changes (hw_drivers moving to the `drivers_inventory` action, say) must flip this with it.

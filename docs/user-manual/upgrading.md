@@ -1063,7 +1063,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 **What to do.**
 
 - Treat an `enabled` value of `unknown` as neither enabled nor disabled.
-- Do not count an `error` row (`local_user|error|...`, `admin|error|...`, `group_member|error|...`) as an account or a member, or the `adapter|Error enumerating adapters|-|0|unknown` row as an adapter.
+- Do not count an `error` row (`local_user|error|...`, `admin|error|...`, `group_member|error|...`) as an account or a member, or the `adapter|Error enumerating adapters|-|0|unknown|-` row as an adapter.
 - A result or agent log line that names `abandoned_call_pending` means an earlier call is still blocked, and it names the read. Restore the Windows service behind that read: Volume Shadow Copy for `vss`, the Server service for shares and SMB sessions, the session manager for `wts_sessions`, the account database for accounts and members. If `abandoned_call_pending` persists once the service is healthy, restart the agent service: only a process restart frees a call that never returns (ADR-3008, "Consequences").
 
 **Scope of this note.** A supported deployment starts from a fresh database (see "Deployment contract (hard cutover)" in the Forensics section of this page); a development or UAT database seeded by an earlier build keeps `enabled` typed bool in its stored `device.users.local_users` definition, and this is not an upgrade procedure.
