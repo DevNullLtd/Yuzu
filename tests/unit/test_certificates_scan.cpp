@@ -2008,9 +2008,10 @@ struct Slice {
 };
 
 Slice run_slice_rows(std::vector<cd::Source> plan, const cd::Request& req, std::size_t slice_bytes = sc::kSliceBytes,
-                     std::size_t tail_reserve = sc::kTailReserve) {
+                     std::size_t tail_reserve = sc::kTailReserve, const cd::CursorShape& shape = {}) {
     cd::SliceEnv env;
     env.request = &req;
+    env.cursor = shape;
     env.make_plan = [&plan] { return std::move(plan); };
     env.key.value.fill(0x42);
     env.slice_bytes = slice_bytes;
@@ -2176,7 +2177,7 @@ TEST_CASE("scan rows: a scan cursor is refused by discover and a discover cursor
         tree.files["/r/c" + std::to_string(i) + ".pem"] = pem_of(der);
     // a slice small enough to hold one certificate: the first slice ends with a cursor row
     const cd::Request scan_req = request_with({}, cd::kScanSourceKinds);
-    const Slice first = run_slice_rows(one_root(tree), scan_req, 24u << 10, 8u << 10);
+    const Slice first = run_slice_rows(one_root(tree), scan_req, 24u << 10, 8u << 10, scan::kScanCursor);
     std::string cursor;
     for (const std::string& row : first.rows)
         if (row.starts_with("cursor|"))
@@ -2201,7 +2202,7 @@ TEST_CASE("scan rows: a scan cursor is refused by discover and a discover cursor
     for (int i = 0; i < 3; ++i)
         again.files["/r/c" + std::to_string(i) + ".pem"] = pem_of(der);
     const cd::Request resume_req = request_with({{"cursor", cursor}}, cd::kScanSourceKinds);
-    const Slice resumed = run_slice_rows(one_root(again), resume_req, 24u << 10, 8u << 10);
+    const Slice resumed = run_slice_rows(one_root(again), resume_req, 24u << 10, 8u << 10, scan::kScanCursor);
     CHECK(resumed.exit_code == 0);
     CHECK(resumed.trailer.starts_with("discover|ok|"));
     // and scan refuses a discover cursor the same way: take one from a one-object discover slice
@@ -2228,9 +2229,63 @@ TEST_CASE("scan rows: a scan cursor is refused by discover and a discover cursor
         if (row.starts_with("cursor|"))
             d_cursor = row.substr(7, row.find('|', 7) - 7);
     REQUIRE_FALSE(d_cursor.empty());
-    const Slice back = run_slice_rows(one_root(tree), request_with({{"cursor", d_cursor}}, cd::kScanSourceKinds));
+    const Slice back = run_slice_rows(one_root(tree), request_with({{"cursor", d_cursor}}, cd::kScanSourceKinds), sc::kSliceBytes,
+                                      sc::kTailReserve, scan::kScanCursor);
     CHECK(back.exit_code == 1);
     CHECK(back.trailer.starts_with("discover|invalid|bad_cursor|"));
+}
+
+TEST_CASE("scan cursor: the same request and plan under the discover and scan labels refuse each other's token before any read",
+          "[certificates_scan][rows]") {
+    int reads = 0;
+    // one source whose first read is cut: each slice ends with a cursor that names it
+    const auto cutting_plan = [&reads] {
+        cd::Source s;
+        s.id = "scan:/r";
+        s.kind = "file";
+        s.read = [&reads](const std::string& position, std::size_t, std::size_t) {
+            ++reads;
+            cd::Chunk c;
+            if (position.empty()) {
+                c.finished = false;
+                c.interrupted = true;
+                c.end_position = "p1";
+            }
+            return c;
+        };
+        std::vector<cd::Source> plan;
+        plan.push_back(std::move(s));
+        return plan;
+    };
+    const auto cursor_of = [](const Slice& s) {
+        for (const std::string& row : s.rows)
+            if (row.starts_with("cursor|"))
+                return row.substr(7, row.find('|', 7) - 7);
+        return std::string{};
+    };
+    const auto run_under = [&](const cd::CursorShape& shape, const std::string& cursor) {
+        const cd::Request req = cursor.empty() ? request_with({}, cd::kScanSourceKinds)
+                                               : request_with({{"cursor", cursor}}, cd::kScanSourceKinds);
+        return run_slice_rows(cutting_plan(), req, sc::kSliceBytes, sc::kTailReserve, shape);
+    };
+    const std::string scan_cursor = cursor_of(run_under(scan::kScanCursor, ""));
+    const std::string discover_cursor = cursor_of(run_under(cd::CursorShape{}, ""));
+    REQUIRE_FALSE(scan_cursor.empty());
+    REQUIRE_FALSE(discover_cursor.empty());
+
+    reads = 0;
+    const Slice into_discover = run_under(cd::CursorShape{}, scan_cursor);
+    CHECK(into_discover.exit_code == 1);
+    CHECK(into_discover.trailer.starts_with("discover|invalid|bad_cursor|"));
+    const Slice into_scan = run_under(scan::kScanCursor, discover_cursor);
+    CHECK(into_scan.exit_code == 1);
+    CHECK(into_scan.trailer.starts_with("discover|invalid|bad_cursor|"));
+    CHECK(reads == 0); // neither refusal read a source
+
+    // the controls: each action resumes the cursor it issued, over the same plan
+    CHECK(run_under(scan::kScanCursor, scan_cursor).exit_code == 0);
+    CHECK(run_under(cd::CursorShape{}, discover_cursor).exit_code == 0);
+    CHECK(reads > 0);
 }
 
 namespace {
@@ -2325,7 +2380,7 @@ TEST_CASE("scan rows: a truncated keystore is a partial coverage row through the
     CHECK(slice.trailer.find("coverage=partial") != std::string::npos);
 }
 
-TEST_CASE("scan rows: a changed list of local users is a changed plan, and the cursor of the old one is refused",
+TEST_CASE("scan rows: a user added after the cursor's root is read, and one added before it is reported once",
           "[certificates_scan][rows][roots]") {
     const std::string leaf = pem_of(raw_of(corpus::kRsaLeafHex));
     const auto make_tree = [&] {
@@ -2357,11 +2412,19 @@ TEST_CASE("scan rows: a changed list of local users is a changed plan, and the c
     const Slice same = run_slice_rows(plan_for(homes_a, *same_tree), resume_req, 24u << 10, 8u << 10);
     CHECK(same.exit_code == 0);
     CHECK(same.trailer.starts_with("discover|ok|"));
-    // the negative: one more user is another plan
-    auto changed_tree = make_tree();
-    const Slice changed = run_slice_rows(plan_for(homes_b, *changed_tree), resume_req, 24u << 10, 8u << 10);
-    CHECK(changed.exit_code == 1);
-    CHECK(changed.trailer.starts_with("discover|invalid|bad_cursor|"));
+    // a user whose roots sort after the one the cursor stands in is a source the run has not reached: it is read
+    auto after_tree = make_tree();
+    const Slice after = run_slice_rows(plan_for(homes_b, *after_tree), resume_req);
+    CHECK(after.exit_code == 0);
+    CHECK(any_row_has(after, "coverage|scan:/home/bob/"));
+    // a user whose roots sort before it changes the sources the cursor saw before its own: one counted row for the plan,
+    // and the source the cursor stands in is read on
+    const std::vector<scan::LocalUser> homes_c = {{"zed", "/aaa"}, {"alice", "/home/alice"}};
+    auto before_tree = make_tree();
+    const Slice before = run_slice_rows(plan_for(homes_c, *before_tree), resume_req, 24u << 10, 8u << 10);
+    CHECK(before.exit_code == 0);
+    CHECK(any_row_has(before, "coverage|plan|plan|partial|plan_changed|"));
+    CHECK(before.trailer.find("coverage=partial") != std::string::npos);
 }
 
 TEST_CASE("scan roots: the per-user profiles row is one definition, in the closed table", "[certificates_scan][roots]") {
@@ -2927,7 +2990,7 @@ TEST_CASE("scan throw: a listing that throws once is that directory's gap with n
     CHECK(log.text().find("a root check ended with an exception") != std::string::npos);
 }
 
-TEST_CASE("scan throw: a stop hook that throws is a try at the position the read started from, and the third ends the root",
+TEST_CASE("scan throw: a stop hook that throws spends no try, and every slice ends where the first began",
           "[certificates_scan][stall][throw]") {
     StallRig rig;
     rig.mem.add_file("/r/b/c.pem", "");
@@ -2937,19 +3000,17 @@ TEST_CASE("scan throw: a stop hook that throws is a try at the position the read
     const auto read = cd::file_reader(pem_only_root(true), leg);
     LogCapture log;
 
-    const cd::Chunk one = read("", 256, 1u << 24);
-    REQUIRE(one.ok); // never a failed slice with the cursor it was given
-    CHECK_FALSE(one.finished);
-    CHECK(tries_of(one) == 1);
-    CHECK(one.gaps.empty());
-    const cd::Chunk two = read(one.end_position, 256, 1u << 24);
-    REQUIRE(two.ok);
-    CHECK(tries_of(two) == 2);
-    const cd::Chunk three = read(two.end_position, 256, 1u << 24);
-    REQUIRE(three.ok);
-    CHECK(three.finished); // nothing was entered: the root's own listing ends the source
-    CHECK(has_gap(three, "no_progress"));
-    CHECK(three.items.empty());
+    std::string position;
+    for (std::uint32_t slice = 0; slice < 2 * cd::kMaxReadTries; ++slice) {
+        const cd::Chunk threw = read(position, 256, 1u << 24);
+        REQUIRE(threw.ok); // never a failed slice with the cursor it was given
+        CHECK_FALSE(threw.finished);
+        CHECK(tries_of(threw) == 0);
+        CHECK(threw.gaps.empty());
+        CHECK(threw.items.empty());
+        position = threw.end_position;
+    }
+    CHECK(position.empty()); // nothing was entered: the driver's stall count ends a source that never moves
     const std::string logged = log.text();
     CHECK(logged.find("a walk ended with an exception outside a listing") != std::string::npos);
     CHECK(logged.find("secret-store") == std::string::npos);
