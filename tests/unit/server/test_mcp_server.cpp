@@ -67635,6 +67635,49 @@ TEST_CASE("MCP fleet-read gate refusal: a JSON-RPC error with the request id and
     CHECK(rest_body.at("meta").at("api_version") == "v1");
 }
 
+TEST_CASE("MCP gate refusals (#10831): the real permission and list-read gates answer JSON-RPC "
+          "through a tool call, and a gate called directly keeps REST's bytes on any path",
+          "[pg][mcp][execution][owner_rig][gate][10831]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    OwnerRig r{db.dsn()};
+    McpTestServer ts;
+    r.wire_mcp(ts);
+    ts.start("readonly");
+
+    // dan holds no grant: require_permission refuses list_api_tokens, require_list_read refuses
+    // list_plugin_config.
+    for (const char* tool : {"list_api_tokens", "list_plugin_config"}) {
+        INFO(tool);
+        const auto res = mcp_tool_as(ts, r.creds.mcp_dan, tool, "{}");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body.at("jsonrpc") == "2.0");
+        CHECK(body.at("id") == 5557);
+        CHECK(body.at("error").at("code") == kPermissionDenied);
+        CHECK_FALSE(body.at("error").at("data").at("correlation_id").get<std::string>().empty());
+    }
+
+    // The gate itself writes REST only: the rewrite belongs to the MCP handlers, so a path that
+    // merely starts like the MCP one is never rewritten.
+    for (const char* path : {"/mcp/v1/", "/mcp/v1x"}) {
+        INFO(path);
+        httplib::Request req;
+        req.path = path;
+        req.body = R"({"jsonrpc":"2.0","method":"tools/call","id":5557})";
+        req.headers.emplace("Authorization", "Bearer " + r.creds.dan);
+        httplib::Response res;
+        const auto gate = r.auth->require_fleet_read(req, res, "Execution", "Read");
+        REQUIRE_FALSE(gate.has_value());
+        CHECK(res.status == 403);
+        const auto body = nlohmann::json::parse(res.body);
+        CHECK_FALSE(body.contains("jsonrpc"));
+        CHECK_FALSE(body.contains("id"));
+        CHECK(body.at("error").at("code") == 403);
+        CHECK(body.at("meta").at("api_version") == "v1");
+    }
+}
+
 TEST_CASE("MCP execution tools: summarize_working_set kind=execution keys on the owner key",
           "[pg][mcp][execution][owner_rig][owner_key][5557]") {
     YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
