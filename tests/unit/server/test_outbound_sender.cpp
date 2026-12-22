@@ -432,7 +432,7 @@ TEST_CASE("sender: the body holds the request id, the same after a send again, w
                                  row.result + "|" + row.detail;
         INFO(rest);
         CHECK(rest.find(kId) == std::string::npos);
-        CHECK(rest.find("trace") == std::string::npos);
+        CHECK(rest.find("\"trace\"") == std::string::npos); // the body key, not the definition id
         CHECK(rest.find(kTitle) == std::string::npos);
     }
     CHECK(rig.metrics.serialize().find(kId) == std::string::npos);

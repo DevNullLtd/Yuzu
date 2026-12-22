@@ -344,7 +344,7 @@ TEST_CASE("T-CON render: the request id goes in the body only, once, and only wh
             CHECK(other->headers == base->headers);
             // The id is a value the server supplies; one the encoder would not accept as a key
             // is refused, and a body is never sent with an empty trace.
-            for (const std::string id :
+            for (const std::string& id :
                  {std::string{}, std::string{"a/b"}, std::string{"a b"}, std::string(65, 'x')}) {
                 INFO("id of " << id.size() << " bytes");
                 const auto r = with_id(id);
