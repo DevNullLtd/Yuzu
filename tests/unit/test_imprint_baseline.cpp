@@ -3476,7 +3476,7 @@ TEST_CASE("imprint baseline: a left file whose fenced write is stale stays liste
     CHECK(r.step_state.rehash_left.size() == 1);
 }
 
-TEST_CASE("imprint baseline: a left file that is no longer pending is dropped without a read",
+TEST_CASE("imprint baseline: a left file that does not wait for a hash is dropped without a read",
           "[imprint][baseline][lookup][rehash]") {
     Rig r;
     one_hashed_file(r);
