@@ -2337,6 +2337,19 @@ and levels the agent sends.
   `permission_denied` with `linux:swap:denied`. The stored sections are served by
   `GET /api/v1/hardware/{id}` and the MCP `get_hardware_ci` tool, and the Overview lens of the
   device's Hardware page renders them.
+  Four derived cells ride beside the stored scalars on `GET /api/v1/hardware/{id}`,
+  `GET /api/v1/hardware-ci` and the MCP tools `get_hardware_ci` and `list_hardware_ci_records`:
+  `device_type`, `cpu_family`, `cpu_generation` and `marketing_name`, each with a `_source` key
+  that is `derived` when the value is set. The server computes them when it serves the record,
+  from the stored chassis type, model and CPU model. They are not stored, they do not change
+  `content_hash` or `changed_at`, and the Hardware page does not show them. `device_type` is
+  `laptop`, `desktop`, `server` or `tablet`, taken from the stored chassis type when there is
+  one and otherwise from a Mac's model identifier. `cpu_generation` is the number the vendor
+  encodes in the model number, so a model number that encodes none gives a family alone, and a
+  CPU model string outside the rules gives nothing. `marketing_name` is set only for a model
+  identifier in the server's built-in table and is `null` for every other. A consumer takes the
+  derived cells from every row of a full walk; a delta pull does not deliver them on a record
+  whose stored content did not change (see [REST API](rest-api.md)).
   `blob_version` says which format an agent last sent. A device whose agent is still on
   the original format has **no** section rows stored — read that as "not stored", not
   "the device has none". A section reported `constrained` with reason `server_cap:<n>`
