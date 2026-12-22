@@ -6,7 +6,7 @@
 | **What it does** | Management-plane posture: which plane controls the device (facts only) |
 | **Version** | 1.0.0 |
 | **Kind** | Collector · read-only · gathered (crossplatform.security.mgmt_posture) |
-| **Platforms** | Windows 🟡 planned · macOS ✅ · Linux 🟡 constrained |
+| **Platforms** | Windows 🟡 constrained · macOS ✅ · Linux 🟡 constrained |
 | **Actions** | `posture` (definition `crossplatform.security.mgmt_posture`) |
 | **Security** | securable `Inventory` · operation Read · risk Low · dispatch ReadOnly · approval gate None |
 | **Roles** | execute: endpoint-admin, endpoint-operator · author: content-author |
@@ -85,11 +85,11 @@ The macOS leg has exactly three outcomes, and only the last one carries data row
 <!-- BEGIN GENERATED: plugin-doc-gen capability -->
 | Action | Windows | macOS | Linux |
 |---|---|---|---|
-| `posture` | 🟡 planned · rung 1 · NetGetJoinInformation + HKLM\\SOFTWARE\\Microsoft\\Enrollments and CloudDomainJoin\\JoinInfo registry reads | ✅ supported · rung 2 · subprocess_runner:/usr/bin/profiles status -type enrollment | 🟡 constrained · rung 1 · /etc/sssd/sssd.conf + /etc/sssd/conf.d/*.conf active domains, /etc/ipa/default.conf and /etc/krb5.keytab presence (bounded file reads) |
+| `posture` | 🟡 constrained · rung 1 · NetGetJoinInformation (bounded, agent-core) + bounded registry reads of HKLM\\SOFTWARE\\Microsoft\\Enrollments and SYSTEM\\CurrentControlSet\\Control\\CloudDomainJoin\\JoinInfo | ✅ supported · rung 2 · subprocess_runner:/usr/bin/profiles status -type enrollment | 🟡 constrained · rung 1 · /etc/sssd/sssd.conf + /etc/sssd/conf.d/*.conf active domains, /etc/ipa/default.conf and /etc/krb5.keytab presence (bounded file reads) |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
 
-- **`posture` / Windows** — not read yet: one unsupported status row, windows:planned
+- **`posture` / Windows** — enrolment and tenant as recorded in the registry, not the live service state; an enrolment is a record with a discovery URL, a record without one is not counted; the enrolled-device rows are unit-tested from the documented key layout and have not been captured on an enrolled host; SCCM is the sccm plugin; the domain is device_identity.domain
 - **`posture` / macOS** — MDM enrolment only; AD binding is device_identity.domain; Jamf not read
 - **`posture` / Linux** — configuration as written, not the live join state; sssd.conf is root 0600, so an agent without CAP_DAC_READ_SEARCH reports permission_denied (plane unknown), never not-joined; an agent with it (or root) reads it in full
 <!-- END GENERATED -->
@@ -153,7 +153,7 @@ Every row is pipe-delimited; field 0 is the row kind and the first row is always
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-22 · LocalSystem (elevated) · leg-hash 39319322f1b1
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-22 · LocalSystem (elevated) · leg-hash 7638e5e0957a
 
 ```
 == action=posture
@@ -165,7 +165,7 @@ tenant_id|-
 [result_status] OK / FULL
 ```
 
-**macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-22 · euid 501 · leg-hash 39319322f1b1
+**macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-22 · euid 501 · leg-hash 7638e5e0957a
 
 ```
 == action=posture
@@ -177,7 +177,7 @@ tenant_id|-
 [result_status] OK / FULL
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-22 · euid 0 · leg-hash 39319322f1b1
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-22 · euid 0 · leg-hash 7638e5e0957a
 
 ```
 == action=posture

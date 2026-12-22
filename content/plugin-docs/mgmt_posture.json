@@ -19,10 +19,10 @@
           "support": "supported"
         },
         "windows": {
-          "fallback": "not read yet: one unsupported status row, windows:planned",
-          "mechanism": "NetGetJoinInformation + HKLM\\\\SOFTWARE\\\\Microsoft\\\\Enrollments and CloudDomainJoin\\\\JoinInfo registry reads",
+          "fallback": "enrolment and tenant as recorded in the registry, not the live service state; an enrolment is a record with a discovery URL, a record without one is not counted; the enrolled-device rows are unit-tested from the documented key layout and have not been captured on an enrolled host; SCCM is the sccm plugin; the domain is device_identity.domain",
+          "mechanism": "NetGetJoinInformation (bounded, agent-core) + bounded registry reads of HKLM\\\\SOFTWARE\\\\Microsoft\\\\Enrollments and SYSTEM\\\\CurrentControlSet\\\\Control\\\\CloudDomainJoin\\\\JoinInfo",
           "rung": "1",
-          "support": "planned"
+          "support": "constrained"
         }
       }
     }
@@ -65,7 +65,7 @@
     "gathered": true,
     "mutating": false
   },
-  "leg_hash": "39319322f1b1",
+  "leg_hash": "7638e5e0957a",
   "manifest_version": 1,
   "name": "mgmt_posture",
   "outputs": [
@@ -139,7 +139,7 @@
   "platforms": {
     "linux": "constrained",
     "macos": "supported",
-    "windows": "planned"
+    "windows": "constrained"
   },
   "privileges": [
     {
@@ -248,7 +248,7 @@
       "stamp": {
         "date": "2026-12-22",
         "host_class": "vm",
-        "leg_hash": "39319322f1b1",
+        "leg_hash": "7638e5e0957a",
         "os": "linux",
         "os_version": "Ubuntu 26.04.1 LTS x86_64",
         "privilege": "euid 0"
@@ -280,7 +280,7 @@
       "stamp": {
         "date": "2026-12-22",
         "host_class": "bare-metal",
-        "leg_hash": "39319322f1b1",
+        "leg_hash": "7638e5e0957a",
         "os": "macos",
         "os_version": "macOS 27.3.1 arm64",
         "privilege": "euid 501"
@@ -312,7 +312,7 @@
       "stamp": {
         "date": "2026-12-22",
         "host_class": "bare-metal",
-        "leg_hash": "39319322f1b1",
+        "leg_hash": "7638e5e0957a",
         "os": "windows",
         "os_version": "Windows 10.0.26300 x86_64",
         "privilege": "LocalSystem (elevated)"
