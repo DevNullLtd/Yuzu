@@ -13,7 +13,9 @@
 #include <array>
 #include <cstddef>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace yuzu::server {
 
@@ -207,6 +209,187 @@ device_type_from_model_identifier(std::string_view identifier) noexcept {
         if (*prefix == desktop)
             return kDeviceTypeDesktop;
     return std::nullopt;
+}
+
+/// A CPU model token is read only up to this many bytes.
+inline constexpr std::size_t kCpuModelTokenMaxLen = 8;
+
+/// The family a CPU model string names and, when the model number encodes one, its generation.
+struct CpuLineage {
+    std::string family;
+    std::optional<int> generation;
+};
+
+namespace derived_detail {
+
+constexpr bool is_upper(char c) noexcept {
+    return c >= 'A' && c <= 'Z';
+}
+
+/// A well-formed model token: 1..kCpuModelTokenMaxLen bytes, every byte in [0-9A-Z]. `lead` is
+/// the leading maximal digit run, `suffix` the rest (empty, or a letter then [0-9A-Z] bytes).
+struct ModelToken {
+    std::string_view lead;
+    std::string_view suffix;
+};
+
+constexpr std::optional<ModelToken> parse_model_token(std::string_view t) noexcept {
+    if (t.empty() || t.size() > kCpuModelTokenMaxLen)
+        return std::nullopt;
+    std::size_t digits = 0;
+    for (const char c : t) {
+        if (!is_digit(c) && !is_upper(c))
+            return std::nullopt;
+    }
+    while (digits < t.size() && is_digit(t[digits]))
+        ++digits;
+    return ModelToken{t.substr(0, digits), t.substr(digits)};
+}
+
+constexpr int digit_at(std::string_view s, std::size_t i) noexcept {
+    return s[i] - '0';
+}
+
+constexpr bool all_upper_letters(std::string_view s) noexcept {
+    for (const char c : s)
+        if (!is_upper(c))
+            return false;
+    return true;
+}
+
+/// `Apple M<d>` (d: 1-2 digits, first 1-9) with at most one ` Pro`, ` Max` or ` Ultra`.
+inline std::optional<CpuLineage> apple_lineage(std::string_view raw) {
+    constexpr std::string_view head = "Apple M";
+    if (raw.substr(0, head.size()) != head)
+        return std::nullopt;
+    auto rest = raw.substr(head.size());
+    std::size_t n = 0;
+    while (n < rest.size() && is_digit(rest[n]))
+        ++n;
+    if (n < 1 || n > 2 || rest[0] == '0')
+        return std::nullopt;
+    const auto tail = rest.substr(n);
+    if (!tail.empty() && tail != " Pro" && tail != " Max" && tail != " Ultra")
+        return std::nullopt;
+    const int gen = n == 1 ? digit_at(rest, 0) : digit_at(rest, 0) * 10 + digit_at(rest, 1);
+    return CpuLineage{std::string(head) + std::string(rest.substr(0, n)), gen};
+}
+
+/// `i<3|5|7|9>-<model>`: the generation the model number encodes, when it encodes one.
+inline std::optional<int> core_i_generation(const ModelToken& m) noexcept {
+    if (m.suffix.size() > 3)
+        return std::nullopt;
+    const std::size_t len = m.lead.size();
+    if (len != 4 && len != 5)
+        return std::nullopt;
+    const int first = digit_at(m.lead, 0);
+    if (len == 4 && first >= 2)
+        return first;
+    const int pair = first * 10 + digit_at(m.lead, 1);
+    return pair >= 10 && pair <= 14 ? std::optional<int>(pair) : std::nullopt;
+}
+
+inline std::optional<CpuLineage> core_lineage(const std::vector<std::string_view>& t,
+                                              std::size_t at) {
+    if (at + 1 >= t.size())
+        return std::nullopt;
+    const auto next = t[at + 1];
+    if (next == "Ultra") {
+        if (at + 2 >= t.size() || !(t[at + 2] == "3" || t[at + 2] == "5" || t[at + 2] == "7" ||
+                                    t[at + 2] == "9"))
+            return std::nullopt;
+        CpuLineage out{"Core Ultra " + std::string(t[at + 2]), std::nullopt};
+        if (at + 3 >= t.size())
+            return out;
+        const auto m = parse_model_token(t[at + 3]);
+        if (!m)
+            return std::nullopt;
+        if (m->lead.size() == 3 && m->lead[0] != '0' && m->suffix.size() <= 2 &&
+            all_upper_letters(m->suffix))
+            out.generation = digit_at(m->lead, 0);
+        return out;
+    }
+    if (next.size() == 2 && next[0] == 'i' && (next[1] == '3' || next[1] == '5' ||
+                                               next[1] == '7' || next[1] == '9'))
+        return CpuLineage{"Core " + std::string(next), std::nullopt};
+    if (next.size() < 4 || next[0] != 'i' || next[2] != '-' ||
+        !(next[1] == '3' || next[1] == '5' || next[1] == '7' || next[1] == '9'))
+        return std::nullopt;
+    const auto m = parse_model_token(next.substr(3));
+    if (!m)
+        return std::nullopt;
+    return CpuLineage{"Core " + std::string(next.substr(0, 2)), core_i_generation(*m)};
+}
+
+inline std::optional<CpuLineage> ryzen_lineage(const std::vector<std::string_view>& t,
+                                               std::size_t at) {
+    if (at + 1 >= t.size())
+        return std::nullopt;
+    if (t[at + 1] == "Threadripper")
+        return CpuLineage{"Ryzen Threadripper", std::nullopt};
+    if (!(t[at + 1] == "3" || t[at + 1] == "5" || t[at + 1] == "7" || t[at + 1] == "9"))
+        return std::nullopt;
+    CpuLineage out{"Ryzen " + std::string(t[at + 1]), std::nullopt};
+    std::size_t next = at + 2;
+    if (next < t.size() && t[next] == "PRO")
+        ++next;
+    if (next >= t.size())
+        return out;
+    const auto m = parse_model_token(t[next]);
+    if (!m)
+        return std::nullopt;
+    if (m->lead.size() == 4 && m->lead[0] != '0' && m->suffix.size() <= 4)
+        out.generation = digit_at(m->lead, 0);
+    return out;
+}
+
+} // namespace derived_detail
+
+/// The CPU family and generation a model string names, under a closed whole-token grammar:
+/// every comparison is exact and case-sensitive and nothing matches by prefix. A string no rule
+/// covers, or one naming two families, derives nothing; a family whose model number encodes no
+/// generation derives the family alone.
+[[nodiscard]] inline std::optional<CpuLineage> cpu_lineage_from_model(std::string_view model) {
+    if (model.size() > kDerivationMaxInputBytes)
+        return std::nullopt;
+    if (model.substr(0, 5) == "Apple")
+        return derived_detail::apple_lineage(model);
+    std::string clean;
+    for (std::size_t i = 0; i < model.size();) {
+        if (model.substr(i, 3) == "(R)")
+            i += 3;
+        else if (model.substr(i, 4) == "(TM)")
+            i += 4;
+        else
+            clean += model[i++];
+    }
+    std::vector<std::string_view> tokens;
+    for (std::size_t i = 0; i < clean.size();) {
+        if (clean[i] == ' ') {
+            ++i;
+            continue;
+        }
+        const auto end = clean.find(' ', i);
+        const auto stop = end == std::string::npos ? clean.size() : end;
+        tokens.emplace_back(clean.data() + i, stop - i);
+        i = stop;
+    }
+    constexpr std::array<std::string_view, 8> markers{"Core",    "Xeon",  "Pentium", "Celeron",
+                                                      "Atom",    "Ryzen", "EPYC",    "Athlon"};
+    std::size_t found = 0, at = 0;
+    for (std::size_t i = 0; i < tokens.size(); ++i)
+        if (derived_detail::contains(markers, tokens[i])) {
+            ++found;
+            at = i;
+        }
+    if (found != 1)
+        return std::nullopt;
+    const auto marker = tokens[at];
+    if (marker == "Core")
+        return derived_detail::core_lineage(tokens, at);
+    if (marker == "Ryzen")
+        return derived_detail::ryzen_lineage(tokens, at);
+    return CpuLineage{std::string(marker), std::nullopt};
 }
 
 } // namespace yuzu::server

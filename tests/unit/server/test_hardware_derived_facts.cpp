@@ -158,3 +158,120 @@ TEST_CASE("derived facts: device type from a model identifier", "[hardware][deri
     const std::string over = "iMac1,1" + std::string(kDerivationMaxInputBytes, ' ');
     CHECK_FALSE(device_type_from_model_identifier(over).has_value());
 }
+
+namespace {
+
+struct LineageCase {
+    std::string_view model;
+    std::string_view family;
+    int generation; // 0 = no generation derived
+};
+
+} // namespace
+
+TEST_CASE("derived facts: cpu lineage yields family and generation", "[hardware][derived]") {
+    // Literal model strings as the agents report them.
+    constexpr std::array<LineageCase, 14> cases{{
+        {"Intel(R) Core(TM) i7-8565U CPU @ 1.80GHz", "Core i7", 8},
+        {"Intel(R) Core(TM) i7-1185G7 @ 3.00GHz", "Core i7", 11},
+        {"Intel(R) Core(TM) i5-10210U CPU @ 1.60GHz", "Core i5", 10},
+        {"Intel(R) Core(TM) i7-1068NG7 CPU @ 2.30GHz", "Core i7", 10},
+        {"13th Gen Intel(R) Core(TM) i9-13900KF", "Core i9", 13},
+        {"Intel(R) Core(TM) Ultra 7 155H", "Core Ultra 7", 1},
+        {"Intel(R) Core(TM) Ultra 7 265KF", "Core Ultra 7", 2},
+        {"AMD Ryzen 7 5800X 8-Core Processor", "Ryzen 7", 5},
+        {"AMD Ryzen 7 PRO 4750U with Radeon Graphics", "Ryzen 7", 4},
+        {"AMD Ryzen 9 7945HX3D", "Ryzen 9", 7},
+        {"Apple M4", "Apple M4", 4},
+        {"Apple M2 Pro", "Apple M2", 2},
+        {"Apple M1 Max", "Apple M1", 1},
+        {"Apple M2 Ultra", "Apple M2", 2},
+    }};
+    REQUIRE(cases.size() == 14);
+    for (const auto& c : cases) {
+        INFO(c.model);
+        const auto l = cpu_lineage_from_model(c.model);
+        REQUIRE(l.has_value());
+        CHECK(l->family == c.family);
+        REQUIRE(l->generation.has_value());
+        CHECK(*l->generation == c.generation);
+    }
+}
+
+TEST_CASE("derived facts: cpu lineage yields the family alone", "[hardware][derived]") {
+    constexpr std::array<LineageCase, 20> cases{{
+        {"Intel(R) Core(TM) i5 CPU 750 @ 2.67GHz", "Core i5", 0},
+        {"Intel Core i5-123", "Core i5", 0},
+        {"Intel Core i5-1234567", "Core i5", 0},
+        {"Intel Core i3-N305", "Core i3", 0},
+        {"Intel Core i7-7Y75", "Core i7", 0},
+        {"Intel Core i5-15999U", "Core i5", 0},
+        {"Intel Core i7-8565ABCD", "Core i7", 0},
+        {"Intel Core Ultra 7 155HXK", "Core Ultra 7", 0},
+        {"Intel Core Ultra 7", "Core Ultra 7", 0},
+        {"AMD Ryzen 7 58000X", "Ryzen 7", 0},
+        {"AMD Ryzen 7 0800X", "Ryzen 7", 0},
+        {"AMD Ryzen 5 220", "Ryzen 5", 0},
+        {"AMD Ryzen 7", "Ryzen 7", 0},
+        {"Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz", "Xeon", 0},
+        {"Intel(R) Pentium(R) CPU G4560 @ 3.50GHz", "Pentium", 0},
+        {"Intel(R) Celeron(R) N4020 CPU @ 1.10GHz", "Celeron", 0},
+        {"Intel(R) Atom(TM) CPU N270 @ 1.60GHz", "Atom", 0},
+        {"AMD Ryzen Threadripper 3970X 32-Core Processor", "Ryzen Threadripper", 0},
+        {"AMD EPYC 7763 64-Core Processor", "EPYC", 0},
+        {"AMD Athlon 3000G with Radeon Graphics", "Athlon", 0},
+    }};
+    REQUIRE(cases.size() == 20);
+    for (const auto& c : cases) {
+        INFO(c.model);
+        const auto l = cpu_lineage_from_model(c.model);
+        REQUIRE(l.has_value());
+        CHECK(l->family == c.family);
+        CHECK_FALSE(l->generation.has_value());
+    }
+}
+
+TEST_CASE("derived facts: cpu lineage yields nothing outside the closed rules",
+          "[hardware][derived]") {
+    constexpr std::array<std::string_view, 33> none{
+        "Intel Core i50", "Intel Core i5garbage", "Intel Core i5-8250u", "Intel Core i5-8250U!",
+        "Intel Core i5-", "Intel Core i4-8250U", "Intel Core m3-7Y30", "Intel Core Processor",
+        "Intel Core", "Intel Core Ultra 4 155H", "Intel Core Ultra 7 155garbage",
+        "Intel Core Ultra", "AMD Ryzen 7 5800garbage", "AMD Ryzen AI 9 HX 370",
+        "AMD Ryzen 6 5600X", "AMD Ryzen", "AMD Ryzen Embedded V1605B",
+        // two markers, the same marker twice included
+        "Intel Xeon Core i5-8250U", "AMD Ryzen 7 5800X Core i7-8700", "Intel Core i5-8250U Core",
+        "Intel Core i5-8250U Core i7-8700",
+        // not markers
+        "Intel(R) Core(TM)2 Duo CPU E8400", "8-Core Processor", "AMD Athlon(tm) II X2",
+        // Apple
+        "Apple M", "Apple M0", "Apple M123", "Apple M2 Extreme", "Apple M2  Pro",
+        "Apple M2 Xeon",
+        // no rule
+        "", "unknown", "-"};
+    REQUIRE(none.size() == 33);
+    for (const auto n : none) {
+        INFO(n);
+        CHECK_FALSE(cpu_lineage_from_model(n).has_value());
+    }
+}
+
+TEST_CASE("derived facts: cpu lineage bounds", "[hardware][derived]") {
+    const std::string atCap(kCpuModelTokenMaxLen, '1');
+    const std::string overCap(kCpuModelTokenMaxLen + 1, '1');
+    // A model token of exactly the cap is read; its digit run fits no generation rule.
+    for (const std::string_view head : {"Intel Core Ultra 7 ", "AMD Ryzen 7 ", "Intel Core i5-"}) {
+        INFO(head);
+        const auto atL = cpu_lineage_from_model(std::string(head) + atCap);
+        REQUIRE(atL.has_value());
+        CHECK_FALSE(atL->generation.has_value());
+        CHECK_FALSE(cpu_lineage_from_model(std::string(head) + overCap).has_value());
+    }
+    // An input one byte over the cap is refused without parsing.
+    const std::string base = "AMD Ryzen 7 5800X ";
+    const std::string over = base + std::string(kDerivationMaxInputBytes + 1 - base.size(), 'x');
+    REQUIRE(over.size() == kDerivationMaxInputBytes + 1);
+    CHECK_FALSE(cpu_lineage_from_model(over).has_value());
+    const std::string atLimit = base + std::string(kDerivationMaxInputBytes - base.size(), 'x');
+    CHECK(cpu_lineage_from_model(atLimit).has_value());
+}
