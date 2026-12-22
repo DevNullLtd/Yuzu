@@ -4,6 +4,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "mount_table_fixtures.hpp"
+#include "test_helpers.hpp"
 
 #include <mount_table_read.hpp>
 #include <network_fstype.hpp>
@@ -12,6 +13,8 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -418,6 +421,44 @@ TEST_CASE("read_proc_visibility_stream: one line per read answers as one whole r
     CHECK(read_proc_visibility_stream(one_line_per_call(table)) == read_proc_visibility_stream(serve(table, 1 << 16)));
     CHECK(read_proc_visibility_stream(serve(table, 1)) == ProcVisibility::hidden);
 }
+
+#if defined(__linux__)
+// read_proc_visibility(int, cap) over a temp directory standing in for /proc: <getpid()>/mountinfo reached by descriptor.
+namespace {
+void write_mountinfo_under(const std::filesystem::path& proc, const std::string& table) {
+    const auto mine = proc / std::to_string(::getpid());
+    std::filesystem::create_directories(mine);
+    std::ofstream(mine / "mountinfo", std::ios::binary) << table;
+}
+} // namespace
+
+TEST_CASE("read_proc_visibility on a descriptor: a hidepid=2 /proc line is hidden, a missing pid directory is unknown, "
+          "a cap below the file size is unknown",
+          "[mount_table_read][proc_visibility][linux]") {
+    const std::string table = kRoot + proc_line("rw,hidepid=2");
+    SECTION("hidepid=2 under <pid>/mountinfo") {
+        yuzu::test::TempDir dir{"yuzu_test_proc_visibility_hidden_"};
+        write_mountinfo_under(dir.path, table);
+        const auto proc = open_dir_no_follow(dir.path.string());
+        REQUIRE(proc.opened());
+        CHECK(read_proc_visibility(proc.dir.fd()) == ProcVisibility::hidden);
+    }
+    SECTION("no <pid> directory") {
+        yuzu::test::TempDir dir{"yuzu_test_proc_visibility_nopid_"};
+        const auto proc = open_dir_no_follow(dir.path.string());
+        REQUIRE(proc.opened());
+        CHECK(read_proc_visibility(proc.dir.fd()) == ProcVisibility::unknown);
+    }
+    SECTION("cap one byte below the file size") {
+        yuzu::test::TempDir dir{"yuzu_test_proc_visibility_cap_"};
+        write_mountinfo_under(dir.path, table);
+        const auto proc = open_dir_no_follow(dir.path.string());
+        REQUIRE(proc.opened());
+        CHECK(read_proc_visibility(proc.dir.fd(), table.size()) == ProcVisibility::hidden);
+        CHECK(read_proc_visibility(proc.dir.fd(), table.size() - 1) == ProcVisibility::unknown);
+    }
+}
+#endif // __linux__
 
 // ---- the network-mount reduction ----
 
