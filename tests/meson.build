@@ -4197,8 +4197,9 @@ test('gateway OTP pin resolution',
 # leg; see docs/testing/unit-test-conventions.md.
 #
 # scripts/ensure-erlang.sh sourced under `set -euo pipefail`, as
-# release-preflight.sh and integration-test.sh do. POSIX bash; skips itself on
-# Windows.
+# release-preflight.sh and integration-test.sh do, from bash and (where zsh is
+# installed) from zsh. Skips itself on Windows. The Linux CI pool has no zsh,
+# so the zsh cases skip there; YUZU_REQUIRE_ZSH_TESTS=1 makes that a failure.
 test('ensure-erlang strict-mode callers',
   _python3_test,
   args: [files('test_ensure_erlang.py')],
@@ -6005,6 +6006,17 @@ test('agent guardian sender-refusal wiring lexical gate (#5690)',
   _python3_test,
   args: [files('test_agent_guardian_refusal_wiring_lexical.py')],
   suite: 'agent',
+  timeout: 30,
+)
+
+# PR 3 gate (docs/yuzu-guardian-design-v1.1.md 7.4, owner ruling 2026-12-20): the server's
+# ForwardGuardianMessage handler may not answer INVALID_ARGUMENT until a mass-rejection rule has
+# shipped and been proven on the rig. Lexical over gateway_service_impl.cpp and guardian_ingest.*;
+# carries its own in-memory mutation self-test. No build required.
+test('guardian forward never answers INVALID_ARGUMENT lexical gate (PR 3 gate)',
+  _python3_test,
+  args: [files('test_guardian_forward_no_invalid_argument_lexical.py')],
+  suite: 'docs',
   timeout: 30,
 )
 
