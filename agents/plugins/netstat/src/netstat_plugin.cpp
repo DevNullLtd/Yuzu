@@ -455,11 +455,13 @@ void emit_tcp4(yuzu::CommandContext& ctx) {
     auto* table = reinterpret_cast<MIB_TCPTABLE_OWNER_PID*>(buf.data());
     for (DWORD i = 0; i < table->dwNumEntries; ++i) {
         auto& row = table->table[i];
+        const auto peer = yuzu::netstat::windows_peer(
+            row.dwState, yuzu::netstat::Family::v4, format_addr4(row.dwRemoteAddr),
+            ntohs(static_cast<u_short>(row.dwRemotePort)));
         ctx.write_output(std::format(
             "tcp|{}|{}|{}|{}|{}|{}", format_addr4(row.dwLocalAddr),
-            ntohs(static_cast<u_short>(row.dwLocalPort)), format_addr4(row.dwRemoteAddr),
-            ntohs(static_cast<u_short>(row.dwRemotePort)), yuzu::shared::win_tcp_state_name(row.dwState),
-            static_cast<int>(row.dwOwningPid)));
+            ntohs(static_cast<u_short>(row.dwLocalPort)), peer.addr, peer.port,
+            yuzu::shared::win_tcp_state_name(row.dwState), static_cast<int>(row.dwOwningPid)));
     }
 }
 
@@ -485,11 +487,13 @@ void emit_tcp6(yuzu::CommandContext& ctx) {
     auto* table = reinterpret_cast<MIB_TCP6TABLE_OWNER_PID*>(buf.data());
     for (DWORD i = 0; i < table->dwNumEntries; ++i) {
         auto& row = table->table[i];
+        const auto peer = yuzu::netstat::windows_peer(
+            row.dwState, yuzu::netstat::Family::v6, format_addr6(row.ucRemoteAddr),
+            ntohs(static_cast<u_short>(row.dwRemotePort)));
         ctx.write_output(std::format(
             "tcp6|{}|{}|{}|{}|{}|{}", format_addr6(row.ucLocalAddr),
-            ntohs(static_cast<u_short>(row.dwLocalPort)), format_addr6(row.ucRemoteAddr),
-            ntohs(static_cast<u_short>(row.dwRemotePort)), yuzu::shared::win_tcp_state_name(row.dwState),
-            static_cast<int>(row.dwOwningPid)));
+            ntohs(static_cast<u_short>(row.dwLocalPort)), peer.addr, peer.port,
+            yuzu::shared::win_tcp_state_name(row.dwState), static_cast<int>(row.dwOwningPid)));
     }
 }
 
@@ -627,11 +631,14 @@ void emit_tcp4_attributed(yuzu::CommandContext& ctx, std::unordered_map<DWORD, P
     for (DWORD i = 0; i < table->dwNumEntries; ++i) {
         auto& row = table->table[i];
         auto& proc = lookup_proc(row.dwOwningPid, cache);
+        const auto peer = yuzu::netstat::windows_peer(
+            row.dwState, yuzu::netstat::Family::v4, format_addr4(row.dwRemoteAddr),
+            ntohs(static_cast<u_short>(row.dwRemotePort)));
         ctx.write_output(std::format(
             "tcp|{}|{}|{}|{}|{}|{}|{}|{}", format_addr4(row.dwLocalAddr),
-            ntohs(static_cast<u_short>(row.dwLocalPort)), format_addr4(row.dwRemoteAddr),
-            ntohs(static_cast<u_short>(row.dwRemotePort)), yuzu::shared::win_tcp_state_name(row.dwState),
-            static_cast<int>(row.dwOwningPid), escape_pipes(proc.name), escape_pipes(proc.path)));
+            ntohs(static_cast<u_short>(row.dwLocalPort)), peer.addr, peer.port,
+            yuzu::shared::win_tcp_state_name(row.dwState), static_cast<int>(row.dwOwningPid),
+            escape_pipes(proc.name), escape_pipes(proc.path)));
     }
 }
 
@@ -658,11 +665,14 @@ void emit_tcp6_attributed(yuzu::CommandContext& ctx, std::unordered_map<DWORD, P
     for (DWORD i = 0; i < table->dwNumEntries; ++i) {
         auto& row = table->table[i];
         auto& proc = lookup_proc(row.dwOwningPid, cache);
+        const auto peer = yuzu::netstat::windows_peer(
+            row.dwState, yuzu::netstat::Family::v6, format_addr6(row.ucRemoteAddr),
+            ntohs(static_cast<u_short>(row.dwRemotePort)));
         ctx.write_output(std::format(
             "tcp6|{}|{}|{}|{}|{}|{}|{}|{}", format_addr6(row.ucLocalAddr),
-            ntohs(static_cast<u_short>(row.dwLocalPort)), format_addr6(row.ucRemoteAddr),
-            ntohs(static_cast<u_short>(row.dwRemotePort)), yuzu::shared::win_tcp_state_name(row.dwState),
-            static_cast<int>(row.dwOwningPid), escape_pipes(proc.name), escape_pipes(proc.path)));
+            ntohs(static_cast<u_short>(row.dwLocalPort)), peer.addr, peer.port,
+            yuzu::shared::win_tcp_state_name(row.dwState), static_cast<int>(row.dwOwningPid),
+            escape_pipes(proc.name), escape_pipes(proc.path)));
     }
 }
 

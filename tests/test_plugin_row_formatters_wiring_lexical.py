@@ -24,6 +24,8 @@ The unit tests drive the pure formatters directly, so a plugin leg reverted to a
   * wmi_plugin.cpp: format_row_line once and format_property_line once, no raw row/property row;
   * files_actions.cpp: row_field on list_dir's entry name and the Windows version-info value.
 
+  * netstat_plugin.cpp: the four Windows TCP emit sites each take their peer from
+    yuzu::netstat::windows_peer (a listener has no peer), and no other site reads dwRemotePort (#10587);
   * vuln_scan_plugin.cpp: one yuzu::vuln::finding_row and one yuzu::vuln::inventory_row site (the
     registry-sourced name, version and finding text), and no escape_pipes helper or raw `"{}|{}"` row.
 
@@ -128,6 +130,13 @@ def check(files: dict) -> list:
             errs.append(f"vuln_scan_plugin.cpp: expected 1 x yuzu::vuln::{name}, got {vs.count('yuzu::vuln::' + name)}")
     if "escape_pipes" in vs or re.search(r'(?:std|fmt)::format\(\s*"\{\}\|\{\}', vs):
         errs.append("vuln_scan_plugin.cpp: raw or escape_pipes-only row format")
+    ns = files["netstat"]
+    got = ns.count("yuzu::netstat::windows_peer(")
+    if got != 4:
+        errs.append(f"netstat_plugin.cpp: expected 4 x yuzu::netstat::windows_peer, got {got}")
+    got = ns.count("row.dwRemotePort")
+    if got != 4:
+        errs.append(f"netstat_plugin.cpp: expected dwRemotePort read only by the four windows_peer calls, got {got}")
     return errs
 
 
@@ -141,6 +150,7 @@ def load() -> dict:
         "procfetch": strip_comments((p / "procfetch/src/procfetch_plugin.cpp").read_text(encoding="utf-8")),
         "wmi": strip_comments((p / "wmi/src/wmi_plugin.cpp").read_text(encoding="utf-8")),
         "files_actions": strip_comments((p / "files/src/files_actions.cpp").read_text(encoding="utf-8")),
+        "netstat": strip_comments((p / "netstat/src/netstat_plugin.cpp").read_text(encoding="utf-8")),
         "vuln_scan": strip_comments((p / "vuln_scan/src/vuln_scan_plugin.cpp").read_text(encoding="utf-8")),
     }
 
@@ -191,6 +201,12 @@ def main() -> int:
     bad = dict(files)
     bad["vuln_scan"] = files["vuln_scan"].replace("yuzu::vuln::inventory_row(", "escape_pipes(", 1)
     assert check(bad), "self-check: reverted vuln_scan inventory site not caught"
+    bad = dict(files)
+    bad["netstat"] = files["netstat"].replace("yuzu::netstat::windows_peer(", "std::make_pair(", 1)
+    assert check(bad), "self-check: a netstat emit site that stopped using windows_peer not caught"
+    bad = dict(files)
+    bad["netstat"] = files["netstat"] + "\nauto p = ntohs(row.dwRemotePort);\n"
+    assert check(bad), "self-check: a netstat site that reads the remote port itself not caught"
     # dead code and the fmt:: spelling: a call site in `#if 0` does not count, and a raw
     # fmt::format("proxy_address|...") is as bad as the std:: one
     dead = strip_comments("#if 0\nyuzu::network_config::format_proxy_address_row(x);\n#endif\nint y;")
