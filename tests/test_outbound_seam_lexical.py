@@ -46,6 +46,11 @@ Live from PR 1.7:
  17. `outbound_sender.cpp` starts a thread only inside `WorkerGroup`, whose destructor and
      `join_all` join every thread; it never detaches one. So the one join of the sender thread in
      `server.cpp` covers every worker `run()` started. A source scan; it does not prove behaviour.
+Live from PR 1.10:
+ 15 (extended), 16 (extended). the retention instance (`outbound_request_retention_`) is declared
+     and made after the request store, and reset after the preflight thread is joined and before
+     the request store. A source scan; it does not prove behaviour. The retention gate
+     (tests/test_outbound_retention_lexical.py) checks the job block itself.
 Check 3 has no target yet (no file includes an outbound store): it is a function with a synthetic
 mutant (a self-test input that must fail) so a target-less check cannot rot. A later PR makes it
 live and extends ONE_ONE_FILES.
@@ -457,6 +462,18 @@ def check15(server_text):
         "outbound_connection_store_")]
     if None in resets or resets != sorted(resets):
         problems.append("the request stores are not reset before the connection store")
+    # The retention (PR 1.10) borrows the request store: made and declared after it, reset
+    # before it. Its place among the other members is not fixed.
+    made_retention = first(r"make_unique\s*<\s*outbound::OutboundRequestRetention\s*>")
+    if made_store is None or made_retention is None or made_retention < made_store:
+        problems.append("the retention is not made after the request store")
+    declared_retention = first(r"unique_ptr\s*<\s*outbound::OutboundRequestRetention\s*>\s*"
+                               r"outbound_request_retention_\s*;")
+    if declared_retention is None or declared[1] is None or declared_retention < declared[1]:
+        problems.append("the retention is not declared after the request store")
+    retention_reset = first(r"\boutbound_request_retention_\.reset\s*\(\s*\)")
+    if retention_reset is None or resets[2] is None or retention_reset > resets[2]:
+        problems.append("the retention is not reset before the request store")
     return problems
 
 
@@ -533,6 +550,15 @@ def check16(server_text):
     ]
     if None in order or order != sorted(order):
         problems.append("the sender thread is not joined before the sender and the stores are reset")
+    # PR 1.10: the retention runs on the preflight thread, so it is reset after that thread is
+    # joined and before the request store it borrows.
+    joined = first(r"\bpreflight_runner_thread_\.join\s*\(\s*\)")
+    store_reset = first(r"\boutbound_request_store_\.reset\s*\(\s*\)")
+    if joined is None or store_reset is None or not any(
+            joined < m.start() < store_reset
+            for m in re.finditer(r"\boutbound_request_retention_\.reset\s*\(\s*\)", code)):
+        problems.append("the retention is not reset after the preflight thread is joined and "
+                        "before the request store")
     return problems
 
 
@@ -676,10 +702,13 @@ class Check15(unittest.TestCase):
     std::unique_ptr<outbound::OutboundRequestStore> outbound_request_store_;
     std::unique_ptr<outbound::StoreSubmitBackend> outbound_submit_backend_;
     std::unique_ptr<outbound::OutboundEnqueueService> outbound_enqueue_service_;
+    std::unique_ptr<outbound::OutboundRequestRetention> outbound_request_retention_;
     a = std::make_unique<outbound::OutboundRequestStore>(*p);
     b = std::make_unique<outbound::OutboundEnqueueService>(*x);
+    c = std::make_unique<outbound::OutboundRequestRetention>(*p, *a);
     outbound_enqueue_service_.reset();
     outbound_submit_backend_.reset();
+    outbound_request_retention_.reset();
     outbound_request_store_.reset();
     outbound_connection_store_.reset();
 """
@@ -705,6 +734,22 @@ class Check15(unittest.TestCase):
         self.assertTrue(check15(swap(
             "std::unique_ptr<outbound::OutboundRequestStore> outbound_request_store_;",
             "std::unique_ptr<outbound::OutboundConnectionStore> outbound_connection_store_;")))
+        # the retention: made before the store, declared before it, reset after it, never reset
+        self.assertTrue(check15(self.GOOD.replace(
+            "c = std::make_unique<outbound::OutboundRequestRetention>(*p, *a);\n    ", "").replace(
+            "a = std::make_unique<outbound::OutboundRequestStore>(*p);",
+            "c = std::make_unique<outbound::OutboundRequestRetention>(*p, *a);\n    "
+            "a = std::make_unique<outbound::OutboundRequestStore>(*p);")))
+        self.assertTrue(check15(self.GOOD.replace(
+            "    std::unique_ptr<outbound::OutboundRequestRetention> outbound_request_retention_;\n", "").replace(
+            "    std::unique_ptr<outbound::OutboundRequestStore> outbound_request_store_;\n",
+            "    std::unique_ptr<outbound::OutboundRequestRetention> outbound_request_retention_;\n"
+            "    std::unique_ptr<outbound::OutboundRequestStore> outbound_request_store_;\n")))
+        self.assertTrue(check15(swap("outbound_request_retention_.reset();",
+                                     "outbound_request_store_.reset();")))
+        self.assertTrue(check15(self.GOOD.replace("    outbound_request_retention_.reset();\n", "")))
+        self.assertTrue(check15(self.GOOD.replace(
+            "    std::unique_ptr<outbound::OutboundRequestRetention> outbound_request_retention_;\n", "")))
         self.assertTrue(check15(""))
 
 
@@ -729,11 +774,13 @@ class Check16(unittest.TestCase):
     YUZU_ASSERT_BACKGROUND_JOB("outbound_request.audit_reconcile");
     if (leader_gate_permits<background_job_class("outbound_request.deliver")>(e)) {}
     if (leader_gate_permits<background_job_class("outbound_request.audit_reconcile")>(e)) {}
+    preflight_runner_thread_.join();
     outbound_reconcile_thread_.join();
     outbound_sender_thread_.join();
     outbound_sender_.reset();
     outbound_reconciler_.reset();
     outbound_enqueue_service_.reset();
+    outbound_request_retention_.reset();
     outbound_request_store_.reset();
     outbound_connection_store_->set_binding_mismatch_sink({});
     outbound_connection_store_.reset();
@@ -789,6 +836,14 @@ class Check16(unittest.TestCase):
             "    if (outbound_sender_) {}\n    std::lock_guard<std::mutex> life(lifecycle_mu_);\n    if (")))
         self.assertTrue(check16(self.GOOD.replace(
             "    outbound_connection_store_->set_binding_mismatch_sink({});\n", "")))
+        # the retention: never reset, reset after the store, reset before the preflight join,
+        # the preflight thread never joined
+        self.assertTrue(check16(self.GOOD.replace("    outbound_request_retention_.reset();\n", "")))
+        self.assertTrue(check16(swap("outbound_request_retention_.reset();",
+                                     "outbound_request_store_.reset();")))
+        self.assertTrue(check16(swap("outbound_request_retention_.reset();",
+                                     "preflight_runner_thread_.join();")))
+        self.assertTrue(check16(self.GOOD.replace("    preflight_runner_thread_.join();\n", "")))
         self.assertTrue(check16(""))
 
 

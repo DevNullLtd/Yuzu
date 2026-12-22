@@ -151,6 +151,55 @@ The server now runs two extra background threads, on the leader only: the outbou
 
 See [outbound sender](../outbound-sender.md).
 
+## Behaviour change: outbound request retention
+
+This build deletes ended outbound requests. Nothing is deleted from a request that has not
+ended. There is nothing to configure and no switch to turn the prune off. What this build does:
+
+- **Schema:** the `outbound_request_store` schema is created at version 3 at the first start (migration 3),
+  in one transaction. It adds the table `dedup_tombstone` (the short-lived dedup record, below), the table
+  `retention_meta` (the stored clock reading the prune keeps), two indexes (the retention index on
+  `request` and one on the dedup records' age), a trigger on `request` that writes the dedup record
+  when a request is deleted, and `ON DELETE CASCADE` on the foreign key from `attempt` to `request`.
+  The retention index and the foreign-key change are plain (not concurrent) builds inside that
+  transaction, so writes to `request` and `attempt` wait until the migration commits; this
+  release supports fresh databases only (see "Deployment contract (hard cutover)" below), where
+  those tables are small. `pg_dump` covers the new tables and the
+  trigger. The server checks at start that the trigger, the cascade, the record table and the
+  indexes exist and refuses to start without them.
+- **Behaviour:** a request that has ended (`delivered`, `dead`, `cancelled`, `expired` or
+  `abandoned`) is deleted 30 days after it ended, with its variable values and its attempt records.
+  A request in `pending`, `sending`, `retry_wait` or `needs_resolution` is never deleted, however
+  old, and neither is an ended request whose audit row is still owed.
+- **Caller keys:** for a request submitted with a caller key, a record of the key, the payload
+  digest, the final state and reason, the vendor reference and the request id is kept for another 30
+  days. A repeat of the same key and payload within 60 days of the request ending still returns the
+  original request id and final state (`200`, `existing: true`); the same key with another payload is
+  still `key_conflict`. No sooner than 60 days after the request ended the key is free again; the
+  hourly pass, a declined pass or a backlog can make it later. A read of a deleted request by its id
+  answers not found (`404` over REST).
+- **The first passes can decline.** The prune keeps a stored clock reading and declines a pass,
+  with a warning in the log, when it has none and requests are already old enough to delete. So
+  the first pass that finds requests due deletes nothing; the next hourly pass
+  deletes, or the one after it when every ended request (one whose audit row is written) is
+  already old enough to delete. A
+  server that was stopped for a day or more declines on restart in the same way, but only when
+  requests are due.
+  This is expected and is not an alert.
+- **Metrics:** new series, per replica and created at 0:
+  `yuzu_server_outbound_retention_passes_total{target,result}`,
+  `yuzu_server_outbound_retention_deleted_total{target}` and the gauge
+  `yuzu_server_outbound_tombstones` (see [metrics](metrics.md)). The
+  `yuzu_server_outbound_queue_depth{state}` gauges for the ended states fall after a pass. There is no
+  alert rule for them yet.
+- **Background job:** a new hourly job, `outbound_request_store.run_retention_prune`, runs on every
+  replica beside the other hourly prunes, under a database advisory lock, so one replica runs a pass
+  at a time.
+- **Backups:** deleted rows remain in database backups and write-ahead log until those expire. Apply
+  your backup retention policy accordingly.
+
+See [outbound requests](../outbound-requests.md#retention).
+
 ## ⚠️ Breaking: the files on the local disks are one plugin, `files`, and what it stores is read with `Response:Read` alone
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.
