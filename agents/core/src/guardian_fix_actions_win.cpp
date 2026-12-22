@@ -5,6 +5,9 @@
 #include "guardian_state_reader.hpp" // read_registry_value
 
 #include <yuzu/agent/guard_registry.hpp> // registry_support::parse_registry_dword / qword
+#include <yuzu/log_token.hpp>
+
+#include <spdlog/spdlog.h>
 
 #include <win_str.hpp> // shared yuzu::win wide<->UTF-8 helpers (#1681)
 
@@ -193,8 +196,16 @@ FixOutcome apply_registry(const RegistrySparkParams& p, const RuleAssertion& a,
         return !may_write || may_write(seen);
     };
     // With no value write issued this is no attempt, even if a key chain was already
-    // created; that chain is left in place.
+    // created; that chain is left in place and named in a warning, its only trace.
+    bool created = false;
     const auto withdrawn = [&] {
+        if (created) {
+            try {
+                spdlog::warn("Guardian: registry key created for rule '{}' and left without its "
+                             "value: the rule was withdrawn, edited or disabled",
+                             yuzu::log_id_token(a.rule_id));
+            } catch (...) {}
+        }
         out.attempted = issued;
         out.action = issued ? "registry-write" : "";
         out.latency_us = micros_since(t0);
@@ -230,6 +241,7 @@ FixOutcome apply_registry(const RegistrySparkParams& p, const RuleAssertion& a,
                 out.latency_us = micros_since(t0);
                 return out;
             }
+            created = true;
         }
         if (!still_wanted())
             return withdrawn();
