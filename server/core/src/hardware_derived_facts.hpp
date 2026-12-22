@@ -101,7 +101,7 @@ struct ModelIdentifierRow {
 // ponytail: static table of Apple silicon identifiers; a model absent here derives its device
 // type from the prefix grammar and no marketing name. A reader for other models is the follow-up
 // to this table, not part of it.
-inline constexpr std::array<ModelIdentifierRow, 47> kModelIdentifiers{{
+inline constexpr auto kModelIdentifiers = std::to_array<ModelIdentifierRow>({
     {"MacBookAir10,1", kDeviceTypeLaptop, "MacBook Air (M1, 2020)"},
     {"Mac14,2", kDeviceTypeLaptop, "MacBook Air (M2, 2022)"},
     {"Mac14,15", kDeviceTypeLaptop, "MacBook Air (15-inch, M2, 2023)"},
@@ -149,7 +149,7 @@ inline constexpr std::array<ModelIdentifierRow, 47> kModelIdentifiers{{
     {"Mac15,14", kDeviceTypeDesktop, "Mac Studio (2025)"},
     {"Mac16,9", kDeviceTypeDesktop, "Mac Studio (2025)"},
     {"Mac14,8", kDeviceTypeDesktop, "Mac Pro (2023)"},
-}};
+});
 
 namespace derived_detail {
 
