@@ -339,3 +339,17 @@ TEST_CASE("macos absent sources: one unsupported status row naming the source",
         CHECK(result_code_for(r.outcome).status == YUZU_RESULT_STATUS_UNAVAILABLE);
     }
 }
+
+TEST_CASE("macos model_name: the identifier with source sysctl; an empty read is constrained",
+          "[hardware][macos_estate]") {
+    const auto r = model_name_report_macos("MacBookPro18,3");
+    CHECK(r.outcome == Outcome::ok);
+    REQUIRE(r.rows.size() == 1);
+    CHECK(r.rows[0] == "model_name|MacBookPro18,3|sysctl");
+    CHECK(status_row_for("model_name", r) == "status|model_name|supported|-");
+
+    const auto empty = model_name_report_macos("");
+    CHECK(empty.outcome == Outcome::constrained);
+    CHECK(empty.token == "macos:sysctl_hw_model:unread");
+    CHECK(empty.rows.empty());
+}

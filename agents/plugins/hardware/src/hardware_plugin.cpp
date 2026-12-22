@@ -11,10 +11,11 @@
  *   "drivers_inventory" — Stable-ordered driver rows with signer/signed/INF/hardware id
  *                    (Windows + Linux; one unsupported status row on macOS).
  *   "system"       — Serial number + system UUID (CMDB correlation key).
- *   "chassis", "baseboard", "swap", "machine_id" — the hardware-estate actions. Windows reads
- *                    them (hardware_estate_win.cpp) and Linux reads them (hardware_estate_linux.cpp);
- *                    macOS reads `swap` and answers the other three `unsupported`, naming the
- *                    absent source (hardware_macos_estate.hpp).
+ *   "chassis", "baseboard", "swap", "machine_id", "model_name" — the hardware-estate actions.
+ *                    Windows reads them (hardware_estate_win.cpp) and Linux reads them
+ *                    (hardware_estate_linux.cpp); macOS reads `swap` and `model_name` and answers
+ *                    the other three `unsupported`, naming the absent source
+ *                    (hardware_macos_estate.hpp).
  *
  * Output is pipe-delimited, one field per line via write_output():
  *   key|value   (for scalar actions)
@@ -24,7 +25,7 @@
 #include <yuzu/plugin.hpp>
 
 #include "hardware_estate_emit.hpp"    // report_wmi_failure (typed status for a failed WMI query)
-#include "hardware_estate_legs.hpp"    // chassis/baseboard/swap/machine_id Kind
+#include "hardware_estate_legs.hpp"    // chassis/baseboard/swap/machine_id/model_name Kind
 #include "hardware_estate_parsers.hpp"  // pure field hygiene shared by every OS leg
 #include "hardware_estate_win.hpp"      // run_windows (Windows builds only)
 #include "hardware_estate_linux.hpp"    // run_linux, read_system_dmi_table (Linux builds only)
@@ -182,6 +183,8 @@ constexpr std::chrono::seconds kSpMemoryDeadline{20};
 
 yuzu::hardware::estate::Report build_macos(yuzu::hardware::estate::Kind kind) {
     namespace estate = yuzu::hardware::estate;
+    if (kind == estate::Kind::model_name)
+        return estate::model_name_report_macos(sysctl_string("hw.model"));
     if (kind != estate::Kind::swap)
         return estate::absent_report(kind);
     std::optional<estate::SwapUsage> usage;
@@ -190,7 +193,7 @@ yuzu::hardware::estate::Report build_macos(yuzu::hardware::estate::Kind kind) {
     return estate::swap_report_macos(usage, sysctl_string("vm.swapfileprefix"));
 }
 
-/// chassis / baseboard / swap / machine_id. Same catch shape as run_windows.
+/// chassis / baseboard / swap / machine_id / model_name. Same catch shape as run_windows.
 int run_macos(yuzu::CommandContext& ctx, yuzu::hardware::estate::Kind kind) noexcept {
     namespace estate = yuzu::hardware::estate;
     try {
@@ -1062,6 +1065,17 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1, "WMI Win32_PageFileUsage + Win32_PageFileSetting", nullptr},
     },
     {
+        /* .action      = */ "model_name",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "/sys/class/dmi/id/{sys_vendor,product_name,product_version}", nullptr},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "sysctlbyname(hw.model)", nullptr},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "GetSystemFirmwareTable('RSMB') SMBIOS type 1 via the shared SMBIOS walker", nullptr},
+    },
+    {
         /* .action      = */ "machine_id",
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1, "HMAC-SHA256 (fixed public label) of /etc/machine-id", nullptr},
@@ -1083,13 +1097,13 @@ public:
     std::string_view version() const noexcept override { return "1.0.0"; }
     std::string_view description() const noexcept override {
         return "Reports hardware inventory: manufacturer, model, BIOS, CPU, memory, disks, "
-               "drivers, chassis, baseboard, swap, machine id";
+               "drivers, chassis, baseboard, swap, machine id, model name";
     }
 
     const char* const* actions() const noexcept override {
         static const char* acts[] = {"manufacturer", "model",   "bios",   "processors", "memory",
                                      "disks",        "drivers", "drivers_inventory", "system",
-                                     "chassis",      "baseboard", "swap", "machine_id", nullptr};
+                                     "chassis",      "baseboard", "swap", "machine_id", "model_name", nullptr};
         return acts;
     }
 

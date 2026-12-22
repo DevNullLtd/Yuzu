@@ -54,6 +54,17 @@ namespace yuzu::hardware::estate {
     return r;
 }
 
+// -- model_name ---------------------------------------------------------------------------------
+
+/// model_name|<hw.model>|sysctl. `model` is the raw sysctl string ("MacBookPro18,3"); an empty read
+/// is constrained, never a row with an empty name.
+[[nodiscard]] inline Report model_name_report_macos(std::string_view model) {
+    constexpr std::string_view kUnread = "macos:sysctl_hw_model:unread";
+    if (model.empty())
+        return Report::failure(Outcome::constrained, std::string{kUnread});
+    return model_name_report(clean_identity(model), kSourceSysctl, kUnread);
+}
+
 // -- swap ---------------------------------------------------------------------------------------
 
 struct SwapUsage {
@@ -153,7 +164,7 @@ inline constexpr std::string_view kMacosPerDimmAbsent = "macos:per_dimm_api:abse
 // -- the absent sources -------------------------------------------------------------------------
 
 /// chassis, baseboard and machine_id: macOS has no source, and the token names which one. `kind`
-/// is one of those three (swap is read).
+/// is one of those three (swap and model_name are read).
 [[nodiscard]] inline Report absent_report(Kind kind) {
     return Report::failure(Outcome::unavailable, kind == Kind::machine_id
                                                      ? "macos:os_machine_id:absent"
