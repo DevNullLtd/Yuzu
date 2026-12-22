@@ -1593,8 +1593,9 @@ TEST_CASE("capability catalogue: san_inventory.fc_hba and san_inventory.iscsi pi
     }
 }
 
-/// Exact-row pins for the imprint rows. `configure` writes the plugin's own store, so it is
-/// Mutating/Reversible on `Infrastructure:Write` at Medium risk, behind the same
+/// Exact-row pins for the imprint rows. `configure` writes the plugin's own store and, with `tags_enabled`, permits
+/// attributes on files that no action removes, so it is Mutating/Irreversible on `Infrastructure:Write` at Medium
+/// risk, behind the same
 /// `AdminOrApproval` gate as `echo.configure`. The generic invariants accept any seeded securable
 /// and any gate, so only this pin catches the gate being dropped.
 TEST_CASE("capability catalogue: imprint.configure pins its exact classification and gate",
@@ -1605,7 +1606,7 @@ TEST_CASE("capability catalogue: imprint.configure pins its exact classification
     CHECK(r.plugin == "imprint");
     CHECK(r.action == "configure");
     CHECK(r.dispatch_class == DispatchClass::Mutating);
-    CHECK(r.mutability == Mutability::Reversible);
+    CHECK(r.mutability == Mutability::Irreversible);
     CHECK(r.securable == "Infrastructure");
     CHECK(r.operation == authz::Operation::Write);
     CHECK(r.risk_tier == authz::RiskTier::Medium);
@@ -1614,7 +1615,8 @@ TEST_CASE("capability catalogue: imprint.configure pins its exact classification
     CHECK(r.stored_rows == StoredRowTier::ForensicsRead); // the tier is per plugin: every imprint row carries it
 }
 
-/// Exact-row pin for `imprint.find`: it reads the stored index of the device, so it is ReadOnly/None on
+/// Exact-row pin for `imprint.find`: it reads the stored index of the device (the attribute a hash it queues may set is
+/// the baseline's own write, recorded in the catalogue header), so it is ReadOnly/None on
 /// `FileRetrieval:Read` at High risk behind `AdminOrApproval`, like the files walker's reads, and it declares no
 /// continuation: each request, `after=` ones included, is approved on its own.
 TEST_CASE("capability catalogue: imprint.find pins its exact classification, gate and tier",
