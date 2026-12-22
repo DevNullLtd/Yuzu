@@ -79,3 +79,27 @@ TEST_CASE("mcp gate refusal: a 503 carries the gate's retry_after_ms and a 500 c
     CHECK(unhinted["error"]["data"]["retry_after_ms"].is_null());
     CHECK(hinted["error"]["code"] == unhinted["error"]["code"]);
 }
+
+TEST_CASE("mcp gate refusal: a response that is not a REST refusal is left alone",
+          "[mcp][gate][10831]") {
+    const auto request = request_with_id("1");
+    const auto rest = error_json_a4(403, "denied", "cid-1");
+    CHECK_FALSE(gate_refusal_as_jsonrpc(request, 200, rest, "").has_value());
+    CHECK_FALSE(gate_refusal_as_jsonrpc(request, 399, rest, "").has_value());
+    // already JSON-RPC (a handler's own answer, the credential-tier refusal)
+    const auto rpc = R"({"jsonrpc":"2.0","error":{"code":-32008,"message":"origin"},"id":null})";
+    CHECK_FALSE(gate_refusal_as_jsonrpc(request, 403, rpc, "").has_value());
+    // empty, plain text, a non-object and an object without an error member
+    CHECK_FALSE(gate_refusal_as_jsonrpc(request, 403, "", "").has_value());
+    CHECK_FALSE(gate_refusal_as_jsonrpc(request, 403, "forbidden", "").has_value());
+    CHECK_FALSE(gate_refusal_as_jsonrpc(request, 403, "[1]", "").has_value());
+    CHECK_FALSE(gate_refusal_as_jsonrpc(request, 403, R"({"data":1})", "").has_value());
+}
+
+TEST_CASE("mcp gate refusal: a string-valued error member becomes the message",
+          "[mcp][gate][10831]") {
+    const auto out = answer(request_with_id("3"), 401, R"({"error":"session expired"})");
+    CHECK(out["error"]["message"] == "session expired");
+    CHECK(out["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
+    CHECK(out["id"] == 3);
+}
