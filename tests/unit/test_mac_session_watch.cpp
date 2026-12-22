@@ -62,6 +62,29 @@ struct Probe {
 };
 Probe* g_probe = nullptr;
 
+/// Lets the held function go, once; a second open() is harmless. Built before any thread or watch that could
+/// reach the function, because it publishes the probe's release future.
+class ReleaseLatch {
+public:
+    explicit ReleaseLatch(Probe& probe) { probe.release = gate_.get_future().share(); }
+    ReleaseLatch(const ReleaseLatch&) = delete;
+    ReleaseLatch& operator=(const ReleaseLatch&) = delete;
+    void open() { std::call_once(once_, [this] { gate_.set_value(); }); }
+
+private:
+    std::promise<void> gate_;
+    std::once_flag once_;
+};
+
+/// Opens the latch when the case ends, however it ends. Declared last in a case, so it runs before the threads
+/// join and before a watch is destroyed: both wait on a function that only the latch can release.
+struct OpenOnExit {
+    ReleaseLatch& latch;
+    ~OpenOnExit() { latch.open(); }
+};
+
+constexpr auto kTestBound = 10s; // a wait that should return at once; expiry is a failure
+
 void count_call() noexcept { ++g_probe->calls; }
 
 /// The first call lets a waiting test go.
@@ -71,7 +94,9 @@ void signal_first_call() noexcept {
 }
 
 void hold_inside() noexcept {
-    ++g_probe->calls;
+    // Only the first call signals: a second notification must not set the promise twice inside a noexcept function.
+    if (g_probe->calls.fetch_add(1) != 0)
+        return;
     g_probe->note("function entered");
     g_probe->entered.set_value();
     g_probe->release.wait();
@@ -105,25 +130,27 @@ TEST_CASE("session watch gate: a close that overlaps a fire in flight returns af
           "[session_bridge][mac_watch]") {
     Probe probe;
     g_probe = &probe;
-    std::promise<void> let_go;
-    probe.release = let_go.get_future().share();
+    ReleaseLatch let_go{probe};
     SessionWatchGate gate{hold_inside};
-
-    std::thread firing{[&] { gate.fire(); }};
-    probe.entered.get_future().wait(); // the function is inside the gate
+    auto entered = probe.entered.get_future();
     std::promise<void> closing_started;
     std::promise<void> closed;
     auto closed_f = closed.get_future();
-    std::thread closer{[&] {
+    std::jthread firing{[&] { gate.fire(); }};
+    std::jthread closer;
+    const OpenOnExit open_on_exit{let_go};
+
+    REQUIRE(entered.wait_for(kTestBound) == std::future_status::ready); // the function is inside the gate
+    closer = std::jthread{[&] {
         closing_started.set_value();
         gate.close();
         probe.note("close returned");
         closed.set_value();
     }};
-    closing_started.get_future().wait();
+    REQUIRE(closing_started.get_future().wait_for(kTestBound) == std::future_status::ready);
     // close() must not return while the function is held: a gate that let it go would show here.
     CHECK(closed_f.wait_for(100ms) == std::future_status::timeout);
-    let_go.set_value();
+    let_go.open();
     firing.join();
     closer.join();
 
@@ -134,10 +161,6 @@ TEST_CASE("session watch gate: a close that overlaps a fire in flight returns af
 }
 
 #ifdef __APPLE__
-namespace {
-constexpr auto kTestBound = 10s; // a wait that should return at once; expiry is a failure
-}
-
 TEST_CASE("mac session watch: a delivery on the watch's queue reaches the function once",
           "[session_bridge][mac_watch]") {
     Probe probe;
@@ -163,25 +186,27 @@ TEST_CASE("mac session watch: destroying while a delivery is inside the function
           "[session_bridge][mac_watch]") {
     Probe probe;
     g_probe = &probe;
-    std::promise<void> let_go;
-    probe.release = let_go.get_future().share();
+    auto entered = probe.entered.get_future();
+    ReleaseLatch let_go{probe};
     auto watch = std::make_unique<MacSessionWatch>(hold_inside);
-    watch->deliver_for_test();
-    REQUIRE(probe.entered.get_future().wait_for(kTestBound) == std::future_status::ready);
-
     std::promise<void> destroying_started;
     std::promise<void> destroyed;
     auto destroyed_f = destroyed.get_future();
-    std::thread destroyer{[&] {
+    std::jthread destroyer;
+    const OpenOnExit open_on_exit{let_go};
+
+    watch->deliver_for_test();
+    REQUIRE(entered.wait_for(kTestBound) == std::future_status::ready);
+    destroyer = std::jthread{[&] {
         destroying_started.set_value();
         watch.reset();
         probe.note("destroy returned");
         destroyed.set_value();
     }};
-    destroying_started.get_future().wait();
+    REQUIRE(destroying_started.get_future().wait_for(kTestBound) == std::future_status::ready);
     // The destructor must not return while the function is held.
     CHECK(destroyed_f.wait_for(100ms) == std::future_status::timeout);
-    let_go.set_value();
+    let_go.open();
     destroyer.join();
 
     const std::vector<std::string> expected{"function entered", "function returned", "destroy returned"};
