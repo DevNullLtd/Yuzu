@@ -83,8 +83,11 @@ destination is not the row's: that is audited as `outbound_connection.credential
 (the connection id only) and counted, and the request ends `dead`. So that the sealed destination
 is the row's own, **a change to any of those five, or to the token host, port or path of an
 OAuth connection, needs the credential again** (a change to `none` drops the credential). A change
-to the allowed list alone keeps the stored one, and so does a change to an OAuth connection's client
-authentication style, scope or extra fields, which decide how the secret is sent and not where.
+to the allowed list alone keeps the stored one, and so does a change to an OAuth connection's
+scope or extra fields, and a change of its client authentication style to `form`; these decide how
+the secret is sent and not where. A change of the client authentication style to `basic` needs the
+credential again, because `basic` takes only unreserved characters in the client id and the secret
+and the stored values are not judged against that rule without being sent.
 
 A credential is written under the same database lock a KEK rotation or re-wrap holds. A write that
 starts while one is running is refused at once with `store_unavailable`; nothing is stored, and it

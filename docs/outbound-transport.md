@@ -240,7 +240,7 @@ the public-only policy, every resolved address is judged, a redirect is never fo
 is not decompressed and its body is bounded. The token call adds its own total deadline of 10
 seconds. The transport's own outcomes are read as follows: a not-sent, ambiguous or effect-assumed
 outcome is a transient token fault, and a complete answer is judged by the token rules (only a
-`200` with a usable body is a token; a `3xx` is never followed and is a refused answer). A token call
+`200` with a usable body is a token; a `3xx` is never followed and is an unusable answer). A token call
 carries a body (the form fields) but is not a resource send: it has no send intent and no `attempt`
 row.
 

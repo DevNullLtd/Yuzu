@@ -2094,6 +2094,7 @@ if build_server
       'unit/server/fake_vendor/test_fake_vendor.cpp', # #9380: [fake_vendor] fixture self-tests (no PG)
       'unit/server/test_outbound_transport.cpp', # #9380: outbound transport over the fake vendor, [outbound_transport] (no PG)
       'unit/server/test_outbound_transport_partb.cpp', # #9380: outbound transport Part B (N-run timing and fault runs), hidden tag [outbound_transport_partb][.] (no PG)
+      'unit/server/test_outbound_token.cpp', # outbound REST engine (PR 3.1): OAuth2 client credentials token source over the fake vendor (no PG)
       'unit/server/test_outbound_prepare.cpp', # outbound REST engine (PR 1.1c-2): 0.2 adapter and result mapping, fake vendor round trip (no PG)
       'unit/server/test_outbound_injection.cpp', # outbound REST engine (PR 1.1c-2): credential injection (pure, no PG)
       'unit/server/test_http_response_policy.cpp', # HEAD refusal + measured-quality brotli composed into HttplibRouteSink (pure, no socket, no PG)
@@ -2317,6 +2318,7 @@ if build_server
       'unit/server/test_outbound_request.cpp', # outbound REST engine (PR 1.5): request state table, refusals, digests (pure, no PG)
       'unit/server/test_outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service over a fake backend (no PG)
       'unit/server/test_outbound_sender.cpp', # outbound REST engine (PR 1.6): the sender over fakes (no PG)
+      'unit/server/test_outbound_sender_token.cpp', # outbound REST engine (PR 3.1): the sender with an OAuth2 token source over fakes (no PG)
       'unit/server/test_outbound_submitter_authority.cpp', # outbound REST engine (PR 1.8): the send-time submitter check over fakes (no PG)
       'unit/server/test_outbound_submitter_authority_reads.cpp', # outbound REST engine (PR 1.8): the production reads behind that check over a real AuthDB + RbacStore, [pg][auth_db][outbound_authority_reads]
       'unit/server/test_outbound_backoff.cpp', # outbound REST engine (PR 1.7): retry delay (pure, no PG)
@@ -5580,8 +5582,9 @@ test('server outbound destination guard wiring lexical gate (#8277)',
 
 # #9380: the outbound transport (outbound_transport.{hpp,cpp}) keeps httplib out of its header,
 # lets only outbound_transport.cpp and the outcome unit test include outbound_send_classify.hpp,
-# lets no other file under server/core/src include the transport header except the two engine
-# headers outbound_prepare.hpp and outbound_credential_injection.hpp (unit tests include it too),
+# lets no other file under server/core/src include the transport header except the engine files
+# outbound_prepare.hpp, outbound_credential_injection.hpp, outbound_sender.{hpp,cpp} and
+# outbound_token.hpp (unit tests include it too),
 # has one hardened client site with set_path_encode(false), cuts only through the close
 # guard and never follows a redirect. Lexical; carries its own mutation self-test.
 test('outbound transport lexical gate (#9380)',
@@ -5614,6 +5617,20 @@ test('agent outbound destination guard wiring lexical gate (#8277)',
 test('outbound REST engine seam lexical gate (PR 1.1a)',
   _python3_test,
   args: [files('test_outbound_seam_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# Outbound REST engine (PR 3.1): the token module gate. outbound_token.{hpp,cpp} logs nothing,
+# has no HTTP client of its own (the one call is OutboundTransport::send), reads one JSON document
+# through the strict parser and names only access_token, token_type and expires_in, keeps its one
+# send and one credential open outside the cache lock, has no unbounded wait or thread, wipes the
+# request and the response body, builds the Authorization header only through the injector, never
+# puts the token in a URL and keeps every literal ASCII. Lexical; carries its own mutation
+# self-tests.
+test('outbound REST engine token lexical gate (PR 3.1)',
+  _python3_test,
+  args: [files('test_outbound_token_lexical.py')],
   suite: 'docs',
   timeout: 60,
 )

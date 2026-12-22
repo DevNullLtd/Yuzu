@@ -79,7 +79,8 @@ Unknown fields and duplicate keys are refused. The rules for each value are in
 
 The credential is write-only. A replace that omits it keeps the stored one, which is allowed only
 when host, port, path prefix, scheme and key header (and, for `oauth2_client_credentials`, the token
-host, token port and token path) are unchanged; `none` drops it.
+host, token port and token path) are unchanged and, for `oauth2_client_credentials`, `client_auth`
+does not move to `basic`; `none` drops it.
 
 ### OAuth 2.0 client credentials
 

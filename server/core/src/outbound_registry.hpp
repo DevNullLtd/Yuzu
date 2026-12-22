@@ -40,7 +40,8 @@
 
 namespace yuzu::server::outbound {
 
-/// Version of this vocabulary. A change to any enum below or to a bound raises it. Version 2 (PR
+/// Version of this vocabulary. A change to any enum below or to a bound raises it, except an
+/// `AuthScheme` enumerator: no pack can name one, so adding one does not raise it. Version 2 (PR
 /// 1.1c-1) added the three bounds that follow kMaxTemplateEntries and widened what
 /// kMaxRequestBodyBytes bounds. Version 3 (PR 1.1c-2) added kMaxResponseBodyBytes and
 /// kMaxExtractedBytes. Version 4 (PR 1.2) added the pack bounds, EvidenceSource and more reserved
