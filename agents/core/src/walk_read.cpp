@@ -16,6 +16,7 @@
  */
 
 #include <yuzu/agent/walk_read.hpp>
+#include <yuzu/agent/walk_tag.hpp> // the outer waits (every OS) and the tag rules (Windows)
 
 #include "bounded_run.hpp" // new_slot, contained_setup
 #include "volume_slots.hpp"
@@ -26,7 +27,6 @@
 
 #if defined(_WIN32)
 #include <yuzu/agent/confined_fs.hpp>
-#include <yuzu/agent/walk_tag.hpp>
 #include <yuzu/agent/win_file_ea.hpp>
 #include <yuzu/agent/win_file_hash.hpp>
 
@@ -699,12 +699,11 @@ WalkStampRead read_walk_stamp(const WalkVolume& volume, const std::string& dir, 
     if (slot == nullptr)
         return {};
 #if defined(_WIN32)
-    // A stamp that also reads the tag waits for that call too.
-    const auto tag_read_time = volume.tag_key && volume.read_tags ? win::kFileEaDeadline : std::chrono::milliseconds{0};
+    const bool reads_tag = volume.tag_key && volume.read_tags; // a stamp that also reads the tag waits for that call too
 #else
-    const auto tag_read_time = std::chrono::milliseconds{0}; // no tag is read on this build
+    const bool reads_tag = false; // no tag is read on this build
 #endif
-    return bounded<WalkStampRead>(*slot, deadline + tag_read_time, cancel,
+    return bounded<WalkStampRead>(*slot, walk_stamp_wait(deadline, reads_tag), cancel,
                                   [volume = volume, dir = dir, name = name] { return stamp_os(volume, dir, name); });
 }
 
@@ -720,13 +719,12 @@ WalkHashRead hash_walk_file(const WalkVolume& volume, const std::string& path,
     if (handle_slot == nullptr)
         return {};
     // With a key the call also writes a tag and may hash a second time: both are inside the wait.
-    const auto tag_leg_time = volume.tag_key ? win::kFileEaDeadline + deadline : std::chrono::milliseconds{0};
-    return bounded<WalkHashRead>(*slot, deadline + kWalkStampDeadline + tag_leg_time, cancel,
+    return bounded<WalkHashRead>(*slot, walk_hash_wait(deadline, volume.tag_key != nullptr), cancel,
                                  [volume = volume, path = path, pace = pace, cancel = cancel, deadline, handle_slot] {
                                      return hash_os(volume, path, *handle_slot, pace, cancel, deadline);
                                  });
 #else
-    return bounded<WalkHashRead>(*slot, deadline + kWalkStampDeadline, cancel,
+    return bounded<WalkHashRead>(*slot, walk_hash_wait(deadline, false), cancel,
                                  [volume = volume, path = path, pace = pace, cancel = cancel, deadline] {
                                      return hash_os(volume, path, pace, cancel.get(), deadline);
                                  });

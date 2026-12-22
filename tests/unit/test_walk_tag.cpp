@@ -11,6 +11,8 @@
  *    for a read that was not a Completed `ok` over the walk's own stamp, fails the matching row.
  *  - write kind: a status or outcome that maps to another kind fails the table (every enumerator has a row).
  *  - confirm: a confirming hash that is accepted with another digest or another stamp fails the confirm table.
+ *  - waits: an outer wait that drops the tag call's allowance (stamp read with a tag read) or the stamp read, tag
+ *    write and confirming hash it covers (hash with a key) fails the wait table.
  *
  * TEST-EFFICIENCY JUSTIFICATION: pure value tests over a 50-byte tag; one HMAC per row.
  */
@@ -22,6 +24,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <chrono>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -319,4 +323,32 @@ TEST_CASE("walk tag: the key's state token is one closed word for every answer",
     CHECK(state(BoundedStatus::TimedOut, TagKeyStatus::ready, TagKeyReason::none, true) == "timeout");
     for (const auto status : {BoundedStatus::Busy, BoundedStatus::Abandoned, BoundedStatus::Rejected})
         CHECK(state(status, TagKeyStatus::ready, TagKeyReason::none, true) == "busy");
+}
+
+TEST_CASE("walk tag: the outer wait of a stamp read and of a hash covers the calls inside it", "[walk_tag][agent]") {
+    using std::chrono::milliseconds;
+    // A deadline that is neither allowance, so a helper that swaps one for it is not equal.
+    const milliseconds deadline{7000};
+    const milliseconds tag_call = ag::win::kFileEaDeadline;
+    const milliseconds stamp_read = ag::kWalkStampDeadline;
+    REQUIRE(tag_call > milliseconds::zero());
+    REQUIRE(stamp_read > milliseconds::zero());
+    REQUIRE(deadline != tag_call);
+    REQUIRE(deadline != stamp_read);
+
+    struct StampRow {
+        bool reads_tag;
+        milliseconds wait;
+    };
+    // no tag read: the deadline alone; a tag read: the tag call's deadline on top
+    for (const auto& row : {StampRow{false, deadline}, StampRow{true, deadline + tag_call}})
+        CHECK(ag::walk_stamp_wait(deadline, row.reads_tag) == row.wait);
+
+    struct HashRow {
+        bool has_key;
+        milliseconds wait;
+    };
+    // no key: the deadline and the stamp read before it; a key: the tag write and the confirming hash on top
+    for (const auto& row : {HashRow{false, deadline + stamp_read}, HashRow{true, deadline + stamp_read + tag_call + deadline}})
+        CHECK(ag::walk_hash_wait(deadline, row.has_key) == row.wait);
 }

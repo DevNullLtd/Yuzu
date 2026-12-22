@@ -20,6 +20,7 @@
 #include <fs_read.hpp>
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -203,6 +204,21 @@ namespace walk_tag_detail {
     if (confirm_kind != WalkHashKind::ok)
         return confirm_kind;
     return (confirm_hex == first_hex && confirm_stamp == tag_stamp) ? WalkHashKind::ok : WalkHashKind::changed;
+}
+
+/// The outer wait of a walk's stamp read (ADR-3008 D6: the outer wait covers the inner calls it makes): the walk's
+/// `deadline`, and with a tag read the tag call's own deadline on top.
+[[nodiscard]] constexpr std::chrono::milliseconds walk_stamp_wait(std::chrono::milliseconds deadline,
+                                                                   bool reads_tag) noexcept {
+    return deadline + (reads_tag ? win::kFileEaDeadline : std::chrono::milliseconds{0});
+}
+
+/// The outer wait of a walk's hash (ADR-3008 D6): the walk's `deadline`, the stamp read that comes first, and with a
+/// key the tag write and the confirming hash on top (the tag call's deadline and the walk's `deadline` again).
+[[nodiscard]] constexpr std::chrono::milliseconds walk_hash_wait(std::chrono::milliseconds deadline,
+                                                                  bool has_key) noexcept {
+    return deadline + kWalkStampDeadline +
+           (has_key ? win::kFileEaDeadline + deadline : std::chrono::milliseconds{0});
 }
 
 } // namespace yuzu::agent

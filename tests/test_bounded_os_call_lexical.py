@@ -62,8 +62,10 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
   (v) the tag leg of a walk (agent-core's walk_read.cpp and walk_tag.hpp, ADR-3019 D10): outside win_file_ea itself
       the walk is the ONE caller of the tag attribute calls (no other file of agents/core or agents/shared names
       either), walk_read.cpp makes exactly one write call and one read call, the write passes the stamp the hash
-      returned (`hashed.stamp`) and the walk's stop flag (`cancel`) and the unit's deadline, and neither file
-      names a privilege, a token call or a backup flag;
+      returned (`hashed.stamp`) and the walk's stop flag (`cancel`) and the unit's deadline, every
+      bounded<WalkStampRead> and bounded<WalkHashRead> call of walk_read.cpp takes its outer wait from
+      walk_stamp_wait( or walk_hash_wait( (walk_tag.hpp, which test_walk_tag.cpp tests), never a bare deadline,
+      and neither file names a privilege, a token call or a backup flag;
   (l) over agent-core's own win_file_ea.hpp and win_file_ea.cpp (not plugins): the unit enables no privilege and
       opens nothing with backup intent, spells no access right but its own four (FILE_READ_EA, FILE_WRITE_EA,
       FILE_READ_ATTRIBUTES, SYNCHRONIZE): not GENERIC_*, FILE_GENERIC_*, STANDARD_RIGHTS_*, SPECIFIC_RIGHTS_ALL,
@@ -353,6 +355,9 @@ WALK_WRITE_NAME = re.compile(r"\bwrite_tag_ea_bounded\b")
 WALK_READ_NAME = re.compile(r"\bread_tag_ea_bounded\b")
 WALK_WRITE_CALL = re.compile(
     r"\bwrite_tag_ea_bounded\s*\([^;]*?,\s*hashed\.stamp\s*,\s*cancel\s*,\s*win::kFileEaDeadline\s*\)")
+# The outer waits of the walk's stamp read and hash are the two helpers' (ADR-3008 D6): the allowances they hold are
+# tested in test_walk_tag.cpp, so a call that spells its own sum would leave them untested.
+WALK_WAITS = (("WalkStampRead", "walk_stamp_wait"), ("WalkHashRead", "walk_hash_wait"))
 WALK_PRIVILEGE = re.compile(
     r"\b(FILE_FLAG_BACKUP_SEMANTICS|AdjustTokenPrivileges|LookupPrivilegeValue\w*|OpenProcessToken|OpenThreadToken|"
     r"RtlAdjustPrivilege|Se[A-Z]\w*Privilege|SE_\w+_NAME)\b")
@@ -564,6 +569,12 @@ def walk_tag_problems(core_srcs, outside):
         found.append(f"{WALK_UNIT}: the tag write does not pass `hashed.stamp` as the expected stamp, the walk's "
                      "`cancel` flag and win::kFileEaDeadline: a write is made only over the stamp the hash returned "
                      "and ends when the walk is stopped (ADR-3019 D10)")
+    for result, helper in WALK_WAITS:
+        calls = len(re.findall(rf"\bbounded<{result}>\s*\(", walk))
+        from_helper = len(re.findall(rf"\bbounded<{result}>\s*\(\s*\*slot\s*,\s*{helper}\s*\(", walk))
+        if calls == 0 or calls != from_helper:
+            found.append(f"{WALK_UNIT}: {calls - from_helper} of {calls} bounded<{result}> calls do not take their wait from "
+                         f"{helper}(: its allowances are tested in test_walk_tag.cpp and a spelled sum is not (ADR-3008 D6)")
     for rel in WALK_TAG_FILES:
         for m in WALK_PRIVILEGE.finditer(blank_core(core_srcs[rel])):
             found.append(f"{rel}: spells {m[1]}: the tag leg enables no privilege and opens nothing with backup "
@@ -1323,6 +1334,14 @@ class BoundedOsCall(unittest.TestCase):
             ("no stop flag", write.replace(pinned, "hashed.stamp, nullptr,", 1), "does not pass `hashed.stamp`"),
             ("another deadline", write.replace("cancel,\n            win::kFileEaDeadline", "cancel,\n            deadline", 1),
              "does not pass `hashed.stamp`"),
+            ("a bare stamp wait", write.replace("walk_stamp_wait(deadline, reads_tag)", "deadline", 1),
+             "do not take their wait from walk_stamp_wait("),
+            ("a bare hash wait", write.replace("walk_hash_wait(deadline, volume.tag_key != nullptr)", "deadline", 1),
+             "do not take their wait from walk_hash_wait("),
+            ("a bare hash wait off Windows", write.replace("walk_hash_wait(deadline, false)", "deadline", 1),
+             "do not take their wait from walk_hash_wait("),
+            ("a spelled hash wait", write.replace("walk_hash_wait(deadline, false)", "deadline + kWalkStampDeadline", 1),
+             "do not take their wait from walk_hash_wait("),
             ("a backup flag", write + "\nauto f = FILE_FLAG_BACKUP_SEMANTICS;\n", "spells FILE_FLAG_BACKUP_SEMANTICS"),
             ("a privilege call", write + "\nAdjustTokenPrivileges(t, 0, &n, 0, 0, 0);\n", "spells AdjustTokenPrivileges"),
             ("a token open", write + "\nOpenProcessToken(p, 8, &t);\n", "spells OpenProcessToken"),
