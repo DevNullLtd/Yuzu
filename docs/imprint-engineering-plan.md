@@ -2,9 +2,9 @@
 
 The mechanism-level plan behind [ADR-3019](adr/3019-imprint-retained-file-identity-index.md): the evidence
 that a file is unchanged on each operating system, how the SQLite store keeps inside the byte budget, which
-mounts the index sees, every number the code holds, what is and is not stated about fleet latency, and how
-`imprint_db.cpp` is to be split. The guide for people who run Imprint is [imprint.md](imprint.md); the
-decision record is the ADR, which leaves these questions to this page.
+mounts the index sees, every number the code holds, what is and is not stated about fleet latency, how
+`imprint_db.cpp` is to be split, and which readiness conditions are still open. The guide for people who run
+Imprint is [imprint.md](imprint.md); the decision record is the ADR, which leaves these questions to this page.
 
 Every figure below is quoted from the code at this build, with the file that holds it. A figure marked
 **unmeasured** is a limit or a default that no run on a real host has shown to hold; it is stated so it is
@@ -171,3 +171,12 @@ catalogue or the user guide ([imprint.md](imprint.md)) relies on any of them.
 | Proposed (ADR-3019 D3, not built) | Fixed Windows drives the baseline leaves out: non-NTFS fixed volumes (ReFS) and volumes mounted only on a folder. A non-NTFS volume has its own `unsupported` row and a folder mount is one `excluded` coverage row on the volume that holds it, so neither is indexed and both are reported. | The fixed-drives pull request (PR14b) |
 | Proposed (ADR-3019 D6, not built) | Per-volume state reported to the server on a schedule. `imprint.status` answers each device's per-volume state in place when asked; nothing carries it to the server unasked, and no server store holds it. | No pull request is assigned: the state is read from the device when asked |
 | Proposed (ADR-3019 D13, not built) | Named (alternate data) streams. Only the default data stream of a file is read, under every name of a hard link; the store has a stream-name column and no code in this build fills it. A find or status answer from a device whose filesystems keep other content streams names them as not indexed in one `not_indexed` row, and the verdict reads `complete` when the default data streams are covered. | No pull request is assigned: the first release's scope is the default stream and every hard-link name (owner ruling) |
+
+## 8. Readiness conditions still open
+
+ADR-3019's Confirmation lists what must hold on a real device before Imprint is called ready on an operating
+system. This table names a condition that is recorded here and not closed.
+
+| Condition | Measured (NTFS, a local Windows host, real-time scanning on) | Open |
+|---|---|---|
+| Confirmation 6: the effect of tag writes on backup, sync, file-integrity and signature-verification tools is recorded | A tag set moves the file's extended attributes and change time, and not its data, size or modification time. The change time's tick is coarse, so a set inside the tick of the stored change time leaves it as it was. Real-time scanning of a path outside its exclusions took the same time, within noise, as an excluded path. | Backup, sync, file-integrity and signature-verification tools were not run. The cloud sync client was signed out, so no placeholder window was reached. Each is a run on a host that has the tool. |

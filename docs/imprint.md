@@ -243,7 +243,8 @@ basis the decision reports (`times_only` where either side has no incarnation). 
 (the volume, the file id, the incarnation, the size, the modification time and the change time a hash of the file
 held stable) is what the check reads (ADR-3019 D10); on Windows a file's change time is part of it, so a file
 whose change time moved is hashed again even when its size and modification time were restored. A writer that
-also sets the change time back is not seen by this check.
+also sets the change time back is not seen by this check, and neither is a write that lands in the same clock
+tick as the stored change time: the tick is coarse, and a write inside it leaves the change time as it was.
 
 **What an answer says.** The index's verdict is `complete` only when nothing is left out of what the index
 holds, which is every file's default data stream, and otherwise
@@ -325,9 +326,17 @@ tag, which does not verify for the copy. The tag is a lead, never a proof (ADR-3
 - **No backfill.** A tag is written only when a file is hashed. No pass writes tags on files already hashed, and
   a tag is read only while a volume is building, so a volume past its baseline gains tags as its files are
   hashed again.
-- **What it does not see.** The change-time check does not see a writer that sets the change time back as well.
-  Writing a tag changes the file's metadata (its change time and extended attributes), which a file-integrity
-  monitor on the device may report.
+- **What it does not see.** The change-time check does not see a writer that sets the change time back as well,
+  and does not see a write inside the same clock tick as the stored change time (the tick is coarse, so a tag
+  set can leave the change time as it was). Writing a tag changes the file's metadata (its change time and
+  extended attributes), which a file-integrity monitor on the device may report.
+- **What is recorded of other tools (ADR-3019 Confirmation 6).** One run on a real NTFS volume, with the
+  operating system's real-time scanning on, measured the tag's effect on the file: its extended attributes and
+  change time move, and its data, size and modification time do not. Real-time scanning of a path outside its
+  exclusions took the same time, within noise, as an excluded path. The effect on backup, sync,
+  file-integrity and signature-verification tools was not measured (the cloud sync client on that host was
+  signed out, so no placeholder window was reached). The condition stays open in the
+  [engineering plan](imprint-engineering-plan.md), section 8.
 
 **Limits.**
 
