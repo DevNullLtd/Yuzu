@@ -174,15 +174,22 @@ first scrape interval after a restart is therefore not seen by them; the alerts 
 - **Meaning.** A request ended `dead` (the vendor refused it, a throttle outlasted its life, its
   pack or definition changed, or its submitter lost the right to send) or `expired` (it ran
   out of life before it was delivered: it was never sent, or it was tried without effect and was
-  waiting for another try). Neither state is sent again and nothing else raises a notice for it: the
-  action its submitter asked for did not happen.
+  waiting for another try). Neither state is sent again and no other alert reports the request
+  itself: the action its submitter asked for did not happen through this request (if an operator
+  sent it again, an earlier attempt may have taken effect).
 - **Read.** `GET /api/v1/outbound/requests?state=dead` (or `state=expired`). The reason is on the
-  request. The alert does not split by reason; the request read is where the reason is.
+  request. The alert does not split by reason; the request read is where the reason is. An `expired` request writes no audit row of its own when it
+  ends (see [What the audit trail records](#what-the-audit-trail-records)).
 - **Do.** Decide whether the action still matters. If it does, fix the cause (a refused
   credential, a definition that is no longer allowed, a vendor that rejects the payload) and submit
   a new request with a new caller key. A request that expired usually means the sender could not
   send for its whole life: check [The sender is not claiming](#the-sender-is-not-claiming) and the
-  connection (paused, or held after a refused credential).
+  connection (paused, or held after a refused credential). Before you submit again, look at the
+  request's `generation` and `attempt_no`. If `generation` is above 1, an operator sent it again
+  earlier: an earlier attempt may have reached the vendor, so search the vendor for the record first
+  (see [How to decide: delivered or not
+  delivered](#how-to-decide-delivered-or-not-delivered)). The audit rows for the request id
+  (`outbound.request.resolve`, `outbound.request.outcome`) show the earlier attempts.
 - **Resolves** 15 minutes after the last such request. One alert covers a burst.
 
 The server also logs one warning, with the number of requests only, each time a pass ends requests
@@ -205,7 +212,7 @@ when it began.
   `yuzu_server_outbound_needs_resolution_oldest_age_seconds`.
 - **Do.** Decide each request as in [How to decide: delivered or not
   delivered](#how-to-decide-delivered-or-not-delivered). For a large backlog, check the vendor's
-  status first: the cause is often one outage, and the right answer is often the same for the
+  status first and search the vendor for each request's own record: the cause is often one outage, and the right answer is often the same for the
   whole run of requests, but each one is still resolved by its own call.
 - Nothing resolves or expires these requests automatically.
 
@@ -222,7 +229,9 @@ when it began.
 - **Read.** `yuzu_server_outbound_queue_depth{state}`; `GET /api/v1/outbound/requests?state=...` for
   the state that holds the most. Each replica refreshes the depth gauges every 30 seconds, so the
   reading is at most that stale.
-- **Do.** A large `needs_resolution` count is the usual cause: resolve or abandon those (see above).
+- **Do.** A large `needs_resolution` count is the usual cause: decide each one (see above). Do not abandon
+  a request only to free queue space: an abandoned request is never sent, and waiting costs queue
+  capacity only.
   A large `pending` or `retry_wait` count with a working sender means more is being submitted than
   the sender can send (one request is in flight per connection, with a minimum interval between
   sends); look at the submitter, or at a paused or credential-held connection. A refused submit is not queued: the submitter retries after the
@@ -302,6 +311,11 @@ action, the request id, the generation, the state before and after, the attempt 
 operator. The free-text `note` you may add goes to the audit row only. The vendor reference is never
 written to the audit row (only whether one was given and its length). See the
 [audit log](user-manual/audit-log.md).
+
+Ending a request as `expired` writes no audit row of its own; the count is logged. What stays for an
+expired request is its record in the store, which is deleted 30 days after it ended (with its
+attempt records; a request whose audit row is still owed is kept until it is written), and the audit
+rows already written for it (its submit row, and the rows of any attempt that was made).
 
 ## Who to ask
 
