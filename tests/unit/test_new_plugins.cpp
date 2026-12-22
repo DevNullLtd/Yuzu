@@ -18,6 +18,7 @@
 
 #include "local_dispatcher.hpp"
 #include "session_bridge_route.hpp"
+#include "test_getenv.hpp"
 
 #include <yuzu/agent/kv_store.hpp>
 #include <yuzu/plugin.h>
@@ -130,7 +131,7 @@ PluginHandle load_plugin(const std::string& name) {
     // From builddir/tests
     search_dirs.push_back(fs::path{".."} / "agents" / "plugins" / name);
     // Absolute path using MESON_BUILD_ROOT if set
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT")) {
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT")) {
         search_dirs.push_back(fs::path{build_root} / "agents" / "plugins" / name);
     }
     // Also try builddir directly

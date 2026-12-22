@@ -34,6 +34,7 @@
 
 #include "secret_wipe_probe.hpp"
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <file_search_position.hpp>
 #include <fs_walk.hpp>
@@ -2207,7 +2208,7 @@ namespace {
 /// paged walk is measured against). A value that is not a positive number is the default.
 [[nodiscard]] std::size_t bigdir_entries() {
     constexpr std::size_t kDefault = 50001;
-    const char* raw = std::getenv("YUZU_TEST_BIGDIR_ENTRIES");
+    const char* raw = yuzu::test::get_env("YUZU_TEST_BIGDIR_ENTRIES");
     if (raw == nullptr || *raw == '\0')
         return kDefault;
     char* end = nullptr;
@@ -2293,6 +2294,62 @@ TEST_CASE("fs_walk_posix: only_device refuses a directory on another device befo
         CHECK(refused.file_id == 0);
     }
     CHECK(reads == 0);
+}
+
+TEST_CASE("fs_walk_posix: a directory on a network filesystem the plan did not name is a network_mount gap",
+          "[fs_walk][fs_posix][device]") {
+    namespace lp = yuzu::shared::local_path;
+    Tree t;
+    make_files(t.root / "d", 3);
+    const std::string dir = (t.root / "d").string();
+    std::size_t reads = 0;
+    lp::Refusal verdict = lp::Refusal::none;
+    const auto leg = [&](bool judged) {
+        PosixFsOptions opts;
+        opts.judge_listed_fs = judged;
+        opts.listed_fs_judge = [&verdict](int) { return verdict; };
+        opts.read_dir = [&reads](DIR* d) {
+            ++reads;
+            return ::readdir(d);
+        };
+        return PosixFs{std::vector<std::string>{}, {}, std::move(opts)};
+    };
+    // A filesystem the judge accepts is listed.
+    CHECK(leg(true).list_page(dir, {}, 10, {}).entries.size() == 3);
+
+    // A network one is refused on both listings with no name read, and named as a network mount; any other refusal
+    // reads as unreadable.
+    reads = 0;
+    verdict = lp::Refusal::network_or_device;
+    const PosixFs network = leg(true);
+    for (const ListResult& refused : {network.list_page(dir, {}, 10, {}), network.list(dir, 10)}) {
+        CHECK(refused.error);
+        CHECK(refused.cause == ListError::network_mount);
+        CHECK(refused.entries.empty());
+    }
+    CHECK(reads == 0);
+    verdict = lp::Refusal::pseudo_filesystem;
+    CHECK(leg(true).list_page(dir, {}, 10, {}).cause == ListError::none);
+    CHECK(leg(true).list_page(dir, {}, 10, {}).error);
+
+    // The judge is asked only when the leg is told to judge.
+    verdict = lp::Refusal::network_or_device;
+    CHECK_FALSE(leg(false).list_page(dir, {}, 10, {}).error);
+
+    // The walk records the directory as a network mount.
+    const auto walked = leg(true);
+    FsOps ops;
+    ops.now = [] { return std::chrono::steady_clock::now(); };
+    ops.list = [&walked](const std::string& d, std::size_t cap) { return walked.list(d, cap); };
+    ops.list_page = [&walked](const std::string& d, const ListFloor& f, std::size_t cap, const std::function<bool()>& stop) {
+        return walked.list_page(d, f, cap, stop);
+    };
+    WalkLimits limits;
+    limits.paged_dirs = true;
+    const auto result = walk_ordered(dir, {}, limits, ops, std::chrono::steady_clock::now() + 1h,
+                                     [](const std::string&, const DirEntry&, std::uint64_t) { return true; });
+    REQUIRE(result.gaps.size() == 1);
+    CHECK(result.gaps.front().cause == fsr::GapCause::network_mount);
 }
 
 // A kept pass: the stop hook cuts a directory pass, the next call for the same directory, opened directory and floor
@@ -2454,6 +2511,72 @@ TEST_CASE("fs_walk_posix: an error while a kept pass continues leaves nothing ke
     c.syn.at = 0;
     CHECK(c.fs.list_page(c.dir, {}, 5000, stop).cause == ListError::interrupted);
     CHECK(c.cuts.back() == 1); // a new pass: polled at its first name
+}
+
+TEST_CASE("fs_walk_posix: a refused mount given with a trailing or a doubled slash is refused as the collapsed one is",
+          "[runtime][fs_walk][fs_posix]") {
+    Tree t;
+    for (const char* n : {"a", "b", "plain"}) {
+        REQUIRE(fs::create_directories(t.root / n));
+        write_file(t.root / n / "z.jar", "Z");
+    }
+    const std::string root = t.root.string();
+    for (const bool doubled : {false, true}) {
+        const auto spelled = [&](const char* name) { return doubled ? root + "//" + name : root + "/" + name + "/"; };
+        CAPTURE(doubled);
+        PosixFsOptions opts;
+        opts.respelled = {spelled("b")}; // `b` is also a respelled mount, in the spelling it is refused in
+        std::vector<std::string> log;
+        const PosixFs fs({spelled("a"), spelled("b")}, [&log](const std::string& p) { log.push_back(p); }, opts);
+        const auto touched = [&](const std::string& mount) {
+            return std::ranges::any_of(
+                log, [&](const std::string& p) { return p == mount || p.starts_with(mount + "/"); });
+        };
+
+        // the parent's listing types `a` a network mount with no gap, `b` as the gap other_device; neither is stat'ed
+        const auto listing = fs.list(root, 100);
+        REQUIRE_FALSE(listing.error);
+        for (const auto& e : listing.entries) {
+            CAPTURE(e.name);
+            if (e.name == "a") {
+                CHECK(e.type == Type::network_mount);
+                CHECK_FALSE(e.gap.has_value());
+            } else if (e.name == "b") {
+                CHECK(e.gap == std::optional{fsr::GapCause::other_device});
+            } else {
+                CHECK(e.type == Type::dir);
+            }
+        }
+        // entering either is the hop refusal, and nothing under either is opened
+        CHECK(fs.list(root + "/a", 100).error);
+        CHECK(fs.list(root + "/b", 100).error);
+        CHECK_FALSE(fs.open_file(root + "/a/z.jar").has_value());
+        CHECK_FALSE(touched(root + "/a"));
+        CHECK_FALSE(touched(root + "/b"));
+        // control: the plain directory lists and is recorded
+        CHECK_FALSE(fs.list(root + "/plain", 100).error);
+        CHECK(std::ranges::find(log, root + "/plain") != log.end());
+    }
+}
+
+TEST_CASE("fs_walk_posix: a folded mount given with a trailing slash is the hop refusal and a network_mount gap",
+          "[runtime][fs_walk][fs_posix]") {
+    Tree t;
+    for (const char* n : {"c", "plain"}) {
+        REQUIRE(fs::create_directories(t.root / n));
+        write_file(t.root / n / "z.jar", "Z");
+    }
+    const std::string root = t.root.string();
+    PosixFsOptions opts;
+    opts.folded_mounts = {root + "/c/"};
+    std::vector<std::string> log;
+    const PosixFs fs({}, [&log](const std::string& p) { log.push_back(p); }, opts);
+    const auto listing = fs.list(root, 100);
+    REQUIRE_FALSE(listing.error);
+    for (const auto& e : listing.entries)
+        CHECK(e.gap == (e.name == "c" ? std::optional{fsr::GapCause::network_mount} : std::nullopt));
+    CHECK(fs.list(root + "/c", 100).error);
+    CHECK(std::ranges::none_of(log, [&](const std::string& p) { return p == root + "/c" || p.starts_with(root + "/c/"); }));
 }
 
 #endif // !_WIN32

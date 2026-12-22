@@ -29,18 +29,6 @@
 
 namespace yuzu::imprint {
 
-/// The 32 bytes a 64-character hex digest names; nullopt when the text is not 64 characters long. The
-/// callers pass a bounded hasher's own lower-case hex, so the characters themselves are not checked.
-[[nodiscard]] inline std::optional<Sha256Digest> digest_of_hex(const std::string& hex) noexcept {
-    if (hex.size() != 2 * std::tuple_size_v<Sha256Digest>)
-        return std::nullopt;
-    const auto nibble = [](char c) { return c >= 'a' ? c - 'a' + 10 : c - '0'; };
-    Sha256Digest out{};
-    for (std::size_t i = 0; i < out.size(); ++i)
-        out[i] = static_cast<std::uint8_t>(nibble(hex[2 * i]) << 4 | nibble(hex[2 * i + 1]));
-    return out;
-}
-
 // ---- one unit, through agent core ----
 
 /// The filesystem of one volume through agent core's bounded reads. A listing or a stamp that did not complete
@@ -51,8 +39,9 @@ namespace yuzu::imprint {
     namespace ya = yuzu::agent;
     const auto vol = std::make_shared<const ya::WalkVolume>(std::move(volume));
     const auto missed = std::make_shared<Unanswered>(Unanswered::none); // the calling thread only
+    // The worst miss of the unit's reads stands: one past its deadline is not hidden by one that never started.
     const auto note_missed = [missed](ya::BoundedStatus status) {
-        if (*missed == Unanswered::none)
+        if (*missed != Unanswered::timed_out)
             *missed = status == ya::BoundedStatus::TimedOut ? Unanswered::timed_out : Unanswered::not_asked;
     };
     const auto page = [vol, cancel, note_missed](const std::string& dir, const fsw::ListFloor& floor, std::size_t cap) {
@@ -84,7 +73,7 @@ namespace yuzu::imprint {
     fs.hash = [vol, cancel](const std::string& path, std::chrono::milliseconds deadline) {
         HashAnswer answer; // read_failure until something better is known
         const ya::WalkHashRead r =
-            ya::hash_walk_file(*vol, path, yuzu::shared::file_search::GovernorLimits{}, cancel, deadline);
+            ya::hash_walk_file(*vol, path, pace_limits(), cancel, deadline);
         if (r.status != ya::BoundedStatus::Completed) {
             answer.kind = r.status == ya::BoundedStatus::TimedOut ? HashKind::timeout : HashKind::busy;
             return answer;

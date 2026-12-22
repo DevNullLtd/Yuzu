@@ -23,6 +23,7 @@
 
 #include "asset_tags_parsers.hpp"
 #include "asset_tags_store.hpp"
+#include <utf8_path.hpp>
 
 #include <spdlog/spdlog.h>
 
@@ -188,7 +189,7 @@ public:
         reset_lifecycle_state();
         auto data_dir = pctx.get_config("agent.data_dir");
         if (!data_dir.empty())
-            g_store_path = fs::path(std::string{data_dir}) / "asset_tags.json";
+            g_store_path = yuzu::shared::path_from_utf8(data_dir) / "asset_tags.json";
 
         // Read optional check interval from config (default 300s)
         auto interval_str = pctx.get_config("asset_tags.check_interval");

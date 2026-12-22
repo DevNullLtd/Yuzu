@@ -5,6 +5,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <proc_status_parsers.hpp>
+#include <processes_detail_rows.hpp>
 #include <processes_filters.hpp>
 
 #include <map>
@@ -400,4 +402,67 @@ TEST_CASE("judge_hashed_row: the verdict is over what settle left", "[processes]
     CHECK(row.path == "/usr/bin/bash");
     CHECK(row.hash == kDigest);
     CHECK(Reads{}.judge(filters({{"sha256", std::string(64, 'b')}})).verdict == V::no);
+}
+
+TEST_CASE("status_name: the comm of a Name: line, byte for byte", "[processes][agent]") {
+    using yuzu::shared::status_name;
+    CHECK_FALSE(status_name("PPid:\t1").has_value());
+    CHECK_FALSE(status_name("").has_value());
+    CHECK_FALSE(status_name("State:\tS").has_value());
+    CHECK(status_name("Name:\tsystemd") == "systemd"); // exactly one tab is removed
+    CHECK(status_name("Name:\t  x") == "  x");         // leading spaces are the name's
+    CHECK(status_name("Name:\t\tx") == "\tx");        // so is a second tab
+    REQUIRE(status_name("Name:\t").has_value());       // an empty name is not nullopt
+    CHECK(status_name("Name:\t")->empty());
+    CHECK(status_name("Name:\tx  ") == "x  "); // trailing spaces are kept
+}
+
+TEST_CASE("status_name: a 15-byte comm that starts with a space is still cut-name, not ruled out",
+          "[processes][agent]") {
+    const auto name = yuzu::shared::status_name("Name:\t abcdefghijklmn");
+    REQUIRE(name.has_value());
+    CHECK(name->size() == 15);
+    CHECK(pf::may_be_cut(*name, pf::NameSource::linux_comm));
+
+    pf::Subject s;
+    s.name = *name;
+    s.name_may_be_cut = pf::may_be_cut(*name, pf::NameSource::linux_comm);
+    CHECK(pf::matches(filters({{"name", "mnop"}}), s) == V::unevaluated);
+
+    // The stripped 14-byte form reads as a whole name and rules the process out: the defect.
+    pf::Subject stripped;
+    stripped.name = std::string_view{"abcdefghijklmn"};
+    stripped.name_may_be_cut = pf::may_be_cut(*stripped.name, pf::NameSource::linux_comm);
+    CHECK(pf::matches(filters({{"name", "mnop"}}), stripped) == V::no);
+}
+
+TEST_CASE("not_listed: a listing the OS did not give is answered with its cause",
+          "[processes][agent]") {
+    const auto denied = pf::not_listed(13, 0);
+    REQUIRE(denied.has_value());
+    CHECK(denied->row == "error|not_listed|os_error_13");
+    CHECK(denied->provenance == "processes:not_listed:os_error_13");
+
+    const auto none = pf::not_listed(0, 0);
+    REQUIRE(none.has_value());
+    CHECK(none->row == "error|not_listed|empty");
+    CHECK(none->provenance == "processes:not_listed:empty");
+
+    CHECK_FALSE(pf::not_listed(0, 1).has_value());
+    CHECK_FALSE(pf::not_listed(0, 400).has_value());
+
+    const auto both = pf::not_listed(5, 2); // the error wins over a non-empty vector
+    REQUIRE(both.has_value());
+    CHECK(both->row == "error|not_listed|os_error_5");
+
+    CHECK(denied->row.rfind("found|", 0) == std::string::npos);
+    CHECK(none->row.rfind("found|", 0) == std::string::npos);
+}
+
+TEST_CASE("not_listed: the causes are the tokens detail reports", "[processes][agent]") {
+    using yuzu::shared::ListFault;
+    const std::string os_error{pf::list_fault_token(ListFault::os_error)};
+    const std::string empty{pf::list_fault_token(ListFault::empty)};
+    CHECK(pf::not_listed(1, 0)->row == "error|not_listed|" + os_error + "_1");
+    CHECK(pf::not_listed(0, 0)->row == "error|not_listed|" + empty);
 }

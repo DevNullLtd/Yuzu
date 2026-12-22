@@ -15,6 +15,7 @@
 
 #include "../scoped_env.hpp"
 #include "../test_log_capture.hpp" // F56: pq_error logs a fixed cause
+#include "../test_getenv.hpp"
 
 #include <libpq-fe.h>
 
@@ -202,7 +203,7 @@ CATCH_REGISTER_LISTENER(ReachabilityConnectTimeoutEnvListener)
 // it unexported the check passes trivially, never falsely red.
 TEST_CASE("pg_reachability env guard: PGCONNECT_TIMEOUT is unset inside the case",
           "[server][readyz][pg_reachability]") {
-    CHECK(std::getenv("PGCONNECT_TIMEOUT") == nullptr);
+    CHECK(yuzu::test::get_env("PGCONNECT_TIMEOUT") == nullptr);
 }
 #endif
 
@@ -918,7 +919,7 @@ TEST_CASE("PgReachabilityProbe (libpq, pg): a silent first host from a PGHOST li
         const char* name;
         std::optional<std::string> saved;
         explicit EnvRestore(const char* n) : name(n) {
-            if (const char* v = std::getenv(n))
+            if (const char* v = yuzu::test::get_env(n))
                 saved = v;
         }
         ~EnvRestore() {
@@ -1014,7 +1015,7 @@ TEST_CASE("PgReachabilityProbe (libpq, pg): the per-host deadline follows the DS
         struct EnvRestore {
             std::optional<std::string> saved;
             EnvRestore() {
-                if (const char* v = std::getenv("PGCONNECT_TIMEOUT"))
+                if (const char* v = yuzu::test::get_env("PGCONNECT_TIMEOUT"))
                     saved = v;
             }
             ~EnvRestore() {
@@ -1152,7 +1153,7 @@ TEST_CASE("check_effective_connection: a service file's load_balance_hosts or re
         const char* name;
         std::optional<std::string> saved;
         explicit EnvRestore(const char* n) : name(n) {
-            if (const char* v = std::getenv(n))
+            if (const char* v = yuzu::test::get_env(n))
                 saved = v;
         }
         ~EnvRestore() {

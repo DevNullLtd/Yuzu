@@ -1,15 +1,23 @@
-captured: linux Ubuntu 26.04 x86_64 (WSL2 VM) · vm · 2026-12-12 · euid 0 (root; lane session in a WSL2 VM; addresses, names and MACs redacted) · leg-hash 7b82b6fe771d
+captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-19 · euid 0 (root; addresses and MACs redacted) · leg-hash 665a4c04db08
 == action=adapters
-adapter|eth0|00:00:5e:00:53:01|0|up
+adapter|eth0|00:00:5e:00:53:01|10000|up|ethernet
+adapter|docker0|00:00:5e:00:53:02|10000|up|virtual
+adapter|veth561966e|00:00:5e:00:53:03|10000|up|virtual
+adapter|vh173|00:00:5e:00:53:04|10000|up|virtual
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=ip_addresses
-ip|eth0|192.0.2.10|30|192.0.2.1
-ip|eth0|fe80::200:5eff:fe00:5301|64|192.0.2.1
+ip|eth0|192.0.2.1|20|192.0.2.2
+ip|docker0|192.0.2.3|16|192.0.2.2
+ip|vh173|192.0.2.4|30|192.0.2.2
+ip|eth0|fe80::200:5eff:fe00:5301|64|192.0.2.2
+ip|docker0|fe80::200:5eff:fe00:5302|64|192.0.2.2
+ip|veth561966e|fe80::200:5eff:fe00:5303|64|192.0.2.2
+ip|vh173|fe80::200:5eff:fe00:5304|64|192.0.2.2
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=dns_servers
-dns|system|192.0.2.53|IPv4
+dns|system|192.0.2.5|IPv4
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=proxy
@@ -21,12 +29,22 @@ dns_cache|not_available|no systemd-resolved
 [result_status] UNAVAILABLE / PARTIAL / network_config:no_resolver_cache_tool
 
 == action=arp
+arp|docker0|192.0.2.6|00:00:5e:00:53:05|dynamic
+arp|eth0|192.0.2.2|00:00:5e:00:53:06|dynamic
+arp|vh173|192.0.2.7|00:00:5e:00:53:07|dynamic
+arp|docker0|192.0.2.8|00:00:5e:00:53:08|dynamic
+arp|docker0|192.0.2.9|00:00:5e:00:53:09|dynamic
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=routes
-route|ipv4|0.0.0.0|0|192.0.2.1|eth0|0|main|unicast|boot
-route|ipv4|192.0.2.0|30|-|eth0|0|main|unicast|kernel
+route|ipv4|0.0.0.0|0|192.0.2.2|eth0|0|main|unicast|kernel
+route|ipv4|192.0.2.10|30|-|vh173|0|main|unicast|kernel
+route|ipv4|192.0.2.11|16|-|docker0|0|main|unicast|kernel
+route|ipv4|192.0.2.12|20|-|eth0|0|main|unicast|kernel
 route|ipv6|fe80::|64|-|eth0|256|main|unicast|kernel
+route|ipv6|fe80::|64|-|docker0|256|main|unicast|kernel
+route|ipv6|fe80::|64|-|veth561966e|256|main|unicast|kernel
+route|ipv6|fe80::|64|-|vh173|256|main|unicast|kernel
 [result_status] OK / FULL / 
 
 == action=mapped_drives

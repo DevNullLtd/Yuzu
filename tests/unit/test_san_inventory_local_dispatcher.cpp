@@ -14,6 +14,7 @@
 #include "local_dispatcher.hpp"
 
 #include "san_inventory_legs.hpp" // execute_action
+#include "test_getenv.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -57,7 +58,7 @@ fs::path find_plugin() {
 #pragma warning(push)
 #pragma warning(disable : 4996)
 #endif
-    const char* build_root = std::getenv("MESON_BUILD_ROOT");
+    const char* build_root = yuzu::test::get_env("MESON_BUILD_ROOT");
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif

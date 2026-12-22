@@ -13,6 +13,7 @@
 #include <yuzu/plugin.hpp>
 
 #include "local_dispatcher.hpp"
+#include "test_getenv.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -52,7 +53,7 @@ std::size_t count_prefix(const std::vector<std::string>& rows, std::string_view 
 
 // Under `meson test` a missing plugin means the build is broken -- never "All tests passed".
 void require_plugin_or_skip() {
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
         FAIL("firmware_posture plugin library not found under meson test -- the plugin did not "
              "build, or link_depends does not order it before this test");
     WARN("firmware_posture plugin library not found -- skipping (run from the build root)");
@@ -67,7 +68,7 @@ std::optional<LoadedPlugin> load_plugin() {
     const fs::path rel = fs::path{"agents"} / "plugins" / "firmware_posture" /
                          (std::string{"firmware_posture"} + kPluginExt);
     std::vector<fs::path> candidates;
-    if (auto* root = std::getenv("MESON_BUILD_ROOT")) candidates.push_back(fs::path{root} / rel);
+    if (auto* root = yuzu::test::get_env("MESON_BUILD_ROOT")) candidates.push_back(fs::path{root} / rel);
     for (const char* dir : {".", "..", "build-macos", "build-windows", "build-linux"})
         candidates.push_back(fs::path{dir} / rel);
     for (const auto& p : candidates) {

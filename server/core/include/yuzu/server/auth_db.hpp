@@ -107,12 +107,12 @@ enum class AuthDBError : std::uint8_t {
     /// `is_store_unavailable()` returns true for it and every existing 503
     /// mapping is preserved. StoreBusy means "empty lease", period: the bounded
     /// acquire-retry (`acquire_with_retry`) is orthogonal — it just reduces how
-    /// often StoreBusy is returned on the two off-stripe login-decision reads
+    /// often StoreBusy is returned on the two login-decision reads
     /// (`mfa_status`/`load_mfa_row`) that can afford to wait, and there StoreBusy
-    /// follows retry-exhaustion; the stripe-held login acquires
-    /// (`lockout_status`/`record_failed_login`/`clear_failed_logins`) return it
-    /// on a single un-retried acquire (retrying under the login stripe would
-    /// amplify an outage into worker starvation — see `acquire_with_retry`).
+    /// follows retry-exhaustion; the lockout reserve/refund acquires
+    /// (`reserve_password_attempt`/`refund_password_attempt`) return it
+    /// on a single un-retried acquire (retrying would hold a PBKDF2 slot and
+    /// a worker through an outage — see `acquire_with_retry`).
     /// Either way it never weakens fail-closed: a genuine outage still 503s.
     /// (Other AuthDB methods outside this login set still report an acquire
     /// timeout as `QueryFailed`/`WriteFailed`; they emit no degrade metric, so
@@ -167,6 +167,11 @@ enum class AuthDBError : std::uint8_t {
     /// (`is_store_unavailable` is false): the caller refuses (409) and the operator re-proves.
     /// Appended last: the enum is a fixed-width `uint8_t` and the ordinals are pinned by a test.
     FactorChanged,
+    /// #8215: the password lockout reservation (or its refund) waited longer than its short
+    /// `lock_timeout` for the account's `auth.users` row (SQLSTATE 55P03): a stalled holder, not
+    /// an exhausted pool. `is_store_unavailable()`: the caller fails closed (503) and labels the
+    /// degrade `row_lock_timeout`, never `pool_acquire_timeout`. Appended last (ordinals pinned).
+    RowLockTimeout,
 };
 
 /// True iff `e` maps to the fail-closed 503 class: the AuthDB store itself being
@@ -193,7 +198,7 @@ enum class AuthDBError : std::uint8_t {
 [[nodiscard]] inline bool is_store_unavailable(AuthDBError e) noexcept {
     return e == AuthDBError::SecretUnavailable || e == AuthDBError::QueryFailed ||
            e == AuthDBError::WriteFailed || e == AuthDBError::StoreBusy ||
-           e == AuthDBError::EntropyUnavailable;
+           e == AuthDBError::RowLockTimeout || e == AuthDBError::EntropyUnavailable;
 }
 
 /// True iff `e` is the CSPRNG failing while minting an MFA secret or recovery code
@@ -693,6 +698,11 @@ public:
         std::string locked_until; // UTC timestamp text, or "" when not locked
     };
 
+    /// TEST-ONLY / admin seams: `lockout_status`, `record_failed_login` and `clear_failed_logins`
+    /// have NO login-route caller (pinned by tests/test_mfa_budget_wiring_lexical.py). Never call
+    /// one from a login route: `reserve_password_attempt` is the ONLY login-path counter, and a
+    /// read-then-write here would re-open the check-then-act race it closed.
+    ///
     /// Read-only lockout pre-check. Returns a zero-initialised LockoutStatus
     /// (locked=false) when the user row is absent — callers treat "no such
     /// user" as "not locked" so the bad-username path is indistinguishable
@@ -707,6 +717,34 @@ public:
     /// row is absent.
     std::expected<LockoutRecord, AuthDBError>
     record_failed_login(const std::string& username, int threshold, int window_secs);
+
+    /// #8215 (PR A): the password twin of `MfaReservation`. `reserved == false`: the account was
+    /// already locked, nothing was spent and the caller MUST NOT verify. A zero-row answer (unknown
+    /// or inactive name) is `reserved == true`, `failed_count == 0`: no budget to spend.
+    struct PasswordReservation {
+        int failed_count{0};     // counter AFTER this reservation (0 for no such active user)
+        bool reserved{true};
+        bool locked{false};      // account is locked after this statement
+        bool just_locked{false}; // THIS statement armed the lock (reserved && locked), however far
+                                 // past the threshold the count already was
+    };
+
+    /// RESERVE one password attempt BEFORE the password is verified: check and increment in ONE
+    /// statement under the row lock, DB clock, correct across replicas. The row-lock wait is
+    /// bounded (a short transaction-local `lock_timeout`; expiry is `RowLockTimeout`, an empty
+    /// lease `StoreBusy`). Refuses `threshold <= 0` / `window_secs <= 0`
+    /// (lockout off means the caller never reserves). ANY error means the attempt could not be
+    /// counted: the caller MUST NOT verify (fail closed, 503).
+    std::expected<PasswordReservation, AuthDBError>
+    reserve_password_attempt(const std::string& username, int threshold, int window_secs);
+
+    /// Give back a reservation after the password verified (or a store fault that proved nothing):
+    /// subtracts `count` (what `reserve_password_attempt` returned for a verified password, 1 for a
+    /// fault), never resets, clamps at 0, and lifts the lock only if the result is under the
+    /// threshold. A failed or lost refund leaves a correct-password attempt counted (errs toward
+    /// counting).
+    std::expected<void, AuthDBError> refund_password_attempt(const std::string& username,
+                                                             int count, int threshold);
 
     /// Clear lockout state on a successful login or admin unlock. Resets the
     /// counter to 0 and NULLs both timestamps. Idempotent; no-op on absent
