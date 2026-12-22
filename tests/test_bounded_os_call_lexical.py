@@ -3,10 +3,10 @@
 
 Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals blanked:
   (a) no direct call of a Windows API that agent-core reads for plugins (BANNED, the two WTS reads
-      in their unsuffixed, A, W and Ex spellings, and GetComputerObjectName and DsGetSiteName in their
-      A and W spellings);
-      GetAdaptersAddresses stays allowed in the firewall plugin only; and no spelling at all of the
-      three NTFS-only control codes the NTFS reads use and of the volume-extents code read_volumes uses (BANNED_CODES: a code is an
+      in their unsuffixed, A, W and Ex spellings, and GetComputerObjectName and DsGetSiteName in
+      their A and W spellings); GetAdaptersAddresses stays allowed in the firewall plugin only; and
+      no spelling at all of the three NTFS-only control codes the NTFS reads use and of the
+      volume-extents code read_volumes uses (BANNED_CODES: a code is an
       argument, so a call pattern would not see it);
   (b) no include of the agent-core driver bounded_single_flight.hpp, and no use of a *_for_test
       seam declared in agents/core/include/yuzu/agent/win_*.hpp, proc_snapshot_read.hpp,
@@ -121,7 +121,10 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
   (u) over agent-core's own open_descriptor_hash.hpp and open_descriptor_hash.cpp (not plugins): the production signature
       of hash_open_descriptor takes no std::function and no default argument (ADR-3008 D5), and both files exist, so the
       export cannot be moved out from under the gate. The call shapes of the descriptor hash's own TU are
-      gated in tests/test_open_descriptors_lexical.py.
+      gated in tests/test_open_descriptors_lexical.py;
+  (w) over agent-core's own win_directory_read.hpp and win_directory_read.cpp (not plugins): the production
+      signatures of read_computer_dn and read_directory_site take no std::function and no default argument
+      (ADR-3008 D5), and both files exist, so the exports cannot be moved out from under the gate.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
@@ -335,6 +338,10 @@ PROFILE_LIST_SIGNATURE = re.compile(r"\bread_profile_list\s*\([^)]*(std::functio
 # (r): agent-core's action slot, relative to agents/core. A production function takes no std::function and no default.
 ACTION_SLOT_UNIT = ("include/yuzu/agent/action_slot.hpp", "src/action_slot.cpp")
 ACTION_SLOT_SIGNATURE = re.compile(r"\b(?:try_hold|acquire|release)_action_slot\s*\([^)]*(std::function|=)")
+# (w): agent-core's directory reads, relative to agents/core. The _for_test seams may take a std::function: the pattern
+# ends the name at the open parenthesis, so it matches the production functions only.
+DIRECTORY_READ_UNIT = ("include/yuzu/agent/win_directory_read.hpp", "src/win_directory_read.cpp")
+DIRECTORY_READ_SIGNATURE = re.compile(r"\b(?:read_computer_dn|read_directory_site)\s*\([^)]*(std::function|=)")
 KEYCHAIN_UNIT = ("src/keychain_read.cpp",)
 # (t): the bounded driver, relative to agents/core. The late-return hook runs where the worker releases the slot.
 DRIVER_UNIT = ("include/yuzu/agent/bounded_single_flight.hpp",)
@@ -546,7 +553,8 @@ def keychain_problems(rel, code):
 def core_sources():
     core = ROOT / "agents" / "core"
     return {rel: (core / rel).read_text(encoding="utf-8") for rel in (*HANDLE_HASH_UNIT, *FILE_EA_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT,
-                        *KEYCHAIN_UNIT, *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *WALK_TAG_FILES)}
+                        *KEYCHAIN_UNIT, *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *DIRECTORY_READ_UNIT,
+                        *WALK_TAG_FILES)}
 
 
 def outside_sources():
@@ -639,7 +647,7 @@ def core_problems(core_srcs):
     hash's signature."""
     found = [f"{rel}: missing: the unit is gated here (ADR-3008)"
              for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT, *DRIVER_UNIT,
-                         *DESCRIPTOR_HASH_UNIT)
+                         *DESCRIPTOR_HASH_UNIT, *DIRECTORY_READ_UNIT)
              if rel not in core_srcs]
     found += file_ea_problems(core_srcs)
     for rel in sorted(core_srcs):
@@ -690,6 +698,10 @@ def core_problems(core_srcs):
         if rel in PROFILE_LIST_UNIT:
             for m in PROFILE_LIST_SIGNATURE.finditer(code):
                 found.append(f"{rel}: read_profile_list takes {m[1]!r}: an exported production function "
+                             "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel in DIRECTORY_READ_UNIT:
+            for m in DIRECTORY_READ_SIGNATURE.finditer(code):
+                found.append(f"{rel}: a directory read takes {m[1]!r}: an exported production function "
                              "takes no std::function and no default argument (ADR-3008 D5)")
         if rel in ACTION_SLOT_UNIT:
             for m in ACTION_SLOT_SIGNATURE.finditer(code):
@@ -1108,6 +1120,27 @@ class BoundedOsCall(unittest.TestCase):
         # the seam may take a std::function: it is not the production function
         seam = "YUZU_EXPORT ProfileListRead read_profile_list_for_test(int d, const std::function<int()>& r);"
         self.assertEqual(core_problems({**self.core, header: self.core[header] + "\n" + seam + "\n"}), [])
+        # a missing file is flagged
+        self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
+
+    def test_selftest_the_directory_reads_take_no_default_or_function(self):
+        header, source = DIRECTORY_READ_UNIT
+        for rel, line, needle in (
+            (header, "YUZU_EXPORT ComputerDnRead read_computer_dn(std::function<int()> f);", "std::function"),
+            (header, "YUZU_EXPORT ComputerDnRead read_computer_dn(std::chrono::milliseconds d = 5s);", "'='"),
+            (header, "YUZU_EXPORT DirectorySiteRead read_directory_site(std::function<int()> f);", "std::function"),
+            (header, "YUZU_EXPORT DirectorySiteRead read_directory_site(std::chrono::milliseconds d = 5s);", "'='"),
+            (source, "DirectorySiteRead read_directory_site(std::chrono::milliseconds d, int n = 1) { return {}; }",
+             "'='"),
+        ):
+            with self.subTest(line=line):
+                got = core_problems({**self.core, rel: self.core[rel] + "\n" + line + "\n"})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
+        # the seams may take a std::function: they are not the production functions
+        seams = ("YUZU_EXPORT ComputerDnRead read_computer_dn_for_test(int d, const std::function<int()>& r);\n"
+                 "YUZU_EXPORT DirectorySiteRead read_directory_site_for_test(int d, const std::function<int()>& r);")
+        self.assertEqual(core_problems({**self.core, header: self.core[header] + "\n" + seams + "\n"}), [])
         # a missing file is flagged
         self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
 
