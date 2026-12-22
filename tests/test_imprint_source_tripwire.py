@@ -53,6 +53,11 @@ home file, named below; a call anywhere else is a finding.
       on a key, and no privilege name (a backup-intent open flag, a token open, a privilege adjustment or a
       privilege constant). The plugin holds the device tag key and hands it to the walk; it reads no byte of it.
 
+  (k) a hash in flight stops when the tag switch goes off (ADR-3019 D14): the step makes its cancel flag with
+      `flags.begin(`, that same flag is the last argument of `make_boundary(` (so the tag key open, every stamp
+      and every hash take it), and a committed configure calls `steps->interrupt()` after `update_settings(`,
+      which sets it.
+
 Stated limits: lexical only. A call through a wrapper with another name is not seen; (d) does not
 see sqlite's own opens. The self-tests plant each violation in memory and require it flagged, and
 require comments and literals not to be sites.
@@ -124,6 +129,11 @@ NOWHERE = ("hash_fd_regular", "open_file_read_at", "open_file_no_reparse", "Posi
            "ScopedExposedPlaceholderView", "read_mount_table")
 NOWHERE_NAME = {n: re.compile(rf"\b{n}\b") for n in NOWHERE}
 PLUGIN_HOME = "imprint_plugin.cpp"
+# The step's flag: made by `flags.begin(`, handed on as the boundary's last argument, set by a committed configure.
+FLAG_MADE = re.compile(r"\bCancelFlag\s+(\w+)\s*=\s*flags\s*\.\s*begin\s*\(")
+MAKE_BOUNDARY = re.compile(r"\bmake_boundary\s*\(")
+UPDATE_SETTINGS = re.compile(r"\bupdate_settings\s*\(")
+STEP_INTERRUPT = re.compile(r"\bsteps\s*->\s*interrupt\s*\(")
 # The ABI entries and the containment each must call inside its body.
 ENTRIES = (
     ("init", re.compile(r"\bResult<void>\s+init\s*\("), re.compile(r"\bcontained\s*\(")),
@@ -156,6 +166,22 @@ def body_after(code, start):
         if depth == 0:
             return code[open_at:i + 1]
     return code[open_at:]
+
+
+def last_argument(code, open_paren):
+    """The last top-level argument of the call whose `(` is at `open_paren` (code is blanked)."""
+    depth, start = 0, open_paren + 1
+    for i in range(open_paren, len(code)):
+        c = code[i]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            if depth == 0:
+                return code[start:i].strip()
+        elif c == "," and depth == 1:
+            start = i + 1
+    return ""
 
 
 def sources():
@@ -245,6 +271,20 @@ def problems(srcs):
     stop, join = teardown.find("request_stop("), teardown.find("worker.reset(")
     if stop < 0 or join < 0 or stop > join:
         found.append(f"{PLUGIN_HOME}: shutdown does not call request_stop( on the store before it joins the worker")
+    # The step's flag reaches the boundary, and a committed configure sets it (ADR-3019 D14).
+    made = FLAG_MADE.search(plugin)
+    boundary = MAKE_BOUNDARY.search(plugin)
+    if not made:
+        found.append(f"{PLUGIN_HOME}: no step flag made with flags.begin(: a switch turned off could not stop a hash in flight")
+    elif not boundary:
+        found.append(f"{PLUGIN_HOME}: no make_boundary( call found: the step's flag cannot be seen reaching the boundary")
+    elif last_argument(plugin, boundary.end() - 1) != made[1]:
+        found.append(f"{PLUGIN_HOME}: make_boundary( does not take the step's flag `{made[1]}` as its last argument: "
+                     "a switch turned off could not stop a hash in flight")
+    settings, interrupt = UPDATE_SETTINGS.search(plugin), STEP_INTERRUPT.search(plugin)
+    if not settings or not interrupt or interrupt.start() < settings.start():
+        found.append(f"{PLUGIN_HOME}: a committed configure does not call steps->interrupt( after update_settings(: "
+                     "the step in flight would never see the new switch")
     if threads != 1:
         found.append(f"plugin text names std::thread {threads} times; exactly one, in {THREAD_HOME}")
     if not JOIN.search(blank(srcs.get(THREAD_HOME, ""))):
@@ -423,6 +463,25 @@ class ImprintSourceTripwire(unittest.TestCase):
     def test_selftest_a_shutdown_that_does_not_stop_the_store_is_caught(self):
         edit = {PLUGIN_HOME: self.srcs[PLUGIN_HOME].replace("db->request_stop();", "")}
         self.assertTrue(any("request_stop(" in h for h in self.run_gate(edits=edit)))
+
+    def test_selftest_a_step_flag_that_does_not_reach_the_boundary_is_caught(self):
+        plugin = self.srcs[PLUGIN_HOME]
+        code = blank(plugin)
+        self.assertEqual(last_argument(code, MAKE_BOUNDARY.search(code).end() - 1), "cancel")
+        for label, old, new, needle in (
+                ("a null flag", "}, cancel);", "}, nullptr);", "last argument"),
+                ("another flag", "}, cancel);", "}, shutdown);", "last argument"),
+                ("no step flag", "flags.begin(", "flags.begun(", "no step flag made"),
+                ("no interrupt", "steps->interrupt();", "steps->interrupted();", "steps->interrupt("),
+                ("no boundary", "imprint::make_boundary(", "imprint::make_boundary_x(", "no make_boundary(")):
+            with self.subTest(plant=label):
+                self.assertEqual(plugin.count(old), 1, old)
+                hits = self.run_gate(edits={PLUGIN_HOME: plugin.replace(old, new)})
+                self.assertTrue(any(needle in h for h in hits), f"{needle!r} not flagged in {hits}")
+        # an interrupt before the settings are written pins nothing of the committed switch
+        early = plugin.replace("steps->interrupt();", "", 1).replace(
+            "auto settings = changed", "steps->interrupt(); auto settings = changed", 1)
+        self.assertTrue(any("steps->interrupt(" in h for h in self.run_gate(edits={PLUGIN_HOME: early})))
 
     def test_selftest_a_worker_with_no_join_is_caught(self):
         edit = {THREAD_HOME: re.sub(r"\bjoin\s*\(", "joinx(", self.srcs[THREAD_HOME])}
