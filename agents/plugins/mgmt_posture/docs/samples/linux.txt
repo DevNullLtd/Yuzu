@@ -1,4 +1,4 @@
-captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-10-04 · euid 0 · leg-hash 39319322f1b1
+captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-22 · euid 0 · leg-hash 39319322f1b1
 == action=posture
 status|posture|supported|-
 plane|none
