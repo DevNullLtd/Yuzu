@@ -101,8 +101,9 @@ MUTANTS = [
          "std::max<std::int64_t>(*n - floor_seconds(now), 0)")]),
     ("25-budget-delta-cap-removed", "outbound_retry_after.cpp", [
         ("const auto n = read_digits(v, kCap);", "const auto n = read_digits(v, kCap * 100);")]),
-    ("26-budget-date-cap-removed", "outbound_retry_after.cpp", [
-        ("return chr::seconds{std::min(*n, kCap)};", "return chr::seconds{*n};")]),
+    ("26-budget-reset-cut-at-horizon", "outbound_retry_after.cpp", [
+        ("constexpr std::int64_t kCap = kMaxRetryAfterSaturation.count();",
+         "constexpr std::int64_t kCap = kRetryAfterHorizonCap.count();")]),
     ("27-budget-trim-removed", "outbound_retry_after.cpp", [
         ("const std::string_view v = trim_sp_htab(*found);", "const std::string_view v = *found;")]),
     ("28-budget-length-limit-removed", "outbound_retry_after.cpp", [

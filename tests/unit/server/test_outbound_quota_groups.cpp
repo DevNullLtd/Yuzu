@@ -247,6 +247,15 @@ TEST_CASE("quota: a remaining count and a reset allow that many sends, then wait
     CHECK(q.admit("g", "", true, t0 + 60s).admitted()); // a new window: one send learns it
 }
 
+TEST_CASE("quota: a window is held at 72 hours, however far the vendor's reset is",
+          "[outbound_quota]") {
+    OutboundQuotaGroups q;
+    learn(q, budget(0, 80h), t0);
+    CHECK(q.admit("g", "", true, t0 + kRetryAfterHorizonCap - 1s).why == QuotaWhy::BudgetExhausted);
+    CHECK(q.admit("g", "", true, t0 + kRetryAfterHorizonCap - 1s).wait == 1s);
+    CHECK(q.admit("g", "", true, t0 + kRetryAfterHorizonCap).admitted()); // a new window
+}
+
 TEST_CASE("quota: when the window ends one send learns the next one", "[outbound_quota]") {
     OutboundQuotaGroups q;
     learn(q, budget(0, 60s), t0);

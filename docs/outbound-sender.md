@@ -215,8 +215,10 @@ what the sender does with them).
   present but none could be read: a duplicate, an empty, oversized or garbled value). Header text
   is never logged, audited or used as a label.
 - **A reset header as a delay.** A throttled answer that carries no readable Retry-After, from a
-  pack that declares a reset header, is delayed by the time that header gives (at most 72 hours),
-  and the budget is taken as used up until then. The group is held for the same time.
+  pack that declares a reset header, is treated as a Retry-After of that time: a time longer than the request's life (at most 72
+  hours) ends the request `dead` with the reason `throttle_beyond_horizon`, and a shorter one is a
+  floor under the wait. The budget is taken as used up until then, at most 72 hours. The group is
+  held for the same time, at most 72 hours.
 - **Counters.** `yuzu_server_outbound_quota_group_holds_total` counts the throttle answers applied to
   a group. No quota series carries a connection, group, pack or definition label.
 
@@ -323,8 +325,9 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
   counter does not move. A connection held after a refused credential, or waiting on a budget, is not
   left out. The sender learns a connection's group from an attempt it made since it started, so the
   first claim of a connection after a restart or a change of leader can still be given back once, and
-  a connection moved to another group stays left out until the hold of the group it was last
-  attempted in ends. The sender tracks at most 4096 connections; one beyond that is never left out.
+  a connection moved to another group stays left out of claims until the hold of the group it was
+  last attempted in ends, at most 72 hours. The sender tracks at most 4096 connections in one
+  leader term and never drops one; a connection beyond that is never left out.
 - **Fairness inside a quota group is by age.** The claim is oldest first across the group's
   connections; no connection gets a share of its own.
 - **Transient causes end a request `dead`.** A changed pack digest, a definition the pack no longer

@@ -1626,6 +1626,46 @@ TEST_CASE("sender: a Retry-After on the answer wins over the reset header",
     CHECK(rig.backend.settles[0].delay == 100s);
 }
 
+TEST_CASE("sender: a reset header further away than 72 hours ends the request as Retry-After does",
+          "[outbound_sender][quota]") {
+    // The request lives to the year 2100, so only the stated wait can end it.
+    SECTION("a reset 80 hours away ends dead; the group still waits 72 hours") {
+        Rig rig;
+        rig.backend.queue = {rig.pack_record("budget_api", "create_record")};
+        rig.transport.result = budget_answer(429, "0", std::chrono::hours{80});
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.backend.settles.size() == 1);
+        CHECK(rig.backend.settles[0].to == S::Dead);
+        CHECK(rig.backend.settles[0].reason == "throttle_beyond_horizon");
+        CHECK(rig.counter("yuzu_server_outbound_throttle_beyond_horizon_total") == 1.0);
+        rig.backend.queue.push_back(rig.pack_record("budget_api", "create_record"));
+        CHECK(rig.tick() == 1);
+        CHECK(rig.transport.sends == 1); // the group is held
+        CHECK(last_release_delay(rig) == kRetryAfterHorizonCap);
+    }
+    SECTION("a Retry-After of the same time ends dead the same way") {
+        Rig rig;
+        rig.backend.queue = {rig.pack_record("budget_api", "create_record")};
+        rig.transport.result = budget_answer(429, "0", std::chrono::hours{80});
+        rig.transport.result.core.response_headers.emplace_back("Retry-After", "288000");
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.backend.settles.size() == 1);
+        CHECK(rig.backend.settles[0].to == S::Dead);
+        CHECK(rig.backend.settles[0].reason == "throttle_beyond_horizon");
+    }
+    SECTION("a reset 70 hours away waits for it and is never retried earlier") {
+        Rig rig;
+        rig.backend.queue = {rig.pack_record("budget_api", "create_record")};
+        rig.transport.result = budget_answer(429, "0", std::chrono::hours{70});
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.backend.settles.size() == 1);
+        CHECK(rig.backend.settles[0].to == S::RetryWait);
+        CHECK(rig.backend.settles[0].reason == "throttled");
+        CHECK(rig.backend.settles[0].delay >= std::chrono::hours{70} - 3s);
+        CHECK(rig.backend.settles[0].delay <= std::chrono::hours{70} + 3s);
+    }
+}
+
 TEST_CASE("sender: a budget kept per definition does not stop the pack's other definitions",
           "[outbound_sender][quota]") {
     const auto other_definition_sends = [](const char* pack) {

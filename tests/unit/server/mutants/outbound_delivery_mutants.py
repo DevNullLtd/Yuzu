@@ -220,6 +220,9 @@ MUTANTS = [
     ("65-group-table-unbounded", "outbound_sender.cpp", [
         ("    if (group_of_.size() < kMaxConnections)\n        group_of_.emplace",
          "    if (true)\n        group_of_.emplace")]),
+    ("66-reset-beyond-horizon-not-ended", "outbound_sender.cpp", [
+        ("return RetryAfter{*reading->reset_in, horizon, *reading->reset_in > horizon};",
+         "return RetryAfter{*reading->reset_in, horizon, false};")]),
 ]
 # name, file, old, new, check (16 or 17 of tests/test_outbound_seam_lexical.py)
 WIRING_MUTANTS = [

@@ -45,7 +45,7 @@ namespace yuzu::server::outbound {
 /// kMaxRequestBodyBytes bounds. Version 3 (PR 1.1c-2) added kMaxResponseBodyBytes and
 /// kMaxExtractedBytes. Version 4 (PR 1.2) added the pack bounds, EvidenceSource and more reserved
 /// headers, and tightened what a definition may hold (see outbound_request_definition.hpp).
-/// Version 5 added the throttle declaration: ResetForm, ThrottleScope and the two bounds that
+/// Version 5 includes the throttle declaration: ResetForm, ThrottleScope and the two bounds that
 /// follow kMaxEvidenceNoteBytes.
 inline constexpr std::uint32_t kOutboundRegistryVersion = 5;
 

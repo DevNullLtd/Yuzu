@@ -56,7 +56,7 @@ An answer is read into a reading with up to three fields: a limit, a remaining c
 the reset. What the engine does with it:
 
 - **A count and a reset** (a remaining count, or a limit, and a reset) make the bucket Budgeted until
-  the reset. With a remaining count, the units left are that count less the sends that are in
+  the reset, held at 72 hours from the answer. With a remaining count, the units left are that count less the sends that are in
   flight or kept (below). With only a limit, the units left are the limit less the sends the engine
   itself has let go in the window, so the vendor's other consumers are not seen.
 - **No field at all** (the answer carried none of the declared headers) makes the bucket Unlimited.
@@ -150,6 +150,11 @@ empty scope shares the bucket of the requests.
   on the group's connections. The group is the administrator's choice.
 - **The structured RateLimit headers are not read.** A pack declares header names; the engine reads
   only those.
+- **A connection moved to another group stays left out of claims until the old group's hold ends**,
+  at most 72 hours: the sender learns a connection's group only from an attempt, and a left-out
+  connection is not attempted. The sender tracks at most 4096 connections in one leader term and
+  never drops one; a connection beyond that is never left out, so its held-group requests are
+  claimed and given back.
 - **A give-back costs a claim and a release.** Work behind a held group or an exhausted budget is
   given back unsent until the wait ends; the known limits in [the sender](outbound-sender.md) say
   which connections the claim leaves out and what the attempt counter does.
