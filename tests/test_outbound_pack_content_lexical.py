@@ -3,7 +3,7 @@
 
 Scope: every `content/packs/servicenow-*.json`. The build parses a pack with the strict parser and
 the definition validator (`T-PACK every shipped pack parses`), so this gate does not repeat that.
-It pins four facts about the pack's bytes that the parser either does not check or that a later
+It pins six facts about the pack's bytes that the parser either does not check or that a later
 edit could change without a test noticing. It is lexical: a floor under the unit tests, not a
 proof.
 
@@ -20,6 +20,14 @@ proof.
      credential belong to the connection, never to the pack.
   4. constant path: every entry of every `path_segments` array is a plain string. A `{"$var": ...}`
      entry (or any other non-string) would let a submitted value choose the table.
+  5. request id placeholder only as a whole body value: no `$request_id` key anywhere in a
+     definition's `path_segments`, `query` or `headers`, and in `body_template` every object that
+     holds a `$request_id` key is exactly `{"$request_id": true}`. The parser refuses a misplaced
+     one too; this check names it first and keeps it from rotting.
+  6. 403 and 404 stay ambiguous: in every definition, at least one rule covers each of the two
+     statuses and every rule that covers one names outcome `ambiguous`. A record may have been
+     created before the vendor answered either; changing this needs an owner decision, not a
+     routine edit.
 
 The self-test mutates synthetic in-memory inputs only, so each check is shown to fire and cannot
 rot; the live tests run the checks over the tree this file sits in.
@@ -137,14 +145,98 @@ def check4(obj):
     return faults
 
 
+TRACE_KEY = "$request_id"
+
+
+def _keys(value):
+    """Every object key at any depth."""
+    return [item for kind, item in walk(value) if kind == "key"]
+
+
+def check5(obj):
+    """A `$request_id` anywhere but as a whole body value."""
+    faults = []
+    defs = obj.get("definitions") if isinstance(obj, dict) else None
+    for i, d in enumerate(defs if isinstance(defs, list) else []):
+        if not isinstance(d, dict):
+            continue
+        name = d.get("id", f"definitions[{i}]")
+        for part in ("path_segments", "query", "headers"):
+            if TRACE_KEY in _keys(d.get(part)):
+                faults.append(f"{name}: {TRACE_KEY} in {part}; it is valid only as a whole "
+                              "body value")
+        for msg in _trace_faults(d.get("body_template")):
+            faults.append(f"{name}: body_template: {msg}")
+        for other in d:
+            if other not in ("path_segments", "query", "headers", "body_template") \
+                    and TRACE_KEY in _keys(d[other]):
+                faults.append(f"{name}: {TRACE_KEY} in {other}; it is valid only as a whole "
+                              "body value")
+    return faults
+
+
+def _trace_faults(node):
+    """Faults of the `$request_id` objects inside one body template."""
+    faults = []
+    if isinstance(node, dict):
+        if TRACE_KEY in node:
+            if node != {TRACE_KEY: True} or node[TRACE_KEY] is not True:
+                faults.append(f"{TRACE_KEY} must be the only key of its object, with the "
+                              "value true")
+        else:
+            for v in node.values():
+                faults.extend(_trace_faults(v))
+    elif isinstance(node, list):
+        for v in node:
+            faults.extend(_trace_faults(v))
+    return faults
+
+
+AMBIGUOUS_STATUSES = (403, 404)
+
+
+def check6(obj):
+    """A definition whose 403 or 404 is not read as ambiguous by every rule that covers it."""
+    faults = []
+    defs = obj.get("definitions") if isinstance(obj, dict) else None
+    for i, d in enumerate(defs if isinstance(defs, list) else []):
+        if not isinstance(d, dict):
+            continue
+        name = d.get("id", f"definitions[{i}]")
+        rules = d.get("rules")
+        rules = rules if isinstance(rules, list) else []
+        for status in AMBIGUOUS_STATUSES:
+            covering = [r for r in rules if isinstance(r, dict) and _covers(r, status)]
+            if not covering:
+                faults.append(f"{name}: no rule covers status {status}; it must be ambiguous "
+                              "(a change needs an owner decision)")
+            for r in covering:
+                if r.get("outcome") != "ambiguous":
+                    faults.append(f"{name}: a rule covering status {status} names outcome "
+                                  f"{r.get('outcome')!r}, not 'ambiguous' (a change needs an "
+                                  "owner decision)")
+    return faults
+
+
+def _covers(rule, status):
+    lo, hi = rule.get("status_lo"), rule.get("status_hi")
+    ok = all(isinstance(x, int) and not isinstance(x, bool) for x in (lo, hi))
+    return ok and lo <= status <= hi
+
+
+CHECKS = (1, 2, 3, 4, 5, 6)
+
+
 def check_all(text):
-    """{check number: faults} for one pack file's text; checks 2 to 4 need a parse."""
+    """{check number: faults} for one pack file's text; checks 2 to 6 need a parse."""
     out = {1: check1(text)}
     obj, err = parse_pack(text)
     if err is None:
         out[2] = check2(obj)
         out[3] = check3(obj)
         out[4] = check4(obj)
+        out[5] = check5(obj)
+        out[6] = check6(obj)
     return out
 
 
@@ -163,7 +255,7 @@ class LiveTree(unittest.TestCase):
         for name, text in read_packs().items():
             for number, faults in check_all(text).items():
                 self.assertEqual([], faults, f"{name}: check {number}")
-            self.assertEqual({1, 2, 3, 4}, set(check_all(text)), f"{name}: a check did not run")
+            self.assertEqual(set(CHECKS), set(check_all(text)), f"{name}: a check did not run")
 
 
 GOOD = """{
@@ -179,6 +271,11 @@ GOOD = """{
       "path_segments": ["api", "table", "thing"],
       "variables": [{"name": "text", "type": "string", "data_class": "personal", "max_len": 8}],
       "body_template": {"text": {"$var": "text"}},
+      "rules": [
+        {"status_lo": 201, "status_hi": 201, "outcome": "delivered"},
+        {"status_lo": 400, "status_hi": 400, "outcome": "rejected"},
+        {"status_lo": 403, "status_hi": 404, "outcome": "ambiguous"}
+      ],
       "guarantee": {"class": "none"}
     }
   ]
@@ -192,7 +289,7 @@ class SelfTest(unittest.TestCase):
         return {n: f for n, f in check_all(text).items() if f}
 
     def test_good_input_passes(self):
-        self.assertEqual({1, 2, 3, 4}, set(check_all(GOOD)))
+        self.assertEqual(set(CHECKS), set(check_all(GOOD)))
         self.assertEqual({}, self.faults(GOOD))
 
     def test_check1_bytes_and_parse(self):
@@ -246,6 +343,50 @@ class SelfTest(unittest.TestCase):
         self.assertIn(4, self.faults(bad))
         self.assertIn(4, self.faults(GOOD.replace('["api", "table", "thing"]',
                                                   '["api", 3, "thing"]')))
+
+    def test_check5_placeholder_only_as_a_whole_body_value(self):
+        body = '"body_template": {"text": {"$var": "text"}}'
+        ok = GOOD.replace(body, '"body_template": {"text": {"$var": "text"}, '
+                                '"trace": {"$request_id": true}}')
+        self.assertEqual({}, self.faults(ok))
+        nested = GOOD.replace(body, '"body_template": {"a": [{"b": {"$request_id": true}}]}')
+        self.assertEqual({}, self.faults(nested))
+        for bad in ('{"$request_id": false}', '{"$request_id": "true"}', '{"$request_id": 1}',
+                    '{"$request_id": true, "x": 1}'):
+            text = GOOD.replace(body, f'"body_template": {{"trace": {bad}}}')
+            self.assertIn(5, self.faults(text), bad)
+        self.assertIn(5, self.faults(GOOD.replace('["api", "table", "thing"]',
+                                                  '["api", "table", {"$request_id": true}]')))
+        self.assertIn(5, self.faults(GOOD.replace(
+            '"path_segments"', '"query": [{"name": "q", "value": {"$request_id": true}}], '
+                               '"path_segments"')))
+        self.assertIn(5, self.faults(GOOD.replace(
+            '"path_segments"', '"headers": [{"name": "X-T", "value": [{"$request_id": true}]}], '
+                               '"path_segments"')))
+
+    def test_check6_403_and_404_stay_ambiguous(self):
+        both = '{"status_lo": 403, "status_hi": 404, "outcome": "ambiguous"}'
+        self.assertIn(both, GOOD)
+        self.assertIn(6, self.faults(GOOD.replace(both, both.replace("ambiguous", "rejected"))))
+        # One of the two statuses moved out of the rule: 404 has no rule, then 403 has none.
+        self.assertIn(6, self.faults(GOOD.replace('"status_hi": 404', '"status_hi": 403')))
+        self.assertIn(6, self.faults(GOOD.replace('"status_lo": 403', '"status_lo": 404')))
+        # No rule at all, and a rule list that is not a list.
+        self.assertIn(6, self.faults(GOOD.replace(both, '{"status_lo": 500, "status_hi": 500, '
+                                                        '"outcome": "ambiguous"}')))
+        self.assertIn(6, self.faults(GOOD.replace('"rules"', '"not_rules"')))
+        # A wider rule that covers them and says something else.
+        wide = '{"status_lo": 400, "status_hi": 499, "outcome": "rejected"}'
+        self.assertIn(6, self.faults(GOOD.replace(both, both + ", " + wide)))
+        # A second, earlier rule that is ambiguous does not excuse a later one that is not.
+        self.assertIn(6, self.faults(GOOD.replace(
+            both, '{"status_lo": 403, "status_hi": 403, "outcome": "rejected"}, ' + both)))
+        # The same rule split in two stays clean when both name ambiguous.
+        split = ('{"status_lo": 403, "status_hi": 403, "outcome": "ambiguous"}, '
+                 '{"status_lo": 404, "status_hi": 404, "outcome": "ambiguous"}')
+        self.assertNotIn(6, self.faults(GOOD.replace(both, split)))
+        # A boolean is not a status.
+        self.assertIn(6, self.faults(GOOD.replace('"status_lo": 403', '"status_lo": true')))
 
     def test_a_check_that_cannot_run_is_missing_not_clean(self):
         self.assertEqual({1}, set(check_all("{")))

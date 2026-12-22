@@ -16,8 +16,7 @@
 // spark_registry.cpp, which the real-mechanism Windows cases prove. It also ABSTRACTS retry timing:
 // its row 5 retries at now plus a fixed seed where production doubles the admission backoff, its
 // fault restamp (row 9) uses the seed where production's fail_backend_locked uses the 30 s doubling
-// ladder, and its row 10d assumes the converted job attempted a chain; the real timings are the
-// Windows cases' to prove.
+// ladder; the real timings are the Windows cases' to prove.
 //
 // Each case names the mutation that would break it.
 
@@ -500,39 +499,69 @@ TEST_CASE("Registry chain L8: expected_nodes never underflows the uint8_t",
 
 TEST_CASE("Registry chain L8: kept_chain_stale is the row-11 tripwire predicate",
           "[spark][mechanism][7877][r3chain]") {
+    // The fourth argument is the held depth the chain was armed for. For a cause that is not
+    // partial (or is `stale`) it does not matter; the cases below pass the matching depth unless
+    // they say so.
     SECTION("never for a chain that was never installed (cause off), at any depth") {
         // Mutation M47: the `off` exemption removed -> every KEEP over off counts.
         for (unsigned held : {0u, 1u, 2u, 3u, 6u, 65u})
             for (unsigned nodes : {0u, 1u, 5u, 64u})
-                CHECK_FALSE(kept_chain_stale(ChainCause::off, static_cast<std::uint8_t>(nodes),
-                                             static_cast<std::uint8_t>(held)));
+                for (unsigned armed : {0u, 3u, 65u})
+                    CHECK_FALSE(kept_chain_stale(ChainCause::off, static_cast<std::uint8_t>(nodes),
+                                                 static_cast<std::uint8_t>(held),
+                                                 static_cast<std::uint8_t>(armed)));
     }
-    SECTION("false when the node count matches the depth, for every installed cause") {
+    SECTION("false when the node count matches the depth, for every non-partial cause") {
         for (const auto c : all_causes()) {
-            if (c == ChainCause::off)
+            if (c == ChainCause::off || (is_partial(c) && c != ChainCause::stale))
                 continue;
             for (unsigned held = 0; held <= 65; ++held) {
                 const auto nodes = expected_nodes(static_cast<std::uint8_t>(held));
                 INFO("cause " << static_cast<int>(c) << " held " << held);
-                CHECK_FALSE(kept_chain_stale(c, nodes, static_cast<std::uint8_t>(held)));
+                CHECK_FALSE(kept_chain_stale(c, nodes, static_cast<std::uint8_t>(held),
+                                             static_cast<std::uint8_t>(held)));
             }
         }
     }
-    SECTION("true when an installed chain's count no longer matches the depth, for every cause") {
+    SECTION("true when a complete, root or stale chain's count no longer matches the depth") {
         for (const auto c : all_causes()) {
-            if (c == ChainCause::off)
+            if (c == ChainCause::off || (is_partial(c) && c != ChainCause::stale))
                 continue;
             INFO("cause " << static_cast<int>(c));
-            CHECK(kept_chain_stale(c, 5, 6) == false); // 5 nodes, depth 6: matches
-            CHECK(kept_chain_stale(c, 5, 4));          // shelter moved up
-            CHECK(kept_chain_stale(c, 5, 7));          // shelter moved down
-            CHECK(kept_chain_stale(c, 5, 2));
+            CHECK(kept_chain_stale(c, 5, 6, 6) == false); // 5 nodes, depth 6: matches
+            CHECK(kept_chain_stale(c, 5, 4, 6));          // shelter moved up
+            CHECK(kept_chain_stale(c, 5, 7, 6));          // shelter moved down
+            CHECK(kept_chain_stale(c, 5, 2, 6));
         }
+    }
+    SECTION("a partial cause other than stale is measured by the armed depth, not the node count") {
+        // A partial chain holds fewer nodes than expected_nodes(held) by construction.
+        for (const auto c : all_causes()) {
+            if (!is_partial(c) || c == ChainCause::stale)
+                continue;
+            INFO("cause " << static_cast<int>(c));
+            for (unsigned nodes : {0u, 1u, 2u, 5u, 64u}) {
+                const auto n = static_cast<std::uint8_t>(nodes);
+                // Armed for the held depth: never stale, whatever the node count.
+                CHECK_FALSE(kept_chain_stale(c, n, 6, 6));
+                CHECK_FALSE(kept_chain_stale(c, n, 0, 0));
+                // Armed for another depth: stale, even when the node count happens to match.
+                CHECK(kept_chain_stale(c, n, 4, 6));
+                CHECK(kept_chain_stale(c, n, 7, 6));
+                CHECK(kept_chain_stale(c, n, 0, 6));
+            }
+            CHECK(kept_chain_stale(c, 5, 6, 3)); // 5 nodes match depth 6, but it was armed for 3
+        }
+    }
+    SECTION("stale itself stays stale on a count mismatch and is measured by the count") {
+        CHECK(kept_chain_stale(ChainCause::stale, 2, 6, 6)); // 2 nodes, depth 6 expects 5
+        CHECK_FALSE(kept_chain_stale(ChainCause::stale, 5, 6, 6));
+        CHECK_FALSE(kept_chain_stale(ChainCause::stale, 5, 6, 3)); // the armed depth is not read
     }
     SECTION("the depth-0 step: expected_nodes(0) is 0, not 255, so only a node count differs") {
         // A chain with 5 nodes and a root-held depth 0 is stale; a chain with 0 nodes is not.
-        CHECK(kept_chain_stale(ChainCause::complete, 5, 0));
-        CHECK_FALSE(kept_chain_stale(ChainCause::complete, 0, 0));
+        CHECK(kept_chain_stale(ChainCause::complete, 5, 0, 0));
+        CHECK_FALSE(kept_chain_stale(ChainCause::complete, 0, 0, 0));
         // Mutation M49 (the zero guard gone, expected_nodes(0) is 255) also turns the second
         // check red here, since 0 != 255; the expected_nodes case above is its primary catch.
     }
@@ -617,26 +646,88 @@ TEST_CASE("Registry chain L8: install_cause by precedence, never the count first
 }
 
 TEST_CASE("Registry chain L8: periodic_wants_chain", "[spark][mechanism][7877][r3chain]") {
-    SECTION("an Ancestor-mode verification always wants a chain, whatever the cause") {
-        // Mutation M44: answering false for Ancestor mode leaves a chain at the old shelter's
-        // depth after a RecommitDeeper, with nothing marking it partial.
-        for (const auto c : all_causes()) {
-            INFO("cause " << static_cast<int>(c));
-            CHECK(periodic_wants_chain(ChainWatchMode::Ancestor, c));
+    // Either watch mode: a periodic verification arms a chain only to repair a partial one, and
+    // only when a retry can help or the partial episode's warn has not been claimed yet (#9604).
+    // Mutation M44: answering false for a partial cause leaves it partial for ever.
+    // Ignoring `warned` would repair a permanent partial chain at every check.
+    // The whole table, as LITERALS (not a restatement of the rule's own expression): one row per
+    // cause with the answer when the episode's warn is unclaimed, when it is claimed, and when it
+    // is claimed but the chain's armed nodes have no wait (the third input). A transient cause
+    // (budget, exhausted, no_wait), `stale` and `install_failed` repair either way; a permanent
+    // partial cause repairs only while unwarned, or while the wait is missing (a permanent cause
+    // recorded over a failed wait creation hides that failure; the repair creates the wait); a
+    // chain that is not partial never does, wait or no wait.
+    struct Row {
+        ChainCause cause;
+        bool when_unwarned;
+        bool when_warned;
+        bool when_warned_wait_missing;
+    };
+    constexpr std::array<Row, 14> kTable{{
+        {ChainCause::off, false, false, false},
+        {ChainCause::complete, false, false, false},
+        {ChainCause::root, false, false, false},
+        {ChainCause::denied, true, false, true},
+        {ChainCause::denied_pair, true, false, true},
+        {ChainCause::top_unreadable, true, false, true},
+        {ChainCause::vanished, true, false, true},
+        {ChainCause::notify_failed, true, false, true},
+        {ChainCause::budget, true, true, true},
+        {ChainCause::exhausted, true, true, true},
+        {ChainCause::too_deep, true, false, true},
+        {ChainCause::no_wait, true, true, true},
+        {ChainCause::install_failed, true, true, true},
+        {ChainCause::stale, true, true, true},
+    }};
+    static_assert(kTable.size() == kChainCauseCount, "one row per ChainCause");
+    for (std::size_t i = 0; i < kTable.size(); ++i) {
+        INFO("cause index " << i);
+        CHECK(static_cast<std::size_t>(kTable[i].cause) == i); // the rows follow declaration order
+        CHECK(periodic_wants_chain(kTable[i].cause, false, false) == kTable[i].when_unwarned);
+        CHECK(periodic_wants_chain(kTable[i].cause, true, false) == kTable[i].when_warned);
+        CHECK(periodic_wants_chain(kTable[i].cause, true, true) ==
+              kTable[i].when_warned_wait_missing);
+        // An unwarned episode repairs whether or not the wait is missing.
+        CHECK(periodic_wants_chain(kTable[i].cause, false, true) == kTable[i].when_unwarned);
+    }
+    for (const bool warned : {false, true}) {
+        for (const bool missing : {false, true}) {
+            CHECK_FALSE(periodic_wants_chain(ChainCause::complete, warned, missing));
+            CHECK_FALSE(periodic_wants_chain(ChainCause::off, warned, missing));
+            CHECK_FALSE(periodic_wants_chain(ChainCause::root, warned, missing));
+            CHECK(periodic_wants_chain(ChainCause::budget, warned, missing));
+            CHECK(periodic_wants_chain(ChainCause::exhausted, warned, missing));
+            CHECK(periodic_wants_chain(ChainCause::no_wait, warned, missing));
+            // Repairable whatever the warn flag says: a re-arm builds a fresh chain and clears
+            // them.
+            CHECK(periodic_wants_chain(ChainCause::install_failed, warned, missing));
+            CHECK(periodic_wants_chain(ChainCause::stale, warned, missing));
         }
     }
-    SECTION("a Target-mode verification wants a chain exactly when the installed one is partial") {
-        for (const auto c : all_causes()) {
-            INFO("cause " << static_cast<int>(c));
-            CHECK(periodic_wants_chain(ChainWatchMode::Target, c) == is_partial(c));
-        }
-        CHECK_FALSE(periodic_wants_chain(ChainWatchMode::Target, ChainCause::complete));
-        CHECK_FALSE(periodic_wants_chain(ChainWatchMode::Target, ChainCause::off));
-        CHECK_FALSE(periodic_wants_chain(ChainWatchMode::Target, ChainCause::root));
-        CHECK(periodic_wants_chain(ChainWatchMode::Target, ChainCause::no_wait));
-        CHECK(periodic_wants_chain(ChainWatchMode::Target, ChainCause::install_failed));
-        CHECK(periodic_wants_chain(ChainWatchMode::Target, ChainCause::stale));
-    }
+    CHECK(periodic_wants_chain(ChainCause::denied, false, false));
+    CHECK_FALSE(periodic_wants_chain(ChainCause::denied, true, false));
+    CHECK(periodic_wants_chain(ChainCause::denied, true, true));
+}
+
+TEST_CASE("Registry chain L8b: wait_missing is one definition (#9604)",
+          "[spark][mechanism][7877][r3chain]") {
+    // A chain of no node needs no wait; a chain with nodes and no wait cannot deliver them.
+    // Mutation: `nodes >= 0` (always missing without a wait) or dropping `nodes > 0` makes the
+    // zero-node rows red; answering false for the nodes+no-wait row makes the install cause
+    // `complete` for a chain nothing can wake.
+    CHECK_FALSE(wait_missing(0, false));
+    CHECK_FALSE(wait_missing(0, true));
+    CHECK(wait_missing(1, false));
+    CHECK(wait_missing(7, false));
+    CHECK_FALSE(wait_missing(1, true));
+    CHECK_FALSE(wait_missing(7, true));
+    // install_cause reads the same definition: no recorded degrade, nodes, no wait -> no_wait.
+    CHECK(install_cause(ChainCause::off, 3, 3, /*has_wait=*/false, false) == ChainCause::no_wait);
+    CHECK(install_cause(ChainCause::off, 3, 3, /*has_wait=*/true, false) == ChainCause::complete);
+    // A recorded permanent degrade wins over the missing wait, which is the case the third input
+    // of periodic_wants_chain exists for.
+    CHECK(install_cause(ChainCause::top_unreadable, 2, 3, /*has_wait=*/false, false) ==
+          ChainCause::top_unreadable);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -694,7 +785,16 @@ struct Watch {
     std::uint32_t chain_same_resync{0};
     ChainCause chain_cause{ChainCause::off};
     std::uint8_t chain_nodes{0};
+    std::uint8_t chain_armed_held{0}; // the held depth the installed chain was armed for
     std::uint32_t chain_kept_stale{0};
+    /// spark_registry.cpp RegWatch::chain_partial_warned: the partial episode's ChainPartial warn
+    /// has been claimed. Written only by install_replacement below (set when a staged warn is
+    /// claimed, cleared by a complete or root replacement), read by periodic_wants_chain.
+    bool chain_partial_warned{false};
+    /// spark_registry.cpp RegWatch::chain_wait != nullptr: the watch's chain wait exists. Adopted
+    /// by the first replacement whose arm created one (install_replacement's `wait_created`), kept
+    /// for the life of the watch; read by wait_missing and so by periodic_wants_chain.
+    bool chain_has_wait{false};
     std::vector<std::string> writes; // row 5c's field writes, in the model's declared order
 };
 
@@ -850,11 +950,12 @@ void on_fire(Watch& w, ChainTime now) {
 void install_result(Watch& w, bool attempted, std::uint8_t held) {
     if (attempted) {
         w.chain_nodes = expected_nodes(held);
+        w.chain_armed_held = held;
         w.chain_cause = install_cause(ChainCause::off, w.chain_nodes, expected_nodes(held), true, held == 0);
         return;
     }
-    if (kept_chain_stale(w.chain_cause, w.chain_nodes, held)) {
-        if (kept_chain_counts(w.chain_cause, w.chain_nodes, held))
+    if (kept_chain_stale(w.chain_cause, w.chain_nodes, held, w.chain_armed_held)) {
+        if (kept_chain_counts(w.chain_cause, w.chain_nodes, held, w.chain_armed_held))
             ++w.chain_kept_stale;
         w.chain_cause = ChainCause::stale;
     }
@@ -974,13 +1075,18 @@ void row7_strike(Watch& w, ChainTime now, bool excused = false) {
     w.grace_counted = false;
 }
 
-/// Row 8: an Ancestor Recommit or RecommitDeeper, through `commit_locked`.
-void row8_recommit(Watch& w, ChainTime now, bool want_chain, std::uint8_t new_held) {
+/// Row 8: an Ancestor Recommit or RecommitDeeper verdict. Nothing of the verification's result is
+/// installed (it holds no notification): the snapshot is void and an ordinary re-arm is staged, at
+/// once. The held notify stays armed; the re-arm's commit (row 11, through `harvest_plain`)
+/// installs.
+void row8_recommit(Watch& w, ChainTime now) {
     REQUIRE((w.probe == Probe::Pending && w.called && w.verify_probe && w.armed));
     (void)begin_harvest(w);
     if (w.d.snap != 0)
-        void_snapshot(w.d, now, kFloor); // BEFORE the commit
-    row11_commit(w, want_chain, new_held);
+        void_snapshot(w.d, now, kFloor);
+    w.probe = Probe::Deferred; // stage_ancestor_rearm_locked
+    w.next_retry_at = now;
+    w.grace_counted = false;
 }
 
 /// Row 9: a fault row or Appeared; the re-establishing commit follows through the retry.
@@ -994,26 +1100,22 @@ void row9_fault(Watch& w, ChainTime now) {
     w.next_retry_at = now + kSeed;
 }
 
-enum class Sub { a, b, c, d, e };
+/// The three fire-converted resolutions: an at-once re-arm (b), an at-once re-arm counted as a
+/// confirmation retry (c) and a failed result on the backend ladder (e). A converted verification
+/// is never committed (#9604), so there is no commit row (the former 10a and 10d).
+enum class Sub { b, c, e };
 
-/// Row 10: a fire-converted resolution, sub-rows 10a to 10e. ONE common line first.
+/// Row 10: a fire-converted resolution. ONE common line first.
 void row10_fire_converted(Watch& w, ChainTime now, Sub sub) {
     REQUIRE((w.probe == Probe::Pending && w.called && w.verify_probe && !w.armed));
     const bool was_verification = begin_harvest(w);
     if (was_verification && !w.armed)
         fire_converted_void(w.d, now, kFloor); // the shared guarded helper
     switch (sub) {
-    case Sub::a:
-        w.probe = Probe::Deferred; // defer_commit_unconfirmed_locked
-        w.next_retry_at = now + kSeed;
-        break;
     case Sub::b:
     case Sub::c:
         w.probe = Probe::Deferred; // retry_rearm_now_locked / retry_fire_converted_locked
         w.next_retry_at = now;
-        break;
-    case Sub::d:
-        row11_commit(w, true, 4);
         break;
     case Sub::e:
         w.probe = Probe::Deferred; // fail_backend_locked: the backend ladder
@@ -1025,10 +1127,76 @@ void row10_fire_converted(Watch& w, ChainTime now, Sub sub) {
 }
 
 /// A plain (non-verification) job's commit.
-void harvest_plain(Watch& w) {
+void harvest_plain(Watch& w, std::uint8_t held = 4) {
     REQUIRE((w.probe == Probe::Pending && w.called && !w.verify_probe));
     (void)begin_harvest(w);
-    row11_commit(w, true, 4);
+    row11_commit(w, true, held);
+}
+
+// -- The chain_partial_warned flag (#9604) -----------------------------------------------------
+
+/// What happens to the ChainPartial warn an install stages. `Discarded`: watch() destroys the
+/// establishment's staged warn unread, so nothing is ever claimed for it (spark_registry.cpp,
+/// the comment in watch()). `Claimed`: the sweeper's claim_warn took it (the usual case of a
+/// re-arm or event install, claimed in the same sweep). `Refused`: claim_warn refused it inside
+/// the per-watch hold-off (1 h, kRegWarnHoldOff) and left the flag clear.
+enum class WarnClaim { Discarded, Claimed, Refused };
+
+/// The REPLACEMENT branch of install_chain_locked as it touches the flag (spark_registry.cpp,
+/// the cause assignment through the `else w.chain_partial_warned = false` arm, about :3095-3123):
+/// the cause is install_cause(recorded degrade, nodes, expected, wait, root outcome); a partial
+/// cause stages the warn only when the flag is clear (stage_warn_locked), and a claimed warn sets
+/// it; a complete or root cause clears it, the ONLY place that does. Returns whether a warn was
+/// claimed by this install. A KEEP (NotAttempted) never reaches the flag, so it is not modelled.
+bool install_replacement(Watch& w, ChainCause degrade, std::uint8_t nodes, std::uint8_t held,
+                         WarnClaim claim, bool wait_created = true) {
+    w.chain_nodes = nodes;
+    w.chain_armed_held = held;
+    if (!w.chain_has_wait && wait_created)
+        w.chain_has_wait = true; // "(a) an initial establishment brings its own never-armed wait"
+    w.chain_cause =
+        install_cause(degrade, nodes, expected_nodes(held), w.chain_has_wait, held == 0);
+    if (!is_partial(w.chain_cause)) {
+        w.chain_partial_warned = false;
+        return false;
+    }
+    if (w.chain_partial_warned)
+        return false; // stage_warn_locked stages nothing for a claimed episode
+    if (claim != WarnClaim::Claimed)
+        return false; // destroyed unread, or refused by the hold-off: the flag stays clear
+    w.chain_partial_warned = true;
+    return true;
+}
+
+/// A complete install at held depth 4 (every node armed) and a root install (held 0).
+void install_complete(Watch& w) {
+    (void)install_replacement(w, ChainCause::off, expected_nodes(4), 4, WarnClaim::Claimed);
+}
+void install_root(Watch& w) {
+    (void)install_replacement(w, ChainCause::off, 0, 0, WarnClaim::Claimed);
+}
+
+/// A partial install at held depth 4 recording `degrade` with one node fewer than expected.
+/// `wait_created` false is an arm whose chain wait could not be created (CreateThreadpoolWait
+/// failed): the degrade recorded is then whatever arm_chain's refinement left, which for a
+/// permanent unobservable cause OVERWRITES `no_wait` (spark_registry.cpp, the observability step
+/// at the end of arm_chain).
+bool install_partial(Watch& w, ChainCause degrade, WarnClaim claim, bool wait_created = true) {
+    return install_replacement(w, degrade, static_cast<std::uint8_t>(expected_nodes(4) - 1), 4,
+                               claim, wait_created);
+}
+
+/// One PERIODIC verification of a Target watch (no event debt): the chain is repaired only when
+/// periodic_wants_chain says so (want_chain_locked), and the repair is a replacement install that
+/// meets the same cause again (the path itself still causes it) with `claim` deciding the fate of
+/// the warn it stages. Returns whether the check repaired the chain. `wait_available` is whether
+/// the repair's arm can create a chain wait (false: the resource failure persists).
+bool periodic_check(Watch& w, ChainCause persisting, WarnClaim claim, bool wait_available = true) {
+    if (!periodic_wants_chain(w.chain_cause, w.chain_partial_warned,
+                              wait_missing(w.chain_nodes, w.chain_has_wait)))
+        return false;
+    (void)install_partial(w, persisting, claim, wait_available);
+    return true;
 }
 
 // -- Fixtures ----------------------------------------------------------------------------------
@@ -1347,10 +1515,19 @@ TEST_CASE("Registry chain L1 scenario 8: an Ancestor recommit",
     stage_build_launch(w, w.d.due_at);
     const std::uint64_t settled_before = w.d.settled;
     const ChainTime at = w.d.due_at + milliseconds{500};
-    row8_recommit(w, at, /*want_chain=*/true, /*new_held=*/5);
-    CHECK(w.d.snap == 0);                // voided BEFORE the commit
+    row8_recommit(w, at);
+    CHECK(w.d.snap == 0); // voided at the verdict
+    CHECK(w.armed);       // the old shelter stays armed until the re-arm commits
+    CHECK(w.probe == Probe::Deferred);
+    CHECK_FALSE(w.verify_probe); // the re-arm is not a verification
+    check_invariants(w);
+
+    build(w, at);
+    CHECK_FALSE(w.pl_event);
+    row4_launch(w, at + milliseconds{5});
+    harvest_plain(w, /*held=*/5);
     CHECK(w.d.settled == settled_before); // no settle at a commit
-    CHECK(w.d.owed());                   // still owed after the re-commit
+    CHECK(w.d.owed());                    // still owed after the re-arm
     CHECK(w.armed);
     CHECK(w.probe == Probe::Idle);
     CHECK(w.chain_nodes == 4);
@@ -1367,7 +1544,7 @@ TEST_CASE("Registry chain L1 scenario 8: an Ancestor recommit",
     check_invariants(w);
 }
 
-TEST_CASE("Registry chain L1 scenario 9: fire-converted, all five",
+TEST_CASE("Registry chain L1 scenario 9: fire-converted, all three",
           "[spark][mechanism][7877][r3chain]") {
     // Mutation M43 (fire_converted_void does nothing: snap survives), M50 (no restamp), M52 (the
     // guard on snap removed: a fire-converted PERIODIC job restamps due_at).
@@ -1382,10 +1559,12 @@ TEST_CASE("Registry chain L1 scenario 9: fire-converted, all five",
     const ChainTime at = t(300);
     const ChainTime anchor_due = t(100) + kFloor; // the row-4 anchor plus the floor
 
-    for (const Sub sub : {Sub::a, Sub::b, Sub::c, Sub::d, Sub::e}) {
+    for (const Sub sub : {Sub::b, Sub::c, Sub::e}) {
         INFO("sub-row " << static_cast<int>(sub));
         Watch w = base; // each from a copy of the state
         row10_fire_converted(w, at, sub);
+        CHECK(w.probe == Probe::Deferred); // retried or backed off, never committed
+        CHECK_FALSE(w.armed);
         CHECK(w.d.snap == 0);
         CHECK(w.d.owed());
         CHECK(w.d.gen == 1);
@@ -1418,7 +1597,7 @@ TEST_CASE("Registry chain L1 scenario 9: fire-converted, all five",
         CHECK(w.chain_verify_launched == 1); // the earlier event cycle's only
         CHECK(w.d == owed_debt);             // the anchor did not move
         on_fire(w, t(5000));
-        row10_fire_converted(w, t(6000), Sub::d);
+        row10_fire_converted(w, t(6000), Sub::c);
         CHECK(w.d == owed_debt);
         CHECK(w.d.due_at == t(10) + kFloor);
         check_invariants(w);
@@ -1556,9 +1735,9 @@ TEST_CASE("Registry chain L1 scenario 13: 10e, then a second signal during the b
 
 TEST_CASE("Registry chain L1 scenario 14: Ancestor RecommitDeeper from a periodic verification",
           "[spark][mechanism][7877][r3chain]") {
-    // The carried chain is Attempted for an Ancestor-mode periodic job (periodic_wants_chain), so
-    // the install REPLACES. Under M44 (periodic_wants_chain false for Ancestor) the job is built
-    // without a chain, the install KEEPs and the row-11 tripwire fires.
+    // A complete chain is not re-armed by a periodic verification (#9604): the job carries no
+    // chain, installs nothing, and the staged re-arm's commit REPLACES the chain at the new depth,
+    // so the row-11 tripwire never fires.
     Watch w = after_one_cycle();
     w.chain_cause = ChainCause::complete; // a chain installed at the old shelter, depth 3
     w.chain_nodes = 2;
@@ -1571,8 +1750,13 @@ TEST_CASE("Registry chain L1 scenario 14: Ancestor RecommitDeeper from a periodi
     CHECK(w.verify_launched == 1);
     CHECK(w.chain_verify_launched == 1); // the earlier event cycle's only: not incremented again
 
-    const bool want_chain = periodic_wants_chain(ChainWatchMode::Ancestor, w.chain_cause);
-    row8_recommit(w, t(1100), want_chain, /*new_held=*/5);
+    CHECK_FALSE(periodic_wants_chain(w.chain_cause, /*warned=*/false, /*wait_is_missing=*/false));
+    row8_recommit(w, t(1100));
+    CHECK(w.chain_nodes == 2); // nothing of the verification's result is installed
+    CHECK(w.d == owed_debt);
+    build(w, t(1100));
+    row4_launch(w, t(1105));
+    harvest_plain(w, /*held=*/5);
     CHECK(w.d == owed_debt); // gen, settled, snap and due_at untouched
     CHECK(w.chain_kept_stale == 0);
     CHECK(w.chain_cause == ChainCause::complete);
@@ -1619,7 +1803,7 @@ TEST_CASE("Registry chain L1 scenario 16: a KEEP by design never trips",
     REQUIRE(w.chain_nodes == 0);
     for (const std::uint8_t held : {std::uint8_t{6}, std::uint8_t{3}, std::uint8_t{0}}) {
         INFO("held " << static_cast<int>(held));
-        CHECK_FALSE(kept_chain_stale(w.chain_cause, w.chain_nodes, held));
+        CHECK_FALSE(kept_chain_stale(w.chain_cause, w.chain_nodes, held, w.chain_armed_held));
         install_result(w, /*attempted=*/false, held);
         CHECK(w.chain_kept_stale == 0);
         CHECK(w.chain_cause == ChainCause::off);
@@ -1633,6 +1817,7 @@ TEST_CASE("Registry chain L1 scenario 17: a KEEP over an installed chain",
     Watch w;
     w.chain_cause = ChainCause::complete;
     w.chain_nodes = 5;
+    w.chain_armed_held = 6;
 
     install_result(w, false, 6); // expected 5 == nodes: no trip
     CHECK(w.chain_kept_stale == 0);
@@ -1649,6 +1834,42 @@ TEST_CASE("Registry chain L1 scenario 17: a KEEP over an installed chain",
     install_result(w, false, 0); // the root-held depth: still one count in all
     CHECK(w.chain_kept_stale == 1);
     CHECK(w.chain_cause == ChainCause::stale);
+}
+
+TEST_CASE(
+    "Registry chain L1 scenario 17b: a KEEP over a partial chain is measured by its armed depth",
+    "[spark][mechanism][7877][r3chain]") {
+    // A permanent partial chain (denied) holds fewer nodes than its depth calls for; the KEEP of a
+    // periodic verification must not mistake that for staleness (#9604).
+    Watch w;
+    w.chain_cause = ChainCause::denied;
+    w.chain_nodes = 2;
+    w.chain_armed_held = 6; // expected_nodes(6) is 5, the chain holds 2
+
+    for (int i = 0; i < 3; ++i) {
+        install_result(w, false, 6); // the same depth, kept every check
+        CHECK(w.chain_kept_stale == 0);
+        CHECK(w.chain_cause == ChainCause::denied);
+    }
+
+    install_result(w, false, 4); // the held depth moved: armed for 6, now 4
+    CHECK(w.chain_kept_stale == 1);
+    CHECK(w.chain_cause == ChainCause::stale);
+
+    install_result(w, false, 4); // already stale: re-marked, not re-counted
+    CHECK(w.chain_kept_stale == 1);
+    CHECK(w.chain_cause == ChainCause::stale);
+}
+
+TEST_CASE("Registry chain L8: kept_chain_counts is once per episode",
+          "[spark][mechanism][7877][r3chain]") {
+    // Counted when the tripwire holds and the chain is not already stale.
+    CHECK(kept_chain_counts(ChainCause::complete, 5, 4, 6));
+    CHECK(kept_chain_counts(ChainCause::denied, 2, 4, 6));
+    CHECK_FALSE(kept_chain_counts(ChainCause::denied, 2, 6, 6)); // armed for this depth
+    CHECK_FALSE(kept_chain_counts(ChainCause::complete, 5, 6, 6));
+    CHECK_FALSE(kept_chain_counts(ChainCause::stale, 2, 6, 6)); // trips, but already stale
+    CHECK_FALSE(kept_chain_counts(ChainCause::off, 2, 4, 6));
 }
 
 TEST_CASE("Registry chain L1 scenario 18: a decided harvest whose install failed",
@@ -1917,7 +2138,7 @@ TEST_CASE("Registry chain L1: every row from every reachable state keeps the inv
                         row7_strike(w, now, next(2) == 0);
                         break;
                     case 14:
-                        row8_recommit(w, now, next(2) == 0, static_cast<std::uint8_t>(next(7)));
+                        row8_recommit(w, now);
                         break;
                     default:
                         row9_fault(w, now);
@@ -1925,7 +2146,7 @@ TEST_CASE("Registry chain L1: every row from every reachable state keeps the inv
                     }
                     ++applied_acts;
                 } else if (pending_called && w.verify_probe && !w.armed) {
-                    row10_fire_converted(w, now, static_cast<Sub>(next(5)));
+                    row10_fire_converted(w, now, static_cast<Sub>(next(3)));
                     ++applied_acts;
                 }
                 break;
@@ -1959,7 +2180,7 @@ TEST_CASE("Registry chain L1: every row from every reachable state keeps the inv
                 else if (w.armed)
                     row6_decided(w, now, true, true);
                 else
-                    row10_fire_converted(w, now, Sub::d);
+                    row10_fire_converted(w, now, Sub::c);
                 break;
             case Probe::Idle:
                 if (!w.d.owed())
@@ -1976,4 +2197,239 @@ TEST_CASE("Registry chain L1: every row from every reachable state keeps the inv
                          << " snap " << w.d.snap);
     }
     CHECK(applied_acts > kWalks * 10);
+}
+
+// ---------------------------------------------------------------------------------------------
+// L10: the partial-episode warn flag (#9604)
+// ---------------------------------------------------------------------------------------------
+//
+// These cases pin the MODEL (install_replacement and periodic_check above restate the flag's
+// writes in spark_registry.cpp) together with the production predicate periodic_wants_chain,
+// which they call. They do NOT run the real wiring. The Windows mechanism cases in
+// test_spark_mechanism.cpp cover that the flag is set at a claimed warn and read at the periodic
+// check, and that a complete install clears it ("a permanent partial Target chain is repaired once
+// per episode" and "a complete chain ends a partial episode and the next episode warns again"),
+// and that a claim refused by the hold-off leaves it clear ("a second partial episode inside the
+// warn hold-off keeps repairing at every check"). That a ROOT install clears it is covered by the
+// model only (no Windows case). A mutation of the production site is caught in those cases for the
+// parts they cover, not here.
+
+TEST_CASE("Registry chain L10: a complete install ends a partial episode (#9604)",
+          "[spark][mechanism][7877][r3chain]") {
+    constexpr int kChecks = 6;
+    const auto repairs_over = [](Watch& w, ChainCause persisting, WarnClaim claim) {
+        int n = 0;
+        for (int i = 0; i < kChecks; ++i)
+            n += periodic_check(w, persisting, claim) ? 1 : 0;
+        return n;
+    };
+    Watch w;
+    // Establishment: a partial chain of a permanent cause whose staged warn watch() destroyed
+    // unread, so the flag is clear and nothing was claimed.
+    CHECK_FALSE(install_partial(w, ChainCause::denied, WarnClaim::Discarded));
+    CHECK(w.chain_cause == ChainCause::denied);
+    CHECK_FALSE(w.chain_partial_warned);
+    // The first periodic check wants the chain (the repair); its install's warn is claimed.
+    CHECK(periodic_check(w, ChainCause::denied, WarnClaim::Claimed));
+    CHECK(w.chain_partial_warned);
+    // Every later check keeps it: exactly one repair in the episode.
+    CHECK(repairs_over(w, ChainCause::denied, WarnClaim::Claimed) == 0);
+    CHECK(w.chain_cause == ChainCause::denied);
+
+    SECTION("the next episode's install claims its warn again, and no check repairs it") {
+        // The refusal clears and a re-arm installs a complete chain: the episode ends.
+        install_complete(w);
+        CHECK(w.chain_cause == ChainCause::complete);
+        CHECK_FALSE(w.chain_partial_warned);
+        CHECK(repairs_over(w, ChainCause::denied, WarnClaim::Claimed) ==
+              0); // complete wants nothing
+        // The refusal returns: this install stages its warn and the claim succeeds AGAIN. A flag
+        // that survived the complete install would stage nothing and return false here.
+        CHECK(install_partial(w, ChainCause::denied, WarnClaim::Claimed));
+        CHECK(w.chain_partial_warned);
+        CHECK(repairs_over(w, ChainCause::denied, WarnClaim::Claimed) == 0);
+    }
+    SECTION("a second episode whose warn was not claimed at its install repairs exactly once") {
+        install_complete(w);
+        CHECK_FALSE(install_partial(w, ChainCause::denied, WarnClaim::Discarded));
+        CHECK_FALSE(w.chain_partial_warned);
+        CHECK(periodic_check(w, ChainCause::denied, WarnClaim::Claimed)); // the one more repair
+        CHECK(w.chain_partial_warned);
+        CHECK(repairs_over(w, ChainCause::denied, WarnClaim::Claimed) == 0);
+    }
+    SECTION("a ROOT install ends the episode the same way") {
+        install_root(w);
+        CHECK(w.chain_cause == ChainCause::root);
+        CHECK_FALSE(w.chain_partial_warned);
+        CHECK_FALSE(periodic_wants_chain(w.chain_cause, w.chain_partial_warned,
+                                         wait_missing(w.chain_nodes, w.chain_has_wait)));
+        CHECK(install_partial(w, ChainCause::vanished, WarnClaim::Claimed));
+        CHECK(w.chain_partial_warned);
+        CHECK(repairs_over(w, ChainCause::vanished, WarnClaim::Claimed) == 0);
+    }
+}
+
+TEST_CASE("Registry chain L10: a refused warn claim leaves every periodic check repairing (#9604)",
+          "[spark][mechanism][7877][r3chain]") {
+    // The second partial episode inside the per-watch hold-off: claim_warn refuses the claim and
+    // leaves the flag clear, so the permanent cause is repaired at EVERY check (the cost the fix
+    // removed, bounded by the one-hour hold-off). This pins the documented corner, not a wish.
+    constexpr int kChecks = 9;
+    Watch w;
+    CHECK(install_partial(w, ChainCause::denied, WarnClaim::Claimed)); // episode one, claimed
+    install_complete(w);
+    CHECK_FALSE(
+        install_partial(w, ChainCause::denied, WarnClaim::Refused)); // episode two, held off
+    CHECK_FALSE(w.chain_partial_warned);
+    int repairs = 0;
+    for (int i = 0; i < kChecks; ++i) {
+        INFO("check " << i);
+        repairs += periodic_check(w, ChainCause::denied, WarnClaim::Refused) ? 1 : 0;
+        CHECK_FALSE(w.chain_partial_warned);
+    }
+    CHECK(repairs == kChecks);
+    // Once the hold-off has elapsed a claim succeeds, and the repairs stop after that one.
+    CHECK(periodic_check(w, ChainCause::denied, WarnClaim::Claimed));
+    CHECK(w.chain_partial_warned);
+    for (int i = 0; i < kChecks; ++i)
+        CHECK_FALSE(periodic_check(w, ChainCause::denied, WarnClaim::Claimed));
+}
+
+TEST_CASE("Registry chain L10 (characterisation): the warn flag is a latch across a re-arm into "
+          "another cause (#9604)",
+          "[spark][mechanism][7877][r3chain]") {
+    // CHARACTERISATION of today's behaviour, not a statement of what is right. The model has no
+    // fault step: each install_partial below is an install-to-install transition, as a fire or a
+    // retry's re-arm produces, and no fault is modelled. The flag is cleared
+    // ONLY by a complete or root install, so a re-arm into a DIFFERENT partial cause
+    // inherits `warned == true`, stages no new warn, and is repaired or not by the new cause's
+    // class alone. If a follow-up lands that retries a permanent cause (for instance on a slow
+    // cadence), or resets the flag when the cause changes, these expectations flip on purpose.
+    constexpr int kChecks = 5;
+    Watch w;
+    CHECK(install_partial(w, ChainCause::denied, WarnClaim::Claimed));
+    REQUIRE(w.chain_partial_warned);
+
+    SECTION("permanent -> another permanent cause: no new claim, never repaired") {
+        CHECK_FALSE(install_partial(w, ChainCause::top_unreadable, WarnClaim::Claimed));
+        CHECK(w.chain_cause == ChainCause::top_unreadable);
+        CHECK(w.chain_partial_warned);
+        for (int i = 0; i < kChecks; ++i)
+            CHECK_FALSE(periodic_check(w, ChainCause::top_unreadable, WarnClaim::Claimed));
+    }
+    SECTION("permanent -> transient cause: repaired at every check, flag still set") {
+        CHECK_FALSE(install_partial(w, ChainCause::budget, WarnClaim::Claimed));
+        CHECK(w.chain_cause == ChainCause::budget);
+        CHECK(w.chain_partial_warned);
+        int repairs = 0;
+        for (int i = 0; i < kChecks; ++i)
+            repairs += periodic_check(w, ChainCause::budget, WarnClaim::Claimed) ? 1 : 0;
+        CHECK(repairs == kChecks);
+        CHECK(w.chain_partial_warned);
+    }
+    SECTION("transient -> permanent cause: the new cause is never repaired either") {
+        CHECK_FALSE(install_partial(w, ChainCause::budget, WarnClaim::Claimed));
+        CHECK_FALSE(install_partial(w, ChainCause::vanished, WarnClaim::Claimed));
+        CHECK(w.chain_cause == ChainCause::vanished);
+        for (int i = 0; i < kChecks; ++i)
+            CHECK_FALSE(periodic_check(w, ChainCause::vanished, WarnClaim::Claimed));
+    }
+}
+
+TEST_CASE(
+    "Registry chain L10 (characterisation): a warned permanent cause is not re-attempted when it "
+    "clears (#9604)",
+    "[spark][mechanism][7877][r3chain]") {
+    // CHARACTERISATION: once the episode's warn is claimed, no periodic check re-attempts a
+    // permanent partial chain, so a cause that has since cleared (an ACL fixed, an ancestor back)
+    // goes unnoticed by the periodic path: only an event verification, a target fire re-arm, a
+    // retry after a fault or a new watch() installs a replacement. The model cannot see the path,
+    // so the check is that the predicate stays false and the chain unchanged however many checks
+    // pass. If a follow-up retries permanent causes, this flips on purpose.
+    constexpr int kChecks = 25;
+    for (const auto cause :
+         {ChainCause::denied, ChainCause::denied_pair, ChainCause::top_unreadable,
+          ChainCause::vanished, ChainCause::notify_failed, ChainCause::too_deep}) {
+        INFO("cause " << static_cast<int>(cause));
+        Watch w;
+        CHECK(install_partial(w, cause, WarnClaim::Claimed));
+        const auto nodes = w.chain_nodes;
+        for (int i = 0; i < kChecks; ++i) {
+            CHECK_FALSE(periodic_wants_chain(w.chain_cause, w.chain_partial_warned,
+                                             wait_missing(w.chain_nodes, w.chain_has_wait)));
+            CHECK_FALSE(periodic_check(w, cause, WarnClaim::Claimed));
+        }
+        CHECK(w.chain_cause == cause);
+        CHECK(w.chain_nodes == nodes);
+        CHECK(w.chain_partial_warned);
+    }
+}
+
+TEST_CASE("Registry chain L11: a missing wait is repaired under a permanent cause (#9604)",
+          "[spark][mechanism][7877][r3chain]") {
+    // The compound arm: CreateThreadpoolWait failed (no_wait) AND the observability refinement at
+    // the end of arm_chain recorded a permanent unobservable cause over it, so the install's
+    // cause is the permanent one and `no_wait` is invisible to periodic_wants_chain. The third
+    // input (wait_missing) is what still repairs it. The model restates the install's wait
+    // adoption (install_replacement's `wait_created`); the production wiring is covered by the
+    // Windows case "a permanent cause hides a failed wait creation (#9604)" in
+    // test_spark_mechanism.cpp. Mutation: dropping the third input from periodic_wants_chain turns
+    // the first two checks red here; dropping it from want_chain_locked is caught only by the
+    // Windows case.
+    constexpr int kChecks = 6;
+    for (const auto cause : {ChainCause::top_unreadable, ChainCause::denied_pair}) {
+        INFO("permanent cause " << static_cast<int>(cause));
+        Watch w;
+        // Establishment: permanent cause recorded, nodes armed, NO wait created; watch() destroys
+        // the staged warn unread.
+        CHECK_FALSE(install_partial(w, cause, WarnClaim::Discarded, /*wait_created=*/false));
+        CHECK(w.chain_cause == cause);
+        CHECK(w.chain_nodes > 0);
+        CHECK_FALSE(w.chain_has_wait);
+        CHECK_FALSE(w.chain_partial_warned);
+        // The first check repairs it for the unwarned episode (as before), the wait cannot be
+        // created again, and the warn is claimed at that install.
+        CHECK(periodic_check(w, cause, WarnClaim::Claimed, /*wait_available=*/false));
+        CHECK(w.chain_partial_warned);
+        CHECK_FALSE(w.chain_has_wait);
+        // WARNED, wait still missing, resources still failing: every check repairs again, like
+        // any transient cause (the pre-fix model stopped here after the one repair).
+        for (int i = 0; i < kChecks; ++i)
+            CHECK(periodic_check(w, cause, WarnClaim::Claimed, /*wait_available=*/false));
+        CHECK(w.chain_cause == cause);
+        // Resources recover: the next check repairs once more, the wait exists, and the permanent
+        // cause is then treated as before (warned, no more repairs).
+        CHECK(periodic_check(w, cause, WarnClaim::Claimed, /*wait_available=*/true));
+        CHECK(w.chain_has_wait);
+        CHECK(w.chain_cause == cause);
+        CHECK(w.chain_partial_warned);
+        for (int i = 0; i < kChecks; ++i)
+            CHECK_FALSE(periodic_check(w, cause, WarnClaim::Claimed));
+    }
+}
+
+TEST_CASE("Registry chain L11: a permanent cause with its wait present is not repaired (#9604)",
+          "[spark][mechanism][7877][r3chain]") {
+    // The control for the case above: the third input is false for a watch whose wait exists, so
+    // the owner-accepted permanent-cause behaviour (one repair, then none) is unchanged, and a
+    // chain of no node is not "missing" a wait it does not need.
+    constexpr int kChecks = 6;
+    Watch w;
+    CHECK_FALSE(install_partial(w, ChainCause::top_unreadable, WarnClaim::Discarded));
+    CHECK(w.chain_has_wait);
+    CHECK(periodic_check(w, ChainCause::top_unreadable, WarnClaim::Claimed));
+    for (int i = 0; i < kChecks; ++i)
+        CHECK_FALSE(periodic_check(w, ChainCause::top_unreadable, WarnClaim::Claimed));
+
+    // A permanent cause that armed no node at all (a path too deep): nothing to deliver, so no
+    // wait is needed and none is "missing", whether or not the arm could create one.
+    Watch empty;
+    CHECK(install_replacement(empty, ChainCause::too_deep, 0, 4, WarnClaim::Claimed,
+                              /*wait_created=*/false));
+    CHECK(empty.chain_cause == ChainCause::too_deep);
+    CHECK(empty.chain_partial_warned);
+    CHECK_FALSE(wait_missing(empty.chain_nodes, empty.chain_has_wait));
+    for (int i = 0; i < kChecks; ++i)
+        CHECK_FALSE(periodic_wants_chain(empty.chain_cause, empty.chain_partial_warned,
+                                         wait_missing(empty.chain_nodes, empty.chain_has_wait)));
 }
