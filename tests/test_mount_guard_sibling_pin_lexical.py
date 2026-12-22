@@ -22,6 +22,13 @@ unreadable table into an empty one). The guarded `make_fs_ops(mounts.value_or(..
 after `list_config_dir` has answered `mount_table_unreadable`, so it is not forbidden and the unmodified file is the
 gate's positive control.
 
+Tree scan: outside agents/shared, no file of agents/, server/, sdk/ or common/ names a mount-table reader of its own
+(`getmntinfo*`, `getfsstat*`, `setmntent`, `getmntent*`, a /proc mountinfo or mounts path, /etc/mtab, a bare "mountinfo"
+argument of an open or read call). The readers that are not yet on the shared reader sit on the frozen ALLOWED list with
+the exact number of hits per token; a count above the frozen one fails (a new direct read in a listed file), a count below
+it fails (stale: lower it, or delete the entry at zero), so the list only shrinks. The scan is lexical: a path assembled at
+run time is not seen.
+
 Robustness: `//` and `/* */` comments are blanked (string and character literals are kept) and whitespace is
 collapsed, so a commented-out binding cannot satisfy a pin. Lexical only. The self-test feeds mutated source and
 requires problems() to be non-empty for each; a mutation whose pattern is absent from the source fails loudly (stale pattern).
@@ -30,6 +37,7 @@ Usage: python3 tests/test_mount_guard_sibling_pin_lexical.py
 """
 import re
 import unittest
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -73,6 +81,26 @@ PINNED = {  # file -> (label, the patterns the file must all hold; None: the fil
         re.compile(r"\blinux_store_plan\(\s*" + NS + r"read_strict_network_mounts\(kMountTableCap\)\s*,"),), SHELL_FORBIDDEN),
 }
 STRICT_SHELLS = tuple(rel for rel in PINNED if rel.startswith(CERT))
+# The direct readers not yet on the shared reader: path -> ({token: hits}, why it is not migrated here). Shrink only.
+_SHARED_NEXT = "own mount-table read; moves onto the shared reader in a later change"
+ALLOWED = {
+    "agents/core/src/dex_linux_collector.cpp": (Counter({"/proc/mounts": 1}), _SHARED_NEXT),
+    "agents/core/src/open_descriptor_read.cpp": (Counter({"mountinfo": 1}), "migrated in this change"),
+    "agents/plugins/disk_actions/src/disk_actions_linux.cpp": (
+        Counter({"/proc/self/mountinfo": 1}), "migrated in this change"),
+    "agents/plugins/echo/src/echo_mapdrive_collector.cpp": (
+        Counter({"getfsstat": 2, "/proc/mounts": 1}), _SHARED_NEXT),
+    "agents/plugins/echo/src/echo_removable_collector.cpp": (Counter({"/proc/mounts": 1}), _SHARED_NEXT),
+    "agents/plugins/echo/src/echo_removable_diskarb.mm": (Counter({"getfsstat": 2}), _SHARED_NEXT),
+    "agents/plugins/files/src/files_actions.cpp": (Counter({"getmntinfo_r_np": 1}), _SHARED_NEXT),
+    "agents/plugins/filesystem_posture/src/filesystem_posture_linux.cpp": (
+        Counter({"/proc/self/mountinfo": 1}), _SHARED_NEXT),
+    "agents/plugins/privacy_permissions/src/privacy_permissions_macos.cpp": (
+        Counter({"getmntinfo_r_np": 1}), "migrated in this change"),
+    "agents/plugins/process_introspect/src/process_introspect_linux.cpp": (
+        Counter({"/proc/self/mountinfo": 1}), _SHARED_NEXT),
+    "agents/plugins/vuln_scan/src/config_checks.hpp": (Counter({"/proc/mounts": 1}), _SHARED_NEXT),
+}
 HINT = (" (this gate pins the mount-table consumers to the shared reader; if a binding was legitimately"
         " restructured, update tests/test_mount_guard_sibling_pin_lexical.py)")
 
@@ -101,6 +129,64 @@ def problems(rel, src):
     for name, rx in forbidden:
         if rx.search(t):
             out.append(f"{rel}: holds a private mount-table reader ({name})")
+    return out
+
+
+SCAN_ROOTS = ("agents", "server", "sdk", "common")
+SCAN_SUFFIXES = (".cpp", ".hpp", ".h", ".mm", ".m")
+# Cheap pre-filter: a file holding none of these substrings cannot hit either rule.
+_ANY_HINT = re.compile(r"getmntinfo|getfsstat|setmntent|getmntent|mountinfo|/mounts|/etc/mtab")
+_IDENT = re.compile(r"\b(getmntinfo(?:_r_np|64)?|getfsstat(?:64)?|setmntent|getmntent(?:_r)?)\b")
+_LITERAL = re.compile(r'"((?:\\.|[^"\\])*)"')
+_ADJACENT = re.compile(r'"((?:\\.|[^"\\])*)"\s*"((?:\\.|[^"\\])*)"')
+_MOUNT_PATH = re.compile(r"^(?:/(?:[^\s\"]*/)?(?:mountinfo|mounts)|/etc/mtab)$")
+_BARE_ARG = re.compile(r'\b\w*(?:open|read)\w*\s*\([^;(){}]*"mountinfo"', re.I)
+
+
+def direct_reads(src):
+    """Counter of direct mount-table reads in `src`: an identifier (comments and literals blanked), a mount-table path
+    literal, or a bare "mountinfo" argument of an open or read call (comments blanked, adjacent literals joined)."""
+    hits = Counter()
+    if not _ANY_HINT.search(src):
+        return hits
+    for m in _IDENT.finditer(_BLANK.sub(" ", src)):
+        hits[m.group(1)] += 1
+    text = _BLANK.sub(lambda m: m.group(0) if m.group(0)[0] in "\"'" else " ", src)
+    joined = _ADJACENT.sub(lambda m: '"' + m.group(1) + m.group(2) + '"', text)
+    while joined != text:
+        text, joined = joined, _ADJACENT.sub(lambda m: '"' + m.group(1) + m.group(2) + '"', joined)
+    for m in _LITERAL.finditer(text):
+        if _MOUNT_PATH.match(m.group(1)):
+            hits[m.group(1)] += 1
+    hits["mountinfo"] += len(_BARE_ARG.findall(text))
+    return +hits
+
+
+def scan_tree():
+    found = {}
+    for top in SCAN_ROOTS:
+        for path in (ROOT / top).rglob("*"):
+            rel = path.relative_to(ROOT).as_posix()
+            if path.suffix in SCAN_SUFFIXES and not rel.startswith("agents/shared/") and path.is_file():
+                hits = direct_reads(path.read_text(encoding="utf-8", errors="replace"))
+                if hits:
+                    found[rel] = hits
+    return found
+
+
+def tree_problems(rel, hits):
+    frozen = ALLOWED[rel][0] if rel in ALLOWED else Counter()
+    if hits == frozen:
+        return []
+    if rel not in ALLOWED:
+        return [f"{rel}: reads the mount table directly ({dict(hits)}); use the shared reader (agents/shared/mount_table_read.hpp)"]
+    out = []
+    for token in sorted(set(hits) | set(frozen)):
+        if hits[token] > frozen[token]:
+            out.append(f"{rel}: {hits[token]} direct read(s) naming {token}, {frozen[token]} frozen: a new direct read")
+        elif hits[token] < frozen[token]:
+            out.append(f"{rel}: {hits[token]} direct read(s) naming {token}, {frozen[token]} frozen: stale, lower the count"
+                       " (delete the entry at zero)")
     return out
 
 
@@ -169,6 +255,57 @@ class MountGuardSiblingPin(unittest.TestCase):
         rel = CERT + "protocols_linux.cpp"
         self.assertIn("mounts.value_or(", read(rel))  # the positive control: reached only after mount_table_unreadable
         self.assertEqual(problems(rel, read(rel)), [])
+
+    def test_no_direct_reader_outside_the_list(self):
+        found = scan_tree()
+        for rel in sorted(set(found) | set(ALLOWED)):
+            with self.subTest(file=rel):
+                self.assertEqual(tree_problems(rel, found.get(rel, Counter())), [], HINT)
+
+    def test_tree_scan_mutations_are_caught(self):
+        unlisted = "agents/plugins/virtualization/src/virtualization_linux.cpp"
+        base = read(unlisted)
+        self.assertEqual(tree_problems(unlisted, direct_reads(base)), [])
+        appended = {
+            "getfsstat identifier": "\nint f() { return getfsstat(nullptr, 0, 0); }\n",
+            "function pointer reference": "\nauto p = ::getmntinfo_r_np;\n",
+            "setmntent identifier": "\nauto q = setmntent(\"/x\", \"r\");\n",
+            "mountinfo path literal": '\nconst char* a = "/proc/self/mountinfo";\n',
+            "mounts path literal": '\nconst char* a = "/proc/mounts";\n',
+            "mtab path literal": '\nconst char* a = "/etc/mtab";\n',
+            "path split across literals": '\nconst char* a = "/proc/self/"\n  "mountinfo";\n',
+            "bare mountinfo argument": '\nvoid g() { fd = openat(dir, "mountinfo", 0); }\n',
+        }
+        for name, extra in appended.items():
+            with self.subTest(mutation=name):
+                self.assertNotEqual(tree_problems(unlisted, direct_reads(base + extra)), [], f"not caught: {name}")
+
+    def test_listed_file_counts_are_exact(self):
+        rel = "agents/plugins/disk_actions/src/disk_actions_linux.cpp"
+        src = read(rel)
+        self.assertEqual(tree_problems(rel, direct_reads(src)), [])
+        for name, extra in {"identifier": "\nint f() { return getfsstat(nullptr, 0, 0); }\n",
+                            "path literal": '\nconst char* a = "/proc/self/mountinfo";\n'}.items():
+            with self.subTest(second_read=name):
+                self.assertNotEqual(tree_problems(rel, direct_reads(src + extra)), [], f"not caught: {name}")
+        with self.subTest(stale="one read removed"):
+            self.assertNotEqual(tree_problems(rel, direct_reads(mutate(src, '"/proc/self/mountinfo"', '"/x"'))), [])
+        with self.subTest(stale="all reads removed"):
+            self.assertNotEqual(tree_problems(rel, Counter()), [])
+
+    def test_negative_controls_are_not_reads(self):
+        controls = (
+            '\n// reads /proc/self/mountinfo and calls getmntinfo_r_np(&raw, MNT_NOWAIT)\n',
+            '\nconst auto t = make_token("linux", "mountinfo", Cause::unreadable);\n',
+            '\nconst char* tok = "mounts:getmntinfo_failed";\n',
+            '\nconst char* names[] = {"fd", "fdinfo", "mountinfo", "cwd"};\n',
+            '\nconst char* d = "walk /opt; network mounts skipped via " "/proc/self/mountinfo";\n',
+        )
+        for extra in controls:
+            with self.subTest(control=extra.strip()):
+                self.assertEqual(direct_reads("void f();" + extra), Counter())
+        reserved = "agents/plugins/files/src/filesystem_reserved_paths.hpp"
+        self.assertEqual(direct_reads(read(reserved)), Counter())
 
     def test_comment_does_not_satisfy_the_pin(self):
         rel = "agents/plugins/remote_access_audit/src/remote_access_audit_linux.cpp"
