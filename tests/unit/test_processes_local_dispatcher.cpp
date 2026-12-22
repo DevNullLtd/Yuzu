@@ -158,6 +158,28 @@ TEST_CASE("processes plugin: list with a pid filter answers that one process", "
     CHECK(captured_rows(none.captured).empty());
 }
 
+TEST_CASE("processes plugin: a name filter reads the whole name of a process whose name is cut",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    // This test program's name has 16 bytes: Linux keeps 15 and macOS may hold 16 of them. The
+    // text after the cut is read from the image, so a value that lies there is a match, and one
+    // that is not in the name is a definite no, not a process the filter could not be judged on.
+    const auto found = run(*plugin, "list", {{"pid", own_pid()}, {"name", "agent_tests"}});
+    CHECK(found.rc == 0);
+    CHECK(captured_rows(found.captured).size() == 1);
+    CHECK(found.result_status != YUZU_RESULT_STATUS_CONSTRAINED);
+
+    const auto none = run(*plugin, "list", {{"pid", own_pid()}, {"name", "no-such-name"}});
+    CHECK(none.rc == 0);
+    CHECK(captured_rows(none.captured).empty());
+    CHECK(none.result_status != YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(none.result_provenance.empty());
+}
+
 TEST_CASE("processes plugin: query over a real listing is never answered as not listed",
           "[processes]") {
     auto plugin = load_plugin();

@@ -560,6 +560,30 @@ yuzu::processes::Subject listed_subject(const ProcessInfo& p) {
     return subject;
 }
 
+// The same, with the whole name of a process whose kept name may be cut: the image's file name,
+// read only when a name filter is set, the kept name does not hold it and the process has an image.
+// `image()` returns the image path and `uncut` holds the name the subject then views. On Linux the
+// name stands only while the process is still the one that was listed.
+template <typename Image>
+yuzu::processes::Subject listed_subject(const ProcessInfo& p,
+                                        const yuzu::processes::Filters& filters, Image&& image,
+                                        std::string& uncut) {
+    auto subject = listed_subject(p);
+    if (!filters.name || !subject.name_may_be_cut || subject.no_image ||
+        yuzu::processes::ascii_lower(p.name).find(*filters.name) != std::string::npos)
+        return subject;
+    const std::string path = image();
+#if defined(__linux__)
+    if (!p.start_ticks || read_start_ticks(p.pid) != p.start_ticks)
+        return subject;
+#endif
+    if (auto whole = yuzu::processes::uncut_from_image(p.name, path)) {
+        uncut = std::move(*whole);
+        subject.uncut_name = uncut;
+    }
+    return subject;
+}
+
 // ABI4 capability declarations (#2204). `list`, `list_hashed`, `list_tree` and
 // `query` call the same enumerate_processes() (and, for the hashed/tree variants,
 // resolve_exe_path + hash_process_image): Linux (/proc), Windows (CreateToolhelp32Snapshot
@@ -718,15 +742,20 @@ private:
         const auto procs = listing_or_refuse(ctx);
         if (!procs)
             return 1;
+        yuzu::shared::ProcAccessTally tally;
         std::size_t unevaluated = 0;
         for (const auto& p : *procs) {
-            const auto verdict = yuzu::processes::matches(*filters, listed_subject(p));
+            std::string uncut;
+            const auto subject = listed_subject(
+                p, *filters, [&] { return resolve_exe_path(p.pid, tally); }, uncut);
+            const auto verdict = yuzu::processes::matches(*filters, subject);
             if (verdict == yuzu::processes::FilterVerdict::unevaluated)
                 ++unevaluated;
             else if (verdict == yuzu::processes::FilterVerdict::yes)
                 ctx.write_output(yuzu::processes::format_query_row(p.pid, p.name));
         }
-        report_unevaluated(ctx, {}, unevaluated); // `list` reads no image path
+        report_exe_gaps(ctx, tally); // an image path is read only to name a cut process
+        report_unevaluated(ctx, tally, unevaluated);
         return 0;
     }
 
@@ -774,8 +803,15 @@ private:
         yuzu::shared::HelperBudget budget{kMaxStuckHelpers};
         std::size_t unevaluated = 0;
         for (const auto& p : *procs) {
+            std::string uncut;
+            std::optional<std::string> image; // read once: the name and the row use it
+            const auto image_of = [&]() -> const std::string& {
+                if (!image)
+                    image = resolve_exe_path(p.pid, tally);
+                return *image;
+            };
             const auto row = yuzu::processes::judge_hashed_row(
-                *filters, listed_subject(p), [&] { return resolve_exe_path(p.pid, tally); },
+                *filters, listed_subject(p, *filters, image_of, uncut), [&] { return image_of(); },
                 [&](const std::string& path) {
                     return hash_process_image(p.pid, path, hash_cache, guard, action_deadline,
                                               budget);
@@ -812,8 +848,15 @@ private:
         yuzu::shared::HelperBudget budget{kMaxStuckHelpers};
         std::size_t unevaluated = 0;
         for (const auto& p : *procs) {
+            std::string uncut;
+            std::optional<std::string> image; // read once: the name and the row use it
+            const auto image_of = [&]() -> const std::string& {
+                if (!image)
+                    image = resolve_exe_path(p.pid, tally);
+                return *image;
+            };
             const auto row = yuzu::processes::judge_hashed_row(
-                *filters, listed_subject(p), [&] { return resolve_exe_path(p.pid, tally); },
+                *filters, listed_subject(p, *filters, image_of, uncut), [&] { return image_of(); },
                 [&](const std::string& path) {
                     return hash_process_image(p.pid, path, hash_cache, guard, action_deadline,
                                               budget);
@@ -869,9 +912,13 @@ private:
         if (!procs)
             return 1;
         std::vector<const ProcessInfo*> matched;
+        yuzu::shared::ProcAccessTally tally;
         std::size_t unevaluated = 0;
         for (const auto& p : *procs) {
-            const auto verdict = yuzu::processes::matches(*filters, listed_subject(p));
+            std::string uncut;
+            const auto subject = listed_subject(
+                p, *filters, [&] { return resolve_exe_path(p.pid, tally); }, uncut);
+            const auto verdict = yuzu::processes::matches(*filters, subject);
             if (verdict == yuzu::processes::FilterVerdict::unevaluated)
                 ++unevaluated;
             else if (verdict == yuzu::processes::FilterVerdict::yes)
@@ -884,7 +931,8 @@ private:
             return answer.rc;
         for (const auto* p : matched)
             ctx.write_output(yuzu::processes::format_query_row(p->pid, p->name));
-        report_unevaluated(ctx, {}, unevaluated); // `query` reads no image path
+        report_exe_gaps(ctx, tally); // an image path is read only to name a cut process
+        report_unevaluated(ctx, tally, unevaluated);
         return 0;
     }
 };

@@ -148,8 +148,8 @@ inline constexpr NameSource kHostDetailNames = NameSource::linux_comm;
 }
 
 /// The whole name of a process whose kept name may be cut, read from its image: the image's file
-/// name, when it starts with the kept name (as sanitize_comm writes it, up to three trailing
-/// characters standing for a UTF-8 character the cut split dropped). A process whose image is
+/// name, when it starts with the kept name (as /proc holds it, or as sanitize_comm writes it, up to
+/// three trailing characters standing for a UTF-8 character the cut split). A process whose image is
 /// another file (a script run by its interpreter, a name the process set itself) has no such name.
 [[nodiscard]] inline std::optional<std::string> uncut_from_image(std::string_view kept,
                                                                  std::string_view image_path) {
@@ -160,6 +160,8 @@ inline constexpr NameSource kHostDetailNames = NameSource::linux_comm;
     if (kept.empty() || file.empty())
         return std::nullopt;
     std::string whole = yuzu::shared::proc_perf::sanitize_comm(file);
+    if (file.starts_with(kept)) // the kept name as /proc status holds it, split bytes and all
+        return whole;
     for (int split = 0; split <= 3 && !kept.empty(); ++split) {
         if (whole.starts_with(kept))
             return whole;

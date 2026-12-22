@@ -451,6 +451,9 @@ TEST_CASE("uncut_from_image: the image's file name when it starts with the kept 
     CHECK(pf::uncut_from_image("app-bar-de-zx__", "/opt/app-bar-de-zx\xE2\x82\xAC-rate") ==
           "app-bar-de-zx\xE2\x82\xAC-rate");
     CHECK(pf::uncut_from_image("app-bar-de-caf?", "/opt/app-bar-de-caf\xC3\xA9-menu").has_value());
+    // The kept name as /proc status holds it: the lead byte of the character, unchanged.
+    CHECK(pf::uncut_from_image("app-bar-de-caf\xC3", "/opt/app-bar-de-caf\xC3\xA9-menu") ==
+          "app-bar-de-caf\xC3\xA9-menu");
     // The image is another file: a script and its interpreter, or a name the process set.
     CHECK_FALSE(pf::uncut_from_image("myscript-runner", "/usr/bin/python3").has_value());
     CHECK_FALSE(pf::uncut_from_image("systemd-timesyn", "/usr/lib/systemd/systemd-networkd")
