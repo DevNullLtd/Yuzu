@@ -4457,7 +4457,10 @@ TEST_CASE("mcp list_device_removals: a fleet-read refusal is answered as JSON-RP
     auto res = t.post(json{{"jsonrpc", "2.0"}, {"method", "tools/call"}, {"id", 3}, {"params", params}}.dump());
     REQUIRE(res);
     CHECK(res->status == 403);
-    CHECK(res->body == R"({"error":"forbidden"})");
+    const json refusal = json::parse(res->body);
+    CHECK(refusal["error"]["code"] == mcp::kPermissionDenied);
+    CHECK(refusal["error"]["message"] == "forbidden");
+    CHECK(refusal["id"] == 3);
     CHECK(t.domain_rows.empty());
     CHECK(t.generic_rows.empty());
     CHECK(t.removals_store.reads == 0);

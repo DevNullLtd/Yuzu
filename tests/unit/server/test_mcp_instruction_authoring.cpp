@@ -563,7 +563,7 @@ TEST_CASE("mcp instruction authoring: a service-scoped token is denied every too
     }
 }
 
-TEST_CASE("mcp instruction authoring: an RBAC denial is the gate's own body and writes no domain row",
+TEST_CASE("mcp instruction authoring: an RBAC denial is answered as JSON-RPC with the gate's message and writes no domain row",
           "[mcp][instruction_authoring][security]") {
     // create_instruction_set is the one write that is neither tier-refused here nor ticketed, so
     // the handler's own perm_fn is the first gate it meets; the Read tools likewise.
