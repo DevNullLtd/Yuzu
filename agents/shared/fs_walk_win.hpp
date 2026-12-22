@@ -242,9 +242,10 @@ namespace win_detail {
 /// Pure. The components of a walk path below its drive designator: `X:/a/b` gives {a, b} and a bare root gives none.
 /// nullopt for any other spelling (UNC, relative, `X:` alone, an embedded NUL, a data stream). An empty segment, `.` and
 /// `..` are kept as they are: the opener refuses them, a refusal is a refusal there and never a quiet repair here.
-/// Also nullopt for a path that is not WTF-8 (a stray continuation byte, an overlong or cut-short sequence, a value past
-/// U+10FFFF, a surrogate pair spelled as two 3-byte forms): '/' is ASCII, so decoding the whole path decides what decoding
-/// each component would. An unpaired surrogate in its 3-byte form is valid WTF-8 and splits like any other name.
+/// Also nullopt for a path that is not WTF-8 (a stray continuation byte, an overlong or cut-short sequence, a value
+/// past U+10FFFF, a surrogate pair spelled as two 3-byte forms): '/' is ASCII, so decoding the whole path decides what
+/// decoding each component would. An unpaired surrogate in its 3-byte form is valid WTF-8 and splits like any other
+/// name.
 [[nodiscard]] inline std::optional<std::vector<std::string>> walk_components(std::string_view walk_path) {
     if (!is_drive_root_walk_path(walk_path) && !(win_detail::is_drive_relative_walk_path(walk_path) && !names_data_stream(walk_path)))
         return std::nullopt;
@@ -814,9 +815,9 @@ struct WinDirLegOptions {
     std::function<ListedIdentity(const std::string& dir, const ListedIdentity& read)> identity;
 };
 
-/// THE ONE WINDOWS DIRECTORY LEG. One volume, opened once and then held: the volume root by `open_root`, every
-/// directory below it by `open_dir_at` from the deepest handle already held, so no open ever resolves a path and
-/// a directory swapped for a junction after it was listed is the held handle's directory, never the junction's.
+/// THE ONE WINDOWS DIRECTORY LEG. One volume, opened when first needed and then held: the volume root by `open_root`,
+/// every directory below it by `open_dir_at` from the deepest handle already held, so no open ever resolves a path
+/// and a directory swapped for a junction after it was listed is the held handle's directory, never the junction's.
 /// Not thread-safe: one walk per leg, as the POSIX leg. Everything it opens, it opens lazily, on first use, on the
 /// thread that walks, and closes in its destructor.
 ///
@@ -825,8 +826,8 @@ struct WinDirLegOptions {
 /// volume root passes none. `place` turns a walk directory into its components below the walk root (nullopt for a
 /// directory this leg does not serve), so the label spelling a consumer uses is its own and no label is ever
 /// handed to the OS. `place` is asked before anything is opened: a directory it refuses opens nothing and asks
-/// `admit` nothing (`root_state()` opens the roots by design). At most kMaxPositionDepth + 1 frames are held (a Position names at most kMaxPositionDepth
-/// directories below the walk root); a deeper directory is a failed open.
+/// `admit` nothing (`root_state()` opens the roots by design). At most kMaxPositionDepth + 1 frames are held (a
+/// Position names at most kMaxPositionDepth directories below the walk root); a deeper directory is a failed open.
 ///
 /// WHAT KEEPS THE LEG FROM RECALLING A CLOUD PLACEHOLDER is the rule file_search states once (its banner): every
 /// directory's attributes are re-read on the OPENED handle and a recall or offline bit closes it unread
@@ -846,7 +847,8 @@ public:
         : volume_root_(std::move(volume_root)), walk_root_(std::move(walk_root)), place_(std::move(place)),
           options_(std::move(options)) {}
 
-    /// The volume root and the walk root: ok, or what the first failed open says. Opens them on the first call.
+    /// The volume root and the walk root: ok, or what the latest open attempt says. Opens them when first needed;
+    /// ensure_open states which failures are kept and which the next call opens again.
     [[nodiscard]] RootState root_state() {
         ensure_open();
         return failure_ ? failure_->root : RootState::ok;
@@ -1046,9 +1048,9 @@ private:
 
     /// The directory `dir` and its identity, read from the held handle into `out`: the device is `win_detail::device_of`
     /// (the one spelling a file's stamp uses too) and the 128-bit FileIdInfo gives, where ids are stable, the id; where
-    /// it is not answered (the FAT family) the id is UNKNOWN. The creation stamp comes from the same handle. The `identity`
-    /// seam, when set, replaces all three after those reads. A failure
-    /// leaves `out.error` set (and `out.cause` for an open that failed).
+    /// it is not answered (the FAT family) the id is UNKNOWN. The creation stamp comes from the same handle. The
+    /// `identity` seam, when set, replaces all three after those reads. A failure leaves `out.error` set (and
+    /// `out.cause` for an open that failed).
     [[nodiscard]] Acquired open_listing(const std::string& dir, ListResult& out) {
         Acquired a = acquire(dir);
         if (a.failure) {
@@ -1243,11 +1245,11 @@ open_for_content(const std::string& walk_path, const DriveClassTest& drive_class
 /// The legs of a walk that crosses volumes: one WinDirLeg per drive letter, built on the first call that names the
 /// drive and held until this object is destroyed. A walk path is `X:/` plus components (walk_components); the drive's
 /// type is asked before every attempt to open the root (DriveClass::fixed admits it, anything else refuses every call
-/// for that drive, and the refusal is kept), because everything below the held root handle is opened relative to it, so a drive letter
-/// re-pointed afterwards cannot move a listing. Every call takes the volume's lock: a leg is one walk's, and this is
-/// as safe to call from two threads as the stateless leg it replaces. The handles of the current path stay open
-/// (kMaxPositionDepth + 1 per volume at most) until a later call moves off that path, the walk root's until the
-/// destructor.
+/// for that drive, and the refusal is kept), because everything below the held root handle is opened relative to it,
+/// so a drive letter re-pointed afterwards cannot move a listing. Every call takes the volume's lock: a leg is one
+/// walk's, and this is as safe to call from two threads as the stateless leg it replaces. The handles of the current
+/// path stay open (kMaxPositionDepth + 1 per volume at most) until a later call moves off that path, the walk root's
+/// until the destructor.
 class WinVolumeLegs {
 public:
     explicit WinVolumeLegs(DriveClassTest drive_class,
