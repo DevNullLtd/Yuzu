@@ -69,18 +69,29 @@ namespace stdfs = std::filesystem;
 /// A temp directory reached by its canonical path, with the unit that walks its drive.
 struct WinTree : yuzu::test::TempDir {
     stdfs::path root;
-    WinTree() : yuzu::test::TempDir("yuzu_test_imprint_fs_") {
+    /// `want_ntfs`: when the temp directory is not on NTFS, root the tree under %ProgramData% (the system volume, NTFS)
+    /// under the same salted name. A host with neither leaves the tree where it was and `on_ntfs()` reports false.
+    explicit WinTree(bool want_ntfs = false) : yuzu::test::TempDir("yuzu_test_imprint_fs_") {
+        if (want_ntfs && !volume_is_ntfs(stdfs::temp_directory_path())) {
+            if (const char* pd = std::getenv("ProgramData"); pd != nullptr && *pd != '\0' &&
+                                                              volume_is_ntfs(stdfs::path{pd})) {
+                path = stdfs::path{pd} / path.filename();
+            }
+        }
         stdfs::create_directories(path);
         root = stdfs::canonical(path);
     }
-    [[nodiscard]] static std::string walk(const stdfs::path& p) { return fsw::walk_path_from_native(p.string()); }
-    [[nodiscard]] std::string drive_root() const { return walk(root.root_path()); }
-    [[nodiscard]] bool on_ntfs() const {
+    [[nodiscard]] static bool volume_is_ntfs(const stdfs::path& p) {
         wchar_t name[MAX_PATH + 1] = {};
-        const std::wstring volume = root.root_path().wstring();
+        std::error_code ec;
+        const stdfs::path abs = stdfs::weakly_canonical(p, ec);
+        const std::wstring volume = (ec ? p : abs).root_path().wstring();
         return ::GetVolumeInformationW(volume.c_str(), nullptr, 0, nullptr, nullptr, nullptr, name, MAX_PATH) != 0 &&
                std::wstring{name} == L"NTFS";
     }
+    [[nodiscard]] static std::string walk(const stdfs::path& p) { return fsw::walk_path_from_native(p.string()); }
+    [[nodiscard]] std::string drive_root() const { return walk(root.root_path()); }
+    [[nodiscard]] bool on_ntfs() const { return volume_is_ntfs(root); }
     [[nodiscard]] ImprintUnit unit() const {
         const std::string drive = drive_root();
         return {"test-volume", drive, on_ntfs() ? "NTFS" : "other", drive, {}};
@@ -355,9 +366,9 @@ TEST_CASE("imprint fs win: a file symbolic link is a link and is never read", "[
 TEST_CASE("imprint fs win: the boundary's production chain tags a real file after its hash and reads the tag back as a lead",
           "[imprint][fs][tag]") {
     using namespace std::chrono_literals;
-    WinTree t;
+    WinTree t{true};
     if (!t.on_ntfs()) {
-        SKIP("a tag is an NTFS extended attribute and the temp directory is on another filesystem");
+        SKIP("a tag is an NTFS extended attribute and neither the temp directory nor %ProgramData% is on NTFS");
     }
     yuzu::test::TempDir data{"yuzu_test_imprint_keydir_"};
     stdfs::create_directories(data.path);
