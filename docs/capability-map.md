@@ -363,11 +363,11 @@ Not implemented. Legacy reverse lookup on IP addresses.
 
 ### 5.1 Process Enumeration :white_check_mark: `T1`
 
-`processes` plugin (cross-platform): listing, name query, image hashes, parent ids and, with the `detail` action, owner, times, memory, I/O and state per process. `procfetch` for formatted view with executable hash.
+`processes` plugin (cross-platform): listing, name query, image hashes, parent ids and, with the `detail` action, owner, times, memory, I/O and state per process, and, with the `open_files` action, the descriptors a process holds open (files, directories, pipes, sockets and devices) with the SHA-256 of each file. `procfetch` for formatted view with executable hash.
 
 ### 5.2 Process Termination :x: `T1` *(verified 2026-09-07)*
 
-**Corrected 2026-09-08 (external audit, Codex Astra C1):** the `processes` plugin has no `kill` action. Its full and only action set, quoted from the dispatcher, is `acts[] = {"list", "list_hashed", "list_tree", "query", "detail", nullptr}` (`actions()` in `agents/plugins/processes/src/processes_plugin.cpp`); `execute()` rejects an unrecognized action. No other plugin declares a process-kill action (`grep -rl '"kill"' agents/plugins/*/src/*.cpp` → 0 hits). **Generic scripting can terminate a process** — `taskkill`/`Stop-Process` (Windows) or `kill` (POSIX) via the `script_exec` plugin's `exec`, `powershell` and `bash` actions — but that is a different contract from a native, governed, RBAC-scoped `processes.kill` action: no dedicated action descriptor, no typed parameters, no per-action authorization classification. *(Evidence: `actions()` and `execute()` in `processes_plugin.cpp`.)*
+**Corrected 2026-09-08 (external audit, Codex Astra C1):** the `processes` plugin has no `kill` action. Its full and only action set, quoted from the dispatcher, is `acts[] = {"list", "list_hashed", "list_tree", "query", "detail", "open_files", nullptr}` (`actions()` in `agents/plugins/processes/src/processes_plugin.cpp`); `execute()` rejects an unrecognized action. No other plugin declares a process-kill action (`grep -rl '"kill"' agents/plugins/*/src/*.cpp` → 0 hits). **Generic scripting can terminate a process** — `taskkill`/`Stop-Process` (Windows) or `kill` (POSIX) via the `script_exec` plugin's `exec`, `powershell` and `bash` actions — but that is a different contract from a native, governed, RBAC-scoped `processes.kill` action: no dedicated action descriptor, no typed parameters, no per-action authorization classification. *(Evidence: `actions()` and `execute()` in `processes_plugin.cpp`.)*
 
 ### 5.3 Service Enumeration :white_check_mark: `T1`
 

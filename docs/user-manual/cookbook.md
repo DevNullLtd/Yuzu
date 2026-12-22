@@ -318,9 +318,12 @@ List and query running processes. Demonstrates multi-row results and aggregation
 |---|---|---|
 | `list` | `crossplatform.process.list` | List running processes (PID + name); optional `pid` and `name` filters |
 | `query` | `crossplatform.process.query` | Search processes by name substring |
+| `list_hashed` | `crossplatform.process.list_hashed` | Running processes with the SHA-256 and path of each process's executable image; optional `pid`, `name`, `path` and `sha256` filters |
+| `list_tree` | `crossplatform.process.list_tree` | The same with each process's parent pid, for rebuilding the process tree; optional `pid`, `name`, `path` and `sha256` filters |
 | `detail` | `crossplatform.process.detail` | Owner, start time, state, CPU, memory, threads, handles and I/O per process, then a summary row that says whether the answer is whole; optional `pid`, `name`, `user` and `min_age` filters |
+| `open_files` | `crossplatform.process.open_files` | The descriptors of one process, or of every process, with their kind, path, socket endpoints and, for a file, its SHA-256, then a summary row that says whether the answer is whole; optional `pid`, `path`, `sha256` and `kind` filters. Name a `pid` or a `path` for a host-wide lookup: a call over every open file of a busy host is usually partial |
 
-`list`, `list_hashed`, `list_tree`, `query` and `detail` answer one error row, and list nothing, for a filter the action does not take (`error|filter_not_supported|<key>`) or a filter value that does not parse (`error|filter_invalid|<key>`).
+`list`, `list_hashed`, `list_tree`, `query`, `detail` and `open_files` answer one error row, and list nothing, for a filter the action does not take (`error|filter_not_supported|<key>`) or a filter value that does not parse (`error|filter_invalid|<key>`).
 
 #### Python: Check if a Process is Running Across the Fleet
 
@@ -955,7 +958,10 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 | Definition ID | Action | Type | Platforms | Parameters | Result Columns |
 |---|---|---|---|---|---|
 | `crossplatform.process.list` | list | Q | WLM | pid:int64, name:string | pid:int64, name:string |
+| `crossplatform.process.list_hashed` | list_hashed | Q | WLM | pid:int64, name:string, path:string, sha256:string | proc rows: pid, name, sha256, path |
+| `crossplatform.process.list_tree` | list_tree | Q | WLM | pid:int64, name:string, path:string, sha256:string | proc rows: pid, ppid, name, sha256, path |
 | `crossplatform.process.detail` | detail | Q | WLM | pid:int64, name:string, user:string, min_age:int64 | row_kind:string, then 34 columns: the process fields and the summary row's counts (see `agents/plugins/processes/README.md`) |
+| `crossplatform.process.open_files` | open_files | Q | WLM | pid:int64, path:string, sha256:string, kind:string | row_kind:string, then 21 columns: the descriptor fields and the summary row's counts (see `agents/plugins/processes/README.md`) |
 | `crossplatform.process.query` | query | Q | WLM | name:string (req) | found:bool, pid:int64, name:string |
 | `crossplatform.service.list` | list | Q | WLM | *(none)* | name:string, display_name:string, status:string, startup_type:string |
 | `crossplatform.service.running` | running | Q | WLM | *(none)* | name:string, display_name:string, status:string, startup_type:string |
