@@ -12,6 +12,8 @@
 
 #include <chrono>
 #include <memory>
+#include <optional>
+#include <string>
 #include <string_view>
 
 namespace yuzu::certificates_discover {
@@ -91,6 +93,53 @@ public:
 
     /// The slice ended with the answer `status`.
     void settle(std::string_view status) noexcept { KeptRelease::settle(leaves_pass_to_continue(status)); }
+};
+
+/// What a slice of `discover`, `scan` or `walk` keeps of the read it ended inside of (certificates_carry.hpp), one holder
+/// per action, kept under the digest of the cursor token the answer ended with. Like the walker leg it is touched only by
+/// the call that holds the action's slot and by shutdown, and the next call that finds it unused for kWalkHeldIdleLimit
+/// drops it (ADR-3008 forbids a timer thread that would do it sooner): until then it holds up to kMaxCarryBytes of what the
+/// slice read, in wiping buffers.
+using CarryHolder = ::yuzu::shared::fs_walk::KeptLeg<CarriedChunk>;
+
+[[nodiscard]] inline CarryHolder& discover_carry() {
+    static CarryHolder held{kWalkHeldIdleLimit};
+    return held;
+}
+[[nodiscard]] inline CarryHolder& scan_carry() {
+    static CarryHolder held{kWalkHeldIdleLimit};
+    return held;
+}
+[[nodiscard]] inline CarryHolder& walk_carry() {
+    static CarryHolder held{kWalkHeldIdleLimit};
+    return held;
+}
+
+/// The driver's view of a CarryHolder: the carry under a key is handed over once, and every other key finds nothing and
+/// forgets what the holder kept (KeptLeg replaces the leg of another key).
+class HeldCarry final : public CarrySlot {
+public:
+    explicit HeldCarry(CarryHolder& held) noexcept : held_(held) {}
+
+    [[nodiscard]] std::optional<CarriedChunk> take(const std::string& key) override {
+        CarriedChunk& at = held_.take(key, CarryHolder::Clock::now(), [] { return CarriedChunk{}; });
+        std::optional<CarriedChunk> out;
+        if (!at.items.empty()) // a leg made for a key the holder did not keep is empty
+            out.emplace(std::move(at));
+        return out;
+    }
+    void keep(const std::string& key, CarriedChunk&& carried) override {
+        bool made = false;
+        CarriedChunk& at = held_.take(key, CarryHolder::Clock::now(), [&] {
+            made = true;
+            return std::move(carried);
+        });
+        if (!made) // the holder already stood under this key: what it held is replaced
+            at = std::move(carried);
+    }
+
+private:
+    CarryHolder& held_;
 };
 
 } // namespace yuzu::certificates_discover

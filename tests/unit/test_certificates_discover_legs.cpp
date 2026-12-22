@@ -1719,6 +1719,55 @@ TEST_CASE("kept carry: only an answer that may continue and carries a cursor lea
     }
 }
 
+namespace {
+
+cd::CarriedChunk carried_of(std::size_t n, const std::string& end) {
+    cd::CarriedChunk c;
+    for (std::size_t i = 0; i < n; ++i) {
+        cd::Item item;
+        item.id = "i" + std::to_string(i);
+        item.position_before = "p" + std::to_string(i);
+        c.items.push_back(std::move(item));
+    }
+    c.end_position = end;
+    return c;
+}
+
+} // namespace
+
+TEST_CASE("kept carry: the holder hands a carry over once, under its own key only, and forgets it for any other key",
+          "[certificates_discover_legs][held_leg][kept_carry]") {
+    cd::CarryHolder held{cd::kWalkHeldIdleLimit};
+    cd::HeldCarry slot(held);
+    const std::string k1 = cd::carry_key("token-1");
+    const std::string k2 = cd::carry_key("token-2");
+
+    CHECK_FALSE(slot.take(k1).has_value()); // nothing kept
+    slot.keep(k1, carried_of(3, "end-1"));
+    auto taken = slot.take(k1);
+    REQUIRE(taken.has_value());
+    CHECK(taken->items.size() == 3);
+    CHECK(taken->end_position == "end-1");
+    CHECK_FALSE(slot.take(k1).has_value()); // handed over once
+
+    slot.keep(k1, carried_of(2, "end-2"));
+    CHECK_FALSE(slot.take(k2).has_value()); // another token finds nothing
+    CHECK_FALSE(slot.take(k1).has_value()); // and what was kept is gone
+
+    slot.keep(k1, carried_of(2, "first"));
+    slot.keep(k1, carried_of(4, "second")); // the same key again: the later carry is the one kept
+    taken = slot.take(k1);
+    REQUIRE(taken.has_value());
+    CHECK(taken->items.size() == 4);
+    CHECK(taken->end_position == "second");
+
+    slot.keep(k1, carried_of(1, "old"));
+    slot.keep(k2, carried_of(5, "new")); // a carry under another key replaces the held one
+    CHECK_FALSE(slot.take(k1).has_value());
+    slot.keep(k2, carried_of(5, "new"));
+    CHECK(slot.take(k2).has_value());
+}
+
 TEST_CASE("held leg: a plan under another key replaces the leg, and the first leg is closed by the time the second is built",
           "[certificates_discover_legs][held_leg]") {
     HeldRig r;
