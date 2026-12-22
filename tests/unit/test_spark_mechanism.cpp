@@ -39524,6 +39524,7 @@ TEST_CASE("Registry held check (real mechanism): a rename in the confirmation wi
     const auto recorded = registry_committed_name_for_test(*h.raw, spark_key(h.specs[0]));
     REQUIRE(recorded.has_value());
     CHECK(lower_name(*recorded).find(L"_renamed") == std::wstring::npos);
+    CHECK(name_names_key(*recorded, rig.target)); // the positive companion: the NEW key's name
     const auto same0 = h.counters().chain_held_same;
     REQUIRE(rig.make("A\\B\\sibx"));
     CHECK(eventually([&] { return h.counters().chain_held_same > same0; }, kDeafBound));
@@ -39540,6 +39541,57 @@ TEST_CASE("Registry held check (real mechanism): a rename in the confirmation wi
         },
         kDeafBound));
     CHECK(h.counters().chain_held_same == c1.chain_held_same);
+    h.engine.stop();
+}
+
+// A rename of an ancestor that lands while a held check is parked, after its fired nodes were
+// registered again and before it reads the held target's name (the name hook runs ahead of the
+// read), must not be answered as a held Same: the read sees the moved tree, the check falls
+// through, and the by-path check faults the watch as moved. (A rename after the read lands on a
+// node that was registered again before it, so it fires and owes another verification; that order
+// is pinned by lexical pin 17.) Intended to fail if: the held name were read before the
+// registrations or cached across the park, or a differing name were read as Same.
+TEST_CASE("Registry held check (real mechanism): an ancestor renamed while a held check is parked "
+          "is not answered as a held Same (#9604)",
+          "[spark][mechanism][windows][5719][9604]") {
+    ChainRig rig("held_mid_rename");
+    REQUIRE(rig.ok);
+    const RegRenameKeyFn rename_key = resolve_reg_rename_key();
+    if (rename_key == nullptr)
+        skip_or_fail_registry("RegRenameKey is missing");
+    NameHookGate gate;
+    auto st = std::make_shared<ChainHookState>();
+    const auto ctl = [&] {
+        auto c = held_controls(3600s, st, /*floor=*/1000ms);
+        c.name_hook = gate.hook();
+        return c;
+    };
+    RegVerifyHarness h({rig.path}, ctl());
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    gate.park_next(/*held=*/true);
+    REQUIRE(rig.make("A\\B\\sib0"));
+    REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+    // The parked job is a held check; the counter rises under mu_ after the launch, so wait, and
+    // keep the check non-fatal (a fatal one would skip the release and stop below).
+    CHECK(eventually([&] { return h.counters().chain_held_launched > c0.chain_held_launched; },
+                     kDeafBound));
+    const std::string a = rig.full("A");
+    const bool renamed = rename_key(HKEY_CURRENT_USER, std::wstring(a.begin(), a.end()).c_str(),
+                                    L"A_away") == ERROR_SUCCESS;
+    const bool remade = renamed && rig.make(rig.rel);
+    gate.release();
+    REQUIRE(renamed);
+    REQUIRE(remade);
+    REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+    CHECK(first_fault_reason(h) == kRegReasonMoved);
+    CHECK(h.counters().chain_held_same == c0.chain_held_same);
+    CHECK(h.counters().chain_held_fallthrough > c0.chain_held_fallthrough);
+    REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                       kDeafBound * 2));
+    const auto fired1 = h.fired();
+    REQUIRE(rig.write_target(2));
+    CHECK(eventually([&] { return h.fired() > fired1; }, kDeafBound));
     h.engine.stop();
 }
 
