@@ -434,20 +434,23 @@ A resumed slice does not read again what the cursor already paid for. A `discove
 a batch from one walk: the walk ends at the first whole file after which 256 objects or 8 MiB are held, or at the 999th
 file that passes the name rules (`kBatchCandidates`; a file the name alone refuses and a file whose read gives nothing
 count, and the first writes its gap as the walk goes). A position inside a batch is the walker's position, the count of
-candidates already passed and a guard, 14 hex digits of the SHA-256 of the next candidate's path; a resume passes that many
-candidates unread, and a guard that differs or fewer candidates than the count restart the batch from its first candidate
+candidates already passed and a guard, 14 hex digits of the SHA-256 of the path of the last candidate passed; a resume passes that many
+candidates unread, and a last candidate that does not carry the guard or fewer candidates than the count restart the batch from its first candidate
 (a duplicate, never a skip, and a restart of D10f). A slice lists a directory page once however many batches read it (the
 reader keeps the listings on its current path, at most `kMaxOrderedRetainedBytes`) and the next slice lists it once more
 from the cursor's floor, so a directory replaced between two slices is seen. What a slice read and could not write is written
 by the next slice from agent memory: for `discover`, `scan` and `walk` the leading run of the undelivered tail of the chunk
 that fits 4,352 objects and 16 MiB per action, each object charged for its own size and the capacity of every string it
-owns, and for the protocols report the unresolved rows of one source (D11). The tail is kept under the SHA-256 of the
-cursor the slice answered with and served only to a call that presents exactly that cursor; it is dropped when its action
+owns and each gap the read met charged for its entry (a gap the tail holds keeps its state and reason and no place: the slice
+that serves it counts it in its source's coverage again, and its gap row was written by the slice that made the read), and for the protocols report the unresolved rows of one source (D11). The tail is kept under the SHA-256 of the
+cursor the slice answered with and served only to a call that presents exactly that cursor (a `busy` answer gives back the
+cursor the call presented and keeps the tail under it); it is dropped when its action
 has been idle five minutes (checked at the next call), when an answer carries no cursor, an answer is invalid or failed,
 another cursor comes, and at shutdown, and its object bytes are in the wiping buffer type. Worst case 64 MiB of held
 state in the process, by this accounting. The cursor stays the one authority for where a scan stands: its resume position
-is in the token, a held pass or tail is state of the process only (ADR-3013 D4), and a call with the held state dropped
-reads the source from the position. Two runs of one scan over a source that did not change, paged and unpaged, with the
+is in the token, and held state is never part of it. A kept directory pass is state of the process only (ADR-3013 D4); the tail
+of a read and the collected rows of a protocols source are held by this decision, which ADR-3013 D4 does not speak of, under
+the same rule, and a call with the held state dropped reads the source from the position. Two runs of one scan over a source that did not change, paged and unpaged, with the
 tail held and with it dropped, write the same object and occurrence rows in the same order (identity rows once per
 identity in a slice), the same coverage for every source and the same set of gap places; they may differ in the slice a row
 lands in, and a read made again writes its gap rows and identity rows again. For a source that changed between two slices
@@ -916,7 +919,8 @@ identity, a file's stamp moved, a batch's guard differed) counts one in the curs
 (`file_search_governor.hpp`, `max_restarts` 3): a slice that restarts nothing clears the count, and the third restart in a
 row gives up the outermost changed directory of the resume path as `partial` with `walk_budget` and a gap naming it, the
 walk going on in the directory above it (a changed root ends the source, a file whose stamp moved while it was delivered is
-skipped). `paged_dirs` is off for `discover` and `scan`: a directory over the entry cap is `partial` with `walk_budget`.
+skipped). A guard that differs, or fewer candidates than the count says, with no directory found replaced and no stamp moved,
+gives up the directory the batch was read in, the innermost directory of the position, and in the root the source ends. `paged_dirs` is off for `discover` and `scan`: a directory over the entry cap is `partial` with `walk_budget`.
 
 **A ranged read of a signature region (D10b) follows the same rule.** Each region is read twice and compared byte for byte
 before it is parsed, every chunk call of the file carries the stamp the sniff read (a file that moved is
@@ -995,9 +999,9 @@ that is wiped, and no block labelled as a key is decoded), spawns nothing and fo
   directory as a listing and treats an absent target as not installed.
 - **Paging.** One source at a time under the driver's cursor, sealed under the key `discover` draws. A source is
   collected once into its unresolved rows (at most 20,000 rows, `kMaxSourceRows`, and 16 MiB, `kMaxCollectionBytes`, each
-  row charged for its slot, its formatted text and 16 bytes) with a running 16-byte digest of the rows before each row,
+  row charged for the size of its entry, the row and the 16-byte digest after it, and for the capacity of every string the row owns) with a running 16-byte digest of the rows before each row,
   and every read serves rows from the collection and resolves certificate references as it delivers them. The cursor
-  carries what it carried (the row and the digest of the rows already delivered, taken before certificates are
+  carries the row and the digest of the rows already delivered (taken before certificates are
   resolved); the collection is held in agent memory between two dispatches while the report has a cursor, and a read at
   the cursor's row serves from it only when its digest at that row equals the cursor's sealed digest, a read at row 0
   always collecting anew. Otherwise the source is collected again and the prefix is checked against the cursor's digest
