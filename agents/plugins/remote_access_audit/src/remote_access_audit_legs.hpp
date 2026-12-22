@@ -909,14 +909,22 @@ inline Listing list_posix(const PosixFs& fs) {
 
     // ONE mount snapshot for the whole listing, taken before the first path is touched: the
     // config half and the keys half both decide against it (the table itself is a bounded
-    // no-follow read of /proc/self/mountinfo or the kernel's getmntinfo cache, never a mount).
+    // no-follow read of /proc/self/mountinfo or the kernel's getmntinfo cache, never a mount). A table that was not
+    // read whole leaves no guard to judge a path by: neither the config nor a home is opened, both read as failed,
+    // and the one token says why.
     std::vector<std::string> prefixes;
+    bool mounts_whole = false;
     if (auto p = fs.network_mount_prefixes()) {
         prefixes = std::move(*p);
+        mounts_whole = true;
     } else
         t.acc.add_failure(src_token(fs.os, "keys", "mounts_unreadable"));
 
-    const ConfigOutcome co = audit_config(fs, t, cfg, prefixes);
+    ConfigOutcome co;
+    if (mounts_whole)
+        co = audit_config(fs, t, cfg, prefixes);
+    else
+        co.state = SourceState::failed;
     std::vector<std::string> config_rows_out;
     {
         bool oversized = false;
@@ -927,7 +935,11 @@ inline Listing list_posix(const PosixFs& fs) {
         t.field_oversized = t.field_oversized || oversized;
     }
     const ServiceOutcome so = fs.launchd ? audit_service_macos(fs, t) : audit_service_linux(fs, t);
-    const KeysOutcome ko = audit_keys(fs, cfg, t, prefixes);
+    KeysOutcome ko;
+    if (mounts_whole)
+        ko = audit_keys(fs, cfg, t, prefixes);
+    else
+        ko.homes_state = SourceState::failed;
 
     if (t.truncated)
         t.acc.add_failure(src_token(fs.os, "keys", "row_cap"));

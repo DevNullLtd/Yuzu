@@ -857,6 +857,7 @@ agent_test_exe = executable(
     'unit/test_imprint_baseline.cpp',                 # imprint: the baseline's mappings (walk gap to coverage, stamp to row, hash answer to verdict) and its slice and batch steps over a fake tree, clock and temp store
     'unit/test_imprint_evidence.cpp',                 # imprint: judge_unchanged, the one unchanged-since-last-seen decision (hash time and walk time); pure, portable
     'unit/test_imprint_verdict.cpp',                  # imprint: reconcile_due and the coverage verdict decisions; pure, portable
+    'unit/test_imprint_find.cpp',                     # imprint: imprint.find and imprint.status, the pure core (request, rows, bounds, remainder, reading rule, lookup deadline and queue); portable
     'unit/test_utf8_path.cpp',                        # utf8_path.hpp: the one path <-> UTF-8 text conversion (agent.data_dir, the walk's paths); Windows-only cases are _WIN32-gated
     'unit/test_imprint_fs_posix.cpp',                 # imprint: the POSIX shell over a real temp directory (stamps, pruned mounts, the disk-priority scope); body POSIX-only
     'unit/test_imprint_fs_win.cpp',                   # imprint: the Windows shell over a real temp directory (stamps, links, placeholders, the thread scope); body Windows-only
@@ -4989,6 +4990,15 @@ test('disk_actions definition columns',
   timeout: 30,
 )
 
+# The gateway registry-cost EUnit suite registers an agent with every plugin directory of
+# agents/plugins: its plugin list and the directories must agree.
+test('gateway registry-cost plugin list',
+  _python3_test,
+  args: [files('test_gateway_registry_cost_plugins.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # san_inventory's definition-column contract (content/definitions/san_inventory.yaml): the two
 # on-demand definitions (no gather block, row_kind first, the action row in wire order; the test
 # holds the expected literals; it does not read the C++).
@@ -5731,9 +5741,9 @@ test('HKEY_USERS listing callers refuse a failed listing lexical gate (#7035)',
   timeout: 30,
 )
 
-# Row-12 mount-table consumers: source-text gate that remote_access_audit, virtualization and
-# filesystem each read the mount table through the shared reader composition and hold no reader of
-# their own (the unit tests rebuild the composition, so only this gate fails when a binding changes).
+# Row-12 mount-table consumers: source-text gate that remote_access_audit, virtualization, runtimes,
+# middleware and files each read the mount table through the shared reader composition and hold no
+# reader of their own (the unit tests rebuild the composition, so only this gate fails when a binding changes).
 test('mount-table consumers read through the shared reader lexical gate (ADR-3013)',
   _python3_test,
   args: [files('test_mount_guard_sibling_pin_lexical.py')],

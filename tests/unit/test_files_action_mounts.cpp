@@ -8,6 +8,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "files_action_mounts.hpp"
+#include "mount_table_fixtures.hpp"
 
 #include <network_fstype.hpp>
 #if !defined(_WIN32)
@@ -34,8 +35,9 @@ TEST_CASE("files mounts mountinfo fixture: only the network-backed mount points 
         "36 25 0:32 / /mnt/nfs rw,relatime shared:1 - nfs4 server:/export rw,vers=4.2\n"
         "37 25 8:1 / /mnt/local rw,relatime shared:2 - ext4 /dev/sda1 rw\n"
         "38 25 0:40 / /mnt/with\\040space rw - cifs //srv/share rw\n";
-    CHECK(yuzu::shared::network_mount_points(text) ==
-          std::vector<std::string>{"/mnt/nfs", "/mnt/with space"});
+    const auto listed = yuzu::test::listed_network_mounts(text);
+    CHECK(listed.malformed == 0);
+    CHECK(listed.points == std::vector<std::string>{"/mnt/nfs", "/mnt/with space"});
 }
 
 TEST_CASE("files mounts list: a failed table read is an empty, incomplete list",
@@ -97,6 +99,22 @@ TEST_CASE("files mounts list: a table with a row that does not parse is an empty
         CHECK(refused.mounts.empty()); // the mounts of the rows that did parse are discarded: the table is not trusted
         CHECK_FALSE(refused.complete);
     }
+}
+
+TEST_CASE("files mounts list: 16,385 network mounts are an empty, incomplete list and 16,384 a complete one",
+          "[files_mounts][mount_table]") {
+    // MUTATION: mount_list_from(true, ...) over the reader's answer keeps the mounts of a read that passed the bound.
+    const auto list_of = [](const std::string& table) {
+        const auto read = yuzu::test::listed_read_of(table);
+        return mounts::mount_list_from(read.complete, read.mounts);
+    };
+    constexpr auto kCap = yuzu::shared::fs_walk::kMaxKeptMounts;
+    const auto over = list_of(yuzu::test::network_mount_lines(kCap + 1));
+    CHECK(over.mounts.empty());
+    CHECK_FALSE(over.complete);
+    const auto at = list_of(yuzu::test::network_mount_lines(kCap));
+    CHECK(at.mounts.size() == kCap);
+    CHECK(at.complete);
 }
 #endif
 
