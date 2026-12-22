@@ -13,6 +13,8 @@
 #include <string_view>
 #include <vector>
 
+#include "wifi_parsers.hpp" // WifiConnectedRow, format_connected_row, format_connected_status
+
 #include <yuzu/agent/win_wlan.hpp>
 #include <yuzu/plugin.h>         // YuzuResultStatus, YuzuResultCompleteness
 #include <yuzu/string_utils.hpp> // yuzu::util::safe_output_field (plg-H1)
@@ -164,6 +166,73 @@ inline Answer list_networks_answer(const yuzu::agent::win::WlanRead& read) {
         out.status = detail::constrained("wifi:wlan_interface_cap");
     } else if (network_cap) {
         out.status = detail::constrained("wifi:wlan_network_cap");
+    }
+    return out;
+}
+
+/// `connected` rows from one bounded read: one seven-cell record per connected interface, or one
+/// status row (`none` or `unknown`) at the same width. The channel is `-` when its own query
+/// failed or the driver reported 0; the noise is always `-` (the WLAN service reports none).
+///
+/// A failed read is never a disconnected station. One status per answer, by fixed precedence:
+/// open failure, enumeration failure, a connected interface whose query failed, the interface cap.
+/// A cut interface list with no connected interface found is `unknown`, never `Not connected`.
+/// Return code 0 throughout: the status carries the failure.
+inline Answer connected_answer(const yuzu::agent::win::WlanRead& read) {
+    using yuzu::agent::BoundedStatus;
+    const auto unknown = [](std::string_view why) {
+        return format_connected_status("unknown",
+                                       "Wi-Fi connection state could not be determined (" +
+                                           std::string{why} + ")");
+    };
+    Answer out;
+    if (read.status != BoundedStatus::Completed) {
+        out.rows.push_back(unknown("the WLAN read did not complete"));
+        return out;
+    }
+    if (read.open_error != 0) {
+        out.rows.push_back(unknown("WlanOpenHandle failed"));
+        out.status = detail::unavailable("wifi:wlan_open_handle_failed");
+        return out;
+    }
+    if (read.enum_error != 0) {
+        out.rows.push_back(unknown("WlanEnumInterfaces failed"));
+        out.status = detail::unavailable("wifi:wlan_enum_interfaces_failed");
+        return out;
+    }
+    bool query_failed = false;
+    for (const auto& wi : read.interfaces) {
+        if (wi.state != kStateConnected)
+            continue;
+        if (!wi.has_connection) {
+            query_failed = true;
+            continue;
+        }
+        const auto& c = wi.connection;
+        WifiConnectedRow row;
+        row.ssid = c.ssid;
+        row.signal = std::to_string(c.signal_quality);
+        row.security = auth_algorithm_name(c.auth_algorithm);
+        row.bssid = std::format("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", c.bssid[0], c.bssid[1],
+                                c.bssid[2], c.bssid[3], c.bssid[4], c.bssid[5]);
+        row.connection = wi.description;
+        row.channel = c.channel_error == 0 ? channel_cell(std::to_string(c.channel)) : "-";
+        out.rows.push_back(format_connected_row(row));
+    }
+    const bool found = !out.rows.empty();
+    if (query_failed) {
+        if (!found)
+            out.rows.push_back(unknown("WlanQueryInterface failed"));
+        out.status = found ? detail::constrained("wifi:wlan_query_interface_failed")
+                           : detail::unavailable("wifi:wlan_query_interface_failed");
+    } else if (read.interfaces_truncated) {
+        if (!found)
+            out.rows.push_back(unknown("more wireless interfaces than the read keeps"));
+        out.status = detail::constrained("wifi:wlan_interface_cap");
+    } else if (!found) {
+        out.rows.push_back(read.interfaces.empty()
+                               ? format_connected_status("none", "No wireless interface")
+                               : format_connected_status("none", "Not connected"));
     }
     return out;
 }
