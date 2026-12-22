@@ -1884,3 +1884,70 @@ TEST_CASE("hardware ci page: row JSON carries changed_at at row level and never 
     CHECK(nb->rows.size() < 3);
     CHECK(nb->byte_capped);
 }
+
+// ── derived hardware facts on the bulk row ───────────────────────────────────────────────────
+
+// Literal expectations per OS, written out here and never taken from the record route or the
+// derivation header.
+TEST_CASE("hardware ci page: the row ci block carries the derived cells per OS fixture",
+          "[hardware_ci_page][json][derived]") {
+    SECTION("macOS: model identifier and Apple silicon brand string, no chassis") {
+        DeviceCiRecord rec = make_record("mac-1");
+        rec.model = "Mac16,10";
+        rec.cpu_model = "Apple M4";
+        const auto ci = hcp::row_json(rec)["ci"];
+        CHECK(ci["device_type"] == "desktop");
+        CHECK(ci["cpu_family"] == "Apple M4");
+        CHECK(ci["cpu_generation"] == 4);
+        CHECK(ci["marketing_name"] == "Mac mini (2024)");
+        for (const char* k : {"device_type_source", "cpu_family_source", "cpu_generation_source",
+                              "marketing_name_source"})
+            CHECK(ci[k] == "derived");
+    }
+    SECTION("Linux: SMBIOS chassis name, DMI product string, Intel brand string") {
+        DeviceCiRecord rec = make_record("lin-1");
+        rec.chassis_type = "Notebook";
+        rec.model = "20XW0055GE";
+        rec.cpu_model = "Intel(R) Core(TM) i7-1185G7 @ 3.00GHz";
+        const auto ci = hcp::row_json(rec)["ci"];
+        CHECK(ci["device_type"] == "laptop");
+        CHECK(ci["cpu_family"] == "Core i7");
+        CHECK(ci["cpu_generation"] == 11);
+        CHECK(ci["marketing_name"].is_null());
+        CHECK(ci["marketing_name_source"].is_null());
+    }
+    SECTION("Windows: SMBIOS chassis name, AMD processor name string") {
+        DeviceCiRecord rec = make_record("win-1");
+        rec.chassis_type = "Desktop";
+        rec.cpu_model = "AMD Ryzen 7 5800X 8-Core Processor";
+        const auto ci = hcp::row_json(rec)["ci"];
+        CHECK(ci["device_type"] == "desktop");
+        CHECK(ci["cpu_family"] == "Ryzen 7");
+        CHECK(ci["cpu_generation"] == 5);
+        CHECK(ci["marketing_name"].is_null());
+    }
+}
+
+// The refresh contract: derived cells are computed from the stored values at read time and sit
+// outside the hash and the change time, which the row takes from the stored record unchanged.
+TEST_CASE("hardware ci page: derived cells ride a row whose content_hash and changed_at are fixed",
+          "[hardware_ci_page][json][derived]") {
+    DeviceCiRecord rec = make_record("mac-2");
+    rec.model = "Mac16,10";
+    rec.cpu_model = "Apple M4";
+    rec.content_hash = "fixed-hash";
+    rec.changed_at = 1700000000;
+    const auto derived = hcp::row_json(rec);
+    CHECK(derived["ci"]["device_type"] == "desktop");
+    CHECK(derived["content_hash"] == "fixed-hash");
+    CHECK(derived["changed_at"] == 1700000000);
+
+    // The same stored hash and change time with nothing derivable: null cells, same hash and time.
+    rec.model = "";
+    rec.cpu_model = "";
+    const auto blank = hcp::row_json(rec);
+    CHECK(blank["ci"]["device_type"].is_null());
+    CHECK(blank["ci"]["cpu_family"].is_null());
+    CHECK(blank["content_hash"] == derived["content_hash"]);
+    CHECK(blank["changed_at"] == derived["changed_at"]);
+}
