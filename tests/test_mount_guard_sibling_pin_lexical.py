@@ -143,6 +143,14 @@ PINNED[IOC + "ioc_examined.hpp"] = (
 CALL_PINS[IOC + "ioc_examined.hpp"] = [
     ("the mount answer dropped", 'return {false, "network_or_device"};', 'return {false, "unreadable"};'),
 ]
+PROCFETCH = "agents/plugins/procfetch/src/procfetch_plugin.cpp"
+PINNED[PROCFETCH] = (
+    "the checked open built from the guard's refused mounts",
+    (re.compile(r"\bPosixFs\{guard\.refused_mounts\(\)\}\.open_checked\("),), DEFAULT_POSIXFS)
+CALL_PINS[PROCFETCH] = [
+    ("a default-constructed PosixFs", "PosixFs{guard.refused_mounts()}.open_checked(", "PosixFs{}.open_checked("),
+    ("a named default-constructed PosixFs", "PosixFs{guard.refused_mounts()}.open_checked(", "PosixFs fs; fs.open_checked("),
+]
 # The one call of the shared macOS reader: the OS mount call is made in exactly one place, with the non-blocking flag.
 MACOS_READER = "agents/shared/macos_network_mounts.hpp"
 ONE_MACOS_CALL = "::getmntinfo_r_np(&raw, MNT_NOWAIT)"
