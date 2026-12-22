@@ -14,6 +14,7 @@
 #include <nlohmann/json.hpp>
 
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -102,4 +103,44 @@ TEST_CASE("mcp gate refusal: a string-valued error member becomes the message",
     CHECK(out["error"]["message"] == "session expired");
     CHECK(out["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
     CHECK(out["id"] == 3);
+}
+
+TEST_CASE("mcp gate refusal: the correlation id is the body's, else the header's, else a fresh one",
+          "[mcp][gate][10831]") {
+    using yuzu::server::mcp::gate_refusal_as_jsonrpc;
+    const auto request = request_with_id("1");
+    const auto cid_of = [&](const std::string& rest_body, std::string_view header_cid) {
+        const auto out = gate_refusal_as_jsonrpc(request, 403, rest_body, header_cid);
+        REQUIRE(out.has_value());
+        return json::parse(*out)["error"]["data"]["correlation_id"].get<std::string>();
+    };
+    // The gate's own id wins over the header's.
+    CHECK(cid_of(error_json_a4(403, "denied", "body-cid"), "header-cid") == "body-cid");
+    // A body that names none takes the header's.
+    CHECK(cid_of(R"({"error":"forbidden"})", "header-cid") == "header-cid");
+    // With neither, the answer still carries one.
+    CHECK_FALSE(cid_of(R"({"error":"forbidden"})", "").empty());
+}
+
+TEST_CASE("mcp gate refusal: the remediation, permission and reason the gate wrote are carried and nothing else is added",
+          "[mcp][gate][10831]") {
+    const auto named = answer(
+        request_with_id("1"), 403,
+        error_json_a4(403, "denied", "cid-1",
+                      A4ErrorOpts{.remediation = "ask an administrator for the grant",
+                                  .permission = "Inventory:Read",
+                                  .reason = "not_in_scope"}));
+    const auto& data = named["error"]["data"];
+    CHECK(data["remediation"] == "ask an administrator for the grant");
+    CHECK(data["permission"] == "Inventory:Read");
+    CHECK(data["reason"] == "not_in_scope");
+    CHECK(data["correlation_id"] == "cid-1");
+    CHECK(data["retry_after_ms"].is_null());
+
+    // A gate that named none leaves error.data with the two always-present members only.
+    const auto bare = answer(request_with_id("1"), 403, error_json_a4(403, "denied", "cid-1"));
+    const auto& bare_data = bare["error"]["data"];
+    CHECK(bare_data.size() == 2);
+    CHECK(bare_data.contains("correlation_id"));
+    CHECK(bare_data.contains("retry_after_ms"));
 }
