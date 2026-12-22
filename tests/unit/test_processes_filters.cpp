@@ -8,11 +8,15 @@
 #include <proc_status_parsers.hpp>
 #include <processes_detail_rows.hpp>
 #include <processes_filters.hpp>
+#ifdef _WIN32
+#include <processes_name_equal_win.hpp>
+#endif
 
 #include <map>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace pf = yuzu::processes;
@@ -284,6 +288,53 @@ TEST_CASE("processes filters: a Windows account name is compared without ASCII c
     CHECK(win("m\xC3\xBCller") == V::no);   // the small letter is another byte pair
     CHECK(win("m\xC3\x9Cller") == V::yes);
 }
+
+TEST_CASE("processes filters: a Windows account name is compared by the comparator it is given",
+          "[processes][agent]") {
+    pf::Subject s = shell();
+    s.owner_id = "S-1-5-21-1-2-3-1002";
+    s.owner_name = "CORP\\Muller";
+    const auto judged = [&s](const char* user, pf::NameEqual equal) {
+        return pf::matches(filters({{"user", user}}), s, pf::NameRule::windows, equal);
+    };
+    const pf::NameEqual never = [](std::string_view, std::string_view) { return false; };
+    const pf::NameEqual always = [](std::string_view, std::string_view) { return true; };
+    CHECK(judged("muller", pf::ascii_name_equal) == V::yes);
+    CHECK(judged("MULLER", pf::ascii_name_equal) == V::yes);
+    CHECK(judged("muller", never) == V::no);
+    CHECK(judged("anyone", always) == V::yes);
+
+    // The comparator sees the whole name and the part after the domain, each against the value.
+    static std::vector<std::pair<std::string, std::string>> seen;
+    seen.clear();
+    const pf::NameEqual recording = [](std::string_view a, std::string_view b) {
+        seen.emplace_back(std::string{a}, std::string{b});
+        return false;
+    };
+    CHECK(judged("Muller", recording) == V::no);
+    REQUIRE(seen.size() == 2);
+    CHECK(seen[0] == std::pair<std::string, std::string>{"CORP\\Muller", "Muller"});
+    CHECK(seen[1] == std::pair<std::string, std::string>{"Muller", "Muller"});
+
+    // A POSIX owner is compared exactly and the comparator is not asked.
+    seen.clear();
+    s.owner_name = "alice";
+    CHECK(pf::matches(filters({{"user", "alice"}}), s, pf::NameRule::posix, recording) == V::yes);
+    CHECK(seen.empty());
+}
+
+#ifdef _WIN32
+TEST_CASE("processes filters: the Windows comparator folds case as the OS does", "[processes][agent]") {
+    CHECK(pf::win_name_equal("MULLER", "muller"));
+    CHECK_FALSE(pf::win_name_equal("muller", "mueller"));
+    // A capital U with diaeresis and its small letter are one letter to the OS, two to an ASCII fold.
+    CHECK(pf::win_name_equal("M\xC3\x9CLLER", "m\xC3\xBCller"));
+    CHECK_FALSE(pf::ascii_name_equal("M\xC3\x9CLLER", "m\xC3\xBCller"));
+    CHECK(pf::win_name_equal("", ""));
+    CHECK_FALSE(pf::win_name_equal("a", ""));
+    CHECK_FALSE(pf::win_name_equal("\xFF", "\xFF")); // not UTF-8: equal to nothing
+}
+#endif
 
 TEST_CASE("processes filters: a column that was not read is unevaluated", "[processes][agent]") {
     pf::Subject bare;

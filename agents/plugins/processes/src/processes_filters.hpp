@@ -114,6 +114,15 @@ enum class FilterVerdict { yes, unevaluated, no };
 /// domain.
 enum class NameRule { posix, windows };
 
+/// Whether two account names are one name. Windows compares them as the OS does, with no case
+/// folding of its own: the shell passes that one (processes_name_equal_win.hpp); this default folds
+/// ASCII case only.
+using NameEqual = bool (*)(std::string_view, std::string_view);
+
+[[nodiscard]] inline bool ascii_name_equal(std::string_view a, std::string_view b) {
+    return ascii_lower(a) == ascii_lower(b);
+}
+
 #if defined(_WIN32)
 inline constexpr NameRule kHostNameRule = NameRule::windows;
 #else
@@ -264,7 +273,7 @@ inline std::optional<FilterVerdict> same_id(std::string_view wanted, std::string
 }
 
 inline FilterVerdict owner_is(const std::string& user, const std::optional<std::string>& user_id,
-                              const Subject& subject, NameRule rule) {
+                              const Subject& subject, NameRule rule, NameEqual equal) {
     if (!subject.owner_id)
         return FilterVerdict::unevaluated;
     // A filter that is itself an id is settled by the ids' values: no name is needed. So is one
@@ -280,11 +289,10 @@ inline FilterVerdict owner_is(const std::string& user, const std::optional<std::
         return FilterVerdict::unevaluated;
     if (rule == NameRule::posix)
         return verdict_of(*subject.owner_name == user);
-    const std::string wanted = ascii_lower(user);
-    const std::string name = ascii_lower(*subject.owner_name);
+    const std::string_view name = *subject.owner_name;
     const std::size_t slash = name.find_last_of('\\');
-    return verdict_of(name == wanted ||
-                      (slash != std::string::npos && name.substr(slash + 1) == wanted));
+    return verdict_of(equal(name, user) ||
+                      (slash != std::string_view::npos && equal(name.substr(slash + 1), user)));
 }
 
 } // namespace detail
@@ -298,7 +306,8 @@ inline FilterVerdict owner_is(const std::string& user, const std::optional<std::
 /// One process against every set filter. A `no` from any filter is the answer; otherwise one
 /// filter that could not be checked makes it `unevaluated`.
 [[nodiscard]] inline FilterVerdict matches(const Filters& filters, const Subject& subject,
-                                           NameRule rule = kHostNameRule) {
+                                           NameRule rule = kHostNameRule,
+                                           NameEqual equal = ascii_name_equal) {
     FilterVerdict out = FilterVerdict::yes;
     const auto add = [&out](FilterVerdict one) { out = std::max(out, one); };
     if (filters.pid)
@@ -312,7 +321,7 @@ inline FilterVerdict owner_is(const std::string& user, const std::optional<std::
             : subject.sha256 ? detail::verdict_of(ascii_lower(*subject.sha256) == *filters.sha256)
                              : FilterVerdict::unevaluated);
     if (filters.user)
-        add(detail::owner_is(*filters.user, filters.user_id, subject, rule));
+        add(detail::owner_is(*filters.user, filters.user_id, subject, rule, equal));
     if (filters.min_age)
         add(subject.age_seconds ? detail::verdict_of(*subject.age_seconds >= *filters.min_age)
                                 : FilterVerdict::unevaluated);

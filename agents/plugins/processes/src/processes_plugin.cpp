@@ -71,6 +71,7 @@
 #endif
 #include <windows.h>
 #include <tlhelp32.h>
+#include "processes_name_equal_win.hpp"
 #include <yuzu/agent/win_account_sid.hpp> // read_account_sids: the SID a `user` name stands for
 #include <fs_walk_win.hpp>          // content_stamp(HANDLE): the stamp of the open image, before and after the read
 #include <win_no_reparse_open.hpp> // handle-relative OBJ_DONT_REPARSE open of the judged image path
@@ -586,6 +587,12 @@ yuzu::processes::Subject listed_subject(const ProcessInfo& p,
     return subject;
 }
 
+#if defined(_WIN32)
+constexpr yuzu::processes::NameEqual kHostNameEqual = &yuzu::processes::win_name_equal;
+#else
+constexpr yuzu::processes::NameEqual kHostNameEqual = &yuzu::processes::ascii_name_equal;
+#endif
+
 // How long a `user` filter's account may take to resolve.
 constexpr std::chrono::milliseconds kUserResolveDeadline{5000};
 
@@ -932,14 +939,16 @@ private:
                 .count();
         const auto name_facts = yuzu::processes::resolve_name_facts(
             read.list, *filters, yuzu::processes::kHostDetailNames, detail_row_image);
-        const auto ids = yuzu::processes::owner_ids_to_look_up(read.list, *filters, name_facts,
-                                                               now_unix_ms);
+        const auto ids = yuzu::processes::owner_ids_to_look_up(
+            read.list, *filters, name_facts, now_unix_ms, yuzu::processes::kHostNameRule,
+            yuzu::processes::kHostDetailNames, kHostNameEqual);
         yuzu::agent::AccountNameRead names;
         if (!ids.empty())
             names = yuzu::agent::read_account_names(ids, yuzu::agent::kAccountNameDeadline);
         const auto answer = yuzu::processes::build_detail_answer(
             read.status, read.list, ids, names.status, names.list, *filters, name_facts,
-            now_unix_ms, yuzu::processes::kDetailMaxBytes);
+            now_unix_ms, yuzu::processes::kDetailMaxBytes, yuzu::processes::kHostNameRule,
+            yuzu::processes::kHostDetailNames, kHostNameEqual);
         for (const std::string& row : answer.rows)
             ctx.write_output(row);
         if (!answer.provenance.empty())

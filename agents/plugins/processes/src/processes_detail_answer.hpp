@@ -121,7 +121,8 @@ resolve_name_facts(const yuzu::shared::ProcessDetailList& listing, const Filters
 [[nodiscard]] inline std::vector<std::string>
 owner_ids_to_look_up(const yuzu::shared::ProcessDetailList& listing, Filters filters,
                      const std::vector<NameFact>& facts, std::int64_t now_unix_ms,
-                     NameRule rule = kHostNameRule, NameSource name_source = kHostDetailNames) {
+                     NameRule rule = kHostNameRule, NameSource name_source = kHostDetailNames,
+                     NameEqual equal = ascii_name_equal) {
     filters.user.reset();
     filters.user_id.reset();
     std::vector<std::string> out;
@@ -158,7 +159,8 @@ build_detail_answer(yuzu::agent::BoundedStatus listing_status,
                     const yuzu::shared::AccountNameList& names, const Filters& filters,
                     const std::vector<NameFact>& facts, std::int64_t now_unix_ms,
                     std::size_t max_bytes,
-                    NameRule rule = kHostNameRule, NameSource name_source = kHostDetailNames) {
+                    NameRule rule = kHostNameRule, NameSource name_source = kHostDetailNames,
+                    NameEqual equal = ascii_name_equal) {
     using yuzu::agent::BoundedStatus;
     using yuzu::shared::AccountNameCause;
     DetailAnswer out;
@@ -216,7 +218,7 @@ build_detail_answer(yuzu::agent::BoundedStatus listing_status,
         if (owner.status == "ok")
             subject.owner_name = owner.name;
 
-        const FilterVerdict verdict = matches(filters, subject, rule);
+        const FilterVerdict verdict = matches(filters, subject, rule, equal);
         if (verdict == FilterVerdict::no)
             continue;
         if (name_failed) {
