@@ -849,7 +849,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: remote_addr
         type: string
-        description: 'socket rows: the remote address; empty on a listening socket. Values: free text; empty on the summary row. Personal data.'
+        description: 'socket rows: the remote address; a listening socket reads the zero address of its family and its remote port is 0. Values: free text; empty when the descriptor is no joined socket and on the summary row. Personal data.'
         example: "10.0.0.9"
         platforms: [windows, linux, darwin]
       - name: remote_port
@@ -859,7 +859,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: tcp_state
         type: string
-        description: 'socket rows: the TCP state of the endpoint. Values: free text such as ESTABLISHED or LISTEN; empty when the descriptor is no joined socket and on the summary row.'
+        description: 'socket rows: the TCP state of the endpoint. Values: free text such as ESTABLISHED or LISTEN; the names are per OS (Linux spells the closed state CLOSE, macOS and Windows CLOSED, and only Windows has DELETE_TCB), so compare within one OS; empty when the descriptor is no joined socket and on the summary row.'
         example: "ESTABLISHED"
         platforms: [windows, linux, darwin]
       - name: verdict
