@@ -65,24 +65,42 @@ inline std::optional<std::string> sssd_domain_from_object_path(std::string_view 
     return detail::is_name(name) ? std::optional<std::string>{std::move(name)} : std::nullopt;
 }
 
-/// The first non-empty `domain-name:` value of `realm list` output; CR, tabs and blanks around the
-/// value are dropped. No such line, or only empty ones, is nullopt.
+/// The `domain-name:` of the first Active Directory realm in `realm list` output: an entry (a line
+/// at column 0 and the indented lines under it) whose `server-software:` is `active-directory`.
+/// CR, tabs and blanks around a value are dropped. A realm of another kind (FreeIPA) is not an AD
+/// join, and no AD realm, or one with no non-empty `domain-name:`, is nullopt.
 inline std::optional<std::string> parse_realm_list_domain(std::string_view output) {
-    constexpr std::string_view key = "domain-name:";
+    constexpr std::string_view name_key = "domain-name:";
+    constexpr std::string_view software_key = "server-software:";
+    std::string domain;
+    bool active_directory = false;
     std::size_t pos = 0;
     while (pos < output.size()) {
         auto end = output.find('\n', pos);
         if (end == std::string_view::npos)
             end = output.size();
-        const std::string line = yuzu::shared::ini_trim(output.substr(pos, end - pos));
+        const std::string_view raw = output.substr(pos, end - pos);
         pos = end + 1;
-        if (!line.starts_with(key))
+        const std::string line = yuzu::shared::ini_trim(raw);
+        if (line.empty())
             continue;
-        const std::string value = yuzu::shared::ini_trim(std::string_view(line).substr(key.size()));
-        if (detail::is_name(value))
-            return value;
+        if (raw.front() != ' ' && raw.front() != '\t') { // a new realm entry
+            if (active_directory && !domain.empty())
+                return domain;
+            domain.clear();
+            active_directory = false;
+        } else if (line.starts_with(name_key)) {
+            const std::string value =
+                yuzu::shared::ini_trim(std::string_view(line).substr(name_key.size()));
+            if (domain.empty() && detail::is_name(value))
+                domain = value;
+        } else if (line.starts_with(software_key)) {
+            active_directory =
+                yuzu::shared::ini_trim(std::string_view(line).substr(software_key.size())) ==
+                "active-directory";
+        }
     }
-    return std::nullopt;
+    return active_directory && !domain.empty() ? std::optional<std::string>{domain} : std::nullopt;
 }
 
 /// The domain of the first `[domain/<name>]` section of sssd.conf that names one: its `ad_domain`,

@@ -24,6 +24,14 @@ const Rows kNotJoined{"domain|N/A", "joined|false"};
 using Infopipe = std::optional<Paths>;
 using Text = std::optional<std::string>;
 
+/// `realm list` output for one realm of the given kind.
+std::string realm_entry(const std::string& domain, const std::string& software) {
+    return domain + "\n  type: kerberos\n  realm-name: " + domain + "\n  domain-name: " + domain +
+           "\n  configured: kerberos-member\n  server-software: " + software +
+           "\n  client-software: sssd\n";
+}
+const std::string kAdRealm = realm_entry("x.test", "active-directory");
+
 /// linux_domain_rows over fixed answers; `reads` counts the sources it actually read.
 DomainRows rows_of(const Infopipe& infopipe, const Text& realm, const Text& conf, int* reads = nullptr) {
     int local = 0;
@@ -67,17 +75,45 @@ TEST_CASE("sssd_domain_from_object_path refuses what is not a domain label",
     CHECK(sssd_domain_from_object_path(kPrefix + std::string(253, 'a')));
 }
 
-TEST_CASE("parse_realm_list_domain reads the domain-name line", "[device_identity][linux][parser]") {
-    CHECK(parse_realm_list_domain("example.com\n  type: kerberos\n  realm-name: EXAMPLE.COM\n"
-                                  "  domain-name: example.com\n  configured: kerberos-member\n") ==
-          "example.com");
-    CHECK(parse_realm_list_domain("domain-name: a.test\r\nrealm-name: A.TEST\r\n") == "a.test");
-    CHECK(parse_realm_list_domain("  domain-name:\ta.test \t") == "a.test"); // key at end of text
-    CHECK(parse_realm_list_domain("domain-name:\nrealm-name: A\n") == std::nullopt); // empty value
-    CHECK(parse_realm_list_domain("domain-name:\r") == std::nullopt);                // CR only
-    CHECK(parse_realm_list_domain("domain-name:\ndomain-name: b.test") == "b.test");
+TEST_CASE("parse_realm_list_domain reads the domain-name of an AD realm",
+          "[device_identity][linux][parser]") {
+    CHECK(parse_realm_list_domain(realm_entry("example.com", "active-directory")) == "example.com");
+    CHECK(parse_realm_list_domain("a.test\r\n\tdomain-name: a.test\r\n\tserver-software: "
+                                  "active-directory\r\n") == "a.test");
+    // the key at the end of the text, tab and blank padding
+    CHECK(parse_realm_list_domain("a.test\n  server-software:\tactive-directory \n  domain-name:\ta.test \t") ==
+          "a.test");
+    // domain-name before or after server-software
+    CHECK(parse_realm_list_domain("a.test\n  domain-name: a.test\n  server-software: active-directory") ==
+          "a.test");
+    CHECK(parse_realm_list_domain("a.test\n  server-software: active-directory\n  domain-name: a.test") ==
+          "a.test");
+}
+
+TEST_CASE("parse_realm_list_domain refuses what is not an AD realm", "[device_identity][linux][parser]") {
+    CHECK(parse_realm_list_domain(realm_entry("ipa.test", "freeipa")) == std::nullopt);
+    CHECK(parse_realm_list_domain(realm_entry("a.test", "")) == std::nullopt);
+    CHECK(parse_realm_list_domain("a.test\n  domain-name: a.test\n") == std::nullopt); // no software line
+    CHECK(parse_realm_list_domain("a.test\n  server-software: active-directory\n  domain-name:\n") ==
+          std::nullopt); // empty value
+    CHECK(parse_realm_list_domain("a.test\n  server-software: active-directory\n  domain-name:\r") ==
+          std::nullopt); // CR only
+    CHECK(parse_realm_list_domain("domain-name: a.test\nserver-software: active-directory\n") ==
+          std::nullopt); // not under a realm entry
     CHECK(parse_realm_list_domain("realm-name: A\nconfigured: no\n") == std::nullopt);
     CHECK(parse_realm_list_domain("") == std::nullopt);
+}
+
+TEST_CASE("parse_realm_list_domain picks the AD realm among several",
+          "[device_identity][linux][parser]") {
+    const std::string ipa = realm_entry("ipa.test", "freeipa");
+    const std::string ad = realm_entry("ad.test", "active-directory");
+    CHECK(parse_realm_list_domain(ipa + "\n" + ad) == "ad.test");
+    CHECK(parse_realm_list_domain(ad + "\n" + ipa) == "ad.test");
+    CHECK(parse_realm_list_domain(ad + "\n" + realm_entry("ad2.test", "active-directory")) == "ad.test");
+    // a later realm's software line does not turn an earlier one into AD
+    CHECK(parse_realm_list_domain("ipa.test\n  domain-name: ipa.test\nad.test\n  server-software: "
+                                  "active-directory\n") == std::nullopt);
 }
 
 TEST_CASE("parse_sssd_conf_domain: ad_domain wins, else the section name under id_provider ad",
@@ -95,7 +131,7 @@ TEST_CASE("parse_sssd_conf_domain: ad_domain wins, else the section name under i
 }
 
 TEST_CASE("linux_domain_rows: InfoPipe names the domain", "[device_identity][linux][ladder]") {
-    const auto a = rows_of(Paths{kPrefix + "corp_2eexample_2ecom"}, "domain-name: x.test",
+    const auto a = rows_of(Paths{kPrefix + "corp_2eexample_2ecom"}, kAdRealm,
                                      "[domain/y.test]\nid_provider = ad\n");
     CHECK(a.rc == 0);
     CHECK(a.rows == Rows{"domain|corp.example.com", "joined|true"});
@@ -103,7 +139,7 @@ TEST_CASE("linux_domain_rows: InfoPipe names the domain", "[device_identity][lin
 
 TEST_CASE("linux_domain_rows: an InfoPipe answer with no domain is final",
           "[device_identity][linux][ladder]") {
-    const auto a = rows_of(Paths{}, "domain-name: x.test", "[domain/y]\nid_provider = ad\n");
+    const auto a = rows_of(Paths{}, kAdRealm, "[domain/y]\nid_provider = ad\n");
     CHECK(a.rc == 0);
     CHECK(a.rows == kNotJoined);
 }
@@ -111,9 +147,9 @@ TEST_CASE("linux_domain_rows: an InfoPipe answer with no domain is final",
 TEST_CASE("linux_domain_rows: falls through InfoPipe, realm and sssd.conf in order",
           "[device_identity][linux][ladder]") {
     // InfoPipe closed or undecodable -> realm list
-    const auto realm = rows_of(std::nullopt, "domain-name: x.test\n", "[domain/y]\nid_provider = ad\n");
+    const auto realm = rows_of(std::nullopt, kAdRealm, "[domain/y]\nid_provider = ad\n");
     CHECK(realm.rows == Rows{"domain|x.test", "joined|true"});
-    const auto undecodable = rows_of(Paths{"/bad/path"}, "domain-name: x.test\n", std::nullopt);
+    const auto undecodable = rows_of(Paths{"/bad/path"}, kAdRealm, std::nullopt);
     CHECK(undecodable.rows == Rows{"domain|x.test", "joined|true"});
     // realm closed or without a name -> sssd.conf
     const auto conf = rows_of(std::nullopt, std::nullopt, "[domain/y.test]\nid_provider = ad\n");
@@ -160,14 +196,14 @@ TEST_CASE("linux_domain_rows: a domain name is neutralised for the row",
 TEST_CASE("linux_domain_rows reads a later source only when the earlier ones did not settle it",
           "[device_identity][linux][ladder]") {
     int reads = 0;
-    CHECK(rows_of(Paths{kPrefix + "a_2etest"}, "domain-name: b.test", "", &reads).rows ==
+    CHECK(rows_of(Paths{kPrefix + "a_2etest"}, realm_entry("b.test", "active-directory"), "", &reads).rows ==
           Rows{"domain|a.test", "joined|true"});
     CHECK(reads == 1);
     reads = 0;
-    CHECK(rows_of(Paths{}, "domain-name: b.test", "", &reads).rows == kNotJoined);
+    CHECK(rows_of(Paths{}, realm_entry("b.test", "active-directory"), "", &reads).rows == kNotJoined);
     CHECK(reads == 1);
     reads = 0;
-    CHECK(rows_of(std::nullopt, "domain-name: b.test", "", &reads).rows ==
+    CHECK(rows_of(std::nullopt, realm_entry("b.test", "active-directory"), "", &reads).rows ==
           Rows{"domain|b.test", "joined|true"});
     CHECK(reads == 2);
 }
