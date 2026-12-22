@@ -420,6 +420,11 @@ Check BodyWalker::walk(const Json& j, std::size_t depth) {
                 facts.first_wire_key = pointer_of(at);
             return grow(it.key().size() + 3 + 4);
         }
+        if (it.key() == "$request_id") {
+            if (!it->is_boolean() || !it->get<bool>())
+                return fail(Code::BadPlaceholder, kWhere);
+            return grow(it.key().size() + 3 + 4);
+        }
         return fail(Code::BadPlaceholder, kWhere);
     }
     for (const auto& kv : j.items()) {

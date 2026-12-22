@@ -27,7 +27,9 @@ This build holds the store, the byte budget that bounds it, the switch that cont
 the first complete index of the device's local volumes, built by the device itself in the background and
 under its own load, and the reconcile pass that walks each volume again once a day and keeps the index
 accurate (section 4). It answers a lookup by digest, `imprint.find` (section 7.1), and states the index's own
-state, `imprint.status` (section 7.2); both read the store and start no walk. It writes no tag.
+state, `imprint.status` (section 7.2); both read the store and start no walk. On Windows it also writes a
+tag on each NTFS file it hashes and uses a tag as a lead when it rebuilds (section 4, "The tag"); on every other OS
+it writes none.
 
 **Proposed (ADR-3019 D1 and D6, not built):** the index is kept current from the operating system's change
 notifications.
@@ -66,21 +68,24 @@ A **copied data directory carries the settings and the index with it**: copying 
 device brings that device's switch, budget and floor along.
 
 An open that fails for a reason other than corruption (the file is busy, the disk errors, a permission is
-refused, the schema version is not 2) fails closed: the plugin stays loaded, every call answers a failed status row naming the cause,
+refused, the schema version is not 3) fails closed: the plugin stays loaded, every call answers a failed status row naming the cause,
 and nothing is moved or recreated. A file that fails SQLite's integrity check, or is not a database, is set
 aside beside itself as `imprint.db.corrupt-<time>` and an empty store is built.
+
+A store whose schema version is not 3 is refused as above and is never converted or moved aside: delete
+`imprint.db` to start from an empty index.
 
 ## 3. The store
 
 The tables below are this build's design, not text of the ADR (the ADR names the four kinds of record in
-prose and gives no schema). The schema version is 2.
+prose and gives no schema). The schema version is 3.
 
 | Table | Holds |
 |---|---|
 | `config` | the schema version and the five settings |
 | `volumes` | one row per local volume the baseline has named: its state, whether it can carry a tag, the notification position, the last pass that ended clean (the coverage generation) and when the last pass ended |
 | `dirs` | one row per directory that holds or held entries, so a subtree can be evicted whole and named in coverage, and a mark on the top of a subtree whose removal is under way |
-| `files` | one row per file content stream: a 16-byte file id, the incarnation, size, times, the SHA-256 and its state |
+| `files` | one row per file content stream: a 16-byte file id, the incarnation, size, times, the SHA-256 and its state, and, on a file waiting for a hash, the digest its tag leads to |
 | `paths` | one row per name of a file, so a hard-linked file has several |
 | `coverage` | one row per scope, kind and reason not covered (excluded, evicted, unadmitted, gap or failed), with the pass that wrote it: 0 for a row the settings or the plan wrote |
 | `baseline_progress` | one row per volume being indexed: whether its walk is under way, the position it resumes from, the exclusion list it was planned under, the pass it belongs to (1 is the baseline) and how many slices of that pass moved nothing |
@@ -237,8 +242,12 @@ identity alone (the volume's root answering with another identity is a replaced 
 removed and its walk begins again as the baseline). A backup restore, a snapshot revert or a clone that keeps the
 root identity is judged file by file instead, by the same decision as any other pass. A file whose size or times
 differ from the stored row is hashed again; a file that matches keeps its row and its digest, and rests on the
-basis the decision reports (`times_only` where either side has no incarnation). This build holds no continuity
-record, so a digest it keeps through such a restore rests on the file's stored evidence alone (ADR-3019 D10).
+basis the decision reports (`times_only` where either side has no incarnation). The row's continuity record
+(the volume, the file id, the incarnation, the size, the modification time and the change time a hash of the file
+held stable) is what the check reads (ADR-3019 D10); on Windows a file's change time is part of it, so a file
+whose change time moved is hashed again even when its size and modification time were restored. A writer that
+also sets the change time back is not seen by this check, and neither is a write that lands in the same clock
+tick as the stored change time: the tick is coarse, and a write inside it leaves the change time as it was.
 
 **What an answer says.** The index's verdict is `complete` only when nothing is left out of what the index
 holds, which is every file's default data stream, and otherwise
@@ -287,6 +296,50 @@ once a day. `current` says the last pass ended with nothing left out. It does no
 created after the pass listed its directory. A volume whose root answers with another identity than the one
 stored (another filesystem mounted at the same place) has its old entries marked for removal and removed in
 batches, a `volume_replaced` gap row recorded and its walk begun again as the baseline.
+
+**The tag (Windows).** With `tags_enabled` on, Windows writes a tag on each NTFS file the baseline or a pass
+has hashed: one extended attribute, `YUZU.IMPRINT`, of at most 128 bytes, set on the handle the hash read. It
+holds the file's digest in the clear, authenticated with a MAC under the device tag key that binds it to the
+volume's serial, the file's id, its creation time, its size and its modification time. Anyone who can read a
+file's extended attributes can read its digest, and a copy or backup that keeps extended attributes carries the
+tag, which does not verify for the copy. The tag is a lead, never a proof (ADR-3019 D10):
+
+- **What is written and when.** After a hash that was stable, a tag whose bytes the file does not already hold
+  is set in one bounded call; equal bytes set nothing. A write that sets no tag is counted on its volume
+  (`refused=`) and the file is hashed and indexed as usual: the file refused access, a write-protected volume, a
+  volume that keeps no extended attributes or has no room for one, a write that failed, a write that timed out
+  and a write that found the call busy. A write that timed out can still land: the next hash of that file then
+  answers that the tag was already right. No other attribute is changed and none is removed.
+- **A second read of a file whose tag was set.** Setting the tag moves the file's change time, so such a file is
+  hashed again through the same handle and the row records the digest and the stamp of that second hash, never the
+  first's. A file whose tag was already right is not read twice, so the extra read falls on a file whose tag is
+  not yet right.
+- **The lead.** While a volume is building, a stamp also reads the file's tag. A tag whose MAC verifies under
+  this device's key, for this file's binding, is a lead: the digest it carries is stored on the file's pending
+  row, and a lookup for that digest hashes that file first. The digest an answer gives is always from a hash of
+  the file, so a forged tag, a tag copied to another file, a tag made under another key and a tag on a file
+  whose size or modification time changed are no lead or a lead the hash refutes, and a refuted lead is counted
+  as a miss. A file changed with its size and modification time restored but not its change time is hashed
+  again before a digest is kept.
+- **The key.** The device tag key is opened once, at the first step that runs with the switch on, and held; a
+  key that is not ready (`tags|key|timeout`, `busy`, `unavailable:<reason>`, `unsupported`) leaves the tag work
+  off and the hashing as it is, and is tried again only after a `configure` is committed.
+- **Switch off.** `tags_enabled=false` stops the key's open, every tag read and every tag write; a set already
+  in the operating system's hands can finish.
+- **No backfill.** A tag is written only when a file is hashed. No pass writes tags on files already hashed, and
+  a tag is read only while a volume is building, so a volume past its baseline gains tags as its files are
+  hashed again.
+- **What it does not see.** The change-time check does not see a writer that sets the change time back as well,
+  and does not see a write inside the same clock tick as the stored change time (the tick is coarse, so a tag
+  set can leave the change time as it was). Writing a tag changes the file's metadata (its change time and
+  extended attributes), which a file-integrity monitor on the device may report.
+- **What is recorded of other tools (ADR-3019 Confirmation 6).** One run on a real NTFS volume, with the
+  operating system's real-time scanning on, measured the tag's effect on the file: its extended attributes and
+  change time move, and its data, size and modification time do not. Real-time scanning of a path outside its
+  exclusions took the same time, within noise, as an excluded path. The effect on backup, sync,
+  file-integrity and signature-verification tools was not measured (the cloud sync client on that host was
+  signed out, so no placeholder window was reached). The condition stays open in the
+  [engineering plan](imprint-engineering-plan.md), section 8.
 
 **Limits.**
 
@@ -442,8 +495,11 @@ gate, and it is separate from the server's plugin kill switch (section 7).
   directory was excluded, found absent by a pass, or overwritten by a later walk or digest pass. `enabled=false` keeps the index, a
   budget of 0 still keeps the names directly in a volume's root, and this build has no action that erases the
   index.
-- `tags_enabled` is the separate switch for the tag Imprint may write on a file (ADR-3019 D10). This build
-  writes no tag, so the value is stored and reported and changes nothing else.
+- `tags_enabled` is the separate switch for the tag Imprint may write on a file and read back as a lead (ADR-3019
+  D10, D14). With it off the device tag key is never opened, no tag is read or written, and a file is hashed as
+  it would be without tags; the one tag write that can finish after the switch is turned off is a set the
+  operating system had already been handed. The switch changes nothing on a device that is not Windows, where
+  no tag is written. Turning it off removes no tag already on a file (section 4, "The tag").
 
 ## 7. Configuration
 
@@ -571,8 +627,13 @@ approved; this build declares no continuation parameter for `find`.
 **With the switch off.** While Imprint is switched off on the device (`enabled=false`) nothing is read from
 the index: the answer has no match row and its `coverage` row reads `partial` with `off=1`.
 
-**Work before the answer.** With no `sizes` and no `rehash` the call reads the store and returns; it never
-waits for the background hashing. With `sizes`, the device's one worker hashes, before the index is read, the
+**Work before the answer.** With no `sizes`, no `rehash` and no pending file led by a tag, the call reads the
+store and returns; it never waits for the background hashing. With `tags_enabled` on, a lookup of digests also asks
+the worker for the pending files whose tag led to one of those digests (a lead, section 4, "The tag"): the worker
+hashes them first, in batches, before it hashes any file by size, the lookup waits for it for up to 30 seconds
+within its 60-second hold (below), and the answer reads the store afterwards. A file is a match only
+when its own hash says so; a lead that the hash refutes is counted as a miss. The digests wait in the queue's
+ticket in memory only, until the ticket ends. With `sizes`, the device's one worker hashes, before the index is read, the
 pending files of exactly those sizes under the same bounds, exclusions and
 load rules; the lookup holds its place in a queue of four. With `rehash`, the worker reads each file held under
 a digest asked for again, a batch of at most 32 files, and the answer says what became of each one: a match row
@@ -601,7 +662,13 @@ figure could not be read), `baseline|<note>` (why the baseline is not indexing; 
 `store_error`), one `exclusion` row for each excluded directory no walk has reached (32 at most, then
 `exclusions_dropped`), the `volume`, `gap`, `not_indexed` and
 `coverage` rows of section 7.1 with the same caps, and the trailer `status|<ok or failed>|<reason>|volumes=|gaps=|exclusions=|rows=`.
-An answer has at most 83 rows. While the switch is off the `coverage` row reads `partial` with `off=1`.
+An answer has at most 100 rows. Two more row kinds state the tag work: `tags|key|<state>`, the device tag key's
+state (`off` while `tags_enabled` is false, `pending` until the worker has tried to open it, then `ready`,
+`unsupported`, `timeout`, `busy` or `unavailable:<reason>`), and one `tags|<mount>|capable=<yes|unproven>|written=|hits=|misses=|refused=`
+row for each volume shown: `capable=yes` once a tag write has succeeded there, then the count of tags written, of
+tags a hash confirmed (a lead it matched, or a tag already right), of leads a hash refuted and of tag writes that
+set no tag (refused by the file or volume, failed, timed out or busy; section 4, "The tag"). While the switch
+is off the `coverage` row reads `partial` with `off=1`.
 
 # Part B. How it is built
 
@@ -625,7 +692,7 @@ flowchart LR
 | `imprint_find.hpp` | Pure: the lookup request and its parsing, the answer built from a snapshot of the store, the bounded queue that hands a lookup's work to the worker and the one deadline a lookup is held to; no log call and no filesystem call (`tests/test_imprint_source_tripwire.py`) |
 | `imprint_rows.hpp` | Pure: the row bounds, the volume, gap, coverage and trailer rows, the remainder as scopes, the status answer and the reader's check of an answer against its trailer |
 | `imprint_budget.hpp` | Pure decisions: the ceilings, the admission target, the floor, the minimum budget, the indexing state and which sibling group to coalesce |
-| `imprint_db.hpp`, `imprint_db.cpp` | The store: the open path, schema 2, the pragmas, byte accounting, admission, eviction, coalescing, trimming, the pass counters, the removal marks and the settling of a volume's state |
+| `imprint_db.hpp`, `imprint_db.cpp` | The store: the open path, schema 3, the pragmas, byte accounting, admission, eviction, coalescing, trimming, the pass counters, the removal marks and the settling of a volume's state |
 | `imprint_evidence.hpp` | Pure: the one decision that a file is unchanged since the index last saw it, and what it rested on |
 | `imprint_verdict.hpp` | Pure: when a pass is due, a volume's state from counted facts, and an answer's verdict with its reasons and counts |
 | `imprint_maintenance.hpp`, `imprint_maintenance.cpp` | The worker thread, the tick it runs, the wait a stop request ends, and the containment template `execute_contained` |
@@ -662,7 +729,7 @@ flowchart LR
 
 ## 9. Capability by OS
 
-All three actions are supported on every OS the plugin supports; the answers of `find` and `status` come from the store alone. The `configure` leg per OS:
+All three actions are supported on every OS the plugin supports; the answers of `find` and `status` come from the store; on Windows with tags on, a `find` may first hash the pending files a tag led to. The `configure` leg per OS:
 
 | OS | `configure` |
 |---|---|
@@ -692,10 +759,10 @@ The full text behind the `imprint` row of `.claude/routed-concerns-security-post
 
 1. `ImprintDb::open` quarantines the store ONLY on positive corruption (`SQLITE_CORRUPT`, `SQLITE_NOTADB`, a non-`ok` integrity row) and every other open or read failure (busy, I/O, permission, cannot open) fails closed with nothing moved, pruned or recreated; a link at `imprint.db` or one of its three sidecar names (`-wal`, `-shm`, `-journal`) is refused, the data directory is resolved once and the store is opened through the resolved path (a link at the directory itself is followed); a store that cannot be made owner-only is NOT opened (POSIX: the mode cannot be set; Windows, through `secure_db_files`: foreign-owned, multi-name or `hardening_incomplete`)
 2. the byte budget is a hard ceiling: `ImprintDb::admit` refuses at the admission target, eviction (`evict_coldest`, coldest directory first, `RETURNING` never `sqlite3_changes()`) and trim run even with the store full and the disk under the floor, and a failed size measurement is `measurement_failed`, never zero bytes; the baseline evicts only through `make_room_for`, while the store reads capped; the ceiling is the budget less a 16 MiB log allowance and each transaction's log is bounded by its own row limits (a slice at most 400 names, an eviction or removal batch at most 500, "What one transaction can add" above); the names directly in a volume's root are never evicted, and a store that holds nothing else over its budget is left as it is and logged
-3. the maintenance worker is the plugin's ONE thread, owned by `MaintenanceWorker` and joined in its destructor and in `shutdown`, checks for a stop between bounded batches and waits only through `TickEnv::nap`, which a stop ends; plugin text has no `.detach(`, no process spawn, no file open or hash and no permission or metadata write on an indexed file (one `permissions(` call: the store's); each listing, stamp, hash and mount table read is a bounded agent-core call (`walk_read.cpp`, ADR-3008: the POSIX hash opens only through `open_checked`, Windows makes no data-right open by name, an unanswered read stores nothing), and the walk, the baseline and every reconcile pass alike, is the one `walk_ordered` call, pinned by `tests/test_imprint_source_tripwire.py`; with `enabled=false` the plugin performs no write, and every baseline write is fenced on the settings it ran under, so a switch turned off or an exclusion list changed mid-step stores nothing
+3. the maintenance worker is the plugin's ONE thread, owned by `MaintenanceWorker` and joined in its destructor and in `shutdown`, checks for a stop between bounded batches and waits only through `TickEnv::nap`, which a stop ends; plugin text has no `.detach(`, no process spawn, no file open or hash and no permission or metadata write on an indexed file (one `permissions(` call: the store's); the one metadata write Imprint causes is the tag of section 4, set by agent core's walk (`walk_read.cpp`) on the handle it hashed, and plugin text includes no tag rule or codec, calls no `mac(` or `verify(` on a key and names no privilege (`tests/test_imprint_source_tripwire.py`); each listing, stamp, hash and mount table read is a bounded agent-core call (`walk_read.cpp`, ADR-3008: the POSIX hash opens only through `open_checked`, Windows makes no data-right open by name, an unanswered read stores nothing), and the walk, the baseline and every reconcile pass alike, is the one `walk_ordered` call, pinned by `tests/test_imprint_source_tripwire.py`; with `enabled=false` the plugin performs no write, and every baseline write is fenced on the settings it ran under, so a switch turned off or an exclusion list changed mid-step stores nothing
 4. `imprint.configure` validates every parameter before storing any, in one transaction, and no exception crosses the plugin ABI (`execute_contained`)
-5. the baseline: a directory the operator excludes, the store's own directory and the four fixed categories (network mounts, cloud placeholders, pseudo-filesystems, the macOS system and data duplicates; no switch for any) are never entered and are always reported by their own `excluded` coverage row, and the entries stored under a directory are purged by row, in bounded batches, before a new list takes effect; a digest is recorded only from a hash taken on one held handle or descriptor whose stamp is equal before and after the read, only on the row that was hashed, and a file that changed under the read stays pending; a cloud placeholder and a network mount are never read; on Windows the reads use `ReparseDirs::allow_populated_cloud` and attribute-only opens (`open_file_attributes_at`); device load is the only pace (no setting). EXTEND these, never add a second open path, thread, budget rule, walker or hasher.
+5. the baseline: a directory the operator excludes, the store's own directory and the four fixed categories (network mounts, cloud placeholders, pseudo-filesystems, the macOS system and data duplicates; no switch for any) are never entered and are always reported by their own `excluded` coverage row, and the entries stored under a directory are purged by row, in bounded batches, before a new list takes effect; a digest is recorded only from a hash taken on one held handle or descriptor whose stamp is equal before and after the read, only on the row that was hashed, and a file that changed under the read stays pending; a tag is a lead and never a proof: a digest is never stored or answered from a tag, a file whose tag was set is hashed again and only that hash is recorded, and a file whose change time moved since its row was recorded is hashed again; a cloud placeholder and a network mount are never read; on Windows the reads use `ReparseDirs::allow_populated_cloud` and attribute-only opens (`open_file_attributes_at`); device load is the only pace (no setting). EXTEND these, never add a second open path, thread, budget rule, walker or hasher.
 6. a volume's state and an answer's verdict come from counts the store holds, never from a clock: `volume_state_after` reads `current` only for a pass after the baseline that reached its end with no directory marked for removal and no gap, failed, evicted or unadmitted row written in it, and `reconcile_due` only schedules a pass (a clock set back starts a pass at once); a file waiting for a hash, unreadable, unstable or skipped makes an answer partial and never changes a state; ONE decision, `judge_unchanged`, says a file is unchanged, for the walk and the digest batch alike, and an answer that rests on `times_only` evidence is never described as resting on an incarnation
 7. a removal that takes several transactions (an exclusion change, a directory a pass found absent, a replaced volume) is a durable mark on the top of the subtree (`dirs.doomed`), stored in the one fenced transaction that records its cause and removed a bounded batch (`kPurgeBatchRows`) a step; a volume that holds a mark is not walked and cannot read `current`; a hash is recorded only for a file read from the device of the row's own volume
-8. `imprint.find` and `imprint.status` read the store and start no walk: a request is parsed and bounded before the store is read, its digests are never logged, echoed, stored or kept by the server (`digests` is in `kUnretainedInstructionParamKeys`), and a refusal names a closed token; the answer is built by pure code (`imprint_find.hpp`, `imprint_rows.hpp`: no log call, no filesystem call) from one store read, holds at most 245 rows (`find`) or 83 (`status`) under the store's 256, and ends with one trailer whose counts the reader checks, so a cut answer reads unknown, never "not found"; the remainder errs wide (a scope it cannot state is a larger one, a dropped volume is the whole device) and a stopped baseline never reads as complete coverage; `complete` means every default data stream is covered, and an `ok` answer from a device whose filesystems keep other content streams states them in one `not_indexed|other_streams` row, which is not a gap
+8. `imprint.find` and `imprint.status` read the store and start no walk: a request is parsed and bounded before the store is read, its digests are never logged, echoed, stored or kept by the server (`digests` is in `kUnretainedInstructionParamKeys`), and a refusal names a closed token; the answer is built by pure code (`imprint_find.hpp`, `imprint_rows.hpp`: no log call, no filesystem call) from one store read, holds at most 245 rows (`find`) or 100 (`status`) under the store's 256, and ends with one trailer whose counts the reader checks, so a cut answer reads unknown, never "not found"; the remainder errs wide (a scope it cannot state is a larger one, a dropped volume is the whole device) and a stopped baseline never reads as complete coverage; `complete` means every default data stream is covered, and an `ok` answer from a device whose filesystems keep other content streams states them in one `not_indexed|other_streams` row, which is not a gap
 9. the work a lookup hands the worker (`sizes`, `rehash`) goes through one bounded queue of four tickets served by the plugin's one worker thread, ahead of the digest pass and under the same admission, exclusions, pacing and fences as the pass; a lookup is held to one 60 s deadline (a wait of at most 30 s, then one store call of at most 30 s), a waiter that leaves abandons its ticket, and the queue is closed at shutdown; a file read again is re-armed only if it still matches the digest and fence it was found under, and its digest is recorded only from a stable hash of that file (clause 5)
