@@ -3,8 +3,9 @@
 /// @file mcp_execution_targets.hpp
 /// Argument parser of the MCP tool `get_execution_targets`, the twin of
 /// GET /api/v1/executions/{id}/targets, and the detail text of its failure audit row. Pure (no
-/// server, no store), so the input contract is tested without one. Strict: an argument it does not know, or a value out of bounds, is an
-/// error and never ignored. Every message is built from server literals, never caller bytes.
+/// server, no store), so the input contract is tested without one. Strict: an argument it does
+/// not know, or a value out of bounds, is an error and never ignored. Every message is built from
+/// server literals, never caller bytes.
 
 #include "execution_tracker.hpp"
 #include "mcp_retry.hpp"
