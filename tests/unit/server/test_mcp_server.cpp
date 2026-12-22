@@ -7118,6 +7118,32 @@ TEST_CASE("MCP list_agents (#4041): fails closed when fleet_read_fn_ is genuinel
     CHECK(res->body.find("agent-001") == std::string::npos);
 }
 
+TEST_CASE("MCP list_agents (#10829): an unwired gate reports a lost failure row, and only then",
+          "[mcp][gate][unwired][10829]") {
+    SECTION("the row cannot be saved: audit_persisted is false") {
+        McpTestServer ts;
+        ts.fleet_read_fn_for_test = {};
+        ts.audit_succeeds_ = false;
+        ts.start();
+        auto res = ts.call(kListAgentsCall);
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body["error"]["code"].get<int>() == yuzu::server::mcp::kInternalError);
+        CHECK(body["error"]["data"]["audit_persisted"] == false);
+        CHECK(body["error"]["data"]["retry_after_ms"].is_null());
+    }
+    SECTION("the row is saved: the key is absent") {
+        McpTestServer ts;
+        ts.fleet_read_fn_for_test = {};
+        ts.start();
+        auto res = ts.call(kListAgentsCall);
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK_FALSE(body["error"]["data"].contains("audit_persisted"));
+        CHECK(ts.audit_log.back() == "mcp.list_agents|failure");
+    }
+}
+
 TEST_CASE("MCP list_agents (#4041): an unwired DeviceApi is an error, never an empty list",
           "[mcp][integration][security][confinement]") {
     McpTestServer ts;

@@ -13465,11 +13465,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // for every principal class. Mirrors the Echo device pickers below.
                 // Unwired fails closed.
                 if (!fleet_read_fn_) {
-                    spdlog::error("list_agents: fleet_read_fn_ unwired — misconfigured "
-                                  "call site; failing closed");
-                    mcp_audit("failure");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired("service unavailable", "");
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Infrastructure", "Read");
@@ -16120,11 +16116,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // group-scoped caller this gate admits). A service-scoped token never reaches this
                 // point (the tool class is `denied`). Unwired fails closed.
                 if (!fleet_read_fn_) {
-                    spdlog::error("query_inventory: fleet_read_fn_ unwired - misconfigured call site; "
-                                  "failing closed");
-                    mcp_audit("failure");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired("service unavailable", "");
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
@@ -16181,11 +16173,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // group-scoped caller this gate admits). A service-scoped token never reaches this
                 // point (the tool class is `denied`). Unwired fails closed.
                 if (!fleet_read_fn_) {
-                    spdlog::error("list_inventory_tables: fleet_read_fn_ unwired - misconfigured call site; "
-                                  "failing closed");
-                    mcp_audit("failure");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired("service unavailable", "");
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
@@ -16226,11 +16214,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // group-scoped caller this gate admits). A service-scoped token never reaches this
                 // point (the tool class is `denied`). Unwired fails closed.
                 if (!fleet_read_fn_) {
-                    spdlog::error("get_agent_inventory: fleet_read_fn_ unwired - misconfigured call site; "
-                                  "failing closed");
-                    mcp_audit("failure");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired("service unavailable", "");
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
@@ -16562,11 +16546,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // service-scoped token never reaches this point (the tool class is `denied`).
                 // Unwired fails closed. Same shape as list_agents and query_inventory.
                 if (!fleet_read_fn_) {
-                    spdlog::error("search_agents_by_tag: fleet_read_fn_ unwired - misconfigured "
-                                  "call site; failing closed");
-                    mcp_audit("failure");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired("service unavailable", "");
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Tag", "Read");
@@ -20225,20 +20205,17 @@ McpServer::HandlerFn McpServer::build_handler(
                 // directly.
                 if (!members.empty()) {
                     if (!fleet_read_fn_) {
-                        spdlog::error("create_result_set: fleet_read_fn_ unwired — "
-                                      "misconfigured call site; failing closed");
                         // Gate 4 SHOULD (#4983 fix round): the fragment's twin
                         // of this misconfiguration branch already audits;
                         // this one didn't. "reason=" matches this handler's
                         // own established convention (see the
-                        // parent_id/unknown_device_id guards above).
+                        // parent_id/unknown_device_id guards above). This
+                        // domain row is written first and is the row this
+                        // tool keeps; the helper only logs and answers.
                         (void)audit_fn(req, "result_set.create", "denied", "ResultSet", "",
                                        "reason=fleet_read_fn_unwired");
-                        res.set_content(
-                            a4_error(kInternalError,
-                                     "RESULT_SET_STORE_UNAVAILABLE: device visibility check "
-                                     "unavailable"),
-                            "application/json");
+                        answer_gate_unwired("RESULT_SET_STORE_UNAVAILABLE: device visibility "
+                                            "check unavailable");
                         return;
                     }
                     auto gate = fleet_read_fn_(req, res, "Infrastructure", "Read");
@@ -21408,15 +21385,9 @@ McpServer::HandlerFn McpServer::build_handler(
                 // (ADR-0017 INV-3). Same gate on the REST twin and the dashboard
                 // fragment.
                 if (!fleet_read_fn_) {
-                    spdlog::error("get_result_set_members: fleet_read_fn_ unwired — "
-                                  "misconfigured call site; failing closed");
-                    const bool audit_ok = mcp_audit("failure", rs_id);
-                    res.set_content(
-                        a4_error(kInternalError,
-                                 "RESULT_SET_STORE_UNAVAILABLE: device visibility check "
-                                 "unavailable",
-                                 {}, /*retry_after_ms=*/-1, {}, audit_ok),
-                        "application/json");
+                    answer_gate_unwired(
+                        "RESULT_SET_STORE_UNAVAILABLE: device visibility check unavailable",
+                        rs_id);
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Infrastructure", "Read");
