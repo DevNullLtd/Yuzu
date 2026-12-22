@@ -662,7 +662,9 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1, "/proc enumeration",
          "CONSTRAINED/PARTIAL when a name filter cannot be checked against a process: "
-         "processes:filter_unevaluated; when the OS gave no listing: processes:not_listed:<cause>"},
+         "processes:filter_unevaluated, which reads processes:exe_unreadable,filter_unevaluated "
+         "when the cause is another user's /proc/<pid>/exe of a cut name (no CAP_SYS_PTRACE); "
+         "when the OS gave no listing: processes:not_listed:<cause>"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1, "sysctl(KERN_PROC_ALL)",
          "CONSTRAINED/PARTIAL when a name filter cannot be checked against a process: "
@@ -716,7 +718,9 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1, "/proc enumeration",
          "when the name filter cannot be checked against a process: CONSTRAINED/PARTIAL beside a "
-         "match, error|filter_unevaluated|name with none: processes:filter_unevaluated; when the "
+         "match, error|filter_unevaluated|name with none: processes:filter_unevaluated, which "
+         "reads processes:exe_unreadable,filter_unevaluated beside a match when the cause is "
+         "another user's /proc/<pid>/exe of a cut name (no CAP_SYS_PTRACE); when the "
          "OS gave no listing: CONSTRAINED/PARTIAL with error|not_listed|<cause>: "
          "processes:not_listed:<cause>"},
         /* .macos_leg   = */

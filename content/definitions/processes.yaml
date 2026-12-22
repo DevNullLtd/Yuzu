@@ -51,7 +51,9 @@ spec:
           path when it can and matches against that. A process whose name may
           have been cut, whose image path cannot be read, and whose cut name
           ends with the start of this text ("systemd-resolve" for "resolved"),
-          is left out and makes the answer partial. Text that lies wholly
+          is left out and makes the answer partial; on Linux, when the image
+          path of another user's process was refused, the provenance reads
+          processes:exe_unreadable,filter_unevaluated. Text that lies wholly
           after the cut of such a name is not matched.
         validation:
           maxLength: 256
@@ -141,8 +143,10 @@ spec:
           ends with the start of this text ("systemd-resolve" for
           "systemd-resolved"), cannot be judged: beside a match the answer is
           partial, and with no match it is the one row
-          error|filter_unevaluated|name. Text that lies wholly after the cut
-          of such a name is not matched.
+          error|filter_unevaluated|name; beside a match on Linux, when the
+          image path of another user's process was refused, the provenance
+          reads processes:exe_unreadable,filter_unevaluated. Text that lies
+          wholly after the cut of such a name is not matched.
         validation:
           minLength: 1
           maxLength: 256
