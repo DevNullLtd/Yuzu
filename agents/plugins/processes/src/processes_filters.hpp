@@ -28,12 +28,17 @@
 namespace yuzu::processes {
 
 /// Every filter parameter, and the ones each action takes.
-inline constexpr std::array<std::string_view, 6> kFilterKeys{"pid",  "name",   "user",
-                                                             "path", "sha256", "min_age"};
+inline constexpr std::array<std::string_view, 7> kFilterKeys{"pid",    "name",    "user", "path",
+                                                             "sha256", "min_age", "kind"};
 inline constexpr std::array<std::string_view, 2> kListFilters{"pid", "name"};
 inline constexpr std::array<std::string_view, 1> kQueryFilters{"name"};
 inline constexpr std::array<std::string_view, 4> kHashedFilters{"pid", "name", "path", "sha256"};
 inline constexpr std::array<std::string_view, 4> kDetailFilters{"pid", "name", "user", "min_age"};
+inline constexpr std::array<std::string_view, 4> kOpenFilesFilters{"pid", "path", "sha256", "kind"};
+
+/// The values of the `kind` filter: the kinds of an open descriptor, as its rows name them.
+inline constexpr std::array<std::string_view, 6> kKindValues{"file",   "directory", "pipe",
+                                                             "socket", "device",    "other"};
 
 [[nodiscard]] inline std::string ascii_lower(std::string_view text) {
     std::string out{text};
@@ -50,6 +55,7 @@ inline constexpr std::size_t kMaxUserFilterBytes = 512;
 struct Filters {
     std::optional<std::uint32_t> pid;
     std::optional<std::string> name, user, path, sha256;
+    std::optional<std::string> kind; ///< one of kKindValues
     std::optional<std::uint64_t> min_age; ///< whole seconds
     /// The id (a decimal uid or an S-1-... SID) of the account `user` names, once the shell has
     /// resolved it. Set, an owner is compared to it by value and needs no name; unset, a `user`
@@ -99,6 +105,12 @@ parse_filters(const Get& get, std::span<const std::string_view> taken) {
         out.name = ascii_lower(text);
     if (const std::string_view text{get("path")}; !text.empty())
         out.path = ascii_lower(text);
+    if (const std::string_view text{get("kind")}; !text.empty()) {
+        std::string kind = ascii_lower(text);
+        if (std::find(kKindValues.begin(), kKindValues.end(), kind) == kKindValues.end())
+            return invalid("kind");
+        out.kind = std::move(kind);
+    }
     if (const std::string_view text{get("user")}; !text.empty()) {
         if (text.size() > kMaxUserFilterBytes)
             return invalid("user");

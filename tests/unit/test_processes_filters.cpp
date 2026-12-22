@@ -71,18 +71,24 @@ TEST_CASE("processes filters: an action refuses the keys it does not take", "[pr
         const auto parsed = parse({{key, value}}, taken);
         return parsed ? std::string{} : parsed.error();
     };
-    for (const char* key : {"user", "path", "sha256", "min_age"})
+    for (const char* key : {"user", "path", "sha256", "min_age", "kind"})
         CHECK(refusal(pf::kListFilters, key, "1") ==
               std::string{"error|filter_not_supported|"} + key);
-    for (const char* key : {"pid", "user", "path", "sha256", "min_age"})
+    for (const char* key : {"pid", "user", "path", "sha256", "min_age", "kind"})
         CHECK(refusal(pf::kQueryFilters, key, "1") ==
               std::string{"error|filter_not_supported|"} + key);
-    for (const char* key : {"user", "min_age"})
+    for (const char* key : {"user", "min_age", "kind"})
         CHECK(refusal(pf::kHashedFilters, key, "1") ==
               std::string{"error|filter_not_supported|"} + key);
-    for (const char* key : {"path", "sha256"})
+    for (const char* key : {"path", "sha256", "kind"})
         CHECK(refusal(pf::kDetailFilters, key, "1") ==
               std::string{"error|filter_not_supported|"} + key);
+    for (const char* key : {"name", "user", "min_age"})
+        CHECK(refusal(pf::kOpenFilesFilters, key, "1") ==
+              std::string{"error|filter_not_supported|"} + key);
+    for (const char* key : {"pid", "path", "sha256", "kind"})
+        CHECK(refusal(pf::kOpenFilesFilters, key, "").empty()); // an empty value is unset
+    CHECK(refusal(pf::kOpenFilesFilters, "kind", "pipe").empty());
     CHECK(refusal(pf::kListFilters, "name", "x").empty());
     CHECK(refusal(pf::kDetailFilters, "user", "x").empty());
     // A refused key is named even beside a value that would not parse.
@@ -105,6 +111,13 @@ TEST_CASE("processes filters: a value that does not parse names its key", "[proc
     CHECK(error("user", std::string(pf::kMaxUserFilterBytes + 1, 'u')) ==
           "error|filter_invalid|user");
     CHECK(error("user", std::string(pf::kMaxUserFilterBytes, 'u')).empty());
+    for (const char* kind : {"files", "", "FILE ", "map", "mapped", "sock"}) {
+        INFO(kind);
+        CHECK(error("kind", kind) == (std::string_view{kind}.empty() ? "" : "error|filter_invalid|kind"));
+    }
+    for (const char* kind : {"file", "Directory", "PIPE", "socket", "device", "other"})
+        CHECK(error("kind", kind).empty());
+    CHECK(filters({{"kind", "Socket"}}).kind == "socket"); // held lower-case
     CHECK(error("pid", "4294967295").empty());
     CHECK(error("sha256", std::string(64, 'F')).empty());
     CHECK(error("min_age", "0").empty());
