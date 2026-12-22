@@ -2054,32 +2054,52 @@ TEST_CASE("protocols source: a resumed read skips the prefix its digest names an
     auto script = rows_script(3);
     const auto spec = scripted("t.one", Family::tls, "alpha", script);
     Fake fake;
-    const auto source = protocol_source(spec, slice_state(fake));
+    // each read is the first of its slice: a slice collects the source it reads once
+    const auto read_in_new_slice = [&](const std::string& position) {
+        return protocol_source(spec, slice_state(fake)).read(position, 100, 1u << 20);
+    };
     const std::string from = position_of(*script, 2);
-    auto c = source.read(from, 100, 1u << 20);
+    auto c = read_in_new_slice(from);
     CHECK(texts(c) == rows_of(*script, 2, 3));
     CHECK(c.items.front().position_before == from);
     CHECK(c.finished);
 
     script->rows[0] = setting_row("changed"); // the prefix differs
-    c = source.read(from, 100, 1u << 20);
+    c = read_in_new_slice(from);
     CHECK(c.items.empty());
     CHECK(c.finished);
     CHECK(c.tally.state() == CoverageState::partial);
     CHECK(c.tally.reasons() == "source_changed");
 
     script->rows = {setting_row("k0")}; // the source ends before the row the position names
-    c = source.read(from, 100, 1u << 20);
+    c = read_in_new_slice(from);
     CHECK(c.items.empty());
     CHECK(c.tally.reasons() == "source_changed");
 
     script->state = CoverageState::inaccessible; // ... or for a reason of its own, which stays
     script->why = Reason{"permission_denied"};
-    c = source.read(from, 100, 1u << 20);
+    c = read_in_new_slice(from);
     CHECK(c.tally.state() == CoverageState::inaccessible);
     CHECK(c.tally.reasons() == "permission_denied");
 
-    CHECK(source.read("not a position", 100, 1u << 20).tally.reasons() == "source_changed");
+    CHECK(read_in_new_slice("not a position").tally.reasons() == "source_changed");
+}
+
+TEST_CASE("protocols source: a slice collects its source once and its later reads are served from the collection",
+          "[protocols][source]") {
+    auto script = rows_script(5);
+    const auto spec = scripted("t.one", Family::tls, "alpha", script);
+    Fake fake;
+    const auto source = protocol_source(spec, slice_state(fake));
+    const std::size_t line = format_row(script->rows[0]).size() + 1;
+    const auto first = source.read("", 100, 2 * line);
+    REQUIRE(first.items.size() == 2);
+    const auto collected = rows_of(*script, 2, 5);
+    script->rows[4] = setting_row("changed after the collection"); // the rows are as old as the read that made them
+    const auto rest = source.read(first.end_position, 100, 100 * line);
+    CHECK(script->reads == 1);
+    CHECK(texts(rest) == collected);
+    CHECK(rest.finished);
 }
 
 TEST_CASE("protocols source: a read cut by its byte room ends at the row that did not fit and the next read starts there",
@@ -2200,4 +2220,143 @@ TEST_CASE("protocols source: the source's own tally is handed over with its coun
     const auto c = protocol_source(spec, slice_state(fake)).read("", 100, 1u << 20);
     CHECK(c.tally.state() == CoverageState::partial);
     CHECK(c.tally.reasons() == "value_over_bound*2,absent");
+}
+
+// ---------------------------------------------------------------------------
+// The collection: a source is collected once and its reads are served from it
+// ---------------------------------------------------------------------------
+
+TEST_CASE("protocols collection: a read is served from the collection only at the digest its cursor sealed, and row 0 collects anew",
+          "[protocols][collection]") {
+    auto script = rows_script(6);
+    const auto spec = scripted("t.one", Family::tls, "alpha", script);
+    Fake fake;
+    const auto slice = slice_state(fake);
+    const auto source = protocol_source(spec, slice);
+    const std::size_t line = format_row(script->rows[0]).size() + 1;
+
+    const auto first = source.read("", 100, 2 * line);
+    REQUIRE(first.items.size() == 2);
+    CHECK(script->reads == 1);
+    const auto rest = source.read(first.end_position, 100, 100 * line); // the rows the first read left
+    CHECK(script->reads == 1);
+    CHECK(texts(rest) == rows_of(*script, 2, 6));
+
+    auto forged = *decode_position(first.end_position);
+    forged.digest[0] = static_cast<unsigned char>(forged.digest[0] ^ 0xFF); // a digest that is not the collection's own
+    const auto refused = source.read(encode_position(forged.row, forged.digest), 100, 100 * line);
+    CHECK(script->reads == 2); // collected again, and the rows before the cursor are not the ones it names
+    CHECK(refused.items.empty());
+    CHECK(refused.tally.reasons() == "source_changed");
+
+    const auto again = source.read(first.end_position, 100, 100 * line); // the refused read left no collection to serve it
+    CHECK(script->reads == 3);
+    CHECK(texts(again) == rows_of(*script, 2, 6));
+
+    CHECK(texts(source.read("", 100, 100 * line)) == rows_of(*script, 0, 6)); // row 0 is never served from a collection
+    CHECK(script->reads == 4);
+}
+
+TEST_CASE("protocols collection: it holds a binding unresolved and a delivery resolves it once for the slice",
+          "[protocols][collection]") {
+    Fake fake;
+    fake.stores["MY/" + kThumb] = found(std::string(kLeafId));
+    std::size_t collections = 0;
+    auto spec = scripted("t.bind", Family::tls, "alpha", rows_script(0));
+    spec.collect = [&](const Boundaries&, const RowSink& sink) {
+        ++collections;
+        SourceEnd e;
+        for (const Row& row : {Row{sha1_binding_of(kThumb)}, setting_row("middle"), Row{sha1_binding_of(kThumb)}})
+            if (sink(row))
+                ++e.rows;
+        return e;
+    };
+    const auto slice = slice_state(fake);
+    const auto source = protocol_source(spec, slice);
+
+    std::string position;
+    std::vector<std::string> delivered;
+    for (int i = 0; i < 3; ++i) { // one row a read: the room is one byte
+        const auto c = source.read(position, 100, 1);
+        REQUIRE(c.items.size() == 1);
+        delivered.push_back(c.items.front().row);
+        position = c.end_position;
+    }
+    CHECK(collections == 1);
+    REQUIRE(slice->own.entries.size() == 3);
+    const auto& held = std::get<Binding>(slice->own.entries[0].row);
+    CHECK(held.cert_id == "-"); // the collection keeps what the leg emitted
+    CHECK(held.resolve == Resolve::not_attempted);
+    CHECK(delivered[0].contains(kLeafId));
+    CHECK(delivered[2].contains(kLeafId));
+    const auto finds = std::ranges::count_if(fake.calls, [](const std::string& c) { return c.starts_with("find "); });
+    CHECK(finds == 1); // the same reference twice in one slice is one boundary call
+}
+
+TEST_CASE("protocols collection: a source over the byte bound is collected in windows that each check the prefix, and delivered whole",
+          "[protocols][collection]") {
+    auto script = rows_script(7);
+    const auto spec = scripted("t.one", Family::tls, "alpha", script);
+    Fake fake;
+    const auto slice = slice_state(fake);
+    slice->collection_limit = 3 * collection_charge(script->rows[0]);
+    const auto source = protocol_source(spec, slice);
+
+    const auto first = source.read("", 100, 1u << 20);
+    CHECK(texts(first) == rows_of(*script, 0, 3));
+    CHECK_FALSE(first.finished);
+    CHECK(first.end_position == position_of(*script, 3));
+    CHECK(first.tally.entries().empty()); // the read that ends the source answers for the whole of it
+    CHECK(slice->own.ended == ProtoCollection::Ended::bytes);
+    const auto second = source.read(first.end_position, 100, 1u << 20);
+    CHECK(script->reads == 2); // the window after the first is one run of the source
+    CHECK(texts(second) == rows_of(*script, 3, 6));
+    const auto third = source.read(second.end_position, 100, 1u << 20);
+    CHECK(script->reads == 3);
+    CHECK(texts(third) == rows_of(*script, 6, 7));
+    CHECK(third.finished);
+    CHECK(third.tally.state() == CoverageState::complete);
+
+    script->rows[1] = setting_row("changed"); // a source that changed between two windows is found by the next one
+    const auto stale = source.read(first.end_position, 100, 1u << 20); // outside the window the slice holds
+    CHECK(script->reads == 4);
+    CHECK(stale.items.empty());
+    CHECK(stale.tally.reasons() == "source_changed");
+}
+
+TEST_CASE("protocols collection: a call that did not answer ended the collection, so its position is collected again",
+          "[protocols][collection]") {
+    auto script = rows_script(5);
+    script->miss = "deadline_exceeded";
+    script->miss_after = 2;
+    const auto spec = scripted("t.one", Family::tls, "alpha", script);
+    Fake fake;
+    const auto source = protocol_source(spec, slice_state(fake));
+
+    const auto cut = source.read("", 100, 1u << 20);
+    CHECK(texts(cut) == rows_of(*script, 0, 2));
+    CHECK(cut.unanswered == "deadline_exceeded");
+    CHECK_FALSE(cut.finished);
+    CHECK(cut.end_position == position_of(*script, 2));
+
+    script->miss = {}; // the call answers now
+    const auto rest = source.read(cut.end_position, 100, 1u << 20);
+    CHECK(script->reads == 2);
+    CHECK(texts(rest) == rows_of(*script, 2, 5));
+    CHECK(rest.unanswered.empty());
+    CHECK(rest.finished);
+}
+
+TEST_CASE("protocols collection: a slice that holds none collects once for itself, and each slice of a paged run collects again",
+          "[protocols][collection]") {
+    World w;
+    auto script = rows_script(9);
+    w.plan = {scripted("t.one", Family::tls, "alpha", script)};
+    w.small_slice(4);
+    const auto slices = w.run_all();
+    REQUIRE(slices.size() > 2);
+    CHECK(script->reads == slices.size()); // no slot keeps the collection between two slices
+    CHECK(data_rows(slices) == rows_of(*script, 0, 9));
+    for (const auto& a : slices)
+        CHECK(a.exit_code == 0);
 }
