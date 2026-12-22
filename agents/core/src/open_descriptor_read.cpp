@@ -42,6 +42,7 @@
 #include <macos_socket_walk.hpp>
 #else
 #include "open_descriptor_proc_visibility.hpp"
+#include <mount_table_read.hpp>
 
 #include <cerrno>
 
@@ -374,12 +375,7 @@ OpenDescriptorRead run(std::chrono::milliseconds deadline,
 namespace detail {
 
 sh::ProcVisibility own_proc_visibility(int proc_fd) {
-    const sh::DirOpen self = sh::open_dir_no_follow_at(proc_fd, std::to_string(::getpid()).c_str());
-    if (!self.opened())
-        return sh::ProcVisibility::unknown;
-    const sh::RawRead mounts = sh::bind_proc_dir(self.dir.fd()).read("mountinfo", sh::kMountInfoCap);
-    return mounts.error == sh::RawRead::Err::none ? sh::proc_visibility(mounts.data)
-                                                  : sh::ProcVisibility::unknown;
+    return sh::fs_walk::read_proc_visibility(proc_fd, sh::kMountInfoCap);
 }
 
 } // namespace detail

@@ -81,11 +81,20 @@ PINNED = {  # file -> (label, the patterns the file must all hold; None: the fil
         re.compile(r"\blinux_store_plan\(\s*" + NS + r"read_strict_network_mounts\(kMountTableCap\)\s*,"),), SHELL_FORBIDDEN),
 }
 STRICT_SHELLS = tuple(rel for rel in PINNED if rel.startswith(CERT))
+MOUNTINFO_LITERAL = (("a mountinfo literal", re.compile(r'"(?:[^"\n]*/)?mountinfo"')),)
+# Consumers that call the shared reader directly: file -> the mutations (name, old, new) each of which must fail the pin.
+OWN_PROC_VISIBILITY = "sh::fs_walk::read_proc_visibility(proc_fd, sh::kMountInfoCap)"
+CALL_PINS = {
+    "agents/core/src/open_descriptor_read.cpp": [
+        ("the shared reader dropped", OWN_PROC_VISIBILITY, "sh::ProcVisibility::unknown"),
+        ("the bound dropped", "read_proc_visibility(proc_fd, sh::kMountInfoCap)", "read_proc_visibility(proc_fd)"),
+        ("a mountinfo literal of its own", "return " + OWN_PROC_VISIBILITY, 'static const char* k = "mountinfo"; return ' + OWN_PROC_VISIBILITY),
+    ],
+}
 # The direct readers not yet on the shared reader: path -> ({token: hits}, why it is not migrated here). Shrink only.
 _SHARED_NEXT = "own mount-table read; moves onto the shared reader in a later change"
 ALLOWED = {
     "agents/core/src/dex_linux_collector.cpp": (Counter({"/proc/mounts": 1}), _SHARED_NEXT),
-    "agents/core/src/open_descriptor_read.cpp": (Counter({"mountinfo": 1}), "migrated in this change"),
     "agents/plugins/disk_actions/src/disk_actions_linux.cpp": (
         Counter({"/proc/self/mountinfo": 1}), "migrated in this change"),
     "agents/plugins/echo/src/echo_mapdrive_collector.cpp": (
@@ -101,6 +110,9 @@ ALLOWED = {
         Counter({"/proc/self/mountinfo": 1}), _SHARED_NEXT),
     "agents/plugins/vuln_scan/src/config_checks.hpp": (Counter({"/proc/mounts": 1}), _SHARED_NEXT),
 }
+PINNED["agents/core/src/open_descriptor_read.cpp"] = (
+    "own_proc_visibility as one call to the shared proc-visibility reader",
+    (re.compile(r"\bsh::fs_walk::read_proc_visibility\(proc_fd, sh::kMountInfoCap\)"),), MOUNTINFO_LITERAL)
 HINT = (" (this gate pins the mount-table consumers to the shared reader; if a binding was legitimately"
         " restructured, update tests/test_mount_guard_sibling_pin_lexical.py)")
 
@@ -208,7 +220,7 @@ class MountGuardSiblingPin(unittest.TestCase):
 
     def test_mutations_are_caught(self):
         for rel, (_, pats, _) in PINNED.items():
-            if rel in STRICT_SHELLS:
+            if rel in STRICT_SHELLS or rel in CALL_PINS:
                 continue
             src = read(rel)
             if pats is not None:
@@ -250,6 +262,20 @@ class MountGuardSiblingPin(unittest.TestCase):
             for name, mutated in cases.items():
                 with self.subTest(file=rel, mutation=name):
                     self.assertNotEqual(problems(rel, mutated), [], f"mutation not caught: {name}")
+
+    def test_call_pin_mutations_are_caught(self):
+        for rel, mutations in CALL_PINS.items():
+            src = read(rel)
+            self.assertEqual(problems(rel, src), [])
+            for name, old, new in mutations:
+                with self.subTest(file=rel, mutation=name):
+                    self.assertNotEqual(problems(rel, mutate(src, old, new)), [], f"mutation not caught: {name}")
+            with self.subTest(file=rel, mutation="the call only in a comment"):
+                self.assertNotEqual(problems(rel, "// " + OWN_PROC_VISIBILITY + "\n"), [])
+
+    def test_the_migrated_readers_are_not_on_the_list(self):
+        for rel in CALL_PINS:
+            self.assertNotIn(rel, ALLOWED)
 
     def test_protocols_guarded_value_or_is_not_forbidden(self):
         rel = CERT + "protocols_linux.cpp"
