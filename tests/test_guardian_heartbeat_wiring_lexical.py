@@ -58,7 +58,7 @@ def normalise(src):
 
 
 def problems(agent_src, header_src):
-    """One message per violated invariant, in a..e order; [] when clean."""
+    """One message per violated invariant, in a..h order; [] when clean."""
     t, h, out = normalise(agent_src), normalise(header_src), []
     m = re.search(r"(\w+) = " + re.escape(GEN) + ";", t)
     if not m:
@@ -109,6 +109,16 @@ def problems(agent_src, header_src):
                      r"catch \(\.\.\.\) ?\{ ?hb_guardian_contain\( ?kHbGuardianSparkFix,", t):
         out.append("the spark_fix_stats()/emitter call is no longer in its own try whose catch(...) calls "
                    "hb_guardian_contain(kHbGuardianSparkFix, ...) (g)")
+    # (h) #10475: the claim-health / valve-counter call site. It is the ONLY production call of
+    # collect_guardian_spark_health_tags: deleting it drops the valve tag and the five older
+    # claim-health tags from every heartbeat with every unit test green.
+    health = "collect_guardian_spark_health_tags("
+    if len(re.findall(re.escape(health), t)) != 1:
+        out.append(f"expected exactly one {health} call in agent.cpp (h)")
+    if not re.search(r"try \{ (yuzu::agent::)?" + re.escape(health) + r" ?\*guardian_, ?tags, ?std::chrono::steady_clock::now\(\) ?\); ?\} "
+                     r"catch \(\.\.\.\) ?\{ ?hb_guardian_contain\( ?kHbGuardianSparkHealth,", t):
+        out.append("the collect_guardian_spark_health_tags(*guardian_, tags, steady_clock::now()) call is no longer "
+                   "in its own try whose catch(...) calls hb_guardian_contain(kHbGuardianSparkHealth, ...) (h)")
     return out
 
 
@@ -148,6 +158,14 @@ MUTATIONS = [
      _sub(r"tags, guardian_->spark_fault_stats\(\)\);", "tags, GuardianSparkFaultStats{});"), "(f)"),
     ("fault catch contains the wrong group", "agent",
      _sub(r"hb_guardian_contain\(kHbGuardianSparkFaults,", "hb_guardian_contain(kHbGuardianSparkHealth,"), "(f)"),
+    ("health collect call deleted", "agent",
+     _sub(r"yuzu::agent::collect_guardian_spark_health_tags\(\s*\*guardian_, tags, std::chrono::steady_clock::now\(\)\);",
+          "(void)0;"), "(h)"),
+    ("health collect call block-commented out", "agent",
+     _sub(r"(yuzu::agent::collect_guardian_spark_health_tags\(\s*\*guardian_, tags, std::chrono::steady_clock::now\(\)\);)",
+          r"/* \1 */"), "(h)"),
+    ("health collect catch contains the wrong group", "agent",
+     _sub(r"hb_guardian_contain\(kHbGuardianSparkHealth,", "hb_guardian_contain(kHbGuardianSparkFaults,"), "(h)"),
     ("fix emit call deleted", "agent",
      _sub(r"yuzu::agent::emit_guardian_spark_fix_tags\(\s*tags, guardian_->spark_fix_stats\(\)\);",
           "(void)0;"), "(g)"),

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """#7658 drift guard for the Guardian Spark fault-counter fleet signal.
 
-The agent exports five new Guardian tags. Three are the Spark runtime's should-stay-0 catch counters
+The agent exports six new Guardian tags. Three are the Spark runtime's should-stay-0 catch counters
 (`yuzu.guardian_health_probe_failures`, `_sweep_snapshot_failures`, `_sweep_health_query_failures`),
 written by `emit_guardian_spark_fault_tags` (agents/core/src/guardian_health_heartbeat.hpp) from
-`GuardianSparkFaultStats`, including 0, only while the Spark path is live. Two are routine volume
-counters (`yuzu.guardian_rules_skipped`, `yuzu.guardian_rules_rebuilt_unhealthy`), rows of the SUM
-table. The server reads the three through `kGuardianSparkFaultMetrics` in
+`GuardianSparkFaultStats`, including 0, only while the Spark path is live. Three are routine volume
+counters (`yuzu.guardian_rules_skipped`, `yuzu.guardian_rules_rebuilt_unhealthy`,
+`yuzu.guardian_valve_forced_reapplies`), rows of the SUM table. The server reads the three through `kGuardianSparkFaultMetrics` in
 server/core/src/guardian_health_fleet_tags.hpp as a COUNT OF AGENTS per `os`
 (`yuzu_fleet_agents_guardian_*{os}`, plus the two meta gauges `yuzu_fleet_agents_guardian_spark_fault_reporting{os}`
 and `yuzu_fleet_agents_guardian_spark_fault_tag_rejected{os}`).
@@ -21,7 +21,7 @@ checks. By source text only (no build) it enforces:
      `kGuardianSparkFaultPresenceIndex = 0`, gauge names follow `yuzu_fleet_agents_` + the tag
      minus `yuzu.`, are unique and distinct from the two meta gauges, and the header is 7-bit
      ASCII (HELP text). No fault tag is also a row of the SUM or the age table (it would be summed).
-  2. The two routine tags are written by the agent header and are rows of the SUM table (both
+  2. The three routine tags are written by the agent header and are rows of the SUM table (both
      directions), and the routine tags are not in the fault table.
   3. server.cpp registers HELP by looping over the fault table (a hand-copied name list drifts from
      what recompute_metrics publishes) and describes both meta gauges; agent_registry.cpp clears
@@ -36,8 +36,8 @@ checks. By source text only (no build) it enforces:
   5. docs/user-manual/metrics.md has a TABLE ROW for every new gauge and every new tag.
   6. No alert expression reads any of the new gauges (a latched since-restart count and a routine
      volume sum must never be alerted on without a reasoned entry in this gate).
-  7. The fix-round rules: the two meta gauges keep their `_spark_fault_` names; the two volume rows
-     are the LAST two rows of the SUM table, carry their own 2^53-1 bound through
+  7. The fix-round rules: the two meta gauges keep their `_spark_fault_` names; the three volume rows
+     are the LAST three rows of the SUM table, carry their own 2^53-1 bound through
      `is_guardian_health_volume_row`, and never feed `health_reported_any`; the fault-trio sweep
      counts an agent as measured only when the presence tag parsed AND every sibling is present;
      and server.cpp runs the recompute sweep through `run_health_sweep_contained` (a throw must not
@@ -230,7 +230,7 @@ def problems() -> list:
     for t in sorted(table_tags & (sum_tags() | age_tags())):
         out.append(f"{t} is a row of the fault count table AND the SUM/age table (it would be summed or maxed too)")
 
-    # 2. the two routine tags: agent writes them, SUM table reads them, fault table does not
+    # 2. the three routine tags: agent writes them, SUM table reads them, fault table does not
     lits = agent_literals()
     sums = sum_tags()
     for t in ROUTINE_TAGS:

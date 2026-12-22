@@ -6876,6 +6876,11 @@ TEST_CASE("#10432/#10476/#10475 valve spent by AGE through the engine: the push 
     CHECK(r.f.engine->valve_forced_reapplies() == 1); // the heartbeat-tag source (#10475)
     // ... and it reaches the heartbeat stats the agent actually emits from.
     CHECK(r.f.engine->spark_claim_health_stats().valve_forced_reapplies == 1);
+    // ... and the tag the heartbeat writes from the REAL engine carries it on the wire.
+    std::map<std::string, std::string> wire;
+    yuzu::agent::collect_guardian_spark_health_tags(*r.f.engine, wire, std::chrono::steady_clock::now());
+    REQUIRE(wire.count("yuzu.guardian_valve_forced_reapplies") == 1);
+    CHECK(wire.at("yuzu.guardian_valve_forced_reapplies") == "1");
 }
 
 // FU-10 (AC-16, a flip precondition). The per-type mechanism lock is why a Service-type sibling

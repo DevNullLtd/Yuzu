@@ -1532,7 +1532,10 @@ TEST_CASE("GuardianArmAckLedger: a valve-forced Reapply is recorded by cause; a 
     // Both terms true: attributed to count (the first term that held).
     now += kWedgeSuppressMaxAge;
     CHECK(g.retry() == RD::Reapply);
+    REQUIRE(g.ledger.last_valve_force().has_value());
     CHECK(g.ledger.last_valve_force()->cause == GuardianArmAckLedger::ValveForce::Cause::Count);
+    CHECK(g.ledger.last_valve_force()->suppressed == kWedgeSuppressMaxDecisions);
+    CHECK(g.ledger.last_valve_force()->age == kWedgeSuppressMaxAge);
 }
 
 // The operator docs state the valve as 10 suppressions or 270 s. Pin both numbers so a change
