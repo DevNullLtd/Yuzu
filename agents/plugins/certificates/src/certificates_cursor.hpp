@@ -5,6 +5,7 @@
 // driver that fills and reads it).
 #pragma once
 
+#include <cert_budget.hpp>
 #include <file_search_cursor.hpp>
 #include <fs_read.hpp>
 #include <sealed_token.hpp>
@@ -29,7 +30,7 @@ inline constexpr std::size_t kMaxPositionBytes = 4096;
 inline constexpr std::size_t kMaxCursorBytes = 12 * 1024;
 inline constexpr std::string_view kCursorPrefix = "cd1";
 inline constexpr std::string_view kCursorLabel = "yuzu.certificates.discover.cursor";
-inline constexpr unsigned char kCursorVersion = 4;
+inline constexpr unsigned char kCursorVersion = 5;
 /// The most bytes a source key takes (a source id is written to its coverage row at most this long) and a source kind.
 inline constexpr std::size_t kMaxSourceKeyBytes = 256;
 inline constexpr std::size_t kMaxSourceKindBytes = 64;
@@ -51,6 +52,9 @@ struct CursorState {
     bool plan_set = true;
     std::uint64_t sequence = 0;
     std::uint32_t generation = 0;
+    /// The key-derivation work the scan has spent in the slices before this one, in exact iteration units
+    /// (Budget::kdf_spent; at most kScanKdfBudget): the budget of one scan is one count, not one per slice.
+    std::uint32_t kdf_spent = 0;
     /// Sources of earlier slices that ended with a gap (partial or inaccessible) and sources that were not attempted,
     /// each counted once: the trailer's `gaps` and `not_attempted` are these plus this slice's.
     std::uint32_t prior_gaps = 0;
@@ -113,10 +117,10 @@ inline constexpr unsigned kFlagPlanSet = 1, kFlagSourceCounted = 2, kFlagMissed 
 } // namespace detail
 
 /// The bytes of a body whose key, kind and position take the given lengths: the fixed part is the version, stage and
-/// flags (3), the query (16), the sequence (8), the generation, the two prior counts (12), the two digests (8 + 8), the
-/// stall count (1), the three lengths (2 + 1 + 2) and the pending occurrence and row (16 + 4).
+/// flags (3), the query (16), the sequence (8), the generation, the derivation work and the two prior counts (16), the two
+/// digests (8 + 8), the stall count (1), the three lengths (2 + 1 + 2) and the pending occurrence and row (16 + 4).
 [[nodiscard]] constexpr std::size_t cursor_body_bytes(std::size_t key, std::size_t kind, std::size_t position) noexcept {
-    return 81 + key + kind + position;
+    return 85 + key + kind + position;
 }
 
 /// The bytes of the token that seals a body of `body` bytes: the prefix, a dot, the padded base64 of the sealed body, a
@@ -138,6 +142,7 @@ inline constexpr unsigned kFlagPlanSet = 1, kFlagSourceCounted = 2, kFlagMissed 
     body.append(reinterpret_cast<const char*>(c.query.data()), c.query.size());
     detail::put_be(body, c.sequence, 8);
     detail::put_be(body, c.generation, 4);
+    detail::put_be(body, c.kdf_spent, 4);
     detail::put_be(body, c.prior_gaps, 4);
     detail::put_be(body, c.prior_not_attempted, 4);
     body.append(reinterpret_cast<const char*>(c.done_digest.data()), c.done_digest.size());
@@ -187,12 +192,15 @@ inline constexpr unsigned kFlagPlanSet = 1, kFlagSourceCounted = 2, kFlagMissed 
     at += c.query.size();
     const auto seq = detail::get_be(body, at, 8);
     const auto gen = detail::get_be(body, at, 4);
+    const auto kdf = detail::get_be(body, at, 4);
     const auto gaps = detail::get_be(body, at, 4);
     const auto untried = detail::get_be(body, at, 4);
-    if (!seq || !gen || !gaps || !untried || body.size() - at < c.done_digest.size() + c.plan_digest.size())
+    if (!seq || !gen || !kdf || !gaps || !untried || *kdf > ::yuzu::shared::cert::kScanKdfBudget ||
+        body.size() - at < c.done_digest.size() + c.plan_digest.size())
         return std::nullopt;
     c.sequence = *seq;
     c.generation = static_cast<std::uint32_t>(*gen);
+    c.kdf_spent = static_cast<std::uint32_t>(*kdf);
     c.prior_gaps = static_cast<std::uint32_t>(*gaps);
     c.prior_not_attempted = static_cast<std::uint32_t>(*untried);
     std::copy_n(body.data() + at, c.done_digest.size(), c.done_digest.begin());

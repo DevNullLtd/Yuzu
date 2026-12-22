@@ -59,6 +59,10 @@ inline constexpr std::uint64_t kKdfMaxIterations = 1'000'000;
 inline constexpr std::uint64_t kKdfMaxTotalIterations = 3'000'000;
 /// One container at most this many encrypted safes.
 inline constexpr std::size_t kKdfMaxEncryptedSafes = 16;
+/// One SCAN's derivations together at most this many iteration units: 64 containers at their own total. A scan is many
+/// slices; the cursor carries what it has spent (a u32 of exact iteration units, so the value fits it).
+inline constexpr std::uint64_t kScanKdfBudget = 64 * kKdfMaxTotalIterations;
+static_assert(kScanKdfBudget <= 0xFFFFFFFFu, "the scan's derivation work is a u32 of the cursor body");
 
 /// Why a budget stopped. `none` while it has not.
 enum class BudgetStop : std::uint8_t {
