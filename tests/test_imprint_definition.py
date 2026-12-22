@@ -36,8 +36,8 @@ BOOL_PATTERN = "^(true|false)$"
 BYTES_PATTERN = "^[0-9]+$"
 COLUMNS = ["row_kind", "name", "value"]
 FIND_COLUMNS = ["row_kind"] + [f"field_{n}" for n in range(1, 11)]
-FIND_ROW_KINDS = ["match", "unverified", "volume", "gap", "volumes_dropped", "gaps_dropped", "not_indexed", "coverage",
-                  "find"]
+FIND_ROW_KINDS = ["match", "unverified", "resume", "volume", "gap", "volumes_dropped", "gaps_dropped", "not_indexed",
+                  "coverage", "find"]
 MAX_DIGESTS = 64
 
 
