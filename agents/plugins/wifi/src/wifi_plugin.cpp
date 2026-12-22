@@ -1085,18 +1085,21 @@ int do_connected(yuzu::CommandContext& ctx) {
 // Services (macOS 14+) can withhold the SSID/BSSID from a background
 // daemon. Untouched by this migration.
 // The Linux rung is a BUILD-TIME fact, not just a runtime one: the whole
-// sd-bus body is compiled out without YUZU_HAVE_LIBSYSTEMD (libsystemd is a
-// soft dependency via the shared systemd_guard option). A descriptor that
-// hardcoded rung 1 would advertise a NetworkManager D-Bus path that does not
-// exist in that binary -- the same "declares a rung it cannot reach" defect
-// as reading a property off the wrong D-Bus interface, and it feeds the #2204
-// capability matrix.
-#if defined(__linux__) && defined(YUZU_HAVE_LIBSYSTEMD)
-constexpr std::uint8_t kWifiLinuxRung = 1;
-constexpr const char* kWifiLinuxMechanism = "NetworkManager D-Bus (sd-bus)";
-#else
+// sd-bus body is compiled out of a Linux binary built without
+// YUZU_HAVE_LIBSYSTEMD (libsystemd is a soft dependency via the shared
+// systemd_guard option). That binary declares the nmcli rung, because
+// declaring rung 1 would advertise a NetworkManager D-Bus path that does not
+// exist in it -- the same "declares a rung it cannot reach" defect as reading
+// a property off the wrong D-Bus interface, and it feeds the #2204
+// capability matrix. Every other build (the Linux build with libsystemd, and
+// the Windows and macOS builds, whose descriptor still describes the Linux
+// leg) declares the standard Linux leg: rung 1, NetworkManager D-Bus.
+#if defined(__linux__) && !defined(YUZU_HAVE_LIBSYSTEMD)
 constexpr std::uint8_t kWifiLinuxRung = 2;
 constexpr const char* kWifiLinuxMechanism = "nmcli via the argv runner (built without libsystemd)";
+#else
+constexpr std::uint8_t kWifiLinuxRung = 1;
+constexpr const char* kWifiLinuxMechanism = "NetworkManager D-Bus (sd-bus)";
 #endif
 
 // Both Linux legs are CONSTRAINED, not SUPPORTED, and that is a deliberate

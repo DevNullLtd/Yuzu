@@ -207,12 +207,12 @@ TEST_CASE("wifi plugin: capability descriptors state the rung this binary can ac
     CHECK(connected->macos_leg.support == YUZU_SUPPORT_CONSTRAINED);
     CHECK(connected->macos_leg.rung == 1);
 
-    // The Linux rung is a build-time fact: without libsystemd the whole
-    // sd-bus body is compiled out and the honest answer is rung 2.
-#if defined(YUZU_HAVE_LIBSYSTEMD)
-    constexpr int kExpectedLinuxRung = 1;
-#else
+    // The Linux rung is a build-time fact: a Linux binary without libsystemd has the whole
+    // sd-bus body compiled out and declares rung 2; every other build declares rung 1.
+#if defined(__linux__) && !defined(YUZU_HAVE_LIBSYSTEMD)
     constexpr int kExpectedLinuxRung = 2;
+#else
+    constexpr int kExpectedLinuxRung = 1;
 #endif
     CHECK(list_networks->linux_leg.rung == kExpectedLinuxRung);
     CHECK(connected->linux_leg.rung == kExpectedLinuxRung);
