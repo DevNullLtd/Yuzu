@@ -53,7 +53,6 @@ PRIVATE = (
     ("an open or read call naming mountinfo",
      re.compile(r"\b(?:open|openat|ifstream|fopen|read_source)\s*\([^;]*mountinfo")),
 )
-STRICT = r"\b" + NS + r"read_strict_network_mounts\s*\("
 SHELL_FORBIDDEN = (PRIVATE[0], PRIVATE[2]) + (  # kMountinfoCap and an open naming mountinfo; the strict read itself is required here
     ("a lenient reader (read_network_mounts)", re.compile(r"\bread_network_mounts\s*\(")),
     ("a lenient reader (read_mount_table)", re.compile(r"\bread_mount_table\s*\(")),
@@ -91,12 +90,20 @@ CALL_PINS = {
         ("a mountinfo literal of its own", "return " + OWN_PROC_VISIBILITY, 'static const char* k = "mountinfo"; return ' + OWN_PROC_VISIBILITY),
     ],
 }
+DISK_READ = NS + "read_mount_table({})"
+PINNED["agents/plugins/disk_actions/src/disk_actions_linux.cpp"] = (
+    "the Reader's mounts() as one call to the shared read_mount_table",
+    (re.compile(r"\b" + re.escape(DISK_READ)),), MOUNTINFO_LITERAL + (("a private cap", re.compile(r"\bkMountTableCap\b")),))
+CALL_PINS["agents/plugins/disk_actions/src/disk_actions_linux.cpp"] = [
+    ("the shared reader dropped", DISK_READ, "std::optional<yuzu::shared::MountTable>{}"),
+    ("a lenient network read instead", DISK_READ, NS + "read_network_mounts()"),
+    ("a mountinfo literal of its own", "mounts() const {", 'mounts() const { static const char* k = "/proc/self/mountinfo";'),
+    ("a private cap", "mounts() const {", "mounts() const { constexpr int kMountTableCap = 1;"),
+]
 # The direct readers not yet on the shared reader: path -> ({token: hits}, why it is not migrated here). Shrink only.
 _SHARED_NEXT = "own mount-table read; moves onto the shared reader in a later change"
 ALLOWED = {
     "agents/core/src/dex_linux_collector.cpp": (Counter({"/proc/mounts": 1}), _SHARED_NEXT),
-    "agents/plugins/disk_actions/src/disk_actions_linux.cpp": (
-        Counter({"/proc/self/mountinfo": 1}), "migrated in this change"),
     "agents/plugins/echo/src/echo_mapdrive_collector.cpp": (
         Counter({"getfsstat": 2, "/proc/mounts": 1}), _SHARED_NEXT),
     "agents/plugins/echo/src/echo_removable_collector.cpp": (Counter({"/proc/mounts": 1}), _SHARED_NEXT),
@@ -307,7 +314,7 @@ class MountGuardSiblingPin(unittest.TestCase):
                 self.assertNotEqual(tree_problems(unlisted, direct_reads(base + extra)), [], f"not caught: {name}")
 
     def test_listed_file_counts_are_exact(self):
-        rel = "agents/plugins/disk_actions/src/disk_actions_linux.cpp"
+        rel = "agents/plugins/process_introspect/src/process_introspect_linux.cpp"
         src = read(rel)
         self.assertEqual(tree_problems(rel, direct_reads(src)), [])
         for name, extra in {"identifier": "\nint f() { return getfsstat(nullptr, 0, 0); }\n",
