@@ -479,7 +479,7 @@ inline constexpr std::uint32_t kArchX64 = 9;
 
 // -- Windows cpu / dimm row formatters --------------------------------------------------------------
 
-/// The largest clock in MHz any leg accepts; a value past it is corrupt, and no CPU is near it.
+/// The largest clock in MHz the Linux and macOS legs accept; a value past it is corrupt, and no CPU is near it.
 inline constexpr std::uint64_t kSaneMaxMhz = 100'000;
 
 /// The `clock_mhz` cell: the whole number of MHz, or `-` when the OS has no clock (0). Every cpu row
