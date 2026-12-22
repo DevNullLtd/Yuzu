@@ -392,4 +392,39 @@ inline std::optional<CpuLineage> ryzen_lineage(const std::vector<std::string_vie
     return CpuLineage{std::string(marker), std::nullopt};
 }
 
+/// Every derived cell of one device; a member is empty when no rule or table row produced it.
+struct DerivedDeviceFacts {
+    std::optional<std::string> device_type;
+    std::optional<std::string> cpu_family;
+    std::optional<int> cpu_generation;
+    std::optional<std::string> marketing_name;
+};
+
+/// Derives the cells from the stored scalars (each already normalised by the caller; an absent
+/// scalar is nullopt). A stored chassis type decides the device type alone: an unmapped name
+/// yields null and the model rung does not run. The model rung runs only when no chassis type is
+/// stored.
+[[nodiscard]] inline DerivedDeviceFacts
+derive_device_facts(std::optional<std::string_view> chassis_type,
+                    std::optional<std::string_view> model,
+                    std::optional<std::string_view> cpu_model) {
+    DerivedDeviceFacts out;
+    std::optional<std::string_view> type;
+    if (chassis_type)
+        type = device_type_from_chassis(*chassis_type);
+    else if (model)
+        type = device_type_from_model_identifier(*model);
+    if (type)
+        out.device_type = std::string(*type);
+    if (model)
+        if (const auto name = marketing_name_from_model_identifier(*model))
+            out.marketing_name = std::string(*name);
+    if (cpu_model)
+        if (const auto lineage = cpu_lineage_from_model(*cpu_model)) {
+            out.cpu_family = lineage->family;
+            out.cpu_generation = lineage->generation;
+        }
+    return out;
+}
+
 } // namespace yuzu::server

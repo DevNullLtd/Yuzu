@@ -275,3 +275,64 @@ TEST_CASE("derived facts: cpu lineage bounds", "[hardware][derived]") {
     const std::string atLimit = base + std::string(kDerivationMaxInputBytes - base.size(), 'x');
     CHECK(cpu_lineage_from_model(atLimit).has_value());
 }
+
+TEST_CASE("derived facts: a stored chassis type decides the device type alone",
+          "[hardware][derived]") {
+    // A Mac model identifier that would derive "desktop" never overrides the stored chassis.
+    const auto laptop = derive_device_facts("Notebook", "Mac16,10", std::nullopt);
+    REQUIRE(laptop.device_type.has_value());
+    CHECK(*laptop.device_type == kDeviceTypeLaptop);
+    // An unmapped stored chassis yields no device type and the model rung does not run.
+    const auto unmapped = derive_device_facts("Other", "Mac16,10", std::nullopt);
+    CHECK_FALSE(unmapped.device_type.has_value());
+    // The marketing name still comes from the model table.
+    REQUIRE(unmapped.marketing_name.has_value());
+    CHECK(*unmapped.marketing_name == "Mac mini (2024)");
+    // No chassis stored: the model rung runs.
+    const auto viaModel = derive_device_facts(std::nullopt, "Mac16,10", std::nullopt);
+    REQUIRE(viaModel.device_type.has_value());
+    CHECK(*viaModel.device_type == kDeviceTypeDesktop);
+}
+
+TEST_CASE("derived facts: nothing in, nothing derived", "[hardware][derived]") {
+    const auto none = derive_device_facts(std::nullopt, std::nullopt, std::nullopt);
+    CHECK_FALSE(none.device_type.has_value());
+    CHECK_FALSE(none.cpu_family.has_value());
+    CHECK_FALSE(none.cpu_generation.has_value());
+    CHECK_FALSE(none.marketing_name.has_value());
+}
+
+TEST_CASE("derived facts: per-OS fixtures", "[hardware][derived]") {
+    // macOS: model identifier and CPU brand string as the macOS estate reports them.
+    const auto mac = derive_device_facts(std::nullopt, "Mac16,10", "Apple M4");
+    REQUIRE(mac.device_type.has_value());
+    CHECK(*mac.device_type == "desktop");
+    REQUIRE(mac.cpu_family.has_value());
+    CHECK(*mac.cpu_family == "Apple M4");
+    REQUIRE(mac.cpu_generation.has_value());
+    CHECK(*mac.cpu_generation == 4);
+    REQUIRE(mac.marketing_name.has_value());
+    CHECK(*mac.marketing_name == "Mac mini (2024)");
+
+    // Linux: SMBIOS chassis name; the model is a DMI product string, never in the table.
+    const auto linux_ = derive_device_facts("Notebook", "20XW0055GE",
+                                            "Intel(R) Core(TM) i7-1185G7 @ 3.00GHz");
+    REQUIRE(linux_.device_type.has_value());
+    CHECK(*linux_.device_type == "laptop");
+    REQUIRE(linux_.cpu_family.has_value());
+    CHECK(*linux_.cpu_family == "Core i7");
+    REQUIRE(linux_.cpu_generation.has_value());
+    CHECK(*linux_.cpu_generation == 11);
+    CHECK_FALSE(linux_.marketing_name.has_value());
+
+    // Windows: SMBIOS chassis name and the processor name string.
+    const auto win = derive_device_facts("Desktop", std::nullopt,
+                                         "AMD Ryzen 7 5800X 8-Core Processor");
+    REQUIRE(win.device_type.has_value());
+    CHECK(*win.device_type == "desktop");
+    REQUIRE(win.cpu_family.has_value());
+    CHECK(*win.cpu_family == "Ryzen 7");
+    REQUIRE(win.cpu_generation.has_value());
+    CHECK(*win.cpu_generation == 5);
+    CHECK_FALSE(win.marketing_name.has_value());
+}
