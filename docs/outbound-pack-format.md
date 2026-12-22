@@ -39,7 +39,7 @@ packs were validated.
 
 ## Schema
 
-Apart from the placeholder keys `$var` and `$wire_key`, the keys inside a definition are the member
+Apart from the placeholder keys `$var`, `$wire_key` and `$request_id`, the keys inside a definition are the member
 names of the definition model, except `window_seconds` (the member is `window`) and
 `guarantee.class` (the model holds the class as the declaration's type). Enumerator values
 are the registry names, exact case. Every object refuses a key that is not listed for it. Nothing
@@ -68,7 +68,7 @@ and inside a body template (not as the whole template).
 | `path_segments` | array of Part | optional | at most 32 |
 | `query` | array of `{name, value: Part}` | optional | at most 32 |
 | `headers` | array of `{name, value: array of Part}` | optional | at most 32 headers, 16 parts each, worst-case value 4,096 bytes; `value` may be empty |
-| `body_template` | any JSON but a root `null` | optional | placeholders `{"$var":"<name>"}` and `{"$wire_key":true}`; at most 256 KiB serialised |
+| `body_template` | any JSON but a root `null` | optional | placeholders `{"$var":"<name>"}`, `{"$wire_key":true}` and `{"$request_id":true}` (the last in a body leaf only); at most 256 KiB serialised |
 | `variables` | array of Variable | optional | at most 32; each must be used |
 | `rules` | array of Rule | optional | at most 32 |
 | `not_processed` | array of integers | optional | at most 16, mutation only; allow-listed 4xx except 401 and 429; no repeats |
@@ -77,7 +77,10 @@ and inside a body template (not as the whole template).
 
 **Part** (a path segment, a query value, an element of a header value): a JSON string is a constant
 (at most 256 bytes); an object with exactly one key is a placeholder, `{"$var":"<name>"}` or
-`{"$wire_key":true}`.
+`{"$wire_key":true}`. `{"$request_id":true}` is not a Part placeholder: it is accepted only as a whole
+leaf of the body template, where the renderer writes the Yuzu request id as a string, for the
+vendor to store as a trace. Its value must be `true`. It needs no variable, no guarantee class and
+no `pack_format` or registry change.
 
 **Variable**: `name`, `type` (`string`, `integer`, `boolean`) and `data_class` (`operational`,
 `personal`) are required. A `string` also requires `max_len` (1 to 4096); an `integer` requires

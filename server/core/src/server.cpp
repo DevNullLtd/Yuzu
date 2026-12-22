@@ -22846,14 +22846,15 @@ private:
                             }
                         }
 
-                        // 2g2) outbound needs_resolution gauges (PR 1.9): a read-only count and
-                        // oldest age, set on this replica only (a gauge, no write, no claim). Every
-                        // operator action refreshes them too; this keeps the age current while
-                        // nothing changes. ~30 seconds at 2s/tick.
+                        // 2g2) outbound liveness gauges (PR 1.9, PR 1.12): the depth and byte
+                        // gauges, the needs_resolution count and oldest age, and the oldest due
+                        // age, all read-only and set on this replica only (a gauge, no write, no
+                        // claim). Every operator action refreshes some of them too; this keeps
+                        // them current while nothing changes. ~30 seconds at 2s/tick.
                         if (outbound_request_store_ && outbound_request_store_->is_open() &&
                             tick % kDeadlineSweepEveryNTicks == 0) {
                             YUZU_ASSERT_BACKGROUND_JOB("outbound_request.refresh_resolution_gauges");
-                            outbound_request_store_->refresh_resolution_gauges();
+                            outbound_request_store_->refresh_liveness_gauges();
                         }
 
                         // 2h) HA WS-2a-2 (ADR-2002 §5): cross-replica event

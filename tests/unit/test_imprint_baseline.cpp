@@ -8,6 +8,8 @@
 #include "fs_walk_fixture_tree.hpp"
 #include "imprint_baseline.hpp"
 #include "imprint_find.hpp"
+#include "tag_key_format.hpp"
+#include <yuzu/agent/walk_tag.hpp>
 #include "test_helpers.hpp"
 
 #include <sqlite3.h>
@@ -341,6 +343,12 @@ struct Rig {
     std::map<std::string, std::uint64_t> listing_devs;   // path -> the device its listing reports, where it is not listing_dev
     std::vector<std::string> excluded;                   // the operator's list, as the settings hold it
     int opened_units{0};
+    std::vector<UnitTags> unit_tags;                     // what every opened unit was asked to carry
+    std::map<std::string, Sha256Digest> leads;           // path -> the digest a verified tag names at its stamp
+    /// Where set, answers the lead of each stamp (path, the stamp it answers) instead of `leads`.
+    std::function<std::optional<Sha256Digest>(const std::string&, const fsd::FileStamp&)> lead_fn;
+    int key_opens{0};                                    // how many times the tag key was opened
+    TagKeyOpened key_answer{nullptr, "unsupported"};     // what the open answers
     std::function<void()> on_stamp;                      // runs inside every stamp
     std::optional<int64_t> free_bytes{100 * kGiB};       // what the free-disk probe answers
     std::function<bool()> stop = [] { return false; };
@@ -379,7 +387,14 @@ struct Rig {
         fence = db->fenced_settings()->fence;
         volume_id = *db->upsert_volume(unit.volume_key, unit.mount_path, unit.fs_type, false, now);
         REQUIRE(db->begin_pass(fence, volume_id, "", now).value() == FencedWrite::stored);
-        boundary.open_unit = [this](const ImprintUnit&) { return open_unit(); };
+        boundary.open_unit = [this](const ImprintUnit&, const UnitTags& tags) {
+            unit_tags.push_back(tags);
+            return open_unit();
+        };
+        boundary.open_tag_key = [this] {
+            ++key_opens;
+            return key_answer;
+        };
         boundary.now = [this] { return tree.clock; };
         boundary.fs_scope = [this] { return scope(); };
         boundary.plan = [this] { return plan; };
@@ -494,6 +509,10 @@ struct Rig {
             } else if (const auto it = stamps.find(path); it != stamps.end()) {
                 a.kind = StampAnswer::Kind::stamped;
                 a.stamp = it->second;
+                if (lead_fn)
+                    a.lead = lead_fn(path, it->second);
+                else if (const auto lead = leads.find(path); lead != leads.end())
+                    a.lead = lead->second;
             }
             return a;
         };
@@ -1390,6 +1409,39 @@ TEST_CASE("imprint baseline: only an unchanged file that is the row's own file i
     CHECK(classify(row, answer_of(HashKind::ok, other, other), 1).reason == "identity_mismatch");
     const fsd::FileStamp reborn = stamp_of(42, 100, 1'700'000'000, 1'650'000'000);
     CHECK(classify(row, answer_of(HashKind::ok, reborn, reborn), 1).reason == "identity_mismatch");
+}
+
+TEST_CASE("imprint baseline: a tag write's own change-time move is recorded, any other change is refreshed",
+          "[imprint][baseline][classify][tag]") {
+    using Kind = Verdict::Kind;
+    const fsd::FileStamp st = stamp_of(42, 100, 1'700'000'000, 1'600'000'000);
+    const PendingFile row = row_of(st);
+    fsd::FileStamp after_write = st; // the stamp the confirming hash held stable after the set
+    after_write.ctime_s += 5;
+    HashAnswer written = answer_of(HashKind::ok, after_write, after_write);
+    written.tag = "written";
+    CHECK(classify(row, written, 1).kind == Kind::hashed);
+    // The same stamps with no tag set are a change the file made itself.
+    HashAnswer untagged = written;
+    untagged.tag = "none";
+    CHECK(classify(row, untagged, 1).kind == Kind::refresh);
+    // A written tag does not excuse a moved size or modification time.
+    fsd::FileStamp grown = after_write;
+    grown.size += 1;
+    HashAnswer grew = answer_of(HashKind::ok, grown, grown);
+    grew.tag = "written";
+    CHECK(classify(row, grew, 1).kind == Kind::refresh);
+    fsd::FileStamp touched = after_write;
+    touched.mtime_s += 1;
+    HashAnswer edited = answer_of(HashKind::ok, touched, touched);
+    edited.tag = "written";
+    CHECK(classify(row, edited, 1).kind == Kind::refresh);
+    // The kept and refused states set nothing, so they excuse nothing either.
+    for (const std::string_view tag : {"kept", "timeout", "access_denied"}) {
+        HashAnswer a = answer_of(HashKind::ok, after_write, after_write);
+        a.tag = tag;
+        CHECK(classify(row, a, 1).kind == Kind::refresh);
+    }
 }
 
 TEST_CASE("imprint baseline: a row that differs from what was hashed is refreshed, not recorded",
@@ -2788,7 +2840,7 @@ TEST_CASE("imprint baseline: a unit the list holds whole is recorded from the pl
     REQUIRE(*r.db->entry_count() == 1);
     r.tree.listed.clear();
     r.opened_units = 0;
-    r.boundary.open_unit = [](const ImprintUnit&) -> UnitFs {
+    r.boundary.open_unit = [](const ImprintUnit&, const UnitTags&) -> UnitFs {
         FAIL("a unit the operator's list holds whole was opened");
         return {};
     };
@@ -2802,7 +2854,7 @@ TEST_CASE("imprint baseline: a unit the list holds whole is recorded from the pl
     CHECK(r.progress().policy == canonical_text({r.root}));
     CHECK(has(r.coverage_of_volume(), "excluded operator_excluded " + r.root));
     // The list is lifted: the volume's identity, never read while it was covered, is read, and it is walked again.
-    r.boundary.open_unit = [&r](const ImprintUnit&) { return r.open_unit(); };
+    r.boundary.open_unit = [&r](const ImprintUnit&, const UnitTags&) { return r.open_unit(); };
     set_excluded(r, {});
     (void)r.step();
     CHECK(r.progress().volume_identity == "77:0");
@@ -2814,7 +2866,7 @@ TEST_CASE("imprint baseline: a unit the list holds whole is not opened, listed o
     Rig r{rig_root()};
     r.listing_ids[r.root] = 77;
     r.add_file(r.at("/a"), 1); // a regular file directly in the root, which the list covers
-    r.boundary.open_unit = [](const ImprintUnit&) -> UnitFs {
+    r.boundary.open_unit = [](const ImprintUnit&, const UnitTags&) -> UnitFs {
         FAIL("a unit the operator's list holds whole was opened");
         return {};
     };
@@ -3317,4 +3369,692 @@ TEST_CASE("imprint baseline: a stop during a rehash ticket leaves the files it d
     CHECK(answer.end == TicketEnd::closed);
     REQUIRE(answer.results.size() == 1);
     CHECK(answer.results[0].outcome == "interrupted");
+}
+
+// ---- the tag key and the tag switch (ADR-3019 D10, D14) ----
+
+namespace {
+
+/// A device tag key over an in-memory file, as agent core's own tests build one.
+std::shared_ptr<const yuzu::agent::TagKey> make_tag_key(unsigned char start = 0x30) {
+    namespace ya = yuzu::agent;
+    yuzu::shared::tag_key::Key raw{};
+    for (std::size_t i = 0; i < raw.size(); ++i)
+        raw[i] = static_cast<unsigned char>(start + i);
+    const std::string payload(yuzu::shared::tag_key::encode_payload(1, raw).view());
+    ya::TagKeyOps ops;
+    ops.check_volume = [](const std::filesystem::path&) { return ya::TagKeyReason::none; };
+    ops.read_file = [&payload](const std::filesystem::path&) {
+        ya::TagKeyFileRead out;
+        out.bytes.assign(payload);
+        return out;
+    };
+    ops.random = [](unsigned char*, std::size_t) { return false; };
+    ops.write_temp = [](const std::filesystem::path&, std::string_view) { return ya::TagKeyTempWrite{}; };
+    ops.publish = [](const std::filesystem::path&, const std::filesystem::path&, bool) {
+        return ya::TagKeyPublish::failed;
+    };
+    ops.remove_temp = [](const std::filesystem::path&) {};
+    auto opened = ya::TagKey::open_or_create_for_test("fake-data-dir", ops);
+    REQUIRE(opened.key.has_value());
+    return std::make_shared<const yuzu::agent::TagKey>(std::move(*opened.key));
+}
+
+void set_tags(Rig& r, bool on) {
+    SettingsChange change;
+    change.tags_enabled = on;
+    REQUIRE(r.db->update_settings(change).has_value());
+}
+
+} // namespace
+
+TEST_CASE("imprint baseline: with the tag switch off the key is never opened and no unit carries a tag leg",
+          "[imprint][baseline][tag]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.key_answer = {make_tag_key(), "ready"}; // a key is there to be opened, and must not be
+    set_tags(r, false);
+    r.add_file("/r/a", 1, 10);
+    r.add_file("/r/b", 2, 20);
+    (void)r.step();
+    (void)r.step();
+    CHECK(r.hashed_paths.size() == 2); // the work goes on without tags
+    CHECK(r.key_opens == 0);
+    REQUIRE_FALSE(r.unit_tags.empty());
+    for (const UnitTags& tags : r.unit_tags) {
+        CHECK_FALSE(tags.key);
+        CHECK_FALSE(tags.read);
+    }
+}
+
+TEST_CASE("imprint baseline: with the switch on the key is opened once, held, and given to the hashing and the walk",
+          "[imprint][baseline][tag]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    const auto key = make_tag_key();
+    r.key_answer = {key, "ready"};
+    r.add_file("/r/a", 1, 10);
+    (void)r.step(); // walks the volume, which is building
+    (void)r.step(); // hashes it
+    (void)r.step();
+    CHECK(r.key_opens == 1); // opened at the first step with the switch on, held after
+    CHECK(r.hashed_paths.size() == 1);
+    bool listed_with_reads = false;
+    for (const UnitTags& tags : r.unit_tags) {
+        CHECK(tags.key == key);
+        listed_with_reads = listed_with_reads || tags.read;
+    }
+    CHECK(listed_with_reads); // a building volume's stamps also read the tag
+    // Switching off ends the tag legs without dropping the held key; switching on again opens nothing.
+    set_tags(r, false);
+    r.unit_tags.clear();
+    r.add_file("/r/b", 2, 20);
+    (void)r.step();
+    (void)r.step();
+    for (const UnitTags& tags : r.unit_tags)
+        CHECK_FALSE(tags.key);
+    set_tags(r, true);
+    (void)r.step();
+    CHECK(r.key_opens == 1);
+}
+
+TEST_CASE("imprint baseline: a tag key that is not ready leaves the units without tags and hashing goes on",
+          "[imprint][baseline][tag]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    TagKeyCell cell;
+    r.step_state.tag_key_cell = &cell;
+    r.key_answer = {nullptr, "unavailable:foreign_owner"};
+    r.add_file("/r/a", 1, 10);
+    (void)r.step();
+    (void)r.step();
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(r.key_opens == 1);
+    CHECK(cell.get() == "unavailable:foreign_owner");
+    for (const UnitTags& tags : r.unit_tags) {
+        CHECK_FALSE(tags.key);
+        CHECK_FALSE(tags.read);
+    }
+    // Not tried again by the steps that follow: only a committed configure asks again.
+    (void)r.step();
+    (void)r.step();
+    CHECK(r.key_opens == 1);
+    set_tags(r, false);
+    (void)r.step();
+    CHECK(r.key_opens == 1); // off: never asked
+    r.key_answer = {make_tag_key(), "ready"};
+    set_tags(r, true);
+    (void)r.step();
+    CHECK(r.key_opens == 2);
+    CHECK(cell.get() == "ready");
+}
+
+TEST_CASE("imprint baseline: a build with no key opener keeps no key and says unsupported", "[imprint][baseline][tag]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    TagKeyCell cell;
+    r.step_state.tag_key_cell = &cell;
+    r.boundary.open_tag_key = nullptr;
+    r.add_file("/r/a", 1, 10);
+    (void)r.step();
+    (void)r.step();
+    CHECK(cell.get() == "unsupported");
+    CHECK(file_state(r, "a") == "hashed//0");
+}
+
+TEST_CASE("imprint baseline: a configure that switches tags off while a hash waits refuses the result as stale",
+          "[imprint][baseline][digest][tag]") {
+    Rig r;
+    r.add_file("/r/a", 1, 10);
+    r.enumerate_all();
+    const auto plain = r.hasher;
+    r.hasher = [&r, plain](const std::string& path, std::chrono::milliseconds d) {
+        set_tags(r, false); // the committed configure; the plugin also sets the step's flag after it
+        return plain(path, d);
+    };
+    CHECK(r.batch() == BatchOutcome::stale);
+    CHECK(file_state(r, "a") == "pending//1"); // no digest stored; the file waits
+}
+
+// ---- leads and tag outcomes through the steps ----
+
+namespace {
+
+/// A hasher that answers the file as stamped, with the digest `byte` and the tag state `tag`; a written tag moves the
+/// file's change time, which the confirming hash's stamp carries, so the stamp the next walk reads is the one stored.
+std::function<HashAnswer(const std::string&, std::chrono::milliseconds)> tagging_hasher(Rig& r, std::uint8_t byte,
+                                                                                          std::string_view tag) {
+    return [&r, byte, tag](const std::string& path, std::chrono::milliseconds) {
+        if (tag == "written")
+            r.stamps.at(path).ctime_s += 5;
+        HashAnswer a;
+        a.kind = HashKind::ok;
+        a.sha256.fill(byte);
+        a.before = a.after = r.stamps.at(path);
+        a.tag = tag;
+        return a;
+    };
+}
+
+std::string tag_state_of_file(Rig& r, const std::string& name) {
+    return r.text(("SELECT f.tag_state FROM files f JOIN paths p ON p.file_row = f.file_row WHERE p.name = '" + name + "'")
+                      .c_str());
+}
+
+std::string volume_tag_counts(Rig& r) {
+    return r.text("SELECT tag_capable || '/' || tag_writes || '/' || tag_hits || '/' || tag_misses || '/' || tag_refusals "
+                  "FROM volumes");
+}
+
+} // namespace
+
+TEST_CASE("imprint baseline: a stamp's lead is kept on the pending row and the hash that confirms it counts a hit",
+          "[imprint][baseline][tag]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 1, 10);
+    r.add_file("/r/b", 2, 20);
+    Sha256Digest named{};
+    named.fill(0x11);
+    r.leads["/r/a"] = named;      // the tag of a names the digest the hash will find
+    r.leads["/r/b"].fill(0x22);   // the tag of b names another one
+    r.enumerate_all();
+    CHECK(r.text("SELECT count(*) FROM files WHERE lead_sha256 IS NOT NULL AND hash_state = 'pending'") == "2");
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(file_state(r, "b") == "hashed//0"); // a lead never stands for a digest: b was hashed
+    CHECK(r.text("SELECT count(*) FROM files WHERE lead_sha256 IS NOT NULL") == "0");
+    CHECK(volume_tag_counts(r) == "0/0/1/1/0"); // one hit, one miss, and nothing written
+}
+
+TEST_CASE("imprint baseline: a file whose tag was written reads the same on the next pass", "[imprint][baseline][tag]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 1, 10);
+    r.enumerate_all();
+    r.hasher = tagging_hasher(r, 0x11, "written");
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(tag_state_of_file(r, "a") == "written");
+    CHECK(volume_tag_counts(r) == "1/1/0/0/0");
+    // The next pass stamps the file as the tag write left it: the stored row judges it the same and keeps its digest.
+    r.rewalk();
+    r.enumerate_all();
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(tag_state_of_file(r, "a") == "written");
+}
+
+TEST_CASE("imprint baseline: a tag write that timed out or found the slot busy leaves the file hashed, counted "
+          "refused, and the volume unproven",
+          "[imprint][baseline][tag]") {
+    for (const char* state : {"timeout", "busy"}) {
+        Rig r;
+        r.listing_ids["/r"] = 77;
+        r.add_file("/r/a", 1, 10);
+        r.enumerate_all();
+        r.hasher = tagging_hasher(r, 0x11, state);
+        CHECK(r.batch() == BatchOutcome::pass_done);
+        CHECK(file_state(r, "a") == "hashed//0");
+        CHECK(tag_state_of_file(r, "a") == state);
+        CHECK(volume_tag_counts(r) == "0/0/0/0/1"); // no tag was set: reported under refused=
+    }
+}
+
+TEST_CASE("imprint baseline: a tag write the file refused is hashed and counted refused", "[imprint][baseline][tag]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 1, 10);
+    r.enumerate_all();
+    r.hasher = tagging_hasher(r, 0x11, "access_denied");
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(tag_state_of_file(r, "a") == "access_denied");
+    CHECK(volume_tag_counts(r) == "0/0/0/0/1");
+}
+
+TEST_CASE("imprint baseline: a hash that answered changed after a tag call stores no digest and no tag state",
+          "[imprint][baseline][tag]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 1, 10);
+    r.enumerate_all();
+    r.hasher = [&r](const std::string& path, std::chrono::milliseconds) {
+        HashAnswer a;
+        a.kind = HashKind::changed; // the file moved under the tag write
+        a.before = a.after = r.stamps.at(path);
+        return a;
+    };
+    (void)r.batch();
+    CHECK(file_state(r, "a") == "pending/changed/1");
+    CHECK(tag_state_of_file(r, "a") == "none");
+    CHECK(volume_tag_counts(r) == "0/0/0/0/0");
+}
+
+// ---- a lookup's tag leads ----
+
+namespace {
+
+/// `count` files whose tags name `lead` (their sizes fall as their names rise) and one smaller file with no tag.
+void add_led_files(Rig& r, int count, std::uint8_t lead) {
+    for (int i = 0; i < count; ++i) {
+        const std::string path = std::format("/r/led{:02}", i);
+        r.add_file(path, static_cast<std::uint64_t>(i + 1), static_cast<std::uint64_t>(1000 - i));
+        r.leads[path].fill(lead);
+    }
+    r.add_file("/r/tiny", 500, 3);
+}
+
+Sha256Digest digest_filled(std::uint8_t byte) {
+    Sha256Digest d{};
+    d.fill(byte);
+    return d;
+}
+
+} // namespace
+
+TEST_CASE("imprint baseline: the files a lookup's digest leads to are hashed first, each once, then its sizes",
+          "[imprint][baseline][lookup][tag]") {
+    Rig r;
+    constexpr int kLed = 33; // one more than a batch
+    add_led_files(r, kLed, 0x11);
+    walk_by_steps(r);
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({3}, {}, {digest_filled(0x11)}); // the tiny file's size is also asked for
+    for (int i = 0; i < 6 && r.hashed_paths.size() < static_cast<std::size_t>(kLed) + 1; ++i)
+        (void)r.step();
+    REQUIRE(r.hashed_paths.size() >= static_cast<std::size_t>(kLed) + 1);
+    for (int i = 0; i < kLed; ++i) // in row order: the order the files were stored, whatever their sizes
+        CHECK(r.hashed_paths[static_cast<std::size_t>(i)] == std::format("/r/led{:02}", i));
+    CHECK(r.hashed_paths[kLed] == "/r/tiny"); // the size phase read from its own position, smaller than every lead
+    std::ranges::sort(r.hashed_paths);
+    CHECK(std::ranges::adjacent_find(r.hashed_paths) == r.hashed_paths.end()); // no file twice
+    (void)r.step();
+    CHECK(queue.wait(ticket, std::chrono::steady_clock::now()).end == TicketEnd::finished);
+    CHECK(volume_tag_counts(r) == "0/0/33/0/0"); // every lead was confirmed by its hash
+}
+
+TEST_CASE("imprint baseline: a lead whose hash is refused is not read again by the same ticket",
+          "[imprint][baseline][lookup][tag]") {
+    Rig r;
+    add_led_files(r, 2, 0x11);
+    walk_by_steps(r);
+    int tries = 0;
+    const auto plain = r.hasher;
+    r.hasher = [&](const std::string& path, std::chrono::milliseconds d) {
+        if (path == "/r/led00") {
+            ++tries;
+            HashAnswer a;
+            a.kind = HashKind::timeout; // the file waits for a later pass
+            return a;
+        }
+        return plain(path, d);
+    };
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({}, {}, {digest_filled(0x11)});
+    (void)r.step(); // the lead phase takes both files, in row order, and the refused one is passed over
+    CHECK(r.hashed_paths == std::vector<std::string>{"/r/led00", "/r/led01"});
+    CHECK(tries == 1);
+    CHECK(file_state(r, "led00").starts_with("pending/timeout"));
+    CHECK(file_state(r, "led01") == "hashed//0");
+    // The next step's lead phase has nothing past its position: the ticket ends before any file is read for it.
+    r.hashed_paths.clear();
+    (void)r.step();
+    CHECK(queue.wait(ticket, std::chrono::steady_clock::now()).end == TicketEnd::finished);
+}
+
+TEST_CASE("imprint baseline: a lead the hash refutes yields no digest match and one miss", "[imprint][baseline][lookup][tag]") {
+    Rig r;
+    r.add_file("/r/a", 1, 10);
+    r.leads["/r/a"].fill(0x11);
+    r.hasher = tagging_hasher(r, 0x22, "none"); // the file holds other bytes than its tag named
+    walk_by_steps(r);
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    (void)queue.post({}, {}, {digest_filled(0x11)});
+    (void)r.step();
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(r.text("SELECT hex(sha256) FROM files") == std::string(64, '2'));
+    CHECK(volume_tag_counts(r) == "0/0/0/1/0");
+}
+
+TEST_CASE("imprint baseline: with tags off a lookup does not read stored leads first", "[imprint][baseline][lookup][tag]") {
+    for (const bool tags : {true, false}) {
+        Rig r;
+        r.add_file("/r/small", 1, 5);
+        r.add_file("/r/led", 2, 900);
+        r.leads["/r/led"].fill(0x11);
+        walk_by_steps(r);
+        set_tags(r, tags);
+        LookupQueue queue;
+        r.step_state.lookups = &queue;
+        (void)queue.post({}, {}, {digest_filled(0x11)});
+        (void)r.step();
+        REQUIRE_FALSE(r.hashed_paths.empty());
+        // The pass hashes the smallest first; only a lead phase puts the large file ahead of it.
+        CHECK(r.hashed_paths.front() == (tags ? "/r/led" : "/r/small"));
+    }
+}
+
+// ---- a disk that keeps real tags: the acceptance fixtures (ADR-3019 D10) ----
+
+namespace {
+
+/// A disk whose files carry a tag attribute, read and written through the real rules of agent core
+/// (`seal_walk_tag`, `walk_tag_lead_of`, `walk_confirm_kind_of`) under a real `TagKey`. The Rig's stamps follow the
+/// files' content, and a tag write moves the change time as the OS does.
+struct TagDisk {
+    Rig& rig;
+    std::shared_ptr<const yuzu::agent::TagKey> key;
+    std::map<std::string, std::string> content; // path -> the file's bytes
+    std::map<std::string, std::string> tags;    // path -> the attribute's bytes
+    std::function<void(const std::string&)> before_confirm; // runs between a tag's set and the confirming hash
+    int hashes{0};
+
+    explicit TagDisk(Rig& r, std::shared_ptr<const yuzu::agent::TagKey> k = make_tag_key()) : rig{r}, key{std::move(k)} {
+        install();
+    }
+
+    static Sha256Digest digest_of(const std::string& bytes) {
+        std::uint64_t h = 1469598103934665603ULL;
+        for (const unsigned char c : bytes)
+            h = (h ^ c) * 1099511628211ULL;
+        Sha256Digest d{};
+        for (std::size_t i = 0; i < d.size(); ++i)
+            d[i] = static_cast<std::uint8_t>((h >> (8 * (i % 8))) + i);
+        return d;
+    }
+    static std::string hex_of(const Sha256Digest& d) {
+        std::string out;
+        for (const auto b : d)
+            out += std::format("{:02x}", b);
+        return out;
+    }
+
+    void add(const std::string& path, std::uint64_t id, std::string bytes) {
+        rig.add_file(path, id, bytes.size());
+        content[path] = std::move(bytes);
+    }
+    /// A same-size edit that puts the modification time back: only the change time shows it.
+    void edit_keeping_times(const std::string& path, std::string bytes) {
+        REQUIRE(bytes.size() == content.at(path).size());
+        content[path] = std::move(bytes);
+        rig.stamps.at(path).ctime_s += 11;
+    }
+
+    void install() {
+        rig.lead_fn = [this](const std::string& path, const fsd::FileStamp& stamp) -> std::optional<Sha256Digest> {
+            namespace ya = yuzu::agent;
+            if (!key)
+                return std::nullopt;
+            ya::win::FileEaResult read;
+            read.status = ya::BoundedStatus::Completed;
+            read.stamp = stamp;
+            if (const auto it = tags.find(path); it == tags.end()) {
+                read.outcome = ya::win::FileEaOutcome::absent;
+            } else {
+                read.outcome = ya::win::FileEaOutcome::ok;
+                read.value = it->second;
+            }
+            const auto lead = ya::walk_tag_lead_of(read, stamp, *key);
+            return lead.kind == ya::WalkTagKind::lead ? digest_of_hex(lead.hex) : std::nullopt;
+        };
+        rig.hasher = [this](const std::string& path, std::chrono::milliseconds) {
+            namespace ya = yuzu::agent;
+            ++hashes;
+            HashAnswer a;
+            a.kind = HashKind::ok;
+            const fsd::FileStamp first = rig.stamps.at(path);
+            const Sha256Digest d = digest_of(content.at(path));
+            a.sha256 = d;
+            a.before = a.after = first;
+            if (!key)
+                return a;
+            const auto tag = ya::seal_walk_tag(*key, hex_of(d), first);
+            REQUIRE(tag.has_value());
+            const std::string bytes(reinterpret_cast<const char*>(tag->data()), tag->size());
+            if (const auto held = tags.find(path); held != tags.end() && held->second == bytes) {
+                a.tag = "kept"; // the attribute already holds these bytes: nothing is set
+                return a;
+            }
+            tags[path] = bytes; // the set, which moves the change time
+            fsd::FileStamp wrote = first;
+            wrote.ctime_s += 7;
+            rig.stamps[path] = wrote;
+            if (before_confirm)
+                before_confirm(path);
+            const fsd::FileStamp again_stamp = rig.stamps.at(path);
+            const auto kind = ya::walk_confirm_kind_of(hex_of(d), wrote, ya::WalkHashKind::ok,
+                                                       hex_of(digest_of(content.at(path))), again_stamp);
+            if (kind != ya::WalkHashKind::ok) {
+                a.kind = kind;
+                a.sha256 = {};
+                a.before = a.after = {};
+                return a;
+            }
+            a.before = a.after = again_stamp; // the stamp a hash held stable after the set
+            a.tag = "written";
+            return a;
+        };
+    }
+
+    [[nodiscard]] std::string lead_of_row(const std::string& name) const {
+        return rig.text(("SELECT CASE WHEN f.lead_sha256 IS NULL THEN 'none' ELSE lower(hex(f.lead_sha256)) END FROM files f "
+                         "JOIN paths p ON p.file_row = f.file_row WHERE p.name = '" + name + "'")
+                            .c_str());
+    }
+    [[nodiscard]] std::string digest_of_row(const std::string& name) const {
+        return rig.text(("SELECT CASE WHEN f.sha256 IS NULL THEN 'none' ELSE lower(hex(f.sha256)) END FROM files f "
+                         "JOIN paths p ON p.file_row = f.file_row WHERE p.name = '" + name + "'")
+                            .c_str());
+    }
+};
+
+/// The names the store answers for `digest`, as a lookup reads them.
+std::size_t answered_names(Rig& r, const Sha256Digest& digest) {
+    AnswerRead read;
+    read.quota = 10;
+    const auto snap = r.db->answer_snapshot(std::vector{digest}, read);
+    REQUIRE(snap.has_value());
+    return snap->matches.at(0).size();
+}
+
+} // namespace
+
+TEST_CASE("imprint baseline: a file hashed with a tag reads the tag back as a lead to its own digest",
+          "[imprint][baseline][tag][acceptance]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    TagDisk disk{r};
+    disk.add("/r/a", 1, "alpha");
+    r.enumerate_all();
+    CHECK(disk.lead_of_row("a") == "none"); // a file with no tag has no lead
+    REQUIRE(r.batch() == BatchOutcome::pass_done);
+    CHECK(disk.digest_of_row("a") == TagDisk::hex_of(TagDisk::digest_of("alpha")));
+    CHECK(tag_state_of_file(r, "a") == "written");
+    // The next pass reads the tag as the hash left it, and the row, hashed under that stamp, is the same file.
+    r.rewalk();
+    r.enumerate_all();
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(disk.hashes == 1);
+}
+
+TEST_CASE("imprint baseline: a tampered tag and a tag copied to another file give no lead, and the file is hashed first",
+          "[imprint][baseline][tag][acceptance]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    TagDisk disk{r};
+    disk.add("/r/a", 1, "alpha");
+    disk.add("/r/b", 2, "bravo");
+    disk.add("/r/c", 3, "charlie");
+    r.enumerate_all();
+    REQUIRE(r.batch() == BatchOutcome::pass_done); // every file is hashed and tagged
+    // a carries a flipped byte, b carries a copy of a's tag, c keeps its own.
+    disk.tags["/r/a"][10] = static_cast<char>(disk.tags["/r/a"][10] ^ 0x01);
+    disk.tags["/r/b"] = disk.tags["/r/a"];
+    // Each file's change time moves, so the next walk re-arms every row and reads its tag again.
+    for (const auto& [path, bytes] : std::map<std::string, std::string>{{"/r/a", "alpha"}, {"/r/b", "bravo"}, {"/r/c", "charlie"}})
+        disk.edit_keeping_times(path, bytes);
+    r.rewalk();
+    r.enumerate_all();
+    CHECK(disk.lead_of_row("a") == "none"); // a damaged tag
+    CHECK(disk.lead_of_row("b") == "none"); // a tag sealed for another file
+    CHECK(disk.lead_of_row("c") == TagDisk::hex_of(TagDisk::digest_of("charlie"))); // the control: a good tag leads
+    for (const char* name : {"a", "b", "c"})
+        CHECK(disk.digest_of_row(name) == "none"); // no digest until a hash makes one
+    REQUIRE(r.batch() == BatchOutcome::pass_done);
+    CHECK(disk.digest_of_row("a") == TagDisk::hex_of(TagDisk::digest_of("alpha")));
+    CHECK(disk.digest_of_row("b") == TagDisk::hex_of(TagDisk::digest_of("bravo")));
+    CHECK(tag_state_of_file(r, "a") == "written"); // the hash replaced the damaged tag
+    CHECK(tag_state_of_file(r, "c") == "kept");    // the good one was already right
+}
+
+TEST_CASE("imprint baseline: a same-size edit with the times put back re-arms the row; its tag is only a lead to the stale digest",
+          "[imprint][baseline][tag][acceptance]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    TagDisk disk{r};
+    disk.add("/r/a", 1, "alpha");
+    r.enumerate_all();
+    REQUIRE(r.batch() == BatchOutcome::pass_done);
+    const Sha256Digest stale = TagDisk::digest_of("alpha");
+    const Sha256Digest fresh = TagDisk::digest_of("omega");
+    CHECK(answered_names(r, stale) == 1);
+    disk.edit_keeping_times("/r/a", "omega"); // same size, same modification time; the tag is still valid for the file
+    r.rewalk();
+    r.enumerate_all();
+    CHECK(file_state(r, "a") == "pending//1"); // the change time re-armed it
+    CHECK(disk.lead_of_row("a") == TagDisk::hex_of(stale)); // the tag still verifies, for the digest of the old bytes
+    CHECK(answered_names(r, stale) == 0); // a pending row answers nothing, whatever its tag says
+    REQUIRE(r.batch() == BatchOutcome::pass_done);
+    CHECK(disk.digest_of_row("a") == TagDisk::hex_of(fresh));
+    CHECK(answered_names(r, stale) == 0);
+    CHECK(answered_names(r, fresh) == 1);
+    CHECK(volume_tag_counts(r) == "1/2/0/1/0"); // one miss: the lead named the stale digest
+}
+
+TEST_CASE("imprint baseline: a hash whose confirming read finds other content stores no digest",
+          "[imprint][baseline][tag][acceptance]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    TagDisk disk{r};
+    disk.add("/r/a", 1, "alpha");
+    r.enumerate_all();
+    disk.before_confirm = [&](const std::string& path) {
+        disk.content[path] = "alphb"; // the file changed between the set and the confirming hash
+        r.stamps.at(path).ctime_s += 3;
+    };
+    (void)r.batch();
+    CHECK(file_state(r, "a") == "pending/changed/1");
+    CHECK(disk.digest_of_row("a") == "none");
+    CHECK(answered_names(r, TagDisk::digest_of("alpha")) == 0);
+}
+
+TEST_CASE("imprint baseline: an empty store over tagged files holds leads and no digest until each file is hashed",
+          "[imprint][baseline][tag][acceptance]") {
+    Rig first;
+    first.listing_ids["/r"] = 77;
+    TagDisk before{first};
+    before.add("/r/a", 1, "alpha");
+    before.add("/r/b", 2, "bravo");
+    first.enumerate_all();
+    REQUIRE(first.batch() == BatchOutcome::pass_done);
+    // The index is lost: a new store over the same disk, whose files carry the tags the first run made.
+    Rig lost;
+    lost.listing_ids["/r"] = 77;
+    TagDisk disk{lost, before.key};
+    disk.add("/r/a", 1, "alpha");
+    disk.add("/r/b", 2, "bravo");
+    disk.tags = before.tags;
+    lost.stamps = first.stamps;
+    lost.enumerate_all();
+    CHECK(disk.lead_of_row("a") == TagDisk::hex_of(TagDisk::digest_of("alpha")));
+    CHECK(disk.lead_of_row("b") == TagDisk::hex_of(TagDisk::digest_of("bravo")));
+    CHECK(disk.digest_of_row("a") == "none");
+    CHECK(answered_names(lost, TagDisk::digest_of("alpha")) == 0); // a lead is not a match
+    REQUIRE(lost.batch() == BatchOutcome::pass_done);
+    CHECK(answered_names(lost, TagDisk::digest_of("alpha")) == 1);
+    CHECK(answered_names(lost, TagDisk::digest_of("bravo")) == 1);
+    CHECK(tag_state_of_file(lost, "a") == "kept"); // the attribute already held the right bytes
+    CHECK(volume_tag_counts(lost) == "1/0/2/0/0");  // two leads, both confirmed by their hashes
+}
+
+TEST_CASE("imprint baseline: a snapshot rollback that keeps the volume's identity re-arms the rows and hashes them first", // cutover-ok: a volume snapshot revert, not an earlier build
+          "[imprint][baseline][tag][acceptance]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    TagDisk disk{r};
+    disk.add("/r/a", 1, "v1");
+    r.enumerate_all();
+    REQUIRE(r.batch() == BatchOutcome::pass_done); // v1 hashed and tagged
+    const std::string v1_tag = disk.tags.at("/r/a");
+    const fsd::FileStamp v1_stamp = r.stamps.at("/r/a");
+    // The file is rewritten, a later pass stores its digest, then the volume is rolled back to the snapshot. // cutover-ok: a volume snapshot revert, not an earlier build
+    disk.content["/r/a"] = "v2";
+    r.stamps.at("/r/a").mtime_s += 60;
+    r.stamps.at("/r/a").ctime_s += 60;
+    r.rewalk();
+    r.enumerate_all();
+    REQUIRE(r.batch() == BatchOutcome::pass_done);
+    CHECK(answered_names(r, TagDisk::digest_of("v2")) == 1);
+    disk.content["/r/a"] = "v1";
+    disk.tags["/r/a"] = v1_tag; // the snapshot brings back the attribute as it was
+    r.stamps.at("/r/a") = v1_stamp;
+    r.stamps.at("/r/a").ctime_s += 500; // the restore is a change of its own
+    r.rewalk();
+    r.enumerate_all();
+    CHECK(file_state(r, "a") == "pending//1");
+    CHECK(answered_names(r, TagDisk::digest_of("v2")) == 0); // the digest of the file before the rollback is not answered cutover-ok: a volume snapshot revert, not an earlier build
+    CHECK(answered_names(r, TagDisk::digest_of("v1")) == 0); // and nothing is answered for it until it is hashed
+    REQUIRE(r.batch() == BatchOutcome::pass_done);
+    CHECK(answered_names(r, TagDisk::digest_of("v1")) == 1);
+    CHECK(answered_names(r, TagDisk::digest_of("v2")) == 0);
+}
+
+TEST_CASE("imprint baseline: a tag made with a copy of the key on a cloned binding is a lead and never a digest",
+          "[imprint][baseline][tag][acceptance]") {
+    Rig r;
+    TagDisk disk{r};
+    disk.add("/r/x", 1, "evil bytes");
+    // Whoever holds a copy of the key seals a tag naming a digest of their choice for the binding of x.
+    const Sha256Digest chosen = TagDisk::digest_of("good bytes");
+    const auto forged = yuzu::agent::seal_walk_tag(*disk.key, TagDisk::hex_of(chosen), r.stamps.at("/r/x"));
+    REQUIRE(forged.has_value());
+    disk.tags["/r/x"].assign(reinterpret_cast<const char*>(forged->data()), forged->size());
+    walk_by_steps(r);
+    CHECK(disk.lead_of_row("x") == TagDisk::hex_of(chosen)); // it verifies, so it leads
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({}, {}, {chosen});
+    (void)r.step();
+    CHECK(disk.digest_of_row("x") == TagDisk::hex_of(TagDisk::digest_of("evil bytes"))); // the hash of the file decides
+    CHECK(answered_names(r, chosen) == 0); // the digest the tag named is never answered for it
+    CHECK(volume_tag_counts(r) == "1/1/0/1/0");
+    (void)queue.wait(ticket, std::chrono::steady_clock::now());
+}
+
+TEST_CASE("imprint baseline: a new key makes every tag a mismatch, the files are hashed, and the write replaces the tag",
+          "[imprint][baseline][tag][acceptance]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    TagDisk disk{r};
+    disk.add("/r/a", 1, "alpha");
+    r.enumerate_all();
+    REQUIRE(r.batch() == BatchOutcome::pass_done);
+    const std::string old_tag = disk.tags.at("/r/a");
+    disk.key = make_tag_key(0x70); // the key file was lost and a new one made
+    disk.edit_keeping_times("/r/a", "alpha");
+    r.rewalk();
+    r.enumerate_all();
+    CHECK(disk.lead_of_row("a") == "none"); // the old tag does not verify under the new key
+    CHECK(file_state(r, "a") == "pending//1");
+    REQUIRE(r.batch() == BatchOutcome::pass_done);
+    CHECK(tag_state_of_file(r, "a") == "written");
+    CHECK(disk.tags.at("/r/a") != old_tag);
+    // The tag the new key made leads on the next walk.
+    disk.edit_keeping_times("/r/a", "alpha");
+    r.rewalk();
+    r.enumerate_all();
+    CHECK(disk.lead_of_row("a") == TagDisk::hex_of(TagDisk::digest_of("alpha")));
 }

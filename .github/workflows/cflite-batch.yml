@@ -70,6 +70,7 @@ on:
       - 'agents/plugins/files/src/file_search_*'
       - 'agents/plugins/components/src/component_walk*'
       - 'agents/shared/fs_walk*'
+      - 'agents/shared/fs_read*'
       - 'agents/shared/base64*'
       - 'agents/shared/wire_utf8*'
       - 'agents/shared/session_bridge_wire*'
