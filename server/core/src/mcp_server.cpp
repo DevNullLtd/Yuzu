@@ -10343,15 +10343,16 @@ McpServer::HandlerFn McpServer::build_handler(
                 return error_response(id, code, message, data);
             };
 
-            // A fleet-read gate the server never wired: the call fails closed, and with no retry
-            // hint, because server.cpp sets the gate once before any request is served, so a retry
-            // finds it as unset as this call did. A set `audit_detail` (empty is fine) also writes the
-            // generic failure row, and a row that could not be saved is reported in the answer.
+            // A fleet-read gate, or a port a tool's guard tests with it, the server never wired: the
+            // call fails closed, and with no retry hint, because server.cpp sets them once before any
+            // request is served, so a retry finds them as unset as this call did. A set
+            // `audit_detail` (empty is fine) also writes the generic failure row, and a row that
+            // could not be saved is reported in the answer.
             auto answer_gate_unwired = [&](std::string_view message = "service unavailable",
                                            const std::optional<std::string>& audit_detail =
                                                std::nullopt) {
-                spdlog::error("{}: fleet-read gate unwired - misconfigured call site; failing "
-                              "closed",
+                spdlog::error("{}: fleet-read gate or a port guarded with it unwired - misconfigured "
+                              "call site; failing closed",
                               tool_name);
                 const bool audit_ok = !audit_detail || mcp_audit("failure", *audit_detail);
                 res.set_content(a4_error(kInternalError, message, {}, -1, {}, audit_ok),
