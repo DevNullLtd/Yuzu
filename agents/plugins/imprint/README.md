@@ -70,7 +70,7 @@ flowchart LR
 
 | OS | Runs as | Extra grant needed | Measured | If the read is refused |
 |---|---|---|---|---|
-| Windows | agent service account | None: it writes only its own store in the agent data directory and reads the fixed NTFS drives' directories and files through handle-relative opens | not measured yet | `error\|store_unavailable: <cause>` with status `UNAVAILABLE`; nothing is moved or recreated |
+| Windows | agent service account | None: it writes its own store in the agent data directory and, with `tags_enabled` on (the default), one extended attribute (`YUZU.IMPRINT`) on each NTFS file it hashes, with attribute rights only; it reads the fixed NTFS drives' directories and files through handle-relative opens | 2026-12-22, one Windows 11 host, NTFS, debug build, as an elevated administrator and as SYSTEM: a tag read or write under 1 ms; the agent's service account and a standard-user token are not measured yet | `error\|store_unavailable: <cause>` with status `UNAVAILABLE`; nothing is moved or recreated |
 | macOS | agent service account | None: it writes only its own store in the agent data directory and reads the local volumes' directories and files through no-follow opens | `configure` 2026-12-13, `find` and `status` 2026-12-20, macOS arm64 build host, standard user (euid 501); the baseline's reads are not measured yet | `error\|store_unavailable: <cause>` with status `UNAVAILABLE`; nothing is moved or recreated |
 | Linux | agent service account | None: it writes only its own store in the agent data directory and reads the local volumes' directories and files through no-follow opens | not measured yet | `error\|store_unavailable: <cause>` with status `UNAVAILABLE`; nothing is moved or recreated |
 
