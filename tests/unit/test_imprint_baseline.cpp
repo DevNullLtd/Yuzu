@@ -3362,6 +3362,147 @@ TEST_CASE("imprint baseline: a rehash of a row under a directory excluded after 
     CHECK(names_in(r) == "a");
 }
 
+namespace {
+
+/// A hasher that answers `kind` for every file and, when `stop_step` is set, ends the step the way a committed
+/// configure's flag does.
+std::function<HashAnswer(const std::string&, std::chrono::milliseconds)> answering(Rig& r, HashKind kind, bool stop_step) {
+    return [&r, kind, stop_step](const std::string&, std::chrono::milliseconds) {
+        if (stop_step)
+            r.stop = [] { return true; };
+        HashAnswer a;
+        a.kind = kind;
+        return a;
+    };
+}
+
+/// A hashed file whose rehash was cut in the middle: it waits for a hash, is listed, and no ticket waits any more.
+Rig& cut_rehash(Rig& r, LookupQueue& queue) {
+    one_hashed_file(r);
+    r.hasher = answering(r, HashKind::interrupted, true);
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({}, {sought(row_of(r, "a"), 0x11)});
+    REQUIRE(r.step() == TickOutcome::more);
+    REQUIRE(file_state(r, "a") == "pending//1");
+    REQUIRE(r.step_state.rehash_left == std::vector<int64_t>{row_of(r, "a")});
+    r.stop = [] { return false; };
+    queue.release_through(ticket);
+    r.hashed_paths.clear();
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("imprint baseline: a rehash cut mid-file is hashed at the next step with no ticket waiting",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    LookupQueue queue;
+    cut_rehash(r, queue);
+    const DigestCursor before = *r.db->digest_cursor();
+    r.hasher = [&r](const std::string& path, std::chrono::milliseconds) {
+        HashAnswer a;
+        a.kind = HashKind::ok;
+        a.sha256.fill(0x11);
+        a.before = a.after = r.stamps.at(path);
+        return a;
+    };
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(r.hashed_paths == std::vector<std::string>{"/r/a"});
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(*r.db->digest_cursor() == before); // a left file never moves the pass
+    CHECK(r.step_state.rehash_left.empty());
+}
+
+TEST_CASE("imprint baseline: a left file whose next hash is interrupted stays listed and is hashed by the step after",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    LookupQueue queue;
+    cut_rehash(r, queue);
+    r.hasher = answering(r, HashKind::interrupted, true);
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(file_state(r, "a") == "pending//1");
+    CHECK(r.step_state.rehash_left.size() == 1);
+    r.stop = [] { return false; };
+    r.hasher = [&r](const std::string& path, std::chrono::milliseconds) {
+        HashAnswer a;
+        a.kind = HashKind::ok;
+        a.sha256.fill(0x11);
+        a.before = a.after = r.stamps.at(path);
+        return a;
+    };
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(r.step_state.rehash_left.empty());
+}
+
+TEST_CASE("imprint baseline: a left file whose next hash answers busy stays listed and the step ends idle",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    LookupQueue queue;
+    cut_rehash(r, queue);
+    r.hasher = answering(r, HashKind::busy, false);
+    CHECK(r.step() == TickOutcome::idle);
+    CHECK(file_state(r, "a") == "pending//1"); // no row was rewritten
+    CHECK(r.step_state.rehash_left.size() == 1);
+}
+
+TEST_CASE("imprint baseline: a left file whose fenced write is stale stays listed",
+          "[imprint][baseline][lookup][rehash][fence]") {
+    Rig r;
+    LookupQueue queue;
+    cut_rehash(r, queue);
+    r.hasher = [&r](const std::string& path, std::chrono::milliseconds) {
+        SettingsChange list;
+        list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
+        REQUIRE(r.db->update_settings(list).has_value());
+        HashAnswer a;
+        a.kind = HashKind::ok;
+        a.sha256.fill(0x11);
+        a.before = a.after = r.stamps.at(path);
+        return a;
+    };
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(file_state(r, "a") == "pending//1"); // the digest was read under settings that are gone
+    CHECK(r.step_state.rehash_left.size() == 1);
+}
+
+TEST_CASE("imprint baseline: a left file that is no longer pending is dropped without a read",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    one_hashed_file(r);
+    r.step_state.rehash_left = {row_of(r, "a"), 99999}; // one holds its digest, one is no file at all
+    (void)r.step();
+    CHECK(r.hashed_paths.empty());
+    CHECK(r.step_state.rehash_left.empty());
+    CHECK(file_state(r, "a") == "hashed//0");
+}
+
+TEST_CASE("imprint baseline: the left list never holds a file twice or more than its cap",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    LookupQueue queue;
+    cut_rehash(r, queue);
+    // the same file cut again while still waiting is listed once
+    r.hasher = answering(r, HashKind::interrupted, true);
+    const auto again = *queue.post({}, {sought(row_of(r, "a"), 0x11)});
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(r.step_state.rehash_left.size() == 1);
+    r.stop = [] { return false; };
+    queue.release_through(again);
+    // a list that is full takes no more: the file waits for the pass, as every such file does
+    r.step_state.rehash_left.clear();
+    for (std::size_t i = 0; i < kRehashLeftMax; ++i)
+        r.step_state.rehash_left.push_back(static_cast<int64_t>(900'000 + i));
+    r.hasher = answering(r, HashKind::interrupted, true);
+    const auto last = *queue.post({}, {sought(row_of(r, "a"), 0x11)});
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(r.step_state.rehash_left.size() == kRehashLeftMax);
+    CHECK(std::ranges::find(r.step_state.rehash_left, row_of(r, "a")) == r.step_state.rehash_left.end());
+    CHECK(file_state(r, "a") == "pending//1");
+    r.stop = [] { return false; };
+    queue.release_through(last);
+}
+
 TEST_CASE("imprint baseline: a stop during a rehash ticket leaves the files it did not reach holding their digests",
           "[imprint][baseline][lookup][rehash]") {
     Rig r;

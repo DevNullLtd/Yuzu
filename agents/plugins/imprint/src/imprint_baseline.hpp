@@ -403,6 +403,9 @@ struct DigestOutcome {
 /// A digest batch ends between files after this long, and holds at most this many files.
 inline constexpr std::chrono::milliseconds kDigestBatchWindow{10'000};
 inline constexpr int64_t kDigestBatchFiles = 32;
+/// The files a cut lookup batch leaves waiting that a step keeps to hash at its next free turn: no more than a batch
+/// holds, so the list is bounded like every queue of this plugin (ADR-3019 D6). A file past it waits for the pass.
+inline constexpr std::size_t kRehashLeftMax = static_cast<std::size_t>(kDigestBatchFiles);
 static_assert(kDigestBatchWindow < yuzu::shared::file_search::kMaxSlice);
 
 /// The one pacing value of this plugin's reads: the listing governor, the hash worker's pacer and the stretch of a
@@ -700,6 +703,9 @@ struct StepState {
     std::optional<yuzu::shared::file_search::Clock::time_point> pass_ended_at;
     BaselineNote note{BaselineNote::starting};
     LookupQueue* lookups{nullptr}; ///< set by the owner of the queue; the step only reads from it
+    /// The file rows a cut lookup batch ended on, each waiting for a hash and listed once, in memory only: a restart
+    /// leaves them to the digest pass, which a fresh load runs at once. Never longer than kRehashLeftMax.
+    std::vector<int64_t> rehash_left;
     TagKeyHold tag_key;
     TagKeyCell* tag_key_cell{nullptr}; ///< set by the owner; where the key's state is published (null: nowhere)
 };

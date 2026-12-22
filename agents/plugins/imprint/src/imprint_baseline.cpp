@@ -502,15 +502,31 @@ std::optional<BatchOutcome> digest_files(const StepCtx& ctx, const std::vector<S
     return std::nullopt;
 }
 
+/// The tick's outcome for a batch that ended before its files did.
+TickOutcome tick_of(BatchOutcome ended) {
+    switch (ended) {
+    case BatchOutcome::more:
+    case BatchOutcome::stale:
+        return TickOutcome::more;
+    case BatchOutcome::yielded:
+    case BatchOutcome::pass_done:
+        return TickOutcome::idle;
+    case BatchOutcome::store_error:
+        return TickOutcome::store_error;
+    }
+    return TickOutcome::store_error;
+}
+
 /// One batch of a lookup's rows, read again, each through the same body as the pass. A file is re-armed (behind the
 /// settings fence) just before its own hash, never ahead of it, so a batch cut short by a stop, a deadline or a busy
 /// device leaves every file it did not reach holding the digest it was found under; only the file in flight can be
 /// left waiting for a hash. What came of each is reported to the ticket. A row that does not hold the digest it was
 /// found under, and is not waiting for a hash, is answered `mismatch` without a read. The digest position stays where
-/// it was.
+/// it was. The file the batch ended on stays waiting for a hash, so it is listed in `left` for the step's next free turn.
 TickOutcome serve_rehash(const StepCtx& ctx, const std::vector<SyncedUnit>& synced, const ExclusionPolicy& policy,
                          const fsr::GovernorLimits& limits, fsr::LoadTracker* load, const LookupWork& work,
-                         const std::vector<RehashRow>& todo, const DigestPosition& held) {
+                         const std::vector<RehashRow>& todo, const DigestPosition& held,
+                         std::vector<int64_t>& left) {
     std::vector<TicketRowResult> results;
     TickOutcome outcome = TickOutcome::more;
     DigestRun run{ctx, limits, load};
@@ -538,6 +554,8 @@ TickOutcome serve_rehash(const StepCtx& ctx, const std::vector<SyncedUnit>& sync
             continue;
         }
         if (const auto ended = digest_one(ctx, synced, policy, run, pending->front(), held, &last)) {
+            if (left.size() < kRehashLeftMax && std::ranges::find(left, row.file_row) == left.end())
+                left.push_back(row.file_row);
             // the turn the batch ended on is answered for too, unless it was cut before it was judged
             if (last.judged && last.kind == Verdict::Kind::busy)
                 results.push_back({row.file_row, "busy"});
@@ -560,7 +578,7 @@ TickOutcome serve_rehash(const StepCtx& ctx, const std::vector<SyncedUnit>& sync
 /// the step is free to go on with the baseline.
 std::optional<TickOutcome> serve_lookup(const StepCtx& ctx, const std::vector<SyncedUnit>& synced,
                                         const ExclusionPolicy& policy, const fsr::GovernorLimits& limits,
-                                        fsr::LoadTracker* load, bool tags_enabled) {
+                                        fsr::LoadTracker* load, bool tags_enabled, std::vector<int64_t>& left) {
     if (ctx.lookups == nullptr)
         return std::nullopt;
     const auto work = ctx.lookups->next();
@@ -581,7 +599,7 @@ std::optional<TickOutcome> serve_lookup(const StepCtx& ctx, const std::vector<Sy
             todo.push_back(row);
     }
     if (!todo.empty())
-        return serve_rehash(ctx, synced, policy, limits, load, *work, todo, held);
+        return serve_rehash(ctx, synced, policy, limits, load, *work, todo, held, left);
     // Then the files a tag names as leading to an asked digest, to the end of that phase; the size phase after it
     // reads from its own position, which this phase never wrote.
     std::vector<PendingFile> leading;
@@ -616,17 +634,38 @@ std::optional<TickOutcome> serve_lookup(const StepCtx& ctx, const std::vector<Sy
         });
     if (!ended)
         return TickOutcome::more; // a batch of the ticket's files was taken; the next step reads on
-    switch (*ended) {
-    case BatchOutcome::more:
-    case BatchOutcome::stale:
-        return TickOutcome::more;
-    case BatchOutcome::yielded:
-    case BatchOutcome::pass_done:
-        return TickOutcome::idle;
-    case BatchOutcome::store_error:
+    return tick_of(*ended);
+}
+
+/// The files a cut rehash batch left waiting, hashed at the step's next free turn: one read of which are still
+/// pending (a row that is not is dropped), then the pass's own body for the rest under the held digest position. A
+/// row leaves the list only once its result is stored, so one that was cut, found busy or refused as stale stays.
+/// Answers the tick's outcome when this step is spent on the list, and nothing when it is free to go on.
+std::optional<TickOutcome> drain_rehash_left(const StepCtx& ctx, const std::vector<SyncedUnit>& synced,
+                                             const ExclusionPolicy& policy, const fsr::GovernorLimits& limits,
+                                             fsr::LoadTracker* load, std::vector<int64_t>& left) {
+    if (left.empty())
+        return std::nullopt;
+    const auto pending = ctx.db.pending_of_rows(left);
+    if (!pending) {
+        spdlog::warn("Imprint: the files a lookup left waiting could not be read: {}", pending.error());
         return TickOutcome::store_error;
     }
-    return TickOutcome::store_error;
+    std::erase_if(left, [&](int64_t row) {
+        return std::ranges::find(*pending, row, &PendingFile::file_row) == pending->end();
+    });
+    if (pending->empty())
+        return std::nullopt;
+    const auto cursor = ctx.db.digest_cursor();
+    if (!cursor) {
+        spdlog::warn("Imprint: the digest position could not be read: {}", cursor.error());
+        return TickOutcome::store_error;
+    }
+    const DigestPosition held{cursor->after_size, cursor->after_row};
+    const auto ended = digest_files(
+        ctx, synced, policy, limits, load, *pending, [&](const PendingFile&) { return held; },
+        [&](const PendingFile& file) { std::erase(left, file.file_row); });
+    return ended ? tick_of(*ended) : TickOutcome::more;
 }
 
 } // namespace
@@ -1145,7 +1184,7 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
                             ctx.boundary.now() - *state.pass_ended_at >= kDigestRetryInterval;
     // A lookup waiting for the worker is a reason to go on whatever the pass is due for.
     const bool lookup_waiting = ctx.lookups != nullptr && ctx.lookups->next().has_value();
-    if (walking.empty() && !digest_due && !lookup_waiting)
+    if (walking.empty() && !digest_due && !lookup_waiting && state.rehash_left.empty())
         return TickOutcome::idle;
     const int64_t asking = walking.empty() ? synced.units.front().volume_id : walking.front()->volume_id;
 
@@ -1170,8 +1209,11 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
 
     // A lookup waiting for hashes is served before the walk and the pass: it is an operator holding a request open.
     const fsr::GovernorLimits limits = pace_limits();
-    if (const auto served = serve_lookup(ctx, synced.units, policy, limits, &load, settings.tags_enabled))
+    if (const auto served =
+            serve_lookup(ctx, synced.units, policy, limits, &load, settings.tags_enabled, state.rehash_left))
         return *served;
+    if (const auto drained = drain_rehash_left(ctx, synced.units, policy, limits, &load, state.rehash_left))
+        return *drained;
 
     // Walk first: a walking volume that answers takes the whole step, and the digests wait for it. A volume whose
     // read does not answer is passed over for this step, so it holds back no other volume; with no answering
