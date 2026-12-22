@@ -1065,7 +1065,10 @@ mv "$INCOMING_PLIST" "$PLIST"
 if [[ "$MODE" == "bundle" ]]; then
     chown -R root:wheel "$APP"
     chmod -R -N "$APP"
-    chmod -R go-w "$APP"
+    # Explicit modes, not only the removal of write bits: a bundle built under a restrictive umask must
+    # still be traversable, and its session helper runnable, by every signed-in user. X adds execute to
+    # directories and to files that are already executable.
+    chmod -R u=rwX,go=rX "$APP"
     harden_managed_plugins "$MANIFEST"
     bundle_args="$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")"
     # Explicit: on bash 3.2 a failing [[ ]] does not trigger errexit (G8-S5).
@@ -1082,7 +1085,7 @@ else
     fi
     chown root:wheel "$LOOSE_BIN/yuzu-session-helper"
     chmod -N "$LOOSE_BIN/yuzu-session-helper"
-    chmod go-w "$LOOSE_BIN/yuzu-session-helper"
+    chmod 755 "$LOOSE_BIN/yuzu-session-helper"
     harden_managed_plugins "$MANIFEST"
 fi
 # The helper's LaunchAgent plist is root-owned on both lanes (the bundle's helper is covered by $APP above).

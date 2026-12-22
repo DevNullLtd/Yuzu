@@ -2278,6 +2278,9 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
             for name in ("agents/core/yuzu-agent", "agents/core/libyuzu_agent_core.dylib",
                          "agents/core/yuzu-session-helper", "agents/plugins/echo/echo.dylib"):
                 (bin_dir / name).write_bytes(name.encode())
+            # The linker's executables under a restrictive umask: owner-only.
+            for name in ("agents/core/yuzu-agent", "agents/core/yuzu-session-helper"):
+                (bin_dir / name).chmod(0o700)
             profile = root / "profile.provisionprofile"
             profile.write_bytes(b"profile")
             signed: list[tuple[str, str | None]] = []
@@ -2305,9 +2308,20 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                     mock.patch.object(bundle, "copy_dependency_closure", return_value={}), \
                     mock.patch.object(bundle, "require_macos_deployment_target", side_effect=record_target), \
                     mock.patch.object(bundle, "sign", side_effect=record_sign):
-                result = bundle.build(args)
+                previous_umask = os.umask(0o077)  # a restrictive build host
+                try:
+                    result = bundle.build(args)
+                finally:
+                    os.umask(previous_umask)
             helper = result / "YuzuAgent.app/Contents/MacOS/yuzu-session-helper"
             self.assertEqual(helper.read_bytes(), b"agents/core/yuzu-session-helper")
+            # Modes are explicit, not the build's umask: every directory 755, executables 755, the rest 644.
+            for directory in (result, result / "YuzuAgent.app", result / "YuzuAgent.app/Contents",
+                              result / "YuzuAgent.app/Contents/MacOS", result / "plugins"):
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o755, directory)
+            self.assertEqual(helper.stat().st_mode & 0o777, 0o755)
+            self.assertEqual((result / "YuzuAgent.app/Contents/MacOS/yuzu-agent").stat().st_mode & 0o777, 0o755)
+            self.assertEqual((result / "YuzuAgent.app/Contents/Info.plist").stat().st_mode & 0o777, 0o644)
             self.assertLess(signed.index(("yuzu-session-helper", "com.yuzu.session-helper")),
                             signed.index(("YuzuAgent.app", None)))
             # The deployment target and the build-path scan both cover the helper.

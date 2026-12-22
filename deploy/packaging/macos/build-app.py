@@ -17,6 +17,7 @@ import os
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -396,6 +397,20 @@ def verify_final_plugin_sidecar(verifier: Path, plugin: Path, trust_bundle: Path
          "--plugin-trust-bundle", str(trust_bundle)])
 
 
+def normalize_modes(root: Path) -> None:
+    """Give every directory 755 and every file 755 (an executable) or 644 (anything else).
+
+    The build's umask decides the modes of what it copies and creates; under 077 a signed-in user could not
+    traverse the installed bundle to run the session helper. Modes are not part of a code signature."""
+    for path in [root, *root.rglob("*")]:
+        if path.is_symlink():
+            continue
+        if path.is_dir():
+            path.chmod(0o755)
+        else:
+            path.chmod(0o755 if path.stat().st_mode & stat.S_IXUSR else 0o644)
+
+
 def build(args: argparse.Namespace) -> Path:
     bin_dir, profile_path, output = Path(args.bin_dir), Path(args.profile), Path(args.output_dir)
     if output.exists() and any(output.iterdir()):
@@ -487,6 +502,7 @@ def build(args: argparse.Namespace) -> Path:
         output.mkdir()
         shutil.move(str(app), output / "YuzuAgent.app")
         shutil.move(str(plugin_dir), output / "plugins")
+        normalize_modes(output)
         return output
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
