@@ -565,9 +565,9 @@
   },
   "privileges": [
     {
-      "grant": "None: it writes only its own store in the agent data directory and reads the fixed NTFS drives' directories and files through handle-relative opens",
+      "grant": "None: it writes its own store in the agent data directory and, with `tags_enabled` on (the default), one extended attribute (`YUZU.IMPRINT`) on each NTFS file it hashes, with attribute rights only; it reads the fixed NTFS drives' directories and files through handle-relative opens",
       "if_refused": "`error|store_unavailable: <cause>` with status `UNAVAILABLE`; nothing is moved or recreated",
-      "measured": "not measured yet",
+      "measured": "2026-12-22, one Windows 11 host, NTFS, debug build, as an elevated administrator and as SYSTEM: a tag read or write under 1 ms; the agent's service account and a standard-user token are not measured yet",
       "os": "Windows",
       "runs_as": "agent service account"
     },
