@@ -83,6 +83,14 @@ bool OutboundCircuitBreaker::room_locked(Clock::time_point now) {
     return entries_.size() < kMaxTracked;
 }
 
+bool OutboundCircuitBreaker::start_term_locked(std::int64_t epoch) {
+    const bool held = !entries_.empty();
+    entries_.clear();
+    epoch_ = epoch;
+    ++generation_;
+    return held;
+}
+
 void OutboundCircuitBreaker::grant_trial_locked(Entry& entry, Clock::time_point now) {
     entry.state = CircuitState::HalfOpen;
     entry.trial_out = true;
@@ -100,10 +108,7 @@ CircuitAdmission OutboundCircuitBreaker::admit(const CircuitKey& key,
         if (key.epoch < epoch_)
             return out; // a late worker of an older term: not tracked
         if (key.epoch > epoch_) {
-            out.transition.cleared = !entries_.empty();
-            entries_.clear();
-            epoch_ = key.epoch;
-            ++generation_;
+            out.transition.cleared = start_term_locked(key.epoch);
         }
         const auto found = entries_.find(key.connection_id);
         if (found == entries_.end()) {
@@ -248,10 +253,20 @@ void OutboundCircuitBreaker::release_permit(std::int64_t connection_id, std::uin
     }
 }
 
-void OutboundCircuitBreaker::append_open(std::vector<std::int64_t>& out,
-                                         Clock::time_point now) const noexcept {
+CircuitTransition OutboundCircuitBreaker::append_open(std::vector<std::int64_t>& out,
+                                                      std::int64_t epoch,
+                                                      Clock::time_point now) noexcept {
+    CircuitTransition t;
     try {
+        if (epoch <= 0)
+            return t; // no fence: nothing is tracked
         const std::lock_guard<std::mutex> lock{mutex_};
+        if (epoch < epoch_)
+            return t; // a late worker of an older term: lists nothing
+        if (epoch > epoch_) {
+            t.cleared = start_term_locked(epoch);
+            return t; // a new term starts empty: nothing from the old one is listed
+        }
         for (const auto& [id, entry] : entries_) {
             if (entry.state == CircuitState::Open && now < entry.open_until)
                 out.push_back(id);
@@ -259,6 +274,7 @@ void OutboundCircuitBreaker::append_open(std::vector<std::int64_t>& out,
     } catch (...) {
         // Whatever was appended stays; the connections not listed are claimed as before.
     }
+    return t;
 }
 
 OutboundCircuitBreaker::Counts OutboundCircuitBreaker::counts() const noexcept {

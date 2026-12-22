@@ -593,7 +593,7 @@ TEST_CASE("breaker: append_open lists the open connections that are not yet due"
     send(b, S::Failure, t0, 3);
 
     std::vector<std::int64_t> out{99};
-    b.append_open(out, t0 + 20s);
+    b.append_open(out, 1, t0 + 20s);
     std::ranges::sort(out);
     CHECK(out == std::vector<std::int64_t>{1, 2, 99});
     CHECK(b.counts().open == 2);
@@ -605,12 +605,60 @@ TEST_CASE("breaker: append_open lists the open connections that are not yet due"
     CHECK(b.counts().open == 1);
     CHECK(b.counts().half_open == 1);
     out.clear();
-    b.append_open(out, t0 + 20s);
+    b.append_open(out, 1, t0 + 20s);
     CHECK(out == std::vector<std::int64_t>{1});
     // At the due time connection 1 is not listed either (a claim may take its trial), though it
     // stays Open until that claim arrives.
     out.clear();
-    b.append_open(out, due);
+    b.append_open(out, 1, due);
+    CHECK(out.empty());
+    CHECK(b.counts().open == 1);
+}
+
+TEST_CASE("breaker: append_open under a newer epoch empties the table and lists nothing",
+          "[outbound_breaker]") {
+    OutboundCircuitBreaker b;
+    open_breaker(b, t0, 1); // epoch 1
+    open_breaker(b, t0, 2);
+    auto stale = b.admit(key(3), t0 + 6s); // a send of epoch 1 still in flight
+    REQUIRE(stale.kind == Kind::Closed);
+    REQUIRE(b.counts().open == 2);
+
+    std::vector<std::int64_t> out{99};
+    const auto t = b.append_open(out, 2, t0 + 20s); // the claim runs under epoch 2
+    CHECK(t.cleared);
+    CHECK_FALSE(t.changed);
+    CHECK(out == std::vector<std::int64_t>{99}); // nothing of the old term is listed
+    CHECK(b.tracked() == 0);
+    CHECK(b.counts().open == 0);
+    // A result of the earlier term that arrives now is ignored.
+    CHECK_FALSE(stale.permit.resolve(S::Failure, t0 + 21s).changed);
+    CHECK(b.tracked() == 0);
+    // A send of the new term is tracked as in a fresh breaker.
+    CHECK(b.admit(key(1, 2), t0 + 22s).kind == Kind::Closed);
+}
+
+TEST_CASE("breaker: append_open under the same epoch lists, under an older or no epoch lists "
+          "nothing and clears nothing",
+          "[outbound_breaker]") {
+    OutboundCircuitBreaker b;
+    open_breaker(b, t0, 1);
+    REQUIRE(b.admit(key(5, 2), t0).kind == Kind::Closed); // the breaker has seen epoch 2
+    // epoch 2 emptied the table when it was first seen: connection 1 is gone, open it again
+    for (int i = 0; i < 5; ++i)
+        send(b, S::Failure, t0 + std::chrono::seconds{i}, 1, 2);
+    REQUIRE(b.counts().open == 1);
+
+    std::vector<std::int64_t> out;
+    auto t = b.append_open(out, 2, t0 + 10s);
+    CHECK_FALSE(t.cleared);
+    CHECK(out == std::vector<std::int64_t>{1});
+    out.clear();
+    t = b.append_open(out, 1, t0 + 10s); // a late worker of epoch 1
+    CHECK_FALSE(t.cleared);
+    CHECK(out.empty());
+    t = b.append_open(out, 0, t0 + 10s); // no fence
+    CHECK_FALSE(t.cleared);
     CHECK(out.empty());
     CHECK(b.counts().open == 1);
 }

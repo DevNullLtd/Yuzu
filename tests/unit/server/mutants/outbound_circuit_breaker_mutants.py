@@ -118,6 +118,13 @@ ROOM_COUNTED = ("                if (!room_locked(now))\n"
 
 # append_open
 APPEND_COND = "if (entry.state == CircuitState::Open && now < entry.open_until)"
+APPEND_NEWER = ("        if (epoch > epoch_) {\n"
+                "            t.cleared = start_term_locked(epoch);\n"
+                "            return t; // a new term starts empty: nothing from the old one is "
+                "listed\n"
+                "        }\n")
+APPEND_OLDER = ("        if (epoch < epoch_)\n"
+                "            return t; // a late worker of an older term: lists nothing\n")
 
 # name, property pinned, expect ("run"), target ("hpp" | "cpp"), [(old, new), ...]
 MUTANTS = [
@@ -239,11 +246,9 @@ MUTANTS = [
         ("d += d;", "d += config.open_base;")]),
     # ---- leader term
     ("37-epoch-clear-removed", "leader term", "run", "cpp", [
-        ("            entries_.clear();\n            epoch_ = key.epoch;",
-         "            epoch_ = key.epoch;")]),
+        ("    entries_.clear();\n    epoch_ = epoch;", "    epoch_ = epoch;")]),
     ("38-epoch-generation-not-bumped", "leader term", "run", "cpp", [
-        ("            epoch_ = key.epoch;\n            ++generation_;",
-         "            epoch_ = key.epoch;")]),
+        ("    epoch_ = epoch;\n    ++generation_;", "    epoch_ = epoch;")]),
     ("39-epoch-lower-tracked", "leader term", "run", "cpp", [
         ("        if (key.epoch < epoch_)\n"
          "            return out; // a late worker of an older term: not tracked\n", "")]),
@@ -268,6 +273,10 @@ MUTANTS = [
         (APPEND_COND, "if (entry.state != CircuitState::Closed && now < entry.open_until)")]),
     ("49-append-open-omits-open", "claim feed", "run", "cpp", [
         (APPEND_COND, "if (entry.state == CircuitState::HalfOpen && now < entry.open_until)")]),
+    ("58-append-open-newer-epoch-ignored", "claim feed", "run", "cpp", [
+        (APPEND_NEWER, "")]),
+    ("59-append-open-older-epoch-listed", "claim feed", "run", "cpp", [
+        (APPEND_OLDER, "")]),
     ("50-counts-half-open-as-open", "claim feed", "run", "cpp", [
         ("++c.half_open;", "++c.open;")]),
     # ---- the permit
@@ -309,8 +318,12 @@ NOTE_RESULT = ("            note_circuit(breaker_signal(result.core.outcome, res
                "                                        mapped.throttled));\n")
 MAP_LINE = "            const MappedResult mapped = map_result(in, jitter_);\n"
 THROW_NOTE = "            note_circuit(BreakerSignal::Failure);\n"
-FEED = ("        if (deps_.circuit)\n"
-        "            deps_.circuit->append_open(excluded, claimed_at);\n")
+FEED = ("        if (deps_.circuit) {\n"
+        "            // A claim under a newer leader term empties the breaker before the list is "
+        "read.\n"
+        "            if (deps_.circuit->append_open(excluded, f->epoch, claimed_at).cleared)\n"
+        "                refresh_circuit_gauge(*deps_.circuit, deps_.metrics);\n"
+        "        }\n")
 CLAIM_CALL = "        const auto claimed = deps_.backend.claim_next(*f, kClaimTtl, excluded);\n"
 CLEAR_LINE = "                (void)deps_.circuit->clear();\n"
 SEED_CALL = "    OutboundCircuitBreaker::seed_metrics(*m);\n"
@@ -363,6 +376,12 @@ WIRING_MUTANTS = [
         ('"outbound.request.circuit_closed"', '"outbound.request.circuit_shut"')]),
     ("w20-breaker-metrics-seeded-after-the-senders-own", "the breaker's series are described first",
      "gate", "sender_cpp", [(SEED_CALL, ""), (FIRST_DESCRIBE, FIRST_DESCRIBE + SEED_CALL)]),
+    ("w22-claim-feed-without-the-epoch", "a claim under a newer term empties the breaker", "gate",
+     "sender_cpp", [("append_open(excluded, f->epoch, claimed_at)",
+                     "append_open(excluded, 0, claimed_at)")]),
+    ("w23-claim-feed-gauge-not-refreshed", "the gauge follows an emptied table", "gate",
+     "sender_cpp", [("                refresh_circuit_gauge(*deps_.circuit, deps_.metrics);\n        }\n"
+                     "        const auto claimed", "        }\n        const auto claimed")]),
     ("w21-sender-deps-holds-a-raw-pointer", "the breaker is shared, not borrowed", "gate",
      "sender_hpp", [(DEPS_MEMBER, "    OutboundCircuitBreaker* circuit = nullptr;\n")]),
 ]

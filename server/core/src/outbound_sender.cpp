@@ -1282,8 +1282,11 @@ std::size_t OutboundSender::claim_loop() {
         // connections whose circuit is open are left out too, so their requests are neither
         // claimed nor given back.
         std::vector<std::int64_t> excluded = groups_.held(quota_, claimed_at);
-        if (deps_.circuit)
-            deps_.circuit->append_open(excluded, claimed_at);
+        if (deps_.circuit) {
+            // A claim under a newer leader term empties the breaker before the list is read.
+            if (deps_.circuit->append_open(excluded, f->epoch, claimed_at).cleared)
+                refresh_circuit_gauge(*deps_.circuit, deps_.metrics);
+        }
         const auto claimed = deps_.backend.claim_next(*f, kClaimTtl, excluded);
         if (!claimed) {
             spdlog::warn("outbound_sender: claiming failed ({})",

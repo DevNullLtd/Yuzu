@@ -2918,11 +2918,17 @@ TEST_CASE("sender: a request that is claimed under a newer leader term finds the
     BreakerRig rig;
     send_failures(rig, 5);
     REQUIRE(rig.circuit->counts().open == 1);
-    rig.wrapped.honour = false;
-    rig.fence = LeaderFence{"server_background_leader", 78};
+    // The store leaves the open connection out of the claim, as it does in production
+    // (`honour` stays true). Under the same term the request waits.
     rig.transport.result = definite(201);
     queue_requests(rig, 1);
+    CHECK(rig.tick() == 0);
+    CHECK(rig.wrapped.excluded_seen.back() == std::vector<std::int64_t>{7});
+    // The leader term changes and no worker pass saw the loss: the claim loop itself empties the
+    // breaker, so the list is empty and the request is claimed and sent.
+    rig.fence = LeaderFence{"server_background_leader", 78};
     CHECK(rig.tick() == 1);
+    CHECK(rig.wrapped.excluded_seen.back().empty());
     CHECK(rig.transport.sends == 6); // sent although 30 s have not passed
     CHECK(rig.circuit->counts().open == 0);
     CHECK(rig.metrics.serialize().find(

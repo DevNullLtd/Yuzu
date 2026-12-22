@@ -21,11 +21,14 @@
 /// with the signal of the send, or release it (or let it go out of scope) when nothing was sent. A
 /// permit must not outlive the breaker that issued it. The permit's signal is applied only if it
 /// still belongs to the same table: a result that arrives after the table was cleared, after the
-/// leader's term changed, or after its trial was given up (the lease ran out and another trial was
-/// granted) is ignored.
+/// new leader term has started at the breaker (the first `admit` or `append_open` under the new
+/// epoch), or after its trial was given up (the lease ran out and another trial was granted) is
+/// ignored. A result of the earlier term that arrives before the new term has started is counted;
+/// the call that starts the new term empties whatever it counted.
 ///
-/// A new leader term (a higher epoch in the key) empties the table: the state is rebuilt from new
-/// sends on the new leader. State is in memory only and lost on restart.
+/// A new leader term (a higher epoch in the key of `admit`, or in the call of `append_open`)
+/// empties the table: the state is rebuilt from new sends on the new leader. State is in memory
+/// only and lost on restart.
 ///
 /// Pure of I/O and of any clock: `now` is passed in. No log, metric or audit call is made inside
 /// a lock; the calls return small values and the caller reports them. Thread-safe: one mutex
@@ -217,8 +220,12 @@ public:
     [[nodiscard]] CircuitAdmission admit(const CircuitKey& key, Clock::time_point now) noexcept;
 
     /// Appends the connections that are Open and not yet due, so the claim loop can leave their
-    /// work unclaimed. HalfOpen connections are not listed, so the trial can be claimed.
-    void append_open(std::vector<std::int64_t>& out, Clock::time_point now) const noexcept;
+    /// work unclaimed. HalfOpen connections are not listed, so the trial can be claimed. `epoch` is
+    /// the fence epoch of the claim: a higher one than any seen starts a new term as `admit` does
+    /// (the table is emptied, nothing is listed, and the returned transition has `cleared` set
+    /// when it held entries); a lower one, or epoch 0, lists nothing.
+    CircuitTransition append_open(std::vector<std::int64_t>& out, std::int64_t epoch,
+                                  Clock::time_point now) noexcept;
 
     struct Counts {
         std::size_t open = 0, half_open = 0;
@@ -257,6 +264,9 @@ private:
                         std::uint64_t trial) noexcept;
     /// Makes room for one new key; false when the table is still full of live entries.
     bool room_locked(Clock::time_point now);
+    /// Starts the leader term `epoch`: empties the table and makes every earlier permit stale.
+    /// True when the table held entries.
+    bool start_term_locked(std::int64_t epoch);
     void grant_trial_locked(Entry& entry, Clock::time_point now);
 
     CircuitBreakerConfig config_;

@@ -31,8 +31,9 @@ Sender wiring (outbound_sender.{hpp,cpp}; the names are the sender's own functio
      `note_circuit(BreakerSignal::Failure)` in the transport-throw catch; `note_circuit` is the
      only caller of `resolve`.
   d. No breaker call between `record_send_intent(` and `transport.send(`.
-  e. `claim_loop` feeds `append_open` before `claim_next(`, and the same list is the claim's third
-     argument.
+  e. `claim_loop` feeds `append_open` before `claim_next(`, passing the claim's fence epoch
+     (`f->epoch`), refreshes the gauge when that call emptied the table, and the same list is the
+     claim's third argument.
   f. (sender half) the metric and audit names the sender writes are exactly the breaker's four and
      two, and `seed_metrics` seeds the breaker's metrics before its own.
   g. (sender half) `SenderDeps` holds the breaker as a `shared_ptr` member; the sender declares no
@@ -589,6 +590,14 @@ def check_sender_cpp(rel, toks):
         given = split_args(toks, claims[0] + 1)
         if not fed or not given or len(given) < 3 or texts(given[2]) != texts(fed[0]):
             out.append(f"{rel}: the list append_open fills is not claim_next's third argument")
+        if len(fed) != 3 or texts(fed[1]) != ["f", "->", "epoch"]:
+            out.append(f"{rel}: append_open is not given the claim's fence epoch (f->epoch)")
+        elif len(given) >= 1 and texts(given[0]) != ["*", "f"]:
+            out.append(f"{rel}: claim_next is not given the fence the epoch was read from")
+        if not any(feeds[0] < i < claims[0]
+                   for i in calls(toks, lo_c, hi_c, "refresh_circuit_gauge")):
+            out.append(f"{rel}: claim_loop does not refresh the gauge when append_open emptied "
+                       f"the table")
 
     # f. (sender half) names, and the seed call first
     metric_names = {m[0] for m in METRICS.values()}
@@ -920,8 +929,10 @@ void OutboundSender::worker_loop(bool with_housekeeping) {
 }
 std::size_t OutboundSender::claim_loop() {
     std::vector<std::int64_t> excluded;
-    if (deps_.circuit)
-        deps_.circuit->append_open(excluded, claimed_at);
+    if (deps_.circuit) {
+        if (deps_.circuit->append_open(excluded, f->epoch, claimed_at).cleared)
+            refresh_circuit_gauge(*deps_.circuit, deps_.metrics);
+    }
     const auto claimed = deps_.backend.claim_next(*f, kClaimTtl, excluded);
     return 0;
 }
@@ -1208,9 +1219,12 @@ class SelfTest(unittest.TestCase):
     # e
     def test_claim_feed(self):
         c = SENDER_CPP
-        self.check(c, "    if (deps_.circuit)\n        deps_.circuit->append_open(excluded, claimed_at);\n", "")
+        feed = ("    if (deps_.circuit) {\n"
+                "        if (deps_.circuit->append_open(excluded, f->epoch, claimed_at).cleared)\n"
+                "            refresh_circuit_gauge(*deps_.circuit, deps_.metrics);\n"
+                "    }\n")
+        self.check(c, feed, "")
         text = self.good[c]
-        feed = "    if (deps_.circuit)\n        deps_.circuit->append_open(excluded, claimed_at);\n"
         claim = "    const auto claimed = deps_.backend.claim_next(*f, kClaimTtl, excluded);\n"
         m = dict(self.good)
         m[c] = text.replace(feed, "").replace(claim, claim + feed)
@@ -1218,6 +1232,12 @@ class SelfTest(unittest.TestCase):
         self.check(c, "claim_next(*f, kClaimTtl, excluded)", "claim_next(*f, kClaimTtl)")
         self.check(c, "claim_next(*f, kClaimTtl, excluded)", "claim_next(*f, kClaimTtl, std::vector<std::int64_t>{})")
         self.assertTrue(self.mutated(c, "append_open(excluded,", "append_open(other,"))
+        # the epoch the claim runs under
+        self.check(c, "append_open(excluded, f->epoch, claimed_at)", "append_open(excluded, claimed_at)")
+        self.check(c, "append_open(excluded, f->epoch, claimed_at)", "append_open(excluded, 0, claimed_at)")
+        self.check(c, "append_open(excluded, f->epoch, claimed_at)", "append_open(excluded, g->epoch, claimed_at)")
+        self.check(c, "            refresh_circuit_gauge(*deps_.circuit, deps_.metrics);\n    }\n    const auto claimed",
+                   "    }\n    const auto claimed")
 
     # f (sender half)
     def test_sender_names_and_seed_order(self):

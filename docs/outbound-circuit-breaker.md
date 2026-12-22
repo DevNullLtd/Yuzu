@@ -141,10 +141,13 @@ database.
   the previous leader had already found to be failing. Each of those that is ambiguous ends a request
   in `needs_resolution`, so the limit is five more requests to such a vendor after a handover. The
   sender's spacing and throttle holds are lost the same way.
-- Every admission and every result carries the leader's epoch. A higher epoch clears the whole table
-  (a new term starts empty), a lower epoch (a late worker of an older term) is let through untracked
-  and its result ignored, and a call with no fence is let through untracked and stopped later by the
-  fence check.
+- Every admission and every claim carries the leader's epoch. The first one under a higher epoch
+  clears the whole table (a new term starts empty) and makes every earlier send's result stale, so
+  a result of the earlier term that arrives after that is ignored. A result that arrives before
+  the first admission or claim under the new epoch is counted, and that first call empties
+  whatever it counted. A lower epoch (a late worker of an older term) is let through untracked and
+  its result is not counted, and a call with no fence is let through untracked and stopped later by
+  the fence check.
 - A replica that is not the leader clears the breaker and sets its gauge to 0, so a follower never
   exports a stale count of open circuits.
 

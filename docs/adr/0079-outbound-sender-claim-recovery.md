@@ -166,8 +166,10 @@ Each is recorded in `docs/outbound-sender.md`, "Known limits".
 17. **State is not persisted and a handover starts it closed.** The attempt table has no connection
     column and no time index, and a result string does not tell a local fault from a vendor one, so
     seeding a new leader would be a schema change. A new leader sends up to five more requests to a
-    vendor that was already failing, as the spacing state of Decision 12 is lost. Every call carries
-    the leader epoch: a higher epoch clears the table and a lower one is let through untracked.
+    vendor that was already failing, as the spacing state of Decision 12 is lost. Every admission and
+    every claim carries the leader epoch: the first one under a higher epoch clears the table and
+    makes the results of earlier sends stale (a result that arrives before that call is counted and
+    that call empties it), and a lower epoch is let through untracked.
 18. **It fails open and holds no lock across work.** The breaker reduces load on a vendor; it is not
     a safety control, so an internal failure admits the send and drops the signal. Its lock covers
     short in-memory steps only, never a send, a store call, a log line, a metric or an audit write.
