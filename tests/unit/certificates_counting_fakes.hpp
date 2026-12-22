@@ -459,33 +459,52 @@ struct SlicesRun {
     }
 };
 
-/// Runs the slices of one scan over `plan` to its end under the cursor each one answers with. `carry` null: every slice asks
-/// its source. `slice_bytes` and `tail` are the slice's size and the room it keeps for its closing rows.
-[[nodiscard]] inline SlicesRun run_slices(std::vector<cd::Source>& plan, cd::CarrySlot* carry = nullptr, std::size_t slice_bytes = 1u << 20,
-                                          std::size_t tail = 256u << 10, std::size_t max_slices = 5000) {
+/// What one slice wrote and the cursor it answered with (empty: the scan is done).
+struct OneSlice {
+    SliceRows rows;
+    std::string status;
+    std::string cursor;
+};
+
+/// One slice over `plan` from `cursor`. `slice_bytes` and `tail` are the slice's size and the room it keeps for its closing
+/// rows; `adjust` sets anything else of the slice's environment (the stop, the load's yield).
+[[nodiscard]] inline OneSlice run_one_slice(std::vector<cd::Source>& plan, cd::CarrySlot* carry, const std::string& cursor,
+                                            std::size_t slice_bytes = 1u << 20, std::size_t tail = 256u << 10,
+                                            const std::function<void(cd::SliceEnv&)>& adjust = {}) {
     st::Key key{};
     for (std::size_t i = 0; i < key.size(); ++i)
         key[i] = static_cast<unsigned char>(0x42 + i);
+    const cd::Request req = cd::parse_request([&](std::string_view name) { return name == "cursor" ? cursor : std::string{}; });
+    cd::SliceEnv env;
+    env.request = &req;
+    env.make_plan = [&plan] { return plan; };
+    env.key.value = key;
+    env.decode = counting_decode;
+    env.slice_bytes = slice_bytes;
+    env.tail_reserve = tail;
+    env.carry = carry;
+    if (adjust)
+        adjust(env);
+    OneSlice out;
+    const cd::SliceResult result = cd::run_slice(env, [&](std::string_view row) { out.rows.emplace_back(row); });
+    out.status = result.status;
+    for (const std::string& row : out.rows)
+        if (row.starts_with("cursor|"))
+            out.cursor = row.substr(7);
+    return out;
+}
+
+/// Runs the slices of one scan over `plan` to its end under the cursor each one answers with. `carry` null: every slice asks
+/// its source.
+[[nodiscard]] inline SlicesRun run_slices(std::vector<cd::Source>& plan, cd::CarrySlot* carry = nullptr, std::size_t slice_bytes = 1u << 20,
+                                          std::size_t tail = 256u << 10, std::size_t max_slices = 5000) {
     SlicesRun out;
     std::string cursor;
     for (std::size_t n = 0; n < max_slices; ++n) {
-        const cd::Request req = cd::parse_request([&](std::string_view name) { return name == "cursor" ? cursor : std::string{}; });
-        cd::SliceEnv env;
-        env.request = &req;
-        env.make_plan = [&plan] { return plan; };
-        env.key.value = key;
-        env.decode = counting_decode;
-        env.slice_bytes = slice_bytes;
-        env.tail_reserve = tail;
-        env.carry = carry;
-        SliceRows rows;
-        const cd::SliceResult result = cd::run_slice(env, [&](std::string_view row) { rows.emplace_back(row); });
-        out.status.push_back(result.status);
-        cursor.clear();
-        for (const std::string& row : rows)
-            if (row.starts_with("cursor|"))
-                cursor = row.substr(7);
-        out.slices.push_back(std::move(rows));
+        OneSlice slice = run_one_slice(plan, carry, cursor, slice_bytes, tail);
+        out.status.push_back(slice.status);
+        cursor = slice.cursor;
+        out.slices.push_back(std::move(slice.rows));
         if (cursor.empty())
             break;
     }

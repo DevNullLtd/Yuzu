@@ -2515,6 +2515,17 @@ inline void end_in_source(SliceRun& s, SourceRun& run, std::size_t si, std::stri
            next.pending_row == cur.pending_row && next.missed == cur.missed;
 }
 
+/// A busy answer sends the request's own cursor back, so the tail the slice holds for it (the one it was served, or the one
+/// it was about to keep) is kept under that token for the call that retries it. Nothing is kept for a call with no cursor.
+inline void keep_for_retry(SliceRun& s, const std::string& cursor) {
+    if (!s.env.carry || cursor.empty())
+        return;
+    if (s.keep)
+        s.env.carry->keep(carry_key(cursor), std::move(*s.keep));
+    else if (s.carried)
+        s.env.carry->keep(carry_key(cursor), std::move(*s.carried));
+}
+
 /// The request, the key, the cursor and the busy answer, before any plan is built or any source read. Fills `cur`;
 /// returns the finished answer when the slice is already answered.
 [[nodiscard]] inline std::optional<SliceResult> open_slice(const SliceEnv& env, SliceAnswer& ans, const std::vector<Stage>& stages,
@@ -2876,6 +2887,7 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
         if (const std::string_view why = s.env.yield_reason(); !why.empty()) { // the load cut it: no slice, the cursor goes back
             if (!ans.req.cursor.empty())
                 ans.cursor(ans.req.cursor);
+            keep_for_retry(s, ans.req.cursor);
             ans.trailer("busy", why, cur.sequence, ans.carried(cur));
             return ans.result;
         }
@@ -2972,6 +2984,7 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
             // cursor was issued over, ask again
             if (!plan_unanswered.empty() && detail::done_digest(plan, plan.size()) != cur.plan_digest) {
                 ans.cursor(req.cursor);
+                detail::keep_for_retry(s, req.cursor);
                 ans.trailer("busy", plan_unanswered, cur.sequence, ans.carried(cur)); // nothing was read
                 return ans.result;
             }

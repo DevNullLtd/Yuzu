@@ -764,6 +764,48 @@ TEST_CASE("a tail of small objects with large properties is carried to the byte 
     CHECK(cc::scan_equal(slices_of(kept), slices_of(again)));
 }
 
+TEST_CASE("a busy answer keeps the carry: the retry of the same cursor is served the tail and reads no source",
+          "[certificates_resume][carry][busy]") {
+    cc::ListSource list;
+    list.n = 600;
+    std::vector<cd::Source> plan = {list.source()};
+    cc::CountingCarry carry;
+    constexpr std::size_t kSliceBytes = 16u << 10, kTail = 8u << 10; // a slice of a few rows: it ends inside the read
+    const cc::OneSlice first = cc::run_one_slice(plan, &carry, {}, kSliceBytes, kTail);
+    REQUIRE_FALSE(first.cursor.empty());
+    REQUIRE(carry.holds()); // the slice ended inside the read and kept its tail under the cursor it answered with
+    const std::size_t reads = list.reads.size();
+    const std::size_t hits = carry.hits;
+
+    SECTION("the device's load cut the slice before it moved") {
+        const cc::OneSlice busy = cc::run_one_slice(plan, &carry, first.cursor, kSliceBytes, kTail, [](cd::SliceEnv& env) {
+            env.stop = [] { return true; };
+            env.yield_reason = [] { return std::string_view("cpu"); };
+        });
+        CHECK(busy.status == "busy");
+        CHECK(busy.cursor == first.cursor);
+    }
+    SECTION("a plan that holds a source whose read did not answer") {
+        cd::Source missed;
+        missed.id = "fake:zz-missed";
+        missed.kind = "file";
+        missed.unanswered = "deadline_exceeded";
+        std::vector<cd::Source> changed = plan;
+        changed.push_back(std::move(missed));
+        const cc::OneSlice busy = cc::run_one_slice(changed, &carry, first.cursor, kSliceBytes, kTail);
+        CHECK(busy.status == "busy");
+        CHECK(busy.cursor == first.cursor);
+    }
+    CHECK(list.reads.size() == reads); // the busy call read nothing
+    CHECK(carry.hits == hits + 1);     // it was served the tail and kept it again
+    REQUIRE(carry.holds());
+    const cc::OneSlice retry = cc::run_one_slice(plan, &carry, first.cursor, kSliceBytes, kTail);
+    CHECK(retry.status == "ok");
+    CHECK(carry.hits == hits + 2);
+    CHECK(list.reads.size() == reads); // the retry was served from the tail
+    CHECK(std::ranges::any_of(retry.rows, [](const std::string& r) { return r.starts_with("cert|"); }));
+}
+
 TEST_CASE("a slice that consumed the carry has made its first read: a cut after it spends no try", "[certificates_resume][carry]") {
     cc::ListSource list;
     list.n = 600;
