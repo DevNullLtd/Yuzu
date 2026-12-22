@@ -8,14 +8,20 @@
 // refused unless it is a token this harness issued), as a body, and as a body the harness seals and opens again, so
 // a mutation of any field reaches the field checks.
 //
-// Seeds (tests/fuzz/corpus/fuzz_cert_cursor): two tokens this harness's key issued (a source cursor and a parked
-// one, for the first way) and the two bodies they seal (for the other two). The key is the one below.
+// A fourth way: the text of a file position (the position field of a cursor, certificates_cursor.hpp decode_file_pos),
+// whose number bounds, guard rule and field count must hold for any text.
 //
-// It includes sealed_token.hpp and the standard library only: the container build (.clusterfuzzlite/build.sh)
+// Seeds (tests/fuzz/corpus/fuzz_cert_cursor): two tokens this harness's key issued (a source cursor and a parked
+// one, for the first way) and the two bodies they seal (for the other two), and one file position (the fourth way).
+// The key is the one below.
+//
+// It includes certificates_cursor.hpp, which reaches cert_budget.hpp, file_search_cursor.hpp (and with it
+// file_search_position.hpp and base64.hpp), fs_read.hpp (and with it secret_bytes.hpp) and sealed_token.hpp (and with
+// it hmac_sha256.hpp and sha256.hpp), and the standard library: the container build (.clusterfuzzlite/build.sh)
 // compiles in-tree sources with no dependency manager.
 //
 // Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh - keep the two in sync when adding sources. A
-// source outside agents/shared/sealed_token* needs the path filter of both cflite workflows (cflite-pr.yml,
+// source in agents/shared that this target reaches needs the path filter of both cflite workflows (cflite-pr.yml,
 // cflite-batch.yml); the .clusterfuzzlite/README.md targets table carries this target's row.
 
 #include "../../agents/plugins/certificates/src/certificates_cursor.hpp"
@@ -71,5 +77,18 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         require(cd::encode_cursor_body(*sealed) == raw);
     require(!cd::decode_cursor(token, kOtherKey));
     require(!cd::decode_cursor(token, kKey, kOtherShape));
+
+    // As a file position: total; an accepted one holds every field inside its bound (so it re-encodes inside the size the
+    // walk's cursor is sized for) and is the same position after its own encoding.
+    if (const auto pos = cd::detail::decode_file_pos(raw)) {
+        require(pos->skip <= cd::kMaxFilePosCount && pos->count <= cd::kMaxFilePosCount);
+        require(pos->tries < cd::kMaxReadTries && pos->passed <= cd::kBatchCandidates && pos->passes < cd::kMaxPassSlices);
+        require(pos->guard.empty() == (pos->passed == 0));
+        require(pos->stamp.has_value() || pos->count == 0);
+        const auto again = cd::detail::decode_file_pos(cd::detail::encode_file_pos(*pos));
+        require(again && again->pos == pos->pos && again->skip == pos->skip && again->stamp == pos->stamp &&
+                again->count == pos->count && again->tries == pos->tries && again->passed == pos->passed &&
+                again->guard == pos->guard && again->passes == pos->passes);
+    }
     return 0;
 }
