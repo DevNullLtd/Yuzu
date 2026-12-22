@@ -2469,8 +2469,9 @@ constexpr std::array<const char*, 8> kDerivedKeys{
     "cpu_generation", "cpu_generation_source", "marketing_name", "marketing_name_source"};
 
 HardwareCiDetail detail_with_scalars(std::string chassis_type, std::string model,
-                                     std::string cpu_model) {
-    HardwareCiDetail d = v2_detail({});
+                                     std::string cpu_model,
+                                     std::vector<DeviceCiSection> sections = {}) {
+    HardwareCiDetail d = v2_detail(std::move(sections));
     auto rec = **d.ci;
     rec.chassis_type = std::move(chassis_type);
     rec.model = std::move(model);
@@ -2550,8 +2551,9 @@ TEST_CASE("hardware_ci_scalars_json: sentinel inputs derive nothing",
     }
 }
 
-// Derivation never reads a section: the same sections served beside derivable and blanked scalars
-// are byte-identical, whatever their verdict, and the faults agree.
+// Derivation never reads a section: the `ci.sections` that `hardware_ci_json` serves beside
+// derivable and beside blanked scalars are byte-identical, whatever their verdict, and the faults
+// agree. The comparison runs through `hardware_ci_json`, the function that adds the derived cells.
 TEST_CASE("hardware_ci_scalars_json: derived cells leave every section verdict untouched",
           "[hardware][model][json][derived][sections]") {
     auto unmatched = make_section("volume", "ok", "", {{"V", "/", "/dev/x", "apfs", "1", "-"}});
@@ -2568,20 +2570,24 @@ TEST_CASE("hardware_ci_scalars_json: derived cells leave every section verdict u
         unmatched,
         bad_digest,
     };
-    DeviceCiRecord derivable;
-    derivable.chassis_type = "Notebook";
-    derivable.model = "Mac16,10";
-    derivable.cpu_model = "Apple M4";
-    const DeviceCiRecord blanked; // every derivable scalar blank
-    const auto with = served_ci_sections(derivable, sections);
-    const auto without = served_ci_sections(blanked, sections);
-    REQUIRE(with.faults.size() == sections.size());
-    CHECK(with.json == without.json);
-    CHECK(with.faults == without.faults);
-    CHECK(with.json.dump() == without.json.dump());
-    // The two withheld sections are really withheld, so the comparison covered every verdict.
-    CHECK(with.faults[4] == SectionFault::RowCount);
-    CHECK(with.faults[5] == SectionFault::Content);
+    const auto derivable = detail_with_scalars("Notebook", "Mac16,10", "Apple M4", sections);
+    const auto blanked = detail_with_scalars("", "", "", sections); // every derivable scalar blank
+    const auto with = hardware_ci_json(derivable, 0);
+    const auto without = hardware_ci_json(blanked, 0);
+    // The deriving path ran on one side and derived nothing on the other.
+    REQUIRE_FALSE(with["ci"]["device_type"].is_null());
+    REQUIRE(without["ci"]["device_type"].is_null());
+    REQUIRE(with["ci"]["sections"].size() == sections.size());
+    CHECK(with["ci"]["sections"] == without["ci"]["sections"]);
+    CHECK(with["ci"]["sections"].dump() == without["ci"]["sections"].dump());
+    // The served faults agree, and the two withheld sections are really withheld, so the
+    // comparison covered every verdict.
+    const auto with_faults = served_ci_sections(**derivable.ci, sections);
+    const auto without_faults = served_ci_sections(**blanked.ci, sections);
+    REQUIRE(with_faults.faults.size() == sections.size());
+    CHECK(with_faults.faults == without_faults.faults);
+    CHECK(with_faults.faults[4] == SectionFault::RowCount);
+    CHECK(with_faults.faults[5] == SectionFault::Content);
 }
 
 TEST_CASE("hardware_row_json: a list row carries none of the derived keys",
