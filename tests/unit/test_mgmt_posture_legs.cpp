@@ -641,3 +641,49 @@ TEST_CASE("W10 a refusal token is added once", "[mgmt_posture][windows]") {
     f.enrol = reg_ok({kid("A", {}, 5), kid("B", {}, 5)});
     CHECK(f.run().reason == "windows:mgmt_posture:enrollments:permission_denied");
 }
+
+TEST_CASE("W11 a root error after children were returned keeps the positives, never clean",
+          "[mgmt_posture][windows]") {
+    FakeWin e;
+    e.enrol = reg_ok({enrolled("A")});
+    e.enrol.win_error = 1450; // the reader cut the walk
+    e.enrol.truncated = true;
+    auto p = e.run();
+    expect(p, StatusState::constrained, "windows:mgmt_posture:enrollments:win32_1450");
+    CHECK(p.rows[1] == "mdm_enrolled|true");
+    CHECK(p.rows[2] == "mdm_provider|mdm.example.com");
+
+    FakeWin c;
+    c.cloud = reg_ok({tenant_child("aaaa")});
+    c.cloud.win_error = 1450;
+    c.cloud.truncated = true;
+    p = c.run();
+    expect(p, StatusState::constrained, "windows:mgmt_posture:cloud_join:win32_1450");
+    CHECK(p.rows[0] == "plane|aad");
+    CHECK(p.rows[3] == "tenant_id|aaaa");
+
+    FakeWin r;
+    r.enrol = reg_ok({enrolled("A")});
+    r.enrol.win_error = 5;
+    r.enrol.truncated = true;
+    p = r.run();
+    expect(p, StatusState::permission_denied, "windows:mgmt_posture:enrollments:permission_denied");
+    CHECK(p.rows[1] == "mdm_enrolled|true");
+
+    FakeWin n; // no enrolment among the children read: the cut walk is not "not enrolled"
+    n.enrol = reg_ok({internal_child("A")});
+    n.enrol.win_error = 1450;
+    n.enrol.truncated = true;
+    p = n.run();
+    expect(p, StatusState::constrained, "windows:mgmt_posture:enrollments:win32_1450");
+    CHECK(p.rows[1] == "mdm_enrolled|-");
+}
+
+TEST_CASE("W12 an absent root the reader cut is not absence", "[mgmt_posture][windows]") {
+    FakeWin f;
+    f.cloud = reg_root(3);
+    f.cloud.truncated = true;
+    const auto p = f.run();
+    expect(p, StatusState::constrained, "windows:mgmt_posture:cloud_join:win32_3");
+    CHECK(p.rows[0] == "plane|unknown");
+}

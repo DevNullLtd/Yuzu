@@ -28,7 +28,6 @@
 
 #include <cerrno>
 #include <chrono>
-#include <cstdint>
 #include <functional>
 #include <optional>
 #include <algorithm>
@@ -404,8 +403,10 @@ inline Posture posture_windows(const WindowsOs& os) {
     else
         join_ok = true;
 
-    // --- a registry read: true when the key was read (its keys are usable); `clean` is set
-    // when the answer is complete (key read in full, or the key is absent) ---
+    // --- a registry read: true when the children it returned are usable; `clean` is set
+    // when the answer is complete (key read in full, or the key is absent). A root error that
+    // came after children were returned (the reader cut the walk) keeps them: a positive
+    // that was read stands, but the answer is never clean ---
     const auto read_key = [&](std::string_view part, const char* subkey,
                               std::vector<std::string> names, yuzu::agent::win::RegRead& out,
                               bool& clean) {
@@ -419,22 +420,18 @@ inline Posture posture_windows(const WindowsOs& os) {
             fail(part, yuzu::agent::bounded_cause(out.status));
             return false;
         }
-        if (out.win_error == 2 || out.win_error == 3) {
+        if ((out.win_error == 2 || out.win_error == 3) && !out.truncated) {
             clean = true;
             return false;
         }
-        if (out.win_error == 5) {
+        if (out.win_error == 5)
             refuse(part);
-            return false;
-        }
-        if (out.win_error != 0) {
+        else if (out.win_error != 0)
             fail(part, "win32_" + std::to_string(out.win_error));
-            return false;
-        }
-        if (out.truncated)
+        else if (out.truncated)
             fail(part, "too_many");
-        clean = !out.truncated;
-        return true;
+        clean = out.win_error == 0 && !out.truncated;
+        return out.win_error == 0 || !out.keys.empty();
     };
 
     // --- Entra tenant ---
