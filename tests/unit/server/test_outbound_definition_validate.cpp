@@ -687,6 +687,12 @@ TEST_CASE("T9d body template: whole-leaf placeholders only, constant keys, bound
             {"wire key false", body(json::parse(R"({"$wire_key":false})")), Code::BadPlaceholder},
             {"wire key a string", body(json::parse(R"({"$wire_key":"true"})")),
              Code::BadPlaceholder},
+            {"request id false", body(json::parse(R"({"$request_id":false})")),
+             Code::BadPlaceholder},
+            {"request id a string", body(json::parse(R"({"$request_id":"true"})")),
+             Code::BadPlaceholder},
+            {"request id with another key", body(json::parse(R"({"$request_id":true,"b":1})")),
+             Code::BadPlaceholder},
             {"a variable inside a string is data, not a placeholder",
              body(json::parse(R"({"a":"{{item}}","b":"$var"})")), std::nullopt},
             {"depth 32", body(nested(32)), std::nullopt},
@@ -719,6 +725,75 @@ TEST_CASE("T9d body template: whole-leaf placeholders only, constant keys, bound
              Code::BodyTemplateFault},
         },
         mutation_d);
+}
+
+TEST_CASE("T9d request id placeholder: a whole body leaf, any class, never a variable",
+          "[outbound_definition]") {
+    const auto body = [](json j) {
+        return [j = std::move(j)](RequestDefinition& d) {
+            d.body_template = j;
+        };
+    };
+    // A mutation with no guarantee.
+    run(
+        {
+            {"a leaf of the body", body(json::parse(R"({"trace":{"$request_id":true}})")),
+             std::nullopt},
+            {"alongside a variable leaf",
+             body(json::parse(R"({"a":{"$var":"item"},"trace":{"$request_id":true}})")),
+             std::nullopt},
+            {"twice, in two leaves",
+             body(json::parse(R"({"a":{"$request_id":true},"b":{"$request_id":true}})")),
+             std::nullopt},
+            {"at the top of the body", body(json::parse(R"({"$request_id":true})")), std::nullopt},
+            {"inside an array and an object",
+             body(json::parse(R"({"a":[{"b":{"$request_id":true}}]})")), std::nullopt},
+            {"false", body(json::parse(R"({"trace":{"$request_id":false}})")),
+             Code::BadPlaceholder},
+            {"a string", body(json::parse(R"({"trace":{"$request_id":"abc"}})")),
+             Code::BadPlaceholder},
+            {"null", body(json::parse(R"({"trace":{"$request_id":null}})")), Code::BadPlaceholder},
+            {"a number", body(json::parse(R"({"trace":{"$request_id":1}})")), Code::BadPlaceholder},
+            {"with another key", body(json::parse(R"({"trace":{"$request_id":true,"b":1}})")),
+             Code::BadPlaceholder},
+            {"next to a variable placeholder key",
+             body(json::parse(R"({"trace":{"$request_id":true,"$var":"item"}})")),
+             Code::BadPlaceholder},
+            {"the unused variable is still reported",
+             [](RequestDefinition& d) {
+                 d.body_template = json::parse(R"({"trace":{"$request_id":true}})");
+                 d.path_segments = {Constant{"records"}};
+                 d.headers.clear();
+                 d.query.clear();
+             },
+             Code::UnusedVariable},
+        },
+        mutation_d);
+    // A class A mutation, key in the body: the request id leaf sits beside the wire key leaf and
+    // is not a second wire key.
+    run(
+        {
+            {"beside the wire key",
+             body(json::parse(
+                 R"({"ref":{"$wire_key":true},"name":{"$var":"item"},"trace":{"$request_id":true}})")),
+             std::nullopt},
+            {"the wire key twice is still refused",
+             body(json::parse(R"({"ref":{"$wire_key":true},"name":{"$var":"item"},)"
+                              R"("trace":{"$wire_key":true},"t2":{"$request_id":true}})")),
+             Code::KeyPointerFault},
+            {"in place of the wire key leaf",
+             body(json::parse(R"({"ref":{"$request_id":true},"name":{"$var":"item"}})")),
+             Code::KeyPointerFault},
+        },
+        mutation_a_body);
+    // A class A mutation, key in a header.
+    run(
+        {
+            {"in a body with no wire key",
+             body(json::parse(R"({"trace":{"$request_id":true},"name":{"$var":"item"}})")),
+             std::nullopt},
+        },
+        mutation_a_header);
 }
 
 // ---------------------------------------------------------------------------------------------
