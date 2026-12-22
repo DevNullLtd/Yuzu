@@ -720,7 +720,7 @@ A repeated parameter keeps its first value and an unknown parameter is ignored.
 - `changed_at` is when the stored record last changed content, in epoch seconds from the database clock (the same unit as `ci.last_seen`). It moves only when `content_hash` changes. It does not move on the daily sync that finds nothing new, which is why it, and not `ci.last_seen`, is the change signal. The derived cells in `ci` are not covered by it either. It is required on every row. It lives and dies with the `device_ci` row (and so does its index): a decommission deletes it.
 - `data.next_changed_since` is present on the FIRST response of a walk only: the response that carries no `cursor` and no `agent_id`. Cursor pages and `agent_id` point reads omit the key entirely (absent, not `null`, not `0`). It is the database clock when that first page is served, minus 300 seconds, in epoch seconds, and it is the value to keep for the next delta pull (see "Delta sync" below), not a property of the page. If a first response does not carry it, the filter was not applied: do not advance your watermark.
 
-An example `200` body for a page of one device (the `ci` object is shortened here: a real one carries all 34 scalar keys, and the keys are in alphabetical order on the wire):
+An example `200` body for a page of one device (the `ci` object is shortened here: a real one carries every scalar key, and the keys are in alphabetical order on the wire):
 
 ```json
 {
