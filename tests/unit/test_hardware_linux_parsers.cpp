@@ -535,6 +535,43 @@ TEST_CASE("nominal_clock_mhz: a cpufreq value is range-checked before it is roun
     CHECK(nominal_clock_mhz("", "-1", "n/a") == 0);
 }
 
+TEST_CASE("parse_cpuinfo: a negative or non-numeric processor, physical id, cpu cores or siblings reads as absent",
+          "[hardware][linux][processors]") {
+    // One block whose four numeric lines are given as text, so each can be made bad on its own.
+    const auto block = [](std::string_view processor, std::string_view physical, std::string_view cores,
+                          std::string_view siblings) {
+        return "processor\t: " + std::string{processor} + "\nmodel name\t: X\nphysical id\t: " +
+               std::string{physical} + "\nsiblings\t: " + std::string{siblings} +
+               "\ncpu cores\t: " + std::string{cores} + "\n";
+    };
+    // The good values, so a bad line changes only its own field.
+    auto good = parse_cpuinfo(block("5", "1", "4", "8"));
+    REQUIRE(good.size() == 1);
+    CHECK(good[0].first_cpu == 5);
+    CHECK(good[0].physical_id == 1);
+    CHECK(good[0].cores == 4);
+    CHECK(good[0].threads == 8);
+    for (const std::string_view bad : {"-1", "abc", "1x", "+1"}) {
+        INFO(bad);
+        auto pkgs = parse_cpuinfo(block(bad, "1", "4", "8"));
+        REQUIRE(pkgs.size() == 1);
+        CHECK(pkgs[0].first_cpu == 0);
+        CHECK(pkgs[0].physical_id == 1);
+        pkgs = parse_cpuinfo(block("5", bad, "4", "8")); // the block joins package 0
+        REQUIRE(pkgs.size() == 1);
+        CHECK(pkgs[0].physical_id == 0);
+        CHECK(pkgs[0].first_cpu == 5);
+        pkgs = parse_cpuinfo(block("5", "1", bad, "8"));
+        REQUIRE(pkgs.size() == 1);
+        CHECK(pkgs[0].cores == 0);
+        CHECK(pkgs[0].threads == 8);
+        pkgs = parse_cpuinfo(block("5", "1", "4", bad));
+        REQUIRE(pkgs.size() == 1);
+        CHECK(pkgs[0].cores == 4);
+        CHECK(pkgs[0].threads == 0);
+    }
+}
+
 TEST_CASE("parse_cpuinfo: a number outside the target type reads as absent, never wraps",
           "[hardware][linux][processors]") {
     const auto block = [](std::uint64_t processor, std::uint64_t physical, std::uint64_t cores,
