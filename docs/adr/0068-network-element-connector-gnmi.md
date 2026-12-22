@@ -121,20 +121,25 @@ devices, and F1 is the only inbound hole into the server zone. A customer may pl
 in the server zone instead and route F3 outward. Full firewall guidance ships in
 `docs/user-manual/server-admin.md` with slice 1.
 
-**gnmic features this ADR leans on, verified against its documentation and loader source on
-2026-10-03/04:** the HTTP target loader (`loader.type: http`, `interval` default 60s, basic or
-bearer auth, TLS with CA/cert/key, a JSON map of target-name → per-target config including
-`address`, `username`, `password`, `tls-ca`/`tls-cert`/`tls-key`, `tls-reload`, `skip-verify`,
-`subscriptions`, `event-tags`, `timeout`; `on-add`/`on-delete` actions; **on a fetch error it logs
-and keeps the last list unchanged — no delete is emitted; on a SUCCESSFUL response that omits a
-known target it emits a delete and runs `on-delete`**; no retry/backoff beyond the fixed
-interval); the gNMI server (`Get` from cache, `Subscribe`, `Set` relay off by default,
-`max-subscriptions`/`max-unary-rpc` caps, TLS client-auth modes); the Prometheus scrape output
-(`listen`, `expiration`, `metric-prefix`, `append-subscription-name`, `export-timestamps`,
-path-derived metric names, `source`/`subscription_name`/path-key labels, optional Consul service
-registration, TLS); clustering via `consul`/`k8s`/`redis` lockers with leader-driven target
-distribution and lock-expiry failover (deferred, D9). Not available and designed around: a live
-device `Get` and `Capabilities` through gnmic (D10).
+**gnmic features this ADR leans on, read from its online documentation and its loader source on
+2026-10-03/04 (sources: the Sources list in Context), not from a pinned release.** No gnmic
+version was recorded when they were read, so this list and every other gnmic-behaviour claim in this
+ADR (D6's loader fetch semantics, D8's output `expiration` and labels, D9, D10's cache `Get`, D11's
+defaults) is a **requirement pending validation**: slice 1 pins an image by tag and digest (D11),
+and its contract test checks each claim against that release. The features: the HTTP target loader
+(`loader.type: http`, `interval` default 60s, basic or bearer auth, TLS with CA/cert/key, a JSON map
+of target-name → per-target config including `address`, `username`, `password`,
+`tls-ca`/`tls-cert`/`tls-key`, `tls-reload`, `skip-verify`, `subscriptions`, `event-tags`,
+`timeout`; `on-add`/`on-delete` actions; **on a fetch error it logs and keeps the last list
+unchanged — no delete is emitted; on a SUCCESSFUL response that omits a known target it emits a
+delete and runs `on-delete`**; no retry/backoff beyond the fixed interval); the gNMI server (`Get`
+from cache, `Subscribe`, `Set` relay off by default, `max-subscriptions`/`max-unary-rpc` caps, TLS
+client-auth modes); the Prometheus scrape output (`listen`, `expiration`, `metric-prefix`,
+`append-subscription-name`, `export-timestamps`, path-derived metric names,
+`source`/`subscription_name`/path-key labels, optional Consul service registration, TLS); clustering
+via `consul`/`k8s`/`redis` lockers with leader-driven target distribution and lock-expiry failover
+(deferred, D9). Not available and designed around: a live device `Get` and `Capabilities` through
+gnmic (D10).
 
 ### D4 — Read-only now; `Set` reserved, not foreclosed
 
@@ -290,16 +295,16 @@ holds neither.
 - The route is the **only** code path that decrypts element credentials. It is **all-or-503**: a
   store-not-open, pool-acquire timeout, query error, audit-persist failure, or **any single
   element's decrypt failure** returns 503 with a retry hint and **never an empty or partial 200**
-  (the app-usage "503-on-degrade never empty-200" rule). gnmic keeps its last list on a 5xx
-  (verified), so a degraded core never deletes a target; a 200 that omitted a row **would** (gnmic
-  `on-delete`), which is why partial success is forbidden. A KEK rotation mid-poll therefore yields
-  the old-complete or the new-complete list, never a mix. Every fetch is audited
-  (`network_element.collector.fetch`, principal id, target count, `result`); the audit is
-  fail-closed. The response body never reaches any log. gnmic's loader sends no conditional
-  request and treats any non-200 as a failed fetch (verified in its source), so there is **no
-  `ETag`/304 path**: every poll decrypts the full list and writes one audit row; the supported
-  scale and the loader-interval floor are stated in the runbook. A `degraded` fetch names the
-  offending element id in its audit row, `get_network_element` exposes a non-secret
+  (the app-usage "503-on-degrade never empty-200" rule). gnmic keeps its last list on a 5xx (per its
+  loader source; pending validation, D3), so a degraded core never deletes a target; a 200 that
+  omitted a row **would** (gnmic `on-delete`), which is why partial success is forbidden. A KEK
+  rotation mid-poll therefore yields the old-complete or the new-complete list, never a mix. Every
+  fetch is audited (`network_element.collector.fetch`, principal id, target count, `result`); the
+  audit is fail-closed. The response body never reaches any log. gnmic's loader sends no conditional
+  request and treats any non-200 as a failed fetch (per its loader source; pending validation, D3),
+  so there is **no `ETag`/304 path**: every poll decrypts the full list and writes one audit row;
+  the supported scale and the loader-interval floor are stated in the runbook. A `degraded` fetch
+  names the offending element id in its audit row, `get_network_element` exposes a non-secret
   `credential_status: ok|unreadable`, and the runbook says to re-enter or delete each unreadable
   element — otherwise one undecryptable row stalls the whole list until it is fixed.
 - **Collector-principal integrity check**: "holds exactly `Collect`" is not a property a gate can
@@ -461,7 +466,16 @@ holds neither.
   row with the omission declared** (`omitted: {element_id, reason: purview}`), never silently; an
   unresolvable purview denies that subject only (ADR-0067 D7), never the whole call.
 - Every stored timestamp is **server receipt time**, never the element's clock (ADR-0016's
-  `last_seen` rule).
+  `last_seen` rule). Receipt time is when core received an observation from gnmic, and it is
+  **not evidence of recent contact with the element**: unlike ADR-0016's agent daemon, which
+  reports for itself, gnmic sits between core and the element, so a resubscribe snapshot or a
+  replay of gnmic's cache can deliver old state under a new receipt time. An observation or edge
+  row's `first_seen`/`last_seen` therefore says when Yuzu last heard of the fact, not when the
+  element last asserted it. Contact freshness comes only from the D9 per-target liveness signal,
+  which alone advances the element's `last_seen`; whichever liveness signal slice 1 picks must be
+  one a replay cannot advance (for the heartbeat path, a sample counts only when its element
+  timestamp is newer than the last one accepted). An element's reachability (`state`) is decided
+  from that signal alone, never from receipt time or cache eviction.
 
 ### D8 — Prometheus: per-element series live only on gnmic; the server exposes aggregates only
 
@@ -567,7 +581,8 @@ holds neither.
 
 ### D10 — MCP/REST surface: five read-only tools; `Get` is a **cache read** keyed by canonical fact
 
-**Verified 2026-10-03 against gnmic's docs:** gnmic's gNMI server serves `Get` **from its local
+**Per gnmic's documentation as read on 2026-10-03 (pending validation against the pinned
+release, D3):** gnmic's gNMI server serves `Get` **from its local
 cache of subscribed notifications** (original timestamps preserved), relays `Set` only when
 `read-only: false`, and **does not implement `Capabilities`**. Its REST API manages targets and
 subscriptions only; there is no on-demand device RPC. So under D3 there is no *live* `Get` and no
@@ -665,7 +680,8 @@ subscriptions only; there is no on-demand device RPC. So under D3 there is no *l
   `-uat`/`-full-uat` composes and the reference `docker-compose.yml` behind the profile; and its
   digest pin is guarded by the **slice-1 contract test against the pinned image** (loader JSON
   shape, cache
-  `Get`, label names, `tls-reload`, `expiration`), which also guards `source`-label and loader
+  `Get`, label names, `tls-reload`, `expiration`, and every other gnmic claim D3 marks pending
+  validation), which also guards `source`-label and loader
   semantics across bumps. gnmic is a **separate process** (Apache-2.0, nothing linked). The
   digest is content-addressed and survives a by-digest registry mirror; a tag-only mirror must
   re-pin; customers scan it as a third-party image (Yuzu's release SBOM/cosign covers Yuzu images

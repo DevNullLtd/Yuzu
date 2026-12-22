@@ -142,6 +142,15 @@ a Warsaw laptop's process tree (out of purview): permitted, audited, no Incident
 - Incident store and lifecycle; the `Incident` securable (`Write`, `Approve`, `Read`); maximum
   time box; renewal; what happens when the approver is deprovisioned (ADR-2001) or the time box
   lapses mid-request; export format and tamper-evidence beyond the content hash.
+- **Incident bounds and composition.** An Incident is an **additional gate over current RBAC and
+  confinement, not a grant** (ADR-0033 §8, "approval is a gate, not a grant"): a read made under
+  it must still pass the reader's own permission and confinement checks, and an Incident admits
+  nothing those would refuse. To be designed: its bounds — who may read under it (the requester
+  only, or named readers), which subjects, which read categories, the time range of the data it
+  opens (distinct from the Incident's own time box), and revocation before expiry — and the
+  **multi-membership rule** for a subject in more than one management group whose purview
+  declarations disagree. The treatment of unresolved and non-fleet subjects is part of the same
+  design.
 - The gate's exact signature and the re-sequencing of the post-read audit sites.
 - Writes: whether in-purview *write* actions (remote control, screen capture classes) are also
   Incident-gated. The operating need says "unhindered read/write" *outside* purview; inside, the
