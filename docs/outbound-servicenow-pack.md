@@ -37,8 +37,9 @@ the path or query. ServiceNow's usual scale for `urgency` and `impact` is 1 high
 (expected, to confirm on the target instance).
 
 **Change request.** `create_normal_change` creates a normal change. The type is fixed by the
-definition: a submit cannot choose it, and only normal changes are supported. A standard change needs
-a template, and an emergency change is not offered. `risk` is a whole number 1 to 4; which values
+definition: a submit cannot choose it, and only normal changes are supported. Standard changes are not
+supported (expected to need a template; to confirm on the target instance), and an emergency change
+is not offered. `risk` is a whole number 1 to 4; which values
 ServiceNow accepts, and whether it keeps a value sent on create or works the risk out itself, is
 expected to be set by the instance, to confirm on the target instance. `assignment_group` is the
 group's `sys_id` (expected to be 32 hexadecimal characters, to confirm on the target instance), not its name; Yuzu checks only the length
@@ -159,8 +160,8 @@ to ServiceNow, because a class D definition carries none.
   request (see the known limits in [outbound requests](outbound-requests.md)). Do not submit text
   that must not leave Yuzu or be stored there.
 - The instance must have a public address.
-- The pack creates incidents and normal changes only, with the fields above. Standard changes need a
-  template and are not supported, and emergency changes are not offered. Every field of the change
+- The pack creates incidents and normal changes only, with the fields above. Standard changes are not
+  supported (expected to need a template, to confirm on the target instance), and emergency changes are not offered. Every field of the change
   definition is required, and an instance may need more. The group is a `sys_id` that Yuzu checks
   only for length. There is no read definition, so Yuzu cannot show a record's current state.
 - ServiceNow's behaviour for the change request fields and for `correlation_id` and

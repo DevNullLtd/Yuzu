@@ -132,8 +132,8 @@ for an operator**; Yuzu never decides it for you.
    record is no longer needed, `abandon`.
 6. If you send again and the first attempt did arrive late, ServiceNow now has two records. This is the known
    limit of class D. Close the extra one in ServiceNow.
-7. A `403` or `404` that repeats usually means a permanent cause (the service account lacks the right
-   to create in the table, or the path is wrong). Each request sent meanwhile also waits for an
+7. A `403` or `404` that repeats may point to a lasting cause (expected causes, to confirm on the
+   target instance: the service account lacks the right to create in the table, or the path is wrong). Each request sent meanwhile also waits for an
    operator, so fix the cause first, then resolve the waiting requests.
 
 When a later release adds lookups for this pack (class C), a probe will answer step 4 for you. Until
