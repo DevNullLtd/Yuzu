@@ -1062,17 +1062,20 @@ std::string tlv(unsigned char tag, const std::string& content) {
 const std::string kSignedDataOidTlv = std::string("\x06\x09\x2A\x86\x48\x86\xF7\x0D\x01\x07\x02", 11);
 const std::string kDataOidTlv = std::string("\x06\x09\x2A\x86\x48\x86\xF7\x0D\x01\x07\x01", 11);
 
-/// A SignedData with no signer whose certificate set holds `certs`, in definite lengths (DER) or, with `ber`, an outer
-/// ContentInfo of indefinite length (the form the framing leaves to OpenSSL).
-std::string signed_data(const std::vector<std::string>& certs, bool ber = false) {
+/// A SignedData with no signer whose certificate set holds `certs`, in definite lengths (DER). `ber` gives the outer
+/// ContentInfo an indefinite length and `ber_set` the certificate set one (forms the framing leaves to OpenSSL); `oid` is the
+/// encoding of the contentType.
+std::string signed_data(const std::vector<std::string>& certs, bool ber = false, bool ber_set = false,
+                        const std::string& oid = kSignedDataOidTlv) {
     std::string set;
     for (const std::string& c : certs)
         set += c;
-    const std::string body = tlv(0x02, std::string(1, '\x01')) + tlv(0x31, "") + tlv(0x30, kDataOidTlv) + tlv(0xA0, set) + tlv(0x31, "");
+    const std::string certificates = ber_set ? std::string("\xA0\x80", 2) + set + std::string("\x00\x00", 2) : tlv(0xA0, set);
+    const std::string body = tlv(0x02, std::string(1, '\x01')) + tlv(0x31, "") + tlv(0x30, kDataOidTlv) + certificates + tlv(0x31, "");
     const std::string sd = tlv(0x30, body);
     if (!ber)
-        return tlv(0x30, kSignedDataOidTlv + tlv(0xA0, sd));
-    return std::string("\x30\x80", 2) + kSignedDataOidTlv + tlv(0xA0, sd) + std::string("\x00\x00", 2);
+        return tlv(0x30, oid + tlv(0xA0, sd));
+    return std::string("\x30\x80", 2) + oid + tlv(0xA0, sd) + std::string("\x00\x00", 2);
 }
 
 /// The smallest SEQUENCE: a set entry the framing counts and no certificate decoder reads.
@@ -1147,4 +1150,41 @@ TEST_CASE("pkcs7: input the framing cannot read is handed to OpenSSL up to one M
         CHECK_FALSE(ks::parse_pkcs7_der(other, 0, budget).has_value());
         CHECK(budget.ok());
     }
+    {   // a ContentInfo whose contentType was read and is another one is shown to be no SignedData: never cut for its size
+        const std::string other = tlv(0x30, kDataOidTlv + tlv(0xA0, std::string(2u << 20, '\x00')));
+        auto budget = sc::production_budget({});
+        CHECK_FALSE(ks::parse_pkcs7_der(other, 0, budget).has_value());
+        CHECK(budget.ok());
+    }
+}
+
+TEST_CASE("pkcs7: a certificate set the framing cannot read to its end is bounded as input it cannot read",
+          "[certificates_keystore][pkcs7][framing]") {
+    const auto cut_before_openssl = [](const std::string& blob) {
+        REQUIRE(blob.size() > ks::kPkcs7UnframedBytes);
+        auto budget = sc::production_budget({});
+        const auto parsed = ks::parse_pkcs7_der(blob, 0, budget);
+        REQUIRE(parsed.has_value());
+        CHECK(parsed->objects.empty());
+        CHECK(has_gap(*parsed, "partial", "resource_exhausted"));
+        CHECK_FALSE(budget.ok());
+    };
+    const std::vector<std::string> many(1000, kLeaf); // under the cap by count: the size alone is what is cut
+    SECTION("a set of indefinite length") { cut_before_openssl(signed_data(many, false, true)); }
+    SECTION("an outer length it refuses") {
+        // five length octets are more than the reader takes: nothing of the blob is read, so the bound is the size
+        cut_before_openssl(std::string("\x30\x85\x00\x00\x10\x00\x00", 7) + std::string(2u << 20, '\x00'));
+    }
+}
+
+TEST_CASE("pkcs7: a signedData identifier of a non-minimal length is framed and its certificates are counted",
+          "[certificates_keystore][pkcs7][framing]") {
+    // OpenSSL refuses these entries (a SEQUENCE of one INTEGER is no Certificate): objects can only come from the framing
+    const std::string oid = std::string("\x06\x81\x09\x2A\x86\x48\x86\xF7\x0D\x01\x07\x02", 12);
+    const std::string blob = signed_data(std::vector<std::string>(sc::kMaxCertsPerSource + 1, kMinimalEntry), false, false, oid);
+    auto budget = sc::production_budget({});
+    const auto parsed = ks::parse_pkcs7_der(blob, 0, budget);
+    REQUIRE(parsed.has_value());
+    CHECK(parsed->objects.size() == sc::kMaxCertsPerSource);
+    CHECK(has_gap(*parsed, "partial", "resource_exhausted"));
 }

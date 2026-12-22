@@ -156,34 +156,43 @@ struct Pkcs7Deleter {
     void operator()(PKCS7* p) const noexcept { PKCS7_free(p); }
 };
 
-/// What framing alone says of a PKCS#7: `other`, the bytes are not a ContentInfo that carries SignedData; `unframed`, they
-/// are one the framing cannot read down to its certificate set; `framed`, they are a DER one and `certs` holds the
-/// elements of its set, each the exact bytes of its own SEQUENCE, at most the number asked for.
+/// What framing alone says of a PKCS#7: `other`, the bytes are shown not to be a ContentInfo that carries SignedData (the
+/// first octet is not a SEQUENCE's, or the contentType was read and is not signedData); `unframed`, any other bytes the
+/// framing cannot take down to the end of the certificate set (a length it cannot read, a field it does not expect), which
+/// reach OpenSSL only up to kPkcs7UnframedBytes; `framed`, a DER one whose certificate set was read whole (or has none) and
+/// `certs` holds the elements of the set, each the exact bytes of its own SEQUENCE, at most the number asked for.
 struct Pkcs7Framing {
     enum class Kind { other, unframed, framed } kind = Kind::other;
     std::vector<std::span<const unsigned char>> certs;
 };
 
-/// The encoding of the signedData object identifier (1.2.840.113549.1.7.2), tag and length included.
-inline constexpr std::array<unsigned char, 11> kSignedDataOid = {0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02};
+/// The content octets of the signedData object identifier (1.2.840.113549.1.7.2).
+inline constexpr std::array<unsigned char, 9> kSignedDataOid = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02};
 
 /// Frames a PKCS#7 without OpenSSL: ContentInfo, signedData, [0] SignedData, then the version, the digest algorithms, the
 /// encapsulated content and the optional [0] certificate set, definite lengths only, every read bounded by its parent
 /// (cert_der.hpp). At most `take` certificates are returned, so a set of any size costs that many spans and no allocation of
-/// what the set holds. A set entry that is not a SEQUENCE ends the framing as `unframed`.
+/// what the set holds. Only a read that shows the bytes are no SignedData gives `other`; a field that is there and cannot
+/// be read, and a set entry that is not a SEQUENCE, give `unframed`.
 [[nodiscard]] inline Pkcs7Framing frame_pkcs7(std::span<const unsigned char> b, std::size_t take) {
     Pkcs7Framing out;
-    if (b.size() < 2 + kSignedDataOid.size() || b[0] != 0x30)
-        return out;
-    const bool indefinite = b[1] == 0x80;
-    const auto ci = indefinite ? std::nullopt : der::read(b, 0, b.size());
-    const std::size_t first = indefinite ? 2 : (ci ? ci->content_off : b.size());
-    if (b.size() - first < kSignedDataOid.size() || !std::equal(kSignedDataOid.begin(), kSignedDataOid.end(), b.begin() + first))
+    if (b.empty() || b[0] != 0x30)
         return out;
     out.kind = Pkcs7Framing::Kind::unframed;
+    const bool indefinite = b.size() > 1 && b[1] == 0x80;
+    const auto ci = indefinite ? std::nullopt : der::read(b, 0, b.size());
+    if (!ci && !indefinite)
+        return out;
+    const auto type = der::read(b, indefinite ? 2 : ci->content_off, indefinite ? b.size() : ci->end());
+    if (!type)
+        return out;
+    if (type->constructed || !type->is_universal(der::kOid) || !std::ranges::equal(b.subspan(type->content_off, type->content_len), kSignedDataOid)) {
+        out.kind = Pkcs7Framing::Kind::other;
+        return out;
+    }
     if (!ci)
         return out;
-    const auto content = der::read(b, first + kSignedDataOid.size(), ci->end());
+    const auto content = der::read(b, type->end(), ci->end());
     if (!content || !content->constructed || !content->is(der::kContext, 0))
         return out;
     const auto sd = der::read(b, content->content_off, content->end());
@@ -196,20 +205,23 @@ inline constexpr std::array<unsigned char, 11> kSignedDataOid = {0x06, 0x09, 0x2
             return out;
         at = part->end();
     }
-    out.kind = Pkcs7Framing::Kind::framed;
-    const auto set = at < sd->end() ? der::read(b, at, sd->end()) : std::nullopt;
-    if (!set || !set->constructed || !set->is(der::kContext, 0))
-        return out; // no certificate set: nothing to count
-    for (std::size_t p = set->content_off; p < set->end() && out.certs.size() < take;) {
-        const auto cert = der::read(b, p, set->end());
-        if (!cert || !cert->constructed || !cert->is_universal(der::kSequence)) {
-            out.kind = Pkcs7Framing::Kind::unframed;
-            out.certs.clear();
+    if (at < sd->end()) { // the field after them: the certificate set, or the one that follows it
+        const auto set = der::read(b, at, sd->end());
+        if (!set)
             return out;
+        if (set->constructed && set->is(der::kContext, 0)) {
+            for (std::size_t p = set->content_off; p < set->end() && out.certs.size() < take;) {
+                const auto cert = der::read(b, p, set->end());
+                if (!cert || !cert->constructed || !cert->is_universal(der::kSequence)) {
+                    out.certs.clear();
+                    return out;
+                }
+                out.certs.push_back(b.subspan(cert->off, cert->end() - cert->off));
+                p = cert->end();
+            }
         }
-        out.certs.push_back(b.subspan(cert->off, cert->end() - cert->off));
-        p = cert->end();
     }
+    out.kind = Pkcs7Framing::Kind::framed;
     return out;
 }
 
@@ -226,8 +238,9 @@ inline constexpr std::array<unsigned char, 11> kSignedDataOid = {0x06, 0x09, 0x2
 /// THE SET IS COUNTED BEFORE OPENSSL SEES IT. A DER SignedData is framed first (detail::frame_pkcs7): over the budget's
 /// cap of certificates, the first kMaxCertsPerSource + 1 elements are listed by their framed bytes and the refusal of the
 /// budget is the file's gap; OpenSSL is never given the blob. A SignedData the framing cannot read is handed to OpenSSL only
-/// up to kPkcs7UnframedBytes; a larger one ends the read as a refused allocation does. Any other blob goes to OpenSSL as it
-/// is: it fails at its first element.
+/// up to kPkcs7UnframedBytes; a larger one ends the read as a refused allocation does. A blob the framing shows is no
+/// SignedData (its first octet is no SEQUENCE's, or its contentType is another) goes to OpenSSL as it is: it fails at its
+/// first element.
 [[nodiscard]] inline std::optional<cd::ParsedFile>
 parse_pkcs7_der(std::string_view bytes, std::uint64_t offset, sc::Budget& budget, std::size_t charged = 0,
                 std::unordered_multiset<std::string_view> admitted = {}) {
