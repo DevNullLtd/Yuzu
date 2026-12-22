@@ -188,7 +188,10 @@ metadata:
   description: >
     Finds the files whose stored SHA-256 equals any of up to 64 digests, from the retained file
     identity index on the device, and states how much of the device that index covers. It reads the
-    store and starts no walk; with no sizes and no rehash it hashes nothing and answers at once. An
+    store and starts no walk; with no sizes and no rehash it hashes nothing and answers at once when
+    no pending file's tag leads to an asked digest. On Windows with tags_enabled on, while a volume is
+    being built, the worker first hashes the pending files whose tag names one of the digests, and
+    the lookup waits for it for up to 30 seconds (the whole lookup is held to 60 seconds). An
     answer with no match means not found only when its coverage row reads complete. Complete means
     every file's default data stream is covered: the index holds that stream and no other, so an
     answer from a device whose filesystems keep other content streams (alternate data streams,

@@ -613,10 +613,11 @@ approved; this build declares no continuation parameter for `find`.
 **With the switch off.** While Imprint is switched off on the device (`enabled=false`) nothing is read from
 the index: the answer has no match row and its `coverage` row reads `partial` with `off=1`.
 
-**Work before the answer.** With no `sizes` and no `rehash` the call reads the store and returns; it never
-waits for the background hashing. With `tags_enabled` on, a lookup of digests also asks the worker for the pending
-files whose tag led to one of those digests (a lead, section 4, "The tag"): the worker hashes them first, in
-batches, before it hashes any file by size, and the answer reads the store afterwards. A file is a match only
+**Work before the answer.** With no `sizes`, no `rehash` and no pending file led by a tag, the call reads the
+store and returns; it never waits for the background hashing. With `tags_enabled` on, a lookup of digests also asks
+the worker for the pending files whose tag led to one of those digests (a lead, section 4, "The tag"): the worker
+hashes them first, in batches, before it hashes any file by size, the lookup waits for it for up to 30 seconds
+within its 60-second hold (below), and the answer reads the store afterwards. A file is a match only
 when its own hash says so; a lead that the hash refutes is counted as a miss. The digests wait in the queue's
 ticket in memory only, until the ticket ends. With `sizes`, the device's one worker hashes, before the index is read, the
 pending files of exactly those sizes under the same bounds, exclusions and
