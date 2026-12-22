@@ -11,6 +11,11 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "scoped_env.hpp"
+#include "test_getenv.hpp"
+
+#include <string>
+
 using yuzu::agent::env_truthy;
 
 TEST_CASE("env_truthy: affirmatives enable, everything else is false", "[agent][env][tls]") {
@@ -41,5 +46,30 @@ TEST_CASE("env_truthy: affirmatives enable, everything else is false", "[agent][
         CHECK_FALSE(env_truthy("truthy"));
         CHECK_FALSE(env_truthy("1.0"));
         CHECK_FALSE(env_truthy("yes please"));
+    }
+}
+
+TEST_CASE("get_env: unset is null, empty is empty, set is its value", "[agent][env][test_getenv]") {
+    constexpr const char* kName = "YUZU_TEST_GET_ENV_PROBE";
+
+    SECTION("unset is null") {
+        const yuzu::test::ScopedEnv scope(kName, yuzu::test::unset_tag{});
+        CHECK(yuzu::test::get_env(kName) == nullptr);
+    }
+
+#ifndef _WIN32 // the Windows CRT removes a variable whose value is set empty, so it cannot hold one
+    SECTION("empty is empty") {
+        const yuzu::test::ScopedEnv scope(kName, "");
+        const char* value = yuzu::test::get_env(kName);
+        REQUIRE(value != nullptr);
+        CHECK(*value == '\0');
+    }
+#endif
+
+    SECTION("set is its value") {
+        const yuzu::test::ScopedEnv scope(kName, "value");
+        const char* value = yuzu::test::get_env(kName);
+        REQUIRE(value != nullptr);
+        CHECK(std::string(value) == "value");
     }
 }

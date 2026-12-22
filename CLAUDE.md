@@ -85,7 +85,7 @@ four files solely for the per-file ceiling: the first holds platform/product/dat
 concerns, the second auth, access-control, and request-admission chokepoints, the third the
 read-only security-posture plugin rows, the gateway rows (upstream peer authorization, origin
 trust, mgmt-plane peer authorization), the mutating `registry` rows, the same-site write-gate row,
-the registered-CRL-source row and the approval read-tier row, the fourth Forensics /
+the registered-CRL-source row, the approval read-tier row and the four-eyes change-gate row, the fourth Forensics /
 per-user-software-data concerns (the third and fourth are the Wave 8 and Wave 10 splits). Same
 authority as this file.
 

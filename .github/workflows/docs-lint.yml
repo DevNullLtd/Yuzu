@@ -271,15 +271,14 @@ jobs:
       - name: Spark Guardian baseline-persistence drift gate (#5605)
         run: python3 -I tests/test_guardian_baseline_fleet_tags_lexical.py
 
-      # The stored rows of the file_search plugin stay in the existing Forensics read tier through one
-      # catalogue flag: no second tier, no new audit verb, the flag and the plugin name confined to a
-      # pinned handful of files. The self-test deletes each required statement in memory and proves the
-      # gate names it.
-      - name: File search read tier tripwire
-        run: python3 -I tests/test_file_search_read_tier_tripwire.py
+      # Which stored rows are in the Forensics read tier: the interaction and certificates flags, the
+      # ordinary file_search rows, no second tier or audit verb, and job_match's one reader. The self-test
+      # deletes each required statement in memory and proves the gate names it.
+      - name: Stored row tier tripwire
+        run: python3 -I tests/test_stored_row_tier_tripwire.py
 
-      - name: File search read tier tripwire self-test
-        run: python3 -I tests/test_file_search_read_tier_tripwire.py --selftest
+      - name: Stored row tier tripwire self-test
+        run: python3 -I tests/test_stored_row_tier_tripwire.py --selftest
 
       # #7858: a group role row the store refuses to create grants nothing, but its denies apply.
       # Every reader of management_group_roles is classified (the allow-only visibility join appends
@@ -302,6 +301,12 @@ jobs:
 
       - name: Policy dispatch wiring gate self-test (G01)
         run: python3 -I tests/test_policy_dispatch_wiring_lexical_selftest.py
+
+      # PR 3 gate (docs/yuzu-guardian-design-v1.1.md 7.4): the server's ForwardGuardianMessage
+      # handler may not answer INVALID_ARGUMENT until a mass-rejection rule has shipped and been
+      # proven on the rig. Lexical; the same file carries its in-memory mutation self-test.
+      - name: Guardian forward INVALID_ARGUMENT gate (PR 3 gate)
+        run: python3 -I tests/test_guardian_forward_no_invalid_argument_lexical.py
 
       # WP01: the agent re-registration proof gate stays wired into the direct and gateway ingest
       # paths (unit tests use fake hooks, so a deleted wiring line would leave them green).
@@ -356,7 +361,7 @@ jobs:
         run: python3 -I tests/test_plugin_init_failed_wiring_lexical_selftest.py
 
       # Every path-like agent.* key agent.cpp publishes to plugins is classified as reserved (the
-      # filesystem plugin refuses it) or allow-listed with a reason.
+      # files plugin refuses it) or allow-listed with a reason.
       - name: Agent reserved path keys gate
         run: python3 -I tests/test_agent_reserved_path_keys.py
 
@@ -419,7 +424,7 @@ jobs:
       # raw caller path (the refusal is Windows-only code, so this pins the shape on every host).
       # Also registered in tests/meson.build for local `meson test --suite docs` parity.
       - name: filesystem exists has no raw-path fallback
-        run: python3 tests/test_filesystem_exists_no_raw_fallback_lexical.py
+        run: python3 tests/test_files_exists_no_raw_fallback_lexical.py
 
       # Per-family seam-enforcement scaffold (ADR-0031 migration step 3, WS-A4
       # item 1): a family's presentation/handler TUs must not reach a store
@@ -478,7 +483,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The file_search plugin sources spell no call that reads a matched file's bytes, writes, syncs
+      # The files search sources spell no call that reads a matched file's bytes, writes, syncs
       # or creates a file (the pinned spellings are listed in the script's docstring), and the
       # one-approval cover of a multi-slice read keeps its single production caller (the MCP
       # execute_instruction arm). The self-test appends each forbidden spelling and deletes each
@@ -499,6 +504,15 @@ jobs:
 
       - name: Forensics tier wiring gate self-test (#4990)
         run: python3 -I tests/test_forensics_tier_wiring_lexical_selftest.py
+
+      # #10137: one action that pages the whole artifact list can use up the API quota every job
+      # shares. Uploads keep a short retention, the PR fuzz job runs with the no-op ClusterFuzz
+      # deployment, and artifact listings carry name=.
+      - name: Workflow artifact bounds gate (#10137)
+        run: python3 -I tests/test_workflow_artifact_bounds.py
+
+      - name: Workflow artifact bounds gate self-test (#10137)
+        run: python3 -I tests/test_workflow_artifact_bounds_selftest.py
 
       # #2146: server.cpp's wiring of the device action list (REST, MCP and the Actions tab), and
       # the InstructionDefinition:Read rule over its definition-derived parameters. No unit test
@@ -697,6 +711,18 @@ jobs:
       # see the BUDGET note above the shards).
       - name: DispatchCaller stamping sites gate (#9193)
         run: python3 -I tests/test_dispatch_caller_stamping_sites_lexical.py
+
+      # Four-eyes (ADR-1009, #6498): every production chokepoint call passes four_eyes_mode() as its
+      # last argument, the replay provenance has one stamping site, the state thread starts in run(),
+      # and a null state reads as StateUnknown. Own in-memory mutation self-test (about 6 s). Stdlib
+      # only.
+      - name: Four-eyes chokepoint wiring gate (#6498)
+        run: python3 -I tests/test_four_eyes_chokepoint_wiring_lexical.py
+
+      # The files that decide four-eyes are code-owned by both named owners; fails on a CODEOWNERS
+      # rule form its matcher cannot model. Own in-memory self-test. Stdlib only.
+      - name: Four-eyes CODEOWNERS coverage (#6498)
+        run: python3 -I tests/test_codeowners_four_eyes_coverage.py
 
   changelog-order:
     name: CHANGELOG order

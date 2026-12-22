@@ -49,7 +49,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <certificates_macos_parsers.hpp> // secitem_failure_reason / secitem_provenance
-#include <cert_x509.hpp>                  // yuzu::certificates_x509::parse_der_cert
+#include <cert_x509.hpp>                  // yuzu::cert_x509::parse_der_cert
 #include <macos_console_user.hpp>         // yuzu::macos::is_valid_username / system_keychain_path
 
 #include <yuzu/agent/keychain_read.hpp>   // yuzu::agent::read_keychain_bounded
@@ -61,6 +61,7 @@
 #include "local_dispatcher.hpp"
 #include "test_helpers.hpp" // yuzu::test::TempDir
 #include "scoped_env.hpp"   // yuzu::test::ScopedEnv
+#include "test_getenv.hpp"
 
 #include <Security/Security.h>
 
@@ -86,7 +87,7 @@ fs::path find_certificates_plugin() {
     const std::string lib_name = "certificates.dylib";
 
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT")) {
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT")) {
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "certificates" /
                                 lib_name);
     }
@@ -179,7 +180,7 @@ std::optional<ExpectedCert> real_root_cert() {
         return std::nullopt;
     ExpectedCert out;
     out.der = read.certs_der.front();
-    auto fields = yuzu::certificates_x509::parse_der_cert(out.der);
+    auto fields = yuzu::cert_x509::parse_der_cert(out.der);
     if (!fields.has_value())
         return std::nullopt;
     out.thumbprint = fields->thumbprint;

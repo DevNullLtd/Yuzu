@@ -622,11 +622,12 @@ TEST_CASE("component walk: every gap cause the ordered walk reports has one rule
           "[runtime][component_walk][components]") {
     using Cause = yuzu::shared::file_search::GapCause;
     using Where = GapRule::Where;
-    const std::array<Cause, 13> all{Cause::depth,         Cause::dir_unreadable,   Cause::dir_truncated,
+    const std::array<Cause, 18> all{Cause::depth,         Cause::dir_unreadable,   Cause::dir_truncated,
                                     Cause::other_device,  Cause::network_mount,    Cause::memory_cap,
                                     Cause::permission_denied, Cause::dataless,     Cause::private_namespace,
                                     Cause::name_too_long, Cause::match_cap,        Cause::reparse_unknown,
-                                    Cause::version_unreadable};
+                                    Cause::version_unreadable, Cause::hash_unreadable, Cause::hash_too_large,
+                                    Cause::hash_timed_out,     Cause::hash_busy,       Cause::reserved};
     for (const Cause c : all) {
         const GapRule r = gap_rule(c);
         INFO("cause " << static_cast<int>(c));

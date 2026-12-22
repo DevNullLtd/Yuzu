@@ -281,6 +281,7 @@ jobs:
             build-linux-asan/meson-logs/testlog.junit.xml
             build-linux-asan/meson-logs/testlog.txt
           if-no-files-found: warn
+          retention-days: 7
 
   tsan:
     name: "Sanitizers (TSan)"
@@ -453,3 +454,4 @@ jobs:
             build-linux-tsan/meson-logs/testlog.junit.xml
             build-linux-tsan/meson-logs/testlog.txt
           if-no-files-found: warn
+          retention-days: 7

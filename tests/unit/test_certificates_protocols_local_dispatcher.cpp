@@ -22,6 +22,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <yuzu/agent/action_slot.hpp>
 #include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
@@ -29,6 +30,7 @@
 #include "local_dispatcher.hpp"
 
 #include "protocols_model.hpp"
+#include "test_getenv.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -86,7 +88,7 @@ constexpr const char* kPluginExt = ".so";
 #pragma warning(disable : 4996)
 #endif
 void require_plugin_or_skip() {
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
         FAIL("certificates plugin library not found under meson test -- the plugin did not build, or "
              "link_depends is not forcing it to build before this test runs");
     WARN("certificates plugin library not found -- skipping the LocalDispatcher round-trip");
@@ -95,7 +97,7 @@ void require_plugin_or_skip() {
 fs::path find_plugin() {
     const std::string lib_name = std::string{"certificates"} + kPluginExt;
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT"))
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT"))
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "certificates" / lib_name);
     candidates.emplace_back(fs::path{"agents"} / "plugins" / "certificates" / lib_name);
     candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "certificates" / lib_name);
@@ -166,6 +168,30 @@ TEST_CASE("certificates plugin: protocols is declared on all three legs and list
     }
 }
 
+TEST_CASE("certificates plugin: protocols answers busy|action_in_progress while its family slot is held, reading nothing",
+          "[protocols][dispatcher]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::agent::StandalonePluginContext ctx("certificates", {});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    {
+        const yuzu::agent::ActionSlotHold held =
+            yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_protocols);
+        REQUIRE(held);
+        const auto r = run(*plugin, "protocols", {{"family", "ssh"}});
+        CHECK(r.rc == 0);
+        const auto rows = captured_rows(r.captured);
+        REQUIRE(rows.size() == 1); // the trailer alone: no boundary was built, nothing was read
+        INFO(rows[0]);
+        CHECK(rows[0].starts_with("protocols|busy|action_in_progress|seq=0|q="));
+        CHECK(rows[0].contains("|coverage=partial|"));
+    }
+    plugin->descriptor->shutdown(ctx.get());
+}
+
 TEST_CASE("certificates plugin: protocols answers rows of five kinds in closed vocabularies, and its cursor leads to an answer",
           "[protocols][dispatcher]") {
     auto plugin = load_plugin();
@@ -175,7 +201,7 @@ TEST_CASE("certificates plugin: protocols answers rows of five kinds in closed v
     }
     yuzu::agent::StandalonePluginContext ctx("certificates", {});
     REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
-    const std::vector<std::string> states = {"complete", "partial", "inaccessible", "unsupported", "not_attempted"};
+    const std::vector<std::string> states = {"complete", "partial", "inaccessible", "unsupported", "not_attempted", "continuing"};
     const std::vector<std::string> kinds = {"proto", "binding", "coverage", "cursor", "protocols"};
     constexpr int kMaxSlices = 4;
     std::string cursor;
@@ -190,7 +216,7 @@ TEST_CASE("certificates plugin: protocols answers rows of five kinds in closed v
         const auto rows = captured_rows(r.captured);
         REQUIRE_FALSE(rows.empty());
         const auto trailer = columns(rows.back());
-        REQUIRE(trailer.size() == 6);
+        REQUIRE(trailer.size() == 9);
         CHECK(trailer[0] == "protocols");
         if (trailer[1] == "busy") { // a loaded host answers busy: valid, and nothing more is asserted
             WARN("the host answered busy to the load reading: the rows of this answer were not asserted");
@@ -200,7 +226,10 @@ TEST_CASE("certificates plugin: protocols answers rows of five kinds in closed v
         CHECK(trailer[1] == "ok");
         CHECK(trailer[3].starts_with("seq="));
         CHECK(trailer[4].starts_with("q="));
-        CHECK((trailer[5] == "coverage=complete" || trailer[5] == "coverage=partial"));
+        CHECK(trailer[5] == "as_of=-");
+        CHECK((trailer[6] == "coverage=complete" || trailer[6] == "coverage=partial"));
+        CHECK(trailer[7].starts_with("gaps="));
+        CHECK(trailer[8].starts_with("not_attempted="));
         cursor.clear();
         for (const auto& row : rows) {
             const auto kind = columns(row)[0];
@@ -212,7 +241,7 @@ TEST_CASE("certificates plugin: protocols answers rows of five kinds in closed v
                 const auto c = columns(row); // coverage|id|kind|state|reason|rows=n
                 REQUIRE(c.size() == 6);
                 CHECK(std::ranges::find(states, c[3]) != states.end());
-                CHECK((c[4] == "-" || cp::known_reason(c[4])));
+                CHECK((c[4] == "-" || yuzu::shared::cert::is_reason(c[4])));
             }
             if (kind == "binding") {
                 const auto c = columns(row);
@@ -248,7 +277,7 @@ TEST_CASE("certificates plugin: protocols refuses a bad family and a forged curs
     };
     refuse({{"family", "bogus"}}, "bad_family");
     refuse({{"implementation", "no_such_product"}}, "unknown_implementation");
-    refuse({{"cursor", "cp1.AAAA.00000000000000000000000000000000"}}, "bad_cursor");
+    refuse({{"cursor", "cd1.AAAA.00000000000000000000000000000000"}}, "bad_cursor");
     refuse({{"cursor", "garbage"}}, "bad_cursor");
     plugin->descriptor->shutdown(ctx.get());
 }
@@ -267,8 +296,8 @@ TEST_CASE("certificates plugin: discover, list and details keep their contract b
     const auto no_thumbprint = run(*plugin, "details");
     CHECK(no_thumbprint.rc == 1);
     CHECK(captured_rows(no_thumbprint.captured) == std::vector<std::string>{"error|thumbprint parameter required"});
-    // discover still answers its own trailer, never a protocols one: a protocols cursor is not its cursor
-    const auto cross = run(*plugin, "discover", {{"cursor", "cp1.AAAA.00000000000000000000000000000000"}});
+    // discover answers its own trailer, never a protocols one; a cursor whose seal does not verify is `bad_cursor`
+    const auto cross = run(*plugin, "discover", {{"cursor", "cd1.AAAA.00000000000000000000000000000000"}});
     CHECK(cross.rc == 1);
     const auto rows = captured_rows(cross.captured);
     REQUIRE(rows.size() == 1);

@@ -46,6 +46,7 @@
 #include "runtimes_parsers.hpp"
 
 #include "runtimes_fixture_tree.hpp" // manifest decoder + materializer (shared with the python tests)
+#include "mount_table_fixtures.hpp"
 #include "test_helpers.hpp" // yuzu::test::TempDir
 
 #include <cstddef>
@@ -234,8 +235,9 @@ TEST_CASE("runtimes linux: mountinfo parsing reports the network mounts and noth
           "[runtimes][linux][mounts]") {
     // The real capture (an overlay root, proc/sysfs/tmpfs/devpts/cgroup2/ext4 bind mounts and one
     // nfs4 mount): exactly the nfs4 mount point comes back.
-    CHECK(lnx::network_mount_points(read_text_fixture("mountinfo_docker_nfs4.txt")) ==
-          std::vector<std::string>{"/mnt/nfs"});
+    const auto real = yuzu::test::listed_network_mounts(read_text_fixture("mountinfo_docker_nfs4.txt"));
+    CHECK(real.malformed == 0);
+    CHECK(real.points == std::vector<std::string>{"/mnt/nfs"});
     // SYNTHETIC lines modelled on the real ones: octal escapes decode, optional fields before the
     // separator are skipped, fuse.overlayfs is local, a malformed line names nothing.
     const std::string text =
@@ -246,9 +248,12 @@ TEST_CASE("runtimes linux: mountinfo parsing reports the network mounts and noth
         "no separator here\n"
         "14 1 0:9 /only - nfs4 h:/x rw\n"
         "15 1 0:10 / /mnt/n rw - nfs4 h:/x rw\n";
-    CHECK(lnx::network_mount_points(text) ==
-          std::vector<std::string>{"/srv/a b", "/mnt/s", "/mnt/n"});
-    CHECK(lnx::network_mount_points("").empty());
+    const auto listed = yuzu::test::listed_network_mounts(text);
+    CHECK(listed.points == std::vector<std::string>{"/srv/a b", "/mnt/s", "/mnt/n"});
+    CHECK(listed.malformed == 2); // the line with no separator and the one with no mount point
+    const auto none = yuzu::test::listed_network_mounts("");
+    CHECK(none.points.empty());
+    CHECK(none.malformed == 0);
     CHECK(lnx::unescape_mountinfo("a\\040b\\011c\\134d\\12") == "a b\tc\\d\\12"); // short escape kept verbatim
 }
 
@@ -1391,35 +1396,72 @@ TEST_CASE("runtimes linux: the read loop bounds a file whose fstat size lies (pr
 
 #endif // __linux__
 
-TEST_CASE("runtimes linux: an unreadable mount table is reported and the tree still read",
+TEST_CASE("runtimes linux: an unreadable mount table answers the status row alone, for every action",
           "[runtimes][linux][walk][mounts]") {
+    // MUTATION: removing the early return in action_rows_at walks the tree and answers its rows beside the token.
     yuzu::test::TempDir dir{"yuzu_test_runtimes_mi_"};
     std::string err;
     REQUIRE(materialize_manifest(dir.path, err));
-    lnx::WalkConfig cfg;
-    cfg.mountinfo_unreadable = true;
-    const auto run = run_leg(rt::Action::jvm, dir.path, cfg);
-    CHECK(run.rows == std::vector<std::string>{
-              "status|jvm|constrained|linux:runtimes:mountinfo_unreadable", kDebianRow, kTemurinRow});
-    CHECK(run.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    lnx::WalkConfig unreadable;
+    unreadable.mountinfo_unreadable = true;
+    for (const auto a : {rt::Action::dotnet, rt::Action::jvm, rt::Action::python}) {
+        CAPTURE(rt::action_name(a));
+        // control: the same tree with a readable table answers rows
+        CHECK(run_leg(a, dir.path, lnx::WalkConfig{}).rows.size() > 1);
+        const auto run = run_leg(a, dir.path, unreadable);
+        CHECK(run.rows == std::vector<std::string>{"status|" + std::string{rt::action_name(a)} +
+                                                    "|constrained|linux:runtimes:mountinfo_unreadable"});
+        CHECK(run.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    }
 }
 
-TEST_CASE("runtimes linux: production_config arms the guard from the shared reader's answer",
+#if defined(__linux__)
+TEST_CASE("runtimes linux: an unreadable mount table opens no candidate root", "[runtimes][linux][walk][mounts]") {
+    // MUTATION: removing the early return in action_rows_at (the rows and token alone would not show it).
+    yuzu::test::TempDir dir{"yuzu_test_runtimes_mi_open_"};
+    make_dir(dir.path / "opt/java/jdk");
+    make_dir(dir.path / "usr/lib/dotnet/sdk/8.0.100");
+    const OpenWatch jvm{dir.path / "opt/java"}, dotnet{dir.path / "usr/lib/dotnet"};
+    if (!jvm.armed || !dotnet.armed) SKIP("inotify unavailable (instance or watch limit)");
+    lnx::WalkConfig cfg;
+    cfg.mountinfo_unreadable = true;
+    for (const auto a : {rt::Action::jvm, rt::Action::dotnet}) {
+        Acc acc;
+        CHECK(lnx::action_rows_at(a, dir.path, acc, cfg).empty());
+        CHECK(acc.reason() == std::string{lnx::kTokMountinfoUnreadable});
+    }
+    CHECK_FALSE(jvm.opened());
+    CHECK_FALSE(dotnet.opened());
+}
+#endif
+
+TEST_CASE("runtimes linux: production_config arms the guard only from a table read whole",
           "[runtimes][linux][mounts]") {
-    // MUTATION: a config that never calls the reader (or drops its mounts, or reads `complete` the wrong way
-    // round) leaves the guard unarmed or the table wrongly reported unreadable.
+    // MUTATION: taking read.mounts without whole_mounts keeps the mounts of an incomplete read; inverting `!whole`
+    // reports a clean table unreadable.
     using yuzu::shared::fs_walk::NetworkMounts;
+    using yuzu::test::listed_read_of;
+    using yuzu::test::network_mount_lines;
     const auto failed = lnx::production_config(+[]() { return NetworkMounts{}; });
     CHECK(failed.network_mounts.empty());
     CHECK(failed.mountinfo_unreadable);
-    // A line the parser refused: the mounts that were parsed still guard the walk, and the table is reported.
+    // A line the parser refused: the mounts that were parsed are not a guard, and the table is unreadable.
     const auto partial =
         lnx::production_config(+[]() { return NetworkMounts{{"/mnt/nfs", "/mnt/cifs"}, false}; });
-    CHECK(partial.network_mounts == std::vector<std::string>{"/mnt/nfs", "/mnt/cifs"});
+    CHECK(partial.network_mounts.empty());
     CHECK(partial.mountinfo_unreadable);
     const auto clean = lnx::production_config(+[]() { return NetworkMounts{{"/mnt/nfs"}, true}; });
     CHECK(clean.network_mounts == std::vector<std::string>{"/mnt/nfs"});
     CHECK_FALSE(clean.mountinfo_unreadable);
+    // the kept-mount bound of the shared reader
+    const auto over = lnx::production_config(
+        +[]() { return listed_read_of(network_mount_lines(yuzu::shared::fs_walk::kMaxKeptMounts + 1)); });
+    CHECK(over.network_mounts.empty());
+    CHECK(over.mountinfo_unreadable);
+    const auto at = lnx::production_config(
+        +[]() { return listed_read_of(network_mount_lines(yuzu::shared::fs_walk::kMaxKeptMounts)); });
+    CHECK(at.network_mounts.size() == yuzu::shared::fs_walk::kMaxKeptMounts);
+    CHECK_FALSE(at.mountinfo_unreadable);
 }
 
 TEST_CASE("runtimes linux: a FIFO or directory named release is refused without blocking (SYNTHETIC)",

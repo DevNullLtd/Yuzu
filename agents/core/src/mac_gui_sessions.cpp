@@ -2,7 +2,7 @@
 
 #include "mac_gui_sessions.hpp"
 
-#include "win_bounded_run.hpp" // the shared single-flight shell (named for its first users, the Windows reads)
+#include "bounded_run.hpp" // the shared single-flight shell
 
 #if defined(__APPLE__)
 #include <yuzu/agent/scoped_cfref.hpp>
@@ -17,7 +17,7 @@ namespace yuzu::agent {
 namespace {
 
 // Process-wide: one read in flight.
-SingleFlightSlot& g_gui_sessions_slot = win::detail::new_slot();
+SingleFlightSlot& g_gui_sessions_slot = bounded_run::new_slot();
 
 #if defined(__APPLE__)
 
@@ -107,7 +107,7 @@ GuiSessionsRead read_raw() {
 
 GuiSessionsRead read_gui_sessions(std::chrono::milliseconds deadline) {
 #if defined(__APPLE__)
-    return win::detail::run_bounded_read<GuiSessionsRead>(g_gui_sessions_slot, deadline, "gui_sessions",
+    return bounded_run::run_bounded_read<GuiSessionsRead>(g_gui_sessions_slot, deadline, "gui_sessions",
                                                           [] { return read_raw(); });
 #else
     (void)deadline;
@@ -117,7 +117,7 @@ GuiSessionsRead read_gui_sessions(std::chrono::milliseconds deadline) {
 
 GuiSessionsRead read_gui_sessions_for_test(std::chrono::milliseconds deadline,
                                            const std::function<GuiSessionsRead()>& reader) {
-    return win::detail::run_bounded_read<GuiSessionsRead>(g_gui_sessions_slot, deadline, "gui_sessions",
+    return bounded_run::run_bounded_read<GuiSessionsRead>(g_gui_sessions_slot, deadline, "gui_sessions",
                                                           reader);
 }
 

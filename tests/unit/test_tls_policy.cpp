@@ -8,6 +8,7 @@
 #include <yuzu/tls_policy.hpp>
 
 #include "scoped_env.hpp"
+#include "test_getenv.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -136,11 +137,11 @@ TEST_CASE("tls_policy: tls_policy_report_lines names both protocol versions",
 TEST_CASE("tls_policy: pin_grpc_cipher_env unconditionally overwrites an inherited value",
           "[tls][tls_policy]") {
     yuzu::test::ScopedEnv guard(std::string(yuzu::tls::kGrpcCipherSuitesEnvVar), "JUNK");
-    CHECK(std::getenv(yuzu::tls::kGrpcCipherSuitesEnvVar.data()) == std::string("JUNK"));
+    CHECK(yuzu::test::get_env(yuzu::tls::kGrpcCipherSuitesEnvVar.data()) == std::string("JUNK"));
 
     CHECK(yuzu::tls::pin_grpc_cipher_env());
 
-    const char* after = std::getenv(yuzu::tls::kGrpcCipherSuitesEnvVar.data());
+    const char* after = yuzu::test::get_env(yuzu::tls::kGrpcCipherSuitesEnvVar.data());
     REQUIRE(after != nullptr);
     CHECK(std::string(after) == yuzu::tls::kTls12CipherList);
 }

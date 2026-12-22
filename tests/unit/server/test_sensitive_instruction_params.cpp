@@ -258,7 +258,7 @@ TEST_CASE("redact_tool_args_for_ticket erases the resume token from a bundle ste
          nlohmann::json::array({{{"plugin", "certificates"},
                                  {"action", "discover"},
                                  {"params", {{"cursor", "cv1.sealed-token-step"}, {"where", "x509.key.bits lt 2048"}}}},
-                                {{"plugin", "file_search"},
+                                {{"plugin", "files"},
                                  {"action", "search"},
                                  {"params", {{"root", "/data"}, {"cursor", "fsv1.sealed-token-step"}}}}})}};
     const auto out = redact_tool_args_for_ticket(bundle);
@@ -288,15 +288,15 @@ TEST_CASE("redact_tool_args_for_ticket erases the resume token from a definition
     CHECK(marked->dump().find("cursor") == std::string::npos);
 }
 
-// The protocols action pages under its own sealed cursor (`cp1`), named exactly `cursor`: the server erases it by
-// that key name in every shape, and every slice binds one approval subject while `family` stays.
+// The protocols action pages under the plugin's sealed cursor, named exactly `cursor`: the server erases it by that
+// key name in every shape, and every slice binds one approval subject while `family` stays.
 TEST_CASE("redact_tool_args_for_ticket erases the protocols cursor from a direct call, a bundle step and a definition run",
           "[server][sensitive_params]") {
     const nlohmann::json first = {{"plugin", "certificates"},
                                   {"action", "protocols"},
-                                  {"params", {{"family", "tls"}, {"cursor", "cp1.sealed-token-a.mac"}}}};
+                                  {"params", {{"family", "tls"}, {"cursor", "cd1.sealed-token-a.mac"}}}};
     nlohmann::json second = first;
-    second["params"]["cursor"] = "cp1.sealed-token-b.mac";
+    second["params"]["cursor"] = "cd1.sealed-token-b.mac";
     nlohmann::json none = first;
     none["params"].erase("cursor");
     const auto direct = redact_tool_args_for_ticket(first);
@@ -310,14 +310,14 @@ TEST_CASE("redact_tool_args_for_ticket erases the protocols cursor from a direct
     const nlohmann::json bundle = {
         {"steps", nlohmann::json::array({{{"plugin", "certificates"},
                                           {"action", "protocols"},
-                                          {"params", {{"cursor", "cp1.sealed-token-step.mac"}, {"family", "ssh"}}}}})}};
+                                          {"params", {{"cursor", "cd1.sealed-token-step.mac"}, {"family", "ssh"}}}}})}};
     const auto step = redact_tool_args_for_ticket(bundle);
     REQUIRE(step.has_value());
     CHECK(step->dump().find("sealed-token") == std::string::npos);
     CHECK(step->at("steps").at(0).at("params").at("family") == "ssh");
 
     const nlohmann::json run = {{"definition_id", "security.certificates.protocols"},
-                                {"params", {{"cursor", "cp1.sealed-token-run.mac"}, {"family", "ipsec"}}},
+                                {"params", {{"cursor", "cd1.sealed-token-run.mac"}, {"family", "ipsec"}}},
                                 {"approval_id", "unused"}};
     const auto def = redact_tool_args_for_ticket(run);
     REQUIRE(def.has_value());
@@ -410,6 +410,50 @@ TEST_CASE("cursor is an unretained key and NOT a secret key", "[server][sensitiv
         CHECK_FALSE(is_unretained_instruction_param_key(key));
     for (const auto key : kUnretainedInstructionParamKeys)
         CHECK_FALSE(is_redacted_instruction_param_key(key));
+}
+
+// `imprint.find` takes the digests it is asked for as `digests` and its `after` position beside them. The digests
+// are an indicator list: no execution record, approval subject or schedule keeps one, and so one approval covers a
+// lookup of any digests. The position, the sizes and the rehash flag are ordinary parameters and are kept.
+TEST_CASE("imprint.find: digests are erased from the execution record and the approval subject, and refused in a schedule",
+          "[server][sensitive_params]") {
+    const std::string digests(64, 'a');
+    CHECK(is_unretained_instruction_param_key("digests"));
+    CHECK_FALSE(is_unretained_instruction_param_key("digest"));
+    CHECK_FALSE(is_unretained_instruction_param_key("Digests"));
+    CHECK_FALSE(is_redacted_instruction_param_key("digests")); // not a secret: a form must not mask its field
+
+    std::unordered_map<std::string, std::string> params{
+        {"digests", digests}, {"after", "412.3"}, {"sizes", "48213"}, {"rehash", "true"}};
+    const auto kept = redact_sensitive_instruction_params(params);
+    CHECK(kept.count("digests") == 0);
+    CHECK(kept.at("after") == "412.3");
+    CHECK(kept.at("sizes") == "48213"); // a size is an ordinary parameter, kept in the record
+    CHECK(kept.at("rehash") == "true");
+    CHECK(params.count("digests") == 1); // the live dispatch still uses the raw map
+
+    const auto holds_digests = [&](const nlohmann::json& j) { return j.dump().find(digests) != std::string::npos; };
+    const nlohmann::json direct = {{"plugin", "imprint"}, {"action", "find"}, {"params", {{"digests", digests}}}};
+    REQUIRE(holds_digests(direct));
+    nlohmann::json other = direct;
+    other["params"]["digests"] = std::string(64, 'b');
+    const auto a = redact_tool_args_for_ticket(direct);
+    REQUIRE(a.has_value());
+    CHECK_FALSE(holds_digests(*a));
+    CHECK(a->dump() == redact_tool_args_for_ticket(other)->dump()); // any digests bind one subject
+    const nlohmann::json bundle = {{"steps", nlohmann::json::array({{{"plugin", "imprint"},
+                                                                    {"action", "find"},
+                                                                    {"params", {{"digests", digests}}}}})}};
+    REQUIRE(holds_digests(bundle));
+    CHECK_FALSE(holds_digests(*redact_tool_args_for_ticket(bundle)));
+    const nlohmann::json run = {{"definition_id", "crossplatform.imprint.find"},
+                                {"params", {{"digests", digests}}},
+                                {"approval_id", "unused"}};
+    REQUIRE(holds_digests(run));
+    CHECK_FALSE(holds_digests(*redact_tool_args_for_ticket(run)));
+
+    CHECK(schedule_params_contain_unretained_key(R"({"digests":"aa"})"));
+    CHECK_FALSE(schedule_params_contain_sensitive_key(R"({"digests":"aa"})"));
 }
 
 TEST_CASE("schedule_params_contain_unretained_key is true for a cursor and false without one",

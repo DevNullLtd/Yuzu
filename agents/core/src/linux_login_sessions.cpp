@@ -2,7 +2,7 @@
 
 #include "linux_login_sessions.hpp"
 
-#include "win_bounded_run.hpp" // the shared single-flight shell (named for its first users, the Windows reads)
+#include "bounded_run.hpp" // the shared single-flight shell
 
 #if defined(__linux__) && defined(YUZU_HAVE_LIBSYSTEMD)
 #include <spdlog/spdlog.h>
@@ -24,7 +24,7 @@ namespace yuzu::agent {
 namespace {
 
 // Process-wide: one read in flight.
-SingleFlightSlot& g_login_sessions_slot = win::detail::new_slot();
+SingleFlightSlot& g_login_sessions_slot = bounded_run::new_slot();
 
 #if defined(__linux__) && defined(YUZU_HAVE_LIBSYSTEMD)
 
@@ -145,7 +145,7 @@ LoginSessionsRead read_raw() {
 
 LoginSessionsRead read_login_sessions(std::chrono::milliseconds deadline) {
 #if defined(__linux__) && defined(YUZU_HAVE_LIBSYSTEMD)
-    return win::detail::run_bounded_read<LoginSessionsRead>(g_login_sessions_slot, deadline,
+    return bounded_run::run_bounded_read<LoginSessionsRead>(g_login_sessions_slot, deadline,
                                                             "login_sessions", [] { return read_raw(); });
 #else
     (void)deadline;
@@ -155,7 +155,7 @@ LoginSessionsRead read_login_sessions(std::chrono::milliseconds deadline) {
 
 LoginSessionsRead read_login_sessions_for_test(std::chrono::milliseconds deadline,
                                                const std::function<LoginSessionsRead()>& reader) {
-    return win::detail::run_bounded_read<LoginSessionsRead>(g_login_sessions_slot, deadline,
+    return bounded_run::run_bounded_read<LoginSessionsRead>(g_login_sessions_slot, deadline,
                                                             "login_sessions", reader);
 }
 

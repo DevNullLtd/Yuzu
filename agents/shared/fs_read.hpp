@@ -148,6 +148,9 @@ struct Chunk {
     yuzu::shared::SecretBytes bytes; // wiped when the chunk is destroyed
     FileStamp stamp;
     bool eof{false}; // a short read: fewer bytes than asked
+    /// Why a chunk that did not answer did not: a token with static storage (a string literal), empty when the
+    /// reader gives no reason. Set only with status `unanswered`; read_bounded carries it to the result.
+    std::string_view cause{};
 };
 
 /// The most any one chunk asks for, whatever the budget says.
@@ -180,6 +183,8 @@ struct ReadResult {
     // ok only for `complete`; partial for a stopped, budget_time or budget_bytes end; else why the read failed
     ReadStatus status{ReadStatus::unanswered};
     SecretBytes bytes;                         // only for complete, budget_bytes, budget_time and stopped
+    /// The cause of the chunk that ended a failed read, as the chunk gave it (static storage); empty for every other end.
+    std::string_view cause{};
     std::uint64_t next_offset{0};              // the first byte not yet read; a failed read: `offset`
     /// The file's stamp: pass it back as `expect` to resume. Empty until a chunk was read or `expect` was given
     /// (a read that ended before its first chunk has seen no file), and `expect` again after a failed end, so the
@@ -233,9 +238,10 @@ template <class StampFn, class ReadFn>
     out.stamp = expect;
     // A failed read is not resumable past the bytes it discards: it returns to where it began. It answers a fresh
     // result with no bytes and never touches `out`, whose block is zeroed when `out` is destroyed.
-    const auto fail = [&](ReadStatus status) {
+    const auto fail = [&](ReadStatus status, std::string_view cause = {}) {
         ReadResult failed; // stop is `failed` by default
         failed.status = status;
+        failed.cause = cause;
         failed.next_offset = offset;
         failed.stamp = expect;
         return failed;
@@ -267,7 +273,7 @@ template <class StampFn, class ReadFn>
         if (c.status == ReadStatus::partial) // a status of a whole read, never of one chunk
             return fail(ReadStatus::invalid);
         if (c.status != ReadStatus::ok)
-            return fail(c.status); // `changed` included: a chunk that says the stamp moved ends the read like any other
+            return fail(c.status, c.cause); // `changed` included: a chunk that says the stamp moved ends the read like any other
         // The answer is validated before it is used: a chunk function is a boundary. End of file is a SHORT read
         // (Chunk::eof), so one that claims it with all the bytes asked for contradicts itself.
         if (c.bytes.size() > asked || (c.bytes.empty() && !c.eof) || (c.eof && c.bytes.size() == asked) ||

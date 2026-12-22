@@ -85,14 +85,8 @@ inline bool parse_ssh_config(std::string_view text, const FileCtx& f, SshState& 
             return true;
         }
         if (kw == "include") {
-            if (!inc) { // no include function: the file is not read, and the source says so
-                out.end().partial(reason::include_unsupported);
-                return true;
-            }
             for (const auto& pattern : args)
-                if (!inc(pattern, [&](std::string_view sub, std::string_view path) {
-                        FileCtx child = f;
-                        child.path = std::string(path);
+                if (!follow_include(inc, pattern, f, out, [&](std::string_view sub, const FileCtx& child) {
                         return parse_ssh_config(sub, child, st, out, inc);
                     }))
                     return false;

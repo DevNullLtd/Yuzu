@@ -1,4 +1,4 @@
-captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash 9139daeb45d2
+captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders · leg-hash 85509cd48634
 == action=list
 proc|1|sh
 proc|8|plugin-capture
@@ -19,3 +19,9 @@ found|true
 proc|1|sh
 [result_status] UNDECLARED / UNKNOWN / 
 
+== action=detail
+process|1|0|sh|<uid>|<account>|ok|<uid>|<start-ms>|0|sleeping|0|1937408|106496|1|6|0|0|0|34816|unsupported|unsupported|unsupported|<start-token>|||||||||||
+process|2|1|sleep|<uid>|<account>|ok|<uid>|<start-ms>|0|sleeping|0|8208384|1294336|1|6|0|0|0|34816|unsupported|unsupported|unsupported|<start-token>|||||||||||
+process|3|1|plugin-capture|<uid>|<account>|ok|<uid>|<start-ms>|0|sleeping|400000|66273280|3608576|2|9|7843840|0|0|34816|unsupported|unsupported|unsupported|<start-token>|||||||||||
+summary||||||||||||||||||||||||complete||3|3|3|0|0|0|0|0|0
+[result_status] UNDECLARED / UNKNOWN / 

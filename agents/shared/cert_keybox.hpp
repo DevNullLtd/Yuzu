@@ -31,12 +31,19 @@
  *      read of it is attempted;
  *   K8 the keyblock of an OpenPGP blob frames as an OpenPGP packet stream (frame_openpgp_stream) and ends EXACTLY at
  *      its stated length.
+ * THE BUDGET. Each blob is one step of the caller's Budget (cert_budget.hpp), and so is each packet of an OpenPGP
+ * keyblock's framing (cert_openpgp.hpp). A budget that ends the framing (`stopped`) leaves the file unproven whole and
+ * unchecked for a secret blob, so no certificate is delivered from it (`capped`, nothing kept); the reason is the
+ * budget's. A stop or the cap on certificates in the split, after the file framed whole with no secret seen, keeps the
+ * certificates split so far.
+ *
  * A blob flagged secret (bit 0), or an OpenPGP keyblock holding a tag 5 or 7 packet, means no certificate from the
  * file. Trailing octets after the last blob refuse the file. K4, K5 and the secret-flag read apply to every OpenPGP or
  * X.509 blob whatever its version, and K8 to the keyblock of every OpenPGP blob whatever its version (an X.509 blob's
  * keyblock is not an OpenPGP packet stream), so a blob of another version cannot hide a secret flag by being skipped.
  * An X.509 blob (written by gpgsm into the same file), a blob of another type and an OpenPGP blob of a version other
- * than 1 are counted as unsupported and never decoded. Nothing here verifies the checksum.
+ * than 1 are counted as unsupported and never decoded; an OpenPGP certificate of a version or algorithm the decoder
+ * does not read is delivered with its bytes, as from a keyring. Nothing here verifies the checksum.
  */
 #pragma once
 
@@ -72,6 +79,7 @@ struct KeyboxFraming {
     bool whole{false};       ///< every blob framed and the last one ends exactly at the end of the buffer
     bool secret_seen{false}; ///< a blob flagged secret, or a keyblock holding a tag 5 or 7 packet
     bool capped{false};      ///< blobs past kMaxKeyboxBlobs were framed but not kept
+    bool stopped{false};     ///< the budget ended the walk: the file is neither proven whole nor refused
     KeyboxBound refused{KeyboxBound::none};
     std::vector<KeyboxBlob> blobs; ///< at most max_blobs, in file order
 };
@@ -85,8 +93,9 @@ namespace detail {
 
 } // namespace detail
 
-/// Walks EVERY blob from the first octet to the last, keeping at most `max_blobs` of them.
-[[nodiscard]] inline KeyboxFraming frame_keybox(std::span<const unsigned char> in, std::size_t max_blobs) {
+/// Walks EVERY blob from the first octet to the last, keeping at most `max_blobs` of them. Each blob is one step of
+/// `budget`, as is each packet of an OpenPGP keyblock.
+[[nodiscard]] inline KeyboxFraming frame_keybox(std::span<const unsigned char> in, std::size_t max_blobs, Budget& budget) {
     KeyboxFraming out;
     const auto refuse = [&](KeyboxBound b) {
         out.refused = b;
@@ -96,6 +105,11 @@ namespace detail {
     std::size_t at = 0;
     std::size_t index = 0;
     while (at < in.size()) {
+        if (!budget.step()) {
+            out.whole = false;
+            out.stopped = true;
+            return out;
+        }
         const std::size_t left = in.size() - at;
         if (left < 6)
             return refuse(KeyboxBound::k1); // not even a length, a type and a version
@@ -132,7 +146,12 @@ namespace detail {
             if ((flags & 1u) != 0)
                 out.secret_seen = true;
             if (blob.type == 2) {
-                const auto framing = frame_openpgp_stream(in.subspan(at + blob.keyblock_off, blob.keyblock_len));
+                const auto framing = frame_openpgp_stream(in.subspan(at + blob.keyblock_off, blob.keyblock_len), budget);
+                if (framing.stopped) {
+                    out.whole = false;
+                    out.stopped = true;
+                    return out;
+                }
                 if (!framing.whole)
                     return refuse(KeyboxBound::k8);
                 if (framing.secret_seen)
@@ -159,19 +178,23 @@ struct KeyboxCert {
 struct KeyboxSplit {
     std::vector<KeyboxCert> certs;
     std::size_t refused{0};          ///< a file that does not frame, or a certificate that is malformed
-    std::size_t unsupported{0};      ///< an OpenPGP certificate or a blob of a kind this decoder does not read (an X.509 blob too)
+    std::size_t unsupported{0};      ///< a blob of a kind this decoder does not read (an X.509 blob), or an OpenPGP blob that holds no public key
     bool secret_seen{false};         ///< no certificate is delivered from the file
-    bool capped{false};              ///< blobs, or certificates past max_certs, were not emitted
+    bool capped{false};              ///< blobs were not emitted, or the budget refused (`budget.stopped()` says why)
 };
 
 /// Splits a keybox into the certificates of its OpenPGP blobs. The file is framed whole FIRST: nothing is emitted
 /// unless it is whole, its header holds and no secret was seen.
-[[nodiscard]] inline KeyboxSplit split_keybox(std::span<const unsigned char> in, std::size_t max_certs) {
+[[nodiscard]] inline KeyboxSplit split_keybox(std::span<const unsigned char> in, Budget& budget) {
     KeyboxSplit out;
-    const auto framing = frame_keybox(in, kMaxKeyboxBlobs);
+    const auto framing = frame_keybox(in, kMaxKeyboxBlobs, budget);
     out.secret_seen = framing.secret_seen;
     if (framing.secret_seen)
         return out;
+    if (framing.stopped) {
+        out.capped = true;
+        return out;
+    }
     if (!framing.whole) {
         out.refused = 1;
         return out;
@@ -185,11 +208,7 @@ struct KeyboxSplit {
             ++out.unsupported;
             continue;
         }
-        if (out.certs.size() >= max_certs) {
-            out.capped = true;
-            break;
-        }
-        const auto split = split_openpgp_keyring(in.subspan(b.offset + b.keyblock_off, b.keyblock_len), max_certs - out.certs.size());
+        const auto split = split_openpgp_keyring(in.subspan(b.offset + b.keyblock_off, b.keyblock_len), budget);
         for (const auto& c : split.certs)
             out.certs.push_back({c.bytes, b.offset + b.keyblock_off + c.offset, i});
         out.refused += split.refused;

@@ -165,7 +165,7 @@ FRAGMENT_FILES = [
     "server/core/src/capability_decls/plugin_action_catalogue_shares.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_remote_access_audit.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_process_introspect.hpp",
-    "server/core/src/capability_decls/plugin_action_catalogue_file_search.hpp",
+    "server/core/src/capability_decls/plugin_action_catalogue_files.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_middleware.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_virtualization.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_certificates.hpp",
@@ -270,17 +270,23 @@ FRAGMENT_FILES = [
 # components.sweep: +1 core (ReadOnly/None, Inventory:Read, Low, system_reserved, gate None) on top of 258 = 259, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
 # PR13.2-b system_hardening.trace_sessions: +1 (ReadOnly/None, Security:Read, Low, gate None) on top of 259 (components.sweep) = 260, re-derived by running this test. Ships enabled: no kill-switch seed.
 # certificates.discover: +1 (ReadOnly/None, Security:Read, Low, gate None, ForensicsRead) on top of 260 = 261, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
-# file_search.package_files: +1 (ReadOnly/None, FileRetrieval:Read, gate AdminOrApproval) on top of 261 (certificates.discover) = 262, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
-# certificates.scan: +1 (ReadOnly/None, Security:Read, Medium, gate AdminOrApproval, ForensicsRead) on top of 262 (certificates.discover + file_search.package_files) = 263, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
+# files.package_files: +1 (ReadOnly/None, FileRetrieval:Read, gate AdminOrApproval) on top of 261 (certificates.discover) = 262, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
+# certificates.scan: +1 (ReadOnly/None, Security:Read, Medium, gate AdminOrApproval, ForensicsRead) on top of 262 (certificates.discover + files.package_files) = 263, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
 # certificates.protocols: +1 (ReadOnly/None, Security:Read, Low, gate None, ForensicsRead) on top of 263 (certificates.scan) = 264, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES). Ships enabled: no kill-switch seed.
 # ADR-3011 example.secret_check: +1 (ReadOnly/None, Inventory:Read escalated to PluginSecret on `secret_ref`, Medium, gate AdminOrApproval) on top of 264 (certificates.protocols) = 265, re-derived by running this test. Ships enabled: no kill-switch seed.
 # certificates.walk: +1 (ReadOnly/None, Security:Read, High, gate AdminOrApproval, ForensicsRead, continuation_param cursor) and interaction.survey_result and interaction.survey_cancel: +2 (survey_result ReadOnly/None, Infrastructure:Read, gate None; survey_cancel Mutating/Irreversible, Infrastructure:Write, gate None; both StoredRowTier::ForensicsRead) on top of 265 (ADR-3011 example.secret_check) = 268, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES). The other five interaction rows sit in the same fragment and are counted in the 265.
 # san_inventory fc_hba and iscsi (ReadOnly/None, Inventory:Read, Low, gate None): the total is 270,
 # re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
 # UCB-6 printing.printer_connections and network_config.mapped_drives: +2 (ReadOnly/None, Windows session actions, gate None, no stored-row tier) on top of 270 = 272, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
-# imprint.configure (Mutating/Reversible, Infrastructure:Write, Medium, gate AdminOrApproval): +1 on top of 272 = 273,
+# imprint.configure (Mutating/Irreversible, Infrastructure:Write, Medium, gate AdminOrApproval): +1 on top of 272 = 273,
 # re-derived by running this test. Ships enabled: no kill-switch seed.
-EXPECTED_TOTAL_ROWS = 273
+# processes.detail: +1 on top of 273 = 274, re-derived by running this test.
+# os_info.os_display_version, timezone, last_boot and install_date (ReadOnly/None, Inventory:Read, Low, gate None): +4 on top of 274 = 278,
+# re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
+# imprint.find (ReadOnly/None, FileRetrieval:Read, High, gate AdminOrApproval, ForensicsRead): +1 on top of 278 = 279,
+# imprint.status (ReadOnly/None, FileRetrieval:Read, Low, gate None, ForensicsRead): +1 on top of 279 = 280.
+# Both ship enabled: no kill-switch seed.
+EXPECTED_TOTAL_ROWS = 280
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
 # with no catalogue row may carry — server-side handlers with no

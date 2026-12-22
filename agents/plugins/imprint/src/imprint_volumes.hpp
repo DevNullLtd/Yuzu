@@ -73,14 +73,23 @@ struct ImprintPlan {
 };
 
 /// The FAT family: its listing ids are not stable, so a file cannot be followed from one pass to the next.
+/// The mount tables spell it fat, FAT32, exFAT, vfat and msdos in any case.
 [[nodiscard]] constexpr bool is_fat_family(std::string_view fs_type) noexcept {
-    return fs_type == "FAT" || fs_type == "FAT32" || fs_type == "exFAT";
+    for (const std::string_view name : {"fat", "fat32", "exfat", "vfat", "msdos"})
+        if (yuzu::shared::file_search::ascii_ieq(fs_type, name))
+            return true;
+    return false;
 }
 
 /// The store key of a mount: filesystem type, root field and mount point, joined by the separator
 /// shared::file_search::Unit::key() uses.
+[[nodiscard]] inline std::string volume_key_of(std::string_view fstype, std::string_view root_field,
+                                               std::string_view mount_point) {
+    return std::string{fstype} + '\x1f' + std::string{root_field} + '\x1f' + std::string{mount_point};
+}
+
 [[nodiscard]] inline std::string volume_key_of(const yuzu::shared::file_search::Unit& unit) {
-    return unit.fstype + '\x1f' + unit.root_field + '\x1f' + unit.mount_point;
+    return volume_key_of(unit.fstype, unit.root_field, unit.mount_point);
 }
 
 /// The plan of a POSIX device: the shared volume rules over the mount table, planned from "/".
@@ -108,9 +117,39 @@ struct ImprintPlan {
         else
             out.units.push_back({std::move(key), u.mount_point, u.fstype, u.walk_root, u.prune});
     }
-    for (const auto& r : plan.refused)
-        out.refusals.push_back({r.mount_point, fs::to_token(r.reason)});
+    for (const auto& r : plan.refused) {
+        // The shared allow-list spells the FAT family FAT, FAT32 and exFAT only: a mount the kernel names vfat,
+        // msdos or exfat is refused there, and here it is named as a volume that cannot be indexed.
+        const auto fat = r.reason == fs::Reason::fstype_not_allowed && is_fat_family(r.fstype)
+                             ? std::ranges::find_if(mounts.entries,
+                                                    [&](const yuzu::shared::MountEntry& e) {
+                                                        return e.fstype == r.fstype &&
+                                                               yuzu::shared::detail::without_trailing_separators(
+                                                                   e.mount_point) == r.mount_point;
+                                                    })
+                             : mounts.entries.end();
+        if (fat != mounts.entries.end())
+            out.unsupported.push_back({volume_key_of(fat->fstype, fat->root, r.mount_point), r.mount_point,
+                                       fat->fstype, std::string{kReasonNoStableFileId}});
+        else
+            out.refusals.push_back({r.mount_point, fs::to_token(r.reason)});
+    }
     return out;
+}
+
+/// A unit whose walk root is the store's directory or lies below it holds the store's own files and nothing
+/// else to index: it is named, not opened, with one `own_store` row. A unit that merely contains the store's
+/// directory is walked, and the walk passes the directory by.
+inline void plan_out_own_store(ImprintPlan& plan, const ExclusionPolicy& policy) {
+    for (auto it = plan.units.begin(); it != plan.units.end();) {
+        if (!policy.holds_store(it->walk_root)) {
+            ++it;
+            continue;
+        }
+        plan.unsupported.push_back({std::move(it->volume_key), std::move(it->mount_path), std::move(it->fs_type),
+                                    std::string{kReasonOwnStore}});
+        it = plan.units.erase(it);
+    }
 }
 
 // ---- Windows ----

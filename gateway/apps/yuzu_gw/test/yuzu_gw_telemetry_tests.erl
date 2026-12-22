@@ -197,6 +197,251 @@ notify_dropped_test_() ->
        end}
      ]}.
 
+%% The Guardian hold series: every one exists straight after setup, each event moves
+%% its own series, a reason outside the closed set folds into unknown, and the
+%% retired dropped counter is still there at 0.
+guardian_hold_series_test_() ->
+    {setup,
+     fun() ->
+        {ok, S1} = application:ensure_all_started(prometheus),
+        {ok, S2} = application:ensure_all_started(telemetry),
+        catch telemetry:detach(yuzu_gw_prometheus),
+        ok = yuzu_gw_telemetry:setup(),
+        S1 ++ S2
+     end,
+     fun(_) -> catch telemetry:detach(yuzu_gw_prometheus) end,
+     [
+      {"every series exists at 0 (the window at the full limit) after setup, one per closed reason",
+       fun() ->
+           [?assertNotEqual(undefined, prometheus_counter:value(N, []))
+            || N <- [yuzu_gw_guardian_forward_accepted_total,
+                     yuzu_gw_guardian_forward_delivered_total,
+                     yuzu_gw_guardian_forward_recovered_total]],
+           [?assertNotEqual(undefined,
+                            prometheus_counter:value(yuzu_gw_guardian_forward_retried_total, [R]))
+            || R <- [<<"transport">>, <<"timeout">>, <<"status">>, <<"unacknowledged">>,
+                     <<"stream_limit">>, <<"crashed">>]],
+           [?assertNotEqual(undefined,
+                            prometheus_counter:value(yuzu_gw_guardian_forward_returned_total, [R]))
+            || R <- [<<"ttl">>, <<"attempts">>, <<"poison">>, <<"crashed">>, <<"queue_full">>,
+                     <<"bytes_full">>, <<"agent_full">>, <<"peer_full">>]],
+           [?assertNotEqual(undefined,
+                            prometheus_counter:value(yuzu_gw_guardian_forward_lost_total, [R]))
+            || R <- [<<"rejected">>, <<"too_large">>, <<"unavailable">>, <<"no_custody">>,
+                     <<"no_custody_refused">>]],
+           %% a reason is on one counter only: the other has no series for it. `poison' (#10803
+           %% row 5: the gateway's inference, returned and owed) has no `lost' series any more
+           [?assertEqual(undefined,
+                         prometheus_counter:value(yuzu_gw_guardian_forward_lost_total, [R]))
+            || R <- [<<"ttl">>, <<"attempts">>, <<"poison">>, <<"crashed">>, <<"queue_full">>,
+                     <<"bytes_full">>, <<"agent_full">>, <<"peer_full">>]],
+           [?assertEqual(undefined,
+                         prometheus_counter:value(yuzu_gw_guardian_forward_returned_total, [R]))
+            || R <- [<<"rejected">>, <<"too_large">>, <<"unavailable">>, <<"no_custody">>,
+                     <<"no_custody_refused">>]],
+           [?assertNotEqual(undefined,
+                            prometheus_counter:value(yuzu_gw_guardian_forward_dropped_total, [R]))
+            || R <- [<<"circuit_open">>, <<"at_capacity">>]],
+           [?assertNotEqual(undefined, prometheus_gauge:value(G, []))
+            || G <- [yuzu_gw_guardian_forward_held, yuzu_gw_guardian_forward_held_bytes,
+                     yuzu_gw_guardian_forward_oldest_age_seconds,
+                     yuzu_gw_guardian_forward_window,
+                     yuzu_gw_guardian_owed_agents, yuzu_gw_guardian_owed_oldest_age_seconds]]
+       end},
+      {"the signal series exist at 0 after setup and each event moves its own, a label outside the closed set folds into unknown",
+       fun() ->
+           [?assertNotEqual(undefined, prometheus_counter:value(N, [S]))
+            || N <- [yuzu_gw_guardian_signal_sent_total, yuzu_gw_guardian_signal_resent_total],
+               S <- [<<"hold">>, <<"replay">>]],
+           [?assertNotEqual(undefined,
+                            prometheus_counter:value(yuzu_gw_guardian_signal_not_sent_total, [R]))
+            || R <- [<<"no_session">>, <<"not_streaming">>, <<"stale">>]],
+           ?assertNotEqual(undefined,
+                           prometheus_counter:value(yuzu_gw_guardian_signal_replies_dropped_total, [])),
+           C = fun(N, L) -> prometheus_counter:value(N, L) end,
+           S0 = C(yuzu_gw_guardian_signal_sent_total, [<<"hold">>]),
+           R0 = C(yuzu_gw_guardian_signal_resent_total, [<<"hold">>]),
+           telemetry:execute([yuzu, gw, guardian, signal_sent], #{count => 1},
+                             #{signal => hold, resent => false}),
+           telemetry:execute([yuzu, gw, guardian, signal_sent], #{count => 1},
+                             #{signal => hold, resent => true}),
+           ?assertEqual(S0 + 2, C(yuzu_gw_guardian_signal_sent_total, [<<"hold">>])),
+           ?assertEqual(R0 + 1, C(yuzu_gw_guardian_signal_resent_total, [<<"hold">>])),
+           U0 = case C(yuzu_gw_guardian_signal_sent_total, [<<"unknown">>]) of
+                    undefined -> 0;
+                    V         -> V
+                end,
+           telemetry:execute([yuzu, gw, guardian, signal_sent], #{count => 1},
+                             #{signal => <<"rm -rf">>, resent => false}),
+           ?assertEqual(U0 + 1, C(yuzu_gw_guardian_signal_sent_total, [<<"unknown">>])),
+           N0 = C(yuzu_gw_guardian_signal_not_sent_total, [<<"no_session">>]),
+           telemetry:execute([yuzu, gw, guardian, signal_not_sent], #{count => 1},
+                             #{reason => no_session}),
+           ?assertEqual(N0 + 1, C(yuzu_gw_guardian_signal_not_sent_total, [<<"no_session">>])),
+           S1 = C(yuzu_gw_guardian_signal_not_sent_total, [<<"stale">>]),
+           telemetry:execute([yuzu, gw, guardian, signal_not_sent], #{count => 1},
+                             #{reason => stale}),
+           ?assertEqual(S1 + 1, C(yuzu_gw_guardian_signal_not_sent_total, [<<"stale">>])),
+           D0 = C(yuzu_gw_guardian_signal_replies_dropped_total, []),
+           telemetry:execute([yuzu, gw, guardian, signal_reply_dropped], #{count => 1}, #{}),
+           ?assertEqual(D0 + 1, C(yuzu_gw_guardian_signal_replies_dropped_total, [])),
+           %% #10803: the acknowledged-hold counter exists at 0 and its event moves it
+           A0 = C(yuzu_gw_guardian_holds_acked_total, []),
+           telemetry:execute([yuzu, gw, guardian, hold_acked], #{count => 1}, #{}),
+           ?assertEqual(A0 + 1, C(yuzu_gw_guardian_holds_acked_total, [])),
+           %% #10803: the answers to a replay, by a closed label, and the
+           %% no-custody count
+           [?assertNotEqual(undefined, C(yuzu_gw_guardian_replay_answered_total, [Ans]))
+            || Ans <- [<<"done">>, <<"unclean">>, <<"busy">>]],
+           [begin
+                V0 = C(yuzu_gw_guardian_replay_answered_total, [atom_to_binary(Ans, utf8)]),
+                telemetry:execute([yuzu, gw, guardian, replay_answered], #{count => 1},
+                                  #{answer => Ans}),
+                ?assertEqual(V0 + 1, C(yuzu_gw_guardian_replay_answered_total,
+                                       [atom_to_binary(Ans, utf8)]))
+            end || Ans <- [done, unclean, busy]],
+           %% an answer outside the closed set folds into the unknown series
+           telemetry:execute([yuzu, gw, guardian, replay_answered], #{count => 1}, #{answer => <<"x">>}),
+           NC0 = C(yuzu_gw_guardian_no_custody_total, []),
+           telemetry:execute([yuzu, gw, guardian, no_custody], #{count => 1}, #{}),
+           ?assertEqual(NC0 + 1, C(yuzu_gw_guardian_no_custody_total, []))
+       end},
+      {"the unanswered counter and the reserved gauge exist at 0 after setup and their events move them",
+       fun() ->
+           ?assertNotEqual(undefined,
+                           prometheus_counter:value(yuzu_gw_guardian_signal_unanswered_total, [])),
+           ?assertNotEqual(undefined, prometheus_gauge:value(yuzu_gw_guardian_replay_reserved, [])),
+           U0 = prometheus_counter:value(yuzu_gw_guardian_signal_unanswered_total, []),
+           telemetry:execute([yuzu, gw, guardian, signal_unanswered], #{count => 1}, #{}),
+           ?assertEqual(U0 + 1,
+                        prometheus_counter:value(yuzu_gw_guardian_signal_unanswered_total, [])),
+           telemetry:execute([yuzu, gw, guardian, replay_reserved], #{agents => 7}, #{}),
+           ?assertEqual(7, prometheus_gauge:value(yuzu_gw_guardian_replay_reserved, [])),
+           telemetry:execute([yuzu, gw, guardian, replay_reserved], #{agents => 0}, #{}),
+           ?assertEqual(0, prometheus_gauge:value(yuzu_gw_guardian_replay_reserved, []))
+       end},
+      %% G8E-4: the reasons are written out here, not read from the closed set, so a reason
+      %% dropped from the set (its event then counted as unknown) fails this test.
+      {"each owed-dropped reason exists at 0 after setup and its event moves its own series, not unknown",
+       fun() ->
+           C = fun(R) -> prometheus_counter:value(yuzu_gw_guardian_owed_dropped_total, [R]) end,
+           [begin
+                ?assertNotEqual(undefined, C(R)),
+                U0 = case C(<<"unknown">>) of undefined -> 0; V -> V end,
+                V0 = C(R),
+                telemetry:execute([yuzu, gw, guardian, owed_dropped], #{count => 1},
+                                  #{reason => binary_to_existing_atom(R, utf8)}),
+                ?assertEqual(V0 + 1, C(R)),
+                ?assertEqual(U0, case C(<<"unknown">>) of undefined -> 0; V2 -> V2 end)
+            end || R <- [<<"absent">>, <<"stale_session">>, <<"session_ended">>]]
+       end},
+      {"the replay gate reason gauge exists at 0 for each of its six reasons, an event sets exactly one to 1, and a reason outside the closed set sets none",
+       fun() ->
+           Reasons = [<<"open">>, <<"stopping">>, <<"breaker">>, <<"no_recent_success">>,
+                      <<"shared_failure">>, <<"no_table">>],
+           ?assertEqual(lists:sort(Reasons),
+                        lists:sort([atom_to_binary(R, utf8)
+                                    || R <- yuzu_gw_guardian_signal:gate_reasons()])),
+           Read = fun() -> [prometheus_gauge:value(yuzu_gw_guardian_replay_gate, [R]) || R <- Reasons] end,
+           ?assertEqual(lists:duplicate(6, 0), Read()),
+           [begin
+                telemetry:execute([yuzu, gw, guardian, replay_gate], #{}, #{reason => binary_to_atom(Why, utf8)}),
+                ?assertEqual([case R of Why -> 1; _ -> 0 end || R <- Reasons], Read())
+            end || Why <- Reasons],
+           telemetry:execute([yuzu, gw, guardian, replay_gate], #{}, #{reason => not_a_reason}),
+           ?assertEqual(lists:duplicate(6, 0), Read())
+       end},
+      {"#10803: the sessions-without-a-peer-key gauge exists at 0 for each closed cause and its event sets both",
+       fun() ->
+           [?assertEqual(0, prometheus_gauge:value(yuzu_gw_guardian_sessions_without_peer_key, [C]))
+            || C <- [<<"placeholder">>, <<"unparsed">>]],
+           telemetry:execute([yuzu, gw, guardian, peerless], #{placeholder => 7, unparsed => 2}, #{}),
+           ?assertEqual({7, 2}, {prometheus_gauge:value(yuzu_gw_guardian_sessions_without_peer_key, [<<"placeholder">>]),
+                                 prometheus_gauge:value(yuzu_gw_guardian_sessions_without_peer_key, [<<"unparsed">>])}),
+           telemetry:execute([yuzu, gw, guardian, peerless], #{placeholder => 0, unparsed => 0}, #{}),
+           ?assertEqual(0, prometheus_gauge:value(yuzu_gw_guardian_sessions_without_peer_key, [<<"placeholder">>]))
+       end},
+      {"the owed event sets the two owed gauges",
+       fun() ->
+           telemetry:execute([yuzu, gw, guardian, owed],
+                             #{agents => 9, oldest_age_seconds => 42.5}, #{}),
+           ?assertEqual(9, prometheus_gauge:value(yuzu_gw_guardian_owed_agents, [])),
+           ?assertEqual(42.5,
+                        prometheus_gauge:value(yuzu_gw_guardian_owed_oldest_age_seconds, [])),
+           telemetry:execute([yuzu, gw, guardian, owed],
+                             #{agents => 0, oldest_age_seconds => 0}, #{}),
+           ?assertEqual(0, prometheus_gauge:value(yuzu_gw_guardian_owed_agents, []))
+       end},
+      {"con-5: the window gauge is seeded from guardian_forward_max_inflight, not a literal",
+       fun() ->
+           try
+               application:set_env(yuzu_gw, guardian_forward_max_inflight, 7),
+               ok = yuzu_gw_telemetry:setup(),
+               ?assertEqual(7, prometheus_gauge:value(yuzu_gw_guardian_forward_window, [])),
+               application:unset_env(yuzu_gw, guardian_forward_max_inflight),
+               ok = yuzu_gw_telemetry:setup(),
+               ?assertEqual(50, prometheus_gauge:value(yuzu_gw_guardian_forward_window, []))
+           after
+               application:unset_env(yuzu_gw, guardian_forward_max_inflight)
+           end
+       end},
+      {"each event moves its own counter, by reason where it has one",
+       fun() ->
+           Ev = fun(Name, Meta) ->
+                    telemetry:execute([yuzu, gw, guardian, Name], #{count => 1}, Meta) end,
+           C = fun(Name, L) -> counter_val(Name, L) end,
+           B1 = C(yuzu_gw_guardian_forward_accepted_total, []),
+           B2 = C(yuzu_gw_guardian_forward_delivered_total, []),
+           B3 = C(yuzu_gw_guardian_forward_retried_total, [<<"timeout">>]),
+           B4 = C(yuzu_gw_guardian_forward_returned_total, [<<"ttl">>]),
+           B4b = C(yuzu_gw_guardian_forward_lost_total, [<<"rejected">>]),
+           B5 = C(yuzu_gw_guardian_forward_recovered_total, []),
+           Ev(forward_accepted, #{}),
+           Ev(forward_delivered, #{}),
+           Ev(forward_retried, #{reason => timeout}),
+           Ev(forward_returned, #{reason => ttl}),
+           Ev(forward_lost, #{reason => rejected}),
+           Ev(forward_recovered, #{}),
+           ?assertEqual(B1 + 1, C(yuzu_gw_guardian_forward_accepted_total, [])),
+           ?assertEqual(B2 + 1, C(yuzu_gw_guardian_forward_delivered_total, [])),
+           ?assertEqual(B3 + 1, C(yuzu_gw_guardian_forward_retried_total, [<<"timeout">>])),
+           ?assertEqual(B4 + 1, C(yuzu_gw_guardian_forward_returned_total, [<<"ttl">>])),
+           ?assertEqual(B4b + 1, C(yuzu_gw_guardian_forward_lost_total, [<<"rejected">>])),
+           ?assertEqual(B5 + 1, C(yuzu_gw_guardian_forward_recovered_total, []))
+       end},
+      {"a reason outside the closed set folds into unknown and makes no series of its own",
+       fun() ->
+           assert_folds_into_unknown([yuzu, gw, guardian, forward_lost],
+                                     yuzu_gw_guardian_forward_lost_total,
+                                     [#{reason => <<"shutdown">>}, #{reason => <<"encode">>},
+                                      #{}, #{reason => {not_a, label}},
+                                      %% a reason of the other counter is not one of this one
+                                      #{reason => ttl}]),
+           assert_folds_into_unknown([yuzu, gw, guardian, forward_returned],
+                                     yuzu_gw_guardian_forward_returned_total,
+                                     [#{reason => <<"shutdown">>}, #{reason => <<"encode">>},
+                                      #{}, #{reason => {not_a, label}},
+                                      #{reason => rejected}]),
+           assert_folds_into_unknown([yuzu, gw, guardian, forward_retried],
+                                     yuzu_gw_guardian_forward_retried_total,
+                                     [#{reason => <<"other">>}, #{}])
+       end},
+      {"the held event sets the four gauges",
+       fun() ->
+           telemetry:execute([yuzu, gw, guardian, forward_held],
+                             #{held => 7, bytes => 4096, oldest_age_seconds => 12.5, window => 25},
+                             #{}),
+           ?assertEqual(7, prometheus_gauge:value(yuzu_gw_guardian_forward_held, [])),
+           ?assertEqual(4096, prometheus_gauge:value(yuzu_gw_guardian_forward_held_bytes, [])),
+           ?assertEqual(12.5,
+                        prometheus_gauge:value(yuzu_gw_guardian_forward_oldest_age_seconds, [])),
+           ?assertEqual(25, prometheus_gauge:value(yuzu_gw_guardian_forward_window, [])),
+           telemetry:execute([yuzu, gw, guardian, forward_held],
+                             #{held => 0, bytes => 0, oldest_age_seconds => 0, window => 50}, #{}),
+           ?assertEqual(0, prometheus_gauge:value(yuzu_gw_guardian_forward_held, []))
+       end}
+     ]}.
+
 counter_val(Name, Labels) ->
     case prometheus_counter:value(Name, Labels) of
         undefined -> 0;
@@ -278,6 +523,39 @@ metrics_scrape_renders_test_() ->
            [?assertNotEqual(nomatch, binary:match(Out, Part))
             || Part <- [<<"queue_full = the replay queue is at its cap, or the upstream ">>,
                         <<"process already holds more than 100 unhandled messages">>]]
+       end}
+      ,
+      %% COD-R04: `stale' is counted for three causes, not one, and a dropped signal is not
+      %% promised a replacement (a duplicate current hold and a state that wants no signal get none).
+      {"signal_not_sent HELP names every cause of stale and promises no later send",
+       fun() ->
+           Out = prometheus_text_format:format(),
+           [Line] = [L || L <- binary:split(Out, <<"\n">>, [global]),
+                          binary:match(L, <<"# HELP yuzu_gw_guardian_signal_not_sent_total ">>) =/= nomatch],
+           [?assertNotEqual(nomatch, binary:match(Line, Part))
+            || Part <- [<<"no longer names that hold or ask">>, <<"already been written">>,
+                        <<"wants no signal">>]],
+           ?assertEqual(nomatch, binary:match(Line, <<"later tick sends">>))
+       end},
+      %% COD-R3-05: recovery follows a counter repair as well as a restart, and a recovered report
+      %% may never have been counted accepted: the two families say so, and the scrape carries it.
+      {"forward_recovered and forward_accepted HELP name the repair and the uncounted acceptance",
+       fun() ->
+           Out = prometheus_text_format:format(),
+           Help = fun(Name) ->
+                      [Line] = [L || L <- binary:split(Out, <<"\n">>, [global]),
+                                     binary:match(L, <<"# HELP ", Name/binary, " ">>) =/= nomatch],
+                      Line
+                  end,
+           Recovered = Help(<<"yuzu_gw_guardian_forward_recovered_total">>),
+           [?assertNotEqual(nomatch, binary:match(Recovered, Part))
+            || Part <- [<<"after it restarted">>, <<"repair of the hold's counters">>,
+                        <<"may never have been counted accepted">>]],
+           ?assertEqual(nomatch, binary:match(Recovered, <<"after the upstream process restarted">>)),
+           Accepted = Help(<<"yuzu_gw_guardian_forward_accepted_total">>),
+           [?assertNotEqual(nomatch, binary:match(Accepted, Part))
+            || Part <- [<<"counter repair or a restart">>, <<"may never have been counted accepted">>,
+                        <<"read above accepted">>]]
        end}
      ]}.
 

@@ -519,15 +519,20 @@ TEST_CASE("remote_access_audit legs: a network mount is never touched", "[remote
     CHECK(row_with(l.rows, "key|alice|") != "");
     CHECK(f.touched_under("/var/home"));
 
-    // an unreadable mount table is a token and the walk proceeds
+    // an unreadable mount table is ONE token and nothing it guards is opened: no sshd_config, no Include, no home
+    // MUTATION: calling audit_config or audit_keys with an empty prefix list reads them all, unguarded.
     f = healthy();
     f.prefixes = std::nullopt;
     f.homes = {home("alice")};
     f.key_files["/home/alice/.ssh/authorized_keys"] = ok(kAliceKey);
     l = list_posix(f.build());
-    CHECK(f.mount_snapshot_first()); // an unreadable table is still ONE acquisition, taken first
+    CHECK(f.mount_calls == 1); // still ONE acquisition, taken first
+    CHECK(f.touched.empty());
     CHECK(has_token(l, "linux:remote_access_audit:keys:mounts_unreadable"));
-    CHECK(row_with(l.rows, "key|alice|") != "");
+    CHECK(l.status == StatusState::constrained);
+    CHECK(row_with(l.rows, "source|sshd_config|") == "source|sshd_config|failed|-");
+    CHECK(row_with(l.rows, "source|homes|").starts_with("source|homes|failed|"));
+    CHECK(row_with(l.rows, "key|").empty());
 }
 
 TEST_CASE("remote_access_audit legs: the config half honours the same run-start mount snapshot",
@@ -764,15 +769,16 @@ TEST_CASE("remote_access_audit legs: the config half honours the same run-start 
     CHECK(row_with(l.rows, "config|permitrootlogin|") == "config|permitrootlogin|no|include:x.conf");
     CHECK(l.status == StatusState::supported);
 
-    // an unreadable mount table is ONE token, and the config half reads unguarded
+    // an unreadable mount table is ONE token, and the config half reads nothing
     f = healthy();
     f.prefixes = std::nullopt;
     f.config_files["/etc/ssh/sshd_config"] = ok("Include /network/ssh.conf\n");
     f.config_files["/network/ssh.conf"] = ok("PermitRootLogin yes\n");
     l = list_posix(f.build());
     const std::string unreadable = "linux:remote_access_audit:keys:mounts_unreadable";
-    CHECK(touched_mentions(f, "/network/ssh.conf"));
-    CHECK(row_with(l.rows, "config|permitrootlogin|") == "config|permitrootlogin|yes|include:ssh.conf");
+    CHECK_FALSE(touched_mentions(f, "/network/ssh.conf"));
+    CHECK_FALSE(touched_mentions(f, "/etc/ssh"));
+    CHECK(row_with(l.rows, "config|permitrootlogin|") == "config|permitrootlogin|-|-");
     CHECK(l.reason.find(unreadable) != std::string::npos);
     CHECK(l.reason.find(unreadable) == l.reason.rfind(unreadable));
 }

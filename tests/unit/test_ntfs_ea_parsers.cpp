@@ -27,6 +27,7 @@
 #include <initializer_list>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ea = yuzu::shared::ntfs_ea;
@@ -85,6 +86,22 @@ TEST_CASE("[ntfs_ea] a record round-trips; the name matches without regard to AS
     const auto value = ea::decode_full_ea(*record, "YUZU.IMPRINT");
     REQUIRE(value.has_value());
     CHECK(value->data() == record->data() + 8 + 12 + 1);
+}
+
+TEST_CASE("[ntfs_ea] the Flags byte and NextEntryOffset of the first record are not read: its value decodes",
+          "[ntfs_ea][agent]") {
+    // Offset 0 is NextEntryOffset (4 bytes) and offset 4 is Flags: the decoder reads the lengths, the name and
+    // the value of the first record only.
+    for (const auto& [offset_byte, flags] : {std::pair<unsigned char, unsigned char>{1, 0},
+                                             {0, 0x80},
+                                             {0xFF, 0xFF}}) {
+        auto record = *ea::encode_full_ea("AB", "xyz");
+        record[0] = static_cast<char>(offset_byte);
+        record[4] = static_cast<char>(flags);
+        const auto value = ea::decode_full_ea(record, "AB");
+        REQUIRE(value.has_value());
+        CHECK(*value == "xyz");
+    }
 }
 
 TEST_CASE("[ntfs_ea] every truncation of a record is refused and nothing past the input is read",

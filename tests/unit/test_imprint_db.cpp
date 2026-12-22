@@ -10,12 +10,14 @@
 
 #include "imprint_db.hpp"
 #include "imprint_exclusions.hpp"
+#include "imprint_find.hpp"
 #include "imprint_maintenance.hpp"
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
 #include "win_acl_test_helpers.hpp" // empty off Windows
 
 #include <sqlite3.h>
+#include <utf8_path.hpp>
 
 #include <atomic>
 #include <cerrno>
@@ -25,6 +27,7 @@
 #include <future>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <semaphore>
 #include <stdexcept>
@@ -127,7 +130,7 @@ std::string host_dir(std::string posix) {
 
 } // namespace
 
-TEST_CASE("imprint db: a fresh open creates schema v1 with the ruled defaults, owner-only",
+TEST_CASE("imprint db: a fresh open creates schema v3 with the ruled defaults, owner-only",
           "[imprint][db][open]") {
     ScratchDir dir{"yuzu_test_imprint_open_"};
     const auto path = dir.path / "imprint.db";
@@ -143,7 +146,7 @@ TEST_CASE("imprint db: a fresh open creates schema v1 with the ruled defaults, o
         CHECK(s->free_disk_floor_bytes == 1073741824LL);
     }
     auto d = raw_open(path);
-    CHECK(raw_text(d.get(), "SELECT value FROM config WHERE key='schema_version'") == "1");
+    CHECK(raw_text(d.get(), "SELECT value FROM config WHERE key='schema_version'") == "3");
 #ifndef _WIN32
     // POSIX mode 0600: the owner reads and writes, nobody else does.
     struct stat st {};
@@ -339,15 +342,14 @@ TEST_CASE("imprint db: a file carrying another schema version is refused and lef
     { REQUIRE(ImprintDb::open(path).has_value()); }
     {
         auto d = raw_open(path);
-        raw_exec(d.get(), "UPDATE config SET value='2' WHERE key='schema_version'");
+        raw_exec(d.get(), "UPDATE config SET value='1' WHERE key='schema_version'");
     }
     auto refused = ImprintDb::open(path);
     REQUIRE_FALSE(refused.has_value());
-    CHECK(refused.error().find("schema version 2") != std::string::npos);
+    CHECK(refused.error().find("schema version 1") != std::string::npos);
     CHECK(quarantined_copies(path).empty());
 }
 
-#ifndef _WIN32
 TEST_CASE("imprint db: a planted symbolic link at the store is refused and its target untouched",
           "[imprint][db][open][hardening]") {
     ScratchDir dir{"yuzu_test_imprint_link_"};
@@ -357,7 +359,8 @@ TEST_CASE("imprint db: a planted symbolic link at the store is refused and its t
     const auto path = dir.path / "imprint.db";
     std::error_code ec;
     fs::create_symlink(target, path, ec);
-    REQUIRE_FALSE(ec);
+    if (ec)
+        SKIP("this host refuses a link: " << ec.message());
 
     auto refused = ImprintDb::open(path);
     REQUIRE_FALSE(refused.has_value());
@@ -377,7 +380,8 @@ TEST_CASE("imprint db: a link at a sidecar name is refused and its target untouc
         const auto path = dir.path / "imprint.db";
         std::error_code ec;
         fs::create_symlink(target, fs::path{path.string() + sidecar}, ec);
-        REQUIRE_FALSE(ec);
+        if (ec)
+            SKIP("this host refuses a link: " << ec.message());
 
         auto refused = ImprintDb::open(path);
         REQUIRE_FALSE(refused.has_value());
@@ -398,7 +402,8 @@ TEST_CASE("imprint db: a data directory reached through a link is opened through
     const auto link = dir.path / "linked";
     std::error_code ec;
     fs::create_directory_symlink(real, link, ec);
-    REQUIRE_FALSE(ec);
+    if (ec)
+        SKIP("this host refuses a directory link: " << ec.message());
 
     auto opened = ImprintDb::open(link / "imprint.db");
     REQUIRE(opened.has_value());
@@ -406,7 +411,38 @@ TEST_CASE("imprint db: a data directory reached through a link is opened through
     CHECK((*opened)->settings().has_value());
     // The store names the directory with its links resolved, which is what the walk reaches the files under.
     CHECK((*opened)->resolved_dir() == fs::canonical(real));
-    CHECK((*opened)->path().parent_path() == link);
+    CHECK((*opened)->path().parent_path() == fs::canonical(real));
+    CHECK((*opened)->configured_dir() == link);
+}
+
+TEST_CASE("imprint db: the log and the store are measured through the path SQLite holds, whatever a link later names",
+          "[imprint][db][open]") {
+    ScratchDir dir{"yuzu_test_imprint_relink_"};
+    const auto first = dir.path / "first";
+    const auto second = dir.path / "second";
+    fs::create_directories(first);
+    fs::create_directories(second);
+    const auto link = dir.path / "linked";
+    std::error_code ec;
+    fs::create_directory_symlink(first, link, ec);
+    if (ec)
+        SKIP("this host refuses a directory link: " << ec.message());
+
+    std::vector<fs::path> measured;
+    OpenSeams seams;
+    seams.wal_bytes = [&](const fs::path& main_file) -> std::optional<int64_t> {
+        measured.push_back(main_file);
+        return 0;
+    };
+    auto opened = ImprintDb::open(link / "imprint.db", seams);
+    REQUIRE(opened.has_value());
+    fs::remove(link);
+    fs::create_directory_symlink(second, link, ec); // the link is repointed at another directory
+    REQUIRE_FALSE(ec);
+    CHECK((*opened)->storage_bytes().ok);
+    REQUIRE_FALSE(measured.empty());
+    CHECK(measured.back() == fs::canonical(first) / "imprint.db");
+    CHECK((*opened)->path() == fs::canonical(first) / "imprint.db");
 }
 
 TEST_CASE("imprint db: a store in a directory with a non-ASCII name opens and keeps its settings",
@@ -421,6 +457,25 @@ TEST_CASE("imprint db: a store in a directory with a non-ASCII name opens and ke
     CHECK(std::filesystem::exists(data / "imprint.db")); // one file, under the directory's own name
 }
 
+TEST_CASE("imprint db: the store's directory is named to the walk in UTF-8 whatever its name holds",
+          "[imprint][db][open]") {
+    // The baseline keeps the store's own directory out of the index by naming it to the walk from both spellings
+    // the store holds (imprint_plugin.cpp), and a directory that cannot be named leaves the baseline off.
+    const std::string name = "d\xc3\xa9-\xe4\xb8\xad"; // e-acute, then a CJK character
+    ScratchDir dir{"yuzu_test_imprint_utf8_name_"};
+    const auto data = dir.path / yuzu::shared::path_from_utf8(name);
+    auto opened = ImprintDb::open(data / "imprint.db");
+    REQUIRE(opened.has_value());
+    const auto resolved = normalise_dir(yuzu::shared::path_to_utf8((*opened)->resolved_dir()));
+    const auto configured = normalise_dir(yuzu::shared::path_to_utf8((*opened)->configured_dir()));
+    REQUIRE(resolved.has_value());
+    REQUIRE(configured.has_value());
+    CHECK(resolved->ends_with("/" + name)); // the bytes the directory was made with, not a code page's spelling
+    CHECK(configured->ends_with("/" + name));
+    CHECK(*configured == *normalise_dir(yuzu::shared::path_to_utf8(data)));
+}
+
+#ifndef _WIN32
 namespace {
 
 /// Enough coverage rows that listing them, or checking the store, runs well past the 1000 instructions
@@ -678,6 +733,34 @@ TEST_CASE("imprint db (Windows): a world-readable store is re-secured on open",
         wa::assert_owner_only(d.file(sfx));
 }
 
+TEST_CASE("imprint db (Windows): an owner-only DACL that was not built refuses before anything "
+          "is touched",
+          "[imprint][db][open][hardening]") {
+    AclStore d;
+    { REQUIRE(ImprintDb::open(d.db).has_value()); } // created, then closed
+    const auto listing = [&] {
+        std::map<std::string, std::uintmax_t> entries;
+        for (const auto& e : fs::directory_iterator(d.dir.path))
+            entries[e.path().filename().string()] = e.is_regular_file() ? e.file_size() : 0;
+        return entries;
+    };
+    const auto before_listing = listing();
+    const auto before_bytes = wa::read_file(d.db);
+    REQUIRE(before_listing.contains("imprint.db"));
+
+    OpenSeams seams;
+    seams.dacl_build_error = ERROR_ACCESS_DENIED;
+    auto refused = ImprintDb::open(d.db, seams);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("owner-only DACL for imprint.db was not built (error 5)") !=
+          std::string::npos);
+    CHECK(refused.error().find("imprint.db was not opened") != std::string::npos);
+    CHECK(listing() == before_listing); // no sidecar created, nothing moved
+    CHECK(wa::read_file(d.db) == before_bytes);
+    CHECK(quarantined_copies(d.db).empty());
+    CHECK(ImprintDb::open(d.db).has_value()); // the fault removed, the next open works
+}
+
 TEST_CASE("imprint db (Windows): a store that withholds WRITE_DAC is refused and stays in place",
           "[imprint][db][open][hardening]") {
     // Class 1: the pass cannot re-secure the file, and Imprint fails closed on that (the shared
@@ -693,6 +776,7 @@ TEST_CASE("imprint db (Windows): a store that withholds WRITE_DAC is refused and
     auto refused = ImprintDb::open(d.db);
     REQUIRE_FALSE(refused.has_value());
     CHECK(refused.error().find("owner-only") != std::string::npos);
+    CHECK(refused.error().find("keeps its current ACL") != std::string::npos); // the cause is quoted
     CHECK(fs::exists(d.db));
     CHECK(quarantined_copies(d.db).empty());
     CHECK(wa::open_error(d.db, WRITE_DAC) == ERROR_ACCESS_DENIED); // it kept its ACL
@@ -759,6 +843,10 @@ TEST_CASE("imprint db: a new volume reads unset until the plugin sets a flag", "
     CHECK_FALSE(v->identity_established);
     CHECK_FALSE(v->notify_position_set);
     CHECK_FALSE(v->tag_capable);
+    CHECK(v->tag_writes == 0);
+    CHECK(v->tag_hits == 0);
+    CHECK(v->tag_misses == 0);
+    CHECK(v->tag_refusals == 0);
     CHECK(v->state_changed_at == 100);
 
     // A second report of the same volume refreshes the facts and keeps the state and the id.
@@ -826,30 +914,43 @@ TEST_CASE("imprint db: a walk position is stored under the fence it was planned 
     REQUIRE(db.has_value());
     const auto id = *(*db)->upsert_volume("vol-a", "/vol/a", "ext4", false, 1);
 
-    // Unchanged settings: the position is stored, and a second reset restarts it.
+    // Unchanged settings: the position is stored, and a second begin starts the next pass.
     const auto fence = fence_now(**db);
-    REQUIRE(*(*db)->reset_progress(fence, id, "ident-1", 10) == FencedWrite::stored);
+    REQUIRE(*(*db)->begin_pass(fence, id, "ident-1", 10) == FencedWrite::stored);
     CHECK(**(*db)->progress(id) ==
-          BaselineProgress{BaselinePhase::enumerating, "", fence.policy, "ident-1", 0, 10});
-    REQUIRE(*(*db)->reset_progress(fence, id, "ident-2", 20) == FencedWrite::stored);
+          BaselineProgress{BaselinePhase::enumerating, "", fence.policy, "ident-1", 0, 10, 1, 0});
+    {
+        // The rows the walk wrote under the pass about to begin are deleted; standing rows and other passes stay.
+        auto raw = raw_open(dir.path / "imprint.db");
+        raw_exec(raw.get(), ("INSERT INTO coverage(volume_id, scope_path, kind, reason, entries, recorded_at, pass) "
+                             "VALUES (" + std::to_string(id) + ", '/a', 'gap', 'x', 1, 1, 0), (" + std::to_string(id) +
+                             ", '/b', 'gap', 'x', 1, 1, 1), (" + std::to_string(id) + ", '/c', 'gap', 'x', 1, 1, 2)")
+                                .c_str());
+    }
+    REQUIRE(*(*db)->begin_pass(fence, id, "ident-2", 20) == FencedWrite::stored);
     CHECK(**(*db)->progress(id) ==
-          BaselineProgress{BaselinePhase::enumerating, "", fence.policy, "ident-2", 0, 20});
-    CHECK_FALSE((*db)->reset_progress(fence, 999, "x", 30).has_value()); // no such volume
+          BaselineProgress{BaselinePhase::enumerating, "", fence.policy, "ident-2", 0, 20, 2, 0});
+    {
+        auto raw = raw_open(dir.path / "imprint.db");
+        CHECK(raw_text(raw.get(), "SELECT group_concat(scope_path, ',') FROM (SELECT scope_path FROM coverage "
+                                  "ORDER BY scope_path)") == "/a,/b");
+    }
+    CHECK_FALSE((*db)->begin_pass(fence, 999, "x", 30).has_value()); // no such volume
 
     // The list changed after the work was planned: the old fence stores nothing.
     SettingsChange list;
     list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
     REQUIRE((*db)->update_settings(list).has_value());
-    CHECK(*(*db)->reset_progress(fence, id, "ident-3", 40) == FencedWrite::stale);
+    CHECK(*(*db)->begin_pass(fence, id, "ident-3", 40) == FencedWrite::stale);
     CHECK((*(*db)->progress(id))->volume_identity == "ident-2");
     // A fence taken from the new list stores.
-    CHECK(*(*db)->reset_progress(fence_now(**db), id, "ident-3", 40) == FencedWrite::stored);
+    CHECK(*(*db)->begin_pass(fence_now(**db), id, "ident-3", 40) == FencedWrite::stored);
 
     // The switch is off: even a current fence stores nothing and the row stays.
     SettingsChange off;
     off.enabled = false;
     REQUIRE((*db)->update_settings(off).has_value());
-    CHECK(*(*db)->reset_progress(fence_now(**db), id, "ident-4", 50) == FencedWrite::stale);
+    CHECK(*(*db)->begin_pass(fence_now(**db), id, "ident-4", 50) == FencedWrite::stale);
     CHECK((*(*db)->progress(id))->volume_identity == "ident-3");
 }
 
@@ -884,10 +985,10 @@ TEST_CASE("imprint db: a store without the progress table gains it on open and k
     CHECK(kept.budget_bytes == 321 * kMiB); // a stored setting is not put back to its default
     CHECK_FALSE(kept.enabled);
     auto raw = raw_open(path);
-    CHECK(raw_text(raw.get(), "SELECT value FROM config WHERE key='schema_version'") == "1");
+    CHECK(raw_text(raw.get(), "SELECT value FROM config WHERE key='schema_version'") == "3");
 }
 
-TEST_CASE("imprint db: coverage rows are one per volume, scope and kind", "[imprint][db][schema]") {
+TEST_CASE("imprint db: coverage rows are one per volume, scope, kind and reason", "[imprint][db][schema]") {
     ScratchDir dir{"yuzu_test_imprint_coverage_"};
     auto db = ImprintDb::open(dir.path / "imprint.db");
     REQUIRE(db.has_value());
@@ -904,7 +1005,36 @@ TEST_CASE("imprint db: coverage rows are one per volume, scope and kind", "[impr
     CHECK((*rows)[0].recorded_at == 12);
     CHECK((*rows)[1].kind == "excluded");
     CHECK((*rows)[1].reason == "operator");
+    CHECK((*rows)[1].pass == 0); // a row nothing stamped is a standing row
     CHECK((*db)->coverage(777)->empty());
+
+    // Another reason on the same scope and kind is another row; neither replaces the other.
+    REQUIRE((*db)->record_coverage(*id, "/vol/a/y", CoverageKind::failed, "root_unreadable", 0, 13).has_value());
+    REQUIRE((*db)->record_coverage(*id, "/vol/a/y", CoverageKind::failed, "entry_unreadable", 2, 14).has_value());
+    const auto both = (*db)->coverage(*id);
+    REQUIRE(both.has_value());
+    CHECK(std::ranges::count_if(*both, [](const CoverageRow& r) { return r.scope_path == "/vol/a/y"; }) == 2);
+}
+
+TEST_CASE("imprint db: a volume's walk position starts at the baseline pass with no idle slices",
+          "[imprint][db][schema]") {
+    ScratchDir dir{"yuzu_test_imprint_pass_"};
+    auto db = ImprintDb::open(dir.path / "imprint.db");
+    REQUIRE(db.has_value());
+    const auto id = (*db)->upsert_volume("vol-a", "/vol/a", "ext4", false, 1);
+    REQUIRE(id.has_value());
+    BaselineProgress fresh;
+    REQUIRE(fresh.pass == 1);
+    REQUIRE(fresh.idle_slices == 0);
+    auto raw = raw_open(dir.path / "imprint.db");
+    raw_exec(raw.get(), ("INSERT INTO baseline_progress(volume_id, phase, walk_cursor, policy, updated_at) VALUES (" +
+                         std::to_string(*id) + ", 'enumerating', '', '', 1)").c_str());
+    const auto stored = (*db)->progress(*id);
+    REQUIRE(stored.has_value());
+    REQUIRE(stored->has_value());
+    CHECK((*stored)->pass == 1);
+    CHECK((*stored)->idle_slices == 0);
+    CHECK(raw_text(raw.get(), "SELECT count(*) FROM dirs WHERE doomed <> 0") == "0");
 }
 
 namespace {
@@ -1039,10 +1169,21 @@ TEST_CASE("imprint db: a zero file id and a zero incarnation are known values, n
                        nullptr, nullptr, nullptr) == SQLITE_CONSTRAINT);
 }
 
-TEST_CASE("imprint db: a changed refresh re-arms pending, an unchanged one keeps the digest",
+namespace {
+
+/// The continuity a test sighting carries: two bytes standing for the size and the times, so another
+/// size or time reads as other evidence.
+std::vector<std::uint8_t> continuity_for(const FileInfo& f) {
+    return {1, static_cast<std::uint8_t>(f.size), static_cast<std::uint8_t>(f.mtime_ns & 0xff),
+            static_cast<std::uint8_t>(f.changed_at)};
+}
+
+} // namespace
+
+TEST_CASE("imprint db: a changed sighting re-arms pending, an unchanged one keeps the digest",
           "[imprint][db][files]") {
-    // Class 3: a refresh that changes the size or the time drops the digest, its continuity and
-    // its reason; one that changes nothing keeps them.
+    // A sighting whose evidence differs drops the digest, its reason and its time and stores the new
+    // continuity; one that changes nothing keeps them.
     Store s{"yuzu_test_imprint_rearm_"};
     FileInfo f;
     f.volume_id = s.volume;
@@ -1051,18 +1192,19 @@ TEST_CASE("imprint db: a changed refresh re-arms pending, an unchanged one keeps
     f.incarnation = 4;
     f.size = 100;
     f.mtime_ns = 5000;
+    f.continuity = continuity_for(f);
     const auto row = s.db->put_file(f);
     REQUIRE(row.has_value());
     const std::string where = " FROM files WHERE file_row = " + std::to_string(*row);
-    {
+    const auto mark_hashed = [&] {
         auto raw = raw_open(s.db_path());
         raw_exec(raw.get(), ("UPDATE files SET hash_state = 'hashed', sha256 = zeroblob(32), "
-                             "continuity = x'01', hashed_at = 77, hash_reason = 'kept' WHERE file_row = " +
+                             "hashed_at = 77, hash_reason = 'kept' WHERE file_row = " +
                              std::to_string(*row))
                                 .c_str());
-    }
-    // The same stamp again: nothing about the content changed.
-    f.changed_at = 9;
+    };
+    mark_hashed();
+    // The same evidence again: nothing about the file changed.
     REQUIRE(*s.db->put_file(f) == *row);
     CHECK(count_of(s, "SELECT hash_state || '/' || (sha256 IS NOT NULL) || '/' || hashed_at" + where) ==
           "hashed/1/77");
@@ -1073,22 +1215,22 @@ TEST_CASE("imprint db: a changed refresh re-arms pending, an unchanged one keeps
             f.size = 101;
         else
             f.mtime_ns = 5001;
+        f.continuity = continuity_for(f);
         REQUIRE(*s.db->put_file(f) == *row);
-        CHECK(count_of(s, "SELECT hash_state || '/' || (sha256 IS NULL) || '/' || (continuity IS NULL) "
-                          "|| '/' || hashed_at || '/' || '[' || hash_reason || ']'" + where) ==
-              "pending/1/1/0/[]");
-        auto raw = raw_open(s.db_path());
-        raw_exec(raw.get(), ("UPDATE files SET hash_state = 'hashed', sha256 = zeroblob(32), "
-                             "continuity = x'01', hashed_at = 77, hash_reason = 'kept' WHERE file_row = " +
-                             std::to_string(*row))
-                                .c_str());
+        CHECK(count_of(s, "SELECT hash_state || '/' || (sha256 IS NULL) || '/' || hashed_at || '/' || '[' || "
+                          "hash_reason || ']' || '/' || size || '/' || mtime_ns" + where) ==
+              "pending/1/0/[]/" + std::to_string(f.size) + "/" + std::to_string(f.mtime_ns));
+        CHECK(count_of(s, "SELECT hex(continuity)" + where) ==
+              std::format("{:02X}{:02X}{:02X}{:02X}", f.continuity[0], f.continuity[1], f.continuity[2],
+                          f.continuity[3]));
+        mark_hashed();
     }
 }
 
 TEST_CASE("imprint db: a row skipped as a placeholder is re-armed by a local sighting",
           "[imprint][db][files]") {
-    // A file seen again with bytes to read goes back to pending whatever its size and time say; a
-    // row skipped for another reason stays as it is while nothing about the file changes.
+    // A placeholder row holds no continuity, so a file seen again with bytes to read goes back to
+    // pending; a row skipped for another reason stays as it is while the evidence is the same.
     Store s{"yuzu_test_imprint_placeholder_rearm_"};
     FileInfo f;
     f.volume_id = s.volume;
@@ -1097,18 +1239,19 @@ TEST_CASE("imprint db: a row skipped as a placeholder is re-armed by a local sig
     f.incarnation = 2;
     f.size = 100;
     f.mtime_ns = 5000;
+    f.continuity = continuity_for(f);
     const auto row = *s.db->put_file(f);
     const std::string where = " FROM files WHERE file_row = " + std::to_string(row);
-    const auto skip_as = [&](const char* reason) {
+    const auto skip_as = [&](const char* reason, const std::string& continuity) {
         auto raw = raw_open(s.db_path());
-        raw_exec(raw.get(), (std::string{"UPDATE files SET hash_state = 'skipped', hash_reason = '"} +
-                             reason + "' WHERE file_row = " + std::to_string(row))
+        raw_exec(raw.get(), (std::string{"UPDATE files SET hash_state = 'skipped', hash_reason = '"} + reason +
+                             "', continuity = " + continuity + " WHERE file_row = " + std::to_string(row))
                                 .c_str());
     };
-    skip_as("link");
+    skip_as("link", "(SELECT continuity FROM files WHERE file_row = " + std::to_string(row) + ")");
     REQUIRE(*s.db->put_file(f) == row);
     CHECK(count_of(s, "SELECT hash_state || '/' || hash_reason" + where) == "skipped/link");
-    skip_as("placeholder");
+    skip_as("placeholder", "NULL");
     REQUIRE(*s.db->put_file(f) == row);
     CHECK(count_of(s, "SELECT hash_state || '/' || '[' || hash_reason || ']'" + where) == "pending/[]");
 }
@@ -1126,6 +1269,7 @@ EnumeratedFile enumerated(std::string dir, std::string name, uint8_t id, int64_t
     e.file.size = size;
     e.file.mtime_ns = size * 1000;
     e.file.changed_at = changed_at;
+    e.file.continuity = {1, static_cast<std::uint8_t>(size), static_cast<std::uint8_t>(changed_at)};
     return e;
 }
 
@@ -1134,6 +1278,92 @@ BaselineProgress position(const WriteFence& fence, std::string cursor, int64_t s
 }
 
 } // namespace
+
+TEST_CASE("imprint db: a slice prepares each entry statement once, however many entries it holds",
+          "[imprint][db][enumeration]") {
+    Store s{"yuzu_test_imprint_prepares_"};
+    const auto fence = fence_now(*s.db);
+    const auto prepared_by = [&](std::vector<EnumeratedFile> entries) {
+        const auto before = s.db->slice_prepares();
+        REQUIRE(*s.db->apply_enumeration(fence, s.volume, entries, {}, position(fence, "c"), 100) ==
+                EnumerationStore::stored);
+        return s.db->slice_prepares() - before;
+    };
+    const auto one = prepared_by({enumerated("d", "one", 1, 1)});
+    CHECK(one > 0);
+    std::vector<EnumeratedFile> many;
+    for (uint8_t i = 2; i < 40; ++i)
+        many.push_back(enumerated("d", "n" + std::to_string(i), i, i));
+    CHECK(prepared_by(many) == one);
+    // The same entries again write nothing: only the lookups are prepared, and once.
+    const auto again = prepared_by(many);
+    CHECK(again > 0);
+    CHECK(again < one);
+    for (auto& e : many)
+        e.skipped_reason = "placeholder";
+    CHECK(prepared_by(many) <= one);
+}
+
+TEST_CASE("imprint db: a slice of unchanged entries writes no file, name or directory row",
+          "[imprint][db][enumeration]") {
+    Store s{"yuzu_test_imprint_unchanged_slice_"};
+    const auto fence = fence_now(*s.db);
+    const std::vector<EnumeratedFile> entries{enumerated("a/b", "one", 1, 10, 50), enumerated("a", "two", 2, 20, 60),
+                                              enumerated("", "top", 3, 30, 5)};
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, entries, {}, position(fence, "c"), 100) ==
+            EnumerationStore::stored);
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "CREATE TABLE yuzu_test_tap(what TEXT);"
+                            "CREATE TRIGGER yuzu_test_tap_f AFTER UPDATE ON files BEGIN INSERT INTO yuzu_test_tap VALUES('f'); END;"
+                            "CREATE TRIGGER yuzu_test_tap_fi AFTER INSERT ON files BEGIN INSERT INTO yuzu_test_tap VALUES('fi'); END;"
+                            "CREATE TRIGGER yuzu_test_tap_p AFTER UPDATE ON paths BEGIN INSERT INTO yuzu_test_tap VALUES('p'); END;"
+                            "CREATE TRIGGER yuzu_test_tap_pi AFTER INSERT ON paths BEGIN INSERT INTO yuzu_test_tap VALUES('pi'); END;"
+                            "CREATE TRIGGER yuzu_test_tap_d AFTER UPDATE ON dirs BEGIN INSERT INTO yuzu_test_tap VALUES('d'); END;"
+                            "CREATE TRIGGER yuzu_test_tap_di AFTER INSERT ON dirs BEGIN INSERT INTO yuzu_test_tap VALUES('di'); END;");
+    }
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, entries, {}, position(fence, "c"), 200) ==
+            EnumerationStore::stored);
+    CHECK(count_of(s, "SELECT count(*) FROM yuzu_test_tap") == "0");
+}
+
+TEST_CASE("imprint db: a slice judges each file by its evidence and rearms only what changed",
+          "[imprint][db][enumeration]") {
+    Store s{"yuzu_test_imprint_judged_slice_"};
+    const auto fence = fence_now(*s.db);
+    const auto slice = [&](std::vector<EnumeratedFile> entries) {
+        REQUIRE(*s.db->apply_enumeration(fence, s.volume, entries, {}, position(fence, "c"), 100) ==
+                EnumerationStore::stored);
+    };
+    const auto hash_all = [&] {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "UPDATE files SET hash_state = 'hashed', sha256 = zeroblob(32), hashed_at = 9");
+    };
+    const auto state_of = [&](const std::string& name) {
+        return count_of(s, "SELECT f.hash_state || '/' || (f.sha256 IS NULL) FROM files f JOIN paths p USING (file_row) "
+                           "WHERE p.name = '" + name + "'");
+    };
+    slice({enumerated("d", "kept", 1, 10), enumerated("d", "edited", 2, 10), enumerated("d", "linked", 3, 10),
+           enumerated("d", "gone", 4, 10)});
+    hash_all();
+    // In place: the same file, another size. A new hard link: the same file with a later change time
+    // and a second name. A replacement: another file under a name that held "gone".
+    slice({enumerated("d", "kept", 1, 10), enumerated("d", "edited", 2, 11), enumerated("d", "linked", 3, 10, 99),
+           enumerated("d", "twin", 3, 10, 99), enumerated("d", "gone", 5, 10)});
+    CHECK(state_of("kept") == "hashed/0");
+    CHECK(state_of("edited") == "pending/1");
+    CHECK(state_of("linked") == "pending/1");
+    CHECK(state_of("twin") == "pending/1");
+    CHECK(count_of(s, "SELECT count(*) FROM paths WHERE file_row = (SELECT file_row FROM paths WHERE name = 'twin')") ==
+          "2");
+    CHECK(state_of("gone") == "pending/1");
+    // The file that held "gone" lost its only name and its row went with it.
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "4");
+    // A file renamed over a name: id 1 takes the name "edited", and the row that held that name is dropped.
+    slice({enumerated("d", "edited", 1, 10)});
+    CHECK(count_of(s, "SELECT count(*) FROM paths WHERE name = 'edited'") == "1");
+    CHECK(count_of(s, "SELECT count(*) FROM files WHERE file_id = x'02000000000000000000000000000000'") == "0");
+}
 
 TEST_CASE("imprint db: one slice stores its entries, directories, coverage and position together",
           "[imprint][db][enumeration]") {
@@ -1222,6 +1452,294 @@ TEST_CASE("imprint db: a slice planned under settings that are gone stores nothi
                     .has_value());
 }
 
+TEST_CASE("imprint db: coverage rows are keyed by reason and stamped with their pass", "[imprint][db][coverage]") {
+    Store s{"yuzu_test_imprint_coverage_pass_"};
+    const auto row = [&](const std::string& reason) {
+        return count_of(s, "SELECT entries || '/' || pass FROM coverage WHERE scope_path = '/d' AND reason = '" +
+                               reason + "'");
+    };
+    // Two reasons at one scope and kind are two rows.
+    REQUIRE(s.db->record_coverage(s.volume, "/d", CoverageKind::failed, "entry_unreadable", 3, 10, 1).has_value());
+    REQUIRE(s.db->record_coverage(s.volume, "/d", CoverageKind::failed, "root_unreadable", 0, 10, 1).has_value());
+    CHECK(count_of(s, "SELECT count(*) FROM coverage") == "2");
+    CHECK(row("entry_unreadable") == "3/1");
+    // A count adds up within its pass and is replaced by the next pass's.
+    REQUIRE(s.db->record_coverage(s.volume, "/d", CoverageKind::failed, "entry_unreadable", 4, 11, 1).has_value());
+    CHECK(row("entry_unreadable") == "7/1");
+    REQUIRE(s.db->record_coverage(s.volume, "/d", CoverageKind::failed, "entry_unreadable", 2, 12, 2).has_value());
+    CHECK(row("entry_unreadable") == "2/2");
+    // Any other row is replaced, and carries the pass that wrote it.
+    REQUIRE(s.db->record_coverage(s.volume, "/d", CoverageKind::failed, "root_unreadable", 5, 13, 2).has_value());
+    CHECK(row("root_unreadable") == "5/2");
+    // A standing row (pass 0) is never taken over by a pass.
+    REQUIRE(s.db->record_coverage(s.volume, "/d", CoverageKind::excluded, "operator_excluded", 1, 14).has_value());
+    REQUIRE(s.db->record_coverage(s.volume, "/d", CoverageKind::excluded, "operator_excluded", 9, 15, 3).has_value());
+    CHECK(row("operator_excluded") == "1/0");
+}
+
+TEST_CASE("imprint db: a counted coverage row needs a count, and a scope-level gap keeps zero as not known",
+          "[imprint][db][coverage]") {
+    Store s{"yuzu_test_imprint_coverage_zero_"};
+    for (const char* reason : {"placeholder", "entry_unreadable"}) {
+        for (const int64_t entries : {int64_t{0}, int64_t{-1}}) {
+            INFO("reason=" << reason << " entries=" << entries);
+            const auto refused =
+                s.db->record_coverage(s.volume, "/d", CoverageKind::failed, reason, entries, 10, 1);
+            REQUIRE_FALSE(refused.has_value());
+            CHECK(refused.error().find("at least one entry") != std::string::npos);
+        }
+    }
+    CHECK(count_of(s, "SELECT count(*) FROM coverage") == "0"); // nothing was stored
+    // A row that is not a count says "not known" with 0, and the row's existence is the fact.
+    for (const char* reason :
+         {"position_lost", "directory_replaced", "walk_stalled", "volume_replaced", "coverage_full"}) {
+        INFO("reason=" << reason);
+        REQUIRE(s.db->record_coverage(s.volume, "/d", CoverageKind::gap, reason, 0, 10, 1).has_value());
+    }
+    CHECK(count_of(s, "SELECT count(*) FROM coverage WHERE entries = 0") == "5");
+    REQUIRE(s.db->record_coverage(s.volume, "/d", CoverageKind::excluded, "placeholder", 1, 10, 1)
+                .has_value()); // a count of one is a count
+    CHECK(count_of(s, "SELECT entries FROM coverage WHERE reason = 'placeholder'") == "1");
+}
+
+TEST_CASE("imprint db: a refused slice replayed adds its counts once, and a scope listed again counts afresh",
+          "[imprint][db][coverage]") {
+    Store s{"yuzu_test_imprint_coverage_replay_"};
+    const auto stale = fence_now(*s.db);
+    SettingsChange list;
+    list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
+    REQUIRE(s.db->update_settings(list).has_value());
+    const auto fence = fence_now(*s.db);
+    const auto step = [&](const WriteFence& f, std::vector<CoverageNote> notes, std::vector<std::string> recount = {}) {
+        return *s.db->apply_enumeration(f, s.volume, {}, notes, position(f, "c"), 100, {}, recount);
+    };
+    const std::vector<CoverageNote> counts{{"/r/d", CoverageKind::failed, "entry_unreadable", 3}};
+    CHECK(step(stale, counts) == EnumerationStore::stale);
+    CHECK(count_of(s, "SELECT count(*) FROM coverage") == "0");
+    CHECK(step(fence, counts) == EnumerationStore::stored);
+    CHECK(count_of(s, "SELECT entries FROM coverage") == "3");
+    // The next slice of the same directory adds; a slice that lists it again from its start replaces.
+    CHECK(step(fence, {{"/r/d", CoverageKind::failed, "entry_unreadable", 2}}) == EnumerationStore::stored);
+    CHECK(count_of(s, "SELECT entries FROM coverage") == "5");
+    CHECK(step(fence, {{"/r/d", CoverageKind::failed, "entry_unreadable", 4}}, {"/r/d"}) == EnumerationStore::stored);
+    CHECK(count_of(s, "SELECT entries FROM coverage") == "4");
+    // A scope's counts below it restart too, and a sibling with a like-spelled name does not.
+    CHECK(step(fence, {{"/r/d/e", CoverageKind::failed, "entry_unreadable", 1}, {"/r/d2", CoverageKind::failed, "entry_unreadable", 7}}) ==
+          EnumerationStore::stored);
+    CHECK(step(fence, {}, {"/r/d"}) == EnumerationStore::stored);
+    CHECK(count_of(s, "SELECT group_concat(scope_path || '=' || entries) FROM (SELECT * FROM coverage ORDER BY scope_path)") ==
+          "/r/d2=7");
+}
+
+TEST_CASE("imprint db: a pass that reaches its end retires the rows an earlier pass wrote and this one did not",
+          "[imprint][db][coverage]") {
+    Store s{"yuzu_test_imprint_coverage_retire_"};
+    fill(s, 2, 2, 20, 1000);
+    const auto fence = fence_now(*s.db);
+    const auto rows = [&] {
+        return count_of(s, "SELECT group_concat(scope_path || ' ' || kind || ' p' || pass || ' n' || entries, '; ') "
+                           "FROM (SELECT * FROM coverage ORDER BY scope_path, kind)");
+    };
+    const auto walk = [&](int64_t pass, BaselinePhase phase, std::vector<CoverageNote> notes) {
+        auto at = position(fence, "c");
+        at.phase = phase;
+        at.pass = pass;
+        return *s.db->apply_enumeration(fence, s.volume, {}, notes, at, 100);
+    };
+    // Two standing rows, written by the policy, and pass 1's own: a gap, one evicted directory, and one
+    // directory evicted in part.
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/own", CoverageKind::excluded, "own_store", 0, 5).has_value());
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/skip", CoverageKind::excluded, "operator_excluded", 0, 5)
+                .has_value());
+    CHECK(walk(1, BaselinePhase::enumerating, {{"/vol/a/g", CoverageKind::gap, "stalled", 0}}) ==
+          EnumerationStore::stored);
+    REQUIRE(s.db->evict_coldest(s.volume, 100, 50)->scope == "/vol/a/d0");
+    REQUIRE(s.db->evict_coldest(s.volume, 1, 51)->scope == "/vol/a/d1");
+    CHECK(walk(1, BaselinePhase::enumerated, {}) == EnumerationStore::stored);
+    const std::string all =
+        "/vol/a/d0 evicted p1 n2; /vol/a/d1 evicted p1 n1; /vol/a/g gap p1 n0; /vol/a/own excluded p0 n0; "
+        "/vol/a/skip excluded p0 n0";
+    CHECK(rows() == all); // pass 1 retires nothing: no earlier pass wrote a row
+
+    // Pass 2 walks: nothing is retired while it runs, and the budget evicts the rest of d1 again.
+    REQUIRE(*s.db->begin_pass(fence, s.volume, "ident", 60) == FencedWrite::stored);
+    REQUIRE(s.db->evict_coldest(s.volume, 100, 61)->scope == "/vol/a/d1");
+    CHECK(walk(2, BaselinePhase::enumerating, {}) == EnumerationStore::stored);
+    CHECK(rows() == "/vol/a/d0 evicted p1 n2; /vol/a/d1 evicted p2 n2; /vol/a/g gap p1 n0; /vol/a/own excluded p0 n0; "
+                    "/vol/a/skip excluded p0 n0");
+
+    // Pass 2 reaches its end: the gap and d0's rows are not true of it, d1 was stamped again and the standing
+    // rows are the policy's to retire.
+    CHECK(walk(2, BaselinePhase::enumerated, {}) == EnumerationStore::stored);
+    CHECK(rows() == "/vol/a/d1 evicted p2 n2; /vol/a/own excluded p0 n0; /vol/a/skip excluded p0 n0");
+    CHECK(walk(2, BaselinePhase::enumerated, {}) == EnumerationStore::stored);
+    CHECK(rows() == "/vol/a/d1 evicted p2 n2; /vol/a/own excluded p0 n0; /vol/a/skip excluded p0 n0");
+}
+
+TEST_CASE("imprint db: a volume's facts are counted from the store and settled into its state",
+          "[imprint][db][verdict]") {
+    Store s{"yuzu_test_imprint_settle_"};
+    fill(s, 2, 1, 20, 1000);
+    const auto fence = fence_now(*s.db);
+    const auto stale = fence_now(*s.db);
+    {
+        SettingsChange change;
+        change.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
+        REQUIRE(s.db->update_settings(change).has_value()); // the fence taken above is stale now
+    }
+    const auto live = fence_now(*s.db);
+    const auto at = [&](int64_t pass, BaselinePhase phase) {
+        auto p = position(live, "c");
+        p.phase = phase;
+        p.pass = pass;
+        return p;
+    };
+    // A volume added and not yet walked reads its baseline.
+    auto facts = *s.db->volume_facts(s.volume);
+    CHECK(facts.pass == 1);
+    CHECK(facts.walking);
+    CHECK(facts.state == VolumeState::building);
+    CHECK_FALSE(facts.capped);
+
+    // A second pass that ended with a gap, a failed scope, an evicted directory and a doomed one.
+    REQUIRE(*s.db->apply_enumeration(live, s.volume, {},
+                                     std::vector<CoverageNote>{{"/vol/a/g", CoverageKind::gap, "stalled", 0},
+                                                               {"/vol/a/f", CoverageKind::failed, "entry_unreadable", 2},
+                                                               {"/vol/a/x", CoverageKind::excluded, "operator_excluded", 1}},
+                                     at(2, BaselinePhase::enumerated), 10) == EnumerationStore::stored);
+    REQUIRE(s.db->evict_coldest(s.volume, 100, 11).has_value());
+    const auto doomed = std::vector<int64_t>{*s.db->ensure_dir(s.volume, s.root, "d1", 1, 1)};
+    REQUIRE(*s.db->doom_dirs(live, s.volume, doomed, 12) == FencedWrite::stored);
+    facts = *s.db->volume_facts(s.volume);
+    CHECK(facts.pass == 2);
+    CHECK_FALSE(facts.walking);
+    CHECK(facts.gaps == 1);
+    CHECK(facts.failed == 1);
+    CHECK(facts.evicted == 1);
+    CHECK(facts.unadmitted == 0); // an excluded row is no fact about the pass
+    CHECK(facts.doomed_dirs == 1);
+
+    // A stale fence settles nothing; a live one writes the state the facts say, once.
+    REQUIRE(s.db->set_volume_state(s.volume, VolumeState::building, 15).has_value()); // a state the facts do not say
+    CHECK_FALSE(s.db->settle_volume_state(stale, s.volume, 20)->has_value());
+    CHECK(s.db->volume(s.volume)->state == VolumeState::building);
+    const auto settled = s.db->settle_volume_state(live, s.volume, 21);
+    REQUIRE(settled->has_value());
+    CHECK((*settled)->state == VolumeState::building); // what it read: the state before
+    CHECK(s.db->volume(s.volume)->state == VolumeState::reconciling);
+    CHECK(s.db->volume(s.volume)->state_changed_at == 21);
+    CHECK(s.db->volume(s.volume)->coverage_generation == 0);
+    REQUIRE(s.db->settle_volume_state(live, s.volume, 22)->has_value());
+    CHECK(s.db->volume(s.volume)->state_changed_at == 21); // nothing differed: nothing was written
+
+    // Once nothing is left out the pass reads current and its number is the last clean pass.
+    REQUIRE(*s.db->apply_enumeration(live, s.volume, {}, {}, at(3, BaselinePhase::enumerated), 30) ==
+            EnumerationStore::stored); // retires pass 2's rows
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "DELETE FROM coverage WHERE kind IN ('gap', 'failed', 'evicted', 'unadmitted'); "
+                            "UPDATE dirs SET doomed = 0");
+    }
+    REQUIRE(s.db->settle_volume_state(live, s.volume, 31)->has_value());
+    CHECK(s.db->volume(s.volume)->state == VolumeState::current);
+    CHECK(s.db->volume(s.volume)->coverage_generation == 3);
+    CHECK(s.db->volume(s.volume)->state_changed_at == 31);
+    // The cap holding reads capped, and the facts read it from the stored state.
+    REQUIRE(s.db->set_volume_state(s.volume, VolumeState::capped, 40).has_value());
+    CHECK(s.db->volume_facts(s.volume)->capped);
+    REQUIRE(s.db->settle_volume_state(live, s.volume, 41)->has_value());
+    CHECK(s.db->volume(s.volume)->state == VolumeState::capped);
+}
+
+TEST_CASE("imprint db: the device's facts count each row and file under its reason", "[imprint][db][verdict]") {
+    Store s{"yuzu_test_imprint_device_facts_"};
+    const auto other = *s.db->upsert_volume("vol-b", "/vol/b", "ntfs", false, 2);
+    const auto gone = *s.db->upsert_volume("vol-c", "/vol/c", "ntfs", false, 3);
+    fill(s, 1, 6, 20, 1000);
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "UPDATE files SET hash_state = 'unreadable' WHERE file_row IN (1, 2); "
+                            "UPDATE files SET hash_state = 'unstable' WHERE file_row = 3; "
+                            "UPDATE files SET hash_state = 'skipped' WHERE file_row IN (4, 5)");
+    }
+    REQUIRE(s.db->set_volume_state(other, VolumeState::unsupported, 4).has_value());
+    REQUIRE(s.db->set_volume_state(gone, VolumeState::detached, 5).has_value());
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/p", CoverageKind::excluded, "placeholder", 7, 6).has_value());
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/o", CoverageKind::excluded, "operator_excluded", 1, 6).has_value());
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/s", CoverageKind::gap, "walk_stalled", 0, 6).has_value());
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/e", CoverageKind::evicted, "", 9, 6).has_value());
+    // A volume the index does not walk is counted by its state alone.
+    REQUIRE(s.db->record_coverage(other, "/vol/b", CoverageKind::excluded, "not_fixed", 1, 6).has_value());
+    const auto facts = s.db->device_facts();
+    REQUIRE(facts.has_value());
+    const auto verdict = verdict_of(*facts);
+    CHECK_FALSE(verdict.complete);
+    CHECK(verdict.count(Reason::placeholder) == 7);
+    CHECK(verdict.count(Reason::excluded) == 1);
+    CHECK(verdict.count(Reason::failed) == 1);
+    CHECK(verdict.count(Reason::evicted) == 9);
+    CHECK(verdict.count(Reason::pending) == 1);
+    CHECK(verdict.count(Reason::unreadable) == 2);
+    CHECK(verdict.count(Reason::unstable) == 1);
+    CHECK(verdict.count(Reason::skipped) == 2);
+    CHECK(verdict.count(Reason::unsupported) == 1);
+    CHECK(verdict.count(Reason::detached) == 1);
+    CHECK(verdict.count(Reason::reconciling) == 1); // the volume that is still building
+}
+
+TEST_CASE("imprint db: absent_in_range answers the stored names and directories a listing lacks",
+          "[imprint][db][enumeration]") {
+    Store s{"yuzu_test_imprint_absent_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume,
+                                     std::vector{enumerated("d", "a", 1, 1), enumerated("d", "b", 2, 2),
+                                                 enumerated("d", "c", 3, 3), enumerated("d/sub", "x", 4, 4),
+                                                 enumerated("d/gone", "y", 5, 5), enumerated("d/linked", "z", 6, 6)},
+                                     {}, position(fence, "c"), 100) == EnumerationStore::stored);
+    const auto absent = [&](const NameRange& range, std::vector<ListedName> listed, std::size_t limit = 100,
+                            std::string_view dir = "d") {
+        const auto rows = s.db->absent_in_range(s.volume, dir, range, listed, limit);
+        REQUIRE(rows.has_value());
+        std::string out;
+        for (const auto& r : *rows)
+            out += (out.empty() ? "" : ",") + std::string{r.is_dir ? "dir:" : ""} + r.name;
+        return out;
+    };
+    const ListedName a{"a", true, false}, c{"c", true, false}, sub{"sub", false, true};
+    // A deleted file and two deleted subdirectories.
+    CHECK(absent({}, {a, c, sub}) == "b,dir:gone,dir:linked");
+    // A file replaced by a link (listed, but not a file) and a directory replaced by a file are absent too.
+    CHECK(absent({}, {a, {"b", false, false}, c, {"gone", true, false}, {"linked", false, true}, sub}) ==
+          "b,dir:gone");
+    // A name the walk could not stamp is still a file of the listing, and an entry it could not search keeps both.
+    CHECK(absent({}, {a, {"b", true, false}, c, {"gone", true, true}, {"linked", true, true}, sub}) == "");
+    // At most limit + 1 rows.
+    CHECK(absent({}, {a, c, sub}, 1) == "b,dir:gone");
+    CHECK(absent({}, {a, c, sub}, 0) == "b");
+    // A range holds only the names inside it.
+    CHECK(absent({"", false, std::string{"b"}}, {a}) == "b");
+    CHECK(absent({"a", false, std::string{"b"}}, {}) == "b");
+    CHECK(absent({"b", true, std::string{"b"}}, {}) == "b");
+    CHECK(absent({"b", false, std::string{"b"}}, {}) == "");
+    CHECK(absent({"z", false, std::nullopt}, {}) == "");
+    // A directory that is not stored holds nothing; one already marked for removal is not answered again.
+    CHECK(absent({}, {}, 100, "nowhere") == "");
+    CHECK(absent({}, {}, 100, "d/sub") == "x");
+    const auto gone = s.db->child_dirs_page(s.volume, **s.db->root_dir(s.volume), "", 100);
+    REQUIRE(gone.has_value());
+    REQUIRE(!gone->empty());
+    const auto d_row = gone->front().dir_row;
+    const auto children = s.db->child_dirs_page(s.volume, d_row, "", 100);
+    REQUIRE(children.has_value());
+    std::vector<int64_t> doomed;
+    for (const auto& ch : *children)
+        if (ch.name == "gone")
+            doomed.push_back(ch.dir_row);
+    REQUIRE(doomed.size() == 1);
+    REQUIRE(*s.db->doom_dirs(fence, s.volume, doomed, 1) == FencedWrite::stored);
+    CHECK(absent({}, {a, c, sub}) == "b,dir:linked");
+}
+
 TEST_CASE("imprint db: a placeholder entry is stored skipped and never costs a digest",
           "[imprint][db][enumeration]") {
     Store s{"yuzu_test_imprint_enum_placeholder_"};
@@ -1289,7 +1807,7 @@ TEST_CASE("imprint db: a slice never takes a volume past the coverage ceiling",
     const auto fence = fence_now(*s.db);
     std::vector<CoverageNote> notes;
     for (int i = 0; i < 6; ++i)
-        notes.push_back({"/vol/a/d" + std::to_string(i), CoverageKind::failed, "entry_unreadable", i});
+        notes.push_back({"/vol/a/d" + std::to_string(i), CoverageKind::failed, "entry_unreadable", i + 1});
     REQUIRE(*s.db->apply_enumeration(fence, s.volume, {}, notes, position(fence, "c"), 1) ==
             EnumerationStore::stored);
     // Three scopes kept, the rest said once on the mount.
@@ -1301,8 +1819,8 @@ TEST_CASE("imprint db: a slice never takes a volume past the coverage ceiling",
     REQUIRE(*s.db->apply_enumeration(fence, s.volume, {}, notes, position(fence, "c"), 2) ==
             EnumerationStore::stored);
     CHECK(count_of(s, "SELECT count(*) FROM coverage") == "4");
-    // a per-directory count adds up: 1 from the first slice and 99 from the second
-    CHECK(count_of(s, "SELECT entries FROM coverage WHERE scope_path = '/vol/a/d1'") == "100");
+    // a per-directory count adds up: 2 from the first slice and 99 from the second
+    CHECK(count_of(s, "SELECT entries FROM coverage WHERE scope_path = '/vol/a/d1'") == "101");
 }
 
 TEST_CASE("imprint db: a known incarnation replaces an unknown one, and an unknown sighting never "
@@ -1481,6 +1999,107 @@ TEST_CASE("imprint db: the store is opened with incremental auto_vacuum, a cappe
     CHECK(*s.db->pragma_value("temp_store") == 2); // MEMORY
     CHECK(*s.db->pragma_value("foreign_keys") == 1);
     CHECK_FALSE(s.db->pragma_value("page_count; DROP TABLE config").has_value());
+    // The list is the pragmas a caller asks for: another lower-case name is refused, read or not.
+    CHECK_FALSE(s.db->pragma_value("writable_schema").has_value());
+    CHECK_FALSE(s.db->pragma_value("journal_mode").has_value());
+    CHECK_FALSE(s.db->pragma_value("").has_value());
+}
+
+TEST_CASE("imprint db: a file row holds no lead until one is stored, and a lead has its own partial index",
+          "[imprint][db][schema]") {
+    Store s{"yuzu_test_imprint_lead_schema_"};
+    FileInfo f;
+    f.volume_id = s.volume;
+    f.file_id = {1};
+    f.size = 3;
+    f.mtime_ns = 1;
+    f.changed_at = 1;
+    const auto row = s.db->put_file(f);
+    REQUIRE(row.has_value());
+    CHECK(count_of(s, "SELECT count(*) FROM files WHERE file_row = " + std::to_string(*row) +
+                          " AND lead_sha256 IS NULL") == "1");
+    CHECK(count_of(s, "SELECT sql FROM sqlite_master WHERE name = 'files_pending_by_lead'")
+              .find("lead_sha256 IS NOT NULL AND hash_state = 'pending'") != std::string::npos);
+}
+
+TEST_CASE("imprint db: the schema refuses a flag, a size or a counter outside its range",
+          "[imprint][db][schema]") {
+    Store s{"yuzu_test_imprint_checks_"};
+    auto raw = raw_open(s.db_path());
+    raw_exec(raw.get(), "PRAGMA foreign_keys=ON");
+    const std::string v = std::to_string(s.volume);
+    const auto file_row = [&](const std::string& known, const std::string& size) {
+        return "INSERT INTO files(volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, "
+               "hash_state, changed_at) VALUES (" + v + ", zeroblob(16), 1, " + known + ", " + size +
+               ", 1, 'pending', 1)";
+    };
+    const auto coverage_row = [&](const std::string& entries, const std::string& pass) {
+        return "INSERT INTO coverage(volume_id, scope_path, kind, reason, entries, recorded_at, pass) "
+               "VALUES (" + v + ", '/x', 'gap', 'r', " + entries + ", 1, " + pass + ")";
+    };
+    const auto progress_row = [&](const std::string& stalls, const std::string& pass,
+                                  const std::string& idle) {
+        return "INSERT INTO baseline_progress(volume_id, phase, walk_cursor, policy, stalls, pass, "
+               "idle_slices, updated_at) VALUES (" + v + ", 'enumerating', '', '', " + stalls + ", " +
+               pass + ", " + idle + ", 1)";
+    };
+    const auto refused = [&](const std::string& sql) {
+        char* message = nullptr;
+        const int rc = sqlite3_exec(raw.get(), sql.c_str(), nullptr, nullptr, &message);
+        sqlite3_free(message);
+        return rc == SQLITE_CONSTRAINT;
+    };
+    const std::vector<std::pair<std::string, std::string>> bad{
+        {"tag_capable 2", "UPDATE volumes SET tag_capable = 2"},
+        {"tag_writes -1", "UPDATE volumes SET tag_writes = -1"},
+        {"tag_hits -1", "UPDATE volumes SET tag_hits = -1"},
+        {"tag_misses -1", "UPDATE volumes SET tag_misses = -1"},
+        {"tag_refusals -1", "UPDATE volumes SET tag_refusals = -1"},
+        {"lead of 31 bytes", "INSERT INTO files(volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, "
+                             "hash_state, changed_at, lead_sha256) VALUES (" + v +
+                                 ", zeroblob(16), 1, 0, 0, 1, 'pending', 1, zeroblob(31))"},
+        {"identity_established -1", "UPDATE volumes SET identity_established = -1"},
+        {"notify_position_set 2", "UPDATE volumes SET notify_position_set = 2"},
+        {"coverage_generation -1", "UPDATE volumes SET coverage_generation = -1"},
+        {"state 'partial'", "UPDATE volumes SET state = 'partial'"},
+        {"depth -1", "UPDATE dirs SET depth = -1"},
+        {"doomed 2", "UPDATE dirs SET doomed = 2"},
+        {"incarnation_known 2", file_row("2", "1")},
+        {"size -1", file_row("1", "-1")},
+        {"entries -1", coverage_row("-1", "0")},
+        {"coverage pass -1", coverage_row("0", "-1")},
+        {"stalls -1", progress_row("-1", "1", "0")},
+        {"progress pass 0", progress_row("0", "0", "0")},
+        {"idle_slices -1", progress_row("0", "1", "-1")},
+    };
+    for (const auto& [what, sql] : bad) {
+        INFO("value=" << what);
+        CHECK(refused(sql));
+    }
+    // The same statements with a value in range are stored.
+    raw_exec(raw.get(), "UPDATE volumes SET tag_capable = 1, identity_established = 1, "
+                        "notify_position_set = 1, coverage_generation = 0");
+    raw_exec(raw.get(), file_row("0", "0").c_str());
+    raw_exec(raw.get(), coverage_row("0", "0").c_str());
+    raw_exec(raw.get(), progress_row("0", "1", "0").c_str());
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "1");
+    CHECK(count_of(s, "SELECT count(*) FROM coverage") == "1");
+    CHECK(count_of(s, "SELECT count(*) FROM baseline_progress") == "1");
+}
+
+TEST_CASE("imprint db: a store that is not in WAL mode refuses the open", "[imprint][db][open]") {
+    CHECK_FALSE(wal_mode_refusal("wal").has_value());
+    for (const char* mode : {"delete", "memory", "truncate", "off", "WAL", ""}) {
+        INFO("answered=" << mode);
+        const auto refusal = wal_mode_refusal(mode);
+        REQUIRE(refusal.has_value());
+        CHECK(refusal->find("not opened") != std::string::npos);
+        CHECK(refusal->find("WAL mode") != std::string::npos);
+    }
+    CHECK(wal_mode_refusal("delete")->find("'delete'") != std::string::npos); // the answer is named
+    // The real open reads the answer: a store opened in a directory that supports WAL is in it.
+    Store s{"yuzu_test_imprint_walmode_"};
+    CHECK(count_of(s, "PRAGMA journal_mode") == "wal");
 }
 
 TEST_CASE("imprint db: the page ceiling follows the budget and never drops below the file",
@@ -1576,6 +2195,64 @@ TEST_CASE("imprint db: admission refuses at the admission target and the volume 
     CHECK(s.db->ensure_dir(s.volume, s.root, "extra", 1, 5000).has_value());
 }
 
+TEST_CASE("imprint db: admission reading active again settles every volume the cap held from its own facts",
+          "[imprint][db][budget][verdict]") {
+    Store s{"yuzu_test_imprint_admit_settle_"};
+    const auto other = *s.db->upsert_volume("vol-b", "/vol/b", "ext4", false, 2);
+    REQUIRE(s.db->update_settings(SettingsChange{}).has_value());
+    const auto fence = fence_now(*s.db);
+    for (const auto id : {s.volume, other}) {
+        auto done = position(fence, "c");
+        done.phase = BaselinePhase::enumerated;
+        done.pass = 2;
+        REQUIRE(*s.db->apply_enumeration(fence, id, {}, {}, done, 10) == EnumerationStore::stored);
+    }
+    REQUIRE(s.db->record_coverage(other, "/vol/b/d", CoverageKind::evicted, "", 4, 11, 2).has_value());
+    for (const auto id : {s.volume, other})
+        REQUIRE(s.db->set_volume_state(id, VolumeState::capped, 12).has_value());
+    // The store is far under its budget: admission is active again, and each volume reads what its facts say.
+    CHECK(*s.db->admit(fence, s.volume, 100 * kGiB, 20) == IndexingState::active);
+    CHECK(s.db->volume(s.volume)->state == VolumeState::current);
+    CHECK(s.db->volume(other)->state == VolumeState::reconciling); // its evicted directory is still out of the index
+}
+
+TEST_CASE("imprint db: a volume that lost rows to the cap leaves current at once and returns only after a later pass",
+          "[imprint][db][budget][verdict]") {
+    Store s{"yuzu_test_imprint_evict_state_"};
+    const auto other = *s.db->upsert_volume("vol-b", "/vol/b", "ext4", false, 2);
+    REQUIRE(s.db->update_settings(SettingsChange{}).has_value());
+    const auto fence = fence_now(*s.db);
+    fill(s, 1, 3, 20, 1000);
+    const auto pass_ends = [&](int64_t id, int64_t pass, int64_t now) {
+        auto done = position(fence, "c");
+        done.phase = BaselinePhase::enumerated;
+        done.pass = pass;
+        REQUIRE(*s.db->apply_enumeration(fence, id, {}, {}, done, now) == EnumerationStore::stored);
+    };
+    pass_ends(s.volume, 2, 10);
+    pass_ends(other, 2, 10);
+    REQUIRE(s.db->volume(s.volume)->state == VolumeState::current);
+    REQUIRE(s.db->volume(other)->state == VolumeState::current);
+
+    // The budget evicts a directory of one volume while the other is the one that asked.
+    REQUIRE(s.db->evict_coldest(s.volume, 100, 20)->evicted);
+    CHECK(s.db->volume(s.volume)->state == VolumeState::capped);
+    CHECK(s.db->volume(other)->state == VolumeState::current);
+    CHECK(s.db->coverage(s.volume)->front().pass == 2); // stamped with the pass that was the volume's current one
+
+    // The cap lifts: the evicted scope still keeps the volume out of current, and the other is untouched.
+    CHECK(*s.db->admit(fence, other, 100 * kGiB, 30) == IndexingState::active);
+    CHECK(s.db->volume(s.volume)->state == VolumeState::reconciling);
+    CHECK(s.db->volume(other)->state == VolumeState::current);
+
+    // A later pass walks it again, and it ends clean with the evicted row retired.
+    REQUIRE(*s.db->begin_pass(fence, s.volume, "ident", 40) == FencedWrite::stored);
+    CHECK(s.db->volume(s.volume)->state == VolumeState::reconciling);
+    pass_ends(s.volume, 3, 41);
+    CHECK(s.db->coverage(s.volume)->empty());
+    CHECK(s.db->volume(s.volume)->state == VolumeState::current);
+}
+
 TEST_CASE("imprint db: the free-disk floor pauses admission and sets no volume state",
           "[imprint][db][budget]") {
     Store s{"yuzu_test_imprint_floor_"};
@@ -1608,8 +2285,8 @@ TEST_CASE("imprint db: a setting changed and changed back still stales a fenced 
     REQUIRE(s.db->update_settings(change_to(settings)).has_value());
     settings.budget_bytes = kMinBudgetBytes;
     REQUIRE(s.db->update_settings(change_to(settings)).has_value());
-    CHECK(*s.db->reset_progress(fence, s.volume, "", 5) == FencedWrite::stale);
-    CHECK(*s.db->reset_progress(fence_now(*s.db), s.volume, "", 5) == FencedWrite::stored);
+    CHECK(*s.db->begin_pass(fence, s.volume, "", 5) == FencedWrite::stale);
+    CHECK(*s.db->begin_pass(fence_now(*s.db), s.volume, "", 5) == FencedWrite::stored);
 }
 
 TEST_CASE("imprint db: admission reads the settings stored now and writes nothing once the fence is stale",
@@ -1857,13 +2534,175 @@ TEST_CASE("imprint db: pending files are read smallest first and resume after th
     CHECK(s.db->pending_batch(9, all.back().file_row, 5)->empty());
 }
 
+TEST_CASE("imprint db: the pending files of named sizes and rows are read by index and resume after a position",
+          "[imprint][db][digest]") {
+    Store s{"yuzu_test_imprint_pending_sizes_"};
+    const auto fence = fence_now(*s.db);
+    std::vector<EnumeratedFile> entries{enumerated("d", "five-a", 1, 5), enumerated("d", "five-b", 2, 5),
+                                        enumerated("d", "three", 3, 3),  enumerated("e", "nine", 4, 9),
+                                        enumerated("e", "hashed", 5, 5)};
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, entries, {}, position(fence, "c"), 1) ==
+            EnumerationStore::stored);
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "UPDATE files SET hash_state = 'hashed', sha256 = zeroblob(32) WHERE file_id = (SELECT file_id FROM files ORDER BY file_row DESC LIMIT 1)");
+    }
+    const auto names = [](const std::vector<PendingFile>& v) {
+        std::string out;
+        for (const auto& f : v)
+            out += (out.empty() ? "" : ",") + std::to_string(f.size) + ":" + f.path.substr(f.path.rfind('/') + 1);
+        return out;
+    };
+    // The sizes may be named in any order and twice; a size with nothing pending adds nothing, and the hashed
+    // file of size 5 is not offered.
+    const std::vector<int64_t> sizes{9, 5, 5, 4};
+    const auto all = *s.db->pending_of_sizes(sizes, -1, 0, 100);
+    CHECK(names(all) == "5:five-a,5:five-b,9:nine");
+    CHECK(all[0].path == "/vol/a/d/five-a");
+    // The limit holds, and the position resumes inside a size and across sizes without losing or repeating one.
+    CHECK(names(*s.db->pending_of_sizes(sizes, -1, 0, 1)) == "5:five-a");
+    CHECK(names(*s.db->pending_of_sizes(sizes, 5, all[0].file_row, 100)) == "5:five-b,9:nine");
+    CHECK(names(*s.db->pending_of_sizes(sizes, 5, all[1].file_row, 100)) == "9:nine");
+    CHECK(s.db->pending_of_sizes(sizes, 9, all[2].file_row, 100)->empty());
+    CHECK(s.db->pending_of_sizes({}, -1, 0, 100)->empty());
+    // By row: in the order asked, a row that is gone or does not read pending is left out.
+    const std::vector<int64_t> rows{all[2].file_row, 99999, all[0].file_row};
+    CHECK(names(*s.db->pending_of_rows(rows)) == "9:nine,5:five-a");
+    CHECK(s.db->pending_of_rows({})->empty());
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), ("UPDATE files SET hash_state = 'skipped', hash_reason = 'link' WHERE file_row = " + std::to_string(all[0].file_row)).c_str());
+    }
+    CHECK(names(*s.db->pending_of_rows(rows)) == "9:nine");
+    // A pending row with no name is passed over, as in the batch.
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "DELETE FROM paths");
+    }
+    CHECK(s.db->pending_of_sizes(sizes, -1, 0, 100)->empty());
+    CHECK(s.db->pending_of_rows(rows)->empty());
+}
+
+TEST_CASE("imprint db: the files a lookup's digests lead to are read in row order on their own cursor",
+          "[imprint][db][digest][tag]") {
+    Store s{"yuzu_test_imprint_pending_leads_"};
+    const auto fence = fence_now(*s.db);
+    const auto digest = [](std::uint8_t byte) {
+        Sha256Digest d{};
+        d.fill(byte);
+        return d;
+    };
+    const auto lead_entry = [&](std::string name, std::uint8_t id, int64_t size, std::optional<std::uint8_t> lead) {
+        auto e = enumerated("d", std::move(name), id, size);
+        if (lead) {
+            e.file.lead = digest(*lead);
+        }
+        return e;
+    };
+    // The sizes fall and then rise along the row order, and one pending file has a smaller size and no lead.
+    std::vector<EnumeratedFile> entries{lead_entry("a9", 1, 9, 0xA1), lead_entry("b4", 2, 4, 0xA1),
+                                        lead_entry("c6", 3, 6, 0xB2), lead_entry("d3", 4, 3, std::nullopt),
+                                        lead_entry("e8", 5, 8, 0xC3), lead_entry("f5", 6, 5, 0xA1)};
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, entries, {}, position(fence, "c"), 1) ==
+            EnumerationStore::stored);
+    {
+        auto raw = raw_open(s.db_path()); // the file of size 5 has been hashed since it was seen
+        raw_exec(raw.get(), "UPDATE files SET hash_state = 'hashed', sha256 = zeroblob(32) WHERE size = 5");
+    }
+    const auto names = [](const std::vector<PendingFile>& v) {
+        std::string out;
+        for (const auto& f : v)
+            out += (out.empty() ? "" : ",") + f.path.substr(f.path.rfind('/') + 1);
+        return out;
+    };
+    const std::vector<Sha256Digest> asked{digest(0xB2), digest(0xA1), digest(0xA1)}; // any order, one twice
+    CHECK(names(*s.db->pending_of_leads(asked, 0, 100)) == "a9,b4,c6");
+
+    // With a cap of one, successive calls on the cursor return every row once, in row order.
+    std::string seen;
+    int64_t cursor = 0;
+    for (int call = 0; call < 5; ++call) {
+        const auto page = *s.db->pending_of_leads(asked, cursor, 1);
+        if (page.empty())
+            break;
+        REQUIRE(page.size() == 1);
+        REQUIRE(page[0].file_row > cursor);
+        cursor = page[0].file_row;
+        seen += (seen.empty() ? "" : ",") + names(page);
+    }
+    CHECK(seen == "a9,b4,c6");
+
+    // The size phase keeps its own position: every size candidate is read, smaller ones than a lead already returned
+    // included, whatever the lead cursor did.
+    const std::vector<int64_t> sizes{3, 4, 6, 9};
+    CHECK(names(*s.db->pending_of_sizes(sizes, -1, 0, 100)) == "d3,b4,c6,a9");
+
+    // A digest nothing leads to, and no digest, read nothing.
+    CHECK(s.db->pending_of_leads(std::vector{digest(0x01)}, 0, 100)->empty());
+    CHECK(s.db->pending_of_leads({}, 0, 100)->empty());
+
+    // The answer's snapshot says a lead is waiting only while the switch for tags is on.
+    AnswerRead read;
+    read.quota = 1;
+    CHECK(s.db->answer_snapshot(std::vector{digest(0xB2)}, read)->leads_pending);
+    // A lead is a place to look and never a match: no digest has a row because a pending file's tag named it.
+    CHECK(s.db->answer_snapshot(std::vector{digest(0xB2)}, read)->matches.at(0).empty());
+    CHECK_FALSE(s.db->answer_snapshot(std::vector{digest(0x01)}, read)->leads_pending);
+    CHECK_FALSE(s.db->answer_snapshot({}, read)->leads_pending);
+    SettingsChange off;
+    off.tags_enabled = false;
+    REQUIRE(s.db->update_settings(off).has_value());
+    CHECK_FALSE(s.db->answer_snapshot(std::vector{digest(0xB2)}, read)->leads_pending);
+}
+
+TEST_CASE("imprint db: a hashed file is re-armed for the digest it holds and for no other", "[imprint][db][digest]") {
+    Store s{"yuzu_test_imprint_rearm_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume,
+                                     std::vector{enumerated("d", "a", 1, 5), enumerated("d", "b", 2, 5)}, {},
+                                     position(fence, "c"), 1) == EnumerationStore::stored);
+    const auto both = *s.db->pending_batch(-1, 0, 10);
+    REQUIRE(both.size() == 2);
+    Sha256Digest one{};
+    one.fill(0x11);
+    Sha256Digest other{};
+    other.fill(0x22);
+    for (const auto& f : both)
+        REQUIRE(*s.db->record_digest(fence, f.file_row, f.size, f.mtime_ns, one, f.continuity,
+                                     TagRecord{}, {f.size, f.file_row}, 7) == DigestRecord::recorded);
+    const auto cursor = *s.db->digest_cursor();
+    REQUIRE(s.db->pending_batch(-1, 0, 10)->empty());
+    // another digest than the one stored: nothing is written
+    CHECK(*s.db->rearm_hashed(fence, both[0].file_row, other) == Rearm::not_matching);
+    CHECK(s.db->pending_batch(-1, 0, 10)->empty());
+    // the stored digest: the row reads pending again with no digest, and its neighbour is untouched
+    CHECK(*s.db->rearm_hashed(fence, both[0].file_row, one) == Rearm::rearmed);
+    const auto again = *s.db->pending_batch(-1, 0, 10);
+    REQUIRE(again.size() == 1);
+    CHECK(again[0].file_row == both[0].file_row);
+    CHECK(again[0].continuity == both[0].continuity); // the stamp is kept: the next hash is judged against it
+    CHECK(count_of(s, "SELECT count(*) FROM files WHERE sha256 IS NOT NULL") == "1");
+    CHECK(*s.db->digest_cursor() == cursor);
+    // a row that is pending already, or gone, is not re-armed
+    CHECK(*s.db->rearm_hashed(fence, both[0].file_row, one) == Rearm::not_matching);
+    CHECK(*s.db->rearm_hashed(fence, 99999, one) == Rearm::not_matching);
+    // a stale fence writes nothing
+    SettingsChange change;
+    change.budget_bytes = 8LL << 30;
+    REQUIRE(s.db->update_settings(change).has_value());
+    CHECK(*s.db->rearm_hashed(fence, both[1].file_row, one) == Rearm::stale);
+    CHECK(count_of(s, "SELECT count(*) FROM files WHERE sha256 IS NOT NULL") == "1");
+}
+
 TEST_CASE("imprint db: the pending and child directory selections use no temporary b-tree",
           "[imprint][db][digest]") {
     Store s{"yuzu_test_imprint_pending_plan_"};
     const auto fence = fence_now(*s.db);
     REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{enumerated("d", "a", 1, 1)}, {},
                                      position(fence, "c"), 1) == EnumerationStore::stored);
-    for (const std::string& sql : {std::string{kPendingBatchSql}, std::string{kFirstNameSql}, std::string{kChildDirsPageSql}}) {
+    for (const std::string& sql : {std::string{kPendingBatchSql}, std::string{kPendingOfSizeSql},
+                                   std::string{kPendingOfRowSql}, std::string{kFirstNameSql},
+                                   std::string{kChildDirsPageSql}}) {
         std::string text = sql;
         for (const char* param : {"?1", "?2", "?3"}) {
             for (auto at = text.find(param); at != std::string::npos; at = text.find(param))
@@ -1874,9 +2713,18 @@ TEST_CASE("imprint db: the pending and child directory selections use no tempora
         CHECK(plan.find("TEMP B-TREE") == std::string::npos);
         CHECK(plan.find("SEARCH") != std::string::npos);
     }
+    CHECK(explain(s, "SELECT file_row FROM files WHERE hash_state = 'pending' AND size = 1 AND file_row > 1 "
+                     "ORDER BY file_row LIMIT 1")
+              .find("files_pending_by_size") != std::string::npos);
     CHECK(explain(s, "SELECT file_row FROM files WHERE hash_state = 'pending' AND (size, file_row) > (1, 1) "
                      "ORDER BY size, file_row LIMIT 1")
               .find("files_pending_by_size") != std::string::npos);
+    // The verdict's counts of the files left out and of those pending read an index each, never the table.
+    CHECK(explain(s, "SELECT count(*) FROM files WHERE hash_state = 'pending'").find("files_pending_by_size") !=
+          std::string::npos);
+    CHECK(explain(s, "SELECT count(*) FROM files WHERE hash_state IN ('unreadable', 'unstable', 'skipped') GROUP BY "
+                     "hash_state")
+              .find("files_left_out") != std::string::npos);
 }
 
 TEST_CASE("imprint db: a directory's children are found by parent through an index, never a scan of every directory",
@@ -1935,7 +2783,7 @@ TEST_CASE("imprint db: a digest is recorded only on the row that was hashed", "[
 
     // A matching row takes the digest, an empty reason and the time; the position moves with it.
     const auto a = pending[0];
-    CHECK(*s.db->record_digest(fence, a.file_row, a.size, a.mtime_ns, sha, continuity, {a.size, a.file_row}, 77) ==
+    CHECK(*s.db->record_digest(fence, a.file_row, a.size, a.mtime_ns, sha, continuity, TagRecord{}, {a.size, a.file_row}, 77) ==
           DigestRecord::recorded);
     CHECK(count_of(s, "SELECT hash_state || '/' || hex(sha256) || '/' || hex(continuity) || '/' || hashed_at || "
                       "'/[' || hash_reason || ']' FROM files WHERE file_row = " + std::to_string(a.file_row)) ==
@@ -1954,15 +2802,196 @@ TEST_CASE("imprint db: a digest is recorded only on the row that was hashed", "[
     auto changed = enumerated("d", "b", 2, 21);
     REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{changed}, {}, position(fence, "c"), 2) ==
             EnumerationStore::stored);
-    CHECK(*s.db->record_digest(fence, b.file_row, b.size, b.mtime_ns, sha, continuity, {b.size, b.file_row}, 78) ==
+    CHECK(*s.db->record_digest(fence, b.file_row, b.size, b.mtime_ns, sha, continuity, TagRecord{}, {b.size, b.file_row}, 78) ==
           DigestRecord::not_matching);
     CHECK(count_of(s, "SELECT hash_state || '/' || (sha256 IS NULL) FROM files WHERE file_row = " +
                           std::to_string(b.file_row)) == "pending/1");
     CHECK(s.db->digest_cursor()->after_size == b.size); // the pass still moves on
     // A row that is not pending is not recorded either.
-    CHECK(*s.db->record_digest(fence, a.file_row, a.size, a.mtime_ns, sha, continuity, {a.size, a.file_row}, 79) ==
+    CHECK(*s.db->record_digest(fence, a.file_row, a.size, a.mtime_ns, sha, continuity, TagRecord{}, {a.size, a.file_row}, 79) ==
           DigestRecord::not_matching);
     CHECK(count_of(s, "SELECT hashed_at FROM files WHERE file_row = " + std::to_string(a.file_row)) == "77");
+}
+
+TEST_CASE("imprint db: a lead is stored on a new or re-armed pending row and ignored by a row judged the same",
+          "[imprint][db][digest][tag]") {
+    Store s{"yuzu_test_imprint_lead_put_"};
+    const auto fence = fence_now(*s.db);
+    const auto lead_of = [&](const std::string& name) {
+        return count_of(s, "SELECT CASE WHEN lead_sha256 IS NULL THEN 'NULL' ELSE hex(lead_sha256) END FROM files WHERE file_row = "
+                           "(SELECT file_row FROM paths WHERE name = '" + name + "')");
+    };
+    const auto hex_of = [](std::uint8_t byte) {
+        std::string out;
+        for (int i = 0; i < 32; ++i)
+            out += std::format("{:02X}", byte);
+        return out;
+    };
+    const auto put = [&](EnumeratedFile e, std::optional<std::uint8_t> lead) {
+        if (lead) {
+            e.file.lead = std::array<std::uint8_t, 32>{};
+            e.file.lead->fill(*lead);
+        }
+        REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{std::move(e)}, {}, position(fence, "c"), 1) ==
+                EnumerationStore::stored);
+    };
+
+    put(enumerated("d", "a", 1, 10), 0xA1); // a new row takes the lead
+    CHECK(lead_of("a") == hex_of(0xA1));
+    put(enumerated("d", "a", 1, 10), 0xB2); // the same sighting: the row, and its lead, stand
+    CHECK(lead_of("a") == hex_of(0xA1));
+    put(enumerated("d", "a", 1, 11), 0xC3); // another size re-arms the row, and the lead is the new sighting's
+    CHECK(lead_of("a") == hex_of(0xC3));
+    put(enumerated("d", "a", 1, 12), std::nullopt); // a re-armed row with no lead holds none
+    CHECK(lead_of("a") == "NULL");
+    put(enumerated("d", "b", 2, 5), std::nullopt); // a new row with no lead holds none
+    CHECK(lead_of("b") == "NULL");
+}
+
+TEST_CASE("imprint db: a volume sync that replaces the volume resets what the tag work proved there",
+          "[imprint][db][volumes][tag]") {
+    Store s{"yuzu_test_imprint_reset_tags_"};
+    const auto fence = fence_now(*s.db);
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "UPDATE volumes SET tag_capable = 1, tag_writes = 4, tag_hits = 3, tag_misses = 2, "
+                            "tag_refusals = 1");
+    }
+    VolumeSync unit;
+    unit.volume_key = "vol-a";
+    unit.mount_path = "/vol/a";
+    unit.fs_type = "ext4";
+    REQUIRE(s.db->apply_volume_sync(fence, unit, 5).has_value());
+    const auto kept = *s.db->volume(s.volume);
+    CHECK(kept.tag_capable);
+    CHECK(kept.tag_writes == 4);
+    CHECK(kept.tag_hits == 3);
+    CHECK(kept.tag_misses == 2);
+    CHECK(kept.tag_refusals == 1);
+    unit.reset_tags = true;
+    REQUIRE(s.db->apply_volume_sync(fence, unit, 6).has_value());
+    const auto reset = *s.db->volume(s.volume);
+    CHECK_FALSE(reset.tag_capable);
+    CHECK(reset.tag_writes == 0);
+    CHECK(reset.tag_hits == 0);
+    CHECK(reset.tag_misses == 0);
+    CHECK(reset.tag_refusals == 0);
+}
+
+TEST_CASE("imprint db: a recorded digest takes the tag outcome, clears the lead and counts on its volume",
+          "[imprint][db][digest][tag]") {
+    Store s{"yuzu_test_imprint_record_tag_"};
+    const auto fence = fence_now(*s.db);
+    const auto digest = [](std::uint8_t byte) {
+        Sha256Digest d{};
+        d.fill(byte);
+        return d;
+    };
+    int next_id = 0;
+    // One pending file per case, with the lead it was seen with (none when `lead` is empty).
+    const auto record = [&](std::optional<std::uint8_t> lead, std::uint8_t hashed, TagRecord tag) {
+        auto e = enumerated("d", "f" + std::to_string(++next_id), static_cast<std::uint8_t>(next_id), 5);
+        if (lead) {
+            e.file.lead = std::array<std::uint8_t, 32>{};
+            e.file.lead->fill(*lead);
+        }
+        REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{e}, {}, position(fence, "c"), 1) ==
+                EnumerationStore::stored);
+        const auto row = std::stoll(
+            count_of(s, "SELECT file_row FROM paths WHERE name = 'f" + std::to_string(next_id) + "'"));
+        REQUIRE(*s.db->record_digest(fence, row, 5, 5000, digest(hashed), e.file.continuity, tag, {5, row}, 9) ==
+                DigestRecord::recorded);
+        return row;
+    };
+    const auto counts = [&] {
+        const auto v = *s.db->volume(s.volume);
+        return std::format("{}/{}/{}/{}/{}", v.tag_capable ? 1 : 0, v.tag_writes, v.tag_hits, v.tag_misses,
+                           v.tag_refusals);
+    };
+    CHECK(counts() == "0/0/0/0/0");
+
+    // a lead the hash confirms is a hit; the tag is stored, the lead cleared
+    const auto confirmed = record(0x33, 0x33, TagRecord{"written", true});
+    CHECK(count_of(s, "SELECT tag_state || '/' || (lead_sha256 IS NULL) FROM files WHERE file_row = " +
+                          std::to_string(confirmed)) == "written/1");
+    CHECK(counts() == "1/1/1/0/0");
+    // a lead the hash refutes is a miss, and the written tag still counts
+    record(0x44, 0x55, TagRecord{"written", true});
+    CHECK(counts() == "1/2/1/1/0");
+    // a tag that was already right, with no lead: a hit, no write
+    record(std::nullopt, 0x66, TagRecord{"kept", true});
+    CHECK(counts() == "1/2/2/1/0");
+    // a written tag with no lead is a write and nothing more
+    record(std::nullopt, 0x67, TagRecord{"written", true});
+    CHECK(counts() == "1/3/2/1/0");
+    // a refusal is counted and never marks the volume capable
+    for (const char* refused : {"access_denied", "read_only", "ea_limit", "unsupported", "failed", "timeout", "busy"})
+        record(std::nullopt, 0x77, TagRecord{refused, false});
+    CHECK(counts() == "1/3/2/1/7");
+    // no tag call is counted nowhere
+    record(std::nullopt, 0x78, TagRecord{"none", false});
+    CHECK(counts() == "1/3/2/1/7");
+}
+
+TEST_CASE("imprint db: a volume is marked tag capable only by a written or kept tag", "[imprint][db][digest][tag]") {
+    Store s{"yuzu_test_imprint_capable_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{enumerated("d", "a", 1, 5)}, {},
+                                     position(fence, "c"), 1) == EnumerationStore::stored);
+    const auto f = (*s.db->pending_batch(-1, 0, 10))[0];
+    Sha256Digest sha{};
+    sha.fill(1);
+    REQUIRE(*s.db->record_digest(fence, f.file_row, f.size, f.mtime_ns, sha, f.continuity,
+                                 TagRecord{"access_denied", false}, {f.size, f.file_row}, 3) == DigestRecord::recorded);
+    CHECK_FALSE(s.db->volume(s.volume)->tag_capable);
+}
+
+TEST_CASE("imprint db: a row not recorded takes no tag outcome, and a stale fence stores nothing",
+          "[imprint][db][digest][tag]") {
+    Store s{"yuzu_test_imprint_record_tag_none_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{enumerated("d", "a", 1, 5)}, {},
+                                     position(fence, "c"), 1) == EnumerationStore::stored);
+    const auto f = (*s.db->pending_batch(-1, 0, 10))[0];
+    Sha256Digest sha{};
+    sha.fill(1);
+    // the size the row holds is not the size that was hashed
+    CHECK(*s.db->record_digest(fence, f.file_row, f.size + 1, f.mtime_ns, sha, f.continuity,
+                               TagRecord{"written", true}, {f.size, f.file_row}, 3) == DigestRecord::not_matching);
+    CHECK(count_of(s, "SELECT tag_state FROM files WHERE file_row = " + std::to_string(f.file_row)) == "none");
+    CHECK(count_of(s, "SELECT tag_writes || '/' || tag_capable FROM volumes") == "0/0");
+    // a fence the settings have left
+    SettingsChange change;
+    change.enabled = false;
+    REQUIRE(s.db->update_settings(change).has_value());
+    CHECK(*s.db->record_digest(fence, f.file_row, f.size, f.mtime_ns, sha, f.continuity,
+                               TagRecord{"written", true}, {f.size, f.file_row}, 4) == DigestRecord::stale);
+    CHECK(count_of(s, "SELECT tag_writes || '/' || tag_capable FROM volumes") == "0/0");
+    CHECK(count_of(s, "SELECT hash_state FROM files WHERE file_row = " + std::to_string(f.file_row)) == "pending");
+}
+
+TEST_CASE("imprint db: a row recorded with the stamp a confirming hash returned stays the same for that stamp",
+          "[imprint][db][digest][tag]") {
+    Store s{"yuzu_test_imprint_record_same_"};
+    const auto fence = fence_now(*s.db);
+    auto e = enumerated("d", "a", 1, 5);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{e}, {}, position(fence, "c"), 1) ==
+            EnumerationStore::stored);
+    const auto f = (*s.db->pending_batch(-1, 0, 10))[0];
+    // the stamp the confirming hash held stable: the change time after the tag set moved
+    e.file.volume_id = s.volume;
+    auto after_set = e.file;
+    after_set.continuity = {1, 5, 11};
+    after_set.changed_at = 11;
+    Sha256Digest sha{};
+    sha.fill(9);
+    REQUIRE(*s.db->record_digest(fence, f.file_row, f.size, f.mtime_ns, sha, after_set.continuity,
+                                 TagRecord{"written", true}, {f.size, f.file_row}, 3) == DigestRecord::recorded);
+    REQUIRE(s.db->put_file(after_set).has_value());
+    CHECK(count_of(s, "SELECT hash_state FROM files WHERE file_row = " + std::to_string(f.file_row)) == "hashed");
+    // a sighting with the stamp from before the set differs, and the row is armed again
+    REQUIRE(s.db->put_file(e.file).has_value());
+    CHECK(count_of(s, "SELECT hash_state FROM files WHERE file_row = " + std::to_string(f.file_row)) == "pending");
 }
 
 TEST_CASE("imprint db: a file that stored no digest keeps a reason and sha256 stays NULL",
@@ -1975,6 +3004,7 @@ TEST_CASE("imprint db: a file that stored no digest keeps a reason and sha256 st
                 position(fence, "c"), 1) == EnumerationStore::stored);
     const auto rows = *s.db->pending_batch(-1, 0, 10);
     REQUIRE(rows.size() == 3);
+    CHECK(rows[0].continuity == std::vector<std::uint8_t>{1, 1, 10}); // the batch hands over the stored evidence
     const auto state_of = [&](const PendingFile& f) {
         return count_of(s, "SELECT hash_state || '/' || hash_reason || '/' || (sha256 IS NULL) FROM files WHERE "
                            "file_row = " + std::to_string(f.file_row));
@@ -1988,6 +3018,13 @@ TEST_CASE("imprint db: a file that stored no digest keeps a reason and sha256 st
     CHECK(state_of(rows[0]) == "pending/changed/1");
     CHECK(state_of(rows[1]) == "skipped/link/1");
     CHECK(state_of(rows[2]) == "unreadable/access_denied/1");
+    // A file that stays pending keeps the evidence it was stored with; a skipped or unreadable one holds none.
+    const auto continuity_of_row = [&](const PendingFile& f) {
+        return count_of(s, "SELECT length(continuity) FROM files WHERE file_row = " + std::to_string(f.file_row));
+    };
+    CHECK(continuity_of_row(rows[0]) == "3");
+    CHECK(continuity_of_row(rows[1]) == "");
+    CHECK(continuity_of_row(rows[2]) == "");
     CHECK(*s.db->digest_cursor() == DigestCursor{rows[2].size, rows[2].file_row, 0, 0});
     // Only the pending one is offered again, and a skipped row is never returned.
     CHECK(s.db->pending_batch(-1, 0, 10)->size() == 1);
@@ -2008,7 +3045,7 @@ TEST_CASE("imprint db: a digest planned under settings that are gone is not reco
     list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
     REQUIRE(s.db->update_settings(list).has_value());
     Sha256Digest sha{};
-    CHECK(*s.db->record_digest(fence, f.file_row, f.size, f.mtime_ns, sha, {}, {f.size, f.file_row}, 5) ==
+    CHECK(*s.db->record_digest(fence, f.file_row, f.size, f.mtime_ns, sha, {}, TagRecord{}, {f.size, f.file_row}, 5) ==
           DigestRecord::stale);
     CHECK(*s.db->set_hash_state(fence, f.file_row, DigestState::skipped, "link", {f.size, f.file_row}) ==
           FencedWrite::stale);
@@ -2128,6 +3165,38 @@ TEST_CASE("imprint db: a volume sync adds, restores, marks and detaches volumes 
     CHECK(s.db->volumes()->size() == 3);
 }
 
+TEST_CASE("imprint db: a volume sync writes the volume's row only when it differs, and keeps tag_capable",
+          "[imprint][db][volumes]") {
+    Store s{"yuzu_test_imprint_volume_row_"};
+    const auto fence = fence_now(*s.db);
+    VolumeSync unit;
+    unit.volume_key = "vol-a";
+    unit.mount_path = "/vol/a";
+    unit.fs_type = "ext4";
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "CREATE TABLE yuzu_test_writes(n); CREATE TRIGGER yuzu_test_volumes_written AFTER UPDATE ON "
+                            "volumes BEGIN INSERT INTO yuzu_test_writes VALUES (1); END");
+    }
+    // the same mount and filesystem: the idle step makes no write to the row
+    CHECK(s.db->apply_volume_sync(fence, unit, 5)->volume_id == s.volume);
+    CHECK(count_of(s, "SELECT count(*) FROM yuzu_test_writes") == "0");
+    // another mount point is written once
+    unit.mount_path = "/vol/b";
+    CHECK(s.db->apply_volume_sync(fence, unit, 6)->volume_id == s.volume);
+    CHECK(count_of(s, "SELECT mount_path FROM volumes WHERE volume_id = " + std::to_string(s.volume)) == "/vol/b");
+    CHECK(count_of(s, "SELECT count(*) FROM yuzu_test_writes") == "1");
+    // a set tag_capable survives a sync that changes the row
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "UPDATE volumes SET tag_capable = 1");
+    }
+    unit.fs_type = "xfs";
+    CHECK(s.db->apply_volume_sync(fence, unit, 7)->volume_id == s.volume);
+    CHECK(s.db->volume(s.volume)->fs_type == "xfs");
+    CHECK(s.db->volume(s.volume)->tag_capable);
+}
+
 TEST_CASE("imprint db: the root directory of a volume is found once it holds an entry", "[imprint][db][volumes]") {
     Store s{"yuzu_test_imprint_root_dir_"};
     const auto fence = fence_now(*s.db);
@@ -2155,7 +3224,7 @@ TEST_CASE("imprint db: an exclusion change replaces the operator's rows and rest
     fresh.policy = fence.policy;
     fresh.volume_identity = "id";
     const std::vector<CoverageNote> now_excluded{{"/new", CoverageKind::excluded, "operator_excluded", 1}};
-    REQUIRE(*s.db->apply_exclusion_change(fence, s.volume, fresh, now_excluded, 9) == FencedWrite::stored);
+    REQUIRE(*s.db->apply_exclusion_change(fence, s.volume, fresh, now_excluded, {}, 9) == FencedWrite::stored);
     std::vector<std::string> left;
     for (const auto& c : *s.db->coverage(s.volume))
         left.push_back(c.scope_path + " " + c.reason);
@@ -2168,8 +3237,51 @@ TEST_CASE("imprint db: an exclusion change replaces the operator's rows and rest
     SettingsChange list;
     list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
     REQUIRE(s.db->update_settings(list).has_value());
-    CHECK(*s.db->apply_exclusion_change(fence, s.volume, fresh, {}, 10) == FencedWrite::stale);
+    CHECK(*s.db->apply_exclusion_change(fence, s.volume, fresh, {}, {}, 10) == FencedWrite::stale);
     CHECK(s.db->coverage(s.volume)->size() == 3);
+}
+
+TEST_CASE("imprint db: a walk that starts again drops the rows of the earlier walk and its last clean pass",
+          "[imprint][db][volumes]") {
+    Store s{"yuzu_test_imprint_restart_walk_"};
+    const auto fence = fence_now(*s.db);
+    // A standing failed row, two rows pass 3 wrote, and pass 3 as the volume's last clean pass.
+    const auto earlier_walk = [&] {
+        REQUIRE(s.db->record_coverage(s.volume, "/slow", CoverageKind::failed, "dir_unreadable", 1, 2, 0).has_value());
+        REQUIRE(s.db->record_coverage(s.volume, "/g", CoverageKind::gap, "walk_stalled", 0, 2, 3).has_value());
+        REQUIRE(s.db->record_coverage(s.volume, "/f", CoverageKind::failed, "entry_unreadable", 2, 2, 3).has_value());
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "UPDATE volumes SET coverage_generation = 3");
+    };
+    const auto rows = [&] {
+        std::string out;
+        for (const auto& c : *s.db->coverage(s.volume))
+            out += (out.empty() ? "" : "; ") + c.scope_path + " " + c.reason;
+        return out;
+    };
+    BaselineProgress fresh;
+    fresh.policy = fence.policy;
+    fresh.volume_identity = "id";
+
+    earlier_walk();
+    REQUIRE(*s.db->apply_exclusion_change(fence, s.volume, fresh, {}, {}, 9) == FencedWrite::stored);
+    CHECK(rows() == "/slow dir_unreadable");
+    CHECK(s.db->volume(s.volume)->coverage_generation == 0);
+    const auto facts = *s.db->volume_facts(s.volume);
+    CHECK(facts.gaps == 0);
+    CHECK(facts.failed == 1); // the standing row still counts
+
+    earlier_walk();
+    VolumeSync replaced;
+    replaced.volume_key = "vol-a";
+    replaced.mount_path = "/vol/a";
+    replaced.fs_type = "ext4";
+    replaced.recount = true;
+    replaced.progress = fresh;
+    replaced.notes.push_back({"/vol/a", CoverageKind::gap, "volume_replaced", 0, true});
+    REQUIRE_FALSE(s.db->apply_volume_sync(fence, replaced, 10)->stale);
+    CHECK(rows() == "/slow dir_unreadable; /vol/a volume_replaced"); // the new walk's note is written after the drop
+    CHECK(s.db->volume(s.volume)->coverage_generation == 0);
 }
 
 TEST_CASE("imprint db: a stored directory is purged by row in bounded batches", "[imprint][db][purge]") {
@@ -2218,6 +3330,67 @@ TEST_CASE("imprint db: a stored directory is purged by row in bounded batches", 
     CHECK(count_of(s, "SELECT count(*) FROM dirs WHERE name = 'z'") == "1");
     // A directory already gone is done at once.
     CHECK(s.db->purge_dir(fence, s.volume, a, false, 2)->done);
+}
+
+TEST_CASE("imprint db: a doomed subtree is removed across calls, a batch each, and the mark goes with it",
+          "[imprint][db][purge][doomed]") {
+    Store s{"yuzu_test_imprint_doomed_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(
+                fence, s.volume,
+                std::vector{enumerated("a", "f1", 1, 1), enumerated("a", "f2", 2, 1), enumerated("a/b", "f3", 3, 1),
+                            enumerated("a/b", "f4", 4, 1), enumerated("a/b/c", "f5", 5, 1),
+                            enumerated("a/b/c", "f6", 6, 1), enumerated("z", "s1", 7, 1)},
+                {}, position(fence, "c"), 1) == EnumerationStore::stored);
+    const auto dir_row = [&](const char* name) {
+        return std::stoll(count_of(s, std::string{"SELECT dir_row FROM dirs WHERE name = '"} + name + "'"));
+    };
+    const std::vector<int64_t> top{dir_row("a")};
+    REQUIRE(*s.db->doom_dirs(fence, s.volume, top, 1) == FencedWrite::stored);
+    // One write marks the whole subtree: the descendants carry no mark of their own.
+    CHECK(count_of(s, "SELECT count(*) FROM dirs WHERE doomed = 1") == "1");
+
+    int calls = 0;
+    int64_t removed = 0;
+    for (PurgeStep step; !step.done && calls < 50; ++calls) {
+        const auto r = s.db->purge_doomed(fence, s.volume, 2, 1);
+        REQUIRE(r.has_value());
+        step = *r;
+        removed += step.removed;
+        CHECK(step.removed <= 2); // a bounded batch
+    }
+    CHECK(calls == 3); // six names, two a call: the purge spans calls
+    CHECK(removed == 6);
+    CHECK(count_of(s, "SELECT count(*) FROM dirs WHERE name IN ('a', 'b', 'c')") == "0");
+    CHECK(count_of(s, "SELECT count(*) FROM dirs WHERE doomed = 1") == "0");
+    CHECK(count_of(s, "SELECT group_concat(name) FROM paths") == "s1"); // the sibling stands
+    CHECK(s.db->purge_doomed(fence, s.volume, 2, 1)->done);               // nothing doomed: done at once
+}
+
+TEST_CASE("imprint db: a doomed volume root is emptied and kept, and a stale fence removes nothing",
+          "[imprint][db][purge][doomed]") {
+    Store s{"yuzu_test_imprint_doomed_root_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume,
+                                     std::vector{enumerated("", "top", 1, 1), enumerated("d", "x", 2, 1)}, {},
+                                     position(fence, "c"), 1) == EnumerationStore::stored);
+    const std::vector<int64_t> top{s.root};
+    REQUIRE(*s.db->doom_dirs(fence, s.volume, top, 1) == FencedWrite::stored);
+
+    SettingsChange change;
+    change.excluded_dirs = std::vector<std::string>{host_dir("/elsewhere")};
+    REQUIRE(s.db->update_settings(change).has_value()); // the settings moved: `fence` is stale
+    CHECK(s.db->purge_doomed(fence, s.volume, 10, 1)->stale);
+    CHECK(*s.db->doom_dirs(fence, s.volume, top, 1) == FencedWrite::stale);
+    CHECK(count_of(s, "SELECT count(*) FROM paths") == "2");
+
+    const auto live = fence_now(*s.db);
+    PurgeStep step;
+    for (int i = 0; i < 20 && !step.done; ++i)
+        step = *s.db->purge_doomed(live, s.volume, 10, 1);
+    CHECK(step.done);
+    CHECK(count_of(s, "SELECT count(*) FROM paths") == "0");
+    CHECK(count_of(s, "SELECT count(*) FROM dirs WHERE dir_row = " + std::to_string(s.root) + " AND doomed = 0") == "1");
 }
 
 TEST_CASE("imprint db: purging a volume root empties it and keeps its row", "[imprint][db][purge]") {
@@ -2601,6 +3774,38 @@ TEST_CASE("imprint db: make_room evicts the coldest directory only while the sto
     CHECK(count_of(s, "SELECT count(*) FROM paths") == names);
 }
 
+TEST_CASE("imprint db: a log that outgrew the budget while the pages fit is checkpointed and nothing is evicted",
+          "[imprint][db][budget][eviction]") {
+    int64_t extra_log_bytes = kMinBudgetBytes; // on top of the real log: together as large as the budget
+    OpenSeams seams;
+    seams.wal_bytes = [&](const fs::path& main_file) -> std::optional<int64_t> {
+        std::error_code ec;
+        const auto size = fs::file_size(fs::path{main_file} += "-wal", ec);
+        return (ec ? 0 : static_cast<int64_t>(size)) + extra_log_bytes;
+    };
+    Store s{"yuzu_test_imprint_make_room_log_", seams};
+    SettingsChange budget;
+    budget.budget_bytes = kMinBudgetBytes;
+    budget.free_disk_floor_bytes = kGiB;
+    const auto settings = *s.db->update_settings(budget);
+    REQUIRE(s.db->apply_budget(settings.budget_bytes).has_value());
+    const auto fence = fence_now(*s.db);
+    fill(s, 4, 10, 100); // far under the 16 MiB admission target
+    const auto names = count_of(s, "SELECT count(*) FROM paths");
+    const int64_t plenty = 100 * kGiB;
+    const auto log_file = fs::path{s.db_path()} += "-wal";
+    REQUIRE(fs::exists(log_file));
+    REQUIRE(fs::file_size(log_file) > 0); // the fill left rows in the log
+    REQUIRE(s.db->indexing_state_now(settings, plenty) == IndexingState::capped);
+    CHECK(*s.db->make_room(fence, plenty, 200, 5) == MakeRoom::checkpointed);
+    CHECK(count_of(s, "SELECT count(*) FROM paths") == names);
+    CHECK(count_of(s, "SELECT count(*) FROM coverage WHERE kind = 'evicted'") == "0");
+    CHECK(fs::file_size(log_file) == 0); // the log was checkpointed and truncated
+    // the log is inside its allowance: the store reads not capped
+    extra_log_bytes = 0;
+    CHECK(*s.db->make_room(fence, plenty, 200, 6) == MakeRoom::not_capped);
+}
+
 TEST_CASE("imprint db: make_room reads the settings stored now, not the ones its caller saw",
           "[imprint][db][budget][eviction]") {
     Store s{"yuzu_test_imprint_make_room_now_"};
@@ -2925,4 +4130,252 @@ TEST_CASE("imprint worker: a tick that naps for an hour returns as soon as a sto
     worker.request_stop();
     yuzu::test::must_return_within(10s, "the worker joins out of the nap", [&] { worker.join(); });
     CHECK(nap_saw_stop);
+}
+
+// ---- answer_snapshot: the one read an imprint.find / imprint.status answer is built from ----
+
+namespace {
+
+Sha256Digest digest_of_byte(unsigned b) {
+    Sha256Digest d{};
+    d.fill(static_cast<std::uint8_t>(b));
+    return d;
+}
+
+/// A file of `size` with one name per entry of `names` under the root, held as `state` with the digest `b`
+/// (set even for a state that keeps none, to prove a stale digest never matches).
+int64_t stored_file(Store& s, uint8_t id, int64_t size, std::vector<std::string> names, unsigned b,
+                    const std::string& state = "hashed", int64_t hashed_at = 500) {
+    FileInfo f;
+    f.volume_id = s.volume;
+    f.file_id[0] = id;
+    f.incarnation_known = true;
+    f.incarnation = 1;
+    f.size = size;
+    const auto row = *s.db->put_file(f);
+    for (const auto& name : names)
+        REQUIRE(s.db->add_path(row, s.root, name).has_value());
+    auto raw = raw_open(s.db_path());
+    const auto sha = digest_of_byte(b);
+    std::string hex;
+    for (const auto byte : sha)
+        hex += std::format("{:02x}", byte);
+    raw_exec(raw.get(), std::format("UPDATE files SET hash_state = '{}', sha256 = x'{}', hashed_at = {} "
+                                    "WHERE file_row = {}",
+                                    state, hex, hashed_at, row)
+                            .c_str());
+    return row;
+}
+
+std::vector<Sha256Digest> asked(std::initializer_list<unsigned> bytes) {
+    std::vector<Sha256Digest> out;
+    for (const auto b : bytes)
+        out.push_back(digest_of_byte(b));
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("imprint db: a lookup matches only files the store holds as hashed", "[imprint][db][find]") {
+    Store s{"yuzu_test_imprint_snapshot_hashed_"};
+    const auto hashed = stored_file(s, 1, 10, {"ok"}, 7);
+    for (const char* state : {"pending", "unstable", "unreadable", "skipped"})
+        stored_file(s, static_cast<uint8_t>(10 + std::string_view{state}.size()), 10, {std::string{"n_"} + state}, 7, state);
+    const auto digests = asked({7});
+    const auto snap = s.db->answer_snapshot(digests, {.quota = 10});
+    REQUIRE(snap.has_value());
+    REQUIRE(snap->matches.size() == 1);
+    REQUIRE(snap->matches[0].size() == 1);
+    CHECK(snap->matches[0][0].file_row == hashed);
+    CHECK(snap->matches[0][0].path == "/vol/a/ok");
+    CHECK(snap->matches[0][0].size == 10);
+    CHECK(snap->matches[0][0].hashed_at == 500);
+    CHECK(snap->matches[0][0].volume_id == s.volume);
+}
+
+TEST_CASE("imprint db: a file with three names answers three matches in (file row, path row) order, cut one past the quota",
+          "[imprint][db][find]") {
+    Store s{"yuzu_test_imprint_snapshot_names_"};
+    stored_file(s, 1, 5, {"a", "b", "c"}, 3);
+    const auto digests = asked({3, 4});
+    auto snap = s.db->answer_snapshot(digests, {.quota = 5});
+    REQUIRE(snap.has_value());
+    REQUIRE(snap->matches.size() == 2);
+    REQUIRE(snap->matches[0].size() == 3);
+    CHECK(snap->matches[1].empty());
+    CHECK(snap->matches[0][0].path == "/vol/a/a");
+    CHECK(snap->matches[0][1].path_row > snap->matches[0][0].path_row);
+    CHECK(snap->matches[0][2].path == "/vol/a/c");
+
+    snap = s.db->answer_snapshot(digests, {.quota = 2}); // reads quota + 1
+    CHECK(snap->matches[0].size() == 3);
+    snap = s.db->answer_snapshot(digests, {.quota = 1});
+    CHECK(snap->matches[0].size() == 2);
+}
+
+TEST_CASE("imprint db: the digest match read is an index scan on files_by_sha256 with no temporary b-tree",
+          "[imprint][db][find]") {
+    Store s{"yuzu_test_imprint_snapshot_plan_"};
+    stored_file(s, 1, 5, {"a"}, 3);
+    std::string text = kDigestMatchSql;
+    text.replace(text.find("?1"), 2, "x'00'");
+    text.replace(text.find("?2"), 2, "5");
+    for (auto at = text.find("?3"); at != std::string::npos; at = text.find("?3"))
+        text.replace(at, 2, "7");
+    text.replace(text.find("?4"), 2, "1");
+    const auto plan = explain(s, text.c_str());
+    INFO(plan);
+    CHECK(plan.find("files_by_sha256") != std::string::npos);
+    CHECK(plan.find("TEMP B-TREE") == std::string::npos);
+}
+
+TEST_CASE("imprint db: a lookup resumes after a position by keyset, past a file's earlier names and earlier files",
+          "[imprint][db][find]") {
+    Store s{"yuzu_test_imprint_snapshot_after_"};
+    const auto first = stored_file(s, 1, 10, {"a", "b", "c"}, 7);
+    const auto second = stored_file(s, 2, 10, {"d", "e"}, 7);
+    const auto digests = asked({7});
+    const auto all = s.db->answer_snapshot(digests, {.quota = 10});
+    REQUIRE(all.has_value());
+    REQUIRE(all->matches[0].size() == 5);
+    const auto name = [](const DigestMatch& m) { return m.path.substr(m.path.rfind('/') + 1); };
+
+    // after the second name of the first file
+    const auto mid = s.db->answer_snapshot(
+        digests, {.quota = 10, .after_file = first, .after_path = all->matches[0][1].path_row});
+    REQUIRE(mid.has_value());
+    REQUIRE(mid->matches[0].size() == 3);
+    CHECK(name(mid->matches[0][0]) == "c");
+    CHECK(name(mid->matches[0][1]) == "d");
+    CHECK(name(mid->matches[0][2]) == "e");
+
+    // after the last name of a file: the next file's names
+    const auto next = s.db->answer_snapshot(
+        digests, {.quota = 10, .after_file = first, .after_path = all->matches[0][2].path_row});
+    REQUIRE(next.has_value());
+    REQUIRE(next->matches[0].size() == 2);
+    CHECK(next->matches[0][0].file_row == second);
+
+    // after the last name of all: nothing
+    const auto end = s.db->answer_snapshot(
+        digests, {.quota = 10, .after_file = second, .after_path = all->matches[0][4].path_row});
+    REQUIRE(end.has_value());
+    CHECK(end->matches[0].empty());
+}
+
+TEST_CASE("imprint db: one digest with 450 names is read whole in three requests, each after the last row shown",
+          "[imprint][db][find]") {
+    Store s{"yuzu_test_imprint_snapshot_450_"};
+    std::vector<std::string> names;
+    for (int i = 0; i < 450; ++i)
+        names.push_back(std::format("n{:03}", i));
+    stored_file(s, 1, 10, names, 7);
+    std::string digest_hex;
+    for (int i = 0; i < 32; ++i)
+        digest_hex += "07";
+    std::vector<std::string> seen;
+    std::string after;
+    int requests = 0;
+    for (; requests < 10; ++requests) {
+        const auto request = parse_find_request(digest_hex, after);
+        REQUIRE(request.has_value());
+        const auto snapshot = s.db->answer_snapshot(request->digests, answer_read_of(*request));
+        const auto answer = answer_find(*request, snapshot, [](const std::string&) { return false; });
+        REQUIRE_FALSE(answer.failed);
+        std::string last_at;
+        bool more = false;
+        for (const auto& row : answer.rows) {
+            if (row.rfind("match|", 0) != 0)
+                continue;
+            const auto parts = detail::split_fields(row);
+            REQUIRE(parts.size() == 10);
+            seen.push_back(std::string{parts[2]});
+            last_at = std::string{parts[7].substr(3)};
+            more = parts[9] == "more=1";
+        }
+        if (!more)
+            break;
+        after = last_at;
+    }
+    CHECK(requests == 2); // the third request is the last: no row of it carries more
+    REQUIRE(seen.size() == 450);
+    for (std::size_t i = 0; i < seen.size(); ++i)
+        CHECK(seen[i] == std::format("/vol/a/n{:03}", i));
+}
+
+TEST_CASE("imprint db: the snapshot names each scope a walk met an operator exclusion at, once, when asked",
+          "[imprint][db][find]") {
+    Store s{"yuzu_test_imprint_snapshot_seen_"};
+    const auto second = *s.db->upsert_volume("vol-b", "/vol/b", "ext4", false, 1);
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/skip", CoverageKind::excluded, "operator_excluded", 1, 10).has_value());
+    REQUIRE(s.db->record_coverage(second, "/vol/a/skip", CoverageKind::excluded, "operator_excluded", 1, 10).has_value());
+    REQUIRE(s.db->record_coverage(second, "/vol/b", CoverageKind::excluded, "operator_excluded", 1, 10).has_value());
+    // other rows are not an exclusion the operator named
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/net", CoverageKind::excluded, "network_mount", 1, 10).has_value());
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/bad", CoverageKind::failed, "operator_excluded", 1, 10).has_value());
+    const auto digests = asked({1});
+
+    const auto without = s.db->answer_snapshot(digests, {.quota = 1});
+    REQUIRE(without.has_value());
+    CHECK(without->seen_exclusions.empty());
+
+    const auto asked_for = s.db->answer_snapshot(digests, {.quota = 1, .seen_exclusions = true});
+    REQUIRE(asked_for.has_value());
+    CHECK(asked_for->seen_exclusions == std::vector<std::string>{"/vol/a/skip", "/vol/b"});
+}
+
+TEST_CASE("imprint db: the snapshot's volumes, facts, remainder and settings equal the separate reads",
+          "[imprint][db][find]") {
+    Store s{"yuzu_test_imprint_snapshot_facts_"};
+    REQUIRE(s.db->set_volume_state(s.volume, VolumeState::current, 100).has_value());
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/x", CoverageKind::failed, "walk_stalled", 3, 10).has_value());
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/y", CoverageKind::evicted, "", 4, 10).has_value());
+    stored_file(s, 1, 5, {"p"}, 1, "pending");
+    const auto settings_change = [] {
+        SettingsChange c;
+        c.excluded_dirs = std::vector<std::string>{host_dir("/zzz")};
+        return c;
+    }();
+    REQUIRE(s.db->update_settings(settings_change).has_value());
+
+    const auto snap = s.db->answer_snapshot({}, {.quota = 1});
+    REQUIRE(snap.has_value());
+    const auto volumes = *s.db->volumes();
+    REQUIRE(snap->volumes.size() == volumes.size());
+    CHECK(snap->volumes[0].mount_path == volumes[0].mount_path);
+    CHECK(snap->volumes[0].state == VolumeState::current);
+    REQUIRE(snap->remainders.size() == 1);
+    CHECK(snap->remainders[0].total == 2);
+    const auto stored = *s.db->coverage(s.volume);
+    REQUIRE(snap->remainders[0].rows.size() == stored.size());
+    CHECK(snap->remainders[0].rows[0].scope_path == stored[0].scope_path);
+    const auto facts = *s.db->device_facts();
+    CHECK(snap->facts.counted == facts.counted);
+    CHECK(snap->facts.volumes == facts.volumes);
+    const auto fenced = *s.db->fenced_settings();
+    CHECK(snap->settings == fenced.settings);
+    CHECK(snap->fence.policy == fenced.fence.policy);
+    CHECK(snap->fence.generation == fenced.fence.generation);
+}
+
+TEST_CASE("imprint db: a volume's stored remainder is read one past what an answer states, with its count",
+          "[imprint][db][find]") {
+    Store s{"yuzu_test_imprint_snapshot_remainder_"};
+    REQUIRE(s.db->set_volume_state(s.volume, VolumeState::current, 100).has_value());
+    for (int i = 0; i < 30; ++i)
+        REQUIRE(s.db->record_coverage(s.volume, std::format("/vol/a/d{:02}", i), CoverageKind::failed, "walk_stalled",
+                                      1, 10)
+                    .has_value());
+    const auto snap = s.db->answer_snapshot({}, {.quota = 1});
+    REQUIRE(snap.has_value());
+    CHECK(snap->remainders[0].rows.size() == kStoredRemainderRows);
+    CHECK(snap->remainders[0].total == 30);
+}
+
+TEST_CASE("imprint db: a store that cannot be read answers an error, never an empty snapshot", "[imprint][db][find]") {
+    Store s{"yuzu_test_imprint_snapshot_stop_"};
+    s.db->request_stop();
+    const auto snap = s.db->answer_snapshot(asked({1}), {.quota = 1});
+    REQUIRE_FALSE(snap.has_value());
+    CHECK(snap.error().find("refused") != std::string::npos);
 }
