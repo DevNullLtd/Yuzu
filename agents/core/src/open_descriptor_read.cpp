@@ -19,6 +19,8 @@
 #include "bounded_run.hpp"
 #include <bounded_wait.hpp> // time_budget_spent (agents/shared)
 
+#include <spdlog/spdlog.h>
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -364,6 +366,12 @@ OpenDescriptorRead run(std::chrono::milliseconds deadline,
         g_open_descriptor_slot, deadline, "open_descriptors", [owned = std::move(reader)] {
             OpenDescriptorRead out;
             out.list = owned();
+            // Count only: no pid, path, handle value or object address leaves this line.
+            std::size_t stalled = 0;
+            for (const sh::ProcessDescriptors& process : out.list.processes)
+                stalled += process.stalled;
+            if (stalled != 0)
+                spdlog::warn("open_descriptors: {} handles were not described", stalled);
             return out;
         });
 }
