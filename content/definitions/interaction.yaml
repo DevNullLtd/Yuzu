@@ -382,7 +382,8 @@ metadata:
     its LaunchAgent that the package installs); a survey is shown only to the
     console user, whatever session_user names: asked now, a named user who is not
     on the console answers not_reachable, and with answer_window_minutes the call
-    answers pending and that user stays pending until the window ends. On Linux it is one zenity
+    answers pending and that user stays pending until the window ends, and starts
+    when that user signs in; an unnamed call with nobody signed in answers not_reachable. On Linux it is one zenity
     dialog per question, in turn, in each signed-in user's active graphical
     session (x11 or wayland, root's excepted) through the same bridge, with
     the same limits; it needs the session helper and its systemd user units
