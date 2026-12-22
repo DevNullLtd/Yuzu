@@ -394,6 +394,14 @@ class MountGuardSiblingPin(unittest.TestCase):
         with self.subTest(stale="all reads removed"):
             self.assertNotEqual(tree_problems(rel, Counter()), [])
 
+    def test_a_count_above_zero_that_falls_is_stale(self):
+        rel = "agents/plugins/echo/src/echo_removable_diskarb.mm"  # frozen at two getfsstat calls
+        src = read(rel)
+        self.assertEqual(tree_problems(rel, direct_reads(src)), [])
+        one_left = direct_reads(mutate(src, "getfsstat(nullptr, 0, MNT_NOWAIT)", "stat_mounts(nullptr, 0, MNT_NOWAIT)"))
+        self.assertEqual(one_left["getfsstat"], 1)  # two falls to one, not to zero
+        self.assertNotEqual(tree_problems(rel, one_left), [])
+
     def test_negative_controls_are_not_reads(self):
         controls = (
             '\n// reads /proc/self/mountinfo and calls getmntinfo_r_np(&raw, MNT_NOWAIT)\n',
