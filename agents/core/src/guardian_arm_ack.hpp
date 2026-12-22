@@ -506,8 +506,9 @@ public:
     [[nodiscard]] std::optional<ValveForce> last_valve_force() const { return last_valve_force_; }
 
     /// #10475: process-lifetime totals of valve-forced Reapplies, by cause. Unlike
-    /// Application state these survive begin_*_application() and retire(), so a held device's
-    /// forced-Reapply rate is readable. Plain fields: decide_retry() runs under the engine lock.
+    /// Application state these survive begin_*_application() and retire(). No production caller
+    /// reads them yet (tests do, through GuardianEngine::ack_valve_forced_for_test); the operator
+    /// signal is the apply_rules log line. Plain fields: decide_retry() runs under the engine lock.
     struct ValveForcedTotals {
         std::uint64_t by_count{0};
         std::uint64_t by_age{0};
