@@ -18,6 +18,7 @@
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
 
+#include <open_descriptors_hash.hpp> // stamp_trusted_windows_volume, posix_fs_trusted
 #include <processes_detail_rows.hpp> // kDetailColumns
 #include <processes_open_files_rows.hpp> // kOpenFilesColumns
 
@@ -32,6 +33,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -46,7 +48,6 @@
 #else
 #include <fcntl.h>
 #include <netinet/in.h>
-#include <open_descriptors_hash.hpp> // posix_fs_trusted: whether this file's digest can be taken
 #include <sys/socket.h>
 #include <unistd.h>
 #include <yuzu/agent/scoped_fd.hpp>
@@ -564,6 +565,7 @@ struct OwnDescriptors {
         void operator()(std::FILE* f) const { std::fclose(f); }
     };
     std::unique_ptr<std::FILE, Closer> held;
+    bool volume_trusted{false};
     OwnDescriptors() {
         {
             std::ofstream out(file.path, std::ios::binary);
@@ -571,15 +573,23 @@ struct OwnDescriptors {
         }
         held.reset(std::fopen(file.path.string().c_str(), "rb"));
         REQUIRE(held);
+        // The volume's own name, once: the production rule judges it the way the hash does.
+        wchar_t volume[MAX_PATH + 1] = {};
+        REQUIRE(::GetVolumeInformationByHandleW(
+            reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(held.get()))), nullptr, 0, nullptr,
+            nullptr, nullptr, volume, static_cast<DWORD>(std::size(volume))));
+        std::string name;
+        for (const wchar_t* c = volume; *c != L'\0'; ++c)
+            name.push_back(*c < 0x80 ? static_cast<char>(*c) : '?');
+        volume_trusted = yuzu::shared::stamp_trusted_windows_volume(name);
     }
     [[nodiscard]] std::string file_number() const {
         return std::to_string(static_cast<std::uintptr_t>(_get_osfhandle(_fileno(held.get()))));
     }
-    /// The digest, or the one refusal an untrusted volume gives; a digest is always the known one.
+    [[nodiscard]] bool digest_taken() const { return volume_trusted; }
     [[nodiscard]] bool digest_expected(const std::string& field) const {
-        return field == digest || field == kRefusedFilesystem;
+        return field == (digest_taken() ? digest : kRefusedFilesystem);
     }
-    [[nodiscard]] bool digest_taken() const { return false; }
 #else
     yuzu::test::TrustedScratchDir scratch; // declared first: destroyed after the file
     yuzu::test::TempDbFile file{scratch.dir() /
