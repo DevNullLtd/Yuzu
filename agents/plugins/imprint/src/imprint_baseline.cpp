@@ -11,6 +11,7 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 
@@ -76,9 +77,9 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
     }
 
     std::vector<CoverageNote> notes;
-    std::map<std::pair<std::string, int>, std::size_t> noted; // (scope, kind) -> index in notes
+    std::map<std::tuple<std::string, int, std::string>, std::size_t> noted; // (scope, kind, reason) -> index
     const auto note = [&](std::string scope, CoverageKind kind, std::string reason, int64_t entries) {
-        const auto [it, added] = noted.try_emplace({scope, static_cast<int>(kind)}, notes.size());
+        const auto [it, added] = noted.try_emplace({scope, static_cast<int>(kind), reason}, notes.size());
         if (added)
             notes.push_back({std::move(scope), kind, std::move(reason), entries});
     };

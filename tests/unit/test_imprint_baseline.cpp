@@ -1260,6 +1260,28 @@ TEST_CASE("imprint baseline: a cursor that does not decode restarts the volume a
     CHECK(*r.db->entry_count() == 2);
 }
 
+TEST_CASE("imprint baseline: one slice that lost its position and dropped gaps stores both gap rows",
+          "[imprint][baseline]") {
+    Rig r;
+    r.add_file("/r/a", 1);
+    r.stop = [&r] { return r.stamp_calls >= 1; };
+    REQUIRE(r.slice() == SliceOutcome::more);
+    BaselineProgress damaged = r.progress();
+    damaged.walk_cursor = "fs1.not-a-cursor";
+    REQUIRE(r.db->apply_enumeration(r.fence, r.volume_id, {}, {}, damaged, r.now).value() == EnumerationStore::stored);
+    for (std::size_t i = 0; i <= fsw::kMaxOrderedGaps; ++i) { // one gap past what the walk keeps
+        const std::string name = "g" + std::to_string(i);
+        r.tree.add_dir("/r/" + name);
+        for (auto& e : r.tree.dirs["/r"])
+            if (e.name == name)
+                e.gap = fsr::GapCause::other_device;
+    }
+    r.stop = [] { return false; };
+    CHECK(r.slice() != SliceOutcome::store_error);
+    CHECK(has(r.coverage_of_volume(), "gap position_lost /r"));
+    CHECK(has(r.coverage_of_volume(), "gap gaps_dropped /r"));
+}
+
 TEST_CASE("imprint baseline: a cloud placeholder is stored skipped and a dataless directory is an excluded row",
           "[imprint][baseline]") {
     Rig r;
