@@ -39491,7 +39491,7 @@ TEST_CASE("Registry held check (real mechanism): a renamed ancestor falls throug
 // A rename that lands in the re-arm's confirmation window (W16's choreography, with the held check
 // on) must not leave a stale committed name that later earns a held Same. After the retry commits,
 // the recorded name is the NEW key's (never the renamed tree's), a held Same is answered on the new
-// tree, and a second rename of that tree is not answered Same. Mutation pinned: a name recorded
+// tree, and a second rename of that tree is not answered Same. Intended to fail if: a name recorded
 // before the registrations, or a held Same answered against a name the tree no longer carries.
 TEST_CASE("Registry held check (real mechanism): a rename in the confirmation window never leaves "
           "a stale name that earns a held Same (#9604)",

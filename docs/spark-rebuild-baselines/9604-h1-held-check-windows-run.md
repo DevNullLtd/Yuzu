@@ -8,8 +8,8 @@ are listed below so a copy handed over later can be checked against this note.
 
 ## Scope and status
 
-- **Author-run, not independent.** One run per case on one box, read by the author.
-- **A debug build** (MSVC debug, the project's default `build-windows` configuration), not a release
+- **Author-run, not independent.** One box, read by the author: one run of the main set and of each probe, and the follow-up run below (`[9604]` three times, the committed CH-2 case five times).
+- **A debug build** (the project's default `build-windows` configuration: meson default buildtype `debug`, with `-Ddebug=false -Dcpp_args=-Z7` in the compile log's option summary), not a release
   build, not a fleet, not real fleet SACLs. The held check's own Security-log record counts were
   NOT measured here.
 - The Registry path check is opt-in and OFF by default and Spark is not live in production, so
@@ -94,9 +94,11 @@ above):
 | the committed CH-2 case | 5 of 5 runs passed, 24 assertions each |
 | shard B alone (`meson test`, no timeout multiplier) | OK, 211.23 s against its 240 s timeout (88%); the first run measured 210.67 s |
 
-Shard B is above the 50% budget rule of `docs/testing/unit-test-conventions.md`, and most of that
-time is not from this change. It is recorded here as a measured exception pending a decision to
-split `[9604]` out. This box is one runner, not the CI pool.
+Shard B is above the 50% budget rule of `docs/testing/unit-test-conventions.md`. How much of the
+211 s belongs to this branch is unmeasured: shard B had no earlier measurement, and the `[9604]`
+cases total 25 s of it (derived from the tagged run, not measured per case). Owner ruling
+2026-12-22: accepted as a measured exception for now; measure on the CI pool after the PR opens and
+split `[9604]` out then if CI shows a timeout risk. This box is one runner, not the CI pool.
 
 | File | Hash |
 |---|---|

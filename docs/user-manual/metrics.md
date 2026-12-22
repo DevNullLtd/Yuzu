@@ -3753,7 +3753,7 @@ move on an agent that has never launched a periodic check. `..._verify_lost` is 
 agent counts when a watched key's path now names only an ancestor key. A key that was renamed or
 re-pointed, or a hive that was unloaded, is judged by a name check whose lost verdict is not exported.
 `..._verify_name_undecided` counts agents that had a verification fail to reach or compare a name
-verdict: a key-name read that could not be completed or was never made (no handle duplicate was taken),
+verdict: a key-name read that could not be completed or was never made (for example when the verification asked for no held name),
 a held key that was deleted, or an Ancestor-mode probe that returned no result (the probe can expire
 before it reaches a name query). `..._commit_name_missing` counts agents that committed a non-root
 watch which recorded no canonical key name: for such a watch the comparison of the held name against a

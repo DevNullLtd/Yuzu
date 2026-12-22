@@ -188,20 +188,21 @@ struct Config {
     // ancestor's ACL is noticed only by an event verification, a fire of the watched key, the retry
     // after a fault, a move of the shelter, a fresh watch (the rule pushed again) or an agent
     // restart. The chain adds up to one event verification per watch per 5 s whatever
-    // the interval. One that the held check answers opens nothing; what only an open by path sees
-    // (a re-pointed registry link, an HKCR merge, an access rule that refuses a new open) is
-    // noticed by the periodic check only. A rename away and back CAN be noticed through those
+    // the interval. One that the held check answers opens nothing, so what only an open by path
+    // sees (a re-pointed registry link, an HKCR merge, an access rule that refuses a new open)
+    // waits for the next verification that opens by path (the periodic check, a fall-through or a
+    // fire). A rename away and back CAN be noticed through those
     // ancestors; a partial chain and a spent wait are not covered
     // (docs/user-manual/guaranteed-state.md). The Security-log cost of those opens on audited keys
-    // is measured for an event verification of the chain, a repair attempt of a partial chain, a
-    // fire re-arm (8 records per launch with Registry auditing alone, about 44 with Handle
-    // Manipulation also on) and a shelter-fire re-arm (7 and about 36); not measured for
-    // establishment, retry, a moved shelter that a check finds, or an appeared target. The chain
-    // has no switch of its own (0 turns it off together with the check). Leave it at 0 where SACLs
-    // audit object access. Rollback: unset or 0 and restart the agent, nothing persists. A value
-    // of 1..4 is raised to 5 s; the CLI refuses a negative or a value above 86400. Windows only:
-    // accepted and ignored on Linux and macOS, where there is no Registry mechanism. Operator text:
-    // docs/user-manual/guaranteed-state.md.
+    // (by path; the figures predate the held check) is measured for an event verification of the
+    // chain, a repair attempt of a partial chain, a fire re-arm (8 records per launch with Registry
+    // auditing alone, about 44 with Handle Manipulation also on) and a shelter-fire re-arm (7 and
+    // about 36); not measured for establishment, retry, a moved shelter that a check finds, or an
+    // appeared target. The chain has no switch of its own (0 turns it off together with the check).
+    // Leave it at 0 where SACLs audit object access. Rollback: unset or 0 and restart the agent,
+    // nothing persists. A value of 1..4 is raised to 5 s; the CLI refuses a negative or a value
+    // above 86400. Windows only: accepted and ignored on Linux and macOS, where there is no
+    // Registry mechanism. Operator text: docs/user-manual/guaranteed-state.md.
     int spark_registry_path_verify_interval_s{0};
 
     // Software Licensing & Entitlements (SLE, ADR-3018) — the per-user `user_ref`

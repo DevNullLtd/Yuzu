@@ -7217,9 +7217,9 @@ holds its nearest existing ancestor and re-walks the path instead, one open per 
 notification on the key it opens. Measured on one box (Windows 11 build 26100.2605, 2026-12-20, a debug build of the agent core,
 measured by the author, one run per case, with an audit rule for the Notify right only on the root of a scratch hive, 10 watches
 at depth 8, a 5 second interval, 60 checks): a check that succeeds and leaves the watch where it is wrote 0 Security-log records
-with Registry auditing alone (1 before #9604 for a healthy watch; 7 for a watch whose target key does not exist yet (it holds the
+with Registry auditing alone (1 before the #9604 no-notification change for a healthy watch; 7 for a watch whose target key does not exist yet (it holds the
 nearest existing ancestor)) and 7.6 with Handle Manipulation also on (per check about 1 open (4656), 3.8 closes (4658) and 2.8
-duplicate-handle records (4690), and no 4663; 8.6 before #9604 for a healthy watch, 38.6 for an Ancestor-mode watch). These figures predate the held check (a check no longer duplicates the held handle, so the duplicate-handle records are expected to fall; not measured). A check of a watch whose chain is partial that repaired it wrote 6 (38.6
+duplicate-handle records (4690), and no 4663; 8.6 before the #9604 no-notification change for a healthy watch, 38.6 for an Ancestor-mode watch). These figures predate the held check (a check no longer duplicates the held handle, so the duplicate-handle records are expected to fall; not measured). A check of a watch whose chain is partial that repaired it wrote 6 (38.6
 with Handle Manipulation), and an event verification of the chain that runs by path 7 (41.3), because both reinstall the chain (an event verification answered by the held check, see the Registry paragraph linked below, opens nothing and is not measured; one it cannot answer falls through to the by-path verification at the by-path cost above) (a periodic check
 repairs a partial chain at every check for a transient, stale or install-failed chain, and for a permanent cause (an ancestor refused,
 absent or unreadable, a registration error that is not a resource error, a path too deep) only while the
