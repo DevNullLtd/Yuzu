@@ -8,6 +8,7 @@
 #include "fs_walk_fixture_tree.hpp"
 #include "imprint_baseline.hpp"
 #include "imprint_find.hpp"
+#include "tag_key_format.hpp"
 #include "test_helpers.hpp"
 
 #include <sqlite3.h>
@@ -341,6 +342,9 @@ struct Rig {
     std::map<std::string, std::uint64_t> listing_devs;   // path -> the device its listing reports, where it is not listing_dev
     std::vector<std::string> excluded;                   // the operator's list, as the settings hold it
     int opened_units{0};
+    std::vector<UnitTags> unit_tags;                     // what every opened unit was asked to carry
+    int key_opens{0};                                    // how many times the tag key was opened
+    TagKeyOpened key_answer{nullptr, "unsupported"};     // what the open answers
     std::function<void()> on_stamp;                      // runs inside every stamp
     std::optional<int64_t> free_bytes{100 * kGiB};       // what the free-disk probe answers
     std::function<bool()> stop = [] { return false; };
@@ -379,7 +383,14 @@ struct Rig {
         fence = db->fenced_settings()->fence;
         volume_id = *db->upsert_volume(unit.volume_key, unit.mount_path, unit.fs_type, false, now);
         REQUIRE(db->begin_pass(fence, volume_id, "", now).value() == FencedWrite::stored);
-        boundary.open_unit = [this](const ImprintUnit&, const UnitTags&) { return open_unit(); };
+        boundary.open_unit = [this](const ImprintUnit&, const UnitTags& tags) {
+            unit_tags.push_back(tags);
+            return open_unit();
+        };
+        boundary.open_tag_key = [this] {
+            ++key_opens;
+            return key_answer;
+        };
         boundary.now = [this] { return tree.clock; };
         boundary.fs_scope = [this] { return scope(); };
         boundary.plan = [this] { return plan; };
@@ -3317,4 +3328,149 @@ TEST_CASE("imprint baseline: a stop during a rehash ticket leaves the files it d
     CHECK(answer.end == TicketEnd::closed);
     REQUIRE(answer.results.size() == 1);
     CHECK(answer.results[0].outcome == "interrupted");
+}
+
+// ---- the tag key and the tag switch (ADR-3019 D10, D14) ----
+
+namespace {
+
+/// A device tag key over an in-memory file, as agent core's own tests build one.
+std::shared_ptr<const yuzu::agent::TagKey> make_tag_key() {
+    namespace ya = yuzu::agent;
+    yuzu::shared::tag_key::Key raw{};
+    for (std::size_t i = 0; i < raw.size(); ++i)
+        raw[i] = static_cast<unsigned char>(0x30 + i);
+    const std::string payload(yuzu::shared::tag_key::encode_payload(1, raw).view());
+    ya::TagKeyOps ops;
+    ops.check_volume = [](const std::filesystem::path&) { return ya::TagKeyReason::none; };
+    ops.read_file = [&payload](const std::filesystem::path&) {
+        ya::TagKeyFileRead out;
+        out.bytes.assign(payload);
+        return out;
+    };
+    ops.random = [](unsigned char*, std::size_t) { return false; };
+    ops.write_temp = [](const std::filesystem::path&, std::string_view) { return ya::TagKeyTempWrite{}; };
+    ops.publish = [](const std::filesystem::path&, const std::filesystem::path&, bool) {
+        return ya::TagKeyPublish::failed;
+    };
+    ops.remove_temp = [](const std::filesystem::path&) {};
+    auto opened = ya::TagKey::open_or_create_for_test("fake-data-dir", ops);
+    REQUIRE(opened.key.has_value());
+    return std::make_shared<const yuzu::agent::TagKey>(std::move(*opened.key));
+}
+
+void set_tags(Rig& r, bool on) {
+    SettingsChange change;
+    change.tags_enabled = on;
+    REQUIRE(r.db->update_settings(change).has_value());
+}
+
+} // namespace
+
+TEST_CASE("imprint baseline: with the tag switch off the key is never opened and no unit carries a tag leg",
+          "[imprint][baseline][tag]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.key_answer = {make_tag_key(), "ready"}; // a key is there to be opened, and must not be
+    set_tags(r, false);
+    r.add_file("/r/a", 1, 10);
+    r.add_file("/r/b", 2, 20);
+    (void)r.step();
+    (void)r.step();
+    CHECK(r.hashed_paths.size() == 2); // the work goes on without tags
+    CHECK(r.key_opens == 0);
+    REQUIRE_FALSE(r.unit_tags.empty());
+    for (const UnitTags& tags : r.unit_tags) {
+        CHECK_FALSE(tags.key);
+        CHECK_FALSE(tags.read);
+    }
+}
+
+TEST_CASE("imprint baseline: with the switch on the key is opened once, held, and given to the hashing and the walk",
+          "[imprint][baseline][tag]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    const auto key = make_tag_key();
+    r.key_answer = {key, "ready"};
+    r.add_file("/r/a", 1, 10);
+    (void)r.step(); // walks the volume, which is building
+    (void)r.step(); // hashes it
+    (void)r.step();
+    CHECK(r.key_opens == 1); // opened at the first step with the switch on, held after
+    CHECK(r.hashed_paths.size() == 1);
+    bool listed_with_reads = false;
+    for (const UnitTags& tags : r.unit_tags) {
+        CHECK(tags.key == key);
+        listed_with_reads = listed_with_reads || tags.read;
+    }
+    CHECK(listed_with_reads); // a building volume's stamps also read the tag
+    // Switching off ends the tag legs without dropping the held key; switching on again opens nothing.
+    set_tags(r, false);
+    r.unit_tags.clear();
+    r.add_file("/r/b", 2, 20);
+    (void)r.step();
+    (void)r.step();
+    for (const UnitTags& tags : r.unit_tags)
+        CHECK_FALSE(tags.key);
+    set_tags(r, true);
+    (void)r.step();
+    CHECK(r.key_opens == 1);
+}
+
+TEST_CASE("imprint baseline: a tag key that is not ready leaves the units without tags and hashing goes on",
+          "[imprint][baseline][tag]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    TagKeyCell cell;
+    r.step_state.tag_key_cell = &cell;
+    r.key_answer = {nullptr, "unavailable:foreign_owner"};
+    r.add_file("/r/a", 1, 10);
+    (void)r.step();
+    (void)r.step();
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(r.key_opens == 1);
+    CHECK(cell.get() == "unavailable:foreign_owner");
+    for (const UnitTags& tags : r.unit_tags) {
+        CHECK_FALSE(tags.key);
+        CHECK_FALSE(tags.read);
+    }
+    // Not tried again by the steps that follow: only a committed configure asks again.
+    (void)r.step();
+    (void)r.step();
+    CHECK(r.key_opens == 1);
+    set_tags(r, false);
+    (void)r.step();
+    CHECK(r.key_opens == 1); // off: never asked
+    r.key_answer = {make_tag_key(), "ready"};
+    set_tags(r, true);
+    (void)r.step();
+    CHECK(r.key_opens == 2);
+    CHECK(cell.get() == "ready");
+}
+
+TEST_CASE("imprint baseline: a build with no key opener keeps no key and says unsupported", "[imprint][baseline][tag]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    TagKeyCell cell;
+    r.step_state.tag_key_cell = &cell;
+    r.boundary.open_tag_key = nullptr;
+    r.add_file("/r/a", 1, 10);
+    (void)r.step();
+    (void)r.step();
+    CHECK(cell.get() == "unsupported");
+    CHECK(file_state(r, "a") == "hashed//0");
+}
+
+TEST_CASE("imprint baseline: a configure that switches tags off while a hash waits refuses the result as stale",
+          "[imprint][baseline][digest][tag]") {
+    Rig r;
+    r.add_file("/r/a", 1, 10);
+    r.enumerate_all();
+    const auto plain = r.hasher;
+    r.hasher = [&r, plain](const std::string& path, std::chrono::milliseconds d) {
+        set_tags(r, false); // the committed configure; the plugin also sets the step's flag after it
+        return plain(path, d);
+    };
+    CHECK(r.batch() == BatchOutcome::stale);
+    CHECK(file_state(r, "a") == "pending//1"); // no digest stored; the file waits
 }

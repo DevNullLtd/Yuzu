@@ -15,10 +15,12 @@
 #include <device_load_read.hpp>
 
 #include <yuzu/agent/walk_read.hpp>
+#include <yuzu/agent/walk_tag.hpp> // walk_tag_key_state_of
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -136,16 +138,23 @@ namespace yuzu::imprint {
 [[nodiscard]] ScopeGuard make_fs_scope();
 
 /// The Boundary of this device. `store_dirs` are the directory holding imprint.db in the walk's spelling,
-/// once per spelling the store is reached by.
+/// once per spelling the store is reached by. `data_dir` is the agent's data directory, where the device tag key is
+/// kept (opened only when tags are on).
 /// `nap` waits (the worker passes a wait that a stop request ends), `free_disk` probes the volume holding the
 /// store, and `cancel` is the plugin's flag that a shutdown sets: a hash in flight stops at its next read and
 /// a read stalled in the OS is left behind.
 /// Nothing here is held between ticks: each tick copies the load reader and takes a fresh device-load baseline.
-[[nodiscard]] inline Boundary make_boundary(std::vector<std::string> store_dirs, std::function<void(std::chrono::milliseconds)> nap,
+[[nodiscard]] inline Boundary make_boundary(std::vector<std::string> store_dirs, std::filesystem::path data_dir,
+                                            std::function<void(std::chrono::milliseconds)> nap,
                                             std::function<std::optional<int64_t>()> free_disk,
                                             std::shared_ptr<std::atomic<bool>> cancel) {
     Boundary b;
     b.plan = [cancel] { return plan_of_host(cancel); };
+    b.open_tag_key = [data_dir = std::move(data_dir), cancel] {
+        const yuzu::agent::WalkTagKeyRead r =
+            yuzu::agent::open_walk_tag_key(data_dir, cancel, yuzu::agent::kWalkTagKeyDeadline);
+        return TagKeyOpened{r.key, yuzu::agent::walk_tag_key_state_of(r)};
+    };
     b.open_unit = [cancel = std::move(cancel)](const ImprintUnit& unit, const UnitTags& tags) {
         return make_unit_fs(unit, tags, cancel);
     };

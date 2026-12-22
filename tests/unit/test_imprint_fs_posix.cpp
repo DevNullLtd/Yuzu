@@ -203,7 +203,7 @@ TEST_CASE("imprint fs posix: the scope lowers the disk priority and gives it bac
 
 TEST_CASE("imprint fs posix: the boundary plans this device and carries its own clock and load reader",
           "[imprint][fs]") {
-    const Boundary b = make_boundary({"/store"}, [](std::chrono::milliseconds) {}, [] { return std::optional<int64_t>{1}; },
+    const Boundary b = make_boundary({"/store"}, "/yuzu_test_imprint_no_such_data_dir", [](std::chrono::milliseconds) {}, [] { return std::optional<int64_t>{1}; },
                                      nullptr);
     REQUIRE(b.plan);
     const ImprintPlan plan = b.plan();
@@ -432,6 +432,17 @@ TEST_CASE("imprint fs posix: every tag outcome of agent core maps to one stored 
     CHECK(is_tag_refusal(tag_state_of(K::failed)));
     CHECK_FALSE(is_tag_refusal(tag_state_of(K::written)));
     CHECK_FALSE(is_tag_refusal(tag_state_of(K::timeout)));
+}
+
+TEST_CASE("imprint fs posix: the boundary's tag key open answers unsupported and names no file", "[imprint][fs][tag]") {
+    const stdfs::path dir = stdfs::path{yuzu::test::unique_temp_path("yuzu_test_imprint_nokey_")};
+    const Boundary b = make_boundary({"/store"}, dir, [](std::chrono::milliseconds) {},
+                                     [] { return std::optional<int64_t>{1}; }, nullptr);
+    REQUIRE(b.open_tag_key);
+    const TagKeyOpened opened = b.open_tag_key();
+    CHECK(opened.state == "unsupported");
+    CHECK_FALSE(opened.key);
+    CHECK_FALSE(stdfs::exists(dir)); // nothing was created, not the directory and not a key file
 }
 
 TEST_CASE("imprint fs posix: a unit opened with no tag key stamps with no lead and hashes with no tag state",

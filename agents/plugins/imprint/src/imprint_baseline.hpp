@@ -35,6 +35,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -238,9 +239,19 @@ struct UnitTags {
     bool read{false};
 };
 
+/// The device tag key as one bounded open answered it: `key` is set only with `state` `ready`; the token is the
+/// closed vocabulary of `imprint.status`: ready, unsupported, unavailable:<reason>, timeout or busy.
+struct TagKeyOpened {
+    std::shared_ptr<const yuzu::agent::TagKey> key;
+    std::string state;
+};
+
 struct Boundary {
     std::function<ImprintPlan()> plan;
     std::function<UnitFs(const ImprintUnit&, const UnitTags&)> open_unit;
+    /// Opens (or creates) the device tag key: one bounded call, never made while tags are off. Null: this build
+    /// keeps no key.
+    std::function<TagKeyOpened()> open_tag_key;
     yuzu::shared::file_search::LoadReader load;
     std::function<yuzu::shared::file_search::Clock::time_point()> now;
     std::function<void(std::chrono::milliseconds)> nap;
@@ -494,6 +505,9 @@ struct StepCtx {
     const std::function<bool()>& stop;
     BaselineNote* note{nullptr}; ///< where a step that cannot go on says why (diagnostic only); null records nothing
     LookupQueue* lookups{nullptr}; ///< the lookups this step serves ahead of its own work; null serves none
+    /// The device tag key while the tag switch is on and the key opened; empty otherwise, and every unit this step
+    /// opens then carries no tag leg (D14).
+    std::shared_ptr<const yuzu::agent::TagKey> tag_key;
 };
 
 /// Records why a step could not go on, when the step has somewhere to record it.
@@ -637,12 +651,39 @@ inline constexpr std::chrono::hours kDigestRetryInterval{1};
 
 /// What the baseline keeps between steps, in memory only: the device-load hysteresis, when a digest
 /// pass last ended, and why the latest step could not go on. A restart begins with a pass due.
+/// The latest state of the device tag key, for `imprint.status`: written by the worker, read by any thread.
+class TagKeyCell {
+public:
+    void set(std::string state) {
+        std::lock_guard lock(mu_);
+        state_ = std::move(state);
+    }
+    [[nodiscard]] std::string get() const {
+        std::lock_guard lock(mu_);
+        return state_;
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::string state_{"pending"};
+};
+
+/// The tag key the baseline holds (ADR-3019 D10, D14). Opened on the worker at the first step whose settings have
+/// tags on, held while the plugin lives, and tried again only after a committed configure (a new settings
+/// generation) when the open gave no key.
+struct TagKeyHold {
+    std::shared_ptr<const yuzu::agent::TagKey> key;
+    std::optional<int64_t> tried_generation; ///< the settings generation of the open that gave no key
+};
+
 struct StepState {
     yuzu::shared::file_search::LoadSignals latched{0};
     bool entries_since_pass{true};
     std::optional<yuzu::shared::file_search::Clock::time_point> pass_ended_at;
     BaselineNote note{BaselineNote::starting};
     LookupQueue* lookups{nullptr}; ///< set by the owner of the queue; the step only reads from it
+    TagKeyHold tag_key;
+    TagKeyCell* tag_key_cell{nullptr}; ///< set by the owner; where the key's state is published (null: nowhere)
 };
 
 /// One step of the baseline, run after the budget's own maintenance: reads the settings (off means nothing

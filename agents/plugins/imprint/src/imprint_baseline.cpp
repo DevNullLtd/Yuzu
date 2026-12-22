@@ -85,7 +85,15 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
     if (position_lost)
         note(unit.mount_path, CoverageKind::gap, std::string{kReasonPositionLost}, 0);
 
-    const UnitFs fs = ctx.boundary.open_unit(unit, UnitTags{});
+    // A volume still being built also reads each file's tag with its stamp: a lead for imprint.find, never a proof.
+    const auto volumes = ctx.db.volumes();
+    if (!volumes) {
+        spdlog::warn("Imprint: the volumes could not be read: {}", volumes.error());
+        return SliceOutcome::store_error;
+    }
+    const auto record = std::ranges::find(*volumes, volume_id, &VolumeRecord::volume_id);
+    const bool building = record != volumes->end() && record->state == VolumeState::building;
+    const UnitFs fs = ctx.boundary.open_unit(unit, UnitTags{ctx.tag_key, building && ctx.tag_key != nullptr});
     bool time_listings = previous.position.dirs.empty() && previous.position.after.empty();
     const fsw::FsOps ops = paced(
         excluding(fs.ops, policy,
@@ -392,7 +400,7 @@ std::optional<BatchOutcome> digest_one(const StepCtx& ctx, const std::vector<Syn
         if (unit != synced.end()) {
             found.unit = unit->unit;
             found.dev = unit->dev;
-            found.fs = ctx.boundary.open_unit(*unit->unit, UnitTags{});
+            found.fs = ctx.boundary.open_unit(*unit->unit, UnitTags{ctx.tag_key, false});
         }
         at = volumes.emplace(file.volume_id, std::move(found)).first;
     }
@@ -730,7 +738,7 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
         if (!whole) {
             fsw::ListResult root;
             {
-                const UnitFs fs = ctx.boundary.open_unit(unit, UnitTags{});
+                const UnitFs fs = ctx.boundary.open_unit(unit, UnitTags{ctx.tag_key, false}); // a listing only: no tag read
                 const ScopeGuard hold = ctx.boundary.fs_scope();
                 if (hold)
                     root = fs.ops.list(unit.walk_root, 1);
@@ -1194,6 +1202,42 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
 
 } // namespace
 
+namespace {
+
+/// The tag key for this step, or empty: never opened while the switch is off; opened once on the worker when it is
+/// on, held for the plugin's life; an open that gave no key is not repeated until a configure commits (a new
+/// settings generation).
+std::shared_ptr<const yuzu::agent::TagKey> hold_tag_key(const Boundary& boundary, StepState& state,
+                                                        const Settings& settings, const WriteFence& fence) {
+    if (!settings.tags_enabled)
+        return nullptr;
+    TagKeyHold& hold = state.tag_key;
+    if (hold.key)
+        return hold.key;
+    if (hold.tried_generation && *hold.tried_generation == fence.generation)
+        return nullptr;
+    TagKeyOpened opened;
+    if (boundary.open_tag_key)
+        opened = boundary.open_tag_key();
+    else
+        opened.state = "unsupported";
+    if (opened.state == "ready" && opened.key) {
+        hold.key = std::move(opened.key);
+        hold.tried_generation.reset();
+    } else {
+        hold.tried_generation = fence.generation;
+        if (opened.state == "ready") // a key that is not there is a refusal, not a ready key
+            opened.state = "unavailable:io_error";
+        if (opened.state != "unsupported") // a build with no key is no fault
+            spdlog::warn("Imprint: the device tag key is not available: {}", opened.state);
+    }
+    if (state.tag_key_cell)
+        state.tag_key_cell->set(opened.state);
+    return hold.key;
+}
+
+} // namespace
+
 TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary, StepState& state,
                           const std::function<bool()>& stop, int64_t now) {
     if (stop())
@@ -1214,8 +1258,12 @@ TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary, StepState& st
     const fsr::GovernorLimits limits = pace_limits();
     fsr::LoadTracker load(limits.load, boundary.load, state.latched);
     TickOutcome outcome = TickOutcome::idle;
-    if (!load.precheck(boundary.nap))
-        outcome = step_with_load(StepCtx{db, boundary, read->fence, now, stop, &state.note, state.lookups}, state, load, *settings);
+    if (!load.precheck(boundary.nap)) {
+        auto tag_key = hold_tag_key(boundary, state, *settings, read->fence);
+        outcome = step_with_load(
+            StepCtx{db, boundary, read->fence, now, stop, &state.note, state.lookups, std::move(tag_key)}, state, load,
+            *settings);
+    }
     if (outcome == TickOutcome::store_error && state.note == BaselineNote::running)
         state.note = BaselineNote::store_error; // a scope or plan note says more than the store's failure does
     state.latched = load.report().latched;

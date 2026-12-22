@@ -159,6 +159,13 @@ struct BaselineRun {
     imprint::StepState step;
 };
 
+/// A baseline run whose tag key state is published to `cell`, which the run's owner keeps for status.
+std::shared_ptr<BaselineRun> make_run(const std::shared_ptr<imprint::TagKeyCell>& cell) {
+    auto run = std::make_shared<BaselineRun>();
+    run->step.tag_key_cell = cell.get(); // the tick closure holds `cell` as long as it holds the run
+    return run;
+}
+
 /// The store's own directory in every spelling the store is reached by (the one it was opened through and the one it
 /// was configured under), normalised as the walk spells a path. It is never indexed, so a store whose directory
 /// cannot be named in the walk's spelling leaves the baseline off rather than running without that rule.
@@ -198,7 +205,7 @@ imprint::TickOutcome run_baseline_step(imprint::ImprintDb& db, BaselineRun& run,
     }
     // The boundary is the step's own: every bounded call in it takes the step's flag.
     const imprint::Boundary boundary = imprint::make_boundary(
-        *run.store_dirs, [env](std::chrono::milliseconds time) { (void)env.nap(time); },
+        *run.store_dirs, db.configured_dir(), [env](std::chrono::milliseconds time) { (void)env.nap(time); },
         [path = db.path(), cancel] { return free_disk_bytes(path, cancel); }, cancel);
     const auto stepped = imprint::baseline_step(db, boundary, run.step, stop, now);
     note = run.step.note;
@@ -326,6 +333,7 @@ private:
         steps_ = make_steps(); // the steps of this load are not the latched ones
         lookups_ = imprint::LookupQueueOwner::open(); // the old load's queue closes with its owner
         note_ = std::make_shared<NoteCell>();
+        key_cell_ = std::make_shared<imprint::TagKeyCell>();
         if (db_)
             db_->request_stop();
         worker_.reset();
@@ -339,7 +347,7 @@ private:
         }
         db_ = std::shared_ptr<imprint::ImprintDb>{std::move(*opened)};
         worker_ = std::make_unique<imprint::MaintenanceWorker>(
-            [db = db_, steps = steps_, note = note_, lookups = lookups_->queue(), run = std::make_shared<BaselineRun>()](
+            [db = db_, steps = steps_, note = note_, lookups = lookups_->queue(), cell = key_cell_, run = make_run(key_cell_)](
                 const imprint::TickEnv& env) {
                 return run_baseline_tick(*db, *run, *steps, note->value, *lookups, env);
             },
@@ -567,6 +575,7 @@ private:
     std::shared_ptr<imprint::StepFlags> steps_{make_steps()}; // the steps' cancel flags
     /// Why the latest baseline step could not go on, copied here after each tick (diagnostic only: `status` reads it).
     std::shared_ptr<NoteCell> note_{std::make_shared<NoteCell>()};
+    std::shared_ptr<imprint::TagKeyCell> key_cell_{std::make_shared<imprint::TagKeyCell>()}; // the tag key's state, for status
     /// The lookups waiting for the worker; one queue to a load, closed when the load ends (its owner goes).
     std::unique_ptr<imprint::LookupQueueOwner> lookups_{imprint::LookupQueueOwner::open()};
     std::unique_ptr<imprint::MaintenanceWorker> worker_;
