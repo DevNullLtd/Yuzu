@@ -8,14 +8,16 @@
 
 #ifdef _WIN32
 
+#include <string>
 #include <string_view>
 
 #include <win_str.hpp> // yuzu::win::to_wide
 
 namespace yuzu::processes {
 
-/// Whether two UTF-8 names are equal ignoring case, by CompareStringOrdinal. A name that is not
-/// valid UTF-8 is equal to nothing.
+/// Whether two UTF-8 names are equal ignoring case, by CompareStringOrdinal. A byte that is not
+/// valid UTF-8 reads as U+FFFD (to_wide converts without MB_ERR_INVALID_CHARS), so two names that
+/// differ only in such bytes are equal.
 [[nodiscard]] inline bool win_name_equal(std::string_view a, std::string_view b) {
     if (a.empty() || b.empty())
         return a.empty() && b.empty();
