@@ -214,6 +214,14 @@ constexpr const char* kCreateSchema = R"(
         mount_path           TEXT NOT NULL,
         fs_type              TEXT NOT NULL,
         tag_capable          INTEGER NOT NULL DEFAULT 0 CHECK (tag_capable IN (0, 1)),
+        -- What the tag work did here (D10), counted as digests are recorded and reset when the volume is replaced:
+        -- tag_writes the tags written (a tag already right is not counted), tag_hits the tags a hash confirmed (a
+        -- lead it matched, or a tag already right), tag_misses the leads a hash refuted, and tag_refusals the tag
+        -- writes that set no tag (refused by the file or volume, failed, timed out or busy).
+        tag_writes           INTEGER NOT NULL DEFAULT 0 CHECK (tag_writes >= 0),
+        tag_hits             INTEGER NOT NULL DEFAULT 0 CHECK (tag_hits >= 0),
+        tag_misses           INTEGER NOT NULL DEFAULT 0 CHECK (tag_misses >= 0),
+        tag_refusals         INTEGER NOT NULL DEFAULT 0 CHECK (tag_refusals >= 0),
         state                TEXT NOT NULL CHECK (state IN
             ('building', 'current', 'reconciling', 'capped', 'unsupported', 'detached')),
         identity_established INTEGER NOT NULL DEFAULT 0 CHECK (identity_established IN (0, 1)),
@@ -264,8 +272,13 @@ constexpr const char* kCreateSchema = R"(
         hashed_at         INTEGER NOT NULL DEFAULT 0,
         changed_at        INTEGER NOT NULL,
         tag_state         TEXT NOT NULL DEFAULT 'none',
+        -- The digest a verified tag named when the file was seen (D10): a lead that orders the hashing of a
+        -- pending row, never a digest. Cleared when the file is hashed.
+        lead_sha256       BLOB CHECK (lead_sha256 IS NULL OR length(lead_sha256) = 32),
         UNIQUE (volume_id, file_id, incarnation, stream)
     );
+    CREATE INDEX IF NOT EXISTS files_pending_by_lead ON files(lead_sha256, file_row)
+        WHERE lead_sha256 IS NOT NULL AND hash_state = 'pending';
     CREATE INDEX IF NOT EXISTS files_by_sha256 ON files(sha256) WHERE sha256 IS NOT NULL;
     CREATE INDEX IF NOT EXISTS files_pending_by_size ON files(size) WHERE hash_state = 'pending';
     -- The files that stay partial with their reason: counted for an answer's verdict without reading the table.
@@ -869,6 +882,10 @@ std::expected<VolumeRecord, std::string> volume_from_row(sqlite3_stmt* stmt) {
     v.coverage_generation = sqlite3_column_int64(stmt, 8);
     v.last_reconcile_at = sqlite3_column_int64(stmt, 9);
     v.state_changed_at = sqlite3_column_int64(stmt, 10);
+    v.tag_writes = sqlite3_column_int64(stmt, 11);
+    v.tag_hits = sqlite3_column_int64(stmt, 12);
+    v.tag_misses = sqlite3_column_int64(stmt, 13);
+    v.tag_refusals = sqlite3_column_int64(stmt, 14);
     return v;
 }
 
@@ -960,7 +977,8 @@ std::expected<std::vector<VolumeRecord>, std::string> ImprintDb::volumes_locked(
     auto stmt = prepare(db_.get(),
                         "SELECT volume_id, volume_key, mount_path, fs_type, tag_capable, state, "
                         "identity_established, notify_position_set, coverage_generation, "
-                        "last_reconcile_at, state_changed_at FROM volumes ORDER BY volume_id");
+                        "last_reconcile_at, state_changed_at, tag_writes, tag_hits, tag_misses, tag_refusals "
+                        "FROM volumes ORDER BY volume_id");
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
     std::vector<VolumeRecord> out;
@@ -980,7 +998,8 @@ std::expected<std::optional<VolumeRecord>, std::string> ImprintDb::find_volume_l
     auto stmt = prepare(db_.get(),
                         "SELECT volume_id, volume_key, mount_path, fs_type, tag_capable, state, "
                         "identity_established, notify_position_set, coverage_generation, "
-                        "last_reconcile_at, state_changed_at FROM volumes WHERE volume_key = ?1");
+                        "last_reconcile_at, state_changed_at, tag_writes, tag_hits, tag_misses, tag_refusals "
+                        "FROM volumes WHERE volume_key = ?1");
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
     if (!bind_all(stmt->get(), volume_key))
@@ -1017,7 +1036,8 @@ std::expected<VolumeRecord, std::string> ImprintDb::volume_locked(int64_t volume
     auto stmt = prepare(db_.get(),
                         "SELECT volume_id, volume_key, mount_path, fs_type, tag_capable, state, "
                         "identity_established, notify_position_set, coverage_generation, "
-                        "last_reconcile_at, state_changed_at FROM volumes WHERE volume_id = ?1");
+                        "last_reconcile_at, state_changed_at, tag_writes, tag_hits, tag_misses, tag_refusals "
+                        "FROM volumes WHERE volume_id = ?1");
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
     if (!bind_all(stmt->get(), volume_id))
@@ -1136,6 +1156,40 @@ ImprintDb::pending_of_sizes(std::span<const int64_t> sizes, int64_t after_size, 
         if (rc != SQLITE_DONE)
             return std::unexpected(std::format("pending of sizes: {}", sqlite3_errmsg(db_.get())));
     }
+    return name_pending_locked(std::move(out));
+}
+
+std::expected<std::vector<PendingFile>, std::string>
+ImprintDb::pending_of_leads(std::span<const Sha256Digest> digests, int64_t after_lead_row, int64_t limit) {
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
+    auto stmt = prepare(db_.get(), kPendingOfLeadSql);
+    if (!stmt)
+        return std::unexpected(std::move(stmt.error()));
+    // Each digest's rows come in file row order from its own index range; the first `limit` of all of them in that
+    // order are the first `limit` of their merge.
+    std::vector<PendingFile> out;
+    for (const Sha256Digest& digest : digests) {
+        sqlite3_reset(stmt->get());
+        if (!bind_all(stmt->get(), std::span<const std::uint8_t>{digest}, after_lead_row, limit))
+            return std::unexpected(std::format("pending of leads: bind: {}", sqlite3_errmsg(db_.get())));
+        int rc = SQLITE_OK;
+        while ((rc = sqlite3_step(stmt->get())) == SQLITE_ROW) {
+            auto f = pending_row_of(stmt->get());
+            if (!f)
+                return std::unexpected(std::move(f.error()));
+            out.push_back(std::move(*f));
+        }
+        if (rc != SQLITE_DONE)
+            return std::unexpected(std::format("pending of leads: {}", sqlite3_errmsg(db_.get())));
+    }
+    std::ranges::sort(out, {}, &PendingFile::file_row);
+    out.erase(std::unique(out.begin(), out.end(),
+                          [](const PendingFile& a, const PendingFile& b) { return a.file_row == b.file_row; }),
+              out.end());
+    if (static_cast<int64_t>(out.size()) > limit)
+        out.resize(static_cast<std::size_t>(limit));
     return name_pending_locked(std::move(out));
 }
 
@@ -1647,6 +1701,22 @@ std::expected<AnswerSnapshot, std::string> ImprintDb::answer_snapshot(std::span<
             return std::unexpected(std::move(matches.error()));
         snap.matches.push_back(std::move(*matches));
     }
+    if (snap.settings.tags_enabled && !digests.empty()) {
+        auto probe = prepare(db_.get(), kLeadPendingSql);
+        if (!probe)
+            return std::unexpected(std::move(probe.error()));
+        for (const Sha256Digest& digest : digests) {
+            sqlite3_reset(probe->get());
+            if (!bind_all(probe->get(), std::span<const std::uint8_t>{digest}))
+                return std::unexpected(std::format("leads pending: bind: {}", sqlite3_errmsg(db_.get())));
+            if (sqlite3_step(probe->get()) != SQLITE_ROW)
+                return std::unexpected(std::format("leads pending: {}", sqlite3_errmsg(db_.get())));
+            if (sqlite3_column_int64(probe->get(), 0) != 0) {
+                snap.leads_pending = true;
+                break;
+            }
+        }
+    }
     return snap;
 }
 
@@ -1728,6 +1798,11 @@ std::expected<void, std::string> rekey_unknown_row(Stmts& stmts, const FileInfo&
     return stmts.write("DELETE FROM files WHERE file_row = ?1", unknown_row);
 }
 
+/// The sighting's lead as the bytes to bind; empty (bound as NULL) when its tag named none.
+std::span<const std::uint8_t> lead_span(const FileInfo& f) noexcept {
+    return f.lead ? std::span<const std::uint8_t>{*f.lead} : std::span<const std::uint8_t>{};
+}
+
 } // namespace
 
 std::expected<int64_t, std::string> ImprintDb::put_file(const FileInfo& f) {
@@ -1794,23 +1869,26 @@ std::expected<int64_t, std::string> ImprintDb::put_file_locked(const FileInfo& f
             return row;
         // Another size, time or object: the stored digest describes bytes the file does not hold,
         // and a row once read as a placeholder has no continuity, so a local sighting lands here too.
+        // The lead is the one the sighting's tag names, or none: a lead stored for the earlier bytes is not kept.
         if (auto r = stmts.write("UPDATE files SET size = ?2, mtime_ns = ?3, continuity = ?4, changed_at = ?5, "
-                                 "hash_state = 'pending', sha256 = NULL, hashed_at = 0, hash_reason = '' "
-                                 "WHERE file_row = ?1",
+                                 "hash_state = 'pending', sha256 = NULL, hashed_at = 0, hash_reason = '', "
+                                 "lead_sha256 = ?6 WHERE file_row = ?1",
                                  row, seen->size, seen->mtime_ns,
-                                 std::span<const std::uint8_t>{seen->continuity}, seen->changed_at);
+                                 std::span<const std::uint8_t>{seen->continuity}, seen->changed_at,
+                                 lead_span(*seen));
             !r)
             return std::unexpected(std::move(r.error()));
         return row;
     }
     auto stmt = stmts.use("INSERT INTO files(volume_id, file_id, incarnation, incarnation_known, stream, size, "
-                          "mtime_ns, continuity, hash_state, changed_at) "
-                          "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9) RETURNING file_row");
+                          "mtime_ns, continuity, hash_state, changed_at, lead_sha256) "
+                          "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?10) RETURNING file_row");
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
     if (!bind_all(*stmt, seen->volume_id, seen->file_id, seen->incarnation,
                   int64_t{seen->incarnation_known ? 1 : 0}, std::string_view{seen->stream}, seen->size,
-                  seen->mtime_ns, std::span<const std::uint8_t>{seen->continuity}, seen->changed_at))
+                  seen->mtime_ns, std::span<const std::uint8_t>{seen->continuity}, seen->changed_at,
+                  lead_span(*seen)))
         return std::unexpected(std::format("put file: bind: {}", sqlite3_errmsg(db_.get())));
     if (sqlite3_step(*stmt) != SQLITE_ROW)
         return std::unexpected(std::format("put file: {}", sqlite3_errmsg(db_.get())));
@@ -1945,29 +2023,64 @@ std::expected<void, std::string> ImprintDb::write_digest_position_locked(const D
 std::expected<DigestRecord, std::string>
 ImprintDb::record_digest(const WriteFence& fence, int64_t file_row, int64_t size, int64_t mtime_ns,
                          const Sha256Digest& sha256, std::span<const std::uint8_t> continuity,
-                         const DigestPosition& next, int64_t now) {
+                         const TagRecord& tag, const DigestPosition& next, int64_t now) {
     return in_write_txn([&]() -> std::expected<DigestRecord, std::string> {
         const auto holds = fence_holds_locked(fence);
         if (!holds)
             return std::unexpected(std::move(holds.error()));
         if (!*holds)
             return DigestRecord::stale;
+        // The lead the row holds, read before the update clears it: what the hash confirmed or refuted.
+        auto held = prepare(db_.get(),
+                            "SELECT volume_id, lead_sha256 FROM files WHERE file_row = ?1 AND size = ?2 AND "
+                            "mtime_ns = ?3 AND hash_state = 'pending'");
+        if (!held)
+            return std::unexpected(std::move(held.error()));
+        if (!bind_all(held->get(), file_row, size, mtime_ns))
+            return std::unexpected(std::format("record digest: bind: {}", sqlite3_errmsg(db_.get())));
+        int64_t volume_id = 0;
+        std::optional<Sha256Digest> lead;
+        int rc = sqlite3_step(held->get());
+        if (rc == SQLITE_ROW) {
+            volume_id = sqlite3_column_int64(held->get(), 0);
+            if (sqlite3_column_bytes(held->get(), 1) == static_cast<int>(sha256.size())) {
+                lead.emplace();
+                std::memcpy(lead->data(), sqlite3_column_blob(held->get(), 1), lead->size());
+            }
+            rc = sqlite3_step(held->get());
+        }
+        if (rc != SQLITE_DONE)
+            return std::unexpected(std::format("record digest: {}", sqlite3_errmsg(db_.get())));
         // RETURNING, never sqlite3_changes(): the answer is the row this statement updated.
         auto stmt = prepare(db_.get(),
                             "UPDATE files SET sha256 = ?2, continuity = ?3, hash_state = 'hashed', "
-                            "hash_reason = '', hashed_at = ?4 WHERE file_row = ?1 AND size = ?5 AND "
+                            "hash_reason = '', hashed_at = ?4, tag_state = ?7, lead_sha256 = NULL "
+                            "WHERE file_row = ?1 AND size = ?5 AND "
                             "mtime_ns = ?6 AND hash_state = 'pending' RETURNING file_row");
         if (!stmt)
             return std::unexpected(std::move(stmt.error()));
         if (!bind_all(stmt->get(), file_row, std::span<const std::uint8_t>{sha256}, continuity, now, size,
-                      mtime_ns))
+                      mtime_ns, std::string_view{tag.state}))
             return std::unexpected(std::format("record digest: bind: {}", sqlite3_errmsg(db_.get())));
-        int rc = sqlite3_step(stmt->get());
+        rc = sqlite3_step(stmt->get());
         const bool matched = rc == SQLITE_ROW;
         if (matched)
             rc = sqlite3_step(stmt->get());
         if (rc != SQLITE_DONE)
             return std::unexpected(std::format("record digest: {}", sqlite3_errmsg(db_.get())));
+        if (matched) {
+            const int64_t written = tag.state == "written" ? 1 : 0;
+            const int64_t hit = lead ? (*lead == sha256 ? 1 : 0) : (tag.state == "kept" ? 1 : 0);
+            const int64_t miss = lead && *lead != sha256 ? 1 : 0;
+            const int64_t refused = is_tag_refusal(tag.state) ? 1 : 0;
+            if (auto r = run_write(db_.get(),
+                                   "UPDATE volumes SET tag_writes = tag_writes + ?2, tag_hits = tag_hits + ?3, "
+                                   "tag_misses = tag_misses + ?4, tag_refusals = tag_refusals + ?5, "
+                                   "tag_capable = CASE WHEN ?6 THEN 1 ELSE tag_capable END WHERE volume_id = ?1",
+                                   volume_id, written, hit, miss, refused, int64_t{tag.capable ? 1 : 0});
+                !r)
+                return std::unexpected(std::move(r.error()));
+        }
         if (auto r = write_digest_position_locked(next); !r)
             return std::unexpected(std::move(r.error()));
         return matched ? DigestRecord::recorded : DigestRecord::not_matching;
@@ -2069,6 +2182,14 @@ std::expected<VolumeSynced, std::string> ImprintDb::apply_volume_sync(const Writ
         }
         if (auto r = doom_dirs_locked(id, sync.doomed); !r)
             return std::unexpected(std::move(r.error()));
+        if (sync.reset_tags && id != 0) { // tag work proved on the volume that was here says nothing of this one
+            if (auto r = run_write(db_.get(),
+                                   "UPDATE volumes SET tag_capable = 0, tag_writes = 0, tag_hits = 0, "
+                                   "tag_misses = 0, tag_refusals = 0 WHERE volume_id = ?1",
+                                   id);
+                !r)
+                return std::unexpected(std::move(r.error()));
+        }
         if (sync.recount) { // the walk starts again: the notes below are the new walk's
             if (auto r = drop_walk_state(db_.get(), id); !r)
                 return std::unexpected(std::move(r.error()));

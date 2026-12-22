@@ -1,0 +1,354 @@
+/**
+ * test_walk_tag.cpp -- the pure rules of a walk's file tag (yuzu/agent/walk_tag.hpp, ADR-3019 D10): the binding a
+ * tag is sealed for, the lead a read tag gives, the closed outcome of a tag write and the rule that a hash taken
+ * after a tag was set confirms the first one. No file, process or clock: the key comes from an in-memory file
+ * table through TagKey::open_or_create_for_test, and every answer is a value the test builds.
+ *
+ * MUTATION CATALOGUE (what a regression does):
+ *  - binding: a binding that truncates the volume to 32 bits, drops a byte of the file index, the birth time,
+ *    the size or a time field fails the binding case; one that is not part of the MAC fails its mismatch row.
+ *  - lead: a lead for a tag whose MAC does not verify, for another file, another key or another generation, or
+ *    for a read that was not a Completed `ok` over the walk's own stamp, fails the matching row.
+ *  - write kind: a status or outcome that maps to another kind fails the table (every enumerator has a row).
+ *  - confirm: a confirming hash that is accepted with another digest or another stamp fails the confirm table.
+ *  - waits: an outer wait that drops the tag call's allowance (stamp read with a tag read) or the stamp read, tag
+ *    write and confirming hash it covers (hash with a key) fails the wait table.
+ *
+ * TEST-EFFICIENCY JUSTIFICATION: pure value tests over a 50-byte tag; one HMAC per row.
+ */
+#include <catch2/catch_test_macros.hpp>
+
+#include <yuzu/agent/walk_tag.hpp>
+
+#include <tag_key_format.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace ag = yuzu::agent;
+namespace ft = yuzu::shared::file_tag;
+namespace tk = yuzu::shared::tag_key;
+using ag::WalkTagKind;
+
+namespace {
+
+using yuzu::shared::fs_read::FileStamp;
+
+const std::filesystem::path kDir = "fake-data-dir";
+
+/// A key of `generation` over the in-memory file `tag.key`.
+ag::TagKey make_key(std::uint8_t generation, unsigned char start) {
+    tk::Key raw{};
+    for (std::size_t i = 0; i < raw.size(); ++i)
+        raw[i] = static_cast<unsigned char>(start + i);
+    const std::string payload(tk::encode_payload(generation, raw).view());
+    ag::TagKeyOps ops;
+    ops.check_volume = [](const std::filesystem::path&) { return ag::TagKeyReason::none; };
+    ops.read_file = [&payload](const std::filesystem::path&) {
+        ag::TagKeyFileRead out;
+        out.bytes.assign(payload);
+        return out;
+    };
+    ops.random = [](unsigned char*, std::size_t) { return false; };
+    ops.write_temp = [](const std::filesystem::path&, std::string_view) { return ag::TagKeyTempWrite{}; };
+    ops.publish = [](const std::filesystem::path&, const std::filesystem::path&, bool) {
+        return ag::TagKeyPublish::failed;
+    };
+    ops.remove_temp = [](const std::filesystem::path&) {};
+    auto opened = ag::TagKey::open_or_create_for_test(kDir, ops);
+    REQUIRE(opened.key.has_value());
+    return std::move(*opened.key);
+}
+
+FileStamp stamp_of() {
+    FileStamp s;
+    s.dev = 0x1122334455667788ULL;
+    s.id = 0x0102030405060708ULL;
+    s.size = 0x0A0B0C0D0E0FULL;
+    s.mtime_s = 1700000000;
+    s.mtime_ns = 123456700;
+    s.ctime_s = 1700000001;
+    s.ctime_ns = 5;
+    s.birth_s = 1690000000;
+    return s;
+}
+
+const std::string kHex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+/// What a read of the attribute answers for `tag` over `stamp`.
+ag::win::FileEaResult read_of(const ft::TagBytes& tag, const FileStamp& stamp) {
+    ag::win::FileEaResult r;
+    r.status = ag::BoundedStatus::Completed;
+    r.outcome = ag::win::FileEaOutcome::ok;
+    r.value.assign(reinterpret_cast<const char*>(tag.data()), tag.size());
+    r.stamp = stamp;
+    return r;
+}
+
+ft::TagBytes sealed(const ag::TagKey& key, const FileStamp& stamp) {
+    const auto tag = ag::seal_walk_tag(key, kHex, stamp);
+    REQUIRE(tag.has_value());
+    return *tag;
+}
+
+} // namespace
+
+TEST_CASE("walk tag: the binding carries the full 64-bit volume, file index, birth, size and times",
+          "[walk_tag][agent]") {
+    const auto b = ag::tag_binding_of(stamp_of());
+    CHECK(b.volume == 0x1122334455667788ULL);
+    const std::array<unsigned char, 16> want{8, 7, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+    CHECK(b.file_id == want);
+    CHECK(b.incarnation == 1690000000ULL);
+    CHECK(b.size == 0x0A0B0C0D0E0FULL);
+    CHECK(b.mtime_s == 1700000000);
+    CHECK(b.mtime_ns == 123456700u);
+
+    FileStamp no_birth = stamp_of();
+    no_birth.birth_s.reset();
+    CHECK(ag::tag_binding_of(no_birth).incarnation == 0);
+}
+
+TEST_CASE("walk tag: a sealed tag is a lead with the same digest under the same key and stamp",
+          "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    const auto stamp = stamp_of();
+    const auto lead = ag::walk_tag_lead_of(read_of(sealed(key, stamp), stamp), stamp, key);
+    CHECK(lead.kind == WalkTagKind::lead);
+    CHECK(lead.hex == kHex);
+}
+
+TEST_CASE("walk tag: only a 64-digit lower-case hex digest is sealed", "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    const auto stamp = stamp_of();
+    CHECK(ag::seal_walk_tag(key, kHex, stamp).has_value());
+    CHECK_FALSE(ag::seal_walk_tag(key, kHex.substr(1), stamp).has_value());
+    CHECK_FALSE(ag::seal_walk_tag(key, kHex + "0", stamp).has_value());
+    std::string upper = kHex;
+    std::ranges::transform(upper, upper.begin(), [](char c) { return static_cast<char>(std::toupper(c)); });
+    CHECK_FALSE(ag::seal_walk_tag(key, upper, stamp).has_value());
+    std::string bad = kHex;
+    bad[10] = 'g';
+    CHECK_FALSE(ag::seal_walk_tag(key, bad, stamp).has_value());
+    CHECK_FALSE(ag::seal_walk_tag(key, "", stamp).has_value());
+}
+
+TEST_CASE("walk tag: a tag read for another file, volume, birth, size or time is a mismatch, never a lead",
+          "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    const auto stamp = stamp_of();
+    const auto tag = sealed(key, stamp);
+
+    const auto other = [&](auto change) {
+        FileStamp s = stamp;
+        change(s);
+        return ag::walk_tag_lead_of(read_of(tag, s), s, key);
+    };
+    CHECK(other([](FileStamp& s) { s.dev ^= std::uint64_t{1} << 32; }).kind == WalkTagKind::mismatch);
+    CHECK(other([](FileStamp& s) { s.dev ^= 1; }).kind == WalkTagKind::mismatch);
+    CHECK(other([](FileStamp& s) { s.id ^= std::uint64_t{1} << 63; }).kind == WalkTagKind::mismatch);
+    CHECK(other([](FileStamp& s) { s.id ^= 1; }).kind == WalkTagKind::mismatch);
+    CHECK(other([](FileStamp& s) { *s.birth_s += 1; }).kind == WalkTagKind::mismatch);
+    CHECK(other([](FileStamp& s) { s.birth_s.reset(); }).kind == WalkTagKind::mismatch);
+    CHECK(other([](FileStamp& s) { s.size += 1; }).kind == WalkTagKind::mismatch);
+    CHECK(other([](FileStamp& s) { s.mtime_s += 1; }).kind == WalkTagKind::mismatch);
+    CHECK(other([](FileStamp& s) { s.mtime_ns += 1; }).kind == WalkTagKind::mismatch);
+    for (const auto& r : {other([](FileStamp& s) { s.size += 1; })})
+        CHECK(r.hex.empty());
+}
+
+TEST_CASE("walk tag: a flipped byte in any field of the tag is a mismatch", "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    const auto stamp = stamp_of();
+    const auto tag = sealed(key, stamp);
+    for (std::size_t i = 0; i < tag.size(); ++i) {
+        auto bad = tag;
+        bad[i] = static_cast<unsigned char>(bad[i] ^ 0x01);
+        CAPTURE(i);
+        const auto lead = ag::walk_tag_lead_of(read_of(bad, stamp), stamp, key);
+        CHECK(lead.kind == WalkTagKind::mismatch);
+        CHECK(lead.hex.empty());
+    }
+}
+
+TEST_CASE("walk tag: another key or another generation never gives a lead", "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    const auto stamp = stamp_of();
+    const auto tag = sealed(key, stamp);
+    const auto other_key = make_key(0, 77);
+    CHECK(ag::walk_tag_lead_of(read_of(tag, stamp), stamp, other_key).kind == WalkTagKind::mismatch);
+    const auto next_generation = make_key(1, 1);
+    CHECK(ag::walk_tag_lead_of(read_of(tag, stamp), stamp, next_generation).kind == WalkTagKind::mismatch);
+    // a tag sealed under the next generation is a lead under it and a mismatch under the first
+    const auto tag1 = sealed(next_generation, stamp);
+    CHECK(ag::walk_tag_lead_of(read_of(tag1, stamp), stamp, next_generation).kind == WalkTagKind::lead);
+    CHECK(ag::walk_tag_lead_of(read_of(tag1, stamp), stamp, key).kind == WalkTagKind::mismatch);
+}
+
+TEST_CASE("walk tag: an absent attribute is `absent`; no other answer is ever a lead", "[walk_tag][agent]") {
+    using Outcome = ag::win::FileEaOutcome;
+    const auto key = make_key(0, 1);
+    const auto stamp = stamp_of();
+    const auto tag = sealed(key, stamp);
+
+    auto absent = read_of(tag, stamp);
+    absent.outcome = Outcome::absent;
+    absent.value.clear();
+    CHECK(ag::walk_tag_lead_of(absent, stamp, key).kind == WalkTagKind::absent);
+
+    for (const auto outcome :
+         {Outcome::unchanged, Outcome::changed, Outcome::timeout, Outcome::cancelled, Outcome::not_regular, Outcome::link,
+          Outcome::placeholder, Outcome::truncated, Outcome::ea_limit, Outcome::invalid_value, Outcome::unsupported,
+          Outcome::read_only, Outcome::access_denied, Outcome::sharing_violation, Outcome::reopen_failed,
+          Outcome::query_failed, Outcome::set_failed, Outcome::unknown}) {
+        auto r = read_of(tag, stamp);
+        r.outcome = outcome;
+        CAPTURE(static_cast<int>(outcome));
+        const auto lead = ag::walk_tag_lead_of(r, stamp, key);
+        CHECK(lead.kind == WalkTagKind::failed);
+        CHECK(lead.hex.empty());
+    }
+    for (const auto status : {ag::BoundedStatus::TimedOut, ag::BoundedStatus::Busy, ag::BoundedStatus::Abandoned,
+                              ag::BoundedStatus::Rejected}) {
+        auto r = read_of(tag, stamp);
+        r.status = status;
+        CAPTURE(static_cast<int>(status));
+        CHECK(ag::walk_tag_lead_of(r, stamp, key).kind == WalkTagKind::failed);
+    }
+    // a read whose stamp is not the stamp the walk holds: the file moved between the two
+    FileStamp moved = stamp;
+    moved.mtime_s += 1;
+    CHECK(ag::walk_tag_lead_of(read_of(tag, moved), stamp, key).kind == WalkTagKind::failed);
+    // a truncated value does not open
+    auto cut = read_of(tag, stamp);
+    cut.value.resize(cut.value.size() - 1);
+    CHECK(ag::walk_tag_lead_of(cut, stamp, key).kind == WalkTagKind::mismatch);
+}
+
+TEST_CASE("walk tag: a write's answer maps to one closed kind for every status and outcome", "[walk_tag][agent]") {
+    using Outcome = ag::win::FileEaOutcome;
+    using ag::BoundedStatus;
+    const auto kind = [](BoundedStatus status, Outcome outcome) {
+        ag::win::FileEaResult r;
+        r.status = status;
+        r.outcome = outcome;
+        return ag::walk_tag_write_kind_of(r);
+    };
+    CHECK(kind(BoundedStatus::TimedOut, Outcome::ok) == WalkTagKind::timeout);
+    CHECK(kind(BoundedStatus::Busy, Outcome::ok) == WalkTagKind::busy);
+    CHECK(kind(BoundedStatus::Abandoned, Outcome::ok) == WalkTagKind::busy);
+    CHECK(kind(BoundedStatus::Rejected, Outcome::ok) == WalkTagKind::busy);
+
+    const std::map<Outcome, WalkTagKind> table{
+        {Outcome::ok, WalkTagKind::written},
+        {Outcome::unchanged, WalkTagKind::kept},
+        {Outcome::changed, WalkTagKind::changed},
+        {Outcome::cancelled, WalkTagKind::interrupted},
+        {Outcome::timeout, WalkTagKind::timeout},
+        {Outcome::access_denied, WalkTagKind::access_denied},
+        {Outcome::read_only, WalkTagKind::read_only},
+        {Outcome::ea_limit, WalkTagKind::ea_limit},
+        {Outcome::unsupported, WalkTagKind::unsupported},
+        {Outcome::absent, WalkTagKind::failed},
+        {Outcome::not_regular, WalkTagKind::failed},
+        {Outcome::link, WalkTagKind::failed},
+        {Outcome::placeholder, WalkTagKind::failed},
+        {Outcome::truncated, WalkTagKind::failed},
+        {Outcome::invalid_value, WalkTagKind::failed},
+        {Outcome::sharing_violation, WalkTagKind::failed},
+        {Outcome::reopen_failed, WalkTagKind::failed},
+        {Outcome::query_failed, WalkTagKind::failed},
+        {Outcome::set_failed, WalkTagKind::failed},
+        {Outcome::unknown, WalkTagKind::failed},
+    };
+    REQUIRE(table.size() == static_cast<std::size_t>(Outcome::unknown) + 1);
+    for (const auto& [outcome, want] : table) {
+        CAPTURE(static_cast<int>(outcome));
+        CHECK(kind(BoundedStatus::Completed, outcome) == want);
+    }
+}
+
+TEST_CASE("walk tag: a confirming hash is ok only for the same digest and the stamp the tag call returned",
+          "[walk_tag][agent]") {
+    using ag::WalkHashKind;
+    const auto stamp = stamp_of();
+    CHECK(ag::walk_confirm_kind_of(kHex, stamp, WalkHashKind::ok, kHex, stamp) == WalkHashKind::ok);
+
+    std::string other = kHex;
+    other[0] = '1';
+    CHECK(ag::walk_confirm_kind_of(kHex, stamp, WalkHashKind::ok, other, stamp) == WalkHashKind::changed);
+    FileStamp moved = stamp;
+    moved.size += 1;
+    CHECK(ag::walk_confirm_kind_of(kHex, stamp, WalkHashKind::ok, kHex, moved) == WalkHashKind::changed);
+
+    for (const auto k : {WalkHashKind::interrupted, WalkHashKind::changed, WalkHashKind::timeout, WalkHashKind::busy,
+                         WalkHashKind::sharing_violation, WalkHashKind::placeholder, WalkHashKind::link,
+                         WalkHashKind::not_regular, WalkHashKind::mount_refused, WalkHashKind::access_denied,
+                         WalkHashKind::read_failure}) {
+        CAPTURE(static_cast<int>(k));
+        // the confirming hash's own kind, even when its digest and stamp match
+        CHECK(ag::walk_confirm_kind_of(kHex, stamp, k, kHex, stamp) == k);
+    }
+}
+
+TEST_CASE("walk tag: the key's state token is one closed word for every answer", "[walk_tag][agent]") {
+    using ag::BoundedStatus;
+    using ag::TagKeyReason;
+    using ag::TagKeyStatus;
+    const auto state = [](BoundedStatus status, TagKeyStatus key_status, TagKeyReason reason, bool key) {
+        ag::WalkTagKeyRead r;
+        r.status = status;
+        r.key_status = key_status;
+        r.reason = reason;
+        if (key)
+            r.key = std::make_shared<const ag::TagKey>(make_key(0, 1));
+        return ag::walk_tag_key_state_of(r);
+    };
+    CHECK(state(BoundedStatus::Completed, TagKeyStatus::ready, TagKeyReason::none, true) == "ready");
+    // `ready` without a key is a defect of the caller's, never reported as ready
+    CHECK(state(BoundedStatus::Completed, TagKeyStatus::ready, TagKeyReason::none, false) == "unavailable:io_error");
+    CHECK(state(BoundedStatus::Completed, TagKeyStatus::unsupported, TagKeyReason::none, false) == "unsupported");
+    CHECK(state(BoundedStatus::Completed, TagKeyStatus::unavailable, TagKeyReason::insecure_mode, false) ==
+          "unavailable:insecure_mode");
+    CHECK(state(BoundedStatus::Completed, TagKeyStatus::unavailable, TagKeyReason::acl_unsupported_volume, false) ==
+          "unavailable:acl_unsupported_volume");
+    CHECK(state(BoundedStatus::TimedOut, TagKeyStatus::ready, TagKeyReason::none, true) == "timeout");
+    for (const auto status : {BoundedStatus::Busy, BoundedStatus::Abandoned, BoundedStatus::Rejected})
+        CHECK(state(status, TagKeyStatus::ready, TagKeyReason::none, true) == "busy");
+}
+
+TEST_CASE("walk tag: the outer wait of a stamp read and of a hash covers the calls inside it", "[walk_tag][agent]") {
+    using std::chrono::milliseconds;
+    // A deadline that is neither allowance, so a helper that swaps one for it is not equal.
+    const milliseconds deadline{7000};
+    const milliseconds tag_call = ag::win::kFileEaDeadline;
+    const milliseconds stamp_read = ag::kWalkStampDeadline;
+    REQUIRE(tag_call > milliseconds::zero());
+    REQUIRE(stamp_read > milliseconds::zero());
+    REQUIRE(deadline != tag_call);
+    REQUIRE(deadline != stamp_read);
+
+    struct StampRow {
+        bool reads_tag;
+        milliseconds wait;
+    };
+    // no tag read: the deadline alone; a tag read: the tag call's deadline on top
+    for (const auto& row : {StampRow{false, deadline}, StampRow{true, deadline + tag_call}})
+        CHECK(ag::walk_stamp_wait(deadline, row.reads_tag) == row.wait);
+
+    struct HashRow {
+        bool has_key;
+        milliseconds wait;
+    };
+    // no key: the deadline and the stamp read before it; a key: the tag write and the confirming hash on top
+    for (const auto& row : {HashRow{false, deadline + stamp_read}, HashRow{true, deadline + stamp_read + tag_call + deadline}})
+        CHECK(ag::walk_hash_wait(deadline, row.has_key) == row.wait);
+}

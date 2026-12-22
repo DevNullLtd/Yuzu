@@ -118,18 +118,24 @@ The ServiceNow pack in this release is class D: the vendor offers no way to look
 request's key and no key-based de-duplication that Yuzu relies on. So **every ambiguous send waits
 for an operator**; Yuzu never decides it for you.
 
-1. A submit for a ServiceNow definition (for example, create an incident) is queued and sent.
-2. The connection times out after the request was written. The request is `needs_resolution`,
+1. A submit for a ServiceNow definition (for example, create an incident or a normal change) is
+   queued and sent.
+2. The connection times out after the request was written, or ServiceNow answers `403` or `404`
+   (Yuzu cannot tell whether the record was created). The request is `needs_resolution`,
    reason `ambiguous_send`. The metric `yuzu_server_outbound_needs_resolution` rises.
 3. You read the request (see above). The attempt list shows one attempt, started at a time and not
    settled with a delivery.
-4. In ServiceNow, search for an incident created at about that time whose content matches the
-   request.
-5. Found: resolve as `delivered` with the incident number as `external_ref`. Not found: if you are
+4. In ServiceNow, search for a record created at about that time. The most direct search is the
+   record's `correlation_id`, which holds the request id (expected, to confirm on the target
+   instance); otherwise match the content to the request.
+5. Found: resolve as `delivered` with the record number as `external_ref`. Not found: if you are
    sure it did not arrive, resolve as `send_again` with `confirm_duplicate_risk: true`. If the
-   incident is no longer needed, `abandon`.
-6. If you send again and the first attempt did arrive late, ServiceNow now has two incidents. This is the known
+   record is no longer needed, `abandon`.
+6. If you send again and the first attempt did arrive late, ServiceNow now has two records. This is the known
    limit of class D. Close the extra one in ServiceNow.
+7. A `403` or `404` that repeats may point to a lasting cause (expected causes, to confirm on the
+   target instance: the service account lacks the right to create in the table, or the path is wrong). Each request sent meanwhile also waits for an
+   operator, so fix the cause first, then resolve the waiting requests.
 
 When a later release adds lookups for this pack (class C), a probe will answer step 4 for you. Until
 then it is manual.

@@ -314,7 +314,7 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
   between the two stores). The sender ends each as `dead` with the reason `connection_removed`.
 - **Submit checks are advisory** (above).
 - **Nothing is sent unless an administrator sets it up.** One outbound pack ships
-  ([ServiceNow](outbound-servicenow-pack.md)). Data leaves only when an account holding `OutboundConnection:Write` creates a
+  ([ServiceNow](outbound-servicenow-pack.md): create an incident, or create a normal change request). Data leaves only when an account holding `OutboundConnection:Write` creates a
   connection that allows one of its definitions and a local account holding `OutboundRequest:Execute`
   (an Administrator by default) submits a request for it.
 - **Requests waiting for an operator hold queue slots** until an operator acts. Nothing resolves or
