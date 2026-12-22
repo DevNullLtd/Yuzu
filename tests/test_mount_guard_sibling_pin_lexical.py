@@ -127,6 +127,22 @@ CALL_PINS[VIRT + "virtualization_runtime_parsers.hpp"] = [
     ("the shared matcher dropped", "yuzu::shared::under_network_mount(d, std::span<const std::string>{&s, 1})", "false"),
     ("a plugin-local matcher back", "inline bool mount_exposes_runtime_socket", "inline bool path_is_or_under(); inline bool mount_exposes_runtime_socket"),
 ]
+DEFAULT_POSIXFS = (("a default-constructed PosixFs", re.compile(r"\bPosixFs(?:\s+\w+)?\s*(?:\{\s*\}|;)"), True),)
+IOC = "agents/plugins/ioc/src/"
+PINNED[IOC + "ioc_plugin.cpp"] = (
+    "the checked open built from the guard's refused mounts",
+    (re.compile(r"\bPosixFs fs\{guard\.refused_mounts\(\)\};"),), DEFAULT_POSIXFS)
+CALL_PINS[IOC + "ioc_plugin.cpp"] = [
+    ("a default-constructed PosixFs", "PosixFs fs{guard.refused_mounts()};", "PosixFs fs;"),
+    ("an empty mount set", "PosixFs fs{guard.refused_mounts()};", "PosixFs fs{};"),
+    ("the mounts of another set", "PosixFs fs{guard.refused_mounts()};", "PosixFs fs{std::vector<std::string>{}};"),
+]
+PINNED[IOC + "ioc_examined.hpp"] = (
+    "a refused mount answered as network_or_device",
+    (re.compile(r"\bstatus == ReadStatus::mount_refused\) return \{false, \"network_or_device\"\};"),), ())
+CALL_PINS[IOC + "ioc_examined.hpp"] = [
+    ("the mount answer dropped", 'return {false, "network_or_device"};', 'return {false, "unreadable"};'),
+]
 # The one call of the shared macOS reader: the OS mount call is made in exactly one place, with the non-blocking flag.
 MACOS_READER = "agents/shared/macos_network_mounts.hpp"
 ONE_MACOS_CALL = "::getmntinfo_r_np(&raw, MNT_NOWAIT)"

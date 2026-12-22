@@ -1934,7 +1934,7 @@ TEST_CASE("ioc: a failed open is absent for ENOENT only, and every other failure
         {ReadStatus::link, R::none, 0, false, "unresolvable"},
         {ReadStatus::invalid, R::none, 0, false, "unresolvable"},
         {ReadStatus::not_regular, R::none, 0, false, "not_regular"},
-        {ReadStatus::mount_refused, R::none, 0, false, "unreadable"},
+        {ReadStatus::mount_refused, R::none, 0, false, "network_or_device"},
         {ReadStatus::permission_denied, R::none, EACCES, false, "unreadable"},
         {ReadStatus::busy, R::none, EBUSY, false, "unreadable"},
         {ReadStatus::io, R::none, EIO, false, "unreadable"},
