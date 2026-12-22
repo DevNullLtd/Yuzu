@@ -78,6 +78,7 @@
 
 #include <cert_object.hpp>
 #include <cert_rows.hpp>
+#include <fs_walk_kept.hpp>
 #include <row_byte_budget.hpp>
 #include <sealed_token.hpp>
 #include <sha256.hpp>
@@ -755,6 +756,24 @@ namespace detail {
 }
 
 } // namespace detail
+
+/// What a plugin keeps between two `protocols` dispatches: the collection of the source the cursor stands in. Touched only
+/// by the call that holds the action's slot and by shutdown; the next call that finds it unused past the holder's idle limit
+/// drops it (ADR-3008 forbids a timer thread that would do it sooner).
+using CollectionHolder = ::yuzu::shared::fs_walk::KeptLeg<ProtoCollection>;
+
+/// The driver's view of a CollectionHolder: the collection it keeps, or an empty one the slice fills.
+class HeldCollection final : public CollectionSlot {
+public:
+    explicit HeldCollection(CollectionHolder& held) noexcept : held_(held) {}
+    [[nodiscard]] ProtoCollection& get() override {
+        static const std::string kKey = "protocols";
+        return held_.take(kKey, CollectionHolder::Clock::now(), [] { return ProtoCollection{}; });
+    }
+
+private:
+    CollectionHolder& held_;
+};
 
 /// A selected source as a driver source: `slice` is the state of the slice that reads it.
 [[nodiscard]] inline ::yuzu::certificates_discover::Source protocol_source(const SourceSpec& spec, std::shared_ptr<SliceState> slice) {

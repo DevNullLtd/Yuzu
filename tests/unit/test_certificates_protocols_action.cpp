@@ -2360,3 +2360,32 @@ TEST_CASE("protocols collection: a slice that holds none collects once for itsel
     for (const auto& a : slices)
         CHECK(a.exit_code == 0);
 }
+
+TEST_CASE("protocols collection: a holder keeps the collection for the next slice, and a dropped one is collected again",
+          "[protocols][collection]") {
+    auto script = rows_script(6);
+    const auto spec = scripted("t.one", Family::tls, "alpha", script);
+    Fake fake;
+    CollectionHolder held{std::chrono::minutes{5}};
+    HeldCollection slot(held);
+    const auto in_a_new_slice = [&] {
+        const auto slice = slice_state(fake);
+        slice->held = &slot;
+        return protocol_source(spec, slice);
+    };
+    const std::size_t line = format_row(script->rows[0]).size() + 1;
+
+    const auto first = in_a_new_slice().read("", 100, 2 * line);
+    REQUIRE(first.items.size() == 2);
+    CHECK(held.holds());
+    const auto next = in_a_new_slice().read(first.end_position, 100, 2 * line); // another slice, the collection of the first
+    CHECK(script->reads == 1);
+    CHECK(texts(next) == rows_of(*script, 2, 4));
+
+    held.drop(); // what the plugin's guard does when an answer carries no cursor
+    CHECK_FALSE(held.holds());
+    const auto after = in_a_new_slice().read(next.end_position, 100, 100 * line);
+    CHECK(script->reads == 2); // collected again, the rows before the cursor digested
+    CHECK(texts(after) == rows_of(*script, 4, 6));
+    CHECK(after.finished);
+}
