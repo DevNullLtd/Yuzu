@@ -7236,7 +7236,7 @@ build; leave it at `0` where SACLs audit object access. With it on, three checks
 succeeds also opens the key a second time to confirm its name (derived from the 2026-12-13 per-operation measurement of an open,
 name read and close, and still not measured on this code for this second open: no event with Registry auditing alone, about four
 with Handle Manipulation on; the same per-operation derivation put a whole periodic check at about four with Handle Manipulation,
-and a periodic check then measured 7.6 (it also duplicated the held handle, before #9604 removed the duplicate), so about four is a derivation, not an estimate of the
+and a periodic check then measured 7.6 (it also duplicated the held handle, before the held-check change removed the duplicate), so about four is a derivation, not an estimate of the
 measured cost); with it off there is no second open, only one name read per establishment on the handle already held: read
 [the Registry paragraph](guaranteed-state.md#sparkengine--the-next-generation-detection-engine-observe-only) first. The mechanism is not
 enabled in production. Each watched path of K components holds about 2K+1 handles with the chain on (about 13 at depth 6, derived from the code): to watch the cost, sample the agent process's Handle Count and Pool Paged Bytes in Performance Monitor. Rollback is to unset the variable (or set it to `0`) and restart the agent: nothing is persisted.

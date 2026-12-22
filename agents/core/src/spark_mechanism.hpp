@@ -39,10 +39,10 @@
  * an ancestor is an event, answered by one event verification per watch per 5 s at most. The
  * interval is the one enable switch, not a rate governor: 0 means no chain and no extra open.
  * The "O(mechanism)" bound above holds for the Registry mechanism only with the chain off: with
- * it on, each watch also holds one pool wait, K events (one per ancestor node and one shared) and
- * up to K-1 ancestor key handles (K = the components of its path), so the pool waits are two per
- * watch and the handles grow with the watches times (K-1) (the ADR-0021 amendment is owed, #9658).
- * See the ANCESTOR EVENT CHAIN paragraph in spark_registry.cpp.
+ * it on, each watch also holds one pool wait, up to K events (one per ancestor node and one shared)
+ * and up to K-1 ancestor key handles (K = the components of its path), so the pool waits are two
+ * per watch and the handles grow with the watches times (K-1) (the ADR-0021 amendment is owed,
+ * #9658). See the ANCESTOR EVENT CHAIN paragraph in spark_registry.cpp.
  *
  * The seam is what keeps this PR testable off Windows: the real IOCP / TP_WAIT
  * impls are Windows-only (spark_file.cpp / spark_registry.cpp), but a test
@@ -556,14 +556,16 @@ make_file_mechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter,
 /// The Registry mechanism's periodic path verification (#5719 item 5, #7836) is OFF
 /// by default: each verification opens the watched key by path. It registers no
 /// change notification on that handle (#9604). On a key carrying an auditing
-/// SACL the cost was measured on this code on one box (Windows 11 build 26100.2605,
-/// 2026-12-20, debug build, measured by the author, a Notify-only audit rule on a
+/// SACL the cost was measured on the code before the held check on one box (Windows 11 build
+/// 26100.2605, 2026-12-20, debug build, measured by the author, a Notify-only audit rule on a
 /// scratch hive root, 10 watches at depth 8, 60 checks): a periodic check that succeeds
 /// and leaves the watch where it is wrote 0 Security-log records with Registry auditing
 /// alone (1 before #9604 for a healthy watch, 7 for an Ancestor-mode watch) and 7.6 with
 /// Handle Manipulation also on (per check about 1 open (4656), 3.8 closes (4658) and 2.8
 /// duplicate-handle records (4690), and no 4663; 8.6 on the code before #9604 for a healthy watch,
-/// 38.6 for an Ancestor-mode watch). A check of a watch whose chain is partial that repaired it
+/// 38.6 for an Ancestor-mode watch). Those figures predate the held-check change, which removed
+/// the duplicate of the held handle, and are not re-measured. A check of a watch whose chain is
+/// partial that repaired it
 /// wrote 6 (38.6 with Handle Manipulation) and an event verification of the chain 7 (41.3), because
 /// both reinstall the chain. A periodic check repairs a partial chain
 /// at every check for a transient, stale or install-failed cause, and for a permanent cause only

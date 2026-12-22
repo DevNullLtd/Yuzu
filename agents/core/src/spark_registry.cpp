@@ -5,8 +5,8 @@
  * Windows: one PRIVATE threadpool wait-group (TP_WAIT, min=2/max=4) servicing
  * RegNotifyChangeKeyValue across every watched key — O(mechanism), never
  * O(rules), in its threads, with the ancestor chain OFF. With the chain on (see below) each
- * watch also holds one extra pool wait, K events (one per ancestor node and one shared) and up
- * to K-1 ancestor key handles (K = the components of its path): the pool waits are two per watch
+ * watch also holds one extra pool wait, up to K events (one per ancestor node and one shared) and
+ * up to K-1 ancestor key handles (K = the components of its path): the pool waits are two per watch
  * and the wait-servicing threads about one per 64 waits, neither depending on the path depth, while
  * the handles grow with the watches times (K-1) (create_chain_wait; the ADR-0021 amendment is owed,
  * #9658). This is the #1907-spike mechanism, NOT a port of guard_registry's
@@ -221,13 +221,12 @@
  *     of an open, name read and close, and still not measured on this code for the confirming
  *     read itself; the same per-operation derivation put a whole periodic check at about four
  *     with Handle Manipulation, and a periodic check then measured 7.60 (it also duplicated
- *     the held handle, before #9604 removed the duplicate), so about four is a derivation,
- *     not an estimate of the measured cost).
- *     With the check OFF (the default) the only addition of the name check is ONE NtQueryKey
- *     per establishment or re-arm on the handle the probe already holds (a peer measured
- *     no audit event for a name query): no second open, no duplicate, no warn. The
- *     interval is seeded once, at construction, by make_registry_mechanism()'s
- *     path_verify argument (zero = off), which production fills from
+ *     the held handle, before the held-check change removed the duplicate), so about four is a
+ * derivation, not an estimate of the measured cost). With the check OFF (the default) the only
+ * addition of the name check is ONE NtQueryKey per establishment or re-arm on the handle the probe
+ * already holds (a peer measured no audit event for a name query): no second open, no duplicate, no
+ * warn. The interval is seeded once, at construction, by make_registry_mechanism()'s path_verify
+ * argument (zero = off), which production fills from
  *     --spark-registry-path-verify-interval via clamp_registry_path_verify().
  *     A watch whose notify handle has been renamed away from its registered path
  *     is therefore NOT detected unless the operator opted in. This file does not
@@ -3569,7 +3568,7 @@ private:
     ///      faults the watch with kReasonUnverifiable, owing the observation gap, so an
     ///      administrator who can FORCE the persistent case (UP-1: a link re-pointed, or an HKCR
     ///      key shadowed, onto a target that denies only KEY_NOTIFY to the agent, so the fresh
-    ///      open is refused while the held name does not move; also an unreadable name, a
+    ///      open is refused while the held name does not move; also an unreadable name, an
     ///      unreadable held name, handle exhaustion) can no longer leave it Healthy and deaf; the
     ///      ordinary backend retry then re-opens the path. The streak (RegWatch::
     ///      unverifiable_streak) counts RESULTS, one per call of this function however many of
@@ -3589,18 +3588,17 @@ private:
     ///      counts nor resets the streak; a SECOND deleted answer on the same handle means the
     ///      callback did not re-arm within an interval and is a strike, as is a deleted answer
     ///      beside any other indecision. The strike's fault stages today's "could not decide"
-    ///      warn first when this blind episode has not warned (the name check's own warn
-    ///      stands in for it when no held name could be read). Residual: a fire-converted
-    ///      re-arm between two blind verifications re-arms that warn, so that episode can log
-    ///      the "could not decide" line twice. A fault cycle of a watch whose names stay
-    ///      unreadable is about four lines: that warn, fail_backend_locked's "establishing ...
-    ///      failed" warn, the engine's FAULTED warn and its "recovered" info after the retry
-    ///      (spark_engine.cpp). One rule for both modes (D13): an
-    ///      Ancestor watch with a deleted held shelter is excused once only beside a DECIDED
-    ///      constrained or root fresh walk (the sole indecision); beside a clean readable walk it
-    ///      stages a re-arm (the Deleted row: the shelter is re-resolved), beside an appeared
-    ///      target it stages the re-arm (A3), and beside an unreadable fresh name or no result it
-    ///      strikes.
+    ///      warn first when this blind episode has not warned (when no held name could be
+    ///      read, that warn already carries the cause: the held key's name could not be read).
+    ///      Residual: a fire-converted re-arm between two blind verifications re-arms that warn, so
+    ///      that episode can log the "could not decide" line twice. A fault cycle of a watch whose
+    ///      names stay unreadable is about four lines: that warn, fail_backend_locked's
+    ///      "establishing ... failed" warn, the engine's FAULTED warn and its "recovered" info
+    ///      after the retry (spark_engine.cpp). One rule for both modes (D13): an Ancestor watch
+    ///      with a deleted held shelter is excused once only beside a DECIDED constrained or root
+    ///      fresh walk (the sole indecision); beside a clean readable walk it stages a re-arm (the
+    ///      Deleted row: the shelter is re-resolved), beside an appeared target it stages the
+    ///      re-arm (A3), and beside an unreadable fresh name or no result it strikes.
     ///   6. Otherwise a Target result: healthy; the path still resolves to the held key.
     /// Any other name-query failure (invalid handle, access-denied, no memory, an unstable
     /// length; a name past the cap on the held side with NO recorded C, or on the

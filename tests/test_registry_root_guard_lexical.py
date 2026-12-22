@@ -1009,9 +1009,12 @@ def held_problems(t):
                 if token not in body or body.rfind(token) > push_at:
                     out.append(f"{SOURCE}: resolve_held_locked must hold `{token}` BEFORE the"
                                f" allocating push ({pin})")
-        if HELD_BARRED_CLEAR not in body or body.find(HELD_BARRED_CLEAR) < 0:
-            out.append(f"{SOURCE}: resolve_held_locked must clear `{HELD_BARRED_CLEAR}` on a Same"
-                       f" answer, or one fall-through bars held checks for good ({pin})")
+        clear_at = body.find(HELD_BARRED_CLEAR)
+        if body.count(HELD_BARRED_CLEAR) != 1 or end < 0 or clear_at < end:
+            out.append(f"{SOURCE}: resolve_held_locked must clear `{HELD_BARRED_CLEAR}` exactly once,"
+                       f" AFTER the fall-through block, so it runs on a Same answer only: cleared"
+                       f" earlier, a fall-through un-bars held checks and the by-path check never"
+                       f" judges the watch ({pin})")
     missing = _defined_once(t, HELD_READY_HEADER, pin)
     out.extend(missing)
     ready = None if missing else body_of(t, HELD_READY_HEADER)
@@ -2811,6 +2814,10 @@ class RegistryRootGuardPin(unittest.TestCase):
                 "a settle before the answer is tested": in_harvest(fall, settle + "\n        " + fall),
                 "the barred flag never cleared by a Same answer": in_harvest(HELD_BARRED_CLEAR, "(void)0;"),
                 "the barred flag not tested before a held check": mutate(src, HELD_BARRED_TEST, "true"),
+                "the barred flag cleared before the fall-through test":
+                    before + mutate(mutate(harvest, HELD_BARRED_CLEAR, "(void)0;"),
+                                    HELD_FALL_THROUGH, HELD_BARRED_CLEAR + " " + HELD_FALL_THROUGH),
+                "the barred flag cleared twice": in_harvest(HELD_BARRED_CLEAR, HELD_BARRED_CLEAR + " " + HELD_BARRED_CLEAR),
                 "the chain wait not armed again": in_harvest(HELD_REARM, "(void)0;"),
                 "the chain wait armed a third time": in_harvest(HELD_REARM, HELD_REARM + " " + HELD_REARM),
                 "the resync flag written after the push":

@@ -39477,12 +39477,69 @@ TEST_CASE("Registry held check (real mechanism): a renamed ancestor falls throug
     REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
     CHECK(first_fault_reason(h) == kRegReasonMoved);
     CHECK(h.counters().chain_held_fallthrough > c0.chain_held_fallthrough);
+    // A renamed ancestor with the path re-created is never a held Same (#9604).
+    CHECK(h.counters().chain_held_same == c0.chain_held_same);
     CHECK(h.counters().verify_name_lost >= 1);
     REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
                        kDeafBound * 2));
     const auto fired1 = h.fired();
     REQUIRE(rig.write_target(2));
     CHECK(eventually([&] { return h.fired() > fired1; }, kDeafBound));
+    h.engine.stop();
+}
+
+// A rename that lands in the re-arm's confirmation window (W16's choreography, with the held check
+// on) must not leave a stale committed name that later earns a held Same. After the retry commits,
+// the recorded name is the NEW key's (never the renamed tree's), a held Same is answered on the new
+// tree, and a second rename of that tree is not answered Same. Mutation pinned: a name recorded
+// before the registrations, or a held Same answered against a name the tree no longer carries.
+TEST_CASE("Registry held check (real mechanism): a rename in the confirmation window never leaves "
+          "a stale name that earns a held Same (#9604)",
+          "[spark][mechanism][windows][5719][9604]") {
+    RegShelterRig rig("held_stale_name", 0);
+    REQUIRE(rig.ok);
+    REQUIRE(rig.create_target());
+    NameHookGate gate;
+    auto st = std::make_shared<ChainHookState>();
+    auto ctl = [&](std::chrono::milliseconds verify) {
+        auto c = chain_controls(verify, st);
+        c.name_hook = gate.hook();
+        c.health_grace = 30000ms;
+        c.chain_floor = 50ms;
+        return c;
+    };
+    RegVerifyHarness h({rig.target}, ctl(3600s));
+    REQUIRE(quiesced(h));
+    const auto retry0 = h.counters().commit_capture_retry;
+    gate.park_next(false);
+    REQUIRE(rig.write_target(1));
+    REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+    REQUIRE(rig.rename_a() == ERROR_SUCCESS);
+    REQUIRE(rig.create_target());
+    gate.release();
+    CHECK(eventually([&] { return h.counters().commit_capture_retry > retry0; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                       kDeafBound * 2));
+    REQUIRE(quiesced(h));
+    const auto recorded = registry_committed_name_for_test(*h.raw, spark_key(h.specs[0]));
+    REQUIRE(recorded.has_value());
+    CHECK(lower_name(*recorded).find(L"_renamed") == std::wstring::npos);
+    const auto same0 = h.counters().chain_held_same;
+    REQUIRE(rig.make("A\\B\\sibx"));
+    CHECK(eventually([&] { return h.counters().chain_held_same > same0; }, kDeafBound));
+    const auto c1 = h.counters();
+    {
+        const std::wstring wa(rig.a.begin(), rig.a.end());
+        REQUIRE(rig.rename_key(HKEY_CURRENT_USER, wa.c_str(), L"A_renamed2") == ERROR_SUCCESS);
+    }
+    REQUIRE(rig.create_target());
+    CHECK(eventually(
+        [&] {
+            return faulted_events(h) >= 1 ||
+                   h.counters().chain_held_fallthrough > c1.chain_held_fallthrough;
+        },
+        kDeafBound));
+    CHECK(h.counters().chain_held_same == c1.chain_held_same);
     h.engine.stop();
 }
 
@@ -39553,8 +39610,11 @@ TEST_CASE("Registry held check (real mechanism): a change to the target during a
     gate.park_next(/*held=*/true);
     REQUIRE(rig.make("A\\B\\sib0"));
     REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
-    CHECK(h.counters().chain_held_launched >
-          c0.chain_held_launched); // the parked job is a held check
+    // The parked job is a held check. The counter rises under mu_ after the launch, so a job can
+    // park before it does: wait for it, and keep the check non-fatal (a fatal one would skip the
+    // release and stop below with a worker parked).
+    CHECK(eventually([&] { return h.counters().chain_held_launched > c0.chain_held_launched; },
+                     kDeafBound));
     const auto fired0 = h.fired();
     REQUIRE(rig.write_target(1));
     REQUIRE(eventually([&] { return h.fired() > fired0; }, kDeafBound));
@@ -39594,7 +39654,8 @@ TEST_CASE("Registry held check (real mechanism): a watch retired or stopped duri
         gate.park_next(/*held=*/true);
         REQUIRE(rig.make("A\\B\\sib" + std::to_string(sibling++)));
         REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
-        CHECK(h.counters().chain_held_launched > launched0); // the parked job is a held check
+        // The parked job is a held check; the counter rises under mu_ after the launch, so wait.
+        CHECK(eventually([&] { return h.counters().chain_held_launched > launched0; }, kDeafBound));
         if (stop_while_parked) {
             h.engine.stop();
             gate.release();
