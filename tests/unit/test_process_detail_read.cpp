@@ -256,44 +256,29 @@ TEST_CASE("the real listing holds this process",
 }
 
 #ifndef _WIN32
-// An allocated table size, in place of a count of open descriptors, fails both comparisons.
-TEST_CASE("the handle count follows this process's real descriptors",
-          "[process_detail][process_detail_fd][bounded_os_call][agent]") {
+// An allocated table size, in place of a count of open descriptors, fails both comparisons. The case
+// is hidden from every shard (its tag starts with [.]) and runs alone through its own meson entry:
+// no other test thread of the process opens or closes a descriptor between the three reads, so the
+// counts are exact.
+TEST_CASE("the handle count follows this process's real descriptors", "[.][process_detail_fd]") {
     const yuzu::agent::ScopedFd base{::open("/dev/null", O_RDONLY | O_CLOEXEC)};
     REQUIRE(base.valid());
     const auto handles = [] {
-        const auto self = own_row(read_process_details(std::nullopt, kProcessDetailDeadline));
+        const auto self = own_row(read_process_details(own_pid(), kProcessDetailDeadline));
         REQUIRE(self.handles.has_value());
         return *self.handles;
     };
-    // Other threads of this process open and close descriptors too, so a measurement counts only
-    // when the listings on both sides of it agree. A reader that leaks a descriptor, or closes one
-    // it does not own, moves the count on every attempt: that fails.
-    constexpr int kAttempts = 5;
-    int rose = 0;
-    std::set<std::int64_t> deltas;
-    for (int attempt = 0; attempt < kAttempts; ++attempt) {
-        const std::uint64_t before = handles();
-        std::uint64_t during = 0;
-        {
-            std::array<yuzu::agent::ScopedFd, 8> extra;
-            for (auto& fd : extra) {
-                fd = yuzu::agent::ScopedFd{::dup(base.get())};
-                REQUIRE(fd.valid());
-            }
-            during = handles();
+    const std::uint64_t before = handles();
+    std::uint64_t during = 0;
+    {
+        std::array<yuzu::agent::ScopedFd, 8> extra;
+        for (auto& fd : extra) {
+            fd = yuzu::agent::ScopedFd{::dup(base.get())};
+            REQUIRE(fd.valid());
         }
-        const auto delta = static_cast<std::int64_t>(handles() - before);
-        if (delta == 0) {
-            CHECK(during == before + 8);
-            return;
-        }
-        rose += delta > 0 ? 1 : 0;
-        deltas.insert(delta);
+        during = handles();
     }
-    CAPTURE(rose, deltas.size(), *deltas.begin(), *deltas.rbegin());
-    REQUIRE(rose < kAttempts);
-    REQUIRE(deltas.size() > 1);
-    SKIP("this process's descriptor count did not hold still for one measurement");
+    CHECK(during == before + 8);
+    CHECK(handles() == before);
 }
 #endif
