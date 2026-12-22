@@ -59,6 +59,7 @@ and resume have no body and must still send `Content-Length: 0`.
 | `auth_scheme` (`none`, `basic`, `bearer_static`, `api_key_header`) | required | required |
 | `api_key_header` | required for `api_key_header`, otherwise absent | same |
 | `allowed_definitions` (list of `{pack, definition_id}`) | default `[]` | required |
+| `quota_group` | default `""` | optional; leaving it out sets it to `""` |
 | `revision` | not accepted | required |
 | `credential` (`{secret, user?}`) | required unless `none` | optional |
 
@@ -79,8 +80,16 @@ Unknown fields and duplicate keys are refused. The rules for each value are in
 The credential is write-only. A replace that omits it keeps the stored one, which is allowed only
 when host, port, path prefix, scheme and key header are unchanged; `none` drops it.
 
+`quota_group` names the vendor account that connections share. It is empty (the connection stands
+alone) or a lower-case letter followed by up to 63 lower-case letters, digits or underscores; any
+other text is refused `400` (`bad_quota_group`). Connections with the same non-empty text are one
+group: a throttle answer on any of them pauses all of them, and a request budget that a pack declares
+is counted for the group ([quota groups](../outbound-quota-groups.md)). Changing it does not touch the
+credential and moves the revision like any other replace.
+
 A read and a write reply return `id`, `slug`, `host`, `port`, `path_prefix`, `auth_scheme`,
-`api_key_header`, `has_credential`, `paused`, `revision`, `allowed_definitions` (each with
+`api_key_header`, `quota_group` (`""` when none), `has_credential`, `paused`, `revision`,
+`allowed_definitions` (each with
 `available`, false once this build no longer ships it), `created_at` and `updated_at` (seconds since
 the epoch). No secret, user name or sealed value is returned. If a write was stored but cannot be
 read back, `data` holds only `id`.
@@ -117,7 +126,8 @@ later; a sender must judge every address again when it sends.
 ## MCP
 
 `list_outbound_connections` and `get_outbound_connection` only. Each returns `id`, `slug`,
-`paused`, `auth_scheme`, `origin` (scheme, host and port) and `allowed_definitions`. No path prefix,
+`paused`, `auth_scheme`, `origin` (scheme, host and port), `quota_group` and `allowed_definitions`.
+No path prefix,
 header name, `has_credential` or credential. MCP has no tool that creates, changes, pauses or deletes
 a connection (recorded in the ADR-1005 exception ledger).
 

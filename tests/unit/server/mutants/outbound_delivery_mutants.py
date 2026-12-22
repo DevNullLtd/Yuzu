@@ -96,9 +96,9 @@ MUTANTS = [
     ("14-ambiguous-maps-to-retry-wait", "outbound_sender.cpp", [
         ('set(RequestState::NeedsResolution, "ambiguous", reason::kAmbiguousSend);',
          'set(RequestState::RetryWait, "ambiguous", reason::kAmbiguousSend);')]),
-    ("15-throttle-end-forgets-the-connection-hold", "outbound_sender.cpp", [
-        ("out.pacer_hold = std::min(d.seconds, kRetryAfterHorizonCap);",
-         "out.pacer_hold = std::chrono::seconds{0};")]),
+    ("15-throttle-end-forgets-the-group-hold", "outbound_sender.cpp", [
+        ("out.group_hold = std::min(d.seconds, kRetryAfterHorizonCap);",
+         "out.group_hold = std::chrono::seconds{0};")]),
     ("16-reference-bound-removed", "outbound_sender.cpp", [
         ("in.reference->size() <= kMaxExternalRefBytes)", "true)")]),
     ("17-pacer-hold-not-applied", "outbound_sender.cpp", [
@@ -166,6 +166,60 @@ MUTANTS = [
          '"outcome_reason = \'expired_unsent\', updated_at = now() WHERE id IN ("')]),
     ("45-reconciler-never-writes-the-submit-row", "outbound_audit_reconciler.cpp", [
         ("if (request.submit_audit_owed && !write_one(", "if (false && !write_one(")]),
+    # --- the claim leaves out the connections it is told to ---
+    ("46-exclusion-predicate-always-true", "outbound_request_store.cpp", [
+        ('AND r.connection_id <> ALL($2::bigint[]) "',
+         'AND (r.connection_id <> ALL($2::bigint[]) OR true) "')]),
+    ("47-exclusion-selects-the-excluded", "outbound_request_store.cpp", [
+        ("<> ALL($2::bigint[])", "= ANY($2::bigint[])")]),
+    ("48-exclusion-any-instead-of-all", "outbound_request_store.cpp", [
+        ("<> ALL($2::bigint[])", "<> ANY($2::bigint[])")]),
+    ("49-exclusion-set-not-bound", "outbound_request_store.cpp", [
+        ("std::vector<std::string>{std::to_string(ttl.count()), excluded_array}",
+         'std::vector<std::string>{std::to_string(ttl.count()), std::string{"{}"}}')]),
+    ("50-exclusion-set-truncated-to-one", "outbound_request_store.cpp", [
+        ("for (const std::int64_t id : excluded_connections)\n",
+         "for (const std::int64_t id : excluded_connections.first(std::min<std::size_t>("
+         "excluded_connections.size(), 1)))\n")]),
+    # --- the quota group: the hold, the admission and the budget ---
+    ("51-throttle-hold-not-applied-to-the-group", "outbound_sender.cpp", [
+        ("if (mapped.throttled && mapped.group_hold > std::chrono::seconds{0}) {", "if (false) {")]),
+    ("52-throttle-wait-forgets-the-group-hold", "outbound_sender.cpp", [
+        ("out.group_hold = d.seconds;", "out.group_hold = std::chrono::seconds{0};")]),
+    ("53-quota-wait-ignored", "outbound_sender.cpp", [
+        ("if (!admission.admitted()) {", "if (false) {")]),
+    ("54-ticket-not-marked-sent", "outbound_sender.cpp", [
+        ("        if (ticket_)\n            quota_.mark_sent(*ticket_);\n", "")]),
+    ("55-reset-header-not-a-delay", "outbound_sender.cpp", [
+        ("if (read || outcome != ContractOutcome::Throttled || !reading || !reading->reset_in)\n"
+         "        return read;", "return read;")]),
+    ("56-deferral-reason-always-learning", "outbound_sender.cpp", [
+        ('{{"reason", std::string{quota_why_name(why)}}}', '{{"reason", "learning"}}')]),
+    ("57-unreadable-budget-counted-as-none", "outbound_sender.cpp", [
+        ('out.result = "unreadable";', 'out.result = "none";')]),
+    ("58-group-key-is-the-connection", "outbound_sender.cpp", [
+        ("quota_group_ = quota_group_key(snapshot.spec, rec_.connection_id);",
+         'quota_group_ = "c:" + std::to_string(rec_.connection_id);')]),
+    ("59-budget-scope-always-group", "outbound_sender.cpp", [
+        ("declared && declared->scope == ThrottleScope::Definition",
+         "declared && false")]),
+    ("60-undeclared-pack-budgeted", "outbound_sender.cpp", [
+        ("quota_.admit(quota_group_, quota_scope, declared.has_value(), now());",
+         "quota_.admit(quota_group_, quota_scope, true, now());")]),
+    ("61-unreadable-budget-header-lifts-the-budget", "outbound_sender.cpp", [
+        ('if (observed->result != "unreadable")\n                        quota_.observe',
+         'if (true)\n                        quota_.observe')]),
+    # --- the claim leaves out the connections of a held quota group ---
+    ("62-held-connections-not-left-out-of-the-claim", "outbound_sender.cpp", [
+        ("deps_.backend.claim_next(*f, kClaimTtl, held)",
+         "deps_.backend.claim_next(*f, kClaimTtl, {})")]),
+    ("63-connection-group-not-noted", "outbound_sender.cpp", [
+        ("        groups_.note(rec_.connection_id, quota_group_);\n", "")]),
+    ("64-held-group-not-read-by-the-exclusion", "outbound_sender.cpp", [
+        ("if (quota.held(group, now))", "if (false)")]),
+    ("65-group-table-unbounded", "outbound_sender.cpp", [
+        ("    if (group_of_.size() < kMaxConnections)\n        group_of_.emplace",
+         "    if (true)\n        group_of_.emplace")]),
 ]
 # name, file, old, new, check (16 or 17 of tests/test_outbound_seam_lexical.py)
 WIRING_MUTANTS = [
