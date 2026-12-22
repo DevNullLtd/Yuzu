@@ -8,8 +8,12 @@
 // refused unless it is a token this harness issued), as a body, and as a body the harness seals and opens again, so
 // a mutation of any field reaches the field checks.
 //
+// A fourth way: the text of a file position (the position field of a cursor, certificates_cursor.hpp decode_file_pos),
+// whose number bounds, guard rule and field count must hold for any text.
+//
 // Seeds (tests/fuzz/corpus/fuzz_cert_cursor): two tokens this harness's key issued (a source cursor and a parked
-// one, for the first way) and the two bodies they seal (for the other two). The key is the one below.
+// one, for the first way) and the two bodies they seal (for the other two), and one file position (the fourth way).
+// The key is the one below.
 //
 // It includes sealed_token.hpp and the standard library only: the container build (.clusterfuzzlite/build.sh)
 // compiles in-tree sources with no dependency manager.
@@ -71,5 +75,18 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         require(cd::encode_cursor_body(*sealed) == raw);
     require(!cd::decode_cursor(token, kOtherKey));
     require(!cd::decode_cursor(token, kKey, kOtherShape));
+
+    // As a file position: total; an accepted one holds every field inside its bound (so it re-encodes inside the size the
+    // walk's cursor is sized for) and is the same position after its own encoding.
+    if (const auto pos = cd::detail::decode_file_pos(raw)) {
+        require(pos->skip <= cd::kMaxFilePosCount && pos->count <= cd::kMaxFilePosCount);
+        require(pos->tries < cd::kMaxReadTries && pos->passed <= cd::kBatchCandidates && pos->passes < cd::kMaxPassSlices);
+        require(pos->guard.empty() == (pos->passed == 0));
+        require(pos->stamp.has_value() || pos->count == 0);
+        const auto again = cd::detail::decode_file_pos(cd::detail::encode_file_pos(*pos));
+        require(again && again->pos == pos->pos && again->skip == pos->skip && again->stamp == pos->stamp &&
+                again->count == pos->count && again->tries == pos->tries && again->passed == pos->passed &&
+                again->guard == pos->guard && again->passes == pos->passes);
+    }
     return 0;
 }
