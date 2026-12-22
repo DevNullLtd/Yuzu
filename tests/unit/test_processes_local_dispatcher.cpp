@@ -350,7 +350,7 @@ TEST_CASE("processes plugin: detail with a user filter given as this account's n
     const auto process = fields_of(first_rows[0]);
     const std::string& owner = process[5]; // owner_name, with its status in [6]
     if (process[6] != "ok" || owner.empty())
-        return; // no account name for this process: this host cannot show the name path
+        SKIP("this host gave no account name for this process, so the name path cannot be shown");
     const auto named = run(*plugin, "detail", {{"pid", own_pid()}, {"user", owner}});
     const auto rows = captured_rows(named.captured);
     REQUIRE(rows.size() == 2);
