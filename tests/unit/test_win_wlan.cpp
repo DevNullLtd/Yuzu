@@ -26,6 +26,7 @@
 using namespace std::chrono_literals;
 using yuzu::agent::BoundedStatus;
 using yuzu::agent::win::WlanRead;
+using yuzu::agent::win::read_wlan_connections;
 using yuzu::agent::win::read_wlan_for_test;
 using yuzu::agent::win::read_wlan_networks;
 
@@ -122,11 +123,13 @@ TEST_CASE("a blocked test reader leaves the production reads answering", "[bound
     CHECK(read_wlan_for_test(200ms, stalled).status == BoundedStatus::TimedOut);
     REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
 
-    const auto r = read_wlan_networks(yuzu::agent::win::kWlanDeadline);
-    REQUIRE(r.status == BoundedStatus::Completed);
+    for (const auto& r : {read_wlan_networks(yuzu::agent::win::kWlanDeadline),
+                          read_wlan_connections(yuzu::agent::win::kWlanDeadline)}) {
+        REQUIRE(r.status == BoundedStatus::Completed);
 #ifndef _WIN32
-    CHECK(r.open_error == 120);
-    CHECK(r.interfaces.empty());
+        CHECK(r.open_error == 120);
+        CHECK(r.interfaces.empty());
 #endif
+    }
     release();
 }

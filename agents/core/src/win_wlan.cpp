@@ -71,7 +71,45 @@ void read_networks(HANDLE client, const WLAN_INTERFACE_INFO& info, WlanInterface
     }
 }
 
-WlanRead read_raw() {
+void read_connection(HANDLE client, const WLAN_INTERFACE_INFO& info, WlanInterface& out) {
+    PWLAN_CONNECTION_ATTRIBUTES raw = nullptr;
+    DWORD size = 0;
+    WLAN_OPCODE_VALUE_TYPE type{};
+    out.read_error = ::WlanQueryInterface(client, &info.InterfaceGuid,
+                                          wlan_intf_opcode_current_connection, nullptr, &size,
+                                          reinterpret_cast<PVOID*>(&raw), &type);
+    const std::unique_ptr<WLAN_CONNECTION_ATTRIBUTES, WlanFree> attrs{raw};
+    if (out.read_error != ERROR_SUCCESS)
+        return;
+    if (!attrs) {
+        out.read_error = ERROR_INVALID_DATA;
+        return;
+    }
+    WlanConnection& c = out.connection;
+    c.ssid = ssid_bytes(attrs->wlanAssociationAttributes.dot11Ssid);
+    c.signal_quality = attrs->wlanAssociationAttributes.wlanSignalQuality;
+    c.auth_algorithm = static_cast<std::uint32_t>(attrs->wlanSecurityAttributes.dot11AuthAlgorithm);
+    std::copy_n(attrs->wlanAssociationAttributes.dot11Bssid, c.bssid.size(), c.bssid.begin());
+    out.has_connection = true;
+
+    // The channel is a second query on the same interface; its failure leaves the connection
+    // readable and is reported on its own.
+    PVOID raw_channel = nullptr;
+    DWORD channel_size = 0;
+    c.channel_error = ::WlanQueryInterface(client, &info.InterfaceGuid,
+                                           wlan_intf_opcode_channel_number, nullptr, &channel_size,
+                                           &raw_channel, &type);
+    const std::unique_ptr<void, WlanFree> channel{raw_channel};
+    if (c.channel_error != ERROR_SUCCESS)
+        return;
+    if (!channel || channel_size < sizeof(ULONG)) {
+        c.channel_error = ERROR_INVALID_DATA;
+        return;
+    }
+    c.channel = *static_cast<const ULONG*>(channel.get());
+}
+
+WlanRead read_raw(bool with_connections) {
     WlanRead out;
     HANDLE raw_client = nullptr;
     DWORD negotiated_version = 0;
@@ -95,7 +133,10 @@ WlanRead read_raw() {
         WlanInterface wi;
         wi.description = yuzu::win::from_wide(info.strInterfaceDescription);
         wi.state = static_cast<std::uint32_t>(info.isState);
-        read_networks(client.get(), info, wi);
+        if (!with_connections)
+            read_networks(client.get(), info, wi);
+        else if (info.isState == wlan_interface_state_connected)
+            read_connection(client.get(), info, wi);
         out.interfaces.push_back(std::move(wi));
     }
     return out;
@@ -103,7 +144,7 @@ WlanRead read_raw() {
 
 #else
 
-WlanRead read_raw() {
+WlanRead read_raw(bool) {
     WlanRead out;
     out.open_error = 120; // ERROR_CALL_NOT_IMPLEMENTED: no WLAN service on this OS
     return out;
@@ -117,7 +158,12 @@ WlanRead read_raw() {
 
 WlanRead read_wlan_networks(std::chrono::milliseconds deadline) {
     return bounded_run::run_bounded_read<WlanRead>(g_wlan_slot, deadline, "wlan_networks",
-                                                   [] { return read_raw(); });
+                                                   [] { return read_raw(false); });
+}
+
+WlanRead read_wlan_connections(std::chrono::milliseconds deadline) {
+    return bounded_run::run_bounded_read<WlanRead>(g_wlan_slot, deadline, "wlan_connections",
+                                                   [] { return read_raw(true); });
 }
 
 WlanRead read_wlan_for_test(std::chrono::milliseconds deadline,

@@ -81,6 +81,10 @@ inline constexpr std::chrono::milliseconds kWlanDeadline{5000};
 /// Completed with open_error = 120 (ERROR_CALL_NOT_IMPLEMENTED). Out-of-line (agent-core only).
 YUZU_EXPORT WlanRead read_wlan_networks(std::chrono::milliseconds deadline);
 
+/// Every interface; each one in the connected state also carries its current connection and
+/// channel, in ONE bounded call. Same non-Windows answer. Out-of-line (agent-core only).
+YUZU_EXPORT WlanRead read_wlan_connections(std::chrono::milliseconds deadline);
+
 /// Test seam: same driver, injected reader, on its OWN process-wide slot (a reader that never
 /// returns never abandons the slot the real reads use). The reader must own everything it
 /// touches. No default arguments (see keychain_read.hpp).
