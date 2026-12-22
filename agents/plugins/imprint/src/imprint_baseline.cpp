@@ -85,7 +85,7 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
     if (position_lost)
         note(unit.mount_path, CoverageKind::gap, std::string{kReasonPositionLost}, 0);
 
-    const UnitFs fs = ctx.boundary.open_unit(unit);
+    const UnitFs fs = ctx.boundary.open_unit(unit, UnitTags{});
     bool time_listings = previous.position.dirs.empty() && previous.position.after.empty();
     const fsw::FsOps ops = paced(
         excluding(fs.ops, policy,
@@ -392,7 +392,7 @@ std::optional<BatchOutcome> digest_one(const StepCtx& ctx, const std::vector<Syn
         if (unit != synced.end()) {
             found.unit = unit->unit;
             found.dev = unit->dev;
-            found.fs = ctx.boundary.open_unit(*unit->unit);
+            found.fs = ctx.boundary.open_unit(*unit->unit, UnitTags{});
         }
         at = volumes.emplace(file.volume_id, std::move(found)).first;
     }
@@ -730,7 +730,7 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
         if (!whole) {
             fsw::ListResult root;
             {
-                const UnitFs fs = ctx.boundary.open_unit(unit);
+                const UnitFs fs = ctx.boundary.open_unit(unit, UnitTags{});
                 const ScopeGuard hold = ctx.boundary.fs_scope();
                 if (hold)
                     root = fs.ops.list(unit.walk_root, 1);

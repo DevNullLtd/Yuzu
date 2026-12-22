@@ -98,9 +98,10 @@ namespace yuzu::imprint {
 /// `cancel` ends the wait for the mount table (Linux and macOS; the Windows volume list has its own deadline).
 [[nodiscard]] ImprintPlan plan_of_host(std::shared_ptr<std::atomic<bool>> cancel = nullptr);
 
-/// The filesystem of one unit, for the length of one slice or batch. `cancel` is the plugin's flag that a
+/// The filesystem of one unit, for the length of one slice or batch. `tags` are the tag legs it carries (empty:
+/// none; the walk shell hands them to agent core's hash and stamp reads). `cancel` is the plugin's flag that a
 /// shutdown sets (null: none).
-[[nodiscard]] UnitFs make_unit_fs(const ImprintUnit& unit, std::shared_ptr<std::atomic<bool>> cancel);
+[[nodiscard]] UnitFs make_unit_fs(const ImprintUnit& unit, const UnitTags& tags, std::shared_ptr<std::atomic<bool>> cancel);
 
 /// The guard held around a walk or a hash: agent core's thread scope; null when work cannot be made safe.
 [[nodiscard]] ScopeGuard make_fs_scope();
@@ -116,7 +117,9 @@ namespace yuzu::imprint {
                                             std::shared_ptr<std::atomic<bool>> cancel) {
     Boundary b;
     b.plan = [cancel] { return plan_of_host(cancel); };
-    b.open_unit = [cancel = std::move(cancel)](const ImprintUnit& unit) { return make_unit_fs(unit, cancel); };
+    b.open_unit = [cancel = std::move(cancel)](const ImprintUnit& unit, const UnitTags& tags) {
+        return make_unit_fs(unit, tags, cancel);
+    };
     b.load = [baseline = yuzu::agent::DeviceLoadBaseline{}]() mutable {
         return yuzu::agent::keep_load_read(
             baseline, yuzu::agent::read_device_load(baseline, yuzu::agent::kDeviceLoadDeadline));

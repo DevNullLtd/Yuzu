@@ -17,7 +17,7 @@
 #include "imprint_verdict.hpp"
 #include "imprint_volumes.hpp"
 
-#include <yuzu/agent/walk_read.hpp>     // WalkHashKind
+#include <yuzu/agent/walk_read.hpp>     // WalkHashKind, TagKey
 #include <yuzu/agent/win_file_hash.hpp> // handle_hash_deadline: the one deadline rule for a hash
 
 #include <file_search_governor.hpp>
@@ -225,9 +225,17 @@ struct UnitFs {
 /// cloud-placeholder view). It is held around a walk or a hash only, never across a store write.
 using ScopeGuard = std::shared_ptr<void>;
 
+/// The tag legs a unit's filesystem carries (ADR-3019 D10). `key` set: a hash of a file also writes its tag.
+/// `read` (only with `key`): a stamp also reads and verifies the tag. Empty: no tag call of any kind is made.
+/// It has no default where a unit is opened: each site says what it asks for.
+struct UnitTags {
+    std::shared_ptr<const yuzu::agent::TagKey> key;
+    bool read{false};
+};
+
 struct Boundary {
     std::function<ImprintPlan()> plan;
-    std::function<UnitFs(const ImprintUnit&)> open_unit;
+    std::function<UnitFs(const ImprintUnit&, const UnitTags&)> open_unit;
     yuzu::shared::file_search::LoadReader load;
     std::function<yuzu::shared::file_search::Clock::time_point()> now;
     std::function<void(std::chrono::milliseconds)> nap;

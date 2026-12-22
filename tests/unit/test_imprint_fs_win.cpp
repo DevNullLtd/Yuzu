@@ -131,7 +131,7 @@ TEST_CASE("imprint fs win: every answer of the bounded handle hash maps to its o
 TEST_CASE("imprint fs win: a file is stamped from its own handle", "[imprint][fs]") {
     WinTree t;
     t.write("a.txt", "hello");
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     const StampAnswer a = fs.stamp(WinTree::walk(t.root), file_entry("a.txt"));
     REQUIRE(a.kind == StampAnswer::Kind::stamped);
     CHECK(a.stamp.size == 5);
@@ -146,7 +146,7 @@ TEST_CASE("imprint fs win: two hard links stamp one file id", "[imprint][fs]") {
     }
     t.write("one", "same bytes");
     REQUIRE(::CreateHardLinkW((t.root / "two").c_str(), (t.root / "one").c_str(), nullptr) != 0);
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     const StampAnswer a = fs.stamp(WinTree::walk(t.root), file_entry("one"));
     const StampAnswer b = fs.stamp(WinTree::walk(t.root), file_entry("two"));
     REQUIRE(a.kind == StampAnswer::Kind::stamped);
@@ -159,7 +159,7 @@ TEST_CASE("imprint fs win: a junction is typed a link and is never stamped", "[i
     WinTree t;
     t.write("target/inner.txt");
     REQUIRE(yuzu::test::create_junction(t.root / "junction", t.root / "target"));
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     const fsw::ListResult r = fs.ops.list(WinTree::walk(t.root), 100);
     REQUIRE_FALSE(r.error);
     const auto it = std::ranges::find(r.entries, "junction", &fsw::DirEntry::name);
@@ -176,7 +176,7 @@ TEST_CASE("imprint fs win: an entry the listing marks recall-on-data-access is a
           "[imprint][fs]") {
     WinTree t;
     constexpr std::uint64_t kRecallOnDataAccess = 0x00400000; // FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     // The name does not exist: an open would answer unreadable, so a placeholder answer proves none was made.
     const StampAnswer a = fs.stamp(WinTree::walk(t.root), file_entry("never-opened", kRecallOnDataAccess << 32));
     CHECK(a.kind == StampAnswer::Kind::placeholder);
@@ -188,7 +188,7 @@ TEST_CASE("imprint fs win: a listing names the entries by type and the directory
     t.write("b.txt");
     t.write("a.txt");
     stdfs::create_directories(t.root / "d");
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     const fsw::ListResult page = fs.ops.list_page(WinTree::walk(t.root), {}, 100, [] { return false; });
     REQUIRE_FALSE(page.error);
     REQUIRE(page.entries.size() == 3);
@@ -253,7 +253,7 @@ TEST_CASE("imprint fs win: the digest of a file is its SHA-256 and the stamps ar
           "[imprint][fs][hash]") {
     WinTree t;
     t.write("abc", "abc");
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     const HashAnswer a = fs.hash(WinTree::walk(t.root / "abc"), std::chrono::seconds{10});
     REQUIRE(a.kind == HashKind::ok);
     CHECK(hex_of(a.sha256) == kAbcSha256);
@@ -269,7 +269,7 @@ TEST_CASE("imprint fs win: a file the listing names and the boundary stamps and 
           "[imprint][fs][hash]") {
     WinTree t;
     t.write("abc", "abc");
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     const fsw::ListResult listing = fs.ops.list(WinTree::walk(t.root), 100);
     REQUIRE_FALSE(listing.error);
     REQUIRE(listing.dev != 0);
@@ -294,7 +294,7 @@ TEST_CASE("imprint fs win: a file another handle holds with no sharing is a shar
           "[imprint][fs][hash]") {
     WinTree t;
     t.write("held", "data");
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     const StampAnswer enumerated = fs.stamp(WinTree::walk(t.root), file_entry("held"));
     REQUIRE(enumerated.kind == StampAnswer::Kind::stamped);
     const HeldNoSharing held{t.root / "held"};
@@ -314,7 +314,7 @@ TEST_CASE("imprint fs win: the cancel flag ends a hash with no digest", "[imprin
     t.write("abc", "abc");
     // the plugin's cancel flag reaches the bounded call, which reads it before its first query
     const auto cancel = std::make_shared<std::atomic<bool>>(true);
-    const HashAnswer a = make_unit_fs(t.unit(), cancel).hash(WinTree::walk(t.root / "abc"), std::chrono::seconds{10});
+    const HashAnswer a = make_unit_fs(t.unit(), UnitTags{}, cancel).hash(WinTree::walk(t.root / "abc"), std::chrono::seconds{10});
     CHECK(a.kind == HashKind::interrupted);
     CHECK(hex_of(a.sha256) == std::string(64, '0'));
 }
@@ -324,7 +324,7 @@ TEST_CASE("imprint fs win: a directory junction at a file's name, and a missing 
     WinTree t;
     t.write("target/inner.txt");
     REQUIRE(yuzu::test::create_junction(t.root / "junction", t.root / "target"));
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     // The one open is attribute-only and refuses a directory reparse point: the refused open is told apart
     // from a refused right by opening the name as a directory, so the junction is a link and nothing is read.
     const HashAnswer junction = fs.hash(WinTree::walk(t.root / "junction"), std::chrono::seconds{10});
@@ -341,7 +341,7 @@ TEST_CASE("imprint fs win: a file symbolic link is a link and is never read", "[
     stdfs::create_symlink(t.root / "target.txt", t.root / "link", ec);
     if (ec)
         SKIP("a symbolic link needs the create-symbolic-link privilege or developer mode: " << ec.message());
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     const HashAnswer a = fs.hash(WinTree::walk(t.root / "link"), std::chrono::seconds{10});
     CHECK(a.kind == HashKind::link);
     CHECK(hex_of(a.sha256) == std::string(64, '0'));
