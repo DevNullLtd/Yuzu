@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -27,6 +28,20 @@
 #include "processes_detail_rows.hpp"
 
 namespace yuzu::processes {
+
+/// What one lookup of a listed process's image answered: its path, or that it has none. Neither
+/// when the image could not be read or the process is no longer the one listed.
+struct ImageFact {
+    std::string path;
+    bool no_image{false};
+};
+
+/// What is known of a listed process's whole name beyond the kept one: the image's file name, or
+/// that the process has no image. Neither is nothing.
+struct NameFact {
+    std::optional<std::string> uncut;
+    bool no_image{false};
+};
 
 namespace detail {
 
@@ -49,14 +64,23 @@ inline unsigned field_causes_of(yuzu::shared::ProcessDetail row) {
     return out;
 }
 
-/// What the filters see of a row, the owner's id and name left out.
+inline const NameFact& fact_at(const std::vector<NameFact>& facts, std::size_t row) {
+    static const NameFact none;
+    return row < facts.size() ? facts[row] : none;
+}
+
+/// What the filters see of a row, the owner's id and name left out. `fact` is what is known of its
+/// whole name; the subject views its string.
 inline Subject subject_of(const yuzu::shared::ProcessDetail& row, std::int64_t now_unix_ms,
-                          NameSource name_source) {
+                          NameSource name_source, const NameFact& fact) {
     Subject out;
     out.pid = row.pid;
     if (!is_unidentified(row)) {
         out.name = row.name;
         out.name_may_be_cut = may_be_cut(row.name, name_source);
+        out.no_image = fact.no_image;
+        if (fact.uncut)
+            out.uncut_name = *fact.uncut;
     }
     // A start later than now is a clock that stepped: the row shows age 0, which is no age to
     // filter on.
@@ -67,18 +91,44 @@ inline Subject subject_of(const yuzu::shared::ProcessDetail& row, std::int64_t n
 
 } // namespace detail
 
+/// One fact per listing row, in listing order. A row is asked about only with a name filter set,
+/// when it is identified, its kept name may be cut and does not hold the text: `lookup(pid,
+/// start_token)` answers an ImageFact, and `start_token` is the one the row was read with.
+template <typename Lookup>
+[[nodiscard]] std::vector<NameFact>
+resolve_name_facts(const yuzu::shared::ProcessDetailList& listing, const Filters& filters,
+                   NameSource name_source, const Lookup& lookup) {
+    std::vector<NameFact> out(listing.rows.size());
+    if (!filters.name)
+        return out;
+    for (std::size_t i = 0; i < listing.rows.size(); ++i) {
+        const yuzu::shared::ProcessDetail& row = listing.rows[i];
+        if (detail::is_unidentified(row) || !may_be_cut(row.name, name_source) ||
+            ascii_lower(row.name).find(*filters.name) != std::string::npos)
+            continue;
+        const std::optional<std::uint64_t> token =
+            row.start_token ? std::optional<std::uint64_t>{*row.start_token} : std::nullopt;
+        const ImageFact image = lookup(row.pid, token);
+        out[i].no_image = image.no_image;
+        if (!image.no_image)
+            out[i].uncut = uncut_from_image(row.name, image.path);
+    }
+    return out;
+}
+
 /// The owner ids to look up names for: the distinct ids of the rows that pass every filter but
-/// `user`, in listing order.
+/// `user`, in listing order. `facts` is resolve_name_facts of the same listing and filters.
 [[nodiscard]] inline std::vector<std::string>
 owner_ids_to_look_up(const yuzu::shared::ProcessDetailList& listing, Filters filters,
-                     std::int64_t now_unix_ms, NameRule rule = kHostNameRule,
-                     NameSource name_source = kHostDetailNames) {
+                     const std::vector<NameFact>& facts, std::int64_t now_unix_ms,
+                     NameRule rule = kHostNameRule, NameSource name_source = kHostDetailNames) {
     filters.user.reset();
     std::vector<std::string> out;
     std::unordered_set<std::string> seen;
-    for (const yuzu::shared::ProcessDetail& row : listing.rows) {
-        if (matches(filters, detail::subject_of(row, now_unix_ms, name_source), rule) !=
-            FilterVerdict::yes)
+    for (std::size_t i = 0; i < listing.rows.size(); ++i) {
+        const yuzu::shared::ProcessDetail& row = listing.rows[i];
+        if (matches(filters, detail::subject_of(row, now_unix_ms, name_source, detail::fact_at(facts, i)),
+                    rule) != FilterVerdict::yes)
             continue;
         const yuzu::shared::Field<std::string> id = owner_id_of(row, rule);
         if (id && seen.insert(*id).second)
@@ -96,7 +146,8 @@ struct DetailAnswer {
     std::string provenance;
 };
 
-/// `ids` are what `names` was asked for, in order; with no ids no name read was made and
+/// `facts` is resolve_name_facts of the same listing and filters. `ids` are what `names` was asked
+/// for, in order; with no ids no name read was made and
 /// `names_status` is not looked at. Process rows stop at the first one that does not fit
 /// `max_bytes` less the summary's reserve (kDetailMaxBytes is what the action passes).
 [[nodiscard]] inline DetailAnswer
@@ -104,7 +155,8 @@ build_detail_answer(yuzu::agent::BoundedStatus listing_status,
                     const yuzu::shared::ProcessDetailList& listing,
                     const std::vector<std::string>& ids, yuzu::agent::BoundedStatus names_status,
                     const yuzu::shared::AccountNameList& names, const Filters& filters,
-                    std::int64_t now_unix_ms, std::size_t max_bytes,
+                    const std::vector<NameFact>& facts, std::int64_t now_unix_ms,
+                    std::size_t max_bytes,
                     NameRule rule = kHostNameRule, NameSource name_source = kHostDetailNames) {
     using yuzu::agent::BoundedStatus;
     using yuzu::shared::AccountNameCause;
@@ -134,9 +186,11 @@ build_detail_answer(yuzu::agent::BoundedStatus listing_status,
     yuzu::shared::RowByteBudget budget;
     budget.max_bytes = max_bytes > kSummaryReserveBytes ? max_bytes - kSummaryReserveBytes : 0;
 
-    for (const yuzu::shared::ProcessDetail& row : listing.rows) {
+    for (std::size_t row_index = 0; row_index < listing.rows.size(); ++row_index) {
+        const yuzu::shared::ProcessDetail& row = listing.rows[row_index];
         const yuzu::shared::Field<std::string> id = owner_id_of(row, rule);
-        Subject subject = detail::subject_of(row, now_unix_ms, name_source);
+        Subject subject = detail::subject_of(row, now_unix_ms, name_source,
+                                             detail::fact_at(facts, row_index));
         OwnerName owner;
         bool name_failed = false, past_cap = false;
         if (id) {

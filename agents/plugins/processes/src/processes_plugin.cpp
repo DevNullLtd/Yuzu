@@ -584,6 +584,28 @@ yuzu::processes::Subject listed_subject(const ProcessInfo& p,
     return subject;
 }
 
+// The image behind one row of the detail listing, asked for only to name a process whose name is
+// cut. `start_token` is the start time the row was read with: on Linux it is the stat start time,
+// and an image read for another start time is no answer. macOS has no start time to compare, and a
+// recycled pid is told by its image name not starting with the kept name.
+yuzu::processes::ImageFact detail_row_image(std::uint32_t pid,
+                                            [[maybe_unused]] std::optional<std::uint64_t> start_token) {
+    yuzu::shared::ProcAccessTally tally; // the refusal is the row's filter being unevaluated
+#if defined(__linux__)
+    const auto before = read_stat_facts(pid);
+    if (!start_token || before.start_ticks != start_token)
+        return {};
+    if (before.kernel_thread)
+        return {{}, true};
+    std::string path = resolve_exe_path(pid, tally);
+    if (read_start_ticks(pid) != start_token)
+        return {};
+    return {std::move(path), false};
+#else
+    return {resolve_exe_path(pid, tally), false};
+#endif
+}
+
 // ABI4 capability declarations (#2204). `list`, `list_hashed`, `list_tree` and
 // `query` call the same enumerate_processes() (and, for the hashed/tree variants,
 // resolve_exe_path + hash_process_image): Linux (/proc), Windows (CreateToolhelp32Snapshot
@@ -884,13 +906,16 @@ private:
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch())
                 .count();
-        const auto ids = yuzu::processes::owner_ids_to_look_up(read.list, *filters, now_unix_ms);
+        const auto name_facts = yuzu::processes::resolve_name_facts(
+            read.list, *filters, yuzu::processes::kHostDetailNames, detail_row_image);
+        const auto ids = yuzu::processes::owner_ids_to_look_up(read.list, *filters, name_facts,
+                                                               now_unix_ms);
         yuzu::agent::AccountNameRead names;
         if (!ids.empty())
             names = yuzu::agent::read_account_names(ids, yuzu::agent::kAccountNameDeadline);
         const auto answer = yuzu::processes::build_detail_answer(
-            read.status, read.list, ids, names.status, names.list, *filters, now_unix_ms,
-            yuzu::processes::kDetailMaxBytes);
+            read.status, read.list, ids, names.status, names.list, *filters, name_facts,
+            now_unix_ms, yuzu::processes::kDetailMaxBytes);
         for (const std::string& row : answer.rows)
             ctx.write_output(row);
         if (!answer.provenance.empty())
