@@ -266,8 +266,9 @@ programs and not with the shipped helper. The Linux figures come from containers
   the heartbeat or the daily sync.
 - **The delivery trail** records, for each person, when the form was requested, requested again, and closed
   and why (`answered`, `suppressed`, `declined`, `cancelled`, `retry`, `disconnect`, `window_end`).
-  It is written before a helper is acquired, so support can tell "never requested" from "requested and
-  not shown". An entry records intent: it does not prove that a request was sent or a form drawn. A person's trail keeps at most 16 entries; past that the
+  It is written before a helper is acquired, so a request that never reached a helper still leaves an
+  entry. An entry records intent: it does not prove that a request was sent or a form drawn. A person's
+  trail keeps at most 16 entries; past that the
   second entry is folded into a count, so the first time a form was requested is always kept.
 - **Limits.** At most 16 surveys open at once, 500 kept and 32 MiB of records in all. A survey that
   does not fit is **refused with the limit named**. Nothing unread is ever deleted to make room.
