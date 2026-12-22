@@ -1421,6 +1421,12 @@ private:
             std::optional<rd::FileStamp> stamp;
         };
         std::optional<Found> found;
+        // Files the name alone decides (a path too long for a row, a format recognised and never read) are gaps and nothing
+        // else: they do not end the walk, they wait here for the chunk, and the walk ends at the kBatchCandidates-th
+        // candidate, whatever it gave, at the walker's own position.
+        std::vector<std::pair<std::string, SourceStatus>> name_gaps;
+        std::size_t candidates = 0; // name-qualified files this walk has met: a file, a rule that does not skip it, a name that is admitted
+        bool walk_ends = false;     // a candidate was the kBatchCandidates-th
         bool stop_seen = false; // the walker's own check of the stop answered true
         bool retry = false; // the action's stop cut the read of the file at this position: the next slice reads it again
         bool progressed = false; // a file of this call before the one at hand was read and gave nothing: the cut had less than the slice
@@ -1724,11 +1730,16 @@ private:
             if (admit == Admit::skip)
                 return false;
             const std::string path = fsw::walk_detail::join(dir, entry.name);
+            walk_ends = ++candidates >= kBatchCandidates;
             // a path the identity fields of a row cannot hold whole is never read, so no row carries a cut path
-            if (path.size() > sc::kMaxIdentityFieldBytes)
-                return emit_gap(path, {CoverageState::partial, "name_too_long"});
-            if (admit == Admit::unsupported) // recognised by name, never read
-                return emit_gap(path, {CoverageState::partial, "format_unsupported"});
+            if (path.size() > sc::kMaxIdentityFieldBytes) {
+                name_gaps.emplace_back(path, SourceStatus{CoverageState::partial, "name_too_long"});
+                return false;
+            }
+            if (admit == Admit::unsupported) { // recognised by name, never read
+                name_gaps.emplace_back(path, SourceStatus{CoverageState::partial, "format_unsupported"});
+                return false;
+            }
             // ONE file's failure is that file's gap: a throw from the reader or the parser must not end the slice with
             // the cursor it was given (every retry would fail the same way and spend an approval)
             try {
@@ -1744,7 +1755,7 @@ private:
         try {
             res = fsw::walk_ordered(root.root, resume->pos, limits, leg.fs, leg.fs.now() + kListDeadline, visit,
                                     fsw::kMaxOrderedRetainedBytes, [&] {
-                                        if (found.has_value() || retry)
+                                        if (found.has_value() || retry || walk_ends)
                                             return true;
                                         if (leg.stop && leg.stop())
                                             stop_seen = true;
@@ -1822,6 +1833,10 @@ private:
             }
             if (res.links_dropped != 0)
                 detail::push_unique(chunk.gaps, {CoverageState::partial, "link_not_followed"});
+        }
+        for (auto& [path, gap] : name_gaps) { // each names its file
+            gap.at = std::move(path);
+            chunk.gaps.push_back(std::move(gap));
         }
         chunk.restarted = res.restarted;
         chunk.end_position = detail::encode_file_pos({res.position, 0, std::nullopt});

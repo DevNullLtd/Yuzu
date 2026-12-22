@@ -179,3 +179,47 @@ TEST_CASE("one slice lists a directory once through the whole listing seam too",
     CHECK(walked.items.size() == 6);
     CHECK(tree.lists_of("/r") == 1);
 }
+
+TEST_CASE("50,000 files the name alone decides give their gaps in 51 walks of one listing and read no file",
+          "[certificates_resume][batch]") {
+    cc::CountingFs tree;
+    constexpr std::size_t kFiles = 50'000;
+    for (std::size_t n = 0; n < kFiles; ++n)
+        tree.add("/r/" + name_of(n));
+    const cd::FileLeg leg = tree.leg();
+    const cd::ReadFn read = cd::file_reader(cc::counting_root("/r", [](const std::string&) { return cd::Admit::unsupported; }), leg);
+    const cc::WalkedSource walked = cc::walk_source(read);
+    CHECK(walked.items.empty());
+    CHECK_FALSE(walked.no_progress);
+    REQUIRE(walked.gaps.size() == kFiles);
+    CHECK(walked.gaps.front().at == "/r/" + name_of(0));
+    CHECK(walked.gaps.back().at == "/r/" + name_of(kFiles - 1));
+    for (const cd::SourceStatus& gap : walked.gaps)
+        CHECK(gap.reason.view() == "format_unsupported");
+    CHECK(walked.reads == (kFiles + cd::kBatchCandidates - 1) / cd::kBatchCandidates); // 51: 999 candidates a walk
+    CHECK(walked.reads == 51);
+    CHECK(tree.pages_of("/r") == 1);
+    CHECK(tree.total_reads() == 0);
+}
+
+TEST_CASE("a path too long for a row is a gap that does not end the walk; the files beside it are read in the same call",
+          "[certificates_resume][batch]") {
+    cc::CountingFs tree;
+    std::string deep = "/r";
+    for (int level = 0; level < 6; ++level) // a path over the identity bound, below the walker's own limits
+        deep += "/" + std::string(700, static_cast<char>('a' + level));
+    REQUIRE(deep.size() > yuzu::shared::cert::kMaxIdentityFieldBytes - 10);
+    tree.add("/r/a.pem", pem_file(1));
+    tree.add(deep + "/long-name-" + std::string(100, 'z') + ".pem", pem_file(2));
+    tree.add("/r/z.pem", pem_file(3));
+    cd::FileRoot root = cc::counting_root("/r");
+    root.depth = 8;
+    const cd::FileLeg leg = tree.leg();
+    const cd::ReadFn read = cd::file_reader(std::move(root), leg);
+    const cc::WalkedSource walked = cc::walk_source(read);
+    REQUIRE(walked.gaps.size() == 1);
+    CHECK(walked.gaps[0].reason.view() == "name_too_long");
+    CHECK(walked.gaps[0].at.size() > yuzu::shared::cert::kMaxIdentityFieldBytes);
+    CHECK(walked.items.size() == 2); // a.pem and z.pem
+    CHECK(tree.total_reads() == 2);  // the long one was never opened
+}
