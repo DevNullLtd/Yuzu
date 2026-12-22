@@ -5564,10 +5564,6 @@ a CI runner does not have.
   and this section records no pass for it. The result needs a host with a sync root and the provider's data-fetch
   counters read before and after the case.
 
-On the same host and build, the Windows MSVC debug leg's non-pg test step took 697 s wall at 6 compile jobs. Agent
-shard H used 193 s of its 240 s timeout (80 percent), the most of any shard, and the harness warned about it. This is
-one run on an otherwise idle host, not a CI runner.
-
 Shard G is the dedicated `[imprint]` shard for the Imprint plugin's cases, carved first, ahead of E, F and D. A new Imprint
 case MUST carry `[imprint]` (a case that does not runs in shard C, the complement). The set opens a SQLite file for
 each case, which costs most on Windows, and shard C sat at 444 s to 480 s of its 480 s on the Windows MSVC debug leg, so
