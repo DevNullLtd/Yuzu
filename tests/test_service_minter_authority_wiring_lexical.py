@@ -230,12 +230,9 @@ class Gate:
         # active account row (owner ruling 2026-12-22), read through the principal-aware lookup.
         for rid, snippet, why in (
             ("sso-admit-no-store",
-             "case IssuanceVerdict::kAdmit: { if (!auth_mgr.has_auth_db() || "
-             "!minter.starts_with(\"\")) return MinterAccountState::Active;",
-             "a manager with no account store, or a SAML identity, keeps the SCIM answer"),
-            ("sso-admit-oidc-only",
-             "if (!auth_mgr.has_auth_db() || !minter.starts_with(\"\")) return",
-             "only an oidc: identity is judged by its account row (SAML writes none)"),
+             "case IssuanceVerdict::kAdmit: { if (!auth_mgr.has_auth_db()) "
+             "return MinterAccountState::Active;",
+             "a manager with no account store keeps the SCIM answer (Active)"),
             ("sso-admit-row-active",
              "const auto role = auth_mgr.get_user_role(minter); if (role) "
              "return MinterAccountState::Active;",

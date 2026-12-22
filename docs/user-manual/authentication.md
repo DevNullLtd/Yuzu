@@ -582,7 +582,7 @@ Yuzu supports SAML 2.0 SP-initiated single sign-on against a single, statically-
 
 > **Platform note:** SAML is supported on Linux and macOS only. A Windows server logs an error at startup and does not enable SAML regardless of flag values. If you need SSO on Windows, use OIDC.
 
-> **Role note:** SAML sessions default to `role=user`. Configure `--saml-group-attribute` + `--saml-admin-group` to promote users in a specific IdP-attested group to `role=admin` — see [SAML Group-to-Role Mapping](#saml-group-to-role-mapping) below. Leave both flags unset (the default) and every SAML session lands as `role=user`, same as prior releases. JIT elevation is still non-functional for SAML users regardless of role (the elevation check requires a local `auth.users` row, which SAML users do not have) — a SAML admin gets `role=admin` directly at login via group mapping, not via the elevation endpoint.
+> **Role note:** SAML sessions default to `role=user`. Configure `--saml-group-attribute` + `--saml-admin-group` to promote users in a specific IdP-attested group to `role=admin` — see [SAML Group-to-Role Mapping](#saml-group-to-role-mapping) below. Leave both flags unset (the default) and every SAML session lands as `role=user`, same as prior releases. JIT elevation is still non-functional for SAML users regardless of role (a SAML session is refused at the elevation endpoint however its `auth.users` row is flagged: SAML carries no second-factor proof) — a SAML admin gets `role=admin` directly at login via group mapping, not via the elevation endpoint.
 
 > **HTTPS required:** SAML uses a `Secure` browser-binding cookie (`__Host-yuzu_saml_bind`). Browsers silently drop `Secure` cookies over plain HTTP. SAML fails closed at startup when `--https-cert`/`--https-key` are not configured. Do not run SAML over HTTP.
 
@@ -1041,10 +1041,10 @@ service-scoped token to the same per-device gate.
 
 For an `oidc:` or `saml:` account with SCIM enabled, a deactivated or deleted
 SCIM record refuses the token. An account never linked to one, or any account
-when SCIM is not enabled, passes that check; an `oidc:` account is then also refused when its
+when SCIM is not enabled, passes that check; an `oidc:` or `saml:` account is then also refused when its
 account row (written at sign-in) is deactivated or gone, and an unreadable
-account row is a retryable `503`. A `saml:` account has no account row, so it
-stays decided by its SCIM record alone. Removing the person at the identity provider does not by itself
+account row is a retryable `503`. A SAML account that has not signed in since
+the upgrade has no row and is refused until it does. Removing the person at the identity provider does not by itself
 stop the token, so revoke it or deactivate the account. An identity link that
 cannot be read is a retryable `503` and logs a warning, at most once a minute.
 

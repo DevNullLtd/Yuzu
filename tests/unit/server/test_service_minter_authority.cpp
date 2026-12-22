@@ -214,6 +214,7 @@ TEST_CASE("minter_account_state: SSO identities follow their SCIM record",
     auto resource = r.scim.create_resource("sso-user", "ext-1");
     REQUIRE(resource);
     r.sso_sign_in(oidc, kIss, "sub-1", "oidc");
+    r.sso_sign_in(saml, kSamlEntity, "name-1", "saml");
 
     SECTION("no link: active") {
         CHECK(r.state(oidc) == MinterAccountState::Active);
@@ -250,23 +251,25 @@ TEST_CASE("minter_account_state: an SSO identity with no SCIM record follows its
 
     SECTION("signed in and never linked: active") {
         r.sso_sign_in(oidc, kIss, "sub-2", "oidc");
+        r.sso_sign_in(saml, kSamlEntity, "name-2", "saml");
         CHECK(r.state(oidc) == MinterAccountState::Active);
-        // SAML sign-in writes no account row, so a SAML identity is never judged by one.
         CHECK(r.state(saml) == MinterAccountState::Active);
     }
     SECTION("account row deactivated outside the in-band removal paths: inactive") {
         r.sso_sign_in(oidc, kIss, "sub-2", "oidc");
-        r.sql("UPDATE auth.users SET is_active = FALSE WHERE username = '" + oidc + "'");
+        r.sso_sign_in(saml, kSamlEntity, "name-2", "saml");
+        r.sql("UPDATE auth.users SET is_active = FALSE WHERE username IN ('" + oidc + "', '" +
+              saml + "')");
         CHECK(r.state(oidc) == MinterAccountState::Inactive);
-        CHECK(r.state(saml) == MinterAccountState::Active); // SCIM-only: no row to judge
+        CHECK(r.state(saml) == MinterAccountState::Inactive);
         // Signing in again does not reactivate a deactivated row (the ON CONFLICT arm keeps
         // is_active), so the answer holds until an administrator reactivates the account.
         r.sso_sign_in(oidc, kIss, "sub-2", "oidc");
         CHECK(r.state(oidc) == MinterAccountState::Inactive);
     }
-    SECTION("no account row at all: inactive for OIDC, SCIM-only for SAML") {
+    SECTION("no account row at all: inactive") {
         CHECK(r.state(oidc) == MinterAccountState::Inactive);
-        CHECK(r.state(saml) == MinterAccountState::Active);
+        CHECK(r.state(saml) == MinterAccountState::Inactive);
     }
     SECTION("account store error is unavailable, never inactive") {
         r.sso_sign_in(oidc, kIss, "sub-2", "oidc");

@@ -6181,6 +6181,48 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
                 saml_name_id, saml_entity_id, result.value().groups, saml_admin_gid,
                 result.value().display_name, result.value().email);
 
+            // Write the durable `auth.users` row of this stable principal (the OIDC callback's
+            // `provision_sso_identity` twin), so the account state a service-scoped token is
+            // bounded by is readable for a SAML creator as for an OIDC one. Outside
+            // `create_saml_session` for the same lock-ordering reason (that call persists the
+            // session under `mu_`; this is independent auth-store I/O). Only the two outcomes
+            // below let the sign-in proceed; any other value refuses it, so an outcome added
+            // later fails closed. The session just minted is ended by its own token (never
+            // `invalidate_user_sessions`, which would end the user's unrelated sessions) and no
+            // cookie is set. An id the store cannot hold has no row and the sign-in proceeds.
+            if (!session_token.empty()) {
+                const auto provisioned = auth_mgr_.provision_saml_identity(
+                    saml_principal, saml_entity_id, saml_name_id,
+                    !result.value().display_name.empty()
+                        ? result.value().display_name
+                        : (!result.value().email.empty() ? result.value().email : saml_name_id));
+                if (provisioned != auth::SsoProvisionOutcome::kOk &&
+                    provisioned != auth::SsoProvisionOutcome::kInvalidPrincipal) {
+                    const bool persisted = auth_mgr_.invalidate_session(session_token);
+                    spdlog::warn("SAML callback refused after the session was minted: the "
+                                 "identity row for '{}' could not be written{}",
+                                 ::yuzu::log_key_token(saml_principal),
+                                 persisted ? "" : " (the durable session delete failed)");
+                    audit_log_for_principal(
+                        req, "auth.saml_login_failed", "error", saml_principal, "user", "User",
+                        saml_principal,
+                        std::string("reason=identity_fact_write_failed") +
+                            (persisted ? "" : ";db_persisted=false"));
+                    emit_event("auth.saml_login_failed", req,
+                               {{"source_ip", req.remote_addr},
+                                {"username", saml_principal},
+                                {"error", "identity_fact_write_failed"}},
+                               {}, Severity::kWarn);
+                    if (auto* m = auth_mgr_.metrics_registry())
+                        m->counter("yuzu_auth_saml_login_total",
+                                   {{"result", "error"}, {"role", "none"}})
+                            .increment();
+                    res.set_header("Set-Cookie", kBindCookieClear);
+                    res.set_redirect("/login?error=saml");
+                    return;
+                }
+            }
+
             // ADR-2001 §4 (PR4b) — deny-at-login backstop, POST-MINT
             // RE-CHECK (the codex-caught check-then-mint race, mirrors the
             // OIDC side). The primary check above ran before this login's
@@ -6651,15 +6693,12 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         }
         // The eligible row's `identity_source` must equal the session's own
         // `auth_source` — a DIRECT mapping (`local`↔`local`, `oidc`↔`oidc`,
-        // `saml`↔`saml`), NOT "oidc-or-else-local". A SAML session expects
-        // `identity_source=="saml"`, which no row carries today (SAML is not
-        // provisioned; #1852 fast-follow). Today a SAML session never gets
-        // this far: it has no `auth.users` row, so `is_elevation_eligible`
-        // above answers "not eligible" and it is refused there. This gate is
-        // what stays correct when SAML provisioning + SAML-MFA land: a SAML
-        // session can only ever spend a row whose `identity_source` is
-        // `saml`, never a `local` or `oidc` one (Hermes cyber-review finding,
-        // #1852 hardening).
+        // `saml`↔`saml`), NOT "oidc-or-else-local". A SAML sign-in
+        // writes a row with `identity_source=="saml"`, but a SAML session never gets past the
+        // explicit refusal just above (no SAML second factor exists). This comparison stays the
+        // direct mapping for when SAML-MFA lands: a SAML session can only ever spend a row whose
+        // `identity_source` is `saml`, never a `local` or `oidc` one (Hermes cyber-review
+        // finding, #1852 hardening).
         //
         // An `engine_token` session (design doc §6/§9) never reaches this
         // comparison at all: `POST /api/v1/elevate` is COOKIE-session only
@@ -6670,6 +6709,18 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         // `engine:<slug>` username would still fail (`!row`, no `users` row)
         // and deny at the branch above. Belt-and-braces default-deny, both
         // intended.
+        // A SAML sign-in now writes a durable row (`provision_saml_identity`), so the absent row
+        // that used to refuse a SAML session above no longer does. SAML has no second-factor
+        // proof of its own (step-up is refused for it), so a SAML session never elevates, however
+        // its row is flagged: refuse it here, before the identity-source comparison.
+        if (session->auth_source == "saml") {
+            audit_log_for_principal(req, "role.elevation.denied", "denied", session->username,
+                                    auth::role_to_string(session->role), "User", session->username,
+                                    "SAML sessions cannot elevate");
+            res.status = 403;
+            res.set_content(detail::error_json_a4(403, "not authorized to elevate", cid), "application/json");
+            return;
+        }
         const std::string& expected_identity_source = session->auth_source;
         if (row->identity_source != expected_identity_source) {
             audit_log_for_principal(req, "role.elevation.denied", "denied", session->username,

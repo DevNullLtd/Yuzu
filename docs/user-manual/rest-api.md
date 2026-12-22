@@ -4201,8 +4201,9 @@ elevated session, or an Administrator held only through a group) reads `may_not`
 act as an administrator in some other way. An OpenID Connect principal reads `may` with
 enforcement on once it holds a durable `Administrator` grant (assignable through the assignment
 routes, which accept the `oidc:` id) and has an active `auth.users` row; a first sign-in whose
-account provisioning failed leaves no account row and reads `may_not`. A SAML principal has no
-account row and reads `may_not` (see [#5182](https://github.com/Tr3kkR/Yuzu/issues/5182)). `may` for
+account provisioning failed leaves no account row and reads `may_not`. A SAML principal reads `may_not` whatever its
+account row holds: the row a SAML sign-in writes is never counted as an administrator
+(see [#5182](https://github.com/Tr3kkR/Yuzu/issues/5182)). `may` for
 an OpenID Connect administrator is still not a go signal for turning enforcement off: disabling is refused
 `409` at the destination check unless the caller is an active local account whose `role` is `admin`, so a
 fleet whose administrators are all SSO principals recovers only through a local break-glass administrator

@@ -40,10 +40,9 @@ enum class MinterAccountState : std::uint8_t {
 ///  - `oidc:` / `saml:` identity: the token-issuance gate's own decision (`decide_issuance`), so a
 ///    linked and deactivated or orphaned SCIM record is Inactive and an unreadable one is
 ///    Unavailable; and, when it admits (an active link, or NO SCIM record: never linked, or
-///    `scim` is null), an `oidc:` identity's account row too: a deactivated or removed row is
-///    Inactive and an unreadable one Unavailable. A `saml:` identity has no account row (SAML
-///    sign-in writes none) and a manager with no account store attached has no row to read:
-///    both keep the SCIM answer.
+///    `scim` is null), the account row too (an OIDC or SAML sign-in writes it): a deactivated or
+///    removed row is Inactive and an unreadable one Unavailable. A manager with no account store
+///    attached has no row to read and keeps the SCIM answer.
 ///  - `engine:` principal or an empty string: Inactive.
 ///  - any other (local-style) username: `AuthManager::get_user_role`, which reads active accounts
 ///    only. No such account is Inactive; a store error is Unavailable.

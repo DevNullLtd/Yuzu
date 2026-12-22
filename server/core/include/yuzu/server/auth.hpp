@@ -1666,15 +1666,32 @@ public:
     /// `kWriteFailed` (any other store failure: the caller MUST refuse the
     /// sign-in and invalidate the session it just minted, because a demoting
     /// sign-in whose write failed would leave an earlier administrator record
-    /// in place). SAML is NOT wired to this method yet: it has no durable
-    /// `users` row, so a SAML session cannot elevate (JIT elevation's
-    /// identity-source guard, auth_routes.cpp, fails closed on the absent
-    /// row), a separate follow-up (docs/auth-architecture.md).
+    /// in place). This method is OIDC only; a SAML sign-in writes its row through
+    /// `provision_saml_identity` below.
     [[nodiscard]] SsoProvisionOutcome provision_sso_identity(const std::string& principal,
                                                              const std::string& iss,
                                                              const std::string& sub,
                                                              const std::string& display_name,
                                                              const std::string& idp_admin_group);
+
+    /// The SAML twin: write (or refresh) the durable `users` row of a SAML-authenticated
+    /// principal, so the row an account's state is read from exists for every SSO identity (the
+    /// service-token creator check judges a `saml:` creator by it, as it does an `oidc:` one).
+    /// Forwards to `AuthDB::upsert_sso_identity(..., "saml", "")`: `iss` is the SAML entity id,
+    /// `sub` the NameID, and no administrator-group fact is recorded (SAML records none: the
+    /// empty value is the "not attested" direction). First sign-in INSERTs `role='user'`,
+    /// `elevation_eligible=false`; later sign-ins refresh only the display name and last-seen
+    /// time and never touch role, eligibility or `is_active`, as for OIDC. The row grants no
+    /// elevation: the `/api/v1/elevate` handler refuses a SAML session outright.
+    ///
+    /// Same lock-ordering contract as `provision_sso_identity` (call it after
+    /// `create_saml_session` returns, never from inside it) and the same outcome contract: `kOk`
+    /// (written, or no durable store) and `kInvalidPrincipal` let the sign-in proceed, anything
+    /// else refuses it and the caller invalidates the session it just minted.
+    [[nodiscard]] SsoProvisionOutcome provision_saml_identity(const std::string& principal,
+                                                              const std::string& entity_id,
+                                                              const std::string& name_id,
+                                                              const std::string& display_name);
 
     const std::filesystem::path& config_path() const { return cfg_path_; }
 

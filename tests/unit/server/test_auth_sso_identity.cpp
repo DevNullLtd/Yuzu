@@ -475,6 +475,64 @@ TEST_CASE("POST /api/v1/elevate: a SAML session whose stable principal collides 
     CHECK_FALSE(auth::is_elevated(*s));
 }
 
+TEST_CASE("POST /api/v1/elevate: a SAML session with its own eligible saml row is still denied",
+          "[pg][sso][jit][routes][saml]") {
+    SsoJitHarness h;
+    const std::string entity_id = "https://idp.example.com/";
+    const std::string name_id = "eligible@example.com";
+    const std::string principal = saml::saml_principal_id(entity_id, name_id);
+
+    // What a SAML sign-in now writes, plus an administrator's eligibility grant: before the
+    // sign-in wrote a row the request stopped at "no row"; the explicit SAML refusal is what
+    // stops it now (SAML carries no second-factor proof).
+    REQUIRE(h.auth_mgr.provision_saml_identity(principal, entity_id, name_id, "Eligible") ==
+            auth::SsoProvisionOutcome::kOk);
+    REQUIRE(h.auth_db->set_elevation_eligible(principal, true).has_value());
+
+    auto token = h.auth_mgr.create_saml_session(name_id, entity_id);
+    auto res = h.post("/api/v1/elevate", token, R"({"justification":"x"})");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(res->body.find("not authorized to elevate") != std::string::npos);
+
+    auto s = h.auth_mgr.validate_session(token, SessionTouch::kSlide);
+    REQUIRE(s.has_value());
+    CHECK_FALSE(auth::is_elevated(*s));
+}
+
+TEST_CASE("AuthManager::provision_saml_identity writes a plain saml row and never grants",
+          "[pg][sso][authdb][saml]") {
+    SsoJitHarness h;
+    const std::string entity_id = "https://idp.example.com/";
+    const std::string name_id = "person@example.com";
+    const std::string principal = saml::saml_principal_id(entity_id, name_id);
+
+    REQUIRE(h.auth_mgr.provision_saml_identity(principal, entity_id, name_id, "Person") ==
+            auth::SsoProvisionOutcome::kOk);
+    auto row = h.auth_db->get_user(principal);
+    REQUIRE(row.has_value());
+    CHECK(row->identity_source == "saml");
+    CHECK(row->role == auth::Role::user);
+    auto eligible = h.auth_db->is_elevation_eligible(principal);
+    REQUIRE(eligible.has_value());
+    CHECK_FALSE(*eligible);
+
+    // A later sign-in refreshes the row and keeps a deactivation made in between.
+    REQUIRE(h.auth_db->remove_user(principal).has_value());
+    REQUIRE(h.auth_mgr.provision_saml_identity(principal, entity_id, name_id, "Person") ==
+            auth::SsoProvisionOutcome::kOk);
+    CHECK_FALSE(h.auth_db->get_user(principal).has_value()); // still inactive
+
+    // An id the store cannot hold has no row and the sign-in proceeds.
+    CHECK(h.auth_mgr.provision_saml_identity(std::string(300, 'x'), entity_id, name_id, "P") ==
+          auth::SsoProvisionOutcome::kInvalidPrincipal);
+
+    // No durable store: nothing to write, not an error.
+    auth::AuthManager bare;
+    CHECK(bare.provision_saml_identity(principal, entity_id, name_id, "Person") ==
+          auth::SsoProvisionOutcome::kOk);
+}
+
 // ── governance round: don't resurrect a disabled SSO row (UP-3) ────────────
 
 TEST_CASE("AuthDB::upsert_sso_identity does not reactivate a deprovisioned row on re-login",

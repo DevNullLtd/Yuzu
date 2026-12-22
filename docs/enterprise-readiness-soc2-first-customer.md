@@ -397,7 +397,7 @@ now revoke the identity's API tokens and sessions first (audit rows
 reactivation or sign-in is refused if the revoke cannot complete. **The controls in this entry apply from this change; do not
 cite them for an earlier period.** Limits: an
 `oidc:`/`saml:` account treated as active (no SCIM record, or SCIM not enabled;
-for `oidc:` also an active account row) is not stopped by removal at the identity
+also an active account row) is not stopped by removal at the identity
 provider, a software export already
 being served is not re-checked (it ends within 900 seconds), and a token mint
 that passed the issuance gate before a deprovision and inserts after the

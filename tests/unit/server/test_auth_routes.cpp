@@ -3476,6 +3476,8 @@ TEST_CASE("per-device gate: a SAML minter whose SCIM record is deactivated is re
     r.ar->set_scim_store(&r.scim);
     constexpr const char* kEntity = "https://saml.example.com/idp";
     const std::string sso = saml::saml_principal_id(kEntity, "name-1");
+    REQUIRE(r.db.get()->upsert_sso_identity(sso, kEntity, "name-1", "Display", "saml")
+                .has_value());
     r.grant(sso);
     const auto token = r.mint(sso);
     REQUIRE(r.scoped(token, "agent-a") == ScopedGateOutcome::Admitted); // no SCIM record

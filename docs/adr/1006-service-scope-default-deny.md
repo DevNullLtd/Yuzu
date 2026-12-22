@@ -368,12 +368,15 @@ half separately (`gather_exec_visible` in `exec_visible_facts.{hpp,cpp}`, then
 | Minting principal | Active when | Refused (`403`) | `503` |
 |---|---|---|---|
 | Local-style username | the accounts table has an active row (`AuthManager::get_user_role`) | no such active account | the account store cannot be read |
-| `oidc:` or `saml:` identity | its linked SCIM record is active, or the server holds no SCIM record for it (never linked, or SCIM is not enabled), and, for an `oidc:` identity, its account row is active | the linked record is deactivated, or was hard-deleted, or an `oidc:` identity's account row is deactivated or removed | the SCIM read or the account-row read fails |
+| `oidc:` or `saml:` identity | its linked SCIM record is active, or the server holds no SCIM record for it (never linked, or SCIM is not enabled), and its account row is active | the linked record is deactivated, or was hard-deleted, or its account row is deactivated or removed | the SCIM read or the account-row read fails |
 | `engine:` principal or empty | never | always | |
 
 The SSO row is the token-issuance gate's own decision (`decide_issuance`), plus,
-for an `oidc:` identity, the account row written at sign-in (owner ruling,
-2026-12-22). A `saml:` identity has no account row, so it stays SCIM-only.
+the account row written at an OIDC or SAML sign-in (owner ruling,
+2026-12-22). A SAML identity that has not signed in since the rule shipped has no row
+and reads inactive until it does. The SAML row is contained: `kAuthenticatableAdminGrantsFrom`
+excludes `identity_source = 'saml'`, so it never makes a SAML grant a counted administrator, and
+the elevation endpoint refuses a SAML session.
 Treating an SSO identity with no SCIM record as active, as far as SCIM goes, is an
 owner ruling.
 
@@ -411,7 +414,7 @@ are counted in `yuzu_auth_service_token_minter_refused_total{reason}`.
 
 - For an SSO identity treated as active (no SCIM record; with SCIM not
   enabled, every SSO identity, whatever records remain) whose account row is
-  active (an `oidc:` identity) or does not exist (a `saml:` identity), removing
+  active, removing
   the person at the identity provider does not by itself stop the token. Revoke
   the token or deactivate the account.
 - Group memberships taken from the identity provider are as of the account's

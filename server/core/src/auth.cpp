@@ -3353,6 +3353,30 @@ SsoProvisionOutcome AuthManager::provision_sso_identity(const std::string& princ
     return SsoProvisionOutcome::kOk;
 }
 
+SsoProvisionOutcome AuthManager::provision_saml_identity(const std::string& principal,
+                                                         const std::string& entity_id,
+                                                         const std::string& name_id,
+                                                         const std::string& display_name) {
+    if (!auth_db_)
+        return SsoProvisionOutcome::kOk; // no durable store to provision into (see the OIDC twin)
+    auto result = auth_db_->upsert_sso_identity(principal, entity_id, name_id, display_name,
+                                                "saml", std::string());
+    if (!result) {
+        if (result.error() == yuzu::server::AuthDBError::InvalidUsername) {
+            spdlog::warn("provision_saml_identity failed for '{}': error={} (the principal id is "
+                         "not storable; no durable row exists and the sign-in proceeds)",
+                         ::yuzu::log_key_token(principal), static_cast<int>(result.error()));
+            return SsoProvisionOutcome::kInvalidPrincipal;
+        }
+        spdlog::error("provision_saml_identity failed for '{}': error={} (the sign-in is refused)",
+                      ::yuzu::log_key_token(principal), static_cast<int>(result.error()));
+        return SsoProvisionOutcome::kWriteFailed;
+    }
+    if (metrics_)
+        metrics_->counter("yuzu_auth_sso_provision_total", {{"source", "saml"}}).increment();
+    return SsoProvisionOutcome::kOk;
+}
+
 // ── SAML session creation ───────────────────────────────────────────────────
 
 std::string AuthManager::create_saml_session(const std::string& name_id,

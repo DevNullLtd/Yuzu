@@ -42,11 +42,19 @@ using rbac_sql::write_rbac_enabled_in_txn;
 // below locks and counts through this one fragment, so the LOCK set and the COUNT
 // set cannot drift apart; the RBAC enable/disable toggle (A1) is expected to
 // reuse it rather than carry a second copy of this JOIN.
+//
+// `u.identity_source <> 'saml'`: a SAML sign-in writes an `auth.users` row (so a service-token
+// creator's account state is readable), but a SAML principal has never been an administrator
+// the RBAC administration surface counts: SAML sessions carry no second-factor proof, so the
+// step-up-gated assignment and toggle routes refuse them, and the row must not turn a SAML
+// Administrator grant into a counted spare administrator or an authorised regime caller.
+// Keep this clause in the ONE shared fragment: the lock set, the count and the regime check
+// all read it.
 constexpr std::string_view kAuthenticatableAdminGrantsFrom =
     "FROM rbac_store.principal_roles pr "
     "JOIN auth.users u ON u.username = pr.principal_id "
     "WHERE pr.role_name = 'Administrator' AND pr.principal_type = 'user' "
-    "AND u.is_active";
+    "AND u.is_active AND u.identity_source <> 'saml'";
 
 // "SELECT pr.principal_id " + kAuthenticatableAdminGrantsFrom +
 // " ORDER BY pr.principal_id FOR UPDATE OF pr"

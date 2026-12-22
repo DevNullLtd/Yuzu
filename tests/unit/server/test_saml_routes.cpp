@@ -35,6 +35,7 @@
 
 #include "test_route_sink.hpp"
 #include "../test_helpers.hpp"
+#include "test_auth_db_pg_helper.hpp" // AuthDbPg: the SAML sign-in writes its auth.users row
 #include "../test_log_capture.hpp" // LogCapture / stray_control_bytes
 
 #include <catch2/catch_test_macros.hpp>
@@ -1126,6 +1127,69 @@ TEST_CASE("SAML ACS — valid signed SAMLResponse creates session with auth_sour
     // #1828.1: role label sourced from the resolved role (user, thin-slice
     // default — no --saml-admin-group configured).
     CHECK(fix.counter("yuzu_auth_saml_login_total", {{"result", "ok"}, {"role", "user"}}) == 1.0);
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// A SAML sign-in writes the durable auth.users row of its stable principal
+// (AuthManager::provision_saml_identity), and refuses the sign-in when that
+// write fails. Mirrors the OIDC callback's identity-row contract.
+// ---------------------------------------------------------------------------
+TEST_CASE("SAML ACS - a sign-in writes a saml auth.users row and a failed write refuses the sign-in",
+          "[pg][saml][auth_routes][sso]") {
+#if defined(_WIN32)
+    SKIP("SamlProvider always disabled on Windows (N4)");
+#else
+    const auto& f = saml_test_fixture();
+    auto saml_cfg = f.make_config();
+    SamlProvider provider(std::move(saml_cfg));
+    REQUIRE(provider.is_enabled());
+
+    SamlRoutesFixture fix(&provider);
+    yuzu::test::AuthDbPg authdb;
+    fix.auth_mgr.set_auth_db(authdb.get());
+    const std::string name_id = "row_user@example.test";
+    const std::string principal = saml::saml_principal_id(f.idp_entity_id, name_id);
+
+    SECTION("success: the row exists, saml-sourced, role user, not elevation-eligible") {
+        const auto token = run_saml_acs_flow(fix, f, name_id, {"grp-a"});
+        REQUIRE_FALSE(token.empty());
+        auto row = authdb->get_user(principal);
+        REQUIRE(row.has_value());
+        CHECK(row->identity_source == "saml");
+        CHECK(row->role == auth::Role::user);
+        auto eligible = authdb->is_elevation_eligible(principal);
+        REQUIRE(eligible.has_value());
+        CHECK_FALSE(*eligible);
+    }
+
+    SECTION("a failed row write refuses the sign-in: no session cookie, a failure audit row") {
+        {
+            auto lease = authdb.pool().acquire();
+            REQUIRE(lease);
+            auto fn = yuzu::server::pg::exec_params(
+                lease.get(),
+                "CREATE FUNCTION auth.yuzu_test_refuse_insert() RETURNS trigger LANGUAGE plpgsql "
+                "AS $$ BEGIN RAISE EXCEPTION 'injected'; END $$",
+                std::vector<std::string>{});
+            REQUIRE(fn.status() == PGRES_COMMAND_OK);
+            auto trg = yuzu::server::pg::exec_params(
+                lease.get(),
+                "CREATE TRIGGER yuzu_test_refuse_insert BEFORE INSERT ON auth.users FOR EACH ROW "
+                "EXECUTE FUNCTION auth.yuzu_test_refuse_insert()",
+                std::vector<std::string>{});
+            REQUIRE(trg.status() == PGRES_COMMAND_OK);
+        }
+        const auto token = run_saml_acs_flow(fix, f, name_id, {"grp-a"});
+        CHECK(token.empty());
+        CHECK_FALSE(authdb->get_user(principal).has_value());
+        const auto events = fix.audit_events();
+        REQUIRE_FALSE(events.empty());
+        CHECK(events.front().action == "auth.saml_login_failed");
+        CHECK(events.front().detail == "reason=identity_fact_write_failed");
+        CHECK(fix.counter("yuzu_auth_saml_login_total", {{"result", "error"}, {"role", "none"}}) ==
+              1.0);
+    }
 #endif
 }
 

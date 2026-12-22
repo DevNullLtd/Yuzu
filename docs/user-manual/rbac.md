@@ -637,7 +637,7 @@ Settings uses, so the two stay equivalent.
      `AccessReview:Read`), so another Administrator has to check its grants there or in the
      access-review export.
   3. The session is not an account with an active row and a grant. SAML administrators
-     (no account row) and MCP-tier and service-scoped tokens and engine credentials are never
+     (their sign-in row is never counted) and MCP-tier and service-scoped tokens and engine credentials are never
      offered the controls, and JIT elevation does not count. An OpenID Connect administrator
      with a grant and an active account row is offered the controls under enforcement on, but
      turning enforcement off is still refused for them (see "Enabling RBAC"). An account whose role is `user` that holds the grant sees the

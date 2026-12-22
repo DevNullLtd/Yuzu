@@ -153,12 +153,8 @@ MUTATIONS = [
     ("sso-uses-issuance-gate", A,
      replace(SSO, "switch (decide_issuance(scim, minter))", "switch (decide_other(scim, minter))")),
     ("sso-admit-no-store", A,
-     replace(SSO, "if (!auth_mgr.has_auth_db() || !minter.starts_with(\"oidc:\")) return "
-             "MinterAccountState::Active;",
-             "if (!auth_mgr.has_auth_db() || !minter.starts_with(\"oidc:\")) return "
-             "MinterAccountState::Inactive;")),
-    ("sso-admit-oidc-only", A,
-     replace(SSO, "!minter.starts_with(\"oidc:\")", "minter.starts_with(\"oidc:\")")),
+     replace(SSO, "if (!auth_mgr.has_auth_db()) return MinterAccountState::Active;",
+             "if (!auth_mgr.has_auth_db()) return MinterAccountState::Inactive;")),
     ("sso-admit-row-active", A,
      replace(SSO, "if (role) return MinterAccountState::Active;",
              "if (role) return MinterAccountState::Inactive;")),
