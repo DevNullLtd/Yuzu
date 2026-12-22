@@ -18,6 +18,21 @@
 
 namespace yuzu::server::mcp {
 
+/// The JSON-RPC code for the status a gate refused with: a refusal of the caller is
+/// kPermissionDenied, a rate limit is kMcpRateLimited, and anything else (the gate could not
+/// decide) is kInternalError.
+constexpr int gate_refusal_code(int http_status) noexcept {
+    switch (http_status) {
+    case 401:
+    case 403:
+        return kPermissionDenied;
+    case 429:
+        return kMcpRateLimited;
+    default:
+        return kInternalError;
+    }
+}
+
 /// A refusal a gate wrote as REST's A4 envelope, as the JSON-RPC error of the MCP request it
 /// answers: the request's own id, `error.data` carrying the correlation id, the nullable
 /// `retry_after_ms` and any remediation, permission or reason the gate named. The HTTP status
@@ -58,9 +73,7 @@ inline std::optional<std::string> gate_refusal_as_jsonrpc(std::string_view reque
         message = http_status == 401 ? "unauthorized"
                   : http_status == 403 ? "permission denied"
                                        : "authorization unavailable";
-    const int code = (http_status == 401 || http_status == 403) ? kPermissionDenied
-                                                                : kInternalError;
-    return error_response(id, code, message, data.dump());
+    return error_response(id, gate_refusal_code(http_status), message, data.dump());
 }
 
 } // namespace yuzu::server::mcp

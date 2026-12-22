@@ -54,3 +54,28 @@ TEST_CASE("mcp gate refusal: an absent, unparseable, over-deep or empty request 
     const std::string deep = std::string(64, '[') + std::string(64, ']');
     CHECK(answer(request_with_id(deep))["id"].is_null());
 }
+
+TEST_CASE("mcp gate refusal: the status picks the code", "[mcp][gate][10831]") {
+    using namespace yuzu::server::mcp;
+    static_assert(gate_refusal_code(401) == kPermissionDenied);
+    static_assert(gate_refusal_code(403) == kPermissionDenied);
+    static_assert(gate_refusal_code(429) == kMcpRateLimited);
+    static_assert(gate_refusal_code(500) == kInternalError);
+    static_assert(gate_refusal_code(503) == kInternalError);
+    static_assert(kMcpRateLimited != kMcpShuttingDown);
+
+    CHECK(answer(request_with_id("1"), 401)["error"]["code"] == kPermissionDenied);
+    CHECK(answer(request_with_id("1"), 429)["error"]["code"] == kMcpRateLimited);
+    CHECK(answer(request_with_id("1"), 500)["error"]["code"] == kInternalError);
+}
+
+TEST_CASE("mcp gate refusal: a 503 carries the gate's retry_after_ms and a 500 carries null",
+          "[mcp][gate][10831]") {
+    const auto hinted =
+        answer(request_with_id("1"), 503,
+               error_json_a4(503, "unreadable", "cid-1", A4ErrorOpts{.retry_after_ms = 5000}));
+    const auto unhinted = answer(request_with_id("1"), 500, error_json_a4(500, "broken", "cid-1"));
+    CHECK(hinted["error"]["data"]["retry_after_ms"] == 5000);
+    CHECK(unhinted["error"]["data"]["retry_after_ms"].is_null());
+    CHECK(hinted["error"]["code"] == unhinted["error"]["code"]);
+}
