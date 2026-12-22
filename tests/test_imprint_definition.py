@@ -152,11 +152,11 @@ class ImprintDefinition(unittest.TestCase):
         self.assertEqual([c["name"] for c in columns], ["row_kind"] + [f"field_{n}" for n in range(1, 7)])
         self.assertEqual(
             columns[0]["values"],
-            ["indexing", "store", "baseline", "exclusion", "exclusions_dropped", "volume", "volumes_dropped", "gap",
+            ["indexing", "store", "baseline", "tags", "exclusion", "exclusions_dropped", "volume", "volumes_dropped", "gap",
              "gaps_dropped", "not_indexed", "coverage", "status"],
         )
         rows = (REPO_ROOT / "agents" / "plugins" / "imprint" / "src" / "imprint_rows.hpp").read_text(encoding="utf-8")
-        for kind in columns[0]["values"][:5]:
+        for kind in columns[0]["values"][:6]:
             self.assertIn(kind + "|", rows)
         # every baseline note the agent can report is named in the definition
         notes = re.findall(r"return \"(\\w+)\";", (REPO_ROOT / "agents" / "plugins" / "imprint" / "src" /
