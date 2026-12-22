@@ -6,7 +6,8 @@ The unit tests drive the pure formatters directly, so a plugin leg reverted to a
 `std::format("proc|...")` would leave them all green. This pins the call sites:
 
   * processes_plugin.cpp: exactly one call each of format_query_row (list + query = 2 sites),
-    format_hashed_row and format_tree_row, and no raw `std::format("proc|`;
+    format_hashed_row and format_tree_row, and no raw `std::format("proc|`; one report_unevaluated
+    inside each of do_list, do_list_hashed, do_list_tree and do_query (#10690);
   * network_config_plugin.cpp: two format_bypass_row sites and no raw `std::format("bypass|`;
     network_config_parsers.hpp's `ie_proxy_rows` (the Windows proxy rows) one format_bypass_row and
     two format_proxy_address_row sites;
@@ -47,6 +48,18 @@ def strip_comments(src: str) -> str:
     return re.sub(r"^[ \t]*#[ \t]*if[ \t]+0\b.*?^[ \t]*#[ \t]*endif\b", "", src, flags=re.S | re.M)
 
 
+def function_body(src: str, name: str):
+    """The text between the braces of `int <name>(` in comment-stripped source, or None."""
+    m = re.search(r"\bint\s+" + re.escape(name) + r"\s*\([^)]*\)\s*\{", src)
+    if not m:
+        return None
+    depth, i = 1, m.end()
+    while i < len(src) and depth:
+        depth += {"{": 1, "}": -1}.get(src[i], 0)
+        i += 1
+    return src[m.end():i - 1] if depth == 0 else None
+
+
 def check(files: dict) -> list:
     errs = []
     proc = files["processes"]
@@ -56,6 +69,15 @@ def check(files: dict) -> list:
                         f"{proc.count('yuzu::processes::' + name)}")
     if re.search(r'(?:std|fmt)::format\(\s*"proc\|', proc):
         errs.append('processes_plugin.cpp: raw std::format("proc|...") row')
+    # The four listing actions report the processes a filter could not judge, each once and inside
+    # its own body: a dropped call leaves a partial answer reading as whole (#10690).
+    for action in ("do_list", "do_list_hashed", "do_list_tree", "do_query"):
+        body = function_body(proc, action)
+        if body is None:
+            errs.append(f"processes_plugin.cpp: no {action} body found")
+        elif body.count("report_unevaluated(ctx, tally, unevaluated)") != 1:
+            errs.append(f"processes_plugin.cpp: expected 1 x report_unevaluated in {action}, got "
+                        f"{body.count('report_unevaluated(ctx, tally, unevaluated)')}")
     nc = files["network_config"]
     if nc.count("format_bypass_row(") != 2:
         errs.append(f"network_config_plugin.cpp: expected 2 x format_bypass_row, got {nc.count('format_bypass_row(')}")
@@ -162,6 +184,13 @@ def main() -> int:
     bad = dict(files)
     bad["processes"] = files["processes"].replace("yuzu::processes::format_tree_row(", "std::format(\"proc|{}\", ", 1)
     assert check(bad), "self-check: reverted processes site not caught"
+    for action in ("do_list", "do_list_hashed", "do_list_tree", "do_query"):
+        body = function_body(files["processes"], action)
+        assert body is not None, f"self-check: {action} body not found"
+        bad = dict(files)
+        bad["processes"] = files["processes"].replace(
+            body, body.replace("report_unevaluated(ctx, tally, unevaluated);", "", 1), 1)
+        assert check(bad), f"self-check: a dropped report_unevaluated in {action} not caught"
     bad = dict(files)
     bad["network_config"] = files["network_config"].replace("yuzu::network_config::format_bypass_row(", "std::format(\"bypass|{}\", ", 1)
     assert check(bad), "self-check: reverted bypass site not caught"

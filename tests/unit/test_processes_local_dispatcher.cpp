@@ -180,6 +180,33 @@ TEST_CASE("processes plugin: a name filter reads the whole name of a process who
     CHECK(none.result_provenance.empty());
 }
 
+TEST_CASE("processes plugin: a list that could not judge a process says so in its status",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    // Whether some process on this host cannot be judged against a name is the host's to decide
+    // (a cut name whose image the agent may not read), so the case holds the pair together: a list
+    // that left one out is constrained and names it, and one that did not is not constrained.
+    for (const char* action : {"list", "query"}) {
+        const auto result = run(*plugin, action, {{"name", "no-process-has-this-long-a-name-at-all"}});
+        INFO(action);
+        const bool unjudged = result.rc != 0; // query: error|filter_unevaluated|name
+        const bool constrained = result.result_status == YUZU_RESULT_STATUS_CONSTRAINED;
+        const bool says_so =
+            result.result_provenance.find("filter_unevaluated") != std::string::npos;
+        if (unjudged || constrained) {
+            CHECK(says_so);
+            CHECK(constrained);
+        } else {
+            CHECK(captured_rows(result.captured).size() <= 1); // none, or query's found|false
+            CHECK(result.result_provenance.empty());
+        }
+    }
+}
+
 TEST_CASE("processes plugin: query over a real listing is never answered as not listed",
           "[processes]") {
     auto plugin = load_plugin();
