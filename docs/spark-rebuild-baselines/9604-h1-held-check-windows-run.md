@@ -11,7 +11,7 @@ are listed below so a copy handed over later can be checked against this note.
 - **Author-run, not independent.** One box, read by the author: one run of the main set and of each probe, and the follow-up run below (`[9604]` three times, the committed CH-2 case five times).
 - **A debug build** (the project's default `build-windows` configuration: meson default buildtype `debug`, with `-Ddebug=false -Dcpp_args=-Z7` in the compile log's option summary), not a release
   build, not a fleet, not real fleet SACLs. The held check's own Security-log record counts were
-  NOT measured here.
+  NOT measured in this run; they are in `9604-h1-held-check-audit-run.md`.
 - The Registry path check is opt-in and OFF by default and Spark is not live in production, so
   these results describe test behaviour on one box, not an observed production cost.
 - The probe cases (CH-1A, CH-1B, CH-2, CH-3-short) were applied to the test file for this run only
@@ -55,10 +55,11 @@ are listed below so a copy handed over later can be checked against this note.
   was not forced: the churn was sequential. A long soak is still owed before the check is enabled
   by default.
 - The straddle between `ResetEvent` and the poll (`sec-F2`) was not exercised.
-- A rename landing while a held check is running (the probes renamed between checks; a later
-  rename re-signals the chain by design, which is reasoned, not measured).
-- The held check's Security-log record counts, a release build, real fleet SACLs and checks that
-  start together after a boot.
+- A rename landing while a held check is running (the probes renamed between checks; the
+  parked-before-the-name-read case is measured in the "Mid-check rename run" section below, and a
+  rename after the name read is reasoned, not measured).
+- A release build, real fleet SACLs and checks that start together after a boot. The held check's
+  Security-log record counts are measured in `9604-h1-held-check-audit-run.md`.
 - macOS, and Linux-only suites (the Linux `[r3chain]` and `[9604]` cases pass separately).
 
 ## Raw files (kept locally; SHA-256, first 16 hex digits)
