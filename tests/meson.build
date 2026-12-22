@@ -1492,9 +1492,9 @@ endif
 # it. The budget is a trigger of 120 s standalone for D, which is the 50% rule
 # (docs/testing/unit-test-conventions.md) applied to D's 240 s timeout: past it D is split, never
 # given a longer timeout. A NEW REGISTRY CHAIN CASE MUST CARRY [r3chain]: a case without the tag
-# runs in D, which has almost no headroom. F holds the 62 Windows chain cases of
+# runs in D, which has almost no headroom. F holds the 67 Windows chain cases of
 # test_spark_mechanism.cpp ("Registry chain (real mechanism)", all
-# under #ifdef _WIN32) and the 43 cross-platform pure model cases of test_spark_registry_chain.cpp,
+# under #ifdef _WIN32) and the 52 cross-platform pure model cases of test_spark_registry_chain.cpp,
 # so F is non-empty on Linux and macOS (the model cases) and the checker's 'matched ZERO cases'
 # guard holds there; the chain cases keep their [7877] tag and every other tag, and D, A, B and C
 # carry ~[r3chain], so a [r3chain] case runs in F only. The wall times of D and F standalone on
@@ -2322,6 +2322,7 @@ if build_server
       'unit/server/test_outbound_request_store_resolution.cpp', # outbound REST engine (PR 1.9): cancel, resolve, attempts, gauges, [pg][outbound_resolution]
       'unit/server/test_outbound_request_store_claim.cpp', # outbound REST engine (PR 1.6): claim, intent, settle, reclaim, [pg][outbound_claim]
       'unit/server/test_outbound_request_store.cpp', # outbound REST engine (PR 1.5): request store, [pg][outbound_request] (some cases need no PG)
+      'unit/server/test_outbound_request_retention.cpp', # outbound REST engine (PR 1.10): row and tombstone retention, [pg][outbound_retention] (some cases need no PG)
       'unit/server/test_outbound_connection_admin.cpp', # outbound REST engine (PR 1.4): body reading, views, destination check, audit detail (pure, no PG)
       'unit/server/test_outbound_connection_routes.cpp', # outbound REST engine (PR 1.4): /api/v1/outbound/connections, [pg][outbound_connection_routes]
       'unit/server/test_outbound_request_routes.cpp', # outbound REST engine (PR 1.8): /api/v1/outbound/requests over fakes (no PG)
@@ -5608,6 +5609,22 @@ test('agent outbound destination guard wiring lexical gate (#8277)',
 test('outbound REST engine seam lexical gate (PR 1.1a)',
   _python3_test,
   args: [files('test_outbound_seam_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# Outbound REST engine (PR 1.10): the retention gate. Rows of the request, attempt and dedup tombstone
+# tables leave only through the two shared clock-guarded passes, the attempt cascade and the store's
+# tombstone trigger (no hand-written DELETE); both passes keep the pinned windows, caps, Decline policy,
+# distinct advisory and meta keys and no process clock; the prunable-at expression and the migration
+# index share one text and list exactly the five ended states and both audit flags; the tombstone
+# window covers the longest dedup window a pack may declare; the key lookup is one statement; and
+# server.cpp runs the passes only under the background-job assertion with a stop check, and resets
+# the retention object after the preflight thread is joined and before the request store. Lexical;
+# carries its own mutation self-tests.
+test('outbound REST engine retention lexical gate (PR 1.10)',
+  _python3_test,
+  args: [files('test_outbound_retention_lexical.py')],
   suite: 'docs',
   timeout: 60,
 )
