@@ -150,8 +150,8 @@ call together.
 - The `CONSTRAINED` rule above covers reporting actions. A dispatched Echo collect reports the
   events it recorded and sets no status; the skip shows in `echo.status` health and in `snapshot`.
 - The return code follows each plugin's existing convention: an unanswered read returns 1 in
-  `users`, `network_config` and `device_identity.domain`, and 0 in `shares` and
-  `filesystem_posture`.
+  `users`, `network_config` and `device_identity` `domain` and `ou`, and 0 in `shares`,
+  `filesystem_posture` and `device_identity.site`.
 - Completeness is separate from the deadline. An agent-core read that stopped at an entry cap or a
   page bound is `Completed` with `truncated` or `no_progress` set, and it is partial: reporting
   actions write the rows and mark them `CONSTRAINED` + `PARTIAL`, and Echo skips the tick and keeps
@@ -265,6 +265,8 @@ call together.
 | `read_local_group_members` | `win_account_enum.hpp` | `kGroupMembersDeadline` | 5000 ms | `g_members_slot` | all pages, up to 16,384 members |
 | `read_adapters` | `win_adapter_list.hpp` | `kAdapterListDeadline` | 5000 ms | `g_adapter_slot` | the adapter list |
 | `read_join_info` | `win_join_info.hpp` | `kJoinInfoDeadline` | 5000 ms | `g_join_slot` | one call |
+| `read_computer_dn` | `win_directory_read.hpp` | `kComputerDnDeadline` | 5000 ms | `g_dn_slot` | the size probe and the fill of one `GetComputerObjectNameW` read, up to 4,096 characters |
+| `read_directory_site` | `win_directory_read.hpp` | `kDirectorySiteDeadline` | 5000 ms | `g_site_slot` | one `DsGetSiteNameW` call |
 | `read_etw_sessions` | `win_etw_sessions.hpp` | `kEtwSessionsDeadline` | 5000 ms | `g_etw_slot` | the caller-token check, the logger-limit query and one session query (up to 256 sessions) |
 | `read_ntfs_volume` | `win_ntfs_enum.hpp` | `kNtfsVolumeDeadline` | 5000 ms | `g_volume_slot` | the volume open and the four control calls of one volume's facts |
 | `read_usn_enum_page` | `win_ntfs_enum.hpp` | `kUsnEnumDeadline` | 60000 ms | `g_usn_slot` | one `FSCTL_GET_NTFS_VOLUME_DATA` call for the serial and one `FSCTL_ENUM_USN_DATA` call into a 1 MiB buffer; one such page spanning 2,894,239 MFT record slots, with 6,292 records, ran past 5000 ms twice (the figures are at the constant in the header) |
@@ -674,8 +676,6 @@ cold cache, stay unmeasured and are recorded as such; the D6 four-times rule is 
 - The account-name lookups of agent-core's process enumerator (`agents/core/src/process_enum.cpp`:
   `LookupAccountSidW` on Windows, `getpwuid_r` on Linux and macOS). `enumerate_processes()` runs them on its
   caller's thread with no deadline; `read_account_names` does not bound them.
-- `device_identity.ou` (`GetComputerObjectNameA`), which the daily sync runs right after the
-  bounded `domain` read.
 - Reads of a fixed local path no operator or caller named, on the plugin's action thread with no deadline.
   The `os_info` plugin makes these: the `/etc/localtime` link read (Linux and macOS), and on Linux
   `/etc/os-release`, `/etc/timezone`, `/proc/version`, `/proc/uptime`, `/proc/stat` and the `statx` of `/` for
