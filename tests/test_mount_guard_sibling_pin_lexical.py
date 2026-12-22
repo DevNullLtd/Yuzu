@@ -111,6 +111,22 @@ CALL_PINS[MACOS_PLUGIN] = [
     ("a direct getmntinfo call", "&yuzu::shared::read_macos_network_mounts", "&::getmntinfo_r_np"),
     ("the seam widened back to the raw call", "std::optional<std::vector<std::string>> (*)();", "int (*)(struct statfs**, int);"),
 ]
+VIRT = "agents/plugins/virtualization/src/"
+OWN_MATCHERS = (("a plugin-local mount matcher", re.compile(r"\bpath_(?:touches_mount|is_or_under)\b"), True),)
+PINNED[VIRT + "virtualization_legs.hpp"] = (
+    "the data-root test through the shared touches_network_mount",
+    (re.compile(r"\byuzu::shared::touches_network_mount\(root, fs\.network_mounts\)"),), OWN_MATCHERS)
+PINNED[VIRT + "virtualization_runtime_parsers.hpp"] = (
+    "the socket-bind test through the shared under_network_mount",
+    (re.compile(r"\byuzu::shared::under_network_mount\(d, std::span<const std::string>\{&s, 1\}\)"),), OWN_MATCHERS)
+CALL_PINS[VIRT + "virtualization_legs.hpp"] = [
+    ("the shared matcher dropped", "yuzu::shared::touches_network_mount(root, fs.network_mounts)", "false"),
+    ("a plugin-local matcher back", "const bool on_network", "bool path_touches_mount(); const bool on_network"),
+]
+CALL_PINS[VIRT + "virtualization_runtime_parsers.hpp"] = [
+    ("the shared matcher dropped", "yuzu::shared::under_network_mount(d, std::span<const std::string>{&s, 1})", "false"),
+    ("a plugin-local matcher back", "inline bool mount_exposes_runtime_socket", "inline bool path_is_or_under(); inline bool mount_exposes_runtime_socket"),
+]
 # The one call of the shared macOS reader: the OS mount call is made in exactly one place, with the non-blocking flag.
 MACOS_READER = "agents/shared/macos_network_mounts.hpp"
 ONE_MACOS_CALL = "::getmntinfo_r_np(&raw, MNT_NOWAIT)"
