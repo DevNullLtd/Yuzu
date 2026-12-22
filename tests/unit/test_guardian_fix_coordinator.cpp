@@ -2723,3 +2723,57 @@ TEST_CASE("fix coordinator: a repeat of a refused ask admits nothing", "[guardia
     CHECK(rig.actions->repeat_no.load() == 1);
     CHECK(rig.actions->count() == 1);
 }
+
+TEST_CASE("fix coordinator: a stuck write's drift record that cannot be queued is tried again",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.co->fail_next_record_for_test();
+    rig.ms->fetch_add(10'000);
+    rig.co->wake_for_test();
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return rig.port->record_count() == 1 && rig.port->stall_count() == 1; }));
+    CHECK_FALSE(rig.port->record(0).remediation_attempted);
+    { // the drift goes first, so "errored" replaces it
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        REQUIRE(rig.port->events.size() == 2);
+        CHECK(rig.port->events[0].first == 'd');
+        CHECK(rig.port->events[1].first == 's');
+    }
+    rig.actions->set_hold(false);
+    rig.rest();
+}
+
+TEST_CASE("fix coordinator: a returned write's result that cannot be queued does not wait for "
+          "its pass",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    rig.send(drift(rig, "b"));
+    rig.expect(2, 2);
+    rig.advance(10s);
+    {
+        std::lock_guard<std::mutex> lk{rig.actions->mu};
+        rig.actions->hold = true;
+        rig.actions->hold_only = "b"; // a returns; b, later in the same pass, hangs
+    }
+    REQUIRE(rig.co->dispatcher()("key", [](const FixPreRead&) {}));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 4; }));
+    rig.co->fail_next_record_for_test();
+    rig.ms->fetch_add(10'000);
+    rig.co->wake_for_test();
+    // a's result and b's plain drift.
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->record_count() == 4; }));
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        CHECK(std::count_if(rig.port->records.begin() + 2, rig.port->records.end(),
+                            [](const GuardDrift& d) {
+                                return d.rule_id == "a" && d.remediation_attempted;
+                            }) == 1);
+    }
+    rig.actions->set_hold(false);
+    rig.rest();
+}

@@ -1,0 +1,1 @@
+- **Spark fix path (not enabled in production):** the report of a write that has not finished is no longer lost when queuing it fails to allocate; it is tried again on the next tick (#10471).

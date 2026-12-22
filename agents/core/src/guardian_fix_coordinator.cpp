@@ -1410,13 +1410,21 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                              "service is not written again until it does",
                              yuzu::log_id_token(j.rule_id));
             } catch (...) {}
+        }
+        // What an overdue job has to say. Owed until it is queued, so the next tick tries
+        // again after a failed allocation.
+        for (auto& [id, j] : jobs) {
+            if (!j.overdue || j.recorded)
+                continue;
             if (j.returned && j.result.attempted) {
                 // Back, but its pass is not: send what it did, not an unfixed drift.
                 queue_result(j, j.result);
                 j.recorded = true;
                 j.owes_alert = false;
-            } else if (std::exchange(j.owes_alert, false))
+            } else if (j.owes_alert) {
                 queue_record(j.rule_id, j.generation, j.drift, j.detected_wall_ns);
+                j.owes_alert = false;
+            }
         }
         // After the drift records, so "errored" replaces them. A later verdict of the rule
         // replaces "errored" in turn; the stalled count stays until the call returns. Still
