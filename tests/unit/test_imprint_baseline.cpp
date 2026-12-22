@@ -9,6 +9,7 @@
 #include "imprint_baseline.hpp"
 #include "imprint_find.hpp"
 #include "tag_key_format.hpp"
+#include <yuzu/agent/walk_tag.hpp>
 #include "test_helpers.hpp"
 
 #include <sqlite3.h>
@@ -344,6 +345,8 @@ struct Rig {
     int opened_units{0};
     std::vector<UnitTags> unit_tags;                     // what every opened unit was asked to carry
     std::map<std::string, Sha256Digest> leads;           // path -> the digest a verified tag names at its stamp
+    /// Where set, answers the lead of each stamp (path, the stamp it answers) instead of `leads`.
+    std::function<std::optional<Sha256Digest>(const std::string&, const fsd::FileStamp&)> lead_fn;
     int key_opens{0};                                    // how many times the tag key was opened
     TagKeyOpened key_answer{nullptr, "unsupported"};     // what the open answers
     std::function<void()> on_stamp;                      // runs inside every stamp
@@ -506,7 +509,9 @@ struct Rig {
             } else if (const auto it = stamps.find(path); it != stamps.end()) {
                 a.kind = StampAnswer::Kind::stamped;
                 a.stamp = it->second;
-                if (const auto lead = leads.find(path); lead != leads.end())
+                if (lead_fn)
+                    a.lead = lead_fn(path, it->second);
+                else if (const auto lead = leads.find(path); lead != leads.end())
                     a.lead = lead->second;
             }
             return a;
@@ -3727,4 +3732,218 @@ TEST_CASE("imprint baseline: with tags off a lookup does not read stored leads f
         // The pass hashes the smallest first; only a lead phase puts the large file ahead of it.
         CHECK(r.hashed_paths.front() == (tags ? "/r/led" : "/r/small"));
     }
+}
+
+// ---- a disk that keeps real tags: the acceptance fixtures (ADR-3019 D10) ----
+
+namespace {
+
+/// A disk whose files carry a tag attribute, read and written through the real rules of agent core
+/// (`seal_walk_tag`, `walk_tag_lead_of`, `walk_confirm_kind_of`) under a real `TagKey`. The Rig's stamps follow the
+/// files' content, and a tag write moves the change time as the OS does.
+struct TagDisk {
+    Rig& rig;
+    std::shared_ptr<const yuzu::agent::TagKey> key;
+    std::map<std::string, std::string> content; // path -> the file's bytes
+    std::map<std::string, std::string> tags;    // path -> the attribute's bytes
+    std::function<void(const std::string&)> before_confirm; // runs between a tag's set and the confirming hash
+    int hashes{0};
+
+    explicit TagDisk(Rig& r, std::shared_ptr<const yuzu::agent::TagKey> k = make_tag_key()) : rig{r}, key{std::move(k)} {
+        install();
+    }
+
+    static Sha256Digest digest_of(const std::string& bytes) {
+        std::uint64_t h = 1469598103934665603ULL;
+        for (const unsigned char c : bytes)
+            h = (h ^ c) * 1099511628211ULL;
+        Sha256Digest d{};
+        for (std::size_t i = 0; i < d.size(); ++i)
+            d[i] = static_cast<std::uint8_t>((h >> (8 * (i % 8))) + i);
+        return d;
+    }
+    static std::string hex_of(const Sha256Digest& d) {
+        std::string out;
+        for (const auto b : d)
+            out += std::format("{:02x}", b);
+        return out;
+    }
+
+    void add(const std::string& path, std::uint64_t id, std::string bytes) {
+        rig.add_file(path, id, bytes.size());
+        content[path] = std::move(bytes);
+    }
+    /// A same-size edit that puts the modification time back: only the change time shows it.
+    void edit_keeping_times(const std::string& path, std::string bytes) {
+        REQUIRE(bytes.size() == content.at(path).size());
+        content[path] = std::move(bytes);
+        rig.stamps.at(path).ctime_s += 11;
+    }
+
+    void install() {
+        rig.lead_fn = [this](const std::string& path, const fsd::FileStamp& stamp) -> std::optional<Sha256Digest> {
+            namespace ya = yuzu::agent;
+            if (!key)
+                return std::nullopt;
+            ya::win::FileEaResult read;
+            read.status = ya::BoundedStatus::Completed;
+            read.stamp = stamp;
+            if (const auto it = tags.find(path); it == tags.end()) {
+                read.outcome = ya::win::FileEaOutcome::absent;
+            } else {
+                read.outcome = ya::win::FileEaOutcome::ok;
+                read.value = it->second;
+            }
+            const auto lead = ya::walk_tag_lead_of(read, stamp, *key);
+            return lead.kind == ya::WalkTagKind::lead ? digest_of_hex(lead.hex) : std::nullopt;
+        };
+        rig.hasher = [this](const std::string& path, std::chrono::milliseconds) {
+            namespace ya = yuzu::agent;
+            ++hashes;
+            HashAnswer a;
+            a.kind = HashKind::ok;
+            const fsd::FileStamp first = rig.stamps.at(path);
+            const Sha256Digest d = digest_of(content.at(path));
+            a.sha256 = d;
+            a.before = a.after = first;
+            if (!key)
+                return a;
+            const auto tag = ya::seal_walk_tag(*key, hex_of(d), first);
+            REQUIRE(tag.has_value());
+            const std::string bytes(reinterpret_cast<const char*>(tag->data()), tag->size());
+            if (const auto held = tags.find(path); held != tags.end() && held->second == bytes) {
+                a.tag = "kept"; // the attribute already holds these bytes: nothing is set
+                return a;
+            }
+            tags[path] = bytes; // the set, which moves the change time
+            fsd::FileStamp wrote = first;
+            wrote.ctime_s += 7;
+            rig.stamps[path] = wrote;
+            if (before_confirm)
+                before_confirm(path);
+            const fsd::FileStamp again_stamp = rig.stamps.at(path);
+            const auto kind = ya::walk_confirm_kind_of(hex_of(d), wrote, ya::WalkHashKind::ok,
+                                                       hex_of(digest_of(content.at(path))), again_stamp);
+            if (kind != ya::WalkHashKind::ok) {
+                a.kind = kind;
+                a.sha256 = {};
+                a.before = a.after = {};
+                return a;
+            }
+            a.before = a.after = again_stamp; // the stamp a hash held stable after the set
+            a.tag = "written";
+            return a;
+        };
+    }
+
+    [[nodiscard]] std::string lead_of_row(const std::string& name) const {
+        return rig.text(("SELECT CASE WHEN f.lead_sha256 IS NULL THEN 'none' ELSE lower(hex(f.lead_sha256)) END FROM files f "
+                         "JOIN paths p ON p.file_row = f.file_row WHERE p.name = '" + name + "'")
+                            .c_str());
+    }
+    [[nodiscard]] std::string digest_of_row(const std::string& name) const {
+        return rig.text(("SELECT CASE WHEN f.sha256 IS NULL THEN 'none' ELSE lower(hex(f.sha256)) END FROM files f "
+                         "JOIN paths p ON p.file_row = f.file_row WHERE p.name = '" + name + "'")
+                            .c_str());
+    }
+};
+
+/// The names the store answers for `digest`, as a lookup reads them.
+std::size_t answered_names(Rig& r, const Sha256Digest& digest) {
+    AnswerRead read;
+    read.quota = 10;
+    const auto snap = r.db->answer_snapshot(std::vector{digest}, read);
+    REQUIRE(snap.has_value());
+    return snap->matches.at(0).size();
+}
+
+} // namespace
+
+TEST_CASE("imprint baseline: a file hashed with a tag reads the tag back as a lead to its own digest",
+          "[imprint][baseline][tag][acceptance]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    TagDisk disk{r};
+    disk.add("/r/a", 1, "alpha");
+    r.enumerate_all();
+    CHECK(disk.lead_of_row("a") == "none"); // a file with no tag has no lead
+    REQUIRE(r.batch() == BatchOutcome::pass_done);
+    CHECK(disk.digest_of_row("a") == TagDisk::hex_of(TagDisk::digest_of("alpha")));
+    CHECK(tag_state_of_file(r, "a") == "written");
+    // The next pass reads the tag as the hash left it, and the row, hashed under that stamp, is the same file.
+    r.rewalk();
+    r.enumerate_all();
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(disk.hashes == 1);
+}
+
+TEST_CASE("imprint baseline: a tampered tag and a tag copied to another file give no lead, and the file is hashed first",
+          "[imprint][baseline][tag][acceptance]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    TagDisk disk{r};
+    disk.add("/r/a", 1, "alpha");
+    disk.add("/r/b", 2, "bravo");
+    disk.add("/r/c", 3, "charlie");
+    r.enumerate_all();
+    REQUIRE(r.batch() == BatchOutcome::pass_done); // every file is hashed and tagged
+    // a carries a flipped byte, b carries a copy of a's tag, c keeps its own.
+    disk.tags["/r/a"][10] = static_cast<char>(disk.tags["/r/a"][10] ^ 0x01);
+    disk.tags["/r/b"] = disk.tags["/r/a"];
+    // Each file's change time moves, so the next walk re-arms every row and reads its tag again.
+    for (const auto& [path, bytes] : std::map<std::string, std::string>{{"/r/a", "alpha"}, {"/r/b", "bravo"}, {"/r/c", "charlie"}})
+        disk.edit_keeping_times(path, bytes);
+    r.rewalk();
+    r.enumerate_all();
+    CHECK(disk.lead_of_row("a") == "none"); // a damaged tag
+    CHECK(disk.lead_of_row("b") == "none"); // a tag sealed for another file
+    CHECK(disk.lead_of_row("c") == TagDisk::hex_of(TagDisk::digest_of("charlie"))); // the control: a good tag leads
+    for (const char* name : {"a", "b", "c"})
+        CHECK(disk.digest_of_row(name) == "none"); // no digest until a hash makes one
+    REQUIRE(r.batch() == BatchOutcome::pass_done);
+    CHECK(disk.digest_of_row("a") == TagDisk::hex_of(TagDisk::digest_of("alpha")));
+    CHECK(disk.digest_of_row("b") == TagDisk::hex_of(TagDisk::digest_of("bravo")));
+    CHECK(tag_state_of_file(r, "a") == "written"); // the hash replaced the damaged tag
+    CHECK(tag_state_of_file(r, "c") == "kept");    // the good one was already right
+}
+
+TEST_CASE("imprint baseline: a same-size edit with the times put back re-arms the row; its tag is only a lead to the stale digest",
+          "[imprint][baseline][tag][acceptance]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    TagDisk disk{r};
+    disk.add("/r/a", 1, "alpha");
+    r.enumerate_all();
+    REQUIRE(r.batch() == BatchOutcome::pass_done);
+    const Sha256Digest stale = TagDisk::digest_of("alpha");
+    const Sha256Digest fresh = TagDisk::digest_of("omega");
+    CHECK(answered_names(r, stale) == 1);
+    disk.edit_keeping_times("/r/a", "omega"); // same size, same modification time; the tag is still valid for the file
+    r.rewalk();
+    r.enumerate_all();
+    CHECK(file_state(r, "a") == "pending//1"); // the change time re-armed it
+    CHECK(disk.lead_of_row("a") == TagDisk::hex_of(stale)); // the tag still verifies, for the digest of the old bytes
+    CHECK(answered_names(r, stale) == 0); // a pending row answers nothing, whatever its tag says
+    REQUIRE(r.batch() == BatchOutcome::pass_done);
+    CHECK(disk.digest_of_row("a") == TagDisk::hex_of(fresh));
+    CHECK(answered_names(r, stale) == 0);
+    CHECK(answered_names(r, fresh) == 1);
+    CHECK(volume_tag_counts(r) == "1/2/0/1/0"); // one miss: the lead named the stale digest
+}
+
+TEST_CASE("imprint baseline: a hash whose confirming read finds other content stores no digest",
+          "[imprint][baseline][tag][acceptance]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    TagDisk disk{r};
+    disk.add("/r/a", 1, "alpha");
+    r.enumerate_all();
+    disk.before_confirm = [&](const std::string& path) {
+        disk.content[path] = "alphb"; // the file changed between the set and the confirming hash
+        r.stamps.at(path).ctime_s += 3;
+    };
+    (void)r.batch();
+    CHECK(file_state(r, "a") == "pending/changed/1");
+    CHECK(disk.digest_of_row("a") == "none");
+    CHECK(answered_names(r, TagDisk::digest_of("alpha")) == 0);
 }
