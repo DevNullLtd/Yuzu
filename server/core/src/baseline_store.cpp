@@ -415,6 +415,32 @@ std::expected<void, std::string> BaselineStore::update_baseline(const Baseline& 
     return {};
 }
 
+std::expected<void, std::string> BaselineStore::record_deploy(const Baseline& b) {
+    if (!open_)
+        return std::unexpected("database not open");
+    if (b.lifecycle != kBaselineDeployed)
+        return std::unexpected("record_deploy needs a deployed lifecycle");
+    auto lease = pool_.try_acquire_for(kWriteTimeout);
+    if (!lease)
+        return std::unexpected("no database connection: " + pool_.last_error());
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "UPDATE baseline_store.baselines SET lifecycle = $1, deployed_snapshot = $2, "
+        "deployed_by = $3, deployed_at = $4::bigint, updated_by = $5, updated_at = $6::bigint "
+        "WHERE baseline_id = $7 RETURNING baseline_id",
+        std::vector<std::string>{b.lifecycle, sanitize_pg_text(b.deployed_snapshot),
+                                 sanitize_pg_text(b.deployed_by), std::to_string(b.deployed_at),
+                                 sanitize_pg_text(b.updated_by), std::to_string(now_epoch()),
+                                 sanitize_pg_text(b.baseline_id)});
+    if (res.status() != PGRES_TUPLES_OK)
+        return std::unexpected("update failed: " + std::string(PQresultErrorMessage(res.get())));
+    if (PQntuples(res.get()) == 0)
+        return std::unexpected("not found: baseline_id '" + b.baseline_id + "'");
+    lease.reset(); // no pool lease held while the hook runs
+    notify_baseline_mutation();
+    return {};
+}
+
 std::expected<bool, std::string>
 BaselineStore::restore_deploy_if_unchanged(const Baseline& prior, const Baseline& written) {
     if (!open_)

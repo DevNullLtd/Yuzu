@@ -1889,9 +1889,10 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     enum class PutBack { kRestored, kSuperseded, kFailed };
     // Put the deploy back after an admission refused what this request just wrote. The store
     // restores in one conditional statement, only the columns a deploy sets and only while the row
-    // still holds THIS request's deploy. One retry on a store fault. The generation moves on every
-    // outcome, since a first attempt may have taken effect with its reply lost and an extra bump
-    // only costs a reload.
+    // still holds THIS request's deploy. One retry on a store fault. The generation moves so the
+    // reconcile converges, EXCEPT when the row may still hold the refused set: moving it then
+    // would make the reconcile send that set. (A first attempt may have taken effect with its
+    // reply lost, so a failed restore reads the row once before deciding.)
     const auto put_back = [&]() -> PutBack {
         PutBack outcome = PutBack::kFailed;
         for (int attempt = 0; attempt < 2; ++attempt) {
@@ -1901,7 +1902,14 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
             outcome = *restored ? PutBack::kRestored : PutBack::kSuperseded;
             break;
         }
-        if (store_)
+        if (outcome == PutBack::kFailed) {
+            const auto stored = baseline_store_->get_baseline(baseline_id);
+            if (stored && (stored->deployed_snapshot != b->deployed_snapshot ||
+                           stored->deployed_at != b->deployed_at ||
+                           stored->deployed_by != b->deployed_by))
+                outcome = PutBack::kSuperseded; // it no longer holds this deploy
+        }
+        if (store_ && outcome != PutBack::kFailed)
             store_->bump_policy_generation();
         if (outcome == PutBack::kFailed)
             spdlog::error("Guardian deploy: Baseline {} could not be put back after an audit-only "
@@ -1942,7 +1950,7 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     b->updated_by = session->username;
     if (!admission_audit_ok(audit_fn_, req, res, "guaranteed_state.baseline.deploy", baseline_id))
         return; // admitted without a ticket and the audit row could not be stored: 503, no change
-    if (auto r = baseline_store_->update_baseline(*b); !r) {
+    if (auto r = baseline_store_->record_deploy(*b); !r) {
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
                                             "failure", "GuaranteedState", baseline_id,
                                             "update failed: " + r.error());

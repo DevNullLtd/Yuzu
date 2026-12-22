@@ -3232,10 +3232,19 @@ TEST_CASE("audit-only fragments: a put-back that finds another deploy, or cannot
         CHECK(h.baselines->get_baseline("bl-ok")->lifecycle == kBaselineDeployed);
         CHECK(h.baselines->get_baseline("bl-ok")->deployed_by == "carol");
         CHECK(h.audit_count("guaranteed_state.baseline.deploy", "denied") == 1);
+        CHECK(std::any_of(h.audit_log.begin(), h.audit_log.end(), [](const auto& r) {
+            return r.detail.find("no longer held this request's deploy") != std::string::npos;
+        }));
     }
     SECTION("the restore cannot write: a failure row and a plain message") {
-        h.push_hook = [&] { h.bl_db_pg->drop_now(); };
+        std::uint64_t generation_at_send = 0;
+        h.push_hook = [&] {
+            generation_at_send = h.store->current_policy_generation().value_or(0);
+            h.bl_db_pg->drop_now();
+        };
         auto res = deploy();
+        // The refused set may still be stored, so the reconcile is not told to re-read it.
+        CHECK(h.store->current_policy_generation().value_or(0) == generation_at_send);
         REQUIRE(res != nullptr);
         CHECK(res->body.find("could not be put back") != std::string::npos);
         CHECK(h.audit_count("guaranteed_state.baseline.deploy", "failure") == 1);

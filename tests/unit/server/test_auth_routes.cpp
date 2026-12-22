@@ -3386,6 +3386,14 @@ TEST_CASE("AuthRoutes::require_tier_policy - a call the handler could not judge 
           "not a ticket refusal",
           "[pg][auth_routes][mcp][tier_policy][audit_only][security]") {
     AuthRoutesFixture fix;
+    yuzu::test::PostgresTestDb audit_db{admin_gate_table_audit_tpl};
+    REQUIRE(audit_db.available());
+    pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore audit_store{audit_pool};
+    REQUIRE(audit_store.is_open());
+    AuthRoutes ar{fix.cfg, fix.auth_mgr, /*rbac_store=*/nullptr, fix.api_tokens.get(),
+                  &audit_store, /*mgmt_group_store=*/nullptr, /*tag_store=*/nullptr,
+                  fix.analytics.get(), fix.oidc_mu, fix.oidc_provider};
     auth::Session session;
     session.username = "test_user";
     session.mcp_tier = "supervised";
@@ -3396,7 +3404,7 @@ TEST_CASE("AuthRoutes::require_tier_policy - a call the handler could not judge 
     yuzu::server::guardian::AuditOnlyAdmissionScope scope(
         yuzu::server::guardian::AuditOnlyRoute::kPush,
         yuzu::server::guardian::AuditFact::kUnreadable, true);
-    CHECK_FALSE(fix.ar->require_tier_policy(req, res, session, "GuaranteedState", "Push", true));
+    CHECK_FALSE(ar.require_tier_policy(req, res, session, "GuaranteedState", "Push", true));
     CHECK(res.status == 503);
     CHECK(res.body.find("retry_after_ms") != std::string::npos);
 
@@ -3409,7 +3417,14 @@ TEST_CASE("AuthRoutes::require_tier_policy - a call the handler could not judge 
     REQUIRE(raw.has_value());
     req.set_header("Authorization", "Bearer " + *raw);
     httplib::Response scoped;
-    CHECK(fix.ar->require_scoped_permission_outcome(req, scoped, "GuaranteedState", "Push",
+    CHECK(ar.require_scoped_permission_outcome(req, scoped, "GuaranteedState", "Push",
                                                     "agent-1") == ScopedGateOutcome::Unavailable);
     CHECK(scoped.status == 503);
+
+    // Each refusal left its own audit row.
+    const auto rows = audit_store.query(AuditQuery{.action = "auth.approval_required"});
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 2);
+    for (const auto& row : *rows)
+        CHECK(row.detail.find("could not be checked") != std::string::npos);
 }

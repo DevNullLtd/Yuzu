@@ -57,7 +57,7 @@
 /// bounded/re-derivable telemetry table here to carve out a fail-soft tier).
 ///  - **Baseline CRUD writes — fail-hard** (unchanged from pre-migration):
 ///    `create_baseline`/`update_baseline`/`delete_baseline`/`set_members`/
-///    `set_assignment`/`restore_deploy_if_unchanged`/`update_name_and_members` stay `std::expected<..., std::string>`, a
+///    `set_assignment`/`record_deploy`/`restore_deploy_if_unchanged`/`update_name_and_members` stay `std::expected<..., std::string>`, a
 ///    `kConflictPrefix`-tagged error mapping to HTTP 409.
 ///  - **The catastrophic-read set (CLAUDE.md Guardian invariant)** —
 ///    `deployed_member_rule_ids()` (both overloads) feed the push fan-out /
@@ -186,6 +186,10 @@ public:
     // Members + assignment are managed by their own methods. Unknown id is a
     // non-conflict error; a name collision is a kConflictPrefix error.
     std::expected<void, std::string> update_baseline(const Baseline& b);
+    // The deploy's write: lifecycle, deployed_snapshot, deployed_by/at and updated_by of `b`.
+    // It never writes name or description, so a rename saved since `b` was read stays. Unknown
+    // id is a non-conflict error.
+    std::expected<void, std::string> record_deploy(const Baseline& b);
     // Undoes a deploy, in ONE statement, only while the row still holds the deploy the caller
     // wrote (`written`: its snapshot, deployed_at and deployed_by). It restores ONLY the columns
     // a deploy sets (lifecycle, deployed_snapshot, deployed_by, deployed_at) from `prior`, so a
@@ -204,7 +208,7 @@ public:
     // rows. Unknown id is a non-conflict error.
     std::expected<void, std::string> delete_baseline(const std::string& baseline_id);
 
-    /// Post-mutation hook (#5513). Called by update_baseline, update_name_and_members,
+    /// Post-mutation hook (#5513). Called by update_baseline, record_deploy, update_name_and_members,
     /// restore_deploy_if_unchanged (also when no row matched), delete_baseline and a deployed
     /// create_baseline after the change COMMITTED and the pool lease was released: a deploy
     /// writes the new `deployed_snapshot`, a delete tears the Baseline down, and either changes

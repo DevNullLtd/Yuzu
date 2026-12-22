@@ -1124,3 +1124,31 @@ TEST_CASE("BaselineStore edits the row and its members together or not at all",
     CHECK_FALSE(store.update_name_and_members(*id, "Not saved", "bob", {"r4"}).has_value());
     CHECK(store.get_baseline(*id)->name == "Renamed");
 }
+
+TEST_CASE("BaselineStore records a deploy without writing the name, and an edit reports a name "
+          "conflict as one",
+          "[pg][baseline_store]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    REQUIRE(store.create_baseline(make_baseline("Taken")).has_value());
+    const auto id = store.create_baseline(make_baseline("Mine"));
+    REQUIRE(id.has_value());
+    auto stale = store.get_baseline(*id);
+    REQUIRE(stale.has_value());
+    REQUIRE(store.update_name_and_members(*id, "Renamed since", "bob", {}).has_value());
+
+    stale->lifecycle = kBaselineDeployed;
+    stale->deployed_snapshot = R"(["r1"])";
+    stale->deployed_at = 1000;
+    stale->deployed_by = "alice";
+    REQUIRE(store.record_deploy(*stale).has_value());
+    CHECK(store.get_baseline(*id)->name == "Renamed since");
+    CHECK(store.get_baseline(*id)->deployed_snapshot == R"(["r1"])");
+
+    const auto conflict = store.update_name_and_members(*id, "Taken", "bob", {"r2"});
+    REQUIRE_FALSE(conflict.has_value());
+    CHECK(conflict.error().starts_with(kConflictPrefix));
+    CHECK(store.get_members(*id).empty());
+}
