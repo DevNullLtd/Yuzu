@@ -1,0 +1,148 @@
+#pragma once
+
+/**
+ * device_identity_linux.hpp -- the Linux `domain` decision, pure so every host tests it. The domain
+ * is the directory domain the host is joined to, never a value from DNS configuration. The reads
+ * (sssd's InfoPipe, `realm list`, /etc/sssd/sssd.conf) are the plugin's; each is handed in as text
+ * or as an object-path list, with nullopt for a source that could not be read.
+ */
+
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <ini_parse.hpp>
+#include <yuzu/string_utils.hpp>
+
+namespace yuzu::device_identity::linux_dir {
+
+/// A DNS name is at most 253 characters; a longer name is not a domain.
+inline constexpr std::size_t kMaxDomainName = 253;
+
+inline constexpr std::string_view kInfoPipeDomainsPrefix = "/org/freedesktop/sssd/infopipe/Domains/";
+
+namespace detail {
+
+inline int hex_value(char c) {
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+inline bool is_name(std::string_view name) {
+    return !name.empty() && name.size() <= kMaxDomainName &&
+           name.find('\0') == std::string_view::npos;
+}
+
+} // namespace detail
+
+/// The domain name an InfoPipe object path carries: `<prefix>example_2ecom` is `example.com`.
+/// sd-bus escapes every byte that is not a letter or digit as `_` and two hex digits. A wrong
+/// prefix, a character outside the escape grammar, a truncated or non-hex escape, a NUL and an
+/// empty or over-long label are all refused.
+inline std::optional<std::string> sssd_domain_from_object_path(std::string_view path) {
+    if (!path.starts_with(kInfoPipeDomainsPrefix))
+        return std::nullopt;
+    const std::string_view label = path.substr(kInfoPipeDomainsPrefix.size());
+    std::string name;
+    for (std::size_t i = 0; i < label.size(); ++i) {
+        const char c = label[i];
+        if (c == '_') {
+            if (i + 2 >= label.size())
+                return std::nullopt; // truncated escape
+            const int hi = detail::hex_value(label[i + 1]);
+            const int lo = detail::hex_value(label[i + 2]);
+            if (hi < 0 || lo < 0)
+                return std::nullopt;
+            name += static_cast<char>(hi * 16 + lo);
+            i += 2;
+        } else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+            name += c;
+        } else {
+            return std::nullopt;
+        }
+    }
+    return detail::is_name(name) ? std::optional<std::string>{std::move(name)} : std::nullopt;
+}
+
+/// The first non-empty `domain-name:` value of `realm list` output; CR, tabs and blanks around the
+/// value are dropped. No such line, or only empty ones, is nullopt.
+inline std::optional<std::string> parse_realm_list_domain(std::string_view output) {
+    constexpr std::string_view key = "domain-name:";
+    std::size_t pos = 0;
+    while (pos < output.size()) {
+        auto end = output.find('\n', pos);
+        if (end == std::string_view::npos)
+            end = output.size();
+        const std::string line = yuzu::shared::ini_trim(output.substr(pos, end - pos));
+        pos = end + 1;
+        if (!line.starts_with(key))
+            continue;
+        const std::string value = yuzu::shared::ini_trim(std::string_view(line).substr(key.size()));
+        if (detail::is_name(value))
+            return value;
+    }
+    return std::nullopt;
+}
+
+/// The domain of the first `[domain/<name>]` section of sssd.conf that names one: its `ad_domain`,
+/// else its own name when `id_provider = ad`. None is nullopt.
+inline std::optional<std::string> parse_sssd_conf_domain(std::string_view text) {
+    constexpr std::string_view prefix = "domain/";
+    const auto doc = yuzu::shared::parse_ini(text);
+    for (const auto& section : doc.section_order) {
+        if (!section.starts_with(prefix))
+            continue;
+        const auto& keys = doc.sections.at(section);
+        if (const auto ad = keys.find("ad_domain"); ad != keys.end() && detail::is_name(ad->second))
+            return ad->second;
+        const std::string name = section.substr(prefix.size());
+        if (const auto provider = keys.find("id_provider");
+            provider != keys.end() && provider->second == "ad" && detail::is_name(name))
+            return name;
+    }
+    return std::nullopt;
+}
+
+struct DomainRows {
+    std::vector<std::string> rows;
+    int rc = 0;
+};
+
+/// The `domain` rows. Each source is nullopt when it could not be read: InfoPipe's object paths,
+/// `realm list` output (a run that exited 0), sssd.conf text (an absent file reads as ""). The
+/// sssd's answer of no domain at all is final: not joined. Otherwise the first source that names a
+/// domain wins and the host is joined; a source that answered without naming one is not a join. When no source answered, there are no rows and rc 1, so the daily sync
+/// skips the cycle instead of storing "not joined" for a host it could not read.
+inline DomainRows linux_domain_rows(const std::optional<std::vector<std::string>>& infopipe_paths,
+                                    const std::optional<std::string>& realm_output,
+                                    const std::optional<std::string>& sssd_conf_text) {
+    const auto joined = [](const std::string& name) {
+        return DomainRows{{"domain|" + yuzu::util::safe_output_field(name), "joined|true"}, 0};
+    };
+    if (infopipe_paths && infopipe_paths->empty())
+        return {{"domain|N/A", "joined|false"}, 0}; // sssd answered: it has no domain
+    if (infopipe_paths) {
+        if (const auto name = sssd_domain_from_object_path(infopipe_paths->front()))
+            return joined(*name);
+    }
+    if (realm_output) {
+        if (const auto name = parse_realm_list_domain(*realm_output))
+            return joined(*name);
+    }
+    if (sssd_conf_text) {
+        if (const auto name = parse_sssd_conf_domain(*sssd_conf_text))
+            return joined(*name);
+    }
+    if (infopipe_paths || realm_output || sssd_conf_text)
+        return {{"domain|N/A", "joined|false"}, 0};
+    return {{}, 1};
+}
+
+} // namespace yuzu::device_identity::linux_dir
