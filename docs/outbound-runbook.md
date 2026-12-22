@@ -125,7 +125,7 @@ for an operator**; Yuzu never decides it for you.
 3. You read the request (see above). The attempt list shows one attempt, started at a time and not
    settled with a delivery.
 4. In ServiceNow, search for a record created at about that time. The most direct search is the
-   record's `correlation_id`, which holds the request id (expected, to confirm on the target
+   record's `correlation_id`, which holds the request id (seen on a ServiceNow developer
    instance); otherwise match the content to the request.
 5. Found: resolve as `delivered` with the record number as `external_ref`. Not found: if you are
    sure it did not arrive, resolve as `send_again` with `confirm_duplicate_risk: true`. If the

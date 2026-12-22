@@ -7,7 +7,7 @@ embedded in the server at build time. It declares **guarantee class D** (`none`)
 look a record up or de-duplicate by key, so every ambiguous send waits for an operator.
 
 Background: [outbound connections](outbound-connections.md), [outbound requests](outbound-requests.md),
-[operator runbook](outbound-runbook.md). The pack is at `version` 2. Any change to the pack's bytes (its digest) ends a request queued
+[operator runbook](outbound-runbook.md). The pack is at `version` 3. Any change to the pack's bytes (its digest) ends a request queued
 under the older bytes `dead`, reason `pack_changed`.
 
 ## Definitions
@@ -28,28 +28,45 @@ reach the path. Every variable is required, and a submit gives every value as a 
 | `description` | both | text, at most 4000 bytes | personal |
 | `urgency` | `create_incident` | whole number 1 to 3 | operational |
 | `impact` | `create_incident` | whole number 1 to 3 | operational |
-| `risk` | `create_normal_change` | whole number 1 to 4 | operational |
+| `risk` | `create_normal_change` | whole number 2 to 4 | operational |
 | `assignment_group` | `create_normal_change` | text, at most 32 bytes | operational |
 
 The text must be well-formed UTF-8 with no NUL byte, and is sent as submitted. A whole number is
 written without a plus sign or leading zeros (`2`, not `02`). The values go into the JSON body only; a pack cannot place a `personal` variable in
 the path or query. ServiceNow's usual scale for `urgency` and `impact` is 1 high, 2 medium, 3 low
-(expected, to confirm on the target instance).
+(expected, to confirm on the target instance; on a ServiceNow developer instance only the value 3 for
+both was checked).
+
+**Incident.** The pack sends the short description, the description, the urgency and the impact, and
+the two trace fields below. It sends no caller, category, assignment group or contact type, so the
+instance applies its own defaults, if any (on a ServiceNow developer instance the category was
+set to `inquiry`; the other fields were not checked). It sends no priority: the instance works the priority out from the urgency and
+impact (on a ServiceNow developer instance, urgency 3 with impact 3 gave priority 4; the mapping is the
+instance's own). On a ServiceNow developer instance the short description, description, urgency and
+impact were stored as sent.
 
 **Change request.** `create_normal_change` creates a normal change. The type is fixed by the
-definition: a submit cannot choose it, and only normal changes are supported. Standard changes are not
-supported (expected to need a template; to confirm on the target instance), and an emergency change
-is not offered. `risk` is a whole number 1 to 4; which values
-ServiceNow accepts, and whether it keeps a value sent on create or works the risk out itself, is
-expected to be set by the instance, to confirm on the target instance. `assignment_group` is the
-group's `sys_id` (expected to be 32 hexadecimal characters, to confirm on the target instance), not its name; Yuzu checks only the length
-and cannot tell whether the group exists. An instance whose rules require more fields than these may
-refuse the change request (see below).
+definition: a submit cannot choose it, and only normal changes are supported. A normal change was
+created on a ServiceNow developer instance. Standard changes are not supported (expected to need a
+template; to confirm on the target instance), and an emergency change is not offered.
 
-**Request trace.** Every record the pack creates (incident or change request) carries the Yuzu request
-id in its `correlation_id` field and the text `Yuzu` in `correlation_display` (expected, to confirm on
-the target instance). The id is the request id that the request lists and the get call show. To find
-the record for a request, search ServiceNow by that field.
+- `risk` is a whole number 2 to 4. On a ServiceNow developer instance the risk field offered only
+  High, Moderate and Low; ServiceNow's out-of-the-box values for these are 2, 3 and 4 (the
+  instance's choice list was not read through the API, and no create with 2, 3 or 4 was tried). A
+  risk of 1 sent on create was not stored (the field stayed empty) and ServiceNow still answered
+  `201`, so the request showed `delivered`. The pack therefore refuses a risk outside 2 to 4 at
+  submit. Whether the instance later works the risk out itself is not checked. The pack applies 2 to
+  4 to every connection: confirm the risk choices on the target instance.
+- `assignment_group` is the group's `sys_id` (expected to be 32 hexadecimal characters, to confirm on the target instance), not its name. Yuzu checks
+  only the length and cannot tell whether the group exists. On a ServiceNow developer instance, a
+  value that was not a group's `sys_id` was stored as sent with a `201` and no error. Copy the `sys_id` from the group's record in ServiceNow.
+- An instance whose rules require more fields than these may refuse the change request (see below).
+
+**Request trace.** Every record the pack creates (incident or change request) carries the Yuzu
+request id in its `correlation_id` field and the text `Yuzu` in `correlation_display`. On a
+ServiceNow developer instance both were stored as sent, on an incident and on a change request, both
+read back. The id is the request id that the request lists and the get call show. To find the record
+for a request, search ServiceNow by that field.
 
 An instance whose rules require more fields than these may refuse the record; a `400` answer ends the
 request `dead`. A `403` or `404` answer waits for an operator (see [Outcomes](#outcomes)).
@@ -119,7 +136,9 @@ key (and the same payload) returns the stored request instead of queuing another
 On `201` with a record number in `result.number`, the request is `delivered` and the number (for
 example an incident or change number) is stored as the request's `external_ref` (at most 256 bytes; a longer
 one is not stored). Use it to find the record in ServiceNow. The text you submitted is not echoed back
-into Yuzu: the pack asks only for `number` and `sys_id`, and only the number is kept.
+into Yuzu: the pack asks only for `number` and `sys_id`, and only the number is kept. On a ServiceNow
+developer instance a create answered `201` and, with `sysparm_fields=number,sys_id`, the `result`
+object held exactly those two keys.
 
 ## Outcomes
 
@@ -129,7 +148,7 @@ no rule matched ([sender: what a result does](outbound-sender.md#what-a-result-d
 | Answer | Request ends up | Notes |
 |---|---|---|
 | `201` with `result.number` | `delivered`, reference stored | |
-| `401` | `retry_wait`, reason `auth_failed` | the connection is held for 15 minutes; fix the credential |
+| `401` | `retry_wait`, reason `auth_failed` | the connection is held for 15 minutes; fix the credential (on a ServiceNow developer instance an unknown user gave `401`, one send, and this outcome) |
 | `429` | `retry_wait`, reason `throttled` | waits for the larger of the backoff and `Retry-After`; a wait longer than the request's life ends it `dead`, reason `throttle_beyond_horizon` |
 | `400` | `dead`, reason `rejected_by_vendor` | the vendor did not act on it |
 | `403`, `404` | `needs_resolution`, reason `ambiguous_send` | waits for an operator: Yuzu cannot tell whether the record was created (whether a gateway or an access rule can answer this after the record exists is unconfirmed) |
@@ -163,10 +182,19 @@ to ServiceNow, because a class D definition carries none.
 - The pack creates incidents and normal changes only, with the fields above. Standard changes are not
   supported (expected to need a template, to confirm on the target instance), and emergency changes are not offered. Every field of the change
   definition is required, and an instance may need more. The group is a `sys_id` that Yuzu checks
-  only for length. There is no read definition, so Yuzu cannot show a record's current state.
-- ServiceNow's behaviour for the change request fields and for `correlation_id` and
-  `correlation_display` (that they exist, accept the sent values and keep them as sent) is expected
-  from its documentation and has not been confirmed against a live instance.
+  only for length: a value that is not a group's `sys_id` is stored by the instance without an error.
+  There is no read definition, so Yuzu cannot show a record's current state.
+- The pack sends no caller, category, assignment group or contact type on an incident, and no
+  priority. The instance applies its own defaults, if any (seen for the category), and works the priority out
+  itself.
+- A short description over 160 bytes is refused at submit. On a ServiceNow developer instance, a
+  longer one sent directly (not through Yuzu) was stored cut to 160 characters.
+- A connection must use an empty `path_prefix`. On a ServiceNow developer instance a wrong API path
+  was answered with a redirect to a page. The engine records a redirect as `delivered`, reason
+  `delivered_reference_unknown`, with no reference. Check the connection (host and an empty
+  `path_prefix`) before you rely on a `delivered` request that has no reference. After you correct
+  the connection, send such a request again under a new caller key: the same key returns the stored
+  `delivered` request and sends nothing. This is a known limit of the engine's status table.
 - A `403` or `404` waits for an operator. If the cause is permanent (for example the service account
   lacks the right to create in the table), each request sent for that connection ends up
   `needs_resolution` and holds a queue slot until an operator acts. Fix the account or the
@@ -175,16 +203,19 @@ to ServiceNow, because a class D definition carries none.
   definition, with that connection's service account rights. Mitigation: list the change definition
   only on a connection whose service account is meant to create change requests, and use separate
   connections and service accounts for incidents and changes.
-- The vendor behaviour described here (that `sysparm_fields` is honoured, the `201` answer shape, a
-  `Retry-After` on `429`, the field length limits, which account rights are needed and whether an
-  incident needs more fields) follows ServiceNow's documented Table API. It has not yet been
-  confirmed against a live instance. The pack reads `400`, `401` and `429` as
-  "ServiceNow did not act on it". `401` and `429` are sent again after the wait (a `429` ends `dead` instead when its
-  `Retry-After` is longer than the request's remaining life, at most 72 hours, or when it arrives
-  after the request expired); `400` ends the request `dead`. A `403` or `404` is read as ambiguous
-  and waits for an operator. Whether ServiceNow, or a gateway in front of it, can send any of these
-  after the record was created is not confirmed against a live instance, and an end-to-end run will
-  confirm it.
+- Checked on a ServiceNow developer instance: the `201` answer, `sysparm_fields` being honoured, the
+  trace fields, the incident fields, a normal change, that a risk of 1 is not stored, the `401` for
+  an unknown user and the redirect for a wrong path (all above). Not checked there, and so expected
+  from ServiceNow's documented Table API and to be confirmed on the target instance: that a risk of
+  2, 3 or 4 is stored, a `Retry-After` on `429`, a `400` for a refused record, the `403` and `404`
+  answers, which account rights are needed, whether an incident needs more fields, standard and
+  emergency changes, and the urgency and impact scale beyond the value 3 for both. The pack reads
+  `400`, `401` and `429` as "ServiceNow did not act on it". `401` and `429` are sent again after the
+  wait (a `429` ends `dead` instead when its `Retry-After` is longer than the request's remaining
+  life, at most 72 hours, or when it arrives after the request expired); `400` ends the request
+  `dead`. A `403` or `404` is read as ambiguous and waits for an operator. Whether ServiceNow, or a
+  gateway in front of it, can send any of these after the record was created is not confirmed
+  against a live instance.
 - Restoring a backup or promoting a lagging standby can bring back a request that was already sent
   (see [the sender's operator notes](outbound-sender.md#for-the-operator)); check ServiceNow before
   sending such a request again.
