@@ -472,6 +472,7 @@ struct FakeWin {
     RegRead cloud = reg_root(2);
     RegRead enrol = reg_root(2);
     std::vector<std::string> subkeys; // every subkey asked for
+    std::map<std::string, std::vector<std::string>> value_names; // the names asked for, per subkey
 
     FakeWin(std::uint32_t join_status = kWorkgroup) {
         join.status = BoundedStatus::Completed;
@@ -481,6 +482,7 @@ struct FakeWin {
         const WindowsOs os{[this] { return join; },
                            [this](const yuzu::agent::win::RegRequest& r) {
                                subkeys.push_back(r.hklm_subkey);
+                               value_names[r.hklm_subkey] = r.value_names;
                                CHECK(r.each_child);
                                return r.hklm_subkey == kCloudJoinKey ? cloud : enrol;
                            }};
@@ -504,6 +506,19 @@ TEST_CASE("W1 the real not-enrolled shape: workgroup, no cloud key, internal chi
     CHECK(p.reason.empty());
     CHECK(p.rows == V{"plane|workgroup", "mdm_enrolled|false", "mdm_provider|-", "tenant_id|-"});
     CHECK(f.subkeys == V{kCloudJoinKey, kEnrollmentsKey});
+    // the privacy contract: only these values are ever requested (no user name, no e-mail)
+    CHECK(f.value_names.size() == 2);
+    CHECK(f.value_names[kCloudJoinKey] == V{"TenantId"});
+    CHECK(f.value_names[kEnrollmentsKey] == V{"EnrollmentState", "DiscoveryServiceFullURL"});
+}
+
+TEST_CASE("W1b workgroup host, both keys absent: supported, nothing disclosed",
+          "[mgmt_posture][windows]") {
+    FakeWin f; // both roots answer win_error 2
+    const auto p = f.run();
+    CHECK(p.status == StatusState::supported);
+    CHECK(p.reason.empty());
+    CHECK(p.rows == V{"plane|workgroup", "mdm_enrolled|false", "mdm_provider|-", "tenant_id|-"});
 }
 
 TEST_CASE("W2 domain plus Entra plus an enrolment is hybrid", "[mgmt_posture][windows]") {

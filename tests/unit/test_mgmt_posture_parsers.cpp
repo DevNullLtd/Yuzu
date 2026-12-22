@@ -425,6 +425,15 @@ TEST_CASE("parse_enrollments: refused and failed values and children, root clean
         REQUIRE(e.faults.size() == 1);
         CHECK(e.faults[0].cause == "win32_13");
     }
+    SECTION("URL present with 234: over the value cap, failed") {
+        const auto e = parse_enrollments(
+            reg({enrol("A", broken_val(url_of("https://x.example.com"), 234))}));
+        CHECK(e.undetermined);
+        CHECK(e.enrolled.empty());
+        REQUIRE(e.faults.size() == 1);
+        CHECK_FALSE(e.faults[0].refused);
+        CHECK(e.faults[0].cause == "win32_234");
+    }
     SECTION("URL present, state refused") {
         const auto e = parse_enrollments(
             reg({enrol("A", url_of("https://x.example.com"), missing_val("EnrollmentState", 5))}));
