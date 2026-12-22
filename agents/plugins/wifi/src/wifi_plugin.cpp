@@ -33,6 +33,7 @@
 #include <yuzu/string_utils.hpp> // yuzu::util::safe_output_field (plg-H1)
 
 #include "wifi_parsers.hpp"
+#include "wifi_win.hpp"
 
 #include <format>
 #include <string>
@@ -68,6 +69,9 @@
 #include <win_str.hpp>  // shared yuzu::win wide<->UTF-8 helpers (#1681)
 #include <wlanapi.h>
 #pragma comment(lib, "wlanapi.lib")
+
+#include <yuzu/agent/bounded_status.hpp> // forward_bounded_failure
+#include <yuzu/agent/win_wlan.hpp>       // the bounded WLAN reads (agent-core)
 #endif
 
 namespace {
@@ -621,38 +625,34 @@ NmConnectedResult query_nm_connected() {
 // behaviour-identical to the old NUL-terminated wide_to_utf8 for valid input.
 using yuzu::win::from_wide;
 
-// Convert DOT11_AUTH_ALGORITHM to human-readable string
-const char* auth_to_string(DOT11_AUTH_ALGORITHM auth) {
-    switch (auth) {
-    case DOT11_AUTH_ALGO_80211_OPEN:
-        return "Open";
-    case DOT11_AUTH_ALGO_80211_SHARED_KEY:
-        return "WEP-Shared";
-    case DOT11_AUTH_ALGO_WPA:
-        return "WPA-Enterprise";
-    case DOT11_AUTH_ALGO_WPA_PSK:
-        return "WPA-PSK";
-    case DOT11_AUTH_ALGO_WPA_NONE:
-        return "WPA-None";
-    case DOT11_AUTH_ALGO_RSNA:
-        return "WPA2-Enterprise";
-    case DOT11_AUTH_ALGO_RSNA_PSK:
-        return "WPA2-PSK";
-    default:
-        return "Unknown";
-    }
-}
+// The pure names in wifi_win.hpp are bound to the SDK here, by the compiler.
+namespace wifi_win = yuzu::wifi::win;
+static_assert(wifi_win::kAuthOpen == static_cast<std::uint32_t>(DOT11_AUTH_ALGO_80211_OPEN));
+static_assert(wifi_win::kAuthSharedKey == static_cast<std::uint32_t>(DOT11_AUTH_ALGO_80211_SHARED_KEY));
+static_assert(wifi_win::kAuthWpa == static_cast<std::uint32_t>(DOT11_AUTH_ALGO_WPA));
+static_assert(wifi_win::kAuthWpaPsk == static_cast<std::uint32_t>(DOT11_AUTH_ALGO_WPA_PSK));
+static_assert(wifi_win::kAuthWpaNone == static_cast<std::uint32_t>(DOT11_AUTH_ALGO_WPA_NONE));
+static_assert(wifi_win::kAuthRsna == static_cast<std::uint32_t>(DOT11_AUTH_ALGO_RSNA));
+static_assert(wifi_win::kAuthRsnaPsk == static_cast<std::uint32_t>(DOT11_AUTH_ALGO_RSNA_PSK));
+static_assert(wifi_win::kAuthWpa3Ent192 == static_cast<std::uint32_t>(DOT11_AUTH_ALGO_WPA3_ENT_192));
+static_assert(wifi_win::kAuthWpa3Sae == static_cast<std::uint32_t>(DOT11_AUTH_ALGO_WPA3_SAE));
+static_assert(wifi_win::kAuthOwe == static_cast<std::uint32_t>(DOT11_AUTH_ALGO_OWE));
+static_assert(wifi_win::kAuthWpa3Ent == static_cast<std::uint32_t>(DOT11_AUTH_ALGO_WPA3_ENT));
+static_assert(wifi_win::kBssInfrastructure == static_cast<std::uint32_t>(dot11_BSS_type_infrastructure));
+static_assert(wifi_win::kBssIndependent == static_cast<std::uint32_t>(dot11_BSS_type_independent));
+static_assert(wifi_win::kStateConnected == static_cast<std::uint32_t>(wlan_interface_state_connected));
 
-// Convert DOT11_BSS_TYPE to string
-const char* bss_type_to_string(DOT11_BSS_TYPE bss) {
-    switch (bss) {
-    case dot11_BSS_type_infrastructure:
-        return "Infrastructure";
-    case dot11_BSS_type_independent:
-        return "Ad-hoc";
-    default:
-        return "Unknown";
-    }
+/// Writes the answer's rows and status; the one place an action ends on Windows.
+int write_answer(yuzu::CommandContext& ctx, const wifi_win::Answer& answer,
+                 yuzu::agent::BoundedStatus read_status) {
+    for (const auto& row : answer.rows)
+        ctx.write_output(row);
+    if (answer.status)
+        ctx.set_result_status(answer.status->status, answer.status->completeness,
+                              answer.status->provenance);
+    // Sets nothing for a completed read.
+    yuzu::agent::forward_bounded_failure(ctx, read_status, "wifi:wlan");
+    return answer.rc;
 }
 #endif
 
@@ -664,54 +664,9 @@ int do_list_networks(yuzu::CommandContext& ctx) {
     (void)clock;
 #endif
 #ifdef _WIN32
-    HANDLE client = nullptr;
-    DWORD negotiated_version = 0;
-    DWORD result = WlanOpenHandle(2, nullptr, &negotiated_version, &client);
-    if (result != ERROR_SUCCESS) {
-        ctx.write_output("wifi|error|Cannot open WLAN handle|0|0|none");
-        return 1;
-    }
-
-    PWLAN_INTERFACE_INFO_LIST iface_list = nullptr;
-    result = WlanEnumInterfaces(client, nullptr, &iface_list);
-    if (result != ERROR_SUCCESS || !iface_list || iface_list->dwNumberOfItems == 0) {
-        ctx.write_output("wifi|error|No wireless interfaces found|0|0|none");
-        if (iface_list)
-            WlanFreeMemory(iface_list);
-        WlanCloseHandle(client, nullptr);
-        return 0;
-    }
-
-    for (DWORD i = 0; i < iface_list->dwNumberOfItems; ++i) {
-        auto& iface = iface_list->InterfaceInfo[i];
-
-        PWLAN_AVAILABLE_NETWORK_LIST net_list = nullptr;
-        result = WlanGetAvailableNetworkList(client, &iface.InterfaceGuid, 0, nullptr, &net_list);
-        if (result != ERROR_SUCCESS || !net_list)
-            continue;
-
-        for (DWORD j = 0; j < net_list->dwNumberOfItems; ++j) {
-            auto& net = net_list->Network[j];
-
-            // Convert SSID (raw bytes) to string
-            std::string ssid(reinterpret_cast<const char*>(net.dot11Ssid.ucSSID),
-                             net.dot11Ssid.uSSIDLength);
-            if (ssid.empty())
-                ssid = "<hidden>";
-
-            auto signal = net.wlanSignalQuality; // 0-100%
-            auto security = auth_to_string(net.dot11DefaultAuthAlgorithm);
-            auto bss_type = bss_type_to_string(net.dot11BssType);
-            bool connected = (net.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED) != 0;
-
-            ctx.write_output(std::format("wifi|{}|{}|{}|{}|{}", sof(ssid), signal, sof(security),
-                                         sof(bss_type), connected ? "true" : "false"));
-        }
-        WlanFreeMemory(net_list);
-    }
-
-    WlanFreeMemory(iface_list);
-    WlanCloseHandle(client, nullptr);
+    // Every WLAN call has no deadline of its own, so agent-core bounds the whole read.
+    const auto read = yuzu::agent::win::read_wlan_networks(yuzu::agent::win::kWlanDeadline);
+    return write_answer(ctx, wifi_win::list_networks_answer(read), read.status);
 
 #elif defined(__linux__)
 #if defined(YUZU_HAVE_LIBSYSTEMD)
@@ -1001,7 +956,8 @@ int do_connected(yuzu::CommandContext& ctx) {
             conn_attrs->wlanAssociationAttributes.dot11Ssid.uSSIDLength);
 
         auto signal = conn_attrs->wlanAssociationAttributes.wlanSignalQuality;
-        auto security = auth_to_string(conn_attrs->wlanSecurityAttributes.dot11AuthAlgorithm);
+        auto security = wifi_win::auth_algorithm_name(
+            static_cast<std::uint32_t>(conn_attrs->wlanSecurityAttributes.dot11AuthAlgorithm));
 
         // Format BSSID
         auto* bssid = conn_attrs->wlanAssociationAttributes.dot11Bssid;
