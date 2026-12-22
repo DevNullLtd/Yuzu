@@ -19,19 +19,24 @@
 
 #include <base64.hpp>
 #include <certificates_discover.hpp>
+#include <protocols_action.hpp>
 
 #include "certificates_counting_fakes.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
 
 namespace cd = yuzu::certificates_discover;
+namespace cp = yuzu::certificates_protocols;
 namespace cc = yuzu::test::certcount;
 namespace sc = yuzu::shared::cert;
+namespace st = yuzu::shared::sealed_token;
 namespace fsw = yuzu::shared::fs_walk;
 
 namespace {
@@ -734,5 +739,282 @@ TEST_CASE("a resumed scan reads no source before the cursor's, and each source a
             CHECK(middle.page_calls > 3);
             CHECK(middle.items_returned > 600);
         }
+    }
+}
+
+// ---- protocols: a source is collected once, and what its reads serve from the collection costs no file ----
+
+namespace {
+
+/// The files of a protocols source and what is asked of them: every read of a file is counted by its path, and each read
+/// charges the slice's work clock, which runs out when `budget` ticks are spent (the clock restarts with each slice's boundaries).
+struct CountingConfig {
+    std::size_t files = 0, rows_per_file = 0;
+    std::map<std::string, std::size_t> reads; ///< read_file calls by path
+    std::size_t bytes_read = 0;
+    std::size_t collections = 0; ///< runs of the source's leg
+    std::size_t per_read = 0, budget = static_cast<std::size_t>(-1), spent = 0;
+    std::string id = "linux.counting";
+
+    [[nodiscard]] std::string path_of(std::size_t f) const { return "/etc/counting/file" + std::to_string(f) + ".conf"; }
+    [[nodiscard]] std::string text_of(std::size_t f) const {
+        std::string out;
+        for (std::size_t i = 0; i < rows_per_file; ++i)
+            out += "line-" + std::to_string(f * rows_per_file + i) + "\n";
+        return out;
+    }
+
+    [[nodiscard]] cp::Boundaries boundaries() {
+        cp::Boundaries b;
+        b.read_file = [this](const std::string& path) {
+            ++reads[path];
+            spent += per_read;
+            const std::string text = text_of(std::stoull(path.substr(path.find("file") + 4)));
+            bytes_read += text.size();
+            cp::FileRead r;
+            r.status = cp::ReadStatus::ok;
+            r.text = yuzu::shared::SecretBytes(std::string_view(text));
+            return r;
+        };
+        b.out_of_time = [this] { return spent >= budget; };
+        return b;
+    }
+
+    /// The source: its leg reads each file whole and emits one setting a line, as a config source does.
+    [[nodiscard]] cp::SourceSpec spec() {
+        cp::SourceSpec s;
+        s.id = id;
+        s.family = cp::Family::tls;
+        s.implementation = "counting";
+        s.source_kind = "file";
+        s.collect = [this](const cp::Boundaries& bd, const cp::RowSink& sink) {
+            ++collections;
+            cp::SourceEnd end;
+            for (std::size_t f = 0; f < files; ++f) {
+                if (bd.out_of_time && bd.out_of_time()) {
+                    end.interrupted = true;
+                    return end;
+                }
+                const cp::FileRead file = bd.read_file(path_of(f));
+                const std::string_view text = file.text.view();
+                for (std::size_t at = 0; at < text.size();) {
+                    const std::size_t nl = text.find('\n', at);
+                    cp::Setting row;
+                    row.family = cp::Family::tls;
+                    row.implementation = "counting";
+                    row.role = cp::Role::both;
+                    row.origin = cp::Origin::explicit_;
+                    row.source_id = id;
+                    row.locator = path_of(f);
+                    row.scope = "global";
+                    row.key = "line";
+                    row.value = std::string(text.substr(at, nl - at));
+                    if (!sink(cp::Row{std::move(row)})) {
+                        end.interrupted = true;
+                        return end;
+                    }
+                    ++end.rows;
+                    at = nl + 1;
+                }
+            }
+            return end;
+        };
+        return s;
+    }
+};
+
+/// A collection holder that keeps one collection, as the plugin's does; `drop` forgets it, as a holder that kept nothing.
+struct CountingCollection final : cp::CollectionSlot {
+    cp::ProtoCollection held;
+    std::size_t gets = 0;
+    cp::ProtoCollection& get() override {
+        ++gets;
+        return held;
+    }
+    void drop() { held = cp::ProtoCollection{}; }
+};
+
+struct ProtoRunOptions {
+    cp::CollectionSlot* collection = nullptr;
+    CountingCollection* drop_between = nullptr; ///< dropped before every slice but the first
+    std::size_t collection_bytes = cp::kMaxCollectionBytes;
+    std::size_t slice_bytes = 192u << 10;
+};
+
+/// The slices of one `protocols` call to the end of its cursor, over `config`'s one source.
+cc::SlicesRun run_protocol_slices(CountingConfig& config, const ProtoRunOptions& options = {}) {
+    st::Key key{};
+    key.fill(7);
+    const std::vector<cp::SourceSpec> plan = {config.spec()};
+    cc::SlicesRun out;
+    std::string cursor;
+    for (std::size_t n = 0; n < 500; ++n) {
+        if (n > 0 && options.drop_between)
+            options.drop_between->drop();
+        const cp::ProtoRequest req = cp::parse_protocols_request([&](std::string_view name) { return name == "cursor" ? cursor : std::string{}; });
+        cp::ProtoEnv env;
+        env.request = &req;
+        env.plan = plan;
+        env.key.value = key;
+        env.make_boundaries = [&config](std::chrono::steady_clock::time_point) {
+            config.spent = 0; // the clock of one slice
+            return config.boundaries();
+        };
+        env.clock = [] { return std::chrono::steady_clock::time_point{}; };
+        env.slice_bytes = options.slice_bytes;
+        env.tail_reserve = 4u << 10;
+        env.collection = options.collection;
+        env.collection_bytes = options.collection_bytes;
+        cc::SliceRows rows;
+        const cd::SliceResult result = cd::run_slice(cp::protocols_slice_env(env), [&](std::string_view row) { rows.emplace_back(row); });
+        out.status.push_back(result.status);
+        cursor.clear();
+        for (const std::string& row : rows)
+            if (row.starts_with("cursor|"))
+                cursor = row.substr(7);
+        out.slices.push_back(std::move(rows));
+        if (cursor.empty())
+            break;
+    }
+    return out;
+}
+
+/// What one collection charges for one of `config`'s rows, so a bound can be set in rows.
+std::size_t row_charge_of(CountingConfig& config) {
+    const cp::Boundaries bd = config.boundaries();
+    std::size_t charge = 0;
+    const auto spec = config.spec();
+    (void)spec.collect(bd, [&](const cp::Row& row) {
+        charge = cp::collection_charge(row);
+        return false;
+    });
+    config.reads.clear();
+    config.bytes_read = 0;
+    config.collections = 0;
+    return charge;
+}
+
+std::string source_coverage(const cc::SlicesRun& run, const std::string& id) {
+    std::string last;
+    for (const auto& slice : run.slices)
+        for (const std::string& row : slice)
+            if (row.starts_with("coverage|" + id + "|"))
+                last = row;
+    return last;
+}
+
+} // namespace
+
+TEST_CASE("a protocols source of 20,000 rows is read once however many slices deliver it", "[certificates_resume][protocols_collection]") {
+    CountingConfig config;
+    config.files = 20;
+    config.rows_per_file = 1000;
+    CountingCollection held;
+    ProtoRunOptions options;
+    options.collection = &held;
+    const cc::SlicesRun run = run_protocol_slices(config, options);
+    REQUIRE(run.slices.size() > 5);
+    CHECK(run.count("proto") == 20000);
+    CHECK(config.collections == 1);
+    for (std::size_t f = 0; f < config.files; ++f)
+        CHECK(config.reads[config.path_of(f)] == 1);
+    std::size_t total = 0;
+    for (std::size_t f = 0; f < config.files; ++f)
+        total += config.text_of(f).size();
+    CHECK(config.bytes_read == total);
+    CHECK(source_coverage(run, config.id).contains("|complete|"));
+}
+
+TEST_CASE("a protocols collection dropped between slices is collected once for each slice and the answer is scan-equal",
+          "[certificates_resume][protocols_collection]") {
+    CountingConfig config;
+    config.files = 20;
+    config.rows_per_file = 1000;
+    CountingCollection held;
+    ProtoRunOptions kept;
+    kept.collection = &held;
+    const cc::SlicesRun with = run_protocol_slices(config, kept);
+
+    config.reads.clear();
+    config.collections = 0;
+    CountingCollection dropped;
+    ProtoRunOptions options;
+    options.collection = &dropped;
+    options.drop_between = &dropped;
+    const cc::SlicesRun without = run_protocol_slices(config, options);
+    REQUIRE(without.slices.size() == with.slices.size());
+    CHECK(config.collections == without.slices.size()); // each slice runs the source once and replays its prefix
+    for (std::size_t f = 0; f < config.files; ++f)
+        CHECK(config.reads[config.path_of(f)] == without.slices.size());
+    CHECK(cc::scan_equal(with.slices, without.slices));
+}
+
+TEST_CASE("a protocols source over the collection's byte bound is collected once for each window and delivered whole",
+          "[certificates_resume][protocols_collection]") {
+    CountingConfig config;
+    config.files = 20;
+    config.rows_per_file = 100;
+    const std::size_t charge = row_charge_of(config);
+    const cc::SlicesRun whole = [&] {
+        CountingCollection held;
+        ProtoRunOptions options;
+        options.collection = &held;
+        return run_protocol_slices(config, options);
+    }();
+    CHECK(config.collections == 1);
+
+    config.reads.clear();
+    config.collections = 0;
+    CountingCollection held;
+    ProtoRunOptions options;
+    options.collection = &held;
+    options.collection_bytes = 700 * charge; // 700 rows a window: 2,000 rows are three windows
+    const cc::SlicesRun windows = run_protocol_slices(config, options);
+    CHECK(windows.count("proto") == 2000);
+    CHECK(config.collections == 3);
+    // each window runs the source from its start up to the file of its first row past the window
+    std::size_t expected = 0;
+    for (std::size_t w = 0; w < 3; ++w)
+        expected += (std::min)(config.files, 7 * (w + 1) + 1);
+    std::size_t made = 0;
+    for (const auto& [path, n] : config.reads)
+        made += n;
+    CHECK(made == expected);
+    CHECK(cc::scan_equal(whole.slices, windows.slices));
+}
+
+TEST_CASE("a protocols replay the slice clock cannot finish ends the source partial after the rows it delivered; one that fits delivers it whole",
+          "[certificates_resume][protocols_collection]") {
+    CountingConfig config;
+    config.files = 20;
+    config.rows_per_file = 100;
+    config.per_read = 10; // each file read charges ten ticks of the slice's clock
+    const std::size_t charge = row_charge_of(config);
+
+    {   // 120 ticks are twelve file reads: the second window's replay runs out before it reaches its next row
+        config.budget = 120;
+        CountingCollection held;
+        ProtoRunOptions options;
+        options.collection = &held;
+        options.collection_bytes = 700 * charge;
+        const cc::SlicesRun cut = run_protocol_slices(config, options);
+        const std::size_t delivered = cut.count("proto");
+        CHECK(delivered >= 700);
+        CHECK(delivered < 2000);
+        const std::string row = source_coverage(cut, config.id);
+        CHECK(row.contains("|partial|source_work_budget|"));
+    }
+    {   // 1,000 ticks fit every replay the three windows make, even the three of them in one slice
+        config.budget = 1000;
+        config.reads.clear();
+        config.collections = 0;
+        CountingCollection held;
+        ProtoRunOptions options;
+        options.collection = &held;
+        options.collection_bytes = 700 * charge;
+        const cc::SlicesRun fits = run_protocol_slices(config, options);
+        CHECK(fits.count("proto") == 2000);
+        CHECK(config.collections == 3);
+        CHECK(source_coverage(fits, config.id).contains("|complete|"));
     }
 }
