@@ -94,9 +94,11 @@ device whose mount point a later mount covers is not listed as mounted there.
 ### D6. One matcher
 
 A path is judged against the network mounts by `under_network_mount` and `touches_network_mount`
-(`network_fstype.hpp`): a component-boundary test, in which a mount at `/` covers every path. A plugin
-keeps no matcher of its own; the virtualization plugin's data-root test and its socket-bind test call
-this one.
+(`network_fstype.hpp`): a component-boundary test, in which a mount at `/` covers every path. The plugins
+in the Consumers table that name this matcher call it, and the virtualization plugin's data-root test and
+its socket-bind test are among them. Two tests sit outside it and are listed under Migration debt:
+`local_path::posix_under_mount` (`local_path_policy.hpp`), the guard's test of a resolved path against its
+refused mounts, with its callers, and the `components` plugin's own `within` in `plan_targets`.
 
 ### D7. A checked open judges the run-start mounts again
 
@@ -143,7 +145,8 @@ the plugin READMEs that rely on the refusal.
 2. A table that cannot be had whole is a refusal or `unknown`, never an empty list. A refused line leaves the
    strict and visibility forms with no answer; the table form carries its count, and a consumer acts on it.
 3. A mount point is held by its last entry.
-4. A path is judged against network mounts by one matcher.
+4. A path is judged against network mounts by one matcher in every plugin the Consumers table names for it;
+   the two exceptions are the rows of Migration debt under D6.
 5. A checked open that was given the run-start mounts refuses a path on one of them before it opens.
 
 ## Trace
