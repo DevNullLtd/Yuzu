@@ -1673,6 +1673,52 @@ TEST_CASE("held leg: a call that does not own the slot never releases it, whatev
     CHECK(r.held.holds());
 }
 
+TEST_CASE("kept carry: only an answer that may continue and carries a cursor leaves the carry for the next call",
+          "[certificates_discover_legs][held_leg][kept_carry]") {
+    for (const char* status : {"ok", "busy", "partial"}) {
+        CHECK(cd::leaves_carry_to_continue(status, true));
+        CHECK_FALSE(cd::leaves_carry_to_continue(status, false)); // an answer with no cursor: nothing to continue
+    }
+    CHECK_FALSE(cd::leaves_carry_to_continue("invalid", true));        // a refused cursor
+    CHECK_FALSE(cd::leaves_carry_to_continue("internal_error", true)); // a failed slice
+
+    using Holder = yuzu::shared::fs_walk::KeptLeg<int>;
+    Holder held{std::chrono::minutes(5)};
+    const Holder::Clock::time_point now = Holder::Clock::time_point{} + std::chrono::hours(1);
+    const auto fill = [&] { (void)held.take("key", now, [] { return 7; }); };
+
+    fill();
+    {
+        cd::KeptRelease<Holder> release(held, true);
+        release.settle(true);
+    }
+    CHECK(held.holds());
+    {
+        cd::KeptRelease<Holder> release(held, true);
+        release.settle(false);
+    }
+    CHECK_FALSE(held.holds());
+
+    fill();
+    try { // a slice that throws never settles
+        cd::KeptRelease<Holder> release(held, true);
+        throw std::runtime_error("slice");
+    } catch (const std::runtime_error&) {
+    }
+    CHECK_FALSE(held.holds());
+
+    fill();
+    {
+        cd::KeptRelease<Holder> release(held, false); // a call that does not own the slot touches nothing
+        release.settle(false);
+    }
+    CHECK(held.holds());
+    {
+        const cd::KeptRelease<Holder> release(held, true, true); // a call that starts anew drops it at construction
+        CHECK_FALSE(held.holds());
+    }
+}
+
 TEST_CASE("held leg: a plan under another key replaces the leg, and the first leg is closed by the time the second is built",
           "[certificates_discover_legs][held_leg]") {
     HeldRig r;

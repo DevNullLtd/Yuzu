@@ -48,32 +48,49 @@ template <class Expired>
     return status != "invalid" && status != "internal_error";
 }
 
-/// The release of the held leg when a walk call ends, as a destructor: built right after the call took the walk slot,
-/// it drops the leg unless settle() was told a slice left a pass to continue (so a slice that throws drops it too),
-/// and does nothing for a call that does not own the slot. The call that owns the slot is the only one that may touch
-/// the leg (certificates_plugin.cpp), and shutdown builds one with no slice to settle.
-class HeldLegRelease {
+/// Whether a slice that answered `status` leaves the carried rest of a read for the next call: the answer is one that
+/// may continue and it carries a cursor (`continues`), the key the carry is kept under.
+[[nodiscard]] constexpr bool leaves_carry_to_continue(std::string_view status, bool continues) noexcept {
+    return continues && leaves_pass_to_continue(status);
+}
+
+/// The release of a kept holder when a call ends, as a destructor: built right after the call took the slot the holder
+/// belongs to, it drops what the holder keeps unless settle() was told the slice left something to continue (so a slice
+/// that throws drops it too), and does nothing for a call that does not own the slot. The call that owns the slot is the
+/// only one that may touch the holder (certificates_plugin.cpp), and shutdown builds one with no slice to settle.
+/// `Holder` is a `fs_walk::KeptLeg`.
+template <class Holder>
+class KeptRelease {
 public:
-    /// `drop_now`: the call that found the held leg expired, or that starts a new pass, drops it here, at
-    /// construction, so no hand-written release stands beside the guard.
-    HeldLegRelease(HeldLeg& held, bool owns_slot, bool drop_now = false) noexcept : held_(held), owns_(owns_slot) {
+    /// `drop_now`: the call that found the holder expired, or that starts a new pass, drops it here, at construction, so
+    /// no hand-written release stands beside the guard.
+    KeptRelease(Holder& held, bool owns_slot, bool drop_now = false) noexcept : held_(held), owns_(owns_slot) {
         if (drop_now)
             held_.drop();
     }
-    HeldLegRelease(const HeldLegRelease&) = delete;
-    HeldLegRelease& operator=(const HeldLegRelease&) = delete;
-    ~HeldLegRelease() {
+    KeptRelease(const KeptRelease&) = delete;
+    KeptRelease& operator=(const KeptRelease&) = delete;
+    ~KeptRelease() {
         if (owns_ && !keep_)
             held_.drop();
     }
 
-    /// The slice ended with the answer `status`.
-    void settle(std::string_view status) noexcept { keep_ = leaves_pass_to_continue(status); }
+    /// The slice left something for the next call to continue (`keep`), or did not.
+    void settle(bool keep) noexcept { keep_ = keep; }
 
 private:
-    HeldLeg& held_;
+    Holder& held_;
     bool owns_;
     bool keep_{false};
+};
+
+/// The release of the held walker leg: kept when the slice's answer leaves a pass to continue.
+class HeldLegRelease : public KeptRelease<HeldLeg> {
+public:
+    using KeptRelease::KeptRelease;
+
+    /// The slice ended with the answer `status`.
+    void settle(std::string_view status) noexcept { KeptRelease::settle(leaves_pass_to_continue(status)); }
 };
 
 } // namespace yuzu::certificates_discover

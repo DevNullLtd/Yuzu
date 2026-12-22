@@ -2370,6 +2370,8 @@ struct SliceResult {
     bool slice_gap = false;
     /// The cause of the first read this slice made that did not answer (Chunk::unanswered), empty when every read did.
     std::string unanswered;
+    /// The answer carries a cursor, so a later call may continue it.
+    bool continues = false;
 
     /// What the governor counts the slice as: `ok` when no coverage row of it named a gap and every read answered,
     /// `gapped` otherwise. A read that did not answer is no gap yet (the next slice asks it again) but the slice did not
@@ -2409,6 +2411,11 @@ struct SliceAnswer {
     /// The counts a cursor carries: what a busy or failed answer to that cursor says.
     [[nodiscard]] static sc::TrailerCounts carried(const CursorState& cur) {
         return {false, cur.prior_gaps, cur.prior_not_attempted};
+    }
+    /// Writes the cursor row: the token the answer ends with.
+    void cursor(std::string_view token) {
+        write(sc::cursor_row(token));
+        result.continues = true;
     }
     [[nodiscard]] SliceResult invalid(std::string_view reason) {
         trailer("invalid", reason, 0);
@@ -2490,7 +2497,7 @@ inline void end_in_source(SliceRun& s, SourceRun& run, std::size_t si, std::stri
     if (env.busy_reason) {
         if (const std::string_view why = env.busy_reason(); !why.empty()) {
             if (!req.cursor.empty())
-                ans.write(sc::cursor_row(req.cursor));
+                ans.cursor(req.cursor);
             ans.trailer("busy", why, cur.sequence, ans.carried(cur));
             return ans.result;
         }
@@ -2815,7 +2822,7 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
     if (s.ended && !s.failed && s.env.yield_reason && unmoved(s.next, s.next_index, cur)) {
         if (const std::string_view why = s.env.yield_reason(); !why.empty()) { // the load cut it: no slice, the cursor goes back
             if (!ans.req.cursor.empty())
-                s.write(sc::cursor_row(ans.req.cursor));
+                ans.cursor(ans.req.cursor);
             ans.trailer("busy", why, cur.sequence, ans.carried(cur));
             return ans.result;
         }
@@ -2826,7 +2833,7 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
         s.write(sc::coverage_row(run.id, run.kind, sc::token(run.tally.state()), run.tally.reasons(), run.objects, run.unit));
     if (s.failed) {
         if (!ans.req.cursor.empty())
-            s.write(sc::cursor_row(ans.req.cursor));
+            ans.cursor(ans.req.cursor);
         ans.trailer("internal_error", "slice_failed", cur.sequence, ans.carried(cur));
         return ans.result;
     }
@@ -2843,7 +2850,7 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
             ans.trailer("internal_error", "cursor_unavailable", cur.sequence);
             return ans.result;
         }
-        s.write(sc::cursor_row(token));
+        ans.cursor(token);
     }
     // a call that finished at once with no source in its plan read nothing: that is an answer, not an empty success
     const bool no_source = !s.ended && s.plan_sources == 0 && cur.sequence == 0;
@@ -2907,7 +2914,7 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
             // a read that did not answer may have dropped any source, a later one included: unless the plan is the list the
             // cursor was issued over, ask again
             if (!plan_unanswered.empty() && detail::done_digest(plan, plan.size()) != cur.plan_digest) {
-                write(sc::cursor_row(req.cursor));
+                ans.cursor(req.cursor);
                 ans.trailer("busy", plan_unanswered, cur.sequence, ans.carried(cur)); // nothing was read
                 return ans.result;
             }

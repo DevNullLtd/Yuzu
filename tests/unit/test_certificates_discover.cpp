@@ -2060,6 +2060,10 @@ TEST_CASE("discover slices: a busy device answers busy with the cursor it was gi
     const Answer busy_first = run(env, req);
     CHECK(busy_first.cursor().empty());
     CHECK(busy_first.trailer().starts_with("discover|busy|device_busy|"));
+    // the answer says whether it carries a cursor: a later call may continue only one that does
+    CHECK(first.result.continues);
+    CHECK(busy.result.continues);
+    CHECK_FALSE(busy_first.result.continues);
     // a busy answer read nothing, so it never claims the search complete: not with a cursor, not without
     CHECK(busy.trailer().contains("|coverage=partial|"));
     CHECK(busy_first.trailer().contains("|coverage=partial|"));
