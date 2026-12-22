@@ -36,6 +36,11 @@
 ///     repeat) appears only in a receiver-dedup mutation whose key is carried in the body: as a
 ///     whole path segment (at most one) and once in the body at the declared pointer. A
 ///     header-carrier mutation may not put it in the path (refused until a pack needs it).
+///   - the request id placeholder {"$request_id":true} is a body leaf only: never a path segment, a
+///     query value or a header part, and it is allowed in a definition of any guarantee class. It
+///     stands for a value the server supplies for the vendor to store, and it is not a variable,
+///     so it has no data class and adds no wire key. Any other value of the key is refused
+///     (BadPlaceholder).
 ///   - an extraction cannot read the response header Set-Cookie, Set-Cookie2, Cookie,
 ///     Authorization, Proxy-Authorization, WWW-Authenticate or Proxy-Authenticate (any letter
 ///     case), or the whole body (an empty pointer).

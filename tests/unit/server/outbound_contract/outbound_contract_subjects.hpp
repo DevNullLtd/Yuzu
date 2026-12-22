@@ -10,7 +10,9 @@
 ///
 /// The two subjects:
 ///  - `servicenow_table`: the shipped pack, read from `kBundledOutboundPacks` (the bytes the server
-///    embeds), guarantee class none, Basic auth.
+///    embeds), guarantee class none, Basic auth, two definitions (an incident and a normal change).
+///    Both write the Yuzu request id and a constant display name into the record's correlation
+///    fields.
 ///  - `fixture_event_api`: a synthetic second vendor shape read from the test fixture directory
 ///    (`YUZU_TEST_FIXTURE_DIR`), guarantee class receiver_dedup with a header key carrier, an API
 ///    key header. It is not embedded in the server.
@@ -46,6 +48,10 @@ using Headers = std::vector<std::pair<std::string, std::string>>;
 /// The wire key every render in the suite is given. A definition without a receiver-dedup
 /// guarantee ignores it (the suite checks that); one with the guarantee needs a valid key.
 inline constexpr std::string_view kProbeKey = "wirekey-0123456789";
+
+/// The Yuzu request id every render in the suite is given. A definition without the request id
+/// placeholder ignores it (the suite checks that); one with it writes it into the body.
+inline constexpr std::string_view kProbeRequestId = "3f2b8c1e-5a47-4d09-9b6e-7c1d2a8e4f60";
 
 /// One declared variable as the pack must declare it, and a valid value to render it with.
 struct VariableExpect {
@@ -121,8 +127,9 @@ struct Subject {
     std::optional<std::string> (*load)() = nullptr; ///< the pack bytes; nullopt when not found
     GuaranteeData guarantee;
     AuthData auth;
-    std::string wire_key_header; ///< header the wire key travels in; empty: the pack sends none
-    std::string reference_name;  ///< the name of the reference extraction
+    std::string wire_key_header;     ///< header the wire key travels in; empty: the pack sends none
+    std::string reference_name;      ///< the name of the reference extraction
+    bool request_id_in_body = false; ///< the pack writes the request id into the body
     std::vector<DefinitionData> definitions;
     ResponseRow success;                   ///< the declared success, rule 0
     std::vector<ResponseRow> declared;     ///< the other declared rules
@@ -226,8 +233,11 @@ inline std::vector<ResponseRow> servicenow_declared() {
         with_retry_after(with_header(by_rule(row(429, "", O::Throttled), 2), "Retry-After", "30"),
                          std::chrono::seconds{30}),
         by_rule(row(400, R"json({"error":{"message":"Invalid request"}})json", O::Rejected), 3),
-        by_rule(row(403, R"json({"error":{"message":"Insufficient rights"}})json", O::Rejected), 4),
-        by_rule(row(404, R"json({"error":{"message":"No Record found"}})json", O::Rejected), 4),
+        // A 403 or a 404 may follow a record that was created, so the pack reads both as ambiguous
+        // (waits for an operator), not as a refusal.
+        by_rule(row(403, R"json({"error":{"message":"Insufficient rights"}})json", O::Ambiguous),
+                4),
+        by_rule(row(404, R"json({"error":{"message":"No Record found"}})json", O::Ambiguous), 4),
     };
 }
 
@@ -324,7 +334,7 @@ inline Subject servicenow_subject() {
     Subject s;
     s.label = "servicenow_table";
     s.pack_name = "servicenow_table";
-    s.pack_version = 1;
+    s.pack_version = 2;
     s.load = &load_servicenow;
     s.guarantee.receiver_dedup = false;
     s.auth.scheme = ob::AuthScheme::Basic;
@@ -334,6 +344,7 @@ inline Subject servicenow_subject() {
     s.auth.wire_header = "Authorization";
     s.auth.wire_header_value = "Basic c3ZjLXRlc3Q6cHctdGVzdC0wMDAx";
     s.reference_name = "number";
+    s.request_id_in_body = true;
 
     DefinitionData incident;
     incident.id = "create_incident";
@@ -345,8 +356,11 @@ inline Subject servicenow_subject() {
     };
     incident.path_and_query = "/api/now/table/incident?sysparm_fields=number%2Csys_id";
     incident.headers = {{"Accept", "application/json"}};
+    // Keys are sorted; the two trace fields come first, ahead of "description".
     incident.body =
-        R"json({"description":"Spooler stopped.\nRestart \"did not\" help.","impact":3,)json"
+        R"json({"correlation_display":"Yuzu",)json"
+        R"json("correlation_id":"3f2b8c1e-5a47-4d09-9b6e-7c1d2a8e4f60",)json"
+        R"json("description":"Spooler stopped.\nRestart \"did not\" help.","impact":3,)json"
         R"json("short_description":"Printer on floor 2 is offline","urgency":2})json";
     incident.refused = {
         {"short_description", repeat('a', 161), RF::BadValue},
@@ -366,7 +380,40 @@ inline Subject servicenow_subject() {
         {"impact", "3"},
     };
 
-    s.definitions = {std::move(incident)};
+    DefinitionData change;
+    change.id = "create_normal_change";
+    change.variables = {
+        {"short_description", VT::String, DC::Personal, "Replace core switch firmware"},
+        {"description", VT::String, DC::Personal, "Window 22:00-23:00.\nRollback: \"v2.1\"."},
+        {"risk", VT::Integer, DC::Operational, "2"},
+        {"assignment_group", VT::String, DC::Operational, "5f8e2a1c9d3b4e7f8a6c0b1d2e3f4a5b"},
+    };
+    change.path_and_query = "/api/now/table/change_request?sysparm_fields=number%2Csys_id";
+    change.headers = {{"Accept", "application/json"}};
+    // Keys are sorted. The change type is a constant of the definition, never a variable.
+    change.body = R"json({"assignment_group":"5f8e2a1c9d3b4e7f8a6c0b1d2e3f4a5b",)json"
+                  R"json("correlation_display":"Yuzu",)json"
+                  R"json("correlation_id":"3f2b8c1e-5a47-4d09-9b6e-7c1d2a8e4f60",)json"
+                  R"json("description":"Window 22:00-23:00.\nRollback: \"v2.1\".","risk":2,)json"
+                  R"json("short_description":"Replace core switch firmware","type":"normal"})json";
+    change.refused = {
+        {"short_description", repeat('a', 161), RF::BadValue},
+        {"description", repeat('d', 4001), RF::BadValue},
+        {"risk", "0", RF::BadValue},
+        {"risk", "5", RF::BadValue},
+        {"risk", "high", RF::BadValue},
+        // A group name pasted where the id belongs is refused before send when it is too long.
+        {"assignment_group", repeat('g', 33), RF::BadValue},
+    };
+    change.edges = {
+        {"short_description", repeat('a', 160)},
+        {"description", repeat('d', 4000)},
+        {"risk", "1"},
+        {"risk", "4"},
+        {"assignment_group", repeat('g', 32)},
+    };
+
+    s.definitions = {std::move(incident), std::move(change)};
 
     s.success = with_reference(
         by_rule(row(201, R"json({"result":{"number":"INC0010001","sys_id":"0a1b2c"}})json",
