@@ -27,13 +27,12 @@ inline std::optional<std::string> gate_refusal_as_jsonrpc(std::string_view reque
                                                           int http_status,
                                                           std::string_view rest_body,
                                                           std::string_view header_cid) {
+    // The id comes from the same depth-guarded parse every MCP request goes through, so it is
+    // echoed verbatim (integer, string or fractional); a body that does not parse, or has no
+    // id, answers null.
     nlohmann::json id = nullptr;
-    const auto request = nlohmann::json::parse(request_body, nullptr, /*allow_exceptions=*/false);
-    if (request.is_object()) {
-        const auto it = request.find("id");
-        if (it != request.end() && (it->is_string() || it->is_number_integer()))
-            id = *it;
-    }
+    if (const auto request = parse_request(request_body); request && request->id)
+        id = *request->id;
     const auto rest = nlohmann::json::parse(rest_body, nullptr, /*allow_exceptions=*/false);
     const nlohmann::json empty = nlohmann::json::object();
     const auto& err = (rest.is_object() && rest.contains("error") && rest["error"].is_object())
