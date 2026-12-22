@@ -524,14 +524,26 @@ require_stopped() {
 # The session helper's job is loaded in the gui domain of every signed-in user, and launchd keeps a
 # loaded definition, so install and restore boot the job out and the agent's next call loads the plist
 # now on disk. One bootout per uid that owns a loginwindow process: the process table lists a
-# directory account's session exactly as a local account's, and uid 0 is no GUI session. Best effort:
-# a user who is not signed in has no job loaded.
+# directory account's session exactly as a local account's, and uid 0 is no GUI session.
+# A user who is not signed in has no job loaded. Returns 1 if a job is still loaded after the wait.
 boot_out_session_helpers() {
-    local uid command
+    local uid command waited remaining=0
     while read -r uid command; do
         [[ "$uid" =~ ^[1-9][0-9]*$ && "$command" == */loginwindow ]] || continue
         launchctl bootout "gui/$uid/$HELPER_LABEL" >/dev/null 2>&1 || true
+        # Bootout returns before the job is gone, as the daemon's does: wait for it, bounded at 20 s.
+        waited=0
+        while launchctl print "gui/$uid/$HELPER_LABEL" >/dev/null 2>&1; do
+            if [[ "$waited" -ge 40 ]]; then
+                echo "ERROR: the session helper job of uid $uid is still loaded; it keeps its previous definition until that user signs out" >&2
+                remaining=1
+                break
+            fi
+            sleep 0.5
+            waited=$((waited + 1))
+        done
     done < <(/bin/ps -axo uid=,comm=)
+    return "$remaining"
 }
 
 require_started() {
@@ -869,7 +881,7 @@ restore_previous() {
     [[ ! -d "$recovery/yuzu/plugins" ]] || ditto "$recovery/yuzu/plugins" "$PLUGIN_DIR"
     quarantine_legacy_app "$recovery/legacy-retired.app"
     sync
-    boot_out_session_helpers
+    boot_out_session_helpers || echo "WARNING: a session helper job is still loaded; restoring anyway" >&2
     restart_restored_service "$recovery"
     finish_recovery "$recovery"
     echo "ERROR: installation failed; the previous package state was restored" >&2

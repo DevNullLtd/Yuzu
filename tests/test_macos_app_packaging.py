@@ -4226,7 +4226,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                                              "boot_out_session_helpers\necho DONE\n",
                                              stubs=self._two_sessions() + "HELPER_LABEL=com.yuzu.session-helper\n")
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(self._launchctl_log(root).splitlines(),
+            self.assertEqual([line for line in self._launchctl_log(root).splitlines() if line.startswith("bootout")],
                              ["bootout gui/501/com.yuzu.session-helper", "bootout gui/1234/com.yuzu.session-helper"])
             # A user's job is not the daemon: its bootout leaves the daemon's state as it was.
             self.assertEqual((root / "launchctl.state").read_text(), RUNNING)
@@ -4270,13 +4270,35 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                 result = self._installer_harness(root, "postinstall", ("boot_out_session_helpers",),
                                                  block + "echo PROMOTED\n", stubs=stubs)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                log = self._launchctl_log(root).splitlines()
+                log = [line for line in self._launchctl_log(root).splitlines() if line.startswith("bootout")]
                 self.assertEqual(log, ["bootout gui/501/com.yuzu.session-helper",
                                        "bootout gui/1234/com.yuzu.session-helper"])
                 self.assertFalse((root / "helper-job.501").exists())
                 self.assertEqual([path.name for path in (root / "LaunchAgents").iterdir()],
                                  ["com.yuzu.session-helper.plist"])
                 self.assertEqual(plistlib.loads(live.read_bytes())["ProgramArguments"], [paths[incoming]])
+
+    @posix_shell
+    def test_a_helper_job_that_stays_loaded_after_bootout_is_reported(self) -> None:
+        # launchctl bootout returns before the job is gone, and a job that never goes keeps its previous
+        # definition until the user signs out. The wait is bounded; the function then fails and says which
+        # uid, so the install refuses and a restore carries on with a warning.
+        stays = 'launchctl() { echo "$*" >> "$LAUNCHCTL_LOG"; case "$1" in print) return 0 ;; esac; }\n'
+        for script in ("preinstall", "postinstall"):
+            with self.subTest(script=script), \
+                    tempfile.TemporaryDirectory(prefix="yuzu_test_helper_stays_") as temporary:
+                root = Path(temporary)
+                result = self._installer_harness(
+                    root, script, ("boot_out_session_helpers",),
+                    "rc=0; boot_out_session_helpers || rc=$?; echo \"RC=$rc\"\n",
+                    stubs=self._two_sessions() + "HELPER_LABEL=com.yuzu.session-helper\n"
+                    + f'LAUNCHCTL_LOG="{root}/launchctl.log"\n' + stays)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("RC=1", result.stdout)
+                self.assertIn("session helper job of uid 501 is still loaded", result.stderr)
+                self.assertIn("session helper job of uid 1234 is still loaded", result.stderr)
+                prints = [line for line in self._launchctl_log(root).splitlines() if line.startswith("print gui/501")]
+                self.assertEqual(len(prints), 41)  # one before the first wait step, then every 0.5 s up to 20 s
 
     @posix_shell
     def test_a_restore_unloads_the_helper_job_loaded_from_the_incoming_plist(self) -> None:
@@ -4330,7 +4352,8 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
         for script in ("preinstall", "postinstall"):
             source = (BUILD_PKG.parent / script).read_text()
             self.assertIn(f'HELPER_LABEL="{self._rules_constant("kMacHelperLabel")}"', source)
-            self.assertIn('    boot_out_session_helpers\n    restart_restored_service "$recovery"\n', source)
+            self.assertIn('    boot_out_session_helpers || echo "WARNING: a session helper job is still loaded; '
+                          'restoring anyway" >&2\n    restart_restored_service "$recovery"\n', source)
 
     # ── Governance con8-1: the signature setting read as CLI11 2.6 reads it ────
     CLI11_ON = ("1", "9", "t", "y", "+", "true", "TRUE", "True", "on", "yes", "enable", "42", "+3",
