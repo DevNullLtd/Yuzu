@@ -124,7 +124,7 @@ INCLUDE = re.compile(r"#\s*(?:include|import)\s*[<\"]([^>\"\n]+)[>\"]")
 HEADER_BANS = re.compile(r"\b(std\s*::\s*function|\w+_for_test)\b")
 DEFAULT_ARGUMENT = re.compile(r"\bread_process_details\s*\([^;{]*=")
 NEEDED = ("OpenProcess", "proc_pidinfo", "proc_listallpids", "run_bounded_read")
-PUBLIC_INCLUDES = {"chrono", "process_detail.hpp", "yuzu/agent/bounded_status.hpp", "yuzu/plugin.h"}
+PUBLIC_INCLUDES = {"chrono", "cstdint", "optional", "process_detail.hpp", "yuzu/agent/bounded_status.hpp", "yuzu/plugin.h"}
 BOUNDED_READ = re.compile(r"\brun_bounded_read\s*<")
 BOUNDED_READ_CALL = re.compile(r"\brun_bounded_read\s*<\s*ProcessDetailRead\s*>\s*\(\s*"
                                r"g_process_detail_slot\s*,\s*deadline\s*,")
@@ -133,7 +133,7 @@ SLOT_DEFINITION = re.compile(r"\bSingleFlightSlot\s*&\s*g_process_detail_slot\s*
 TIME_BUDGET_CALL = re.compile(r"\btime_budget_spent\s*\(\s*started\s*,\s*deadline\s*,")
 BUDGET_STARTED_AT_CALL = re.compile(
     r"const\s+auto\s+started\s*=\s*std::chrono::steady_clock::now\s*\(\s*\)\s*;\s*"
-    r"return\s+run\s*\(\s*deadline\s*,\s*\[\s*started\s*,\s*deadline\s*\]")
+    r"return\s+run\s*\(\s*deadline\s*,\s*\[\s*pid\s*,\s*started\s*,\s*deadline\s*\]")
 PLUGINS = "agents/plugins"
 PLUGIN_SUFFIXES = {".cpp", ".hpp", ".h", ".cc", ".mm", ".m"}
 READER = re.compile(r"\bread_process_details\b|\bprocess_detail_read\.hpp\b")
@@ -406,11 +406,11 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
          "asked exactly once"),
         ("the budget started inside the worker",
          swap("const auto started = std::chrono::steady_clock::now();\n    return run(deadline, "
-              "[started, deadline] {",
-              "return run(deadline, [deadline] {\n        const auto started = "
+              "[pid, started, deadline] {",
+              "return run(deadline, [pid, deadline] {\n        const auto started = "
               "std::chrono::steady_clock::now();"), "not counted from the call"),
         ("a halved deadline for the driver",
-         swap("return run(deadline, [started", "return run(deadline / 2, [started"),
+         swap("return run(deadline, [pid, started", "return run(deadline / 2, [pid, started"),
          "not counted from the call"),
     ]
     tu_mutants += [(f"core TU names {n}", add(f"{n}(x);"), f"names {n}") for n in (
@@ -442,8 +442,8 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
              "not exactly"),
             ("std::function", add("std::function<void()> hook;"), "std::function"),
             ("default argument",
-             swap("(std::chrono::milliseconds deadline);",
-                  "(std::chrono::milliseconds deadline = kProcessDetailDeadline);"),
+             swap("std::chrono::milliseconds deadline);",
+                  "std::chrono::milliseconds deadline = kProcessDetailDeadline);"),
              "default argument"),
             ("test seam", add("void read_process_details_for_test();"), "_for_test")):
         if not any(expected in f for f in findings(tu, mutate(public), shared)):

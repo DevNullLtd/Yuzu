@@ -257,13 +257,35 @@ TEST_CASE("processes plugin: detail with a pid filter answers that process and a
     CHECK(owner == std::to_string(::geteuid()));
 #endif
     CHECK(summary[0] == "summary");
-    CHECK(summary[28] == "1"); // rows_written
+    CHECK(summary[24] == "complete"); // only this pid was read, and it was read whole
+    CHECK(summary[28] == "1");        // rows_written
 
     // The id the row carries selects the row again through the user filter.
     const auto owned = run(*plugin, "detail", {{"pid", own_pid()}, {"user", owner}});
     const auto owned_rows = captured_rows(owned.captured);
     REQUIRE(owned_rows.size() == 2);
     CHECK(fields_of(owned_rows[0])[1] == own_pid());
+}
+
+TEST_CASE("processes plugin: detail for a pid no process has writes no process row",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto result = run(*plugin, "detail", {{"pid", "2147483000"}});
+    CHECK(result.rc == 0);
+    const auto rows = captured_rows(result.captured);
+    INFO(result.captured);
+    REQUIRE_FALSE(rows.empty());
+    CHECK(fields_of(rows.back())[0] == "summary");
+#if defined(__linux__)
+    // /proc may hide other accounts' processes: that is one unreadable row, never an exited one.
+    CHECK(rows.size() <= 2);
+#else
+    CHECK(rows.size() == 1);
+#endif
 }
 
 TEST_CASE("processes plugin: detail with no filter ends in one summary that agrees with its status",

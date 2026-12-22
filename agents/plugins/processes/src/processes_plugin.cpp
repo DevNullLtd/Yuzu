@@ -812,7 +812,7 @@ private:
         const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kDetailFilters);
         if (!filters)
             return 1;
-        const auto read = yuzu::agent::read_process_details(yuzu::agent::kProcessDetailDeadline);
+        const auto read = yuzu::agent::read_process_details(filters->pid, yuzu::agent::kProcessDetailDeadline);
         const std::int64_t now_unix_ms =
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch())

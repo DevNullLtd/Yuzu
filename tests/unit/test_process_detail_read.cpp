@@ -105,11 +105,11 @@ TEST_CASE("a default ProcessDetailRead is not a listing",
 // The driver's spent-budget rule: no wait, no reader, and the production slot stays free.
 TEST_CASE("read_process_details with a spent deadline lists nothing and keeps its slot free",
           "[process_detail][bounded_os_call][agent]") {
-    const auto spent = read_process_details(0ms);
+    const auto spent = read_process_details(std::nullopt, 0ms);
     CHECK(spent.status == BoundedStatus::TimedOut);
     CHECK_FALSE(spent.list.listed);
     CHECK(spent.list.rows.empty());
-    CHECK(read_process_details(kProcessDetailDeadline).status == BoundedStatus::Completed);
+    CHECK(read_process_details(std::nullopt, kProcessDetailDeadline).status == BoundedStatus::Completed);
 }
 
 TEST_CASE("a reader that throws is a completed read with fault exception and no rows",
@@ -199,7 +199,7 @@ TEST_CASE("a read beside a healthy one is Busy when its own deadline ends first"
 
 TEST_CASE("the real listing holds this process",
           "[process_detail][process_detail_real][bounded_os_call][agent]") {
-    const auto self = own_row(read_process_details(kProcessDetailDeadline));
+    const auto self = own_row(read_process_details(std::nullopt, kProcessDetailDeadline));
     CHECK(self.start_token.has_value());
     // This process started within the last day: a wrong unit or a missing boot offset is outside it.
     REQUIRE(self.start_unix_ms.has_value());
@@ -262,7 +262,7 @@ TEST_CASE("the handle count follows this process's real descriptors",
     const yuzu::agent::ScopedFd base{::open("/dev/null", O_RDONLY | O_CLOEXEC)};
     REQUIRE(base.valid());
     const auto handles = [] {
-        const auto self = own_row(read_process_details(kProcessDetailDeadline));
+        const auto self = own_row(read_process_details(std::nullopt, kProcessDetailDeadline));
         REQUIRE(self.handles.has_value());
         return *self.handles;
     };
