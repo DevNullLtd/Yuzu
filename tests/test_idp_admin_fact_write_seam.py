@@ -18,10 +18,13 @@ without a sign-in, so this test fails when any of three halves regresses:
   2. `auth_db.cpp` no longer writes the fact in both arms (an INSERT column list AND an
      `ON CONFLICT ... DO UPDATE SET` list, each naming both columns). A tripwire that scans
      nothing is a green light for a deleted write.
-  3. `AuthDB::upsert_sso_identity` has other than exactly ONE non-test production caller under
-     server/, `server/core/src/auth.cpp` (the definition in auth_db.cpp and the declaration in
-     auth_db.hpp excluded), or that caller passes other than all six arguments. The sixth
-     (`idp_admin_group`) defaults to empty, which CLEARS the fact, so a new caller that omits it
+  3. `AuthDB::upsert_sso_identity` has other than exactly TWO non-test production calls under
+     server/, both in `server/core/src/auth.cpp` (the definition in auth_db.cpp and the
+     declaration in auth_db.hpp excluded), or either call passes other than all six arguments.
+     The two are `AuthManager::provision_sso_identity` (OIDC, passing the resolved group) and
+     `AuthManager::provision_saml_identity` (SAML, passing an explicit empty string because a SAML
+     sign-in asserts no administrator-group fact). The sixth (`idp_admin_group`) defaults to
+     empty, which CLEARS the fact, so a caller that omits it rather than passing it on purpose
      would silently demote the stored record on every sign-in it handles.
 
 Comments and prose are ignored (only string literals are scanned for the writes, and only code
@@ -51,6 +54,7 @@ WRITER = "server/core/src/auth_db.cpp"
 SOURCE_SUFFIXES = (".cpp", ".hpp", ".h", ".cc", ".cxx", ".ipp", ".inl", ".mm")
 UPSERT_CALLER = "server/core/src/auth.cpp"
 UPSERT_ARGC = 6  # principal, iss, sub, display_name, source, idp_admin_group
+UPSERT_CALLS = 2  # the OIDC provisioner and the SAML provisioner, both in UPSERT_CALLER
 _UPSERT_CALL = re.compile(r"\bupsert_sso_identity\s*\(")
 COLUMNS = ("idp_admin_group", "idp_admin_asserted_at")
 _COL = re.compile(r'(?<![\w])(?:' + "|".join(COLUMNS) + r')(?![\w])', re.IGNORECASE)
@@ -139,13 +143,14 @@ def caller_problems(files: dict) -> list:
     """`files` maps a repo-relative path to its text; why the production callers of
     `upsert_sso_identity` are not exactly one, in UPSERT_CALLER, passing every argument."""
     calls = [(rel, argc) for rel, text in sorted(files.items()) for argc in upsert_calls(text)]
-    if calls == [(UPSERT_CALLER, UPSERT_ARGC)]:
+    if calls == [(UPSERT_CALLER, UPSERT_ARGC)] * UPSERT_CALLS:
         return []
     if not calls:
-        return [f"no call of upsert_sso_identity found; {UPSERT_CALLER} must make the one call"]
+        return [f"no call of upsert_sso_identity found; {UPSERT_CALLER} must make the "
+                f"{UPSERT_CALLS} calls"]
     return [
-        f"upsert_sso_identity must have exactly one production caller, {UPSERT_CALLER}, passing "
-        f"all {UPSERT_ARGC} arguments (the last, idp_admin_group, defaults to empty and CLEARS the "
+        f"upsert_sso_identity must have exactly {UPSERT_CALLS} production calls, both in "
+        f"{UPSERT_CALLER}, each passing all {UPSERT_ARGC} arguments (the last, idp_admin_group, defaults to empty and CLEARS the "
         f"stored fact); found {calls!r}"
     ]
 
@@ -239,6 +244,10 @@ def _selfcheck_callers() -> None:
         'void f() { auto r = auth_db_->upsert_sso_identity(principal, iss, sub, display_name,\n'
         '                                                  "oidc", idp_admin_group); }\n'
     )
+    saml = (
+        'void g() { auto r = auth_db_->upsert_sso_identity(principal, entity, name_id, display,\n'
+        '                                                  "saml", std::string()); }\n'
+    )
     definition = (
         'std::expected<void, AuthDBError> AuthDB::upsert_sso_identity(const std::string& p,\n'
         '    const std::string& iss, const std::string& sub, const std::string& d,\n'
@@ -254,21 +263,24 @@ def _selfcheck_callers() -> None:
         '/* db.upsert_sso_identity(a); */\n'
         'const char* t = "upsert_sso_identity(x)";\n'
     )
-    base = {UPSERT_CALLER: good, WRITER: definition,
+    base = {UPSERT_CALLER: good + saml, WRITER: definition,
             "server/core/include/yuzu/server/auth_db.hpp": declaration,
             "server/core/src/notes.cpp": prose}
     if caller_problems(base):
         raise SystemExit("selfcheck: the one allowed caller was refused")
-    five = good.replace('"oidc", idp_admin_group', '"oidc"')
-    nested = good.replace("idp_admin_group)", "pick({a, b}, f(c, d)))")
+    five = good.replace('"oidc", idp_admin_group', '"oidc"') + saml
+    saml_five = good + saml.replace(', std::string()', '')
+    nested = good.replace("idp_admin_group)", "pick({a, b}, f(c, d)))") + saml
     if caller_problems({**base, UPSERT_CALLER: nested}):
         raise SystemExit("selfcheck: nested commas were counted as arguments")
     refused = {
-        "a caller that omits the defaulted argument": {**base, UPSERT_CALLER: five},
-        "a second caller in another file": {**base, "server/core/src/other.cpp": good},
-        "a second call in the one caller": {**base, UPSERT_CALLER: good + good},
-        "the one caller moved": {**{k: v for k, v in base.items() if k != UPSERT_CALLER},
-                                 "server/core/src/other.cpp": good},
+        "the OIDC call omits the defaulted argument": {**base, UPSERT_CALLER: five},
+        "the SAML call omits the defaulted argument": {**base, UPSERT_CALLER: saml_five},
+        "a third caller in another file": {**base, "server/core/src/other.cpp": good},
+        "a third call in the one file": {**base, UPSERT_CALLER: good + saml + good},
+        "only one of the two calls": {**base, UPSERT_CALLER: good},
+        "the callers moved": {**{k: v for k, v in base.items() if k != UPSERT_CALLER},
+                              "server/core/src/other.cpp": good + saml},
         "no caller at all": {k: v for k, v in base.items() if k != UPSERT_CALLER},
         "a dot call with one argument": {**base, "server/core/src/o.cpp":
                                          'void g() { db.upsert_sso_identity(p); }\n'},

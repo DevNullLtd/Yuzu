@@ -517,6 +517,10 @@ TEST_CASE("AuthManager::provision_saml_identity writes a plain saml row and neve
     REQUIRE(eligible.has_value());
     CHECK_FALSE(*eligible);
 
+    // The row carries no credential: no password, empty included, signs in as that principal.
+    for (const char* pw : {"", "x", "password1234", "saml-password-guess"})
+        CHECK_FALSE(h.auth_mgr.verify_password(principal, pw).has_value());
+
     // A later sign-in refreshes the row and keeps a deactivation made in between.
     REQUIRE(h.auth_db->remove_user(principal).has_value());
     REQUIRE(h.auth_mgr.provision_saml_identity(principal, entity_id, name_id, "Person") ==

@@ -2548,11 +2548,12 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
         std::expected<AuthDB::PasswordReservation, AuthDBError> rsv =
             db->reserve_password_attempt(username, cfg_.auth_lockout_threshold,
                                          cfg_.auth_lockout_window_secs);
-        // A name the store cannot hold (malformed) has no row and can never be locked: it takes
-        // the same path as an unknown name (nothing reserved, dummy-hash verify), never a 503.
+        // A name the store cannot hold as a LOCAL account (malformed, or a `oidc:`/`saml:` id)
+        // can never be locked: it takes the same path as an unknown name (nothing reserved,
+        // dummy-hash verify), never a 503.
         if (!rsv && rsv.error() == AuthDBError::InvalidUsername) {
-            spdlog::warn("reserve_password_attempt: '{}' is not a name the store can hold - no row, "
-                         "nothing reserved (source {})",
+            spdlog::warn("reserve_password_attempt: '{}' is not a local-account name - nothing "
+                         "reserved (source {})",
                          ::yuzu::log_key_token(username), req.remote_addr);
             rsv = AuthDB::PasswordReservation{};
         }
@@ -6263,9 +6264,10 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
             {
                 const auto provisioned = auth_mgr_.provision_saml_identity(
                     saml_principal, saml_entity_id, saml_name_id,
-                    !result.value().display_name.empty()
-                        ? result.value().display_name
-                        : (!result.value().email.empty() ? result.value().email : saml_name_id));
+                    // Never the email: the documented SAML email attribute is "never stored
+                    // durably", and this row outlives the session.
+                    !result.value().display_name.empty() ? result.value().display_name
+                                                         : saml_name_id);
                 if (provisioned != auth::SsoProvisionOutcome::kOk &&
                     provisioned != auth::SsoProvisionOutcome::kInvalidPrincipal) {
                     const bool persisted = auth_mgr_.invalidate_session(session_token);
