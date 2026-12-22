@@ -32,13 +32,14 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
     // take, refuses every root (linux_store_plan) rather than read as "no network mounts".
     std::vector<Source> plan = linux_store_plan(
         yuzu::shared::fs_walk::read_strict_network_mounts(kMountTableCap), [&ctx](std::vector<std::string> mounts) {
-            return paced(make_posix_file_leg(std::move(mounts), ctx.stop), ctx.pace);
+            return paced(make_posix_file_leg(std::move(mounts), ctx.stop), ctx.pace, ctx.yielding);
         });
 
     // The firmware: the Secure Boot variables and the shim's MOK lists, each read through agent core's bounded read of one
     // variable (the only read of one there is: the plugin opens no firmware path itself), then the TPM endorsement
     // certificate, which is not read on any OS (its source says so).
-    for (Source& s : fw::firmware_sources([](ya::EfiVar var) { return ya::read_efi_variable(var, ya::kEfiVariableDeadline); }))
+    for (Source& s : fw::firmware_sources([](ya::EfiVar var) { return ya::read_efi_variable(var, ya::kEfiVariableDeadline); },
+                                          ctx.stop))
         plan.push_back(std::move(s));
     plan.push_back(fw::tpm_source());
     return plan;

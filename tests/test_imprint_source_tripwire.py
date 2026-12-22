@@ -1,11 +1,22 @@
 #!/usr/bin/env python3
 """Imprint source tripwire (ADR-3019, ADR-3008): what the plugin's own text may not contain.
 
-Over agents/plugins/imprint/src/*.{cpp,hpp}, with comments and string/char literals blanked:
+Over agents/plugins/imprint/src/*.{cpp,hpp}, with comments and string/char literals blanked.
+
+What this build reads: the store (through sqlite), the directories and file stamps of the volumes it
+indexes (through the shared walker over agent core's bounded reads) and the digests of those files (agent
+core's too). The calls the plugin does make of the device's volumes have ONE
+home file, named below; a call anywhere else is a finding.
+
   (a) no directory enumeration of its own: opendir, readdir, scandir, fts, nftw, getdents,
       getattrlistbulk, FindFirstFile/FindNextFile, NtQueryDirectoryFile and std::filesystem's
-      (recursive_)directory_iterator. The one shared walker (the shared fs_walk) is the only walker
-      a later change may call, and its caller names it here on purpose, in that change;
+      (recursive_)directory_iterator. The one shared walker (`walk_ordered`) is called only in
+      imprint_baseline.cpp;
+  (a2) the volume list is read only in imprint_fs_win.cpp.
+      The mount table, every listing, stamp and hash are agent core's (yuzu/agent/walk_read.hpp, ADR-3008), so the plugin names
+      none of the walker's legs, hashers or opens: PosixFs, open_checked, match_facts, hash_stream_bounded,
+      WinDirLeg, open_file_attributes_at, hash_file_handle_bounded, ScopedExposedPlaceholderView,
+      read_mount_table, hash_fd_regular, open_file_read_at, open_file_no_reparse;
   (b) no process spawn: system, popen, fork, vfork, exec*, posix_spawn, CreateProcess*, ShellExecute*,
       WinExec, and no include of the argv runner;
   (c) no detached thread (`.detach(` or `->detach(`), and no thread of any other spelling than the
@@ -17,7 +28,25 @@ Over agents/plugins/imprint/src/*.{cpp,hpp}, with comments and string/char liter
       opened through sqlite and no other file is read;
   (e) the worker joins in its destructor: the maintenance header holds a `join` call;
   (f) the two entries the agent calls, `init` and `execute`, each run their body inside the shared
-      containment (`contained(` or `execute_contained(`), so no exception crosses the C ABI.
+      containment (`contained(` or `execute_contained(`), so no exception crosses the C ABI;
+  (g) no write to a file's mode, owner, flags, security descriptor, attributes, extended attributes or
+      times: chmod, fchmod*, lchmod, chown*, chflags*, SetFileSecurity, Set*SecurityInfo, SetFileAttributes,
+      SetFileTime, SetFileInformationByHandle, NtSetInformationFile, NtSetEaFile, *setxattr, *removexattr,
+      setattrlist*, utime*, futimes, futimens, utimensat. A walk that indexes a device changes none of what
+      it reads; the plugin's own store is made owner-only by ONE `fs::permissions` call, whose only home is
+      imprint_db.cpp (a read of a mode, `.permissions()`, is not a write).
+
+  (h2) no bounded call is made without the flag a shutdown sets: the free-space probe is never called with a
+      null flag, so a configure's probe ends with the plugin;
+  (h) no cancel flag is ever cleared: a step's flag is set by a committed configure or by shutdown, and a hash
+      worker that outlives its caller keeps that flag, so a `store(false` or `exchange(false` on an atomic in
+      plugin text is a finding;
+
+  (i) a lookup reads only the store: imprint_find.hpp, imprint_rows.hpp and the bodies of `do_find` and `do_status`
+      make no log call (a lookup's digests are never written to a log, and a refusal names a closed token only), no
+      call that makes a filesystem, a scope or a plan (make_unit_fs, plan_of_host, make_fs_scope), no hash and no
+      digest step (hash, digest_one, digest_files), and no sleep: the waiting is the queue's own condition
+      variable. A file is read again only by the worker, on the lookup's behalf (ADR-3019 D12).
 
 Stated limits: lexical only. A call through a wrapper with another name is not seen; (d) does not
 see sqlite's own opens. The self-tests plant each violation in memory and require it flagged, and
@@ -49,7 +78,40 @@ STD_THREAD = re.compile(r"\bstd::thread\b")
 FILE_OPEN = re.compile(
     r"\b(std::[iow]?fstream|[iow]?fstream|fopen|_wfopen|freopen|openat|creat|CreateFile(?:2|[AW])?|mmap"
     r"|read_file_content_chunk)\b|(?<![\w>)\]])::\s*open\s*\(")
+# The free-space probe of a stalled volume never returns: agent core's bounded read_free_space is the one.
+SPACE = re.compile(r"\b(filesystem::space|fs::space|statvfs|fstatvfs|f?statfs(?:64)?|GetDiskFreeSpace(?:Ex)?[AW]?)\b")
+# `space(` with no qualifier is std::filesystem::space after a using-declaration; `x.space(` and `p->space(` are members.
+BARE_SPACE = re.compile(r"(?<![.>\w:])space\s*\(")
 JOIN = re.compile(r"\bjoin\s*\(")
+META_WRITE = re.compile(
+    r"\b(chmod|fchmod(?:at)?|lchmod|chown|fchown(?:at)?|lchown|chflags|fchflags|lchflags"
+    r"|SetFileSecurity[AW]?|SetNamedSecurityInfo[AW]?|SetKernelObjectSecurity|SetSecurityInfo"
+    r"|SetFileAttributes(?:Transacted)?[AW]?|SetFileTime|SetFileInformationByHandle|NtSetInformationFile|NtSetEaFile"
+    r"|[fl]?setxattr|[fl]?removexattr|setattrlist\w*|fsetattrlist|utimes?|futimes|lutimes|futimens|utimensat)\s*\(")
+# `fs::permissions(` writes a mode; `.permissions()` and `->permissions()` read one. Its one home is the store's file
+# securing, and the home holds exactly one call.
+PERMISSIONS_WRITE = re.compile(r"(?<![.>\w])permissions\s*\(")
+PERMISSIONS_HOME = "imprint_db.cpp"
+# A cancel flag is set and never cleared (ADR-3008: a worker that outlives its caller keeps the flag it was started under).
+NULL_FLAG_PROBE = re.compile(r"\bfree_disk_bytes\s*\([^;]*\b(?:nullptr|NULL|0)\s*\)")
+FLAG_CLEARED = re.compile(r"(?:\.|->)\s*(?:store|exchange)\s*\(\s*(?:false|0)\b")
+# A lookup (`find`, `status`) reads the store and nothing else: no log line, no filesystem, no hash, no sleep.
+LOOKUP_FILES = ("imprint_find.hpp", "imprint_rows.hpp")
+LOOKUP_ENTRIES = (r"\bint\s+do_find\s*\(", r"\bint\s+do_status\s*\(")
+LOOKUP_FORBIDDEN = re.compile(
+    r"\b(spdlog|make_unit_fs|plan_of_host|make_fs_scope|digest_one|digest_files|sleep_for|sleep_until)\b"
+    r"|\b(?:log_(?:info|warn|error|debug)|hash|hash_file)\s*\(")
+# Names with one home file each. A name is a site wherever it is spelled in code, other than its home.
+HOMES = (
+    ("walk_ordered", "imprint_baseline.cpp"),
+    ("read_volumes", "imprint_fs_win.cpp"),
+)
+HOME_NAME = {n: re.compile(rf"\b{n}\b") for n, _ in HOMES}
+# The walker's legs, the hashers and the opens are agent core's (walk_read.cpp): no plugin text names them.
+NOWHERE = ("hash_fd_regular", "open_file_read_at", "open_file_no_reparse", "PosixFs", "open_checked", "match_facts",
+           "hash_stream_bounded", "WinDirLeg", "open_file_attributes_at", "hash_file_handle_bounded",
+           "ScopedExposedPlaceholderView", "read_mount_table")
+NOWHERE_NAME = {n: re.compile(rf"\b{n}\b") for n in NOWHERE}
 PLUGIN_HOME = "imprint_plugin.cpp"
 # The ABI entries and the containment each must call inside its body.
 ENTRIES = (
@@ -90,27 +152,69 @@ def sources():
             for ext in ("*.cpp", "*.hpp") for p in SRC.glob(ext)}
 
 
+@functools.lru_cache(maxsize=None)
+def file_findings(name, raw):
+    """The findings one file's own text gives, and how many times it names std::thread. A function of
+    (name, text) alone and cached, so a planted edit to one file rescans only that file."""
+    found = []
+    code = blank(raw)
+    for m in WALK.finditer(code):
+        found.append(f"{name}: names {m[1]}: Imprint walks no directory in this change")
+    for m in SPAWN.finditer(code):
+        found.append(f"{name}: calls {m[1]}: the plugin spawns no process")
+    if RUNNER.search(raw):  # raw: an include path in quotes is a literal that blank() would hide
+        found.append(f"{name}: includes the argv runner: the plugin spawns no process")
+    if DETACH.search(code):
+        found.append(f"{name}: detaches a thread, which can outlive the plugin (ADR-3008)")
+    for m in OTHER_THREAD.finditer(code):
+        found.append(f"{name}: names {m[1]}: the one thread is the worker's std::thread")
+    n = len(STD_THREAD.findall(code))
+    if n and name != THREAD_HOME:
+        found.append(f"{name}: names std::thread outside {THREAD_HOME}")
+    for m in SPACE.finditer(code):
+        found.append(f"{name}: names {m[1]}: the free-space probe is agent core's (ADR-3008)")
+    for _ in BARE_SPACE.finditer(code):
+        found.append(f"{name}: calls space(: the free-space probe is agent core's (ADR-3008)")
+    for m in FILE_OPEN.finditer(code):
+        found.append(f"{name}: names {(m[1] or '::open')}: Imprint opens no file but its store")
+    for m in META_WRITE.finditer(code):
+        found.append(f"{name}: calls {m[1]}: Imprint changes no mode, owner, flag, security descriptor, "
+                     "attribute or time of any file")
+    for m in NULL_FLAG_PROBE.finditer(code):
+        found.append(f"{name}: probes free space with no cancel flag: a shutdown could not end it")
+    for m in FLAG_CLEARED.finditer(code):
+        found.append(f"{name}: clears an atomic flag: a cancel flag is set and never cleared (ADR-3008)")
+    writes = len(PERMISSIONS_WRITE.findall(code))
+    if name != PERMISSIONS_HOME and writes:
+        found.append(f"{name}: calls permissions(, which only {PERMISSIONS_HOME} may call (the store's owner-only mode)")
+    if name == PERMISSIONS_HOME and writes != 1:
+        found.append(f"{name}: calls permissions( {writes} times; the store's owner-only mode is set by exactly one call")
+    for ident, home in HOMES:
+        if name != home and HOME_NAME[ident].search(code):
+            found.append(f"{name}: names {ident}, which only {home} may name")
+    for ident, pattern in NOWHERE_NAME.items():
+        if pattern.search(code):
+            found.append(f"{name}: names {ident}, which no plugin text may name")
+    return tuple(found), n
+
+
 def problems(srcs):
     found, threads = [], 0
     for name, raw in sorted(srcs.items()):
-        code = blank(raw)
-        for m in WALK.finditer(code):
-            found.append(f"{name}: names {m[1]}: Imprint walks no directory in this change")
-        for m in SPAWN.finditer(code):
-            found.append(f"{name}: calls {m[1]}: the plugin spawns no process")
-        if RUNNER.search(raw):  # raw: an include path in quotes is a literal that blank() would hide
-            found.append(f"{name}: includes the argv runner: the plugin spawns no process")
-        if DETACH.search(code):
-            found.append(f"{name}: detaches a thread, which can outlive the plugin (ADR-3008)")
-        for m in OTHER_THREAD.finditer(code):
-            found.append(f"{name}: names {m[1]}: the one thread is the worker's std::thread")
-        n = len(STD_THREAD.findall(code))
+        hits, n = file_findings(name, raw)
+        found.extend(hits)
         threads += n
-        if n and name != THREAD_HOME:
-            found.append(f"{name}: names std::thread outside {THREAD_HOME}")
-        for m in FILE_OPEN.finditer(code):
-            found.append(f"{name}: names {(m[1] or '::open')}: Imprint opens no file but its store")
     plugin = blank(srcs.get(PLUGIN_HOME, ""))
+    lookups = [(name, blank(srcs.get(name, ""))) for name in LOOKUP_FILES]
+    for entry in LOOKUP_ENTRIES:
+        m = re.search(entry, plugin)
+        if not m:
+            found.append(f"{PLUGIN_HOME}: no {entry} body found: the lookup pin cannot see it")
+            continue
+        lookups.append((f"{PLUGIN_HOME} {m[0].split()[1].rstrip('(')}", body_after(plugin, m.end())))
+    for where, code in lookups:
+        for m in LOOKUP_FORBIDDEN.finditer(code):
+            found.append(f"{where}: names {m[0].strip()}: a lookup reads the store and nothing else (no log, filesystem, hash or sleep)")
     for entry, signature, containment in ENTRIES:
         m = signature.search(plugin)
         if not m:
@@ -118,6 +222,12 @@ def problems(srcs):
         elif not containment.search(body_after(plugin, m.end())):
             found.append(f"{PLUGIN_HOME}: {entry} runs outside the shared containment: an exception "
                          f"would cross the plugin ABI")
+    # A shutdown interrupts the store before it joins the worker (ADR-3019 D6).
+    m = re.search(r"\bvoid\s+shutdown\s*\(", plugin)
+    teardown = body_after(plugin, m.end()) if m else ""
+    stop, join = teardown.find("request_stop("), teardown.find("worker.reset(")
+    if stop < 0 or join < 0 or stop > join:
+        found.append(f"{PLUGIN_HOME}: shutdown does not call request_stop( on the store before it joins the worker")
     if threads != 1:
         found.append(f"plugin text names std::thread {threads} times; exactly one, in {THREAD_HOME}")
     if not JOIN.search(blank(srcs.get(THREAD_HOME, ""))):
@@ -169,12 +279,78 @@ class ImprintSourceTripwire(unittest.TestCase):
             ("imprint_db.cpp", "void f(){ int fd = ::open(p, 0); }", "::open"),
             ("imprint_db.cpp", "void f(){ CreateFileW(p, 0, 0, 0, 3, 0, 0); }", "CreateFileW"),
             ("imprint_db.cpp", "void f(){ mmap(0, n, 1, 2, fd, 0); }", "mmap"),
+            ("imprint_plugin.cpp", "void f(){ auto i = std::filesystem::space(p, ec); }", "names filesystem::space"),
+            ("imprint_plugin.cpp", "void f(){ struct statfs s; statfs(p, &s); }", "names statfs"),
+            ("imprint_plugin.cpp", "void f(){ struct statfs64 s; fstatfs(fd, &s); }", "names fstatfs"),
+            ("imprint_plugin.cpp", "void f(){ using std::filesystem::space; auto i = space(p, ec); }", "calls space("),
+            ("imprint_plugin.cpp", "void f(){ auto i = space (p); }", "calls space("),
             ("imprint_db.cpp", "void f(){ read_file_content_chunk(p, {}, 0, 4, d); }",
              "read_file_content_chunk"),
+            ("imprint_db.cpp", "void f(){ ::chmod(p, 0644); }", "calls chmod"),
+            ("imprint_db.cpp", "void f(){ fchmod(fd, 0644); }", "calls fchmod"),
+            ("imprint_db.cpp", "void f(){ fchmodat(d, p, 0644, 0); }", "calls fchmodat"),
+            ("imprint_db.cpp", "void f(){ lchmod(p, 0644); }", "calls lchmod"),
+            ("imprint_db.cpp", "void f(){ fchown(fd, 0, 0); }", "calls fchown"),
+            ("imprint_db.cpp", "void f(){ chflags(p, 0); }", "calls chflags"),
+            ("imprint_db.cpp", "void f(){ SetFileSecurityW(p, 4, sd); }", "calls SetFileSecurityW"),
+            ("imprint_db.cpp", "void f(){ SetNamedSecurityInfoW(p, 1, 4, 0, 0, a, 0); }", "calls SetNamedSecurityInfoW"),
+            ("imprint_db.cpp", "void f(){ SetSecurityInfo(h, 1, 4, 0, 0, a, 0); }", "calls SetSecurityInfo"),
+            ("imprint_db.cpp", "void f(){ SetFileAttributesW(p, 2); }", "calls SetFileAttributesW"),
+            ("imprint_db.cpp", "void f(){ SetFileTime(h, 0, 0, 0); }", "calls SetFileTime"),
+            ("imprint_db.cpp", "void f(){ SetFileInformationByHandle(h, 4, b, 8); }", "calls SetFileInformationByHandle"),
+            ("imprint_db.cpp", "void f(){ NtSetEaFile(h, io, b, 8); }", "calls NtSetEaFile"),
+            ("imprint_db.cpp", "void f(){ NtSetInformationFile(h, io, b, 8, 4); }", "calls NtSetInformationFile"),
+            ("imprint_db.cpp", "void f(){ setxattr(p, n, v, 1, 0, 0); }", "calls setxattr"),
+            ("imprint_db.cpp", "void f(){ lsetxattr(p, n, v, 1, 0); }", "calls lsetxattr"),
+            ("imprint_db.cpp", "void f(){ fsetxattr(fd, n, v, 1, 0); }", "calls fsetxattr"),
+            ("imprint_db.cpp", "void f(){ removexattr(p, n); }", "calls removexattr"),
+            ("imprint_db.cpp", "void f(){ setattrlist(p, &a, b, 8, 0); }", "calls setattrlist"),
+            ("imprint_db.cpp", "void f(){ utime(p, &t); }", "calls utime"),
+            ("imprint_db.cpp", "void f(){ utimes(p, t); }", "calls utimes"),
+            ("imprint_db.cpp", "void f(){ futimens(fd, t); }", "calls futimens"),
+            ("imprint_db.cpp", "void f(){ utimensat(d, p, t, 0); }", "calls utimensat"),
+            ("imprint_fs_win.cpp", "void f(){ fs::permissions(p, fs::perms::none); }", "calls permissions("),
+            ("imprint_fs_posix.cpp", "void f(){ std::filesystem::permissions(p, m, ec); }", "calls permissions("),
+            ("imprint_baseline.cpp", "void f(){ permissions(p, m); }", "calls permissions("),
+            ("imprint_plugin.cpp", "void f(){ auto b = free_disk_bytes(db.path(), nullptr); }", "no cancel flag"),
+            ("imprint_plugin.cpp", "void f(){ cancel_->store(false); }", "clears an atomic flag"),
+            ("imprint_maintenance.cpp", "void f(){ flag.exchange(false); }", "clears an atomic flag"),
+            ("imprint_maintenance.cpp", "void f(){ flag->store( 0 ); }", "clears an atomic flag"),
         )
         for name, text, needle in plants:
             with self.subTest(plant=needle):
                 self.assert_flagged(name, text, needle)
+
+    def test_selftest_the_store_securing_is_the_one_permissions_call(self):
+        home = PERMISSIONS_HOME
+        self.assertEqual(len(PERMISSIONS_WRITE.findall(blank(self.srcs[home]))), 1)  # else the home below is vacuous
+        # a second call in the home is a finding, spelled either way, and none at all is one too
+        for text in ("void g(){ fs::permissions(p, m, ec); }", "void g(){ permissions(p, m); }"):
+            with self.subTest(second=text):
+                self.assert_flagged(home, text, "calls permissions( 2 times")
+        self.assertTrue(any("calls permissions( 0 times" in h for h in
+                            self.run_gate(edits={home: self.srcs[home].replace("permissions(", "permissions_x(")})))
+        # a mode READ is no write, wherever it is
+        for text in ("void f(){ auto m = fs::status(p).permissions(); }", "void f(){ auto m = st->permissions(); }"):
+            with self.subTest(read=text):
+                self.assertEqual(self.run_gate(edits={"imprint_baseline.cpp": self.srcs["imprint_baseline.cpp"] + "\n" + text}), [])
+
+    def test_selftest_each_homed_name_is_caught_away_from_its_home(self):
+        for ident, home in HOMES:
+            with self.subTest(name=ident):
+                self.assert_flagged("imprint_db.cpp", f"void f(){{ auto x = {ident}(a); }}", f"names {ident}")
+                # at its home it is no finding, and another home does not clear it
+                self.assertEqual(self.run_gate(edits={home: self.srcs.get(home, "") + f"\nvoid g(){{ {ident}(a); }}\n"}),
+                                 [])
+                other = "imprint_fs_win.cpp" if home != "imprint_fs_win.cpp" else "imprint_fs_posix.cpp"
+                self.assert_flagged(other, f"void f(){{ {ident}(a); }}", f"names {ident}")
+
+    def test_selftest_the_forbidden_reads_are_caught_everywhere(self):
+        homes = {h for _, h in HOMES} | {"imprint_db.cpp"}
+        for ident in NOWHERE:
+            for home in sorted(homes):
+                with self.subTest(name=ident, file=home):
+                    self.assert_flagged(home, f"void f(){{ {ident}(a); }}", f"names {ident}")
 
     def test_selftest_a_second_or_missing_thread_is_caught(self):
         without = {THREAD_HOME: blank(self.srcs[THREAD_HOME]).replace("std::thread", "std::string")}
@@ -193,19 +369,54 @@ class ImprintSourceTripwire(unittest.TestCase):
         missing = self.run_gate(edits={PLUGIN_HOME: "// nothing here\n"})
         self.assertTrue(any("no init(" in h for h in missing))
 
+    def test_selftest_a_lookup_that_logs_hashes_or_touches_the_filesystem_is_caught(self):
+        plugin = self.srcs[PLUGIN_HOME]
+        for name in ("imprint_find.hpp", "imprint_rows.hpp"):
+            for text, needle in (("void f(){ spdlog::info(\"x\"); }", "spdlog"),
+                                 ("void f(){ auto fs = make_unit_fs(u); }", "make_unit_fs"),
+                                 ("void f(){ auto p = plan_of_host(); }", "plan_of_host"),
+                                 ("void f(){ auto g = make_fs_scope(); }", "make_fs_scope"),
+                                 ("void f(){ auto a = unit.hash(path, d); }", "hash"),
+                                 ("void f(){ digest_one(c, s, p, l, v, f, n, nullptr); }", "digest_one"),
+                                 ("void f(){ std::this_thread::sleep_for(s); }", "sleep_for")):
+                with self.subTest(file=name, plant=needle):
+                    self.assert_flagged(name, text, f"names {needle}")
+        for entry in ("do_find", "do_status"):
+            self.assertRegex(plugin, rf"\bint\s+{entry}\s*\(")
+            for text, needle in (("spdlog::warn(\"x\");", "spdlog"), ("auto h = file.hash(p, d);", "hash"),
+                                 ("auto s = make_unit_fs(u);", "make_unit_fs")):
+                with self.subTest(entry=entry, plant=needle):
+                    planted = re.sub(rf"(\bint\s+{entry}\s*\([^)]*\)\s*\{{)", lambda m: m[1] + "\n" + text, plugin, count=1)
+                    self.assertNotEqual(planted, plugin)
+                    self.assertTrue(any(f"names {needle}" in h for h in self.run_gate(edits={PLUGIN_HOME: planted})))
+        # `hash` as a plain word, a name that merely contains it, a comment and a literal are no site
+        clean = ("// hash( spdlog digest_one\nauto a = \"hash( spdlog::info\";\n"
+                 "void f(){ auto hashed_at = 1; auto rehash = true; request.rehash = rehash; x.hashing(); }\n")
+        self.assertEqual(self.run_gate(edits={"imprint_find.hpp": self.srcs["imprint_find.hpp"] + "\n" + clean}), [])
+
+    def test_selftest_a_shutdown_that_does_not_stop_the_store_is_caught(self):
+        edit = {PLUGIN_HOME: self.srcs[PLUGIN_HOME].replace("db->request_stop();", "")}
+        self.assertTrue(any("request_stop(" in h for h in self.run_gate(edits=edit)))
+
     def test_selftest_a_worker_with_no_join_is_caught(self):
         edit = {THREAD_HOME: re.sub(r"\bjoin\s*\(", "joinx(", self.srcs[THREAD_HOME])}
         self.assertTrue(any("no join(" in h for h in self.run_gate(edits=edit)))
 
     def test_selftest_comments_and_literals_are_not_sites(self):
-        text = ('// opendir(p) system(c) std::async fopen(x) mmap(\n'
+        text = ('// opendir(p) system(c) std::async fopen(x) mmap( walk_ordered( hash_fd_regular(\n'
+                'auto n = "open_checked( open_file_read_at( read_volumes(";\n'
                 '/* readdir(h)\n posix_spawn( ::open( std::thread */\n'
                 'auto s = "FindFirstFileW( popen( std::ifstream t.detach(";\n'
                 'auto r = R"x(nftw( CreateProcessW( )x";\n'
                 '// #include <subprocess_runner.hpp>\n'
                 'auto t = "#include <subprocess_runner.hpp>";\n'
                 'void f() { my_system(); Imprint::open(p); db.open(p); auto d = std::string("detached"); }\n'
-                'enum class S { detached };\n')
+                'enum class S { detached };\n'
+                '// chmod(p, 0) SetFileSecurityW( setxattr( utimes( fs::permissions(\n'
+                'auto m = "fchmod( SetFileAttributesW( NtSetEaFile( futimens( permissions(";\n'
+                'void g() { my_chmod(); set_utime(); mode.permissions(); x.space(); p->space(); my_space(1); }\n'
+                '// statfs( fstatfs( space(\nauto q = "statfs( space(";\n'
+                '// cancel_->store(false);\nauto c = "flag.store(false)";\nvoid h(){ flag->store(true); }\n')
         self.assertEqual(self.run_gate(edits={"imprint_db.cpp": self.srcs["imprint_db.cpp"] + "\n" + text}), [])
 
 

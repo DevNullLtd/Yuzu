@@ -184,13 +184,20 @@ agents/core/src/spark_registry.cpp:
      deaf, and no unit test on Linux or macOS executes any of this. In `probe_once`, exactly two
      `RegNotifyChangeKeyValue(` calls, each inside an `if (!is_verification) {` block, and exactly
      two `r.armed =` writes, each in such a block after its notify; the file holds no other write of
-     `armed` on a probe result (`r` or `res`). `commit_locked` is DEFINED ONCE and refuses first:
+     `armed` on a probe result (`r` or `res`). The whole file holds exactly six
+     `RegNotifyChangeKeyValue(` calls (probe_once's two, `arm_chain`'s two and the held check's
+     two), so none can be added in the job's `operator()` or a helper. `probe_once` creates the
+     target event once (`r.event.reset(`), inside such a block. `commit_locked` is DEFINED ONCE and refuses first:
      an `if (!res.armed || !res.target) {` block that returns precedes the one target install
      (`w.target = std::move(`), which occurs exactly once in the file, inside `commit_locked`. `resolve_ancestor_verify_locked` (the verdict on an
      Ancestor-mode verification) calls no `commit_locked(`, and in `resolve_probe_locked` a
      converted verification leaves through `if (was_verification) {` ... `return;` before the one
-     `commit_locked(` call. Stated limit: a second name for the result or the watch evades the
-     write and install counts; the runtime refusal in `commit_locked` is the net for the first.
+     `commit_locked(` call. The flag itself is pinned at its source: of the three `ProbeJob{`
+     sites, the one arming site (first initialiser `root`) passes `false` for `is_verification`
+     (the 12th initialiser), the two re-arm sites (`w.root`) pass `w.verify_probe`, and no
+     `is_verification` assignment exists anywhere. Stated limit: a second name for the result or
+     the watch evades the write and install counts; the runtime refusal in `commit_locked` is the
+     net for the first.
 
  12. The held check's worker (#9604; lexical pin 17). `struct HeldVerifyJob` is defined exactly
      once. Its body opens, creates, closes and duplicates nothing: no `RegOpen*`, `RegCreate*`,
@@ -263,6 +270,7 @@ DRAIN_INIT = "drain_lane_("
 # Chain pins 1 to 5, 8, 9 and 12 (A-4).
 CHAIN_HEADER = "void arm_chain(ProbeResult& r) noexcept"
 CHAIN_NOTIFY = "RegNotifyChangeKeyValue("
+CHAIN_NODE = "armed->key.get()"  # pin 2: the node just opened, never `r.key.get()` or the root
 CHAIN_LOOP = "for (std::uint8_t k = 1;"
 CHAIN_FILTER = "REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_THREAD_AGNOSTIC"
 _CHAIN_RESULT_WRITES = (
@@ -341,6 +349,11 @@ ROW6_BEFORE_PUSH = (
     "w.resync_epoch = ++resync_epoch_;",
 )
 VERIFY_GUARD = "if (!is_verification) {"
+EVENT_CREATE = "r.event.reset("  # the target notify's event, created by an arming probe only
+NOTIFY_CALLS = 6  # the whole file: probe_once's two, arm_chain's two and the held check's two
+VERIFY_FLAG_INDEX = 11  # `is_verification` among the ProbeJob initialisers
+VERIFY_FLAG_BY_ROOT = {"root": ("false", 1), "w.root": ("w.verify_probe", 2)}
+_VERIFY_FLAG_ASSIGN = re.compile(r"(?<![A-Za-z0-9_])is_verification ?(?:[|&^]?=)(?!=)")
 ARMED_WRITE = re.compile(r"(?<![A-Za-z0-9_])(?:r|res)(?:\.|->)armed\s*=(?!=)")
 COMMIT_HEADER = "void commit_locked(RegWatch& w, ProbeResult res, SweepWork& work)"
 COMMIT_REFUSAL = "if (!res.armed || !res.target) {"
@@ -660,9 +673,9 @@ def chain_problems(t):
                        f" {len(notifies)} (chain pin 2)")
         else:
             both = [call_args(chain, n) for n in notifies]
-            if not all(a and a[0].endswith(".get()") for a in both):
-                out.append(f"{SOURCE}: arm_chain's {CHAIN_NOTIFY} must arm an owned node handle"
-                           f" (first argument ending in `.get()`), found"
+            if not all(a and a[0] == CHAIN_NODE for a in both):
+                out.append(f"{SOURCE}: arm_chain's {CHAIN_NOTIFY} must arm the owned node handle"
+                           f" (first argument `{CHAIN_NODE}`), found"
                            f" `{[a[0] if a else '<none>' for a in both]}`: arming the predefined"
                            f" root queues a registration that any root open or close completes"
                            f" (chain pin 2)")
@@ -1025,12 +1038,39 @@ def arm_problems(t):
             if not any(a < at < b for a, b in spans):
                 out.append(f"{SOURCE}: probe_once notify {i} must sit inside `{VERIFY_GUARD}`: a"
                            f" verification registers nothing ({pin})")
+        events = [m.start() for m in re.finditer(re.escape(EVENT_CREATE), probe)]
+        if len(events) != 1 or not any(a < events[0] < b for a, b in spans):
+            out.append(f"{SOURCE}: probe_once must call `{EVENT_CREATE}` exactly once, inside"
+                       f" `{VERIFY_GUARD}`: a verification has no use for an event ({pin})")
         writes = [m.start() for m in ARMED_WRITE.finditer(probe)]
         if len(writes) != 2 or not all(
                 any(a < w < b and any(a < n < w for n in notifies) for a, b in spans)
                 for w in writes):
             out.append(f"{SOURCE}: probe_once must set `r.armed` exactly twice, each inside"
                        f" `{VERIFY_GUARD}` after that block's notify ({pin})")
+    seen = {root: 0 for root in VERIFY_FLAG_BY_ROOT}
+    for i, m in enumerate(_PROBE_JOB_SITE.finditer(t), 1):
+        args = brace_args(t, m.end() - 1)
+        if args is None or len(args) <= VERIFY_FLAG_INDEX or args[0] not in VERIFY_FLAG_BY_ROOT:
+            out.append(f"{SOURCE}: `ProbeJob{{` site {i} has no readable `is_verification`"
+                       f" initialiser ({pin})")
+            continue
+        seen[args[0]] += 1
+        want = VERIFY_FLAG_BY_ROOT[args[0]][0]
+        if args[VERIFY_FLAG_INDEX] != want:
+            out.append(f"{SOURCE}: `ProbeJob{{` site {i} must pass `{want}` for `is_verification`,"
+                       f" found `{args[VERIFY_FLAG_INDEX]}` ({pin})")
+    if any(seen[root] != count for root, (_, count) in VERIFY_FLAG_BY_ROOT.items()):
+        out.append(f"{SOURCE}: expected 1 arming and 2 re-arm `ProbeJob{{` sites, found {seen}"
+                   f" ({pin})")
+    if _VERIFY_FLAG_ASSIGN.search(t):
+        out.append(f"{SOURCE}: `is_verification` must only be set by the `ProbeJob{{` initialiser,"
+                   f" found an assignment ({pin})")
+
+    calls = t.count(CHAIN_NOTIFY)
+    if calls != NOTIFY_CALLS:
+        out.append(f"{SOURCE}: expected exactly {NOTIFY_CALLS} {CHAIN_NOTIFY} calls in the file"
+                   f" (two in probe_once, two in arm_chain, two in the held check), found {calls} ({pin})")
     total = len(ARMED_WRITE.findall(t))
     if total != 2:
         out.append(f"{SOURCE}: expected exactly 2 writes of `armed` on a probe result (both in"
@@ -1181,11 +1221,17 @@ def swap(src, a, b):
 
 
 def mutate(src, old, new, which="first"):
-    """Replace the first, last or every `old`; a pattern that no longer matches fails loudly."""
+    """Replace the first, last, n-th (an int, from 0) or every `old`; a pattern that no longer
+    matches fails loudly."""
     assert old in src, f"stale mutation pattern: {old!r}"
     if which == "all":
         return src.replace(old, new)
-    i = src.index(old) if which == "first" else src.rindex(old)
+    if isinstance(which, int):
+        at = [m.start() for m in re.finditer(re.escape(old), src)]
+        assert which < len(at), f"stale mutation pattern: {old!r} occurrence {which}"
+        i = at[which]
+    else:
+        i = src.index(old) if which == "first" else src.rindex(old)
     return src[:i] + new + src[i + len(old):]
 
 
@@ -1219,7 +1265,15 @@ public:
     }
 };
 struct ProbeJob {
+    ProbeResult operator()() {
+        ProbeResult r;
+        probe_once(r);
+        return r;
+    }
     void probe_once(ProbeResult& r) {
+        if (!is_verification) {
+            r.event.reset(::CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        }
         r.stage = "RegOpenKeyExW(target, KEY_NOTIFY)"; // not a call: a literal
         const LONG trc = ::RegOpenKeyExW(root, subkey_w.c_str(), 0, KEY_NOTIFY, &h);
         if (trc == ERROR_SUCCESS) {
@@ -1701,6 +1755,8 @@ class RegistryRootGuardPin(unittest.TestCase):
                 mutate(GOOD, notify, "::RegNotifyChangeKeyValue(\n                    root, FALSE,"),
             "the notify armed on a bare handle": mutate(GOOD, notify,
                 "::RegNotifyChangeKeyValue(\n                    h, FALSE,"),
+            "the notify armed on the shelter key": mutate(GOOD, notify,
+                "::RegNotifyChangeKeyValue(\n                    r.key.get(), FALSE,"),
             "a third notify in arm_chain":
                 mutate(GOOD, "r.chain_err = static_cast<DWORD>(nrc);",
                        "::RegNotifyChangeKeyValue(node.get(), FALSE, " + filt + ", e, TRUE);"),
@@ -1863,6 +1919,8 @@ class RegistryRootGuardPin(unittest.TestCase):
             'the notify armed on the root (M22)':
                 'chain pin 2',
             'the notify armed on a bare handle':
+                'chain pin 2',
+            'the notify armed on the shelter key':
                 'chain pin 2',
             'a third notify in arm_chain':
                 'chain pin 2',
@@ -2382,6 +2440,8 @@ class RegistryRootGuardPin(unittest.TestCase):
                  "chain pin 1"),
             "the notify armed on the root (M22)":
                 (mutate(src, own, "root, FALSE,"), "chain pin 2"),
+            "the notify armed on the shelter key":
+                (mutate(src, own, "r.key.get(), FALSE,"), "chain pin 2"),
             "LAST_SET added to the filter (M23)":
                 (mutate(src, arm_filter, arm_filter + " REG_NOTIFY_CHANGE_LAST_SET |"), "chain pin 5"),
             "the subtree flag TRUE (M23)":
@@ -2631,9 +2691,17 @@ class RegistryRootGuardPin(unittest.TestCase):
         for label, src in (("stand-in", GOOD), ("real", real)):
             guard = VERIFY_GUARD
             refusal = COMMIT_REFUSAL
+            extra = "::RegNotifyChangeKeyValue(r.key.get(), FALSE, 1, r.event.get(), TRUE);"
             cases = {
-                "the target notify not gated on a verification":
+                "the probe event created for a verification too":
                     mutate(src, guard, "if (true) {"),
+                "the target notify not gated on a verification":
+                    mutate(src, guard, "if (true) {", which=1),
+                "a notify added in the job's call operator":
+                    mutate(src, "probe_once(r);", "probe_once(r); " + extra),
+                "a notify added in a helper":
+                    mutate(src, "stage_ancestor_rearm_locked(w);",
+                           extra + " stage_ancestor_rearm_locked(w);", which="last"),
                 "the ancestor notify not gated on a verification":
                     mutate(src, guard, "if (true) {", which="last"),
                 "an armed write outside the guarded block":
@@ -2653,6 +2721,18 @@ class RegistryRootGuardPin(unittest.TestCase):
                            "commit_locked(w, std::move(*r), work);", which="last"),
                 "a converted verification no longer leaves before the commit":
                     mutate(src, CONVERTED, "if (was_verification && false) {"),
+                "a new watch launched as a verification":
+                    mutate(src, "/*is_verification=*/false", "/*is_verification=*/true"),
+                "the first re-arm site ignores the verification flag":
+                    mutate(src, "/*is_verification=*/w.verify_probe,",
+                           "/*is_verification=*/false,"),
+                "the last re-arm site ignores the verification flag":
+                    mutate(src, "/*is_verification=*/w.verify_probe,",
+                           "/*is_verification=*/false,", which="last"),
+                "the flag reassigned after the job is built":
+                    mutate(src, "stage_ancestor_rearm_locked(w);",
+                           "job.is_verification = false; stage_ancestor_rearm_locked(w);",
+                           which="last"),
             }
             for name, mutated in cases.items():
                 with self.subTest(source=label, mutation=name):

@@ -366,7 +366,7 @@ notice, and
 `yuzu_server_forensics_tier_withheld_total{reason}` counts it (see `docs/observability-conventions.md`).
 The plugin set comes from the capability catalogue
 (`forensics_plugin_set.hpp`: every plugin with a row on the `Forensics` securable, plus every plugin whose row carries the
-stored-row flag, today `file_search`, `interaction` and `certificates`), never a hand-kept list, and boot refuses an empty set; it also carries the
+stored-row flag, today `interaction` and `certificates`), never a hand-kept list, and boot refuses an empty set; it also carries the
 `~unverified` provenance sentinel (below). Only a global `Forensics:Read` admits a row: there is no scoped
 (management-group) read tier on the stored-response reads, and a hand-authored scoped grant reads nothing from
 them (the per-device application-usage read is a separate data set with its own scoped gate). Only `plugin` is
@@ -377,19 +377,16 @@ out through `unrestricted_internal_consumer()` are frozen by
 dispatched itself from a fixed non-Forensics plugin (the pre-flight check collation, the quarantine
 containment poll, the `echo.fleet_snapshot` topology poll and the deployment collect), none of which returns raw rows
 to an operator. The server-side consumers apply the tier
-through a real filter: the policy evaluator refuses a gated Forensics check at dispatch (every action of seven of these
-plugins has an execute gate, and so do `certificates.scan`, `walk` and `delete`; the policy shows `blocked`) and reads the stored answer of an ungated one (the `certificates` actions `list`, `details`, `discover` and `protocols`, and `interaction.survey_result`) through `ResponseTierFilter::policy_verdict_read`, which admits the Forensics plugins to the evaluator for the check phase only, because it reduces each row to a verdict and stores the fixed token `{"reason":"restricted_answer"}` in `policy_status.check_result`; that factory has one production call site, frozen by `tests/test_response_store_read_tripwire.py` (CHECK 2c), and the read of a fix's own answer excludes the tier; the post-fix check is read as a check. The result-set materializer excludes the tier outright (and the result-set producers refuse
+through a real filter: the policy evaluator refuses a gated Forensics check at dispatch (every action of six of these
+plugins has an execute gate, and so do `certificates.scan`, `walk` and `delete` and `imprint.configure` and `find`; the policy shows `blocked`) and reads the stored answer of an ungated one (the `certificates` actions `list`, `details`, `discover` and `protocols`, `imprint.status` and `interaction.survey_result`) through `ResponseTierFilter::policy_verdict_read`, which admits the Forensics plugins to the evaluator for the check phase only, because it reduces each row to a verdict and stores the fixed token `{"reason":"restricted_answer"}` in `policy_status.check_result`; that factory has one production call site, frozen by `tests/test_response_store_read_tripwire.py` (CHECK 2c), and the read of a fix's own answer excludes the tier; the post-fix check is read as a check. The result-set materializer excludes the tier outright (and the result-set producers refuse
 such a command as a source), and bundle collation applies the caller's own decision
 (approval to dispatch a step does not imply reading its output; a step the caller may not read stays
 `pending` with an empty output; a collation that serves a Forensics-tier step's output writes the
 `response.forensics.read` row with `surface=bundle`, REST fail-closed and MCP `audit_persisted:false`).
-The file search job tick, which has no request, resolves the job creator's authority with
-`resolve_forensics_visible_stored`, reads each `file_search` slice's rows through
-`ResponseTierFilter::exclude` with that answer, and copies the match rows to
+The file search job tick reads each `files.search` slice's rows as a fixed-plugin poll and copies the match rows to
 `file_search_job_store.job_match`. Its one reader is `FileSearchJobRunner::results`, served by
-`GET /api/v1/file-search/jobs/{id}/results` and the MCP tool `get_file_search_job_results`, which
-serves a page only to a global `Forensics:Read` grant and writes one `response.forensics.read` row
-(`surface=rest` or `surface=mcp`) for it.
+`GET /api/v1/file-search/jobs/{id}/results` and the MCP tool `get_file_search_job_results`, which ask for
+`Response:Read`, read the rows of the devices that grant covers and write one `file_search_job.results` row.
 `tests/test_forensics_tier_wiring_lexical.py` pins that `server.cpp`
 wires the plugin set and the resolver into each of these.
 

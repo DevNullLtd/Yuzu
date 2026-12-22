@@ -1,4 +1,4 @@
-// libFuzzer harness for agents/plugins/file_search/src/file_search_volumes.hpp -- the fsv1 volume
+// libFuzzer harness for agents/plugins/files/src/file_search_volumes.hpp -- the fsv1 volume
 // cursor that carries an on-demand file search across mounts (fsv1.<index>.<units hash>.<refused
 // hash>.<fs1 token>.<mac>), and the transition rule that decides whether one cursor may follow another.
 // The token is wholly caller controlled, so the decoder must be total, and every accepted token must
@@ -15,7 +15,7 @@
 // Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh - keep the two in sync when
 // adding sources.
 
-#include "../../agents/plugins/file_search/src/file_search_volumes.hpp"
+#include "../../agents/plugins/files/src/file_search_volumes.hpp"
 #include "../../agents/shared/base64.hpp"
 #include "../../agents/shared/hmac_sha256.hpp"
 

@@ -7,7 +7,7 @@
 
 #include <yuzu/agent/file_content_read.hpp>
 
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 
 #include <fs_read.hpp>
 #if defined(_WIN32)
@@ -32,7 +32,7 @@ namespace fr = yuzu::shared::fs_read;
 namespace fsw = yuzu::shared::fs_walk;
 
 // Process-wide: one chunk in flight.
-SingleFlightSlot& g_content_slot = win::detail::new_slot();
+SingleFlightSlot& g_content_slot = bounded_run::new_slot();
 
 std::atomic<detail::FileContentFn> g_test_content{nullptr};
 std::atomic<bool> g_dataless_guard_failure{false};
@@ -99,7 +99,7 @@ FileContentRead read_file_content_chunk(const std::string& path, const std::vect
                                         std::uint64_t offset, std::size_t max_bytes,
                                         std::chrono::milliseconds deadline) {
     // By value only: after the caller returns, the worker touches nothing but its own copies and the slot.
-    return win::detail::run_bounded_read<FileContentRead>(
+    return bounded_run::run_bounded_read<FileContentRead>(
         g_content_slot, deadline, "file_content",
         [file = path, mounts = refused_mounts, offset, max_bytes, fn = g_test_content.load(),
          guard_fails = g_dataless_guard_failure.load()]() {

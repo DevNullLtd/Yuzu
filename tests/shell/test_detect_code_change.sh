@@ -130,6 +130,26 @@ expect_diff true  "quoted path runs canary fail-closed"          "$rename_commit
 expect_diff false "git diff no-change: canary may skip"          HEAD HEAD
 expect_diff true  "git diff failure: canary runs fail-closed"    missing-base HEAD
 
+# The canary's vcpkg cache key hashes these files, so a change to one of them
+# alone must select the canary: on dev that run is what warms the new key.
+# A sanitizer triplet is not an input to that build and must not select it.
+commit_one_file() {
+  mkdir -p "$(dirname "$tmp_repo/$1")"
+  printf '%s\n' 'dependency fixture' > "$tmp_repo/$1"
+  git_fixture add -- "$1"
+  git_fixture -c user.name=Yuzu -c user.email=yuzu@example.invalid \
+    -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm dependency-input
+}
+canary_vcpkg_inputs=(vcpkg.json vcpkg-configuration.json triplets/x64-linux.cmake)
+for vcpkg_input in "${canary_vcpkg_inputs[@]}"; do
+  commit_one_file "$vcpkg_input"
+  expect_diff true "canary vcpkg key input selects canary: $vcpkg_input" HEAD~1 HEAD
+done
+commit_one_file triplets/x64-linux-asan.cmake
+expect_diff false "unrelated triplet may skip canary" HEAD~1 HEAD
+commit_one_file ports/zlib/vcpkg.json
+expect_diff false "nested vcpkg.json may skip canary" HEAD~1 HEAD
+
 # --- merge-base mode: the PULL REQUEST diff ---------------------------------
 # Two-dot against a LIVE base tip reports the base branch's own commits as if
 # the PR contained them, so a PR that has merely fallen behind a base which
@@ -156,6 +176,11 @@ git_fixture add scripts/ci/advanced.sh
 commit_fixture base-infra-advance
 base_advanced=$(git_fixture rev-parse HEAD)
 
+# A base that has advanced without touching an owned path.
+git_fixture checkout -q -b base-docs-only "$quoted_commit"
+commit_one_file docs/advanced.md
+base_docs_only=$(git_fixture rev-parse HEAD)
+
 # The synthetic merge commit GitHub checks out for `refs/pull/<N>/merge`.
 git_fixture checkout -q -b merge-ref "$base_advanced"
 git_fixture -c user.name=Yuzu -c user.email=yuzu@example.invalid \
@@ -174,6 +199,12 @@ expect_diff_mb() {
     printf '  [FAIL] %s (want %s, got %s)\n' "$desc" "$want" "$got"; fail=$((fail + 1))
   fi
 }
+
+# The vcpkg key inputs select the canary in the pull-request mode too.
+git_fixture checkout -q -b pr-manifest "$quoted_commit"
+commit_one_file vcpkg.json
+expect_diff_mb true  "merge-base selects a PR that changes only vcpkg.json" \
+  "$base_docs_only" HEAD
 
 # The defect: two-dot sees the base branch's own CI commit.
 expect_diff    true  "two-dot against an advanced base misclassifies a non-CI PR" \
@@ -236,6 +267,22 @@ expect_caller() {
 }
 
 if [ -f "$workflow" ]; then
+  # The key's inputs must be the list the classifier cases above use: an input
+  # added to the key needs the same path in the ci-infrastructure class. Reads
+  # every quoted path in the step's own `key:` value, wrapped or not, so a
+  # commented-out copy of the key or a second hashFiles() does not hide a
+  # difference. Parts of the key that are not paths (VCPKG_COMMIT) are unquoted
+  # and not compared.
+  key_inputs=$(awk '/^ *#/ {next} /^ *id: cache-vcpkg-canary$/ {s=1; next} /^ *- / {s=0}
+      /^ *[a-z-]+:/ {k = /^ *key:/} s && k' "$workflow" | { grep -o "'[^']*'" || true; } | tr -d "'" | sort)
+  want_inputs=$(printf '%s\n' "${canary_vcpkg_inputs[@]}" | sort)
+  if [ "$key_inputs" = "$want_inputs" ]; then
+    printf '  [pass] %s\n' "canary vcpkg key hashes exactly the classified inputs"; pass=$((pass + 1))
+  else
+    printf '  [FAIL] %s\n    key:        %s\n    classifier: %s\n' \
+      "canary vcpkg key hashes exactly the classified inputs" \
+      "$(tr '\n' ' ' <<< "$key_inputs")" "$(tr '\n' ' ' <<< "$want_inputs")"; fail=$((fail + 1))
+  fi
   expect_caller true  "ci.yml passes a resolved head, not the checked-out ref" \
     '--class ci-infrastructure "\$diff_mode" "\$base_sha" "\$diff_head"'
   expect_caller false "ci.yml does not pass a literal HEAD to the classifier" \

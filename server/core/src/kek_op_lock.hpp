@@ -32,6 +32,7 @@
 #include <chrono>
 #include <cstring>
 #include <optional>
+#include <string>
 
 namespace yuzu::server::detail {
 
@@ -43,10 +44,22 @@ constexpr std::chrono::milliseconds kKekOpAcquireTimeout{5000};
 // pair of string constants, which could drift (a drift unlocks a key never
 // locked; Postgres reports `false`, and the release guard treats `false` as
 // "released" — a silent leak of the key actually held).
+inline constexpr const char* kKekOpLockClassSql = "2037545589";
+inline constexpr const char* kKekOpLockObjectSql = "hashtext('secrets_kek_op')";
+
 inline const pg::PgAdvisoryLockKey& kek_op_lock_key() {
     static const pg::PgAdvisoryLockKey key =
-        pg::PgAdvisoryLockKey::pair("2037545589", "hashtext('secrets_kek_op')");
+        pg::PgAdvisoryLockKey::pair(kKekOpLockClassSql, kKekOpLockObjectSql);
     return key;
+}
+
+/// The same lock, SHARED and released with the transaction: for a writer that seals a secret. It
+/// never waits. The statement succeeds either way and returns one boolean: false while a KEK
+/// operation holds the lock. While a writer holds it, try_lock_kek_op answers kConflict. Writers do
+/// not block each other.
+[[nodiscard]] inline std::string kek_op_try_shared_xact_lock_sql() {
+    return std::string{"SELECT pg_try_advisory_xact_lock_shared("} + kKekOpLockClassSql + ", " +
+           kKekOpLockObjectSql + ")";
 }
 
 enum class KekOpLockAttempt { kAcquired, kConflict, kError };

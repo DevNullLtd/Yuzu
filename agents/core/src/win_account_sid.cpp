@@ -3,7 +3,7 @@
 
 #include <yuzu/agent/win_account_sid.hpp>
 
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 
 #include <algorithm>
 
@@ -29,7 +29,7 @@ namespace yuzu::agent::win {
 namespace {
 
 // Process-wide: one read in flight.
-SingleFlightSlot& g_account_sid_slot = detail::new_slot();
+SingleFlightSlot& g_account_sid_slot = bounded_run::new_slot();
 
 constexpr std::uint32_t kErrorInvalidParameter = 87;
 
@@ -124,13 +124,13 @@ AccountSidsRead read_account_sids(const std::vector<std::string>& accounts,
         return refused;
     }
     // The worker owns a copy of the names: it can outlive this call.
-    return detail::run_bounded_read<AccountSidsRead>(
+    return bounded_run::run_bounded_read<AccountSidsRead>(
         g_account_sid_slot, deadline, "account_sids", [owned = accounts] { return read_raw(owned); });
 }
 
 AccountSidsRead read_account_sids_for_test(std::chrono::milliseconds deadline,
                                            const std::function<AccountSidsRead()>& reader) {
-    return detail::run_bounded_read<AccountSidsRead>(g_account_sid_slot, deadline, "account_sids",
+    return bounded_run::run_bounded_read<AccountSidsRead>(g_account_sid_slot, deadline, "account_sids",
                                                      reader);
 }
 

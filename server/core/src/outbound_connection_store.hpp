@@ -1,0 +1,146 @@
+#pragma once
+
+/// @file outbound_connection_store.hpp
+/// The Postgres store of outbound connections (PR 1.3): schema `outbound_connection_store`, tables
+/// `connection` and `connection_definition`. It follows the server store contract (ADR-0012) and
+/// the secrets rules of ADR-0010; its own decisions are in
+/// docs/adr/0077-outbound-connection-store.md.
+///
+/// Posture: authoritative. The constructor fails closed (is_open() false) and every read reports a
+/// database error as an error, never as "not found" or an empty list (ADR-0036).
+///
+/// Credential: column `connection.credential` holds a SecretCodec envelope, or NULL exactly when
+/// auth_scheme is `none` (a CHECK). The sealed plaintext carries the destination it was stored for
+/// (host, port, path prefix, scheme name, key header name), so a sender can refuse a row that no
+/// longer matches it. open_credential (the sender's call, PR 1.6) opens it for one send and
+/// refuses on a mismatch; the pause flag and the allowed list are stored data that the sender
+/// checks itself, on the one snapshot it passes in.
+///
+/// Logs name ids, slugs and fault names; never a host, a header, a user name or a secret.
+
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <optional>
+#include <span>
+#include <utility>
+#include <vector>
+
+#include "outbound_connection.hpp"
+#include "secure_buffer.hpp"
+
+namespace yuzu {
+class MetricsRegistry;
+}
+
+namespace yuzu::server::pg {
+class PgPool;
+class SecretCodec;
+} // namespace yuzu::server::pg
+
+namespace yuzu::server::outbound {
+
+/// A credential opened for one send. Move-only: the bytes live in one wiping buffer and the two
+/// accessors view it. A span must not outlive the object.
+class OpenedCredential {
+public:
+    OpenedCredential(SecureBuffer buffer, std::size_t user_at, std::size_t user_size,
+                     std::size_t secret_at, std::size_t secret_size) noexcept
+        : buffer_(std::move(buffer)), user_at_(user_at), user_size_(user_size),
+          secret_at_(secret_at), secret_size_(secret_size) {}
+
+    /// The Basic user name; empty for the other schemes.
+    [[nodiscard]] std::span<const std::uint8_t> user() const noexcept {
+        return view(user_at_, user_size_);
+    }
+    [[nodiscard]] std::span<const std::uint8_t> secret() const noexcept {
+        return view(secret_at_, secret_size_);
+    }
+
+private:
+    // A moved-from buffer is empty: the bounds check keeps its views empty.
+    [[nodiscard]] std::span<const std::uint8_t> view(std::size_t at,
+                                                     std::size_t size) const noexcept {
+        if (at > buffer_.size() || size > buffer_.size() - at)
+            return {};
+        return buffer_.span().subspan(at, size);
+    }
+
+    SecureBuffer buffer_;
+    std::size_t user_at_;
+    std::size_t user_size_;
+    std::size_t secret_at_;
+    std::size_t secret_size_;
+};
+
+class OutboundConnectionStore {
+public:
+    template <class T> using Result = std::expected<T, ConnectionError>;
+
+    /// Migrates the schema and registers the credential column with `codec`. is_open() is false
+    /// when the pool gives no connection, the migration fails or the registration fails. The caller
+    /// runs `codec.init()` after this returns and before any credential is sealed or opened. All
+    /// three references must outlive the store.
+    OutboundConnectionStore(pg::PgPool& pool, pg::SecretCodec& codec,
+                            const DefinitionCatalogue& catalogue);
+
+    OutboundConnectionStore(const OutboundConnectionStore&) = delete;
+    OutboundConnectionStore& operator=(const OutboundConnectionStore&) = delete;
+    OutboundConnectionStore(OutboundConnectionStore&&) = delete;
+    OutboundConnectionStore& operator=(OutboundConnectionStore&&) = delete;
+    ~OutboundConnectionStore() = default;
+
+    [[nodiscard]] bool is_open() const noexcept { return open_; }
+
+    /// Wire the read-degrade counter and the two credential counters. Call before any read.
+    void set_metrics(yuzu::MetricsRegistry* metrics);
+
+    /// Called by open_credential, with the connection id and nothing else, when a credential
+    /// decrypts but is not sealed for the connection's destination (server.cpp writes the audit
+    /// row). An exception from it is caught and logged. Call before any open_credential.
+    using BindingMismatchFn = std::function<void(std::int64_t connection_id)>;
+    void set_binding_mismatch_sink(BindingMismatchFn fn) { on_binding_mismatch_ = std::move(fn); }
+
+    /// A new connection, unpaused. Returns its id.
+    ///
+    /// create and update seal a credential inside their transaction, holding the KEK operation
+    /// lock shared (kek_op_lock.hpp): a rotation asked for meanwhile is answered busy, and a write
+    /// that starts during one is refused at once (StoreUnavailable, nothing stored).
+    [[nodiscard]] Result<std::int64_t> create(const ConnectionSpec& spec,
+                                              const std::optional<CredentialInput>& credential);
+    [[nodiscard]] Result<Connection> get(std::int64_t id) const;
+    /// Every connection, by id.
+    [[nodiscard]] Result<std::vector<Connection>> list() const;
+    /// Replace everything but the slug and the pause flag. `revision` is the one the caller read:
+    /// `Changed` when another update has committed since. With a scheme other than none, an
+    /// omitted credential keeps the stored one, which is allowed only when host, port, path prefix,
+    /// scheme and key header are unchanged (CredentialRequired otherwise). Scheme none drops it.
+    [[nodiscard]] Result<void> update(std::int64_t id, std::int64_t revision,
+                                      const ConnectionSpec& spec,
+                                      const std::optional<CredentialInput>& credential);
+    [[nodiscard]] Result<void> set_paused(std::int64_t id, bool paused);
+    [[nodiscard]] Result<void> remove(std::int64_t id);
+
+    /// Open the credential of the connection the caller holds, for one send. The row is read again
+    /// and must equal `snapshot` (the specification, the pause flag and the revision), else
+    /// `Changed`; `NotFound` when the row is gone. A paused connection, or one that does not allow
+    /// the definition, is the caller's check, made on the same snapshot: this call opens whatever
+    /// the snapshot names. The sealed blob is read by its own statement. Errors:
+    /// `CredentialMissing` (no sealed value on a scheme other than none; the codec is still asked
+    /// with an empty blob, so its audit and counter fire), `CredentialUnavailable` (it does not
+    /// decrypt), `CredentialMismatch` (it decrypts but was sealed for another destination, which
+    /// also calls the binding-mismatch sink). A scheme none connection has no credential: the
+    /// caller does not call this for it (the call returns `CredentialMissing`). Nothing is cached.
+    [[nodiscard]] Result<OpenedCredential> open_credential(const Connection& snapshot) const;
+
+private:
+    pg::PgPool& pool_;
+    pg::SecretCodec& codec_;
+    const DefinitionCatalogue& catalogue_;
+    yuzu::MetricsRegistry* metrics_{nullptr};
+    BindingMismatchFn on_binding_mismatch_;
+    bool open_{false};
+};
+
+} // namespace yuzu::server::outbound

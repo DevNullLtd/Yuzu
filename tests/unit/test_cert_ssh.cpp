@@ -27,6 +27,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cert_ssh.hpp>
+#include "cert_budget_shims.hpp"
 #include <sha256.hpp>
 
 #include "cert_ssh_openpgp_fixtures.hpp"
@@ -152,7 +153,7 @@ TEST_CASE("cert_ssh: parity with ssh-keygen -lf for every key fixture", "[cert_s
         const auto rec = cert::decode_ssh(as_span(blob));
         CHECK(rec.decode == cert::DecodeStatus::ok);
         CHECK(rec.kind == cert::Kind::ssh_key);
-        CHECK(rec.walked_as_certificate);
+        CHECK(rec.walked_as_object);
         CHECK(one(rec, "ssh.fingerprint") == k.fingerprint);
         CHECK(one(rec, "ssh.key.bits") == std::to_string(k.bits));
         CHECK(one(rec, "ssh.key.type") == k.type);
@@ -524,6 +525,33 @@ TEST_CASE("cert_ssh: bounds: an oversized line, a NUL, CRLF line ends and the ob
     CHECK(d.capped);
     const auto e = cert::parse_ssh_text(key + "\n" + key + "\n", cert::SshGrammar::bare_keys, 2);
     CHECK_FALSE(e.capped);
+}
+
+TEST_CASE("cert_ssh: the budget ends the read: the cap is the budget's, a step limit keeps the lines read", "[cert_ssh][budget]") {
+    const std::string line = std::string(key_fx("ed25519").line);
+    const std::string key = line.substr(0, line.find(' ', 12));
+    const std::string text = key + "\n" + key + "\n" + key + "\n" + key + "\n";
+    SECTION("the cap is a refusal that names objects") {
+        auto budget = cert::budget_with_cap(2);
+        const auto r = cert::parse_ssh_text(text, cert::SshGrammar::bare_keys, budget);
+        CHECK(r.objects.size() == 2);
+        CHECK(r.capped);
+        CHECK(budget.stopped() == cert::BudgetStop::objects);
+    }
+    SECTION("a step limit stops between lines and keeps the lines read") {
+        cert::Budget budget(cert::BudgetLimits{.steps = 3}, {}, std::nullopt, {});
+        const auto r = cert::parse_ssh_text(text, cert::SshGrammar::bare_keys, budget);
+        CHECK(r.objects.size() == 3);
+        CHECK(r.capped);
+        CHECK(budget.stopped() == cert::BudgetStop::steps);
+    }
+    SECTION("an action stop before the first line reads nothing and says so") {
+        auto budget = cert::production_budget([] { return true; });
+        const auto r = cert::parse_ssh_text(text, cert::SshGrammar::bare_keys, budget);
+        CHECK(r.objects.empty());
+        CHECK(r.capped);
+        CHECK(cert::budget_reason(budget.stopped()) == "deadline_exceeded");
+    }
 }
 
 TEST_CASE("cert_ssh: sniff: a key line at column 0 hits, other shapes do not", "[cert_ssh]") {

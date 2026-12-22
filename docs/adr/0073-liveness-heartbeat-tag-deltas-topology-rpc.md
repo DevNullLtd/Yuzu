@@ -2568,10 +2568,11 @@ lands. The two are kept consistent as follows.
   addresses the TLS term (fewer processes per agent). ADR-0074's memory measures do not address
   live state: the collection after an agent-count drop and `malloc_trim` reclaim garbage and
   allocator slack. ADR-0074's wave 0 hibernation work (decided by the owner on 2026-11-03) names
-  measures for the Cowboy connection (it hibernates, with HPACK dynamic tables off), the TLS socket
-  (it hibernates after 5 seconds), the per-agent owner (it hibernates) and the relay (it collects
-  its garbage when idle). The inet port and buffer and the index rows still have no named measure
-  in either ADR.
+  measures for the agent listener (HPACK send table off and receive table at 4096 bytes; no
+  per-message Cowboy hibernate, replaced by an idle-only compaction sweeper; see ADR-0074's
+  Delivery plan, wave 0), the TLS socket (it hibernates after 5 seconds), the per-agent
+  owner (it hibernates) and the relay (it collects its garbage when idle). The inet port and buffer
+  and the index rows still have no named measure in either ADR.
 - **State.** Both ADRs use the same rule: no per-agent state beyond the connection. Fleet-level state
   any gateway could rebuild is allowed (ADR-0074's Conflict 5, decided 2026-10-29).
 - **Signing.** ADR-0074 D5's scope was decided on 2026-10-29: the server signs every command and
@@ -3811,6 +3812,12 @@ make a new choice.
 
 ## Update (2026-12-03): a reattach still meets the enrolled-id proof; the owner row keeps the witnessed certificate
 
+> **Pointer (2026-12-06).** ADR-0074's update of 2026-12-06 (D2, "What the gateway keeps for a
+> reattach") replaces this section's choice to keep the witnessed certificate with a SHA-256
+> fingerprint the gateway keeps and a durable leaf copy the server keeps. This section governs
+> slice 7b until ADR-0074's slice S6 adds the fingerprint field and amends it.
+> The amendment is this ADR's update of 2026-12-07, below.
+
 Decided by the owner (Nathan Dornbrook) on 2026-12-03, as decision 113 of the mTLS/topology decision
 record (decision 98 is the G2a/G2b stopgap decision that slice 7b later removes). Recorded as a
 dated section; the text above is not rewritten. Where this section and the text above disagree, this
@@ -4259,3 +4266,134 @@ not a decision, is to send four deltas and then the full set on the fifth.
   carrying a field 4 large enough to pass one chunk, which reaches the buffer without it. Slice 8's
   changelog fragment names the retired drop reasons.
 - Slice 9, "the peer-guard override": moves to slice 8.
+
+## Update (2026-12-07): a reattach presents the certificate's fingerprint; the server keeps the leaf
+
+Decided by the owner (Nathan Dornbrook) on 2026-12-06, as decision 132 of the mTLS/topology
+decision record ("yes to fingerprint plus server copy"), which revises decision 113 (the 2026-12-03
+update above). ADR-0074's update of 2026-12-06 (D2, "What the gateway keeps for a reattach") states
+the same decision for the gateway as a whole; this section is the matching ADR-0073 update that D2
+says slice 7b's text gets. It is recorded as a dated section on 2026-12-07; the text above,
+including the 2026-12-03 and 2026-12-05 updates, is not rewritten. Where this section and the text
+above disagree, this section governs, and the sentences it supersedes are named below.
+
+**The decision.**
+- The gateway keeps the SHA-256 fingerprint of the witnessed leaf, not the certificate. The
+  fingerprint is computed by the gateway over the DER certificate it witnessed in the TLS handshake
+  (`yuzu_grpc:peer_cert/1`), never over anything the agent sent; it is empty when no certificate was
+  presented. The server computes its side over the exact DER bytes it received (field 8 PEM-decoded,
+  or its own mTLS peer certificate), never over the PEM text and never over a re-encoding of a
+  parsed certificate, and a test pins that the gateway's and the server's fingerprints of one leaf
+  are equal. The pending row and the slimmed owner row keep it and `gateway_attests_peer_cert`, in
+  place of `gateway_attested_peer_cert_pem`.
+- The server keeps a durable copy of each agent leaf it accepts, written when it first sees that
+  leaf, so a leaf from a customer CA could be matched as well as one in `ca_issued`. Its store,
+  location, failover, sizing, retention and write site are ADR-0074 slice S6's (ADR-0074, D2's
+  update of 2026-12-06 and its slice-requirements bullet before Open questions); this section fixes
+  only what a reattach does with it. The copy is public material, not a secret, so ADR-0010's
+  secret-column rule does not apply to it.
+- `ReattachRequest` gains a fingerprint field, an addition, never a subtraction (D15):
+
+  ```proto
+  string gateway_attested_peer_cert_pem = 4 [deprecated = true];  // deprecated when field 6 is added (below); never written or read after it
+  bool gateway_attests_peer_cert = 5;                             // as RegisterRequest field 9; unchanged
+  bytes gateway_attested_peer_cert_sha256 = 6;                    // SHA-256 of the witnessed leaf's DER; 32 bytes, or empty when none
+  ```
+
+  Field 4 stays declared, is marked `[deprecated = true]` and is ignored: the gateway never fills
+  it and the server never reads it. It is never deleted, renumbered or reserved (D15; the owner's
+  standing rule against proto subtractions). ADR-0074 D2's "registration message" is
+  `ReattachRequest`, the message that replaces the registration replay; `RegisterRequest` gains no
+  fingerprint field, because the server computes the fingerprint from the leaf it receives.
+- `ProxyReattach` builds the gate's evidence as the 2026-12-03 update says, with one change:
+  `cert_proves_identity` is the server's lookup of its leaf copy by `agent_id` and fingerprint,
+  followed by `attested_leaf_proves` over the stored leaf (chain, validity window, revocation and
+  identity, re-checked on every reattach). A fingerprint the server cannot match, an empty one, or
+  one that is not exactly 32 bytes is no proof (`cert_proves_identity` false), which the gate
+  decides as it decides an empty PEM today: refused under `enforce` for an id with a live leaf on
+  record (`no_proof`), admitted with none (`no_leaf_on_record`). No reattach-local refusal is added.
+  The lookup is one more hook on the shared `AgentIdentityHooks` (`agent_reregistration_gate.hpp`),
+  never a reattach-local decision and never a second verifier. A failed read of the leaf copy is
+  handled as the 2026-12-03 update handles a failed revocation read: it fails closed to no proof and
+  answers `UNPROVEN` under `enforce` for an id with a live leaf on record, and the tri-state hook
+  rule stated there covers this read too.
+- `RegisterRequest` is unchanged and field 8 (`gateway_attested_peer_cert_pem`) is still read on
+  ProxyRegister. It is not deprecated here: on that path it is the only carrier of the leaf the
+  server verifies and stores as its copy, and from which it computes the fingerprint. The direct
+  `Register` never reads it (the gateway-witness fields are gateway-authoritative,
+  `docs/pki-architecture.md`); there the copy is taken from the server's own mTLS peer certificate.
+  Decision 132 says the PEM fields stay. An owner-session instruction of 2026-12-07 (not a
+  numbered decision) asked for field 8 to be deprecated and ignored as well; doing so would leave
+  the server no leaf to verify or store on ProxyRegister, so it was not applied until the
+  owner confirmed. **Confirmed by the owner (Nathan Dornbrook) on 2026-12-08, as decision 137
+  of the mTLS/topology decision record:** field 8 stays and is not deprecated, because on
+  ProxyRegister it is the only way the server receives the certificate it verifies and keeps as
+  decision 132's durable copy. The only certificate-text field deprecated and ignored is
+  `ReattachRequest` field 4.
+
+**When it lands.** ADR-0074 D2 puts the fingerprint field in its slice S6, and until then slice
+7b's rule (the owner row keeps the witnessed certificate) governs. That stands. If S6's leaf-copy
+store and the fingerprint field land before slice 7b, slice 7b ships `ReattachRequest` with field 4
+already deprecated, never written or read. If slice 7b lands first, it ships as the 2026-12-03
+update says and S6 makes the switch in one change: the gateway fills field 6 and stops filling
+field 4, the server reads field 6 and stops reading field 4, and field 4 is marked deprecated.
+
+**What the switch costs.** A server that has switched reads no PEM, so a reattach from a gateway
+that has not (field 6 empty, field 5 true) is no proof; a gateway that has switched sends no PEM, so
+a server that has not finds none, which is no proof either. Either way, under `enforce`, for an
+agent holding a live leaf, it answers `UNPROVEN`, the gateway disconnects, and the agent heals with
+a fresh Register, the restart wave the 2026-12-03 update describes; in `audit` it is admitted and
+counted. No upgrade order avoids it, so S6 ships both halves in one release. A gateway that sends
+neither field 5 nor field 6 still reads as `unattested_gateway`. Before the first production
+release, the hard-cutover deployment contract applies (`docs/user-manual/upgrading.md`); for an
+upgrade between production releases, S6's upgrade notes state the one-time wave.
+
+A leaf copy lost in a failover is the same case as an unmatched fingerprint (ADR-0074 D2): for an
+id with a live leaf on record, refused under `enforce`, disconnected, and re-stored on the next
+Register.
+
+**Memory.** The gateway keeps 32 bytes of fingerprint per agent with a presented certificate, plus
+term overhead, in place of about 1 to 2 KB of PEM today and about 7.6 KB under ADR-0074's ML-DSA-65
+leaves (ADR-0074, D14's update of 2026-12-06, Memory). (ML-DSA was deferred on 2026-12-08, so the leaf stays ECDSA: about
+0.7 to 0.8 KB of PEM for the leaf alone, the 1 to 2 KB above being
+the earlier rounded range; ADR-0074, "Update (2026-12-08)".) *(→ 2026-12-08, later: agent leaves move to ECDSA P-384, pending a measurement, about 30 bytes larger; the fingerprint stays 32 bytes; ADR-0074, "Update (2026-12-08, later): response to the reported elliptic-curve weakness")* A registration in flight still carries the
+full leaf through the gateway while it is pending (ADR-0074 D14).
+
+**Trust is unchanged.** The fingerprint grants nothing the kept certificate did not: both are public
+and both rest on the gateway's attestation of a past handshake (`docs/pki-architecture.md`, residual
+R-6), and the server still verifies the leaf itself on every reattach. A compromised, pin-authorized
+gateway can present the fingerprint of any leaf it has seen, as it could present the certificate.
+
+**What this supersedes in the text above.**
+- The 2026-12-03 update, "The decision": the owner row and the pending row keep the fingerprint and
+  `gateway_attests_peer_cert`, not `gateway_attested_peer_cert_pem`; "the value `register_checked/2`
+  built (a fresh off-heap binary)" becomes the fingerprint the gateway computed there; its proto
+  sketch gains field 6 and marks field 4 deprecated, as above; `cert_proves_identity` is the
+  lookup-then-verify above, not `attested_leaf_proves` over the kept PEM.
+- The 2026-12-03 update, "Failure outcomes", the missing-field case: an empty field 6 with field 5
+  true is no proof, which the gate decides as it does an empty PEM today (`no_proof` against a live
+  leaf, `no_leaf_on_record` against none), never `unattested_gateway`; field 5 false stays
+  `unattested_gateway`.
+- The 2026-12-03 update, "Accepted memory cost": replaced by *Memory* above.
+- The 2026-12-03 update, "This is a connection fact": it still holds, of the fingerprint; the
+  certificate whose age the paragraph describes is now the server's stored copy of that leaf.
+- The 2026-12-03 update, *Tests*: "a `ReattachRequest` with field 4 empty and field 5 false" becomes
+  field 6 empty and field 5 false; "the two fields survive in the owner row" means the fingerprint
+  and the marker. Slice 7b (or S6, whichever adds field 6) adds, each for an id with a live leaf on
+  record: an unmatched fingerprint answers `UNPROVEN` under `enforce`; a fingerprint of the wrong
+  length answers `UNPROVEN` under `enforce`; a failed leaf-copy read answers `UNPROVEN` under
+  `enforce`; a reattach carrying field 4 alone answers `UNPROVEN` under `enforce` (the server
+  ignores it); and the same unmatched fingerprint with no leaf on record is admitted
+  (`no_leaf_on_record`). And `tests/test_reregistration_gate_wiring_lexical.py` requires the lookup
+  to go through the shared hooks.
+- The 2026-12-03 update, "What this supersedes", the five-field eunit case and "ids plus the two
+  witnessed fields": the witnessed fields are the marker and the fingerprint; field 4 is never sent.
+- Elsewhere in the 2026-12-03 and 2026-12-05 updates, once field 6 is added: "the kept
+  certificate" or "the kept PEM" on reattach (among them "its evidence is the witnessed certificate
+  alone", *Renewal coupling*, the *Tests* cases "with the kept certificate" and "a kept certificate
+  past its `notAfter`", and its supersedes bullets on D14 "What the gateway keeps per agent",
+  *Gateway memory* and D16) means the server's stored copy of the leaf whose fingerprint the gateway
+  kept; "the two witnessed fields" and the 2026-12-05 update's "`ReattachRequest` fields 4 and 5"
+  mean fields 5 and 6; and "with the types `RegisterRequest` gives them" does not cover field 6,
+  which is `bytes` and has no `RegisterRequest` counterpart.
+- The pointer at the head of the 2026-12-03 update: this section is the amendment it names.

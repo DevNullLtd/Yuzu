@@ -167,6 +167,8 @@ fault is reported.
   Cookie, Content-Type, TE, Upgrade, Keep-Alive, Trailer, X-HTTP-Method-Override,
   Content-Encoding, Via, Forwarded, X-Api-Key, X-HTTP-Method, X-Method-Override,
   X-Original-URL, X-Rewrite-URL, X-Original-Host, X-Real-IP, Proxy.
+  One exception, for a connection only: its API-key header may be `X-Api-Key`
+  (`connection_header_allowed`). A definition's headers and key carrier header may not.
 
 ### Outcome rules
 
@@ -260,8 +262,8 @@ it is total on one that was never validated, and a definition it cannot render a
   header-carrier definition, a header or query value, `$wire_key` outside a body carrier) gives
   `BadDefinition`.
 - Auth check: `None`, `Basic` and `BearerStatic` take no header name here (`BadAuthHeader` if one
-  is given). `ApiKeyHeader` takes a name of letters, digits and `-` that is not reserved (`BadAuthHeader`: the
-  header name rule of definition headers, `is_request_header_name` and `header_reserved`) and is
+  is given). `ApiKeyHeader` takes a name of letters, digits and `-` that is not reserved, or
+  `X-Api-Key` (`connection_header_allowed`; otherwise `BadAuthHeader`) and is
   not a header of the request or the carrier header, ignoring case (`AuthHeaderClash`). The
   check never applies a credential: `RenderedRequest` holds the scheme and the header name and
   no secret.
@@ -279,6 +281,11 @@ it is total on one that was never validated, and a definition it cannot render a
 Owner: `server/core/src/outbound_retry_after.{hpp,cpp}` (`parse_retry_after`, `read_throttle`,
 `retry_horizon`). It reports facts about one response: it never retries, waits or gives up, and
 `now` is passed in, never read.
+
+The sender (`outbound_sender.cpp`, `docs/outbound-sender.md`) is its caller: it reads the stated delay
+from every response and turns it into a wait (a floor under the backoff), a connection hold, or an
+end of the request with the reason `throttle_beyond_horizon`. At or past the request's expiry the
+reader states a horizon of 0, so the sender checks the expiry itself.
 
 - One header value, SP and HTAB trimmed at both ends; empty, or over 128 bytes after the trim, is
   unreadable. Several values ("120, 130") are unreadable. A date holds a comma of its own, so a
@@ -317,6 +324,9 @@ The steps, in order:
 
 0. Retry-After is read from the headers of every response (see Retry-After). It is a fact beside
    the outcome and never changes it.
+   The sender reads `Extracted::reference` of a delivered response and stores it as the request's
+   `external_ref` (at most 256 bytes; a longer one is not stored), and acts on the outcome as the
+   table in `docs/outbound-sender.md` says.
 1. The rules, in order. A rule is considered when its status range holds the status (both ends
    included). A rule with no pointer matches. A rule with a pointer needs the body as strict JSON
    (`parse_strict`, at most 1 MiB), read at most once; the rules read it only when such a rule is
@@ -438,14 +448,15 @@ Owner: `server/core/src/outbound_credential_injection.hpp` (header only). The re
 secret; this is the one place a credential is put into a request.
 
 - The header is `Authorization` for `basic` and `bearer_static`, and the connection's header name
-  for `api_key_header`, which must be a request header name (letters, digits and `-`) that is not
-  reserved (`BadHeaderName`). `none` adds nothing. A header of that name already on the request,
+  for `api_key_header`, which must pass `connection_header_allowed`: a request header name
+  (letters, digits and `-`) that is not reserved, or `X-Api-Key` (`BadHeaderName`). `none` adds nothing. A header of that name already on the request,
   in any letter case, is `HeaderPresent`; an existing header is never edited.
 - `basic`: `Basic ` and the base64 of the user, `:` and the secret (RFC 7617). The user may be
   empty and may hold any byte but `:` (`BasicUserColon`); the secret must not be empty
   (`BadCredentialBytes`). `bearer_static`: `Bearer ` and the secret. `api_key_header`: the secret.
   For the last two the secret must be non-empty with every byte in 0x21 to 0x7E
-  (`BadCredentialBytes`).
+  (`BadCredentialBytes`). A header value over 4096 bytes (`kMaxHeaderValueBytes`) is
+  `BadCredentialBytes` too; the connection rules refuse such a credential when it is written.
 - All or nothing: a fault leaves the request unchanged. A fault is a one-byte code and carries no
   credential byte. The two strings made from the credential (the `user:secret` text for `basic`,
   and the header value) are each reserved to their final size and filled by pointer and size
@@ -457,7 +468,12 @@ secret; this is the one place a credential is put into a request.
   (see "Known limits"). After success the request holds the secret in its header; the caller wipes
   it after the send returns, and the copies the HTTP library makes are not reachable from here.
 - The function does not look at the URL: a credential is attached to an `http` request as readily
-  as to an `https` one.
+  as to an `https` one. A connection has no scheme field and is `https` by rule
+  (`docs/outbound-connections.md`); a sender must build its URL that way, and nothing enforces
+  that: the sender builds every URL `https` (`outbound_sender.cpp`). The sender is reached only
+  through the submit surface: data leaves only when an account holding `OutboundConnection:Write` creates a connection that
+  allows a definition from a loaded pack and a local account holding `OutboundRequest:Execute`
+  (an Administrator by default) submits a request for it.
 
 ## Known limits
 
@@ -488,7 +504,8 @@ secret; this is the one place a credential is put into a request.
   the request body.
 - The evaluator reports facts. It does not retry, wait, probe or give up, and it does not check a
   request's expiry itself.
-- No retention rule and no queue cap exist in this code.
+- The evaluator and the renderer hold no retention rule and no queue cap. The request store keeps
+  both ([outbound requests](outbound-requests.md#retention)).
 
 ## Neutrality floor
 

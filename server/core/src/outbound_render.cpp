@@ -147,10 +147,10 @@ const std::string* variable_text(const Env& env, const std::string& name) {
     return &env.values.find(name)->second; // phase 1 saw a value for every declared variable
 }
 
-/// Phase 3. The auth check; never applies a credential. An ApiKeyHeader name follows the request
-/// header name rule (is_request_header_name: a token of ASCII letters, digits and `-` only) and
-/// is not reserved, so a receiver that folds another byte to `-` cannot reach a reserved or a
-/// definition header through it.
+/// Phase 3. The auth check; never applies a credential. An ApiKeyHeader name follows
+/// connection_header_allowed: the request header name rule (ASCII letters, digits and `-` only),
+/// and not reserved except X-Api-Key. So a receiver that folds another byte to `-` cannot reach a
+/// reserved or a definition header through it.
 Check check_auth(const RequestDefinition& def, const AuthInjection& auth, const KeyUse& key) {
     switch (auth.scheme) {
     case AuthScheme::None:
@@ -158,7 +158,7 @@ Check check_auth(const RequestDefinition& def, const AuthInjection& auth, const 
     case AuthScheme::BearerStatic:
         return auth.header_name.empty() ? std::nullopt : Check{Fault::BadAuthHeader};
     case AuthScheme::ApiKeyHeader: {
-        if (!is_request_header_name(auth.header_name) || header_reserved(auth.header_name))
+        if (!connection_header_allowed(auth.header_name))
             return Fault::BadAuthHeader;
         for (const auto& h : def.headers) {
             if (detail::ascii_iequals(h.name, auth.header_name))
@@ -526,6 +526,39 @@ std::expected<std::string, RenderFault> canonical_variable_bytes(const RequestDe
         put_field(out, name);
         put_field(out, ::yuzu::server::outbound::name(vars->at(name)->type));
         put_field(out, text);
+    }
+    return out;
+}
+
+std::optional<VariableValues> decode_canonical_variables(std::string_view bytes) {
+    VariableValues out;
+    std::size_t pos = 0;
+    const auto field = [&]() -> std::optional<std::string_view> {
+        if (bytes.size() - pos < 4)
+            return std::nullopt;
+        std::size_t n = 0;
+        for (std::size_t i = 0; i < 4; ++i)
+            n = (n << 8) | static_cast<unsigned char>(bytes[pos + i]);
+        pos += 4;
+        if (bytes.size() - pos < n)
+            return std::nullopt;
+        const auto view = bytes.substr(pos, n);
+        pos += n;
+        return view;
+    };
+    std::string previous;
+    bool first = true;
+    while (pos < bytes.size()) {
+        const auto name = field();
+        const auto type = name ? field() : std::nullopt;
+        const auto text = type ? field() : std::nullopt;
+        if (!text)
+            return std::nullopt;
+        if (!first && !(previous < *name))
+            return std::nullopt;
+        previous = std::string{*name};
+        first = false;
+        out.emplace(std::string{*name}, std::string{*text});
     }
     return out;
 }

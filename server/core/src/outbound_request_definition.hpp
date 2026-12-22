@@ -357,6 +357,11 @@ struct DefinitionFault {
 /// refuses. Response header names that an extraction reads are not held to this.
 [[nodiscard]] bool is_request_header_name(std::string_view name) noexcept;
 
+/// The name a connection may use for its API-key header (ApiKeyHeader): a request header name that
+/// is not reserved, or `X-Api-Key` in any letter case. A definition's headers and a key carrier
+/// header may not use any reserved name, `X-Api-Key` included.
+[[nodiscard]] bool connection_header_allowed(std::string_view name) noexcept;
+
 /// The first fault in `def`, or nullopt when it is valid. Never throws a JSON error.
 [[nodiscard]] std::optional<DefinitionFault> validate_definition(const RequestDefinition& def);
 

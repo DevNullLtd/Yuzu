@@ -15,9 +15,10 @@
  *   occ|id|occ_id|source_kind|source_id|store_id|store_or_path|user|container|alias|ordinal|offset
  *   prop|id|occ_id|key|type|value|len
  *   bytes|id|offset|total|base64
- *   coverage|source_id|source_kind|state|reason|objects=n
+ *   coverage|source_id|source_kind|state|reasons|objects=n
+ *   gap|source_id|reason|at
  *   cursor|token
- *   discover|status|reason|seq=n|q=8hex|as_of=..|coverage=complete-or-partial
+ *   discover|status|reason|seq=n|q=8hex|as_of=..|coverage=complete-or-partial|gaps=n|not_attempted=n
  *
  * VALUE REPRESENTATION. Two cases, never mixed. (1) A value read from the object's own bytes (ext, field,
  * name, san): `off|len` name the span of its encoded value in the object, `-|-` for a computed value; a
@@ -56,6 +57,7 @@
 #pragma once
 
 #include <base64.hpp>
+#include <cert_coverage.hpp>
 #include <cert_object.hpp>
 #include <row_field.hpp>
 
@@ -87,11 +89,15 @@ inline constexpr std::size_t kTailReserve = 1u * 1024 * 1024;
 /// The most bytes one row can take, newline excluded.
 inline constexpr std::size_t kMaxRowBytes = 192u * 1024;
 /// The room each source reserves for its coverage row.
-inline constexpr std::size_t kCoverageRowBytes = 1024;
+inline constexpr std::size_t kCoverageRowBytes = 2048;
 /// A place column (source id, store id, path, user, container, alias) is written at most this long.
 inline constexpr std::size_t kMaxIdentityFieldBytes = 4096;
 /// A source id in a coverage row is written at most this long.
 inline constexpr std::size_t kMaxCoverageIdBytes = 256;
+/// The place a gap row names (the path of a file, directory or link the source could not read) is written at most this long.
+inline constexpr std::size_t kMaxGapAtBytes = 1024;
+/// The most gap rows one source writes in one slice; the coverage row's counts are the authority for what went unnamed.
+inline constexpr std::size_t kMaxGapRowsPerSource = 32;
 /// A field or property key; the key table's own keys and the dynamic ones are all shorter.
 inline constexpr std::size_t kMaxKeyBytes = 96;
 
@@ -406,10 +412,20 @@ inline constexpr std::string_view kDynamicKeyPrefixes[] = {
     return false;
 }
 
-inline constexpr std::array<std::string_view, 11> kRowKinds = {
-    "cert", "ext", "name", "san", "field", "occ", "prop", "bytes", "coverage", "cursor", "discover"};
+inline constexpr std::array<std::string_view, 12> kRowKinds = {
+    "cert", "ext", "name", "san", "field", "occ", "prop", "bytes", "coverage", "gap", "cursor", "discover"};
 
 // ---- row text ----
+
+/// `s` with the letters A to Z in lower case and every other byte as it is: ASCII only, whatever the C locale. The one
+/// spelling every name and token comparison of the certificate code folds with.
+[[nodiscard]] inline std::string ascii_lower(std::string_view s) {
+    std::string out(s);
+    for (char& c : out)
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+    return out;
+}
 
 namespace detail {
 
@@ -470,19 +486,36 @@ inline void put_inline(std::string& row, std::string_view v) {
 
 } // namespace detail
 
-/// The coverage row of one source: `coverage|source_id|source_kind|state|reason|<unit>=n`. `unit` names what the
-/// count counts: `objects` for discover, `rows` for the protocol report.
+/// The coverage row of one source: `coverage|source_id|source_kind|state|reasons|<unit>=n`. `reasons` is the tally's
+/// column (`-`, or up to eight distinct reasons with their counts, then `more_reasons`). `unit` names what the count
+/// counts: `objects` for discover, `rows` for the protocol report.
 [[nodiscard]] inline std::string coverage_row(std::string_view source_id, std::string_view source_kind,
-                                              std::string_view state, std::string_view reason, std::uint64_t objects,
+                                              std::string_view state, std::string_view reasons, std::uint64_t objects,
                                               std::string_view unit = "objects") {
     std::string row = "coverage";
     detail::put(row, source_id, kMaxCoverageIdBytes);
     detail::put(row, source_kind, kToken);
     detail::put(row, state, kToken);
-    detail::put(row, reason.empty() ? "-" : reason, kToken);
-    row += "|" + std::string(unit) + "=" + std::to_string(objects);
+    detail::put(row, reasons.empty() ? "-" : reasons, kMaxReasonsListBytes);
+    detail::put(row, unit, kToken);
+    row += "=" + std::to_string(objects);
     return row;
 }
+// the widest coverage row (every column escaped to twice its bytes) fits the room each source reserves for it
+static_assert(8 + 6 + kEscape * (kMaxCoverageIdBytes + 3 * kToken + kMaxReasonsListBytes) + kNumberBytes <=
+                  kCoverageRowBytes,
+              "a coverage row fits kCoverageRowBytes");
+
+/// One place a source could not read: `gap|source_id|reason|at`. `at` is the path of the unread file, directory or
+/// link, clamped to kMaxGapAtBytes. It is written only for a gap that names a place, never logged.
+[[nodiscard]] inline std::string gap_row(std::string_view source_id, std::string_view reason, std::string_view at) {
+    std::string row = "gap";
+    detail::put(row, source_id, kMaxCoverageIdBytes);
+    detail::put(row, reason, kToken);
+    detail::put(row, at, kMaxGapAtBytes);
+    return row;
+}
+static_assert(3 + 3 + kEscape * (kMaxCoverageIdBytes + kToken + kMaxGapAtBytes) <= kMaxRowBytes, "a gap row fits a row");
 
 [[nodiscard]] inline std::string cursor_row(std::string_view token) {
     std::string row = "cursor";
@@ -490,16 +523,33 @@ inline void put_inline(std::string& row, std::string_view v) {
     return row;
 }
 
-/// The trailer: `discover|status|reason|seq=n|q=8hex|as_of=..|coverage=complete-or-partial`.
-[[nodiscard]] inline std::string trailer_row(std::string_view status, std::string_view reason, std::uint64_t seq,
-                                             std::string_view query8, std::optional<std::int64_t> as_of, bool complete) {
-    std::string row = "discover";
+/// What a trailer says about the whole call so far: whether the plan is finished, and how many of its sources ended
+/// with a gap (`partial` or `inaccessible`) and how many were never attempted. A source is counted once, however many
+/// slices it spans.
+struct TrailerCounts {
+    bool finished = false;
+    std::uint32_t gaps = 0;
+    std::uint32_t not_attempted = 0;
+    /// `coverage=complete` is the one verdict this rule gives: the plan is finished and no source ended with a gap or
+    /// was left unattempted.
+    [[nodiscard]] constexpr bool complete() const noexcept { return finished && gaps == 0 && not_attempted == 0; }
+};
+
+/// The one trailer of every action: `<kind>|status|reason|seq=n|q=8hex|as_of=..|coverage=complete-or-partial|gaps=n|
+/// not_attempted=n`. `kind` is `discover` for discover, scan and walk and `protocols` for protocols; `as_of` is `-`
+/// for an action that has none.
+[[nodiscard]] inline std::string trailer_row(std::string_view kind, std::string_view status, std::string_view reason,
+                                             std::uint64_t seq, std::string_view query8, std::optional<std::int64_t> as_of,
+                                             const TrailerCounts& counts) {
+    std::string row(kind);
     detail::put(row, status, kToken);
     detail::put(row, reason.empty() ? "-" : reason, kToken);
     row += "|seq=" + std::to_string(seq);
     row += "|q=" + std::string(query8.substr(0, 8));
     row += "|as_of=" + (as_of ? der::rfc3339_from_epoch(*as_of) : std::string("-"));
-    row += complete ? "|coverage=complete" : "|coverage=partial";
+    row += counts.complete() ? "|coverage=complete" : "|coverage=partial";
+    row += "|gaps=" + std::to_string(counts.gaps);
+    row += "|not_attempted=" + std::to_string(counts.not_attempted);
     return row;
 }
 

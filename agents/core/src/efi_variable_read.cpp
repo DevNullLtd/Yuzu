@@ -2,13 +2,13 @@
  * efi_variable_read.cpp -- read_efi_variable() (yuzu/agent/efi_variable_read.hpp): the bounded shell, with its own
  * single-flight slot, around one open and one whole read of a fixed efivarfs file. The worker runs entirely on the
  * agent-core thread: it owns the descriptor it opens (a ScopedFd built on the statement after the open) and returns
- * copied bytes only. The shell is the one win_bounded_run.hpp provides, as in file_content_read.cpp: portable, so
+ * copied bytes only. The shell is the one bounded_run.hpp provides, as in file_content_read.cpp: portable, so
  * the verdict below is the same text on every OS.
  */
 
 #include <yuzu/agent/efi_variable_read.hpp>
 
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 
 #if defined(__linux__)
 #include <yuzu/agent/scoped_fd.hpp>
@@ -33,7 +33,7 @@ using detail::EfiOsFacts;
 using detail::EfiSyscalls;
 
 // Process-wide: one variable read in flight.
-SingleFlightSlot& g_efi_slot = win::detail::new_slot();
+SingleFlightSlot& g_efi_slot = bounded_run::new_slot();
 
 std::atomic<detail::EfiOsFn> g_test_efi{nullptr};
 std::atomic<const EfiSyscalls*> g_test_syscalls{nullptr};
@@ -201,7 +201,7 @@ EfiVariableRead read_efi_variable(EfiVar which, std::chrono::milliseconds deadli
     // By value only: after the caller returns, the worker touches nothing but its own copies and the slot. The
     // bounded run sets `status` to the driver's own answer; a call that did not complete keeps the fail-closed
     // `variable` and no data (ADR-3008 D4).
-    return win::detail::run_bounded_read<EfiVariableRead>(g_efi_slot, deadline, "efi_variable", [which, fn, sys]() {
+    return bounded_run::run_bounded_read<EfiVariableRead>(g_efi_slot, deadline, "efi_variable", [which, fn, sys]() {
         return judge(fn ? fn(which) : read_os(which, sys));
     });
 }

@@ -64,7 +64,7 @@ inline const std::vector<std::string>& columns_for_plugin(const std::string& plu
         "status",          "device_identity", "os_info",       "hardware",
         "users",           "installed_apps",  "msi_packages",  "network_config",
         "diagnostics",     "agent_actions",   "processes",     "services",
-        "filesystem",      "network_diag",    "network_actions","firewall",
+        "files",           "network_diag",    "network_actions","firewall",
         "antivirus",       "bitlocker",       "windows_updates","event_logs",
         "sccm",            "script_exec",     "software_actions","interaction"};
 

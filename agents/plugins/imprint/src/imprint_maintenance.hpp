@@ -5,8 +5,9 @@
  * outlives the plugin (ADR-3019 invariant 7). A tick is a bounded run of batches that checks the
  * stop request between batches, so a join returns within one batch of eviction or trim, or within
  * one coalesce of at most kMaxCoalesceNames names (the one step that deletes more than a batch).
- * In this build a tick reads the settings and enforces the byte budget; it walks nothing, hashes
- * nothing and reads no file outside the data directory.
+ * run_tick reads the settings and enforces the byte budget; it reads no file. The plugin's tick then
+ * runs one step of the baseline (imprint_baseline.hpp), which lists and hashes through the operating
+ * system's side (imprint_fs.hpp) and waits only through TickEnv::nap, so a stop request ends a wait.
  */
 #pragma once
 
@@ -14,10 +15,12 @@
 
 #include <yuzu/plugin.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -74,11 +77,47 @@ int execute_contained(yuzu::CommandContext& ctx, std::string_view token, Leg&& l
     });
 }
 
+/// What the worker gives a tick: the stop request, and a wait that a stop request or a wake ends. A tick that
+/// has to wait (the baseline's governor naps between reads) waits through `nap`, so neither a join nor a
+/// settings change sits out a nap.
+struct TickEnv {
+    std::function<bool()> stop_requested;
+    /// Waits up to the given time; answers true when a stop request or a wake arrived, false when the time ran out.
+    std::function<bool(std::chrono::milliseconds)> nap;
+};
+
+/// The cancel flag every bounded call of one step takes (agent core makes it: a worker can outlive the plugin).
+using CancelFlag = std::shared_ptr<std::atomic<bool>>;
+
+/// The cancel flags of the plugin's steps, shared by the plugin and the worker's tick. Every step runs under a flag
+/// of its own, published BEFORE the step reads its settings, so a settings change committed after that read finds
+/// the flag and ends the step. No flag is ever cleared: a hash worker that outlives its caller keeps the flag of the
+/// step that started it, and reads nothing more once it is set.
+class StepFlags {
+public:
+    /// `shutdown` (made by agent core) is the flag `latch` sets, for the calls that belong to no step.
+    explicit StepFlags(CancelFlag shutdown) : shutdown_{std::move(shutdown)} {}
+    /// Publishes `fresh` as the flag of the step that is about to begin and answers it. It is born set once `latch` ran.
+    [[nodiscard]] CancelFlag begin(CancelFlag fresh);
+    /// A committed settings change: ends the step in flight. A later step reads the new settings.
+    void interrupt() noexcept;
+    /// Shutdown: ends the step in flight, and every step after it begins ended.
+    void latch() noexcept;
+    /// The flag shutdown sets, for a bounded call made outside any step (the free-space probe of a configure).
+    [[nodiscard]] const CancelFlag& shutdown_flag() const noexcept { return shutdown_; }
+
+private:
+    std::mutex mu_;
+    CancelFlag current_;
+    CancelFlag shutdown_;
+    bool latched_{false};
+};
+
 /// The plugin's one worker thread. Runs `tick` at once, then again after each `interval` or sooner
 /// when woken, and at once again while the tick answers `more`.
 class MaintenanceWorker {
 public:
-    using Tick = std::function<TickOutcome(const std::function<bool()>& stop_requested)>;
+    using Tick = std::function<TickOutcome(const TickEnv& env)>;
 
     MaintenanceWorker(Tick tick, std::chrono::milliseconds interval);
     /// Signals the thread and joins it.

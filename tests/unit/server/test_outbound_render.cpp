@@ -955,9 +955,8 @@ TEST_CASE("T12r render auth: checked, never applied", "[outbound_render]") {
     CHECK(ok->auth.header_name == "X-Vendor-Key");
     CHECK(ok->headers == HeaderList{{"X-Request-Id", "req-hello"}, {"Idempotency-Key", "kk"}});
     // A name that is not a token or is reserved.
-    for (const char* bad :
-         {"", "Bad Name", "x\r\ny", "a:b", "Authorization", "authorization", "Cookie", "Host",
-          "X-Api-Key", "x-api-key", "Proxy-Foo", "Content-Type", "Via"}) {
+    for (const char* bad : {"", "Bad Name", "x\r\ny", "a:b", "Authorization", "authorization",
+                            "Cookie", "Host", "Proxy-Foo", "Content-Type", "Via"}) {
         INFO("name " << bad);
         CHECK(go_auth(AuthScheme::ApiKeyHeader, bad).error() == Fault::BadAuthHeader);
     }
@@ -975,9 +974,14 @@ TEST_CASE("T12r render auth: checked, never applied", "[outbound_render]") {
     CHECK(go_auth(AuthScheme::ApiKeyHeader, "X_Request_Id").error() == Fault::BadAuthHeader);
     CHECK(go_auth(AuthScheme::ApiKeyHeader, "Idempotency-Key").error() == Fault::AuthHeaderClash);
     CHECK(go_auth(AuthScheme::ApiKeyHeader, "Idempotency_Key").error() == Fault::BadAuthHeader);
-    // X-Api-Key is a reserved name, so both spellings are BadAuthHeader (the clash rule is not
-    // reached).
-    CHECK(go_auth(AuthScheme::ApiKeyHeader, "X-Api-Key").error() == Fault::BadAuthHeader);
+    // X-Api-Key is reserved for a definition and allowed as the connection's key header; the `_`
+    // spelling is refused.
+    for (const char* key : {"X-Api-Key", "x-api-key", "X-API-KEY"}) {
+        INFO("name " << key);
+        const auto r = go_auth(AuthScheme::ApiKeyHeader, key);
+        REQUIRE(r.has_value());
+        CHECK(r->auth.header_name == key);
+    }
     CHECK(go_auth(AuthScheme::ApiKeyHeader, "X_Api_Key").error() == Fault::BadAuthHeader);
     // A name that clashes, ignoring case, with a definition header or the carrier header.
     CHECK(go_auth(AuthScheme::ApiKeyHeader, "x-request-id").error() == Fault::AuthHeaderClash);
@@ -1451,4 +1455,20 @@ TEST_CASE("contract rows: render tables are complete and name real tests", "[out
     CHECK(kRowsBodyEncoding[0].positive_test ==
           "T-SWEEP body encoding: every encoding sets its content type");
     CHECK(kRowsBodyEncoding[0].negative_test == "T-ENC body encoding: no body, no content type");
+}
+
+TEST_CASE("decode_canonical_variables: the inverse of canonical_variable_bytes, strict",
+          "[outbound_render]") {
+    const std::string one = std::string{"\0\0\0\1a\0\0\0\6string\0\0\0\2hi", 21};
+    const auto decoded = decode_canonical_variables(one);
+    REQUIRE(decoded.has_value());
+    CHECK(*decoded == VariableValues{{"a", "hi"}});
+    CHECK(decode_canonical_variables("") == VariableValues{});
+    CHECK_FALSE(decode_canonical_variables(one.substr(0, one.size() - 1)).has_value());
+    CHECK_FALSE(decode_canonical_variables(one + "x").has_value());
+    // names must strictly increase: the same name twice, or out of order, is refused
+    CHECK_FALSE(decode_canonical_variables(one + one).has_value());
+    const std::string b = std::string{"\0\0\0\1b\0\0\0\6string\0\0\0\2hi", 21};
+    CHECK(decode_canonical_variables(one + b).has_value());
+    CHECK_FALSE(decode_canonical_variables(b + one).has_value());
 }

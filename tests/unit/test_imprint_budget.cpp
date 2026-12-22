@@ -176,22 +176,37 @@ TEST_CASE("imprint budget: coalescing picks the largest sibling group and never 
         "/vol/b/x", "/vol/b/y",             // two under /vol/b
         "/vol/c",                           // a depth-1 row: its parent is the root
     };
-    CHECK(choose_coalesce_parent(evicted, "/vol", '/') == "/vol/a");
+    CHECK(choose_coalesce_parent(evicted, "/vol") == "/vol/a");
 
     // A tie goes to the parent that sorts first, however the rows are ordered.
     const std::vector<std::string> tied = {"/vol/b/1", "/vol/b/2", "/vol/a/1", "/vol/a/2"};
-    CHECK(choose_coalesce_parent(tied, "/vol", '/') == "/vol/a");
+    CHECK(choose_coalesce_parent(tied, "/vol") == "/vol/a");
     const std::vector<std::string> tied_reversed = {"/vol/a/2", "/vol/a/1", "/vol/b/2", "/vol/b/1"};
-    CHECK(choose_coalesce_parent(tied_reversed, "/vol", '/') == "/vol/a");
+    CHECK(choose_coalesce_parent(tied_reversed, "/vol") == "/vol/a");
 
     // Only depth-1 rows: every parent is the root, so nothing may be replaced.
-    CHECK_FALSE(choose_coalesce_parent({"/vol/a", "/vol/b", "/vol/c"}, "/vol", '/').has_value());
-    // The same on a root that carries a trailing separator, and on a Windows-shaped path.
-    CHECK_FALSE(choose_coalesce_parent({"/vol/a", "/vol/b"}, "/vol/", '/').has_value());
-    CHECK_FALSE(choose_coalesce_parent({"/a", "/b"}, "/", '/').has_value());
-    CHECK(choose_coalesce_parent({"C:\\u\\a", "C:\\u\\b"}, "C:\\", '\\') == "C:\\u");
-    CHECK_FALSE(choose_coalesce_parent({"C:\\a", "C:\\b"}, "C:\\", '\\').has_value());
+    CHECK_FALSE(choose_coalesce_parent({"/vol/a", "/vol/b", "/vol/c"}, "/vol").has_value());
+    // The same on a root that carries a trailing separator, and on a Windows-shaped path (one spelling: '/').
+    CHECK_FALSE(choose_coalesce_parent({"/vol/a", "/vol/b"}, "/vol/").has_value());
+    CHECK_FALSE(choose_coalesce_parent({"/a", "/b"}, "/").has_value());
+    CHECK(choose_coalesce_parent({"C:/u/a", "C:/u/b"}, "C:/") == "C:/u");
+    CHECK_FALSE(choose_coalesce_parent({"C:/a", "C:/b"}, "C:/").has_value());
     // A row outside the volume is not a candidate.
-    CHECK_FALSE(choose_coalesce_parent({"/other/a/x", "/other/a/y"}, "/vol", '/').has_value());
-    CHECK_FALSE(choose_coalesce_parent({}, "/vol", '/').has_value());
+    CHECK_FALSE(choose_coalesce_parent({"/other/a/x", "/other/a/y"}, "/vol").has_value());
+    CHECK_FALSE(choose_coalesce_parent({}, "/vol").has_value());
+}
+
+TEST_CASE("imprint budget: a scope path is joined and split on '/' as plain bytes", "[imprint][budget]") {
+    CHECK(join_scope("/vol/a", "d") == "/vol/a/d");
+    CHECK(join_scope("/", "usr") == "/usr");
+    CHECK(join_scope("C:/", "Users") == "C:/Users");
+    CHECK(join_scope("C:/data", "caf\xC3\xA9") == "C:/data/caf\xC3\xA9");
+    CHECK(names_below("/vol/a/x/y", "/vol/a") == std::vector<std::string>{"x", "y"});
+    CHECK(names_below("/vol/a/x", "/vol/a/") == std::vector<std::string>{"x"});
+    CHECK(names_below("/usr/lib", "/") == std::vector<std::string>{"usr", "lib"});
+    CHECK(names_below("C:/u/caf\xC3\xA9", "C:/") == std::vector<std::string>{"u", "caf\xC3\xA9"});
+    CHECK(names_below("/vol/a", "/vol/a").empty());
+    CHECK(names_below("/vol/ab", "/vol/a").empty()); // a component boundary, not a prefix
+    CHECK(names_below("/other/x", "/vol").empty());
+    CHECK(names_below("/vol/a/x", "").empty());
 }

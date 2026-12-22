@@ -1005,11 +1005,39 @@ TEST_CASE("T-PACK every fault code has a name", "[outbound_pack]") {
 }
 
 TEST_CASE("T-PACK every shipped pack parses", "[outbound_pack]") {
-    // No pack ships yet: this passes on an empty table and guards the first one that does.
+    // Every embedded pack must parse and validate: a pack the strict parser or the definition
+    // validator refuses fails here, as it makes the server refuse to start (server.cpp).
     const auto r = load_packs(yuzu::server::kBundledOutboundPacks);
     if (!r.has_value())
         INFO(r.error().file << ": " << pack_fault_name(r.error().fault.code) << " at "
                             << r.error().fault.where);
     REQUIRE(r.has_value());
     CHECK(r->size() == yuzu::server::kBundledOutboundPacks.size());
+}
+
+TEST_CASE("catalogue: a definition is found by pack name and id", "[outbound_pack]") {
+    const auto make = [](json j, const char* pack_name) {
+        j["name"] = pack_name;
+        auto r = parse(j);
+        REQUIRE(r.has_value());
+        return std::move(*r);
+    };
+    std::vector<Pack> packs;
+    packs.push_back(make(minimal(), "first"));
+    auto other = minimal();
+    other["definitions"][0]["method"] = "head";
+    packs.push_back(make(std::move(other), "second"));
+    const DefinitionCatalogue catalogue{std::move(packs)};
+
+    const auto* a = catalogue.find("first", "ping");
+    const auto* b = catalogue.find("second", "ping");
+    REQUIRE(a != nullptr);
+    REQUIRE(b != nullptr);
+    CHECK(a != b);
+    CHECK(a->method == HttpMethod::Get);
+    CHECK(b->method == HttpMethod::Head);
+    CHECK(catalogue.find("first", "pong") == nullptr);
+    CHECK(catalogue.find("third", "ping") == nullptr);
+    CHECK(catalogue.find("", "") == nullptr);
+    CHECK(DefinitionCatalogue{{}}.find("first", "ping") == nullptr);
 }

@@ -1,6 +1,6 @@
 /**
  * test_file_search_start.cpp -- the approval start token of the on-demand file search plugin
- * (agents/plugins/file_search/src/file_search_start.hpp): its codec, its single-use ledger and the wrapper
+ * (agents/plugins/files/src/file_search_start.hpp): its codec, its single-use ledger and the wrapper
  * that answers it for a refused or failed first step. Proven over a fake slice function; one case runs the
  * real driver to show a start token the wrapper does not redeem is refused before the slot.
  *

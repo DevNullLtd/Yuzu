@@ -27,7 +27,7 @@
  * path does not exist and which holds its nearest existing ancestor, the "shelter") as a pure
  * function of the held side, the fresh class of the walk, the relation between the fresh and the
  * held name, and the two per-handle flags the table reads. It returns WHAT to do; the mechanism
- * does it (a re-commit, a staged re-arm, a fault, a discard, a strike) under its lock.
+ * does it (a staged re-arm, a fault, a discard, a strike) under its lock.
  *
  * The status values below are the NTSTATUS codes the Registry mechanism reads; spark_registry.cpp
  * keeps its own LONG constants and static_asserts that they equal these.
@@ -270,16 +270,16 @@ enum class FreshClass : std::uint8_t {
 /// FA is Recommit, FAr is Discard, FAc is SteadyConstrained or Strike) and Deleted (FA is
 /// Recommit; FAc and FAr are ExcusedDeleted the first time per handle, then Strike).
 enum class AncestorAction : std::uint8_t {
-    Appeared,         ///< A3: the target exists now; stage an ordinary confirmed re-arm, never commit
-    Recommit,         ///< A1: a proven loss with a clean readable walk; re-arm on the fresh shelter
-    RecommitDeeper,   ///< A4: the walk reaches a deeper shelter than the held one; re-arm on it
-    FaultHeldLost,    ///< A2: a proven loss with nothing committable; fault with the held reason
-    FaultRepointed,   ///< A5f: the fresh result is shallower or unrelated with no refusal, or the
-                      ///< walk reached the hive root (FAr) while the held shelter is readable; fault
-    Discard,          ///< A6: the same shelter (or the forced root outcome); keep the live notify
+    Appeared,       ///< A3: the target exists now; stage an ordinary confirmed re-arm, never commit
+    Recommit,       ///< A1: a proven loss with a clean readable walk; re-arm on the fresh shelter
+    RecommitDeeper, ///< A4: the walk reaches a deeper shelter than the held one; re-arm on it
+    FaultHeldLost,  ///< A2: a proven loss with nothing committable; fault with the held reason
+    FaultRepointed, ///< A5f: the fresh result is shallower or unrelated with no refusal, or the
+                    ///< walk reached the hive root (FAr) while the held shelter is readable; fault
+    Discard,        ///< A6: the same shelter (or the forced root outcome); keep the live notify
     SteadyConstrained, ///< A6c: the same shelter, constrained at commit and again now; decided
-    ExcusedDeleted,   ///< a deleted held key as the sole indecision, first time per handle
-    Strike            ///< A7 and every other undecided cell: one strike of the streak
+    ExcusedDeleted,    ///< a deleted held key as the sole indecision, first time per handle
+    Strike             ///< A7 and every other undecided cell: one strike of the streak
 };
 
 /// Everything the verdict reads. `held` comes from classify_held, `fresh` from
@@ -304,7 +304,7 @@ struct AncestorInputs {
     if (in.fresh == F::FT)
         return A::Appeared;
     if (in.held.loss != HeldLoss::None) {
-        // A proven loss: a clean readable walk is a better shelter to re-commit; anything else has
+        // A proven loss: a clean readable walk is a better shelter to re-arm on; anything else has
         // nothing safe to commit (a refused walk must never replace a shelter on a proven loss, a
         // root outcome has no key) and is a visible fault, never a strike.
         return in.fresh == F::FA ? A::Recommit : A::FaultHeldLost;

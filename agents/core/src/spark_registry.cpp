@@ -171,20 +171,63 @@
  *     OPENS, READS THE NAME AND CLOSES: it registers no notification on the target or
  *     shelter handle it opened (#9604; ProbeResult::armed, and commit_locked refuses a
  *     result without it). A handle's first registration is what writes the event under
- *     Registry auditing alone, so a periodic check of a watch whose chain is complete is
- *     DERIVED to write 0 events there (per-operation measurement, one box, 2026-12-13,
- *     not of this code); with Handle Manipulation also on the open and the close still
- *     write events (new total not measured). A check of a partial chain and every BY-PATH
- *     event verification still register on the chain nodes (an event verification answered
- *     on the held handles opens nothing: see the chain paragraph), and a verdict that moves
- *     the shelter opens a second time, in the re-arm it stages.
- *     With the check ON, every establishment, re-arm and
- *     retry of a non-root Target watch (not a verification) whose first name read succeeds
- *     also opens the key by path a second time for the commit-capture confirmation (one
- *     more event with Registry auditing alone, four more with Handle Manipulation also on:
- *     DERIVED from that peer measurement of the by-path open, not measured for the
- *     confirming read itself). With
- *     the check OFF (the default) the only addition of the name check is ONE NtQueryKey
+ *     Registry auditing alone. MEASURED on the code BEFORE the held check (#9604 H1) (one box, Windows 11 build
+ *     26100.2605, 2026-12-20, one run per cell, by the author; a debug build of
+ *     yuzu_agent_core only; the real mechanism driven through its test controls; a
+ *     success-and-failure audit rule for the Notify right only on a scratch hive root,
+ *     inherited by the keys under it; 10 watches at depth 8, interval 5 s, a 30 s window,
+ *     so 60 checks per cell; a record is a Security-log record 4656, 4658, 4663 or 4690
+ *     that names the probe's own process as ProcessId, SourceProcessId or TargetProcessId):
+ *     records per verification, with Registry auditing alone / with Handle Manipulation also
+ *     on, before (the code before #9604, the merge of PR #10632) then after the fix of PR #10845. Periodic
+ *     check of a healthy complete-chain watch: 1.00 / 8.60 then 0.00 / 7.60. Of an Ancestor-mode
+ *     watch
+ *     (target absent, holding the nearest existing ancestor): 7.00 / 38.60 then 0.00 / 7.60.
+ *     Of a watch whose chain is partial (a denied ancestor), a periodic check that
+ *     repairs the chain: 7.00 / 39.60 then 6.00 / 38.60 (on the code before #9604 every check
+ *     of a partial chain repaired it), because the repair path reinstalls the chain. A periodic
+ *     check now repairs a partial chain at every check for a transient cause (budget, exhausted,
+ *     no_wait) and for a stale or install_failed chain, and for a permanent cause only while the
+ *     watch's warn is unclaimed (periodic_wants_chain), so once, at the first check, and for a
+ *     chain whose armed nodes have no wait (wait_missing) at every check whatever its cause.
+ *     Measured on
+ *     the same box (one run, 46 s observed): 6 records at that check (repair count inferred) and
+ *     0 at every later check with Registry auditing alone, 38.6 and then 7.6 with Handle
+ *     Manipulation also on, the later figures equal to a healthy watch's; the every-check cases
+ *     are by construction from the code, not measured. CONSEQUENCE: after that one repair a
+ *     periodic check does not retry a
+ *     permanent partial chain: loosening the ancestor's ACL is noticed only by an event
+ *     verification, a fire of the watched key, the retry after a fault, a move of the shelter,
+ *     a fresh watch (the rule pushed again) or an agent restart (see
+ *     docs/user-manual/guaranteed-state.md, which also states the hold-off corner). Event
+ *     verification of the
+ *     chain under sibling churn (all 60 resolved "same" and reinstalled the chain at depth 8):
+ *     8.00 / 42.27 then 7.00 / 41.27, which saves exactly the one record of arming the target;
+ *     the other 7 are the chain reinstall. The 7.60 of a healthy periodic check is 456 records
+ *     over 60 checks: 60 opens (4656), 228 closes (4658), 168 duplicate-handle records (4690)
+ *     and no object-access record (4663), so the fix removes exactly one 4663 per check, and
+ *     with Handle Manipulation on the open, the close and the duplicate of the held handle
+ *     still write records (the held check removes that duplicate: the figures after it are NOT
+ *     measured). A check that finds a moved shelter or an appeared target
+ *     re-establishes the watch, and a check that faults the watch is followed by a retry that
+ *     re-establishes it; both write events (by construction from the code, not measured). NOT
+ *     measured: the held check itself (an event verification answered on the held handles,
+ *     which opens nothing and registers the fired nodes again: its records, and the by-path
+ *     verification that follows when it cannot answer), the fall-through rate of event verification, real fleet SACLs (other rights),
+ *     many keys, checks that start together after a boot, the second confirming open below,
+ *     and a release build. A repair attempt of a partial chain and every BY-PATH event verification
+ *     still register on the chain nodes (an event verification answered on the held handles opens
+ *     nothing: see the chain paragraph), and a verdict that moves the shelter opens a second time,
+ *     in the re-arm it stages, which registers on the new shelter and arms the chain again.
+ *     With the check ON, every establishment, re-arm and retry of a non-root Target watch (not
+ *     a verification) whose first name read succeeds also opens the key by path a second time
+ *     for the commit-capture confirmation (no event with Registry auditing alone, about four
+ *     with Handle Manipulation also on: DERIVED from the 2026-12-13 per-operation measurement
+ *     of an open, name read and close, and still not measured on this code for the confirming
+ *     read itself; the same per-operation derivation put a whole periodic check at about four
+ *     with Handle Manipulation, and a periodic check then measured 7.60 (it also duplicates
+ *     the held handle), so about four is a derivation, not an estimate of the measured cost).
+ *     With the check OFF (the default) the only addition of the name check is ONE NtQueryKey
  *     per establishment or re-arm on the handle the probe already holds (a peer measured
  *     no audit event for a name query): no second open, no duplicate, no warn. The
  *     interval is seeded once, at construction, by make_registry_mechanism()'s
@@ -246,10 +289,15 @@
  *     has room (kRegVerifyLaneCap, 4 in flight), and that verification is judged by the same
  *     rows as a periodic one (the harvest tells them apart by `chain.snap`). Debt stays owed
  *     only when the harvest has no result or the install degraded at its entry; an installed
- *     partial or empty chain settles a decided harvest and the next periodic verification
- *     repairs it. In that harvest (finish_verify_locked) only an EVENT verification's decided
- *     answer on a Target watch pushes a resync, and only the resync that same harvest set. NO rate
- *     bound is enforced on commits or confirming opens
+ *     partial or empty chain settles a decided harvest, and a periodic verification repairs it
+ *     only when registry_chain::periodic_wants_chain says so (every check for a transient, stale
+ *     or install_failed cause, or a chain whose armed nodes have no wait; for a permanent cause
+ *     otherwise only while its warn is unclaimed, so once:
+ *     a later one is re-armed by an event verification, a fire, a retry, a shelter move, a fresh
+ *     watch or an agent restart, not by a periodic check). In that harvest (finish_verify_locked)
+ *     only an EVENT verification's
+ *     decided answer on a Target watch pushes a resync, and only the resync that same harvest
+ *     set. NO rate bound is enforced on commits or confirming opens
  *     (see the note at the budget-broken resume in sweep_locked); the per-watch, per-kind warn
  *     hold-off (kRegWarnHoldOff, 1 h) bounds the log lines only. After a hive RELOAD alone no
  *     notification is PROMISED to bring a root-sheltered watch back (measured on the rig, cases
@@ -778,7 +826,8 @@ struct ChainSet {
 struct ProbeResult {
     std::shared_ptr<PoolCore> core;
     TpWaitHandle wait; ///< created (never armed) only for an initial establishment
-    detail::EventHandle event; ///< the per-probe auto-reset event the notify is bound to
+    detail::EventHandle event; ///< the per-probe auto-reset event the notify is bound to; empty
+                               ///< for a verification, which registers none (#9604)
     RegKeyHandle key;          ///< target (Target mode) or nearest ancestor (Ancestor mode); null
                                ///< only for a verification's root outcome (see probe_once). A
                                ///< notification is registered on it only when `armed`
@@ -910,8 +959,9 @@ void capture_key_name(const NameHook* hook, const std::string& subkey, HKEY key,
 }
 
 /// The detached probe: reconcile()'s old body minus the final SetThreadpoolWait,
-/// run on a counted worker off every lock. Owns its own auto-reset event, and
-/// for an initial establishment also creates the (unarmed) TP_WAIT - so nothing
+/// run on a counted worker off every lock. An arming probe owns its own
+/// auto-reset event (a verification creates no target event), and an initial
+/// establishment also creates the (unarmed) TP_WAIT - so nothing
 /// that can block, and no allocation of a pool object, happens on the control
 /// path. `wait_ctx` is an opaque RegWatch* handed to CreateThreadpoolWait and
 /// NEVER dereferenced here (the watch may already be retired by the time this
@@ -1248,12 +1298,19 @@ struct ProbeJob {
     void probe_once(ProbeResult& r) {
         if (hook && *hook)
             (*hook)(subkey); // test seam: may park (a "hung hive") or throw
-        r.event.reset(::CreateEventW(nullptr, FALSE, FALSE, nullptr)); // auto-reset
-        if (!r.event) {
-            r.err = ::GetLastError();
-            r.stage = "CreateEventW";
-            return;
+        // A verification registers nothing (#9604), so it has no use for a target event: only an
+        // arming probe creates one. An unarmed result never reaches the target install
+        // (commit_locked refuses it before it reads `event`).
+        if (!is_verification) {
+            r.event.reset(::CreateEventW(nullptr, FALSE, FALSE, nullptr)); // auto-reset
+            if (!r.event) {
+                r.err = ::GetLastError();
+                r.stage = "CreateEventW";
+                return;
+            }
         }
+        // A verification is launched only for a committed watch, which holds its wait already,
+        // so `create_wait` is false for it.
         if (create_wait) {
             r.wait.reset(::CreateThreadpoolWait(&reg_on_wait_cb, wait_ctx, &core->env));
             if (!r.wait) {
@@ -1488,6 +1545,11 @@ struct RegWatch {
     PTP_WAIT chain_wait{nullptr};         ///< armed at least once => drain before destroy
     std::uint64_t chain_armed_mask{0};    ///< bit k-1 set: node k is armed
     std::uint8_t chain_nodes{0};          ///< == chain_set->nodes.size()
+    /// The held-key component count the installed chain was ARMED for (the replacing result's
+    /// `held_components`; zero for a root-held depth or before any install). The KEEP tripwire
+    /// measures a kept PARTIAL chain by this, not by `chain_nodes`: a partial chain holds fewer
+    /// nodes than its depth calls for by construction (registry_chain::kept_chain_stale).
+    std::uint8_t chain_armed_held{0};
     /// Why the installed chain is, or is not, complete (`off` until one is installed: no chain by
     /// design, or never installed). Partial is DERIVED: registry_chain::is_partial(chain_cause).
     registry_chain::ChainCause chain_cause{registry_chain::ChainCause::off};
@@ -1583,10 +1645,14 @@ struct RegWatch {
     /// precomputed due time, so a shortened interval takes effect at once).
     /// `verify_probe` marks the outstanding probe as a verification of an
     /// ARMED watch rather than an establishment or a re-arm: its result is
-    /// judged, never committed. Set only with probe Deferred/Pending, cleared
-    /// only at resolution. A fire that consumes the notification while it is
-    /// outstanding leaves it set: resolve_probe_locked() then sees `armed` false
-    /// and commits the probe as the re-arm.
+    /// judged, never committed. Set only with probe Deferred/Pending. Cleared at
+    /// resolution, and earlier when the verification is converted into the re-arm
+    /// before its job runs (on_fire's Deferred arm, and refuse_launch_locked for a
+    /// launch refused after a fire). A fire that consumes the notification while its
+    /// job is Pending leaves it set: resolve_probe_locked() then sees `armed` false,
+    /// so the result is neither judged nor committed (it holds no notification,
+    /// #9604): an ok result is retried as an ordinary re-arm, a failed one takes the
+    /// ordinary backend retry.
     Clock::time_point last_verify_at{};
     bool verify_probe{false};
     /// The held check (#9604), under mu_. `verify_held`: the verification staged or outstanding is
@@ -1822,13 +1888,16 @@ struct SweepWork {
     /// shelter installed or verified as constrained (#7877 item 33, ShelterConstrained), an
     /// installed partial ancestor chain (ChainPartial) and owed chain debt that went unlaunched for
     /// three floors (DebtStarved): six kinds, each with its own flag and hold-off slot.
-    /// At most THREE are staged per visited watch per pass (a verification visit can stage a
-    /// no-name warn and one of the undecided and constrained warns, a commit a no-name warn, a
-    /// constrained one and a ChainPartial one, and a verification visit that commits likewise;
-    /// every other visit stages at most one; the Idle arm's DebtStarved comes from
-    /// chain_due_locked, once per Idle visit, and an Idle visit stages no other kind), so the
-    /// per-pass reservation of 3 * `cap` entries bounds it; staged inside a try/catch that drops
-    /// the line on an allocation failure (a lost diagnostic, never a failed pass).
+    /// The per-pass reservation is 3 * `cap` entries, three per visited watch: a verification
+    /// visit can stage a no-name warn, one of the undecided and constrained warns and a
+    /// ChainPartial one; a commit a no-name warn, a constrained one and a ChainPartial one;
+    /// every other visit stages at most one (the Idle arm's DebtStarved comes from
+    /// chain_due_locked, once per Idle visit, and an Idle visit stages no other kind). By code
+    /// reading (not tested) one corner stages four: an event verification of an unnamed
+    /// Ancestor watch that reads SteadyConstrained is converted into a strike, so both the
+    /// constrained and the undecided warns are staged beside the other two. The push is inside a
+    /// try/catch that drops the line on an allocation failure (a lost diagnostic, never a failed
+    /// pass).
     /// `watch` and `serial` are the identity the claim re-checks under mu_ (the pointer is
     /// compared, never dereferenced; the serial is what makes a reused address distinct).
     struct StagedWarn {
@@ -2206,9 +2275,12 @@ public:
         // commit recorded no name is announced at its first verification (resolve_verify_locked
         // stages the no-name warn again). A ChainPartial warn staged here (the establishment's own
         // install was partial) is destroyed unread the same way, but it is re-staged only when a
-        // LATER install is again partial: the periodic verification of a partial-chain watch
-        // re-arms the chain (periodic_wants_chain), so a persistent partial chain is logged at the
-        // first such verification, and one that has become complete by then is never logged.
+        // LATER install is again partial: the first periodic verification of a partial-chain watch
+        // whose warn has not been claimed re-arms the chain (periodic_wants_chain), so a persistent
+        // partial chain is logged at that verification, and one that has become complete by then is
+        // never logged. A permanent partial cause is repaired by a periodic check only that once
+        // while the warn is unclaimed (a refused claim, within the hold-off, or a dropped staged
+        // line leaves it unclaimed, so such a watch repairs at every check until a claim succeeds).
         // `discards` destroyed here, with mu_ released.
         if (error)
             return std::unexpected(std::move(*error));
@@ -2701,8 +2773,9 @@ public:
                     // A Pending verification is unchanged: its job really is running (or
                     // is staged for this pass, where refuse_launch_locked converts it if
                     // the launch is refused), and resolve_probe_locked, seeing the cleared
-                    // `armed`, retries it at once as an ordinary re-arm (its own result holds
-                    // no notification and is never committed, #9604).
+                    // `armed`, never commits its result (it holds no notification, #9604): an
+                    // ok result is retried at once as an ordinary re-arm, a failed one takes
+                    // the ordinary backend retry.
                 }
                 nudge_locked();
             }
@@ -2836,19 +2909,24 @@ private:
     /// the three ProbeJob construction sites). Every ARMING job (the establishment in watch(), the
     /// fire's re-arm, every Deferred retry) and every EVENT verification carries it while the
     /// chain is enabled; a PERIODIC verification (`verification` true) only when
-    /// registry_chain::periodic_wants_chain says so: a partial chain (the repair path), in either
-    /// mode. The EVENT term is `snap != 0`: a
-    /// verification the sweeper staged to answer owed chain debt (chain_due_locked) carries the
-    /// snapshot until its harvest or its void, so it re-arms the chain like any arming job and the
-    /// periodic rule never applies to it. `create_chain_wait` is decided beside it at each site:
-    /// `w.chain_wait == nullptr`, never from the target's `create_wait`. Under mu_; scalar reads,
-    /// noexcept (on_fire calls it from a TP_WAIT callback).
+    /// registry_chain::periodic_wants_chain says so: a partial chain that a retry can help (a
+    /// transient, stale or install-failed cause, or any cause while the armed nodes have no wait
+    /// (`wait_missing`), every interval) or whose warn has not been
+    /// claimed yet (a permanent cause: once, unless the claim is refused by the hold-off or the
+    /// staged line is dropped, which leaves the warn unclaimed), in either mode. The EVENT term is
+    /// `snap != 0`: a verification the sweeper staged to answer owed chain debt (chain_due_locked)
+    /// carries the snapshot until its harvest or its void, so it re-arms the chain like any arming
+    /// job and the periodic rule never applies to it. `create_chain_wait` is decided beside it at
+    /// each site: `w.chain_wait == nullptr`, never from the target's `create_wait`. Under mu_;
+    /// scalar reads, noexcept (on_fire calls it from a TP_WAIT callback).
     [[nodiscard]] bool want_chain_locked(const RegWatch& w, bool verification) const noexcept {
         if (!chain_enabled(w))
             return false;
         if (!verification || w.chain.snap != 0)
             return true;
-        return registry_chain::periodic_wants_chain(w.chain_cause);
+        return registry_chain::periodic_wants_chain(
+            w.chain_cause, w.chain_partial_warned,
+            registry_chain::wait_missing(w.chain_nodes, w.chain_wait != nullptr));
     }
 
     /// Under mu_: the chain test hook's `install` stage, at the ENTRY of install_chain_locked. The
@@ -3042,8 +3120,10 @@ private:
     /// The scalar tail of an Ancestor-mode verdict that found the watch must MOVE: the appeared
     /// target (above) and a re-commit verdict (A1, A4 and the RootHeld and Deleted rows with a
     /// clean walk), which stages an ordinary re-arm here because the verification's own handle
-    /// holds no notification (#9604). The held notify stays armed until that re-arm commits, so
-    /// no new gap opens. The re-arm is a new obligation (grace restarts here) and carries the
+    /// holds no notification (#9604). The held notify is left in place until that re-arm commits,
+    /// but it need not cover what was found (a moved shelter's handle follows the renamed key, and
+    /// a deleted held key has already completed its notify), so any unobserved window lasts until
+    /// the re-arm commits. The re-arm is a new obligation (grace restarts here) and carries the
     /// appearance bit, so it emits if the target exists by the time it runs. Scalar writes only.
     /// Under mu_.
     void stage_ancestor_rearm_locked(RegWatch& w) noexcept {
@@ -3058,9 +3138,9 @@ private:
     }
 
     /// The harvest of an EVENT verification (`snap != 0`: nothing else sets it) ended WITHOUT a
-    /// decided, installed answer: a strike, an excused delete, a fault, an Ancestor re-arm verdict, an
-    /// appearance, or a decided answer whose install degraded. The snapshot is void and the floor
-    /// holds (`snap = 0; due_at = max(now, last_launch_at + floor)`,
+    /// decided, installed answer: a strike, an excused delete, a fault, an Ancestor re-arm verdict,
+    /// an appearance, or a decided answer whose install degraded. The snapshot is void and the
+    /// floor holds (`snap = 0; due_at = max(now, last_launch_at + floor)`,
     /// registry_chain::void_snapshot);
     /// `gen` and `settled` are untouched, so the debt stays owed. A harvest of a PERIODIC job
     /// (`snap == 0`) owed nothing and touches no debt scalar, so the guard is here, once, for
@@ -3121,9 +3201,12 @@ private:
     ///
     /// RULE 1, a result that attempted no chain (`NotAttempted`: the job was built with
     /// `want_chain` false): KEEP the watch's chain. The KEEP TRIPWIRE: if the watch HAD a chain
-    /// (cause not `off`) whose node count no longer matches the new held depth, mark it `stale`
-    /// (partial, so the next periodic verification re-arms it) and count that once per episode;
-    /// no warn. A watch whose chain is `off` never installed one and is exempt.
+    /// (cause not `off`) that was armed for a different depth than the new held depth, mark it
+    /// `stale` (partial, so the next periodic verification re-arms it) and count that once per
+    /// episode; no warn. A complete, root or stale chain is measured by its node count, a kept
+    /// partial chain by `chain_armed_held`, because a partial chain holds fewer nodes than its
+    /// depth calls for by construction (registry_chain::kept_chain_stale). A watch whose chain is
+    /// `off` never installed one and is exempt.
     ///
     /// Otherwise a REPLACEMENT (the result attempted a chain, with zero or more nodes) of EVERY
     /// node arm_chain armed, in configured-path order: the wait is repointed at the new event, or
@@ -3150,9 +3233,10 @@ private:
         }
         if (res.chain_result == ChainResult::NotAttempted) {
             dispose_result(); // empty in practice: nothing was armed
-            if (registry_chain::kept_chain_stale(w.chain_cause, w.chain_nodes, res.held_components)) {
-                const bool first_of_episode =
-                    registry_chain::kept_chain_counts(w.chain_cause, w.chain_nodes, res.held_components);
+            if (registry_chain::kept_chain_stale(w.chain_cause, w.chain_nodes, res.held_components,
+                                                 w.chain_armed_held)) {
+                const bool first_of_episode = registry_chain::kept_chain_counts(
+                    w.chain_cause, w.chain_nodes, res.held_components, w.chain_armed_held);
                 w.chain_cause = ChainCause::stale;
                 if (first_of_episode) {
                     chain_kept_stale_.fetch_add(1, std::memory_order_relaxed);
@@ -3185,6 +3269,7 @@ private:
         // (e) Scalars, and the cause by PRECEDENCE (a recorded degrade first, never the count).
         w.chain_armed_mask = res.chain_armed_mask;
         w.chain_nodes = res.chain_nodes;
+        w.chain_armed_held = res.held_components;
         const ChainCause previous_cause = w.chain_cause;
         const ChainCause cause = registry_chain::install_cause(
             res.chain_cause, res.chain_nodes, registry_chain::expected_nodes(res.held_components),
@@ -3196,11 +3281,14 @@ private:
         chain_partial_total_[static_cast<std::size_t>(cause)].fetch_add(1, std::memory_order_relaxed);
         if (registry_chain::is_partial(cause))
             // The line is claimed off-lock once per partial episode (stage_warn_locked checks the
-            // flag); try-guarded inside, so a failure drops the diagnostic and never the install.
-            // A refused empty or doubled-separator cut records `denied` with ERROR_INVALID_NAME
-            // (arm_chain); the shared cause text would read as an access refusal there, so this
-            // site alone says what it is (an open that the registry itself refused as an invalid
-            // name reads the same, hence "or invalid"). The cause enum and its text are unchanged.
+            // flag; a claim the one hour hold-off refuses, or a staged line that is dropped, leaves
+            // the flag clear, so the watch is then repaired at every periodic check until a claim
+            // succeeds); try-guarded inside, so a failure drops the diagnostic and never the
+            // install. A refused empty or doubled-separator cut records `denied` with
+            // ERROR_INVALID_NAME (arm_chain); the shared cause text would read as an access refusal
+            // there, so this site alone says what it is (an open that the registry itself refused
+            // as an invalid name reads the same, hence "or invalid"). The cause enum and its text
+            // are unchanged.
             stage_warn_locked(work, SweepWork::StagedWarn::Kind::ChainPartial, w,
                               static_cast<LONG>(res.chain_err), /*win32=*/true,
                               (cause == ChainCause::denied &&
@@ -3218,7 +3306,7 @@ private:
             // resource error, no wait): without this the watch stays partial until its next
             // PERIODIC verification, which can be a whole interval away (the interval is the
             // operator's, up to 86400 s). The periodic verification already carries the chain for a
-            // partial-chain watch (periodic_wants_chain) and repairs it, so this only moves its
+            // transient partial chain (periodic_wants_chain) and repairs it, so this only moves its
             // next-due time to about one floor from now: last_verify_at is set so that `now -
             // last_verify_at >= interval` holds after one chain floor, and next_wake_locked already
             // reads last_verify_at, so the sweeper's existing wait computes the new wake (no new
@@ -3281,7 +3369,7 @@ private:
         // the last unwatch(), not by stop() (which is sticky).
         registry_engaged_.store(true, std::memory_order_relaxed);
         // Retire the superseded key/event (closing a real key signals the OLD event, which is
-        // exactly why each probe brings its own) - off-lock. A superseded or retired
+        // exactly why each arming probe brings its own) - off-lock. A superseded or retired
         // predefined root is never closed (RegKeyHandle::reset, guard 1): that close would
         // signal every notify pending on the shared pseudo-handle. So its own pending notify
         // registration (about 90 B of kernel paged pool plus the event reference) stays
@@ -3479,7 +3567,7 @@ private:
     ///      by a committed case (test_spark_mechanism.cpp, "(#7877 item 31, HKCR)" and
     ///      "(#7877 item 31, link)") and give one fault with this reason.
     ///      Fault: re-pointed.
-    ///   5. Otherwise, UNDECIDED: the open or notify was refused, the hook or probe threw, a
+    ///   5. Otherwise, UNDECIDED: the open was refused, the hook or probe threw, a
     ///      name could not be read, or no duplicate could be taken. The watch keeps its handle,
     ///      and an undecided result is a STRIKE (#7877 item 32, R2): the THIRD consecutive strike
     ///      faults the watch with kReasonUnverifiable, owing the observation gap, so an
@@ -3605,8 +3693,8 @@ private:
         Strike   ///< one undecided result
     };
 
-    /// The tail every verification result that neither faulted on a verdict nor committed
-    /// shares, Target and Ancestor mode alike (under mu_): the no-name warn, the excuse, the
+    /// The tail every verification result that neither faulted on a verdict nor staged a
+    /// re-arm shares, Target and Ancestor mode alike (under mu_): the no-name warn, the excuse, the
     /// streak and its fault at the third strike, the blind-episode warn, and the disposal of the
     /// result. `name_undecided` / `path_undecided` are what the caller already counted; they
     /// only decide whether the blind-episode warn is staged (a strike with both false, such as a
@@ -4063,9 +4151,9 @@ private:
     /// the kind is already claimed. The claim is NOT taken here but in log_staged_warns (at log
     /// time), so a staged line that is never logged (a pass that threw before run_off_lock, or
     /// watch(), which logs nothing) does not consume the watch's warn: the next occurrence stages
-    /// it again. At most three entries per visited watch per pass (see StagedWarn), so the per-pass
-    /// reservation of 3 * cap (sweep_locked) bounds it. A failed push_back drops the line (a lost
-    /// diagnostic, never a failed pass or commit).
+    /// it again. The per-pass reservation is 3 * cap (sweep_locked), three entries per visited
+    /// watch (see StagedWarn for the one corner with four). A failed push_back drops the line
+    /// (a lost diagnostic, never a failed pass or commit).
     void stage_warn_locked(SweepWork& work, SweepWork::StagedWarn::Kind kind, RegWatch& w,
                            LONG code, bool win32, const char* what) {
         if (warned_flag(w, kind))
@@ -4320,8 +4408,10 @@ private:
 
     void resolve_probe_locked(RegWatch& w, DetachedResult<ProbeResult> r, SweepWork& work) {
         // `&& w.armed` is mandatory: a fire that landed while the verification was
-        // outstanding consumed the notification (armed=false), so this probe is the
-        // watch's RE-ARM and must commit; judging it would leave the watch deaf.
+        // outstanding consumed the notification (armed=false), so this probe now stands
+        // for the watch's RE-ARM; judging it would leave the watch deaf. Its result is
+        // not committed either (it holds no notification, #9604): the branches below
+        // retry it.
         const bool was_verification = std::exchange(w.verify_probe, false);
         const bool was_held = std::exchange(w.verify_held, false);
         if (was_verification && w.armed) {
@@ -4597,13 +4687,12 @@ private:
         // back at most one of each, on a visit that committed nothing.
         work.old_targets.reserve(cap);
         work.old_chains.reserve(cap);
-        // At most three staged warns per visited watch (one visit runs one arm of the
+        // Three staged warns reserved per visited watch (one visit runs one arm of the
         // switch: a commit's NameMissing plus ShelterConstrained plus ChainPartial, or a
         // deferral's CommitUnconfirmed, a verification's NameMissing plus one of Undecided
-        // and ShelterConstrained (an Ancestor re-commit is a commit: its own three)). An
-        // Idle visit runs the one arm that stages at most
-        // one warn (the DebtStarved of chain_due_locked, once per visit), so the Idle arm
-        // stays under the same limit of three.
+        // and ShelterConstrained plus ChainPartial; see
+        // StagedWarn for the one corner with four). An Idle visit runs the one arm that
+        // stages at most one warn (the DebtStarved of chain_due_locked, once per visit).
         work.warns.reserve(3 * cap);
         work.dead_results.reserve(cap);
         work.stale_calls.reserve(cap + kDrainLaneCap);
@@ -5630,8 +5719,9 @@ private:
     std::atomic<std::uint64_t> verify_strike_faults_{0};
     std::atomic<std::uint64_t> verify_deleted_excused_{0};
     std::atomic<std::uint64_t> notifications_consumed_{0};
-    // #7877 item 33, Registry R2 (test-only): Ancestor-mode verifications that re-committed a
-    // better shelter, that found the target present, results whose walk was refused at an
+    // #7877 item 33, Registry R2 (test-only): Ancestor-mode verifications that staged a re-arm
+    // because the watch must move to another shelter (#9604), that found the target present,
+    // results whose walk was refused at an
     // ancestor and decided or struck, commits that installed such a shelter, and the claimed
     // once-per-episode warn for it.
     std::atomic<std::uint64_t> verify_ancestor_recommitted_{0};

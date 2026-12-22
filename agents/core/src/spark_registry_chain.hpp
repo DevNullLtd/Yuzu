@@ -55,7 +55,9 @@
  *      once by path (the snapshot is kept), and no further held check runs on that chain.
  *   11 a plain commit (`commit_locked`) or a KEEP (an install of a result that attempted no
  *      chain): no debt scalar is written; the stale tripwire (`kept_chain_stale`, counted in
- *      `chain_kept_stale`) lives in the KEEP.
+ *      `chain_kept_stale`) lives in the KEEP. It measures a complete, root or stale chain by its
+ *      node count and a kept partial chain by the held depth it was armed for
+ *      (`RegWatch::chain_armed_held`), since a partial chain holds fewer nodes by construction.
  * Where the rows sit in spark_registry.cpp: rows 6 and 7 are one tail, `finish_verify_locked`,
  * from the install guard to the one allocating push (a DECIDED gate is row 6, a strike or an excuse
  * is row 7, and the third consecutive strike takes row 9 before the tail); rows 6h and 7h are
@@ -142,7 +144,9 @@ enum class ChainResult : std::uint8_t { NotAttempted, Attempted };
 ///                    arm itself, can replace it with denied_pair or top_unreadable (a node with
 ///                    no armed neighbour above it)
 ///   install_failed   the install degraded at its own entry
-///   stale            a KEPT chain whose node count no longer matches the new held depth
+///   stale            a KEPT chain that no longer fits the new held depth: a complete, root or
+///                    stale chain is measured by its node count, a kept partial chain by the held
+///                    depth it was armed for (kept_chain_stale)
 enum class ChainCause : std::uint8_t {
     off,
     complete,
@@ -171,11 +175,12 @@ static_assert(kChainCauseCount == 14);
 }
 
 /// Whether a PARTIAL cause is TRANSIENT: a failure that a second arm is likely to get past, as
-/// opposed to one the watched path itself causes (so it would repeat). Used by exactly one rule:
+/// opposed to one the watched path itself causes (so it would repeat). Used by two rules. First,
 /// when an install replaces a complete (or root) chain with a partial one whose cause is transient,
 /// the watch's next periodic verification, which carries and repairs a partial chain, is pulled
 /// forward to about one floor from now instead of waiting the whole interval (once per partial
-/// episode; see install_chain_locked). It is a switch with no default over every cause, and the
+/// episode; see install_chain_locked). Second, `periodic_wants_chain` repairs a transient partial
+/// chain at every periodic verification. It is a switch with no default over every cause, and the
 /// model test pins the whole table, so a new cause forces a decision here.
 ///   transient  budget (the arm's time budget ran out), exhausted (a resource error, an
 ///              allocation failure or an unexpected throw), no_wait (the thread-pool wait could
@@ -185,7 +190,9 @@ static_assert(kChainCauseCount == 14);
 ///              registration error that is NOT a resource error: resource errors are `exhausted`,
 ///              so what is left cannot be told from a persistent refusal), install_failed and
 ///              stale (not an arm failure: the install did not run, or the kept chain no longer
-///              fits the depth)
+///              fits the depth). These two are classed here as not transient, so they are never
+///              pulled forward, but `periodic_wants_chain` repairs them at every periodic
+///              verification like a transient cause, because a re-arm clears them
 /// What reaches `exhausted` in arm_chain: an open or notify answering ERROR_NO_SYSTEM_RESOURCES or
 /// ERROR_NOT_ENOUGH_MEMORY; any failure to reserve the node vector or to create the chain event
 /// (the test-hook injections at those stages and a CreateEventW failure); an allocation failure or
@@ -265,11 +272,23 @@ static_assert(kChainCauseCount == 14);
 }
 
 /// The keep tripwire: a result that attempted no chain is kept over the installed one, and that is
-/// wrong when the installed chain's node count no longer matches the new held depth. A watch whose
-/// chain is `off` never installed one and is exempt at any depth.
+/// wrong when the installed chain was armed for a different depth than the result now holds. A
+/// watch whose chain is `off` never installed one and is exempt at any depth.
+///
+/// The measure depends on the cause. A COMPLETE or ROOT chain, and a `stale` one, is measured by
+/// its node count against `expected_nodes(held)`. A PARTIAL chain (any partial cause other than
+/// `stale`) holds fewer nodes than that BY CONSTRUCTION, so its node count says nothing about the
+/// depth: it is measured by `armed_held`, the held depth it was armed for, against `held`. A kept
+/// partial chain armed for the current depth is therefore not stale at any node count (a permanent
+/// partial chain is kept at every periodic verification once its warn is claimed). `stale` keeps
+/// the count rule so that a stale chain stays stale until a replacement installs.
 [[nodiscard]] constexpr bool kept_chain_stale(ChainCause installed, std::uint8_t nodes,
-                                              std::uint8_t held) noexcept {
-    return installed != ChainCause::off && nodes != expected_nodes(held);
+                                              std::uint8_t held, std::uint8_t armed_held) noexcept {
+    if (installed == ChainCause::off)
+        return false;
+    if (is_partial(installed) && installed != ChainCause::stale)
+        return armed_held != held;
+    return nodes != expected_nodes(held);
 }
 
 /// Whether a KEEP that trips the tripwire starts a new episode and is counted: once per episode, so
@@ -277,8 +296,17 @@ static_assert(kChainCauseCount == 14);
 /// marks the chain `stale` whenever `kept_chain_stale` holds and bumps `chain_kept_stale` only when
 /// this holds as well.
 [[nodiscard]] constexpr bool kept_chain_counts(ChainCause installed, std::uint8_t nodes,
-                                               std::uint8_t held) noexcept {
-    return kept_chain_stale(installed, nodes, held) && installed != ChainCause::stale;
+                                               std::uint8_t held,
+                                               std::uint8_t armed_held) noexcept {
+    return kept_chain_stale(installed, nodes, held, armed_held) && installed != ChainCause::stale;
+}
+
+/// Whether a chain has armed nodes but no wait to deliver them: the nodes are registered and
+/// nothing can ever wake the watch for them. The one definition, read by `install_cause` (the
+/// `no_wait` cause) and by `periodic_wants_chain` (a missing wait is repairable whatever cause the
+/// chain is recorded under). A chain of no node needs no wait.
+[[nodiscard]] constexpr bool wait_missing(std::uint8_t nodes, bool has_wait) noexcept {
+    return nodes > 0 && !has_wait;
 }
 
 /// The cause the install records for a result that attempted a chain, by PRECEDENCE, never by
@@ -299,7 +327,7 @@ static_assert(kChainCauseCount == 14);
         return first_degrade;
     if (root_outcome && nodes == 0)
         return ChainCause::root;
-    if (nodes > 0 && !has_wait)
+    if (wait_missing(nodes, has_wait))
         return ChainCause::no_wait;
     if (nodes == expected)
         return ChainCause::complete;
@@ -322,13 +350,50 @@ static_assert(kChainCauseCount == 14);
 }
 
 /// Whether a PERIODIC verification (no event debt in its snapshot) must carry `want_chain`: only
-/// for a partial chain (the repair path), in either watch mode. A complete chain is right while the
-/// held key is unchanged, and re-arming it would cost K-1 opens and registrations on an audited
-/// subtree every interval. An Ancestor-mode verdict that MOVES the shelter installs nothing from
-/// the verification: it stages an ordinary re-arm, which builds the chain for the new shelter
-/// (#9604), so no chain is kept across a move.
-[[nodiscard]] constexpr bool periodic_wants_chain(ChainCause installed) noexcept {
-    return is_partial(installed);
+/// for a partial chain, in either watch mode, and only when repairing it can help or has not yet
+/// been reported. A TRANSIENT partial cause (`is_transient_partial`: the arm's time budget, a
+/// resource error, no wait) can clear on a retry, so it repairs on every periodic verification. A
+/// PERMANENT partial cause (the path itself causes it: denied, vanished, too deep, ...; `stale` and
+/// `install_failed` are not of this kind and repair every time, see the body) is not expected to
+/// clear on a retry, so re-arming it every interval would only cost K-1 opens and registrations on
+/// an audited subtree each time; it repairs once, while `warned` (the watch's ChainPartial warn has
+/// been claimed for logging, `RegWatch::chain_partial_warned`) is still false, because the warn of
+/// the establishment inside watch() itself is destroyed unread (a later, sweeper-side establishment
+/// claims its own) and the repair's install is what stages the line
+/// that logs it. The cost of that choice: once warned, a permanent partial chain is NOT
+/// re-attempted by a periodic verification, so a cause that later clears (an ACL loosened, an
+/// ancestor reappearing) is picked up only by what else re-arms the chain: an event verification
+/// (a signal from a still-armed node), a fire's re-arm, a Deferred retry, a shelter move, a fresh
+/// watch() or an agent restart. "Once" is not absolute: a warn claim the hold-off refuses (a
+/// second line inside kRegWarnHoldOff) or a staged line that is dropped leaves `warned` false, and
+/// the watch then repairs at every check until a claim succeeds. A periodic retry for permanent
+/// causes is deferred (a precondition for enabling the check by default). A complete chain is right
+/// while the held key is unchanged, and re-arming it would cost the same every interval. An
+/// Ancestor-mode verdict that MOVES the shelter installs nothing from the verification: it stages
+/// an ordinary re-arm, which builds the chain for the new shelter (#9604), so no chain is kept
+/// across a move.
+///
+/// `wait_is_missing` (the watch holds armed nodes and no wait: `wait_missing(nodes, has_wait)`)
+/// makes any PARTIAL chain repair at every check, whatever its recorded cause. The recorded cause
+/// is one value, by precedence (`install_cause`), so a permanent cause that arm_chain's
+/// observability refinement recorded over a failed wait creation hides the transient failure:
+/// without this term a warned `top_unreadable` chain whose wait could not be created would keep its
+/// registered nodes deaf until another route re-armed it, which is more than the permanent gap
+/// itself costs. The repair creates the wait (`create_chain_wait` is asked for whenever the watch
+/// has none), so the term goes false after one successful repair and the permanent cause is then
+/// treated as above. It never makes a chain that is not partial repair. The one cutoff case it does
+/// not reach is a transient cutoff (the time budget, a resource error) that arm_chain met AFTER a
+/// permanent cause was already recorded: the first cause is kept, the later one is not recorded,
+/// and a chain left shorter than the permanent cause alone would leave it is repaired only as the
+/// paragraph above says (deferred with the permanent-cause retry).
+[[nodiscard]] constexpr bool periodic_wants_chain(ChainCause installed, bool warned,
+                                                  bool wait_is_missing) noexcept {
+    // `stale` (a kept chain that no longer fits the held depth) and `install_failed` (an install
+    // that threw) are not caused by the path: a re-arm builds a fresh chain and clears them, so
+    // they repair on every periodic verification like a transient cause.
+    return is_partial(installed) &&
+           (is_transient_partial(installed) || installed == ChainCause::stale ||
+            installed == ChainCause::install_failed || wait_is_missing || !warned);
 }
 
 // -- The held check (#9604) --------------------------------------------------------------------
