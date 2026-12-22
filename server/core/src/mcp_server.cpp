@@ -10341,6 +10341,21 @@ McpServer::HandlerFn McpServer::build_handler(
                 return error_response(id, code, message, data);
             };
 
+            // A fleet-read gate the server never wired: the call fails closed, and with no retry
+            // hint, because server.cpp sets the gate once before any request is served, so a retry
+            // finds it as unset as this call did. A set `audit_detail` (empty is fine) also writes the
+            // generic failure row, and a row that could not be saved is reported in the answer.
+            auto answer_gate_unwired = [&](std::string_view message = "service unavailable",
+                                           const std::optional<std::string>& audit_detail =
+                                               std::nullopt) {
+                spdlog::error("{}: fleet-read gate unwired - misconfigured call site; failing "
+                              "closed",
+                              tool_name);
+                const bool audit_ok = !audit_detail || mcp_audit("failure", *audit_detail);
+                res.set_content(a4_error(kInternalError, message, {}, -1, {}, audit_ok),
+                                "application/json");
+            };
+
             // Strict string argument of the management-group tools: absent -> `def`; present and
             // not a JSON string -> the invalid-params answer is written and nullopt returned (the
             // caller returns). `param_str` would silently read a wrong type as absent (a numeric
@@ -13546,11 +13561,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // branch just above already guards against). ──
             if (tool_name == "list_echo_process_tree_devices") {
                 if (!fleet_read_fn_ || !all_devices_fn_) {
-                    spdlog::error("list_echo_process_tree_devices: fleet_read_fn_/"
-                                  "all_devices_fn_ unwired — misconfigured call site; "
-                                  "failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Infrastructure", "Read");
@@ -13578,11 +13589,7 @@ McpServer::HandlerFn McpServer::build_handler(
 
             if (tool_name == "list_echo_capture_sources_devices") {
                 if (!fleet_read_fn_ || !all_devices_fn_) {
-                    spdlog::error("list_echo_capture_sources_devices: fleet_read_fn_/"
-                                  "all_devices_fn_ unwired — misconfigured call site; "
-                                  "failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Infrastructure", "Read");
@@ -13610,10 +13617,7 @@ McpServer::HandlerFn McpServer::build_handler(
 
             if (tool_name == "list_echo_retention_paused") {
                 if (!fleet_read_fn_) {
-                    spdlog::error("list_echo_retention_paused: fleet_read_fn_ unwired — "
-                                  "misconfigured call site; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Infrastructure", "Read");
@@ -13648,10 +13652,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // doc comment warns against).
             if (tool_name == "get_agent_details") {
                 if (!fleet_read_fn_) {
-                    spdlog::error("get_agent_details: fleet_read_fn_ unwired — "
-                                  "misconfigured call site; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Infrastructure", "Read");
@@ -14361,9 +14362,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // ── query_responses ───────────────────────────────────────────
             if (tool_name == "query_responses") {
                 if (!fleet_read_fn_) {
-                    spdlog::error("query_responses: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Response", "Read");
@@ -14643,10 +14642,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // doc comment warns against).
             if (tool_name == "query_installed_software") {
                 if (!fleet_read_fn_) {
-                    spdlog::error("query_installed_software: fleet_read_fn_ unwired — "
-                                  "misconfigured call site; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
@@ -14768,10 +14764,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     {AT::kString, "status", 0, 16},       {AT::kInt, "limit", 1, 1000},
                     {AT::kString, "cursor", 0, 2048}};
                 if (!fleet_read_fn_) {
-                    spdlog::error("query_software_components: fleet_read_fn_ unwired — "
-                                  "misconfigured call site; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
@@ -14837,11 +14830,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 namespace swc = software_catalogue;
                 const bool is_catalogue = tool_name == "query_software_catalogue";
                 if (!fleet_read_fn_) {
-                    spdlog::error("{}: fleet_read_fn_ unwired — misconfigured call site; failing "
-                                  "closed",
-                                  tool_name);
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
@@ -15050,12 +15039,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     authz::VisibleSet scope;
                     if (!is_effective) {
                         if (!fleet_read_fn_) {
-                            spdlog::error("{}: fleet_read_fn_ unwired - misconfigured call site; "
-                                          "failing closed",
-                                          tool_name);
-                            res.set_content(
-                                a4_error(kInternalError, "service unavailable"),
-                                "application/json");
+                            answer_gate_unwired();
                             return;
                         }
                         auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
@@ -15945,9 +15929,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // ── aggregate_responses ───────────────────────────────────────
             if (tool_name == "aggregate_responses") {
                 if (!fleet_read_fn_) {
-                    spdlog::error("aggregate_responses: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Response", "Read");
@@ -16881,10 +16863,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // query_installed_software documents above).
             if (tool_name == "get_policy_agent_statuses") {
                 if (!fleet_read_fn_) {
-                    spdlog::error("get_policy_agent_statuses: fleet_read_fn_ unwired — "
-                                  "misconfigured call site; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Policy", "Read");
