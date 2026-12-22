@@ -51,7 +51,8 @@ struct GapCoverage {
 };
 
 /// The coverage row of a walk gap. A mount the walk is told not to enter and a cloud placeholder are
-/// excluded (a policy, not a fault); every other cause is a failure to read what the walk wanted.
+/// excluded, and so is the agent's own secret (a policy, not a fault); every other cause is a failure to read
+/// what the walk wanted.
 /// No default: a cause added to the walker fails to compile here until it is mapped.
 [[nodiscard]] constexpr GapCoverage coverage_of(yuzu::shared::file_search::GapCause cause) noexcept {
     using yuzu::shared::file_search::GapCause;
@@ -59,6 +60,7 @@ struct GapCoverage {
     switch (cause) {
     case GapCause::network_mount:
     case GapCause::private_namespace:
+    case GapCause::reserved:
         return {CoverageKind::excluded, to_token(cause)};
     case GapCause::dataless:
         return {CoverageKind::excluded, kReasonPlaceholder.data()}; // a literal: NUL-terminated
@@ -72,6 +74,10 @@ struct GapCoverage {
     case GapCause::match_cap:
     case GapCause::reparse_unknown:
     case GapCause::version_unreadable:
+    case GapCause::hash_unreadable:
+    case GapCause::hash_too_large:
+    case GapCause::hash_timed_out:
+    case GapCause::hash_busy:
         return {CoverageKind::failed, to_token(cause)};
     }
     return {CoverageKind::failed, "unknown"};

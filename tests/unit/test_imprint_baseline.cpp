@@ -31,19 +31,20 @@ namespace fsw = yuzu::shared::fs_walk;
 using namespace std::chrono_literals;
 
 TEST_CASE("imprint baseline: every walk gap maps to a coverage row with its own token", "[imprint][baseline]") {
-    constexpr std::array<fsr::GapCause, 13> all{
+    constexpr std::array<fsr::GapCause, 18> all{
         fsr::GapCause::depth,          fsr::GapCause::dir_unreadable,   fsr::GapCause::dir_truncated,
         fsr::GapCause::other_device,   fsr::GapCause::network_mount,    fsr::GapCause::memory_cap,
         fsr::GapCause::permission_denied, fsr::GapCause::dataless,      fsr::GapCause::private_namespace,
         fsr::GapCause::name_too_long,  fsr::GapCause::match_cap,        fsr::GapCause::reparse_unknown,
-        fsr::GapCause::version_unreadable};
+        fsr::GapCause::version_unreadable, fsr::GapCause::hash_unreadable, fsr::GapCause::hash_too_large,
+        fsr::GapCause::hash_timed_out, fsr::GapCause::hash_busy,      fsr::GapCause::reserved};
     for (const auto cause : all) {
         const GapCoverage c = coverage_of(cause);
         INFO(fsr::to_token(cause));
         CHECK(std::string{c.reason} != "unknown");
         CHECK_FALSE(std::string{c.reason}.empty());
         const bool excluded = cause == fsr::GapCause::network_mount || cause == fsr::GapCause::private_namespace ||
-                              cause == fsr::GapCause::dataless;
+                              cause == fsr::GapCause::dataless || cause == fsr::GapCause::reserved;
         CHECK((c.kind == CoverageKind::excluded) == excluded);
         if (!excluded)
             CHECK(c.kind == CoverageKind::failed);
