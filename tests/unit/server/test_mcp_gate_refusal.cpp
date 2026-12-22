@@ -47,6 +47,14 @@ TEST_CASE("mcp gate refusal: integer, string and fractional request ids are echo
     CHECK(fractional["id"].get<double>() == 1.5);
 }
 
+TEST_CASE("mcp gate refusal: an object, array or boolean request id gives a null id",
+          "[mcp][gate][10831]") {
+    CHECK(answer(request_with_id(R"({"a":1})"))["id"].is_null());
+    CHECK(answer(request_with_id("[1]"))["id"].is_null());
+    CHECK(answer(request_with_id("true"))["id"].is_null());
+    CHECK(answer(request_with_id("null"))["id"].is_null());
+}
+
 TEST_CASE("mcp gate refusal: an absent, unparseable, over-deep or empty request gives a null id",
           "[mcp][gate][10831]") {
     CHECK(answer(R"({"jsonrpc":"2.0","method":"tools/call"})")["id"].is_null());

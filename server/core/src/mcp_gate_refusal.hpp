@@ -53,10 +53,12 @@ inline std::optional<std::string> gate_refusal_as_jsonrpc(std::string_view reque
         return std::nullopt;
 
     // The id comes from the same depth-guarded parse every MCP request goes through, so it is
-    // echoed verbatim (integer, string or fractional); a body that does not parse, or has no
-    // id, answers null.
+    // echoed verbatim (integer, string or fractional). A body that does not parse, has no id or
+    // carries an object, array or boolean id answers null: the refusal reflects only a string or
+    // a number.
     nlohmann::json id = nullptr;
-    if (const auto request = parse_request(request_body); request && request->id)
+    if (const auto request = parse_request(request_body);
+        request && request->id && (request->id->is_string() || request->id->is_number()))
         id = *request->id;
     const nlohmann::json empty = nlohmann::json::object();
     const auto& err = rest["error"].is_object() ? rest["error"] : empty;
