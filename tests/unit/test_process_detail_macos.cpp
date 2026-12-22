@@ -503,6 +503,35 @@ TEST_CASE("macos: a failed architecture read marks only arch", "[process_detail]
     CHECK(got(a.row.threads) == 4u);
 }
 
+TEST_CASE("macos: a named pid the OS answers ESRCH for is no row, and EPERM is a refused row",
+          "[process_detail][agent]") {
+    const auto pids = yuzu::shared::single_pid_enumeration(900);
+    const auto list_of = [&](FakeMac& fake) {
+        return yuzu::shared::assemble_posix_list(
+            pids, [] { return false; },
+            [&](std::uint32_t pid, ProcessDetail& row, ProcAccessTally& tally) {
+                MacProcSource source;
+                source.rusage = [&fake](std::uint32_t) { return fake.rusage.front(); };
+                source.bsd = [&fake](std::uint32_t) { return fake.bsd.front(); };
+                return yuzu::shared::assemble_macos_row(pid, source, fake.host, row, tally);
+            });
+    };
+    FakeMac gone;
+    gone.rusage = {{ESRCH}};
+    const auto absent = list_of(gone);
+    CHECK(absent.listed);
+    CHECK(absent.rows.empty());
+    CHECK(absent.exited == 1);
+
+    FakeMac refused;
+    refused.rusage = {{EPERM}};
+    const auto denied = list_of(refused);
+    REQUIRE(denied.rows.size() == 1);
+    CHECK(denied.rows[0].pid == 900u);
+    CHECK(every_field_is(denied.rows[0], FieldCause::permission_denied));
+    CHECK(denied.refused == 1);
+}
+
 TEST_CASE("macos: a full pid buffer is the row cap; a failed call is not a list",
           "[process_detail][agent]") {
     const std::vector<int> buf{0, 1, -1, 7, 9};

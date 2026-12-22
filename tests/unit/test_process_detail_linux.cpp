@@ -737,6 +737,39 @@ TEST_CASE("descriptor and memory exhaustion have their own cause on every read",
     CHECK(cause(assemble(fds).row.handles) == FieldCause::resource_exhausted);
 }
 
+TEST_CASE("list: a named pid that is gone is no row, and is an unreadable row where /proc hides pids",
+          "[process_detail][agent]") {
+    const auto pids = yuzu::shared::single_pid_enumeration(4242);
+    REQUIRE(pids.pids == std::vector<std::uint32_t>{4242});
+    CHECK(pids.error == 0);
+    CHECK_FALSE(pids.more);
+    const auto list_with = [&](bool proc_may_hide, FieldCause open_cause) {
+        return yuzu::shared::assemble_posix_list(
+            pids, never, [&](std::uint32_t pid, ProcessDetail& row, ProcAccessTally& tally) {
+                return yuzu::shared::settle_named_pid_open(pid, open_cause, proc_may_hide, row, tally);
+            });
+    };
+
+    const auto gone = list_with(false, FieldCause::exited);
+    CHECK(gone.listed);
+    CHECK(gone.rows.empty());
+    CHECK(gone.exited == 1);
+
+    const auto hidden = list_with(true, FieldCause::exited);
+    CHECK(hidden.listed);
+    CHECK(hidden.exited == 0);
+    CHECK(hidden.unidentified == 1);
+    REQUIRE(hidden.rows.size() == 1);
+    CHECK(hidden.rows[0].pid == 4242u);
+    CHECK(every_field_is(hidden.rows[0], FieldCause::unreadable));
+
+    // A refusal is a refusal whether or not /proc may hide: only "gone" is doubted.
+    const auto refused = list_with(true, FieldCause::permission_denied);
+    REQUIRE(refused.rows.size() == 1);
+    CHECK(every_field_is(refused.rows[0], FieldCause::permission_denied));
+    CHECK(refused.refused == 1);
+}
+
 TEST_CASE("list: the row cap is listed and truncated; outcomes are kept or counted",
           "[process_detail][agent]") {
     const PidEnumeration pids{.pids = {1, 2, 3}, .more = true};

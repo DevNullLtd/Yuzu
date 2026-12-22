@@ -217,6 +217,22 @@ inline RowOutcome settle_unidentified(std::uint32_t pid, FieldCause cause, Proce
     return RowOutcome::unidentified;
 }
 
+/// The enumeration of one named pid: the OS is not asked for the rest.
+inline PidEnumeration single_pid_enumeration(std::uint32_t pid) {
+    PidEnumeration out;
+    out.pids.push_back(pid);
+    return out;
+}
+
+/// A named pid whose /proc entry could not be opened. A pid that is gone is no row, but where /proc
+/// may hide other accounts' processes (`proc_may_hide`) the open that says "gone" says nothing
+/// about a live one, so the row is an unidentified `unreadable`, never `exited` and never complete.
+inline RowOutcome settle_named_pid_open(std::uint32_t pid, FieldCause cause, bool proc_may_hide,
+                                        ProcessDetail& row, ProcAccessTally& tally) {
+    return settle_unidentified(
+        pid, cause == FieldCause::exited && proc_may_hide ? FieldCause::unreadable : cause, row, tally);
+}
+
 /// The list over an enumeration: `row_of` fills one row per pid, and `out_of_time` is asked before
 /// each. A failed enumeration, or one that holds no pid, answers not listed with NO rows, whatever
 /// pids it returned first.
