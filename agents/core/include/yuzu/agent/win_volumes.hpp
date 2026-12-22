@@ -55,6 +55,8 @@ struct VolumeFacts {
     bool unread = false;                      ///< reading this volume threw: nothing below is kept
     std::vector<std::string> mount_points;    ///< drive letters and folder mounts, UTF-8
     std::optional<std::uint32_t> mounts_error;  ///< either mount-path call failed
+    std::string device_name;                  ///< the NT device name (\Device\HarddiskVolume3), empty when none was read
+    std::optional<std::uint32_t> device_error;  ///< QueryDosDeviceW failed (the names-only read only)
     std::string fstype;                       ///< empty when none was read
     std::optional<std::uint32_t> fstype_error;  ///< GetVolumeInformationW failed
     std::optional<std::uint32_t> open_error;    ///< the zero-access volume open failed
@@ -104,7 +106,9 @@ YUZU_EXPORT Volumes read_volumes(std::chrono::milliseconds deadline);
 
 /// Lists every volume's name and mount points in ONE bounded call, behind a slot of its own. It opens no volume:
 /// no zero-access handle, no extents control and no filesystem query, so a dead volume cannot hold it. The
-/// answer is the names and mount points (VolumeFacts::name, ::mount_points, ::mounts_error); more than
+/// answer is the names, mount points and NT device name (VolumeFacts::name, ::mount_points, ::mounts_error,
+/// ::device_name, ::device_error, the last from QueryDosDeviceW, which asks the object manager and opens no
+/// volume); more than
 /// kMaxVolumes volumes end Capped, a failed listing ends FirstFailed or NextFailed, and any status but Completed
 /// keeps no volume. The worker owns the FindFirstVolumeW handle and closes it. Out-of-line (agent-core only);
 /// non-Windows builds answer Completed with no volume.

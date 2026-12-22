@@ -17,6 +17,7 @@
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -314,6 +315,26 @@ TEST_CASE("read_volume_names lists names with their mount points, and says how t
     CHECK(unread.volumes[1].mount_points == std::vector<std::string>{"v1"});
 }
 
+TEST_CASE("read_volume_names carries each volume's device name and its error through",
+          "[bounded_os_call][agent]") {
+    const auto done = read_volume_names_for_test(
+        kNeverHit, listing(2), [](const std::string& name) {
+            auto facts = echo_read(name);
+            if (name == "v0")
+                facts.device_name = "\\Device\\HarddiskVolume3";
+            else
+                facts.device_error = 2;
+            return facts;
+        });
+    REQUIRE(done.status == BoundedStatus::Completed);
+    REQUIRE(done.volumes.size() == 2);
+    CHECK(done.volumes[0].device_name == "\\Device\\HarddiskVolume3");
+    CHECK_FALSE(done.volumes[0].device_error.has_value());
+    CHECK(done.volumes[1].device_name.empty());
+    REQUIRE(done.volumes[1].device_error.has_value());
+    CHECK(*done.volumes[1].device_error == 2);
+}
+
 TEST_CASE("read_volume_names keeps no volume past its deadline and its slot is not the volume walk's",
           "[bounded_os_call][agent]") {
     std::promise<void> gate;
@@ -397,6 +418,15 @@ TEST_CASE("read_volume_names lists this host's volumes by name and mount point a
         CHECK_FALSE(v.name.empty());
         CHECK(v.extents.empty()); // no volume was opened
         CHECK(v.fstype.empty());
+        // The object manager names the device of every volume that has a drive letter.
+        const bool has_letter = std::any_of(v.mount_points.begin(), v.mount_points.end(), [](const auto& m) {
+            return m.size() == 3 && m[1] == ':' && m[2] == '\\';
+        });
+        if (has_letter) {
+            INFO(v.name);
+            CHECK_FALSE(v.device_error.has_value());
+            CHECK(v.device_name.starts_with("\\Device\\"));
+        }
     }
 }
 
