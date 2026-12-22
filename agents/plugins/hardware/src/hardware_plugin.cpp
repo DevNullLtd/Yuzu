@@ -502,11 +502,10 @@ int do_processors(yuzu::CommandContext& ctx, [[maybe_unused]] std::string_view d
     const auto packages = sysctl_value<int32_t>("hw.packages");
     const auto cores = sysctl_value<int32_t>("hw.physicalcpu");
     const auto threads = sysctl_value<int32_t>("hw.logicalcpu");
-    // hw.cpufrequency is absent on Apple Silicon (sysctlbyname fails ==
-    // ENOENT), same as the prior `sysctl -n` invocation printing nothing --
-    // mhz stays 0.0 in that case, matching the pre-Wave-3 fallback exactly.
-    auto freq = sysctl_value<uint64_t>("hw.cpufrequency");
-    double mhz = freq ? static_cast<double>(*freq) / 1e6 : 0.0;
+    // hw.cpufrequency is absent on Apple Silicon (sysctlbyname fails with ENOENT): the clock is then
+    // unknown and the cell reads `-`.
+    const auto mhz =
+        yuzu::hardware::estate::cpu_mhz_from_hz(sysctl_value<uint64_t>("hw.cpufrequency"));
     return emit_rows_with_status(
         ctx, "processors",
         yuzu::hardware::estate::cpu_report_macos(brand, packages, cores, threads, mhz));

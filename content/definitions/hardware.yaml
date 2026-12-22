@@ -226,8 +226,8 @@ spec:
         example: "24"
         platforms: [windows, linux, darwin]
       - name: clock_mhz
-        type: int32
-        description: 'Nominal clock speed in MHz; 0 when the OS exposes no frequency (e.g. Apple Silicon has no hw.cpufrequency). Linux never reads the live "cpu MHz" sample, which moves with load: it takes the "@ 2.60GHz" figure in the CPU model name, else the cpufreq base_frequency, else the cpufreq cpuinfo_max_freq, else 0, so the figure is the same on every run of an unchanged host. Values: integer, or 0 when unreadable.'
+        type: string
+        description: 'Nominal clock speed as a whole number of MHz; "-" when the OS exposes no frequency (e.g. Apple Silicon has no hw.cpufrequency). Linux never reads the live "cpu MHz" sample, which moves with load: it takes the "@ 2.60GHz" figure in the CPU model name, else the cpufreq base_frequency, else the cpufreq cpuinfo_max_freq, else "-", so the figure is the same on every run of an unchanged host. Values: a whole number of MHz, or "-" when unreadable.'
         example: "4200"
         platforms: [windows, linux, darwin]
       - name: socket_designation

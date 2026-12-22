@@ -28,13 +28,27 @@ namespace yuzu::hardware::estate {
 
 // -- processors ---------------------------------------------------------------------------------
 
+/// The nominal clock in MHz from `hw.cpufrequency` (Hz). Apple silicon has no such sysctl, so an
+/// absent value, one under 1 MHz and one past the sanity bound (100,000 MHz, the Linux leg's bound)
+/// are all nullopt: unknown, never a made-up number.
+[[nodiscard]] inline std::optional<std::uint32_t> cpu_mhz_from_hz(std::optional<std::uint64_t> hz) {
+    constexpr std::uint64_t kSaneMaxMhz = 100'000;
+    if (!hz)
+        return std::nullopt;
+    const std::uint64_t mhz = *hz / 1'000'000;
+    if (mhz == 0 || mhz > kSaneMaxMhz)
+        return std::nullopt;
+    return static_cast<std::uint32_t>(mhz);
+}
+
 /// One `cpu` row per processor package, cores and threads divided between them. A package count
 /// that was not read, or that does not divide both counts, gives ONE row carrying the totals and
 /// says so. `brand` is the raw sysctl string.
 [[nodiscard]] inline Report cpu_report_macos(std::string_view brand,
                                              std::optional<std::int32_t> packages,
                                              std::optional<std::int32_t> cores,
-                                             std::optional<std::int32_t> threads, double mhz) {
+                                             std::optional<std::int32_t> threads,
+                                             std::optional<std::uint32_t> mhz) {
     const std::string_view model = brand.empty() ? std::string_view{"unknown"} : brand;
     const int c = cores.value_or(0);
     const int t = threads.value_or(0);
@@ -50,7 +64,7 @@ namespace yuzu::hardware::estate {
         n = *packages;
     }
     for (int i = 0; i < n; ++i)
-        r.rows.push_back(format_cpu_row_sampled(i, model, c / n, t / n, mhz));
+        r.rows.push_back(format_cpu_row_sampled(i, model, c / n, t / n, mhz.value_or(0)));
     return r;
 }
 

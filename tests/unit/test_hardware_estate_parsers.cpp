@@ -512,21 +512,35 @@ TEST_CASE("estate: cpu row formatter escapes WMI text so it cannot shift columns
     CHECK(nl.find('\r') == std::string::npos);
 }
 
+TEST_CASE("estate: clock_mhz_cell is '-' for an unknown clock and the number otherwise",
+          "[hardware_estate]") {
+    CHECK(est::clock_mhz_cell(0) == "-");
+    CHECK(est::clock_mhz_cell(2600) == "2600");
+    CHECK(est::format_cpu_row(0, "X", 1, 2, 0, "-", "-") == "cpu|0|X|1|2|-|-|-");
+    CHECK(est::format_cpu_row_sampled(0, "X", 1, 2, 0) == "cpu|0|X|1|2|-|-|-");
+    CHECK(est::format_cpu_row_sampled(0, "X", 1, 2, 2600) == "cpu|0|X|1|2|2600|-|-");
+    // the no-CPU sentinel row stays the literal the server matches (live_model.cpp)
+    const auto src = std::filesystem::path(YUZU_PLUGIN_SRC_DIR) / "hardware" / "src" / "hardware_plugin.cpp";
+    std::ifstream in(src);
+    REQUIRE(in.good());
+    const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    CHECK(text.find("\"cpu|0|unknown|0|0|0|-|-\"") != std::string::npos);
+}
+
 TEST_CASE("estate: the Linux/macOS cpu row builder is byte-identical for ordinary text and escapes a "
           "pipe (#7040)",
           "[hardware_estate]") {
     // what the Linux and macOS legs always wrote for a model with no pipe, backslash or newline
-    CHECK(est::format_cpu_row_sampled(0, "Intel(R) Core(TM) i7-1185G7 @ 3.00GHz", 4, 8, 2800.0) ==
+    CHECK(est::format_cpu_row_sampled(0, "Intel(R) Core(TM) i7-1185G7 @ 3.00GHz", 4, 8, 2800) ==
           "cpu|0|Intel(R) Core(TM) i7-1185G7 @ 3.00GHz|4|8|2800|-|-");
-    CHECK(est::format_cpu_row_sampled(1, "unknown", 0, 0, 0.0) == "cpu|1|unknown|0|0|0|-|-");
-    // the clock rounds to a whole number, as the inline `{:.0f}` always did
-    CHECK(est::format_cpu_row_sampled(0, "X", 1, 2, 2799.6) == "cpu|0|X|1|2|2800|-|-");
+    // an unknown clock is `-`, never 0
+    CHECK(est::format_cpu_row_sampled(1, "unknown", 0, 0, 0) == "cpu|1|unknown|0|0|-|-|-");
     // a '|' in the model is escaped, so the row keeps exactly 8 raw columns
-    CHECK(est::format_cpu_row_sampled(0, "Foo | Bar", 4, 8, 2800.0) ==
+    CHECK(est::format_cpu_row_sampled(0, "Foo | Bar", 4, 8, 2800) ==
           "cpu|0|Foo \\| Bar|4|8|2800|-|-");
     // a newline would forge a second row; a backslash folds to '/'
-    CHECK(est::format_cpu_row_sampled(0, "A\nB", 1, 1, 1.0).find('\n') == std::string::npos);
-    CHECK(est::format_cpu_row_sampled(0, "A\\B", 1, 1, 1.0) == "cpu|0|A/B|1|1|1|-|-");
+    CHECK(est::format_cpu_row_sampled(0, "A\nB", 1, 1, 1).find('\n') == std::string::npos);
+    CHECK(est::format_cpu_row_sampled(0, "A\\B", 1, 1, 1) == "cpu|0|A/B|1|1|1|-|-");
 }
 
 TEST_CASE("estate: the Linux and macOS cpu rows are written through format_cpu_row_sampled "
