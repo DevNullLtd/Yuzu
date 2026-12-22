@@ -400,4 +400,51 @@ TEST_CASE("imprint fs posix: what is not a plain local file is refused with no r
 
 }
 
+TEST_CASE("imprint fs posix: every tag outcome of agent core maps to one stored tag state", "[imprint][fs][tag]") {
+    using K = yuzu::agent::WalkTagKind;
+    struct Row {
+        K kind;
+        std::string_view state;
+    };
+    // Every WalkTagKind, once: a state a stored digest can carry, or `none`.
+    const std::vector<Row> table{
+        {K::none, "none"},
+        {K::written, "written"},
+        {K::kept, "kept"},
+        {K::changed, "none"},
+        {K::interrupted, "none"},
+        {K::timeout, "timeout"},
+        {K::busy, "busy"},
+        {K::access_denied, "access_denied"},
+        {K::read_only, "read_only"},
+        {K::ea_limit, "ea_limit"},
+        {K::unsupported, "unsupported"},
+        {K::failed, "failed"},
+        {K::lead, "none"},
+        {K::absent, "none"},
+        {K::mismatch, "none"},
+    };
+    CHECK(table.size() == static_cast<std::size_t>(K::mismatch) + 1);
+    for (const auto& row : table)
+        CHECK(tag_state_of(row.kind) == row.state);
+    // The refusals the volume counts are exactly the refusal states.
+    CHECK(is_tag_refusal(tag_state_of(K::access_denied)));
+    CHECK(is_tag_refusal(tag_state_of(K::failed)));
+    CHECK_FALSE(is_tag_refusal(tag_state_of(K::written)));
+    CHECK_FALSE(is_tag_refusal(tag_state_of(K::timeout)));
+}
+
+TEST_CASE("imprint fs posix: a unit opened with no tag key stamps with no lead and hashes with no tag state",
+          "[imprint][fs][tag]") {
+    RealTree t;
+    t.write("a.txt", "abc");
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
+    const StampAnswer stamped = fs.stamp(t.walk(t.root), file_entry("a.txt"));
+    REQUIRE(stamped.kind == StampAnswer::Kind::stamped);
+    CHECK_FALSE(stamped.lead.has_value());
+    const HashAnswer hashed = fs.hash(t.walk(t.root / "a.txt"), 10s);
+    REQUIRE(hashed.kind == HashKind::ok);
+    CHECK(hashed.tag == "none");
+}
+
 #endif // !_WIN32

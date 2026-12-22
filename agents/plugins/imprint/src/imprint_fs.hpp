@@ -23,6 +23,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -30,6 +31,31 @@
 namespace yuzu::imprint {
 
 // ---- one unit, through agent core ----
+
+/// The `tag_state` token of a tag call's outcome, from a closed set (a literal, never text from the OS). The
+/// states with no stored digest (`changed`, `interrupted`) and the read-side kinds are `none`: the row's state
+/// then reads "no tag written".
+[[nodiscard]] constexpr std::string_view tag_state_of(yuzu::agent::WalkTagKind kind) noexcept {
+    using K = yuzu::agent::WalkTagKind;
+    switch (kind) {
+    case K::written: return "written";
+    case K::kept: return "kept";
+    case K::timeout: return "timeout";
+    case K::busy: return "busy";
+    case K::access_denied: return "access_denied";
+    case K::read_only: return "read_only";
+    case K::ea_limit: return "ea_limit";
+    case K::unsupported: return "unsupported";
+    case K::failed: return "failed";
+    case K::none:
+    case K::changed:
+    case K::interrupted:
+    case K::lead:
+    case K::absent:
+    case K::mismatch: return "none";
+    }
+    return "none";
+}
 
 /// The filesystem of one volume through agent core's bounded reads. A listing or a stamp that did not complete
 /// sets `unanswered`, and the listing reads as an error, never as an empty directory. A hash that did not
@@ -68,6 +94,8 @@ namespace yuzu::imprint {
         }
         answer.kind = r.kind;
         answer.stamp = r.stamp;
+        if (r.tag == ya::WalkTagKind::lead) // a lead is the 64 hex characters a verified tag named, or nothing
+            answer.lead = digest_of_hex(r.lead);
         return answer;
     };
     fs.hash = [vol, cancel](const std::string& path, std::chrono::milliseconds deadline) {
@@ -86,6 +114,7 @@ namespace yuzu::imprint {
             answer.sha256 = *digest;
         answer.before = r.before;
         answer.after = r.after;
+        answer.tag = tag_state_of(r.tag);
         return answer;
     };
     fs.unanswered = [missed] { return *missed; };

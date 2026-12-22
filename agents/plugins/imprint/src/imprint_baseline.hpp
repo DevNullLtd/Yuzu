@@ -189,6 +189,8 @@ struct StampAnswer {
     using Kind = yuzu::agent::WalkStampKind;
     Kind kind{Kind::unreadable};
     yuzu::shared::fs_read::FileStamp stamp;
+    /// The digest a tag that verified for this file names: a lead to look for, never a proof (ADR-3019 D10).
+    std::optional<Sha256Digest> lead;
 };
 
 /// How a hash ended: agent core's answer (walk_read.hpp).
@@ -201,6 +203,9 @@ struct HashAnswer {
     Sha256Digest sha256{};
     yuzu::shared::fs_read::FileStamp before;
     yuzu::shared::fs_read::FileStamp after;
+    /// How the tag call after the hash ended, as the `tag_state` token the row keeps (`tag_state_of`). Only a
+    /// state a stored digest can carry: a hash that was `changed` or `interrupted` has no digest and no tag.
+    std::string_view tag{"none"};
 };
 
 /// A listing or stamp that did not complete: never started (another call held the slot), or past its deadline.
