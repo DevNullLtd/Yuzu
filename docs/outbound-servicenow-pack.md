@@ -39,8 +39,8 @@ both was checked).
 
 **Incident.** The pack sends the short description, the description, the urgency and the impact, and
 the two trace fields below. It sends no caller, category, assignment group or contact type, so the
-instance fills those with its own defaults (on a ServiceNow developer instance the category was
-set to `inquiry`). It sends no priority: the instance works the priority out from the urgency and
+instance applies its own defaults, if any (on a ServiceNow developer instance the category was
+set to `inquiry`; the other fields were not checked). It sends no priority: the instance works the priority out from the urgency and
 impact (on a ServiceNow developer instance, urgency 3 with impact 3 gave priority 4; the mapping is the
 instance's own). On a ServiceNow developer instance the short description, description, urgency and
 impact were stored as sent.
@@ -55,10 +55,9 @@ template; to confirm on the target instance), and an emergency change is not off
   (the field stayed empty) and ServiceNow still answered `201`, so the request showed
   `delivered`. The pack therefore refuses a risk outside 2 to 4 at submit. Whether the instance
   later works the risk out itself is not checked.
-- `assignment_group` is the group's `sys_id` (32 hexadecimal characters), not its name. Yuzu checks
+- `assignment_group` is the group's `sys_id` (expected to be 32 hexadecimal characters, to confirm on the target instance), not its name. Yuzu checks
   only the length and cannot tell whether the group exists. On a ServiceNow developer instance, a
-  value that was not a group's `sys_id` was stored as sent with a `201` and no error, and the
-  record had no working group link. Copy the `sys_id` from the group's record in ServiceNow.
+  value that was not a group's `sys_id` was stored as sent with a `201` and no error. Copy the `sys_id` from the group's record in ServiceNow.
 - An instance whose rules require more fields than these may refuse the change request (see below).
 
 **Request trace.** Every record the pack creates (incident or change request) carries the Yuzu request
@@ -184,7 +183,8 @@ to ServiceNow, because a class D definition carries none.
   only for length: a value that is not a group's `sys_id` is stored by the instance without an error.
   There is no read definition, so Yuzu cannot show a record's current state.
 - The pack sends no caller, category, assignment group or contact type on an incident, and no
-  priority. The instance supplies its own defaults and works the priority out itself.
+  priority. The instance applies its own defaults, if any (seen for the category), and works the priority out
+  itself.
 - A short description over 160 bytes is refused at submit. On a ServiceNow developer instance, a
   longer one sent directly (not through Yuzu) was stored cut to 160 bytes.
 - A connection must use an empty `path_prefix`. On a ServiceNow developer instance a wrong API path
