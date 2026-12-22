@@ -238,7 +238,7 @@ TEST_CASE("acquire_with_bounded_retry rides a transient empty acquire out to suc
     CHECK(calls == 1);
     CHECK(sleeps == 0);
 
-    // (d) retries == 0 (the stripe-held acquires' policy): a single un-retried
+    // (d) retries == 0 (the lockout reserve/refund acquires' policy): a single un-retried
     // attempt, empty stays empty, no backoff.
     calls = 0, sleeps = 0;
     auto v4 = acquire_with_bounded_retry(
@@ -2651,7 +2651,7 @@ TEST_CASE("AuthDB MFA fail-closed: a FAILED secret read surfaces as a store outa
 // acquire fails CLOSED as StoreBusy (empty lease == StoreBusy, retry or not) —
 // never a business-outcome error, never a hang, and it recovers once
 // connections free (no permanent wedge). The retried decision read `mfa_status`
-// returns StoreBusy AFTER exhausting its bounded retry; the stripe-held reads/
+// returns StoreBusy AFTER exhausting its bounded retry; the lockout reads/
 // writes (`lockout_status`/`record_failed_login`/`clear_failed_logins`) return
 // it on a single un-retried acquire (they are deliberately not retried —
 // worker-pool starvation, Gate 4 — see acquire_with_retry SCOPE). All are
@@ -2686,7 +2686,7 @@ TEST_CASE("AuthDB login acquires fail closed as StoreBusy under pool saturation 
     CHECK(st.error() == AuthDBError::StoreBusy);
     CHECK(yuzu::server::is_store_unavailable(st.error()));
 
-    // The stripe-held, un-retried read/writes also report an empty lease as
+    // The un-retried lockout read/writes also report an empty lease as
     // StoreBusy (empty lease == StoreBusy) — so a pool-acquire timeout is
     // labelled pool_acquire_timeout, never conflated with a query error.
     auto lk = h.db.lockout_status("busy1");
@@ -2701,6 +2701,14 @@ TEST_CASE("AuthDB login acquires fail closed as StoreBusy under pool saturation 
     auto clr = h.db.clear_failed_logins("busy1");
     REQUIRE_FALSE(clr.has_value());
     CHECK(clr.error() == AuthDBError::StoreBusy);
+    // The #8215 reservation and its refund: the same single un-retried acquire, StoreBusy.
+    auto rsv = h.db.reserve_password_attempt("busy1", 5, 900);
+    REQUIRE_FALSE(rsv.has_value());
+    CHECK(rsv.error() == AuthDBError::StoreBusy);
+    CHECK(yuzu::server::is_store_unavailable(rsv.error()));
+    auto rfd = h.db.refund_password_attempt("busy1", 1, 5);
+    REQUIRE_FALSE(rfd.has_value());
+    CHECK(rfd.error() == AuthDBError::StoreBusy);
 
     // Releasing the connections restores normal reads — a blip is transient,
     // not a permanent lockout.

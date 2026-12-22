@@ -433,7 +433,7 @@ std::vector<Pbkdf2Budget::Slot> hold_break_glass_lane(Pbkdf2Budget& b, int n, co
 } // namespace
 
 TEST_CASE("sso-only: break-glass guesses are bounded by the lane (exact numbers), without a lockout",
-          "[pg][auth][hardened][routes][concurrency][stripe]") {
+          "[pg][auth][hardened][routes][concurrency]") {
     HardenedHarness h("sso-only", "admin");
     h.enroll_mfa("admin");
     h.arm("admin");
@@ -465,7 +465,7 @@ TEST_CASE("sso-only: break-glass guesses are bounded by the lane (exact numbers)
 
 TEST_CASE("sso-only: a full break-glass lane answers the break-glass name exactly like a decoy "
           "(status, body, headers), armed or not",
-          "[pg][auth][hardened][routes][concurrency][stripe]") {
+          "[pg][auth][hardened][routes][concurrency]") {
     auto answer = [](HardenedHarness& h, const char* user) {
         auto res = h.sink.Post("/login", form({{"username", user}, {"password", "whatever-123456"}}),
                                kFormCt);
@@ -499,7 +499,7 @@ TEST_CASE("sso-only: a full break-glass lane answers the break-glass name exactl
 }
 
 TEST_CASE("break-glass: one slot per source address, taken without waiting",
-          "[pg][auth][hardened][routes][concurrency][stripe]") {
+          "[pg][auth][hardened][routes][concurrency]") {
     HardenedHarness h("sso-only", "admin");
     h.enroll_mfa("admin");
     h.arm("admin");
@@ -520,7 +520,7 @@ TEST_CASE("break-glass: one slot per source address, taken without waiting",
 }
 
 TEST_CASE("break-glass: an over-length password takes the lane too (no flood bypass)",
-          "[pg][auth][hardened][routes][concurrency][stripe]") {
+          "[pg][auth][hardened][routes][concurrency]") {
     HardenedHarness h("sso-only", "admin");
     h.enroll_mfa("admin");
     h.arm("admin");
@@ -541,7 +541,7 @@ TEST_CASE("break-glass: an over-length password takes the lane too (no flood byp
 
 TEST_CASE("break-glass arm-state gate: one request reads the database, the rest are served from the "
           "cache (a flood naming the break-glass user cannot park workers)",
-          "[pg][auth][hardened][routes][concurrency][stripe]") {
+          "[pg][auth][hardened][routes][concurrency]") {
     HardenedHarness h("sso-only", "admin");
     h.enroll_mfa("admin");
     h.arm("admin");
@@ -587,7 +587,7 @@ struct UsersTableLock {
 } // namespace
 
 TEST_CASE("break-glass gate: a stale armed value is never served past the TTL while a refresh is stuck",
-          "[pg][auth][hardened][routes][concurrency][stripe][fail-closed]") {
+          "[pg][auth][hardened][routes][concurrency][fail-closed]") {
     HardenedHarness h("sso-only", "admin");
     h.enroll_mfa("admin");
     h.arm("admin", 4); // a 4 s arm window
@@ -618,7 +618,7 @@ TEST_CASE("break-glass gate: a stale armed value is never served past the TTL wh
 }
 
 TEST_CASE("break-glass gate: a stuck refresh fails closed within the bound, never parks",
-          "[pg][auth][hardened][routes][concurrency][stripe][fail-closed]") {
+          "[pg][auth][hardened][routes][concurrency][fail-closed]") {
     HardenedHarness h("sso-only", "admin");
     h.enroll_mfa("admin");
     h.arm("admin");
@@ -639,7 +639,7 @@ TEST_CASE("break-glass gate: a stuck refresh fails closed within the bound, neve
 }
 
 TEST_CASE("break-glass gate: the arm window ends locally, with no refresh, from the database clock",
-          "[pg][auth][hardened][routes][stripe][fail-closed]") {
+          "[pg][auth][hardened][routes][fail-closed]") {
     HardenedHarness h("sso-only", "admin");
     h.arm("admin", 4);
     std::this_thread::sleep_for(std::chrono::milliseconds(3300)); // ~0.7 s of the window left
@@ -651,7 +651,7 @@ TEST_CASE("break-glass gate: the arm window ends locally, with no refresh, from 
 }
 
 TEST_CASE("break-glass gate: a disarm propagates within the cache TTL",
-          "[pg][auth][hardened][routes][stripe]") {
+          "[pg][auth][hardened][routes]") {
     HardenedHarness h("sso-only", "admin");
     h.arm("admin");
     CHECK(h.auth_routes->sso_only_local_password_gate("admin").state == SsoOnlyLocalGate::kBreakGlassArmed);
