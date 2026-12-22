@@ -3390,6 +3390,23 @@ TEST_CASE("a SAML sign-in row never makes a SAML Administrator grant a counted a
           yuzu::server::RbacRegimeAuthority::kNotAuthorized);
 }
 
+TEST_CASE("REST unassign: a SAML Administrator grant with an active sign-in row can always be "
+          "revoked, even with no other counted administrator",
+          "[pg][rest][rbac][a2][sso][saml]") {
+    RbacRoleHarness h;
+    h.use_real_sessions();
+    h.make_caller_admin(/*rbac_on=*/false);
+    REQUIRE(h.seed_sso_row(kSamlId, "saml"));
+    REQUIRE(h.rbac->assign_role({"user", kSamlId, "Administrator"}).has_value());
+
+    // The SAML grant was never a counted administrator, so removing it is not a
+    // last-Administrator event (the post-delete recheck reads the same predicate as the count).
+    auto res = h.unassign_rest_by_query("Administrator", kSamlId);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK_FALSE(holds_role(h, kSamlId, "Administrator"));
+}
+
 TEST_CASE("REST unassign by query: the same gates as the path form (non-admin, MCP-tier, "
           "service-scoped, step-up, cross-site, audit-fail-closed)",
           "[pg][rest][rbac][a2][sso]") {

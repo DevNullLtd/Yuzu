@@ -50,11 +50,17 @@ using rbac_sql::write_rbac_enabled_in_txn;
 // Administrator grant into a counted spare administrator or an authorised regime caller.
 // Keep this clause in the ONE shared fragment: the lock set, the count and the regime check
 // all read it.
+//
+// The account-side half is ONE literal, `YUZU_AUTHENTICATABLE_ACCOUNT_SQL` (column names only,
+// valid with or without the `u` alias), shared with the unassign guard's recheck of the deleted
+// principal's own row below: a recheck on a different predicate than the count would refuse to
+// revoke a grant the count never included.
+#define YUZU_AUTHENTICATABLE_ACCOUNT_SQL "is_active AND identity_source <> 'saml'"
 constexpr std::string_view kAuthenticatableAdminGrantsFrom =
     "FROM rbac_store.principal_roles pr "
     "JOIN auth.users u ON u.username = pr.principal_id "
     "WHERE pr.role_name = 'Administrator' AND pr.principal_type = 'user' "
-    "AND u.is_active AND u.identity_source <> 'saml'";
+    "AND u." YUZU_AUTHENTICATABLE_ACCOUNT_SQL;
 
 // "SELECT pr.principal_id " + kAuthenticatableAdminGrantsFrom +
 // " ORDER BY pr.principal_id FOR UPDATE OF pr"
@@ -445,7 +451,9 @@ RbacAdminAuthorityOwner::unassign_role(const std::string& principal_type,
         if (role_name == "Administrator" && removed && principal_type == "user" &&
             locked_admin_principal_ids.count(principal_id) == 0) {
             pg::PgResult fresh_active = pg::exec_params(
-                c, "SELECT is_active FROM auth.users WHERE username = $1 FOR UPDATE",
+                c,
+                "SELECT " YUZU_AUTHENTICATABLE_ACCOUNT_SQL " FROM auth.users WHERE username = $1 "
+                "FOR UPDATE",
                 std::vector<std::string>{principal_id});
             if (fresh_active.status() != PGRES_TUPLES_OK) {
                 err = PQerrorMessage(c);
