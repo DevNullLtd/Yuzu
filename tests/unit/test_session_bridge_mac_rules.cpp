@@ -9,6 +9,8 @@
 #if defined(__APPLE__) && defined(YUZU_HAVE_SECURITY_FRAMEWORK)
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
+
+#include <yuzu/agent/scoped_cfref.hpp>
 #endif
 
 #include "mac_session_trigger.hpp"
@@ -436,12 +438,13 @@ TEST_CASE("mac rules: macOS provenance tokens are the closed set", "[session_bri
 #if defined(__APPLE__) && defined(YUZU_HAVE_SECURITY_FRAMEWORK)
 namespace {
 OSStatus compile_requirement(const std::string& text) {
-    CFStringRef cf = CFStringCreateWithCString(kCFAllocatorDefault, text.c_str(), kCFStringEncodingUTF8);
-    SecRequirementRef req = nullptr;
-    const OSStatus st = SecRequirementCreateWithString(cf, kSecCSDefaultFlags, &req);
-    if (req != nullptr)
-        CFRelease(req);
-    CFRelease(cf);
+    const yuzu::agent::ScopedCFRef<CFStringRef> cf{
+        CFStringCreateWithCString(kCFAllocatorDefault, text.c_str(), kCFStringEncodingUTF8)};
+    if (!cf)
+        return errSecParam;
+    SecRequirementRef raw = nullptr;
+    const OSStatus st = SecRequirementCreateWithString(cf.get(), kSecCSDefaultFlags, &raw);
+    const yuzu::agent::ScopedCFRef<SecRequirementRef> req{raw};
     return st;
 }
 } // namespace
