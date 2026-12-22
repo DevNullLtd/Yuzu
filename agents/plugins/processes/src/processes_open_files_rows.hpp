@@ -14,6 +14,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -206,12 +207,9 @@ struct DosPath {
         return mount.size() == 3 && mount[1] == ':' && mount[2] == '\\' &&
                ((mount[0] >= 'A' && mount[0] <= 'Z') || (mount[0] >= 'a' && mount[0] <= 'z'));
     };
-    std::string_view mount = best->mount_points.front();
-    for (const std::string& candidate : best->mount_points)
-        if (is_drive_letter(candidate)) {
-            mount = candidate;
-            break;
-        }
+    const auto letter = std::ranges::find_if(best->mount_points, is_drive_letter);
+    std::string_view mount =
+        letter != best->mount_points.end() ? *letter : best->mount_points.front();
     const std::string_view rest = nt_path.substr(best->device_name.size());
     if (rest.empty())
         return {std::string{mount}, true}; // the volume's root keeps its trailing backslash
