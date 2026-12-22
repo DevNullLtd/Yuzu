@@ -4878,43 +4878,6 @@ TEST_CASE("carry: the key is the digest of the token, and two tokens never share
 
 namespace {
 
-/// A source of `n` small objects that answers a read at the position of item k with the items from k on in ONE chunk, as a
-/// whole-file or whole-list source does, and counts the positions it was asked at. Every read of it meets `gaps`.
-struct ListSource {
-    std::size_t n = 0;
-    std::vector<std::string> reads;
-    std::vector<cd::SourceStatus> gaps;
-    std::string id = "fake:list";
-
-    static std::string position_of(std::size_t k) { return "pos-" + std::to_string(k); }
-
-    [[nodiscard]] cd::Source source() {
-        cd::Source src;
-        src.id = id;
-        src.kind = "file";
-        src.read = [this](const std::string& position, std::size_t, std::size_t) {
-            reads.push_back(position);
-            const std::size_t start = position.empty() ? 0 : std::stoull(position.substr(4));
-            cd::Chunk c;
-            c.gaps = gaps;
-            for (std::size_t k = start; k < n; ++k) {
-                cd::Item item;
-                item.id = "unused";
-                item.bytes.assign(bytes_of("list-item-" + std::to_string(k)));
-                item.der_len = item.bytes.size();
-                item.occ.source_kind = "file";
-                item.occ.source_id = id;
-                item.occ.store_or_path = "/list/" + std::to_string(k);
-                item.occ.discriminator = std::to_string(k);
-                item.position_before = position_of(k);
-                c.items.push_back(std::move(item));
-            }
-            return c;
-        };
-        return src;
-    }
-};
-
 /// One scan of a keyed store of `certs` certificates in small slices, with a carry holder to count with.
 struct CarryRig {
     FakeStore store;
@@ -5058,7 +5021,7 @@ TEST_CASE("carry: slices that move nothing keep the carry in place and the third
 
 TEST_CASE("carry: a half-written object and the one after it are served from the carry, the source is read once",
           "[certificates_discover][carry]") {
-    ListSource list;
+    cc::ListSource list;
     list.n = 400;
     std::vector<cd::Source> plan = {list.source()};
     const auto req = request_of();
@@ -5080,7 +5043,7 @@ TEST_CASE("carry: a half-written object and the one after it are served from the
 
 TEST_CASE("carry: a gap the carried read met is written once held and once for each slice that reads it again, and counts in both",
           "[certificates_discover][carry]") {
-    ListSource list;
+    cc::ListSource list;
     list.n = 200;
     list.gaps.push_back({cd::CoverageState::partial, "unreadable_file", "/list/bad"});
     std::vector<cd::Source> plan = {list.source()};
@@ -5111,7 +5074,7 @@ TEST_CASE("carry: a gap the carried read met is written once held and once for e
 
 TEST_CASE("carry: a tail over the bound is carried to the bound and the source is read on from the first item left out",
           "[certificates_discover][carry]") {
-    ListSource list;
+    cc::ListSource list;
     list.n = 9000;
     std::vector<cd::Source> plan = {list.source()};
     const auto req = request_of();
@@ -5125,7 +5088,7 @@ TEST_CASE("carry: a tail over the bound is carried to the bound and the source i
     CHECK(cut.items == cd::kMaxCarryItems);
     CHECK_FALSE(cut.finished);
     const std::size_t first = std::stoull(cut.first.substr(4));
-    CHECK(cut.end_position == ListSource::position_of(first + cd::kMaxCarryItems));
+    CHECK(cut.end_position == cc::ListSource::position_of(first + cd::kMaxCarryItems));
     REQUIRE(list.reads.size() == 2); // the whole list once, then the rest of it from where the carry ended
     CHECK(list.reads[0].empty());
     CHECK(list.reads[1] == cut.end_position);

@@ -26,6 +26,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -37,6 +38,7 @@ namespace yuzu::test::certcount {
 
 namespace cd = ::yuzu::certificates_discover;
 namespace sc = ::yuzu::shared::cert;
+namespace st = ::yuzu::shared::sealed_token;
 
 using SliceRows = std::vector<std::string>;
 
@@ -159,6 +161,7 @@ struct CountingKeyedStore {
     std::size_t page_items = 256;
     std::map<std::string, std::size_t> reads; ///< floor -> times that page was read
     std::size_t page_calls = 0;
+    std::size_t items_returned = 0; ///< the certificates the pages gave, a certificate read again counted again
 
     [[nodiscard]] cd::KeyedPage page(const std::string& floor, std::size_t max_items) {
         ++page_calls;
@@ -196,6 +199,7 @@ struct CountingKeyedStore {
             }
             at = end;
         }
+        items_returned += p.items.size();
         return p;
     }
 
@@ -424,6 +428,102 @@ struct CountingCarry final : cd::CarrySlot {
         held.emplace(key, std::move(carried));
     }
     [[nodiscard]] bool holds() const { return held.has_value(); }
+};
+
+/// A decoder over fake bytes: the id is the hash of the bytes, the subject the bytes as text. Nothing is parsed.
+[[nodiscard]] inline sc::ObjectRecord counting_decode(sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t>,
+                                                      sc::Budget&) {
+    sc::ObjectRecord rec;
+    rec.id = sc::object_id(bytes);
+    rec.decode = sc::DecodeStatus::ok;
+    rec.walked_as_object = true;
+    rec.subject = "CN=" + std::string(bytes.begin(), bytes.end());
+    rec.issuer = "CN=fake";
+    rec.fields.push_back({"x509.subject_name", sc::FieldType::text, rec.subject, sc::Span{0, bytes.size()}});
+    return rec;
+}
+
+/// What the slices of one scan wrote, in the order they ran.
+struct SlicesRun {
+    std::vector<SliceRows> slices;
+    std::vector<std::string> status; ///< each slice's status
+    [[nodiscard]] std::size_t count(std::string_view kind) const {
+        std::size_t n = 0;
+        for (const SliceRows& rows : slices)
+            n += static_cast<std::size_t>(std::ranges::count_if(rows, [&](const std::string& r) { return r.starts_with(std::string(kind) + "|"); }));
+        return n;
+    }
+};
+
+/// Runs the slices of one scan over `plan` to its end under the cursor each one answers with. `carry` null: every slice asks
+/// its source. `slice_bytes` and `tail` are the slice's size and the room it keeps for its closing rows.
+[[nodiscard]] inline SlicesRun run_slices(std::vector<cd::Source>& plan, cd::CarrySlot* carry = nullptr, std::size_t slice_bytes = 1u << 20,
+                                          std::size_t tail = 256u << 10, std::size_t max_slices = 5000) {
+    st::Key key{};
+    for (std::size_t i = 0; i < key.size(); ++i)
+        key[i] = static_cast<unsigned char>(0x42 + i);
+    SlicesRun out;
+    std::string cursor;
+    for (std::size_t n = 0; n < max_slices; ++n) {
+        const cd::Request req = cd::parse_request([&](std::string_view name) { return name == "cursor" ? cursor : std::string{}; });
+        cd::SliceEnv env;
+        env.request = &req;
+        env.make_plan = [&plan] { return plan; };
+        env.key.value = key;
+        env.decode = counting_decode;
+        env.slice_bytes = slice_bytes;
+        env.tail_reserve = tail;
+        env.carry = carry;
+        SliceRows rows;
+        const cd::SliceResult result = cd::run_slice(env, [&](std::string_view row) { rows.emplace_back(row); });
+        out.status.push_back(result.status);
+        cursor.clear();
+        for (const std::string& row : rows)
+            if (row.starts_with("cursor|"))
+                cursor = row.substr(7);
+        out.slices.push_back(std::move(rows));
+        if (cursor.empty())
+            break;
+    }
+    return out;
+}
+
+/// A source of `n` small objects that answers a read at the position of item k with the items from k on in ONE chunk, as a
+/// whole-file or whole-list source does, and counts the positions it was asked at. Every read of it meets `gaps`.
+struct ListSource {
+    std::size_t n = 0;
+    std::vector<std::string> reads;
+    std::vector<cd::SourceStatus> gaps;
+    std::string id = "fake:list";
+
+    [[nodiscard]] static std::string position_of(std::size_t k) { return "pos-" + std::to_string(k); }
+
+    [[nodiscard]] cd::Source source() {
+        cd::Source src;
+        src.id = id;
+        src.kind = "file";
+        src.read = [this](const std::string& position, std::size_t, std::size_t) {
+            reads.push_back(position);
+            const std::size_t start = position.empty() ? 0 : std::stoull(position.substr(4));
+            cd::Chunk c;
+            c.gaps = gaps;
+            for (std::size_t k = start; k < n; ++k) {
+                cd::Item item;
+                item.id = "unused";
+                const std::string text = "list-item-" + std::to_string(k);
+                item.bytes.assign(std::vector<unsigned char>(text.begin(), text.end()));
+                item.der_len = item.bytes.size();
+                item.occ.source_kind = "file";
+                item.occ.source_id = id;
+                item.occ.store_or_path = "/list/" + std::to_string(k);
+                item.occ.discriminator = std::to_string(k);
+                item.position_before = position_of(k);
+                c.items.push_back(std::move(item));
+            }
+            return c;
+        };
+        return src;
+    }
 };
 
 } // namespace yuzu::test::certcount

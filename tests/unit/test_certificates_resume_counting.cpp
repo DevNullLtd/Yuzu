@@ -25,11 +25,13 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <set>
 #include <string>
 #include <vector>
 
 namespace cd = yuzu::certificates_discover;
 namespace cc = yuzu::test::certcount;
+namespace sc = yuzu::shared::cert;
 namespace fsw = yuzu::shared::fs_walk;
 
 namespace {
@@ -597,5 +599,140 @@ TEST_CASE("a page cut at the first ask, or by a leg that keeps no pass, or by th
         CHECK(pos_of(c).tries == 0);
         CHECK(pos_of(c).passes == 0);
         CHECK_FALSE(c.charged);
+    }
+}
+
+// ---- the carry: what a slice that ends inside a read does not ask its source for again ----
+
+namespace {
+
+std::vector<cc::SliceRows> slices_of(const cc::SlicesRun& run) {
+    return run.slices;
+}
+
+/// The most positions a run of slices asked its source for: a source read once per slice at most.
+std::size_t distinct_cut_ends(const cc::CountingCarry& carry) {
+    std::set<std::string> ends;
+    for (const auto& k : carry.kept)
+        if (!k.finished)
+            ends.insert(k.end_position);
+    return ends.size();
+}
+
+} // namespace
+
+TEST_CASE("a keyed source of 10,000 certificates reads every page once with the carry and at most one page more per slice without",
+          "[certificates_resume][carry]") {
+    cc::CountingKeyedStore store;
+    for (int i = 0; i < 10000; ++i)
+        store.certs.push_back("keyed-certificate-" + std::to_string(i));
+    std::vector<cd::Source> plan = {store.source("win:A", "machine")};
+
+    cc::CountingCarry carry;
+    const cc::SlicesRun kept = cc::run_slices(plan, &carry);
+    REQUIRE(kept.slices.size() > 2);
+    CHECK(store.page_calls == 40); // 10,000 over pages of 256: every page once
+    CHECK(store.pages_read_again() == 0);
+    CHECK(store.items_returned == 10000); // and every certificate read from the store once
+    CHECK(carry.hits > 0);
+    CHECK(kept.count("cert") == 10000);
+
+    store.page_calls = 0;
+    store.items_returned = 0;
+    store.reads.clear();
+    const cc::SlicesRun again = cc::run_slices(plan, nullptr);
+    CHECK(again.slices.size() == kept.slices.size());
+    CHECK(store.page_calls <= 40 + again.slices.size()); // one page more for each slice that stood inside one
+    CHECK(store.items_returned > 10000); // the certificates of the page a slice stood inside are read again by the next
+    CHECK(store.items_returned <= 10000 + again.slices.size() * 256);
+    CHECK(cc::scan_equal(slices_of(kept), slices_of(again)));
+}
+
+TEST_CASE("a whole list of 4,096 certificates is read once however many slices it takes", "[certificates_resume][carry]") {
+    constexpr std::size_t kBlocks = sc::kMaxCertsPerSource;
+    std::string pem;
+    for (std::size_t i = 0; i < kBlocks; ++i)
+        pem += pem_file(i);
+    std::size_t reads = 0;
+    cd::Source src;
+    src.id = "fake:whole";
+    src.kind = "user";
+    src.read = [&](const std::string& position, std::size_t, std::size_t) {
+        ++reads;
+        cd::Chunk chunk;
+        sc::Budget budget = sc::production_budget(sc::Budget::StopFn{});
+        const sc::PemScan scan = sc::scan_pem(pem, budget);
+        REQUIRE_FALSE(scan.cut);
+        cd::pem_list_chunk(chunk, scan, position, {"user", "fake:whole", "/pem/list", "someone"});
+        return chunk;
+    };
+    std::vector<cd::Source> plan = {src};
+
+    cc::CountingCarry carry;
+    const cc::SlicesRun kept = cc::run_slices(plan, &carry);
+    REQUIRE(kept.slices.size() > 2);
+    CHECK(reads == 1);
+    CHECK(kept.count("cert") == kBlocks);
+    CHECK_FALSE(carry.holds());
+
+    reads = 0;
+    const cc::SlicesRun again = cc::run_slices(plan, nullptr);
+    CHECK(reads == again.slices.size()); // without the carry each slice reads the whole list
+    CHECK(cc::scan_equal(slices_of(kept), slices_of(again)));
+}
+
+TEST_CASE("a whole list of 10,000 is read once for each run the carry holds, never once for each slice",
+          "[certificates_resume][carry]") {
+    cc::ListSource list;
+    list.n = 10000;
+    std::vector<cd::Source> plan = {list.source()};
+    cc::CountingCarry carry;
+    const cc::SlicesRun kept = cc::run_slices(plan, &carry);
+    REQUIRE(kept.slices.size() > 3);
+    CHECK(kept.count("cert") == 10000);
+    CHECK(distinct_cut_ends(carry) >= 1); // the list is longer than a carry holds
+    CHECK(list.reads.size() == 1 + distinct_cut_ends(carry)); // the first read, and one more where each carried run ended
+    CHECK(list.reads.size() <= (10000 + cd::kMaxCarryItems - 1) / cd::kMaxCarryItems + 1);
+    CHECK(list.reads.size() < kept.slices.size());
+    for (std::size_t i = 1; i < list.reads.size(); ++i) { // each read after the first is where a carried run ended
+        const bool is_end = std::ranges::any_of(carry.kept, [&](const auto& k) { return !k.finished && k.end_position == list.reads[i]; });
+        CHECK(is_end);
+    }
+
+    list.reads.clear();
+    const cc::SlicesRun again = cc::run_slices(plan, nullptr);
+    CHECK(list.reads.size() == again.slices.size());
+    CHECK(cc::scan_equal(slices_of(kept), slices_of(again)));
+}
+
+TEST_CASE("a resumed scan reads no source before the cursor's, and each source after it once", "[certificates_resume][carry][resume_source]") {
+    cc::CountingKeyedStore first, middle, last;
+    for (int i = 0; i < 5; ++i)
+        first.certs.push_back("first-certificate-" + std::to_string(i));
+    for (int i = 0; i < 600; ++i)
+        middle.certs.push_back("middle-certificate-" + std::to_string(i));
+    for (int i = 0; i < 5; ++i)
+        last.certs.push_back("last-certificate-" + std::to_string(i));
+    std::vector<cd::Source> plan = {first.source("win:1", "machine"), middle.source("win:2", "machine"), last.source("win:3", "machine")};
+
+    for (const bool with_carry : {true, false}) {
+        INFO((with_carry ? "with the carry" : "without it"));
+        for (auto* s : {&first, &middle, &last}) {
+            s->page_calls = 0;
+            s->reads.clear();
+        }
+        cc::CountingCarry carry;
+        const cc::SlicesRun run = cc::run_slices(plan, with_carry ? &carry : nullptr, 20u << 10, 12u << 10);
+        REQUIRE(run.slices.size() > 5);
+        CHECK(run.count("cert") == 610);
+        CHECK(first.page_calls == 1); // read in the first slice and never again, however many slices came after
+        CHECK(last.page_calls == 1);  // read once, when the cursor reached it
+        if (with_carry) {
+            CHECK(middle.page_calls == 3); // 600 over pages of 256
+            CHECK(middle.items_returned == 600);
+        } else {
+            CHECK(middle.page_calls > 3);
+            CHECK(middle.items_returned > 600);
+        }
     }
 }
