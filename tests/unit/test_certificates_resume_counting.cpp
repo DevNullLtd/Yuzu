@@ -9,6 +9,10 @@
  *  - listing memo: a kept listing that is not served (a directory listed again by every walk of a slice), a served page
  *    that is not the entries above the floor, a floor served that is not in the page, an error or a page the stop cut
  *    kept, and a kept page that outgrows the cap fail [listing_memo].
+ *  - batch: a name-decided candidate that ends the walk, a walk that is not ended at the 999th candidate, a position that
+ *    names its candidates by name instead of by count, a guard that is not the one of the file before the item (it is
+ *    computed after the file is passed, not before), and a mismatch or a shrunk directory that is not a restart fail
+ *    [batch].
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -18,6 +22,7 @@
 
 #include "certificates_counting_fakes.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -222,4 +227,170 @@ TEST_CASE("a path too long for a row is a gap that does not end the walk; the fi
     CHECK(walked.gaps[0].at.size() > yuzu::shared::cert::kMaxIdentityFieldBytes);
     CHECK(walked.items.size() == 2); // a.pem and z.pem
     CHECK(tree.total_reads() == 2);  // the long one was never opened
+}
+
+namespace {
+
+/// What an item names: its file and its place in it.
+std::string place_of(const cd::Item& item) {
+    return item.occ.store_or_path + "#" + std::to_string(item.occ.ordinal);
+}
+
+std::vector<std::string> places_of(const std::vector<cd::Item>& items, std::size_t from = 0) {
+    std::vector<std::string> out;
+    for (std::size_t i = from; i < items.size(); ++i)
+        out.push_back(place_of(items[i]));
+    return out;
+}
+
+cc::CountingFs ten_files() {
+    cc::CountingFs tree;
+    for (std::size_t n = 0; n < 10; ++n)
+        tree.add("/r/" + name_of(n), pem_file(n));
+    return tree;
+}
+
+} // namespace
+
+TEST_CASE("2,500 files of one page over several batches list the page once in the slice and once in each later slice",
+          "[certificates_resume][batch]") {
+    cc::CountingFs tree;
+    constexpr std::size_t kFiles = 2'500;
+    for (std::size_t n = 0; n < kFiles; ++n)
+        tree.add("/r/" + name_of(n), pem_file(n));
+    const cd::FileLeg leg = tree.leg();
+    const cd::ReadFn read = cd::file_reader(cc::counting_root("/r"), leg);
+    const cc::WalkedSource walked = cc::walk_source(read, 256);
+    REQUIRE(walked.items.size() == kFiles);
+    CHECK(walked.reads == (kFiles + 255) / 256); // a read delivers a batch of the 256 the driver asks for
+    CHECK(tree.pages_of("/r") == 1);
+    CHECK(tree.total_reads() == kFiles); // each file is read once
+    CHECK_FALSE(walked.restarted);
+    // a later slice is a reader made again, resumed at a position the slice before ended at: it lists once, from that floor
+    const std::size_t at = 5;
+    const cd::ReadFn later = cd::file_reader(cc::counting_root("/r"), leg);
+    const cc::WalkedSource rest = cc::walk_source(later, 256, 1u << 24, walked.positions[at]);
+    CHECK(tree.pages_of("/r") == 2);
+    CHECK(places_of(rest.items) == places_of(walked.items, at * 256));
+    CHECK(tree.total_reads() == kFiles + (kFiles - at * 256)); // the files before the position are not read again
+}
+
+TEST_CASE("1,200 files that give nothing, then a productive file: the first read ends at candidate 999 with a moved position, no "
+          "try and no no_progress",
+          "[certificates_resume][batch]") {
+    cc::CountingFs tree;
+    for (std::size_t n = 0; n < 1'200; ++n)
+        tree.add("/r/" + name_of(n), "not a certificate file\n");
+    tree.add("/r/" + name_of(1'200), pem_file(1'200));
+    const cd::FileLeg leg = tree.leg();
+    const cd::ReadFn read = cd::file_reader(cc::counting_root("/r"), leg);
+    const cd::Chunk first = read("", 256, 1u << 24);
+    REQUIRE(first.ok);
+    CHECK(first.items.empty());
+    CHECK_FALSE(first.finished);
+    CHECK_FALSE(first.interrupted);
+    CHECK_FALSE(first.end_position.empty());
+    const auto moved = cd::detail::decode_file_pos(first.end_position);
+    REQUIRE(moved.has_value());
+    CHECK(moved->tries == 0);
+    CHECK(moved->pos.after == name_of(998)); // the walker's own position after the 999th candidate
+    CHECK(tree.total_reads() == cd::kBatchCandidates);
+    const cc::WalkedSource walked = cc::walk_source(read, 256, 1u << 24, first.end_position);
+    CHECK_FALSE(walked.no_progress);
+    REQUIRE(walked.items.size() == 1);
+    CHECK(walked.items[0].occ.store_or_path == "/r/" + name_of(1'200));
+    CHECK(walked.reads == 1);
+    CHECK(tree.total_reads() == 1'201);
+    CHECK(tree.pages_of("/r") == 1);
+}
+
+TEST_CASE("a resume at the position of any item of a batch gives the rest of the files, none twice and none missed",
+          "[certificates_resume][batch]") {
+    cc::CountingFs tree = ten_files();
+    // the third file is a bundle of three objects: a position inside it is a position of its objects
+    tree.add("/r/" + name_of(2), pem_file(20) + pem_file(21) + pem_file(22));
+    const cd::FileLeg leg = tree.leg();
+    const cc::WalkedSource whole = cc::walk_source(cd::file_reader(cc::counting_root("/r"), leg), 256);
+    REQUIRE(whole.items.size() == 12);
+    for (std::size_t k = 0; k < whole.items.size(); ++k) {
+        INFO("resumed at item " << k);
+        const std::string position = whole.items[k].position_before;
+        const cc::WalkedSource rest = cc::walk_source(cd::file_reader(cc::counting_root("/r"), leg), 256, 1u << 24, position);
+        CHECK_FALSE(rest.restarted);
+        CHECK(places_of(rest.items) == places_of(whole.items, k));
+    }
+    // the position of an item after a file the batch read carries the count of the files before it and no name
+    const auto at_bundle = cd::detail::decode_file_pos(whole.items[4].position_before);
+    REQUIRE(at_bundle.has_value());
+    CHECK(at_bundle->passed == 2);
+    CHECK(at_bundle->skip == 2); // the third object of the bundle
+    CHECK(at_bundle->guard.size() == cd::kPosGuardHex);
+}
+
+TEST_CASE("a resume inside a bundle, after files the batch passed, drops the objects delivered and restarts a file whose stamp moved",
+          "[certificates_resume][batch]") {
+    cc::CountingFs tree = ten_files();
+    tree.add("/r/" + name_of(2), pem_file(20) + pem_file(21) + pem_file(22));
+    const cd::FileLeg leg = tree.leg();
+    const cc::WalkedSource whole = cc::walk_source(cd::file_reader(cc::counting_root("/r"), leg), 256);
+    REQUIRE(whole.items.size() == 12);
+    const std::string position = whole.items[3].position_before; // the second object of the bundle, after two files
+    const auto pos = cd::detail::decode_file_pos(position);
+    REQUIRE(pos.has_value());
+    CHECK(pos->passed == 2);
+    CHECK(pos->skip == 1);
+    const cc::WalkedSource same = cc::walk_source(cd::file_reader(cc::counting_root("/r"), leg), 256, 1u << 24, position);
+    CHECK_FALSE(same.restarted);
+    CHECK(places_of(same.items) == places_of(whole.items, 3));
+    // the bundle is written again with the same objects: its stamp moved, so it is read from its first object
+    tree.add("/r/" + name_of(2), pem_file(20) + pem_file(21) + pem_file(22) + "# touched\n");
+    const cc::WalkedSource again = cc::walk_source(cd::file_reader(cc::counting_root("/r"), leg), 256, 1u << 24, position);
+    CHECK(again.restarted);
+    CHECK(places_of(again.items) == places_of(whole.items, 2));
+    // and a bundle that gives another count of objects is read from its start too
+    tree.add("/r/" + name_of(2), pem_file(20) + pem_file(21));
+    const cc::WalkedSource fewer = cc::walk_source(cd::file_reader(cc::counting_root("/r"), leg), 256, 1u << 24, position);
+    CHECK(fewer.restarted);
+    CHECK(places_of(fewer.items).front() == "/r/" + name_of(2) + "#0");
+}
+
+TEST_CASE("a file removed or added below a position inside a batch gives duplicates and skips nothing",
+          "[certificates_resume][batch]") {
+    cc::CountingFs tree = ten_files();
+    const cd::FileLeg leg = tree.leg();
+    const cc::WalkedSource whole = cc::walk_source(cd::file_reader(cc::counting_root("/r"), leg), 256);
+    REQUIRE(whole.items.size() == 10);
+    const std::string position = whole.items[4].position_before; // passed 4, the guard of the fourth file
+    const std::vector<std::string> from_cursor = places_of(whole.items, 4);
+    SECTION("a file removed below the position") {
+        tree.files.erase("/r/" + name_of(1));
+        const cc::WalkedSource rest = cc::walk_source(cd::file_reader(cc::counting_root("/r"), leg), 256, 1u << 24, position);
+        CHECK(rest.restarted);
+        const auto got = places_of(rest.items);
+        CHECK(std::ranges::find(got, "/r/" + name_of(4) + "#0") != got.end()); // the file at the cursor
+        for (const std::string& want : from_cursor)
+            CHECK(std::ranges::find(got, want) != got.end());
+        CHECK(std::ranges::find(got, "/r/" + name_of(0) + "#0") != got.end()); // a file before it is read again: a duplicate
+    }
+    SECTION("a file added below the position") {
+        tree.add("/r/f00000000a.pem", pem_file(99));
+        const cc::WalkedSource rest = cc::walk_source(cd::file_reader(cc::counting_root("/r"), leg), 256, 1u << 24, position);
+        CHECK(rest.restarted);
+        const auto got = places_of(rest.items);
+        for (const std::string& want : from_cursor)
+            CHECK(std::ranges::find(got, want) != got.end());
+        CHECK(std::ranges::find(got, "/r/f00000000a.pem#0") != got.end()); // the new file is read, not missed
+    }
+    SECTION("the files below the position all removed: fewer candidates than the position passed") {
+        for (std::size_t n = 1; n < 10; ++n)
+            tree.files.erase("/r/" + name_of(n));
+        const cc::WalkedSource rest = cc::walk_source(cd::file_reader(cc::counting_root("/r"), leg), 256, 1u << 24, position);
+        CHECK(rest.restarted);
+        CHECK(places_of(rest.items) == std::vector<std::string>{"/r/" + name_of(0) + "#0"});
+    }
+    SECTION("nothing changed: the guard matches, no restart") {
+        const cc::WalkedSource rest = cc::walk_source(cd::file_reader(cc::counting_root("/r"), leg), 256, 1u << 24, position);
+        CHECK_FALSE(rest.restarted);
+        CHECK(places_of(rest.items) == places_of(whole.items, 4));
+    }
 }

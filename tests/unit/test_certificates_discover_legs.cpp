@@ -360,7 +360,7 @@ TEST_CASE("discover file leg: an entry created below the resume point between tw
     write_file(root / "b.pem", pem("CERTIFICATE", a));
     write_file(root / "d.pem", pem("CERTIFICATE", b));
     const auto read = cd::file_reader(root_of(root), real_leg());
-    cd::Chunk first = read("", 256, 1u << 24);
+    cd::Chunk first = read("", 1, 1u << 24); // one file: the batch ends at the walker's own position after it
     REQUIRE(first.ok);
     REQUIRE(first.items.size() == 1);
     CHECK(fs::path(first.items[0].occ.store_or_path).filename() == "b.pem");

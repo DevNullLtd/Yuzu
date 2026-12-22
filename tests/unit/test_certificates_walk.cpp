@@ -2399,8 +2399,7 @@ TEST_CASE("walk cursor: a directory replaced between two slices with the same fi
     rig.add("/r/d/z.pem", pem_of(synthetic("last")));
     std::uint64_t birth = 1'000'000; // the creation stamp the fake leg reports for /r/d
     bool park = false;
-    bool cut = false;
-    const auto slice = [&](const std::string& cursor) {
+    const auto slice = [&](const std::string& cursor, std::size_t chunk_items = 256) {
         std::map<std::string, std::string> p;
         if (!cursor.empty())
             p["cursor"] = cursor;
@@ -2423,22 +2422,22 @@ TEST_CASE("walk cursor: a directory replaced between two slices with the same fi
                                                   r.birth = birth;
                                               return r;
                                           };
-                                          const auto read = l.read_chunk;
-                                          l.read_chunk = [&, read](const std::string& path, std::uint64_t o, std::size_t n) {
-                                              if (path == "/r/d/z.pem" && !cut) {
-                                                  cut = true;
-                                                  park = true; // the first slice ends as the second file is read
-                                              }
-                                              return read(path, o, n);
-                                          };
                                           l.stop = stop;
                                           return l;
                                       });
-        const Answer a = run(walk_env(req, std::move(stages), [&] { return park; }), req);
+        cd::SliceEnv env = walk_env(req, std::move(stages), [&] { return park; });
+        env.chunk_items = chunk_items;
+        env.request = &req;
+        Answer a;
+        a.result = cd::run_slice(env, [&](std::string_view row) {
+            a.rows.emplace_back(row);
+            if (chunk_items == 1 && row.starts_with("cert|"))
+                park = true; // the first slice ends after its first file: a read of one file ends at the walker's own position
+        });
         park = false;
         return a;
     };
-    const Answer one = slice({});
+    const Answer one = slice({}, 1);
     REQUIRE_FALSE(one.cursor().empty());
     CHECK(rows_of_kind({one}, "cert") == 1); // m.pem; the slice ended before z.pem was delivered
 

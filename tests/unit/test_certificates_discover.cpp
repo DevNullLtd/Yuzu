@@ -2548,22 +2548,24 @@ TEST_CASE("discover file source: a file cut as the slice's first read spends a t
     CHECK(third.gaps[0].reason == "deadline_exceeded");
 }
 
-TEST_CASE("discover file source: a file cut after another file of the slice was read spends no try, however often it is cut",
+TEST_CASE("discover file source: a file cut after another file of the slice was read spends no try, and the position moves past "
+          "the file read",
           "[certificates_discover]") {
     CutRig rig;
     rig.names = {"a.pem", "b.pem"};
-    std::string position;
     for (std::uint32_t slice = 0; slice < 2 * cd::kMaxReadTries; ++slice) { // fails without the fix: the third cut is a gap
-        const cd::Chunk cut = rig.slice(position);
+        const cd::Chunk cut = rig.slice("");
         CHECK(cut.interrupted);
         CHECK_FALSE(cut.finished);
         CHECK(cut.gaps.empty());
         CHECK(cut.items.empty());
         CHECK(tries_at(cut) == 0);
-        position = cut.end_position;
+        const auto pos = cd::detail::decode_file_pos(cut.end_position);
+        REQUIRE(pos.has_value());
+        CHECK(pos->passed == 1); // a.pem is not read again: b.pem is the first read of the next slice
     }
     rig.b_cut = false; // the next slice has the time: the file is read whole
-    const cd::Chunk whole = rig.slice(position);
+    const cd::Chunk whole = rig.slice("");
     CHECK(whole.items.size() == 1);
     CHECK(whole.gaps.empty());
 }
@@ -4038,8 +4040,8 @@ TEST_CASE("file source: a read the content reader did not answer ends its chunk 
         const cd::ReadFn read = cd::file_reader(root, tree.leg());
         const cd::Chunk first = read("", 256, 1u << 24);
         REQUIRE(first.ok);
-        CHECK(first.items.size() == 1); // /r/a.pem
-        CHECK(first.unanswered.empty());
+        CHECK(first.items.size() == 1);   // /r/a.pem: the file before the one that did not answer stands
+        CHECK(first.unanswered == cause); // and the read of /r/b.pem is asked again at that file
         const cd::Chunk miss = read(first.end_position, 256, 1u << 24);
         REQUIRE(miss.ok);
         CHECK(miss.unanswered == cause);
@@ -4050,7 +4052,7 @@ TEST_CASE("file source: a read the content reader did not answer ends its chunk 
         CHECK(miss.end_position == first.end_position); // the same position, so the same file is read next
         // asked again at that position it answers the same, and no file after it is asked for
         CHECK(read(miss.end_position, 256, 1u << 24).unanswered == cause);
-        CHECK(tree.read_log == std::vector<std::string>{"/r/a.pem", "/r/b.pem", "/r/b.pem"});
+        CHECK(tree.read_log == std::vector<std::string>{"/r/a.pem", "/r/b.pem", "/r/b.pem", "/r/b.pem"});
         // the reader answers: the walk goes past the file, and every file after it is read
         tree.unanswered.clear();
         std::size_t objects = 0;

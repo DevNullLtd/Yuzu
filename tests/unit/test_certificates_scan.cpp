@@ -795,7 +795,6 @@ TEST_CASE("scan stop: the third cut at one position consumes the file as deadlin
     const cd::Chunk third = read(position, 256, 1u << 24);
     REQUIRE(third.ok);
     CHECK(third.items.empty());
-    CHECK_FALSE(third.interrupted);
     REQUIRE(third.gaps.size() == 1);
     CHECK(third.gaps[0].state == cd::CoverageState::partial);
     CHECK(third.gaps[0].reason.view() == "deadline_exceeded");
@@ -884,7 +883,7 @@ TEST_CASE("scan stop: a parse the stop cut is parsed whole by the next slice, an
     }
     CHECK(parses == 3);
     CHECK_FALSE(last.interrupted);
-    CHECK(last.items.size() == 1);
+    CHECK(last.items.size() == 2); // store.pem with its gap, and z.pem after it in the same read
     REQUIRE(last.gaps.size() == 1);
     CHECK(last.gaps[0].reason.view() == "deadline_exceeded");
 }
@@ -4153,7 +4152,9 @@ TEST_CASE("scan nondisclosure: the password reaches no row, cursor or log line w
     key.fill(0x42);
     std::vector<std::string> rows;
     std::vector<std::string> positions;
-    std::vector<std::string> names; // the directory-entry names inside the sealed positions, which the position holds as base64
+    std::vector<std::string> names; // the directory-entry names inside the sealed positions, which the position holds as base64,
+                                    // and the guard of the last file a position passed
+    std::size_t passed_files = 0;   // the files the positions say they passed
     std::string cursor;
     yuzu::test::LogCapture log;
     for (int slice = 0; slice < 20; ++slice) {
@@ -4175,6 +4176,8 @@ TEST_CASE("scan nondisclosure: the password reaches no row, cursor or log line w
         const auto file_pos = cd::detail::decode_file_pos(decoded->position);
         REQUIRE(file_pos.has_value());
         names.push_back(file_pos->pos.after);
+        names.push_back(file_pos->guard);
+        passed_files += file_pos->passed;
         for (const auto& frame : file_pos->pos.dirs)
             names.push_back(frame.name);
     }
@@ -4185,8 +4188,10 @@ TEST_CASE("scan nondisclosure: the password reaches no row, cursor or log line w
     CHECK(opened_for(occ, "a_open.p12") == std::vector<std::string>{"operator_password"});
     CHECK(has_coverage(coverage_of(Slice{rows, {}, 0}), "partial", "keystore_locked")); // a source reports its first gap only
     REQUIRE_FALSE(positions.empty());
-    // the control for the decoded names: a position names a file of the root, so the names are what a leak would sit in
-    CHECK(std::ranges::any_of(names, [&](const std::string& name) { return tree.files.contains("/r/" + name); }));
+    // the control for the decoded names: a position names a file of the root or counts the files it passed (and holds the
+    // guard of the last of them), so those fields are what a leak would sit in
+    CHECK((passed_files > 0 || std::ranges::any_of(names, [&](const std::string& name) { return tree.files.contains("/r/" + name); })));
+    CHECK(std::ranges::any_of(names, [](const std::string& name) { return name.size() == cd::kPosGuardHex; }) == (passed_files > 0));
     CHECK(logged.find("a file's read or parse ended with an exception") != std::string::npos);
     CHECK(logged.find(kStopMarker) == std::string::npos); // a fixed line: what() can carry a path or a certificate subject
     // the password, its UTF-16BE bytes and its hex are in no row, no cursor position (as sealed or decoded) and no log line
