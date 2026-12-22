@@ -10,6 +10,19 @@
  *
  * Tagged [processes].
  */
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h> // before windows.h
+#include <ws2tcpip.h>
+
+#include "guard_win_handle.hpp" // agents/core/src: the owner of a pipe or device handle
+#endif
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <yuzu/agent/plugin_loader.hpp>
@@ -544,9 +557,9 @@ const std::vector<std::string>* row_for(const std::vector<std::vector<std::strin
 
 const std::string kRefusedFilesystem = "hash_unavailable:unverifiable_filesystem";
 
-/// Descriptors this process holds for the length of a case: a file of known bytes, and on POSIX a
-/// pipe, a loopback listener, the null device and, on Linux, a memfd. Every one is released by its
-/// owner, so a throwing case leaves no descriptor and no scratch file.
+/// Descriptors this process holds for the length of a case: a file of known bytes, a pipe, a
+/// loopback listener, the null device and, on Linux, a memfd. Every one is released by its owner,
+/// so a throwing case leaves no descriptor and no scratch file.
 struct OwnDescriptors {
     std::string bytes = [] {
         std::string out(5000, '\0');
@@ -560,11 +573,30 @@ struct OwnDescriptors {
         return h.hex_digest();
     }();
 #if defined(_WIN32)
+    using Handle = yuzu::agent::detail::ScopedWinHandle<&yuzu::agent::detail::close_handle_>;
+    /// Winsock for the life of the fixture; declared first, so it ends after the listener.
+    struct Winsock {
+        WSADATA data{};
+        const bool ok{::WSAStartup(MAKEWORD(2, 2), &data) == 0};
+        ~Winsock() {
+            if (ok)
+                ::WSACleanup();
+        }
+    } winsock;
+    struct Listener {
+        SOCKET socket{INVALID_SOCKET};
+        ~Listener() {
+            if (socket != INVALID_SOCKET)
+                ::closesocket(socket);
+        }
+    };
     yuzu::test::TempDbFile file{"yuzu_test_open_files_"};
     struct Closer {
         void operator()(std::FILE* f) const { std::fclose(f); }
     };
     std::unique_ptr<std::FILE, Closer> held;
+    Handle pipe_read, pipe_write, null_device;
+    Listener listener;
     bool volume_trusted{false};
     OwnDescriptors() {
         {
@@ -582,9 +614,38 @@ struct OwnDescriptors {
         for (const wchar_t* c = volume; *c != L'\0'; ++c)
             name.push_back(*c < 0x80 ? static_cast<char>(*c) : '?');
         volume_trusted = yuzu::shared::stamp_trusted_windows_volume(name);
+        HANDLE read_end = nullptr;
+        HANDLE write_end = nullptr;
+        REQUIRE(::CreatePipe(&read_end, &write_end, nullptr, 0));
+        pipe_read.reset(read_end);
+        pipe_write.reset(write_end);
+        null_device.reset(::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                        nullptr, OPEN_EXISTING, 0, nullptr));
+        REQUIRE(null_device);
+        REQUIRE(winsock.ok);
+        listener.socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        REQUIRE(listener.socket != INVALID_SOCKET);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        REQUIRE(::bind(listener.socket, reinterpret_cast<sockaddr*>(&address), sizeof address) == 0);
+        REQUIRE(::listen(listener.socket, 1) == 0);
     }
+    [[nodiscard]] static std::string number_of(std::uintptr_t value) { return std::to_string(value); }
     [[nodiscard]] std::string file_number() const {
-        return std::to_string(static_cast<std::uintptr_t>(_get_osfhandle(_fileno(held.get()))));
+        return number_of(static_cast<std::uintptr_t>(_get_osfhandle(_fileno(held.get()))));
+    }
+    [[nodiscard]] std::string pipe_read_number() const {
+        return number_of(reinterpret_cast<std::uintptr_t>(pipe_read.get()));
+    }
+    [[nodiscard]] std::string pipe_write_number() const {
+        return number_of(reinterpret_cast<std::uintptr_t>(pipe_write.get()));
+    }
+    [[nodiscard]] std::string null_device_number() const {
+        return number_of(reinterpret_cast<std::uintptr_t>(null_device.get()));
+    }
+    [[nodiscard]] std::string listener_number() const {
+        return number_of(static_cast<std::uintptr_t>(listener.socket));
     }
     [[nodiscard]] bool digest_taken() const { return volume_trusted; }
     [[nodiscard]] bool digest_expected(const std::string& field) const {
@@ -624,6 +685,12 @@ struct OwnDescriptors {
 #endif
     }
     [[nodiscard]] std::string file_number() const { return std::to_string(file_fd.get()); }
+    [[nodiscard]] std::string pipe_read_number() const { return std::to_string(pipe_read.get()); }
+    [[nodiscard]] std::string pipe_write_number() const { return std::to_string(pipe_write.get()); }
+    [[nodiscard]] std::string null_device_number() const {
+        return std::to_string(null_device.get());
+    }
+    [[nodiscard]] std::string listener_number() const { return std::to_string(listener.get()); }
     [[nodiscard]] bool digest_taken() const { return yuzu::shared::posix_fs_trusted(file_fd.get()); }
     [[nodiscard]] bool digest_expected(const std::string& field) const {
         return field == (digest_taken() ? digest : kRefusedFilesystem);
@@ -653,12 +720,10 @@ TEST_CASE("processes plugin: open_files lists this process's own descriptors by 
         CHECK((*row)[kColKind] == kind);
     };
     expect_kind(held.file_number(), "file");
-#if !defined(_WIN32)
-    expect_kind(std::to_string(held.pipe_read.get()), "pipe");
-    expect_kind(std::to_string(held.pipe_write.get()), "pipe");
-    expect_kind(std::to_string(held.listener.get()), "socket");
-    expect_kind(std::to_string(held.null_device.get()), "device");
-#endif
+    expect_kind(held.pipe_read_number(), "pipe");
+    expect_kind(held.pipe_write_number(), "pipe");
+    expect_kind(held.listener_number(), "socket");
+    expect_kind(held.null_device_number(), "device");
 }
 
 TEST_CASE("processes plugin: open_files gives a file's digest on a trusted filesystem and the refusal elsewhere",
@@ -728,9 +793,7 @@ TEST_CASE("processes plugin: open_files with kind=socket returns only sockets an
         CHECK(row[kColKind] == "socket");
     const auto summary = fields_of(captured_rows(result.captured).back());
     CHECK(summary[kColSummaryHashUnavailable] == "0");
-#if !defined(_WIN32)
-    CHECK(row_for(rows, std::to_string(held.listener.get())) != nullptr);
-#endif
+    CHECK(row_for(rows, held.listener_number()) != nullptr);
 }
 
 TEST_CASE("processes plugin: open_files refuses a filter it does not take before it reads anything",
