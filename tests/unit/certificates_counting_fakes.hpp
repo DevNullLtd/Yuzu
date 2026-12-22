@@ -20,7 +20,9 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -210,5 +212,173 @@ struct CountingKeyedStore {
         return static_cast<std::size_t>(std::ranges::count_if(reads, [](const auto& r) { return r.second > 1; }));
     }
 };
+
+
+/// An in-memory tree behind the file reader's seam that counts what the reader asks of it: listings per directory (whole
+/// and paged), content reads per file and polls of the stop hook a paged listing was handed. A file is a path and its bytes;
+/// a directory exists from the first file below it. Listings are sorted by name bytes, with a page cut at `cap` the way a
+/// leg cuts it. `paged` off leaves `list_page` empty, as a leg that does not page does.
+struct CountingFs {
+    std::map<std::string, std::string> files;
+    std::map<std::string, std::size_t> lists;  ///< directory -> whole listings asked (FsOps::list)
+    std::map<std::string, std::size_t> pages;  ///< directory -> pages asked (FsOps::list_page)
+    std::map<std::string, std::size_t> reads;  ///< path -> content chunk calls
+    std::size_t page_stop_polls = 0;           ///< polls of the stop hook the pages were handed, in total
+    bool paged = true;
+
+    void add(const std::string& path, std::string bytes = {}) { files[path] = std::move(bytes); }
+
+    [[nodiscard]] std::size_t lists_of(const std::string& dir) const {
+        const auto it = lists.find(dir);
+        return it == lists.end() ? 0 : it->second;
+    }
+    [[nodiscard]] std::size_t pages_of(const std::string& dir) const {
+        const auto it = pages.find(dir);
+        return it == pages.end() ? 0 : it->second;
+    }
+    /// Every listing of `dir`, whole or paged.
+    [[nodiscard]] std::size_t listings_of(const std::string& dir) const { return lists_of(dir) + pages_of(dir); }
+    [[nodiscard]] std::size_t reads_of(const std::string& path) const {
+        const auto it = reads.find(path);
+        return it == reads.end() ? 0 : it->second;
+    }
+    [[nodiscard]] std::size_t total_reads() const {
+        std::size_t n = 0;
+        for (const auto& [path, count] : reads)
+            n += count;
+        return n;
+    }
+
+    /// The names of `dir`, sorted, with the type of each.
+    [[nodiscard]] std::vector<cd::fsw::DirEntry> names_of(const std::string& dir) const {
+        std::map<std::string, cd::fsw::DirEntry::Type> seen;
+        const std::string prefix = dir == "/" ? "/" : dir + "/";
+        for (auto it = files.lower_bound(prefix); it != files.end() && it->first.starts_with(prefix); ++it) {
+            const std::string rest = it->first.substr(prefix.size());
+            const auto slash = rest.find('/');
+            if (slash == std::string::npos)
+                seen[rest] = cd::fsw::DirEntry::Type::file;
+            else
+                seen.try_emplace(rest.substr(0, slash), cd::fsw::DirEntry::Type::dir);
+        }
+        std::vector<cd::fsw::DirEntry> out;
+        for (const auto& [name, type] : seen) {
+            cd::fsw::DirEntry e;
+            e.name = name;
+            e.type = type;
+            e.file_id = 1000 + out.size() + 1; // the same entry has the same id in every listing
+            out.push_back(std::move(e));
+        }
+        return out;
+    }
+
+    [[nodiscard]] cd::FileLeg leg() {
+        cd::FileLeg l;
+        l.fs.list = [this](const std::string& dir, std::size_t cap) {
+            ++lists[dir];
+            cd::fsw::ListResult r;
+            r.entries = names_of(dir);
+            r.dev = 1;
+            r.file_id = std::hash<std::string>{}(dir) | 1;
+            if (r.entries.size() > cap) {
+                r.entries.resize(cap);
+                r.truncated = true;
+            }
+            return r;
+        };
+        if (paged)
+            l.fs.list_page = [this](const std::string& dir, const cd::fsw::ListFloor& floor, std::size_t cap,
+                                    const std::function<bool()>& stop) {
+                ++pages[dir];
+                if (stop && stop())
+                    ++page_stop_polls;
+                cd::fsw::ListResult r;
+                for (auto& e : names_of(dir))
+                    if (floor.inclusive ? e.name >= floor.name : e.name > floor.name)
+                        r.entries.push_back(std::move(e));
+                r.dev = 1;
+                r.file_id = std::hash<std::string>{}(dir) | 1;
+                if (r.entries.size() > cap) {
+                    r.entries.resize(cap);
+                    r.truncated = true;
+                }
+                return r;
+            };
+        l.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
+        l.read_chunk = [this](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
+            cd::rd::Chunk c;
+            const auto it = files.find(path);
+            if (it == files.end()) {
+                c.status = cd::rd::ReadStatus::not_found;
+                return c;
+            }
+            ++reads[path];
+            const std::size_t at = static_cast<std::size_t>(std::min<std::uint64_t>(offset, it->second.size()));
+            const std::size_t n = std::min(max_bytes, it->second.size() - at);
+            c.status = cd::rd::ReadStatus::ok;
+            c.bytes = yuzu::shared::SecretBytes(std::string_view(it->second).substr(at, n));
+            c.eof = n < max_bytes;
+            c.stamp.size = it->second.size();
+            c.stamp.mtime_s = 1;
+            return c;
+        };
+        l.fs.now = [] { return std::chrono::steady_clock::now(); };
+        return l;
+    }
+};
+
+/// A root over `root` whose files are read whole and parsed as certificate files (PEM or DER), every name admitted unless
+/// `admit` says otherwise, with its directories paged.
+inline cd::FileRoot counting_root(const std::string& root, std::function<cd::Admit(const std::string&)> admit = {},
+                                  bool paged_dirs = true) {
+    cd::FileRoot r;
+    r.id = "test:" + root;
+    r.kind = "file";
+    r.root = root;
+    r.store_id = root;
+    r.parse = [](const std::string& name, std::string_view bytes, sc::Budget& budget) {
+        return cd::parse_cert_file(name, bytes, budget);
+    };
+    r.admit = std::move(admit);
+    r.paged_dirs = paged_dirs;
+    return r;
+}
+
+/// What a read-until-finished of one source gave, with the reads it took.
+struct WalkedSource {
+    std::vector<cd::Item> items;
+    std::vector<cd::SourceStatus> gaps;
+    std::size_t reads = 0;        ///< read calls made
+    std::vector<std::string> positions; ///< the position each read was asked at
+    bool restarted = false;
+    bool no_progress = false;     ///< a read gave nothing and moved nowhere (the driver would end the source with no_progress)
+};
+
+/// Reads `read` from `position` until it finishes, as the driver does with no stop and a slice that never ends.
+inline WalkedSource walk_source(const cd::ReadFn& read, std::size_t max_items = 256, std::size_t max_bytes = 1u << 24,
+                                std::string position = {}) {
+    WalkedSource out;
+    for (int guard = 0; guard < 100000; ++guard) {
+        out.positions.push_back(position);
+        cd::Chunk c = read(position, max_items, max_bytes);
+        ++out.reads;
+        REQUIRE(c.ok);
+        out.restarted = out.restarted || c.restarted;
+        for (auto& g : c.gaps)
+            out.gaps.push_back(std::move(g));
+        const bool empty = c.items.empty();
+        for (auto& i : c.items)
+            out.items.push_back(std::move(i));
+        if (c.finished)
+            return out;
+        if (empty && c.end_position == position) {
+            out.no_progress = true;
+            return out;
+        }
+        position = std::move(c.end_position);
+    }
+    FAIL("the walk did not finish");
+    return out;
+}
 
 } // namespace yuzu::test::certcount
