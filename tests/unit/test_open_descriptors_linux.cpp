@@ -558,6 +558,48 @@ TEST_CASE("LX-09a two pids holding one socket point at one endpoint", "[open_des
     CHECK(list.endpoint_tables_complete);
 }
 
+TEST_CASE("LX-09a2 the list keeps only the endpoints a row names and renumbers them",
+          "[open_descriptors][agent]") {
+    EndpointJoin join;
+    join.intern(111, listener(1111)); // held by no listed process
+    join.intern(222, listener(2222));
+    join.intern(333, listener(3333)); // held by no listed process
+    join.intern(444, listener(4444));
+    PidEnumeration pids;
+    pids.pids = {10, 11};
+    std::vector<FakeProc> procs(2);
+    procs[0].socket(3, 444).socket(4, 222);
+    procs[1].socket(3, 222);
+    for (auto& proc : procs)
+        proc.stats = {ok(stat_line()), ok(stat_line())};
+    const auto list = assemble_descriptor_list(
+        pids, join, {}, [&](std::uint32_t pid, DescriptorBudget& budget, EndpointJoin& j) {
+            return assemble_linux_descriptors(pid, procs[pid - 10].source(), budget, j);
+        });
+    REQUIRE(list.endpoints.size() == 2);
+    const auto& first = list.processes.at(0);
+    const auto& second = list.processes.at(1);
+    CHECK(list.endpoints.at(row_of(first, 3).endpoint_index).local_port == 4444);
+    CHECK(list.endpoints.at(row_of(first, 4).endpoint_index).local_port == 2222);
+    CHECK(list.endpoints.at(row_of(second, 3).endpoint_index).local_port == 2222);
+    CHECK(row_of(first, 4).endpoint_index == row_of(second, 3).endpoint_index);
+}
+
+TEST_CASE("LX-09a3 a process with no socket gets no endpoint from the host's tables",
+          "[open_descriptors][agent]") {
+    EndpointJoin join;
+    join.intern(111, listener(1111));
+    PidEnumeration pids;
+    pids.pids = {10};
+    FakeProc fake;
+    fake.file(3, "/etc/hosts");
+    const auto list = assemble_descriptor_list(
+        pids, join, {}, [&](std::uint32_t pid, DescriptorBudget& budget, EndpointJoin& j) {
+            return assemble_linux_descriptors(pid, fake.source(), budget, j);
+        });
+    CHECK(list.endpoints.empty());
+}
+
 TEST_CASE("LX-09b a socket in no table is not_in_tables; LX-09c an incomplete table makes it unavailable",
           "[open_descriptors][agent]") {
     FakeProc fake;
