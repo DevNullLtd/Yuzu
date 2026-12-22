@@ -100,9 +100,10 @@ of a younger request on another connection of the group. There is no round-robin
 share.
 
 The tests run seeded random schedules of admissions, cancellations, late and lost answers and clock
-steps against a fake vendor with a fixed budget per window. In every schedule the vendor sees no more
-requests in a window than its budget, with and without a remaining count, when the engine is the
-vendor's only consumer.
+steps against a fake vendor with a fixed budget per window. In every schedule, once the engine has
+read an answer of a window, the vendor sees no more requests in that window than its budget, with
+and without a remaining count, when the engine is the vendor's only consumer. Before an answer of a
+window is read, one send at a time goes, so no two sends are out together.
 
 ## Bounds
 
@@ -134,6 +135,10 @@ empty scope shares the bucket of the requests.
   again. The number of sends that can meet a throttle in that time is bounded by the workers: one
   learning send per bucket for a pack that declares a budget, and up to four in flight for a pack
   that does not.
+- **A window whose answers are all lost is not budgeted.** While the engine has read no answer of a
+  window, it lets one send at a time go; if each of those sends ends without an answer, each lets
+  the next go, and together they can pass the vendor's budget for that window. The group hold
+  applies once the vendor throttles.
 - **The vendor's other consumers are not counted** when a pack declares only a limit. A vendor that
   enforces late can still answer a throttle; the group hold then applies.
 - **A vendor's reset time is read against the server's clock.** A difference of a few seconds moves

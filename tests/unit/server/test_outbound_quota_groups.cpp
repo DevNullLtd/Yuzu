@@ -18,6 +18,7 @@
 #include <map>
 #include <optional>
 #include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -370,8 +371,10 @@ TEST_CASE("quota: a reading that is neither a budget nor empty is ignored", "[ou
     BudgetReading partial;
     partial.remaining = 3; // no reset: not a usable budget
     learn(q, partial, t0);
-    // The bucket is still learning: one send goes, the next waits.
-    CHECK(q.admit("g", "", true, t0).admitted());
+    // The bucket is still learning: one send goes (its ticket is held, so its slot stays taken),
+    // the next waits.
+    const auto learner = q.admit("g", "", true, t0);
+    CHECK(learner.admitted());
     CHECK(q.admit("g", "", true, t0).why == QuotaWhy::Learning);
 }
 
@@ -535,20 +538,29 @@ struct Pending {
     std::int64_t remaining = 0;
 };
 
+struct Outcome {
+    int over_limit = 0; ///< requests the vendor saw beyond its limit, after the engine had read an
+                        ///< answer of that window
+    int overlap = 0;    ///< sends that went while another was out, in a window with no answer read
+    int sent = 0;       ///< sends the engine let go
+};
+
 // Runs one seeded schedule of admissions, cancellations, answers (late and out of order), lost
 // answers and clock steps against a fake vendor that allows `budget_n` requests in each fixed
-// window of `window_s` seconds and counts a request when it is admitted. Returns the number of
-// requests the vendor saw beyond its limit and the number of sends the engine let go.
-std::pair<int, int> run_schedule(std::uint64_t seed, bool with_remaining) {
+// window of `window_s` seconds and counts a request when it is admitted. Until the engine has read
+// an answer of a window it knows no budget for it, so it lets one send at a time go and a lost
+// answer lets the next one go: those sends can pass the vendor's limit and are not counted as over
+// it, but a second send out at the same time is counted as an overlap.
+Outcome run_schedule(std::uint64_t seed, bool with_remaining) {
     std::mt19937_64 rng{seed};
     const auto budget_n = 1 + static_cast<std::int64_t>(rng() % 8);
     const auto window_s = 10 + static_cast<std::int64_t>(rng() % 50);
     OutboundQuotaGroups q;
     std::map<std::int64_t, std::int64_t> received;
+    std::set<std::int64_t> answered; // the windows of which the engine has read an answer
     std::vector<Pending> pending;
     Clock::time_point now = t0;
-    int over_limit = 0;
-    int sent = 0;
+    Outcome out;
     auto seconds_of = [&](Clock::time_point t) {
         return std::chrono::duration_cast<std::chrono::seconds>(t - t0).count();
     };
@@ -570,6 +582,7 @@ std::pair<int, int> run_schedule(std::uint64_t seed, bool with_remaining) {
                 else
                     r.limit = budget_n;
                 q.observe(p.ticket, r, true, now);
+                answered.insert(p.window_end_s / window_s - 1);
             } // a dropped one is destroyed here without an answer: an ambiguous send
         }
     };
@@ -588,11 +601,14 @@ std::pair<int, int> run_schedule(std::uint64_t seed, bool with_remaining) {
                 q.observe(a.ticket, std::nullopt, false, now); // the send never left
                 continue;
             }
-            ++sent;
+            ++out.sent;
             const std::int64_t window = seconds_of(now) / window_s;
+            const bool learned = answered.count(window) != 0;
+            if (!learned && !pending.empty())
+                ++out.overlap;
             const std::int64_t count = ++received[window];
-            if (count > budget_n)
-                ++over_limit;
+            if (learned && count > budget_n)
+                ++out.over_limit;
             Pending p;
             p.ticket = std::move(a.ticket);
             p.deliver = now + std::chrono::seconds{static_cast<std::int64_t>(rng() % 5)};
@@ -604,7 +620,7 @@ std::pair<int, int> run_schedule(std::uint64_t seed, bool with_remaining) {
         }
     }
     pending.clear();
-    return {over_limit, sent};
+    return out;
 }
 
 } // namespace
@@ -615,8 +631,9 @@ TEST_CASE("quota: the vendor's budget is never exceeded, with a remaining count"
     for (std::uint64_t seed = 1; seed <= 2000; ++seed) {
         const auto result = run_schedule(seed, true);
         INFO("seed " << seed);
-        REQUIRE(result.first == 0);
-        total += result.second;
+        REQUIRE(result.over_limit == 0);
+        REQUIRE(result.overlap == 0);
+        total += result.sent;
     }
     CHECK(total > 2000);
 }
@@ -627,8 +644,9 @@ TEST_CASE("quota: the vendor's budget is never exceeded, with a limit only",
     for (std::uint64_t seed = 1; seed <= 2000; ++seed) {
         const auto result = run_schedule(seed, false);
         INFO("seed " << seed);
-        REQUIRE(result.first == 0);
-        total += result.second;
+        REQUIRE(result.over_limit == 0);
+        REQUIRE(result.overlap == 0);
+        total += result.sent;
     }
     CHECK(total > 2000);
 }
