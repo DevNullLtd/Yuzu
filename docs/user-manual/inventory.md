@@ -2346,8 +2346,15 @@ and levels the agent sends.
   `laptop`, `desktop`, `server` or `tablet`, taken from the stored chassis type when there is
   one and otherwise from a Mac's model identifier. `cpu_generation` is the number the vendor
   encodes in the model number, so a model number that encodes none gives a family alone, and a
-  CPU model string outside the rules gives nothing. `marketing_name` is set only for a model
-  identifier in the server's built-in table and is `null` for every other. A consumer takes the
+  CPU model string outside the rules gives nothing. For an Apple chip the family and generation
+  name the chip number only (`Apple M3`, generation 3), so a Pro, Max or Ultra tier is not
+  reported. For a Ryzen the generation is the first digit of the four-digit model number
+  (`7735HS` reads 7), which is the vendor's series number and not the processor architecture
+  generation. `marketing_name` is set only for a model identifier in the server's built-in table
+  and is `null` for every other, so a Mac whose identifier is not in the table has none. A bare
+  `Mac<N>,<M>` identifier that is not in the table gives no device type either when the record
+  has no chassis type, while one with a family prefix such as `MacBookPro` or `iMac` still gives
+  one. A consumer takes the
   derived cells from every row of a full walk; a delta pull does not deliver them on a record
   whose stored content did not change (see [REST API](rest-api.md)).
   `blob_version` says which format an agent last sent. A device whose agent is still on
