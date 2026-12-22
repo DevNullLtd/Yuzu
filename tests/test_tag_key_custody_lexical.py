@@ -251,6 +251,19 @@ def check_consumer(rel: str, raw: str):
             for m in list(CONSUMER_NAMES.finditer(raw))[:1]]
 
 
+ROTATE_CALL = re.compile(r"\bTagKey\s*::\s*rotate\w*")
+
+
+def check_rotate(rel: str, raw: str):
+    """Check 5: `TagKey::rotate` (and its test seam) is named only by the key's own files. The consumer list above
+    lets a file read the key, never replace it: the custody row makes a rotate caller a security decision, and the
+    two Imprint files are listed consumers whole, so check 4 alone cannot see one."""
+    if rel in OWNING:
+        return []
+    return [f"{rel}: names {m.group(0)!r}: no production caller of the key's replacement is allowed"
+            for m in list(ROTATE_CALL.finditer(lexh.code_only(raw)))[:1]]
+
+
 def self_check():
     errs = []
 
@@ -348,6 +361,13 @@ def self_check():
     expect("an owning file", check_consumer(COMMON_TU, "TagKey"), False)
     expect("a listed consumer", check_consumer("agents/core/include/yuzu/agent/walk_tag.hpp", "TagKey"), False)
     expect("a file beside the listed consumer", check_consumer("agents/core/include/yuzu/agent/walk_tag2.hpp", "TagKey"), True)
+    expect("a listed consumer calling rotate",
+           check_rotate("agents/plugins/imprint/src/imprint_baseline.cpp", "void f(){ TagKey::rotate(dir); }"), True)
+    expect("rotate across a space", check_rotate("agents/core/src/walk_read.cpp", "void f(){ yuzu::agent::TagKey :: rotate (d); }"), True)
+    expect("the test seam", check_rotate("agents/core/src/walk_read.cpp", "void f(){ TagKey::rotate_for_test(d, ops); }"), True)
+    expect("rotate in a comment", check_rotate("agents/core/src/walk_read.cpp", "// TagKey::rotate has no caller\n"), False)
+    expect("rotate in an owning file", check_rotate(COMMON_TU, "TagKey::rotate(d);"), False)
+    expect("an unrelated rotate", check_rotate("agents/core/src/walk_read.cpp", "void f(){ Log::rotate(); }"), False)
     return errs
 
 
@@ -383,8 +403,9 @@ def main() -> int:
             for fn in filenames:
                 path = pathlib.Path(dirpath) / fn
                 scanned += 1
-                errs += check_consumer(path.relative_to(ROOT).as_posix(),
-                                       path.read_text(encoding="utf-8", errors="replace"))
+                text = path.read_text(encoding="utf-8", errors="replace")
+                errs += check_consumer(path.relative_to(ROOT).as_posix(), text)
+                errs += check_rotate(path.relative_to(ROOT).as_posix(), text)
     if scanned < 100:
         errs.append(f"consumer scan read {scanned} files: the walk found nothing to check")
     for e in errs:

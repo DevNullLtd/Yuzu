@@ -126,8 +126,11 @@ HOME_NAME = {n: re.compile(rf"\b{n}\b") for n, _ in HOMES}
 # The walker's legs, the hashers and the opens are agent core's (walk_read.cpp): no plugin text names them.
 NOWHERE = ("hash_fd_regular", "open_file_read_at", "open_file_no_reparse", "PosixFs", "open_checked", "match_facts",
            "hash_stream_bounded", "WinDirLeg", "open_file_attributes_at", "hash_file_handle_bounded",
-           "ScopedExposedPlaceholderView", "read_mount_table")
+           "ScopedExposedPlaceholderView", "read_mount_table", "TagKey::rotate")
 NOWHERE_NAME = {n: re.compile(rf"\b{n}\b") for n in NOWHERE}
+# The one key replacement has no caller: adding one is a security decision (ADR-3019 D10), so no plugin text names it,
+# `rotate_for_test` included, and a space around `::` does not hide it.
+NOWHERE_NAME["TagKey::rotate"] = re.compile(r"\bTagKey\s*::\s*rotate\w*")
 PLUGIN_HOME = "imprint_plugin.cpp"
 # The step's flag: made by `flags.begin(`, handed on as the boundary's last argument, set by a committed configure.
 FLAG_MADE = re.compile(r"\bCancelFlag\s+(\w+)\s*=\s*flags\s*\.\s*begin\s*\(")
