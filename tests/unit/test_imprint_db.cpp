@@ -4058,10 +4058,10 @@ TEST_CASE("imprint tick: the stuck log answers by state and interval, and a cloc
     StuckLog log;
     using Line = StuckLog::Line;
     CHECK(log.note(false, 10) == Line::none);
-    CHECK(log.note(true, 100) == Line::entered);
+    CHECK(log.note(true, 100) == Line::warn);
     CHECK(log.note(true, 100 + kStuckLogIntervalSeconds - 1) == Line::none);
-    CHECK(log.note(true, 100 + kStuckLogIntervalSeconds) == Line::still);
-    CHECK(log.note(true, 5) == Line::still); // the clock reads behind the last line
+    CHECK(log.note(true, 100 + kStuckLogIntervalSeconds) == Line::warn);
+    CHECK(log.note(true, 5) == Line::warn); // the clock reads behind the last line
     CHECK(log.note(false, 6) == Line::cleared);
     CHECK(log.note(false, 7) == Line::none);
 }

@@ -51,20 +51,18 @@ inline constexpr int64_t kStuckLogIntervalSeconds = 3600;
 /// the interval only; a clock that reads behind the last line logs again.
 class StuckLog {
 public:
-    enum class Line { none, entered, still, cleared };
+    enum class Line { none, warn, cleared };
     [[nodiscard]] Line note(bool stuck, int64_t now_epoch_seconds) noexcept {
         if (!stuck) {
             const bool was = stuck_;
             stuck_ = false;
             return was ? Line::cleared : Line::none;
         }
-        const bool entered = !stuck_;
-        const bool due = now_epoch_seconds < last_ || now_epoch_seconds - last_ >= kStuckLogIntervalSeconds;
-        if (!entered && !due)
+        if (stuck_ && now_epoch_seconds >= last_ && now_epoch_seconds - last_ < kStuckLogIntervalSeconds)
             return Line::none;
         stuck_ = true;
         last_ = now_epoch_seconds;
-        return entered ? Line::entered : Line::still;
+        return Line::warn;
     }
 
 private:
