@@ -122,9 +122,9 @@ Every row is pipe-delimited; field 0 is the row kind and the first row is always
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
 | `row_kind` | string | `status` `plane` `mdm_enrolled` `mdm_provider` `tenant_id` `krb5_keytab` | Windows, Linux, macOS | `plane` | Row shape discriminator (field 0). Values: status, plane, mdm_enrolled, mdm_provider, tenant_id, krb5_keytab. |
-| `field_1` | string | - | Windows, Linux, macOS | `none` | status: the literal "posture". plane: none, workgroup, ad, aad, hybrid, ipa or unknown (unknown when a read was refused, or the SSSD or IPA configuration could not be read because of a failed read; "-" on macOS). mdm_enrolled: true, false or "-". mdm_provider: the MDM server host, or "-". tenant_id: always "-" today. krb5_keytab: present, absent, or "-" when presence could not be determined. |
-| `field_2` | string | `supported` `constrained` `permission_denied` `unsupported` | Windows, Linux, macOS | `supported` | status: supported, constrained, permission_denied or unsupported (Windows, a leg that threw, and a macOS tool that could not be started). Not used by the other kinds. |
-| `field_3` | string | - | Windows, Linux, macOS | `-` | status: reason token(s) for a non-supported read, "-" when complete; tokens look like linux:mgmt_posture:sssd_conf:permission_denied, macos:mgmt_posture:profiles:exit_nonzero, subprocess_runner:deadline, windows:planned. Not used by the other kinds. |
+| `field_1` | string | - | Windows, Linux, macOS | `none` | status: the literal "posture". plane: none, workgroup, ad, aad, hybrid, ipa or unknown (unknown when a read was refused or failed; "-" on macOS). mdm_enrolled: true, false or "-" when it could not be determined. mdm_provider: the MDM server host, or "-". tenant_id: the Entra tenant id on Windows, or "-". krb5_keytab: present, absent, or "-" when presence could not be determined. |
+| `field_2` | string | `supported` `constrained` `permission_denied` `unsupported` | Windows, Linux, macOS | `supported` | status: supported, constrained, permission_denied or unsupported (a leg that threw, and a macOS tool that could not be started). Not used by the other kinds. |
+| `field_3` | string | - | Windows, Linux, macOS | `-` | status: reason token(s) for a non-supported read, "-" when complete; tokens look like linux:mgmt_posture:sssd_conf:permission_denied, macos:mgmt_posture:profiles:exit_nonzero, subprocess_runner:deadline, windows:mgmt_posture:enrollments:permission_denied, windows:mgmt_posture:join_info:deadline_exceeded. Not used by the other kinds. |
 <!-- END GENERATED -->
 
 ### Result status
@@ -153,7 +153,19 @@ Every row is pipe-delimited; field 0 is the row kind and the first row is always
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-10-04 · euid 501 (jsmith) · leg-hash 39319322f1b1
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-22 · LocalSystem (elevated) · leg-hash 39319322f1b1
+
+```
+== action=posture
+status|posture|supported|-
+plane|workgroup
+mdm_enrolled|false
+mdm_provider|-
+tenant_id|-
+[result_status] OK / FULL
+```
+
+**macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-22 · euid 501 · leg-hash 39319322f1b1
 
 ```
 == action=posture
@@ -165,7 +177,7 @@ tenant_id|-
 [result_status] OK / FULL
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-10-04 · euid 0 · leg-hash 39319322f1b1
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-22 · euid 0 · leg-hash 39319322f1b1
 
 ```
 == action=posture
