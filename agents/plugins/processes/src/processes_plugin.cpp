@@ -351,7 +351,10 @@ using HashCache = std::unordered_map<std::string, std::string>;
 
 constexpr auto kPerImageBudget = std::chrono::seconds(30);
 constexpr auto kActionBudget = std::chrono::seconds(120); // all images together
-constexpr int kMaxStuckHelpers = 2; // helpers left behind per action, at most (2 x 30 s < the 120 s budget)
+// Helpers left behind per action, at most. The image hashes of list_hashed and list_tree wait at most
+// kPerImageBudget each, so 2 x 30 s fits inside the 120 s budget; open_files gives each hash the
+// time left in the action budget, so its bound is that time.
+constexpr int kMaxStuckHelpers = 2;
 
 #if defined(__linux__)
 // RESIDUAL (bounded helper inside a plugin DSO; the discovery and power_health plugins record the
