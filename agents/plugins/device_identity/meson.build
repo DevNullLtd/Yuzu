@@ -8,12 +8,11 @@ if host_machine.system() == 'linux'
   # `realm list`. Reuses the SAME systemd_guard tri-state feature option
   # agent-core already defines (agents/core/meson.build) — never a second
   # option — and mirrors its enabled/auto/disabled + YUZU_HAVE_LIBSYSTEMD
-  # compile-gate shape so an sd-bus-less build still compiles (falls through
-  # to the bounded `realm list` runner call -- do_ou's existing, already-
-  # unprivileged call site to the same binary -- then to the sssd.conf
-  # ifstream read at runtime; see BR-011 in the fixup commit for why `realm
-  # list` had to come back as an intermediate fallback rather than going
-  # straight to the file read).
+  # compile-gate shape so an sd-bus-less build still compiles (the InfoPipe
+  # source reads as closed, and do_domain goes on to the bounded `realm list`
+  # runner call -- do_ou's existing, already-unprivileged call site to the
+  # same binary -- then to the byte-capped, link-refusing sssd.conf read; see
+  # BR-011 for why `realm list` sits between InfoPipe and the file read).
   libsystemd_dep = dependency('libsystemd', required: get_option('systemd_guard'),
                               include_type: 'system')
   if libsystemd_dep.found()
@@ -21,7 +20,7 @@ if host_machine.system() == 'linux'
     device_identity_args += '-DYUZU_HAVE_LIBSYSTEMD'
   else
     message('libsystemd not used (systemd_guard != enabled, and not found) — device_identity '
-          + 'do_domain falls back to the sssd.conf read unconditionally')
+          + 'do_domain reads `realm list`, then sssd.conf, with no InfoPipe source')
   endif
 endif
 
