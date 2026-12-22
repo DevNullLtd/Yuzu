@@ -543,7 +543,9 @@
     "capability_rows": [
       "server/core/src/capability_decls/plugin_action_catalogue_c.hpp"
     ],
-    "changelog": [],
+    "changelog": [
+      "changelog.d/2026-12-22-netstat-listening-row-peer.fixed.md"
+    ],
     "definitions": [
       "content/definitions/netstat.yaml",
       "content/definitions/netstat_attribution.yaml"
