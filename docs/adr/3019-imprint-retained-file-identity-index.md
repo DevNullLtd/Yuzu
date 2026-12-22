@@ -478,8 +478,10 @@ Imprint is not called ready on any operating system until, on a real device of t
    size and modification time restored is never taken as proof of the file's content: it is at most a
    lead, the file's change time no longer matches its continuity record, and the file is hashed again <!-- cutover-ok: a file's change time against its record, not an earlier build -->
    before a digest is stored or answered for it.
-5. After a restore from backup, a cloned image and a snapshot revert, every tag is a lead and the affected
-   volume is rebuilt by rehashing; none is trusted.
+5. After a restore from backup, a cloned image and a snapshot revert, every tag is a lead and none is
+   trusted. A volume whose root answers with another identity is rebuilt by rehashing. A restore that keeps the
+   root identity is judged file by file: a file whose size or times differ is hashed again, and a file that
+   matches keeps its row and its digest.
 6. The effect of tag writes on backup, sync, file-integrity and signature-verification tools is recorded.
 
 ## Review record
