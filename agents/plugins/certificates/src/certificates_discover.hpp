@@ -745,6 +745,54 @@ inline void assign_der(FileObject& o, const Range& r) {
     return d;
 }
 
+/// The key-derivation work one scan has spent, in the iteration units of Budget::kdf_spent. The slice driver owns one: it
+/// starts from the count the cursor carries and writes it back, and every file parse of the slice charges it, so the
+/// budget of a scan (kScanKdfBudget) is one count over all its slices and not one per slice.
+struct KdfLedger {
+    std::uint64_t spent = 0;
+
+    [[nodiscard]] std::uint64_t left() const noexcept { return spent >= sc::kScanKdfBudget ? 0 : sc::kScanKdfBudget - spent; }
+    void add(std::uint64_t units) noexcept { spent = units >= sc::kScanKdfBudget - std::min(spent, sc::kScanKdfBudget) ? sc::kScanKdfBudget : spent + units; }
+};
+
+namespace detail {
+
+/// The ledger of the slice the calling thread is reading a source for: set by the driver around every read of a source and
+/// null anywhere else, so a reader called on its own (a test) has the whole budget. It rides the thread because the file
+/// source is built by the OS shells before the driver has a cursor, and a read is made on the thread that runs the slice.
+inline thread_local KdfLedger* g_slice_kdf = nullptr;
+
+class KdfScope {
+public:
+    explicit KdfScope(KdfLedger* ledger) noexcept : prev_(std::exchange(g_slice_kdf, ledger)) {}
+    KdfScope(const KdfScope&) = delete;
+    KdfScope& operator=(const KdfScope&) = delete;
+    ~KdfScope() { g_slice_kdf = prev_; }
+
+private:
+    KdfLedger* prev_;
+};
+
+[[nodiscard]] inline std::uint64_t kdf_left() noexcept { return g_slice_kdf ? g_slice_kdf->left() : sc::kScanKdfBudget; }
+
+/// Charges what one file's budget spent to the slice's ledger when the parse ends, whatever it gave and however it ended:
+/// a derivation that ran is spent even when the file is read again.
+class KdfCharge {
+public:
+    explicit KdfCharge(const sc::Budget& budget) noexcept : budget_(budget) {}
+    KdfCharge(const KdfCharge&) = delete;
+    KdfCharge& operator=(const KdfCharge&) = delete;
+    ~KdfCharge() {
+        if (g_slice_kdf)
+            g_slice_kdf->add(budget_.kdf_spent());
+    }
+
+private:
+    const sc::Budget& budget_;
+};
+
+} // namespace detail
+
 /// Reads `bytes`, a view of the buffer that holds the file: the parser keeps no copy of it. `budget` is the file's read
 /// budget, built by the slice driver for this one file on the action's stop, and spent by every decoder the parser calls.
 using FileParser = std::function<ParsedFile(const std::string& name, std::string_view bytes, sc::Budget& budget)>;
@@ -1691,7 +1739,8 @@ private:
                     return emit_gap(path, {CoverageState::partial, "owner_or_link_refused"});
                 if (read.stop != rd::ReadStop::complete) // a file over the window, or out of time: what was read is parsed
                     f.parsed.gaps.push_back({CoverageState::partial, read.stop == rd::ReadStop::budget_bytes ? Reason{"walk_budget"} : Reason{"deadline_exceeded"}});
-                sc::Budget budget = sc::production_budget(leg.stop); // a fresh budget for each file
+                sc::Budget budget = sc::production_budget(leg.stop, detail::kdf_left()); // a fresh budget for each file
+                const detail::KdfCharge charge(budget);
                 ParsedFile parsed = (rule != nullptr && rule->parse ? rule->parse : root.parse)(name, read.bytes.view(), budget);
                 // A parser answers deadline_exceeded when the action's stop cut it, in a key derivation, a framing pass or
                 // any other decoder spending this budget: budget_reason gives that reason to the stop and the deadline and
@@ -2280,6 +2329,7 @@ struct SliceRun {
     bool read_returned = false; ///< a read of this slice, in some source, has returned
     bool ended = false;
     CursorState next; // the state the cursor row will carry when the slice ends inside the plan
+    KdfLedger kdf;    // the scan's derivation work: the cursor's count, and what this slice's parses add to it
     std::size_t next_index = 0; ///< the plan index of the source the slice ended in; stand_in writes it into `next`
     bool failed = false;
 
@@ -2448,6 +2498,7 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
 /// Reads source `si` from where the cursor says (`resume`, null for a fresh source) until it is done or the slice ends in it.
 inline void read_source(SliceRun& s, const Source& src, std::size_t si, const CursorState* resume, SourceRun& run) {
     const SliceEnv& env = s.env;
+    const KdfScope kdf_scope(&s.kdf); // every parse of a read below spends the scan's budget, and charges it
     SourceCursor at;
     if (resume) {
         at.position = resume->position;
@@ -2658,6 +2709,7 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
     }
     s.next.prior_gaps = s.gaps;
     s.next.prior_not_attempted = s.not_attempted;
+    s.next.kdf_spent = static_cast<std::uint32_t>(s.kdf.spent);
     s.next.sequence = cur.sequence + 1;
     if (s.ended) {
         s.next.stalls = unmoved(s.next, s.next_index, cur) ? static_cast<std::uint8_t>(cur.stalls + 1) : 0;
@@ -2694,6 +2746,7 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
     s.gaps = cur.prior_gaps;
     s.not_attempted = cur.prior_not_attempted;
     s.next = cur;
+    s.kdf.spent = cur.kdf_spent;
     s.next.missed = false; // a miss is this slice's to set: a source that answered, or one the slice never reached, owes none
     for (std::size_t sg = cur.stage; sg < stages.size() && !s.ended && !s.failed; ++sg) {
         const bool first_stage = sg == cur.stage;
