@@ -95,7 +95,8 @@ written to the audit row.
 - A pack change after a request is queued ends the request `dead`; resubmitting with the same
   caller key then conflicts, so use a new key. A `dead`, `expired`, `cancelled` or `abandoned` request keeps its caller key
   for 60 days after it ended (see "Data kept").
-- One outbound pack ships ([ServiceNow](../outbound-servicenow-pack.md)). Data leaves only when an account holding `OutboundConnection:Write`
+- One outbound pack ships ([ServiceNow](../outbound-servicenow-pack.md): create an incident, or create a
+  normal change request; only normal changes are supported). Data leaves only when an account holding `OutboundConnection:Write`
   creates a connection that allows one of its definitions and a local account holding
   `OutboundRequest:Execute` (an Administrator by default) submits a request for it.
 - Any caller allowed to submit (see the rules at the top of this page) can submit against every
