@@ -176,4 +176,95 @@ format_endpoint_row(std::uint32_t pid, const yuzu::shared::SocketEndpoint& endpo
     return out;
 }
 
+/// The tokens `list_causes` carries, joined by a comma. A listing that did not read is
+/// `not_listed:<cause>` (the read's bounded cause, or a list fault).
+namespace open_files_cause {
+inline constexpr std::string_view kNotListed = "not_listed:";
+inline constexpr std::string_view kListProcessCap = "list_process_cap";
+inline constexpr std::string_view kListRowCap = "list_row_cap";
+inline constexpr std::string_view kListTimeBudget = "list_time_budget";
+inline constexpr std::string_view kProcessesNotRead = "processes_not_read";
+inline constexpr std::string_view kDescriptorsVanished = "descriptors_vanished";
+inline constexpr std::string_view kDescriptorsRefused = "descriptors_refused";
+inline constexpr std::string_view kHandlesStalled = "handles_stalled";
+inline constexpr std::string_view kEndpointTables = "endpoint_tables";
+inline constexpr std::string_view kHashUnavailable = "hash_unavailable";
+inline constexpr std::string_view kHashBudget = "hash_budget";
+inline constexpr std::string_view kByteBudget = "byte_budget";
+inline constexpr std::string_view kFilterUnevaluated = "filter_unevaluated";
+inline constexpr std::string_view kVolumeNames = "volume_names";
+} // namespace open_files_cause
+
+/// The cause a process's outcome adds, empty for a complete one.
+[[nodiscard]] constexpr std::string_view
+process_outcome_cause(yuzu::shared::ProcessOutcome outcome) noexcept {
+    using enum yuzu::shared::ProcessOutcome;
+    switch (outcome) {
+    case complete:
+        return "";
+    case partial_descriptor_cap:
+        return "process_descriptor_cap";
+    case partial_list_cap:
+        return "process_row_cap";
+    case partial_time_budget:
+        return "process_time_budget";
+    case partial_enumeration_error:
+        return "process_enumeration_error";
+    case partial_name_cap:
+        return "process_name_cap";
+    case refused:
+        return "process_refused";
+    case exited:
+        return "process_exited";
+    case changed_during_read:
+        return "process_changed";
+    case leader_exited:
+        return "process_leader_exited";
+    case unreadable:
+        return "process_unreadable";
+    }
+    return "process_unreadable";
+}
+
+/// The cause a list's outcome adds, empty for a list that was read to its end. A failed list is
+/// not_listed, and has no cause here.
+[[nodiscard]] constexpr std::string_view
+list_outcome_cause(yuzu::shared::ListOutcome outcome) noexcept {
+    using enum yuzu::shared::ListOutcome;
+    switch (outcome) {
+    case listed:
+    case failed:
+        return "";
+    case cut_process_cap:
+        return open_files_cause::kListProcessCap;
+    case cut_list_cap:
+        return open_files_cause::kListRowCap;
+    case cut_time_budget:
+        return open_files_cause::kListTimeBudget;
+    }
+    return "";
+}
+
+/// The closing row of an `open_files` answer. `processes` and `descriptors` count what was read
+/// (before the filters); the `_unread` counts are what the OS gave no row for.
+struct OpenFilesSummary {
+    std::string_view verdict{"complete"}; ///< complete, partial or not_listed
+    std::string causes;                   ///< comma-joined closed tokens; empty when complete
+    std::size_t processes{0}, processes_unread{0}, descriptors{0}, descriptors_unread{0},
+        hash_unavailable{0}, filter_unevaluated{0};
+};
+
+[[nodiscard]] inline std::string open_files_summary_row(const OpenFilesSummary& summary) {
+    using namespace open_files_detail;
+    std::string out{"summary"};
+    out.append(kOpenFilesDescriptorColumns - 1, '|');
+    cell(out, summary.verdict);
+    cell(out, summary.causes);
+    for (const std::size_t count : {summary.processes, summary.processes_unread,
+                                    summary.descriptors, summary.descriptors_unread,
+                                    summary.hash_unavailable, summary.filter_unevaluated})
+        cell(out, std::to_string(count));
+    return out;
+}
+
 } // namespace yuzu::processes

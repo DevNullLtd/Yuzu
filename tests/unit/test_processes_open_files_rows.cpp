@@ -169,3 +169,66 @@ TEST_CASE("open_files rows: an endpoint a process owns that no handle is tied to
     for (std::size_t i = pr::kOpenFilesDescriptorColumns; i < row.size(); ++i)
         CHECK(row[i].empty());
 }
+
+TEST_CASE("open_files rows: the summary row fills the summary columns and none of the descriptor's",
+          "[processes][agent]") {
+    pr::OpenFilesSummary summary;
+    const auto complete = fields_of(pr::open_files_summary_row(summary));
+    REQUIRE(complete.size() == pr::kOpenFilesColumns.size());
+    CHECK(complete[0] == "summary");
+    for (std::size_t i = 1; i < pr::kOpenFilesDescriptorColumns; ++i)
+        CHECK(complete[i].empty());
+    CHECK(complete[14] == "complete");
+    CHECK(complete[15].empty());
+    for (std::size_t i = 16; i < complete.size(); ++i)
+        CHECK(complete[i] == "0");
+
+    summary.verdict = "partial";
+    summary.causes = "process_refused,handles_stalled";
+    summary.processes = 40;
+    summary.processes_unread = 3;
+    summary.descriptors = 1200;
+    summary.descriptors_unread = 17;
+    summary.hash_unavailable = 2;
+    summary.filter_unevaluated = 5;
+    const auto row = fields_of(pr::open_files_summary_row(summary));
+    REQUIRE(row.size() == pr::kOpenFilesColumns.size());
+    CHECK(row[14] == "partial");
+    CHECK(row[15] == "process_refused,handles_stalled");
+    CHECK(row[16] == "40");
+    CHECK(row[17] == "3");
+    CHECK(row[18] == "1200");
+    CHECK(row[19] == "17");
+    CHECK(row[20] == "2");
+    CHECK(row[21] == "5");
+
+    summary.verdict = "not_listed";
+    summary.causes = "not_listed:deadline_exceeded";
+    CHECK(fields_of(pr::open_files_summary_row(summary))[15] == "not_listed:deadline_exceeded");
+}
+
+TEST_CASE("open_files rows: every outcome that is not complete has its own cause",
+          "[processes][agent]") {
+    using yuzu::shared::ListOutcome;
+    using yuzu::shared::ProcessOutcome;
+    std::vector<std::string_view> causes;
+    for (const ProcessOutcome outcome :
+         {ProcessOutcome::complete, ProcessOutcome::partial_descriptor_cap,
+          ProcessOutcome::partial_list_cap, ProcessOutcome::partial_time_budget,
+          ProcessOutcome::partial_enumeration_error, ProcessOutcome::partial_name_cap,
+          ProcessOutcome::refused, ProcessOutcome::exited, ProcessOutcome::changed_during_read,
+          ProcessOutcome::leader_exited, ProcessOutcome::unreadable})
+        causes.push_back(pr::process_outcome_cause(outcome));
+    CHECK(causes.front().empty());
+    causes.erase(causes.begin());
+    for (const auto cause : causes)
+        CHECK_FALSE(cause.empty());
+    std::sort(causes.begin(), causes.end());
+    CHECK(std::adjacent_find(causes.begin(), causes.end()) == causes.end()); // all distinct
+
+    CHECK(pr::list_outcome_cause(ListOutcome::listed).empty());
+    CHECK(pr::list_outcome_cause(ListOutcome::failed).empty()); // answered not_listed instead
+    CHECK(pr::list_outcome_cause(ListOutcome::cut_process_cap) == "list_process_cap");
+    CHECK(pr::list_outcome_cause(ListOutcome::cut_list_cap) == "list_row_cap");
+    CHECK(pr::list_outcome_cause(ListOutcome::cut_time_budget) == "list_time_budget");
+}
