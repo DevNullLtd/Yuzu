@@ -43,6 +43,8 @@
  *  - refusing a bare root in a listing fails the root-listing and root-page cases; opening a root by the
  *    below-root route (the relative open) fails the same cases, since that open refuses a root.
  *  - treating a bare root as a file fails the root-is-not-a-file case: the three file opens must refuse it.
+ *  - spelling the device of a stamp (content_stamp) differently from the listing's (win_detail::device_of) fails the
+ *    same-spelling case: a file's stamp and its directory's listing would name one volume with two values.
  *  - deleting any one of the three checks on the bare root's own handle (the query succeeded, it is a
  *    directory, it is not a reparse point) from root_attributes_accepted fails the case that names it: a
  *    root that is a reparse point or a plain file would be listed, or a failed query would be trusted.
@@ -1634,6 +1636,32 @@ TEST_CASE("fs_walk_win: list and list_page report the identity of the held direc
     CHECK(cut.entries.empty());
     CHECK(cut.dev == 0);
     CHECK(cut.file_id == 0);
+}
+
+TEST_CASE("fs_walk_win: a file's stamp and its directory's listing name the device in one spelling, whole or paged",
+          "[fs_walk][fs_win]") {
+    WinTree t;
+    write_file(t.root / "a.txt", "alpha");
+    write_file(t.root / "b.txt", "bravo");
+    const auto wide = native_path_from_walk(walk_of(t.root / "a.txt"));
+    REQUIRE(wide.has_value());
+    // an attribute-only handle, the way the walk's stamp opens a file
+    const auto probe = yuzu::win::open_file_no_reparse(win_detail::to_wstring(*wide),
+                                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                                       FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+    REQUIRE(probe.status == yuzu::win::NoReparseOpen::ok);
+    const auto stamp = content_stamp(probe.file.get());
+    REQUIRE(stamp.has_value());
+    CHECK(stamp->dev != 0);
+
+    const FsOps ops = real_ops();
+    const std::string dir = walk_of(t.root);
+    const ListResult whole = ops.list(dir, 1000);
+    REQUIRE_FALSE(whole.error);
+    CHECK(whole.dev == stamp->dev);
+    const ListResult page = ops.list_page(dir, {}, 1, {});
+    REQUIRE_FALSE(page.error);
+    CHECK(page.dev == stamp->dev);
 }
 
 TEST_CASE("fs_walk_win: a directory replaced between two slices of a paged walk is walked again from its start (P2)",

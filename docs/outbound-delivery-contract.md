@@ -470,8 +470,10 @@ secret; this is the one place a credential is put into a request.
 - The function does not look at the URL: a credential is attached to an `http` request as readily
   as to an `https` one. A connection has no scheme field and is `https` by rule
   (`docs/outbound-connections.md`); a sender must build its URL that way, and nothing enforces
-  that: the sender builds every URL `https` (`outbound_sender.cpp`). The sender has no caller until the
-  submit surface exists, so nothing is sent by a running server yet.
+  that: the sender builds every URL `https` (`outbound_sender.cpp`). The sender is reached only
+  through the submit surface: data leaves only when an account holding `OutboundConnection:Write` creates a connection that
+  allows a definition from a loaded pack and a local account holding `OutboundRequest:Execute`
+  (an Administrator by default) submits a request for it.
 
 ## Known limits
 
@@ -502,7 +504,8 @@ secret; this is the one place a credential is put into a request.
   the request body.
 - The evaluator reports facts. It does not retry, wait, probe or give up, and it does not check a
   request's expiry itself.
-- No retention rule and no queue cap exist in this code.
+- The evaluator and the renderer hold no retention rule and no queue cap. The request store keeps
+  both ([outbound requests](outbound-requests.md#retention)).
 
 ## Neutrality floor
 

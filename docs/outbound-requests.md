@@ -7,7 +7,7 @@ Postgres (schema `outbound_request_store`, [ADR-0078](adr/0078-outbound-request-
 queues them through one door, the enqueue service.
 
 An administrator submits a request over REST (`POST /api/v1/outbound/requests`) or MCP
-(`submit_outbound_request`), and reads requests back over `GET /api/v1/outbound/requests` and the
+(`submit_outbound_request`), cancels or resolves one ([Cancel and resolve](#cancel-and-resolve)), and reads requests back over `GET /api/v1/outbound/requests` and the
 two MCP read tools. The sender takes a queued request, repeats the checks below and sends it
 ([outbound sender](outbound-sender.md)). This page describes how to submit, what a queued request
 is, and the rules the queue keeps.
@@ -19,14 +19,14 @@ is, and the rules the queue keeps.
 | `pending` | queued, not yet claimed |
 | `sending` | claimed by the sender: it holds an attempt token and a claim that ends two minutes after it began |
 | `retry_wait` | not sent or not delivered; waits to be tried again (the sender moves a request here, [outbound sender](outbound-sender.md)) |
-| `needs_resolution` | the outcome is unknown; the sender puts a request here, and no operator action to resolve it ships before a later release (cancel and resolve come in the follow-up that adds them) |
+| `needs_resolution` | the outcome is unknown; the sender puts a request here, and only an operator moves it on (resolve, below). It never expires |
 | `delivered`, `dead` | finished (the sender settles a request into one of these) |
-| `cancelled`, `abandoned` | finished (later release: nothing moves a request here yet) |
+| `cancelled`, `abandoned` | finished by an operator: `cancelled` before a send, `abandoned` from `needs_resolution` |
 | `expired` | finished unsent: it was not sent before its expiry |
 
 A new request is `pending`, and the store's `expire_due` turns a `pending` or `retry_wait` request whose
 expiry has passed into `expired` with the reason `expired_unsent` (a request whose outcome audit row is still owed keeps the stored reason of that outcome); the sender's tick calls it. A request that is `sending` never expires: its attempt
-finishes first. The sender ([outbound sender](outbound-sender.md)) makes the other moves: it claims a
+finishes first. An operator makes the moves in [Cancel and resolve](#cancel-and-resolve). The sender ([outbound sender](outbound-sender.md)) makes the other moves: it claims a
 request (`sending`), settles it, releases an unsent claim and reclaims an expired one. The full table of allowed moves is in
 `outbound_request.hpp` and is checked by a test over every pair of states.
 
@@ -99,11 +99,11 @@ earlier attempts may be missing. It is advisory and is not a delivery state.
 | Status | Meaning | Retry |
 |---|---|---|
 | `202` | queued (`existing: false`) | |
-| `200` | the same caller key and payload returned the first request (`existing: true`) | |
+| `200` | the same caller key and payload returned the first request (`existing: true`), from the request itself or, after it was deleted, from its dedup record (see [Retention](#retention)) | |
 | `400` | a caller fault: a malformed body (`bad_body`), a bad query, unknown definition, bad variables, bad key, bad lifetime, unknown connection (a reason token says which) | fix the request |
 | `413` | the body is over 1 MiB | |
 | `403` | the caller lacks `OutboundRequest:Execute`, is a federated principal (`federated_principal`), or is a lower-tier token | |
-| `404` | no such request (get) | |
+| `404` | no such request (get); a request that was deleted by retention also answers `404` | |
 | `409` | the key was used with a different payload, the connection is paused, or the definition is not on the connection's list | change the key, or fix the connection |
 | `429` | the queue is full | `Retry-After: 30` and `retry_after_ms: 30000`, a fixed value |
 | `503` | the audit store or the request store is unavailable, or the store is busy | `Retry-After: 5`, `retry_after_ms: 5000`, a fixed value |
@@ -155,22 +155,130 @@ the connection, the registry version and the canonical variable bytes.
 - The same key and another payload is refused as `key_conflict`.
 - A pack edited without a version bump is another pack (its digest differs), so a key does not
   return a request made against the old text.
-- A finished request keeps its key: to try again after `dead` or `expired`, use a new key.
+- A finished request keeps its key: to try again after `dead`, `expired`, `cancelled` or `abandoned`,
+  use a new key. The key is held for the dedup horizon of 60 days after the request ended (see
+  [Retention](#retention)); no sooner than 60 days after the request ended the key is free again. The
+  hourly cadence, a declined pass or a backlog can make it later.
 - A caller key is **not a complete duplicate guard**: a new key for the same payload queues a second
   request, and after a pack upgrade the same key with the same variables is a conflict.
 - Over MCP the key is looked up, read-only, before a ticket is made: the same key and payload
   answers with the existing request and no ticket, and a different payload answers `key_conflict`.
 - A retry after `outcome_unknown` or a timeout must use the same key.
 
+## Cancel and resolve
+
+Two operator actions end or move a request. Both need `OutboundRequest:Write` (Administrator only by
+default). An engine principal, a service-scoped token and an MCP operator-tier or read-only
+token are refused. A browser session also needs MFA step-up. The steps an operator
+follows are in the [operator runbook](outbound-runbook.md).
+
+Unlike a submit, cancel and resolve do not refuse a federated principal: one that holds
+`OutboundRequest:Write` may act. The audit row records the principal as given.
+
+**Cancel.** `POST /api/v1/outbound/requests/{id}/cancel` (MCP `cancel_outbound_request`) ends a
+`pending` or `retry_wait` request as `cancelled` (reason `operator_cancelled`). A request that is
+`sending` is refused with `409` `in_flight`: its attempt finishes first. Any other state is `409`
+`wrong_state`, naming the current state. Cancelling never calls the vendor.
+
+**Resolve.** `POST /api/v1/outbound/requests/{id}/resolve` (MCP `resolve_outbound_request`) acts on a
+`needs_resolution` request. The body is strict JSON (an unknown or repeated key is refused):
+
+| Field | Required | Meaning |
+|---|---|---|
+| `action` | yes | `delivered`, `send_again` or `abandon` |
+| `expected_attempt_no` | yes | the attempt number the operator read in the request view; a different current value is `409` `attempt_mismatch` and nothing changes |
+| `external_ref` | no | `delivered` only: the vendor's reference to the record, at most 256 bytes |
+| `confirm_duplicate_risk` | `send_again` only | must be `true` (see below), otherwise `422` `duplicate_risk_unconfirmed` and nothing changes |
+| `note` | no | free text, at most 256 bytes; stored in the audit row only |
+
+- `delivered`: the request ends `delivered` with reason `operator_delivered`, and `external_ref` if given.
+- `send_again`: the request returns to `pending` with its generation raised by one, so the wire key the
+  vendor sees changes. It gets a fresh lifetime of the default length (the original lifetime is not
+  kept), its attempt number keeps counting, and it keeps its original submitter, whose permission is
+  checked at send time as for any request. Reason `operator_resend`.
+- `abandon`: the request ends `abandoned` with reason `operator_abandoned`, which frees its queue slot.
+
+**Sending again can deliver the request twice.** If the first attempt reached the vendor, the vendor
+may already have acted on it, and a second send is a second effect. Yuzu cannot tell. The guard is
+the explicit `confirm_duplicate_risk`, MFA step-up (REST) or an approval ticket (MCP), and that the
+request is in `needs_resolution`.
+
+The MCP approval ticket of `cancel_outbound_request` and `resolve_outbound_request` shows the request
+id, the action, `expected_attempt_no` and `confirm_duplicate_risk`. It shows `note` and `external_ref`
+only as present or absent with a length in bytes, never their text; the ticket binds their exact bytes
+by a SHA-256 digest, so a call that changes either does not use the approval.
+
+A repeat of an action that already took effect on the request (same end state) answers `200` and changes
+nothing; a different action on a finished request is `409` `wrong_state`. Both routes write the audit
+row `attempted` before the change (no row, no change: `503`) and the outcome row after. When the request
+still owes the sender's outcome row for its earlier attempt, that row is written between the two (from the
+state and reason before the change) and its flag is cleared first; if it cannot be stored, nothing changes
+(`503`). Neither route
+opens a credential, resolves a name or sends.
+
+The get view lists the actions a request accepts (`accepted_actions`) and marks a request an operator
+ended or moved (`resolved_by_operator`). For a request in `needs_resolution` it also lists the attempts
+(number, when the send started, result, when it settled, and whether a result arrived late). A row the
+server cannot read answers `422` `unreadable_row` instead of a server fault. Cancel and abandon read only the row's classifying columns and work on such a
+row, except when it still owes its sender audit row: the server must then read the whole record to write that
+row and answers `503` with a retry hint until the row is readable or the audit debt is cleared (a known limit;
+the mitigation is to contact the administrator of the platform).
+
 ## The queue cap
 
 One global cap, plus a bound of 2,500 queued requests per submitter (one submitter cannot take the whole queue): at most 10,000 requests in `pending`, `sending`,
 `retry_wait` or `needs_resolution`, holding at most 64 MiB of rendered body bytes. A submit over
 the cap is refused as `queue_full` (retry after 30 seconds). A request waiting for an operator
-holds capacity until the follow-up that adds cancel and resolve ships. The cap check and the insert run under one advisory lock,
+holds capacity until an operator cancels, resolves or abandons it. The cap check and the insert run under one advisory lock,
 so the cap is never exceeded by concurrent submits; the cost is that submits take turns, which is
 acceptable for the rate of an administrator-only queue. A submit that cannot get the lock or run
 its statements within 2 and 5 seconds is refused as `busy`.
+
+## Retention
+
+Ended requests are deleted; requests that have not ended never are.
+
+- **What is deleted, and when.** A request in `delivered`, `dead`, `cancelled`, `expired` or
+  `abandoned` is deleted 30 days after it ended, together with its variable values and its attempt
+  records. The 30 days are counted from the last update of the row, which for an ended request is the
+  moment it ended.
+- **What is never deleted.** A request in `pending`, `sending`, `retry_wait` or `needs_resolution` is
+  never deleted, however old, so a request waiting for an operator keeps its variable values until it
+  ends. An ended request whose audit row is still owed (`audit_pending`) is not deleted either, until the
+  audit row is stored and the flag is cleared.
+- **Dedup record.** When a request that was submitted with a caller key is deleted, the database
+  keeps a small record in the same transaction: the namespace, the caller key, the payload digest, the
+  final state and reason, the vendor reference and the request id. It holds no variable values,
+  submitter, token id or connection id. The record is kept for another 30 days and then deleted. A
+  request without a caller key leaves no record.
+- **Dedup horizon.** A keyed request answers a repeat of its key by the request itself for 30 days
+  after it ended and by its dedup record for 30 days after that: 60 days in all. The same key and
+  payload returns the original request id and final state (`200`, `existing: true`); the same key
+  and another payload is `key_conflict`. These answers do not depend on the queue cap. The horizon
+  covers the longest receiver dedup window a pack may declare (30 days). After it, the same key and
+  payload queue a new request.
+- **Reads.** A request id that was deleted answers `404` on `GET /api/v1/outbound/requests/{id}` and not
+  found on `get_outbound_request`, and the list no longer holds it. A repeat submit with the caller
+  key still returns that id and its final state. The dedup record is not readable by id.
+- **How it runs.** Two passes run every hour on every replica, one for requests and one for dedup
+  records, through the shared clock guard ([clock-guarded retention](clock-guarded-retention.md),
+  which records the part-by-part decisions in its adoption register). Each pass takes a database
+  advisory lock first, so one replica runs it at a time, and reads the database clock in the
+  statement; no server clock value is used. A pass deletes at most 1,000 requests or 5,000 dedup
+  records. Each hour a replica runs up to 12 passes in a row and stops at the first one that deletes
+  fewer than that cap, so a backlog drains over several hours. A pass that finds an implausible
+  clock declines and deletes nothing (see below).
+- **A first or quiet pass can decline.** The guard declines a pass, with one warning in the log,
+  when it has no stored clock reading and rows are already old enough to delete, when a day or more has passed since the previous pass and rows are due (a server that
+  was stopped), or when every dated row is old enough to delete (for example after a quiet 30 days).
+  The next pass with the same facts deletes. This is expected, not an alarm. A first pass with no
+  stored clock reading is counted as `declined_bootstrap`, unless every dated row is old enough to
+  delete: then the would-wipe check ranks first and it is counted as `declined_clock`.
+- **Delete and dedup record are one step.** The dedup record is written by a database trigger in the
+  same statement and transaction as the delete, so a pass that fails keeps both the request and its
+  attempt records, and a pass that succeeds has written the record. The pass is one transaction.
+- **No switch.** The windows are fixed in the build: there is no setting to change them or to turn the
+  prune off.
 
 ## Timestamps
 
@@ -178,26 +286,63 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
 
 ## Known limits
 
-- **Payloads are kept.** Requests, including their variable values, stay in Postgres until a
-  retention release adds a delete. Variables can hold `Personal`-class values, and they are not
-  encrypted at rest. A credential is never in them: it is injected at send time.
+- **Payloads are kept for 30 days after the request ended.** A request that has ended (delivered,
+  dead, cancelled, expired or abandoned) is deleted 30 days after it ended, with its variable values
+  and its attempt records. A request that has not ended is never deleted, however old. For a request
+  submitted with a caller key, a small record (the key, the payload digest, the final state and
+  reason, the vendor reference and the request id) is kept for another 30 days, so a repeat of the
+  same key and payload within 60 days of the request ending still returns the original answer. A
+  request id read after deletion answers not found. Variables can hold `Personal`-class values, and
+  they are not encrypted at rest. A credential is never in them: it is injected at send time.
+- **A forward jump of the database clock can shorten the dedup horizon.** Every window is measured
+  on the Postgres server's clock. If that clock steps forward by more than the window and stays
+  there, the prune first declines with a warning in the log (counted as `declined_clock`), then
+  accepts the new time and deletes requests and dedup records by it, so a repeat of a caller key
+  after that can queue a second request instead of returning the original answer. This is the
+  shared clock guard's design for every store that uses it. Keep the database host's clock
+  synchronised, and treat a `declined_clock` warning as a prompt to check that clock before the
+  next hourly pass.
+- **Backups and logs outlive the delete.** A deleted row remains in database backups and in the
+  write-ahead log until those expire; the deployment's backup policy applies.
+- **A caller key is stored in the clear**, on the request and then on its dedup record. A caller key
+  must not carry personal data.
+- **Attempt records go with the request.** The audit store keeps the `outbound.request.*` audit rows on
+  its own retention.
+- **A request whose audit row stays owed is not deleted.** If the reconciler can never store the row,
+  the request is kept; the `yuzu_server_outbound_audit_owed` gauge shows it.
 - **Queued requests of a deleted connection** are not removed with it (there is no foreign key
   between the two stores). The sender ends each as `dead` with the reason `connection_removed`.
 - **Submit checks are advisory** (above).
-- **Nothing is sent without a pack.** No outbound pack ships in this release, so a fresh server has
-  no definition to submit.
-- **Requests waiting for an operator hold queue slots** until the follow-up that adds cancel and
-  resolve. Until then a request in `needs_resolution` cannot be cleared.
+- **Nothing is sent unless an administrator sets it up.** One outbound pack ships
+  ([ServiceNow](outbound-servicenow-pack.md)). Data leaves only when an account holding `OutboundConnection:Write` creates a
+  connection that allows one of its definitions and a local account holding `OutboundRequest:Execute`
+  (an Administrator by default) submits a request for it.
+- **Requests waiting for an operator hold queue slots** until an operator acts. Nothing resolves or
+  expires a `needs_resolution` request automatically; the gauges
+  `yuzu_server_outbound_needs_resolution` and
+  `yuzu_server_outbound_needs_resolution_oldest_age_seconds` show the backlog.
 - **Revoking a token does not recall its queued requests.** The row records the id of the token
   that submitted it, for the audit trail only; the send-time check is on the submitting user.
 - **A pack change after a request is queued ends it `dead`** (`pack_changed`). A resubmit with the
   same caller key is then a key conflict: use a new key.
 - **Local administrators only.** A federated principal cannot submit (see How to submit).
 - **A caller key is not a complete duplicate guard** (see above).
-- **A `dead` or `expired` request keeps its caller key.** To try the same payload again after one, the
-  submitter uses a new caller key: a repeat of the old key returns the first request.
+- **A `dead`, `expired`, `cancelled` or `abandoned` request keeps its caller key** for the 60 days of
+  the dedup horizon. To try the same payload again after one, the submitter uses a new caller key: a
+  repeat of the old key returns the first request.
+- **No replay of a `dead` request.** A `dead` or `expired` request is tried again by a new submit with a
+  new caller key.
+- **An operator's "delivered" is not verified.** Yuzu records the operator's word and marks the request
+  as resolved by an operator.
+- **Sending again can deliver the request twice** (see Cancel and resolve).
 
 ## Audit
+
+Cancel and resolve write `outbound.request.cancel` and `outbound.request.resolve` rows: `attempted`
+first, then the outcome. The detail names the request id, generation, the states before and after, the
+attempt number, the surface and the note; it holds whether a reference was given and its length,
+never the reference. A failure to store the outcome row after the change is counted in
+`yuzu_server_outbound_audit_failures_total` and does not undo the change.
 
 The REST and MCP surfaces, not the service, refuse a federated principal (an id containing a
 colon).
@@ -211,11 +356,31 @@ variable value or the caller key (only whether there was one).
 ## Start-up and observability
 
 The server refuses to start if it cannot migrate the schema or if a table, column, column type, the
-unique anchor, the `id` default or the `audit_owed` index is missing. Metrics (no label names a
+unique anchor, the `id` default, the `audit_owed` index, the dedup record table and its primary key,
+the retention index, the cascade from a request to its attempt records or the trigger that writes the
+dedup record (present, enabled, before each delete of a row) is missing: a store opened without the
+trigger would delete requests without their dedup records. Metrics (no label names a
 connection, pack or definition): `yuzu_server_outbound_requests_total{state}`,
 `yuzu_server_outbound_queue_depth{state}`, `yuzu_server_outbound_queue_bytes` and
-`yuzu_server_outbound_submit_refused_total{reason}`. A read of the store that fails (`get`,
+`yuzu_server_outbound_submit_refused_total{reason}`, plus the gauges
+`yuzu_server_outbound_needs_resolution` and
+`yuzu_server_outbound_needs_resolution_oldest_age_seconds` and the counter
+`yuzu_server_outbound_operator_actions_total{action,result}`. A read of the store that fails (`get`,
 `list_by_state`, `count_queue`) is counted in
 `yuzu_server_outbound_request_read_degrade_total{reason}` (`store_not_open`, `pool_acquire_timeout`
 or `query_error`, pre-seeded at 0). `/health` and `/readyz` report the store as
 `outbound_request_store`.
+
+Retention is counted per replica, with no label that names a request, key, connection or pack. All
+series are created at 0 at start-up.
+
+- `yuzu_server_outbound_retention_passes_total{target,result}`: `target` is `request` or `tombstone`
+  (the dedup records); `result` is `deleted`, `nothing_due`, `declined_clock` (a clock anomaly),
+  `declined_bootstrap` (no stored clock reading yet, and some dated row not yet due; counted apart
+  so it does not read as a clock alarm; a first pass with no reading where every dated row is due
+  is `declined_clock`), `skipped_lock`, `lock_held` or `error`.
+- `yuzu_server_outbound_retention_deleted_total{target}`: rows deleted.
+- `yuzu_server_outbound_tombstones`: dedup records held, read after each dedup-record pass.
+
+No alert rule ships for them. After a pass that deletes requests, the
+`yuzu_server_outbound_queue_depth{state}` gauges for the ended states fall.

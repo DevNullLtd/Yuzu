@@ -217,6 +217,71 @@ std::optional<std::string> build_ticket_subject(const SubmitArguments& args,
     return out;
 }
 
+std::optional<std::string> build_operator_ticket_subject(std::string_view tool_name,
+                                                         const Json& arguments) {
+    if (!arguments.is_object())
+        return std::nullopt;
+    // A field of the wrong type is bound by its JSON text and shown as "invalid"; the handler
+    // refuses such a call after the ticket, as it does for any other malformed argument.
+    const auto text_of = [&](const char* key) -> std::optional<std::string> {
+        const auto it = arguments.find(key);
+        if (it == arguments.end())
+            return std::nullopt;
+        return it->is_string() ? it->get<std::string>() : it->dump();
+    };
+    const auto string_typed = [&](const char* key) {
+        const auto it = arguments.find(key);
+        return it != arguments.end() && it->is_string();
+    };
+    const auto id = text_of("id");
+    const auto action = text_of("action");
+    const auto attempt = text_of("expected_attempt_no");
+    const auto confirm = text_of("confirm_duplicate_risk");
+    const auto note = text_of("note");
+    const auto ref = text_of("external_ref");
+
+    // Each optional field enters the digest as a presence flag and its exact bytes.
+    const auto flag = [](const std::optional<std::string>& v) {
+        return std::string_view{v ? "1" : "0"};
+    };
+    const auto bytes = [](const std::optional<std::string>& v) {
+        return v ? std::string_view{*v} : std::string_view{};
+    };
+    const auto binding = digest_fields({kOperatorSubjectHeader, tool_name, flag(id), bytes(id),
+                                        flag(action), bytes(action), flag(attempt), bytes(attempt),
+                                        flag(confirm), bytes(confirm), flag(note), bytes(note),
+                                        flag(ref), bytes(ref)});
+    if (!binding)
+        return std::nullopt;
+
+    const auto shown = [&](const std::optional<std::string>& v, const char* key) {
+        if (!v)
+            return std::string{"absent"};
+        return string_typed(key) ? fold_for_subject(*v, kSubjectNameClip) : std::string{"invalid"};
+    };
+    const auto length_of = [&](const std::optional<std::string>& v, const char* key) {
+        if (!v)
+            return std::string{"absent"};
+        if (!string_typed(key))
+            return std::string{"invalid"};
+        return "present, " + std::to_string(v->size()) + " bytes";
+    };
+
+    std::string out;
+    out += kOperatorSubjectHeader;
+    out += "\ntool: " + std::string{tool_name};
+    out += "\nid: " + shown(id, "id");
+    out += "\naction: " +
+           (tool_name == "cancel_outbound_request" ? std::string{"cancel"}
+                                                    : shown(action, "action"));
+    out += "\nexpected_attempt_no: " + (attempt ? fold_for_subject(*attempt, 16) : "absent");
+    out += "\nconfirm_duplicate_risk: " + (confirm ? fold_for_subject(*confirm, 8) : "absent");
+    out += "\nnote: " + length_of(note, "note");
+    out += "\nexternal_ref: " + length_of(ref, "external_ref");
+    out += "\nbinding: " + to_hex(*binding);
+    return out;
+}
+
 GateResult evaluate_submit_gate(const Json& arguments, std::string_view principal,
                                 const OutboundRequestPorts& ports) noexcept {
     try {

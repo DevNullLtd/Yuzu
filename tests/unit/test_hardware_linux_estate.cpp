@@ -70,7 +70,7 @@ std::optional<lx::TableRead> table_read(smbios::SmbiosTable t, std::string_view 
 }
 
 std::string read_fixture_body() {
-    std::ifstream f(fs::path{YUZU_TEST_FIXTURE_DIR} / "hardware-estate" / "smbios" / "kingsley-rsmb.bin",
+    std::ifstream f(fs::path{YUZU_TEST_FIXTURE_DIR} / "hardware-estate" / "smbios" / "win11-minipc-rsmb.bin",
                     std::ios::binary);
     std::string raw((std::istreambuf_iterator<char>(f)), {});
     REQUIRE(raw.size() > smbios::kRsmbHeader); // an unreadable fixture must fail, not feed empty input
@@ -464,7 +464,7 @@ TEST_CASE("linux estate: a malformed swap line is counted, the valid rows are ke
 
 TEST_CASE("linux estate: a /proc/swaps that is not recognised is unavailable, never an empty ok",
           "[hardware_linux_estate]") {
-    for (const std::string text : {std::string{}, std::string{"\n"}, std::string{"/dev/sda2 partition 1 0 -2\n"},
+    for (const std::string& text : {std::string{}, std::string{"\n"}, std::string{"/dev/sda2 partition 1 0 -2\n"},
                                    std::string{"hello world\n"}}) {
         const auto r = lx::swap_report_linux(ok(text));
         INFO("text: " << text);
@@ -474,12 +474,18 @@ TEST_CASE("linux estate: a /proc/swaps that is not recognised is unavailable, ne
     }
     CHECK(lx::swap_report_linux(absent()).token == "linux:swap:absent");
     CHECK(lx::swap_report_linux(absent()).outcome == est::Outcome::unavailable);
-    for (const auto& s : {denied(), failed()}) {
-        const auto r = lx::swap_report_linux(s);
-        CHECK(r.outcome == est::Outcome::unavailable);
-        CHECK(r.token == "linux:swap:read_failed");
-        CHECK(r.rows.empty());
-    }
+    const auto failed_read = lx::swap_report_linux(failed());
+    CHECK(failed_read.outcome == est::Outcome::unavailable);
+    CHECK(failed_read.token == "linux:swap:read_failed");
+    CHECK(failed_read.rows.empty());
+}
+
+TEST_CASE("linux estate: a refused /proc/swaps read is denied, never a failed read",
+          "[hardware_linux_estate]") {
+    const auto r = lx::swap_report_linux(denied());
+    CHECK(r.outcome == est::Outcome::denied);
+    CHECK(r.token == "linux:swap:denied");
+    CHECK(r.rows.empty());
 }
 
 // -- read_dmi_snapshot: the untrusted start-up copy (#6782) -----------------------------------
@@ -562,3 +568,180 @@ TEST_CASE("linux estate: read_dmi_snapshot reads at most 1 MiB", "[hardware_linu
     CHECK_FALSE(lx::read_dmi_snapshot(t.dir())); // refused whole, never a truncated table
 }
 #endif // !_WIN32
+
+// -- the memory ladder -----------------------------------------------------------------------
+
+namespace {
+
+struct Calls {
+    int table = 0, dmidecode = 0, meminfo = 0;
+};
+
+smbios::SmbiosTable two_dimms() {
+    smbios::SmbiosTable t;
+    t.memory_devices = {dimm(true, 4096), dimm(true, 4096, "DIMM_B1")};
+    return t;
+}
+
+lx::MemoryLadder run_memory(Calls& c, std::optional<lx::TableRead> table, lx::DmidecodeRun run,
+                            std::optional<std::string> meminfo) {
+    return lx::memory_rows_linux(
+        [&] {
+            ++c.table;
+            return table;
+        },
+        [&] {
+            ++c.dmidecode;
+            return run;
+        },
+        [&] {
+            ++c.meminfo;
+            return meminfo;
+        });
+}
+
+constexpr const char* kDmidecodeOne =
+    "Memory Device\n\tSize: 8 GB\n\tLocator: DIMM_X1\n\tType: DDR4\n\tSpeed: 2666 MT/s\n";
+
+std::vector<std::string> skip_pairs(const std::vector<lx::Skip>& s) {
+    std::vector<std::string> out;
+    for (const auto& k : s)
+        out.push_back(std::string{k.rung} + ":" + k.reason);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("linux estate: a complete table answers and no later rung is read", "[hardware_linux_estate][memory_ladder]") {
+    Calls c;
+    const auto r = run_memory(c, table_read(two_dimms()), {}, std::string{"MemTotal: 1 kB\n"});
+    CHECK(r.rung == "table");
+    REQUIRE(r.rows.size() == 2);
+    CHECK(r.rows[1] == "dimm|DIMM_B1|4096|DDR4|3200|Micron|MTA18ASF2G72PZ|0A1B2C3D");
+    CHECK(r.skipped.empty());
+    CHECK(c.table == 1);
+    CHECK(c.dmidecode == 0);
+    CHECK(c.meminfo == 0);
+}
+
+TEST_CASE("linux estate: an unread or incomplete table falls to dmidecode, which answers",
+          "[hardware_linux_estate][memory_ladder]") {
+    Calls unread;
+    const auto a = run_memory(unread, std::nullopt, {false, "", kDmidecodeOne}, std::nullopt);
+    CHECK(a.rung == "dmidecode");
+    REQUIRE(a.rows.size() == 1);
+    CHECK(a.rows[0] == "dimm|DIMM_X1|8192|DDR4|2666|-|-|-");
+    CHECK(skip_pairs(a.skipped) == std::vector<std::string>{"table:table_unread"});
+    CHECK(unread.meminfo == 0);
+
+    Calls incomplete;
+    auto t = two_dimms();
+    t.entry_cap_hit = true;
+    const auto b = run_memory(incomplete, table_read(t), {false, "", kDmidecodeOne}, std::nullopt);
+    CHECK(b.rung == "dmidecode");
+    CHECK(skip_pairs(b.skipped) == std::vector<std::string>{"table:table_incomplete"});
+}
+
+TEST_CASE("linux estate: a dmidecode that did not finish or found nothing falls to the meminfo total",
+          "[hardware_linux_estate][memory_ladder]") {
+    const std::string meminfo = "MemTotal:       16384000 kB\nMemFree: 1 kB\n";
+    struct Case {
+        lx::DmidecodeRun run;
+        std::string skip;
+    };
+    const std::vector<Case> cases = {
+        {{true, "", ""}, "dmidecode:tool_absent"},
+        {{false, "exit_1", kDmidecodeOne}, "dmidecode:exit_1"},
+        {{false, "output_truncated", kDmidecodeOne}, "dmidecode:output_truncated"},
+        {{false, "timed_out", ""}, "dmidecode:timed_out"},
+        {{false, "", "no size here\n"}, "dmidecode:no_dimm_rows"},
+    };
+    for (const auto& k : cases) {
+        CAPTURE(k.skip);
+        Calls c;
+        const auto r = run_memory(c, std::nullopt, k.run, meminfo);
+        CHECK(r.rung == "meminfo");
+        REQUIRE(r.rows.size() == 1);
+        CHECK(r.rows[0] == "dimm|total|16000|unknown|0|-|-|-");
+        CHECK(skip_pairs(r.skipped) == std::vector<std::string>{"table:table_unread", k.skip});
+        CHECK(c.meminfo == 1);
+    }
+}
+
+TEST_CASE("linux estate: an unreadable meminfo total gives no rows and a skip", "[hardware_linux_estate][memory_ladder]") {
+    for (const std::optional<std::string>& text :
+         std::vector<std::optional<std::string>>{std::nullopt, "", "MemFree: 1 kB\n",
+                                                 "MemTotal: 99999999999999999999999 kB\n",
+                                                 "MemTotal: lots kB\n"}) {
+        Calls c;
+        const auto r = run_memory(c, std::nullopt, {true, "", ""}, text);
+        CHECK(r.rows.empty());
+        CHECK(r.rung.empty());
+        CHECK(skip_pairs(r.skipped) ==
+              std::vector<std::string>{"table:table_unread", "dmidecode:tool_absent", "meminfo:total_unread"});
+    }
+}
+
+TEST_CASE("linux estate: parse_meminfo_total_mb reads the MemTotal line only", "[hardware_linux_estate][memory_ladder]") {
+    CHECK(lx::parse_meminfo_total_mb("MemTotal:       16384000 kB\n") == 16000);
+    CHECK(lx::parse_meminfo_total_mb("MemFree: 5 kB\nMemTotal: 2048 kB") == 2);
+    CHECK(lx::parse_meminfo_total_mb("MemTotal: 2048\n") == 2);
+    CHECK_FALSE(lx::parse_meminfo_total_mb("MemTotalX: 2048 kB\n"));
+    CHECK_FALSE(lx::parse_meminfo_total_mb(""));
+}
+
+// -- the processors rows ---------------------------------------------------------------------
+
+namespace {
+
+constexpr const char* kCpuinfoTwoPackages =
+    "processor\t: 0\nmodel name\t: Test CPU @ 2.00GHz\nphysical id\t: 0\nsiblings\t: 8\ncpu cores\t: 4\nstepping\t: 3\n\n"
+    "processor\t: 1\nmodel name\t: Test CPU @ 2.00GHz\nphysical id\t: 1\nsiblings\t: 8\ncpu cores\t: 4\nstepping\t: 3\n";
+
+std::string no_file(const std::string&) { return {}; }
+
+} // namespace
+
+TEST_CASE("linux estate: cpu rows read the table once and fill the sockets when the counts agree",
+          "[hardware_linux_estate][cpu_ladder]") {
+    int reads = 0;
+    smbios::SmbiosTable t;
+    t.processors = {cpu(true, "CPU0"), cpu(true, "CPU1")};
+    const auto r = lx::cpu_rows_linux(kCpuinfoTwoPackages, no_file, [&] {
+        ++reads;
+        return table_read(t);
+    });
+    CHECK(reads == 1);
+    REQUIRE(r.rows.size() == 2);
+    CHECK(r.rows[0] == "cpu|0|Test CPU @ 2.00GHz|4|8|2000|CPU0|3");
+    CHECK(r.rows[1] == "cpu|1|Test CPU @ 2.00GHz|4|8|2000|CPU1|3");
+    CHECK(r.skipped.empty());
+}
+
+TEST_CASE("linux estate: cpu rows keep '-' and name the skip when the table is unread or disagrees",
+          "[hardware_linux_estate][cpu_ladder]") {
+    const auto unread = lx::cpu_rows_linux(kCpuinfoTwoPackages, no_file, [] { return std::nullopt; });
+    REQUIRE(unread.rows.size() == 2);
+    CHECK(unread.rows[0] == "cpu|0|Test CPU @ 2.00GHz|4|8|2000|-|3");
+    CHECK(unread.rows[1] == "cpu|1|Test CPU @ 2.00GHz|4|8|2000|-|3");
+    CHECK(skip_pairs(unread.skipped) == std::vector<std::string>{"table:table_unread"});
+
+    smbios::SmbiosTable one;
+    one.processors = {cpu(true, "CPU0")};
+    const auto differs = lx::cpu_rows_linux(kCpuinfoTwoPackages, no_file, [&] { return table_read(one); });
+    REQUIRE(differs.rows.size() == 2);
+    CHECK(differs.rows[0] == "cpu|0|Test CPU @ 2.00GHz|4|8|2000|-|3");
+    CHECK(differs.rows[1] == "cpu|1|Test CPU @ 2.00GHz|4|8|2000|-|3");
+    CHECK(skip_pairs(differs.skipped) == std::vector<std::string>{"table:sockets_unmatched"});
+}
+
+TEST_CASE("linux estate: cpu rows with no usable cpuinfo never read the table", "[hardware_linux_estate][cpu_ladder]") {
+    int reads = 0;
+    const auto r = lx::cpu_rows_linux("", no_file, [&] {
+        ++reads;
+        return std::optional<lx::TableRead>{};
+    });
+    CHECK(r.rows.empty());
+    CHECK(r.skipped.empty());
+    CHECK(reads == 0);
+}

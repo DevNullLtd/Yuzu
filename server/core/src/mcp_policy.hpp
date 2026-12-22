@@ -245,8 +245,9 @@ inline bool requires_approval(std::string_view mcp_tier,
     //    in tier_allows()) and InstructionSet:Write (a set carries no authorization consumer,
     //    which was the reason to leave it unticketed; every non-read pair is ticketed now,
     //    including the Infrastructure:Write and Inventory:Write tools).
-    //  * OutboundRequest:Write (cancel and resolve of a later release) needs no row: this rule
-    //    tickets it, and it stays ticketed unless a row is added to kApprovalExemptPairs.
+    //  * OutboundRequest:Write (cancel_outbound_request, resolve_outbound_request and their REST
+    //    routes): an operator ends a queued request or settles one whose send outcome is unknown,
+    //    and a resolve may queue a second send. Ticketed by this rule.
     if (mcp_tier == "supervised") {
         if (operation == "Read") return false;
         return !approval_exempt_pair(securable_type, operation);

@@ -22,6 +22,7 @@
 #include "component_slice.hpp" // kWalkInProgress, kDeviceBusy, kBadCursor: the plugin's refusal causes
 #include "component_sweep.hpp" // SweepLimits, Stop, to_token, parse_kinds: the plugin's own words
 #include "sync_source_installed_software.hpp"
+#include "test_getenv.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -55,7 +56,7 @@ constexpr const char* kExt = ".so";
 fs::path find_plugin(const std::string& plugin) {
     const std::string lib = plugin + kExt;
     const fs::path rel = fs::path{"agents"} / "plugins" / plugin / lib;
-    if (const char* root = std::getenv("MESON_BUILD_ROOT"))
+    if (const char* root = yuzu::test::get_env("MESON_BUILD_ROOT"))
         return fs::path{root} / rel;
     std::vector<fs::path> candidates{rel};
     for (const char* b : {"build-macos", "build-linux", "build-windows"})
