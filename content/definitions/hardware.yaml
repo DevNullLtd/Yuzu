@@ -1070,7 +1070,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: source
         type: string
-        description: 'Where the name was read from. Values: smbios, sysfs, sysctl. Status rows: the level (supported, constrained or unsupported).'
+        description: 'Where the name was read from. Values: smbios, /sys/class/dmi/id, sysctl. Status rows: the level (supported, constrained or unsupported).'
         example: "smbios"
         platforms: [windows, linux, darwin]
 

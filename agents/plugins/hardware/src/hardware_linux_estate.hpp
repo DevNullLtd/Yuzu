@@ -59,7 +59,6 @@ using yuzu::hardware::drivers_inventory::SysRead;
 // -- source and reason tokens ---------------------------------------------------------------
 
 inline constexpr std::string_view kSourceSysfsDmi = "/sys/class/dmi/id";
-inline constexpr std::string_view kSourceSysfs = "sysfs";
 inline constexpr std::string_view kSourceSmbiosSnapshot = "smbios_snapshot";
 inline constexpr std::string_view kSourceProcSwaps = "/proc/swaps";
 inline constexpr std::string_view kSourceMachineId = "/etc/machine-id";
@@ -185,7 +184,7 @@ namespace detail {
                              d.board_serial, {&d.board_vendor, &d.board_name});
 }
 
-/// model_name|<name>|sysfs from the three system attributes (all world-readable). A directory that is
+/// model_name|<name>|/sys/class/dmi/id from the three system attributes (all world-readable). A directory that is
 /// absent is the dmi:absent report; a name that cleans to `-` is unavailable, or constrained when an
 /// attribute could not be read (the missing read, not the firmware, may be why).
 [[nodiscard]] inline est::Report model_name_report_linux(const SysfsDmi& d) {
@@ -199,7 +198,7 @@ namespace detail {
     };
     est::Report r = est::model_name_report(
         est::model_name_from_system(raw(d.sys_vendor), raw(d.product_name), raw(d.product_version)),
-        kSourceSysfs, kTokDmiModelNameAbsent);
+        kSourceSysfsDmi, kTokDmiModelNameAbsent);
     if (bad(d.sys_vendor) || bad(d.product_name) || bad(d.product_version)) {
         r.outcome = est::Outcome::constrained;
         r.token = std::string{kTokDmiReadFailed};

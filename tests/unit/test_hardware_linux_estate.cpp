@@ -189,14 +189,14 @@ TEST_CASE("linux estate: model_name from the sysfs attributes", "[hardware_linux
     auto r = lx::model_name_report_linux(d);
     CHECK(r.outcome == est::Outcome::ok);
     REQUIRE(r.rows.size() == 1);
-    CHECK(r.rows[0] == "model_name|ThinkPad X1 Carbon Gen 11|sysfs");
+    CHECK(r.rows[0] == "model_name|ThinkPad X1 Carbon Gen 11|/sys/class/dmi/id");
 
     d.sys_vendor = ok("Dell Inc.\n");
     d.product_name = ok("Latitude 7440\n");
     d.product_version = ok("A01\n");
     r = lx::model_name_report_linux(d);
     REQUIRE(r.rows.size() == 1);
-    CHECK(r.rows[0] == "model_name|Latitude 7440|sysfs");
+    CHECK(r.rows[0] == "model_name|Latitude 7440|/sys/class/dmi/id");
 }
 
 TEST_CASE("linux estate: model_name with no dmi directory is unavailable linux:dmi:absent",
@@ -230,7 +230,7 @@ TEST_CASE("linux estate: an unreadable system attribute constrains model_name", 
     CHECK(r.outcome == est::Outcome::constrained);
     CHECK(r.token == "linux:dmi:read_failed");
     REQUIRE(r.rows.size() == 1);
-    CHECK(r.rows[0] == "model_name|Latitude 7440|sysfs");
+    CHECK(r.rows[0] == "model_name|Latitude 7440|/sys/class/dmi/id");
 }
 
 // -- chassis and baseboard: table rung -------------------------------------------------------
