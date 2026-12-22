@@ -37,7 +37,10 @@
 #endif
 
 #if defined(__linux__) && defined(YUZU_HAVE_LIBSYSTEMD)
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <memory>
 
 #include <systemd/sd-bus.h>
 #endif
@@ -82,17 +85,19 @@ namespace {
 constexpr const char* kSssdInfoPipeDest = "org.freedesktop.sssd.infopipe";
 constexpr const char* kSssdInfoPipePath = "/org/freedesktop/sssd/infopipe";
 constexpr const char* kSssdInfoPipeIface = "org.freedesktop.sssd.infopipe";
-// device_identity's do_domain read is a single, short, read-only query --
-// generous relative to guardian_state_reader.cpp's 5s (which splits its
-// budget across TWO sequential calls); this call makes only one.
+constexpr const char* kSssdDomainIface = "org.freedesktop.sssd.infopipe.Domains.Domain";
+// One budget for the whole read: the ListDomains call and the `provider`
+// read of each listed domain share it (each call gets what remains).
 constexpr std::uint64_t kSdBusBudgetUs = 3'000'000; // 3s
 
-// Returns the sssd-known domain list on success; std::nullopt on ANY
-// error/timeout/absence (bus unreachable, sssd not installed, InfoPipe not
-// registered, method-call timeout). The caller MUST fall through
-// unconditionally to the next source on nullopt -- never treat an sd-bus
-// failure as "not joined".
-std::optional<std::vector<std::string>> sssd_list_domains_via_sdbus() {
+// Returns the sssd-known domains (object path and `provider`) on success;
+// std::nullopt on ANY error/timeout/absence (bus unreachable, sssd not
+// installed, InfoPipe not registered, method-call timeout, a provider that
+// cannot be read). The caller MUST fall through unconditionally to the next
+// source on nullopt -- never treat an sd-bus failure as "not joined".
+std::optional<std::vector<yuzu::device_identity::linux_dir::InfoPipeDomain>>
+sssd_list_domains_via_sdbus() {
+    const auto started = std::chrono::steady_clock::now();
     sd_bus* bus = nullptr;
     int r = sd_bus_open_system(&bus);
     if (r < 0 || bus == nullptr)
@@ -146,19 +151,43 @@ std::optional<std::vector<std::string>> sssd_list_domains_via_sdbus() {
     // NOT an array of domain-name strings ("as"). Reading "s" against an "ao"
     // reply fails the container read on every conforming SSSD host, silently
     // sending every real join through the fallbacks. The caller decodes the
-    // first path into the domain name (device_identity_linux.hpp).
+    // paths into domain names (device_identity_linux.hpp).
     if (sd_bus_message_enter_container(reply, SD_BUS_TYPE_ARRAY, "o") < 0)
         return std::nullopt;
-    std::vector<std::string> domains;
+    std::vector<std::string> paths;
     const char* path = nullptr;
     int rr;
     while ((rr = sd_bus_message_read(reply, "o", &path)) > 0) {
         if (path)
-            domains.emplace_back(path);
+            paths.emplace_back(path);
     }
     sd_bus_message_exit_container(reply);
     if (rr < 0)
         return std::nullopt; // malformed reply mid-array -- honest failure, never a partial list
+
+    // Only an Active Directory domain is a join, and the domain's `provider`
+    // property says which kind it is ("ad" for AD). A provider that cannot be
+    // read within the budget fails the whole read: a partial list could hide
+    // the AD domain.
+    std::vector<yuzu::device_identity::linux_dir::InfoPipeDomain> domains;
+    for (auto& domain_path : paths) {
+        const auto elapsed_us = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - started)
+                .count());
+        if (elapsed_us >= kSdBusBudgetUs)
+            return std::nullopt;
+        sd_bus_set_method_call_timeout(bus, kSdBusBudgetUs - elapsed_us);
+        sd_bus_error perr = SD_BUS_ERROR_NULL;
+        ErrGuard perr_guard{&perr};
+        char* raw_provider = nullptr;
+        r = sd_bus_get_property_string(bus, kSssdInfoPipeDest, domain_path.c_str(),
+                                       kSssdDomainIface, "provider", &perr, &raw_provider);
+        const std::unique_ptr<char, void (*)(void*)> provider{raw_provider, &std::free};
+        if (r < 0 || !provider)
+            return std::nullopt;
+        domains.push_back({std::move(domain_path), provider.get()});
+    }
     return domains;
 }
 #endif // __linux__ && YUZU_HAVE_LIBSYSTEMD
@@ -260,7 +289,7 @@ std::optional<std::string> realm_list_output() {
 // answers. An sd-bus error is a closed source, never "not joined".
 int do_domain(yuzu::CommandContext& ctx) {
     const auto answer = yuzu::device_identity::linux_dir::linux_domain_rows(
-        []() -> std::optional<std::vector<std::string>> {
+        []() -> std::optional<std::vector<yuzu::device_identity::linux_dir::InfoPipeDomain>> {
 #if defined(YUZU_HAVE_LIBSYSTEMD)
             return sssd_list_domains_via_sdbus();
 #else

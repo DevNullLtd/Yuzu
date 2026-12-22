@@ -122,34 +122,49 @@ inline std::optional<std::string> parse_sssd_conf_domain(std::string_view text) 
     return std::nullopt;
 }
 
+/// A domain sssd's InfoPipe lists: its object path and its `provider` property.
+struct InfoPipeDomain {
+    std::string path;
+    std::string provider;
+};
+
+/// sssd's `provider` of an Active Directory domain.
+inline constexpr std::string_view kAdProvider = "ad";
+
 struct DomainRows {
     std::vector<std::string> rows;
     int rc = 0;
 };
 
 /// The `domain` rows. Each source is a callable that reads it on demand and returns nullopt when it
-/// could not be read: InfoPipe's object paths, `realm list` output (a run that exited 0), sssd.conf
-/// text (an absent file reads as ""). A later source is read only when the earlier ones did not
-/// settle the answer. sssd's answer of no domain at all is final: not joined. Otherwise the first
-/// source that names a domain wins and the host is joined. A realm list or sssd.conf that answered
-/// without naming one is "not joined"; an InfoPipe list none of whose paths decodes answered
-/// nothing, so it is not. When no source answered there are no rows and rc 1, so the daily sync
-/// skips the cycle instead of storing "not joined" for a host it could not read.
+/// could not be read: InfoPipe's domains, `realm list` output (a run that exited 0), sssd.conf text
+/// (an absent file reads as ""). A later source is read only when the earlier ones did not settle
+/// the answer. Only an Active Directory domain is a join: an InfoPipe domain of another provider
+/// names nothing. sssd's answer of no domain at all is final: not joined. Otherwise the first
+/// source that names a domain wins and the host is joined. A source that read cleanly and named no
+/// domain answers "not joined"; an InfoPipe list whose AD domains do not decode answered nothing,
+/// so it does not. When no source answered there are no rows and rc 1, so the daily sync skips the
+/// cycle instead of storing "not joined" for a host it could not read.
 template <typename InfoPipe, typename Realm, typename SssdConf>
-inline DomainRows linux_domain_rows(InfoPipe&& infopipe_paths, Realm&& realm_output,
+inline DomainRows linux_domain_rows(InfoPipe&& infopipe_domains, Realm&& realm_output,
                                     SssdConf&& sssd_conf_text) {
     const auto joined = [](const std::string& name) {
         return DomainRows{{"domain|" + yuzu::util::safe_output_field(name), "joined|true"}, 0};
     };
-    if (const auto paths = infopipe_paths()) {
-        if (paths->empty())
-            return {{"domain|N/A", "joined|false"}, 0}; // sssd answered: it has no domain
-        for (const auto& path : *paths) {
-            if (const auto name = sssd_domain_from_object_path(path))
-                return joined(*name);
-        }
-    }
     bool answered = false; // a source read cleanly and named no domain
+    if (const auto domains = infopipe_domains()) {
+        if (domains->empty())
+            return {{"domain|N/A", "joined|false"}, 0}; // sssd answered: it has no domain
+        bool undecoded = false;
+        for (const auto& domain : *domains) {
+            if (domain.provider != kAdProvider)
+                continue;
+            if (const auto name = sssd_domain_from_object_path(domain.path))
+                return joined(*name);
+            undecoded = true;
+        }
+        answered = !undecoded;
+    }
     if (const auto realm = realm_output()) {
         if (const auto name = parse_realm_list_domain(*realm))
             return joined(*name);

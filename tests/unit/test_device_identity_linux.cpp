@@ -14,11 +14,19 @@
 
 using namespace yuzu::device_identity::linux_dir;
 using Rows = std::vector<std::string>;
-using Paths = std::vector<std::string>;
+using Paths = std::vector<InfoPipeDomain>;
 
 namespace {
 
 const std::string kPrefix{kInfoPipeDomainsPrefix};
+
+/// An InfoPipe domain of the AD provider, and one of another provider.
+InfoPipeDomain ad(const std::string& path) {
+    return {path, std::string{kAdProvider}};
+}
+InfoPipeDomain ldap(const std::string& path) {
+    return {path, "ldap"};
+}
 const Rows kNotJoined{"domain|N/A", "joined|false"};
 
 using Infopipe = std::optional<Paths>;
@@ -131,7 +139,7 @@ TEST_CASE("parse_sssd_conf_domain: ad_domain wins, else the section name under i
 }
 
 TEST_CASE("linux_domain_rows: InfoPipe names the domain", "[device_identity][linux][ladder]") {
-    const auto a = rows_of(Paths{kPrefix + "corp_2eexample_2ecom"}, kAdRealm,
+    const auto a = rows_of(Paths{ad(kPrefix + "corp_2eexample_2ecom")}, kAdRealm,
                                      "[domain/y.test]\nid_provider = ad\n");
     CHECK(a.rc == 0);
     CHECK(a.rows == Rows{"domain|corp.example.com", "joined|true"});
@@ -149,7 +157,7 @@ TEST_CASE("linux_domain_rows: falls through InfoPipe, realm and sssd.conf in ord
     // InfoPipe closed or undecodable -> realm list
     const auto realm = rows_of(std::nullopt, kAdRealm, "[domain/y]\nid_provider = ad\n");
     CHECK(realm.rows == Rows{"domain|x.test", "joined|true"});
-    const auto undecodable = rows_of(Paths{"/bad/path"}, kAdRealm, std::nullopt);
+    const auto undecodable = rows_of(Paths{ad("/bad/path")}, kAdRealm, std::nullopt);
     CHECK(undecodable.rows == Rows{"domain|x.test", "joined|true"});
     // realm closed or without a name -> sssd.conf
     const auto conf = rows_of(std::nullopt, std::nullopt, "[domain/y.test]\nid_provider = ad\n");
@@ -159,9 +167,9 @@ TEST_CASE("linux_domain_rows: falls through InfoPipe, realm and sssd.conf in ord
     CHECK(conf_after_realm.rows == Rows{"domain|y.test", "joined|true"});
     // an undecodable InfoPipe path does not stop the later sources, nor a later decodable path
     const auto conf_after_bad_path =
-        rows_of(Paths{"/bad/path"}, std::nullopt, "[domain/y.test]\nid_provider = ad\n");
+        rows_of(Paths{ad("/bad/path")}, std::nullopt, "[domain/y.test]\nid_provider = ad\n");
     CHECK(conf_after_bad_path.rows == Rows{"domain|y.test", "joined|true"});
-    const auto later_path = rows_of(Paths{"/bad/path", kPrefix + "z_2etest"}, std::nullopt, std::nullopt);
+    const auto later_path = rows_of(Paths{ad("/bad/path"), ad(kPrefix + "z_2etest")}, std::nullopt, std::nullopt);
     CHECK(later_path.rows == Rows{"domain|z.test", "joined|true"});
 }
 
@@ -170,7 +178,7 @@ TEST_CASE("linux_domain_rows: sources that answered with no domain read N/A and 
     for (const auto& a : {rows_of(std::nullopt, "", std::nullopt),
                           rows_of(std::nullopt, std::nullopt, ""),
                           rows_of(std::nullopt, "no realm\n", "[sssd]\ndomains = a\n"),
-                          rows_of(Paths{"/bad/path"}, "no realm\n", std::nullopt)}) {
+                          rows_of(Paths{ad("/bad/path")}, "no realm\n", std::nullopt)}) {
         CHECK(a.rc == 0);
         CHECK(a.rows == kNotJoined);
     }
@@ -180,23 +188,46 @@ TEST_CASE("linux_domain_rows: no source answered gives no rows and rc 1",
           "[device_identity][linux][ladder]") {
     // every source closed, or an InfoPipe list whose paths do not decode with nothing else answering
     for (const auto& a : {rows_of(std::nullopt, std::nullopt, std::nullopt),
-                          rows_of(Paths{"/bad/path"}, std::nullopt, std::nullopt),
-                          rows_of(Paths{"/bad/path", kPrefix + "x_2"}, std::nullopt, std::nullopt)}) {
+                          rows_of(Paths{ad("/bad/path")}, std::nullopt, std::nullopt),
+                          rows_of(Paths{ad("/bad/path"), ad(kPrefix + "x_2")}, std::nullopt, std::nullopt)}) {
         CHECK(a.rc == 1);
         CHECK(a.rows.empty());
     }
 }
 
+TEST_CASE("linux_domain_rows: only an AD provider domain is a join", "[device_identity][linux][ladder]") {
+    const std::string conf = "[domain/y.test]\nid_provider = ad\n";
+    // a decodable domain of another provider names nothing: the next source decides
+    CHECK(rows_of(Paths{ldap(kPrefix + "ldap_2etest")}, kAdRealm, std::nullopt).rows ==
+          Rows{"domain|x.test", "joined|true"});
+    CHECK(rows_of(Paths{ldap(kPrefix + "ldap_2etest")}, std::nullopt, conf).rows ==
+          Rows{"domain|y.test", "joined|true"});
+    // the first AD domain is the join, wherever it sits in the list
+    CHECK(rows_of(Paths{ldap(kPrefix + "ldap_2etest"), ad(kPrefix + "ad_2etest")}, std::nullopt, std::nullopt)
+              .rows == Rows{"domain|ad.test", "joined|true"});
+    // sssd listed only other providers and nothing else could be read: answered, not a join
+    for (const auto& a : {rows_of(Paths{ldap(kPrefix + "ldap_2etest")}, std::nullopt, std::nullopt),
+                          rows_of(Paths{ldap("/bad/path")}, std::nullopt, std::nullopt),
+                          rows_of(Paths{ldap(kPrefix + "ldap_2etest")}, "no realm\n", std::nullopt)}) {
+        CHECK(a.rc == 0);
+        CHECK(a.rows == kNotJoined);
+    }
+    // an AD domain that does not decode, beside one of another provider, is still unanswered
+    const auto unread = rows_of(Paths{ldap(kPrefix + "ldap_2etest"), ad("/bad/path")}, std::nullopt, std::nullopt);
+    CHECK(unread.rc == 1);
+    CHECK(unread.rows.empty());
+}
+
 TEST_CASE("linux_domain_rows: a domain name is neutralised for the row",
           "[device_identity][linux][ladder]") {
-    const auto a = rows_of(Paths{kPrefix + "a_7cb_2etest"}, std::nullopt, std::nullopt);
+    const auto a = rows_of(Paths{ad(kPrefix + "a_7cb_2etest")}, std::nullopt, std::nullopt);
     CHECK(a.rows == Rows{"domain|a\\|b.test", "joined|true"});
 }
 
 TEST_CASE("linux_domain_rows reads a later source only when the earlier ones did not settle it",
           "[device_identity][linux][ladder]") {
     int reads = 0;
-    CHECK(rows_of(Paths{kPrefix + "a_2etest"}, realm_entry("b.test", "active-directory"), "", &reads).rows ==
+    CHECK(rows_of(Paths{ad(kPrefix + "a_2etest")}, realm_entry("b.test", "active-directory"), "", &reads).rows ==
           Rows{"domain|a.test", "joined|true"});
     CHECK(reads == 1);
     reads = 0;
