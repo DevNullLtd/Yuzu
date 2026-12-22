@@ -107,6 +107,9 @@ TEST_CASE("derived facts: marketing name is an exact table hit", "[hardware][der
     CHECK(marketing_name_from_model_identifier("Mac16,10") == "Mac mini (2024)");
     CHECK(marketing_name_from_model_identifier("MacBookAir10,1") == "MacBook Air (M1, 2020)");
     CHECK(marketing_name_from_model_identifier("Mac14,8") == "Mac Pro (2023)");
+    // Names exactly as the manufacturer's identify-your-Mac pages publish them.
+    CHECK(marketing_name_from_model_identifier("Mac15,3") == "MacBook Pro (14-inch, Nov 2023)");
+    CHECK(marketing_name_from_model_identifier("Mac15,4") == "iMac (24-inch, 2023, Two ports)");
     constexpr std::array<std::string_view, 9> nearMisses{
         "Mac14,2 ", "mac14,2", "Mac14,20", "Mac14", "MacBookPro18,3x", "Mac99,1", "",
         "MacBookPro16,1", // grammar-valid, absent from the table: no marketing name
