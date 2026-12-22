@@ -80,8 +80,11 @@ spec:
         displayName: Tags Enabled
         description: >
           Whether Imprint may write and rely on its tag on a file (ADR-3019 D14).
-          "true" is the default. This build writes no tag, so the value is stored
-          and reported and changes nothing else. Valid: "true" | "false".
+          "true" is the default. On Windows, with "true" a file Imprint hashes on
+          an NTFS volume also gets a tag, and a tag read while a volume is built
+          is a lead for the hash, never a proof; with "false" the device tag key
+          is never opened and no tag is read or written. Other OSes write no tag.
+          Valid: "true" | "false".
         validation:
           pattern: "^(true|false)$"
       budget_bytes:
@@ -369,7 +372,9 @@ metadata:
     filesystem scope the agent could not make, a store failure), each excluded directory no walk has yet
     reached, and each volume with its state and the scopes it does not cover. The index holds each file's
     default data stream and no other, so an answer from a device whose filesystems keep other content
-    streams (alternate data streams, resource forks) carries one not_indexed row naming them. It reads the
+    streams (alternate data streams, resource forks) carries one not_indexed row naming them. It also
+    reports the device tag key's state (tags|key) and, for each volume shown, what the tag work has
+    done there (written, confirmed, refuted and refused tags). It reads the
     store and starts no walk and hashes nothing. Every answer ends with one status row, the trailer, which counts the rows
     before it, so a reader can tell a whole answer from a cut one. The coverage row reads partial while
     anything is left out, and always while Imprint is switched off (off=1). On by default (an operator can
@@ -390,6 +395,8 @@ spec:
     # indexing|state|<state>
     # store|data_bytes|<n|unknown>   store|physical_bytes|<n|unknown>   store|entries|<n|unknown>
     # baseline|<starting|running|off|store_dir_unnamed|fs_scope_unavailable|plan_unreadable|plan_partial|store_error>
+    # tags|key|<off|pending|ready|unsupported|timeout|busy|unavailable:<reason>>
+    # tags|<mount>|capable=<yes|unproven>|written=<n>|hits=<n>|misses=<n>|refused=<n>
     # exclusion|<dir>|not_seen       exclusions_dropped|<n>
     # volume|<mount>|<fstype>|<state>|gen=<n>|reconciled=<time>|changed=<time>   volumes_dropped|<n>
     # gap|<scope>|<reason>|entries=<n|unknown>   gaps_dropped|<n>
@@ -400,38 +407,38 @@ spec:
       - name: row_kind
         type: string
         discriminator: true
-        values: [indexing, store, baseline, exclusion, exclusions_dropped, volume, volumes_dropped, gap, gaps_dropped, not_indexed, coverage, status]
+        values: [indexing, store, baseline, tags, exclusion, exclusions_dropped, volume, volumes_dropped, gap, gaps_dropped, not_indexed, coverage, status]
         description: 'Row shape discriminator (field 0). The status row is the last row of every answer and there is exactly one.'
         example: indexing
         platforms: [windows, linux, darwin]
       - name: field_1
         type: string
-        description: 'indexing: the word state. store: data_bytes, physical_bytes or entries. baseline: why the baseline is not indexing, or running. exclusion: the excluded directory, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX. exclusions_dropped, volumes_dropped and gaps_dropped: how many rows were left out. volume: the mount point. gap: the scope not covered. not_indexed: other_streams, the content streams beside the default data stream that filesystems on the device keep and the index does not hold. coverage: complete or partial. status: ok or failed.'
+        description: 'indexing: the word state. store: data_bytes, physical_bytes or entries. baseline: why the baseline is not indexing, or running. tags: key, or the mount point of a volume. exclusion: the excluded directory, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX. exclusions_dropped, volumes_dropped and gaps_dropped: how many rows were left out. volume: the mount point. gap: the scope not covered. not_indexed: other_streams, the content streams beside the default data stream that filesystems on the device keep and the index does not hold. coverage: complete or partial. status: ok or failed.'
         example: state
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'indexing: off, disabled_budget_too_small, measurement_failed, budget_reduction_pending, capped, paused_low_disk or active. store: the figure in whole bytes or entries, or unknown. exclusion: not_seen. volume: the filesystem type. gap: the reason. coverage: the reasons with their counts, or "-". status: the reason, a closed token, or "-".'
+        description: 'indexing: off, disabled_budget_too_small, measurement_failed, budget_reduction_pending, capped, paused_low_disk or active. store: the figure in whole bytes or entries, or unknown. tags: for key, the state of the tag key (off, pending, ready, unsupported, timeout, busy or unavailable:<reason>); for a mount, capable=yes once a tag write succeeded there, else capable=unproven. exclusion: not_seen. volume: the filesystem type. gap: the reason. coverage: the reasons with their counts, or "-". status: the reason, a closed token, or "-".'
         example: active
         platforms: [windows, linux, darwin]
       - name: field_3
         type: string
-        description: 'volume: the volume state. gap: entries=<n> or entries=unknown. status: volumes=<n>.'
+        description: 'volume: the volume state. tags (a mount): written=<n>, the tags written. gap: entries=<n> or entries=unknown. status: volumes=<n>.'
         example: current
         platforms: [windows, linux, darwin]
       - name: field_4
         type: string
-        description: 'volume: gen=<n>, the volume coverage generation. status: gaps=<n>.'
+        description: 'volume: gen=<n>, the volume coverage generation. tags (a mount): hits=<n>, the tags a hash confirmed (a lead it matched, or a tag already right). status: gaps=<n>.'
         example: gen=3
         platforms: [windows, linux, darwin]
       - name: field_5
         type: string
-        description: 'volume: reconciled=<time>, seconds since the epoch. status: exclusions=<n>, the exclusion rows.'
+        description: 'volume: reconciled=<time>, seconds since the epoch. tags (a mount): misses=<n>, the leads a hash refuted. status: exclusions=<n>, the exclusion rows.'
         example: reconciled=1763251200
         platforms: [windows, linux, darwin]
       - name: field_6
         type: string
-        description: 'volume: changed=<time>, seconds since the epoch. status: rows=<n>, the number of rows before this one.'
+        description: 'volume: changed=<time>, seconds since the epoch. tags (a mount): refused=<n>, the tag writes the file or volume refused. status: rows=<n>, the number of rows before this one.'
         example: changed=1763251200
         platforms: [windows, linux, darwin]
 
