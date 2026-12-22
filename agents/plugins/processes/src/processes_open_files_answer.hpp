@@ -12,12 +12,22 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <string>
+#include <string_view>
+#include <vector>
 
+#include <constraint_accumulator.hpp>
 #include <helper_budget.hpp> // HelperBudget, hash_unavailable
 #include <open_descriptors_hash.hpp>
+#include <open_descriptors_model.hpp>
 
+#include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/agent/open_descriptor_hash.hpp>
+
+#include "processes_filters.hpp"
+#include "processes_open_files_rows.hpp"
 
 namespace yuzu::processes {
 
@@ -49,6 +59,183 @@ template <typename Call>
     out.field = yuzu::agent::descriptor_hash_field(read);
     out.budget_cut = completed && read.outcome == yuzu::shared::DescriptorHashOutcome::too_large &&
                      limit < yuzu::agent::kDescriptorHashByteCeiling;
+    return out;
+}
+
+/// The rows to write, the summary row last. An empty provenance is a complete answer.
+struct OpenFilesAnswer {
+    std::vector<std::string> rows;
+    std::string provenance;
+};
+
+namespace open_files_detail {
+
+constexpr std::string_view kDeviceFormPrefix = "\\Device\\";
+
+/// A hash field of a file that holds no file content to hash: the object is no file, so a digest
+/// is not a gap in the answer.
+[[nodiscard]] inline bool is_no_file(std::string_view field) {
+    return field == "hash_unavailable:not_regular" || field == "hash_unavailable:memfd";
+}
+
+/// Whether the field is a marker (a digest has none).
+[[nodiscard]] inline bool is_marker(std::string_view field) {
+    return field.starts_with(yuzu::shared::kHashUnavailablePrefix);
+}
+
+} // namespace open_files_detail
+
+/// The answer of `open_files` from what the listing returned. `display(name)` answers the DosPath
+/// a name is shown as (the identity on a host that has no device paths); `hash(process,
+/// descriptor)` answers the DescriptorHash of a `file` row and is called only for a row that passed
+/// the `pid`, `kind` and `path` filters. `volume_map_complete` says whether a Windows path left in
+/// device form is a path no volume names.
+///
+/// The `sha256` filter regards regular files only: a row that is not a `file`, a pid-only endpoint
+/// row, and a `file` row the hash answered `not_regular` or `memfd` for, are a definite no; a
+/// `file` row whose digest could not be obtained is unevaluated. A `path` filter on a name that was
+/// not read is unevaluated, and on a path left in device form under an incomplete volume map it is
+/// unevaluated unless the path holds the text.
+template <typename Display, typename Hash>
+[[nodiscard]] OpenFilesAnswer
+build_open_files_answer(yuzu::agent::BoundedStatus listing_status,
+                        const yuzu::shared::OpenDescriptorList& list, const Filters& filters,
+                        bool volume_map_complete, const Display& display, const Hash& hash) {
+    using yuzu::agent::BoundedStatus;
+    using yuzu::shared::EndpointState;
+    namespace cause = open_files_cause;
+    OpenFilesAnswer out;
+    OpenFilesSummary summary;
+    yuzu::shared::ConstraintAccumulator causes;
+
+    if (listing_status != BoundedStatus::Completed ||
+        list.outcome == yuzu::shared::ListOutcome::failed) {
+        std::string why{listing_status != BoundedStatus::Completed
+                            ? yuzu::agent::bounded_cause(listing_status)
+                            : list.list_error != 0 ? "os_error_" + std::to_string(list.list_error)
+                                                   : std::string{"empty"}};
+        summary.verdict = "not_listed";
+        summary.causes = std::string{cause::kNotListed} + why;
+        out.rows.push_back(open_files_summary_row(summary));
+        out.provenance = "processes:open_files:" + summary.causes;
+        return out;
+    }
+
+    bool hash_gap = false, hash_budget_cut = false, map_unevaluated = false;
+    for (const yuzu::shared::ProcessDescriptors& p : list.processes) {
+        if (filters.pid && p.pid != *filters.pid)
+            continue;
+        if (const auto why = process_outcome_cause(p.outcome); !why.empty())
+            causes.add_failure(why);
+        if (!yuzu::shared::outcome_has_rows(p.outcome)) {
+            ++summary.processes_unread;
+            continue;
+        }
+        ++summary.processes;
+        summary.descriptors_unread += p.vanished + p.refused + p.stalled;
+        if (p.vanished != 0)
+            causes.add_failure(cause::kDescriptorsVanished);
+        if (p.refused != 0)
+            causes.add_failure(cause::kDescriptorsRefused);
+        if (p.stalled != 0)
+            causes.add_failure(cause::kHandlesStalled);
+
+        for (const yuzu::shared::OpenDescriptor& d : p.rows) {
+            ++summary.descriptors;
+            const std::string_view kind = descriptor_kind_token(d.kind);
+            if (filters.kind && *filters.kind != kind)
+                continue;
+            // The name as shown, and the path filter's verdict on it.
+            DosPath shown;
+            if (d.name)
+                shown = display(*d.name);
+            FilterVerdict verdict = FilterVerdict::yes;
+            bool by_map = false;
+            if (filters.path) {
+                if (!d.name) {
+                    verdict = FilterVerdict::unevaluated;
+                } else if (detail::contains(std::string_view{shown.text}, *filters.path) ==
+                           FilterVerdict::yes) {
+                    verdict = FilterVerdict::yes;
+                } else if (!shown.mapped && !volume_map_complete &&
+                           shown.text.starts_with(open_files_detail::kDeviceFormPrefix)) {
+                    verdict = FilterVerdict::unevaluated;
+                    by_map = true;
+                } else {
+                    verdict = FilterVerdict::no;
+                }
+            }
+            if (verdict == FilterVerdict::no)
+                continue;
+            std::string sha256;
+            if (d.kind == yuzu::shared::DescriptorKind::file) {
+                const DescriptorHash hashed = hash(p, d);
+                sha256 = hashed.field;
+                if (open_files_detail::is_marker(sha256) && !open_files_detail::is_no_file(sha256)) {
+                    ++summary.hash_unavailable;
+                    // The time or helpers left decided it, or the file did.
+                    (hashed.budget_cut ? hash_budget_cut : hash_gap) = true;
+                }
+            }
+            if (filters.sha256) {
+                FilterVerdict one;
+                if (d.kind != yuzu::shared::DescriptorKind::file ||
+                    open_files_detail::is_no_file(sha256))
+                    one = FilterVerdict::no;
+                else if (open_files_detail::is_marker(sha256))
+                    one = FilterVerdict::unevaluated;
+                else
+                    one = detail::verdict_of(ascii_lower(sha256) == *filters.sha256);
+                if (one == FilterVerdict::no)
+                    continue;
+                verdict = std::max(verdict, one);
+            }
+            if (verdict == FilterVerdict::unevaluated) {
+                ++summary.filter_unevaluated;
+                map_unevaluated = map_unevaluated || by_map;
+                continue;
+            }
+            const yuzu::shared::SocketEndpoint* endpoint =
+                d.endpoint_state == EndpointState::joined && d.endpoint_index < list.endpoints.size()
+                    ? &list.endpoints[d.endpoint_index]
+                    : nullptr;
+            yuzu::shared::Field<std::string> name = d.name;
+            if (d.name)
+                name = shown.text;
+            out.rows.push_back(format_descriptor_row(p.pid, d, name, sha256, endpoint));
+        }
+
+        // Endpoints the OS ties to the process and not to one handle: no name, no file, no digest.
+        for (const std::uint32_t index : p.pid_endpoints) {
+            ++summary.descriptors;
+            if ((filters.kind && *filters.kind != "socket") || filters.path || filters.sha256 ||
+                index >= list.endpoints.size())
+                continue;
+            out.rows.push_back(format_endpoint_row(p.pid, list.endpoints[index]));
+        }
+    }
+
+    if (const auto why = list_outcome_cause(list.outcome); !why.empty())
+        causes.add_failure(why);
+    if (list.not_read != 0)
+        causes.add_failure(cause::kProcessesNotRead);
+    if (!list.endpoint_tables_complete)
+        causes.add_failure(cause::kEndpointTables);
+    if (hash_gap)
+        causes.add_failure(cause::kHashUnavailable);
+    if (hash_budget_cut)
+        causes.add_failure(cause::kHashBudget);
+    if (summary.filter_unevaluated != 0)
+        causes.add_failure(cause::kFilterUnevaluated);
+    if (map_unevaluated)
+        causes.add_failure(cause::kVolumeNames);
+
+    if (causes.any_failure()) {
+        summary.verdict = "partial";
+        summary.causes = causes.reason();
+        out.provenance = "processes:open_files:" + summary.causes;
+    }
+    out.rows.push_back(open_files_summary_row(summary));
     return out;
 }
 
