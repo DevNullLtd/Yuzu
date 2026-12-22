@@ -15,6 +15,7 @@
 #include "mcp_input_schema.hpp" // input-schema subset compiler (#2405 C8 pre-approval gate)
 #include "mcp_instruction_execute.hpp" // execute_instruction_definition: bounds + rendering over instruction_execute (#2146)
 #include "mcp_instruction_authoring.hpp" // the nine instruction-definition / instruction-set authoring twins (#2146 batch C)
+#include "mcp_gate_refusal.hpp" // GateRefusalAnswer: every gate refusal on /mcp/v1/ is a JSON-RPC error
 #include "mcp_jsonrpc.hpp"
 #include "discovered_devices_model.hpp" // list_discovered_devices shared builders
 #include "mcp_orientation.hpp" // shared initialize.instructions / yuzu://about source (2g PR 1)
@@ -9279,6 +9280,7 @@ McpServer::HandlerFn McpServer::build_handler(
 
     // ── POST /mcp/v1/ — Main JSON-RPC 2.0 endpoint ───────────────────────
     return [=](const httplib::Request& req, httplib::Response& res) {
+        const GateRefusalAnswer gate_refusal_answer(req, res);
         res.set_header("Content-Type", "application/json");
 
         // Session-lifecycle audit routed through the shared behavioural-audit
@@ -39230,6 +39232,7 @@ McpServer::HandlerFn McpServer::build_get_handler(AuthFn auth_fn, AuditFn audit_
                                                   StreamPrincipalAuditFn principal_audit_fn) {
     const std::vector<std::string> origins = std::move(allowed_origins);
     return [=](const httplib::Request& req, httplib::Response& res) {
+        const GateRefusalAnswer gate_refusal_answer(req, res);
         // NOTE: no up-front Content-Type here. httplib's set_header EMPLACES into a
         // multimap without erasing, while set_chunked_content_provider only
         // set_header's its own type — so an application/json set here would ride
@@ -39331,6 +39334,7 @@ McpServer::HandlerFn McpServer::build_delete_handler(AuthFn auth_fn, AuditFn aud
                                                      std::vector<std::string> allowed_origins) {
     const std::vector<std::string> origins = std::move(allowed_origins);
     return [=](const httplib::Request& req, httplib::Response& res) {
+        const GateRefusalAnswer gate_refusal_answer(req, res);
         res.set_header("Content-Type", "application/json");
         auto session_audit = [&](const char* action, const char* result,
                                  const std::string& target_id, const std::string& detail) {

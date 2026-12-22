@@ -5,12 +5,15 @@
 /// The one place a REST-shaped gate refusal becomes a JSON-RPC error on `/mcp/v1/`.
 /// Every gate (authentication, permission, list read, fleet read, service scope) writes
 /// REST's A4 envelope into the response and returns; the MCP handlers answer that response
-/// as JSON-RPC instead. `gate_refusal_as_jsonrpc` is the pure rewrite.
+/// as JSON-RPC instead. `gate_refusal_as_jsonrpc` is the pure rewrite; `GateRefusalAnswer` applies
+/// it once, at the top of each handler, so no gate and no call site needs its own guard.
 
 #include "mcp_jsonrpc.hpp"
 #include "rest_a4_envelope.hpp" // detail::make_correlation_id
 
+#include <httplib.h>
 #include <nlohmann/json.hpp>
+#include <spdlog/spdlog.h>
 
 #include <optional>
 #include <string>
@@ -80,5 +83,32 @@ inline std::optional<std::string> gate_refusal_as_jsonrpc(std::string_view reque
                                        : "authorization unavailable";
     return error_response(id, gate_refusal_code(http_status), message, data.dump());
 }
+
+/// Built first in the POST, GET and DELETE handlers of `/mcp/v1/`: when the handler returns, a
+/// refusal a gate left in `res` as REST's A4 envelope becomes the JSON-RPC error (see
+/// gate_refusal_as_jsonrpc). The status the gate set is kept. The request id is read from the
+/// body on POST only: GET and DELETE answer a null id whatever body the client sent.
+class GateRefusalAnswer {
+public:
+    GateRefusalAnswer(const httplib::Request& req, httplib::Response& res) noexcept
+        : req_(req), res_(res) {}
+    GateRefusalAnswer(const GateRefusalAnswer&) = delete;
+    GateRefusalAnswer& operator=(const GateRefusalAnswer&) = delete;
+    ~GateRefusalAnswer() {
+        try {
+            const std::string_view request_body =
+                req_.method == "POST" ? std::string_view(req_.body) : std::string_view();
+            if (auto answer = gate_refusal_as_jsonrpc(request_body, res_.status, res_.body,
+                                                      res_.get_header_value("X-Correlation-Id")))
+                res_.set_content(std::move(*answer), "application/json");
+        } catch (...) { // the refusal stays as the gate wrote it
+            spdlog::warn("mcp: could not answer a gate refusal as JSON-RPC; the REST body stays");
+        }
+    }
+
+private:
+    const httplib::Request& req_;
+    httplib::Response& res_;
+};
 
 } // namespace yuzu::server::mcp

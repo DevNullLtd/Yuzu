@@ -3,7 +3,6 @@
 #include "auth_routes.hpp"
 #include "authz_model.hpp"
 #include "authz_topology_floor.hpp" // #4031: topology_floor_applies — see this gate's floor-check block
-#include "mcp_gate_refusal.hpp" // mcp::gate_refusal_as_jsonrpc: the MCP surface answers a gate refusal as a JSON-RPC error
 #include "mcp_policy.hpp" // mcp::tier_allows — #3290 Phase 2 caller-class parity with require_permission/require_list_read
 #include "rbac_store.hpp" // kRbacErr*: the store error strings ceiling_degrade_reason matches
 #include "rest_a4_envelope_http.hpp"
@@ -12,7 +11,6 @@
 #include <yuzu/log_token.hpp>
 #include <yuzu/metrics.hpp> // MetricsRegistry: #4031 topology-floor-denied counter
 
-#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
 #include <cassert>
@@ -22,37 +20,6 @@
 #include <unordered_set>
 
 namespace yuzu::server {
-
-namespace {
-
-/// Built first in a gate that renders its own refusal: when the gate returns with a refusal in
-/// `res` and the request is an MCP call, the refusal becomes the JSON-RPC error. A REST request
-/// and an admit leave `res` as it is.
-class McpRefusalAnswer {
-public:
-    McpRefusalAnswer(const httplib::Request& req, httplib::Response& res) noexcept
-        : req_(req), res_(res) {}
-    McpRefusalAnswer(const McpRefusalAnswer&) = delete;
-    McpRefusalAnswer& operator=(const McpRefusalAnswer&) = delete;
-    ~McpRefusalAnswer() {
-        if (res_.status < 400 || !req_.path.starts_with("/mcp/v1"))
-            return;
-        try {
-            if (const auto answer = mcp::gate_refusal_as_jsonrpc(
-                    req_.body, res_.status, res_.body, res_.get_header_value("X-Correlation-Id"))) {
-                res_.body = *answer;
-                res_.set_header("Content-Type", "application/json");
-            }
-        } catch (...) { // an answer that cannot be rewritten stays the gate's own refusal
-        }
-    }
-
-private:
-    const httplib::Request& req_;
-    httplib::Response& res_;
-};
-
-} // namespace
 
 void authz::seed_service_scope_unrestricted_refusal_metrics(yuzu::MetricsRegistry& metrics) {
     metrics.describe("yuzu_server_authz_service_scope_unrestricted_refused_total",
@@ -225,7 +192,6 @@ std::expected<authz::ListAuthority, authz::GateFailure>
 AuthRoutes::require_fleet_read(const httplib::Request& req, httplib::Response& res,
                                const std::string& securable_type, const std::string& operation,
                                std::optional<auth::Session>* admitted_session) {
-    const McpRefusalAnswer mcp_refusal_answer(req, res);
     auto session = require_auth(req, res);
     if (!session)
         // require_auth already wrote the 401 response (unaudited — matches
