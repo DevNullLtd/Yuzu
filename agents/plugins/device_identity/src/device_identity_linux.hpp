@@ -7,10 +7,13 @@
  * or as an object-path list, with nullopt for a source that could not be read.
  */
 
+#include <charconv>
 #include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 #include <ini_parse.hpp>
@@ -24,16 +27,6 @@ inline constexpr std::size_t kMaxDomainName = 253;
 inline constexpr std::string_view kInfoPipeDomainsPrefix = "/org/freedesktop/sssd/infopipe/Domains/";
 
 namespace detail {
-
-inline int hex_value(char c) {
-    if (c >= '0' && c <= '9')
-        return c - '0';
-    if (c >= 'a' && c <= 'f')
-        return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F')
-        return c - 'A' + 10;
-    return -1;
-}
 
 inline bool is_name(std::string_view name) {
     return !name.empty() && name.size() <= kMaxDomainName &&
@@ -56,11 +49,12 @@ inline std::optional<std::string> sssd_domain_from_object_path(std::string_view 
         if (c == '_') {
             if (i + 2 >= label.size())
                 return std::nullopt; // truncated escape
-            const int hi = detail::hex_value(label[i + 1]);
-            const int lo = detail::hex_value(label[i + 2]);
-            if (hi < 0 || lo < 0)
-                return std::nullopt;
-            name += static_cast<char>(hi * 16 + lo);
+            const char* hex = label.data() + i + 1;
+            unsigned byte = 0;
+            const auto [end, ec] = std::from_chars(hex, hex + 2, byte, 16);
+            if (ec != std::errc{} || end != hex + 2)
+                return std::nullopt; // not two hex digits
+            name += static_cast<char>(byte);
             i += 2;
         } else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
             name += c;
