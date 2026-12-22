@@ -8,7 +8,9 @@ Owner: `server/core/src/outbound_pack.{hpp,cpp}` (`parse_pack`, `load_packs`). W
 may hold is judged by `validate_definitions`; the rules are in
 [`outbound-delivery-contract.md`](outbound-delivery-contract.md).
 
-No pack ships yet, and nothing sends a request.
+One pack ships, [`servicenow_table`](outbound-servicenow-pack.md). A request is sent only when an
+administrator has created a connection that allows one of its definitions and has submitted a request
+for it.
 
 ## Adding a pack
 
@@ -32,8 +34,8 @@ the outbound engine disabled. The log line is:
 
 `<fault>` is a `PackFaultCode` name, `<place>` a path of key or member names and array indexes, `<id>` the definition id when it is a valid identifier (else empty), and `<detail>` the
 JSON fault or definition fault name when there is one (else `none`). Apart from that id, no value
-and no unknown key from the pack is logged. With no shipped pack the server starts as before and logs that 0 packs
-were validated.
+and no unknown key from the pack is logged. On success the server logs how many shipped
+packs were validated.
 
 ## Schema
 

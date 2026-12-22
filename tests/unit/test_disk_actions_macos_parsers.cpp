@@ -106,6 +106,88 @@ TEST_CASE("macos partitions: a failed source carries its token and no rows",
     CHECK(r.data_rows.empty());
 }
 
+TEST_CASE("macos partitions_report: a failed disks read is the exact constrained answer",
+          "[disk_actions][macos_parsers]") {
+    const auto r = macos::partitions_report(
+        []() -> std::expected<std::vector<PhysicalDisk>, std::string> {
+            return std::unexpected("macos:diskutil_list:exit_1");
+        });
+    CHECK(r.level == partitions::Level::Constrained);
+    CHECK(r.status_row == "status|partitions|constrained|macos:diskutil_list:exit_1");
+    CHECK(r.data_rows.empty());
+}
+
+TEST_CASE("macos partitions_report: a read disk list gives the rows of the builder",
+          "[disk_actions][macos_parsers]") {
+    int reads = 0;
+    const auto r = macos::partitions_report(
+        [&]() -> std::expected<std::vector<PhysicalDisk>, std::string> {
+            ++reads;
+            return boot_disk();
+        });
+    CHECK(reads == 1);
+    CHECK(r.status_row == kStatusPartitionsOk);
+    CHECK(r.data_rows == build_partitions_report(boot_disk(), "").data_rows);
+}
+
+TEST_CASE("macos topology_report: a failed containers read does not read the disks",
+          "[disk_actions][macos_parsers]") {
+    int container_reads = 0;
+    int disk_reads = 0;
+    const auto r = macos::topology_report(
+        [&]() -> std::expected<std::vector<ApfsContainer>, std::string> {
+            ++container_reads;
+            return std::unexpected("macos:diskutil_apfs_list:deadline_exceeded");
+        },
+        [&]() -> std::expected<std::vector<PhysicalDisk>, std::string> {
+            ++disk_reads;
+            return boot_disk();
+        });
+    CHECK(container_reads == 1);
+    CHECK(disk_reads == 0);
+    CHECK(r.status_row == "status|topology|constrained|macos:diskutil_apfs_list:deadline_exceeded");
+    CHECK(r.data_rows.empty());
+}
+
+TEST_CASE("macos topology_report: a failed disks read after the containers is its own token",
+          "[disk_actions][macos_parsers]") {
+    int disk_reads = 0;
+    const auto r = macos::topology_report(
+        []() -> std::expected<std::vector<ApfsContainer>, std::string> {
+            return boot_containers();
+        },
+        [&]() -> std::expected<std::vector<PhysicalDisk>, std::string> {
+            ++disk_reads;
+            return std::unexpected("macos:diskutil_list:exit_1");
+        });
+    CHECK(disk_reads == 1);
+    CHECK(r.status_row == "status|topology|constrained|macos:diskutil_list:exit_1");
+    CHECK(r.data_rows.empty());
+}
+
+TEST_CASE("macos topology_report: containers then disks give the rows of the boot layout",
+          "[disk_actions][macos_parsers]") {
+    std::vector<int> order;
+    const auto r = macos::topology_report(
+        [&]() -> std::expected<std::vector<ApfsContainer>, std::string> {
+            order.push_back(0);
+            return boot_containers();
+        },
+        [&]() -> std::expected<std::vector<PhysicalDisk>, std::string> {
+            order.push_back(1);
+            return boot_disk();
+        });
+    CHECK(order == std::vector<int>{0, 1});
+    CHECK(r.status_row == kStatusTopologyOk);
+    REQUIRE(r.data_rows.size() == 3);
+    CHECK(r.data_rows[0] == "topology|apfs_container|disk1|00000000-0000-4000-8000-000000000001|"
+                            "disk0s1|diskutil");
+    CHECK(r.data_rows[1] == "topology|apfs_container|disk2|00000000-0000-4000-8000-000000000002|"
+                            "disk0s3|diskutil");
+    CHECK(r.data_rows[2] == "topology|apfs_container|disk3|00000000-0000-4000-8000-000000000003|"
+                            "disk0s2|diskutil");
+}
+
 TEST_CASE("macos partitions: a pipe in the type is escaped once", "[disk_actions][macos_parsers]") {
     const auto r = build_partitions_report({{"disk0", {part("disk0s1", "a|b\\c")}}}, "");
     REQUIRE(r.data_rows.size() == 1);
@@ -194,6 +276,16 @@ TEST_CASE("macos topology: an APFS partition no container claims is uncovered",
     }
 }
 
+TEST_CASE("macos topology: no partitions and an uncovered store give both tokens in order",
+          "[disk_actions][macos_parsers]") {
+    // A disk with no partition at all, and a container whose store is that whole disk.
+    const auto r = build_topology_report({{"disk3", "U", {"disk0"}}}, {{"disk0", {}}}, "");
+    CHECK(r.level == partitions::Level::Constrained);
+    CHECK(r.reason == "macos:topology:no_partitions," + kUncovered);
+    CHECK(r.status_row == "status|topology|constrained|macos:topology:no_partitions," + kUncovered);
+    CHECK(r.data_rows.empty());
+}
+
 TEST_CASE("macos topology: one visible container cannot hide a missing one",
           "[disk_actions][macos_parsers]") {
     const auto r = build_topology_report({boot_containers()[1]}, boot_disk(), "");
@@ -264,7 +356,8 @@ TEST_CASE("macos disk tokens: a finished run maps to a value or the whole token"
     struct Case {
         const char* name;
         TerminationReason why;
-        bool tool_ran;
+        bool tool_ran;   ///< the convenience flags are deliberately free of the reason
+        bool timed_out;  ///< (the cause follows termination_reason alone)
         int exit_code;
         bool truncated;
         const char* cause; ///< what follows the prefix; empty for a parsed run
@@ -272,27 +365,34 @@ TEST_CASE("macos disk tokens: a finished run maps to a value or the whole token"
     };
     constexpr TerminationReason kExit = TerminationReason::exited;
     for (const Case c : {
-             Case{"deadline", TerminationReason::deadline, true, -1, false, "deadline_exceeded",
-                  false},
-             Case{"cancelled", TerminationReason::cancelled, true, -1, false, "deadline_exceeded",
-                  false},
-             Case{"deadline before the tool ran", TerminationReason::deadline, false, -1, false,
+             Case{"deadline", TerminationReason::deadline, true, true, -1, false,
                   "deadline_exceeded", false},
-             Case{"spawn error", TerminationReason::spawn_error, false, -1, false, "spawn_error",
+             Case{"cancelled", TerminationReason::cancelled, true, true, -1, false,
+                  "deadline_exceeded", false},
+             Case{"deadline before the tool ran", TerminationReason::deadline, false, true, -1,
+                  false, "deadline_exceeded", false},
+             Case{"deadline with both flags clear", TerminationReason::deadline, false, false, -1,
+                  false, "deadline_exceeded", false},
+             Case{"spawn error", TerminationReason::spawn_error, false, false, -1, false,
+                  "spawn_error", false},
+             Case{"spawn error with both flags set", TerminationReason::spawn_error, true, true,
+                  -1, false, "spawn_error", false},
+             Case{"signalled", TerminationReason::signaled, true, false, -1, false, "terminated",
                   false},
-             Case{"signalled", TerminationReason::signaled, true, -1, false, "terminated", false},
-             Case{"line limit", TerminationReason::line_limit, true, -1, false, "terminated",
-                  false},
-             Case{"non-zero exit", kExit, true, 1, false, "exit_1", false},
-             Case{"truncated", kExit, true, 0, true, "output_truncated", false},
-             Case{"parse error", kExit, true, 0, false, "shape_unrecognised", true},
-             Case{"parsed", kExit, true, 0, false, "", true},
+             Case{"line limit", TerminationReason::line_limit, true, false, -1, false,
+                  "terminated", false},
+             Case{"non-zero exit", kExit, true, false, 1, false, "exit_1", false},
+             Case{"clean exit with timed_out set", kExit, true, true, 0, false,
+                  "shape_unrecognised", true},
+             Case{"truncated", kExit, true, false, 0, true, "output_truncated", false},
+             Case{"parse error", kExit, true, false, 0, false, "shape_unrecognised", true},
+             Case{"parsed", kExit, true, false, 0, false, "", true},
          }) {
         CAPTURE(c.name);
         SubprocessResult r;
         r.termination_reason = c.why;
         r.tool_ran = c.tool_ran;
-        r.timed_out = c.why == TerminationReason::deadline || c.why == TerminationReason::cancelled;
+        r.timed_out = c.timed_out;
         r.exit_code = c.exit_code;
         r.output_truncated = c.truncated;
         r.output = "bytes";
@@ -471,5 +571,170 @@ TEST_CASE("macos plist: a document of the wrong shape", "[disk_actions][macos_pl
     const auto containers = macos::parse_apfs_containers(kNumberStore);
     REQUIRE_FALSE(containers.has_value());
     CHECK(containers.error() == "shape_unrecognised");
+}
+namespace {
+
+/// A one-disk list whose single partition holds `member`, and a one-disk list whose disk holds
+/// `disk_member` in place of its Partitions array.
+std::string list_with_partition(std::string_view member) {
+    return "<plist version=\"1.0\"><dict><key>AllDisksAndPartitions</key><array><dict>"
+           "<key>DeviceIdentifier</key><string>disk0</string><key>Partitions</key><array><dict>" +
+           std::string{member} + "</dict></array></dict></array></dict></plist>";
+}
+
+std::string list_with_disk_member(std::string_view disk_member) {
+    return "<plist version=\"1.0\"><dict><key>AllDisksAndPartitions</key><array><dict>"
+           "<key>DeviceIdentifier</key><string>disk0</string>" +
+           std::string{disk_member} + "</dict></array></dict></plist>";
+}
+
+} // namespace
+
+TEST_CASE("macos plist: each wrong-typed member of a partition rejects the document",
+          "[disk_actions][macos_plist]") {
+    struct Case {
+        const char* name;
+        std::string bytes;
+    };
+    const Case cases[] = {
+        {"DeviceIdentifier not a string", list_with_partition("<key>DeviceIdentifier</key><integer>1</integer>")},
+        {"Content not a string", list_with_partition("<key>Content</key><array/>")},
+        {"MountPoint not a string", list_with_partition("<key>MountPoint</key><true/>")},
+        {"Size is a string", list_with_partition("<key>Size</key><string>1</string>")},
+        {"Size is negative", list_with_partition("<key>Size</key><integer>-1</integer>")},
+        {"Size is not integral", list_with_partition("<key>Size</key><real>1.5</real>")},
+        {"Partitions not an array", list_with_disk_member("<key>Partitions</key><string>x</string>")},
+        {"a Partitions entry not a dict", list_with_disk_member("<key>Partitions</key><array><string>x</string></array>")},
+        {"disk DeviceIdentifier not a string", "<plist version=\"1.0\"><dict><key>AllDisksAndPartitions</key><array><dict><key>DeviceIdentifier</key><integer>1</integer></dict></array></dict></plist>"},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.name);
+        const auto disks = macos::parse_physical_disks(c.bytes);
+        REQUIRE_FALSE(disks.has_value());
+        CHECK(disks.error() == "shape_unrecognised");
+    }
+}
+
+TEST_CASE("macos plist: a disk with no Partitions key is a disk with no partitions",
+          "[disk_actions][macos_plist]") {
+    const auto disks = macos::parse_physical_disks(list_with_disk_member(""));
+    REQUIRE(disks.has_value());
+    REQUIRE(disks->size() == 1);
+    CHECK((*disks)[0].id == "disk0");
+    CHECK((*disks)[0].partitions.empty());
+}
+
+TEST_CASE("macos plist: a size at the top of the signed range is read, one past it is refused",
+          "[disk_actions][macos_plist]") {
+    const auto at_limit = macos::parse_physical_disks(
+        list_with_partition("<key>Size</key><integer>9223372036854775807</integer>"));
+    REQUIRE(at_limit.has_value());
+    CHECK((*at_limit)[0].partitions[0].size == 9223372036854775807ULL);
+    const auto past = macos::parse_physical_disks(
+        list_with_partition("<key>Size</key><integer>9223372036854775808</integer>"));
+    REQUIRE_FALSE(past.has_value());
+    CHECK(past.error() == "shape_unrecognised");
+}
+
+TEST_CASE("macos plist: the fixture bytes through the runner mapping give the exact rows",
+          "[disk_actions][macos_plist]") {
+    yuzu::agent::SubprocessResult run;
+    run.termination_reason = yuzu::agent::TerminationReason::exited;
+    run.tool_ran = true;
+    run.exit_code = 0;
+    run.output = kListPlist;
+    const auto disks = macos::diskutil_run_result(run, "macos:diskutil_list:",
+                                                  macos::parse_physical_disks);
+    REQUIRE(disks.has_value());
+    const auto r = build_partitions_report(*disks, "");
+    CHECK(r.status_row == kStatusPartitionsOk);
+    REQUIRE(r.data_rows.size() == 2);
+    CHECK(r.data_rows[0] == "partition|disk0|disk0s1|524288000|Apple_APFS_ISC|-|diskutil");
+    CHECK(r.data_rows[1] == "partition|disk0|disk0s2|-|EFI|/Volumes/EFI|diskutil");
+}
+
+TEST_CASE("macos plist: a deadline run never reaches the parser and gives the bounded token",
+          "[disk_actions][macos_plist]") {
+    yuzu::agent::SubprocessResult run;
+    run.termination_reason = yuzu::agent::TerminationReason::deadline;
+    run.output = kListPlist;
+    int parsed = 0;
+    const auto disks = macos::diskutil_run_result(
+        run, "macos:diskutil_list:",
+        [&](std::string_view bytes) {
+            ++parsed;
+            return macos::parse_physical_disks(bytes);
+        });
+    REQUIRE_FALSE(disks.has_value());
+    CHECK(disks.error() == "macos:diskutil_list:deadline_exceeded");
+    CHECK(parsed == 0);
+}
+namespace {
+
+std::string apfs_with_container(std::string_view member) {
+    return "<plist version=\"1.0\"><dict><key>Containers</key><array><dict>" + std::string{member} +
+           "</dict></array></dict></plist>";
+}
+
+} // namespace
+
+TEST_CASE("macos plist: each wrong-typed member of a container rejects the document",
+          "[disk_actions][macos_plist]") {
+    struct Case {
+        const char* name;
+        std::string bytes;
+    };
+    const Case cases[] = {
+        {"ContainerReference not a string", apfs_with_container("<key>ContainerReference</key><integer>1</integer>")},
+        {"APFSContainerUUID not a string", apfs_with_container("<key>APFSContainerUUID</key><true/>")},
+        {"PhysicalStores not an array", apfs_with_container("<key>PhysicalStores</key><string>x</string>")},
+        {"a PhysicalStores entry not a dict", apfs_with_container("<key>PhysicalStores</key><array><string>x</string></array>")},
+        {"a store DeviceIdentifier not a string", apfs_with_container("<key>PhysicalStores</key><array><dict><key>DeviceIdentifier</key><array/></dict></array>")},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.name);
+        const auto containers = macos::parse_apfs_containers(c.bytes);
+        REQUIRE_FALSE(containers.has_value());
+        CHECK(containers.error() == "shape_unrecognised");
+    }
+}
+
+TEST_CASE("macos plist: a container with no PhysicalStores has no stores and is not reported",
+          "[disk_actions][macos_plist]") {
+    const auto containers = macos::parse_apfs_containers(apfs_with_container(
+        "<key>ContainerReference</key><string>disk7</string>"));
+    REQUIRE(containers.has_value());
+    REQUIRE(containers->size() == 1);
+    CHECK((*containers)[0].reference == "disk7");
+    CHECK((*containers)[0].stores.empty());
+    const auto r = build_topology_report(*containers, boot_disk(), "");
+    CHECK(r.level == partitions::Level::Constrained); // boot_disk's APFS stores have no container
+    CHECK(r.data_rows.empty());
+}
+
+TEST_CASE("macos plist: the apfs fixture through the runner mapping and the composition",
+          "[disk_actions][macos_plist]") {
+    const auto run_of = [](const char* bytes) {
+        yuzu::agent::SubprocessResult run;
+        run.termination_reason = yuzu::agent::TerminationReason::exited;
+        run.tool_ran = true;
+        run.exit_code = 0;
+        run.output = bytes;
+        return run;
+    };
+    const auto r = macos::topology_report(
+        [&] {
+            return macos::diskutil_run_result(run_of(kApfsPlist), "macos:diskutil_apfs_list:",
+                                              macos::parse_apfs_containers);
+        },
+        [&] {
+            return macos::diskutil_run_result(run_of(kListPlist), "macos:diskutil_list:",
+                                              macos::parse_physical_disks);
+        });
+    // disk0s2 is the fixture's EFI partition, so no APFS store is left uncovered.
+    CHECK(r.status_row == kStatusTopologyOk);
+    REQUIRE(r.data_rows.size() == 1);
+    CHECK(r.data_rows[0] == "topology|apfs_container|disk1|00000000-0000-4000-8000-000000000001|"
+                            "disk0s1|diskutil");
 }
 #endif // __APPLE__

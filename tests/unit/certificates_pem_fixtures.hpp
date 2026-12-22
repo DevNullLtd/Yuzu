@@ -1,13 +1,13 @@
 #pragma once
 
 // certificates_pem_fixtures.hpp -- real captured PEM certificate fixtures
-// shared between test_certificates_x509.cpp and test_certificates_linux_store.cpp,
+// shared between test_cert_x509.cpp and test_certificates_linux_store.cpp,
 // so the two suites do not hand-copy the same bytes out of sync with each
-// other. Moved out of test_certificates_x509.cpp's anonymous namespace,
+// other. Moved out of test_cert_x509.cpp's anonymous namespace,
 // where these two constants originated; see that file for the rest of its
 // fixture set (only these two are shared today).
 //
-// Existing fixtures, preserved byte-for-byte from test_certificates_x509.cpp --
+// Existing fixtures, preserved byte-for-byte from test_cert_x509.cpp --
 // see each constant's own provenance comment: kRealSystemDefaultCertPem is a
 // genuine capture, kExpiredCertPem is openssl-generated synthetic (both
 // provenance comments say which).

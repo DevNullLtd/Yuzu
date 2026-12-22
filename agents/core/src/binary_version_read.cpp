@@ -3,7 +3,7 @@
 
 #include <yuzu/agent/binary_version_read.hpp>
 
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 
 #include <yuzu/agent/confined_fs_rules.hpp>
 
@@ -51,7 +51,7 @@ namespace bv = yuzu::shared::binary_version;
 using Clock = std::chrono::steady_clock;
 
 // Process-wide: one read in flight. Never destroyed, so an abandoned worker's release is safe.
-SingleFlightSlot& g_slot = win::detail::new_slot();
+SingleFlightSlot& g_slot = bounded_run::new_slot();
 
 /// Deepest path a request may name, the leaf included. Every component passes confined_fs::is_invalid_component.
 constexpr std::size_t kMaxComponents = 128;
@@ -416,7 +416,7 @@ struct Stamp {
 
 BinaryVersionRead read_binary_version(const BinaryVersionRequest& request, std::chrono::milliseconds deadline) {
     const auto until = Clock::now() + deadline; // the worker's own clock: the wait for the slot spends it too
-    return win::detail::run_bounded_read<BinaryVersionRead>(
+    return bounded_run::run_bounded_read<BinaryVersionRead>(
         g_slot, deadline, "binary_version", [req = request, until] {
             BinaryVersionRead out;
             out.facts = read_in_environment(req, until);
@@ -428,7 +428,7 @@ BinaryVersionRead read_binary_version_for_test(
     const BinaryVersionRequest& request, std::chrono::milliseconds deadline,
     const std::function<yuzu::shared::binary_version::BinaryVersionFacts(const BinaryVersionRequest&)>& reader) {
     // An init-capture, so the copy the worker owns is not const (the lambda stays nothrow movable).
-    return win::detail::run_bounded_read<BinaryVersionRead>(
+    return bounded_run::run_bounded_read<BinaryVersionRead>(
         g_slot, deadline, "binary_version", [owned = reader, req = request] {
             BinaryVersionRead out;
             out.facts = owned(req);

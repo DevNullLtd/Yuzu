@@ -4,7 +4,7 @@
 
 #include <yuzu/agent/win_file_ea.hpp>
 
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 #include "win_held_file.hpp" // duplicate_held, facts_of (Windows only)
 
 #include <fs_walk_win.hpp> // content_read_refusal: pure above its Windows guard
@@ -282,7 +282,7 @@ FileEaResult run(SingleFlightSlot& slot, Make&& make, const WriteView* write, st
     deadline = (std::clamp)(deadline, std::chrono::milliseconds::zero(), kFileEaDeadline);
     // Taken before the driver's own, so the worker's checks end no later than the driver gives up.
     const auto stop_at = Clock::now() + deadline;
-    auto call = detail::contained_setup([&make, write] {
+    auto call = bounded_run::contained_setup([&make, write] {
         Call built{make(), std::nullopt};
         if (write)
             built.write = WriteRequest{std::string(write->value), write->expected};
@@ -317,7 +317,7 @@ static_assert(kErrorLockViolation == ERROR_LOCK_VIOLATION);
 namespace ntfs = yuzu::shared::ntfs_ea;
 
 // Process-wide: one attribute call in flight, read or write.
-SingleFlightSlot& g_file_ea_slot = detail::new_slot();
+SingleFlightSlot& g_file_ea_slot = bounded_run::new_slot();
 
 /// The NTSTATUS an invalid argument answers (stable value; <ntstatus.h> collides with <winnt.h>'s macros).
 constexpr std::uint32_t kNtInvalidParameter = 0xC000000D;

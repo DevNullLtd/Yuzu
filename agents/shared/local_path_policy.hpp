@@ -88,8 +88,7 @@
 #include <sys/vfs.h>
 // openat2 (Linux 5.6) is syscall 437 on x86, arm, arm64 and riscv. An old linux-libc-dev only lacks
 // the SYS_ macro, not the kernel the agent runs on. Architectures with their own numbering (alpha,
-// mips, ia64) stay undefined: no probe there, never a wrong syscall. Same fallback as
-// filesystem_find_by_hash.hpp.
+// mips, ia64) stay undefined: no probe there, never a wrong syscall.
 #if !defined(SYS_openat2) && (defined(__x86_64__) || defined(__i386__) || defined(__aarch64__) ||  \
                               defined(__arm__) || defined(__riscv))
 #define SYS_openat2 437

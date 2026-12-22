@@ -1615,7 +1615,7 @@ EntryKeys walk_results(JobPg& fx, const std::string& job_id, int limit, std::siz
     EntryKeys all;
     std::optional<ResultsCursor> after;
     for (int guard = 0; guard < 5000; ++guard) {
-        const auto page = fx.store().read_results_page(job_id, after, limit, cap);
+        const auto page = fx.store().read_results_page(job_id, after, limit, cap, std::nullopt);
         REQUIRE(page.has_value());
         const EntryKeys got = keys_of(*page);
         all.insert(all.end(), got.begin(), got.end());
@@ -1630,33 +1630,93 @@ EntryKeys walk_results(JobPg& fx, const std::string& job_id, int limit, std::siz
     return all;
 }
 
+using DeviceScope = yuzu::server::authz::VisibleSet;
+
+DeviceScope scope_of(const std::vector<std::string>& ids) {
+    return DeviceScope{std::unordered_set<std::string>(ids.begin(), ids.end())};
+}
+
 } // namespace
+
+TEST_CASE("FileSearchJobStore read_results_page: a device scope holds the page, the cursor and "
+          "`more` inside it",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    const auto agents = numbered("a", 4);
+    const EntryKeys all = seed_results(fx, "j1", agents, {2, 2, 2, 2});
+
+    // nullopt reads every device.
+    const auto every =
+        fx.store().read_results_page("j1", std::nullopt, 100, kCapBytes, std::nullopt);
+    REQUIRE(every.has_value());
+    CHECK(keys_of(*every) == all);
+
+    // An engaged scope returns only its devices, and `more` is computed inside it.
+    const DeviceScope scope = scope_of({agents[1], agents[3]});
+    const auto first = fx.store().read_results_page("j1", std::nullopt, 3, kCapBytes, scope);
+    REQUIRE(first.has_value());
+    CHECK(keys_of(*first) == EntryKeys{{agents[1], 0}, {agents[1], 1}, {agents[3], 0}});
+    CHECK(first->more);
+    const auto second =
+        fx.store().read_results_page("j1", ResultsCursor{agents[3], 0}, 3, kCapBytes, scope);
+    REQUIRE(second.has_value());
+    CHECK(keys_of(*second) == EntryKeys{{agents[3], 1}});
+    CHECK_FALSE(second->more);
+
+    // A cursor on a device outside the scope resumes at the next device inside it.
+    const auto outside =
+        fx.store().read_results_page("j1", ResultsCursor{agents[2], 0}, 10, kCapBytes, scope);
+    REQUIRE(outside.has_value());
+    CHECK(keys_of(*outside) == EntryKeys{{agents[3], 0}, {agents[3], 1}});
+
+    // Visible to no one: an empty page.
+    const auto none = fx.store().read_results_page("j1", std::nullopt, 10, kCapBytes,
+                                                   yuzu::server::authz::deny_all());
+    REQUIRE(none.has_value());
+    CHECK(none->entries.empty());
+    CHECK_FALSE(none->more);
+}
+
+TEST_CASE(
+    "FileSearchJobStore read_results_page: the byte cap cuts a scoped page as it cuts any page",
+    "[pg][store][file_search_job]") {
+    JobPg fx;
+    const auto agents = numbered("a", 2);
+    seed_results(fx, "j1", agents, {3, 3}, kMaxMatchRowBytes / 2);
+    const auto cut = fx.store().read_results_page("j1", std::nullopt, 100, kMaxMatchRowBytes,
+                                                  scope_of({agents[1]}));
+    REQUIRE(cut.has_value());
+    CHECK(keys_of(*cut) == EntryKeys{{agents[1], 0}, {agents[1], 1}});
+    CHECK(cut->more);
+}
 
 TEST_CASE("FileSearchJobStore read_results_page: a default page of 200 and a page of 1000, then the rest",
           "[pg][store][file_search_job]") {
     JobPg fx;
     const auto small = numbered("a", 201);
     seed_results(fx, "j200", small, std::vector<int>(small.size(), 0));
-    const auto first = fx.store().read_results_page("j200", std::nullopt, 200, kCapBytes);
+    const auto first =
+        fx.store().read_results_page("j200", std::nullopt, 200, kCapBytes, std::nullopt);
     REQUIRE(first.has_value());
     CHECK(first->entries.size() == 200);
     CHECK(first->more);
     const auto second = fx.store().read_results_page(
         "j200", ResultsCursor{first->entries.back().agent_id, first->entries.back().seq}, 200,
-        kCapBytes);
+        kCapBytes, std::nullopt);
     REQUIRE(second.has_value());
     CHECK(second->entries.size() == 1);
     CHECK_FALSE(second->more);
 
     const auto large = numbered("b", 1001);
     seed_results(fx, "j1000", large, std::vector<int>(large.size(), 0));
-    const auto big = fx.store().read_results_page("j1000", std::nullopt, 1000, kCapBytes);
+    const auto big =
+        fx.store().read_results_page("j1000", std::nullopt, 1000, kCapBytes, std::nullopt);
     REQUIRE(big.has_value());
     CHECK(big->entries.size() == 1000);
     CHECK(big->more);
     const auto rest = fx.store().read_results_page(
         "j1000", ResultsCursor{big->entries.back().agent_id, big->entries.back().seq}, 1000,
-        kCapBytes);
+        kCapBytes, std::nullopt);
     REQUIRE(rest.has_value());
     CHECK(rest->entries.size() == 1);
     CHECK_FALSE(rest->more);
@@ -1708,13 +1768,14 @@ TEST_CASE("FileSearchJobStore read_results_page: the byte cap cuts a page and lo
     JobPg fx;
     const auto agents = numbered("a", 3);
     const EntryKeys expected = seed_results(fx, "j1", agents, {10, 10, 10}, 190'000);
-    const auto first = fx.store().read_results_page("j1", std::nullopt, 1000, kCapBytes);
+    const auto first =
+        fx.store().read_results_page("j1", std::nullopt, 1000, kCapBytes, std::nullopt);
     REQUIRE(first.has_value());
     CHECK(first->entries.size() == 22);
     CHECK(first->more);
     const auto second = fx.store().read_results_page(
         "j1", ResultsCursor{first->entries.back().agent_id, first->entries.back().seq}, 1000,
-        kCapBytes);
+        kCapBytes, std::nullopt);
     REQUIRE(second.has_value());
     CHECK(second->entries.size() == 8);
     CHECK_FALSE(second->more);
@@ -1728,7 +1789,7 @@ TEST_CASE("FileSearchJobStore read_results_page: a byte cap below one row still 
     // One 190,000-byte row each: with a cap of 1 the raised cap (one row's bound) fits the first
     // row and not the second, so a page of any limit serves one entry and says there is more.
     const EntryKeys expected = seed_results(fx, "j1", agents, {1, 1, 1}, 190'000);
-    const auto first = fx.store().read_results_page("j1", std::nullopt, 1000, 1);
+    const auto first = fx.store().read_results_page("j1", std::nullopt, 1000, 1, std::nullopt);
     REQUIRE(first.has_value());
     CHECK(first->entries.size() == 1);
     CHECK(first->more);
@@ -1752,7 +1813,8 @@ TEST_CASE("FileSearchJobStore read_results_page: an entry carries its device's v
                 .applied);
     settle(fx, "j1", "b", 2000, match_rows("b", 2));
 
-    const auto page = fx.store().read_results_page("j1", std::nullopt, 200, kCapBytes);
+    const auto page =
+        fx.store().read_results_page("j1", std::nullopt, 200, kCapBytes, std::nullopt);
     REQUIRE(page.has_value());
     REQUIRE(page->entries.size() == 3);
     CHECK(page->entries[0].agent_id == "a");
@@ -1777,8 +1839,8 @@ TEST_CASE("FileSearchJobStore read_results_page: a cursor resumes inside a devic
     seed_results(fx, "j1", agents, {8, 2, 2});
 
     SECTION("mid-device resume returns the rows after the cursor with the same verdict") {
-        const auto page =
-            fx.store().read_results_page("j1", ResultsCursor{agents[0], 4}, 200, kCapBytes);
+        const auto page = fx.store().read_results_page("j1", ResultsCursor{agents[0], 4}, 200,
+                                                       kCapBytes, std::nullopt);
         REQUIRE(page.has_value());
         REQUIRE(page->entries.size() == 3 + 4);
         for (int i = 0; i < 3; ++i) {
@@ -1793,8 +1855,8 @@ TEST_CASE("FileSearchJobStore read_results_page: a cursor resumes inside a devic
     SECTION("a cursor naming a device deleted since resumes at the next agent id") {
         fx.exec("DELETE FROM file_search_job_store.job_device WHERE job_id = 'j1' AND agent_id = '" +
                 agents[1] + "'");
-        const auto page =
-            fx.store().read_results_page("j1", ResultsCursor{agents[1], 0}, 200, kCapBytes);
+        const auto page = fx.store().read_results_page("j1", ResultsCursor{agents[1], 0}, 200,
+                                                       kCapBytes, std::nullopt);
         REQUIRE(page.has_value());
         REQUIRE(page->entries.size() == 2);
         CHECK(page->entries[0].agent_id == agents[2]);
@@ -1802,8 +1864,8 @@ TEST_CASE("FileSearchJobStore read_results_page: a cursor resumes inside a devic
         CHECK_FALSE(page->more);
     }
     SECTION("a cursor at the last row of the last device is an empty page, not a fault") {
-        const auto page =
-            fx.store().read_results_page("j1", ResultsCursor{agents[2], 1}, 200, kCapBytes);
+        const auto page = fx.store().read_results_page("j1", ResultsCursor{agents[2], 1}, 200,
+                                                       kCapBytes, std::nullopt);
         REQUIRE(page.has_value());
         CHECK(page->entries.empty());
         CHECK_FALSE(page->more);
@@ -1823,13 +1885,15 @@ TEST_CASE("FileSearchJobStore read_results_page: a long device reason is cut to 
     REQUIRE(fx.store()
                 .record_answer("j1", "a", "x-a", {"failed", "", 0, 0, "", reason, 0}, {}, 2000)
                 .applied);
-    const auto page = fx.store().read_results_page("j1", std::nullopt, 200, kCapBytes);
+    const auto page =
+        fx.store().read_results_page("j1", std::nullopt, 200, kCapBytes, std::nullopt);
     REQUIRE(page.has_value());
     REQUIRE(page->entries.size() == 1);
     CHECK(page->entries[0].reason.size() == 512);
     CHECK(page->entries[0].reason.substr(0, 4) == "\xC3\xA9\xC3\xA9");
 
-    const auto none = fx.store().read_results_page("nope", std::nullopt, 200, kCapBytes);
+    const auto none =
+        fx.store().read_results_page("nope", std::nullopt, 200, kCapBytes, std::nullopt);
     REQUIRE(none.has_value());
     CHECK(none->entries.empty());
     CHECK_FALSE(none->more);
@@ -1843,7 +1907,7 @@ TEST_CASE("FileSearchJobStore read_results_page: a read that could not answer is
         FileSearchJobStore store{pool};
         yuzu::MetricsRegistry metrics;
         store.set_metrics(&metrics);
-        const auto page = store.read_results_page("j", std::nullopt, 10, kCapBytes);
+        const auto page = store.read_results_page("j", std::nullopt, 10, kCapBytes, std::nullopt);
         REQUIRE_FALSE(page.has_value());
         CHECK(page.error() == FileSearchJobStore::StoreReadError::store_not_open);
         CHECK(metrics
@@ -1861,7 +1925,8 @@ TEST_CASE("FileSearchJobStore read_results_page: a read that could not answer is
                          {{"reason", reason}})
                 .value();
         };
-        const auto empty = fx.store().read_results_page("j", std::nullopt, 10, kCapBytes);
+        const auto empty =
+            fx.store().read_results_page("j", std::nullopt, 10, kCapBytes, std::nullopt);
         REQUIRE(empty.has_value());
         CHECK(reads("store_not_open") + reads("pool_acquire_timeout") + reads("query_error") == 0.0);
 
@@ -1871,14 +1936,16 @@ TEST_CASE("FileSearchJobStore read_results_page: a read that could not answer is
             auto lease3 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
             auto lease4 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
             REQUIRE((lease1 && lease2 && lease3 && lease4));
-            const auto held = fx.store().read_results_page("j", std::nullopt, 10, kCapBytes);
+            const auto held =
+                fx.store().read_results_page("j", std::nullopt, 10, kCapBytes, std::nullopt);
             REQUIRE_FALSE(held.has_value());
             CHECK(held.error() == FileSearchJobStore::StoreReadError::pool_acquire_timeout);
             CHECK(reads("pool_acquire_timeout") == 1.0);
         }
 
         fx.exec("ALTER TABLE file_search_job_store.job_match RENAME TO job_match_moved");
-        const auto broken = fx.store().read_results_page("j", std::nullopt, 10, kCapBytes);
+        const auto broken =
+            fx.store().read_results_page("j", std::nullopt, 10, kCapBytes, std::nullopt);
         REQUIRE_FALSE(broken.has_value());
         CHECK(broken.error() == FileSearchJobStore::StoreReadError::query_error);
         CHECK(reads("query_error") == 1.0);

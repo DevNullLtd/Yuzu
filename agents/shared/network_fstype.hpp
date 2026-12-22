@@ -10,8 +10,8 @@
 // filesystem_posture's `mounts` leg (governance G4-04: a name this list misses is an
 // availability risk, not a missing number), privacy_permissions' macOS leg and
 // remote_access_audit's macOS leg, which use `is_network_mount_fstype` (the same list plus the
-// macOS-only names webdav, afpfs, macfuse, osxfuse), and remote_access_audit's Linux leg, which
-// reads the mount table through `network_mount_points`.
+// macOS-only names webdav, afpfs, macfuse, osxfuse), and the Linux walks that read the mount
+// table through fs_walk::read_mount_table with the keep rule `keeps_network_mount` (mount_table_read.hpp).
 //
 // This is a DENY-list by name and is inherently incomplete -- the durable fix is a known-local
 // allowlist, which needs its own review. It covers the network, cluster and paravirtualised types
@@ -27,8 +27,8 @@
 // echo_mapdrive_collector.cpp keeps a deliberately different, map-drive-specific set.
 //
 // Platform-agnostic pure C++, no OS call, no I/O: the zero-dependency leaf-helper convention of
-// this directory. `network_mount_points` parses TEXT the caller already read; reading the file
-// stays the caller's job.
+// this directory. `mount_entries` parses TEXT the caller already read; reading the file
+// stays the caller's job (mount_table_read.hpp).
 //
 // Two additions serve an on-demand file search that must stay on local disks: `mount_entries`
 // parses the same text into one MountEntry per well-formed line (plus a `malformed` count so an
@@ -37,10 +37,8 @@
 // (the Windows names are volume-type names; the "fixed disk" half of the Windows rule is a
 // drive-type check the Windows leg makes separately). `dev_major:dev_minor` is a mount label for
 // searching each filesystem once, NOT a substitute for the device identity fstat reports (they
-// differ on btrfs subvolumes). `mount_entries` is deliberately stricter than
-// `network_mount_points` on a malformed line: it counts the line and yields no entry, while the
-// unchanged deny-list parser, which never reads the device field, may still report that line's
-// mount point.
+// differ on btrfs subvolumes). `mount_entries` counts a line it cannot take as malformed and yields
+// no entry for it.
 // The deny-list consumers named above have not moved to this allow-list; for them it is still the
 // durable fix that needs its own review.
 // `malformed` cannot see every short read: text cut between two lines, or inside the last line's
@@ -191,7 +189,8 @@ inline void add_macos_data_volume_aliases(std::vector<std::string>& mounts) {
 }
 
 /// Decodes the octal escapes /proc/self/mountinfo uses inside a field (\040 space, \011 tab,
-/// \012 newline, \134 backslash). A malformed escape is kept verbatim.
+/// \012 newline, \134 backslash). A malformed escape is kept verbatim. The escapes of a NUL (\000) and of a
+/// carriage return (\015) decode too; mount_entries refuses a line that holds either spelling of them.
 [[nodiscard]] inline std::string unescape_mountinfo(std::string_view s) {
     std::string out;
     for (std::size_t i = 0; i < s.size(); ++i) {
@@ -251,40 +250,6 @@ namespace detail {
     return {};
 }
 
-/// One mountinfo line as the lenient reading sees it (the reading network_mount_points makes): the raw
-/// mount point (field 5 of the head before ` - `) and the filesystem type. A line with no ` - ` or an empty mount
-/// point names no mount this reading can name; one whose device number does not parse still does.
-struct LenientMount {
-    std::string_view mount_point;
-    std::string_view fstype;
-};
-
-/// `fn(LenientMount)` for every line of `mountinfo` text that names a mount, in table order.
-template <typename Fn>
-inline void for_each_lenient_mount(std::string_view mountinfo, Fn&& fn) {
-    std::size_t pos = 0;
-    while (pos < mountinfo.size()) {
-        const auto nl = mountinfo.find('\n', pos);
-        const std::string_view line =
-            mountinfo.substr(pos, nl == std::string_view::npos ? std::string_view::npos : nl - pos);
-        pos = nl == std::string_view::npos ? mountinfo.size() : nl + 1;
-        const auto sep = line.find(" - ");
-        if (sep == std::string_view::npos) continue;
-        const std::string_view head = line.substr(0, sep);
-        std::string_view mount_point; // the 5th space-separated field of the head
-        std::size_t start = 0;
-        for (int field = 0; field <= 4 && start <= head.size(); ++field) {
-            const auto sp = head.find(' ', start);
-            const auto end = sp == std::string_view::npos ? head.size() : sp;
-            if (field == 4) mount_point = head.substr(start, end - start);
-            start = end + 1;
-        }
-        if (mount_point.empty()) continue;
-        const auto after = line.substr(sep + 3);
-        fn(LenientMount{mount_point, after.substr(0, after.find(' '))});
-    }
-}
-
 } // namespace detail
 
 /// One mount from /proc/self/mountinfo. `dev_major:dev_minor` labels the mount; it is not the
@@ -325,25 +290,22 @@ struct MountTable {
 
 namespace detail {
 
-/// True when a lowerdir, upperdir or workdir named in an overlay's super-options lies on or under one of `mounts`
-/// (colon-separated list, each path unescaped, compared on a component boundary).
-[[nodiscard]] inline bool overlay_layer_on_mount(std::string_view options, std::span<const std::string> mounts) {
+/// `fn(layer)` for every directory a lowerdir, upperdir or workdir names in an overlay's super-options, each
+/// unescaped (a colon-separated list; an empty entry included), the keys in that order.
+template <typename Fn>
+inline void for_each_overlay_layer(std::string_view options, Fn&& fn) {
     for (const std::string_view key : {"lowerdir", "upperdir", "workdir"}) {
         const auto value = option_value(options, key);
         std::size_t p = 0;
         while (!value.empty() && p <= value.size()) {
             const auto colon = value.find(':', p);
-            const auto dir = unescape_mountinfo(
-                value.substr(p, colon == std::string_view::npos ? std::string_view::npos : colon - p));
-            for (const auto& m : mounts)
-                if (path_on_or_under(dir, m))
-                    return true;
+            fn(std::string_view{unescape_mountinfo(
+                value.substr(p, colon == std::string_view::npos ? std::string_view::npos : colon - p))});
             if (colon == std::string_view::npos)
                 break;
             p = colon + 1;
         }
     }
-    return false;
 }
 
 } // namespace detail
@@ -360,24 +322,52 @@ namespace detail {
 /// It reports (1) every mount of a listed network type (is_network_fstype), (2) every `fuse` / `fuse.<suffix>` mount
 /// whose suffix is not a known-local one (an unlisted FUSE client can be network-backed and a stopped daemon wedges a
 /// reader in D state) and (3) an `overlay` mount whose lowerdir, upperdir or workdir lies on or under a network mount
-/// point (the common container case: an overlay over NFS reports its own local type). The third needs the WHOLE
-/// table: the overlay may be listed before its backing mount, so it is decided in finish(). Only an overlay's options
-/// are kept, and no more than the table it is fed holds (the reader's own byte bound is its bound).
+/// point or an overlay of that kind (the common container case: an overlay over NFS reports its own local type). The
+/// third needs the WHOLE table: an overlay may be listed before its backing mount or before the overlay it rests on, so
+/// it is decided in finish(). Only an overlay's layers are kept, decoded, with one offset each, and no more than the
+/// table it is fed holds (the reader's own byte bound is its bound).
 class StrictNetworkMounts {
 public:
     /// One parsed mount, in table order. `m.mount_point` is decoded; `m.super_options` is read only for an overlay.
     void add(const MountEntry& m) {
-        if (is_strict_network_fstype(m.fstype))
+        if (is_strict_network_fstype(m.fstype)) {
             out_.push_back(m.mount_point);
-        else if (m.fstype == "overlay")
-            overlays_.push_back({m.mount_point, m.super_options});
+        } else if (m.fstype == "overlay") {
+            Overlay ov{m.mount_point, {}, {}};
+            detail::for_each_overlay_layer(m.super_options, [&ov](std::string_view layer) {
+                ov.layers += layer;
+                ov.ends.push_back(ov.layers.size());
+            });
+            overlays_.push_back(std::move(ov));
+        }
     }
 
-    /// The mount points in table order, then the overlays over a network mount. Ends the rule: call it once.
+    /// The mount points in table order, then the overlays over a network mount, in the order they join: an overlay
+    /// resting on a network mount, then one resting on that overlay, to any depth. Each round tests the overlays still
+    /// out against only the mount points the round before added, so a (layer, mount point) pair is compared once; it
+    /// ends when a round adds none (a cycle of overlays on no network mount adds none in the first). Ends the rule:
+    /// call it once.
     [[nodiscard]] std::vector<std::string> finish() {
-        for (const auto& ov : overlays_)
-            if (detail::overlay_layer_on_mount(ov.options, out_))
-                out_.push_back(ov.mount_point);
+        std::size_t tried = 0; // out_[0, tried) has been tried against every overlay still out
+        while (tried < out_.size() && !overlays_.empty()) {
+            const std::size_t end = out_.size();
+            const std::span<const std::string> fresh{out_.data() + tried, end - tried};
+            std::vector<std::string> joined;
+            std::size_t kept = 0;
+            for (std::size_t i = 0; i < overlays_.size(); ++i) {
+                if (rests_on(overlays_[i], fresh)) {
+                    joined.push_back(std::move(overlays_[i].mount_point));
+                    continue;
+                }
+                if (kept != i)
+                    overlays_[kept] = std::move(overlays_[i]);
+                ++kept;
+            }
+            overlays_.erase(overlays_.begin() + static_cast<std::ptrdiff_t>(kept), overlays_.end());
+            tried = end;
+            for (auto& m : joined)
+                out_.push_back(std::move(m));
+        }
         overlays_.clear();
         return std::move(out_);
     }
@@ -385,25 +375,26 @@ public:
 private:
     struct Overlay {
         std::string mount_point;
-        std::string options;
+        std::string layers;              ///< every layer, decoded, end to end
+        std::vector<std::size_t> ends;   ///< the end offset in `layers` of each layer
     };
+
+    /// True when a layer of `ov` lies on or under one of `mounts`.
+    [[nodiscard]] static bool rests_on(const Overlay& ov, std::span<const std::string> mounts) {
+        std::size_t begin = 0;
+        for (const std::size_t end : ov.ends) {
+            const std::string_view layer = std::string_view{ov.layers}.substr(begin, end - begin);
+            begin = end;
+            for (const auto& m : mounts)
+                if (detail::path_on_or_under(layer, m))
+                    return true;
+        }
+        return false;
+    }
+
     std::vector<std::string> out_;
     std::vector<Overlay> overlays_;
 };
-
-/// The mount points of network-backed filesystems in /proc/self/mountinfo text. A line is
-/// `id parent maj:min root mount_point options [optional...] - fstype source super_options`;
-/// the mount point is field 5 and the filesystem type follows the ` - ` separator. A malformed
-/// line is skipped (it names no mount we can avoid); a well-formed line of a local type is not
-/// reported. A reader that must not miss a mount reads the strict reading (StrictNetworkMounts) through
-/// fs_walk::read_strict_network_mounts (mount_table_read.hpp), which refuses a table with a row the parser cannot take.
-[[nodiscard]] inline std::vector<std::string> network_mount_points(std::string_view mountinfo) {
-    std::vector<std::string> out;
-    detail::for_each_lenient_mount(mountinfo, [&out](const detail::LenientMount& l) {
-        if (is_network_fstype(l.fstype)) out.push_back(unescape_mountinfo(l.mount_point));
-    });
-    return out;
-}
 
 namespace detail {
 [[nodiscard]] inline bool parse_dev_number(std::string_view s, std::uint32_t& out) noexcept {
@@ -411,6 +402,13 @@ namespace detail {
     const char* const end = s.data() + s.size();
     const auto r = std::from_chars(s.data(), end, out);
     return r.ec == std::errc{} && r.ptr == end;
+}
+
+/// True when `line` holds a NUL or a carriage return, raw or as the escape unescape_mountinfo decodes to one (\000,
+/// \015): no field of a real table holds either, and one that did could not be told from the end of its string.
+[[nodiscard]] constexpr bool holds_nul_or_cr(std::string_view line) noexcept {
+    return line.find_first_of(std::string_view{"\0\r", 2}) != std::string_view::npos ||
+           line.find("\\000") != std::string_view::npos || line.find("\\015") != std::string_view::npos;
 }
 
 /// The kernel writes the read-only flag first in the super-options, `ro` or `rw`, alone or before a comma.
@@ -425,7 +423,8 @@ namespace detail {
 /// `maj:min` that is not digits:digits, no fstype, a tail that ends before the super-options, super-options
 /// that do not start with `ro` or `rw` (the kernel writes one of them first), or no newline at its end
 /// (the kernel ends every line with one, so an unterminated last line is a table cut short) is
-/// counted in `malformed` and yields no entry. The source may be empty (the kernel writes it as it
+/// counted in `malformed` and yields no entry, as is a line that holds a NUL or a carriage return (raw or as the
+/// escape \000 or \015, in any field and in any overlay layer). The source may be empty (the kernel writes it as it
 /// was given to mount: ` - tmpfs  rw`).
 [[nodiscard]] inline MountTable mount_entries(std::string_view mountinfo) {
     MountTable table;
@@ -437,7 +436,7 @@ namespace detail {
         pos = nl == std::string_view::npos ? mountinfo.size() : nl + 1;
         if (line.empty()) continue;
         const auto sep = line.find(" - ");
-        if (sep == std::string_view::npos || nl == std::string_view::npos) {
+        if (sep == std::string_view::npos || nl == std::string_view::npos || detail::holds_nul_or_cr(line)) {
             ++table.malformed;
             continue;
         }
