@@ -21,7 +21,8 @@ TickOutcome run_tick(ImprintDb& db, const std::function<bool()>& stop_requested,
         }
         const auto line = stuck_log.note(step->pending && step->stuck, now_epoch_seconds);
         if (line == StuckLog::Line::cleared)
-            spdlog::info("Imprint: the store has left the over-budget state with nothing to evict");
+            spdlog::info("Imprint: the store has left the over-budget state: it is within its budget, "
+                         "or the index is switched off");
         else if (line != StuckLog::Line::none)
             spdlog::warn("Imprint: the store is over its budget and has nothing left to evict");
         if (!step->pending)
