@@ -112,6 +112,7 @@ below it, so the list only shrinks. The scan is lexical: a path assembled at run
 |---|---|---|
 | `certificates` discover, scan, protocols (Linux and macOS shells) | strict network | path refused |
 | `certificates` walk | table | no volume plan is built |
+| `imprint` volumes (agent core's `read_walk_mounts`) | table | no volume plan is built |
 | `files` search, `components` | table or network list; the path test is not D6's (Migration debt) | no candidate opened; token and `CONSTRAINED` where the plugin answers one |
 | `runtimes` (Linux), `middleware`, `remote_access_audit` | network list, matcher of D6 (`remote_access_audit` takes the macOS call on macOS) | no candidate opened; token and `CONSTRAINED` where the plugin answers one |
 | `runtimes` (macOS) | `read_macos_network_mounts`, matcher of D6 | token and `CONSTRAINED`; the walk still runs (Migration debt) |
