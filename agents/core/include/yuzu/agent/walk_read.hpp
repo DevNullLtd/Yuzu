@@ -203,9 +203,11 @@ struct WalkHashRead {
     std::string hex; ///< lower-case SHA-256 when `ok`
     yuzu::shared::fs_read::FileStamp before;
     yuzu::shared::fs_read::FileStamp after;
-    /// How the tag call after the hash ended (`none` with no key). With `written` the file was hashed a second
-    /// time on the same handle and `hex`, `before` and `after` are that second hash's: a digest never stands
-    /// beside a stamp that a tag set moved. `changed` and `interrupted` also set `kind`, with no digest.
+    /// How the tag call after the hash ended (`none` with no key). With `written` and kind `ok` the file was
+    /// hashed a second time on the same handle and `hex`, `before` and `after` are that second hash's: a digest
+    /// never stands beside a stamp that a tag set moved. When the confirming hash did not finish, the answer
+    /// carries that kind and no digest, and `tag` stays `written` because the tag is on the file. `changed` and
+    /// `interrupted` also set `kind`, with no digest.
     WalkTagKind tag{WalkTagKind::none};
 };
 
