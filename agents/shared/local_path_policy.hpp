@@ -649,7 +649,7 @@ public:
         return posix_judge(path, mounts_);
     }
     [[nodiscard]] Refusal refusal(std::string_view path) const { return judge(path).refusal; }
-    /// The network mounts this guard read once at construction, in table order: what a checked open
+    /// The network mounts this guard read once at construction: what a checked open
     /// (fs_walk::PosixFs{guard.refused_mounts()}) refuses in its own judged spelling. Empty when the table could not
     /// be read, in which case judge has already refused every path.
     [[nodiscard]] const std::vector<std::string>& refused_mounts() const noexcept { return mounts_; }

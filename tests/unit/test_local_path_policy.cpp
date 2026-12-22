@@ -2030,7 +2030,7 @@ TEST_CASE("local_path: a checked open handed the guard's refused mounts refuses 
     };
 
     const lp::LocalPathGuard guard{table(share)};
-    CHECK(guard.refused_mounts() == std::vector<std::string>{share}); // the network mounts, in table order
+    CHECK(guard.refused_mounts() == std::vector<std::string>{share}); // the network mounts the guard read
     CHECK(open(guard, share + "/deep/f.txt") == ReadStatus::mount_refused);
     CHECK(accessed.empty()); // judged before any directory was opened
     CHECK(open(guard, root + "/sharex/f.txt") == ReadStatus::ok); // a shared prefix is not the mount
