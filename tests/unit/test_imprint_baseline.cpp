@@ -1434,6 +1434,16 @@ TEST_CASE("imprint baseline: only an unchanged file that is the row's own file i
     CHECK(classify(row, answer_of(HashKind::ok, reborn, reborn), 1).reason == "identity_mismatch");
 }
 
+TEST_CASE("imprint baseline: a file is judged against the listing's device with distinct 64-bit and 32-bit serials",
+          "[imprint][baseline][classify]") {
+    fsd::FileStamp st = stamp_of(42, 100, 1'700'000'000, 1'600'000'000);
+    st.dev = 0x1122334455667788ULL; // a 64-bit device serial
+    const PendingFile row = row_of(st);
+    CHECK(judge_row(row, st, 0x1122334455667788ULL) == Unchanged::same);
+    // the listing's device is the half of the serial a 32-bit field keeps: another volume, not the same one
+    CHECK(judge_row(row, st, 0x55667788ULL) == Unchanged::other_volume);
+}
+
 TEST_CASE("imprint baseline: a tag write's own change-time move is recorded, any other change is refreshed",
           "[imprint][baseline][classify][tag]") {
     using Kind = Verdict::Kind;
