@@ -3621,3 +3621,110 @@ TEST_CASE("imprint baseline: a hash that answered changed after a tag call store
     CHECK(tag_state_of_file(r, "a") == "none");
     CHECK(volume_tag_counts(r) == "0/0/0/0/0");
 }
+
+// ---- a lookup's tag leads ----
+
+namespace {
+
+/// `count` files whose tags name `lead` (their sizes fall as their names rise) and one smaller file with no tag.
+void add_led_files(Rig& r, int count, std::uint8_t lead) {
+    for (int i = 0; i < count; ++i) {
+        const std::string path = std::format("/r/led{:02}", i);
+        r.add_file(path, static_cast<std::uint64_t>(i + 1), static_cast<std::uint64_t>(1000 - i));
+        r.leads[path].fill(lead);
+    }
+    r.add_file("/r/tiny", 500, 3);
+}
+
+Sha256Digest digest_filled(std::uint8_t byte) {
+    Sha256Digest d{};
+    d.fill(byte);
+    return d;
+}
+
+} // namespace
+
+TEST_CASE("imprint baseline: the files a lookup's digest leads to are hashed first, each once, then its sizes",
+          "[imprint][baseline][lookup][tag]") {
+    Rig r;
+    constexpr int kLed = 33; // one more than a batch
+    add_led_files(r, kLed, 0x11);
+    walk_by_steps(r);
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({3}, {}, {digest_filled(0x11)}); // the tiny file's size is also asked for
+    for (int i = 0; i < 6 && r.hashed_paths.size() < static_cast<std::size_t>(kLed) + 1; ++i)
+        (void)r.step();
+    REQUIRE(r.hashed_paths.size() >= static_cast<std::size_t>(kLed) + 1);
+    for (int i = 0; i < kLed; ++i) // in row order: the order the files were stored, whatever their sizes
+        CHECK(r.hashed_paths[static_cast<std::size_t>(i)] == std::format("/r/led{:02}", i));
+    CHECK(r.hashed_paths[kLed] == "/r/tiny"); // the size phase read from its own position, smaller than every lead
+    std::ranges::sort(r.hashed_paths);
+    CHECK(std::ranges::adjacent_find(r.hashed_paths) == r.hashed_paths.end()); // no file twice
+    (void)r.step();
+    CHECK(queue.wait(ticket, std::chrono::steady_clock::now()).end == TicketEnd::finished);
+    CHECK(volume_tag_counts(r) == "0/0/33/0/0"); // every lead was confirmed by its hash
+}
+
+TEST_CASE("imprint baseline: a lead whose hash is refused is not read again by the same ticket",
+          "[imprint][baseline][lookup][tag]") {
+    Rig r;
+    add_led_files(r, 2, 0x11);
+    walk_by_steps(r);
+    int tries = 0;
+    const auto plain = r.hasher;
+    r.hasher = [&](const std::string& path, std::chrono::milliseconds d) {
+        if (path == "/r/led00") {
+            ++tries;
+            HashAnswer a;
+            a.kind = HashKind::timeout; // the file waits for a later pass
+            return a;
+        }
+        return plain(path, d);
+    };
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({}, {}, {digest_filled(0x11)});
+    (void)r.step(); // the lead phase takes both files, in row order, and the refused one is passed over
+    CHECK(r.hashed_paths == std::vector<std::string>{"/r/led00", "/r/led01"});
+    CHECK(tries == 1);
+    CHECK(file_state(r, "led00").starts_with("pending/timeout"));
+    CHECK(file_state(r, "led01") == "hashed//0");
+    // The next step's lead phase has nothing past its position: the ticket ends before any file is read for it.
+    r.hashed_paths.clear();
+    (void)r.step();
+    CHECK(queue.wait(ticket, std::chrono::steady_clock::now()).end == TicketEnd::finished);
+}
+
+TEST_CASE("imprint baseline: a lead the hash refutes yields no digest match and one miss", "[imprint][baseline][lookup][tag]") {
+    Rig r;
+    r.add_file("/r/a", 1, 10);
+    r.leads["/r/a"].fill(0x11);
+    r.hasher = tagging_hasher(r, 0x22, "none"); // the file holds other bytes than its tag named
+    walk_by_steps(r);
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    (void)queue.post({}, {}, {digest_filled(0x11)});
+    (void)r.step();
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(r.text("SELECT hex(sha256) FROM files") == std::string(64, '2'));
+    CHECK(volume_tag_counts(r) == "0/0/0/1/0");
+}
+
+TEST_CASE("imprint baseline: with tags off a lookup does not read stored leads first", "[imprint][baseline][lookup][tag]") {
+    for (const bool tags : {true, false}) {
+        Rig r;
+        r.add_file("/r/small", 1, 5);
+        r.add_file("/r/led", 2, 900);
+        r.leads["/r/led"].fill(0x11);
+        walk_by_steps(r);
+        set_tags(r, tags);
+        LookupQueue queue;
+        r.step_state.lookups = &queue;
+        (void)queue.post({}, {}, {digest_filled(0x11)});
+        (void)r.step();
+        REQUIRE_FALSE(r.hashed_paths.empty());
+        // The pass hashes the smallest first; only a lead phase puts the large file ahead of it.
+        CHECK(r.hashed_paths.front() == (tags ? "/r/led" : "/r/small"));
+    }
+}

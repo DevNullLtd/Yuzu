@@ -2645,6 +2645,8 @@ TEST_CASE("imprint db: the files a lookup's digests lead to are read in row orde
     AnswerRead read;
     read.quota = 1;
     CHECK(s.db->answer_snapshot(std::vector{digest(0xB2)}, read)->leads_pending);
+    // A lead is a place to look and never a match: no digest has a row because a pending file's tag named it.
+    CHECK(s.db->answer_snapshot(std::vector{digest(0xB2)}, read)->matches.at(0).empty());
     CHECK_FALSE(s.db->answer_snapshot(std::vector{digest(0x01)}, read)->leads_pending);
     CHECK_FALSE(s.db->answer_snapshot({}, read)->leads_pending);
     SettingsChange off;

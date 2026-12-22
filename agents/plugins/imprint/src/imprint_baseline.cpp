@@ -554,12 +554,13 @@ TickOutcome serve_rehash(const StepCtx& ctx, const std::vector<SyncedUnit>& sync
 }
 
 /// The head lookup ticket, when there is one: hashes a batch of the pending files of the sizes it names, past the
-/// position it has reached, and finishes it when none are left. The digest position stays where it was, so a
-/// lookup never moves the pass. Answers the tick's outcome when this step is spent on the ticket, and nothing when
+/// position it has reached, and finishes it when none are left. With tags on, the pending files whose tag leads to
+/// a digest it asks for are hashed first, on a position of their own (a lead is a place to look, never a digest).
+/// The digest position stays where it was, so a lookup never moves the pass. Answers the tick's outcome when this step is spent on the ticket, and nothing when
 /// the step is free to go on with the baseline.
 std::optional<TickOutcome> serve_lookup(const StepCtx& ctx, const std::vector<SyncedUnit>& synced,
                                         const ExclusionPolicy& policy, const fsr::GovernorLimits& limits,
-                                        fsr::LoadTracker* load) {
+                                        fsr::LoadTracker* load, bool tags_enabled) {
     if (ctx.lookups == nullptr)
         return std::nullopt;
     const auto work = ctx.lookups->next();
@@ -581,7 +582,21 @@ std::optional<TickOutcome> serve_lookup(const StepCtx& ctx, const std::vector<Sy
     }
     if (!todo.empty())
         return serve_rehash(ctx, synced, policy, limits, load, *work, todo, held);
-    const auto pending = ctx.db.pending_of_sizes(work->sizes, work->after_size, work->after_row, kDigestBatchFiles);
+    // Then the files a tag names as leading to an asked digest, to the end of that phase; the size phase after it
+    // reads from its own position, which this phase never wrote.
+    std::vector<PendingFile> leading;
+    if (tags_enabled && !work->digests.empty()) {
+        auto led = ctx.db.pending_of_leads(work->digests, work->after_lead_row, kDigestBatchFiles);
+        if (!led) {
+            spdlog::warn("Imprint: the pending files a lookup's tags lead to could not be read: {}", led.error());
+            return TickOutcome::store_error;
+        }
+        leading = std::move(*led);
+    }
+    const bool lead_phase = !leading.empty();
+    const auto pending = lead_phase
+                             ? std::expected<std::vector<PendingFile>, std::string>{std::move(leading)}
+                             : ctx.db.pending_of_sizes(work->sizes, work->after_size, work->after_row, kDigestBatchFiles);
     if (!pending) {
         spdlog::warn("Imprint: the pending files of a lookup could not be read: {}", pending.error());
         return TickOutcome::store_error;
@@ -593,7 +608,12 @@ std::optional<TickOutcome> serve_lookup(const StepCtx& ctx, const std::vector<Sy
     const auto ended = digest_files(
         ctx, synced, policy, limits, load, *pending,
         [&](const PendingFile&) { return held; },
-        [&](const PendingFile& file) { ctx.lookups->report(work->ticket, file.size, file.file_row, {}); });
+        [&](const PendingFile& file) {
+            if (lead_phase)
+                ctx.lookups->report_lead(work->ticket, file.file_row);
+            else
+                ctx.lookups->report(work->ticket, file.size, file.file_row, {});
+        });
     if (!ended)
         return TickOutcome::more; // a batch of the ticket's files was taken; the next step reads on
     switch (*ended) {
@@ -1150,7 +1170,7 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
 
     // A lookup waiting for hashes is served before the walk and the pass: it is an operator holding a request open.
     const fsr::GovernorLimits limits = pace_limits();
-    if (const auto served = serve_lookup(ctx, synced.units, policy, limits, &load))
+    if (const auto served = serve_lookup(ctx, synced.units, policy, limits, &load, settings.tags_enabled))
         return *served;
 
     // Walk first: a walking volume that answers takes the whole step, and the digests wait for it. A volume whose

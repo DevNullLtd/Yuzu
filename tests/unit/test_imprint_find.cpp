@@ -1309,7 +1309,7 @@ struct SteppedOps {
             t += read_takes;
             return AnswerSnapshot{};
         };
-        o.post = [this](std::vector<int64_t>, std::vector<RehashRow>) {
+        o.post = [this](std::vector<int64_t>, std::vector<RehashRow>, std::vector<Sha256Digest>) {
             calls.push_back("post");
             began.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(t - start));
             return ticket;
@@ -1503,6 +1503,90 @@ TEST_CASE("imprint find: a rehash confirms a file only while the answer still ho
     CHECK(rehash_status_of(rows, true, none, answered, request).at(11) == "busy"); // the queue was full
 }
 
+TEST_CASE("imprint lookup: a lead waiting for an asked digest posts a ticket that carries the digests",
+          "[imprint][find][lookup][tag]") {
+    SteppedOps stepped;
+    AnswerSnapshot snap = found({{}});
+    snap.settings.enabled = true;
+    snap.leads_pending = true;
+    int reads = 0;
+    std::vector<Sha256Digest> asked;
+    std::vector<int64_t> sized;
+    auto ops = stepped.ops();
+    ops.read = [&](const AnswerRead&) -> std::expected<AnswerSnapshot, std::string> {
+        stepped.calls.push_back("read");
+        ++reads;
+        return snap;
+    };
+    ops.post = [&](std::vector<int64_t> sizes, std::vector<RehashRow>, std::vector<Sha256Digest> digests) {
+        stepped.calls.push_back("post");
+        sized = std::move(sizes);
+        asked = std::move(digests);
+        return std::optional<std::uint64_t>{1};
+    };
+    const auto request = request_of({7, 8});
+    const auto out = run_lookup(request, ops);
+    CHECK(stepped.calls == std::vector<std::string>{"read", "post", "wait", "read"});
+    CHECK(sized.empty());
+    CHECK(asked == request.digests);
+    CHECK(out.snapshot.has_value());
+}
+
+TEST_CASE("imprint lookup: with no lead waiting, no size and no rehash the one read is the answer and no ticket is posted",
+          "[imprint][find][lookup][tag]") {
+    for (const bool enabled : {true, false}) {
+        SteppedOps stepped;
+        AnswerSnapshot snap = found({{}});
+        snap.settings.enabled = enabled;
+        snap.leads_pending = !enabled; // a lead the store holds while the baseline is off is not asked for
+        auto ops = stepped.ops();
+        ops.read = [&](const AnswerRead&) -> std::expected<AnswerSnapshot, std::string> {
+            stepped.calls.push_back("read");
+            return snap;
+        };
+        const auto out = run_lookup(request_of({7}), ops);
+        CHECK(stepped.calls == std::vector<std::string>{"read"});
+        CHECK(out.snapshot.has_value());
+    }
+}
+
+TEST_CASE("imprint lookup: a ticket posted for a size carries the asked digests", "[imprint][find][lookup][tag]") {
+    SteppedOps stepped;
+    std::vector<Sha256Digest> asked;
+    auto ops = stepped.ops();
+    ops.post = [&](std::vector<int64_t>, std::vector<RehashRow>, std::vector<Sha256Digest> digests) {
+        stepped.calls.push_back("post");
+        asked = std::move(digests);
+        return std::optional<std::uint64_t>{1};
+    };
+    auto request = request_of({7});
+    request.sizes = {10};
+    (void)run_lookup(request, ops);
+    CHECK(stepped.calls == std::vector<std::string>{"post", "wait", "read"}); // no read ahead of the ticket
+    CHECK(asked == request.digests);
+}
+
+TEST_CASE("imprint lookup queue: the lead position and the size position move apart", "[imprint][find][lookup][tag]") {
+    LookupQueue q;
+    const auto id = *q.post({5}, {}, {digest_of_byte(7)});
+    REQUIRE(q.next().has_value());
+    CHECK(q.next()->digests == std::vector<Sha256Digest>{digest_of_byte(7)});
+    q.report_lead(id, 40);
+    q.report_lead(id, 12); // a position never moves back
+    auto work = *q.next();
+    CHECK(work.after_lead_row == 40);
+    CHECK(work.after_size == -1);
+    CHECK(work.after_row == 0);
+    q.report(id, 5, 9, {});
+    work = *q.next();
+    CHECK(work.after_size == 5);
+    CHECK(work.after_row == 9);
+    CHECK(work.after_lead_row == 40); // the size phase never writes the lead position
+    q.finish(id);
+    q.report_lead(id, 99); // a ended ticket is not moved
+    CHECK_FALSE(q.next().has_value());
+}
+
 TEST_CASE("imprint lookup: a rehash reads the candidates, asks the worker for them, and answers from a second read",
           "[imprint][find][lookup]") {
     SteppedOps stepped;
@@ -1516,7 +1600,7 @@ TEST_CASE("imprint lookup: a rehash reads the candidates, asks the worker for th
         stepped.began.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(stepped.t - stepped.start));
         return reads++ == 0 ? first : found({{match_of(7, 11, 21, "/a")}}); // the second name is gone from the answer
     };
-    ops.post = [&](std::vector<int64_t>, std::vector<RehashRow> rows) {
+    ops.post = [&](std::vector<int64_t>, std::vector<RehashRow> rows, std::vector<Sha256Digest>) {
         asked = rows;
         stepped.calls.push_back("post");
         return std::optional<std::uint64_t>{1};
@@ -1549,7 +1633,7 @@ LookupOutcome rehash_lookup(const AnswerSnapshot& first, const AnswerSnapshot& s
     int reads = 0;
     auto ops = stepped.ops();
     ops.read = [&](const AnswerRead&) -> std::expected<AnswerSnapshot, std::string> { return reads++ == 0 ? first : second; };
-    ops.post = [](std::vector<int64_t>, std::vector<RehashRow>) { return std::optional<std::uint64_t>{1}; };
+    ops.post = [](std::vector<int64_t>, std::vector<RehashRow>, std::vector<Sha256Digest>) { return std::optional<std::uint64_t>{1}; };
     ops.wait = [&](std::uint64_t, Clock::time_point) {
         LookupAnswer a;
         a.end = TicketEnd::finished;
