@@ -1,6 +1,7 @@
 /**
  * hardware_linux_estate.hpp -- the pure half of the Linux legs of the hardware-estate actions
- * (chassis, baseboard, swap, machine_id) and of the Linux `memory` / `processors` identity columns.
+ * (chassis, baseboard, swap, machine_id, model_name) and of the Linux `memory` / `processors`
+ * identity columns.
  *
  * Everything here is data in, an estate::Report (hardware_estate_parsers.hpp: the one outcome
  * contract every OS leg shares) out. No OS call, no file read: the reads happen in
@@ -19,6 +20,8 @@
  *                       3. the sysfs fields that WERE readable, serial "-", `constrained`,
  *                          linux:dmi:serial_denied.
  *                       No /sys/class/dmi/id at all: `unavailable`, linux:dmi:absent.
+ *   model_name          /sys/class/dmi/id/{sys_vendor,product_name,product_version}, all world-readable;
+ *                       source "/sys/class/dmi/id". No directory: `unavailable`, linux:dmi:absent.
  *   memory              type 17 structures of the table (dimm_rows_from_table: ALL OR NOTHING), else
  *                       the existing dmidecode rung, else the /proc/meminfo total row.
  *   machine_id          /etc/machine-id, hashed with the fixed-label HMAC; the raw id goes no further.

@@ -4,7 +4,8 @@
  * hardware_plugin.cpp's dispatch.
  *
  * Windows reads these actions in hardware_estate_win.cpp and Linux in hardware_estate_linux.cpp.
- * macOS reads `swap` and answers the other three `unsupported`, naming the absent source
+ * macOS reads `swap` and `model_name` and answers the other three `unsupported`, naming the absent
+ * source
  * (hardware_macos_estate.hpp). The plugin builds for those three OSes only: the dispatch in
  * hardware_plugin.cpp refuses to compile on any other. The per-OS mechanism lives in the descriptor
  * table. A leg adds its own TU and reuses the row formatters in hardware_estate_parsers.hpp.

@@ -1,6 +1,6 @@
 /**
  * hardware_estate_parsers.hpp -- the pure half of the hardware-estate legs (chassis, baseboard,
- * swap, machine_id) and of the appended `processors` / `memory` columns.
+ * swap, machine_id, model_name) and of the appended `processors` / `memory` columns.
  *
  * Everything here is data in, rows and a typed outcome out: no OS call, no I/O. The Windows TU
  * (hardware_estate_win.cpp) does the reads -- RSMB, the registry, bounded WMI -- and hands the

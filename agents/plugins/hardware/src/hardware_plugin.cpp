@@ -906,11 +906,13 @@ int do_drivers_inventory(yuzu::CommandContext& ctx) {
 // unsupported on macOS (no public per-driver/kext enumeration API). "memory"
 // stays CONSTRAINED on Linux/macOS: Linux falls back to an aggregate total without
 // privilege, and macOS has no per-DIMM source, so it reports the total with the type
-// and manufacturer from system_profiler (rung 2). The four hardware-estate actions
-// (chassis/baseboard/swap/machine_id) are read on Windows (rung 1,
-// hardware_estate_win.cpp) and on Linux (rung 1, hardware_estate_linux.cpp; chassis and
-// baseboard CONSTRAINED because their serials are root-only); macOS reads swap (rung 1)
-// and declares the other three UNSUPPORTED, naming the absent source.
+// and manufacturer from system_profiler (rung 2). The five hardware-estate actions
+// (chassis/baseboard/swap/machine_id/model_name) are read on Windows (rung 1,
+// hardware_estate_win.cpp; model_name from the SMBIOS type 1 structure) and on Linux (rung 1,
+// hardware_estate_linux.cpp; chassis and baseboard CONSTRAINED because their serials are
+// root-only; model_name from three world-readable sysfs attributes); macOS reads swap and
+// model_name (hw.model), both rung 1, and declares the other three UNSUPPORTED, naming the
+// absent source.
 const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "manufacturer",
