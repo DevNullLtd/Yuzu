@@ -72,12 +72,19 @@ plugin takes 16 MiB).
 
 ### D4. What a failed read is
 
-A table that cannot be had in full, or has a line the parser refuses (an unterminated last line
-included), is a failed read: the table form answers no table, the strict form answers no mounts, and the
-visibility form answers `unknown`. No form turns a failed read into an empty list. A consumer answers
-its own refusal: the certificates shells refuse the path, `privacy_permissions` on macOS reads no source
-and answers a failure row, the runtimes, middleware and similar inventories answer a token and
-`CONSTRAINED`, `disk_actions` on Linux answers `UNAVAILABLE`.
+A table that cannot be had in full (a failed read, a bound passed, no entry at all) is a failed read: the
+table form answers no table, the strict form answers no mounts, and the visibility form answers `unknown`.
+A line the parser refuses (an unterminated last line included) is handled by form: the strict and visibility
+forms abandon the read, and the table form returns the entries it parsed together with a count of refused
+lines (`MountTable::malformed`), which the consumer acts on when it is not zero. No form turns a failed read
+into an empty list. A consumer answers its own refusal: the certificates shells refuse the path,
+`privacy_permissions` on macOS reads no source and answers a failure row, the runtimes, middleware and
+similar inventories answer a token and `CONSTRAINED`, `disk_actions` on Linux answers `UNAVAILABLE`. On a
+non-zero count the certificates walk builds no volume plan, the `files` search and `package_files` answer
+`failed` with `mount_table_unreadable`, `components` plans no roots, and `disk_actions` reports
+`mountinfo_unread` where the action needs the mounts; the network-list consumers take the count through
+`whole_mounts` and refuse. `imprint` is the one table consumer that uses the parsed entries: it plans from
+them, marks the plan partial, and so reports no stored volume detached.
 
 ### D5. The last entry at a mount point holds it
 
@@ -112,7 +119,7 @@ below it, so the list only shrinks. The scan is lexical: a path assembled at run
 |---|---|---|
 | `certificates` discover, scan, protocols (Linux and macOS shells) | strict network | path refused |
 | `certificates` walk | table | no volume plan is built |
-| `imprint` volumes (agent core's `read_walk_mounts`) | table | no volume plan is built |
+| `imprint` volumes (agent core's `read_walk_mounts`) | table | no volume plan is built; a refused line leaves a partial plan and no volume is reported detached |
 | `files` search, `components` | table or network list; the path test is not D6's (Migration debt) | no candidate opened; token and `CONSTRAINED` where the plugin answers one |
 | `runtimes` (Linux), `middleware`, `remote_access_audit` | network list, matcher of D6 (`remote_access_audit` takes the macOS call on macOS) | no candidate opened; token and `CONSTRAINED` where the plugin answers one |
 | `runtimes` (macOS) | `read_macos_network_mounts`, matcher of D6 | token and `CONSTRAINED`; the walk still runs (Migration debt) |
@@ -133,7 +140,8 @@ the plugin READMEs that rely on the refusal.
 ## Standing invariants
 
 1. No code outside `agents/shared` reads the host's mount table unless it is on the frozen list of D8.
-2. A table that cannot be had whole is a refusal or `unknown`, never an empty list.
+2. A table that cannot be had whole is a refusal or `unknown`, never an empty list. A refused line leaves the
+   strict and visibility forms with no answer; the table form carries its count, and a consumer acts on it.
 3. A mount point is held by its last entry.
 4. A path is judged against network mounts by one matcher.
 5. A checked open that was given the run-start mounts refuses a path on one of them before it opens.
