@@ -214,8 +214,10 @@ constexpr const char* kCreateSchema = R"(
         mount_path           TEXT NOT NULL,
         fs_type              TEXT NOT NULL,
         tag_capable          INTEGER NOT NULL DEFAULT 0 CHECK (tag_capable IN (0, 1)),
-        -- What the tag work did here (D10): tags written or kept, leads the hash confirmed and refuted, and tag
-        -- calls a file refused. Counted as digests are recorded; reset when the volume is replaced.
+        -- What the tag work did here (D10), counted as digests are recorded and reset when the volume is replaced:
+        -- tag_writes the tags written (a tag already right is not counted), tag_hits the tags a hash confirmed (a
+        -- lead it matched, or a tag already right), tag_misses the leads a hash refuted, and tag_refusals the tag
+        -- writes that set no tag (refused by the file or volume, failed, timed out or busy).
         tag_writes           INTEGER NOT NULL DEFAULT 0 CHECK (tag_writes >= 0),
         tag_hits             INTEGER NOT NULL DEFAULT 0 CHECK (tag_hits >= 0),
         tag_misses           INTEGER NOT NULL DEFAULT 0 CHECK (tag_misses >= 0),

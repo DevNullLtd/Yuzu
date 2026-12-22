@@ -153,8 +153,10 @@ struct VolumeRecord {
     std::string mount_path;
     std::string fs_type;
     bool tag_capable{false};
-    /// What the tag work did on this volume (ADR-3019 D10), counted as digests are recorded: tags written (or
-    /// kept), leads the hash confirmed (`hits`) and refuted (`misses`), and completed tag calls a file refused.
+    /// What the tag work did on this volume (ADR-3019 D10), counted as digests are recorded: `tag_writes` the tags
+    /// written (a tag already right is not counted), `tag_hits` the tags a hash confirmed (a lead it matched, or a
+    /// tag already right), `tag_misses` the leads a hash refuted, and `tag_refusals` the tag writes that set no tag
+    /// (refused by the file or volume, failed, timed out or busy).
     int64_t tag_writes{0};
     int64_t tag_hits{0};
     int64_t tag_misses{0};
@@ -265,10 +267,11 @@ struct TagRecord {
     bool capable{false};
 };
 
-/// Whether a tag state is a completed call a file refused: the volume's `tag_refusals` counts it.
+/// Whether a tag state is a tag write that set no tag: refused by the file or volume, failed, timed out or busy.
+/// The volume's `tag_refusals` counts it (ADR-3019 D10: a failure to write a tag is reported).
 [[nodiscard]] inline bool is_tag_refusal(std::string_view state) noexcept {
     return state == "access_denied" || state == "read_only" || state == "ea_limit" || state == "unsupported" ||
-           state == "failed";
+           state == "failed" || state == "timeout" || state == "busy";
 }
 
 /// What record_digest did. `not_matching`: the row does not read pending with the size and time

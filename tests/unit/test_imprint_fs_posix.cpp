@@ -427,11 +427,14 @@ TEST_CASE("imprint fs posix: every tag outcome of agent core maps to one stored 
     CHECK(table.size() == static_cast<std::size_t>(K::mismatch) + 1);
     for (const auto& row : table)
         CHECK(tag_state_of(row.kind) == row.state);
-    // The refusals the volume counts are exactly the refusal states.
+    // The refusals the volume counts are the tag writes that set no tag: a timeout and a busy slot included.
     CHECK(is_tag_refusal(tag_state_of(K::access_denied)));
     CHECK(is_tag_refusal(tag_state_of(K::failed)));
+    CHECK(is_tag_refusal(tag_state_of(K::timeout)));
+    CHECK(is_tag_refusal(tag_state_of(K::busy)));
     CHECK_FALSE(is_tag_refusal(tag_state_of(K::written)));
-    CHECK_FALSE(is_tag_refusal(tag_state_of(K::timeout)));
+    CHECK_FALSE(is_tag_refusal(tag_state_of(K::kept)));
+    CHECK_FALSE(is_tag_refusal(tag_state_of(K::none)));
 }
 
 TEST_CASE("imprint fs posix: the boundary's tag key open answers unsupported and names no file", "[imprint][fs][tag]") {

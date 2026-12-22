@@ -2925,13 +2925,12 @@ TEST_CASE("imprint db: a recorded digest takes the tag outcome, clears the lead 
     record(std::nullopt, 0x67, TagRecord{"written", true});
     CHECK(counts() == "1/3/2/1/0");
     // a refusal is counted and never marks the volume capable
-    for (const char* refused : {"access_denied", "read_only", "ea_limit", "unsupported", "failed"})
+    for (const char* refused : {"access_denied", "read_only", "ea_limit", "unsupported", "failed", "timeout", "busy"})
         record(std::nullopt, 0x77, TagRecord{refused, false});
-    CHECK(counts() == "1/3/2/1/5");
-    // a call that did not finish, or none, is counted nowhere
-    for (const char* other : {"timeout", "busy", "none"})
-        record(std::nullopt, 0x78, TagRecord{other, false});
-    CHECK(counts() == "1/3/2/1/5");
+    CHECK(counts() == "1/3/2/1/7");
+    // no tag call is counted nowhere
+    record(std::nullopt, 0x78, TagRecord{"none", false});
+    CHECK(counts() == "1/3/2/1/7");
 }
 
 TEST_CASE("imprint db: a volume is marked tag capable only by a written or kept tag", "[imprint][db][digest][tag]") {

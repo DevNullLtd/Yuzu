@@ -3584,17 +3584,20 @@ TEST_CASE("imprint baseline: a file whose tag was written reads the same on the 
     CHECK(tag_state_of_file(r, "a") == "written");
 }
 
-TEST_CASE("imprint baseline: a tag write that timed out leaves the file hashed with that state and the volume unproven",
+TEST_CASE("imprint baseline: a tag write that timed out or found the slot busy leaves the file hashed, counted "
+          "refused, and the volume unproven",
           "[imprint][baseline][tag]") {
-    Rig r;
-    r.listing_ids["/r"] = 77;
-    r.add_file("/r/a", 1, 10);
-    r.enumerate_all();
-    r.hasher = tagging_hasher(r, 0x11, "timeout");
-    CHECK(r.batch() == BatchOutcome::pass_done);
-    CHECK(file_state(r, "a") == "hashed//0");
-    CHECK(tag_state_of_file(r, "a") == "timeout");
-    CHECK(volume_tag_counts(r) == "0/0/0/0/0"); // a timeout is neither a write nor a refusal
+    for (const char* state : {"timeout", "busy"}) {
+        Rig r;
+        r.listing_ids["/r"] = 77;
+        r.add_file("/r/a", 1, 10);
+        r.enumerate_all();
+        r.hasher = tagging_hasher(r, 0x11, state);
+        CHECK(r.batch() == BatchOutcome::pass_done);
+        CHECK(file_state(r, "a") == "hashed//0");
+        CHECK(tag_state_of_file(r, "a") == state);
+        CHECK(volume_tag_counts(r) == "0/0/0/0/1"); // no tag was set: reported under refused=
+    }
 }
 
 TEST_CASE("imprint baseline: a tag write the file refused is hashed and counted refused", "[imprint][baseline][tag]") {

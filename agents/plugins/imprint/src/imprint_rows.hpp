@@ -139,7 +139,8 @@ struct Answer {
 
 /// `tags|<mount>|capable=<yes|unproven>|written=<n>|hits=<n>|misses=<n>|refused=<n>`: what the tag work did on one
 /// volume (ADR-3019 D10). `capable=yes` once a tag write has succeeded there; `written` counts tags written, `hits`
-/// and `misses` the leads a hash confirmed and refuted, `refused` the completed tag calls a file refused.
+/// the tags a hash confirmed (a lead it matched, or a tag already right), `misses` the leads a hash refuted, and
+/// `refused` the tag writes that set no tag (refused by the file or volume, failed, timed out or busy).
 [[nodiscard]] inline std::string tags_row(const VolumeRecord& v) {
     return std::format("tags|{}|capable={}|written={}|hits={}|misses={}|refused={}", field(v.mount_path),
                        v.tag_capable ? "yes" : "unproven", v.tag_writes, v.tag_hits, v.tag_misses, v.tag_refusals);
