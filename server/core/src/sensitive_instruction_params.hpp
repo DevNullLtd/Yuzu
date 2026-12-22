@@ -175,7 +175,8 @@ namespace detail {
 [[nodiscard]] inline bool ticket_depth_exceeded(const nlohmann::json& node) {
     return ticket_depth_exceeded_impl(node, 0);
 }
-[[nodiscard]] inline bool redact_ticket_node(nlohmann::json& node, int depth) {
+[[nodiscard]] inline bool redact_ticket_node(nlohmann::json& node, int depth,
+                                             bool mark_unretained = false) {
     if (depth > kTicketRedactMaxDepth)
         return false;
     if (node.is_object()) {
@@ -183,8 +184,22 @@ namespace detail {
         // the token, and the point is that no stored copy holds it and every slice of one read
         // carries the same subject. At any depth, so a bundle step and a definition run are covered
         // like a direct `execute_instruction`.
-        for (const auto unretained : kUnretainedInstructionParamKeys)
-            node.erase(std::string(unretained));
+        for (const auto unretained : kUnretainedInstructionParamKeys) {
+            const auto it = node.find(std::string(unretained));
+            if (it == node.end())
+                continue;
+            if (!mark_unretained) {
+                node.erase(it);
+                continue;
+            }
+            // A tool that keeps its payload as sent: the approval must cover this value, so it is
+            // bound as a marker (skipped by the walk below, being a marker already).
+            auto h = sha256_hex(std::string("yuzu-ticket-arg-v1\0", 19) +
+                                it->dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+            if (!h)
+                return false;
+            *it = "<redacted:sha256:" + *h + ">";
+        }
         for (auto it = node.begin(); it != node.end(); ++it) {
             if (it.key() == "url" && it.value().is_string()) {
                 // A destination URL may embed credentials (`https://user:pass@host/..`). The
@@ -217,13 +232,13 @@ namespace detail {
                 if (!h)
                     return false;
                 it.value() = "<redacted:sha256:" + *h + ">";
-            } else if (!redact_ticket_node(it.value(), depth + 1)) {
+            } else if (!redact_ticket_node(it.value(), depth + 1, mark_unretained)) {
                 return false;
             }
         }
     } else if (node.is_array()) {
         for (auto& el : node)
-            if (!redact_ticket_node(el, depth + 1))
+            if (!redact_ticket_node(el, depth + 1, mark_unretained))
                 return false;
     }
     return true;
@@ -280,7 +295,7 @@ redact_tool_args_for_ticket(std::string_view tool, nlohmann::json args, bool* ov
         if (!extra_secret_key.empty() && !mark(extra_secret_key))
             return std::nullopt;
     }
-    if (!detail::redact_ticket_node(args, 0)) {
+    if (!detail::redact_ticket_node(args, 0, /*mark_unretained=*/tool == "create_result_set")) {
         if (over_depth)
             *over_depth = detail::ticket_depth_exceeded(args);
         return std::nullopt;

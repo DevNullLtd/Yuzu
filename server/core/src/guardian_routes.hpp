@@ -280,6 +280,10 @@ private:
     // -- Audit-only admission facts (guardian_audit_only.hpp) -------------------
     // Computed BEFORE the gate for a supervised token only; they read the stores and never write.
     // A failed read is kUnreadable (a retryable 503 at the gate), never an admission.
+    /// True when the caller holds GuaranteedState:Read. The facts below read stored rules and
+    /// Baselines, and their refusal differs from a permission refusal, so they are computed only
+    /// for a caller who could read that state anyway.
+    [[nodiscard]] bool may_read_guardian_(const httplib::Request& req) const;
     [[nodiscard]] guardian::AuditFact posted_guards_fact(const httplib::Request& req) const;
     /// An edit: the posted guards, and the members the Baseline holds now (an empty Baseline
     /// counts), since the edit replaces that set.

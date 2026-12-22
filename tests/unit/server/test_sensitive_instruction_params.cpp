@@ -555,3 +555,17 @@ TEST_CASE("a ticket subject holds no credential for the ticket-gated tools that 
     CHECK(bound("set_plugin_secret", {{"plugin", "p"}, {"key", "k"}, {"value", "one"}}) ==
           bound("set_plugin_secret", {{"plugin", "p"}, {"key", "k"}, {"value", "one"}}));
 }
+
+TEST_CASE("a ticket for create_result_set covers the payload keys other tickets leave out",
+          "[sensitive_params][security]") {
+    const auto bound = [](std::string_view tool, const char* cursor) {
+        const auto red = redact_tool_args_for_ticket(
+            tool, {{"source_payload", {{"cursor", cursor}, {"digests", cursor}}}}, nullptr, {});
+        REQUIRE(red.has_value());
+        return red->dump();
+    };
+    CHECK(bound("create_result_set", "first") != bound("create_result_set", "second"));
+    CHECK(bound("create_result_set", "first") == bound("create_result_set", "first"));
+    CHECK(bound("create_result_set", "first").find("first") == std::string::npos);
+    CHECK(bound("execute_instruction", "first") == bound("execute_instruction", "second"));
+}

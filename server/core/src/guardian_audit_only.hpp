@@ -77,9 +77,10 @@ inline constexpr std::string_view kAdmissionMarker = "tier=supervised admission=
 [[nodiscard]] std::optional<std::string>
 push_set_refused_by_admission(std::span<const GuaranteedStateRuleRow> rules);
 
-/// The admission decision for a set of rules a ticket-free call would store or send: the set must
-/// be NON-EMPTY (an empty or all-dangling set converges agents to no guards, which withdraws
-/// protection and so keeps its ticket) and every rule must be admitted. One definition for the
+/// The admission decision for a set of rules a ticket-free call would store or send: every rule
+/// must be admitted, and at least one must be enabled, deliverable and armable (an empty,
+/// all-dangling, all-disabled or unarmable set converges agents to no guards, which withdraws
+/// protection and so keeps its ticket). One definition for the
 /// rule-create, baseline create/edit/deploy and push sites, so they cannot disagree.
 [[nodiscard]] bool audit_set_admitted(std::span<const GuaranteedStateRuleRow> rules);
 

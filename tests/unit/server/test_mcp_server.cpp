@@ -75937,3 +75937,25 @@ TEST_CASE("MCP Policy: every tool the supervised inversion newly ticketed declar
         CHECK_FALSE(std::binary_search(gated.begin(), gated.end(), std::string(name)));
     }
 }
+
+TEST_CASE("MCP create_result_set_from_inventory_query: the served schema takes a string, an integer "
+          "or a boolean condition value",
+          "[mcp][2g][schema]") {
+    using yuzu::server::mcp::compile_input_schema;
+    std::map<std::string, std::string> schemas;
+    for (const auto& row : input_schemas_for_test())
+        schemas.emplace(row.name, row.schema_json);
+    auto c = compile_input_schema(schemas.at("create_result_set_from_inventory_query"));
+    REQUIRE(c);
+    const auto with = [](const nlohmann::json& value) {
+        return nlohmann::json{
+            {"conditions", {{{"plugin", "p"}, {"field", "f"}, {"op", "=="}, {"value", value}}}}};
+    };
+    CHECK_FALSE(c->validate(with("4")));
+    CHECK_FALSE(c->validate(with(4)));
+    CHECK_FALSE(c->validate(with(true)));
+    CHECK(c->validate(with(5.5)));
+    CHECK(c->validate(with(nullptr)));
+    CHECK(c->validate(with(nlohmann::json::array())));
+    CHECK(c->validate(with(std::string(513, 'a'))));
+}

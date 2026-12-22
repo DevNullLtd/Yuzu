@@ -18038,7 +18038,7 @@ void RestApiV1::register_routes(
         // narrowed to that set's current members.
         sink.Post("/api/v1/result-sets/from-inventory-query",
                   [auth_fn, fleet_read_fn, audit_fn, result_set_store, inventory_store,
-                   metrics_registry, rs_err, load_owned, deny_fleet_wide_service_scoped](
+                   metrics_registry, rs_err, load_owned, deny_fleet_wide_service_scoped, tier_ok](
                       const httplib::Request& req, httplib::Response& res) {
                       // #4980: this tool's 8 non-dispatch siblings in the
                       // result-sets family hard-deny a service-scoped token
@@ -18069,6 +18069,13 @@ void RestApiV1::register_routes(
                           return;
                       auto session = auth_fn(req, res);
                       if (!session)
+                          return;
+                      // The MCP twin create_result_set_from_inventory_query is Inventory:Write,
+                      // which the supervised tier tickets; this route materializes the same
+                      // durable set, so it refuses a supervised token the same way. The read
+                      // permission below is unchanged for every other caller.
+                      if (session->mcp_tier == "supervised" &&
+                          !tier_ok(req, res, *session, "Inventory", "Write"))
                           return;
                       // SECURITY (CWE-862, missing authorization) — guardian-
                       // confinement-2298 PR3 §3e residual sweep finding, upgraded
@@ -20437,7 +20444,9 @@ void RestApiV1::register_routes(
         std::optional<guardian::AuditOnlyAdmissionScope> audit_only_scope;
         if (session->mcp_tier == "supervised") {
             auto fact = guardian::AuditFact::kNeedsTicket;
-            if (guardian::rule_create_body_is_audit_only(req.body)) {
+            httplib::Response scratch; // Read decides whether stored state may be consulted
+            if (guardian::rule_create_body_is_audit_only(req.body) &&
+                perm_fn(req, scratch, "GuaranteedState", "Read")) {
                 // A rule id a deployed Baseline still lists (its rule was deleted) would put the
                 // new rule straight into the enforced set: that keeps its ticket.
                 const auto deployed = baseline_store && baseline_store->is_open()
@@ -21310,7 +21319,10 @@ void RestApiV1::register_routes(
         std::optional<guardian::AuditOnlyAdmissionScope> audit_only_scope;
         if (session->mcp_tier == "supervised") {
             auto fact = guardian::AuditFact::kUnreadable;
-            if (guaranteed_state_store && baseline_store && baseline_store->is_open()) {
+            httplib::Response scratch; // Read decides whether stored state may be consulted
+            if (!perm_fn(req, scratch, "GuaranteedState", "Read")) {
+                fact = guardian::AuditFact::kNeedsTicket;
+            } else if (guaranteed_state_store && baseline_store && baseline_store->is_open()) {
                 const auto all_rules = guaranteed_state_store->list_rules();
                 const auto deployed = baseline_store->deployed_member_rule_ids();
                 if (all_rules && deployed)

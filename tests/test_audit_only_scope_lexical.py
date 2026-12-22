@@ -13,7 +13,7 @@ green. This pins, on comment-stripped text:
      rest_api_v1.cpp (the rule create and the push) and guardian_routes.cpp (Baseline create,
      edit and deploy), one site per route enumerator, never on the heap, never anywhere else under server/core/src
      except guardian_audit_only.{hpp,cpp}, which define it;
-  2. each construction site is guarded by `mcp_tier == "supervised"` within the 600 characters
+  2. each construction site is guarded by `mcp_tier == "supervised"` within the 900 characters
      before it (a non-supervised caller never gets a scope, and no pre-authorization parse);
   3. `rest_audit_only_admits(` is called exactly twice, both in auth_routes.cpp (the two mirror
      sites: require_tier_policy and require_scoped_permission_outcome), each directly after a
@@ -86,7 +86,7 @@ def problems() -> list[str]:
                            f"{sorted(ALLOWED_SITES.get(name, set())) or 'no handler'} may here")
                 continue
             seen_routes[route] = seen_routes.get(route, 0) + 1
-            before = t[max(0, m.start() - 600):m.start()]
+            before = t[max(0, m.start() - 900):m.start()]
             if 'mcp_tier == "supervised"' not in before:
                 out.append(f'{name}: the {route} scope is not guarded by mcp_tier == "supervised"')
         # a direct declaration (not an emplace into an optional) is also a construction

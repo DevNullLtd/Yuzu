@@ -407,7 +407,7 @@ TEST_CASE("audit-only: a set a ticket-free call would store or send must be non-
     std::vector<GuaranteedStateRuleRow> one(1);
     one[0].rule_id = "a1";
     one[0].enforcement_mode = "audit";
-    one[0].spec_json = R"({"assertion":{"type":"service-running","params":{"service_name":"wuauserv"}}})";
+    one[0].spec_json = R"({"spark":{"type":"service-status-change"},"assertion":{"type":"service-running","params":{"service_name":"wuauserv"}}})";
     CHECK(audit_set_admitted(one));
     one[0].enforcement_mode = "enforce";
     CHECK_FALSE(audit_set_admitted(one));
@@ -448,7 +448,7 @@ TEST_CASE("audit-only: the push fan-out refuses a send set the admission does no
     std::vector<GuaranteedStateRuleRow> audit(1), mixed(2), none;
     audit[0].rule_id = "a1";
     audit[0].enforcement_mode = "audit";
-    audit[0].spec_json = R"({"assertion":{"type":"service-running","params":{"service_name":"wuauserv"}}})";
+    audit[0].spec_json = R"({"spark":{"type":"service-status-change"},"assertion":{"type":"service-running","params":{"service_name":"wuauserv"}}})";
     mixed[0] = audit[0];
     mixed[1] = audit[0];
     mixed[1].rule_id = "e1";
@@ -503,4 +503,23 @@ TEST_CASE("audit-only: the file-exists shape check refuses on its own, apart fro
         INFO(bad);
         CHECK_FALSE(file_path_shape_ok(bad));
     }
+}
+
+TEST_CASE("audit-only: a set the builder would send nothing from is not admitted",
+          "[guardian][audit_only][security]") {
+    std::vector<GuaranteedStateRuleRow> set(1);
+    set[0].rule_id = "a1";
+    set[0].enforcement_mode = "audit";
+    set[0].spec_json = R"({"spark":{"type":"service-status-change"},"assertion":{"type":"service-running","params":{"service_name":"wuauserv"}}})";
+    CHECK(audit_set_admitted(set));
+    set[0].enabled = false; // the builder drops it: the agents would get nothing
+    CHECK(rules_are_audit_only(set));
+    CHECK_FALSE(audit_set_admitted(set));
+    set[0].enabled = true;
+    set[0].spec_json = R"({"assertion":{"type":"service-running","params":{"service_name":"wuauserv"}}})";
+    CHECK_FALSE(audit_set_admitted(set)); // no spark: sent, but arms nothing
+    set.push_back(set[0]);
+    set[1].rule_id = "a2";
+    set[1].spec_json = R"({"spark":{"type":"service-status-change"},"assertion":{"type":"service-running","params":{"service_name":"wuauserv"}}})";
+    CHECK(audit_set_admitted(set)); // one armable rule is enough
 }

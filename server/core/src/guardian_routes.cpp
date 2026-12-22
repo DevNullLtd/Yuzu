@@ -1648,6 +1648,11 @@ guardian::AuditFact fact_of(bool admitted) {
 
 } // namespace
 
+bool GuardianRoutes::may_read_guardian_(const httplib::Request& req) const {
+    httplib::Response scratch; // the refusal, if any, is discarded: the route's gate answers
+    return perm_fn_(req, scratch, "GuaranteedState", "Read");
+}
+
 guardian::AuditFact GuardianRoutes::posted_guards_fact(const httplib::Request& req) const {
     if (!store_ || !store_->is_open())
         return guardian::AuditFact::kUnreadable;
@@ -3446,7 +3451,9 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
                  std::optional<guardian::AuditOnlyAdmissionScope> audit_only_scope;
                  if (who && who->mcp_tier == "supervised")
                      audit_only_scope.emplace(guardian::AuditOnlyRoute::kBaselineCreate,
-                                              posted_guards_fact(req));
+                                              may_read_guardian_(req)
+                                                  ? posted_guards_fact(req)
+                                                  : guardian::AuditFact::kNeedsTicket);
                  if (!perm_fn_(req, res, "GuaranteedState", "Write")) return;
                  create_baseline_from_form(req, res);
              });
@@ -3469,7 +3476,9 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
                  std::optional<guardian::AuditOnlyAdmissionScope> audit_only_scope;
                  if (who && who->mcp_tier == "supervised")
                      audit_only_scope.emplace(guardian::AuditOnlyRoute::kBaselineDeploy,
-                                              deploy_set_fact(id),
+                                              may_read_guardian_(req)
+                                                  ? deploy_set_fact(id)
+                                                  : guardian::AuditFact::kNeedsTicket,
                                               /*require_all_audit=*/true);
                  if (!perm_fn_(req, res, "GuaranteedState", "Push")) return;
                  deploy_baseline(req, res, id);
@@ -3503,7 +3512,9 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
                  std::optional<guardian::AuditOnlyAdmissionScope> audit_only_scope;
                  if (who && who->mcp_tier == "supervised")
                      audit_only_scope.emplace(guardian::AuditOnlyRoute::kBaselineEdit,
-                                              baseline_edit_fact(id, req));
+                                              may_read_guardian_(req)
+                                                  ? baseline_edit_fact(id, req)
+                                                  : guardian::AuditFact::kNeedsTicket);
                  if (!perm_fn_(req, res, "GuaranteedState", "Write")) return;
                  update_baseline_from_form(req, res, id);
              });

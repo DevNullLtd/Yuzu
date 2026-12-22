@@ -1,5 +1,7 @@
 #include "guardian_audit_only.hpp"
 
+#include "guardian_push_builder.hpp" // push_row_is_deliverable / push_row_has_armable_spec
+
 #include "guardian_rule_body_shape.hpp"
 #include "guardian_rule_spec.hpp"
 #include "mcp_jsonrpc.hpp"
@@ -417,7 +419,12 @@ bool admitted_without_ticket() noexcept {
 }
 
 bool audit_set_admitted(std::span<const GuaranteedStateRuleRow> rules) {
-    return !rules.empty() && rules_are_audit_only(rules);
+    // "Non-empty" means what the agents would get: the builder drops disabled rows and rows it
+    // cannot deliver, and a row with no armable spec enforces nothing.
+    return rules_are_audit_only(rules) &&
+           std::any_of(rules.begin(), rules.end(), [](const GuaranteedStateRuleRow& r) {
+               return push_row_is_deliverable(r) && push_row_has_armable_spec(r);
+           });
 }
 
 std::optional<AuditOnlyRoute> audit_only_route_for(std::string_view method, std::string_view path) {

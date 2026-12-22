@@ -3448,3 +3448,21 @@ TEST_CASE("audit-only fragments: a store failure after the `attempted` row write
     CHECK(h.audit_count("guaranteed_state.baseline.create", "attempted") == 1);
     CHECK(h.audit_count("guaranteed_state.baseline.create", "failure") == 1);
 }
+
+TEST_CASE("audit-only fragments: a caller without GuaranteedState:Read is not admitted, so the "
+          "refusal says nothing about what is stored",
+          "[pg][guardian_routes][baseline][audit_only][security]") {
+    Harness h;
+    h.mirror_supervised_gate = true;
+    h.session_mcp_tier = "supervised";
+    h.seed_rule(make_audit_rule("a1", "AuditOne"));
+    h.denied.insert("GuaranteedState:Read");
+    for (const char* guards : {"name=BL&guards=AuditOne", "name=BL&guards=NoSuchGuard"}) {
+        INFO(guards);
+        auto res = h.sink.dispatch("POST", "/fragments/guardian/baselines", guards,
+                                   "application/x-www-form-urlencoded");
+        REQUIRE(res != nullptr);
+        CHECK(res->status == 403);
+    }
+    CHECK(h.baselines->list_baselines().empty());
+}

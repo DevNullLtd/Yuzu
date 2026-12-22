@@ -432,3 +432,25 @@ TEST_CASE("REST /api/v1/result-sets: an unwired tier_policy_fn fails CLOSED "
     h2.post_raw("/api/v1/result-sets", R"({"name":"t"})", status2);
     CHECK(status2 == 201);
 }
+
+TEST_CASE("REST /api/v1/result-sets/from-inventory-query: a supervised token is ticketed on "
+          "Inventory:Write like the MCP twin, and no other caller's gate changes",
+          "[pg][result_set][tier_policy][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, tier_policy_result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    Harness h(pool);
+    int status = 0;
+    h.session_mcp_tier = "supervised";
+    h.post_raw("/api/v1/result-sets/from-inventory-query", "{}", status);
+    CHECK(status == 403);
+    CHECK(h.last_tier_securable == "Inventory");
+    CHECK(h.last_tier_operation == "Write");
+
+    // An untiered caller never reaches the tier check: the route's own read gate answers (unwired
+    // here, so 503).
+    h.session_mcp_tier.clear();
+    h.tier_policy_fn_called = false;
+    h.post_raw("/api/v1/result-sets/from-inventory-query", "{}", status);
+    CHECK_FALSE(h.tier_policy_fn_called);
+    CHECK(status == 503);
+}
