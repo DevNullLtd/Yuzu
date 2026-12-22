@@ -197,6 +197,13 @@ struct Chunk {
     Reason complete_reason; ///< informational, with a complete source: `absent` for a root that is not there
     bool changed = false;   ///< a keyed store changed between its two passes
     bool restarted = false; ///< a file's stamp moved: this read restarted from the file's start
+    /// Where a source goes on when a restart is one too many (a reader that can name it sets it with `restarted`): a driver
+    /// that gives the restart up drops this chunk, writes the place as a gap and continues at `position`.
+    struct GiveUp {
+        std::string position; ///< where the source goes on; empty: the source ends
+        std::string path;     ///< the place the gap names
+    };
+    std::optional<GiveUp> give_up;
     std::vector<SourceStatus> gaps; ///< gaps met while reading: each makes the source partial
     /// A source that keeps its own tally (protocols) hands it over whole, counts included: folded in after the gaps.
     sc::CoverageTally tally;
@@ -1302,6 +1309,57 @@ struct Located {
 /// The reader of a walk source over `root`.
 namespace detail {
 
+/// The outermost directory of a walk's resume position that a listing found replaced. The walker meets the directories of
+/// the resume path root first, so the first one noted is the outermost. Depth 0 is the root, depth k the k-th directory the
+/// position entered. The reader's listing wrappers note every listing the walker is handed, a served one included.
+class ReplacedProbe {
+public:
+    void arm(const std::string& root, const fsr::Position& from) {
+        from_ = from;
+        paths_.assign(1, root);
+        for (const fsr::Frame& frame : from.dirs)
+            paths_.push_back(fsw::walk_detail::join(paths_.back(), frame.name));
+        depth_.reset();
+    }
+
+    void note(const std::string& dir, const fsw::ListResult& listed) {
+        if (listed.error || (depth_ && *depth_ == 0))
+            return;
+        for (std::size_t d = 0; d < paths_.size(); ++d) {
+            if (paths_[d] != dir)
+                continue;
+            const bool replaced = d == 0 ? fsr::identity_changed(from_.root_dev, from_.root_file_id, listed.dev, listed.file_id,
+                                                                  from_.root_birth, listed.birth)
+                                         : fsr::identity_changed(from_.dirs[d - 1].dev, from_.dirs[d - 1].file_id, listed.dev,
+                                                                  listed.file_id, from_.dirs[d - 1].birth, listed.birth);
+            if (replaced && (!depth_ || d < *depth_))
+                depth_ = d;
+            return;
+        }
+    }
+
+    [[nodiscard]] const std::optional<std::size_t>& depth() const noexcept { return depth_; }
+
+private:
+    fsr::Position from_;
+    std::vector<std::string> paths_;
+    std::optional<std::size_t> depth_;
+};
+
+/// The place a source gives up at `depth` of a resume position: the directory the position entered that deep, and the
+/// position that goes on in its parent above it. Depth 0 is the root, which ends the source (an empty position).
+[[nodiscard]] inline Chunk::GiveUp give_up_at(const std::string& root, const fsr::Position& from, std::size_t depth) {
+    std::string path = root;
+    for (std::size_t d = 0; d < depth && d < from.dirs.size(); ++d)
+        path = fsw::walk_detail::join(std::move(path), from.dirs[d].name);
+    if (depth == 0 || from.dirs.empty())
+        return {{}, std::move(path)};
+    fsr::Position parent = from;
+    parent.after = parent.dirs[depth - 1].name;
+    parent.dirs.resize(depth - 1);
+    return {encode_file_pos({std::move(parent), 0, std::nullopt, 0, 0}), std::move(path)};
+}
+
 /// The listings one reader keeps for the slice it lives in: the listing of a directory the walk is in and of the directories
 /// above it, so a later walk of the slice (a batch of files ends a walk, the next read walks to the same place) is served
 /// what the directory listed and the directory is listed once. A listing of another directory drops the ones that are not
@@ -1405,25 +1463,33 @@ private:
     // The listings of this reader's slice are kept (detail::ListingMemo): a directory is listed once however many walks the
     // slice makes in it. A reader made again lists again.
     const auto memo = std::make_shared<detail::ListingMemo>();
+    // What each read of the reader's walks finds replaced of the directories its resume position entered
+    const auto replaced = std::make_shared<detail::ReplacedProbe>();
     if (leg.fs.list)
-        leg.fs.list = [inner = std::move(leg.fs.list), memo](const std::string& dir, std::size_t cap) {
-            if (auto kept = memo->serve(dir, cap))
+        leg.fs.list = [inner = std::move(leg.fs.list), memo, replaced](const std::string& dir, std::size_t cap) {
+            if (auto kept = memo->serve(dir, cap)) {
+                replaced->note(dir, *kept);
                 return std::move(*kept);
+            }
             fsw::ListResult listed = inner(dir, cap);
+            replaced->note(dir, listed);
             memo->keep(dir, cap, listed);
             return listed;
         };
     if (leg.fs.list_page)
-        leg.fs.list_page = [inner = std::move(leg.fs.list_page), memo](const std::string& dir, const fsw::ListFloor& floor,
-                                                                      std::size_t cap, const std::function<bool()>& stop) {
-            if (auto kept = memo->serve(dir, floor, cap))
+        leg.fs.list_page = [inner = std::move(leg.fs.list_page), memo, replaced](
+                               const std::string& dir, const fsw::ListFloor& floor, std::size_t cap, const std::function<bool()>& stop) {
+            if (auto kept = memo->serve(dir, floor, cap)) {
+                replaced->note(dir, *kept);
                 return std::move(*kept);
+            }
             fsw::ListResult listed = inner(dir, floor, cap, stop);
+            replaced->note(dir, listed);
             memo->keep(dir, floor, cap, listed);
             return listed;
         };
-    ReadFn reader = [root = std::move(root), leg = std::move(leg)](const std::string& position, std::size_t max_items,
-                                                                  std::size_t max_bytes) {
+    ReadFn reader = [root = std::move(root), leg = std::move(leg), replaced](const std::string& position, std::size_t max_items,
+                                                                          std::size_t max_bytes) {
         Chunk chunk;
         const auto resume = detail::decode_file_pos(position);
         if (!resume) {
@@ -1431,6 +1497,7 @@ private:
             chunk.failure = {CoverageState::partial, "read_failed"};
             return chunk;
         }
+        replaced->arm(root.root, resume->pos);
         if (position.empty()) { // the first read of this source: the root itself, once
             fsw::RootState root_state = fsw::RootState::other; // a check that throws could not tell what the root is
             try {
@@ -1483,6 +1550,7 @@ private:
         std::size_t read_done = 0; ///< files this call read to the end, whatever they gave
         bool first_found = true;   ///< the next file that gives something is the one a position's skip is about
         bool file_restarted = false;
+        std::optional<Chunk::GiveUp> file_give_up; ///< the position after the file whose stamp moved, and its path
         // What ends the walk at a candidate and not between two: a read the stop cut, a read the content reader did not
         // answer, a file that gives a gap when items are already held (it is the first of the next read), and the candidate
         // the position's guard does not name (the directory changed under the batch).
@@ -1818,6 +1886,7 @@ private:
                 if (skip != 0 && (!resume->stamp || !f.stamp || *resume->stamp != *f.stamp ||
                                   resume->count != f.parsed.objects.size())) {
                     file_restarted = true; // the file, or what it gives, changed since a block of it was delivered: from its start
+                    file_give_up = Chunk::GiveUp{detail::encode_file_pos({resume->pos, 0, std::nullopt, 0, 0, index + 1, guard_of(f.path)}), f.path};
                     skip = 0;
                 }
             }
@@ -1953,9 +2022,20 @@ private:
         // finds another file where the last of them stood, or fewer candidates than were passed, is not walking the
         // directory the batch was read from: the batch starts again at the walk's start, so a file is read twice and never
         // skipped. A walk the stop or a budget ended before it reached them decided nothing and leaves the position as it was.
+        // Where a driver that gives a restart up goes on: past the outermost directory of the position a listing found
+        // replaced, else past the file whose stamp moved, else past the innermost directory the position entered (the one the
+        // batch was read in; the root ends the source)
+        const auto give_up_for = [&]() -> Chunk::GiveUp {
+            if (replaced->depth())
+                return detail::give_up_at(root.root, resume->pos, *replaced->depth());
+            if (file_give_up)
+                return *file_give_up;
+            return detail::give_up_at(root.root, resume->pos, resume->pos.dirs.size());
+        };
         if (!threw && (end == End::changed || (candidates < resume->passed && res.stop == fsw::Stop::complete))) {
             chunk.finished = false;
             chunk.restarted = true;
+            chunk.give_up = give_up_for();
             chunk.end_position = detail::encode_file_pos({resume->pos});
             return chunk;
         }
@@ -2041,6 +2121,8 @@ private:
             chunk.gaps.push_back(std::move(gap));
         }
         chunk.restarted = res.restarted || file_restarted;
+        if (chunk.restarted)
+            chunk.give_up = give_up_for();
         chunk.items = std::move(held_items);
         for (SourceStatus& g : held_gaps)
             chunk.gaps.push_back(std::move(g));

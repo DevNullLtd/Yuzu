@@ -225,8 +225,16 @@ struct CountingFs {
     std::map<std::string, std::size_t> reads;  ///< path -> content chunk calls
     std::size_t page_stop_polls = 0;           ///< polls of the stop hook the pages were handed, in total
     bool paged = true;
+    std::map<std::string, std::uint64_t> replaced; ///< directory -> times it was made again since the tree was built
 
     void add(const std::string& path, std::string bytes = {}) { files[path] = std::move(bytes); }
+
+    /// The directory is made again: its listings report another file id from now on.
+    void replace_dir(const std::string& dir) { ++replaced[dir]; }
+    [[nodiscard]] std::uint64_t id_of(const std::string& dir) const {
+        const auto it = replaced.find(dir);
+        return (std::hash<std::string>{}(dir) | 1) + 2 * (it == replaced.end() ? 0 : it->second);
+    }
 
     [[nodiscard]] std::size_t lists_of(const std::string& dir) const {
         const auto it = lists.find(dir);
@@ -279,7 +287,7 @@ struct CountingFs {
             cd::fsw::ListResult r;
             r.entries = names_of(dir);
             r.dev = 1;
-            r.file_id = std::hash<std::string>{}(dir) | 1;
+            r.file_id = id_of(dir);
             if (r.entries.size() > cap) {
                 r.entries.resize(cap);
                 r.truncated = true;
@@ -297,7 +305,7 @@ struct CountingFs {
                     if (floor.inclusive ? e.name >= floor.name : e.name > floor.name)
                         r.entries.push_back(std::move(e));
                 r.dev = 1;
-                r.file_id = std::hash<std::string>{}(dir) | 1;
+                r.file_id = id_of(dir);
                 if (r.entries.size() > cap) {
                     r.entries.resize(cap);
                     r.truncated = true;

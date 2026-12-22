@@ -394,3 +394,103 @@ TEST_CASE("a file removed or added below a position inside a batch gives duplica
         CHECK(places_of(rest.items) == places_of(whole.items, 4));
     }
 }
+
+TEST_CASE("a read that restarts names where the source goes on if the driver gives the restart up", "[certificates_resume][give_up]") {
+    cc::CountingFs tree;
+    std::size_t seed = 0;
+    for (const char* path : {"/r/a/x/f1.pem", "/r/a/x/f2.pem", "/r/a/y/g.pem", "/r/b/h.pem"})
+        tree.add(path, pem_file(++seed));
+    const cd::FileLeg leg = tree.leg();
+    // the position a first read of one item ends at: inside /r/a/x, below two directories
+    const cd::Chunk first = cd::file_reader(cc::counting_root("/r"), leg)("", 1, 1u << 24);
+    REQUIRE(first.ok);
+    REQUIRE(first.items.size() == 1);
+    const std::string position = first.end_position;
+    const auto at = cd::detail::decode_file_pos(position);
+    REQUIRE(at.has_value());
+    REQUIRE(at->pos.dirs.size() == 2);
+    const auto read_at = [&] { return cd::file_reader(cc::counting_root("/r"), leg)(position, 1, 1u << 24); };
+    const auto give_up_pos = [](const cd::Chunk& c) {
+        REQUIRE(c.give_up.has_value());
+        const auto decoded = cd::detail::decode_file_pos(c.give_up->position);
+        REQUIRE(decoded.has_value());
+        return *decoded;
+    };
+    SECTION("nothing replaced: no restart, nothing to give up") {
+        const cd::Chunk c = read_at();
+        CHECK_FALSE(c.restarted);
+        CHECK_FALSE(c.give_up.has_value());
+    }
+    SECTION("the innermost directory replaced: the source goes on in its parent, after it") {
+        tree.replace_dir("/r/a/x");
+        const cd::Chunk c = read_at();
+        CHECK(c.restarted);
+        REQUIRE(c.give_up.has_value());
+        CHECK(c.give_up->path == "/r/a/x");
+        const auto p = give_up_pos(c);
+        REQUIRE(p.pos.dirs.size() == 1);
+        CHECK(p.pos.dirs[0].name == "a");
+        CHECK(p.pos.after == "x");
+        CHECK(p.passed == 0);
+    }
+    SECTION("an outer directory replaced with an inner one: the outermost is the place") {
+        tree.replace_dir("/r/a/x");
+        tree.replace_dir("/r/a");
+        const cd::Chunk c = read_at();
+        CHECK(c.restarted);
+        REQUIRE(c.give_up.has_value());
+        CHECK(c.give_up->path == "/r/a");
+        const auto p = give_up_pos(c);
+        CHECK(p.pos.dirs.empty());
+        CHECK(p.pos.after == "a");
+    }
+    SECTION("the root replaced: the source ends") {
+        tree.replace_dir("/r");
+        const cd::Chunk c = read_at();
+        CHECK(c.restarted);
+        REQUIRE(c.give_up.has_value());
+        CHECK(c.give_up->path == "/r");
+        CHECK(c.give_up->position.empty());
+    }
+    SECTION("the position goes on after the place: nothing of the replaced directory is read, the rest of the tree is") {
+        tree.replace_dir("/r/a/x");
+        const cd::Chunk c = read_at();
+        REQUIRE(c.give_up.has_value());
+        const cc::WalkedSource rest = cc::walk_source(cd::file_reader(cc::counting_root("/r"), leg), 256, 1u << 24, c.give_up->position);
+        CHECK_FALSE(rest.restarted);
+        CHECK(places_of(rest.items) == std::vector<std::string>{"/r/a/y/g.pem#0", "/r/b/h.pem#0"});
+    }
+}
+
+TEST_CASE("a file whose stamp moved names the position after it, and a batch that restarts names its walk's directory",
+          "[certificates_resume][give_up]") {
+    cc::CountingFs tree = ten_files();
+    tree.add("/r/" + name_of(2), pem_file(20) + pem_file(21) + pem_file(22));
+    const cd::FileLeg leg = tree.leg();
+    const cc::WalkedSource whole = cc::walk_source(cd::file_reader(cc::counting_root("/r"), leg), 256);
+    const std::string position = whole.items[3].position_before; // the second object of the bundle, after two files
+    SECTION("the bundle's stamp moved") {
+        tree.add("/r/" + name_of(2), pem_file(20) + pem_file(21) + pem_file(22) + "# touched\n");
+        const cd::Chunk c = cd::file_reader(cc::counting_root("/r"), leg)(position, 256, 1u << 24);
+        CHECK(c.restarted);
+        REQUIRE(c.give_up.has_value());
+        CHECK(c.give_up->path == "/r/" + name_of(2));
+        const auto p = cd::detail::decode_file_pos(c.give_up->position);
+        REQUIRE(p.has_value());
+        CHECK(p->passed == 3); // the two files before it and the file itself
+        CHECK(p->guard.size() == cd::kPosGuardHex);
+        // read from there, the walk goes on at the file after the bundle and does not restart
+        const cc::WalkedSource rest = cc::walk_source(cd::file_reader(cc::counting_root("/r"), leg), 256, 1u << 24, c.give_up->position);
+        CHECK_FALSE(rest.restarted);
+        REQUIRE_FALSE(rest.items.empty());
+        CHECK(places_of(rest.items).front() == "/r/" + name_of(3) + "#0");
+    }
+    SECTION("a file removed below the position restarts the batch: the walk's directory is the place") {
+        tree.files.erase("/r/" + name_of(1));
+        const cd::Chunk c = cd::file_reader(cc::counting_root("/r"), leg)(position, 256, 1u << 24);
+        CHECK(c.restarted);
+        REQUIRE(c.give_up.has_value());
+        CHECK(c.give_up->path == "/r"); // the walk started at the root's own listing: the root ends the source
+        CHECK(c.give_up->position.empty());
+    }
+}
