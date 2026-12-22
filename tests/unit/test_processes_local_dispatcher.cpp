@@ -22,19 +22,38 @@
 
 #include "local_dispatcher.hpp"
 #include "pkg_inventory_test_support.hpp"
+#include "test_helpers.hpp"
 
+#include <sha256.hpp>
+
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #if defined(_WIN32)
+#include <io.h>      // _get_osfhandle
 #include <process.h> // _getpid
+#include <windows.h>
 #else
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <open_descriptors_hash.hpp> // posix_fs_trusted: whether this file's digest can be taken
+#include <sys/socket.h>
 #include <unistd.h>
+#include <yuzu/agent/scoped_fd.hpp>
+
+#include "trusted_scratch_dir.hpp"
+#if defined(__linux__)
+#include <sys/mman.h> // memfd_create
+#endif
 #endif
 
 namespace fs = std::filesystem;
@@ -454,4 +473,230 @@ TEST_CASE("processes plugin: open_files on this process ends in one summary that
         CHECK(result.result_provenance ==
               "processes:open_files:" + summary[yuzu::processes::kOpenFilesDescriptorColumns + 1]);
     }
+}
+
+namespace {
+
+// Where a descriptor row keeps what the cases read.
+constexpr std::size_t kColDescriptor = 2;
+constexpr std::size_t kColKind = 3;
+constexpr std::size_t kColPath = 4;
+constexpr std::size_t kColSha256 = 6;
+constexpr std::size_t kColSummaryHashUnavailable = 20;
+constexpr std::size_t kColSummaryFilterUnevaluated = 21;
+
+std::vector<std::vector<std::string>> descriptor_rows(const std::vector<std::string>& rows) {
+    std::vector<std::vector<std::string>> out;
+    for (const auto& row : rows)
+        if (auto fields = fields_of(row); fields[0] == "descriptor")
+            out.push_back(std::move(fields));
+    return out;
+}
+
+const std::vector<std::string>* row_for(const std::vector<std::vector<std::string>>& rows,
+                                        const std::string& number) {
+    for (const auto& row : rows)
+        if (row[kColDescriptor] == number)
+            return &row;
+    return nullptr;
+}
+
+const std::string kRefusedFilesystem = "hash_unavailable:unverifiable_filesystem";
+
+/// Descriptors this process holds for the length of a case: a file of known bytes, and on POSIX a
+/// pipe, a loopback listener, the null device and, on Linux, a memfd. Every one is released by its
+/// owner, so a throwing case leaves no descriptor and no scratch file.
+struct OwnDescriptors {
+    std::string bytes = [] {
+        std::string out(5000, '\0');
+        for (std::size_t i = 0; i < out.size(); ++i)
+            out[i] = static_cast<char>(i * 7 + 3);
+        return out;
+    }();
+    std::string digest = [this] {
+        yuzu::shared::Sha256 h;
+        h.update(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size());
+        return h.hex_digest();
+    }();
+#if defined(_WIN32)
+    yuzu::test::TempDbFile file{"yuzu_test_open_files_"};
+    struct Closer {
+        void operator()(std::FILE* f) const { std::fclose(f); }
+    };
+    std::unique_ptr<std::FILE, Closer> held;
+    OwnDescriptors() {
+        {
+            std::ofstream out(file.path, std::ios::binary);
+            out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        }
+        held.reset(std::fopen(file.path.string().c_str(), "rb"));
+        REQUIRE(held);
+    }
+    [[nodiscard]] std::string file_number() const {
+        return std::to_string(static_cast<std::uintptr_t>(_get_osfhandle(_fileno(held.get()))));
+    }
+    /// The digest, or the one refusal an untrusted volume gives; a digest is always the known one.
+    [[nodiscard]] bool digest_expected(const std::string& field) const {
+        return field == digest || field == kRefusedFilesystem;
+    }
+    [[nodiscard]] bool digest_taken() const { return false; }
+#else
+    yuzu::test::TrustedScratchDir scratch; // declared first: destroyed after the file
+    yuzu::test::TempDbFile file{scratch.dir() /
+                                yuzu::test::unique_temp_path("yuzu_test_open_files_").filename()};
+    yuzu::agent::ScopedFd file_fd, pipe_read, pipe_write, listener, null_device;
+#if defined(__linux__)
+    yuzu::agent::ScopedFd memory;
+#endif
+    OwnDescriptors() : scratch(yuzu::test::Volume::trusted_if_possible) {
+        {
+            std::ofstream out(file.path, std::ios::binary);
+            out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        }
+        file_fd.reset(::open(file.path.c_str(), O_RDONLY | O_CLOEXEC));
+        REQUIRE(file_fd.valid());
+        int ends[2];
+        REQUIRE(::pipe(ends) == 0);
+        pipe_read.reset(ends[0]);
+        pipe_write.reset(ends[1]);
+        listener.reset(::socket(AF_INET, SOCK_STREAM, 0));
+        REQUIRE(listener.valid());
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        REQUIRE(::bind(listener.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+        REQUIRE(::listen(listener.get(), 1) == 0);
+        null_device.reset(::open("/dev/null", O_RDONLY | O_CLOEXEC));
+        REQUIRE(null_device.valid());
+#if defined(__linux__)
+        memory.reset(::memfd_create("yuzu_test_open_files", MFD_CLOEXEC));
+        REQUIRE(memory.valid());
+#endif
+    }
+    [[nodiscard]] std::string file_number() const { return std::to_string(file_fd.get()); }
+    [[nodiscard]] bool digest_taken() const { return yuzu::shared::posix_fs_trusted(file_fd.get()); }
+    [[nodiscard]] bool digest_expected(const std::string& field) const {
+        return field == (digest_taken() ? digest : kRefusedFilesystem);
+    }
+#endif
+    [[nodiscard]] std::string file_name() const { return file.path.filename().string(); }
+};
+
+} // namespace
+
+TEST_CASE("processes plugin: open_files lists this process's own descriptors by number and kind",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const OwnDescriptors held;
+    const auto result = run(*plugin, "open_files", {{"pid", own_pid()}});
+    CHECK(result.rc == 0);
+    INFO(result.captured);
+    const auto rows = descriptor_rows(captured_rows(result.captured));
+    const auto expect_kind = [&](const std::string& number, const char* kind) {
+        const auto* row = row_for(rows, number);
+        INFO("descriptor " << number << " should be a " << kind);
+        REQUIRE(row != nullptr);
+        CHECK((*row)[kColKind] == kind);
+    };
+    expect_kind(held.file_number(), "file");
+#if !defined(_WIN32)
+    expect_kind(std::to_string(held.pipe_read.get()), "pipe");
+    expect_kind(std::to_string(held.pipe_write.get()), "pipe");
+    expect_kind(std::to_string(held.listener.get()), "socket");
+    expect_kind(std::to_string(held.null_device.get()), "device");
+#endif
+}
+
+TEST_CASE("processes plugin: open_files gives a file's digest on a trusted filesystem and the refusal elsewhere",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const OwnDescriptors held;
+    const auto result = run(*plugin, "open_files", {{"pid", own_pid()}});
+    INFO(result.captured);
+    const auto rows = descriptor_rows(captured_rows(result.captured));
+    const auto* file = row_for(rows, held.file_number());
+    REQUIRE(file != nullptr);
+    CHECK(held.digest_expected((*file)[kColSha256]));
+#if defined(__linux__)
+    const auto* memory = row_for(rows, std::to_string(held.memory.get()));
+    REQUIRE(memory != nullptr);
+    CHECK((*memory)[kColSha256] == "hash_unavailable:memfd");
+#endif
+}
+
+TEST_CASE("processes plugin: open_files path and sha256 filters select the held file",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const OwnDescriptors held;
+    const auto by_path = run(*plugin, "open_files", {{"pid", own_pid()}, {"path", held.file_name()}});
+    INFO(by_path.captured);
+    const auto path_rows = descriptor_rows(captured_rows(by_path.captured));
+    REQUIRE(path_rows.size() == 1);
+    CHECK(path_rows[0][kColDescriptor] == held.file_number());
+    CHECK(path_rows[0][kColPath].ends_with(held.file_name()));
+
+    const auto by_digest = run(*plugin, "open_files", {{"pid", own_pid()}, {"sha256", held.digest}});
+    INFO(by_digest.captured);
+    const auto digest_rows = descriptor_rows(captured_rows(by_digest.captured));
+    if (held.digest_taken()) {
+        REQUIRE(digest_rows.size() == 1);
+        CHECK(digest_rows[0][kColDescriptor] == held.file_number());
+        CHECK(digest_rows[0][kColSha256] == held.digest);
+    } else {
+        // The digest could not be taken, so the row is neither a match nor a mismatch: it is counted.
+        CHECK(digest_rows.empty());
+        const auto summary = fields_of(captured_rows(by_digest.captured).back());
+        CHECK(std::stoul(summary[kColSummaryFilterUnevaluated]) >= 1);
+        CHECK(by_digest.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
+    }
+}
+
+TEST_CASE("processes plugin: open_files with kind=socket returns only sockets and hashes no file",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const OwnDescriptors held;
+    const auto result = run(*plugin, "open_files", {{"pid", own_pid()}, {"kind", "socket"}});
+    INFO(result.captured);
+    const auto rows = descriptor_rows(captured_rows(result.captured));
+    for (const auto& row : rows)
+        CHECK(row[kColKind] == "socket");
+    const auto summary = fields_of(captured_rows(result.captured).back());
+    CHECK(summary[kColSummaryHashUnavailable] == "0");
+#if !defined(_WIN32)
+    CHECK(row_for(rows, std::to_string(held.listener.get())) != nullptr);
+#endif
+}
+
+TEST_CASE("processes plugin: open_files refuses a filter it does not take before it reads anything",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    for (const char* key : {"name", "user", "min_age"}) {
+        const auto result = run(*plugin, "open_files", {{key, "x"}});
+        CHECK(result.rc == 1);
+        CHECK(captured_rows(result.captured) ==
+              std::vector<std::string>{std::string{"error|filter_not_supported|"} + key});
+    }
+    const auto invalid = run(*plugin, "open_files", {{"kind", "bogus"}});
+    CHECK(invalid.rc == 1);
+    CHECK(captured_rows(invalid.captured) == std::vector<std::string>{"error|filter_invalid|kind"});
 }
