@@ -35,6 +35,11 @@
 #include <fcntl.h>
 #include <unistd.h>
 #endif
+#ifdef __linux__
+#include <open_descriptors_model.hpp> // kMountInfoCap
+#include <posix_secure_read.hpp>      // read_file_no_follow
+#include <proc_visibility.hpp>
+#endif
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
@@ -253,6 +258,42 @@ TEST_CASE("the real listing holds this process",
     REQUIRE(self.arch.has_value());
     CHECK(*self.arch == kBuildArch);
 #endif
+}
+
+TEST_CASE("a named pid is read alone",
+          "[process_detail][process_detail_real][bounded_os_call][agent]") {
+    const auto read = read_process_details(own_pid(), kProcessDetailDeadline);
+    REQUIRE(read.status == BoundedStatus::Completed);
+    REQUIRE(read.list.listed);
+    CHECK_FALSE(read.list.truncated);
+    REQUIRE(read.list.rows.size() == 1);
+    CHECK(read.list.rows[0].pid == own_pid());
+}
+
+TEST_CASE("a pid that cannot exist is a completed read with no row of a live process",
+          "[process_detail][process_detail_real][bounded_os_call][agent]") {
+    // 0x7fffffff stays positive through the signed pid of macOS.
+    constexpr std::uint32_t kNoSuchPid = 0x7fffffffu;
+    const auto read = read_process_details(kNoSuchPid, kProcessDetailDeadline);
+    REQUIRE(read.status == BoundedStatus::Completed);
+    REQUIRE(read.list.listed);
+    // Where /proc may hide other accounts' processes, "no such file" says nothing about a live one,
+    // so the answer is an unidentified row and never an exited pid. The host's own mount table is
+    // judged here with the judge the reader uses.
+    bool may_hide = false;
+#if defined(__linux__)
+    const auto mounts = sh::read_file_no_follow("/proc/self/mountinfo", sh::kMountInfoCap);
+    may_hide = !mounts.ok() || sh::proc_visibility(mounts.data) != sh::ProcVisibility::visible;
+#endif
+    if (may_hide) {
+        REQUIRE(read.list.rows.size() == 1);
+        CHECK(read.list.rows[0].pid == kNoSuchPid);
+        CHECK(read.list.unidentified == 1);
+        CHECK(read.list.exited == 0);
+    } else {
+        CHECK(read.list.rows.empty());
+        CHECK(read.list.exited == 1);
+    }
 }
 
 #ifndef _WIN32
