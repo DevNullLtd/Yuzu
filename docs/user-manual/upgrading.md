@@ -9786,6 +9786,7 @@ Before upgrading any component:
     from the same checkout depth, and identify a release build by its release notes and commit hash.
   - See [Guaranteed State](guaranteed-state.md#sparkengine--the-next-generation-detection-engine-observe-only) and
     [Metrics](metrics.md#guardian-m1-health-stream-fleet-gauges).
+- [ ] **New Guardian valve-forced Reapply fleet sum (auto-on; one new fleet gauge on the server and one new agent heartbeat tag, #10475).** The server publishes `yuzu_fleet_guardian_valve_forced_reapplies` from the agent heartbeat tag `yuzu.guardian_valve_forced_reapplies`. Spark path only: it stays absent (not zero) while `prefer_spark` is off, and an older server ignores the tag, so upgrade the server first. It is a routine volume sum with no alert; see [Metrics](metrics.md#guardian-m1-health-stream-fleet-gauges).
 - [ ] **New Guardian Spark fault-counter fleet gauges (auto-on; seven new fleet gauge families on the server (five `{os}` families plus two sums), two server-health series (a counter and a gauge) and five new agent heartbeat tags, #7658):** on server upgrade, the server
   publishes `yuzu_fleet_agents_guardian_health_probe_failures{os}`, `yuzu_fleet_agents_guardian_sweep_snapshot_failures{os}`,
   `yuzu_fleet_agents_guardian_sweep_health_query_failures{os}`, `yuzu_fleet_agents_guardian_spark_fault_reporting{os}` and

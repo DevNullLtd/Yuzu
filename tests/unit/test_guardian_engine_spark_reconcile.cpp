@@ -6874,6 +6874,8 @@ TEST_CASE("#10432/#10476/#10475 valve spent by AGE through the engine: the push 
     CHECK(r.runtime().application_fence_for_test().first == epoch_before.first + 1);
     r.require_generation_held(); // forced, never acknowledged
     CHECK(r.f.engine->valve_forced_reapplies() == 1); // the heartbeat-tag source (#10475)
+    // ... and it reaches the heartbeat stats the agent actually emits from.
+    CHECK(r.f.engine->spark_claim_health_stats().valve_forced_reapplies == 1);
 }
 
 // FU-10 (AC-16, a flip precondition). The per-type mechanism lock is why a Service-type sibling
