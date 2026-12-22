@@ -851,7 +851,7 @@
       "action": "configure",
       "dispatch_class": "Mutating",
       "execute_gate": "AdminOrApproval",
-      "mutability": "Reversible",
+      "mutability": "Irreversible",
       "operation": "Write",
       "risk_tier": "Medium",
       "securable": "Infrastructure"
