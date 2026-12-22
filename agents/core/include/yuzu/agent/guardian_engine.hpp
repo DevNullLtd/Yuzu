@@ -992,14 +992,6 @@ public:
     /// mtx_. Call before the first push. No production caller.
     void set_ack_clock_for_test(std::function<std::chrono::steady_clock::time_point()> clock);
 
-    /// TEST-ONLY (#10475): totals of safety-valve-forced Reapplies, by cause (the ledger's
-    /// valve_forced_totals()). Takes mtx_. No production caller.
-    struct AckValveForcedForTest {
-        std::uint64_t by_count{0};
-        std::uint64_t by_age{0};
-    };
-    [[nodiscard]] AckValveForcedForTest ack_valve_forced_for_test() const;
-
     /// TEST-ONLY (#5547): whether the CURRENT ack application holds an application-wide latched
     /// failure (this application's own, not the inherited debt). Defined out-of-line like
     /// ack_pending_count_for_test(); takes mtx_. No production caller.

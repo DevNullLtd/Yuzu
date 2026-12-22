@@ -2165,12 +2165,6 @@ void GuardianEngine::set_ack_clock_for_test(
     ack_ledger_->set_clock_for_test(std::move(clock));
 }
 
-GuardianEngine::AckValveForcedForTest GuardianEngine::ack_valve_forced_for_test() const {
-    std::lock_guard lock(mtx_);
-    const auto t = ack_ledger_->valve_forced_totals();
-    return {t.by_count, t.by_age};
-}
-
 bool GuardianEngine::ack_latched_for_test() const {
     std::lock_guard lock(mtx_);
     return ack_ledger_->latched_failure_for_test();
@@ -2495,7 +2489,9 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
             GuardianArmAckLedger::RetryDecision::Suppress)
             return ack_ledger_->applied_count();
         // #10475: a Reapply the safety valve forced is otherwise indistinguishable from any
-        // other; say so, once per forced push (a Suppress logs nothing, above).
+        // other; say so, once per forced push (a Suppress logs nothing, above). Counted at the
+        // decision, before begin_*_application(): a push that then fails there is retried and
+        // decided (and counted) again, a deliberate over-count on that rare path.
         if (const auto forced = ack_ledger_->last_valve_force()) {
             valve_forced_reapplies_.fetch_add(1, std::memory_order_relaxed);
             spdlog::info("Guardian: retry-suppression valve forced a Reapply (cause={}, "

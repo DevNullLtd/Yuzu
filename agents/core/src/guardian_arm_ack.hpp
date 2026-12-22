@@ -505,16 +505,6 @@ public:
     /// after the call.
     [[nodiscard]] std::optional<ValveForce> last_valve_force() const { return last_valve_force_; }
 
-    /// #10475: process-lifetime totals of valve-forced Reapplies, by cause. Unlike
-    /// Application state these survive begin_*_application() and retire(). No production caller
-    /// reads them yet (tests do, through GuardianEngine::ack_valve_forced_for_test); the operator
-    /// signal is the apply_rules log line. Plain fields: decide_retry() runs under the engine lock.
-    struct ValveForcedTotals {
-        std::uint64_t by_count{0};
-        std::uint64_t by_age{0};
-    };
-    [[nodiscard]] ValveForcedTotals valve_forced_totals() const { return valve_forced_totals_; }
-
     /// Stop-time: drop the current application without resolving it further.
     /// Its receipts' claims remain the runtime's own problem exactly as
     /// §R5.5 already describes (in-flight workers finish on their own
@@ -609,7 +599,6 @@ private:
     std::unique_ptr<Application> current_;
     RuntimeClock clock_{[] { return std::chrono::steady_clock::now(); }};
     std::optional<ValveForce> last_valve_force_;
-    ValveForcedTotals valve_forced_totals_;
     std::function<void(BeginFaultSite)> begin_fault_hook_;
     std::function<void(DrainFaultSite, std::string_view)> drain_fault_hook_;
 };

@@ -77,7 +77,7 @@ namespace yuzu::server::detail {
 /// would make every honest agent's contribution a no-op in IEEE-754.
 inline constexpr unsigned long long kMaxPlausibleGuardianHealthCount = 1'000'000'000ULL;
 
-/// #7658: the bound on the two cumulative VOLUME rows (`kNGuardianHealthVolumeRows`, the last rows
+/// #7658, #10475: the bound on the three cumulative VOLUME rows (`kNGuardianHealthVolumeRows`, the last rows
 /// of kGuardianHealthMetrics). They count routine healthy events, not faults, so a long-lived
 /// Spark-path agent legitimately passes the 1e9 fault plausibility ceiling above (10k rules and a
 /// reconnect push every 30 s reach it in about 35 days); rejecting such a value would drop the
@@ -394,7 +394,8 @@ inline constexpr GuardianHealthMetric kGuardianHealthMetrics[] = {
 /// waiting to happen.
 inline constexpr std::size_t kNGuardianHealthMetrics = std::size(kGuardianHealthMetrics);
 
-/// The last `kNGuardianHealthVolumeRows` rows of kGuardianHealthMetrics are the #7658 and #10475 cumulative
+/// The last `kNGuardianHealthVolumeRows` rows of kGuardianHealthMetrics are the #7658 and #10475
+/// cumulative
 /// VOLUME rows (kMaxGuardianHealthVolumeCount bound, saturating sum, and NOT counted in
 /// kGuardianHealthReportingGauge: an agent that reports only routine volume is not an agent with a
 /// problem, the same exclusion the age rows carry). The static_assert below fails the build if a
@@ -512,7 +513,8 @@ inline constexpr std::size_t kNGuardianHealthAgeMetrics = std::size(kGuardianHea
 /// guardian_legacy_sink_dropped_unwired/guardian_disarm_deadline_elapsed/
 /// guardian_compensation_deadline_elapsed tag, or any of the #5404 Spark claim-lifecycle tags (the
 /// #5403 and #4472 pending-age tags and the three volume tags guardian_rules_skipped /
-/// guardian_rules_rebuilt_unhealthy / guardian_valve_forced_reapplies do not count here: see kGuardianHealthAgeMetrics and
+/// guardian_rules_rebuilt_unhealthy / guardian_valve_forced_reapplies do not count here: see
+/// kGuardianHealthAgeMetrics and
 /// is_guardian_health_volume_row; the #7658 fault trio is a separate count-of-agents family with
 /// its own `_reporting{os}`).
 inline constexpr const char* kGuardianHealthReportingGauge = "yuzu_fleet_guardian_health_reporting";

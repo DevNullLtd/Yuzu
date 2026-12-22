@@ -1502,8 +1502,6 @@ TEST_CASE("GuardianArmAckLedger: a valve-forced Reapply is recorded by cause; a 
 
     CHECK(f.retry() == RD::Suppress);
     CHECK_FALSE(f.ledger.last_valve_force().has_value());
-    CHECK(f.ledger.valve_forced_totals().by_count == 0);
-    CHECK(f.ledger.valve_forced_totals().by_age == 0);
 
     // Age: one Suppress spent, then the bound passes.
     now += kWedgeSuppressMaxAge;
@@ -1512,13 +1510,10 @@ TEST_CASE("GuardianArmAckLedger: a valve-forced Reapply is recorded by cause; a 
     CHECK(f.ledger.last_valve_force()->cause == GuardianArmAckLedger::ValveForce::Cause::Age);
     CHECK(f.ledger.last_valve_force()->suppressed == 1);
     CHECK(f.ledger.last_valve_force()->age == kWedgeSuppressMaxAge);
-    CHECK(f.ledger.valve_forced_totals().by_age == 1);
-    CHECK(f.ledger.valve_forced_totals().by_count == 0);
 
-    // A different-generation Reapply is not a valve force: the record clears, totals stay.
+    // A different-generation Reapply is not a valve force: the record clears.
     CHECK(f.ledger.decide_retry(999, std::string(64, 'a'), false, *f.rt) == RD::Reapply);
     CHECK_FALSE(f.ledger.last_valve_force().has_value());
-    CHECK(f.ledger.valve_forced_totals().by_age == 1);
 
     // Count: a young application, budget spent. Count is tested first, so it takes the credit.
     Rig5459 g;
@@ -1533,20 +1528,11 @@ TEST_CASE("GuardianArmAckLedger: a valve-forced Reapply is recorded by cause; a 
     REQUIRE(g.ledger.last_valve_force().has_value());
     CHECK(g.ledger.last_valve_force()->cause == GuardianArmAckLedger::ValveForce::Cause::Count);
     CHECK(g.ledger.last_valve_force()->suppressed == kWedgeSuppressMaxDecisions);
-    CHECK(g.ledger.valve_forced_totals().by_count == 1);
-    CHECK(g.ledger.valve_forced_totals().by_age == 0);
 
-    // Both terms true: attributed to count; one increment, not two.
+    // Both terms true: attributed to count (the first term that held).
     now += kWedgeSuppressMaxAge;
     CHECK(g.retry() == RD::Reapply);
     CHECK(g.ledger.last_valve_force()->cause == GuardianArmAckLedger::ValveForce::Cause::Count);
-    CHECK(g.ledger.valve_forced_totals().by_count == 2);
-    CHECK(g.ledger.valve_forced_totals().by_age == 0);
-
-    // Totals survive a new application and retire().
-    g.open_app();
-    g.ledger.retire();
-    CHECK(g.ledger.valve_forced_totals().by_count == 2);
 }
 
 // The operator docs state the valve as 10 suppressions or 270 s. Pin both numbers so a change

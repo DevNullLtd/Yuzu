@@ -722,7 +722,6 @@ GuardianArmAckLedger::RetryDecision GuardianArmAckLedger::decide_retry(
             by_count ? ValveForce::Cause::Count : ValveForce::Cause::Age,
             app.wedge_suppress_count,
             std::chrono::duration_cast<std::chrono::seconds>(age)};
-        ++(by_count ? valve_forced_totals_.by_count : valve_forced_totals_.by_age);
         return RetryDecision::Reapply;
     }
     ++app.wedge_suppress_count;
