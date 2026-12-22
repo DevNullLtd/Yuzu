@@ -864,9 +864,15 @@ std::size_t OutboundSender::work() {
 
 void OutboundSender::housekeeping(const LeaderFence& first) {
     // Housekeeping first: requests past their time, then claims a crash or a pause left behind.
-    if (const auto expired = deps_.backend.expire_due(kMaxClaimsPerTick); !expired)
+    // A request that expires was never sent and no audit row says so: the count is logged, and
+    // nothing else (no id, connection or vendor text).
+    const auto expired = deps_.backend.expire_due(kMaxClaimsPerTick);
+    if (!expired)
         spdlog::warn("outbound_sender: expiring requests failed ({})",
                      request_error_name(expired.error()));
+    else if (!expired->empty())
+        spdlog::warn("outbound_sender: {} request(s) expired before they were sent",
+                     expired->size());
     const auto reclaimed = deps_.backend.reclaim_expired(kMaxClaimsPerTick, first);
     if (!reclaimed) {
         spdlog::warn("outbound_sender: reclaiming claims failed ({})",

@@ -247,8 +247,19 @@ public:
     /// as they were when the read fails). Every state change here calls it; a periodic caller
     /// keeps the age current while nothing changes. No-op without set_metrics.
     void refresh_resolution_gauges() const;
+    /// The periodic refresh of every gauge a quiet replica would otherwise leave stale: the depth
+    /// and byte gauges and the resolution gauges (refresh_depth_gauges), then
+    /// yuzu_server_outbound_oldest_due_age_seconds, the age of the oldest request that is due
+    /// and has not expired (0 when none is due). Read-only: no replica needs to have written
+    /// anything. A gauge whose read fails keeps its old value. No-op without set_metrics.
+    void refresh_liveness_gauges() const;
 
 private:
+    /// Sets the oldest-due-age gauge. Only `pending` and `retry_wait` requests whose
+    /// next_attempt_at has passed and whose expires_at has not count: a held connection's or a
+    /// paused connection's requests are dated in the future, and an expired one is not work.
+    void refresh_due_gauge() const;
+
     pg::PgPool& pool_;
     yuzu::MetricsRegistry* metrics_{nullptr};
     bool open_{false};
