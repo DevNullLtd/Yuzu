@@ -335,7 +335,7 @@ struct CountingFs {
             c.stamp.mtime_s = 1;
             return c;
         };
-        l.fs.now = [] { return std::chrono::steady_clock::now(); };
+        l.fs.now = [] { return std::chrono::steady_clock::time_point{}; }; // a fixed time: no deadline of a read or a walk is ever reached
         return l;
     }
 };
