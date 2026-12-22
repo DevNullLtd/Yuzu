@@ -295,8 +295,10 @@ batches, a `volume_replaced` gap row recorded and its walk begun again as the ba
 
 **The tag (Windows).** With `tags_enabled` on, Windows writes a tag on each NTFS file the baseline or a pass
 has hashed: one extended attribute, `YUZU.IMPRINT`, of at most 128 bytes, set on the handle the hash read. It
-holds the file's digest, sealed under the device tag key for the volume's serial, the file's id, its creation
-time, its size and its modification time. The tag is a lead, never a proof (ADR-3019 D10):
+holds the file's digest in the clear, authenticated with a MAC under the device tag key that binds it to the
+volume's serial, the file's id, its creation time, its size and its modification time. Anyone who can read a
+file's extended attributes can read its digest, and a copy or backup that keeps extended attributes carries the
+tag, which does not verify for the copy. The tag is a lead, never a proof (ADR-3019 D10):
 
 - **What is written and when.** After a hash that was stable, a tag whose bytes the file does not already hold
   is set in one bounded call; equal bytes set nothing. A write that sets no tag is counted on its volume
@@ -308,10 +310,10 @@ time, its size and its modification time. The tag is a lead, never a proof (ADR-
   hashed again through the same handle and the row records the digest and the stamp of that second hash, never the
   first's. A file whose tag was already right is not read twice, so the extra read falls on a file whose tag is
   not yet right.
-- **The lead.** While a volume is building, a stamp also reads the file's tag. A tag whose seal verifies under
+- **The lead.** While a volume is building, a stamp also reads the file's tag. A tag whose MAC verifies under
   this device's key, for this file's binding, is a lead: the digest it carries is stored on the file's pending
   row, and a lookup for that digest hashes that file first. The digest an answer gives is always from a hash of
-  the file, so a forged tag, a tag copied to another file, a tag sealed under another key and a tag on a file
+  the file, so a forged tag, a tag copied to another file, a tag made under another key and a tag on a file
   whose size or modification time changed are no lead or a lead the hash refutes, and a refuted lead is counted
   as a miss. A file changed with its size and modification time restored but not its change time is hashed
   again before a digest is kept.
