@@ -4593,12 +4593,13 @@ TEST_CASE("linux store plan: a table served through the strict reader, a row tha
 
 namespace {
 
-/// A file source over a tree the test changes between slices. Every slice reads one file and ends at the walker's position
-/// (a stop the sink raises once a row is written, chunks of one item), so the cursor of each slice stands where the walk
-/// stands and a change made between two slices is what the next resume meets.
+/// A file source over a tree the test changes between slices. Every slice writes one row and ends there (a stop the sink raises
+/// once a row is written). With chunks of one item the cursor of each slice stands where the walk stands and a change made
+/// between two slices is what the next resume meets; with more, the slice ends between the items of one read.
 struct RestartRig {
     cc::CountingFs tree;
     unsigned max_restarts = 3;
+    std::size_t chunk_items = 1; ///< what one read of the file source may hold
     std::size_t written = 0;
 
     [[nodiscard]] static std::string pem(std::size_t seed) {
@@ -4629,7 +4630,7 @@ struct RestartRig {
         };
         env.key.value = test_key();
         env.decode = fake_decode;
-        env.chunk_items = 1;
+        env.chunk_items = chunk_items;
         env.max_restarts = max_restarts;
         env.stop = [this] { return written >= 1; };
         Out out;
@@ -4736,6 +4737,39 @@ TEST_CASE("the restarts a source may make in a row are the environment's", "[cer
     rig.tree.replace_dir("/r/a/x");
     out = rig.slice(out.answer.cursor());
     CHECK(has_gap_row(out, "/r/a/x")); // the first restart is the one too many
+}
+
+TEST_CASE("a directory replaced once is restarted once, though each slice ends between the files of one read",
+          "[certificates_discover][restart_cap]") {
+    for (const char* replaced : {"/r/a/x", "/r"}) {
+        CAPTURE(replaced);
+        RestartRig rig = nested_tree();
+        RestartRig::Out out = rig.slice({}); // reads of one file: the cursor stands in /r/a/x after the first
+        REQUIRE(out.has_cursor);
+        std::set<std::size_t> seen;
+        const auto note_seen = [&](const RestartRig::Out& slice) {
+            for (const std::string& row : slice.answer.rows)
+                for (std::size_t seed = 1; seed <= 5; ++seed)
+                    if (row.starts_with("cert|") && row.find("certificate-" + std::to_string(seed)) != std::string::npos)
+                        seen.insert(seed);
+        };
+        note_seen(out);
+        rig.chunk_items = 4;            // from here a read holds four files and a slice is cut after the first of them
+        rig.tree.replace_dir(replaced); // made again once, between two slices
+        std::vector<std::uint32_t> generations;
+        for (int n = 0; n < 12 && out.has_cursor; ++n) {
+            out = rig.slice(out.answer.cursor());
+            generations.push_back(out.generation);
+            CHECK_FALSE(has_gap_row(out, "/r"));
+            note_seen(out);
+        }
+        REQUIRE_FALSE(out.has_cursor); // the source ended
+        REQUIRE(generations.size() >= 3);
+        CHECK(generations.front() == 1); // the one restart
+        for (std::size_t i = 1; i < generations.size(); ++i)
+            CHECK(generations[i] == 0); // no later slice restarts anything
+        CHECK(seen == std::set<std::size_t>{1, 2, 3, 4, 5});
+    }
 }
 
 // ---- the carried tail of a read (certificates_carry.hpp) ----

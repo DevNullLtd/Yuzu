@@ -1342,18 +1342,40 @@ public:
                                                                   from_.root_birth, listed.birth)
                                          : fsr::identity_changed(from_.dirs[d - 1].dev, from_.dirs[d - 1].file_id, listed.dev,
                                                                   listed.file_id, from_.dirs[d - 1].birth, listed.birth);
-            if (replaced && (!depth_ || d < *depth_))
+            if (replaced && (!depth_ || d < *depth_)) {
                 depth_ = d;
+                listed_ = {{}, listed.dev, listed.file_id, listed.birth};
+            }
             return;
         }
     }
 
     [[nodiscard]] const std::optional<std::size_t>& depth() const noexcept { return depth_; }
 
+    /// The position a read builds every position of its own on: the resume position, or, once a listing found a directory
+    /// of it replaced, the position the walker holds from there. The walker takes the listed identity for the replaced
+    /// directory, completes nothing in it and enters nothing below it (a replaced root starts again from a fresh root), so
+    /// a position that still names the directory by its earlier identity would restart the same subtree at the next read.
+    [[nodiscard]] fsr::Position base() const {
+        fsr::Position p = from_;
+        if (!depth_)
+            return p;
+        if (*depth_ == 0)
+            return {listed_.dev, listed_.file_id, {}, {}, listed_.birth};
+        p.dirs.resize(*depth_);
+        fsr::Frame& replaced_dir = p.dirs.back();
+        replaced_dir.dev = listed_.dev;
+        replaced_dir.file_id = listed_.file_id;
+        replaced_dir.birth = listed_.birth;
+        p.after.clear();
+        return p;
+    }
+
 private:
     fsr::Position from_;
     std::vector<std::string> paths_;
     std::optional<std::size_t> depth_;
+    fsr::Frame listed_; ///< the identity the outermost replaced directory's listing reported (its name is unused)
 };
 
 /// The place a source gives up at `depth` of a resume position: the directory the position entered that deep, and the
@@ -1884,7 +1906,7 @@ private:
         };
         // The position of candidate `index` of this walk: where the walk started and the candidates before it.
         const auto at_candidate = [&](std::size_t index) {
-            detail::FilePos p{resume->pos};
+            detail::FilePos p{replaced->base()};
             p.passed = index;
             p.guard = guard_before(index);
             return detail::encode_file_pos(p);
@@ -2054,7 +2076,7 @@ private:
             chunk.finished = false;
             chunk.restarted = true;
             chunk.give_up = give_up_for();
-            chunk.end_position = detail::encode_file_pos({resume->pos});
+            chunk.end_position = detail::encode_file_pos({replaced->base()});
             return chunk;
         }
         if (!threw && candidates < resume->passed) {
@@ -2147,6 +2169,14 @@ private:
         chunk.restarted = res.restarted || file_restarted;
         if (chunk.restarted)
             chunk.give_up = give_up_for();
+        if (replaced->depth()) { // the positions built before a listing found the replacement name the walk's earlier base
+            const fsr::Position base = replaced->base();
+            for (Item& item : held_items)
+                if (auto at = detail::decode_file_pos(item.position_before)) {
+                    at->pos = base;
+                    item.position_before = detail::encode_file_pos(*at);
+                }
+        }
         chunk.items = std::move(held_items);
         for (SourceStatus& g : held_gaps)
             chunk.gaps.push_back(std::move(g));
