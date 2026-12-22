@@ -64,6 +64,7 @@
 #include <cert_rows.hpp>
 #include <cert_x509.hpp>
 #include <file_search_cursor.hpp>
+#include <file_search_governor.hpp>
 #include <fs_read.hpp>
 #include <secret_bytes.hpp>
 #include <fs_walk.hpp>
@@ -2323,6 +2324,10 @@ struct SliceEnv {
     std::size_t tail_reserve = sc::kTailReserve;
     std::size_t chunk_items = kChunkItems;
     std::size_t chunk_bytes = kChunkBytes;
+    /// The restarts of a file source in a row (the cursor's generation, over slices that each restarted) the governor's rule
+    /// (fsr::record_slice) allows before the source gives the place up: the chunk is dropped, the place is `walk_budget` and
+    /// the source goes on past it (Chunk::give_up).
+    unsigned max_restarts = fsr::GovernorLimits{}.max_restarts;
     std::vector<Stage> stages{}; ///< empty: one bound stage of `make_plan`
     CursorShape cursor{};
     /// The kind column of the trailer: `discover` for discover, scan and walk, `protocols` for protocols.
@@ -2409,6 +2414,7 @@ struct SliceRun {
     // The cause of the first read of this slice that did not answer, across every source and stage; empty: none.
     std::string unanswered;
     bool read_returned = false; ///< a read of this slice, in some source, has returned
+    bool restarted = false;     ///< a read restarted, or the cursor's source was told from its twin by a restart
     bool ended = false;
     CursorState next; // the state the cursor row will carry when the slice ends inside the plan
     KdfLedger kdf;    // the scan's derivation work: the cursor's count, and what this slice's parses add to it
@@ -2623,9 +2629,27 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
         if (!chunk.complete_reason.empty() && run.tally.state() == CoverageState::complete)
             run.tally.add(CoverageState::complete, chunk.complete_reason);
         if (chunk.restarted) {
-            ++s.next.generation;
+            s.restarted = true;
+            fsr::GovernorLimits limits;
+            limits.max_restarts = env.max_restarts;
+            // the governor's rule over the cursor's own count: a slice replayed counts once, and a caller whose only memory is
+            // the cursor reaches `unstable` all the same
+            const bool unstable = fsr::record_slice({}, limits, false, true, s.next.generation).health == fsr::Health::unstable;
             at.pending = {};
             at.pending_row = 0;
+            if (unstable && chunk.give_up) { // one restart too many: nothing of this chunk is kept, the place is a gap
+                const SourceStatus gap{CoverageState::partial, "walk_budget", chunk.give_up->path};
+                run.tally.add(gap.state, gap.reason);
+                write_gap_row(s, run, gap);
+                s.next.generation = 0;
+                if (chunk.give_up->position.empty())
+                    source_done = true;
+                else
+                    at.position = chunk.give_up->position;
+                first_read = false;
+                continue;
+            }
+            ++s.next.generation;
         }
         for (const SourceStatus& g : chunk.gaps) {
             run.tally.add(g.state, g.reason);
@@ -2792,6 +2816,8 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
     s.next.prior_gaps = s.gaps;
     s.next.prior_not_attempted = s.not_attempted;
     s.next.kdf_spent = static_cast<std::uint32_t>(s.kdf.spent);
+    if (s.read_returned && !s.restarted) // a slice that read and restarted nothing ends the run of restarts the cursor counted
+        s.next.generation = 0;
     s.next.sequence = cur.sequence + 1;
     if (s.ended) {
         s.next.stalls = unmoved(s.next, s.next_index, cur) ? static_cast<std::uint8_t>(cur.stalls + 1) : 0;
@@ -2881,6 +2907,7 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
                 cur.stalls = 0; // what the stalls and the miss counted was the other source
                 cur.missed = false;
                 s.next.generation = cur.generation + 1;
+                s.restarted = true;
                 s.next.pending_occ = {};
                 s.next.pending_row = 0;
             }

@@ -4584,3 +4584,152 @@ TEST_CASE("linux store plan: a table served through the strict reader, a row tha
     CHECK(read.mounts_seen[0] == std::vector<std::string>{"/mnt/nfs", "/mnt/fuse", "/var/lib/overlay"});
 }
 #endif
+
+// ---- the restarts of a file source are capped ----
+
+namespace {
+
+/// A file source over a tree the test changes between slices. Every slice reads one file and ends at the walker's position
+/// (a stop the sink raises once a row is written, chunks of one item), so the cursor of each slice stands where the walk
+/// stands and a change made between two slices is what the next resume meets.
+struct RestartRig {
+    cc::CountingFs tree;
+    unsigned max_restarts = 3;
+    std::size_t written = 0;
+
+    [[nodiscard]] static std::string pem(std::size_t seed) {
+        const std::string b64 = yuzu::shared::base64_encode("certificate-" + std::to_string(seed));
+        return "-----BEGIN CERTIFICATE-----\n" + b64 + "\n-----END CERTIFICATE-----\n";
+    }
+
+    struct Out {
+        Answer answer;
+        std::uint32_t generation = 0; ///< what the cursor of the slice carries
+        bool has_cursor = false;
+    };
+
+    Out slice(const std::string& cursor) {
+        written = 0;
+        const cd::Request req = request_of(cursor.empty() ? std::map<std::string, std::string>{}
+                                                          : std::map<std::string, std::string>{{"cursor", cursor}});
+        cd::SliceEnv env;
+        env.request = &req;
+        env.make_plan = [this] { // the reader of a slice is made again: it lists the tree as it is
+            std::vector<cd::Source> plan;
+            cd::Source source;
+            source.id = "test:/r";
+            source.kind = "file";
+            source.read = cd::file_reader(cc::counting_root("/r"), tree.leg());
+            plan.push_back(std::move(source));
+            return plan;
+        };
+        env.key.value = test_key();
+        env.decode = fake_decode;
+        env.chunk_items = 1;
+        env.max_restarts = max_restarts;
+        env.stop = [this] { return written >= 1; };
+        Out out;
+        out.answer.result = cd::run_slice(env, [&](std::string_view row) {
+            out.answer.rows.emplace_back(row);
+            ++written;
+        });
+        const std::string token = out.answer.cursor();
+        if (!token.empty()) {
+            const auto decoded = cd::decode_cursor(token, test_key());
+            REQUIRE(decoded.has_value());
+            out.generation = decoded->generation;
+            out.has_cursor = true;
+        }
+        return out;
+    }
+};
+
+RestartRig nested_tree() {
+    RestartRig rig;
+    std::size_t seed = 0;
+    for (const char* path : {"/r/a/x/f1.pem", "/r/a/x/f2.pem", "/r/a/x/f3.pem", "/r/a/y/g.pem", "/r/b/h.pem"})
+        rig.tree.add(path, RestartRig::pem(++seed));
+    return rig;
+}
+
+bool has_gap_row(const RestartRig::Out& out, std::string_view place) {
+    return std::ranges::any_of(out.answer.rows, [&](const std::string& r) {
+        return r.starts_with("gap|") && r.find("walk_budget") != std::string::npos && r.find(place) != std::string::npos;
+    });
+}
+
+} // namespace
+
+TEST_CASE("a directory replaced before every slice is given up at the third restart, and the source goes on past it",
+          "[certificates_discover][restart_cap]") {
+    RestartRig rig = nested_tree();
+    RestartRig::Out out = rig.slice({}); // stands in /r/a/x after the first file
+    REQUIRE(out.has_cursor);
+    CHECK(out.generation == 0);
+    std::vector<std::uint32_t> generations;
+    std::size_t gave_up_in = 0;
+    for (std::size_t n = 1; n <= 12 && out.has_cursor; ++n) {
+        if (n <= 3)
+            rig.tree.replace_dir("/r/a/x"); // made again between slices, on each of the first three resumes
+        const std::string cursor = out.answer.cursor();
+        out = rig.slice(cursor);
+        generations.push_back(out.generation);
+        if (has_gap_row(out, "/r/a/x")) {
+            gave_up_in = n;
+            CHECK(out.generation == 0); // the count starts again past the place
+        }
+    }
+    CHECK(gave_up_in == 3); // the first two restarts are read as before; the third is one too many
+    REQUIRE(generations.size() >= 3);
+    CHECK(generations[0] == 1);
+    CHECK(generations[1] == 2);
+    CHECK_FALSE(out.has_cursor); // the source ended: the rest of the tree was read past the replaced directory
+}
+
+TEST_CASE("a slice that restarts nothing ends the run of restarts the cursor counted", "[certificates_discover][restart_cap]") {
+    RestartRig rig = nested_tree();
+    RestartRig::Out out = rig.slice({});
+    REQUIRE(out.has_cursor);
+    for (int round = 0; round < 4; ++round) {
+        rig.tree.replace_dir("/r/a/x");
+        out = rig.slice(out.answer.cursor());
+        REQUIRE(out.has_cursor);
+        CHECK(out.generation == 1); // one restart
+        CHECK_FALSE(has_gap_row(out, "/r/a/x"));
+        // the next slice reads on from where the restart stands, the directory unchanged: the count is cleared
+        out = rig.slice(out.answer.cursor());
+        if (!out.has_cursor)
+            break;
+        CHECK(out.generation == 0);
+    }
+}
+
+TEST_CASE("a root replaced before every slice ends the source at the third restart", "[certificates_discover][restart_cap]") {
+    RestartRig rig = nested_tree();
+    RestartRig::Out out = rig.slice({});
+    REQUIRE(out.has_cursor);
+    for (int n = 1; n <= 3; ++n) {
+        rig.tree.replace_dir("/r");
+        out = rig.slice(out.answer.cursor());
+        if (n < 3) {
+            REQUIRE(out.has_cursor);
+            CHECK(out.generation == static_cast<std::uint32_t>(n));
+        }
+    }
+    CHECK_FALSE(out.has_cursor);
+    CHECK(has_gap_row(out, "/r"));
+    const auto coverage = std::ranges::find_if(out.answer.rows, [](const std::string& r) { return r.starts_with("coverage|"); });
+    REQUIRE(coverage != out.answer.rows.end());
+    CHECK(coverage->find("partial") != std::string::npos);
+    CHECK(coverage->find("walk_budget") != std::string::npos);
+}
+
+TEST_CASE("the restarts a source may make in a row are the environment's", "[certificates_discover][restart_cap]") {
+    RestartRig rig = nested_tree();
+    rig.max_restarts = 1;
+    RestartRig::Out out = rig.slice({});
+    REQUIRE(out.has_cursor);
+    rig.tree.replace_dir("/r/a/x");
+    out = rig.slice(out.answer.cursor());
+    CHECK(has_gap_row(out, "/r/a/x")); // the first restart is the one too many
+}
