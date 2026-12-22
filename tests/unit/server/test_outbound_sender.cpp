@@ -50,6 +50,15 @@ const char* sender_pack_json() {
               {"status_lo": 429, "status_hi": 429, "outcome": "throttled"}],
     "guarantee": {"class": "receiver_dedup", "carrier": "header", "header": "Idempotency-Key",
                   "scope": "account", "same_key_diff": "refused", "window_seconds": 86400}},
+   {"id": "create_traced", "effect": "mutation", "method": "post",
+    "path_segments": ["api", "traced"],
+    "variables": [{"name": "title", "type": "string", "data_class": "operational", "max_len": 200}],
+    "body_template": {"title": {"$var": "title"}, "trace": {"$request_id": true}},
+    "extraction": [{"name": "ref", "source": "json_pointer", "pointer": "/id",
+                    "is_reference": true}],
+    "rules": [{"status_lo": 201, "status_hi": 201, "pointer": "/id", "outcome": "delivered"}],
+    "guarantee": {"class": "receiver_dedup", "carrier": "header", "header": "Idempotency-Key",
+                  "scope": "account", "same_key_diff": "refused", "window_seconds": 86400}},
    {"id": "ping", "effect": "read", "method": "get"}]
 })json";
 }
@@ -316,6 +325,17 @@ struct Rig {
         return r;
     }
 
+    /// A claimed request of the definition that writes the request id into its body, at the given
+    /// generation (a send again raises it).
+    RequestRecord traced_record(std::int32_t generation = 1) const {
+        const auto* def = catalogue.find("example_api", "create_traced");
+        RequestRecord r = record();
+        r.definition_id = "create_traced";
+        r.generation = generation;
+        r.variables = *canonical_variable_bytes(*def, {{"title", kTitle}});
+        return r;
+    }
+
     std::size_t tick() { return sender->tick(); }
     bool logged(const std::string& what) const { return std::ranges::find(log, what) != log.end(); }
     std::size_t index(const std::string& what) const {
@@ -361,6 +381,72 @@ TEST_CASE("sender: a clean attempt runs in the fixed order and settles delivered
     CHECK(rig.authority.asked == "alice");
     // the local deadline is the send deadline from now
     CHECK(rig.transport.deadline->at == rig.clock + kSendDeadline);
+}
+
+namespace {
+
+/// The value of the first header called `name` of a prepared request, or "" when there is none.
+std::string header_value(const PreparedRequest& request, std::string_view name) {
+    for (const auto& [n, v] : request.headers) {
+        if (n == name)
+            return v;
+    }
+    return {};
+}
+
+} // namespace
+
+TEST_CASE("sender: the body holds the request id, the same after a send again, while the wire key "
+          "changes",
+          "[outbound_sender]") {
+    const std::string expected_body =
+        std::string{R"({"title":")"} + kTitle + R"(","trace":")" + kId + R"("})";
+    Rig rig;
+    rig.backend.conn->spec.allowed.push_back({"example_api", "create_traced"});
+    rig.backend.queue.clear();
+    rig.backend.queue.push_back(rig.traced_record(1));
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.seen.has_value());
+    CHECK(rig.transport.sends == 1);
+    CHECK(rig.transport.seen->body == expected_body);
+    const std::string first_key = header_value(*rig.transport.seen, "Idempotency-Key");
+    CHECK_FALSE(first_key.empty());
+    // The request id is not the wire key.
+    CHECK(first_key != kId);
+
+    // The same request sent again (generation 2): the id stays, the wire key is a new one.
+    rig.backend.queue.push_back(rig.traced_record(2));
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 2);
+    CHECK(rig.transport.seen->body == expected_body);
+    const std::string second_key = header_value(*rig.transport.seen, "Idempotency-Key");
+    CHECK_FALSE(second_key.empty());
+    CHECK(second_key != first_key);
+
+    // The id is the audit target as before and appears nowhere else in an audit row; the body
+    // text and the title do not reach one; no metric holds it.
+    REQUIRE_FALSE(rig.rows.empty());
+    for (const auto& row : rig.rows) {
+        CHECK(row.target_id == kId);
+        const std::string rest = row.principal + "|" + row.correlation_id + "|" + row.action + "|" +
+                                 row.result + "|" + row.detail;
+        INFO(rest);
+        CHECK(rest.find(kId) == std::string::npos);
+        CHECK(rest.find("\"trace\"") == std::string::npos); // the body key, not the definition id
+        CHECK(rest.find(kTitle) == std::string::npos);
+    }
+    CHECK(rig.metrics.serialize().find(kId) == std::string::npos);
+}
+
+TEST_CASE("sender: a definition without the request id placeholder never sends the id",
+          "[outbound_sender]") {
+    Rig rig;
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.seen.has_value());
+    CHECK(rig.transport.seen->body == std::string{R"({"title":")"} + kTitle + R"("})");
+    CHECK(rig.transport.seen->url.find(kId) == std::string::npos);
+    for (const auto& [name, value] : rig.transport.seen->headers)
+        CHECK(value.find(kId) == std::string::npos);
 }
 
 TEST_CASE("sender: no leadership means nothing is read or written", "[outbound_sender]") {

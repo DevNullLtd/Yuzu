@@ -35,6 +35,108 @@
 %%%   permits (reserved_streams/0), so they meet the limit only when the server
 %%%   allows fewer than that, which the regulator logs as a warning.
 %%%
+%%% Guardian forwards: the hold.
+%%%   A Guardian drift event is held, not dropped. forward_guardian_message/2
+%%%   admits the frame to yuzu_gw_guardian_store (an ETS table the SUPERVISOR owns,
+%%%   so a restart of this process loses none) and casts {guardian_wake, Seq,
+%%%   AgentId}; the frame is never in this process's mailbox or crash report. This
+%%%   process keeps only the index (yuzu_gw_guardian_queue: ids, per-agent FIFO, one
+%%%   send in flight per agent, round robin, backoff). settle/1 drains it: while
+%%%   fewer workers are in flight than the drain window, the gate allows it and the
+%%%   next entry is not expired, it takes the entry from the table and starts a
+%%%   worker. The gate allows a send when the aggregate breaker is closed or
+%%%   half_open, never while it is open (guardian_gate/1).
+%%%   A send is planned like every upstream call (do_rpc/6), with probe false and
+%%%   failover none: it goes to an endpoint whose breaker is closed and is never
+%%%   retried on another (the hold retries). Its result comes back as
+%%%   {guardian_result, Pid, Result, Info} and is first charged to the breaker of the
+%%%   endpoint it went to (charge_info/4, the machinery every other call uses; never
+%%%   a second breaker), so a dead endpoint opens its own breaker after the
+%%%   threshold and no later send goes there. Only what says the ENDPOINT is
+%%%   unhealthy is charged (guardian_breaker_result/2): a success, no connection, a
+%%%   lost connection, a client exception, and a timeout of an entry's first send. An
+%%%   answered gRPC status of any kind (a notification charges those; a Guardian
+%%%   forward does not, as one agent's frame must not open the breaker every call
+%%%   shares), acknowledged=false, a stream limit refusal and a repeated timeout of
+%%%   the same entry leave it as it is (a half_open probe's timeout is always charged,
+%%%   whatever the entry's history: the probe must decide its endpoint). Half_open, the
+%%%   window is ONE (guardian_window/1): with one endpoint the send passes as every
+%%%   call does and decides nothing (the fence needs the endpoint closed); with
+%%%   several endpoints and none closed, the send is the probe of one half_open
+%%%   endpoint (guardian_ticket/1: its token is taken before the index is touched and
+%%%   kept in the worker's record), charged under the half_open fence, so the hold
+%%%   drains even with upstream_idle_probe false. The result then decides the entry's
+%%%   fate:
+%%%     OK with acknowledged=true                           delivered, deleted
+%%%     OK with acknowledged=false, or the field absent     held again; counted
+%%%       (the decoder reads an absent field as false, so only a test double can
+%%%       reach the classifier with no field; every server success path must set it)
+%%%     INVALID_ARGUMENT (status 3) or a local encode
+%%%       error                                             lost, reason rejected
+%%%       (ONLY these: see "The server contract (PR 3)" below)
+%%%     transport failure (refused, lost connection,
+%%%       stream limit, UNAVAILABLE, RESOURCE_EXHAUSTED)    held again; TTL only
+%%%     a timeout (DEADLINE_EXCEEDED), or an answered
+%%%       error (INTERNAL, UNKNOWN, and NOT_FOUND, ALREADY_EXISTS, FAILED_PRECONDITION and
+%%%       OUT_OF_RANGE, which this call is never to answer),
+%%%       or acknowledged=false                             held again; after 8 such
+%%%       tries returned (attempts, or poison, see below); a try counts only while some upstream call (a heartbeat,
+%%%       a notify, a registration or a forward) succeeded in the last 30 s AND either
+%%%       another agent's forward was delivered after this entry's first failed try or
+%%%       no other agent has a failing head; otherwise TTL only
+%%%     worker died without a result                        held again once, then
+%%%       returned (crashed); a restart of this process counts an entry that was in
+%%%       flight as the same kind of end
+%%%     worker past its deadline (upstream_rpc_timeout_ms   killed, held again as a
+%%%       plus a 2 s margin, kept by a timer here)            timeout (no breaker is
+%%%                                                           charged: no endpoint known)
+%%%   Every worker is linked to this process, so none outlives it: a kill of this
+%%%   process takes them down, and a restart then recovers their entries.
+%%%
+%%% The server contract (PR 3), which this classifier leans on (docs/yuzu-guardian-design-v1.1.md 7.4):
+%%%   1. A failure that might pass later (a pool timeout, the database down, a lock) is answered
+%%%      `acknowledged = false'. The gateway retries, then returns the report.
+%%%   2. A report the server can never store (a NUL in a text field, a malformed event) is
+%%%      answered INVALID_ARGUMENT, and the server counts it. The gateway counts lost{rejected}.
+%%%      This is the one terminal for a truly bad report, and it is the server's statement, not
+%%%      the gateway's guess.
+%%%   3. A redelivered duplicate is acknowledged. Never ALREADY_EXISTS.
+%%%   4. NOT_FOUND, FAILED_PRECONDITION, ALREADY_EXISTS and OUT_OF_RANGE are never answered on
+%%%      this call.
+%%%   Because of 4 the gateway retires ONLY on INVALID_ARGUMENT and on a local encode error: a
+%%%   server mistake on line 4 is a counted retry, so it returns the report instead of losing it.
+%%%   The breaker's own five-status macro (?IS_REQUEST_FAULT) is a different question (does this
+%%%   answer say the endpoint is unhealthy?) and is unchanged. A change to the set is pinned by
+%%%   classification_of_every_status in the forward tests.
+%%%   An entry older than guardian_hold_ttl_ms ends as returned (ttl), at dequeue and by
+%%%   a sweep (which skips an entry still in flight, and goes on past it), so an
+%%%   outage does not keep the table full of expired events. The once a second tick
+%%%   starts the sweep; it works in time slices (about 5 ms each) and, while expired
+%%%   entries remain, sends itself a continue message between slices, so a burst of
+%%%   expired entries clears at once and not at a fixed rate, and the notify,
+%%%   heartbeat and other messages queued behind the slice are handled between slices.
+%%%   The drain window starts at guardian_forward_max_inflight (50, never
+%%%   above the compile-time cap), is halved when the server answers
+%%%   acknowledged=false or a send times out, and grows by one per delivered result,
+%%%   so a retry burst does not hold the server's connection pool saturated. A
+%%%   timeout that is one endpoint's (several endpoints, another one closed with no
+%%%   failure on it) does not halve it: that endpoint's breaker owns it.
+%%%   Counters: every end other than delivery is a give-up, counted by
+%%%   yuzu_gw_guardian:give_up/2 on the counter its reason has in the give-up table
+%%%   (yuzu_gw_guardian): `returned' (ttl, attempts, poison, crashed, and the
+%%%   refusals queue_full, bytes_full, agent_full, peer_full: handed back to the agent, which
+%%%   sends it again only if it keeps its own copy) or `lost' (rejected, too_large, unavailable,
+%%%   and no_custody, no_custody_refused for an agent that proved it keeps no copy). accepted
+%%%   (admitted) = delivered + held + the give-ups after acceptance (ttl, attempts, poison,
+%%%   crashed returned; rejected, no_custody lost). A refused admission
+%%%   (queue_full, bytes_full, agent_full, peer_full, too_large, unavailable, no_custody_refused)
+%%%   is counted too but was never accepted.
+%%%   `poison' is the retirement label of an entry the fleet shows to be the problem (see
+%%%   guardian_retry/8); it is the gateway's inference, so it is returned and owed, never lost.
+%%%   init/1 rebuilds the index from the table (recovery): an entry that was in
+%%%   flight comes back with its stored attempts raised by one. The table dies with
+%%%   the node, which also breaks every agent stream.
+%%%
 %%% Stream status notifications are held, not dropped (#4632):
 %%%   A notification is stored in a bounded pending store
 %%%   (yuzu_gw_notify_queue) and a drain step sends held entries first in first
@@ -321,8 +423,10 @@
 %%%     a way that counts against the breaker, it is tried ONCE more on another
 %%%     endpoint whose breaker is closed, inside the caller's deadline. A live
 %%%     ProxyRegister (it mints a session and can spend an enrollment token),
-%%%     NotifyStreamStatus (ordered pairs) and ForwardGuardianMessage (best
-%%%     effort) are never retried; they still avoid endpoints that are not closed.
+%%%     NotifyStreamStatus (ordered pairs) and ForwardGuardianMessage are never
+%%%     retried ON ANOTHER ENDPOINT within one call; they still avoid endpoints that
+%%%     are not closed. A Guardian forward that fails is HELD and sent again by the
+%%%     hold (see "Guardian forwards: the hold" below), a later call of its own.
 %%%   - /readyz and the metrics read the endpoint cell (endpoint_states/0), never
 %%%     this process: ready while at least one endpoint is usable (its breaker not
 %%%     open and, with several endpoints, a connection up).
@@ -471,7 +575,7 @@
          notify_stream_status/5,
          notify_settled/4,
          reregister_session/3,
-         forward_guardian_message/2,
+         forward_guardian_message/2, forward_guardian_message/3,
          replay_sessions/1,
          replay_sessions/2,
          circuit_state/0]).
@@ -486,6 +590,8 @@
 %% breaker result (the heartbeat flush) should avoid, and the endpoint labels.
 -export([endpoint_states/0, avoid_set/0, endpoint_labels/0]).
 -export([do_rpc/6, take_probe_token/2, last_gasp_plan/1, notify_call_mode/2]).  %% for testing (the failover and avoid rules of one call; the probe token)
+-export([classify_guardian_result/1, guardian_limit/0]).  %% for testing (how a Guardian forward's result decides its entry)
+-export([encode_request/2]).  %% for testing (the request size bound, on the real encoder)
 -export([classify_tls_error/1]).  %% for testing (R-3 TLS-error classifier)
 -export([call_timeout/0]).        %% for testing (upstream_call_timeout_ms validation)
 %% The streams the lanes other than the permit pools can hold open on the
@@ -506,8 +612,28 @@
 %% MAX_NOTIFY_INFLIGHT so a drift storm can't starve stream-status notifies
 %% and vice-versa. Larger than notify because drift events carry enforcement
 %% evidence; still bounded (NFR — no unbounded process spawn under a slow
-%% upstream). Overflow is dropped best-effort; durable buffering is Guardian A3.
+%% upstream). It is a compile-time ceiling: reserved_streams/0 is derived from it, so
+%% the optional guardian_forward_max_inflight key can only LOWER the live limit (the
+%% drain window starts there). Forwards over the limit are held, not dropped.
 -define(MAX_GUARDIAN_INFLIGHT, 50).
+%% The hold's timing (see "Guardian forwards: the hold"): the sweep, gauge and
+%% safety-net tick; the attempt limit for answered errors and the window in which
+%% an upstream success makes it count (guardian_retry/8 adds the second condition); how many times an entry may be in flight when
+%% its sender dies before it is given up; and the bounds of one slice of expiry work
+%% (the sweep, and the dequeue-side expiry of the drain): at most GUARDIAN_SLICE_US
+%% microseconds of work, and at most GUARDIAN_SLICE_MAX entries as a safety bound.
+-define(GUARDIAN_TICK_MS, 1000).
+%% How often the tick sweeps the owed rows (yuzu_gw_guardian_store:sweep_owed/1).
+-define(OWED_SWEEP_MS, 30000).
+-define(GUARDIAN_ANSWERED_LIMIT, 8).
+-define(GUARDIAN_HEALTHY_WINDOW_MS, 30000).
+-define(GUARDIAN_CRASH_LIMIT, 2).
+-define(GUARDIAN_SLICE_US, 5000).
+-define(GUARDIAN_SLICE_MAX, 1000).
+%% The gateway's own deadline on a Guardian worker: the RPC timeout plus this margin.
+%% The client is trusted to answer within the timeout, but a worker that does not
+%% would hold a drain slot and its agent's FIFO for ever, so this process kills it.
+-define(GUARDIAN_DEADLINE_MARGIN_MS, 2000).
 %% yuzu_gw_heartbeat_buffer sends its BatchHeartbeat chunks one after another.
 -define(HEARTBEAT_FLUSH_STREAMS, 1).
 %% A proxied call gun refused locally (too_many_streams: the connection is at
@@ -769,6 +895,9 @@
 %% acknowledged=false told apart as `unacknowledged' (ack_result/1): the
 %% server answered but did not record the notice.
 -type notify_result() :: rpc_result() | unacknowledged.
+%% The probe a Guardian send is: the half_open endpoint and the token it holds, or
+%% `none' for a send that is not one.
+-type guardian_ticket() :: none | {pos_integer(), integer()}.
 
 %% A notice the server answered acknowledged=false, held for a resend (NOTIFY-ACK).
 %%   status  {waiting, TimerRef}  the backoff runs ({timeout, TimerRef,
@@ -910,8 +1039,18 @@
     recent_replays   = #{} :: #{binary() => integer()},
     session_guard_ms :: non_neg_integer(),
     replay_queue_max :: pos_integer(),
-    %% Guardian drift-event forwards in flight (bounded by MAX_GUARDIAN_INFLIGHT)
-    guardian_pids   :: #{pid() => true},
+    %% Guardian forward workers in flight (at most the drain window, itself at most
+    %% MAX_GUARDIAN_INFLIGHT): pid => {AgentId, Seq, StoredAttempts, Reported,
+    %% DeadlineTimer, Ticket, Tried}. Reported is true once the worker's result was handled;
+    %% a DOWN of a worker that never reported is a crash. Ticket is {Endpoint, Token}
+    %% when the send is the probe of a half_open endpoint (several endpoints, none
+    %% closed), else `none'; the token is given back when the worker ends without a
+    %% result. Tried is how many times the entry was sent and failed before this send
+    %% (0 for a first send): a timeout is charged to the breaker on a first send only,
+    %% except a probe's, which is always charged (guardian_charge/5).
+    %% Never a frame: those stay in the hold table.
+    guardian_pids   :: #{pid() => {binary(), pos_integer(), non_neg_integer(), boolean(),
+                                   reference(), guardian_ticket(), non_neg_integer()}},
     %% HA WS-4 4.1 — the trust-zone/region cluster id this gateway belongs to
     %% (agents are pinned to one cluster, ADR-2002 §7). Stamped onto every
     %% StreamStatusNotification so the server's routing directory can record
@@ -951,7 +1090,47 @@
     %% LAST field of the record: fields are only ever appended (several tests read
     %% the record by position, and code_change/3 appends it). The cb_* fields
     %% above are the aggregate over these.
-    eps = #{} :: #{pos_integer() => #ep{}}
+    eps = #{} :: #{pos_integer() => #ep{}},
+    %% The Guardian hold (see "Guardian forwards: the hold"; fields appended after
+    %% eps, as the others were). gq: the per-agent retry index over the entries of
+    %% the supervisor-owned hold table (ids and attempts only, never a frame).
+    %% gwin_max: the configured in-flight limit (guardian_forward_max_inflight,
+    %% at most MAX_GUARDIAN_INFLIGHT); gwin: the live drain window, 1 to gwin_max.
+    %% gfails: answered-error counts by Seq (kept in memory only). glast_ok_ms:
+    %% when any upstream call last succeeded (monotonic ms: a heartbeat, a notify, a
+    %% registration or a Guardian forward; set by record_result/3, the one place a
+    %% success is recorded, and by a delivered forward), for the attempt limit.
+    %% gtimer: the one backoff timer, as {Due, TimerRef}.
+    gq = yuzu_gw_guardian_queue:new() :: yuzu_gw_guardian_queue:t(),
+    gwin_max = ?MAX_GUARDIAN_INFLIGHT :: pos_integer(),
+    gwin = ?MAX_GUARDIAN_INFLIGHT :: pos_integer(),
+    gfails = #{} :: #{pos_integer() => pos_integer()},
+    glast_ok_ms = undefined :: undefined | integer(),
+    gtimer = undefined :: undefined | {integer(), reference()},
+    %% gsweep: a self-sent guardian_sweep_continue is in flight (the one sweep chain);
+    %% gdrain_cont: a self-sent guardian_drain_continue is in flight (the one chain
+    %% of the dequeue-side expiry). Each is set when its message is sent and cleared
+    %% when it is handled, so a tick or a drain never starts a second chain.
+    gsweep = false :: boolean(),
+    gdrain_cont = false :: boolean(),
+    %% The attempt limit's corroboration (memory only; see guardian_retry/8). gfirst:
+    %% Seq => {AgentId, the monotonic ms of that entry's first failed try} for every
+    %% held entry that has failed once (an agent's head only, so one per agent while
+    %% it is failing). gdeliv: the two latest Guardian deliveries by DIFFERENT
+    %% agents, newest first, as [{Ms, AgentId}], so "the latest delivery by an agent
+    %% other than A" is one comparison.
+    gfirst = #{} :: #{pos_integer() => {term(), integer()}},
+    gdeliv = [] :: [{integer(), term()}],
+    %% The monotonic ms of the last sweep of the owed rows (undefined before the first),
+    %% so the tick sweeps them every OWED_SWEEP_MS and not every second.
+    gowed_swept_ms = undefined :: undefined | integer(),
+    %% The Seqs with a weak charged try after their first (memory only; see
+    %% guardian_retry/8): an entry not in it retires as poison, one in it as attempts (both
+    %% are returned and owed: the label is for diagnosis, #10803).
+    gweak = #{} :: #{pos_integer() => true},
+    %% What the signal tick keeps between ticks (memory only; see yuzu_gw_guardian_signal):
+    %% the replays in the air, the holds' stamps and the agents' silent counts.
+    gsig = yuzu_gw_guardian_signal:new() :: yuzu_gw_guardian_signal:state()
 }).
 
 %%%===================================================================
@@ -1047,15 +1226,58 @@ reregister_session(RegisterReq, SessionId, Opts) when is_binary(SessionId), Sess
 %% (plugin="__guard__") upstream to the C++ control plane via the
 %% GatewayUpstream.ForwardGuardianMessage RPC.
 %%
-%% Fire-and-forget (cast): this is invoked from the agent gen_statem's
-%% stream_data handler and MUST NOT block it. Best-effort delivery — the
-%% message is dropped (with a counter) if the circuit is open or the dedicated
-%% in-flight budget is exhausted; durable buffering is Guardian A3. AgentId is
-%% gateway-asserted by the caller (the agent's bound stream identity) and is
-%% NEVER taken from the forwarded frame.
+%% Invoked from the agent gen_statem's stream_data handler. It makes no call to the upstream
+%% process (a cast wakes it) and in normal operation the admit never waits. The one wait is for a
+%% repair of the hold's counters (see yuzu_gw_guardian_store, "The counters"), which follows a
+%% kill or an exception in the middle of an admit or delete: new admits and deletes wait at its
+%% gate for the recount (164 to 252 ms at 250,000 rows). A clean tick takes no gate. The frame is admitted to the hold table (yuzu_gw_guardian_store, owned by
+%% the supervisor, in the CALLING process) and the upstream is woken with a cast
+%% that carries the sequence number, never the frame. An admitted frame is counted
+%% accepted and stays held until it is delivered or given up (see "Guardian
+%% forwards: the hold"); a refusal (too_large, queue_full, bytes_full, agent_full, peer_full, or
+%% unavailable when the table does not exist) is counted at once, on the counter its
+%% reason has in the give-up table (yuzu_gw_guardian), and never evicts a held entry. AgentId is gateway-asserted by the caller (the agent's
+%% bound stream identity) and is NEVER taken from the forwarded frame.
 -spec forward_guardian_message(binary(), map()) -> ok.
 forward_guardian_message(AgentId, ResponseFrame) ->
-    gen_server:cast(?SERVER, {forward_guardian_message, AgentId, ResponseFrame}).
+    forward_guardian_message(AgentId, ResponseFrame, #{}).
+
+%% @doc forward_guardian_message/2 for a session that stamps its own session id and peer
+%% address on the held entry (`#{session => Id, peer => Addr}'); a refusal at admission is
+%% the session's own give-up and marks the agent for that session.
+-spec forward_guardian_message(binary(), map(), yuzu_gw_guardian_store:origin()) -> ok.
+forward_guardian_message(AgentId, ResponseFrame, Origin) ->
+    %% The accepted count and the wake-up run INSIDE the admit's reservation (admit_with/5): a
+    %% session killed between the row and the cast leaves a dead reservation, the tick's repair
+    %% finds it and indexes the row (guardian_reindex_unqueued/2). Done after the admit had
+    %% returned, a kill there would leave no reservation at all, and a held row the queue lacks.
+    Held = fun(Seq) ->
+                   %% Counted before the wake-up, so accepted is never behind delivered.
+                   telemetry:execute([yuzu, gw, guardian, forward_accepted], #{count => 1}, #{}),
+                   gen_server:cast(?SERVER, {guardian_wake, Seq, AgentId})
+           end,
+    case yuzu_gw_guardian_store:admit_with(AgentId, ResponseFrame, Origin,
+                                           erlang:monotonic_time(millisecond), Held) of
+        {ok, _Seq} ->
+            ok;
+        {error, Reason} ->
+            log_guardian_refusal(AgentId, Reason),
+            yuzu_gw_guardian:give_up(AgentId, Reason, 1, Origin#{from => session})
+    end.
+
+%% A frame over the size cap is a fault of that agent's build or a hostile peer, so
+%% it warns (at most once a second, with a count of the lines held back); every other
+%% refusal is a full hold, which the counters and the gauges already show.
+log_guardian_refusal(AgentId, too_large) ->
+    yuzu_gw_safe_call:warn_limited(guardian_forward_too_large,
+                                   "Refused a guardian message for ~s: its payload is over ~b bytes "
+                                   "or the whole frame is over ~b bytes",
+                                   [yuzu_gw_env:log_text(AgentId),
+                                    yuzu_gw_guardian_store:max_payload_bytes(),
+                                    yuzu_gw_guardian_store:max_frame_bytes()]);
+log_guardian_refusal(AgentId, Reason) ->
+    logger:debug("Refused to hold a guardian message for ~s (~p)",
+                 [yuzu_gw_env:log_text(AgentId), Reason]).
 
 %% @doc Replay the registrations of the sessions the server reported as
 %% unknown in a BatchHeartbeat response (#1197).
@@ -1205,6 +1427,13 @@ ep_endpoint_label(#{host := Host, port := Port}) ->
 
 ep_label(E, Labels) when E >= 1, E =< length(Labels) -> lists:nth(E, Labels);
 ep_label(E, _Labels) -> integer_to_binary(E).
+
+%% The most Guardian forwards in flight (the window the drain starts at and regrows to):
+%% guardian_forward_max_inflight, which can only lower the compile-time cap.
+-spec guardian_limit() -> pos_integer().
+guardian_limit() ->
+    yuzu_gw_env:env_int(guardian_forward_max_inflight, ?MAX_GUARDIAN_INFLIGHT,
+                        1, ?MAX_GUARDIAN_INFLIGHT).
 
 %% @doc What the pressure sampler needs, read without a call into this process:
 %% how many live Register and inventory callers wait for a permit (the
@@ -1618,6 +1847,9 @@ init_state(ClusterId) ->
                                        ?MAX_NOTIFY_PROBE_TIMEOUT_MS),
     {UnackedBase, UnackedMax, UnackedWindow, SlowAfter, SlowMax} = unacked_settings(),
     ok = warn_retired_slow_after(),
+    %% The most Guardian forwards in flight: it can only LOWER the compile-time cap,
+    %% which reserved_streams/0 is derived from.
+    GuardianLimit = guardian_limit(),
 
     logger:info("Upstream client started (circuit breaker: threshold=~b, base_timeout=~bms, "
                 "replay_start_jitter=~bms, replay_session_guard=~bms, replay_queue_max=~b, "
@@ -1663,6 +1895,9 @@ init_state(ClusterId) ->
         session_guard_ms = SessionGuard,
         replay_queue_max = QueueMax,
         guardian_pids   = #{},
+        gq              = yuzu_gw_guardian_queue:new(),
+        gwin_max        = GuardianLimit,
+        gwin            = GuardianLimit,
         cluster_id      = ClusterId,
         unacked_base_ms = UnackedBase,
         unacked_max_ms  = UnackedMax,
@@ -1675,7 +1910,12 @@ init_state(ClusterId) ->
     emit_notify_held(State),
     emit_unacked_keys(0, 0),
     erlang:send_after(?NOTIFY_HWM_TICK_MS, self(), notify_hwm_tick),
-    {ok, State}.
+    %% Entries a restarted instance finds in the supervisor-owned hold table are
+    %% indexed again; the first drain happens with the first message or tick.
+    State1 = recover_guardian(State),
+    emit_guardian_held(State1),
+    erlang:send_after(?GUARDIAN_TICK_MS, self(), guardian_tick),
+    {ok, State1}.
 
 %% The retry-set settings from the app env: {Base, Max, DisconnectedWindow,
 %% SlowAfterMs, SlowMax}, Max raised to Base and SlowMax to Max when below.
@@ -1891,58 +2131,23 @@ handle_cast({rpc_result, Gen, Result}, #state{cb_state = CbState, cb_gen = CbGen
 handle_cast({rpc_result, _Gen, _Result}, State) ->
     {noreply, State};
 
-handle_cast({forward_guardian_message, AgentId, ResponseFrame},
-            #state{guardian_pids = GPids, cb_state = CbState} = State) ->
-    %% Best-effort, like notify_stream_status: skip if the circuit is open
-    %% (upstream known-down) or the dedicated in-flight budget is full. Each
-    %% accepted message is sent on its own monitored process so a slow upstream
-    %% can't block the gen_server, and the count is bounded.
-    %% With several endpoints an aggregate half_open means no endpoint is closed, and a
-    %% forward never takes a probe, so it would be counted accepted and then refused: drop
-    %% it here, counted, as for open. With one endpoint every call passes while half_open.
-    GateState = case CbState of
-                    half_open when map_size(State#state.eps) > 1 -> open;
-                    _                                            -> CbState
-                end,
-    case GateState of
-        open ->
-            logger:debug("Dropping guardian message for ~s (circuit open)",
-                         [yuzu_gw_env:log_text(AgentId)]),
-            telemetry:execute([yuzu, gw, guardian, forward_dropped],
-                              #{count => 1}, #{reason => <<"circuit_open">>}),
-            {noreply, State};
-        _ ->
-            case map_size(GPids) >= ?MAX_GUARDIAN_INFLIGHT of
-                true ->
-                    logger:debug("Dropping guardian message for ~s (at capacity)",
-                                 [yuzu_gw_env:log_text(AgentId)]),
-                    telemetry:execute([yuzu, gw, guardian, forward_dropped],
-                                      #{count => 1}, #{reason => <<"at_capacity">>}),
-                    {noreply, State};
-                false ->
-                    %% Accepted for delivery — count it so the drop counters
-                    %% have a denominator (drop-rate SLO). See yuzu_gw_telemetry.
-                    telemetry:execute([yuzu, gw, guardian, forward_accepted],
-                                      #{count => 1}, #{}),
-                    Request = #{agent_id => AgentId, response => ResponseFrame},
-                    {Pid, _MonRef} = spawn_monitor(fun() ->
-                        %% Best effort, never retried, and it feeds no breaker; it
-                        %% still avoids the endpoints that are not closed (#5648).
-                        {GResult, _GInfo} = do_rpc('ForwardGuardianMessage', Request, guardian,
-                                                   #{}, ?DEFAULT_RPC_TIMEOUT_MS,
-                                                   #{probe => false, failover => none}),
-                        case public_result(GResult) of
-                            {ok, _} -> ok;
-                            {error, Reason} ->
-                                logger:warning("Failed to forward guardian message for ~s: ~p",
-                                               [yuzu_gw_env:log_text(AgentId), Reason])
-                        end
-                    end),
-                    NewGPids = GPids#{Pid => true},
-                    cell_put(?CELL_GUARDIAN, map_size(NewGPids)),
-                    {noreply, State#state{guardian_pids = NewGPids}}
-            end
-    end;
+handle_cast({guardian_wake, Seq, AgentId}, #state{gq = Q, gsig = Sig} = State) ->
+    %% A frame was admitted to the hold table (forward_guardian_message/2). A Seq the
+    %% index already holds (a recovery scan found it first) is a duplicate and changes
+    %% nothing; a Seq already delivered or expired is found gone at dequeue.
+    %% This is the highest-rate message of an outage, so it does the queue put and
+    %% the Guardian drain only, not settle/1: a wake changes nothing the notify drain,
+    %% the replay pump, the end of a last gasp or the settle waiters look at (they read
+    %% the notify store, the notify and replay workers, the replay queue and the
+    %% breaker, none of which a wake touches), and each of those runs after the event
+    %% that does change its outcome.
+    Before = notify_counts(State),
+    {_, Q1} = yuzu_gw_guardian_queue:put(AgentId, Seq, 0, erlang:monotonic_time(millisecond), Q),
+    %% The frame's time is kept for an agent whose replay is out, so its timeout is given
+    %% longer while it is still sending (one lookup in a map that holds only those agents;
+    %% it answers nothing).
+    Sig1 = yuzu_gw_guardian_signal:note_frame(AgentId, Seq, Sig),
+    {noreply, report_notify_counts(Before, drain_guardian(State#state{gq = Q1, gsig = Sig1}))};
 
 handle_cast({replay_sessions, SessionIds}, State) ->
     handle_cast({replay_sessions, SessionIds, #{}}, State);
@@ -2037,6 +2242,23 @@ handle_info(last_gasp_deadline, #state{mode = flushing} = State) ->
     {noreply, end_flush(State)};
 handle_info(last_gasp_deadline, State) ->
     {noreply, State};
+
+%% A Guardian worker is linked to this process (so it cannot outlive it), and exits
+%% are trapped: its end arrives here, once, as its only notice. One that ended with no
+%% result is held again once and then given up (guardian_worker_died/4); one already
+%% answered (or killed at its deadline) only frees its slot.
+handle_info({'EXIT', Pid, _Reason}, #state{guardian_pids = GPids} = State)
+  when is_map_key(Pid, GPids) ->
+    Before = notify_counts(State),
+    {{AgentId, Seq, Attempts, Reported, TRef, Ticket, _Tried}, GPids1} = maps:take(Pid, GPids),
+    _ = erlang:cancel_timer(TRef),
+    State0 = State#state{guardian_pids = GPids1},
+    State1 = case Reported of
+                 false -> guardian_release(Ticket),
+                          guardian_worker_died(AgentId, Seq, Attempts, State0);
+                 true  -> State0
+             end,
+    {noreply, report_notify_counts(Before, settle(State1))};
 
 %% Exits are trapped (see init/1) only so terminate/2 runs; an exit signal is
 %% otherwise obeyed as if it were not trapped. The regulator is this process's
@@ -2200,13 +2422,51 @@ handle_info({'DOWN', _MonRef, process, Pid, Reason},
     State1 = State#state{replay_pids = RPids1,
                          recent_replays = maps:remove(SessionId, State#state.recent_replays)},
     {noreply, report_notify_counts(Before, settle(State1))};
-handle_info({'DOWN', _MonRef, process, Pid, _Reason},
-            #state{notify_pids = Pids, guardian_pids = GPids} = State) ->
-    %% A finished notify OR guardian-forward worker. Remove from whichever set
-    %% holds it (maps:remove on an absent key is a no-op, so both are safe). A
-    %% notify worker that died before reporting crashed (or was killed): its
-    %% event is lost and counted (`crashed'), not given back, because a payload
-    %% that crashes the worker would crash every retry. A freed notify slot is
+handle_info({guardian_result, Pid, Result}, State) ->
+    %% A result that names no endpoint: it decides the entry and feeds no breaker.
+    handle_info({guardian_result, Pid, Result, undefined}, State);
+handle_info({guardian_result, Pid, Result, Info}, #state{guardian_pids = GPids} = State) ->
+    %% A Guardian forward worker's answer, sent before it exits (so ahead of its
+    %% DOWN). It decides the entry's fate and is charged to the breaker of the
+    %% endpoint it went to (guardian_answered/5).
+    case maps:find(Pid, GPids) of
+        {ok, {_AgentId, _Seq, _Attempts, false, TRef, _Ticket, _Tried}} = Found ->
+            _ = erlang:cancel_timer(TRef),
+            {noreply, guardian_answered(Pid, Found, Result, Info, State)};
+        _ ->
+            {noreply, State}
+    end;
+%% The gateway's deadline on a worker ran out: the worker is killed and the send is
+%% classed as a timeout (held again, the drain window halves). Its exit, which frees
+%% its slot, follows as an 'EXIT' with the entry already answered. A worker that
+%% answered first is already marked and is left alone. A result that the worker sent
+%% just before the deadline and that is still in the mailbox is used instead of the
+%% timeout: the send finished, and a timeout would count it as failed.
+handle_info({timeout, TRef, {guardian_deadline, Pid}}, #state{guardian_pids = GPids} = State) ->
+    case maps:find(Pid, GPids) of
+        {ok, {AgentId, _Seq, _Attempts, false, TRef, _Ticket, _Tried}} = Found ->
+            exit(Pid, kill),
+            receive
+                {guardian_result, Pid, Late, LateInfo} ->
+                    {noreply, guardian_answered(Pid, Found, Late, LateInfo, State)};
+                {guardian_result, Pid, Late} ->
+                    {noreply, guardian_answered(Pid, Found, Late, undefined, State)}
+            after 0 ->
+                logger:warning("Guardian forward worker for ~s passed its deadline and was killed",
+                               [yuzu_gw_env:log_text(AgentId)]),
+                %% No endpoint is known (the worker never answered): the entry counts as
+                %% a timeout and no breaker is charged.
+                Result = {error, {?GRPC_STATUS_BIN_DEADLINE_EXCEEDED, <<"gateway deadline">>}},
+                {noreply, guardian_answered(Pid, Found, Result, undefined, State)}
+            end;
+        _ ->
+            {noreply, State}
+    end;
+handle_info({'DOWN', _MonRef, process, Pid, _Reason}, #state{notify_pids = Pids} = State) ->
+    %% A finished notify worker (a Guardian worker is linked, not monitored: see its
+    %% 'EXIT' clause). A notify worker that died before reporting crashed (or was
+    %% killed): its event is lost and counted (`crashed'), not given back, because a
+    %% payload that crashes the worker would crash every retry. A freed notify slot is
     %% refilled from the pending store at once, and a replay held back for notify
     %% headroom may continue.
     Before = notify_counts(State),
@@ -2219,9 +2479,44 @@ handle_info({'DOWN', _MonRef, process, Pid, _Reason},
                  _ ->
                      State
              end,
-    State1 = forget_unacked_pid(Pid, State0#state{notify_pids = maps:remove(Pid, Pids),
-                                                  guardian_pids = maps:remove(Pid, GPids)}),
+    State1 = forget_unacked_pid(Pid, State0#state{notify_pids = maps:remove(Pid, Pids)}),
     {noreply, report_notify_counts(Before, settle(State1))};
+
+%% The backoff of a held Guardian forward ended: only the timer the state still
+%% waits on counts (a replaced one is ignored); the drain after it sends what is due.
+handle_info({timeout, TRef, guardian_due}, #state{gtimer = {_, TRef}} = State) ->
+    Before = notify_counts(State),
+    {noreply, report_notify_counts(Before, settle(State#state{gtimer = undefined}))};
+
+%% Once a second: start the expiry of held forwards that outlived the TTL (a no-op
+%% while a sweep chain is already running), report the hold's gauges, and drain as a
+%% safety net (a drain also follows every result and every breaker move).
+handle_info(guardian_tick, State) ->
+    Before = notify_counts(State),
+    %% A repair means a session or this process was killed inside an admit or a delete: a
+    %% killed admit may have left a held row no wake-up will ever name, so index what the
+    %% queue lacks before the sweep looks at the table.
+    State00 = case guardian_settle_counters() of
+                  {repaired, HighWater} -> guardian_reindex_unqueued(State, HighWater);
+                  _                     -> State
+              end,
+    State0 = guardian_sweep_start(State00),
+    State1 = guardian_owed_sweep(State0),
+    State2 = guardian_signal_tick(State1),
+    emit_guardian_held(State2),
+    emit_guardian_owed(),
+    erlang:send_after(?GUARDIAN_TICK_MS, self(), guardian_tick),
+    {noreply, report_notify_counts(Before, settle(State2))};
+
+%% The next slice of a sweep that did not finish in one (see guardian_sweep_start/1).
+handle_info(guardian_sweep_continue, State) ->
+    {noreply, guardian_sweep_step(State#state{gsweep = false})};
+
+%% The drain stopped in the middle of clearing expired entries (see
+%% guardian_drain_loop/3): go on.
+handle_info(guardian_drain_continue, State) ->
+    Before = notify_counts(State),
+    {noreply, report_notify_counts(Before, drain_guardian(State#state{gdrain_cont = false}))};
 
 %% NOTIFY-ACK: the backoff of a refused notice ended. Only the timer the entry
 %% still waits on counts (a cancelled or re-armed entry ignores an old one).
@@ -2474,11 +2769,33 @@ terminate(_Reason, #state{notify_pending = Pending, notify_pids = Pids} = State)
         Lost -> logger:warning("Upstream client stopping with ~b stream-status notification(s) "
                                "not sent", [Lost])
     end,
+    log_held_guardian(),
+    kill_guardian_workers(State),
     stop_regulator(),
     ok;
 terminate(_Reason, _State) ->
+    log_held_guardian(),
     stop_regulator(),
     ok.
+
+%% A worker is linked, so an abnormal stop takes it down already; this covers a stop
+%% with reason `normal', which a link does not carry. Its entry stays marked in
+%% flight in the table, and a restart sends it again.
+kill_guardian_workers(#state{guardian_pids = GPids}) ->
+    _ = [exit(Pid, kill) || Pid <- maps:keys(GPids)],
+    ok.
+
+%% Held Guardian forwards are not counted lost here: they live in the table the
+%% supervisor owns, which survives this process, and a restart sends them again. A
+%% planned stop of the node does not send them in this release, and the node's end
+%% takes the table with it.
+log_held_guardian() ->
+    case held_guardian_count() of
+        0 -> ok;
+        N -> logger:warning("Upstream client stopping with ~b held guardian forward(s): "
+                            "they stay in the hold table and are sent again if this process "
+                            "restarts, and are lost with the node", [N])
+    end.
 
 %% The permit regulator belongs to this process: started (linked) by init/1 and
 %% stopped by terminate/2, so a restart of this process restarts it, and a crash
@@ -2541,7 +2858,14 @@ add_trailing_fields(State) when is_tuple(State), element(1, State) =:= state ->
                 #{}, queue:new(), #{}, #{}, 0,      %% notify_unacked .. _reported
                 Base, Max, Window,
                 SlowAfter, SlowMax, 0, 0,
-                #{}],                               %% eps (#5648), filled by settle_upgraded/1
+                #{},                                %% eps (#5648), filled by settle_upgraded/1
+                yuzu_gw_guardian_queue:new(),       %% gq .. gdrain_cont: the Guardian hold
+                ?MAX_GUARDIAN_INFLIGHT, ?MAX_GUARDIAN_INFLIGHT, #{}, undefined, undefined,
+                false, false,                       %% gsweep, gdrain_cont
+                #{}, [],                            %% gfirst, gdeliv
+                undefined,                          %% gowed_swept_ms
+                #{},                                %% gweak
+                yuzu_gw_guardian_signal:new()],     %% gsig
     Missing = record_info(size, state) - tuple_size(State),
     case Missing > 0 andalso Missing =< length(Defaults) of
         true  -> settle_upgraded(list_to_tuple(tuple_to_list(State) ++
@@ -2635,17 +2959,30 @@ redact_state(#state{replay_queue = Queue, recent_replays = Recent,
                     notify_pending = Pending, notify_probe = Probe, notify_pids = NPids,
                     replay_pids = RPids, replay_walk = Walk,
                     notify_unacked = U, notify_unacked_ready = UReady,
-                    notify_unacked_pids = UPids, notify_unacked_cancelled = UCancelled} = State)
+                    notify_unacked_pids = UPids, notify_unacked_cancelled = UCancelled,
+                    guardian_pids = GPids, gfails = GFails, gfirst = GFirst} = State)
   when is_list(Queue), is_map(Recent), is_map(RPids), is_map(NPids),
-       is_map(U), is_map(UPids), is_map(UCancelled) ->
+       is_map(U), is_map(UPids), is_map(UCancelled), is_map(GPids), is_map(GFails),
+       is_map(GFirst) ->
     Fields = maps:from_list(lists:zip(record_info(fields, state),
                                       tl(tuple_to_list(State)))),
     %% The retry set holds held events (session ids, peer addresses) and keys:
     %% sizes only, like the pending store.
+    %% The Guardian hold shows as counts: its index holds agent ids and its workers'
+    %% map names the entry each carries; the frames are in the supervisor's table.
     (maps:without([replay_queue, recent_replays, notify_pending, notify_probe,
                    replay_pids, replay_walk, notify_pids, settle_waiters, notify_unacked,
-                   notify_unacked_ready, notify_unacked_pids, notify_unacked_cancelled],
+                   notify_unacked_ready, notify_unacked_pids, notify_unacked_cancelled,
+                   guardian_pids, gq, gfails, gtimer, gfirst, gdeliv, gweak, gsig],
                   Fields))#{
+        guardian_inflight => map_size(GPids),
+        guardian_held => guardian_index_size(maps:get(gq, Fields, undefined)),
+        guardian_answered_counts => map_size(GFails),
+        guardian_failing_agents => map_size(GFirst),
+        guardian_replay_reserved => case Fields of
+                                        #{gsig := Sig} -> guardian_replay_reserved(Sig);
+                                        _              -> 0
+                                    end,
         settle_waiters => case Fields of
                               #{settle_waiters := W} when is_map(W) -> map_size(W);
                               _ -> '$redacted'
@@ -2663,6 +3000,17 @@ redact_state(#state{replay_queue = Queue, recent_replays = Recent,
         notify_probe_held => Probe =/= undefined};
 redact_state(_Other) ->
     '$redacted'.
+
+%% The Guardian index shown as a count; '$redacted' for a value that is not one.
+guardian_replay_reserved(Sig) ->
+    try yuzu_gw_guardian_signal:reserved(Sig)
+    catch error:_ -> 0
+    end.
+
+guardian_index_size(Q) ->
+    try yuzu_gw_guardian_queue:size(Q)
+    catch error:_ -> '$redacted'
+    end.
 
 %% The pending store is shown as a count; the held events carry session ids and
 %% peer addresses. A value that is not the store shows as '$redacted', so this
@@ -2686,6 +3034,12 @@ redact_message({replay_sessions, _Ids})           -> {replay_sessions, '$redacte
 redact_message({replay_sessions, _Ids, Verdict})  -> {replay_sessions, '$redacted', Verdict};
 redact_message({forward_guardian_message, AgentId, _Frame}) ->
     {forward_guardian_message, AgentId, '$redacted'};
+redact_message({guardian_wake, Seq, AgentId}) ->
+    {guardian_wake, Seq, AgentId};
+redact_message({guardian_result, Pid, _Result}) ->
+    {guardian_result, Pid, '$redacted'};
+redact_message({guardian_result, Pid, _Result, _Info}) ->
+    {guardian_result, Pid, '$redacted', '$redacted'};
 redact_message({notify_settled, _Key, _Ack})      -> {notify_settled, '$redacted', '$redacted'};
 redact_message({notify_stream_status, AgentId, _SessionId, Event, _PeerAddr, _Home}) ->
     {notify_stream_status, AgentId, '$redacted', Event, '$redacted', '$redacted'};
@@ -2770,7 +3124,10 @@ record_result(Result, State) ->
 %% (see the module doc): the first result naming a connection is a failure, any
 %% later one naming the same connection is ignored.
 record_result({ok, _}, E, State) ->
-    ep_success(E, State);
+    %% The one place an upstream success is recorded (every call path ends here when
+    %% its breaker accepts the result): the Guardian attempt limit reads it as the
+    %% node's health (guardian_healthy/2).
+    ep_success(E, State#state{glast_ok_ms = erlang:monotonic_time(millisecond)});
 record_result({error, {connection_lost, Conn}}, E, #state{cb_lost_conns = Lost} = State)
   when is_pid(Conn) ->
     case lists:member(Conn, Lost) of
@@ -3986,7 +4343,879 @@ emit_notify_queue(Pending, Inflight) ->
 %% notifications, then pump the replay. The caller reports the notify gauges
 %% (report_notify_counts/2 with the counts taken at the top of its handler).
 settle(State) ->
-    release_settled(maybe_end_flush(pump_replay(drain(State)))).
+    release_settled(maybe_end_flush(pump_replay(drain_guardian(drain(State))))).
+
+%%%===================================================================
+%%% Guardian forwards: the hold (see the module doc)
+%%%===================================================================
+
+%% Whether a held forward may be sent now: the aggregate breaker is closed (the send
+%% goes to a closed endpoint and feeds that endpoint's breaker), or half_open (one send
+%% at a time, see guardian_window/1: with ONE endpoint every call passes, as a forward
+%% passed before the hold, and the send decides nothing; with several, no endpoint is
+%% closed, so the send is the probe of one half_open endpoint, see guardian_ticket/1).
+%% Never while open.
+-spec guardian_gate(#state{}) -> boolean().
+guardian_gate(#state{mode = flushed}) -> false;
+guardian_gate(#state{cb_state = closed}) -> true;
+guardian_gate(#state{cb_state = half_open}) -> true;
+guardian_gate(_State) -> false.
+
+%% The most Guardian sends in flight now: the live drain window, and ONE while the
+%% breaker is half_open (a send beside the probe could make the probe time out, which
+%% reopens the breaker with a longer backoff).
+-spec guardian_window(#state{}) -> pos_integer().
+guardian_window(#state{cb_state = half_open}) -> 1;
+guardian_window(#state{gwin = Win}) -> Win.
+
+%% The probe a send is, when the breaker is half_open with several endpoints: the token
+%% of the first half_open endpoint whose token is free, held past the worker's own
+%% deadline (so the token cannot lapse under a live send). `none' when no token is free
+%% (the probe is out already: nothing is sent). A send that is no probe takes no token.
+-spec guardian_ticket(#state{}) -> none | {ok, guardian_ticket()}.
+guardian_ticket(#state{cb_state = half_open, eps = Eps}) when map_size(Eps) > 1 ->
+    Candidates = [E || {E, #ep{cb_state = half_open}} <- lists:sort(maps:to_list(Eps))],
+    Hold = rpc_timeout() + ?GUARDIAN_DEADLINE_MARGIN_MS + ?PROBE_TOKEN_SLACK_MS,
+    case first_token(Candidates, Hold) of
+        {ok, PE, Token} -> {ok, {PE, Token}};
+        none            -> none
+    end;
+guardian_ticket(_State) ->
+    {ok, none}.
+
+guardian_release(none)              -> ok;
+guardian_release({Endpoint, Token}) -> release_probe(Endpoint, Token).
+
+%% Start workers for the entries that are ready while the drain window has room.
+%% Called by settle/1, so after every result, every breaker move and every tick.
+drain_guardian(State) ->
+    case guardian_gate(State) of
+        true  -> guardian_drain_loop(erlang:monotonic_time(millisecond), State);
+        false -> State
+    end.
+
+guardian_drain_loop(Now, State) ->
+    guardian_drain_loop(Now, undefined, State).
+
+%% Budget: undefined until the first expired entry, then the monotonic microsecond at
+%% which this call stops clearing expired entries and sends itself a continue message
+%% (a backlog of expired entries must not hold this process for its whole length).
+%% Spawns need no budget: the window bounds them. A probe's token is taken before the
+%% index is touched and given back when nothing is sent with it.
+guardian_drain_loop(Now, Budget, #state{guardian_pids = GPids} = State) ->
+    case map_size(GPids) >= guardian_window(State) of
+        true ->
+            State;
+        false ->
+            case guardian_ticket(State) of
+                none           -> State;
+                {ok, Ticket}   -> guardian_drain_pop(Now, Budget, Ticket, State)
+            end
+    end.
+
+guardian_drain_pop(Now, Budget, Ticket, #state{gq = Q} = State) ->
+    case yuzu_gw_guardian_queue:next(Now, Q) of
+        empty ->
+            guardian_release(Ticket),
+            State;
+        {wait, Due} ->
+            guardian_release(Ticket),
+            guardian_arm_timer(Due, Now, State);
+        {ok, AgentId, Seq, Tried, Q1} ->
+            State1 = State#state{gq = Q1},
+            case yuzu_gw_guardian_store:take(Seq) of
+                gone ->
+                    %% Already ended (a late wake-up of a delivered or expired entry).
+                    guardian_release(Ticket),
+                    guardian_drain_next(Now, Budget, guardian_leave(AgentId, Seq, retired, State1));
+                {ok, #{frame := Frame, admitted_ms := Admitted, attempts := Attempts}} ->
+                    case yuzu_gw_guardian_store:expired(Admitted, Now) of
+                        true ->
+                            guardian_release(Ticket),
+                            guardian_drain_next(Now, Budget,
+                                                guardian_lost(AgentId, Seq, ttl, State1));
+                        false ->
+                            guardian_drain_loop(Now, Budget,
+                                                spawn_guardian(AgentId, Seq, Attempts, Frame,
+                                                               Ticket, Tried, State1))
+                    end
+            end
+    end.
+
+%% After an entry was cleared without a send: go on, or stop for now when the budget
+%% is spent. Stopping leaves the rest in the index (nothing is popped), and one
+%% continue message (never two) brings the drain back, behind whatever else is queued.
+guardian_drain_next(Now, Budget0, State) ->
+    Clock = erlang:monotonic_time(microsecond),
+    Budget = case Budget0 of
+                 undefined -> Clock + ?GUARDIAN_SLICE_US;
+                 _         -> Budget0
+             end,
+    case Clock >= Budget of
+        false ->
+            guardian_drain_loop(Now, Budget, State);
+        true ->
+            case State of
+                #state{gdrain_cont = true} ->
+                    State;
+                _ ->
+                    self() ! guardian_drain_continue,
+                    State#state{gdrain_cont = true}
+            end
+    end.
+
+%% One backoff timer, for the earliest due time seen; a later one is covered by the
+%% drain that the earlier one causes.
+guardian_arm_timer(Due, Now, #state{gtimer = Timer} = State) ->
+    case Timer of
+        {Armed, _} when Armed =< Due ->
+            State;
+        _ ->
+            case Timer of
+                {_, Old} -> _ = erlang:cancel_timer(Old), ok;
+                undefined -> ok
+            end,
+            Ref = erlang:start_timer(max(1, Due - Now), self(), guardian_due),
+            State#state{gtimer = {Due, Ref}}
+    end.
+
+%% Settle a worker's entry with Result and mark the worker answered (its exit, which
+%% frees its slot, follows). The result is first charged to the breaker of the endpoint
+%% it went to (Info names it; `undefined' for a worker killed at its deadline, whose
+%% endpoint nobody knows), so a dead endpoint opens its own breaker and later sends
+%% avoid it.
+guardian_answered(Pid, {ok, {AgentId, Seq, Attempts, false, TRef, Ticket, Tried}}, Result, Info,
+                  State) ->
+    Before = notify_counts(State),
+    guardian_release(Ticket),
+    State0 = guardian_charge(Result, Info, Ticket, Tried, State),
+    State1 = guardian_outcome(AgentId, Seq, Attempts, Result, Info, State0),
+    Marked = (State1#state.guardian_pids)#{Pid := {AgentId, Seq, Attempts, true, TRef, Ticket,
+                                                    Tried}},
+    report_notify_counts(Before, settle(State1#state{guardian_pids = Marked})).
+
+%% Charge a send's result to its endpoint's breaker (charge_info/4): the same
+%% machinery every other call uses, never a second breaker. A send that is no probe
+%% counts only while its endpoint is closed and in the generation the send started
+%% under; a probe, only while its endpoint is half_open under that generation (its
+%% success closes the endpoint, its failure reopens it, a timeout included whether or
+%% not the entry was sent before). What is charged is narrower than for a
+%% notification, on purpose (guardian_breaker_result/2).
+guardian_charge(_Result, undefined, _Ticket, _Tried, State) ->
+    State;
+guardian_charge(Result, Info, Ticket, Tried, State) ->
+    %% A probe's result must decide its endpoint, so a probe's timeout is charged
+    %% whatever the entry's send count (the first-send-only rule is for a send into a
+    %% closed breaker): else a blackholed endpoint probed with an entry that was sent
+    %% before would keep its token for ever, stay half_open and starve the healthy
+    %% endpoint beside it of its probe.
+    {Require, Sent} = case Ticket of
+                          none -> {closed, Tried};
+                          _    -> {half_open, 0}
+                      end,
+    charge_info(guardian_breaker_result(Result, Sent), Info, Require, State).
+
+%% What a Guardian result says about the ENDPOINT. A frame is whatever an agent sent, so
+%% what one frame can provoke must not open the breaker every other call shares:
+%%   charged        a success; no connection, a lost connection or a client exception;
+%%                  a timeout, on the entry's first send only (a probe's timeout is
+%%                  always charged: the probe must decide its endpoint)
+%%   not charged    an answered gRPC status of any kind (the endpoint answered, whatever
+%%                  it thinks of this frame: a notification charges these, a Guardian
+%%                  forward does not), acknowledged=false, a stream-limit refusal, a
+%%                  local fault, and a timeout of an entry that was sent and failed
+%%                  before (a frame that times out every time on a healthy endpoint
+%%                  could otherwise open its breaker on a node with nothing else
+%%                  succeeding; a dead endpoint times out many entries once each, and
+%%                  opens)
+%% A result that is not charged is given as `unacknowledged', which record_result/3
+%% leaves the breaker untouched for (no failure, no recovery) while the probe token the
+%% call held is still given back.
+guardian_breaker_result({ok, #{acknowledged := false}}, _Tried) ->
+    unacknowledged;
+guardian_breaker_result({error, too_many_streams}, _Tried) ->
+    {local_error, too_many_streams};
+guardian_breaker_result({error, {?GRPC_STATUS_BIN_DEADLINE_EXCEEDED, _}} = Result, Tried) ->
+    first_send_only(Result, Tried);
+guardian_breaker_result({error, {internal, _}} = Result, Tried) ->
+    %% The shape classify_rpc/4 gives a transport failure or an exception of the client.
+    case classify_guardian_result(Result) of
+        {retry, timeout, _} -> first_send_only(Result, Tried);
+        _                   -> Result
+    end;
+guardian_breaker_result({error, {connection_lost, _}} = Result, _Tried) ->
+    Result;
+guardian_breaker_result({error, {Status, _Message}}, _Tried) when is_binary(Status) ->
+    unacknowledged;
+guardian_breaker_result(Result, _Tried) ->
+    Result.
+
+first_send_only(Result, 0)      -> Result;
+first_send_only(_Result, _Tried) -> unacknowledged.
+
+%% One send on its own monitored worker, planned like every upstream call
+%% (do_rpc/6): it goes to an endpoint whose breaker is closed and never fails over (a
+%% retry is the hold's job), so a dead endpoint's sends time out until its breaker
+%% opens and none after. A probe (Ticket) goes to its half_open endpoint alone. The
+%% worker reports its result and what it knows of its endpoints to this process (sent
+%% before it exits, so ahead of its DOWN); the message never carries the frame.
+spawn_guardian(AgentId, Seq, Attempts, Frame, Ticket, Tried,
+               #state{guardian_pids = GPids, eps = Eps} = State) ->
+    Server = self(),
+    Timeout = rpc_timeout(),
+    Snap = snap_of(State),
+    Mode = case Ticket of
+               none ->
+                   #{probe => false, failover => none, snap => Snap};
+               {PE, Token} ->
+                   #{plan => #{avoid => [E || E <- maps:keys(Eps), E =/= PE], targets => [PE],
+                               snap => Snap, probe => PE, token => Token},
+                     failover => none}
+           end,
+    %% Linked, so the worker dies with this process (a kill included, which no
+    %% terminate/2 sees): none outlives it to send again beside the recovery. Exits
+    %% are trapped, so its own death arrives as an 'EXIT' message. The gateway also
+    %% bounds it: the deadline timer kills a worker that overruns the RPC timeout.
+    Pid = spawn_link(fun() ->
+        Request = #{agent_id => AgentId, response => Frame},
+        {Result, Info} = do_rpc('ForwardGuardianMessage', Request, guardian,
+                                #{}, Timeout, Mode),
+        Server ! {guardian_result, self(), Result, Info}
+    end),
+    TRef = erlang:start_timer(Timeout + ?GUARDIAN_DEADLINE_MARGIN_MS, Server,
+                              {guardian_deadline, Pid}),
+    State#state{guardian_pids = GPids#{Pid => {AgentId, Seq, Attempts, false, TRef, Ticket,
+                                               Tried}}}.
+
+%% How a Guardian forward's result decides its entry (the module doc's table):
+%%   delivered              the server took it
+%%   {retire, rejected}     it will never be accepted: the server says INVALID_ARGUMENT (the
+%%                          one status that is its statement that the report can never be
+%%                          stored), or it cannot be encoded
+%%   {retry, Reason, Kind}  held again; Reason labels yuzu_gw_guardian_forward_retried_total,
+%%                          Kind says whether the try counts toward the attempt limit:
+%%                          `counted' (the server answered an error that is not
+%%                          INVALID_ARGUMENT, said acknowledged=false, or did not answer in
+%%                          time: a frame it never takes) or `uncounted' (a transport failure or
+%%                          a local refusal, which says nothing about the entry)
+-spec classify_guardian_result(rpc_result()) ->
+          delivered | {retire, rejected} |
+          {retry, unacknowledged | transport | timeout | status | stream_limit,
+           counted | uncounted}.
+classify_guardian_result({ok, #{acknowledged := false}}) ->
+    {retry, unacknowledged, counted};
+classify_guardian_result({ok, _}) ->
+    delivered;
+classify_guardian_result({local_error, _}) ->
+    {retire, rejected};
+classify_guardian_result({error, too_many_streams}) ->
+    {retry, stream_limit, uncounted};
+classify_guardian_result({error, {connection_lost, _}}) ->
+    {retry, transport, uncounted};
+classify_guardian_result({error, {?GRPC_STATUS_BIN_INVALID_ARGUMENT, _Message}}) ->
+    %% The one terminal (design doc 7.4, rule 2): the server's own statement that this report can
+    %% never be stored. The other four request-fault statuses (NOT_FOUND, ALREADY_EXISTS,
+    %% FAILED_PRECONDITION, OUT_OF_RANGE) fall to the counted retry below: the contract never
+    %% answers them on this call, so one that arrives is a server mistake, which must return the
+    %% report and not lose it.
+    {retire, rejected};
+classify_guardian_result({error, {?GRPC_STATUS_BIN_DEADLINE_EXCEEDED, _}}) ->
+    {retry, timeout, counted};
+classify_guardian_result({error, {?GRPC_STATUS_BIN_UNAVAILABLE, _}}) ->
+    {retry, transport, uncounted};
+classify_guardian_result({error, {?GRPC_STATUS_BIN_RESOURCE_EXHAUSTED, _}}) ->
+    {retry, stream_limit, uncounted};
+classify_guardian_result({error, {internal, Message}}) when is_binary(Message) ->
+    %% The shape classify_rpc/4 gives a transport failure or an exception of the
+    %% client: nothing answered.
+    case binary:match(Message, <<"timeout">>) of
+        nomatch -> {retry, transport, uncounted};
+        _       -> {retry, timeout, counted}
+    end;
+classify_guardian_result({error, {Status, _Message}}) when is_binary(Status) ->
+    {retry, status, counted};
+classify_guardian_result(_Other) ->
+    %% circuit_open, or a shape this clause list does not know: nothing proves the
+    %% server looked at the entry.
+    {retry, transport, uncounted}.
+
+%% A worker's result, applied to the index, the table and the counters.
+guardian_outcome(AgentId, Seq, Attempts, Result, Info,
+                 #state{gwin = Win, gwin_max = WinMax} = State) ->
+    Now = erlang:monotonic_time(millisecond),
+    case classify_guardian_result(Result) of
+        delivered ->
+            telemetry:execute([yuzu, gw, guardian, forward_delivered], #{count => 1}, #{}),
+            State1 = guardian_leave(AgentId, Seq, delivered, State),
+            State1#state{glast_ok_ms = Now, gwin = min(WinMax, Win + 1),
+                         gdeliv = note_delivery(AgentId, Now, State1#state.gdeliv)};
+        {retire, rejected} ->
+            %% The one terminal (design doc 7.4, rule 2): INVALID_ARGUMENT or a local encode
+            %% error ends the report as lost{rejected}, counted, with the rate-limited WARN of
+            %% log_guardian_failure/2. The gateway holds no memory of rejections and does not
+            %% read a run of them as a server fault: mass rejection is not defended here, and the
+            %% server answers INVALID_ARGUMENT on this call only once PR 3's gate is met (design
+            %% doc 7.4).
+            log_guardian_failure(AgentId, Result),
+            guardian_lost(AgentId, Seq, rejected, State);
+        {retry, Reason, Kind} ->
+            log_guardian_failure(AgentId, Result),
+            guardian_retry(AgentId, Seq, Attempts, Reason, Kind, Now,
+                           guardian_endpoint_local(Reason, Info, State), State)
+    end.
+
+%% Whether a failed send is the fault of ONE endpoint, not of the server as a whole:
+%% a timeout that went to a known endpoint while another endpoint's breaker is closed
+%% with no failure on it. That endpoint's own breaker owns it (guardian_charge/4 has
+%% charged it, and it opens after the threshold, after which no send goes there); the
+%% shared drain window is not cut for it, or one dead endpoint of several would pin the
+%% window of the whole node near one while the healthy ones idle.
+guardian_endpoint_local(timeout, #{ep := Ep}, #state{eps = Eps}) when is_integer(Ep),
+                                                                    map_size(Eps) > 1 ->
+    lists:any(fun({E, #ep{cb_state = closed, cb_failures = 0}}) -> E =/= Ep;
+                 (_) -> false
+              end, maps:to_list(Eps));
+guardian_endpoint_local(_Reason, _Info, _State) ->
+    false.
+
+guardian_retry(AgentId, Seq, Attempts, Reason, Kind, Now, EndpointLocal,
+               #state{gfails = Fails, gfirst = First, gdeliv = Deliv, gweak = Weak,
+                      gwin = Win} = State) ->
+    %% The window halves on an unacknowledged answer or a timeout, except a timeout
+    %% that is one endpoint's (see guardian_endpoint_local/3).
+    Win1 = case {Reason, EndpointLocal} of
+               {unacknowledged, _} -> max(1, Win div 2);
+               {timeout, false}    -> max(1, Win div 2);
+               _                   -> Win
+           end,
+    %% The entry's first failed try of any kind is the anchor of the rule below.
+    First1 = case First of
+                 #{Seq := _} -> First;
+                 _           -> First#{Seq => {AgentId, Now}}
+             end,
+    %% A counted try (an answered error, an unacknowledged answer, a timeout) counts
+    %% toward the attempt limit only when it says the ENTRY is the problem, not the
+    %% server: some upstream call succeeded lately (a heartbeat, a notify, a
+    %% registration, a forward: glast_ok_ms, or a heartbeat flush, which stamps the hold
+    %% table's health slot: guardian_last_ok/1; with nothing succeeding it is an outage)
+    %% AND the failure is not shared: another agent's Guardian forward was delivered
+    %% after this entry's first failed try, or no other agent has a failing head. A
+    %% Guardian store that fails for every agent while heartbeats still succeed fails
+    %% every head at once and delivers nothing, so it ends by the TTL, not as a mass
+    %% of `attempts' losses. Anchored to the first failed try, never to "the last 30
+    %% s": eight tries fit in well under 30 s after the store breaks.
+    Prior = maps:get(Seq, Fails, 0),
+    {Counted, Weak1} =
+        case Kind =:= counted andalso guardian_healthy(guardian_last_ok(State), Now) of
+            true ->
+                case guardian_try_class(AgentId, Seq, First1, Deliv) of
+                    none   -> {Prior, Weak};
+                    %% The entry's first charged try is not classified: the anchor is its
+                    %% own first failure, so no other delivery can be after it yet.
+                    _Class when Prior =:= 0 -> {1, Weak};
+                    strong -> {Prior + 1, Weak};
+                    weak   -> {Prior + 1, Weak#{Seq => true}}
+                end;
+            false ->
+                {Prior, Weak}
+        end,
+    case Kind =:= counted andalso Counted >= ?GUARDIAN_ANSWERED_LIMIT of
+        true ->
+            %% Poison only when every charged try after the first was strong (another
+            %% agent's report got through after this entry's first failure: the fleet
+            %% shows the report itself is the problem). A weak try (it was the only
+            %% failing agent) leaves it unproven: the agent is owed, not given up on.
+            Retired = case Weak1 of
+                          #{Seq := true} -> attempts;
+                          _              -> poison
+                      end,
+            guardian_lost(AgentId, Seq, Retired,
+                          State#state{gwin = Win1, gfirst = First1, gweak = Weak1});
+        false ->
+            Fails1 = case Counted of 0 -> Fails; _ -> Fails#{Seq => Counted} end,
+            guardian_requeue(AgentId, Seq, Attempts, Reason, Now,
+                             State#state{gfails = Fails1, gfirst = First1, gwin = Win1,
+                                         gweak = Weak1})
+    end.
+
+%% How a charged try's failure is its own (see guardian_retry/8). `First' already
+%% holds Seq. strong: another agent's Guardian forward was delivered after the entry's
+%% first failed try (tested first, so a try where both hold is strong). weak: no
+%% delivery shows it, but no other agent has a failing head. none: neither, so the
+%% failure is shared and the try is not charged.
+guardian_try_class(AgentId, Seq, First, Deliv) ->
+    {_, FirstMs} = maps:get(Seq, First),
+    case delivered_by_other_after(AgentId, FirstMs, Deliv) of
+        true  -> strong;
+        false -> case map_size(First) =:= 1 of
+                     true  -> weak;
+                     false -> none
+                 end
+    end.
+
+delivered_by_other_after(AgentId, Ms, [{Ms1, A1} | Rest]) ->
+    case A1 =/= AgentId of
+        true  -> Ms1 > Ms;
+        false -> case Rest of
+                     [{Ms2, _} | _] -> Ms2 > Ms;
+                     []             -> false
+                 end
+    end;
+delivered_by_other_after(_AgentId, _Ms, []) ->
+    false.
+
+%% Record a delivery by AgentId. The list keeps the newest delivery and the newest
+%% by an agent other than that one, so the agents in it always differ.
+note_delivery(AgentId, Now, [{_, AgentId} | Rest]) -> [{Now, AgentId} | Rest];
+note_delivery(AgentId, Now, [Newest | _])          -> [{Now, AgentId}, Newest];
+note_delivery(AgentId, Now, [])                    -> [{Now, AgentId}].
+
+guardian_healthy(undefined, _Now) -> false;
+guardian_healthy(Last, Now)       -> Now - Last =< ?GUARDIAN_HEALTHY_WINDOW_MS.
+
+%% When an upstream call last succeeded: the later of this process's own reading (a registration,
+%% a notify, an inventory call, a delivered forward: glast_ok_ms) and the heartbeat buffer's stamp
+%% in the hold table, which cannot reach this process's state (#10803).
+%% The attempt rule and the replay gate read it, so they share one reading of "healthy".
+guardian_last_ok(#state{glast_ok_ms = Own}) ->
+    case {Own, yuzu_gw_guardian_store:upstream_ok_ms()} of
+        {undefined, Beat} -> Beat;
+        {Own, undefined}  -> Own;
+        {Own, Beat}       -> max(Own, Beat)
+    end.
+
+%% The entry goes back to the head of its agent's FIFO with a backoff, and its
+%% table row is released (with its stored attempts, which count only the times its
+%% sender died).
+guardian_requeue(AgentId, Seq, StoredAttempts, Reason, Now, #state{gq = Q} = State) ->
+    case yuzu_gw_guardian_queue:retry(AgentId, Now, Q) of
+        {ok, _IndexAttempts, _Due, Q1} ->
+            _ = yuzu_gw_guardian_store:release(Seq, StoredAttempts),
+            telemetry:execute([yuzu, gw, guardian, forward_retried], #{count => 1},
+                              #{reason => Reason}),
+            State#state{gq = Q1};
+        {error, not_in_flight} ->
+            State
+    end.
+
+%% A worker that exited without a result: the send's fate is unknown. It is held
+%% again once; the second time it is given up, because a frame that kills its sender
+%% would kill every retry.
+guardian_worker_died(AgentId, Seq, Attempts, State) ->
+    Now = erlang:monotonic_time(millisecond),
+    Died = Attempts + 1,
+    case Died >= ?GUARDIAN_CRASH_LIMIT of
+        true  -> guardian_lost(AgentId, Seq, crashed, State);
+        false -> guardian_requeue(AgentId, Seq, Died, crashed, Now, State)
+    end.
+
+%% The entry in flight for AgentId leaves the index (Outcome: delivered | retired),
+%% its row is deleted and its in-memory count forgotten.
+guardian_leave(AgentId, Seq, Outcome, #state{gq = Q, gfails = Fails, gfirst = First,
+                                             gweak = Weak} = State) ->
+    Q1 = case yuzu_gw_guardian_queue:done(AgentId, Outcome, Q) of
+             {ok, Done}                -> Done;
+             {error, not_in_flight}    -> Q
+         end,
+    ok = yuzu_gw_guardian_store:delete(Seq),
+    State#state{gq = Q1, gfails = maps:remove(Seq, Fails), gfirst = maps:remove(Seq, First),
+                gweak = maps:remove(Seq, Weak)}.
+
+%% The same, counted lost with Reason.
+guardian_lost(AgentId, Seq, Reason, State) ->
+    ok = yuzu_gw_guardian:give_up(AgentId, Reason, 1, entry_origin(Seq)),
+    guardian_leave(AgentId, Seq, retired, State).
+
+%% Where the entry Seq came from (its session and peer, stamped at admission), read before
+%% the entry is deleted: the give-up that follows names them. An entry that is gone has no
+%% origin, which marks nobody's session in particular.
+entry_origin(Seq) ->
+    case yuzu_gw_guardian_store:origin(Seq) of
+        {ok, Origin} -> Origin#{from => upstream};
+        gone         -> #{from => upstream}
+    end.
+
+%%%-------------------------------------------------------------------
+%%% RETENTION REASONING (docs/clock-guarded-retention.md, parts 1 to 7)
+%%%
+%%% This pass deletes held Guardian forwards older than guardian_hold_ttl_ms. It is
+%%% in-memory and per node (the hold table is an ETS table owned by the supervisor,
+%%% nothing is persisted or shared), which decides each part:
+%%%  1. The clock. Only erlang:monotonic_time: the admission stamp and every reading
+%%%     compared with it come from the same monotonic clock, in one VM, so a wall
+%%%     clock step (NTP, an operator, a VM resume) can neither expire the hold at once
+%%%     nor hold it for ever. A suspended host pauses the clock, which only lengthens
+%%%     the TTL: the safe direction. No stamp is compared across nodes or restarts.
+%%%  2. A guard against a bad reading: not applicable. The monotonic clock has no
+%%%     wall-clock jump to refuse, and the bound below is the same whatever the reading.
+%%%  3. Persisted state of the guard (a high-water mark, a dedup record): not
+%%%     applicable, nothing is persisted. A restart of this process keeps the table
+%%%     and the stamps; a restart of the node loses both together.
+%%%  4. Alarm on a refused pass: not applicable, because no pass is refused. What
+%%%     expires is counted per entry (forward_returned, reason ttl; forward_lost, reason
+%%%     no_custody, for an agent whose row says it keeps no copy: the give-up table in
+%%%     yuzu_gw_guardian remaps it) and the age of the oldest held entry is a gauge, so a
+%%%     sweep that falls behind is visible.
+%%%  5. Batching. A pass runs in time slices (GUARDIAN_SLICE_US of work, at most
+%%%     GUARDIAN_SLICE_MAX entries as a safety bound) and goes on in a self-sent
+%%%     continue message until no expired entry remains, so a burst of expired
+%%%     entries clears in one chain, not at a fixed rate that keeps them holding the
+%%%     caps while fresh frames are refused. One chain is live at a time (gsweep).
+%%%  6. A cap on what one pass may delete in total: not applicable, and deliberately
+%%%     so. The pass deletes only what is expired by its own clock, which is the
+%%%     whole point of the hold; a cap would keep expired frames holding the limits.
+%%%  7. The TTL is absolute: an entry is expired when it has been held for the TTL
+%%%     since admission, whatever its attempts, its agent or the breaker state (a
+%%%     retry does not reset it; recovery keeps the stamp).
+%%% The owed rows (yuzu_gw_guardian_store) follow the same disposition: only monotonic readings
+%%% are compared, in this VM, nothing is persisted (a node restart empties the rows and their
+%%% stamps together), and a pass is bounded by the number of agents (one row per agent), so no
+%%% cap on a pass is needed. Three things act on a row, each recorded in
+%%% docs/clock-guarded-retention.md:
+%%%   - every 30 s from the tick, sweep_owed/1 deletes a `settled' row whose last round began 30
+%%%     minutes ago (backoff memory; no other state is swept);
+%%%   - every second, the signal tick (yuzu_gw_guardian_signal) deletes an `owed' or `no_custody'
+%%%     row, acknowledged or not, whose agent has had no session on this node for 120 s, unbroken
+%%%     (the clock is the tick's own, the registry's answer `unavailable' is no evidence and clears
+%%%     it); an `asked' row reaches this by its own timeout first, 60 to 180 s after its replay;
+%%%   - the ask timeout (60 s with no reply and no admitted report of the agent, 180 s at most) and
+%%%     the hold renewal (60 s) are retry clocks: they delete nothing and change a row only to
+%%%     `owed', never because of silence from a live session.
+%%% A row of a LIVE session is never deleted because of time or silence: it ends with a `done',
+%%% the session's end, a re-registration, or the settled sweep.
+%%% Single writer: not a concern; this process is the only deleter by sweep, and the
+%%% table's delete/1 frees each bound exactly once.
+%%%-------------------------------------------------------------------
+
+%% Start a sweep unless its chain is already running (the tick calls this every
+%% second; the chain's own continue message does the work in between).
+guardian_sweep_start(#state{gsweep = true} = State) ->
+    State;
+guardian_sweep_start(State) ->
+    guardian_sweep_step(State).
+
+%% One slice of the sweep. When it stopped on its budget, with expired entries
+%% possibly left, send ourselves the continue message that is the next slice and
+%% record that the chain is live; when it finished, the chain ends.
+guardian_sweep_step(State) ->
+    Now = erlang:monotonic_time(millisecond),
+    Deadline = erlang:monotonic_time(microsecond) + ?GUARDIAN_SLICE_US,
+    case guardian_sweep(Now, Deadline, ?GUARDIAN_SLICE_MAX, State) of
+        {done, State1} ->
+            State1#state{gsweep = false};
+        {more, State1} ->
+            self() ! guardian_sweep_continue,
+            State1#state{gsweep = true}
+    end.
+
+%% Expire entries that outlived the TTL, oldest first, until none is left (`done') or
+%% the slice is spent (`more': Left entries or Deadline, whichever comes first). An
+%% entry in flight is skipped, not a place to stop: its result (or its worker's
+%% deadline) is still to come, and the entries behind it expire meanwhile. An entry
+%% the index does not know yet (its wake-up has not been handled) is deleted and
+%% counted all the same; the wake-up then finds it gone.
+guardian_sweep(_Now, _Deadline, 0, State) ->
+    {more, State};
+guardian_sweep(Now, Deadline, Left, #state{gq = Q, gfails = Fails, gfirst = First,
+                                           gweak = Weak} = State) ->
+    case yuzu_gw_guardian_store:oldest_idle() of
+        none ->
+            {done, State};
+        {Seq, AgentId, Admitted, _InFlight} ->
+            case yuzu_gw_guardian_store:expired(Admitted, Now) of
+                false ->
+                    {done, State};
+                true ->
+                    Removed = case yuzu_gw_guardian_queue:remove(Seq, Q) of
+                                  {ok, _, Q1}          -> {ok, Q1};
+                                  {error, unknown}     -> {ok, Q};
+                                  {error, in_flight}   -> in_flight
+                              end,
+                    case Removed of
+                        in_flight ->
+                            {done, State};
+                        {ok, Q2} ->
+                            Origin = entry_origin(Seq),
+                            %% Given up BEFORE the row is deleted, as guardian_lost/4 does: a kill
+                            %% between the two calls leaves the row, which the restart indexes and
+                            %% expires again (one report counted twice, an over-count), never a row
+                            %% that is gone with no count and no owed row (K3, COD-01).
+                            ok = yuzu_gw_guardian:give_up(AgentId, ttl, 1, Origin),
+                            ok = yuzu_gw_guardian_store:delete(Seq),
+                            State1 = State#state{gq = Q2, gfails = maps:remove(Seq, Fails),
+                                                 gfirst = maps:remove(Seq, First),
+                                                 gweak = maps:remove(Seq, Weak)},
+                            case erlang:monotonic_time(microsecond) >= Deadline of
+                                true  -> {more, State1};
+                                false -> guardian_sweep(Now, Deadline, Left - 1, State1)
+                            end
+                    end
+            end
+    end.
+
+%% Repair the hold's counters if a process was killed in the middle of changing them (K4,
+%% yuzu_gw_guardian_store:settle/0). It reads the reservation rows (a few at a time) and does
+%% nothing else unless one names a dead process; a repair waits for live admits and deletes
+%% for at most 100 ms and is only ever the tick's or a restart's. A fault in it costs this
+%% repair, never this process.
+guardian_settle_counters() ->
+    try yuzu_gw_guardian_store:settle_marked() of
+        deferred ->
+            yuzu_gw_safe_call:warn_limited(guardian_counter_repair_deferred,
+                                           "The Guardian hold's counters could not be repaired yet: "
+                                           "a live admit or delete outlasted the wait", []),
+            ok;
+        {repaired, _HighWater} = Repaired ->
+            Repaired;
+        _ ->
+            ok
+    catch
+        Class:Reason ->
+            yuzu_gw_safe_call:warn_limited(guardian_counter_repair_failed,
+                                           "The Guardian hold's counter repair failed: ~p:~p",
+                                           [Class, Reason]),
+            ok
+    end.
+
+%% After a repair of the hold's counters: index the held rows the queue does not know. A session
+%% killed after its row was written and before its wake-up was cast (inside the admit's
+%% reservation, yuzu_gw_guardian_store:admit_with/5) leaves such a row. Nothing would send it:
+%% the drain reads the index. The TTL sweep reads the table, so the row would end at its TTL as
+%% a give-up (never delivered), or at the restart that indexes every row. The queue's put is idempotent on the
+%% sequence number, so a row already indexed, or one whose wake-up is still in the mailbox,
+%% is not queued twice. An entry in flight is never one of these (it is in the queue), so it is
+%% left alone. The scan copies no frame and runs only after a repair, which has just recounted
+%% every row. These rows were counted accepted if the session got that far; if it did not, the
+%% balance reads above `accepted' by one (see gateway.md).
+%%
+%% The scan stops at HighWater, the sequence number the repair read while it held the gate and had
+%% drained every live admit (yuzu_gw_guardian_store:settle_marked/0): an entry at or below it has
+%% finished its admit, so its accepted count came first; an entry above it is a live admission made
+%% after the gate dropped, and its own wake-up indexes it, after its accepted count (COD-R3-03). A
+%% scan without the bound could queue and deliver such an entry ahead of its own count.
+guardian_reindex_unqueued(#state{gq = Q0, gsig = Sig0} = State, HighWater) ->
+    Now = erlang:monotonic_time(millisecond),
+    Entries = try yuzu_gw_guardian_store:scan_index(HighWater)
+              catch error:badarg -> []
+              end,
+    {Q, Sig, Indexed} =
+        lists:foldl(
+          fun(#{in_flight := true}, Acc) ->
+                  Acc;
+             (#{seq := Seq, agent := AgentId, attempts := Attempts, admitted_ms := AdmittedMs},
+              {QAcc, SAcc, N}) ->
+                  case yuzu_gw_guardian_queue:put(AgentId, Seq, Attempts, Now, QAcc) of
+                      {queued, QNext} ->
+                          %% What a wake-up does for a frame it names: an agent whose replay is
+                          %% out is still sending, so its timeout is given longer (from the
+                          %% frame's own admission time, never moving a later stamp back).
+                          {QNext, yuzu_gw_guardian_signal:note_frame(AgentId, Seq, AdmittedMs, SAcc),
+                           N + 1};
+                      {duplicate, _} ->
+                          {QAcc, SAcc, N}
+                  end
+          end, {Q0, Sig0, 0}, Entries),
+    case Indexed of
+        0 -> ok;
+        _ -> telemetry:execute([yuzu, gw, guardian, forward_recovered], #{count => Indexed}, #{}),
+             logger:warning("Indexed ~b held guardian forward(s) the queue did not have, after a "
+                            "repair of the hold's counters", [Indexed])
+    end,
+    State#state{gq = Q, gsig = Sig}.
+
+%% init/1: index what a restarted instance finds in the table, in admission order
+%% (so each agent's order is kept). An entry that was in flight may have been sent
+%% by a worker nobody hears from any more: its attempts are raised by one and it is
+%% sent again (the server stores a redelivery once); at the crash limit it is given
+%% up as crashed, because a frame that kills this process on every attempt must end.
+recover_guardian(#state{gq = Q0} = State) ->
+    Now = erlang:monotonic_time(millisecond),
+    %% A kill of this process or of a session in the middle of a change of the hold's counters
+    %% leaves a reservation that names a dead process: repair it now, so the counters equal the
+    %% rows before the first entry is indexed (K4; the tick repairs one that is left later).
+    _ = guardian_settle_counters(),
+    Entries = try yuzu_gw_guardian_store:scan_index()
+              catch error:badarg -> []
+              end,
+    {Q, Recovered, Lost} =
+        lists:foldl(
+          fun(#{seq := Seq, agent := AgentId, attempts := Attempts0, in_flight := InFlight} = Entry,
+              {QAcc, R, L}) ->
+                  Attempts = case InFlight of true -> Attempts0 + 1; false -> Attempts0 end,
+                  case InFlight andalso Attempts >= ?GUARDIAN_CRASH_LIMIT of
+                      true ->
+                          %% Given up BEFORE the row is deleted (see guardian_sweep/4): a kill
+                          %% between the two leaves the entry in flight in the table, and the next
+                          %% start reaches this clause again and gives it up once more.
+                          ok = yuzu_gw_guardian:give_up(AgentId, crashed, 1,
+                                                        #{session => maps:get(session, Entry),
+                                                          peer => maps:get(peer, Entry),
+                                                          from => upstream}),
+                          ok = yuzu_gw_guardian_store:delete(Seq),
+                          {QAcc, R, L + 1};
+                      false ->
+                          _ = yuzu_gw_guardian_store:release(Seq, Attempts),
+                          {_, QNext} = yuzu_gw_guardian_queue:put(AgentId, Seq, Attempts, Now, QAcc),
+                          {QNext, R + 1, L}
+                  end
+          end, {Q0, 0, 0}, Entries),
+    case Recovered of
+        0 -> ok;
+        _ -> telemetry:execute([yuzu, gw, guardian, forward_recovered], #{count => Recovered}, #{})
+    end,
+    case Recovered + Lost of
+        0 -> ok;
+        _ -> logger:warning("Upstream client restarted with ~b held guardian forward(s): "
+                            "~b indexed again, ~b given up as crashed", [Recovered + Lost, Recovered, Lost])
+    end,
+    State#state{gq = Q}.
+
+%% Sweep the owed rows (settled rows nothing touched for 30 minutes go) at most once in
+%% OWED_SWEEP_MS. See RETENTION REASONING above: the same clock and the same reasoning as
+%% the TTL sweep, with the 30 minute bound in yuzu_gw_guardian_store.
+guardian_owed_sweep(#state{gowed_swept_ms = Last} = State) ->
+    Now = erlang:monotonic_time(millisecond),
+    case Last =:= undefined orelse Now - Last >= ?OWED_SWEEP_MS of
+        true ->
+            _ = yuzu_gw_guardian_store:sweep_owed(Now),
+            telemetry:execute([yuzu, gw, guardian, peerless], yuzu_gw_guardian_store:peerless_count(), #{}),
+            State#state{gowed_swept_ms = Now};
+        false ->
+            State
+    end.
+
+%% The signal tick (#10803; yuzu_gw_guardian_signal): holds for the agents that are
+%% owed and replays for the ones the gate lets go. The gate reading is here because the
+%% breaker, the last success and the failing heads are this process's; the module decides
+%% the rest. A fault in it is logged (at most once a second) and costs this tick's signals,
+%% never this process: it also drives the notify path.
+guardian_signal_tick(#state{gsig = Sig} = State) ->
+    Now = erlang:monotonic_time(millisecond),
+    try
+        {Gate, Why} = guardian_signal_gate(State, Now),
+        telemetry:execute([yuzu, gw, guardian, replay_gate], #{}, #{reason => Why}),
+        yuzu_gw_guardian_signal:tick(Now, Gate, Sig)
+    of
+        Sig1 -> State#state{gsig = Sig1}
+    catch
+        Class:Reason ->
+            yuzu_gw_safe_call:warn_limited(guardian_signal_tick_failed,
+                                           "The guardian signal tick failed: ~p:~p", [Class, Reason]),
+            State
+    end.
+
+%% The reading of the replay gate (#10803). A replay may go when all of these hold:
+%%   1. this process is running (not stopping or flushing);
+%%   2. the aggregate breaker is closed, or half_open with a Guardian forward delivered in the last
+%%      30 s (on a single endpoint Guardian traffic can open the breaker and nothing on a quiet
+%%      node closes it, hp-3: a delivered Guardian forward is the evidence the endpoint answers);
+%%   3. some upstream call succeeded in the last 30 s, a heartbeat flush included (guardian_last_ok/1);
+%%   4. no failure is SHARED: no failing head classifies `none' (guardian_try_class/4). A head that
+%%      others deliver around (strong) or the only failing agent (weak) is that agent's own fault
+%%      and does not shut the gate for the node (perf-1, UP-28).
+%% When only condition 4 fails the gate is `probe': one replay in 30 s, so two failing agents on
+%% a quiet node cannot hold it shut by themselves (the probe's own delivery turns their heads
+%% strong). A closed gate sends no replay; holds are not gated. Closed too without a hold table.
+%% An INVALID_ARGUMENT answer is not a condition: it ends its own report (lost{rejected}) and
+%% leaves the gate as it was.
+-spec guardian_signal_gate(#state{}, integer()) ->
+    {yuzu_gw_guardian_signal:gate(), yuzu_gw_guardian_signal:gate_reason()}.
+guardian_signal_gate(#state{mode = running} = State, Now) ->
+    case guardian_gate_breaker(State, Now) of
+        false ->
+            {closed, breaker};
+        true ->
+            case guardian_healthy(guardian_last_ok(State), Now) of
+                false ->
+                    {closed, no_recent_success};
+                true ->
+                    try
+                        #{count := Held, bytes := Bytes} = yuzu_gw_guardian_store:counts(),
+                        #{max := Max, max_bytes := MaxBytes} = yuzu_gw_guardian_store:limits(),
+                        Open = #{held => Held, bytes => Bytes, max => Max, max_bytes => MaxBytes},
+                        case guardian_shared_failure(State) of
+                            true  -> {Open#{probe => true}, shared_failure};
+                            false -> {Open, open}
+                        end
+                    catch error:badarg -> {closed, no_table}
+                    end
+            end
+    end;
+guardian_signal_gate(_State, _Now) ->
+    {closed, stopping}.
+
+guardian_gate_breaker(#state{cb_state = closed}, _Now) ->
+    true;
+guardian_gate_breaker(#state{cb_state = half_open, gdeliv = [{Ms, _Agent} | _]}, Now) ->
+    Now - Ms =< ?GUARDIAN_HEALTHY_WINDOW_MS;
+guardian_gate_breaker(_State, _Now) ->
+    false.
+
+%% Whether any failing head's failure is shared (classifies `none'): the replay of one agent
+%% would not show the others' failures to be their own.
+guardian_shared_failure(#state{gfirst = First, gdeliv = Deliv}) ->
+    shared_failure(maps:next(maps:iterator(First)), First, Deliv).
+
+shared_failure(none, _First, _Deliv) ->
+    false;
+shared_failure({Seq, {AgentId, _Ms}, Next}, First, Deliv) ->
+    case guardian_try_class(AgentId, Seq, First, Deliv) of
+        none -> true;
+        _    -> shared_failure(maps:next(Next), First, Deliv)
+    end.
+
+%% The owed gauges: agents the gateway owes a replay (owed or asked), the age of the longest
+%% owed one, the ones gone three rounds unanswered and the ones that keep no copy. All 0 with
+%% no table or nothing owed. Every count is read from the rows.
+emit_guardian_owed() ->
+    Agents = yuzu_gw_guardian_store:owed_count(),
+    Oldest = case Agents of
+                 0 -> 0;
+                 _ -> case yuzu_gw_guardian_store:owed_oldest_ms() of
+                          undefined -> 0;
+                          Since     -> max(0, erlang:monotonic_time(millisecond) - Since) / 1000
+                      end
+             end,
+    telemetry:execute([yuzu, gw, guardian, owed],
+                      #{agents => Agents, oldest_age_seconds => Oldest,
+                        unanswered => yuzu_gw_guardian_store:unanswered_count(),
+                        no_custody => yuzu_gw_guardian_store:no_custody_count()}, #{}).
+
+%% The hold's gauges: entries and bytes held, the age of the oldest, the drain window.
+emit_guardian_held(#state{gwin = Win}) ->
+    Now = erlang:monotonic_time(millisecond),
+    %% No table (this process started without the supervisor that owns it): nothing
+    %% is held, and every forward is refused as unavailable.
+    try yuzu_gw_guardian_store:counts() of
+        #{count := Held, bytes := Bytes} ->
+            Oldest = case yuzu_gw_guardian_store:oldest() of
+                         none                        -> 0;
+                         {_, _, Admitted, _InFlight} -> max(0, Now - Admitted) / 1000
+                     end,
+            telemetry:execute([yuzu, gw, guardian, forward_held],
+                              #{held => Held, bytes => Bytes, oldest_age_seconds => Oldest,
+                                window => Win}, #{})
+    catch error:badarg ->
+        telemetry:execute([yuzu, gw, guardian, forward_held],
+                          #{held => 0, bytes => 0, oldest_age_seconds => 0, window => Win}, #{})
+    end.
+
+%% One line per second at most, however many forwards fail.
+log_guardian_failure(AgentId, Result) ->
+    Shown = case public_result(Result) of
+                {error, Reason}                        -> Reason;
+                {ok, #{acknowledged := false}}         -> unacknowledged;
+                {ok, _}                                -> ok
+            end,
+    yuzu_gw_safe_call:warn_limited(guardian_forward_failed,
+                                   "Failed to forward guardian message for ~s: ~p",
+                                   [yuzu_gw_env:log_text(AgentId), Shown]).
+
+%% The held count, for the line terminate/2 writes: the table survives this process.
+held_guardian_count() ->
+    try maps:get(count, yuzu_gw_guardian_store:counts())
+    catch error:_ -> 0
+    end.
 
 %% Answer every notify_settled/4 waiter whose key has no event held and no send
 %% in flight (the half_open probe and every NOTIFY-ACK resend are in notify_pids
