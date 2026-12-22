@@ -3,7 +3,7 @@
 
 Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals blanked:
   (a) no direct call of a Windows API that agent-core reads for plugins (BANNED, the two WTS reads
-      in their unsuffixed, A, W and Ex spellings); GetAdaptersAddresses stays allowed in the
+      in their unsuffixed, A, W and Ex spellings, and every WLAN service call: Wlan[A-Z]*); GetAdaptersAddresses stays allowed in the
       firewall plugin only; and no spelling at all of the three NTFS-only control codes the NTFS
       reads use and of the volume-extents code read_volumes uses (BANNED_CODES: a code is an
       argument, so a call pattern would not see it);
@@ -151,6 +151,7 @@ BANNED = (
     "WTSQuerySessionInformation(?:Ex)?[AW]?", "CreateVssBackupComponents", "GetAdaptersAddresses",
     "QueryAllTraces[AW]?",
     "OpenFileById",
+    "Wlan[A-Z]\\w*",
 )
 BANNED_CODES = ("FSCTL_ENUM_USN_DATA", "FSCTL_QUERY_USN_JOURNAL", "FSCTL_GET_NTFS_VOLUME_DATA",
                 "IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS")
@@ -276,6 +277,17 @@ WIRED = (
     ("certificates/src/certificates_scan_linux.cpp", r"\bread_small_file\s*\(",
      r"\s*,\s*kPasswdCap\s*,\s*cd::bounded_chunk_reader\s*\(", 1),
     ("certificates/src/certificates_scan_linux.cpp", r"\b(?:read_file_no_follow|ifstream|fopen)\b", "", 0),
+    # The wifi shell reads the WLAN service in one bounded call, once per action, and hands the whole answer
+    # to its one writer, which forwards a call that did not answer.
+    ("wifi/src/wifi_plugin.cpp", r"\bread_wlan_networks\s*\(",
+     r"[^;]*;\s*return\s+write_answer\s*\(\s*ctx\s*,\s*wifi_win::list_networks_answer\s*\(\s*read\s*\)\s*,"
+     r"\s*read\.status\s*\)\s*;", 1),
+    ("wifi/src/wifi_plugin.cpp", r"\bread_wlan_connections\s*\(",
+     r"[^;]*;\s*return\s+write_answer\s*\(\s*ctx\s*,\s*wifi_win::connected_answer\s*\(\s*read\s*\)\s*,"
+     r"\s*read\.status\s*\)\s*;", 1),
+    ("wifi/src/wifi_plugin.cpp", r"\bint\s+write_answer\s*\(",
+     r"[^{}]*\{[^{}]*\byuzu::agent::forward_bounded_failure\s*\(\s*ctx\s*,\s*read_status\s*,"
+     r"\s*\)\s*;", 1),
     # The one allowed spelling of read_host_packages (see ALLOWED) is the HostReader default.
     ("installed_apps/src/installed_apps_pkgdb_read.hpp", r"\bread_host_packages\b",
      r"\s*\)\s*\{", 1),
@@ -791,6 +803,9 @@ class BoundedOsCall(unittest.TestCase):
             (new, "yuzu::agent::detail::set_dataless_guard_failure_for_test(true);", "seam for test binaries"),
             (new, "void f(std::thread t) { t.detach(); }", "detaches a thread"),
             (new, "void f() { QueryAllTracesW(p, 4, &n); }", "calls QueryAllTracesW"),
+            (new, "void f() { ::WlanOpenHandle(2, nullptr, &v, &h); }", "calls WlanOpenHandle"),
+            (new, "void f() { WlanQueryInterface(h, &g, o, nullptr, &n, &p, &t); }",
+             "calls WlanQueryInterface"),
             (new, "auto r = yuzu::agent::pkgdb::read_package_files(root, n, lim, {});",
              "names read_package_files"),
             (new, "auto r = yuzu::agent::pkgdb::read_host_packages(root, lim, {});",
@@ -884,6 +899,7 @@ class BoundedOsCall(unittest.TestCase):
         certs_discover_hpp = "certificates/src/certificates_discover.hpp"
         certs_scan = "certificates/src/certificates_scan_win.cpp"
         certs_scan_linux = "certificates/src/certificates_scan_linux.cpp"
+        wifi = "wifi/src/wifi_plugin.cpp"
         guard = r"if \(yuzu::agent::forward_bounded_failure\("
         # (file, what to break, its replacement, how often it occurs): one occurrence at a time.
         for name, pattern, replacement, expected in (
@@ -915,6 +931,13 @@ class BoundedOsCall(unittest.TestCase):
             (certs_scan, r"yuzu::agent::win::read_profile_list\(", "yuzu::agent::win::read_other(", 1),
             (certs_scan_linux, r"cd::bounded_chunk_reader\(\{\}\)", "reader", 1),
             (certs_discover_hpp, r"s\.unanswered = unanswered_cause\(status\);", "", 1),
+            (wifi, r"yuzu::agent::win::read_wlan_networks\(", "yuzu::agent::win::read_other(", 1),
+            (wifi, r"yuzu::agent::win::read_wlan_connections\(", "yuzu::agent::win::read_other(", 1),
+            (wifi, r"list_networks_answer\(read\), read\.status\)",
+             "list_networks_answer(read), yuzu::agent::BoundedStatus::Completed)", 1),
+            (wifi, r"connected_answer\(read\), read\.status\)",
+             "connected_answer(read), yuzu::agent::BoundedStatus::Completed)", 1),
+            (wifi, r"yuzu::agent::forward_bounded_failure\(ctx, read_status, \"wifi:wlan\"\);", "", 1),
         ):
             src = self.srcs[name]
             matches = list(re.finditer(pattern, src))

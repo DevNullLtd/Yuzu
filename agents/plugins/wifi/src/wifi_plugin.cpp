@@ -10,7 +10,8 @@
  *   key|field1|field2|...
  *
  * Platform implementations:
- *   Windows: WlanEnumInterfaces + WlanGetAvailableNetworkList / WlanQueryInterface
+ *   Windows: the WLAN service, read in one bounded agent-core call (yuzu/agent/win_wlan.hpp);
+ *            the rows are decided by the pure wifi_win.hpp.
  *   Linux:   rung 1, bounded sd-bus to NetworkManager (org.freedesktop.
  *            NetworkManager) when built with libsystemd; ANY sd-bus failure
  *            falls through to nmcli via the bounded argv runner; a
@@ -66,9 +67,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <win_str.hpp>  // shared yuzu::win wide<->UTF-8 helpers (#1681)
-#include <wlanapi.h>
-#pragma comment(lib, "wlanapi.lib")
+#include <wlanapi.h> // SDK constants only: wifi_win.hpp's numbers are static_asserted against them
 
 #include <yuzu/agent/bounded_status.hpp> // forward_bounded_failure
 #include <yuzu/agent/win_wlan.hpp>       // the bounded WLAN reads (agent-core)
@@ -621,10 +620,6 @@ NmConnectedResult query_nm_connected() {
 #endif // __linux__ && YUZU_HAVE_LIBSYSTEMD
 
 #ifdef _WIN32
-// wide->UTF-8 conversion now via the shared win_str.hpp (#1681); from_wide is
-// behaviour-identical to the old NUL-terminated wide_to_utf8 for valid input.
-using yuzu::win::from_wide;
-
 // The pure names in wifi_win.hpp are bound to the SDK here, by the compiler.
 namespace wifi_win = yuzu::wifi::win;
 static_assert(wifi_win::kAuthOpen == static_cast<std::uint32_t>(DOT11_AUTH_ALGO_80211_OPEN));
@@ -898,96 +893,10 @@ int do_list_networks(yuzu::CommandContext& ctx) {
 
 int do_connected(yuzu::CommandContext& ctx) {
 #ifdef _WIN32
-    HANDLE client = nullptr;
-    DWORD negotiated_version = 0;
-    // A FAILED WLAN API call is not a disconnected station. Reporting
-    // "Not connected" when WlanOpenHandle or WlanEnumInterfaces failed is the
-    // same fabricated negative this plugin removed from the Linux and macOS
-    // legs; it survived on Windows because the sweep covered the legs the
-    // migration touched rather than every leg with the defect shape. The
-    // sibling do_list_networks already reports this failure honestly.
-    DWORD result = WlanOpenHandle(2, nullptr, &negotiated_version, &client);
-    if (result != ERROR_SUCCESS) {
-        ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                              "wifi:wlan_open_handle_failed");
-        ctx.write_output("connected|unknown|Wi-Fi connection state could not be determined "
-                         "(WlanOpenHandle failed)|0|none|none");
-        return 0;
-    }
-
-    PWLAN_INTERFACE_INFO_LIST iface_list = nullptr;
-    result = WlanEnumInterfaces(client, nullptr, &iface_list);
-    if (result != ERROR_SUCCESS || !iface_list) {
-        WlanCloseHandle(client, nullptr);
-        ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                              "wifi:wlan_enum_interfaces_failed");
-        ctx.write_output("connected|unknown|Wi-Fi connection state could not be determined "
-                         "(WlanEnumInterfaces failed)|0|none|none");
-        return 0;
-    }
-
-    bool found = false;
-    // A connected-state interface whose detail query failed is not a
-    // disconnected station either -- same fabricated-negative class as
-    // WlanOpenHandle/WlanEnumInterfaces above. If no interface's query
-    // succeeds, this stays true and the final "not found" branch reports
-    // unknown rather than a definitive negative.
-    bool connected_iface_query_failed = false;
-    for (DWORD i = 0; i < iface_list->dwNumberOfItems; ++i) {
-        auto& iface = iface_list->InterfaceInfo[i];
-        if (iface.isState != wlan_interface_state_connected)
-            continue;
-
-        // Query connection attributes
-        PWLAN_CONNECTION_ATTRIBUTES conn_attrs = nullptr;
-        DWORD attr_size = 0;
-        WLAN_OPCODE_VALUE_TYPE opcode_type;
-        result = WlanQueryInterface(client, &iface.InterfaceGuid,
-                                    wlan_intf_opcode_current_connection, nullptr, &attr_size,
-                                    reinterpret_cast<PVOID*>(&conn_attrs), &opcode_type);
-        if (result != ERROR_SUCCESS || !conn_attrs) {
-            connected_iface_query_failed = true;
-            continue;
-        }
-
-        // Extract SSID
-        std::string ssid(
-            reinterpret_cast<const char*>(conn_attrs->wlanAssociationAttributes.dot11Ssid.ucSSID),
-            conn_attrs->wlanAssociationAttributes.dot11Ssid.uSSIDLength);
-
-        auto signal = conn_attrs->wlanAssociationAttributes.wlanSignalQuality;
-        auto security = wifi_win::auth_algorithm_name(
-            static_cast<std::uint32_t>(conn_attrs->wlanSecurityAttributes.dot11AuthAlgorithm));
-
-        // Format BSSID
-        auto* bssid = conn_attrs->wlanAssociationAttributes.dot11Bssid;
-        auto bssid_str = std::format("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", bssid[0],
-                                     bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
-
-        auto iface_name = from_wide(iface.strInterfaceDescription);
-
-        ctx.write_output(
-            std::format("connected|{}|{}|{}|{}|{}", sof(ssid), signal, sof(security), bssid_str,
-                        sof(iface_name)));
-        found = true;
-
-        WlanFreeMemory(conn_attrs);
-    }
-
-    if (!found) {
-        if (connected_iface_query_failed) {
-            ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE,
-                                  YUZU_RESULT_COMPLETENESS_PARTIAL,
-                                  "wifi:wlan_query_interface_failed");
-            ctx.write_output("connected|unknown|Wi-Fi connection state could not be determined "
-                             "(WlanQueryInterface failed)|0|none|none");
-        } else {
-            ctx.write_output("connected|none|Not connected|0|none|none");
-        }
-    }
-
-    WlanFreeMemory(iface_list);
-    WlanCloseHandle(client, nullptr);
+    // Every WLAN call has no deadline of its own, so agent-core bounds the whole read. A failed
+    // call is never reported as a disconnected station (see wifi_win.hpp connected_answer).
+    const auto read = yuzu::agent::win::read_wlan_connections(yuzu::agent::win::kWlanDeadline);
+    return write_answer(ctx, wifi_win::connected_answer(read), read.status);
 
 #elif defined(__linux__)
 #if defined(YUZU_HAVE_LIBSYSTEMD)
