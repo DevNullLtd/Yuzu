@@ -2,8 +2,8 @@
 status: accepted
 status-note: >-
   Ratified by the non-author approval of the pull request that added this ADR, as the `deciders` clause
-  provides. Implementation is partial: the readers listed under Migration debt still read a mount table
-  themselves.
+  provides. Implementation is partial: the code listed under Migration debt does not yet meet the decision
+  its row names.
 date: 2026-12-22
 owner: "@Doomgoose (Alex Young)"
 deciders: >-
@@ -11,8 +11,8 @@ deciders: >-
   colleagues under the dev-branch protection rule (at least one non-author approval).
 effective: >-
   Binding on merge for every change that reads the host's mount table or judges a path against it.
-  Nothing in the product changes on merge beyond what the pull request states; the readers under
-  Migration debt stay as they are until the work that moves them lands.
+  Nothing in the product changes on merge beyond what the pull request states; the code under
+  Migration debt stays as it is until the work that moves it lands.
 scope: >-
   agent: how the mount table is read, what a consumer may do with it, how a path is judged against it,
   and what a reader that cannot have the table answers.
@@ -111,7 +111,8 @@ below it, so the list only shrinks. The scan is lexical: a path assembled at run
 |---|---|---|
 | `certificates` discover, scan, protocols (Linux and macOS shells) | strict network | path refused |
 | `certificates` walk | table | no volume plan is built |
-| `files` search, `components`, `runtimes`, `middleware`, `pkg_inventory`, `remote_access_audit` | table or network list, matcher of D6 (`runtimes` and `pkg_inventory` take the macOS call on macOS) | no candidate opened; token and `CONSTRAINED` where the plugin answers one |
+| `files` search, `components` | table or network list; the path test is not D6's (Migration debt) | no candidate opened; token and `CONSTRAINED` where the plugin answers one |
+| `runtimes`, `middleware`, `pkg_inventory`, `remote_access_audit` | table or network list, matcher of D6 (`runtimes` and `pkg_inventory` take the macOS call on macOS) | no candidate opened; token and `CONSTRAINED` where the plugin answers one |
 | `virtualization` runtime posture | network list, matcher of D6 | the plugin's own refusal row |
 | `disk_actions` volumes (Linux) | table, bounded as D3 | `UNAVAILABLE` |
 | `privacy_permissions` (macOS) | `read_macos_network_mounts` | failure row; no source is read |
@@ -153,4 +154,6 @@ never added for new code.
 | Decision | Shipped behaviour that does not meet it | Where |
 |---|---|---|
 | D1, D8 | A direct read of `/proc/mounts`, `/proc/self/mountinfo`, `getmntinfo_r_np` or `getfsstat` with its own bounds and parse. | `agents/core/src/dex_linux_collector.cpp`, `agents/plugins/echo/src/echo_mapdrive_collector.cpp`, `echo_removable_collector.cpp`, `echo_removable_diskarb.mm`, `agents/plugins/files/src/files_actions.cpp`, `agents/plugins/filesystem_posture/src/filesystem_posture_linux.cpp`, `agents/plugins/process_introspect/src/process_introspect_linux.cpp`, `agents/plugins/vuln_scan/src/config_checks.hpp` |
+| D6, invariant 4 | A path judged against the mounts by a matcher other than the one of D6. | `agents/shared/local_path_policy.hpp`, `agents/shared/fs_walk_posix.hpp`, `agents/core/src/file_content_write.cpp`, `agents/plugins/files/src/files_actions.cpp`, `agents/plugins/files/src/file_search_request.hpp` |
+| D6, invariant 4 | A path judged against the mounts by a matcher of the plugin's own. | `agents/plugins/components/src/component_fs_posix.cpp` |
 | D7 | A default-constructed `PosixFs` with no run-start mounts. | `agents/plugins/processes/src/processes_plugin.cpp`, `agents/core/src/open_descriptor_hash.cpp` |
