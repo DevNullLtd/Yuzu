@@ -1971,29 +1971,64 @@ std::expected<void, std::string> ImprintDb::write_digest_position_locked(const D
 std::expected<DigestRecord, std::string>
 ImprintDb::record_digest(const WriteFence& fence, int64_t file_row, int64_t size, int64_t mtime_ns,
                          const Sha256Digest& sha256, std::span<const std::uint8_t> continuity,
-                         const DigestPosition& next, int64_t now) {
+                         const TagRecord& tag, const DigestPosition& next, int64_t now) {
     return in_write_txn([&]() -> std::expected<DigestRecord, std::string> {
         const auto holds = fence_holds_locked(fence);
         if (!holds)
             return std::unexpected(std::move(holds.error()));
         if (!*holds)
             return DigestRecord::stale;
+        // The lead the row holds, read before the update clears it: what the hash confirmed or refuted.
+        auto held = prepare(db_.get(),
+                            "SELECT volume_id, lead_sha256 FROM files WHERE file_row = ?1 AND size = ?2 AND "
+                            "mtime_ns = ?3 AND hash_state = 'pending'");
+        if (!held)
+            return std::unexpected(std::move(held.error()));
+        if (!bind_all(held->get(), file_row, size, mtime_ns))
+            return std::unexpected(std::format("record digest: bind: {}", sqlite3_errmsg(db_.get())));
+        int64_t volume_id = 0;
+        std::optional<Sha256Digest> lead;
+        int rc = sqlite3_step(held->get());
+        if (rc == SQLITE_ROW) {
+            volume_id = sqlite3_column_int64(held->get(), 0);
+            if (sqlite3_column_bytes(held->get(), 1) == static_cast<int>(sha256.size())) {
+                lead.emplace();
+                std::memcpy(lead->data(), sqlite3_column_blob(held->get(), 1), lead->size());
+            }
+            rc = sqlite3_step(held->get());
+        }
+        if (rc != SQLITE_DONE)
+            return std::unexpected(std::format("record digest: {}", sqlite3_errmsg(db_.get())));
         // RETURNING, never sqlite3_changes(): the answer is the row this statement updated.
         auto stmt = prepare(db_.get(),
                             "UPDATE files SET sha256 = ?2, continuity = ?3, hash_state = 'hashed', "
-                            "hash_reason = '', hashed_at = ?4 WHERE file_row = ?1 AND size = ?5 AND "
+                            "hash_reason = '', hashed_at = ?4, tag_state = ?7, lead_sha256 = NULL "
+                            "WHERE file_row = ?1 AND size = ?5 AND "
                             "mtime_ns = ?6 AND hash_state = 'pending' RETURNING file_row");
         if (!stmt)
             return std::unexpected(std::move(stmt.error()));
         if (!bind_all(stmt->get(), file_row, std::span<const std::uint8_t>{sha256}, continuity, now, size,
-                      mtime_ns))
+                      mtime_ns, std::string_view{tag.state}))
             return std::unexpected(std::format("record digest: bind: {}", sqlite3_errmsg(db_.get())));
-        int rc = sqlite3_step(stmt->get());
+        rc = sqlite3_step(stmt->get());
         const bool matched = rc == SQLITE_ROW;
         if (matched)
             rc = sqlite3_step(stmt->get());
         if (rc != SQLITE_DONE)
             return std::unexpected(std::format("record digest: {}", sqlite3_errmsg(db_.get())));
+        if (matched) {
+            const int64_t written = tag.state == "written" ? 1 : 0;
+            const int64_t hit = lead ? (*lead == sha256 ? 1 : 0) : (tag.state == "kept" ? 1 : 0);
+            const int64_t miss = lead && *lead != sha256 ? 1 : 0;
+            const int64_t refused = is_tag_refusal(tag.state) ? 1 : 0;
+            if (auto r = run_write(db_.get(),
+                                   "UPDATE volumes SET tag_writes = tag_writes + ?2, tag_hits = tag_hits + ?3, "
+                                   "tag_misses = tag_misses + ?4, tag_refusals = tag_refusals + ?5, "
+                                   "tag_capable = CASE WHEN ?6 THEN 1 ELSE tag_capable END WHERE volume_id = ?1",
+                                   volume_id, written, hit, miss, refused, int64_t{tag.capable ? 1 : 0});
+                !r)
+                return std::unexpected(std::move(r.error()));
+        }
         if (auto r = write_digest_position_locked(next); !r)
             return std::unexpected(std::move(r.error()));
         return matched ? DigestRecord::recorded : DigestRecord::not_matching;

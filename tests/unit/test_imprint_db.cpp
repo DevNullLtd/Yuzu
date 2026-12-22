@@ -2597,7 +2597,7 @@ TEST_CASE("imprint db: a hashed file is re-armed for the digest it holds and for
     other.fill(0x22);
     for (const auto& f : both)
         REQUIRE(*s.db->record_digest(fence, f.file_row, f.size, f.mtime_ns, one, f.continuity,
-                                     {f.size, f.file_row}, 7) == DigestRecord::recorded);
+                                     TagRecord{}, {f.size, f.file_row}, 7) == DigestRecord::recorded);
     const auto cursor = *s.db->digest_cursor();
     REQUIRE(s.db->pending_batch(-1, 0, 10)->empty());
     // another digest than the one stored: nothing is written
@@ -2711,7 +2711,7 @@ TEST_CASE("imprint db: a digest is recorded only on the row that was hashed", "[
 
     // A matching row takes the digest, an empty reason and the time; the position moves with it.
     const auto a = pending[0];
-    CHECK(*s.db->record_digest(fence, a.file_row, a.size, a.mtime_ns, sha, continuity, {a.size, a.file_row}, 77) ==
+    CHECK(*s.db->record_digest(fence, a.file_row, a.size, a.mtime_ns, sha, continuity, TagRecord{}, {a.size, a.file_row}, 77) ==
           DigestRecord::recorded);
     CHECK(count_of(s, "SELECT hash_state || '/' || hex(sha256) || '/' || hex(continuity) || '/' || hashed_at || "
                       "'/[' || hash_reason || ']' FROM files WHERE file_row = " + std::to_string(a.file_row)) ==
@@ -2730,13 +2730,13 @@ TEST_CASE("imprint db: a digest is recorded only on the row that was hashed", "[
     auto changed = enumerated("d", "b", 2, 21);
     REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{changed}, {}, position(fence, "c"), 2) ==
             EnumerationStore::stored);
-    CHECK(*s.db->record_digest(fence, b.file_row, b.size, b.mtime_ns, sha, continuity, {b.size, b.file_row}, 78) ==
+    CHECK(*s.db->record_digest(fence, b.file_row, b.size, b.mtime_ns, sha, continuity, TagRecord{}, {b.size, b.file_row}, 78) ==
           DigestRecord::not_matching);
     CHECK(count_of(s, "SELECT hash_state || '/' || (sha256 IS NULL) FROM files WHERE file_row = " +
                           std::to_string(b.file_row)) == "pending/1");
     CHECK(s.db->digest_cursor()->after_size == b.size); // the pass still moves on
     // A row that is not pending is not recorded either.
-    CHECK(*s.db->record_digest(fence, a.file_row, a.size, a.mtime_ns, sha, continuity, {a.size, a.file_row}, 79) ==
+    CHECK(*s.db->record_digest(fence, a.file_row, a.size, a.mtime_ns, sha, continuity, TagRecord{}, {a.size, a.file_row}, 79) ==
           DigestRecord::not_matching);
     CHECK(count_of(s, "SELECT hashed_at FROM files WHERE file_row = " + std::to_string(a.file_row)) == "77");
 }
@@ -2806,6 +2806,123 @@ TEST_CASE("imprint db: a volume sync that replaces the volume resets what the ta
     CHECK(reset.tag_refusals == 0);
 }
 
+TEST_CASE("imprint db: a recorded digest takes the tag outcome, clears the lead and counts on its volume",
+          "[imprint][db][digest][tag]") {
+    Store s{"yuzu_test_imprint_record_tag_"};
+    const auto fence = fence_now(*s.db);
+    const auto digest = [](std::uint8_t byte) {
+        Sha256Digest d{};
+        d.fill(byte);
+        return d;
+    };
+    int next_id = 0;
+    // One pending file per case, with the lead it was seen with (none when `lead` is empty).
+    const auto record = [&](std::optional<std::uint8_t> lead, std::uint8_t hashed, TagRecord tag) {
+        auto e = enumerated("d", "f" + std::to_string(++next_id), static_cast<std::uint8_t>(next_id), 5);
+        if (lead) {
+            e.file.lead = std::array<std::uint8_t, 32>{};
+            e.file.lead->fill(*lead);
+        }
+        REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{e}, {}, position(fence, "c"), 1) ==
+                EnumerationStore::stored);
+        const auto row = std::stoll(
+            count_of(s, "SELECT file_row FROM paths WHERE name = 'f" + std::to_string(next_id) + "'"));
+        REQUIRE(*s.db->record_digest(fence, row, 5, 5000, digest(hashed), e.file.continuity, tag, {5, row}, 9) ==
+                DigestRecord::recorded);
+        return row;
+    };
+    const auto counts = [&] {
+        const auto v = *s.db->volume(s.volume);
+        return std::format("{}/{}/{}/{}/{}", v.tag_capable ? 1 : 0, v.tag_writes, v.tag_hits, v.tag_misses,
+                           v.tag_refusals);
+    };
+    CHECK(counts() == "0/0/0/0/0");
+
+    // a lead the hash confirms is a hit; the tag is stored, the lead cleared
+    const auto confirmed = record(0x33, 0x33, TagRecord{"written", true});
+    CHECK(count_of(s, "SELECT tag_state || '/' || (lead_sha256 IS NULL) FROM files WHERE file_row = " +
+                          std::to_string(confirmed)) == "written/1");
+    CHECK(counts() == "1/1/1/0/0");
+    // a lead the hash refutes is a miss, and the written tag still counts
+    record(0x44, 0x55, TagRecord{"written", true});
+    CHECK(counts() == "1/2/1/1/0");
+    // a tag that was already right, with no lead: a hit, no write
+    record(std::nullopt, 0x66, TagRecord{"kept", true});
+    CHECK(counts() == "1/2/2/1/0");
+    // a written tag with no lead is a write and nothing more
+    record(std::nullopt, 0x67, TagRecord{"written", true});
+    CHECK(counts() == "1/3/2/1/0");
+    // a refusal is counted and never marks the volume capable
+    for (const char* refused : {"access_denied", "read_only", "ea_limit", "unsupported", "failed"})
+        record(std::nullopt, 0x77, TagRecord{refused, false});
+    CHECK(counts() == "1/3/2/1/5");
+    // a call that did not finish, or none, is counted nowhere
+    for (const char* other : {"timeout", "busy", "none"})
+        record(std::nullopt, 0x78, TagRecord{other, false});
+    CHECK(counts() == "1/3/2/1/5");
+}
+
+TEST_CASE("imprint db: a volume is marked tag capable only by a written or kept tag", "[imprint][db][digest][tag]") {
+    Store s{"yuzu_test_imprint_capable_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{enumerated("d", "a", 1, 5)}, {},
+                                     position(fence, "c"), 1) == EnumerationStore::stored);
+    const auto f = (*s.db->pending_batch(-1, 0, 10))[0];
+    Sha256Digest sha{};
+    sha.fill(1);
+    REQUIRE(*s.db->record_digest(fence, f.file_row, f.size, f.mtime_ns, sha, f.continuity,
+                                 TagRecord{"access_denied", false}, {f.size, f.file_row}, 3) == DigestRecord::recorded);
+    CHECK_FALSE(s.db->volume(s.volume)->tag_capable);
+}
+
+TEST_CASE("imprint db: a row not recorded takes no tag outcome, and a stale fence stores nothing",
+          "[imprint][db][digest][tag]") {
+    Store s{"yuzu_test_imprint_record_tag_none_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{enumerated("d", "a", 1, 5)}, {},
+                                     position(fence, "c"), 1) == EnumerationStore::stored);
+    const auto f = (*s.db->pending_batch(-1, 0, 10))[0];
+    Sha256Digest sha{};
+    sha.fill(1);
+    // the size the row holds is not the size that was hashed
+    CHECK(*s.db->record_digest(fence, f.file_row, f.size + 1, f.mtime_ns, sha, f.continuity,
+                               TagRecord{"written", true}, {f.size, f.file_row}, 3) == DigestRecord::not_matching);
+    CHECK(count_of(s, "SELECT tag_state FROM files WHERE file_row = " + std::to_string(f.file_row)) == "none");
+    CHECK(count_of(s, "SELECT tag_writes || '/' || tag_capable FROM volumes") == "0/0");
+    // a fence the settings have left
+    SettingsChange change;
+    change.enabled = false;
+    REQUIRE(s.db->update_settings(change).has_value());
+    CHECK(*s.db->record_digest(fence, f.file_row, f.size, f.mtime_ns, sha, f.continuity,
+                               TagRecord{"written", true}, {f.size, f.file_row}, 4) == DigestRecord::stale);
+    CHECK(count_of(s, "SELECT tag_writes || '/' || tag_capable FROM volumes") == "0/0");
+    CHECK(count_of(s, "SELECT hash_state FROM files WHERE file_row = " + std::to_string(f.file_row)) == "pending");
+}
+
+TEST_CASE("imprint db: a row recorded with the stamp a confirming hash returned stays the same for that stamp",
+          "[imprint][db][digest][tag]") {
+    Store s{"yuzu_test_imprint_record_same_"};
+    const auto fence = fence_now(*s.db);
+    auto e = enumerated("d", "a", 1, 5);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{e}, {}, position(fence, "c"), 1) ==
+            EnumerationStore::stored);
+    const auto f = (*s.db->pending_batch(-1, 0, 10))[0];
+    // the stamp the confirming hash held stable: the change time after the tag set moved
+    e.file.volume_id = s.volume;
+    auto after_set = e.file;
+    after_set.continuity = {1, 5, 11};
+    after_set.changed_at = 11;
+    Sha256Digest sha{};
+    sha.fill(9);
+    REQUIRE(*s.db->record_digest(fence, f.file_row, f.size, f.mtime_ns, sha, after_set.continuity,
+                                 TagRecord{"written", true}, {f.size, f.file_row}, 3) == DigestRecord::recorded);
+    REQUIRE(s.db->put_file(after_set).has_value());
+    CHECK(count_of(s, "SELECT hash_state FROM files WHERE file_row = " + std::to_string(f.file_row)) == "hashed");
+    // a sighting with the stamp from before the set differs, and the row is armed again
+    REQUIRE(s.db->put_file(e.file).has_value());
+    CHECK(count_of(s, "SELECT hash_state FROM files WHERE file_row = " + std::to_string(f.file_row)) == "pending");
+}
+
 TEST_CASE("imprint db: a file that stored no digest keeps a reason and sha256 stays NULL",
           "[imprint][db][digest]") {
     Store s{"yuzu_test_imprint_hash_state_"};
@@ -2857,7 +2974,7 @@ TEST_CASE("imprint db: a digest planned under settings that are gone is not reco
     list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
     REQUIRE(s.db->update_settings(list).has_value());
     Sha256Digest sha{};
-    CHECK(*s.db->record_digest(fence, f.file_row, f.size, f.mtime_ns, sha, {}, {f.size, f.file_row}, 5) ==
+    CHECK(*s.db->record_digest(fence, f.file_row, f.size, f.mtime_ns, sha, {}, TagRecord{}, {f.size, f.file_row}, 5) ==
           DigestRecord::stale);
     CHECK(*s.db->set_hash_state(fence, f.file_row, DigestState::skipped, "link", {f.size, f.file_row}) ==
           FencedWrite::stale);

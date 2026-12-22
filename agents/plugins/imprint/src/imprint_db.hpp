@@ -256,6 +256,21 @@ struct DigestPosition {
     int64_t after_row{0};
 };
 
+/// What the tag call after a file's hash ended in, recorded with its digest (ADR-3019 D10). `state` is the file's
+/// `tag_state` token: none, written, kept, timeout, busy, access_denied, read_only, ea_limit, unsupported or failed
+/// (`changed` and `interrupted` store no digest, so they are never recorded). `capable`: a tag write succeeded
+/// (written or kept), which marks the volume.
+struct TagRecord {
+    std::string state{"none"};
+    bool capable{false};
+};
+
+/// Whether a tag state is a completed call a file refused: the volume's `tag_refusals` counts it.
+[[nodiscard]] inline bool is_tag_refusal(std::string_view state) noexcept {
+    return state == "access_denied" || state == "read_only" || state == "ea_limit" || state == "unsupported" ||
+           state == "failed";
+}
+
 /// What record_digest did. `not_matching`: the row does not read pending with the size and time
 /// that were hashed (a refresh re-armed it), so the digest describes other bytes and is not kept.
 enum class DigestRecord { recorded, not_matching, stale };
@@ -670,10 +685,13 @@ public:
     /// Keeps the digest of the file as it was hashed, and moves the digest position, in one
     /// transaction. Only a row that still reads pending with this `size` and `mtime_ns` takes it
     /// (`not_matching` otherwise, and the position moves all the same so the pass goes on); a stale
-    /// fence stores nothing and leaves the position.
+    /// fence stores nothing and leaves the position. A row that takes it also takes the tag outcome: its
+    /// `tag_state`, no lead any more, and its volume's counts (`tag_writes` a written tag; `tag_hits` a lead
+    /// the hash confirmed, or a tag kept with no lead; `tag_misses` a lead the hash refuted; `tag_refusals` a
+    /// tag call a file refused) and, for a written or kept tag, `tag_capable`.
     [[nodiscard]] std::expected<DigestRecord, std::string>
     record_digest(const WriteFence& fence, int64_t file_row, int64_t size, int64_t mtime_ns,
-                  const Sha256Digest& sha256, std::span<const std::uint8_t> continuity,
+                  const Sha256Digest& sha256, std::span<const std::uint8_t> continuity, const TagRecord& tag,
                   const DigestPosition& next, int64_t now);
     /// Records why a pending file stored no digest and moves the digest position, in one
     /// transaction. `reason` is a token, never empty text for a skipped or unreadable file; sha256

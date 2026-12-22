@@ -442,7 +442,7 @@ std::optional<BatchOutcome> digest_one(const StepCtx& ctx, const std::vector<Syn
         switch (verdict.kind) {
         case Verdict::Kind::hashed: {
             const auto r = ctx.db.record_digest(ctx.fence, file.file_row, file.size, file.mtime_ns, answer.sha256,
-                                            continuity_of(answer.before), next, ctx.now);
+                                            continuity_of(answer.before), TagRecord{}, next, ctx.now);
             if (!r)
                 return std::unexpected(r.error());
             return *r == DigestRecord::stale;
