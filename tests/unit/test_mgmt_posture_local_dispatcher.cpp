@@ -181,7 +181,17 @@ TEST_CASE("mgmt_posture plugin: status row first, fixed row order, rc 0 on the h
     CHECK(starts_with(rows[2], "mdm_enrolled|"));
     CHECK(starts_with(rows[3], "mdm_provider|"));
     CHECK(starts_with(rows[4], "tenant_id|"));
-    CHECK(result.result_status != YUZU_RESULT_STATUS_UNAVAILABLE);
+    if (starts_with(rows[0], "status|posture|supported|")) {
+        CHECK(result.result_status == YUZU_RESULT_STATUS_OK);
+        CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_FULL);
+    } else if (starts_with(rows[0], "status|posture|permission_denied|")) {
+        CHECK(result.result_status == YUZU_RESULT_STATUS_PERMISSION_DENIED);
+        CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    } else {
+        CHECK(starts_with(rows[0], "status|posture|constrained|"));
+        CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    }
 #elif defined(__APPLE__)
     if (starts_with(rows[0], "status|posture|supported|")) {
         REQUIRE(rows.size() == 5);
