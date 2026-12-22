@@ -738,7 +738,7 @@ struct RestGsHarness {
                 mcp::requires_approval(session_mcp_tier, securable_type, operation) &&
                 !guardian::rest_audit_only_admits(session_mcp_tier, securable_type, operation,
                                                   req.method, req.path)) {
-                res.status = 403; // the mirror's approval denial
+                res.status = guardian::admission_unreadable() ? 503 : 403; // as the mirror
                 return false;
             }
             if (grant_perms)

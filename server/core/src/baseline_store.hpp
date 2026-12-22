@@ -57,7 +57,7 @@
 /// bounded/re-derivable telemetry table here to carve out a fail-soft tier).
 ///  - **Baseline CRUD writes — fail-hard** (unchanged from pre-migration):
 ///    `create_baseline`/`update_baseline`/`delete_baseline`/`set_members`/
-///    `set_assignment` stay `std::expected<..., std::string>`, a
+///    `set_assignment`/`restore_deploy_if_unchanged`/`update_name_and_members` stay `std::expected<..., std::string>`, a
 ///    `kConflictPrefix`-tagged error mapping to HTTP 409.
 ///  - **The catastrophic-read set (CLAUDE.md Guardian invariant)** —
 ///    `deployed_member_rule_ids()` (both overloads) feed the push fan-out /
@@ -186,21 +186,26 @@ public:
     // Members + assignment are managed by their own methods. Unknown id is a
     // non-conflict error; a name collision is a kConflictPrefix error.
     std::expected<void, std::string> update_baseline(const Baseline& b);
-    // Puts a row back to `prior`, in ONE statement, only while it still holds the deploy the
-    // caller wrote (`written_snapshot`, `written_deployed_at`). True = restored; false = another
-    // writer changed it (or deleted it) meanwhile and nothing was touched.
-    std::expected<bool, std::string> restore_baseline_if_unchanged(const Baseline& prior,
-                                                                   const std::string& written_snapshot,
-                                                                   int64_t written_deployed_at);
-    // update_baseline and set_members in ONE transaction: the row and the member set change
-    // together or not at all. Same errors as the two.
+    // Undoes a deploy, in ONE statement, only while the row still holds the deploy the caller
+    // wrote (`written`: its snapshot, deployed_at and deployed_by). It restores ONLY the columns
+    // a deploy sets (lifecycle, deployed_snapshot, deployed_by, deployed_at) from `prior`, so a
+    // rename saved meanwhile stays. True = restored; false = no row matched. An identical deploy
+    // by the same principal within the same second cannot be told apart from the caller's own.
+    std::expected<bool, std::string> restore_deploy_if_unchanged(const Baseline& prior,
+                                                                 const Baseline& written);
+    // The edit form's write: name, updated_by and the whole member set in ONE transaction. It
+    // never writes lifecycle or the deploy columns, so an edit cannot undo a concurrent deploy or
+    // bring back one that was undone.
     std::expected<void, std::string>
-    update_baseline_with_members(const Baseline& b, const std::vector<std::string>& rule_ids);
+    update_name_and_members(const std::string& baseline_id, const std::string& name,
+                            const std::string& updated_by,
+                            const std::vector<std::string>& rule_ids);
     // Deletes the Baseline and (via ON DELETE CASCADE) its member + assignment
     // rows. Unknown id is a non-conflict error.
     std::expected<void, std::string> delete_baseline(const std::string& baseline_id);
 
-    /// Post-mutation hook (#5513). Called by update_baseline, delete_baseline and a deployed
+    /// Post-mutation hook (#5513). Called by update_baseline, update_name_and_members,
+    /// restore_deploy_if_unchanged (also when no row matched), delete_baseline and a deployed
     /// create_baseline after the change COMMITTED and the pool lease was released: a deploy
     /// writes the new `deployed_snapshot`, a delete tears the Baseline down, and either changes
     /// the deployed member set the heartbeat reconcile pushes. The hook exists so a reconcile

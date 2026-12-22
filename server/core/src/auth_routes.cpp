@@ -252,21 +252,20 @@ std::string approval_gated_remediation(std::string_view securable_type, std::str
                                        std::string_view method, std::string_view path,
                                        const AuthRoutes::ApprovalGatedToolsFn& tools_for_pair) {
     // The five Guardian routes that admit an audit-only call without a ticket. A refused call on
-    // one of them held an enforce rule, an audit rule outside the allow-list, an empty set
-    // (nothing to send or store), or something the server could not read; there is no ticket
-    // flow on the route for it.
+    // one of them held an enforce rule, an audit rule outside the lists, an empty set (nothing to
+    // send or store) or a rule id a deployed Baseline still lists; there is no ticket flow on the
+    // route for it. A failed store read is answered 503 before this text is reached.
     if (securable_type == "GuaranteedState" && guardian::is_audit_only_route(method, path))
         return "this call is approval-gated for the supervised MCP tier and this route has no "
                "ticket flow for it. A supervised token needs no ticket when everything the call "
-               "creates, stores or sends is an audit-mode rule on an ordinary target (a policy "
-               "flag, a service state or a file existence check); this call held an enforce-mode "
-               "rule, an audit rule whose target is outside that allow-list (for example a file "
-               "hash, or a registry key and value name that is not on the exact list), an empty "
-               "set, or a set the server could not read. Use audit-mode rules on ordinary "
-               "targets or a credential without an MCP tier; a rule create or update and a push "
-               "(not the Baseline routes, which have no MCP twin) can instead use the MCP tools "
-               "create_guardian_rule, update_guardian_rule and push_guardian_rules "
-               "(ticket-then-recall)";
+               "creates, stores or sends is an audit-mode rule on an ordinary target, meaning a "
+               "registry value, service or file path on the server's exact lists; this call held "
+               "an enforce-mode rule, an audit rule whose target is not on those lists (or a file "
+               "hash), an empty set, or a new rule under an id a deployed Baseline still lists. "
+               "Use audit-mode rules on ordinary targets or a credential without an MCP tier; a "
+               "rule create or update and a push (not the Baseline routes, which have no MCP "
+               "twin) can instead use the MCP tools create_guardian_rule, update_guardian_rule "
+               "and push_guardian_rules (ticket-then-recall)";
     if (securable_type == "Workflow" && operation == "Execute")
         return "this operation is approval-gated for the supervised MCP tier; call the MCP "
                "execute_workflow tool (POST /mcp/v1/) with an idempotency_key: the first call "
@@ -1603,6 +1602,9 @@ bool AuthRoutes::require_tier_policy(const httplib::Request& req, httplib::Respo
         // A handler that could not read what it needed to judge the call admits nothing, and
         // says so: a retry can succeed, a ticket is not what was missing.
         if (guardian::admission_unreadable() && guardian::is_audit_only_route(req.method, req.path)) {
+            audit_log(req, "auth.approval_required", "denied", "", "",
+                      "MCP token tier '" + session.mcp_tier + "': " + securable_type + ":" + operation +
+                          " could not be checked (store read failed)");
             res.status = 503;
             res.set_content(detail::a4_error(res, "cannot check this call right now; nothing was changed",
                                              {.retry_after_ms = 5000}),
@@ -1755,6 +1757,9 @@ ScopedGateOutcome AuthRoutes::require_scoped_permission_outcome(const httplib::R
             // A handler that could not read what it needed to judge the call admits nothing, and
             // says so: a retry can succeed, a ticket is not what was missing.
             if (guardian::admission_unreadable() && guardian::is_audit_only_route(req.method, req.path)) {
+                audit_log(req, "auth.approval_required", "denied", "", "",
+                          "MCP token tier '" + session->mcp_tier + "': " + securable_type + ":" + operation +
+                              " could not be checked (store read failed)");
                 res.status = 503;
                 res.set_content(detail::a4_error(res, "cannot check this call right now; nothing was changed",
                                                  {.retry_after_ms = 5000}),

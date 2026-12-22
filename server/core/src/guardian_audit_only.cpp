@@ -234,7 +234,7 @@ constexpr std::array<ServiceTarget, 10> kServiceAllow{{
     {"service-stopped", "spooler"},
 }};
 
-static bool file_path_shape_ok(std::string_view path) {
+bool file_path_shape_ok(std::string_view path) {
     if (path.empty() || path.size() > kMaxTargetBytes || !plain_ascii(path))
         return false;
     for (const char c : path)

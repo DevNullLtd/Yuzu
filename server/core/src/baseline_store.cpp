@@ -416,9 +416,7 @@ std::expected<void, std::string> BaselineStore::update_baseline(const Baseline& 
 }
 
 std::expected<bool, std::string>
-BaselineStore::restore_baseline_if_unchanged(const Baseline& prior,
-                                             const std::string& written_snapshot,
-                                             int64_t written_deployed_at) {
+BaselineStore::restore_deploy_if_unchanged(const Baseline& prior, const Baseline& written) {
     if (!open_)
         return std::unexpected("database not open");
     auto lease = pool_.try_acquire_for(kWriteTimeout);
@@ -426,18 +424,17 @@ BaselineStore::restore_baseline_if_unchanged(const Baseline& prior,
         return std::unexpected("no database connection: " + pool_.last_error());
     pg::PgResult res = pg::exec_params(
         lease.get(),
-        "UPDATE baseline_store.baselines SET name = $1, description = $2, lifecycle = $3, "
-        "deployed_snapshot = $4, updated_by = $5, deployed_by = $6, deployed_at = $7::bigint, "
-        "updated_at = $8::bigint WHERE baseline_id = $9 AND deployed_snapshot = $10 AND "
-        "deployed_at = $11::bigint RETURNING baseline_id",
-        std::vector<std::string>{sanitize_pg_text(prior.name), sanitize_pg_text(prior.description),
-                                 prior.lifecycle, sanitize_pg_text(prior.deployed_snapshot),
-                                 sanitize_pg_text(prior.updated_by),
+        "UPDATE baseline_store.baselines SET lifecycle = $1, deployed_snapshot = $2, "
+        "deployed_by = $3, deployed_at = $4::bigint, updated_at = $5::bigint "
+        "WHERE baseline_id = $6 AND deployed_snapshot = $7 AND deployed_at = $8::bigint AND "
+        "deployed_by = $9 RETURNING baseline_id",
+        std::vector<std::string>{prior.lifecycle, sanitize_pg_text(prior.deployed_snapshot),
                                  sanitize_pg_text(prior.deployed_by),
                                  std::to_string(prior.deployed_at), std::to_string(now_epoch()),
                                  sanitize_pg_text(prior.baseline_id),
-                                 sanitize_pg_text(written_snapshot),
-                                 std::to_string(written_deployed_at)});
+                                 sanitize_pg_text(written.deployed_snapshot),
+                                 std::to_string(written.deployed_at),
+                                 sanitize_pg_text(written.deployed_by)});
     if (res.status() != PGRES_TUPLES_OK)
         return std::unexpected("restore failed: " + std::string(PQresultErrorMessage(res.get())));
     const bool restored = PQntuples(res.get()) > 0;
@@ -448,17 +445,14 @@ BaselineStore::restore_baseline_if_unchanged(const Baseline& prior,
 }
 
 std::expected<void, std::string>
-BaselineStore::update_baseline_with_members(const Baseline& b,
-                                            const std::vector<std::string>& rule_ids) {
+BaselineStore::update_name_and_members(const std::string& baseline_id, const std::string& name,
+                                       const std::string& updated_by,
+                                       const std::vector<std::string>& rule_ids) {
     if (!open_)
         return std::unexpected("database not open");
-    if (b.name.empty())
+    if (name.empty())
         return std::unexpected("baseline name cannot be empty");
-    if (b.lifecycle != kBaselineDraft && b.lifecycle != kBaselineDeployed)
-        return std::unexpected("invalid lifecycle '" + b.lifecycle + "': must be '" +
-                               std::string(kBaselineDraft) + "' or '" +
-                               std::string(kBaselineDeployed) + "'");
-    const std::string id = sanitize_pg_text(b.baseline_id);
+    const std::string id = sanitize_pg_text(baseline_id);
     auto lease = pool_.try_acquire_for(kWriteTimeout);
     if (!lease)
         return std::unexpected("no database connection: " + pool_.last_error());
@@ -471,25 +465,20 @@ BaselineStore::update_baseline_with_members(const Baseline& b,
         pg::PgTxn txn{conn};
         pg::PgResult res = pg::exec_params(
             conn,
-            "UPDATE baseline_store.baselines SET name = $1, description = $2, lifecycle = $3, "
-            "deployed_snapshot = $4, updated_by = $5, deployed_by = $6, deployed_at = $7::bigint, "
-            "updated_at = $8::bigint WHERE baseline_id = $9 RETURNING baseline_id",
-            std::vector<std::string>{
-                sanitize_pg_text(b.name), sanitize_pg_text(b.description), b.lifecycle,
-                sanitize_pg_text(b.deployed_snapshot), sanitize_pg_text(b.updated_by),
-                sanitize_pg_text(b.deployed_by), std::to_string(b.deployed_at),
-                std::to_string(now_epoch()), id});
+            "UPDATE baseline_store.baselines SET name = $1, updated_by = $2, "
+            "updated_at = $3::bigint WHERE baseline_id = $4 RETURNING baseline_id",
+            std::vector<std::string>{sanitize_pg_text(name), sanitize_pg_text(updated_by),
+                                     std::to_string(now_epoch()), id});
         if (res.status() != PGRES_TUPLES_OK) {
             const char* sqlstate_p = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE);
             const std::string sqlstate = sqlstate_p ? sqlstate_p : "";
             if (sqlstate == "23505")
-                return std::unexpected(
-                    format_conflict("baseline name '" + b.name + "' already exists"));
+                return std::unexpected(format_conflict("baseline name '" + name + "' already exists"));
             return std::unexpected("update failed: " +
                                    std::string(PQresultErrorMessage(res.get())));
         }
         if (PQntuples(res.get()) == 0)
-            return std::unexpected("not found: baseline_id '" + b.baseline_id + "'");
+            return std::unexpected("not found: baseline_id '" + baseline_id + "'");
         std::string error;
         if (!replace_members_in_txn(conn, id, rule_ids, error))
             return std::unexpected(error);

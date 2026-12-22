@@ -3399,4 +3399,17 @@ TEST_CASE("AuthRoutes::require_tier_policy - a call the handler could not judge 
     CHECK_FALSE(fix.ar->require_tier_policy(req, res, session, "GuaranteedState", "Push", true));
     CHECK(res.status == 503);
     CHECK(res.body.find("retry_after_ms") != std::string::npos);
+
+    // The second mirror site answers the same.
+    REQUIRE(fix.auth_mgr.upsert_user("test_user", "password1234", auth::Role::admin));
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    auto raw = fix.api_tokens->create_token("t", "test_user", now + 3600, "", "supervised");
+    REQUIRE(raw.has_value());
+    req.set_header("Authorization", "Bearer " + *raw);
+    httplib::Response scoped;
+    CHECK(fix.ar->require_scoped_permission_outcome(req, scoped, "GuaranteedState", "Push",
+                                                    "agent-1") == ScopedGateOutcome::Unavailable);
+    CHECK(scoped.status == 503);
 }

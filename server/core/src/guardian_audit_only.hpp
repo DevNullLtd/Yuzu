@@ -70,12 +70,10 @@ inline constexpr std::string_view kAdmissionMarker = "tier=supervised admission=
 /// SEND or a STORE must use `audit_set_admitted` below.
 [[nodiscard]] bool rules_are_audit_only(std::span<const GuaranteedStateRuleRow> rules);
 
-/// The push fan-out's own check, on the rows it is about to send: true when an admission is in
-/// force on this thread that requires every sent rule to be an audit rule (the push and deploy
-/// handlers) and the set is not admitted (empty, or holding a rule that is not). False with no
-/// scope in force, which is every other caller of the fan-out (no admission was given, so there
-/// is nothing to refuse). Engaged = refused, holding the first refused rule's id (empty for an
-/// empty set).
+/// The push fan-out's own check, on the rows it is about to send. Engaged when an admission on
+/// this thread requires every sent rule to be an audit rule (the push and deploy handlers) and
+/// the set is not admitted; it holds the first refused rule's id (empty for an empty set).
+/// Disengaged otherwise, including for every caller of the fan-out that has no scope.
 [[nodiscard]] std::optional<std::string>
 push_set_refused_by_admission(std::span<const GuaranteedStateRuleRow> rules);
 
@@ -89,6 +87,9 @@ push_set_refused_by_admission(std::span<const GuaranteedStateRuleRow> rules);
 /// assertion params. Exposed so the tests can pin the normaliser.
 [[nodiscard]] bool registry_target_admitted(std::string_view hive, std::string_view key,
                                             std::string_view value_name);
+
+/// The shape half of the check below, exposed so the tests can pin it apart from the list.
+[[nodiscard]] bool file_path_shape_ok(std::string_view path);
 
 /// Is this `file-exists` path acceptable? Two conditions, both required. The shape must be one the
 /// agent can safely touch (no UNC, device or stream syntax, no traversal, for drive and

@@ -278,10 +278,8 @@ private:
                                 const std::string& baseline_id);
 
     // -- Audit-only admission facts (guardian_audit_only.hpp) -------------------
-    // Computed BEFORE the gate for a supervised token only; every failure to read or judge is
-    // "false", which means "ticket required". They read the stores and never write.
-    /// The posted `guards` (names) of a Baseline create: every one resolves to a rule that is an
-    /// audit rule on an allow-listed target. An unknown name needs a ticket.
+    // Computed BEFORE the gate for a supervised token only; they read the stores and never write.
+    // A failed read is kUnreadable (a retryable 503 at the gate), never an admission.
     [[nodiscard]] guardian::AuditFact posted_guards_fact(const httplib::Request& req) const;
     /// An edit: the posted guards, and the members the Baseline holds now (an empty Baseline
     /// counts), since the edit replaces that set.

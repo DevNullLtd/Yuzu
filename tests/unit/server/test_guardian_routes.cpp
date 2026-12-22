@@ -224,6 +224,7 @@ struct Harness {
     std::vector<PushCall> pushes;
     // What the push stub returns: the agent count, -1 (unparseable scope) or -2 (a store read
     // the fan-out depends on degraded).
+    std::function<void()> push_hook; // runs inside the fan-out, after the deploy write
     int push_result{1};
     // Every perm_fn call, so a test can prove a polled fragment makes exactly
     // its own one gate check and no extra capability probes (S2).
@@ -288,7 +289,7 @@ struct Harness {
                 yuzu::server::mcp::requires_approval(session_mcp_tier, securable, op) &&
                 !guardian::rest_audit_only_admits(session_mcp_tier, securable, op, req.method,
                                                   req.path)) {
-                res.status = 403; // the mirror's approval denial
+                res.status = guardian::admission_unreadable() ? 503 : 403; // as the mirror
                 return false;
             }
             if (denied.count(securable + ":" + op)) {
@@ -331,6 +332,8 @@ struct Harness {
         auto agents_json_fn = [this]() -> std::string { return agents_json; };
         auto push_fn = [this](const std::string& scope, bool full_sync) -> int {
             pushes.push_back({scope, full_sync});
+            if (push_hook)
+                push_hook();
             return push_result;
         };
 
@@ -3200,8 +3203,43 @@ TEST_CASE("audit-only fragments: an unreadable store is a refusal, never an admi
     auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl-ok/deploy", "",
                                "application/x-www-form-urlencoded");
     REQUIRE(res != nullptr);
-    CHECK(res->status == 403);
+    CHECK(res->status == 503); // an unreadable store is retryable, not a ticket refusal
     CHECK(h.pushes.empty());
+}
+
+TEST_CASE("audit-only fragments: a put-back that finds another deploy, or cannot write, says so",
+          "[pg][guardian_routes][baseline][audit_only][security]") {
+    Harness h;
+    h.mirror_supervised_gate = true;
+    h.session_mcp_tier = "supervised";
+    h.seed_rule(make_audit_rule("a1", "AuditOne"));
+    h.seed_baseline("bl-ok", "BLOk", {"a1"});
+    h.push_result = yuzu::server::guardian::kPushAuditOnlyRefused;
+    const auto deploy = [&] {
+        return h.sink.dispatch("POST", "/fragments/guardian/baseline/bl-ok/deploy", "",
+                               "application/x-www-form-urlencoded");
+    };
+
+    SECTION("another deploy landed: it is left as it is") {
+        h.push_hook = [&] {
+            auto b = h.baselines->get_baseline("bl-ok");
+            REQUIRE(b.has_value());
+            b->deployed_by = "carol";
+            REQUIRE(h.baselines->update_baseline(*b).has_value());
+        };
+        auto res = deploy();
+        REQUIRE(res != nullptr);
+        CHECK(h.baselines->get_baseline("bl-ok")->lifecycle == kBaselineDeployed);
+        CHECK(h.baselines->get_baseline("bl-ok")->deployed_by == "carol");
+        CHECK(h.audit_count("guaranteed_state.baseline.deploy", "denied") == 1);
+    }
+    SECTION("the restore cannot write: a failure row and a plain message") {
+        h.push_hook = [&] { h.bl_db_pg->drop_now(); };
+        auto res = deploy();
+        REQUIRE(res != nullptr);
+        CHECK(res->body.find("could not be put back") != std::string::npos);
+        CHECK(h.audit_count("guaranteed_state.baseline.deploy", "failure") == 1);
+    }
 }
 
 // ── the deploy write seam, the audit-before-change rule and the set rules of the admission ───────

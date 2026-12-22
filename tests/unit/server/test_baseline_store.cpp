@@ -1064,19 +1064,36 @@ TEST_CASE("BaselineStore restores a deploy only while the row still holds it", "
     written.lifecycle = kBaselineDeployed;
     written.deployed_snapshot = R"(["r1"])";
     written.deployed_at = 1000;
+    written.deployed_by = "bob";
     REQUIRE(store.update_baseline(written).has_value());
 
-    // Another deploy landed meanwhile: nothing is touched.
-    CHECK(store.restore_baseline_if_unchanged(*prior, R"(["other"])", 1000) ==
-          std::expected<bool, std::string>{false});
-    CHECK(store.restore_baseline_if_unchanged(*prior, written.deployed_snapshot, 999) ==
-          std::expected<bool, std::string>{false});
+    // Another deploy (snapshot, time or principal differs): nothing is touched.
+    for (auto other : {Baseline{written}, Baseline{written}, Baseline{written}}) {
+        static int which = 0;
+        if (which % 3 == 0)
+            other.deployed_snapshot = R"(["other"])";
+        else if (which % 3 == 1)
+            other.deployed_at = 999;
+        else
+            other.deployed_by = "carol";
+        ++which;
+        const auto r = store.restore_deploy_if_unchanged(*prior, other);
+        REQUIRE(r.has_value());
+        CHECK_FALSE(*r);
+    }
     CHECK(store.get_baseline(*id)->lifecycle == kBaselineDeployed);
 
-    CHECK(store.restore_baseline_if_unchanged(*prior, written.deployed_snapshot, 1000) ==
-          std::expected<bool, std::string>{true});
-    CHECK(store.get_baseline(*id)->lifecycle == kBaselineDraft);
-    CHECK(store.get_baseline(*id)->deployed_snapshot.empty());
+    // A rename saved after the deploy survives the put-back.
+    REQUIRE(store.update_name_and_members(*id, "Renamed since", "carol", {"r1"}).has_value());
+    const auto r = store.restore_deploy_if_unchanged(*prior, written);
+    REQUIRE(r.has_value());
+    CHECK(*r);
+    const auto after = store.get_baseline(*id);
+    REQUIRE(after.has_value());
+    CHECK(after->lifecycle == kBaselineDraft);
+    CHECK(after->deployed_snapshot.empty());
+    CHECK(after->deployed_by.empty());
+    CHECK(after->name == "Renamed since");
 }
 
 TEST_CASE("BaselineStore edits the row and its members together or not at all",
@@ -1085,20 +1102,25 @@ TEST_CASE("BaselineStore edits the row and its members together or not at all",
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     BaselineStore store{pool};
     REQUIRE(store.is_open());
-    REQUIRE(store.create_baseline(make_baseline("Taken")).has_value());
     const auto id = store.create_baseline(make_baseline("Edited"));
     REQUIRE(id.has_value());
     REQUIRE(store.set_members(*id, {"r1"}).has_value());
 
+    // A deployed row keeps its deploy columns through an edit.
     auto b = store.get_baseline(*id);
     REQUIRE(b.has_value());
-    b->name = "Taken"; // name conflict: the member replace must not happen either
-    CHECK_FALSE(store.update_baseline_with_members(*b, {"r2"}).has_value());
-    CHECK(store.get_baseline(*id)->name == "Edited");
-    CHECK(store.get_members(*id) == std::vector<std::string>{"r1"});
-
-    b->name = "Renamed";
-    REQUIRE(store.update_baseline_with_members(*b, {"r2", "r3"}).has_value());
+    b->lifecycle = kBaselineDeployed;
+    b->deployed_snapshot = R"(["r1"])";
+    b->deployed_at = 1000;
+    REQUIRE(store.update_baseline(*b).has_value());
+    REQUIRE(store.update_name_and_members(*id, "Renamed", "bob", {"r2", "r3"}).has_value());
     CHECK(store.get_baseline(*id)->name == "Renamed");
+    CHECK(store.get_baseline(*id)->deployed_snapshot == R"(["r1"])");
+    CHECK(store.get_baseline(*id)->lifecycle == kBaselineDeployed);
     CHECK(store.get_members(*id) == std::vector<std::string>{"r2", "r3"});
+
+    // The member write fails AFTER the row update succeeded: the row must not keep the new name.
+    exec_sql(db.dsn(), "DROP TABLE baseline_store.baseline_rules");
+    CHECK_FALSE(store.update_name_and_members(*id, "Not saved", "bob", {"r4"}).has_value());
+    CHECK(store.get_baseline(*id)->name == "Renamed");
 }

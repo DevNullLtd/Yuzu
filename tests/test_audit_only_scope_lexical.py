@@ -137,7 +137,7 @@ def problems() -> list[str]:
     # hand the send to another thread before it.
     if calls:
         start = srv.rfind("guardian_push_fn_ = [this]", 0, calls[0])
-        if start < 0 or re.search(r"std::(?:thread|jthread|async)\b|\.detach\(|submit\(", srv[start:calls[0]]):
+        if start < 0 or re.search(r"std::(?:thread|jthread|async|packaged_task)\b|\.detach\(|\b(?:submit|enqueue|post|dispatch_async)\(", srv[start:calls[0]]):
             out.append("server.cpp: the push function must reach push_set_refused_by_admission( on "
                        "the calling thread (no thread, async or pool hop before it)")
     gr = read("guardian_routes.cpp")

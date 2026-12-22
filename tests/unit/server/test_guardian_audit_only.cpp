@@ -492,3 +492,15 @@ TEST_CASE("audit-only: a create that names a rule id a deployed Baseline still l
     CHECK_FALSE(rule_create_reuses_deployed_id(R"({"rule_id":"new-rule"})", deployed));
     CHECK(rule_create_reuses_deployed_id("not json", deployed)); // unjudgeable: keeps the ticket
 }
+
+TEST_CASE("audit-only: the file-exists shape check refuses on its own, apart from the list",
+          "[guardian][audit_only][security]") {
+    CHECK(file_path_shape_ok("C:\\Program Files\\Anything\\a.exe"));
+    CHECK(file_path_shape_ok("/usr/bin/sudo"));
+    for (const char* bad : {"\\\\host\\c$\\x", "//host/share/x", "\\/host/share/x", "C:\\x::$DATA",
+                            "C:\\a\\..\\b", "relative\\path", "C:\\a\\nul", "C:\\a\\b.",
+                            "%SystemRoot%\\x", "/proc/1/environ", "/dev/null", "/a:b", ""}) {
+        INFO(bad);
+        CHECK_FALSE(file_path_shape_ok(bad));
+    }
+}
