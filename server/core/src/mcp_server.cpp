@@ -34768,8 +34768,7 @@ McpServer::HandlerFn McpServer::build_handler(
                         : make_tracker_mutation_ports(execution_tracker);
                 if (!ports.wired()) {
                     res.set_content(
-                        a4_error(kInternalError, "Execution tracker unavailable", {},
-                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                        a4_error(kInternalError, "Execution tracker unavailable", {}, -1), // retry-hint-exempt: the mutation ports are not wired
                         "application/json");
                     return;
                 }
@@ -34859,8 +34858,7 @@ McpServer::HandlerFn McpServer::build_handler(
                         : make_tracker_mutation_ports(execution_tracker);
                 if (!ports.wired()) {
                     res.set_content(
-                        a4_error(kInternalError, "Execution tracker unavailable", {},
-                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                        a4_error(kInternalError, "Execution tracker unavailable", {}, -1), // retry-hint-exempt: the mutation ports are not wired
                         "application/json");
                     return;
                 }

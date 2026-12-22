@@ -60117,6 +60117,26 @@ TEST_CASE("MCP cancel_execution: unconfined caller cancels; evidence first; noth
     CHECK(ts.audit_log.back() == "mcp.cancel_execution|success");
 }
 
+TEST_CASE("MCP cancel_execution / record_execution_rerun: unwired mutation ports answer no retry hint",
+          "[mcp][execution][mutation][10834]") {
+    for (const char* tool : {"cancel_execution", "record_execution_rerun"}) {
+        CAPTURE(tool);
+        McpTestServer ts; // no tracker and no mutation ports wired
+        ts.start("operator");
+        const auto res = ts.call(
+            std::string(R"({"jsonrpc":"2.0","method":"tools/call","id":774,"params":{"name":")") + tool +
+            R"(","arguments":{"execution_id":"exec-1"}}})");
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body.at("error").at("code") == kInternalError);
+        CHECK(body.at("error").at("message") == "Execution tracker unavailable");
+        const auto& data = body.at("error").at("data");
+        CHECK_FALSE(data.at("correlation_id").get<std::string>().empty());
+        CHECK(data.at("retry_after_ms").is_null());
+    }
+}
+
 namespace {
 /// Collects the events the MCP tools publish (the legacy routes' events), via the server's
 /// EmitEventFn seam.
