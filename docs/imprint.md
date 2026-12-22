@@ -299,9 +299,11 @@ holds the file's digest, sealed under the device tag key for the volume's serial
 time, its size and its modification time. The tag is a lead, never a proof (ADR-3019 D10):
 
 - **What is written and when.** After a hash that was stable, a tag whose bytes the file does not already hold
-  is set in one bounded call; equal bytes set nothing. A file with an access refusal, a read-only attribute, a
-  volume that keeps no extended attributes or no room for one is counted as refused on its volume (`refused=`)
-  and is hashed and indexed as usual. No other attribute is changed and none is removed.
+  is set in one bounded call; equal bytes set nothing. A write that sets no tag is counted on its volume
+  (`refused=`) and the file is hashed and indexed as usual: the file refused access, a write-protected volume, a
+  volume that keeps no extended attributes or has no room for one, a write that failed, a write that timed out
+  and a write that found the call busy. A write that timed out can still land: the next hash of that file then
+  answers that the tag was already right. No other attribute is changed and none is removed.
 - **A second read of a file whose tag was set.** Setting the tag moves the file's change time, so such a file is
   hashed again through the same handle and the row records the digest and the stamp of that second hash, never the
   first's. A file whose tag was already right is not read twice, so the extra read falls on a file whose tag is
@@ -649,8 +651,8 @@ An answer has at most 100 rows. Two more row kinds state the tag work: `tags|key
 state (`off` while `tags_enabled` is false, `pending` until the worker has tried to open it, then `ready`,
 `unsupported`, `timeout`, `busy` or `unavailable:<reason>`), and one `tags|<mount>|capable=<yes|unproven>|written=|hits=|misses=|refused=`
 row for each volume shown: `capable=yes` once a tag write has succeeded there, then the count of tags written, of
-tags a hash confirmed (a lead it matched, or a tag already right), of leads a hash refuted and of tag writes the
-file or volume refused (section 4, "The tag"). While the switch
+tags a hash confirmed (a lead it matched, or a tag already right), of leads a hash refuted and of tag writes that
+set no tag (refused by the file or volume, failed, timed out or busy; section 4, "The tag"). While the switch
 is off the `coverage` row reads `partial` with `off=1`.
 
 # Part B. How it is built
