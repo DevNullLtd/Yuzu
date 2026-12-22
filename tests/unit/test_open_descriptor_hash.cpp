@@ -338,6 +338,37 @@ TEST_CASE("descriptor_hash_deadline is the base plus the bytes at the floor rate
     }
 }
 
+TEST_CASE("descriptor_hash_bytes_within is the largest file the time left covers",
+          "[open_descriptors][bounded_os_call][agent]") {
+    using yuzu::agent::descriptor_hash_bytes_within;
+    constexpr std::uint64_t kMiB = 1024 * 1024;
+    // At or under the base nothing starts.
+    CHECK(descriptor_hash_bytes_within(0ms) == 0);
+    CHECK(descriptor_hash_bytes_within(-1ms) == 0);
+    CHECK(descriptor_hash_bytes_within(2000ms) == 0);
+    // One second past the base covers the floor rate's bytes for that second, 4 MiB.
+    CHECK(descriptor_hash_bytes_within(3000ms) == 4 * kMiB);
+    CHECK(descriptor_hash_bytes_within(2001ms) == 4 * kMiB / 1000); // rounded down, never up
+    CHECK(descriptor_hash_bytes_within(18000ms) == 64 * kMiB);
+    // The longest deadline covers the ceiling, and no time covers more.
+    CHECK(descriptor_hash_bytes_within(130000ms) == yuzu::agent::kDescriptorHashByteCeiling);
+    CHECK(descriptor_hash_bytes_within(1h) == yuzu::agent::kDescriptorHashByteCeiling);
+    CHECK(descriptor_hash_bytes_within(std::chrono::milliseconds::max()) ==
+          yuzu::agent::kDescriptorHashByteCeiling);
+    // 120 s: 472 MiB, the figure a fresh 120 s action gives its first hash.
+    CHECK(descriptor_hash_bytes_within(120000ms) == 472 * kMiB);
+
+    // For every time, the deadline of the file the time covers is within that time, and one byte more
+    // would not be (below the ceiling).
+    for (std::chrono::milliseconds left = 2000ms; left <= 131000ms; left += 37ms) {
+        const std::uint64_t covered = descriptor_hash_bytes_within(left);
+        INFO(left.count());
+        CHECK(yuzu::agent::descriptor_hash_deadline(covered) <= std::max(left, 2000ms));
+        if (covered < yuzu::agent::kDescriptorHashByteCeiling && left > 2000ms)
+            CHECK(yuzu::agent::descriptor_hash_deadline(covered + 4 * kMiB) > left);
+    }
+}
+
 // ── the digest cache, over the real flow with an injected source ────────────
 
 namespace {

@@ -77,6 +77,43 @@ static_assert(kDescriptorHashDeadlineCeiling.count() >=
     return total < kDescriptorHashDeadlineCeiling ? total : kDescriptorHashDeadlineCeiling;
 }
 
+/// The largest file a caller with `remaining` time can ask a hash for and still pass the deadline the rule
+/// above gives that file: descriptor_hash_deadline(descriptor_hash_bytes_within(d)) <= d. 0 when `remaining` is
+/// at or under the base deadline (nothing starts), else the bytes the time past the base covers at the floor
+/// rate, at most kDescriptorHashByteCeiling. The inverse of descriptor_hash_deadline, so a caller that has only
+/// the time left passes the byte limit this answers and the deadline the rule gives that limit, and every call
+/// keeps the margin the core's constants carry (ADR-3008 D6).
+[[nodiscard]] constexpr std::uint64_t descriptor_hash_bytes_within(std::chrono::milliseconds remaining) noexcept {
+    if (remaining > kDescriptorHashDeadlineCeiling)
+        remaining = kDescriptorHashDeadlineCeiling;
+    if (remaining <= kDescriptorHashBaseDeadline)
+        return 0;
+    const auto past_base = static_cast<std::uint64_t>((remaining - kDescriptorHashBaseDeadline).count());
+    const std::uint64_t bytes = past_base * kDescriptorHashFloorBytesPerSecond / 1000;
+    return bytes < kDescriptorHashByteCeiling ? bytes : kDescriptorHashByteCeiling;
+}
+
+static_assert(descriptor_hash_bytes_within(kDescriptorHashBaseDeadline) == 0, "at the base nothing starts");
+static_assert(descriptor_hash_bytes_within(std::chrono::milliseconds{0}) == 0, "no time covers no byte");
+static_assert(descriptor_hash_bytes_within(std::chrono::milliseconds{-5}) == 0, "negative time covers no byte");
+static_assert(descriptor_hash_bytes_within(kDescriptorHashDeadlineCeiling) == kDescriptorHashByteCeiling,
+              "the longest deadline covers the byte ceiling");
+static_assert(descriptor_hash_bytes_within(std::chrono::milliseconds::max()) == kDescriptorHashByteCeiling,
+              "a time past the longest deadline covers the ceiling and does not overflow");
+static_assert(descriptor_hash_deadline(descriptor_hash_bytes_within(kDescriptorHashBaseDeadline +
+                                                                      std::chrono::milliseconds{1})) <=
+                  kDescriptorHashBaseDeadline + std::chrono::milliseconds{1},
+              "one millisecond over the base is within the time");
+static_assert(descriptor_hash_deadline(descriptor_hash_bytes_within(std::chrono::milliseconds{30000})) <=
+                  std::chrono::milliseconds{30000},
+              "30 s");
+static_assert(descriptor_hash_deadline(descriptor_hash_bytes_within(std::chrono::milliseconds{120000})) <=
+                  std::chrono::milliseconds{120000},
+              "120 s");
+static_assert(descriptor_hash_deadline(descriptor_hash_bytes_within(kDescriptorHashDeadlineCeiling)) <=
+                  kDescriptorHashDeadlineCeiling,
+              "the ceiling");
+
 /// The descriptor to hash, as the listing named it.
 struct DescriptorHashRequest {
     std::uint32_t pid = 0;
