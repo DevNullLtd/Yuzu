@@ -86,7 +86,7 @@ TEST_CASE("derived facts: kDerivedSource is the wire word", "[hardware][derived]
 }
 
 TEST_CASE("derived facts: model identifier table is well formed", "[hardware][derived]") {
-    REQUIRE(kModelIdentifiers.size() == 47);
+    REQUIRE(kModelIdentifiers.size() == 65);
     for (std::size_t i = 0; i < kModelIdentifiers.size(); ++i) {
         const auto& row = kModelIdentifiers[i];
         INFO(row.identifier);
@@ -110,6 +110,7 @@ TEST_CASE("derived facts: marketing name is an exact table hit", "[hardware][der
     // Names exactly as the manufacturer's identify-your-Mac pages publish them.
     CHECK(marketing_name_from_model_identifier("Mac15,3") == "MacBook Pro (14-inch, Nov 2023)");
     CHECK(marketing_name_from_model_identifier("Mac15,4") == "iMac (24-inch, 2023, Two ports)");
+    CHECK(marketing_name_from_model_identifier("Mac17,16") == "Mac mini (M5 Pro)");
     constexpr std::array<std::string_view, 9> nearMisses{
         "Mac14,2 ", "mac14,2", "Mac14,20", "Mac14", "MacBookPro18,3x", "Mac99,1", "",
         "MacBookPro16,1", // grammar-valid, absent from the table: no marketing name
@@ -127,6 +128,8 @@ TEST_CASE("derived facts: device type from a model identifier", "[hardware][deri
     // Table hits.
     CHECK(device_type_from_model_identifier("Mac16,10") == kDeviceTypeDesktop);
     CHECK(device_type_from_model_identifier("Mac14,2") == kDeviceTypeLaptop);
+    CHECK(device_type_from_model_identifier("Mac17,3") == kDeviceTypeLaptop);
+    CHECK(device_type_from_model_identifier("Mac17,14") == kDeviceTypeDesktop);
     // Prefix grammar outside the table.
     CHECK(device_type_from_model_identifier("MacBookPro16,1") == kDeviceTypeLaptop);
     CHECK(device_type_from_model_identifier("MacBookAir9,1") == kDeviceTypeLaptop);

@@ -98,9 +98,11 @@ struct ModelIdentifierRow {
     std::string_view marketing_name;
 };
 
-// ponytail: static table of Apple silicon identifiers; a model absent here derives its device
-// type from the prefix grammar and no marketing name. A reader for other models is the follow-up
-// to this table, not part of it.
+// ponytail: static table of Apple silicon identifiers, each row transcribed from the
+// manufacturer's identify-your-Mac pages. A bare `Mac<N>,<M>` identifier absent here derives
+// nothing, and a family-prefixed one (`MacBookPro18,3`) absent here derives its device type from
+// the prefix grammar and no marketing name. A reader for other models is the follow-up to this
+// table, not part of it.
 inline constexpr auto kModelIdentifiers = std::to_array<ModelIdentifierRow>({
     {"MacBookAir10,1", kDeviceTypeLaptop, "MacBook Air (M1, 2020)"},
     {"Mac14,2", kDeviceTypeLaptop, "MacBook Air (M2, 2022)"},
@@ -109,6 +111,8 @@ inline constexpr auto kModelIdentifiers = std::to_array<ModelIdentifierRow>({
     {"Mac15,13", kDeviceTypeLaptop, "MacBook Air (15-inch, M3, 2024)"},
     {"Mac16,12", kDeviceTypeLaptop, "MacBook Air (13-inch, M4, 2025)"},
     {"Mac16,13", kDeviceTypeLaptop, "MacBook Air (15-inch, M4, 2025)"},
+    {"Mac17,3", kDeviceTypeLaptop, "MacBook Air (13-inch, M5)"},
+    {"Mac17,4", kDeviceTypeLaptop, "MacBook Air (15-inch, M5)"},
     {"MacBookPro17,1", kDeviceTypeLaptop, "MacBook Pro (13-inch, M1, 2020)"},
     {"MacBookPro18,3", kDeviceTypeLaptop, "MacBook Pro (14-inch, 2021)"},
     {"MacBookPro18,4", kDeviceTypeLaptop, "MacBook Pro (14-inch, 2021)"},
@@ -131,23 +135,39 @@ inline constexpr auto kModelIdentifiers = std::to_array<ModelIdentifierRow>({
     {"Mac16,8", kDeviceTypeLaptop, "MacBook Pro (14-inch, 2024)"},
     {"Mac16,5", kDeviceTypeLaptop, "MacBook Pro (16-inch, 2024)"},
     {"Mac16,7", kDeviceTypeLaptop, "MacBook Pro (16-inch, 2024)"},
+    {"Mac17,2", kDeviceTypeLaptop, "MacBook Pro (14-inch, M5)"},
+    {"Mac17,7", kDeviceTypeLaptop, "MacBook Pro (14-inch, M5 Pro or M5 Max)"},
+    {"Mac17,9", kDeviceTypeLaptop, "MacBook Pro (14-inch, M5 Pro or M5 Max)"},
+    {"Mac17,6", kDeviceTypeLaptop, "MacBook Pro (16-inch, M5 Pro or M5 Max)"},
+    {"Mac17,8", kDeviceTypeLaptop, "MacBook Pro (16-inch, M5 Pro or M5 Max)"},
+    {"Mac17,11", kDeviceTypeLaptop, "MacBook Pro (14-inch PROLED XDR, M5 Pro or M5 Max)"},
+    {"Mac17,13", kDeviceTypeLaptop, "MacBook Pro (14-inch PROLED XDR, M5 Pro or M5 Max)"},
+    {"Mac17,10", kDeviceTypeLaptop, "MacBook Pro (16-inch PROLED XDR, M5 Pro or M5 Max)"},
+    {"Mac17,12", kDeviceTypeLaptop, "MacBook Pro (16-inch PROLED XDR, M5 Pro or M5 Max)"},
+    {"Mac18,1", kDeviceTypeLaptop, "MacBook Pro (14-inch, M6)"},
     {"iMac21,1", kDeviceTypeDesktop, "iMac (24-inch, M1, 2021)"},
     {"iMac21,2", kDeviceTypeDesktop, "iMac (24-inch, M1, 2021)"},
     {"Mac15,4", kDeviceTypeDesktop, "iMac (24-inch, 2023, Two ports)"},
     {"Mac15,5", kDeviceTypeDesktop, "iMac (24-inch, 2023, Four ports)"},
     {"Mac16,2", kDeviceTypeDesktop, "iMac (24-inch, 2024, Two ports)"},
     {"Mac16,3", kDeviceTypeDesktop, "iMac (24-inch, 2024, Four ports)"},
+    {"Mac18,3", kDeviceTypeDesktop, "iMac (24-inch, M6, Two ports)"},
+    {"Mac18,4", kDeviceTypeDesktop, "iMac (24-inch, M6, Four ports)"},
     {"Macmini9,1", kDeviceTypeDesktop, "Mac mini (M1, 2020)"},
     {"Mac14,3", kDeviceTypeDesktop, "Mac mini (2023)"},
     {"Mac14,12", kDeviceTypeDesktop, "Mac mini (2023)"},
     {"Mac16,10", kDeviceTypeDesktop, "Mac mini (2024)"},
     {"Mac16,11", kDeviceTypeDesktop, "Mac mini (2024)"},
+    {"Mac17,16", kDeviceTypeDesktop, "Mac mini (M5 Pro)"},
+    {"Mac18,5", kDeviceTypeDesktop, "Mac mini (M6)"},
     {"Mac13,1", kDeviceTypeDesktop, "Mac Studio (2022)"},
     {"Mac13,2", kDeviceTypeDesktop, "Mac Studio (2022)"},
     {"Mac14,13", kDeviceTypeDesktop, "Mac Studio (2023)"},
     {"Mac14,14", kDeviceTypeDesktop, "Mac Studio (2023)"},
     {"Mac15,14", kDeviceTypeDesktop, "Mac Studio (2025)"},
     {"Mac16,9", kDeviceTypeDesktop, "Mac Studio (2025)"},
+    {"Mac17,14", kDeviceTypeDesktop, "Mac Studio (M5 Max)"},
+    {"Mac17,15", kDeviceTypeDesktop, "Mac Studio (M5 Ultra)"},
     {"Mac14,8", kDeviceTypeDesktop, "Mac Pro (2023)"},
 });
 
