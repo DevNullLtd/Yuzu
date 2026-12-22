@@ -17,6 +17,7 @@
 /// with) — small enough that a separate TU adds no value, and directly
 /// unit-testable.
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <mutex>
@@ -150,6 +151,16 @@ inline constexpr std::size_t kPerPrincipalWorkflowRun = 2;
 /// behind another while one principal cannot take a meaningful share of the pool.
 inline constexpr std::size_t kPerPrincipalLiveRead = 2;
 
+/// The creating account's ceiling, across ALL its service-scoped tokens on one surface (each
+/// service token has the surface's per-principal cap to itself; see
+/// `stream_attach::budget_principal`). Tunables, not measurements. Each is also clamped inside
+/// `StreamBudget::try_acquire` to a quarter of the global cap, so the creator's ceilings on the
+/// two long-held surfaces together can never take more than half of the pool, and the live-read
+/// ceiling stays below `kLiveReadSurfaceCap` so one creator cannot fill that surface.
+inline constexpr std::size_t kCreatorCeilingApiEvents = 32;
+inline constexpr std::size_t kCreatorCeilingDashboard = 32;
+inline constexpr std::size_t kCreatorCeilingLiveRead = 3;
+
 /// Max concurrent per-device live reads across ALL principals (a SURFACE cap, passed as the
 /// `surface_cap` argument of `StreamBudget::try_acquire`). Distinct from the global cap, which
 /// is shared by every surface and is the only protection of the pool as a whole: this one stops
@@ -259,8 +270,10 @@ public:
         Lease() = default;
 
         Lease(Lease&& other) noexcept
-            : budget_(other.budget_), key_(std::move(other.key_)) {
+            : budget_(other.budget_), key_(std::move(other.key_)),
+              ceiling_key_(std::move(other.ceiling_key_)), has_ceiling_(other.has_ceiling_) {
             other.budget_ = nullptr;
+            other.has_ceiling_ = false;
         }
 
         Lease& operator=(Lease&& other) noexcept {
@@ -268,7 +281,10 @@ public:
                 release();
                 budget_ = other.budget_;
                 key_ = std::move(other.key_);
+                ceiling_key_ = std::move(other.ceiling_key_);
+                has_ceiling_ = other.has_ceiling_;
                 other.budget_ = nullptr;
+                other.has_ceiling_ = false;
             }
             return *this;
         }
@@ -290,17 +306,23 @@ public:
         /// throwing member.
         void release() noexcept {
             if (budget_ != nullptr) {
-                budget_->release_slot(key_);
+                budget_->release_slot(key_, has_ceiling_ ? &ceiling_key_ : nullptr);
                 budget_ = nullptr;
+                has_ceiling_ = false;
             }
         }
 
     private:
         friend class StreamBudget;
         Lease(StreamBudget* budget, Key key) : budget_(budget), key_(std::move(key)) {}
+        Lease(StreamBudget* budget, Key key, Key ceiling_key)
+            : budget_(budget), key_(std::move(key)), ceiling_key_(std::move(ceiling_key)),
+              has_ceiling_(true) {}
 
         StreamBudget* budget_ = nullptr;
         Key key_;
+        Key ceiling_key_;          ///< the creating account's ceiling counter, iff has_ceiling_
+        bool has_ceiling_ = false;
     };
 
     struct AcquireResult {
@@ -316,6 +338,9 @@ public:
     /// The caller's per-SURFACE cap (`surface_cap` of `try_acquire`) was reached: live reads
     /// across every principal. Checked after the global and per-principal caps.
     static constexpr const char* kRejectSurface = "surface_stream_cap";
+    /// The creating account's ceiling across ALL its service-scoped tokens on this surface was
+    /// reached (`ceiling_cap` of `try_acquire`). Checked right after the per-principal cap.
+    static constexpr const char* kRejectCreatorCeiling = "creator_stream_cap";
 
     enum class Admission {
         kEnforceCaps,  ///< a NEW stream: subject to both caps
@@ -336,20 +361,43 @@ public:
     /// `surface_cap` is the CALLER's cap on this surface summed over every principal (0 = no
     /// surface cap, the default, so every existing caller is unchanged). It is evaluated under
     /// the same mutex as the other two caps, after them, and answers `kRejectSurface`.
+    ///
+    /// `ceiling_principal` / `ceiling_cap` are the SECOND, optional counter for a service-scoped
+    /// token: `principal` is then the token's own key (its own per-principal allowance) and
+    /// `ceiling_principal` is its creating account, whose streams across ALL its tokens on this
+    /// surface may not exceed `ceiling_cap`. They are kept in a separate map so `active()`,
+    /// `active_for_surface()` and the surface cap never count a stream twice. An empty
+    /// `ceiling_principal` or a zero `ceiling_cap` means no ceiling, and every existing caller
+    /// is unchanged. A takeover takes the ceiling lease like any other lease but is not refused.
     AcquireResult try_acquire(SseSurface surface, const std::string& principal,
                               std::size_t per_principal_cap,
                               Admission mode = Admission::kEnforceCaps,
-                              std::size_t surface_cap = 0) {
+                              std::size_t surface_cap = 0,
+                              const std::string& ceiling_principal = std::string(),
+                              std::size_t ceiling_cap = 0) {
         const Key key{surface, principal};
+        // A ceiling never exceeds a quarter of the pool, whatever the caller passes or
+        // `--max-sse-streams` is set to (at least 1, so a tiny pool still admits).
+        ceiling_cap = std::min(ceiling_cap, std::max<std::size_t>(cfg_.global_cap / 4, 1));
+        const bool ceilinged = !ceiling_principal.empty() && ceiling_cap > 0;
+        const Key ceiling_key{surface, ceilinged ? ceiling_principal : std::string()};
         std::lock_guard<std::mutex> lk(mu_);
         auto it = per_principal_.find(key);
         const std::size_t held = it == per_principal_.end() ? 0 : it->second;
+        std::size_t ceiling_held = 0;
+        if (ceilinged) {
+            const auto cit = creator_.find(ceiling_key);
+            ceiling_held = cit == creator_.end() ? 0 : cit->second;
+        }
         if (mode == Admission::kEnforceCaps) {
             if (total_ >= cfg_.global_cap) {
                 return {Lease{}, kRejectGlobal};
             }
             if (per_principal_cap > 0 && held >= per_principal_cap) {
                 return {Lease{}, kRejectPerPrincipal};
+            }
+            if (ceilinged && ceiling_held >= ceiling_cap) {
+                return {Lease{}, kRejectCreatorCeiling};
             }
             if (surface_cap > 0) {
                 std::size_t on_surface = 0;
@@ -377,10 +425,28 @@ public:
         // moved), then move the counters (cannot throw), then hand the already-owned
         // string to the Lease by move (cannot throw).
         Key owner = key;
-        auto [entry, inserted] = per_principal_.try_emplace(key, held);
+        if (!ceilinged) {
+            auto [entry, inserted] = per_principal_.try_emplace(key, held);
+            entry->second = held + 1;
+            ++total_;
+            return {Lease{this, std::move(owner)}, nullptr};
+        }
+        Key ceiling_owner = ceiling_key;
+        auto [centry, cinserted] = creator_.try_emplace(ceiling_key, ceiling_held);
+        std::unordered_map<Key, std::size_t, KeyHash>::iterator entry;
+        try {
+            entry = per_principal_.try_emplace(key, held).first;
+        } catch (...) {
+            // The second map node could not be allocated: give back the first, which is still
+            // at the count it was found at, so nothing moved.
+            if (cinserted)
+                creator_.erase(centry);
+            throw;
+        }
         entry->second = held + 1;
+        centry->second = ceiling_held + 1;
         ++total_;
-        return {Lease{this, std::move(owner)}, nullptr};
+        return {Lease{this, std::move(owner), std::move(ceiling_owner)}, nullptr};
     }
 
     /// Held-open responses right now, across every surface. THE number: this is what the
@@ -448,18 +514,23 @@ private:
     ///
     /// Leaking one slot beats aborting the process, and a mutex that cannot be
     /// locked means the accounting is already unreliable.
-    void release_slot(const Key& key) noexcept {
+    void release_slot(const Key& key, const Key* ceiling = nullptr) noexcept {
         try {
-            release_slot_locked(key);
+            release_slot_locked(key, ceiling);
         } catch (...) { // NOLINT(bugprone-empty-catch)
         }
     }
 
-    void release_slot_locked(const Key& key) {
+    void release_slot_locked(const Key& key, const Key* ceiling) {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = per_principal_.find(key);
         if (it == per_principal_.end()) {
             return;  // defensive: a lease is only minted through try_acquire
+        }
+        if (ceiling != nullptr) {
+            const auto cit = creator_.find(*ceiling);
+            if (cit != creator_.end() && --cit->second == 0)
+                creator_.erase(cit); // bounded by LIVE creators, like per_principal_
         }
         if (--it->second == 0) {
             // Erase at zero so the map is bounded by LIVE principals, not by every
@@ -475,6 +546,10 @@ private:
     Config cfg_;
     std::size_t total_ = 0;
     std::unordered_map<Key, std::size_t, KeyHash> per_principal_;
+    /// Streams per creating account across its service-scoped tokens, by surface. A second map,
+    /// never summed into `total_` or the surface count: each stream is one worker, counted once
+    /// there and once here.
+    std::unordered_map<Key, std::size_t, KeyHash> creator_;
     std::atomic<bool> closing_{false};
 };
 

@@ -97,6 +97,11 @@ struct Rig {
     void account(const std::string& name) {
         REQUIRE(auth_mgr.upsert_user(name, kPassword, auth::Role::user));
     }
+    /// The row a real sign-in writes for an SSO identity (`upsert_sso_identity`).
+    void sso_sign_in(const std::string& principal, const std::string& iss, const std::string& sub,
+                     const std::string& source) {
+        REQUIRE(db.get()->upsert_sso_identity(principal, iss, sub, "Display", source).has_value());
+    }
     void deactivate(const std::string& name) {
         REQUIRE(auth_mgr.remove_user_checked(name) == auth::RemoveUserOutcome::Removed);
     }
@@ -208,6 +213,7 @@ TEST_CASE("minter_account_state: SSO identities follow their SCIM record",
     const std::string saml = saml::saml_principal_id(kSamlEntity, "name-1");
     auto resource = r.scim.create_resource("sso-user", "ext-1");
     REQUIRE(resource);
+    r.sso_sign_in(oidc, kIss, "sub-1", "oidc");
 
     SECTION("no link: active") {
         CHECK(r.state(oidc) == MinterAccountState::Active);
@@ -233,6 +239,48 @@ TEST_CASE("minter_account_state: SSO identities follow their SCIM record",
     SECTION("SCIM read unavailable") {
         r.sql("ALTER TABLE scim_store.identity_links RENAME TO identity_links_gone");
         CHECK(r.state(oidc) == MinterAccountState::Unavailable);
+    }
+}
+
+TEST_CASE("minter_account_state: an SSO identity with no SCIM record follows its account row",
+          "[pg][authz][service_scope][minter]") {
+    Rig r;
+    const std::string oidc = oidc::oidc_principal_id(kIss, "sub-2");
+    const std::string saml = saml::saml_principal_id(kSamlEntity, "name-2");
+
+    SECTION("signed in and never linked: active") {
+        r.sso_sign_in(oidc, kIss, "sub-2", "oidc");
+        CHECK(r.state(oidc) == MinterAccountState::Active);
+        // SAML sign-in writes no account row, so a SAML identity is never judged by one.
+        CHECK(r.state(saml) == MinterAccountState::Active);
+    }
+    SECTION("account row deactivated outside the in-band removal paths: inactive") {
+        r.sso_sign_in(oidc, kIss, "sub-2", "oidc");
+        r.sql("UPDATE auth.users SET is_active = FALSE WHERE username = '" + oidc + "'");
+        CHECK(r.state(oidc) == MinterAccountState::Inactive);
+        CHECK(r.state(saml) == MinterAccountState::Active); // SCIM-only: no row to judge
+        // Signing in again does not reactivate a deactivated row (the ON CONFLICT arm keeps
+        // is_active), so the answer holds until an administrator reactivates the account.
+        r.sso_sign_in(oidc, kIss, "sub-2", "oidc");
+        CHECK(r.state(oidc) == MinterAccountState::Inactive);
+    }
+    SECTION("no account row at all: inactive for OIDC, SCIM-only for SAML") {
+        CHECK(r.state(oidc) == MinterAccountState::Inactive);
+        CHECK(r.state(saml) == MinterAccountState::Active);
+    }
+    SECTION("account store error is unavailable, never inactive") {
+        r.sso_sign_in(oidc, kIss, "sub-2", "oidc");
+        r.sql("ALTER TABLE auth.users RENAME TO users_gone");
+        CHECK(r.state(oidc) == MinterAccountState::Unavailable);
+    }
+    SECTION("a linked, active SCIM record does not outvote a deactivated account row") {
+        r.sso_sign_in(oidc, kIss, "sub-2", "oidc");
+        auto resource = r.scim.create_resource("sso-user-2", "ext-2");
+        REQUIRE(resource);
+        REQUIRE(r.scim.upsert_link(kIss, "sub-2", resource->scim_id));
+        CHECK(r.state(oidc) == MinterAccountState::Active);
+        r.sql("UPDATE auth.users SET is_active = FALSE WHERE username = '" + oidc + "'");
+        CHECK(r.state(oidc) == MinterAccountState::Inactive);
     }
 }
 
@@ -328,6 +376,7 @@ TEST_CASE("service_minter_check: an SSO minter's grants and SCIM record",
           "[pg][authz][service_scope][minter]") {
     Rig r;
     const std::string oidc = oidc::oidc_principal_id(kIss, "sub-1");
+    r.sso_sign_in(oidc, kIss, "sub-1", "oidc");
     require_definitive(r.check(oidc, "agent-p"), MinterVerdict::DenyGrant);
     r.grant(oidc, "SmReader");
     require_definitive(r.check(oidc, "agent-p"), MinterVerdict::Admit);

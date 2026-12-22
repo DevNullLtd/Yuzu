@@ -268,6 +268,8 @@ TEST_CASE("exec visible facts: an SSO minter follows its SCIM record",
           "[pg][authz][service_scope][minter][exec_visible]") {
     Rig r;
     const std::string sso = oidc::oidc_principal_id(kIss, "sub-1");
+    // The row a real SSO sign-in writes: an SSO minter needs an active account row as well.
+    REQUIRE(r.db.get()->upsert_sso_identity(sso, kIss, "sub-1", "Display", "oidc").has_value());
     r.grant(sso);
     const auto t = token(sso);
     auto resource = r.scim.create_resource("sso-user", "ext-1");

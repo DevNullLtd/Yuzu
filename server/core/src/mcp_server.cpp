@@ -25182,7 +25182,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 yuzu::server::detail::LiveGaugeMirror gauge_mirror{
                     stream_budget,
                     metrics != nullptr ? &metrics->gauge(live::kLiveInFlightMetric) : nullptr};
-                auto live_admission = live::admit_live_read(stream_budget, draining_fn_, session->username);
+                auto live_admission = live::admit_live_read(
+                    stream_budget, draining_fn_, yuzu::server::stream_attach::budget_principal(*session));
                 gauge_mirror.publish();
                 if (live_admission.refused) {
                     outcome = *live_admission.refused;
@@ -26169,7 +26170,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 yuzu::server::detail::LiveGaugeMirror gauge_mirror{
                     stream_budget,
                     metrics != nullptr ? &metrics->gauge(live::kLiveInFlightMetric) : nullptr};
-                auto live_admission = live::admit_live_read(stream_budget, draining_fn_, session->username);
+                auto live_admission = live::admit_live_read(
+                    stream_budget, draining_fn_, yuzu::server::stream_attach::budget_principal(*session));
                 gauge_mirror.publish();
                 if (live_admission.refused) {
                     outcome = *live_admission.refused;

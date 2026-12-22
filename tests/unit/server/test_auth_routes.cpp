@@ -3453,6 +3453,9 @@ TEST_CASE("per-device gate: an SSO minter whose SCIM record is deactivated is re
     MinterGateRig r;
     r.ar->set_scim_store(&r.scim);
     const std::string sso = oidc::oidc_principal_id(kMinterIss, "sub-1");
+    // The row a real SSO sign-in writes: an SSO minter needs an active account row as well.
+    REQUIRE(r.db.get()->upsert_sso_identity(sso, kMinterIss, "sub-1", "Display", "oidc")
+                .has_value());
     r.grant(sso);
     const auto token = r.mint(sso);
     REQUIRE(r.scoped(token, "agent-a") == ScopedGateOutcome::Admitted); // no SCIM record

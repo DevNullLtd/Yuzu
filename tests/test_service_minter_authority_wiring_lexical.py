@@ -201,7 +201,7 @@ class Gate:
                  "an empty or engine: minter must be Inactive"),
                 ("account-state-sso",
                  'if(minter.starts_with("oidc:")||minter.starts_with("saml:"))'
-                 "return sso_minter_state(scim,minter);",
+                 "return sso_minter_state(auth_mgr,scim,minter);",
                  "an SSO minter must be decided by sso_minter_state"),
             ):
                 # String-kept text on both sides: the prefixes are the pin.
@@ -226,8 +226,30 @@ class Gate:
             return
         self.starts("sso-uses-issuance-gate", b, "switch (decide_issuance(scim, minter)) {",
                     "an SSO minter must be decided by the token-issuance gate's decide_issuance")
-        for rid, case, state in (("sso-map-admit", "kAdmit", "Active"),
-                                 ("sso-map-refused", "kRefused", "Inactive"),
+        # kAdmit is not a bare mapping: an identity the SCIM rule admits must also have an
+        # active account row (owner ruling 2026-12-22), read through the principal-aware lookup.
+        for rid, snippet, why in (
+            ("sso-admit-no-store",
+             "case IssuanceVerdict::kAdmit: { if (!auth_mgr.has_auth_db() || "
+             "!minter.starts_with(\"\")) return MinterAccountState::Active;",
+             "a manager with no account store, or a SAML identity, keeps the SCIM answer"),
+            ("sso-admit-oidc-only",
+             "if (!auth_mgr.has_auth_db() || !minter.starts_with(\"\")) return",
+             "only an oidc: identity is judged by its account row (SAML writes none)"),
+            ("sso-admit-row-active",
+             "const auto role = auth_mgr.get_user_role(minter); if (role) "
+             "return MinterAccountState::Active;",
+             "an admitted SSO identity is Active only when its account row is"),
+            ("sso-admit-row-gone",
+             "if (role.error() == auth::AuthManager::GetUserRoleError::NotFound) "
+             "return MinterAccountState::Inactive;",
+             "a deactivated or missing account row must be Inactive"),
+            ("sso-admit-row-unreadable",
+             "warn_account_unreadable(minter); return MinterAccountState::Unavailable; }",
+             "an unreadable account row must be Unavailable, never Active"),
+        ):
+            self.has(rid, b, snippet, why)
+        for rid, case, state in (("sso-map-refused", "kRefused", "Inactive"),
                                  ("sso-map-unavailable", "kUnavailable", "Unavailable")):
             log = "warn_link_unreadable(minter); " if case == "kUnavailable" else ""
             self.has(rid, b,
@@ -467,13 +489,26 @@ class Gate:
         self.count("scim-store-one-writer", text, "auth_routes_->set_scim_store(", 1,
                    "one place wires it")
 
+    def stream_keys(self) -> None:
+        """The held-open stream surfaces a service-scoped token reaches key on `budget_principal`
+        (its own allowance plus the creating account's ceiling), not on the minting username."""
+        for rid, rel, want in (("stream-key-rest", _SRC + "rest_api_v1.cpp", 4),
+                               ("stream-key-mcp", _SRC + "mcp_server.cpp", 2),
+                               ("stream-key-dashboard", _SRC + "workflow_routes.cpp", 1)):
+            if rel not in self.sources:
+                self.fail(rid, f"{rel} is missing")
+                continue
+            self.count(rid, canon(self.sources[rel]), "stream_attach::budget_principal(", want,
+                       "the /api/v1/events stream, the dashboard execution stream and every "
+                       "live read must lease under budget_principal")
+
 
 def evaluate(sources: dict[str, str]) -> Gate:
     """Run every check over {repo-relative path: text}."""
     g = Gate(sources)
     for check in (g.definitions, g.account_state, g.sso_state, g.minter_check, g.g1, g.g2, g.g3,
                   g.d1, g.compose, g.forwarders, g.session_caller, g.gathering,
-                  g.scim_wiring):
+                  g.scim_wiring, g.stream_keys):
         check()
     return g
 

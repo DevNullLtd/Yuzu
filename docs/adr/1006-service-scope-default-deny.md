@@ -368,11 +368,14 @@ half separately (`gather_exec_visible` in `exec_visible_facts.{hpp,cpp}`, then
 | Minting principal | Active when | Refused (`403`) | `503` |
 |---|---|---|---|
 | Local-style username | the accounts table has an active row (`AuthManager::get_user_role`) | no such active account | the account store cannot be read |
-| `oidc:` or `saml:` identity | its linked SCIM record is active, or the server holds no SCIM record for it (never linked, or SCIM is not enabled) | the linked record is deactivated, or was hard-deleted | the SCIM read fails |
+| `oidc:` or `saml:` identity | its linked SCIM record is active, or the server holds no SCIM record for it (never linked, or SCIM is not enabled), and, for an `oidc:` identity, its account row is active | the linked record is deactivated, or was hard-deleted, or an `oidc:` identity's account row is deactivated or removed | the SCIM read or the account-row read fails |
 | `engine:` principal or empty | never | always | |
 
-The SSO row is the token-issuance gate's own decision (`decide_issuance`).
-Treating an SSO identity with no SCIM record as active is an owner ruling.
+The SSO row is the token-issuance gate's own decision (`decide_issuance`), plus,
+for an `oidc:` identity, the account row written at sign-in (owner ruling,
+2026-12-22). A `saml:` identity has no account row, so it stays SCIM-only.
+Treating an SSO identity with no SCIM record as active, as far as SCIM goes, is an
+owner ruling.
 
 **Grant.** `RbacStore::check_scoped_permission_checked` on the minting
 account: a fleet-wide grant, group-held roles, management-group grants and
@@ -407,8 +410,10 @@ are counted in `yuzu_auth_service_token_minter_refused_total{reason}`.
 **Limits.**
 
 - For an SSO identity treated as active (no SCIM record; with SCIM not
-  enabled, every SSO identity, whatever records remain), removing the person at
-  the identity provider does not by itself stop the token. Revoke the token.
+  enabled, every SSO identity, whatever records remain) whose account row is
+  active (an `oidc:` identity) or does not exist (a `saml:` identity), removing
+  the person at the identity provider does not by itself stop the token. Revoke
+  the token or deactivate the account.
 - Group memberships taken from the identity provider are as of the account's
   last sign-in.
 - A service-scoped token's `GET /api/v1/events` or `GET /sse/executions/{id}`

@@ -23,14 +23,41 @@ void warn_link_unreadable(const std::string& minter) {
                      ::yuzu::log_key_token(minter));
 }
 
-/// An SSO minter's account state. THE one mapping for an SSO identity the server holds no SCIM
-/// record for: `decide_issuance` answers `kAdmit` for it, as it does for a linked active record,
-/// and both read Active here. Refusing the unrecorded identity instead means telling those two
-/// apart in this function (`ScimStore::linked_resource_active_for_principal`), nowhere else.
-MinterAccountState sso_minter_state(const ScimStore* scim, const std::string& minter) {
+/// Same one-line-a-minute bound for an unreadable SSO account row.
+void warn_account_unreadable(const std::string& minter) {
+    static RefusalLogThrottle throttle;
+    if (throttle.should_warn("sso_account"))
+        spdlog::warn("service minter: the account row of '{}' could not be read, so its "
+                     "service-scoped tokens are refused until it can",
+                     ::yuzu::log_key_token(minter));
+}
+
+/// An SSO minter's account state: the SCIM record must admit and, for an `oidc:` identity, so
+/// must the account row. A `saml:` identity has no account row (SAML sign-in writes none), so it
+/// stays SCIM-only: an unrecorded SAML identity is admitted whatever its state at the provider.
+/// `decide_issuance` answers `kAdmit` for an identity the server holds no SCIM record for, as it
+/// does for a linked active record (that rule stays: an unrecorded identity is not refused by
+/// SCIM). The account row (`auth.users`, written at an OIDC sign-in by `upsert_sso_identity` under the
+/// principal id) is the other signal: a deactivated or removed row reads Inactive and an
+/// unreadable one Unavailable, so a deactivation made outside the in-band removal paths, which
+/// revoke the tokens first, still ends the creator's service tokens. A server with no durable
+/// account store (a bare manager in a unit test) has no second signal and keeps the SCIM answer.
+MinterAccountState sso_minter_state(const auth::AuthManager& auth_mgr, const ScimStore* scim,
+                                    const std::string& minter) {
     switch (decide_issuance(scim, minter)) {
-    case IssuanceVerdict::kAdmit:
-        return MinterAccountState::Active;
+    case IssuanceVerdict::kAdmit: {
+        if (!auth_mgr.has_auth_db() || !minter.starts_with("oidc:"))
+            return MinterAccountState::Active;
+        // `get_user_role` reads the active-only row through the principal-aware lookup (the
+        // `is_valid_username` allowlist of `user_exists` would refuse the ':' of every SSO id).
+        const auto role = auth_mgr.get_user_role(minter);
+        if (role)
+            return MinterAccountState::Active;
+        if (role.error() == auth::AuthManager::GetUserRoleError::NotFound)
+            return MinterAccountState::Inactive;
+        warn_account_unreadable(minter);
+        return MinterAccountState::Unavailable;
+    }
     case IssuanceVerdict::kRefused:
         return MinterAccountState::Inactive;
     case IssuanceVerdict::kUnavailable:
@@ -49,7 +76,7 @@ MinterAccountState minter_account_state(const auth::AuthManager& auth_mgr, const
     if (minter.empty() || minter.starts_with("engine:"))
         return MinterAccountState::Inactive;
     if (minter.starts_with("oidc:") || minter.starts_with("saml:"))
-        return sso_minter_state(scim, minter);
+        return sso_minter_state(auth_mgr, scim, minter);
 
     const auto role = auth_mgr.get_user_role(minter);
     if (role)

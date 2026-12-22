@@ -22,6 +22,7 @@
 /// without a lease unless the server is draining.
 
 #include "live_outcome.hpp"
+#include "stream_attach.hpp" // BudgetPrincipal: the per-token key and the creating-account ceiling
 #include "stream_budget.hpp"
 
 #include <functional>
@@ -35,7 +36,10 @@ namespace yuzu::server::live {
 /// The outcome label of a budget reject token. Anything that is not the per-principal or the
 /// surface token is the global cap (the token a null `reject_reason` stands for).
 [[nodiscard]] inline LiveOutcome outcome_for_reject_reason(std::string_view why) noexcept {
-    if (why == detail::StreamBudget::kRejectPerPrincipal)
+    // The creating account's ceiling is a per-principal limit too: the same outcome, the same
+    // closed label set.
+    if (why == detail::StreamBudget::kRejectPerPrincipal ||
+        why == detail::StreamBudget::kRejectCreatorCeiling)
         return LiveOutcome::kOverBudgetPrincipal;
     if (why == detail::StreamBudget::kRejectSurface)
         return LiveOutcome::kOverBudgetSurface;
@@ -54,7 +58,7 @@ struct LiveAdmission {
 /// Admit one live read for `principal`. `draining` may be empty (never draining).
 [[nodiscard]] inline LiveAdmission admit_live_read(detail::StreamBudget* budget,
                                                    const std::function<bool()>& draining,
-                                                   const std::string& principal) {
+                                                   const stream_attach::BudgetPrincipal& who) {
     LiveAdmission out;
     if (draining && draining()) {
         out.refused = LiveOutcome::kShuttingDown;
@@ -62,14 +66,19 @@ struct LiveAdmission {
     }
     if (budget == nullptr)
         return out;
-    auto acquired = budget->try_acquire(detail::SseSurface::kLiveRead, principal,
-                                        detail::kPerPrincipalLiveRead,
-                                        detail::StreamBudget::Admission::kEnforceCaps,
-                                        detail::kLiveReadSurfaceCap);
+    auto acquired = budget->try_acquire(
+        detail::SseSurface::kLiveRead, who.key, detail::kPerPrincipalLiveRead,
+        detail::StreamBudget::Admission::kEnforceCaps, detail::kLiveReadSurfaceCap, who.ceiling,
+        detail::kCreatorCeilingLiveRead);
     if (!acquired.lease) {
         out.reject_reason = acquired.reject_reason != nullptr
                                 ? std::string_view(acquired.reject_reason)
                                 : std::string_view(detail::StreamBudget::kRejectGlobal);
+        // The creating account's ceiling is a per-principal limit to a client: it is reported
+        // under the documented `per_principal_stream_cap` token, so the closed reason set (REST
+        // body, MCP `error.data.reason`, OpenAPI) does not grow.
+        if (out.reject_reason == detail::StreamBudget::kRejectCreatorCeiling)
+            out.reject_reason = detail::StreamBudget::kRejectPerPrincipal;
         out.refused = outcome_for_reject_reason(out.reject_reason);
         return out;
     }
@@ -79,6 +88,13 @@ struct LiveAdmission {
     }
     out.lease = std::move(acquired.lease);
     return out;
+}
+
+/// A plain principal name: no ceiling (a session that is not a service-scoped token).
+[[nodiscard]] inline LiveAdmission admit_live_read(detail::StreamBudget* budget,
+                                                   const std::function<bool()>& draining,
+                                                   const std::string& principal) {
+    return admit_live_read(budget, draining, stream_attach::BudgetPrincipal{principal, {}});
 }
 
 } // namespace yuzu::server::live

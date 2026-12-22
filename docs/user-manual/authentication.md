@@ -1040,12 +1040,13 @@ service-scoped token to the same per-device gate.
 - `503` with `retry_after_ms`: the account or its grants could not be read.
 
 For an `oidc:` or `saml:` account with SCIM enabled, a deactivated or deleted
-SCIM record refuses the token, and an account never linked to one is treated as
-active. With SCIM not enabled, every SSO account is treated as active, whatever
-records remain. For an account treated as active, removing the person at the
-identity provider does not by itself stop the token, so revoke it. An identity
-link that cannot be read is a retryable `503` and logs a warning, at most once a
-minute.
+SCIM record refuses the token. An account never linked to one, or any account
+when SCIM is not enabled, passes that check; an `oidc:` account is then also refused when its
+account row (written at sign-in) is deactivated or gone, and an unreadable
+account row is a retryable `503`. A `saml:` account has no account row, so it
+stays decided by its SCIM record alone. Removing the person at the identity provider does not by itself
+stop the token, so revoke it or deactivate the account. An identity link that
+cannot be read is a retryable `503` and logs a warning, at most once a minute.
 
 Deleting or deprovisioning an account through the dashboard or SCIM already
 revokes its tokens (`401`); the `403` above covers a token that was not revoked.

@@ -1515,6 +1515,9 @@ public:
     /// If set, user operations go through the DB instead of config file.
     /// If not set, falls back to config file I/O (backwards compatible).
     void set_auth_db(yuzu::server::AuthDB* db) { auth_db_ = db; }
+    /// Is a durable account store (AuthDB) attached? False only for a bare manager in a unit test
+    /// or config-file mode; the server refuses to boot without one.
+    [[nodiscard]] bool has_auth_db() const noexcept { return auth_db_ != nullptr; }
 
     /// Set the durable session store (HA WS-1/1a, ADR-2002 §4). When set,
     /// operator sessions are written-through to Postgres and validated

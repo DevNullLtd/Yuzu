@@ -9736,7 +9736,8 @@ void RestApiV1::register_routes(
                 // (202 plain, 200 `device_confirmed:false` forced) and the reconciler finishes the
                 // release, so the shutdown drain never has a new lease to wait for.
                 const auto admission =
-                    live::admit_live_read(stream_budget, draining_fn, session->username);
+                    live::admit_live_read(stream_budget, draining_fn,
+                                          stream_attach::budget_principal(*session));
                 gauge_mirror.publish();
                 if (!admission.refused) { // refused (no slot, or draining): skip the wait
                     const int max_polls =
@@ -22598,7 +22599,8 @@ void RestApiV1::register_routes(
             detail::LiveGaugeMirror gauge_mirror{
                 stream_budget,
                 metrics_registry ? &metrics_registry->gauge(live::kLiveInFlightMetric) : nullptr};
-            auto admission = live::admit_live_read(stream_budget, draining_fn, first_caller->principal);
+            auto admission = live::admit_live_read(stream_budget, draining_fn,
+                                                   stream_attach::budget_principal(*first_session));
             if (admission.refused) {
                 outcome = *admission.refused;
                 detail::A4ErrorOpts opts;
@@ -23250,7 +23252,8 @@ void RestApiV1::register_routes(
                 detail::LiveGaugeMirror gauge_mirror{
                     stream_budget,
                     metrics_registry ? &metrics_registry->gauge(live::kLiveInFlightMetric) : nullptr};
-                auto admission = live::admit_live_read(stream_budget, draining_fn, first_caller->principal);
+                auto admission = live::admit_live_read(stream_budget, draining_fn,
+                                                   stream_attach::budget_principal(*first_session));
                 if (admission.refused) {
                     outcome = *admission.refused;
                     detail::A4ErrorOpts opts;
@@ -26761,9 +26764,13 @@ void RestApiV1::register_routes(
         // pressure it is meant to measure.
         auto lease = std::make_shared<detail::StreamBudget::Lease>();
         if (stream_budget != nullptr) {
-            auto admitted = stream_budget->try_acquire(detail::SseSurface::kApiEvents,
-                                                       session->username,
-                                                       detail::kPerPrincipalApiEvents);
+            // A service-scoped token is counted as its own principal, under its creating
+            // account's ceiling; the recheck below keeps `session->username`.
+            const auto budget_who = stream_attach::budget_principal(*session);
+            auto admitted = stream_budget->try_acquire(
+                detail::SseSurface::kApiEvents, budget_who.key, detail::kPerPrincipalApiEvents,
+                detail::StreamBudget::Admission::kEnforceCaps, 0, budget_who.ceiling,
+                detail::kCreatorCeilingApiEvents);
             if (!admitted.lease) {
                 res.status = 429;
                 // Retry-After alongside the A4 retry_after_ms — the platform 429
@@ -26776,8 +26783,10 @@ void RestApiV1::register_routes(
                 // --max-sse-streams (the global cap) would be misleading.
                 const bool per_principal =
                     admitted.reject_reason != nullptr &&
-                    std::string_view(admitted.reject_reason) ==
-                        detail::StreamBudget::kRejectPerPrincipal;
+                    (std::string_view(admitted.reject_reason) ==
+                         detail::StreamBudget::kRejectPerPrincipal ||
+                     std::string_view(admitted.reject_reason) ==
+                         detail::StreamBudget::kRejectCreatorCeiling);
                 res.set_content(
                     detail::error_json_a4(
                         429, "too many concurrent event streams", cid,
