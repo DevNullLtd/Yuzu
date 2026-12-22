@@ -884,7 +884,8 @@
       "changelog.d/20261213-imprint-plugin-skeleton.added.md",
       "changelog.d/20261214-imprint-baseline.added.md",
       "changelog.d/20261217-imprint-reconcile-coverage.added.md",
-      "changelog.d/20261219-imprint-digest-lookup.added.md"
+      "changelog.d/20261219-imprint-digest-lookup.added.md",
+      "changelog.d/20261221-imprint-windows-tags.added.md"
     ],
     "definitions": [
       "content/definitions/imprint.yaml"

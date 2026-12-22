@@ -294,4 +294,5 @@ count|0
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_d.hpp`
 - Tests: `tests/unit/test_tags_concurrency.cpp` · `tests/unit/test_tags_plugin.cpp`
 - Privilege row: `docs/agent-privilege-model.md` (no row yet)
+- Changelog: `changelog.d/20261221-imprint-windows-tags.added.md`
 <!-- END GENERATED -->

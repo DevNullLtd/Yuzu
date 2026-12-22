@@ -1062,7 +1062,9 @@
     "capability_rows": [
       "server/core/src/capability_decls/plugin_action_catalogue_d.hpp"
     ],
-    "changelog": [],
+    "changelog": [
+      "changelog.d/20261221-imprint-windows-tags.added.md"
+    ],
     "definitions": [
       "content/definitions/tags.yaml"
     ],
