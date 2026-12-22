@@ -8,8 +8,10 @@
 
 #include <yuzu/agent/process_enum.hpp>
 
+#include <proc_status_parsers.hpp> // yuzu::shared::status_name: the comm of a Name: line
 #include <wire_utf8.hpp> // yuzu::shared::utf8_scalar_len: the cap must not split a scalar
 
+#include <cerrno>
 #include <charconv>
 #include <cstdint>
 #include <iterator>
@@ -201,10 +203,8 @@ void parse_proc_status(std::istream& in, ProcessInfo& pi) noexcept {
         bool got_name = false, got_ppid = false, got_uid = false;
         while (std::getline(in, line)) {
             // The first occurrence of each field wins; a repeated line never overwrites.
-            if (!got_name && line.starts_with("Name:")) {
-                const auto pos = line.find_first_not_of(" \t", 5);
-                if (pos != std::string::npos)
-                    pi.name = line.substr(pos);
+            if (const auto name = yuzu::shared::status_name(line); !got_name && name) {
+                pi.name = *name;
                 // F16: the name is attacker-chosen bytes (prctl(PR_SET_NAME), the
                 // exe file name; the kernel escapes only '\n' and '\\'). Scrub to
                 // well-formed UTF-8 at collection so no downstream JSON/proto
@@ -236,12 +236,15 @@ void parse_proc_status(std::istream& in, ProcessInfo& pi) noexcept {
 
 #ifdef _WIN32
 
-std::vector<ProcessInfo> enumerate_processes() {
-    std::vector<ProcessInfo> procs;
+ProcessEnumeration enumerate_processes_checked() {
+    ProcessEnumeration out;
+    std::vector<ProcessInfo>& procs = out.processes;
 
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE)
-        return procs;
+    if (snap == INVALID_HANDLE_VALUE) {
+        out.error = static_cast<int>(GetLastError());
+        return out;
+    }
 
     PROCESSENTRY32W pe{};
     pe.dwSize = sizeof(pe);
@@ -269,17 +272,20 @@ std::vector<ProcessInfo> enumerate_processes() {
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
-    return procs;
+    return out;
 }
 
 #elif defined(__linux__)
 
-std::vector<ProcessInfo> enumerate_processes() {
-    std::vector<ProcessInfo> procs;
+ProcessEnumeration enumerate_processes_checked() {
+    ProcessEnumeration out;
+    std::vector<ProcessInfo>& procs = out.processes;
 
     DIR* proc_dir = opendir("/proc");
-    if (!proc_dir)
-        return procs;
+    if (!proc_dir) {
+        out.error = errno;
+        return out;
+    }
 
     struct dirent* entry = nullptr;
     while ((entry = readdir(proc_dir)) != nullptr) {
@@ -348,28 +354,33 @@ std::vector<ProcessInfo> enumerate_processes() {
         procs.push_back(std::move(pi));
     }
     closedir(proc_dir);
-    return procs;
+    return out;
 }
 
 #elif defined(__APPLE__)
 
-std::vector<ProcessInfo> enumerate_processes() {
-    std::vector<ProcessInfo> procs;
+ProcessEnumeration enumerate_processes_checked() {
+    ProcessEnumeration out;
+    std::vector<ProcessInfo>& procs = out.processes;
 
     // Use sysctl to get all processes
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
     size_t buf_size = 0;
 
     // First call to determine buffer size
-    if (sysctl(mib, 4, nullptr, &buf_size, nullptr, 0) < 0)
-        return procs;
+    if (sysctl(mib, 4, nullptr, &buf_size, nullptr, 0) < 0) {
+        out.error = errno;
+        return out;
+    }
 
     // Over-allocate slightly in case new processes appear
     buf_size = buf_size * 5 / 4;
     std::vector<char> buf(buf_size);
 
-    if (sysctl(mib, 4, buf.data(), &buf_size, nullptr, 0) < 0)
-        return procs;
+    if (sysctl(mib, 4, buf.data(), &buf_size, nullptr, 0) < 0) {
+        out.error = errno;
+        return out;
+    }
 
     size_t count = buf_size / sizeof(struct kinfo_proc);
     auto* kprocs = reinterpret_cast<struct kinfo_proc*>(buf.data());
@@ -400,15 +411,19 @@ std::vector<ProcessInfo> enumerate_processes() {
         procs.push_back(std::move(pi));
     }
 
-    return procs;
+    return out;
 }
 
 #else
 
-std::vector<ProcessInfo> enumerate_processes() {
+ProcessEnumeration enumerate_processes_checked() {
     return {};
 }
 
 #endif
+
+std::vector<ProcessInfo> enumerate_processes() {
+    return enumerate_processes_checked().processes;
+}
 
 } // namespace yuzu::agent

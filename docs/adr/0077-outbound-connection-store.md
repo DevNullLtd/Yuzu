@@ -47,7 +47,8 @@ administrator, so it must not let the server be pointed at internal addresses.
 8. **One destination per connection** and a pause flag; no roles, no separate enabled flag.
 9. **Updates are optimistic.** A row carries a revision; an update states the one it read and is
    refused when it has moved.
-10. **A credential is sealed under the KEK operation lock.** `create` and `update` try the advisory
+10. **A credential is sealed under the KEK operation lock.** `create` and `update` with a
+    credential (a write that seals nothing does not) try the advisory
     lock that the rotate and re-wrap routes hold (`kek_op_lock.hpp`), shared and for the
     transaction, before any other lock, and seal inside it. A write commits before a rotation starts
     or seals after it ends, so no row is left on an old key by a race. A write that finds the lock
@@ -57,7 +58,10 @@ administrator, so it must not let the server be pointed at internal addresses.
     fails, a rotation or re-wrap asked for during a write is answered busy (writes that keep
     overlapping can keep it busy), and `GET .../kek/status` shows the lock as held for that moment.
     The transaction bounds its own idle time (15 s, or a stricter setting of the connection), so a
-    writer that died or froze does not keep the lock. Sealing before the transaction and sealing
+    writer that died or froze does not keep the lock, and the time it waits for the create lock or
+    the connection's row (2 s, or a stricter `lock_timeout`), so a write waiting on another write
+    cannot keep a rotation or re-wrap answered busy. A try-lock for those two was rejected: it
+    would refuse creates that only take turns. Sealing before the transaction and sealing
     again after the commit was rejected: a lost commit reply, a crash or a failed second write left
     the row on the old key. This covers one server process.
 

@@ -818,8 +818,10 @@ jobs:
           bash tests/shell/test_trusted_inputs_validate.sh    # the step that picks the BUILD COMMIT (#2832)
           bash tests/shell/test_release_legs_issue.sh         # release-legs-broken open/comment/close decision (Tier 2b)
           bash tests/shell/test_linux_concurrent_step.sh      # Linux test step: both halves' verdicts, kill switch, cancel/EXIT traps (~45 s)
+          bash tests/shell/test_ghcr_auth.sh                  # /test Phase 2 throwaway DOCKER_CONFIG + GHCR_TOKEN: token never in argv/output, dir removed on signals
           bash tests/shell/test_fork_dynamic_review_validate.sh  # quarantine-ref guard on the hosted fork review (#4471)
           bash tests/shell/test_trusted_fork_purge.sh            # trusted-fork cache-scope purge job (#4471)
+          python3 tests/test_cflite_fetch_corpora.py             # cflite corpora fetched by name; batch stops rather than overwrite one (#10137)
           bash tests/shell/test_vcpkg_baseline_bump.sh           # vcpkg bump PR: self-hosted approval gate + bump inventory
           bash tests/shell/test_cla_environment.sh               # CLA_REPO_ACCESS_TOKEN read only by cla.yml's job in the cla environment
           bash tests/shell/test_check_elf_floor.sh               # Linux ELF floor gate, ADR-2003 S0 (builds fixtures with gcc)
@@ -1985,6 +1987,9 @@ jobs:
           YUZU_TEST_SLOT_TIMEOUT_MIN: "30"
           # Kill switch (repository variable): exactly "1" runs the halves back to back.
           YUZU_CI_SEQUENTIAL_HALVES: ${{ vars.YUZU_CI_SEQUENTIAL_HALVES }}
+          # An oversize-image case (a sparse executable over the 512 MiB cap) that cannot make or run its
+          # fixture FAILs instead of SKIPping (tests/unit/test_helpers.hpp).
+          YUZU_REQUIRE_OVERSIZE_IMAGE_TESTS: "1"
         run: |
           LOGS="$BUILDDIR/meson-logs"
           mkdir -p "$LOGS"
@@ -2981,6 +2986,9 @@ jobs:
           # bam\State\UserSettings, CI run 43294719354, #7637), which SKIPs even with "1"; a refusal to open bam\State
           # for reading has not been measured and still FAILs.
           YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS: "1"
+          # A case whose fixture needs a volume this runner may not give (a stamp the descriptor hash trusts, alternate
+          # data streams) FAILs instead of SKIPping (tests/unit/test_helpers.hpp).
+          YUZU_REQUIRE_OVERSIZE_IMAGE_TESTS: "1"
           # The fixtures' key-name scope (YUZU_TEST_REGISTRY_SCOPE) is the job-level env above.
         run: |
           if [[ "${{ matrix.build_type }}" == "debug" ]]; then
@@ -3465,6 +3473,10 @@ jobs:
         # the Linux/Windows Test steps above. $GITHUB_WORKSPACE is set by the runner
         # agent itself on self-hosted BigMags too, so this absolute path resolves the
         # same way as on the GHA-hosted legs.
+        env:
+          # An oversize-image case (a sparse file over the 512 MiB cap) that cannot make its fixture FAILs
+          # instead of SKIPping (tests/unit/test_helpers.hpp).
+          YUZU_REQUIRE_OVERSIZE_IMAGE_TESTS: "1"
         run: |
           export YUZU_TEST_PROGRESS=1
           export YUZU_TEST_PROGRESS_FILE="$GITHUB_WORKSPACE/build-macos/meson-logs/progress.log"
@@ -3586,8 +3598,9 @@ jobs:
           echo "**${{ matrix.check }}: not built** — $why" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 
   # ── CI canary (PR-8 of overhaul plan) ─────────────────────────────────
-  # Detects whether a PR (or a push to main) touches CI infrastructure
-  # (workflows / actions / CI helper scripts). If it does, the canary leg
+  # Detects whether a PR (or a push to main or dev) touches CI infrastructure
+  # (workflows / actions / CI helper scripts) or a file the canary's vcpkg
+  # cache key hashes. If it does, the canary leg
   # runs the linux build on GHA-hosted ubuntu-24.04 — a fresh-disk runner
   # with no warm caches and no self-hosted assumptions — so workflow
   # regressions are caught against a vanilla environment BEFORE the
@@ -3608,11 +3621,13 @@ jobs:
   # copy of a byte-identical tree (six such duplicates were live at once,
   # against a 10 GB repo cache cap).
   #
-  # Known gap: the canary cache key hashes vcpkg.json /
-  # vcpkg-configuration.json / triplets/x64-linux.cmake, but the
-  # `ci-infrastructure` path class does not match those files. A manifest
-  # or baseline bump merged to dev therefore does not re-warm the new key
-  # until some unrelated CI-infra push lands.
+  # The canary cache key hashes vcpkg.json / vcpkg-configuration.json /
+  # triplets/x64-linux.cmake, and the `ci-infrastructure` path class matches
+  # the same files, so a change to one of them merged to dev runs the canary,
+  # which warms the new key once its vcpkg install completes. If that run is
+  # replaced while queued, or fails first, the key stays cold until the next
+  # canary run on dev. Add an input to one list, add it to the other
+  # (tests/shell/test_detect_code_change.sh compares them).
   detect-ci-changes:
     name: "Detect CI infrastructure changes"
     needs: [trusted_inputs]

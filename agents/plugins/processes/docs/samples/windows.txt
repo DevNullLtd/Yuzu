@@ -1,4 +1,4 @@
-captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM · leg-hash 9139daeb45d2
+captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id · leg-hash 85509cd48634
 == action=list
 proc|0|[System Process]
 proc|4|System
@@ -647,3 +647,7 @@ proc|6680|svchost.exe
 proc|12032|svchost.exe
 [result_status] UNDECLARED / UNKNOWN / 
 
+== action=detail name=winlogon.exe
+process|9400|7204|winlogon.exe|S-1-5-18|NT AUTHORITY\SYSTEM|ok|unsupported|1796980802822|528464|sleeping|11875000|15265792|2703360|4|279|20480|0|2|unsupported|16384|true|x64|134414544028220911|||||||||||
+summary||||||||||||||||||||||||complete||226|1|1|0|0|0|0|0|0
+[result_status] UNDECLARED / UNKNOWN / 

@@ -15,6 +15,7 @@
 #include <sqlite3.h>
 
 #include <yuzu/agent/plugin_loader.hpp>
+#include <yuzu/agent/walk_read.hpp>
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
 #include <yuzu/string_utils.hpp>
@@ -26,11 +27,16 @@
 #include "local_dispatcher.hpp"
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
+#include "utf8_path.hpp"
+#include "test_getenv.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <atomic>
 #include <filesystem>
+#include <future>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -76,7 +82,7 @@ fs::path find_plugin() {
 #pragma warning(push)
 #pragma warning(disable : 4996)
 #endif
-    const char* build_root = std::getenv("MESON_BUILD_ROOT");
+    const char* build_root = yuzu::test::get_env("MESON_BUILD_ROOT");
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
@@ -167,6 +173,23 @@ struct Running {
         yuzu::agent::LocalDispatcher dispatcher;
         return dispatcher.run(plugin->descriptor(), "configure", params);
     }
+    /// `find` for the digests named: the text outlives the call.
+    Result find(const std::string& digests, const char* after = nullptr, const char* sizes = nullptr,
+                const char* rehash = nullptr) {
+        std::vector<YuzuParam> params{{"digests", digests.c_str()}};
+        if (after != nullptr)
+            params.push_back({"after", after});
+        if (sizes != nullptr)
+            params.push_back({"sizes", sizes});
+        if (rehash != nullptr)
+            params.push_back({"rehash", rehash});
+        yuzu::agent::LocalDispatcher dispatcher;
+        return dispatcher.run(plugin->descriptor(), "find", params);
+    }
+    Result status() {
+        yuzu::agent::LocalDispatcher dispatcher;
+        return dispatcher.run(plugin->descriptor(), "status", {});
+    }
     /// The same call with values built at run time: the strings outlive the call.
     Result run_text(const std::vector<std::pair<std::string, std::string>>& named) {
         std::vector<YuzuParam> params;
@@ -234,6 +257,34 @@ void seed_switched_off_store(const fs::path& store) {
     off.enabled = false;
     off.budget_bytes = 0; // a ceiling of no pages: when the switch is on, every name is over it
     REQUIRE((*db)->update_settings(off).has_value());
+}
+
+/// The digest of 32 bytes of `b`, as a request spells it.
+std::string repeated_digest(const char* b) {
+    std::string out;
+    for (int i = 0; i < 32; ++i)
+        out += b;
+    return out;
+}
+
+/// One hashed file named `name` in `mount`, with the digest of `digest_byte`, written before the plugin loads. The
+/// host's roots stay excluded so the baseline walks nothing; a mount that is not an absolute path is the one no
+/// excluded root covers, so its names are not excluded.
+void seed_hashed_file(const fs::path& store, const char* mount, const char* name, const char* digest_byte) {
+    auto db = ImprintDb::open(store);
+    REQUIRE(db.has_value());
+    const auto volume = *(*db)->upsert_volume("vol-find", mount, "ext4", false, 1);
+    const auto root = *(*db)->ensure_dir(volume, std::nullopt, "", 0, 0);
+    FileInfo f;
+    f.volume_id = volume;
+    f.incarnation_known = true;
+    f.size = 48213;
+    const auto file = *(*db)->put_file(f);
+    REQUIRE((*db)->add_path(file, root, name).has_value());
+    exec_raw(store, std::format("UPDATE files SET hash_state = 'hashed', sha256 = x'{}', hashed_at = 1763251200 "
+                                "WHERE file_row = {}",
+                                repeated_digest(digest_byte), file)
+                        .c_str());
 }
 
 int throwing_leg() { throw std::runtime_error("injected"); }
@@ -491,6 +542,7 @@ TEST_CASE("imprint plugin: a malformed excluded directory list refuses the whole
         const auto rows = captured_rows(result.captured);
         REQUIRE(rows.size() == 1);
         CHECK(rows[0].rfind("error|", 0) == 0);
+        CHECK(rows[0].find("excluded_dirs") != std::string::npos); // each refusal names the setting it is about
         CHECK(stored_settings(r.store()) == before);
     }
 }
@@ -528,6 +580,75 @@ TEST_CASE("imprint plugin: a store that cannot be opened leaves the plugin loade
     CHECK(fs::is_directory(r.store()));
 }
 
+TEST_CASE("imprint plugin: init opens its store in a data directory named outside ASCII", "[imprint][actions]") {
+    ScratchDir parent{"yuzu_test_imprint_utf8_dir_"};
+    const fs::path data = parent.path / fs::path{u8"d\u00e9-\u4e2d"};
+    fs::create_directories(data);
+    auto plugin = load_plugin();
+    REQUIRE(plugin.has_value());
+    // the agent hands the directory over as UTF-8 text on every OS
+    yuzu::agent::StandalonePluginContext ctx{"imprint", {{"agent.data_dir", yuzu::shared::path_to_utf8(data)}}};
+    REQUIRE(plugin->descriptor()->init(ctx.get()) == 0);
+    yuzu::agent::LocalDispatcher dispatcher;
+    CHECK(dispatcher.run(plugin->descriptor(), "configure", {}).rc == 0);
+    plugin->descriptor()->shutdown(ctx.get());
+    CHECK(fs::exists(data / "imprint.db")); // under the directory's own name, not a mangled one
+}
+
+// The free-space probe `configure` makes for its indexing row is a bounded agent-core call, and it takes the flag
+// shutdown sets: a stalled data volume holds the configure for the give-up grace, not for the probe's whole deadline.
+TEST_CASE("imprint plugin: a configure stalled in its free-space probe ends when the plugin shuts down",
+          "[imprint][lifecycle]") {
+    static std::promise<void> inside;
+    static std::promise<void> release;
+    static std::atomic<int> entered;
+    inside = std::promise<void>{};
+    release = std::promise<void>{};
+    entered = 0;
+    static std::shared_future<void> gate;
+    gate = release.get_future().share();
+    auto inside_read = inside.get_future();
+
+    Running r;
+    r.seed_roots = false;
+    {
+        // The switch is off before the plugin loads, so the worker reads nothing and the probe below is the only
+        // bounded read the hook can meet.
+        auto db = ImprintDb::open(r.store());
+        REQUIRE(db.has_value());
+        SettingsChange change;
+        change.enabled = false;
+        change.excluded_dirs = host_roots();
+        REQUIRE((*db)->update_settings(change).has_value());
+    }
+    r.start();
+    bool released = false;
+    const auto open_gate = [&] {
+        if (!released) {
+            released = true;
+            release.set_value();
+        }
+    };
+    yuzu::agent::detail::set_walk_read_hook_for_test(+[] {
+        if (entered.fetch_add(1) == 0) {
+            inside.set_value();
+            gate.wait();
+        }
+    });
+    auto configure = std::async(std::launch::async, [&] { return r.run(); });
+    // Declared after `configure`: a failing REQUIRE ends the stalled read before the future waits for it.
+    const yuzu::test::ScopeExit cleanup{[&] {
+        yuzu::agent::detail::set_walk_read_hook_for_test(nullptr);
+        open_gate();
+    }};
+    REQUIRE(inside_read.wait_for(std::chrono::seconds{60}) == std::future_status::ready); // the probe is stalled
+
+    r.stop(); // sets the flag the probe holds; the gate stays closed
+    CHECK(configure.wait_for(yuzu::agent::kWalkSpaceDeadline - std::chrono::seconds{1}) == std::future_status::ready);
+    open_gate();
+    CHECK(configure.get().rc == 0);
+}
+
 TEST_CASE("imprint plugin: an unknown action is refused with its name escaped", "[imprint][actions]") {
     Running r;
     r.start();
@@ -539,16 +660,19 @@ TEST_CASE("imprint plugin: an unknown action is refused with its name escaped", 
     CHECK(rows[0] == "unknown action: " + yuzu::util::safe_output_field("no|such\naction"));
 }
 
-TEST_CASE("imprint plugin: the descriptor declares configure supported on every OS", "[imprint][actions]") {
+TEST_CASE("imprint plugin: the descriptors declare configure, find and status supported on every OS", "[imprint][actions]") {
     auto plugin = load_plugin();
     REQUIRE(plugin.has_value());
     const YuzuPluginDescriptor* d = plugin->descriptor();
-    REQUIRE(d->action_descriptor_count == 1);
-    const auto& a = d->action_descriptors[0];
-    CHECK(std::string{a.action} == "configure");
-    CHECK(a.linux_leg.support == YUZU_SUPPORT_SUPPORTED);
-    CHECK(a.macos_leg.support == YUZU_SUPPORT_SUPPORTED);
-    CHECK(a.windows_leg.support == YUZU_SUPPORT_SUPPORTED);
+    REQUIRE(d->action_descriptor_count == 3);
+    std::size_t at = 0;
+    for (const char* action : {"configure", "find", "status"}) {
+        const auto& a = d->action_descriptors[at++];
+        CHECK(std::string{a.action} == action);
+        CHECK(a.linux_leg.support == YUZU_SUPPORT_SUPPORTED);
+        CHECK(a.macos_leg.support == YUZU_SUPPORT_SUPPORTED);
+        CHECK(a.windows_leg.support == YUZU_SUPPORT_SUPPORTED);
+    }
 }
 
 TEST_CASE("imprint plugin: switching on through configure wakes the worker, which evicts to the budget",
@@ -721,4 +845,326 @@ TEST_CASE("imprint contained: a leg that throws runs the handler once and answer
                         throw std::runtime_error("handler");
                     }) == 1);
     CHECK(handled == 3);
+}
+
+namespace {
+CancelFlag fresh_flag() { return std::make_shared<std::atomic<bool>>(false); }
+} // namespace
+
+TEST_CASE("imprint steps: each step holds a flag of its own and no flag is ever cleared", "[imprint][steps]") {
+    StepFlags steps{fresh_flag()};
+    steps.interrupt(); // a change before any step has nothing to end
+    const CancelFlag first = steps.begin(fresh_flag());
+    CHECK_FALSE(first->load());
+    steps.interrupt(); // a committed change ends the step in flight
+    CHECK(first->load());
+    const CancelFlag second = steps.begin(fresh_flag());
+    CHECK(second != first);
+    CHECK_FALSE(second->load()); // a later step reads the new settings and runs
+    CHECK(first->load());        // the first still reads set after the second began
+    steps.interrupt();
+    CHECK(second->load());
+    CHECK(first->load());
+    CHECK_FALSE(steps.shutdown_flag()->load()); // a settings change is not a shutdown
+}
+
+TEST_CASE("imprint steps: after shutdown every step is born set", "[imprint][steps]") {
+    StepFlags steps{fresh_flag()};
+    const CancelFlag running = steps.begin(fresh_flag());
+    const CancelFlag outside = steps.shutdown_flag();
+    CHECK_FALSE(outside->load());
+    steps.latch();
+    CHECK(running->load());
+    CHECK(outside->load()); // a call that belongs to no step ends too
+    CHECK(steps.shutdown_flag() == outside);
+    const CancelFlag later = steps.begin(fresh_flag());
+    CHECK(later->load());
+    CHECK(running->load());
+}
+
+TEST_CASE("imprint worker: a wake ends a nap", "[imprint][worker]") {
+    std::promise<void> napping;
+    std::promise<bool> ended;
+    auto ended_at = ended.get_future();
+    MaintenanceWorker worker(
+        [&](const TickEnv& env) {
+            napping.set_value();
+            ended.set_value(env.nap(std::chrono::hours{1})); // true: a stop or a wake ended it
+            return TickOutcome::idle;
+        },
+        std::chrono::hours{1});
+    napping.get_future().wait();
+    worker.wake();
+    REQUIRE(ended_at.wait_for(std::chrono::seconds{30}) == std::future_status::ready);
+    CHECK(ended_at.get());
+}
+
+TEST_CASE("imprint plugin: find answers a stored match with the trailer last and counted", "[imprint][actions][find]") {
+    Running r;
+    r.seed_roots = false;
+    exclude_host_roots(r.store());
+    seed_hashed_file(r.store(), "vol/find", "report.pdf", "07");
+    r.start();
+    const auto result = r.find(repeated_digest("07"));
+    CHECK(result.rc == 0);
+    CHECK(result.result_status == YUZU_RESULT_STATUS_OK);
+    const auto rows = captured_rows(result.captured);
+    REQUIRE(rows.size() >= 2);
+    const std::string head = "match|" + repeated_digest("07") + "|vol/find/report.pdf|48213|1763251200|vol=";
+    CHECK(rows.front().rfind(head, 0) == 0);
+    CHECK(rows.front().ends_with("|indexed|more=0"));
+    CHECK(rows.back().rfind("find|ok|-|digests=1|matches=1|unverified=0|cut=0|unnamed=0|", 0) == 0);
+    CHECK(rows.back().ends_with("|rows=" + std::to_string(rows.size() - 1)));
+    CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("find|", 0) == 0; }) == 1);
+}
+
+TEST_CASE("imprint plugin: find reports no match for a digest the index does not hold, with its coverage",
+          "[imprint][actions][find]") {
+    Running r;
+    r.start();
+    const auto result = r.find(repeated_digest("0a"));
+    CHECK(result.rc == 0);
+    CHECK(result.result_status == YUZU_RESULT_STATUS_OK);
+    const auto rows = captured_rows(result.captured);
+    REQUIRE(rows.size() >= 2);
+    CHECK(std::ranges::none_of(rows, [](const std::string& row) { return row.rfind("match|", 0) == 0; }));
+    CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("coverage|", 0) == 0; }) == 1);
+    CHECK(rows.back().rfind("find|ok|-|digests=1|matches=0|", 0) == 0);
+}
+
+TEST_CASE("imprint plugin: find refuses a request it cannot read with the trailer alone", "[imprint][actions][find]") {
+    Running r;
+    r.start();
+    for (const auto& [digests, token] : std::vector<std::pair<std::string, const char*>>{
+             {"", "no_digests"},
+             {std::string(63, 'a'), "bad_digests"},
+             {std::string(63, 'a') + "g", "bad_digests"},
+             {std::string(65 * 64, 'a'), "too_many_digests"}}) {
+        INFO(token);
+        const auto result = r.find(digests);
+        CHECK(result.rc == 1);
+        CHECK(result.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
+        CHECK(result.result_provenance == std::string{"imprint:"} + token);
+        const auto rows = captured_rows(result.captured);
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0] == std::string{"find|invalid|"} + token +
+                             "|digests=0|matches=0|unverified=0|cut=0|unnamed=0|volumes=0|gaps=0|rows=0");
+    }
+}
+
+TEST_CASE("imprint plugin: find resumes after a position and refuses one it cannot read", "[imprint][actions][find]") {
+    Running r;
+    r.seed_roots = false;
+    exclude_host_roots(r.store());
+    seed_hashed_file(r.store(), "vol/find", "report.pdf", "07");
+    r.start();
+    // after the only name: no further match, and the answer still ends with its trailer
+    const auto past = r.find(repeated_digest("07"), "1.1");
+    CHECK(past.rc == 0);
+    const auto rows = captured_rows(past.captured);
+    CHECK(std::ranges::none_of(rows, [](const std::string& row) { return row.rfind("match|", 0) == 0; }));
+    CHECK(rows.back().rfind("find|ok|-|digests=1|matches=0|", 0) == 0);
+    // a malformed position, and a position with two digests
+    for (const auto& [digests, after] : std::vector<std::pair<std::string, const char*>>{
+             {repeated_digest("07"), "1"}, {repeated_digest("07") + repeated_digest("08"), "1.1"}}) {
+        const auto refused = r.find(digests, after);
+        CHECK(refused.rc == 1);
+        CHECK(refused.result_provenance == "imprint:bad_after");
+        const auto refused_rows = captured_rows(refused.captured);
+        REQUIRE(refused_rows.size() == 1);
+        CHECK(refused_rows[0].rfind("find|invalid|bad_after|digests=0|", 0) == 0);
+    }
+}
+
+TEST_CASE("imprint plugin: find while the switch is off reports no match and reads partial", "[imprint][actions][find]") {
+    Running r;
+    r.seed_roots = false;
+    exclude_host_roots(r.store());
+    seed_hashed_file(r.store(), "vol/find", "report.pdf", "07");
+    r.start();
+    REQUIRE(r.run({{"enabled", "false"}}).rc == 0);
+    const auto result = r.find(repeated_digest("07"));
+    CHECK(result.rc == 0);
+    CHECK(result.result_status == YUZU_RESULT_STATUS_OK);
+    CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    const auto rows = captured_rows(result.captured);
+    CHECK(std::ranges::none_of(rows, [](const std::string& row) { return row.rfind("match|", 0) == 0; }));
+    CHECK(std::ranges::any_of(rows, [](const std::string& row) { return row.rfind("coverage|partial|", 0) == 0 && row.find("off=1") != std::string::npos; }));
+    CHECK(rows.back().rfind("find|ok|-|digests=1|matches=0|", 0) == 0);
+}
+
+TEST_CASE("imprint plugin: find does not report a match under an excluded directory", "[imprint][actions][find]") {
+    Running r; // the host's roots are excluded, and the seeded mount is below one
+    r.seed_roots = false;
+    seed_hashed_file(r.store(), host_roots().front().c_str(), "hidden.bin", "07");
+    exclude_host_roots(r.store());
+    r.start();
+    const auto result = r.find(repeated_digest("07"));
+    CHECK(result.rc == 0);
+    const auto rows = captured_rows(result.captured);
+    CHECK(std::ranges::none_of(rows, [](const std::string& row) { return row.rfind("match|", 0) == 0; }));
+    CHECK(std::ranges::any_of(rows, [](const std::string& row) { return row.rfind("coverage|partial|", 0) == 0 && row.find("excluded=1") != std::string::npos; }));
+    CHECK(rows.back().rfind("find|ok|-|digests=1|matches=0|", 0) == 0);
+}
+
+TEST_CASE("imprint plugin: find with no store answers a failed trailer", "[imprint][actions][find]") {
+    Running r;
+    r.seed_roots = false;
+    REQUIRE(fs::create_directory(r.store()));
+    r.start();
+    const auto result = r.find(repeated_digest("07"));
+    CHECK(result.rc == 1);
+    CHECK(result.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    CHECK(result.result_provenance == "imprint:store_unavailable");
+    const auto rows = captured_rows(result.captured);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].rfind("find|failed|store_unavailable|", 0) == 0);
+}
+
+TEST_CASE("imprint plugin: status answers the state, the store and the volumes with its trailer last",
+          "[imprint][actions][status]") {
+    Running r;
+    r.seed_roots = false;
+    exclude_host_roots(r.store());
+    seed_hashed_file(r.store(), "vol/status", "report.pdf", "07");
+    r.start();
+    const auto result = r.status();
+    CHECK(result.rc == 0);
+    CHECK(result.result_status == YUZU_RESULT_STATUS_OK);
+    const auto rows = captured_rows(result.captured);
+    REQUIRE(rows.size() >= 6);
+    CHECK(rows.front().rfind("indexing|state|", 0) == 0);
+    CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("store|", 0) == 0; }) == 3);
+    CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("baseline|", 0) == 0; }) == 1);
+    CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("tags|key|", 0) == 0; }) == 1);
+    CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("coverage|", 0) == 0; }) == 1);
+    CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("volume|", 0) == 0; }) >= 1);
+    CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("status|", 0) == 0; }) == 1);
+    CHECK(rows.back().rfind("status|ok|-|volumes=", 0) == 0);
+    CHECK(rows.back().ends_with("|rows=" + std::to_string(rows.size() - 1)));
+}
+
+TEST_CASE("imprint plugin: status names each excluded directory no walk has reached", "[imprint][actions][status]") {
+    Running r;
+    r.seed_roots = false;
+    exclude_host_roots(r.store());
+    r.start();
+    const auto rows = captured_rows(r.status().captured);
+    const auto roots = host_roots();
+    const auto named = std::ranges::count_if(rows, [](const std::string& row) {
+        return row.rfind("exclusion|", 0) == 0 && row.ends_with("|not_seen");
+    });
+    CHECK(static_cast<std::size_t>(named) == roots.size());
+    CHECK(rows.back().find("|exclusions=" + std::to_string(roots.size()) + "|") != std::string::npos);
+}
+
+TEST_CASE("imprint plugin: status while the switch is off reads partial and says why", "[imprint][actions][status]") {
+    Running r;
+    r.seed_roots = false;
+    exclude_host_roots(r.store());
+    r.start();
+    REQUIRE(r.run({{"enabled", "false"}}).rc == 0);
+    const auto result = r.status();
+    CHECK(result.rc == 0);
+    CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    const auto rows = captured_rows(result.captured);
+    CHECK(rows.front() == "indexing|state|off");
+    CHECK(std::ranges::any_of(rows, [](const std::string& row) { return row == "baseline|off"; }));
+    CHECK(std::ranges::any_of(rows, [](const std::string& row) { return row.rfind("tags|key|", 0) == 0; }));
+    CHECK(std::ranges::any_of(rows, [](const std::string& row) { return row.rfind("coverage|partial|", 0) == 0 && row.find("off=1") != std::string::npos; }));
+}
+
+TEST_CASE("imprint plugin: status with no store answers a failed trailer", "[imprint][actions][status]") {
+    Running r;
+    r.seed_roots = false;
+    REQUIRE(fs::create_directory(r.store()));
+    r.start();
+    const auto result = r.status();
+    CHECK(result.rc == 1);
+    CHECK(result.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    CHECK(result.result_provenance == "imprint:store_unavailable");
+    const auto rows = captured_rows(result.captured);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].rfind("status|failed|store_unavailable|", 0) == 0);
+}
+
+TEST_CASE("imprint plugin: find refuses sizes it cannot read with the trailer alone", "[imprint][actions][find]") {
+    Running r;
+    r.start();
+    std::string many;
+    for (int i = 0; i < 65; ++i)
+        many += (many.empty() ? "" : ",") + std::to_string(i);
+    for (const auto& [sizes, token] : std::vector<std::pair<std::string, const char*>>{
+             {"12,,13", "bad_sizes"}, {"-1", "bad_sizes"}, {"abc", "bad_sizes"}, {many, "too_many_sizes"}}) {
+        INFO(token);
+        const auto result = r.find(repeated_digest("07"), nullptr, sizes.c_str());
+        CHECK(result.rc == 1);
+        CHECK(result.result_provenance == std::string{"imprint:"} + token);
+        const auto rows = captured_rows(result.captured);
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].rfind(std::string{"find|invalid|"} + token + "|digests=0|", 0) == 0);
+    }
+}
+
+TEST_CASE("imprint plugin: find reports a stored match whatever size it names", "[imprint][actions][find]") {
+    Running r;
+    r.seed_roots = false;
+    exclude_host_roots(r.store());
+    seed_hashed_file(r.store(), "vol/find", "report.pdf", "07");
+    r.start();
+    const auto result = r.find(repeated_digest("07"), nullptr, "1");
+    CHECK(result.rc == 0);
+    const auto rows = captured_rows(result.captured);
+    CHECK(rows.front().rfind("match|" + repeated_digest("07") + "|vol/find/report.pdf|", 0) == 0);
+    CHECK(rows.back().rfind("find|ok|-|digests=1|matches=1|", 0) == 0);
+}
+
+TEST_CASE("imprint plugin: a lookup made while the index is paused is released by the worker's tick, not by its wait",
+          "[imprint][actions][find]") {
+    Running r;
+    r.seed_roots = false;
+    exclude_host_roots(r.store());
+    seed_hashed_file(r.store(), "vol/find", "report.pdf", "07");
+    r.start();
+    // a floor no disk meets: the switch is on, the index is paused, and the tick ends without going on, which
+    // releases the ticket. A lookup that waited its time out would read `budget`, not `not_running`.
+    REQUIRE(r.run({{"free_disk_floor_bytes", "4611686018427387904"}}).rc == 0);
+    const auto result = r.find(repeated_digest("07"), nullptr, "48213", "true");
+    CHECK(result.rc == 0);
+    CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    const auto rows = captured_rows(result.captured);
+    REQUIRE(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("unverified|", 0) == 0; }) == 1);
+    const auto& unverified = *std::ranges::find_if(rows, [](const std::string& row) { return row.rfind("unverified|", 0) == 0; });
+    CHECK(unverified.find("|not_running|more=") != std::string::npos);
+}
+
+TEST_CASE("imprint plugin: find refuses a rehash value it cannot read with the trailer alone", "[imprint][actions][find]") {
+    Running r;
+    r.start();
+    const auto result = r.find(repeated_digest("07"), nullptr, nullptr, "yes");
+    CHECK(result.rc == 1);
+    CHECK(result.result_provenance == "imprint:bad_rehash");
+    const auto rows = captured_rows(result.captured);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].rfind("find|invalid|bad_rehash|digests=0|", 0) == 0);
+}
+
+TEST_CASE("imprint plugin: a rehash of a file the device cannot read again reports it unverified and reads partial",
+          "[imprint][actions][find]") {
+    Running r;
+    r.seed_roots = false;
+    exclude_host_roots(r.store());
+    seed_hashed_file(r.store(), "vol/find", "report.pdf", "07");
+    r.start();
+    // the seeded file is on no volume of this device: the worker cannot read it, and says why
+    const auto result = r.find(repeated_digest("07"), nullptr, nullptr, "true");
+    CHECK(result.rc == 0);
+    CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    const auto rows = captured_rows(result.captured);
+    CHECK(std::ranges::none_of(rows, [](const std::string& row) { return row.rfind("match|", 0) == 0; }));
+    REQUIRE(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("unverified|", 0) == 0; }) == 1);
+    const auto& unverified = *std::ranges::find_if(rows, [](const std::string& row) { return row.rfind("unverified|", 0) == 0; });
+    CHECK(unverified.rfind("unverified|" + repeated_digest("07") + "|vol/find/report.pdf|-|-|vol=", 0) == 0);
+    CHECK(rows.back().rfind("find|ok|-|digests=1|matches=0|unverified=1|", 0) == 0);
+    CHECK(std::ranges::any_of(rows, [](const std::string& row) { return row.rfind("coverage|partial|", 0) == 0 && row.find("unverified=1") != std::string::npos; }));
 }

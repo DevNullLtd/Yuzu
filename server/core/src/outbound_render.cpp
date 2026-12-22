@@ -137,6 +137,7 @@ struct Env {
     const VariableValues& values;
     std::string_view wire_key;
     bool wire_key_in_body;
+    std::string_view request_id;
 };
 
 /// The text of a variable the template names; nullptr when the definition does not declare it.
@@ -360,6 +361,13 @@ Check BodyWriter::placeholder(const Json& j) {
             return Fault::BadDefinition;
         return put_string(env_.wire_key, false);
     }
+    if (it.key() == "$request_id") {
+        if (!it->is_boolean() || !it->get<bool>())
+            return Fault::BadDefinition;
+        if (!is_wire_key(env_.request_id))
+            return Fault::BadServerValue;
+        return put_string(env_.request_id, false);
+    }
     return Fault::BadDefinition;
 }
 
@@ -486,7 +494,7 @@ std::expected<RenderedRequest, RenderFault> render(const RequestDefinition& def,
     if (const auto f = check_auth(def, in.auth, key))
         return std::unexpected(*f);
 
-    const Env env{*vars, in.variables, in.wire_key, key.in_body};
+    const Env env{*vars, in.variables, in.wire_key, key.in_body, in.request_id};
     RenderedRequest out;
     out.method = def.method;
     out.auth = in.auth;
@@ -526,6 +534,39 @@ std::expected<std::string, RenderFault> canonical_variable_bytes(const RequestDe
         put_field(out, name);
         put_field(out, ::yuzu::server::outbound::name(vars->at(name)->type));
         put_field(out, text);
+    }
+    return out;
+}
+
+std::optional<VariableValues> decode_canonical_variables(std::string_view bytes) {
+    VariableValues out;
+    std::size_t pos = 0;
+    const auto field = [&]() -> std::optional<std::string_view> {
+        if (bytes.size() - pos < 4)
+            return std::nullopt;
+        std::size_t n = 0;
+        for (std::size_t i = 0; i < 4; ++i)
+            n = (n << 8) | static_cast<unsigned char>(bytes[pos + i]);
+        pos += 4;
+        if (bytes.size() - pos < n)
+            return std::nullopt;
+        const auto view = bytes.substr(pos, n);
+        pos += n;
+        return view;
+    };
+    std::string previous;
+    bool first = true;
+    while (pos < bytes.size()) {
+        const auto name = field();
+        const auto type = name ? field() : std::nullopt;
+        const auto text = type ? field() : std::nullopt;
+        if (!text)
+            return std::nullopt;
+        if (!first && !(previous < *name))
+            return std::nullopt;
+        previous = std::string{*name};
+        first = false;
+        out.emplace(std::string{*name}, std::string{*text});
     }
     return out;
 }

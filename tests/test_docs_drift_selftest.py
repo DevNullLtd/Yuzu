@@ -111,6 +111,7 @@ class PinnedPolicy(unittest.TestCase):
             "server/core/src/server_ota_options.hpp",
             "server/core/src/server_gateway_peer_options.hpp",
             "server/core/src/server_guardian_reconcile_options.hpp",
+            "server/core/src/server_four_eyes_options.hpp",
             "agents/core/src/main.cpp",
         ))
 

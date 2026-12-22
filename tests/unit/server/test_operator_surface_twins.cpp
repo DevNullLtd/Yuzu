@@ -46,7 +46,7 @@
 #include "approval_manager.hpp"
 #include "authz_model.hpp"
 #include "capability_decls/core_dispatch_capabilities.hpp"
-#include "capability_decls/plugin_action_catalogue_a.hpp"
+#include "capability_decls/plugin_action_catalogue_files.hpp"
 #include "command_capability.hpp"
 #include "dispatch_denial_text.hpp"
 #include "execution_tracker.hpp"
@@ -158,12 +158,12 @@ yuzu::test::PgTestTemplate twins_instr_tpl{"optwinsinstr", [](const std::string&
 
 TEST_CASE("arming_check composition: unclassified plugin.action denies (ADR-0033 §2)",
           "[server][routes][mcp][pg]") {
-    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_a()};
+    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_files()};
     TWINS_RBAC(rbac);
     rbac.set_rbac_enabled(true);
     REQUIRE(rbac.assign_role(PrincipalRole{"user", "alice", "Administrator"}).has_value());
 
-    // "no.such.plugin"/"nope" is not in plugin_action_catalogue_a() — a
+    // "no.such.plugin"/"nope" is not in plugin_action_catalogue_files() — a
     // missing classification means the capability does not exist (ADR-0033
     // §2), never a permissive default, even for an Administrator principal.
     CHECK_FALSE(compose_arming_check(registry, &rbac, "alice", "no.such.plugin", "nope"));
@@ -171,8 +171,8 @@ TEST_CASE("arming_check composition: unclassified plugin.action denies (ADR-0033
 
 TEST_CASE("arming_check composition: null/closed RbacStore denies fail-closed",
           "[server][routes][mcp]") {
-    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_a()};
-    CHECK_FALSE(compose_arming_check(registry, nullptr, "alice", "filesystem", "exists"));
+    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_files()};
+    CHECK_FALSE(compose_arming_check(registry, nullptr, "alice", "files", "exists"));
 }
 
 TEST_CASE("arming_check composition: a system_reserved capability is refused to every operator "
@@ -186,12 +186,12 @@ TEST_CASE("arming_check composition: a system_reserved capability is refused to 
     // operator-referencable — and reach the fleet under system authority.
     //
     // The registry is composed over BOTH fragments deliberately:
-    // `plugin_action_catalogue_a()` declares no system_reserved row at all
-    // (see its header note), so a registry built from it alone cannot
+    // `plugin_action_catalogue_files()` declares no system_reserved row at
+    // all, so a registry built from it alone cannot
     // express this case — which is part of why the old mirror never covered
     // it. `echo.fleet_snapshot` is declared by the core fragment.
     CommandCapabilityRegistry registry{capdecls::core_dispatch_capabilities(),
-                                       capdecls::plugin_action_catalogue_a()};
+                                       capdecls::plugin_action_catalogue_files()};
 
     TWINS_RBAC(rbac);
     rbac.set_rbac_enabled(true);
@@ -212,45 +212,45 @@ TEST_CASE("arming_check composition: a system_reserved capability is refused to 
     // Sanity: a non-reserved row in the same composed registry still admits,
     // so the denial above is specific to system_reserved and not the
     // composition failing wholesale.
-    CHECK(compose_arming_check(registry, &rbac, "alice", "filesystem", "exists"));
+    CHECK(compose_arming_check(registry, &rbac, "alice", "files", "exists"));
 }
 
 TEST_CASE("arming_check composition: RBAC off arms for a human but never for an engine principal "
           "(#6204)",
           "[server][routes][mcp][pg]") {
-    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_a()};
+    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_files()};
     TWINS_RBAC(rbac);
     rbac.set_rbac_enabled(false);
     REQUIRE_FALSE(rbac.is_rbac_enabled());
-    CHECK(compose_arming_check(registry, &rbac, "alice", "filesystem", "exists"));
-    CHECK_FALSE(compose_arming_check(registry, &rbac, "engine:vuln", "filesystem", "exists"));
+    CHECK(compose_arming_check(registry, &rbac, "alice", "files", "exists"));
+    CHECK_FALSE(compose_arming_check(registry, &rbac, "engine:vuln", "files", "exists"));
 }
 
 TEST_CASE("arming_check composition: RBAC off, a creator who is no longer admin cannot arm a "
           "non-Read pair, but still arms a Read pair (WP06 F53)",
           "[server][routes][mcp][pg]") {
-    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_a()};
+    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_files()};
     TWINS_RBAC(rbac);
     rbac.set_rbac_enabled(false);
     REQUIRE_FALSE(rbac.is_rbac_enabled());
-    // filesystem.create_temp is a Write-class pair; filesystem.exists is Read.
-    CHECK(compose_arming_check(registry, &rbac, "alice", "filesystem", "create_temp",
+    // files.create_temp is a Write-class pair; files.exists is Read.
+    CHECK(compose_arming_check(registry, &rbac, "alice", "files", "create_temp",
                                /*legacy_admin=*/true));
-    CHECK_FALSE(compose_arming_check(registry, &rbac, "alice", "filesystem", "create_temp",
+    CHECK_FALSE(compose_arming_check(registry, &rbac, "alice", "files", "create_temp",
                                      /*legacy_admin=*/false));
-    CHECK(compose_arming_check(registry, &rbac, "alice", "filesystem", "exists",
+    CHECK(compose_arming_check(registry, &rbac, "alice", "files", "exists",
                                /*legacy_admin=*/false));
     // An engine principal is never armed under legacy-open, admin bit or not.
-    CHECK_FALSE(compose_arming_check(registry, &rbac, "engine:vuln", "filesystem", "exists",
+    CHECK_FALSE(compose_arming_check(registry, &rbac, "engine:vuln", "files", "exists",
                                      /*legacy_admin=*/true));
-    CHECK_FALSE(compose_arming_check(registry, &rbac, "engine:vuln", "filesystem", "create_temp",
+    CHECK_FALSE(compose_arming_check(registry, &rbac, "engine:vuln", "files", "create_temp",
                                      /*legacy_admin=*/true));
 }
 
 TEST_CASE("arming_check composition: tri-state - an auth-store fault is UNAVAILABLE, and the "
           "admin lookup is lazy (WP06 F53)",
           "[server][routes][mcp][pg]") {
-    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_a()};
+    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_files()};
     TWINS_RBAC(rbac);
     rbac.set_rbac_enabled(false);
     int lookups = 0;
@@ -259,38 +259,41 @@ TEST_CASE("arming_check composition: tri-state - an auth-store fault is UNAVAILA
         return std::unexpected(std::string("auth store error"));
     };
     // Non-Read pair, RBAC off: the lookup runs and its fault is reported as UNAVAILABLE.
-    auto r = schedule_arming_permitted(registry, &rbac, "alice", "filesystem", "create_temp", {}, fault);
+    auto r = schedule_arming_permitted(registry, &rbac, "alice", "files", "create_temp", {}, fault);
     CHECK_FALSE(r.has_value());
     CHECK(lookups == 1);
     // Read pair: never consults the auth store.
-    auto rd = schedule_arming_permitted(registry, &rbac, "alice", "filesystem", "exists", {}, fault);
+    auto rd = schedule_arming_permitted(registry, &rbac, "alice", "files", "exists", {}, fault);
     REQUIRE(rd.has_value());
     CHECK(*rd);
     CHECK(lookups == 1);
     // Engine principal: denied without a lookup.
-    auto en = schedule_arming_permitted(registry, &rbac, "engine:x", "filesystem", "create_temp", {}, fault);
+    auto en =
+        schedule_arming_permitted(registry, &rbac, "engine:x", "files", "create_temp", {}, fault);
     REQUIRE(en.has_value());
     CHECK_FALSE(*en);
     CHECK(lookups == 1);
     // RBAC enforced: the legacy lookup is not consulted at all.
     rbac.set_rbac_enabled(true);
-    (void)schedule_arming_permitted(registry, &rbac, "alice", "filesystem", "create_temp", {}, fault);
+    (void)schedule_arming_permitted(registry, &rbac, "alice", "files", "create_temp", {}, fault);
     CHECK(lookups == 1);
 }
 
 TEST_CASE("arming_check composition: enforced RBAC with an unreadable grant store is UNAVAILABLE "
           "(held), never DENIED; a null or unopened store is UNAVAILABLE too (WP06 F53)",
           "[server][routes][mcp][pg]") {
-    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_a()};
+    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_files()};
     TWINS_RBAC(rbac);
     rbac.set_rbac_enabled(true);
     REQUIRE(rbac.assign_role(PrincipalRole{"user", "alice", "Administrator"}).has_value());
     auto never = []() -> ArmingResult { return false; };
     // Healthy: a definitive answer either way.
-    auto granted = schedule_arming_permitted(registry, &rbac, "alice", "filesystem", "exists", {}, never);
+    auto granted =
+        schedule_arming_permitted(registry, &rbac, "alice", "files", "exists", {}, never);
     REQUIRE(granted.has_value());
     CHECK(*granted);
-    auto denied = schedule_arming_permitted(registry, &rbac, "nobody", "filesystem", "exists", {}, never);
+    auto denied =
+        schedule_arming_permitted(registry, &rbac, "nobody", "files", "exists", {}, never);
     REQUIRE(denied.has_value());
     CHECK_FALSE(*denied);
     // The role table cannot be read: the question has no answer, so it is not a denial.
@@ -300,23 +303,23 @@ TEST_CASE("arming_check composition: enforced RBAC with an unreadable grant stor
         yuzu::server::pg::PgResult dr{PQexec(c.get(), "DROP TABLE rbac_store.principal_roles CASCADE")};
         REQUIRE(dr.ok());
     }
-    auto faulted = schedule_arming_permitted(registry, &rbac, "bob", "filesystem", "exists", {}, never);
+    auto faulted = schedule_arming_permitted(registry, &rbac, "bob", "files", "exists", {}, never);
     CHECK_FALSE(faulted.has_value());
     // No store wired: also unavailable (held), not a recorded denial.
-    auto none = schedule_arming_permitted(registry, nullptr, "alice", "filesystem", "exists", {}, never);
+    auto none = schedule_arming_permitted(registry, nullptr, "alice", "files", "exists", {}, never);
     CHECK_FALSE(none.has_value());
 }
 
 TEST_CASE("arming_check composition: an unconfirmed enforcement view permits a held grant, and no "
           "grant is UNAVAILABLE, never DENIED",
           "[server][routes][mcp][pg]") {
-    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_a()};
+    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_files()};
     TWINS_RBAC(rbac);
     REQUIRE_FALSE(rbac.is_rbac_enabled());
     REQUIRE(rbac.assign_role(PrincipalRole{"user", "alice", "Administrator"}).has_value());
     auto never = []() -> ArmingResult { return false; };
     const auto ask = [&](const char* who) {
-        return schedule_arming_permitted(registry, &rbac, who, "filesystem", "exists", {}, never);
+        return schedule_arming_permitted(registry, &rbac, who, "files", "exists", {}, never);
     };
     // A fresh view, RBAC off: the legacy rule, whatever the grants say.
     CHECK(ask("nobody").value());
@@ -440,33 +443,33 @@ TEST_CASE("stored_creator_exists: an account that resolves exists whatever its r
 
 TEST_CASE("arming_check composition: RBAC legacy-open (disabled) admits regardless of grant",
           "[server][routes][mcp][pg]") {
-    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_a()};
+    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_files()};
     TWINS_RBAC(rbac);
     // Fresh store defaults to rbac_enabled=false (legacy-open) — no
     // set_rbac_enabled(true) call here, on purpose.
-    CHECK(compose_arming_check(registry, &rbac, "nobody-with-no-role", "filesystem", "exists"));
+    CHECK(compose_arming_check(registry, &rbac, "nobody-with-no-role", "files", "exists"));
 }
 
 TEST_CASE("arming_check composition: RBAC enabled + granted principal admits",
           "[server][routes][mcp][pg]") {
-    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_a()};
+    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_files()};
     TWINS_RBAC(rbac);
     rbac.set_rbac_enabled(true);
-    // filesystem.exists classifies to FileRetrieval:Read (plugin_action_catalogue_a.hpp);
+    // files.exists classifies to FileRetrieval:Read (plugin_action_catalogue_files.hpp);
     // Administrator holds every (securable, operation) pair (rbac_store.cpp's
     // seed_defaults() generic grant loop).
     REQUIRE(rbac.assign_role(PrincipalRole{"user", "alice", "Administrator"}).has_value());
-    CHECK(compose_arming_check(registry, &rbac, "alice", "filesystem", "exists"));
+    CHECK(compose_arming_check(registry, &rbac, "alice", "files", "exists"));
 }
 
 TEST_CASE("arming_check composition: RBAC enabled + ungranted principal denies",
           "[server][routes][mcp][pg]") {
-    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_a()};
+    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_files()};
     TWINS_RBAC(rbac);
     rbac.set_rbac_enabled(true);
     // "bob" holds no role at all -> check_permission's collect_roles
     // returns empty -> false.
-    CHECK_FALSE(compose_arming_check(registry, &rbac, "bob", "filesystem", "exists"));
+    CHECK_FALSE(compose_arming_check(registry, &rbac, "bob", "files", "exists"));
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -490,7 +493,7 @@ struct Harness {
     ApprovalManager approvals{instr_pool};
     InstructionStore is;
 
-    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_a()};
+    CommandCapabilityRegistry registry{capdecls::plugin_action_catalogue_files()};
     // Postgres-backed (ADR-0041): the store is constructed by the TEST_CASE
     // via TWINS_RBAC (which carries the SKIP-if-no-DSN guard a struct member
     // cannot) and borrowed here for the harness's lifetime.
@@ -538,13 +541,13 @@ struct Harness {
         approvals.create_tables();
         rbac.set_rbac_enabled(true);
 
-        // filesystem.exists -> FileRetrieval:Read (plugin_action_catalogue_a.hpp).
+        // files.exists -> FileRetrieval:Read (plugin_action_catalogue_files.hpp).
         InstructionDefinition d;
         d.id = "test.fsexists";
         d.name = "test.fsexists";
         d.version = "1.0.0";
         d.type = "question";
-        d.plugin = "filesystem";
+        d.plugin = "files";
         d.action = "exists";
         d.enabled = true;
         REQUIRE(is.create_definition(d).has_value());
@@ -612,7 +615,7 @@ TEST_CASE("arming_check (auto path): a schedule whose creator lost the required 
 
     h.runner.tick();
     REQUIRE(h.dispatched_actions.size() == 1);
-    CHECK(h.dispatched_actions[0] == "filesystem.exists");
+    CHECK(h.dispatched_actions[0] == "files.exists");
 
     // Permission lost: unassign the role the arming check re-verifies.
     REQUIRE(h.rbac.unassign_role("user", "carol", "Administrator").has_value());

@@ -49,6 +49,7 @@ __declspec(allocate(".CRT$XCB"))
 #include "local_dispatcher.hpp"
 #include "session_bridge.hpp"     // route_execute: session actions go to the user-session bridge
 #include <wire_utf8.hpp>        // F70: yuzu::shared::scrub_wire_bytes at the plugin-output seam
+#include <utf8_path.hpp>      // #10400: the data directory crosses the plugin ABI as UTF-8
 #include "ctx_slot.hpp"         // CtxSlot / cancel_ctx_slot (unit-tested, #2182)
 #include "command_frames.hpp"   // make_output_frame / make_final_frame (CommandResponse.action)
 #include "ota_update_thread.hpp" // OTA update thread lifecycle (unit-tested, #2182)
@@ -1142,7 +1143,7 @@ public:
         }
 
         // Resolve every credential path the agent will use BEFORE the plugin config map is
-        // published below: the filesystem plugin builds its reserved set once, at init, from
+        // published below: the files plugin builds its reserved set once, at init, from
         // that map, so an auto-discovered client key or install CA resolved later would never
         // be refused (WP06 F55; agent_reserved_path_keys.hpp). Discovery only reads the
         // filesystem and the environment, so running it first changes nothing else.
@@ -1191,8 +1192,8 @@ public:
         plugin_ctx_.config["agent.heartbeat_interval"] =
             std::to_string(cfg_.heartbeat_interval.count());
         plugin_ctx_.config["agent.plugin_dir"] = cfg_.plugin_dir.string();
-        plugin_ctx_.config["agent.data_dir"] = cfg_.data_dir.string();
-        // WP06 F55: the agent's own credential/log paths, so the filesystem plugin can refuse
+        plugin_ctx_.config["agent.data_dir"] = yuzu::shared::path_to_utf8(cfg_.data_dir); // UTF-8 on every OS
+        // WP06 F55: the agent's own credential/log paths, so the files plugin can refuse
         // them (the agent_logging / status / diagnostics actions are PluginSecret-gated; a
         // FileRetrieval:Read caller must not reach the same bytes through filesystem.read).
         plugin_ctx_.config["agent.log_file"] = cfg_.log_file.string();
@@ -1881,8 +1882,14 @@ public:
                                      "or root keys), which opens up to K-1 ancestors (K path "
                                      "components) at every establishment, re-arm, retry, event "
                                      "verification and fire of the watched key and at the "
-                                     "periodic check of an Ancestor-mode or partial-chain watch "
-                                     "(not measured, and with no switch of its own); on an "
+                                     "periodic check of a partial-chain watch (every check "
+                                     "for a transient, stale or install-failed chain, not "
+                                     "measured; for a permanent cause once, while its warning "
+                                     "is unclaimed, measured on one box in one run, and not "
+                                     "retried by a later check, except that a chain whose "
+                                     "armed nodes have no wait is repaired at every "
+                                     "check; with no switch of its own); "
+                                     "on an "
                                      "audited key these write Security-log events (see "
                                      "docs/user-manual/guaranteed-state.md)",
                                      registry_path_verify.count(), floor_ms, note);

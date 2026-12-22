@@ -3,10 +3,10 @@
  * attribute certificate (`decode_attr_cert`) as objects of the certificate extractor. Pure and portable: built
  * on cert_der.hpp alone, no libcrypto, no I/O. Neither decoder sets `rec.kind`; the caller names the kind.
  *
- * ACCEPTANCE IS STRUCTURAL. An object is accepted (decode `ok`, `walked_as_certificate`) only when the bytes are
+ * ACCEPTANCE IS STRUCTURAL. An object is accepted (decode `ok`, `walked_as_object`) only when the bytes are
  * exactly one definite-length SEQUENCE (no byte after it), every TLV inside reads and nests at most
  * `der::kMaxDepth` deep, and every part the decoder names is present in its place and has its tag. Anything
- * else is refused: decode `failed`, `walked_as_certificate` false and nothing but the id filled in, so a driver
+ * else is refused: decode `failed`, `walked_as_object` false and nothing but the id filled in, so a driver
  * delivers no row of it. An input over `kMaxObjectBytes`, or a value this decoder produces over
  * `kMaxPropBytes`, is refused. The number of attributes and alternative names is bounded by the walk's record
  * budget before a record is kept. Signatures are read for their framing and never verified.
@@ -316,7 +316,7 @@ template <class Read>
         return rec;
     got.id = std::move(rec.id);
     got.decode = DecodeStatus::ok;
-    got.walked_as_certificate = true;
+    got.walked_as_object = true;
     return got;
 }
 

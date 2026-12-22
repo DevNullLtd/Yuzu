@@ -37,6 +37,7 @@
 #include "dispatch_caller.hpp"
 #include "dex_types.hpp" // DexObserverState (pure enum)
 #include "dispatch_denial.hpp"
+#include "four_eyes_gate.hpp" // four-eyes P1: FourEyesMode, four_eyes_denial (the pure check)
 #include "dispatch_secrets.hpp" // ADR-3011: SecretOpenFn, attach_dispatch_secrets, wipe_secrets
 #include "event_bus.hpp"
 #include "offline_endpoint_store.hpp" // HA WS-5: PresenceIdentity is a value member (presence_cache_)
@@ -123,13 +124,24 @@ inline constexpr std::string_view kGatewayWireCapabilityDispatchTagV1{"command_d
 /// is NOT excused from is classification itself: an unclassified or
 /// ambiguous `plugin.action` is refused for a system caller exactly as for an
 /// operator one — "route under an identity", never "skip the chokepoint".
+///
+/// Four-eyes arm (P1, `four_eyes_gate.hpp`): `four_eyes` is the server's enforcing state. When it
+/// is `NotEnforcing` (the default) no four-eyes code runs and this function is what it was
+/// before P1. Otherwise `four_eyes_denial` runs BEFORE the system early return for a system
+/// caller and right AFTER the RBAC check for an operator caller (approval never substitutes for
+/// a grant), and a row that changes a device is refused unless the caller's provenance is in the
+/// closed admit set. The default is `NotEnforcing` so the existing tests are unchanged; every
+/// production caller passes the server's state explicitly
+/// (`tests/test_four_eyes_chokepoint_wiring_lexical.py` fails on one that does not; that gate is
+/// best effort: a macro, an alias or a call through a function pointer is invisible to it).
 [[nodiscard]] inline std::expected<CommandCapability, DispatchDenial>
 classify_and_authorize_dispatch(
     const CommandCapabilityRegistry& registry, const DispatchCaller& caller,
     std::string_view plugin, std::string_view action,
     const std::function<bool(std::string_view principal, std::string_view securable,
                              authz::Operation operation)>& has_permission,
-    const std::unordered_map<std::string, std::string>* parameters = nullptr) {
+    const std::unordered_map<std::string, std::string>* parameters = nullptr,
+    FourEyesMode four_eyes = FourEyesMode::NotEnforcing) {
     auto classified = registry.classify(plugin, action);
     if (!classified) {
         return std::unexpected(DispatchDenial{
@@ -165,6 +177,14 @@ classify_and_authorize_dispatch(
     if (cap.execute_gate == ExecuteGate::Unspecified) {
         return std::unexpected(
             DispatchDenial{DispatchDenialReason::Unclassified, {}, authz::Operation::Read});
+    }
+
+    // Four-eyes P1: a system caller is judged BEFORE its early return (owner ruling R-2: no
+    // system-caller bypass). Only the stored-containment replay is admitted, on a containment
+    // pair; the three system-reserved rows are not in scope (`requires_second_person`).
+    if (four_eyes != FourEyesMode::NotEnforcing && caller.system) {
+        if (auto refused = four_eyes_denial(cap, caller, four_eyes))
+            return std::unexpected(std::move(*refused));
     }
 
     if (caller.system) {
@@ -208,6 +228,14 @@ classify_and_authorize_dispatch(
             DispatchDenial{DispatchDenialReason::Forbidden, std::string(cap.securable),
                            cap.operation});
 
+    // Four-eyes P1: an operator caller, after RBAC. No operator provenance admits an in-scope row
+    // at P1 (`StoredContainmentReplay` admits a system caller only); administrator, elevation,
+    // `Ticket` and `GovernedPipeline` are all refused.
+    if (four_eyes != FourEyesMode::NotEnforcing) {
+        if (auto refused = four_eyes_denial(cap, caller, four_eyes))
+            return std::unexpected(std::move(*refused));
+    }
+
     // #1398: the approval-gate dimension, checked LAST — after RBAC, never
     // instead of it. Approval proves an additional decision was made on top
     // of a grant the caller already holds; it can never substitute for a
@@ -216,7 +244,11 @@ classify_and_authorize_dispatch(
     // `POST /api/instructions/:id/execute` path's own `role-gated` bypass);
     // `AlwaysApproval` admits ONLY a caller carrying real provenance,
     // effective-admin or not.
-    const bool has_provenance = caller.approval_provenance != ApprovalProvenance::None;
+    // `StoredContainmentReplay` (four-eyes P1) is deliberately NOT approval provenance here: it
+    // is a system-caller replay marker, never an approval, so an operator caller carrying it is
+    // judged as if it carried none.
+    const bool has_provenance = caller.approval_provenance == ApprovalProvenance::Ticket ||
+                                caller.approval_provenance == ApprovalProvenance::GovernedPipeline;
     // Gate 3 (cpp-expert): a `switch` with no `default:`, not an if-chain —
     // matches `to_string(DispatchDenialReason)`'s own no-`default:` doctrine
     // above, so a future 5th `ExecuteGate` value is a `-Werror=switch` build

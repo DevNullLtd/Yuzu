@@ -11,6 +11,7 @@
 #include "sha256_hex.hpp"
 #include "store_errors.hpp"
 #include "web_utils.hpp" // audit_token (CWE-117)
+#include "workflow_four_eyes.hpp" // four_eyes_stop_error
 #include "workflow_wait.hpp"
 
 #include <yuzu/server/auth.hpp> // auth::CredentialCheck (forward-declared in the header)
@@ -191,8 +192,11 @@ nlohmann::json workflow_execute_result_json(const WorkflowExecuteOutcome& o,
         j["run_status"] = o.run_status;
         j["retryable"] = false;
         j["message"] = o.message;
-        if (o.deadline_exceeded || o.interrupted || !o.credential_stop.empty())
-            j["reason"] = o.reason; // deadline_exceeded | server_shutdown | credential_revoked | credential_indeterminate
+        if (o.deadline_exceeded || o.interrupted || !o.credential_stop.empty() ||
+            !o.four_eyes_stop.empty())
+            j["reason"] = o.reason; // deadline_exceeded | server_shutdown | credential_revoked |
+                                    // credential_indeterminate | second_person_required |
+                                    // four_eyes_state_unknown
     }
     if (!o.audit_persisted)
         j["audit_persisted"] = false;
@@ -578,9 +582,9 @@ namespace {
 
 /// The zero-reach causes a workflow step's dispatch can note (`classify_zero_reach` minus
 /// `invalid_scope`: a workflow names its agents, so the dispatch never parses a scope), and the
-/// five chokepoint denials that are not permission refusals, each under its own reason token
+/// seven chokepoint denials that are not permission refusals, each under its own reason token
 /// (`zero_reach_denial`).
-constexpr std::array<std::string_view, 15> kStepZeroReachCauses{
+constexpr std::array<std::string_view, 17> kStepZeroReachCauses{
     zero_reach_token(ZeroReachCause::Denied),
     zero_reach_token(ZeroReachCause::ContainmentUnreadable),
     zero_reach_token(ZeroReachCause::RouteUnreadable),
@@ -595,7 +599,9 @@ constexpr std::array<std::string_view, 15> kStepZeroReachCauses{
     detail::to_string(detail::DispatchDenialReason::Ambiguous),
     detail::to_string(detail::DispatchDenialReason::SecretNotConfigured),
     detail::to_string(detail::DispatchDenialReason::SecretUnavailable),
-    detail::to_string(detail::DispatchDenialReason::SecretNotUtf8)};
+    detail::to_string(detail::DispatchDenialReason::SecretNotUtf8),
+    detail::to_string(detail::DispatchDenialReason::SecondPersonRequired),
+    detail::to_string(detail::DispatchDenialReason::FourEyesStateUnknown)};
 
 constexpr std::string_view kReasonDeadlineExceeded = "deadline_exceeded";
 constexpr std::string_view kReasonServerShutdown = "server_shutdown";
@@ -629,15 +635,42 @@ const std::vector<WorkflowRunOutcomeSeries>& workflow_run_outcome_series() {
     return series;
 }
 
-std::string_view workflow_run_outcome_reason(const WorkflowExecuteOutcome& o) {
+namespace {
+
+// The cause that cut a run short, in the ONE order the answer's `reason`, the closing audit row's
+// `reason=` and the `yuzu_server_workflow_run_outcome_total` label all read it, so the three
+// cannot disagree: the deadline, then (for a run that sent something, or that the server's stop or
+// the credential check ended whatever it had sent) the server stopping, then the credential check,
+// then a four-eyes stop. Empty when none applies. A run that reached nobody is answered by the
+// first step that reached nobody (below), whatever stopped it after that, so for it only the
+// deadline is a cause here. Returns a series constant, never a view into `o`: a value outside the
+// closed vocabulary is not a cause.
+std::string_view run_cut_short_cause(const WorkflowExecuteOutcome& o) {
     if (o.deadline_exceeded)
         return kReasonDeadlineExceeded;
+    if (o.status == WorkflowExecuteStatus::kNoAgentsReached)
+        return {};
     if (o.interrupted)
         return kReasonServerShutdown;
     if (o.credential_stop == kReasonCredentialRevoked)
         return kReasonCredentialRevoked;
     if (o.credential_stop == kReasonCredentialIndeterminate)
         return kReasonCredentialIndeterminate;
+    if (!o.four_eyes_stop.empty()) {
+        // The refusal's own token (a series constant), not a definition change.
+        for (const auto& known : workflow_run_outcome_series()) {
+            if (known.outcome == "aborted" && known.reason == o.four_eyes_stop)
+                return known.reason;
+        }
+    }
+    return {};
+}
+
+} // namespace
+
+std::string_view workflow_run_outcome_reason(const WorkflowExecuteOutcome& o) {
+    if (const auto cause = run_cut_short_cause(o); !cause.empty())
+        return cause;
     if (o.status == WorkflowExecuteStatus::kNoAgentsReached) {
         for (const auto& known : workflow_run_outcome_series()) {
             if (known.reason == o.reason)
@@ -1135,7 +1168,12 @@ prepare_workflow_execute(const WorkflowExecutePorts& ports, const WorkflowExecut
                 const bool unclassified =
                     denial.reason == detail::DispatchDenialReason::Unclassified ||
                     denial.reason == detail::DispatchDenialReason::Ambiguous;
-                deny_audit(unclassified ? "step_unclassified" : "dispatch_denied",
+                // A refusal that is not a grant verdict (`second_person_required`,
+                // `four_eyes_state_unknown`) is audited and answered under its own token, never
+                // as a missing grant.
+                const bool grant_verdict = is_grant_verdict(denial.reason);
+                deny_audit(unclassified ? "step_unclassified"
+                                        : (grant_verdict ? "dispatch_denied" : denial_token),
                            (unclassified ? std::string{} : " denial=" + denial_token) +
                                step_detail);
                 if (unclassified)
@@ -1145,11 +1183,16 @@ prepare_workflow_execute(const WorkflowExecutePorts& ports, const WorkflowExecut
                                "step_unclassified"));
                 const auto text = describe_dispatch_denial(denial.reason, def.plugin, def.action,
                                                            denial, DenialSurface::kRest);
-                WorkflowExecuteOutcome o =
-                    refuse(WorkflowExecuteStatus::kDispatchDenied,
-                           "workflow step '" + step.label + "' (" + def.plugin + "." + def.action +
-                               "): " + text.message,
-                           "dispatch_denied");
+                // By class (`zero_reach_denial`): a failed read is a retryable 500 under its own
+                // token, a permission-class refusal a permanent 403 (`dispatch_denied` for a grant
+                // verdict, its own token otherwise).
+                const auto answer = zero_reach_denial(denial.reason);
+                WorkflowExecuteOutcome o = refuse(
+                    answer.retryable ? WorkflowExecuteStatus::kDispatchDeniedRetryable
+                                     : WorkflowExecuteStatus::kDispatchDenied,
+                    "workflow step '" + step.label + "' (" + def.plugin + "." + def.action +
+                        "): " + text.message,
+                    std::string(answer.token), answer.retryable);
                 o.remediation = text.remediation;
                 if (denial.reason == detail::DispatchDenialReason::ApprovalRequired) {
                     // The shared wording advises a supervised token's ticket flow, which is false
@@ -1199,6 +1242,22 @@ struct RunProgress {
     int current_attempt{1};
     std::map<int, int> attempts;
     bool late_denied{false};
+    /// The four-eyes refusal each step's send last ended on: the attempt it was made on and its
+    /// token (the last refusal of an attempt wins, as the engine's own `refusal_stop` does). A
+    /// step is audited once however many attempts it took (a refused `four_eyes_state_unknown`
+    /// is retried), and its `denied` row names the step's FIRST refusal. `late_denied` is judged
+    /// from this after the run: only a refusal the step's LAST announced attempt ended on counts.
+    /// So when a later attempt failed for another cause, or the run's deadline, or a shutdown
+    /// caught as the next attempt starts, stopped it before it was made (the engine announces an
+    /// attempt first), the refusal no longer counts: the run is not a four-eyes stop, and the
+    /// step's `denied` row stays on the record. A shutdown that lands DURING the retry wait
+    /// announces no further attempt, so the refusal still counts: the run is `aborted`, answered
+    /// as `server_shutdown` when something was sent and by the refusal's token when not.
+    struct FourEyesLast {
+        int attempt{1};
+        std::string token;
+    };
+    std::map<int, FourEyesLast> four_eyes_last;
     /// The engine asked `before_attempt` after the deadline and was told to stop.
     bool deadline_hit{false};
     /// The engine ended the run because the server is stopping (`on_interrupted`).
@@ -1386,14 +1445,41 @@ WorkflowExecuteOutcome drive_run(const WorkflowExecutePorts& ports, const Workfl
                 const auto denial = zero_reach_denial(out.denied->reason);
                 note.reason = std::string(denial.token);
                 note.retryable = denial.retryable;
+                // A four-eyes refusal is audited NOW, at the send, with its own token, like the
+                // other late refusals above (docs/user-manual/four-eyes.md "Who sees a refusal"):
+                // the closing row alone names no refusal. Once per step, not once per attempt. The
+                // chokepoint has already counted it in yuzu_server_dispatch_denied_total.
+                // The engine announces the step and attempt (`on_attempt`) before each call to
+                // this, once per foreach item (the items of one attempt share its number), so the
+                // step is known here; a run driven by anything else keys its refusals as step -1
+                // and audits one for the whole run.
+                if (is_four_eyes_refusal(out.denied->reason)) {
+                    const RunProgress::FourEyesLast last{progress.current_attempt, note.reason};
+                    const auto [at, first_refusal] =
+                        progress.four_eyes_last.try_emplace(progress.current_step, last);
+                    if (!first_refusal)
+                        at->second = last;
+                    if (first_refusal)
+                        deny_audit(denial.token, " step=" + clip_token(instruction_id) + " (late)");
+                }
             }
             notes.push_back(note);
             // The step's retry policy follows the cause's own flag: a permanent cause (a
             // permission refusal, quarantine, an absent plugin, a per-OS kill switch) is not
             // retried, so the run reports that cause and never a later deadline_exceeded.
-            return std::unexpected(StepDispatchError{
-                "no agents reached for " + instruction_id + " (" + note.reason + ")",
-                /*is_permanent=*/!note.retryable});
+            const std::string refused_text =
+                "no agents reached for " + instruction_id + " (" + note.reason + ")";
+            if (out.denied) {
+                // Ends the run at this step once its retries are spent, whatever its on_failure
+                // policy says. The stored text keeps the late-denied prefix, so a replay of the
+                // finished run classifies it as the live answer did (aborted).
+                if (auto stop = four_eyes_stop_error(
+                        out.denied->reason, std::string(kStepErrorLateDenied) + refused_text,
+                        /*permanent=*/!note.retryable, note.reason))
+                    return std::unexpected(std::move(*stop));
+            }
+            return std::unexpected(
+                StepDispatchError{refused_text, /*is_permanent=*/!note.retryable});
         }
         notes.push_back(note);
         return nlohmann::json({{"status", "dispatched"},
@@ -1445,6 +1531,30 @@ WorkflowExecuteOutcome drive_run(const WorkflowExecutePorts& ports, const Workfl
         return credential_admits_attempt(req, deadline, progress);
     };
     const auto run = ports.run(req.workflow_id, req.agent_ids, dispatch_fn, condition_fn, control);
+    // A four-eyes refusal makes the run `late_denied` (aborted) only when it is the refusal the
+    // step ENDED on, as the engine judges it (`refusal_stop`, reset every attempt): the step's last
+    // announced attempt was the refused one, and it reached nobody. A retried
+    // `four_eyes_state_unknown` that then succeeded, or then failed for another cause, or that the
+    // run's deadline, or a shutdown caught as the next attempt starts, stopped before the retry was
+    // made, is still audited above, but the run is not judged a four-eyes stop. A shutdown during
+    // the retry wait leaves the refusal as the last announced attempt, so it is one. The first
+    // such step names the stop (`four_eyes_stop`).
+    std::string four_eyes_stop;
+    if (!progress.four_eyes_last.empty()) {
+        for (const auto& f : workflow_step_finals(notes, progress.attempts)) {
+            const auto last = progress.four_eyes_last.find(f.step_index);
+            if (f.reached || last == progress.four_eyes_last.end())
+                continue;
+            const auto announced = progress.attempts.find(f.step_index);
+            const int final_attempt =
+                announced != progress.attempts.end() ? announced->second : progress.current_attempt;
+            if (last->second.attempt != final_attempt)
+                continue;
+            late_denied = true;
+            if (four_eyes_stop.empty())
+                four_eyes_stop = last->second.token;
+        }
+    }
     if (!run && progress.replay) {
         // The race: this call passed the pre-check, wrote its `requested` row, and lost the
         // engine's atomic claim to a call with the same key. Nothing was dispatched. Close the
@@ -1493,6 +1603,7 @@ WorkflowExecuteOutcome drive_run(const WorkflowExecutePorts& ports, const Workfl
     if (const auto ex = ports.api->get_workflow_execution(*run); ex && *ex)
         o.run_status = (*ex)->status;
 
+    o.four_eyes_stop = four_eyes_stop;
     o.deadline_exceeded = progress.deadline_hit;
     o.interrupted = progress.interrupted;
     o.credential_stop = progress.credential_stop;
@@ -1529,7 +1640,8 @@ WorkflowExecuteOutcome drive_run(const WorkflowExecutePorts& ports, const Workfl
                   "recalled; read the run with get_workflow_execution before starting another"
             : !o.credential_stop.empty()
                 ? (o.credential_stop == kReasonCredentialRevoked
-                       ? "the workflow started but the credential that made this call was no longer "
+                       ? "the workflow started but the credential that made this call was no "
+                         "longer "
                          "valid before a step, so the run was stopped; the remaining steps did not "
                          "run and steps already sent are not recalled; read the run with "
                          "get_workflow_execution before starting another"
@@ -1537,6 +1649,14 @@ WorkflowExecuteOutcome drive_run(const WorkflowExecutePorts& ports, const Workfl
                          "confirmed before a step, so the run was stopped; the remaining steps did "
                          "not run and steps already sent are not recalled; read the run with "
                          "get_workflow_execution before starting another")
+            : !o.four_eyes_stop.empty()
+                ? "the workflow started and some steps were sent, but a step was refused by the "
+                  "four-eyes check at dispatch (" +
+                      o.four_eyes_stop +
+                      "); the steps after it were "
+                      "skipped, the steps before it stay applied, and running the workflow again "
+                      "repeats them; read the steps with get_workflow_execution before starting "
+                      "another"
             : o.run_outcome == WorkflowRunOutcome::kAborted
                 ? "the workflow started and some steps were sent, but a step was refused at "
                   "dispatch (its approval mode was raised or its definition changed); a step after "
@@ -1544,12 +1664,11 @@ WorkflowExecuteOutcome drive_run(const WorkflowExecutePorts& ports, const Workfl
                   "steps with get_workflow_execution before starting another"
                 : "the workflow started and some steps were sent, but it did not complete on "
                   "every step; read the run with get_workflow_execution before starting another";
-        if (o.deadline_exceeded)
-            o.reason = "deadline_exceeded";
-        else if (o.interrupted)
-            o.reason = "server_shutdown";
-        else if (!o.credential_stop.empty())
-            o.reason = o.credential_stop;
+        // The cause that cut the run short names it, in the one order the closing row's `reason=`
+        // and the metric label read too; a four-eyes stop is its refusal's own token, never
+        // `late_denied`.
+        if (const auto cause = run_cut_short_cause(o); !cause.empty())
+            o.reason = std::string(cause);
     } else {
         o.status = WorkflowExecuteStatus::kNoAgentsReached;
         const WorkflowStepDispatchNote* first_zero = nullptr;
@@ -1614,9 +1733,8 @@ WorkflowExecuteOutcome drive_run(const WorkflowExecutePorts& ports, const Workfl
                  : " idempotency_key=" + clip_token(req.idempotency_key)) +
             (succeeded ? ""
                        : " run_outcome=" + std::string(workflow_run_outcome_token(o.run_outcome))) +
-            (o.status == WorkflowExecuteStatus::kNoAgentsReached || o.deadline_exceeded ||
-                     o.interrupted || !o.credential_stop.empty()
-                 ? " reason=" + o.reason
+            (o.status == WorkflowExecuteStatus::kNoAgentsReached || !run_cut_short_cause(o).empty()
+                 ? " reason=" + clip_token(o.reason)
                  : ""));
     // The first answer of a classified run, once: after the evidence row, and never able to
     // change the answer. A replay, a refusal and a lost claim race returned above.

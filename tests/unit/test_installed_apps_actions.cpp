@@ -53,6 +53,7 @@
  *     is an integration tag, not weaker assertions.
  */
 #include <catch2/catch_test_macros.hpp>
+#include "test_getenv.hpp"
 
 #ifndef _WIN32
 
@@ -85,7 +86,7 @@ fs::path find_installed_apps_plugin() {
     const std::string lib_name = std::string{"installed_apps"} + kPluginExt;
 
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT")) {
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT")) {
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "installed_apps" /
                                 lib_name);
     }
@@ -508,7 +509,7 @@ TEST_CASE("installed_apps plugin: list_inventory memo cache serves an identical,
         // collection itself reports (the file is not a .app bundle and
         // pkgutil never looks at it), so this is safe to run on a shared dev
         // host and leaves it exactly as found.
-        const char* home = std::getenv("HOME");
+        const char* home = yuzu::test::get_env("HOME");
         std::error_code ec;
         const auto apps_dir = home ? (fs::path(home) / "Applications") : fs::path{};
         if (apps_dir.empty() || !fs::is_directory(apps_dir, ec)) {

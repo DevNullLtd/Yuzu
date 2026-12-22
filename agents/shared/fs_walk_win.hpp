@@ -1,6 +1,6 @@
 /**
  * fs_walk_win.hpp -- the Windows no-reparse leg of the filesystem seam (FsOps in fs_walk.hpp): the shared
- * Windows leg, beside fs_walk_posix.hpp. The components, certificates and file_search plugins
+ * Windows leg, beside fs_walk_posix.hpp. The components, certificates and files plugins
  * list through its WinDirLeg (one per volume, over agent-core confined_fs; `ReparseDirs` is the one policy
  * a consumer chooses: refuse every reparse point, or list a populated cloud folder). Reading file content
  * is the second half of this header, through a handle it opened and checked.
@@ -45,7 +45,7 @@
  * optical or RAM drive is dropped and counted (roots_network_skipped, informational), a root whose drive type
  * cannot be told is dropped and constrains the answer (mount_table_unreadable), and so does a known-folder path
  * that names no walkable directory; a UNC path is counted like a network drive. The drive type is asked when a
- * volume's leg opens its root (anything but DriveClass::fixed refuses every call of that leg) and again before
+ * volume's leg tries to open its root (anything but DriveClass::fixed refuses every call of that leg) and again before
  * every file open (volume_is_fixed; the content open asks it once, for its two opens), because a drive letter
  * can be re-pointed inside the scan window: a drive that has stopped being fixed is a refused open, which the walk
  * reports as dir_unreadable or a changed archive, never as an empty directory. A directory is listed from the
@@ -66,8 +66,15 @@
  *    the read answers `refused`, never `not_found`.
  *  - last-write time is compared at 100 ns resolution on the same handle, but a writer that rewrites
  *    a file and restores its size and time cannot be told from no change (the POSIX leg's residual).
+ *  - A directory cannot be renamed while the leg holds a handle to a directory below it (a leg case pins it). What the
+ *    leg holds: the directories of the current path, each released when a later call moves off that path (acquire
+ *    closes the frames that leave it); the walk root (frame 0), until the leg is destroyed; and the directory of a
+ *    pass the stop hook cut (KeptScan), until that pass is continued or dropped. Every directory is opened relative to
+ *    the handle of its parent, so these handles are the leg's confinement and are not released to free a rename.
  *  - Every listing and page reports the identity of the held handle (ListResult::dev, file_id and birth): the
- *    64-bit volume serial, the file id and the creation stamp. Listing ids are stable on NTFS only, decided by the
+ *    64-bit volume serial, the file id and the creation stamp. The device of a file's stamp (content_stamp) is the
+ *    same value, from the one `win_detail::device_of`, so a stamp and the listing of its directory name one volume
+ *    in one spelling. Listing ids are stable on NTFS only, decided by the
  *    filesystem's name (read from the volume root's handle unless the caller names it); a volume that keeps no
  *    stable id, or whose name the OS does not answer, reports file_id 0, and the walker then never pages that
  *    directory (PAGED DIRECTORIES on walk_ordered, fs_walk.hpp).
@@ -235,8 +242,14 @@ namespace win_detail {
 /// Pure. The components of a walk path below its drive designator: `X:/a/b` gives {a, b} and a bare root gives none.
 /// nullopt for any other spelling (UNC, relative, `X:` alone, an embedded NUL, a data stream). An empty segment, `.` and
 /// `..` are kept as they are: the opener refuses them, a refusal is a refusal there and never a quiet repair here.
+/// Also nullopt for a path that is not WTF-8 (a stray continuation byte, an overlong or cut-short sequence, a value
+/// past U+10FFFF, a surrogate pair spelled as two 3-byte forms): '/' is ASCII, so decoding the whole path decides what
+/// decoding each component would. An unpaired surrogate in its 3-byte form is valid WTF-8 and splits like any other
+/// name.
 [[nodiscard]] inline std::optional<std::vector<std::string>> walk_components(std::string_view walk_path) {
     if (!is_drive_root_walk_path(walk_path) && !(win_detail::is_drive_relative_walk_path(walk_path) && !names_data_stream(walk_path)))
+        return std::nullopt;
+    if (!utf16_from_wtf8(walk_path))
         return std::nullopt;
     std::vector<std::string> out;
     for (std::size_t at = 3; at < walk_path.size();) {
@@ -720,6 +733,17 @@ struct Stamp {
     return s;
 }
 
+/// The device of an open handle, the one spelling the listing (ListResult::dev) and the stamp (FileStamp::dev) share,
+/// so a file's stamp and its directory's listing name one volume with one value: the 64-bit volume serial FileIdInfo
+/// gives, or, where that query is not answered (the FAT family), the handle's 32-bit volume serial. 0 when neither is.
+[[nodiscard]] inline std::uint64_t device_of(HANDLE h) {
+    FILE_ID_INFO id{};
+    if (GetFileInformationByHandleEx(h, FileIdInfo, &id, sizeof(id)))
+        return id.VolumeSerialNumber;
+    BY_HANDLE_FILE_INFORMATION info{};
+    return GetFileInformationByHandle(h, &info) ? info.dwVolumeSerialNumber : 0;
+}
+
 /// What one pass over a directory carries between its calls: the 8-byte aligned storage of the records, the first-call
 /// flag (the first call restarts the scan, the next ones continue it), and the OS error of the call that failed.
 struct Scan {
@@ -764,6 +788,14 @@ struct KeptScan {
 /// that counts the passes made over a directory.
 using BatchSourceOf = std::function<DirBatchSource(HANDLE dir, win_detail::Scan& scan)>;
 
+/// The identity a listing reports for a directory: its device, its file id (0 = unknown) and its creation stamp in
+/// microseconds (0 = unknown).
+struct ListedIdentity {
+    std::uint64_t dev{0};
+    std::uint64_t file_id{0};
+    std::uint64_t birth{0};
+};
+
 /// How a leg is asked to read one directory. Everything but the volume is optional.
 struct WinDirLegOptions {
     /// The reparse policy of every directory open (confined_fs::ReparseDirs): `refuse` for a leg that never
@@ -771,16 +803,21 @@ struct WinDirLegOptions {
     yuzu::agent::confined_fs::ReparseDirs reparse{yuzu::agent::confined_fs::ReparseDirs::refuse};
     /// The filesystem's name ("NTFS"), when the caller already holds it; read from the opened volume root when absent.
     std::optional<std::string> fs_name;
-    /// Asked ONCE, before the volume root is opened (the drive-type rule); false refuses every call of the leg.
+    /// Asked before every attempt to open the volume root (the drive-type rule); false refuses every call of the leg,
+    /// and the refusal is kept.
     std::function<bool()> admit;
     /// The most the names of one pass over a directory keep for its later pages (PageSet).
     std::size_t page_set_bytes{kPageSetBytes};
     BatchSourceOf batch_source; // empty: GetFileInformationByHandleEx on the held handle
+    // test seam: the identity a directory opened for listing reports, given what the handle itself read; empty = the
+    // handle's own. It runs after the handle's reads and before the device check, so the production reads run in
+    // every test and the seam can only replace what a listing reports.
+    std::function<ListedIdentity(const std::string& dir, const ListedIdentity& read)> identity;
 };
 
-/// THE ONE WINDOWS DIRECTORY LEG. One volume, opened once and then held: the volume root by `open_root`, every
-/// directory below it by `open_dir_at` from the deepest handle already held, so no open ever resolves a path and
-/// a directory swapped for a junction after it was listed is the held handle's directory, never the junction's.
+/// THE ONE WINDOWS DIRECTORY LEG. One volume, opened when first needed and then held: the volume root by `open_root`,
+/// every directory below it by `open_dir_at` from the deepest handle already held, so no open ever resolves a path
+/// and a directory swapped for a junction after it was listed is the held handle's directory, never the junction's.
 /// Not thread-safe: one walk per leg, as the POSIX leg. Everything it opens, it opens lazily, on first use, on the
 /// thread that walks, and closes in its destructor.
 ///
@@ -788,8 +825,9 @@ struct WinDirLegOptions {
 /// as frame 0; the frames below it are the directories of the current path. A caller whose walk starts at the
 /// volume root passes none. `place` turns a walk directory into its components below the walk root (nullopt for a
 /// directory this leg does not serve), so the label spelling a consumer uses is its own and no label is ever
-/// handed to the OS. At most kMaxPositionDepth + 1 frames are held (a Position names at most kMaxPositionDepth
-/// directories below the walk root); a deeper directory is a failed open.
+/// handed to the OS. `place` is asked before anything is opened: a directory it refuses opens nothing and asks
+/// `admit` nothing (`root_state()` opens the roots by design). At most kMaxPositionDepth + 1 frames are held (a
+/// Position names at most kMaxPositionDepth directories below the walk root); a deeper directory is a failed open.
 ///
 /// WHAT KEEPS THE LEG FROM RECALLING A CLOUD PLACEHOLDER is the rule file_search states once (its banner): every
 /// directory's attributes are re-read on the OPENED handle and a recall or offline bit closes it unread
@@ -809,24 +847,31 @@ public:
         : volume_root_(std::move(volume_root)), walk_root_(std::move(walk_root)), place_(std::move(place)),
           options_(std::move(options)) {}
 
-    /// The volume root and the walk root: ok, or what the first failed open says. Opens them on the first call.
+    /// The volume root and the walk root: ok, or what the latest open attempt says. Opens them when first needed;
+    /// ensure_open states which failures are kept and which the next call opens again.
     [[nodiscard]] RootState root_state() {
         ensure_open();
         return failure_ ? failure_->root : RootState::ok;
     }
 
-    /// The directory `dir`: the held frames' common prefix with its path is kept by exact name, the rest is closed,
-    /// and only the missing hops are opened, each from the deepest held handle. A hop the OS refuses, a placeholder
-    /// and a path deeper than the frame bound are failures.
+    /// The directory `dir`: `place` and the frame bound are asked first, so a directory the leg does not serve (a
+    /// spelling `place` refuses, a path deeper than the frame bound) opens nothing and asks `admit` nothing. For a
+    /// served directory the volume root and the walk root are opened if they are not held, the held frames' common
+    /// prefix with its path is kept by exact name, the rest is closed, and only the missing hops are opened, each from
+    /// the deepest held handle. A hop the OS refuses and a placeholder are failures.
     [[nodiscard]] Acquired acquire(const std::string& dir) {
         Acquired out;
+        const auto parts = place_ ? place_(dir) : std::nullopt;
+        if (!parts || parts->size() + 1 > yuzu::shared::file_search::kMaxPositionDepth + 1) {
+            out.failure = win_rules::OpenFailure{};
+            return out;
+        }
         ensure_open();
         if (failure_) {
             out.failure = failure_;
             return out;
         }
-        const auto parts = place_ ? place_(dir) : std::nullopt;
-        if (!parts || stack_.empty() || parts->size() + 1 > yuzu::shared::file_search::kMaxPositionDepth + 1) {
+        if (stack_.empty()) {
             out.failure = win_rules::OpenFailure{};
             return out;
         }
@@ -945,20 +990,25 @@ private:
         yuzu::agent::confined_fs::WinHandle handle;
     };
 
-    /// Opens the volume root, then the walk root hop by hop. Once. A failure is kept and answered by every call.
-    /// A hop is never enumerated: only the walk root's handle is kept.
+    /// Opens the volume root, then the walk root hop by hop, the next call that needs them. A success, an `admit`
+    /// refusal and a volume root that cannot be spelled are kept and answered by every call; any other failure (the
+    /// root open, a hop, a placeholder hop, no handle for the walk root) is answered by this call and the next call
+    /// opens again. An attempt builds into locals and commits them only when it has succeeded, so a failed attempt
+    /// leaves nothing open. A hop is never enumerated: only the walk root's handle is kept.
     void ensure_open() {
         namespace cfs = yuzu::agent::confined_fs;
         if (opened_)
             return;
-        opened_ = true;
+        failure_.reset();
         if (options_.admit && !options_.admit()) {
             failure_ = win_rules::OpenFailure{};
+            opened_ = true;
             return;
         }
         const auto wide = utf16_from_wtf8(volume_root_);
         if (!wide) {
             failure_ = win_rules::OpenFailure{};
+            opened_ = true;
             return;
         }
         auto root = cfs::open_root(std::filesystem::path(win_detail::to_wstring(*wide)));
@@ -966,12 +1016,12 @@ private:
             failure_ = win_rules::failure_of(root.reason, root.os_error, 0);
             return;
         }
-        volume_ = std::move(*root.root);
-        stable_ = win_rules::fs_has_stable_ids(options_.fs_name ? *options_.fs_name : volume_fs_name(volume_->h_.get()));
-        HANDLE parent = volume_->h_.get();
+        const bool stable =
+            win_rules::fs_has_stable_ids(options_.fs_name ? *options_.fs_name : volume_fs_name(root.root->h_.get()));
+        HANDLE parent = root.root->h_.get();
         cfs::WinHandle held; // the hop just opened; the previous hop closes when it is replaced
         for (const std::string& hop : walk_root_) {
-            cfs::OpenDirResult r = cfs::open_dir_at(parent, hop, volume_->identity(), options_.reparse);
+            cfs::OpenDirResult r = cfs::open_dir_at(parent, hop, root.root->identity(), options_.reparse);
             if (r.reason != cfs::Reason::None) {
                 failure_ = win_rules::failure_of(r.reason, r.os_error, r.reparse_tag);
                 return;
@@ -983,18 +1033,24 @@ private:
             held = std::move(r.h);
             parent = held.get();
         }
-        stack_.push_back({{}, std::move(held)}); // frame 0: the walk root (no hops gives the volume root)
-        if (!stack_.front().handle.valid()) {
-            stack_.front().handle = cfs::WinHandle(duplicate_of(volume_->h_.get()));
-            if (!stack_.front().handle.valid())
+        if (!held.valid()) { // no hops: frame 0 is a duplicate of the volume root's handle
+            held = cfs::WinHandle(duplicate_of(root.root->h_.get()));
+            if (!held.valid()) {
                 failure_ = win_rules::OpenFailure{}; // no handle for the walk root: it cannot be listed
+                return;
+            }
         }
+        volume_ = std::move(*root.root);
+        stable_ = stable;
+        stack_.push_back({{}, std::move(held)}); // frame 0: the walk root
+        opened_ = true;
     }
 
-    /// The directory `dir` and its identity, read from the held handle into `out`: the 128-bit FileIdInfo gives the
-    /// device (the 64-bit volume serial) and, where ids are stable, the id; where it is not answered (the FAT family)
-    /// the device is the 32-bit serial of the volume root and the id is UNKNOWN. The creation stamp comes from the
-    /// same handle. A failure leaves `out.error` set (and `out.cause` for an open that failed).
+    /// The directory `dir` and its identity, read from the held handle into `out`: the device is `win_detail::device_of`
+    /// (the one spelling a file's stamp uses too) and the 128-bit FileIdInfo gives, where ids are stable, the id; where
+    /// it is not answered (the FAT family) the id is UNKNOWN. The creation stamp comes from the same handle. The
+    /// `identity` seam, when set, replaces all three after those reads. A failure leaves `out.error` set (and
+    /// `out.cause` for an open that failed).
     [[nodiscard]] Acquired open_listing(const std::string& dir, ListResult& out) {
         Acquired a = acquire(dir);
         if (a.failure) {
@@ -1002,21 +1058,22 @@ private:
             out.cause = a.failure->list;
             return a;
         }
+        out.dev = win_detail::device_of(a.handle);
         FILE_ID_INFO info{};
-        if (::GetFileInformationByHandleEx(a.handle, FileIdInfo, &info, sizeof(info)) != 0) {
-            out.dev = info.VolumeSerialNumber;
+        if (::GetFileInformationByHandleEx(a.handle, FileIdInfo, &info, sizeof(info)) != 0)
             out.file_id = win_rules::stable_id(stable_, win_detail::read_u64(info.FileId.Identifier),
                                                win_detail::read_u64(info.FileId.Identifier + 8));
-        } else {
-            out.dev = volume_->identity().volume_serial;
-        }
-        if (out.dev == 0) { // a listing without a device is not one
-            out.error = true;
-            return a;
-        }
         FILE_BASIC_INFO basic{};
         if (::GetFileInformationByHandleEx(a.handle, FileBasicInfo, &basic, sizeof(basic)) != 0)
             out.birth = birth_micros_from_filetime(static_cast<std::uint64_t>(basic.CreationTime.QuadPart));
+        if (options_.identity) {
+            const ListedIdentity seen = options_.identity(dir, {out.dev, out.file_id, out.birth});
+            out.dev = seen.dev;
+            out.file_id = seen.file_id;
+            out.birth = seen.birth;
+        }
+        if (out.dev == 0) // a listing without a device is not one
+            out.error = true;
         return a;
     }
 
@@ -1114,7 +1171,8 @@ private:
     return v;
 }
 
-/// The stamp of an open handle (fs_read::stamped_chunk): volume serial, file index, size, last-write time and
+/// The stamp of an open handle (fs_read::stamped_chunk): the device (`win_detail::device_of`, the value the listing of
+/// the file's directory reports as ListResult::dev), file index, size, last-write time and
 /// ChangeTime (FileBasicInfo), the last two converted the same way, and the CreationTime from the same query
 /// (information only: it is out of the stamp's equality, and a zero CreationTime is absent). ChangeTime is
 /// whatever the volume reports, and equality is all the reader asks of it. What the stamp cannot see is in fs_read.hpp. nullopt when either
@@ -1130,7 +1188,7 @@ private:
                                 info.ftLastWriteTime.dwLowDateTime;
     const auto change = static_cast<std::uint64_t>(basic.ChangeTime.QuadPart);
     const auto birth = birth_seconds_from_filetime(static_cast<std::uint64_t>(basic.CreationTime.QuadPart));
-    return fs_read::FileStamp{info.dwVolumeSerialNumber,
+    return fs_read::FileStamp{win_detail::device_of(h),
                               (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow,
                               (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow,
                               unix_seconds_from_filetime(ticks),
@@ -1186,11 +1244,12 @@ open_for_content(const std::string& walk_path, const DriveClassTest& drive_class
 
 /// The legs of a walk that crosses volumes: one WinDirLeg per drive letter, built on the first call that names the
 /// drive and held until this object is destroyed. A walk path is `X:/` plus components (walk_components); the drive's
-/// type is asked ONCE, when its leg opens the root (DriveClass::fixed admits it, anything else refuses every call
-/// for that drive), because everything below the held root handle is opened relative to it, so a drive letter
-/// re-pointed afterwards cannot move a listing. Every call takes the volume's lock: a leg is one walk's, and this is
-/// as safe to call from two threads as the stateless leg it replaces. The handles of the current path stay open
-/// (kMaxPositionDepth + 1 per volume at most) until the destructor.
+/// type is asked before every attempt to open the root (DriveClass::fixed admits it, anything else refuses every call
+/// for that drive, and the refusal is kept), because everything below the held root handle is opened relative to it,
+/// so a drive letter re-pointed afterwards cannot move a listing. Every call takes the volume's lock: a leg is one
+/// walk's, and this is as safe to call from two threads as the stateless leg it replaces. The handles of the current
+/// path stay open (kMaxPositionDepth + 1 per volume at most) until a later call moves off that path, the walk root's
+/// until the destructor.
 class WinVolumeLegs {
 public:
     explicit WinVolumeLegs(DriveClassTest drive_class,

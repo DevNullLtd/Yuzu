@@ -13,8 +13,8 @@
  *    case, where the key identifier comes after a critical extension.
  *  - leading zero octets ignored in the serial comparison: "a serial is compared by value".
  *  - the depth cap `kMaxNestedDepth` in `collect_roles`: "signer_roles stops at depth 3 and says so".
- *  - the total cap `kMaxCmsCerts` in `Walk::add`, and the stop noted when the list fills: "signer_roles reports at
- *    most kMaxCmsCerts and says so" (the exact bound).
+ *  - the total cap `kMaxCertsPerSource` in `Walk::add`, and the stop noted when the list fills: "signer_roles reports at
+ *    most kMaxCertsPerSource and says so" (the exact bound).
  *  - the standard timestamp attribute in `is_token_oid`: "timestamp certificates carried only inside the token are
  *    returned" (its second attribute) and "a nested value is checked as a SignedData".
  *  - the de-duplication and the precedence of `Walk::add`: "a certificate is reported once, with the highest role
@@ -49,6 +49,7 @@
 
 #include <cert_cms.hpp>
 
+#include "cert_budget_shims.hpp"
 #include "cert_cms_signers_fixtures.hpp"
 
 #include <algorithm>
@@ -66,7 +67,7 @@ namespace {
 
 using Span = std::span<const unsigned char>;
 
-static_assert(kMaxCmsCerts == 4096);
+static_assert(yuzu::shared::cert::kMaxCertsPerSource == 4096);
 
 Span sp(const Der& d) { return {d.data(), d.size()}; }
 
@@ -411,11 +412,11 @@ TEST_CASE("cert_cms: read_signed_data refuses the hostile set", "[cert_cms]") {
     }
     SECTION("more certificates or signer infos than the bounds") {
         SdSpec many = spec;
-        many.certs = tiny_certs(kMaxCmsCerts);
+        many.certs = tiny_certs(yuzu::shared::cert::kMaxCertsPerSource);
         const auto at_bound = read_signed_data(sp(signed_data(many)));
         REQUIRE(at_bound.has_value());
-        CHECK(at_bound->certificates.size() == kMaxCmsCerts);
-        many.certs = tiny_certs(kMaxCmsCerts + 1);
+        CHECK(at_bound->certificates.size() == yuzu::shared::cert::kMaxCertsPerSource);
+        many.certs = tiny_certs(yuzu::shared::cert::kMaxCertsPerSource + 1);
         CHECK_FALSE(read_signed_data(sp(signed_data(many))).has_value());
 
         SdSpec signers = spec;
@@ -731,7 +732,7 @@ TEST_CASE("cert_cms: signer_roles stops at depth 3 and says so", "[cert_cms]") {
     require_roles(signer_roles(sp(shallow)), shallow, want);
 }
 
-TEST_CASE("cert_cms: signer_roles reports at most kMaxCmsCerts and says so", "[cert_cms]") {
+TEST_CASE("cert_cms: signer_roles reports at most kMaxCertsPerSource and says so", "[cert_cms][budget]") {
     SdSpec nested;
     nested.certs = tiny_certs(200, 4000);
     SdSpec outer;
@@ -739,8 +740,8 @@ TEST_CASE("cert_cms: signer_roles reports at most kMaxCmsCerts and says so", "[c
     outer.signers = {signer_info_for(kLeaf, attribute(kOidNestedSignature, signed_data(nested)))};
     const Der der = signed_data(outer);
     const auto roles = signer_roles(sp(der));
-    CHECK(roles.certs.size() == kMaxCmsCerts); // 4000 of the outer level and the first 96 of the nested one
-    CHECK(roles.stop == Stop::count);
+    CHECK(roles.certs.size() == yuzu::shared::cert::kMaxCertsPerSource); // 4000 of the outer level and the first 96 of the nested one
+    CHECK(roles.stop == Stop::budget);
     for (const auto& r : roles.certs) {
         CHECK(r.role == Role::chain);
         CHECK(inside(r.der, der));
@@ -748,36 +749,131 @@ TEST_CASE("cert_cms: signer_roles reports at most kMaxCmsCerts and says so", "[c
 
     // A level that fills the bound on its own leaves nothing for the next.
     SdSpec full;
-    full.certs = tiny_certs(kMaxCmsCerts);
+    full.certs = tiny_certs(yuzu::shared::cert::kMaxCertsPerSource);
     full.signers = outer.signers;
     const Der full_der = signed_data(full);
     const auto full_roles = signer_roles(sp(full_der));
-    CHECK(full_roles.certs.size() == kMaxCmsCerts);
-    CHECK(full_roles.stop == Stop::count);
+    CHECK(full_roles.certs.size() == yuzu::shared::cert::kMaxCertsPerSource);
+    CHECK(full_roles.stop == Stop::budget);
 
-    // One SignedData with more certificates than the bound keeps the first kMaxCmsCerts.
+    // One SignedData with more certificates than the bound keeps the first kMaxCertsPerSource.
     SdSpec over;
-    over.certs = tiny_certs(kMaxCmsCerts + 1);
+    over.certs = tiny_certs(yuzu::shared::cert::kMaxCertsPerSource + 1);
     const Der over_der = signed_data(over);
     const auto over_roles = signer_roles(sp(over_der));
-    CHECK(over_roles.certs.size() == kMaxCmsCerts);
-    CHECK(over_roles.stop == Stop::count);
+    CHECK(over_roles.certs.size() == yuzu::shared::cert::kMaxCertsPerSource);
+    CHECK(over_roles.stop == Stop::budget);
+    {
+        auto budget = yuzu::shared::cert::production_budget({});
+        (void)signer_roles(sp(over_der), budget);
+        CHECK(budget.stopped() == yuzu::shared::cert::BudgetStop::objects); // the cap, not the steps or the octets
+    }
 
-    // Exactly the bound: the list is full, and it cannot say whether more followed, so it is a count stop.
+    // Exactly the bound: the budget admitted every certificate and refused none, so the walk is complete.
     SdSpec exact;
-    exact.certs = tiny_certs(kMaxCmsCerts);
+    exact.certs = tiny_certs(yuzu::shared::cert::kMaxCertsPerSource);
     const Der exact_der = signed_data(exact);
     const auto exact_roles = signer_roles(sp(exact_der));
-    CHECK(exact_roles.certs.size() == kMaxCmsCerts);
-    CHECK(exact_roles.stop == Stop::count);
+    CHECK(exact_roles.certs.size() == yuzu::shared::cert::kMaxCertsPerSource);
+    CHECK(exact_roles.stop == Stop::none);
 
     // The control: one fewer is a complete walk.
     SdSpec below;
-    below.certs = tiny_certs(kMaxCmsCerts - 1);
+    below.certs = tiny_certs(yuzu::shared::cert::kMaxCertsPerSource - 1);
     const Der below_der = signed_data(below);
     const auto below_roles = signer_roles(sp(below_der));
-    CHECK(below_roles.certs.size() == kMaxCmsCerts - 1);
+    CHECK(below_roles.certs.size() == yuzu::shared::cert::kMaxCertsPerSource - 1);
     CHECK(below_roles.stop == Stop::none);
+}
+
+namespace {
+
+namespace bud = yuzu::shared::cert;
+
+// Level `level` of a chain of nested signatures whose three wrappers use the indefinite length form, down to `last`.
+Der ber_chain(std::size_t level, std::size_t last) {
+    const CertSpec cert{"Chain CA", "Level " + std::to_string(level), {static_cast<unsigned char>(level + 1)}};
+    SdSpec s;
+    s.certs = {certificate(cert)};
+    s.signers = {signer_info_for(cert, level < last ? attribute(kOidNestedSignature, ber_chain(level + 1, last)) : Der{})};
+    return signed_data_ber(s);
+}
+
+} // namespace
+
+TEST_CASE("cert_cms: a deep chain of indefinite-length signatures stops on the step cap and keeps what it read (#10138)",
+          "[cert_cms][budget]") {
+    const Der der = ber_chain(0, 3);
+    std::uint64_t whole_walk = 0;
+    {
+        auto budget = bud::production_budget({});
+        const auto roles = signer_roles(sp(der), budget);
+        CHECK(roles.stop == Stop::none);
+        CHECK(roles.certs.size() == 4);
+        whole_walk = budget.steps();
+        CHECK(whole_walk > 40); // every element of every level is one step, the nested levels' framing read again
+    }
+    const auto walk_with = [&](std::uint64_t steps) {
+        bud::BudgetLimits limits;
+        limits.steps = steps;
+        bud::Budget budget(limits, {}, std::nullopt, {});
+        auto roles = signer_roles(sp(der), budget);
+        return std::pair{std::move(roles), budget.stopped()};
+    };
+    // the exact limit is a complete walk, one step less is refused
+    CHECK(walk_with(whole_walk).first.stop == Stop::none);
+    const auto [last, last_why] = walk_with(whole_walk - 1);
+    CHECK(last.stop == Stop::budget);
+    CHECK(last_why == bud::BudgetStop::steps);
+    // half the steps: the walk is cut inside the nesting and keeps the certificates of the levels it finished
+    const auto [cut, why] = walk_with(whole_walk / 2);
+    CHECK(cut.stop == Stop::budget);
+    CHECK(why == bud::BudgetStop::steps);
+    CHECK(cut.certs.size() < 4);
+    for (const auto& r : cut.certs)
+        CHECK(inside(r.der, der));
+    // a tiny cap reads nothing and still ends without a throw
+    const auto [none, none_why] = walk_with(3);
+    CHECK(none.stop == Stop::budget);
+    CHECK(none_why == bud::BudgetStop::steps);
+    CHECK(none.certs.empty());
+}
+
+TEST_CASE("cert_cms: the action's stop raised in the middle of a walk ends it with Stop::budget and keeps the N objects read",
+          "[cert_cms][budget]") {
+    SdSpec spec;
+    spec.certs = tiny_certs(10);
+    const Der der = signed_data(spec);
+    bud::Budget budget = bud::production_budget([&budget] { return budget.objects() >= 3; });
+    const auto roles = signer_roles(sp(der), budget);
+    CHECK(roles.stop == Stop::budget);
+    CHECK(budget.stopped() == bud::BudgetStop::stop);
+    CHECK(roles.certs.size() == 3); // the three admitted before the stop are delivered, the walk goes no further
+    for (const auto& r : roles.certs)
+        CHECK(inside(r.der, der));
+    // the strict reader reads nothing from the same stop
+    bud::Budget strict_budget = bud::production_budget([&strict_budget] { return strict_budget.objects() >= 3; });
+    CHECK_FALSE(read_signed_data(sp(der), strict_budget).has_value());
+    CHECK(strict_budget.stopped() == bud::BudgetStop::stop);
+}
+
+TEST_CASE("cert_cms: read_signed_data names the budget's cap when it refuses a certificate", "[cert_cms][budget]") {
+    SdSpec spec;
+    spec.certs = tiny_certs(3);
+    const Der der = signed_data(spec);
+    bud::BudgetLimits limits;
+    limits.objects = 3;
+    {
+        bud::Budget budget(limits, {}, std::nullopt, {});
+        const auto sd = read_signed_data(sp(der), budget);
+        REQUIRE(sd.has_value()); // exactly the cap
+        CHECK(sd->certificates.size() == 3);
+        CHECK(budget.ok());
+    }
+    limits.objects = 2;
+    bud::Budget budget(limits, {}, std::nullopt, {});
+    CHECK_FALSE(read_signed_data(sp(der), budget).has_value());
+    CHECK(budget.stopped() == bud::BudgetStop::objects);
 }
 
 TEST_CASE("cert_cms: signer_roles reports more than 64 signer infos as a count stop", "[cert_cms]") {
@@ -987,7 +1083,7 @@ TEST_CASE("cert_cms: single-byte mutations never read outside the input or past 
                         ++outside;
             }
             const auto roles = signer_roles(sp(m));
-            if (roles.certs.size() > kMaxCmsCerts)
+            if (roles.certs.size() > yuzu::shared::cert::kMaxCertsPerSource)
                 ++over_cap;
             for (const auto& r : roles.certs)
                 if (!inside(r.der, m))
