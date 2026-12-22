@@ -824,7 +824,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: sha256
         type: string
-        description: 'descriptor rows of kind file: SHA-256 of the file''s content, lowercase hex, taken only for a regular file on a trusted filesystem. Values: 64 hex digits, empty when the row was not hashed, or hash_unavailable:<cause> (timeout, skipped, too_large, changed, unverifiable_filesystem, not_regular, memfd). Empty on the summary row.'
+        description: 'descriptor rows of kind file: SHA-256 of the file''s content, lowercase hex, taken only for a regular file on a trusted filesystem. Values: 64 hex digits, empty when the row was not hashed, or hash_unavailable:<cause> where <cause> is one of exited, exited_or_hidden, pid_reused, descriptor_closed, descriptor_reused, permission_denied, not_regular, memfd, named_stream, unverifiable_filesystem, too_large, changed, timeout, read_failed, path_unavailable, sharing_violation, stalled, placeholder, unsupported, failed, skipped, deadline_exceeded, call_in_progress, abandoned_call_pending. Empty on the summary row.'
         example: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         platforms: [windows, linux, darwin]
       - name: endpoint_state

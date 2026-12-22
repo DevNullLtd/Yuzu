@@ -143,6 +143,31 @@ class ProcessDetailDefinition(unittest.TestCase):
         kinds = re.search(r"kKindValues\{(.*?)\};", filters, re.S)
         self.assertEqual(properties["kind"]["validation"]["enum"], re.findall(r'"([a-z]+)"', kinds.group(1)))
 
+    def test_open_files_sha256_column_names_every_cause_a_hash_cell_can_carry(self):
+        # The cell is `hash_unavailable:<cause>`, the cause being a descriptor hash outcome (every
+        # one but `ok`), the budget's `skipped`, or the cause of a bounded call that did not complete.
+        shared = ROOT / "agents" / "shared"
+        hash_header = (shared / "open_descriptors_hash.hpp").read_text(encoding="utf-8")
+        outcomes = re.search(r"descriptor_hash_cause\(.*?\n\}", hash_header, re.S)
+        self.assertIsNotNone(outcomes, "descriptor_hash_cause not found")
+        causes = set(re.findall(r'case \w+: return "(\w+)";', outcomes.group(0))) - {"ok"}
+        status_header = (ROOT / "agents" / "core" / "include" / "yuzu" / "agent" /
+                         "bounded_status.hpp").read_text(encoding="utf-8")
+        bounded = re.search(r"bounded_cause\(.*?\n\}", status_header, re.S)
+        self.assertIsNotNone(bounded, "bounded_cause not found")
+        causes |= set(re.findall(r'return "(\w+)";', bounded.group(0)))
+        budget = (shared / "helper_budget.hpp").read_text(encoding="utf-8")
+        skipped = re.search(r'kHashUnavailableSkipped = "hash_unavailable:(\w+)"', budget)
+        self.assertIsNotNone(skipped, "kHashUnavailableSkipped not found")
+        causes.add(skipped.group(1))
+        self.assertGreaterEqual(len(causes), 24)
+        column = next(c for c in _definition(OPEN_FILES_ID)["spec"]["result"]["columns"]
+                      if c["name"] == "sha256")
+        named = re.search(r"hash_unavailable:<cause> where <cause> is one of ([a-z_, ]+)\.",
+                          column["description"])
+        self.assertIsNotNone(named, "the sha256 column does not list its causes")
+        self.assertEqual(set(named.group(1).split(", ")), causes)
+
     def test_the_user_filter_is_bounded_where_the_plugin_bounds_it(self):
         filters = (ROOT / "agents" / "plugins" / "processes" / "src" / "processes_filters.hpp").read_text(
             encoding="utf-8")
