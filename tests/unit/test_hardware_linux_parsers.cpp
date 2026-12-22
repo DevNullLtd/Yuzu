@@ -552,12 +552,15 @@ TEST_CASE("parse_cpuinfo: ids and counts are bounded before they are narrowed (#
     const auto mixed = parse_cpuinfo(block("0", "0", "4", "8") + "\n" + block("1", "99999999999", "4", "8"));
     REQUIRE(mixed.size() == 1);
     CHECK(mixed[0].cores == 4u);
-    // negative and non-numeric values read as absent (0)
-    const auto neg = parse_cpuinfo(block("0", "-1", "-4", "x"));
-    REQUIRE(neg.size() == 1);
-    CHECK(neg[0].physical_id == 0);
-    CHECK(neg[0].cores == 0u);
-    CHECK(neg[0].threads == 0u);
+    // every operand negative, then every operand non-numeric: each reads as absent (0)
+    for (const auto* bad : {"-1", "x"}) {
+        const auto parsed = parse_cpuinfo(block(bad, bad, bad, bad));
+        REQUIRE(parsed.size() == 1);
+        CHECK(parsed[0].physical_id == 0);
+        CHECK(parsed[0].first_cpu == 0);
+        CHECK(parsed[0].cores == 0u);
+        CHECK(parsed[0].threads == 0u);
+    }
 }
 
 TEST_CASE("build_cpu_rows: two cpuinfo texts that differ only in the live cpu MHz give identical rows (#6863)",
