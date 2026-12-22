@@ -39553,6 +39553,8 @@ TEST_CASE("Registry held check (real mechanism): a change to the target during a
     gate.park_next(/*held=*/true);
     REQUIRE(rig.make("A\\B\\sib0"));
     REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+    CHECK(h.counters().chain_held_launched >
+          c0.chain_held_launched); // the parked job is a held check
     const auto fired0 = h.fired();
     REQUIRE(rig.write_target(1));
     REQUIRE(eventually([&] { return h.fired() > fired0; }, kDeafBound));
@@ -39588,9 +39590,11 @@ TEST_CASE("Registry held check (real mechanism): a watch retired or stopped duri
         };
         RegVerifyHarness h({rig.path}, ctl());
         REQUIRE(quiesced(h));
+        const auto launched0 = h.counters().chain_held_launched;
         gate.park_next(/*held=*/true);
         REQUIRE(rig.make("A\\B\\sib" + std::to_string(sibling++)));
         REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+        CHECK(h.counters().chain_held_launched > launched0); // the parked job is a held check
         if (stop_while_parked) {
             h.engine.stop();
             gate.release();

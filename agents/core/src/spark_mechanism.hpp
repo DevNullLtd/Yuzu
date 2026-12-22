@@ -39,9 +39,9 @@
  * an ancestor is an event, answered by one event verification per watch per 5 s at most. The
  * interval is the one enable switch, not a rate governor: 0 means no chain and no extra open.
  * The "O(mechanism)" bound above holds for the Registry mechanism only with the chain off: with
- * it on, each watch also holds one pool wait, one event and up to K-1 ancestor key handles (K =
- * the components of its path), so the pool waits are two per watch and the handles grow with the
- * watches times (K-1) (the ADR-0021 amendment is owed, #9658).
+ * it on, each watch also holds one pool wait, K events (one per ancestor node and one shared) and
+ * up to K-1 ancestor key handles (K = the components of its path), so the pool waits are two per
+ * watch and the handles grow with the watches times (K-1) (the ADR-0021 amendment is owed, #9658).
  * See the ANCESTOR EVENT CHAIN paragraph in spark_registry.cpp.
  *
  * The seam is what keeps this PR testable off Windows: the real IOCP / TP_WAIT

@@ -847,14 +847,11 @@ void row3_no_room(Watch& w, ChainTime now) {
     w.d.due_at = now + kCadence;
 }
 
-/// The PERIODIC due test on an Idle armed watch (row 2b): it absorbs owed debt when the event is
-/// due, and is otherwise a plain periodic verification that leaves every debt scalar alone.
+/// The PERIODIC due test on an Idle armed watch (row 2b, #9604): a plain periodic verification
+/// that leaves every debt scalar alone, including debt that is owed and due (the periodic check
+/// takes the visit and the debt is staged at a later Idle visit).
 void periodic_stage(Watch& w, ChainTime now) {
     REQUIRE((w.armed && w.probe == Probe::Idle && w.d.snap == 0));
-    if (w.d.owed() && now >= w.d.due_at) {
-        row2_stage(w, now);
-        return;
-    }
     w.verify_probe = true;
     w.probe = Probe::Deferred;
     w.backend = false;
@@ -1733,6 +1730,23 @@ TEST_CASE("Registry chain L1 scenario 13: 10e, then a second signal during the b
     check_invariants(w);
 }
 
+TEST_CASE("Registry chain row 2b: a periodic check takes the visit and owed due debt stays owed "
+          "(#9604)",
+          "[spark][mechanism][7877][r3chain]") {
+    Watch w = after_one_cycle();
+    row1_signal(w, t(30)); // owed debt
+    REQUIRE(w.d.owed());
+    const ChainDebt owed_debt = w.d;
+    const ChainTime due_at = w.d.due_at;
+    const std::uint32_t launched_before = w.chain_verify_launched;
+    periodic_stage(w, due_at + kCadence); // the event is due too: row 2b, nothing staged for it
+    CHECK(w.verify_probe);
+    CHECK(w.d == owed_debt); // gen, settled, snap and due_at unchanged
+    CHECK(w.d.due_at == due_at);
+    CHECK(w.d.snap == 0);                              // no snapshot taken for the debt
+    CHECK(w.chain_verify_launched == launched_before); // no event verification was staged
+}
+
 TEST_CASE("Registry chain L1 scenario 14: Ancestor RecommitDeeper from a periodic verification",
           "[spark][mechanism][7877][r3chain]") {
     // A complete chain is not re-armed by a periodic verification (#9604): the job carries no
@@ -2248,6 +2262,7 @@ TEST_CASE("Registry held check: only a complete re-registration and the same nam
         {true, 0b10, 0b10, true, true, HeldAnswer::Same},
         {true, 0b11, 0b11, true, true, HeldAnswer::Same},
         {false, 0b10, 0b10, true, true, HeldAnswer::NoResult},
+        {false, 0, 0, false, false, HeldAnswer::NoResult},
         {true, 0, 0, true, true, HeldAnswer::NoFiredNode},
         {true, 0, 0, false, false, HeldAnswer::NoFiredNode},
         {true, 0b11, 0b01, true, true, HeldAnswer::RegisterFailed},

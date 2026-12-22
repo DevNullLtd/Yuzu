@@ -7220,7 +7220,7 @@ at depth 8, a 5 second interval, 60 checks): a check that succeeds and leaves th
 with Registry auditing alone (1 before #9604 for a healthy watch; 7 for a watch whose target key does not exist yet (it holds the
 nearest existing ancestor)) and 7.6 with Handle Manipulation also on (per check about 1 open (4656), 3.8 closes (4658) and 2.8
 duplicate-handle records (4690), and no 4663; 8.6 before #9604 for a healthy watch, 38.6 for an Ancestor-mode watch). These figures predate the held check (a check no longer duplicates the held handle, so the duplicate-handle records are expected to fall; not measured). A check of a watch whose chain is partial that repaired it wrote 6 (38.6
-with Handle Manipulation), and an event verification of the chain that runs by path 7 (41.3), because both reinstall the chain (an event verification answered by the held check, see the Registry paragraph linked below, opens nothing and is not measured) (a periodic check
+with Handle Manipulation), and an event verification of the chain that runs by path 7 (41.3), because both reinstall the chain (an event verification answered by the held check, see the Registry paragraph linked below, opens nothing and is not measured; one it cannot answer falls through to the by-path verification at the by-path cost above) (a periodic check
 repairs a partial chain at every check for a transient, stale or install-failed chain, and for a permanent cause (an ancestor refused,
 absent or unreadable, a registration error that is not a resource error, a path too deep) only while the
 watch's warning is unclaimed, so once, usually at the first check, and a chain whose armed nodes have no wait is repaired at every check whatever its cause: one run of 46 s on the same box measured 6 records at that
@@ -7236,10 +7236,10 @@ build; leave it at `0` where SACLs audit object access. With it on, three checks
 succeeds also opens the key a second time to confirm its name (derived from the 2026-12-13 per-operation measurement of an open,
 name read and close, and still not measured on this code for this second open: no event with Registry auditing alone, about four
 with Handle Manipulation on; the same per-operation derivation put a whole periodic check at about four with Handle Manipulation,
-and a periodic check then measured 7.6 (it also duplicates the held handle), so about four is a derivation, not an estimate of the
+and a periodic check then measured 7.6 (it also duplicated the held handle, before #9604 removed the duplicate), so about four is a derivation, not an estimate of the
 measured cost); with it off there is no second open, only one name read per establishment on the handle already held: read
 [the Registry paragraph](guaranteed-state.md#sparkengine--the-next-generation-detection-engine-observe-only) first. The mechanism is not
-enabled in production. Rollback is to unset the variable (or set it to `0`) and restart the agent: nothing is persisted.
+enabled in production. Each watched path of K components holds about 2K+1 handles with the chain on (about 13 at depth 6, derived from the code): to watch the cost, sample the agent process's Handle Count and Pool Paged Bytes in Performance Monitor. Rollback is to unset the variable (or set it to `0`) and restart the agent: nothing is persisted.
 
 **Installation:**
 

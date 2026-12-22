@@ -405,7 +405,7 @@ static_assert(kChainCauseCount == 14);
 
 /// Whether a due event verification may be answered on the held handles. Only a Target watch
 /// (`target_mode`) whose installed chain is `complete` (a partial chain has levels nothing
-/// signals, and is repaired by the by-path path) and whose commit recorded a name to compare the
+/// signals, and is repaired by the by-path check) and whose commit recorded a name to compare the
 /// held name with (`named`). `set_intact` is false once a held check has run on the installed
 /// chain and not answered Same: its per-node registrations are then in an unknown state, and no
 /// further held check runs until a new chain is installed.

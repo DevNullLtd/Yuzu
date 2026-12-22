@@ -146,7 +146,7 @@ struct Config {
     // --spark-registry-path-verify-interval SECONDS /
     // YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL, boot-time. 0 (the default) = OFF:
     // the Registry mechanism runs no verification, because each check re-opens the key by
-    // path, duplicates the held handle and reads canonical names (a watch whose target key
+    // path and reads canonical names (a watch whose target key
     // does not exist yet holds its nearest existing ancestor and re-walks the path instead,
     // one open per level). A check registers no change notification on the key it opens (#9604).
     // Measured on this code on one box (Windows 11 build 26100.2605, 2026-12-20, debug build,
@@ -155,26 +155,27 @@ struct Config {
     // it is wrote 0 Security-log records with Registry auditing alone (1 before #9604 for a
     // healthy watch, 7 for an Ancestor-mode watch) and 7.6 with Handle Manipulation also on (per
     // check about 1 open (4656), 3.8 closes (4658) and 2.8 duplicate-handle records (4690), and no
-    // 4663; 8.6 on the code before #9604 for a healthy watch, 38.6 for an Ancestor-mode watch). A
-    // check of a watch whose chain is partial that repaired it wrote 6 (38.6 with Handle
-    // Manipulation) and an event verification of the chain 7 (41.3), because both reinstall the
-    // chain. A moved shelter or an appeared target
-    // re-establishes the watch, and a check that faults the watch is followed by a retry that
-    // re-establishes it; both write events (by construction from the code, not measured). Real
-    // fleet SACLs, many keys and boot-time bursts are not covered; those events can evict older
-    // ones. With the check ON, three checks in a row that cannot decide fault the watch ("registry
-    // watch unverifiable"), and each establishment, re-arm and retry of a non-root Target watch
-    // whose first name read succeeds also opens the key a second time to confirm its name (derived
-    // from the per-operation measurement of an open, name read and close, not measured on this code
-    // for this second open: no event with Registry auditing alone, about four with Handle
-    // Manipulation on; the same per-operation derivation put a whole periodic check at about four
-    // with Handle Manipulation, and a periodic check then measured 7.6 (it also duplicates the held
-    // handle), so about four is a derivation, not an estimate of the measured cost). With it OFF
-    // there is no second open: only one name read per establishment, on the handle already held. A
-    // positive value ALSO arms the ancestor event chain (#7877 R3 PR-A; not for HKCR watches or
-    // root keys): a name-only change notification on each ancestor of the path that can be opened
-    // and registered (up to K-1 opens for a path of K components) at every establishment, re-arm,
-    // retry, event verification and fire of the watched key, and at the periodic check of a
+    // 4663; 8.6 on the code before #9604 for a healthy watch, 38.6 for an Ancestor-mode watch).
+    // These figures were taken before the duplicate of the held handle was removed (#9604) and
+    // are not re-measured. A check of a watch whose chain is partial that repaired it wrote 6 (38.6
+    // with Handle Manipulation) and an event verification of the chain 7 (41.3), because both
+    // reinstall the chain. A moved shelter or an appeared target re-establishes the watch, and a
+    // check that faults the watch is followed by a retry that re-establishes it; both write events
+    // (by construction from the code, not measured). Real fleet SACLs, many keys and boot-time
+    // bursts are not covered; those events can evict older ones. With the check ON, three checks in
+    // a row that cannot decide fault the watch ("registry watch unverifiable"), and each
+    // establishment, re-arm and retry of a non-root Target watch whose first name read succeeds
+    // also opens the key a second time to confirm its name (derived from the per-operation
+    // measurement of an open, name read and close, not measured on this code for this second open:
+    // no event with Registry auditing alone, about four with Handle Manipulation on; the same
+    // per-operation derivation put a whole periodic check at about four with Handle Manipulation,
+    // and a periodic check then measured 7.6 (it also duplicated the held handle, before #9604
+    // removed it), so about four is a derivation, not an estimate of the measured cost). With it
+    // OFF there is no second open: only one name read per establishment, on the handle already
+    // held. A positive value ALSO arms the ancestor event chain (#7877 R3 PR-A; not for HKCR
+    // watches or root keys): a name-only change notification on each ancestor of the path that can
+    // be opened and registered (up to K-1 opens for a path of K components) at every establishment,
+    // re-arm, retry, event verification and fire of the watched key, and at the periodic check of a
     // partial-chain watch when a retry can help: every check for a transient, stale or
     // install-failed chain, and for a permanent cause (an ancestor refused, absent or unreadable,
     // a registration error that is not a resource error, a path too deep) only while the watch's

@@ -367,6 +367,9 @@ HELD_JOB = "struct HeldVerifyJob {"
 HELD_EVENTS = ("node.fired.get()", "shared")
 _HELD_FORBIDDEN = re.compile(r"\b(?:Reg(?:Open|Create|Close|Load)\w*|DuplicateHandle)\(")
 HELD_HARVEST_HEADER = "void resolve_held_locked("
+HELD_READY_HEADER = "bool held_check_ready_locked("
+HELD_BARRED_CLEAR = "w.chain_held_barred = false;"
+HELD_BARRED_TEST = "!w.chain_held_barred"
 HELD_FALL_THROUGH = "if (answer != HeldAnswer::Same) {"
 HELD_REARM = "::SetThreadpoolWait(w.chain_wait, w.chain_set->event.get(), nullptr);"
 HELD_BEFORE_PUSH = (
@@ -1006,6 +1009,15 @@ def held_problems(t):
                 if token not in body or body.rfind(token) > push_at:
                     out.append(f"{SOURCE}: resolve_held_locked must hold `{token}` BEFORE the"
                                f" allocating push ({pin})")
+        if HELD_BARRED_CLEAR not in body or body.find(HELD_BARRED_CLEAR) < 0:
+            out.append(f"{SOURCE}: resolve_held_locked must clear `{HELD_BARRED_CLEAR}` on a Same"
+                       f" answer, or one fall-through bars held checks for good ({pin})")
+    missing = _defined_once(t, HELD_READY_HEADER, pin)
+    out.extend(missing)
+    ready = None if missing else body_of(t, HELD_READY_HEADER)
+    if ready is not None and HELD_BARRED_TEST not in ready:
+        out.append(f"{SOURCE}: held_check_ready_locked must test `{HELD_BARRED_TEST}`, or a held"
+                   f" check runs while the chain's registrations are unknown ({pin})")
     arms = 0
     for m in re.finditer(re.escape(SET_WAIT), t):
         args = call_args(t, m.start())
@@ -1457,6 +1469,9 @@ public:
             w.needs_resync = false;
         }
     }
+    bool held_check_ready_locked(const RegWatch& w) const noexcept {
+        return held_check_eligible(w.target, w.chain_cause, !w.committed_name.empty(), !w.chain_held_barred);
+    }
     void resolve_held_locked(RegWatch& w, DetachedResult<ProbeResult> r, SweepWork& work) {
         if (answer != HeldAnswer::Same) {
             w.verify_probe = true;
@@ -1464,6 +1479,7 @@ public:
             return;
         }
         registry_chain::settle_decided(w.chain, Clock::now(), chain_floor());
+        w.chain_held_barred = false;
         w.needs_resync = true;
         w.resync_epoch = ++resync_epoch_;
         ::SetThreadpoolWait(w.chain_wait, w.chain_set->event.get(), nullptr);
@@ -2793,6 +2809,8 @@ class RegistryRootGuardPin(unittest.TestCase):
                 "a fall-through that does not leave":
                     in_harvest(fall, "if (answer == HeldAnswer::NoResult) {"),
                 "a settle before the answer is tested": in_harvest(fall, settle + "\n        " + fall),
+                "the barred flag never cleared by a Same answer": in_harvest(HELD_BARRED_CLEAR, "(void)0;"),
+                "the barred flag not tested before a held check": mutate(src, HELD_BARRED_TEST, "true"),
                 "the chain wait not armed again": in_harvest(HELD_REARM, "(void)0;"),
                 "the chain wait armed a third time": in_harvest(HELD_REARM, HELD_REARM + " " + HELD_REARM),
                 "the resync flag written after the push":
