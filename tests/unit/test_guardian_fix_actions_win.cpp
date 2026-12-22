@@ -155,6 +155,29 @@ TEST_CASE("fix actions: the gate is asked again before each further mutating cal
     CHECK(fresh.value() == L"good");
 }
 
+TEST_CASE("fix actions: a failed first write stays an attempt when the retry is refused",
+          "[guardian][fix]") {
+    const auto actions = make_platform_fix_actions();
+    ScratchKey key;
+    const auto rule = reg_rule("REG_SZ", "good");
+    REQUIRE(actions->apply(key.spec(), rule).success);
+    int asked = 0;
+    // The key goes away under the held handle, so the first write fails.
+    const FixGate gate = [&asked, &key](const FixObservation&) {
+        if (++asked == 1) {
+            REQUIRE(RegDeleteKeyW(HKEY_CURRENT_USER, key.wide().c_str()) == ERROR_SUCCESS);
+            return true;
+        }
+        return false;
+    };
+    const FixOutcome out = actions->apply(key.spec(), reg_rule("REG_SZ", "other"), gate);
+    CHECK(asked == 2);
+    CHECK(out.attempted);
+    CHECK_FALSE(out.success);
+    CHECK(out.action == "registry-write");
+    CHECK_FALSE(key.exists());
+}
+
 TEST_CASE("fix actions: a value longer than the first read buffer compares whole",
           "[guardian][fix]") {
     ScratchKey key;

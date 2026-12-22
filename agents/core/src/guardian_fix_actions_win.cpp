@@ -202,7 +202,7 @@ FixOutcome apply_registry(const RegistrySparkParams& p, const RuleAssertion& a,
         if (created) {
             try {
                 spdlog::warn("Guardian: registry key created for rule '{}' and left without its "
-                             "value: the rule was withdrawn, edited or disabled",
+                             "value: the fix was no longer wanted",
                              yuzu::log_id_token(a.rule_id));
             } catch (...) {}
         }

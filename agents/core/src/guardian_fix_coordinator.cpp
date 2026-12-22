@@ -427,9 +427,14 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                     // A repeat must not run admit_write again: it would find this job,
                     // refuse, and mark the rule dirty. It only asks whether the write is
                     // still wanted.
-                    if (std::exchange(asked, true))
-                        return job != 0 && !stopping.load() && enabled.load() &&
-                               port->still_current(t.rule_id, t.generation);
+                    if (std::exchange(asked, true)) {
+                        try {
+                            return job != 0 && !stopping.load() && enabled.load() &&
+                                   port->still_current(t.rule_id, t.generation);
+                        } catch (...) {
+                            return false; // as the first ask: unsure means no write
+                        }
+                    }
                     job = admit_write(t.rule_id, t.generation, seen, pass);
                     return job != 0;
                 });

@@ -48,6 +48,7 @@ struct Actions : IFixActions {
     std::function<void()> between;
     std::atomic<int> repeat_yes{0};
     std::atomic<int> repeat_no{0};
+    std::atomic<bool> ask_after_refusal{false}; ///< ask once more though refused
 
     FixOutcome apply(const SparkSpec&, const RuleAssertion& a,
                      const FixGate& may_write) noexcept override {
@@ -67,8 +68,11 @@ struct Actions : IFixActions {
             ++skipped;
             return FixOutcome{};
         }
-        if (may_write && !may_write({ComplianceVerdict::Drifted, "seen"}))
+        if (may_write && !may_write({ComplianceVerdict::Drifted, "seen"})) {
+            if (ask_after_refusal.load())
+                ++(may_write({ComplianceVerdict::Drifted, "seen"}) ? repeat_yes : repeat_no);
             return FixOutcome{};
+        }
         if (may_write && between) {
             between();
             const bool again = may_write({ComplianceVerdict::Drifted, "seen"});
@@ -2690,4 +2694,32 @@ TEST_CASE("fix coordinator: a second ask is refused once the rule is no longer w
     rig.send(bounded(rig, "a", 2, 600'000));
     CHECK(yuzu::test::spin_until([&] { return rig.actions->count() == 2; }));
     rig.rest();
+}
+
+TEST_CASE("fix coordinator: a second ask that cannot tell is answered no", "[guardian][fix]") {
+    Rig rig;
+    rig.send(bounded(rig, "a", 2, 600'000));
+    rig.expect(1, 1);
+    rig.advance(10s);
+    auto port = rig.port;
+    fix_asking_twice(rig, /*event_path=*/true, [port] {
+        std::lock_guard<std::mutex> lk{port->mu};
+        port->throw_once = true;
+    });
+    CHECK(rig.actions->repeat_no.load() == 1);
+    CHECK(rig.actions->count() == 1);
+}
+
+TEST_CASE("fix coordinator: a repeat of a refused ask admits nothing", "[guardian][fix]") {
+    Rig rig;
+    rig.send(bounded(rig, "a", 2, 600'000));
+    rig.expect(1, 1);
+    rig.advance(1s); // inside the write spacing: the first ask is refused
+    rig.actions->ask_after_refusal.store(true);
+    // The rule is current and enabled, so only the refused first ask makes this a no.
+    REQUIRE(rig.co->dispatcher()("key", [](const FixPreRead&) {}));
+    rig.rest();
+    CHECK(rig.actions->repeat_yes.load() == 0);
+    CHECK(rig.actions->repeat_no.load() == 1);
+    CHECK(rig.actions->count() == 1);
 }
