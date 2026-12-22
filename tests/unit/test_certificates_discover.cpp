@@ -4148,14 +4148,19 @@ TEST_CASE("file source: the reader of an image's ranges keeps the cause of a rea
         CHECK(gap->state == cd::CoverageState::partial);
         CHECK(gap->reason.view() == "unreadable_file");
     }
-    // a busy read is partial with its own reason; an I/O failure, a refusal and a refused mount keep theirs
-    const auto busy = cd::detail::read_gap(cd::rd::ReadStatus::busy);
-    REQUIRE(busy.has_value());
-    CHECK(busy->state == cd::CoverageState::partial);
-    CHECK(busy->reason.view() == "file_busy");
-    CHECK(cd::detail::read_gap(cd::rd::ReadStatus::io)->reason.view() == "unreadable_file");
-    CHECK(cd::detail::read_gap(cd::rd::ReadStatus::permission_denied)->reason.view() == "permission_denied");
-    CHECK(cd::detail::read_gap(cd::rd::ReadStatus::mount_refused)->reason.view() == "network_mount");
+    // a busy read, an I/O failure, a refusal and a refused mount are each partial with a reason of their own
+    struct Gap {
+        cd::rd::ReadStatus status;
+        const char* reason;
+    };
+    for (const Gap& g : {Gap{cd::rd::ReadStatus::busy, "file_busy"}, Gap{cd::rd::ReadStatus::io, "unreadable_file"},
+                         Gap{cd::rd::ReadStatus::permission_denied, "permission_denied"},
+                         Gap{cd::rd::ReadStatus::mount_refused, "network_mount"}}) {
+        const auto gap = cd::detail::read_gap(g.status);
+        REQUIRE(gap.has_value());
+        CHECK(gap->state == cd::CoverageState::partial);
+        CHECK(gap->reason.view() == g.reason);
+    }
 }
 
 TEST_CASE("bounded_gap: a bounded call that did not answer is inaccessible with its own cause, and one that did is no gap",
