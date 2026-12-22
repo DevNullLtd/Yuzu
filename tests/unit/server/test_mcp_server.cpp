@@ -23394,7 +23394,9 @@ TEST_CASE("MCP get_execution_targets (#10828): the description states the retry 
     for (const char* clause :
          {"retry_after_ms is set only for a store fault or an audit row that could not be saved",
           "no fleet-read gate or no execution tracker", "identity cannot be resolved",
-          "exceeded the server's statement time limit",
+          "the target list read exceeded the server's statement time limit",
+          "fault of the run lookup or of the confined status read before it answers the "
+          "store-fault hint whatever its cause",
           "one generic failure audit row, best effort, so a retry loop adds one row per try",
           "stop after 3 attempts"}) {
         INFO(clause);

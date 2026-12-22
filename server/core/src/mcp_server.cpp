@@ -1471,8 +1471,10 @@ static const ToolDef kTools[] = {
      "effort. A read that cannot be served is an error, never an empty page. retry_after_ms "
      "is set only for a store fault or an audit row that could not be saved; it is null when "
      "the server has no fleet-read gate or no execution tracker, when a confined caller's "
-     "identity cannot be resolved, and when the read exceeded the server's statement time "
-     "limit (do not repeat that call: narrow the filters or the limit). A degraded read tries "
+     "identity cannot be resolved, and when the target list read exceeded the server's "
+     "statement time limit (do not repeat that call: narrow the filters or the limit). A "
+     "fault of the run lookup or of the confined status read before it answers the "
+     "store-fault hint whatever its cause. A degraded read tries "
      "to write one generic failure audit row, best effort, so a retry loop adds one row per "
      "try: stop after 3 attempts. Twin of GET /api/v1/executions/{id}/targets.",
      R"j({"type":"object","properties":{"execution_id":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,128}$","maxLength":128,"description":"Execution ID"},"disposition":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","enum":["contacted","offline","not_sent","quarantined","plugin_absent","os_kill_switched","concurrency_skipped","withheld"]},"description":"Keep only rows with one of these dispositions"},"outcome":{"type":"array","minItems":1,"maxItems":9,"items":{"type":"string","enum":["success","failure","timeout","rejected","timed_out","unknown","not_delivered","undetermined","none"]},"description":"Keep only rows with one of these outcomes; none selects rows with no outcome decided"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":100,"description":"Rows per page"},"cursor":{"type":"string","maxLength":512,"description":"next_cursor of the previous page; omit for the first page. The limit is 512 BYTES, not characters (a multi-byte character counts for each of its bytes), and the value must be well-formed UTF-8 with no NUL; any other value is refused with invalid cursor. A device id that holds another control byte is a valid cursor as it is returned"}},"required":["execution_id"],"additionalProperties":false})j",
@@ -18606,6 +18608,11 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 const std::string& exec_id = parsed->execution_id;
+                // The default fault is the store-fault hint. get_execution_checked and
+                // get_agent_statuses_checked report no fault kind, so a statement time limit in
+                // either answers that hint too (both are primary-key lookups, so such a timeout
+                // is load, not the shape of the caller's query); only the target list read below
+                // names its fault.
                 const auto degraded = [&](ExecutionTargetReadFault fault =
                                               ExecutionTargetReadFault::kUnavailable) {
                     // The generic row records a read that could not be served, best effort: the
