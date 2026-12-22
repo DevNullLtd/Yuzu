@@ -37,6 +37,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -112,6 +113,34 @@ TEST_CASE("wifi plugin: connected reaches the real platform mechanism end to end
     // so this only passes if the real platform mechanism actually ran and
     // emitted something.
     CHECK(result.captured.find("connected|") != std::string::npos);
+}
+
+TEST_CASE("wifi plugin: connected through the real plugin writes a seven-cell row",
+          "[wifi][posix_actions]") {
+    auto plugin = load_wifi_plugin();
+    if (!plugin) {
+        WARN("wifi plugin library not found -- skipping LocalDispatcher round-trip test");
+        return;
+    }
+
+    yuzu::agent::LocalDispatcher dispatcher;
+    auto result = dispatcher.run(plugin->descriptor, "connected");
+    CHECK(result.rc == 0);
+    // A record, `none` and `unknown` rows alike: key + seven cells, so seven unescaped pipes.
+    std::istringstream lines{result.captured};
+    std::string line;
+    std::size_t rows = 0;
+    while (std::getline(lines, line)) {
+        if (!line.starts_with("connected|"))
+            continue;
+        ++rows;
+        std::size_t pipes = 0;
+        for (std::size_t i = 0; i < line.size(); ++i)
+            if (line[i] == '|' && (i == 0 || line[i - 1] != '\\'))
+                ++pipes;
+        CHECK(pipes == 7);
+    }
+    CHECK(rows >= 1);
 }
 
 TEST_CASE("wifi plugin: list_networks reaches the real platform mechanism end to end",

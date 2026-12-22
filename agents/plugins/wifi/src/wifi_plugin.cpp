@@ -996,11 +996,9 @@ int do_connected(yuzu::CommandContext& ctx) {
     // host's association, so fall through rather than assert "Not connected".
     if (auto nm = query_nm_connected(); nm.reachable && nm.saw_wifi_device) {
         if (nm.row) {
-            auto& row = *nm.row;
-            ctx.write_output(std::format("connected|{}|{}|{}|{}|{}", sof(row.ssid), sof(row.signal),
-                                         sof(row.security), sof(row.bssid), sof(row.connection)));
+            ctx.write_output(yuzu::wifi::format_connected_row(*nm.row));
         } else {
-            ctx.write_output("connected|none|Not connected|0|none|none");
+            ctx.write_output(yuzu::wifi::format_connected_status("none", "Not connected"));
         }
         return 0;
     }
@@ -1029,9 +1027,7 @@ int do_connected(yuzu::CommandContext& ctx) {
                       : std::nullopt;
     if (parsed) {
         yuzu::agent::forward_runner_failure(ctx, nmcli_res.res); // carries line_limit PARTIAL
-        auto& row = *parsed;
-        ctx.write_output(std::format("connected|{}|{}|{}|{}|{}", sof(row.ssid), sof(row.signal),
-                                     sof(row.security), sof(row.bssid), sof(row.connection)));
+        ctx.write_output(yuzu::wifi::format_connected_row(*parsed));
         return 0;
     }
 
@@ -1045,7 +1041,12 @@ int do_connected(yuzu::CommandContext& ctx) {
     auto essid = yuzu::wifi::parse_iwconfig_essid_blob(filtered);
     if (essid) {
         yuzu::agent::forward_runner_failure(ctx, iwconfig_res.res);
-        ctx.write_output(std::format("connected|{}|0|unknown|-|-", sof(*essid)));
+        // iwconfig reports neither a signal figure nor a channel number in the parsed blob.
+        yuzu::wifi::WifiConnectedRow row;
+        row.ssid = *essid;
+        row.signal = "0";
+        row.security = "unknown";
+        ctx.write_output(yuzu::wifi::format_connected_row(row));
         return 0;
     }
 
@@ -1056,7 +1057,7 @@ int do_connected(yuzu::CommandContext& ctx) {
     const bool answered = yuzu::wifi::wifi_tool_answered(nmcli_res.res).answered ||
                           yuzu::wifi::wifi_tool_answered(iwconfig_res.res).answered;
     if (answered) {
-        ctx.write_output("connected|none|Not connected|0|none|none");
+        ctx.write_output(yuzu::wifi::format_connected_status("none", "Not connected"));
         return 0;
     }
     // Report the concrete runner failure where there is one (spawn_error /
@@ -1067,8 +1068,9 @@ int do_connected(yuzu::CommandContext& ctx) {
         ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
                               "wifi:nmcli_and_iwconfig_failed");
     }
-    ctx.write_output("connected|unknown|Wi-Fi connection state could not be determined "
-                     "(NetworkManager unreachable; nmcli and iwconfig both failed)|0|none|none");
+    ctx.write_output(yuzu::wifi::format_connected_status(
+        "unknown", "Wi-Fi connection state could not be determined "
+                   "(NetworkManager unreachable; nmcli and iwconfig both failed)"));
 
 #elif defined(__APPLE__)
     // CoreWLAN, not `airport -I`: the private airport binary was removed in
