@@ -1157,6 +1157,40 @@ ImprintDb::pending_of_sizes(std::span<const int64_t> sizes, int64_t after_size, 
     return name_pending_locked(std::move(out));
 }
 
+std::expected<std::vector<PendingFile>, std::string>
+ImprintDb::pending_of_leads(std::span<const Sha256Digest> digests, int64_t after_lead_row, int64_t limit) {
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
+    auto stmt = prepare(db_.get(), kPendingOfLeadSql);
+    if (!stmt)
+        return std::unexpected(std::move(stmt.error()));
+    // Each digest's rows come in file row order from its own index range; the first `limit` of all of them in that
+    // order are the first `limit` of their merge.
+    std::vector<PendingFile> out;
+    for (const Sha256Digest& digest : digests) {
+        sqlite3_reset(stmt->get());
+        if (!bind_all(stmt->get(), std::span<const std::uint8_t>{digest}, after_lead_row, limit))
+            return std::unexpected(std::format("pending of leads: bind: {}", sqlite3_errmsg(db_.get())));
+        int rc = SQLITE_OK;
+        while ((rc = sqlite3_step(stmt->get())) == SQLITE_ROW) {
+            auto f = pending_row_of(stmt->get());
+            if (!f)
+                return std::unexpected(std::move(f.error()));
+            out.push_back(std::move(*f));
+        }
+        if (rc != SQLITE_DONE)
+            return std::unexpected(std::format("pending of leads: {}", sqlite3_errmsg(db_.get())));
+    }
+    std::ranges::sort(out, {}, &PendingFile::file_row);
+    out.erase(std::unique(out.begin(), out.end(),
+                          [](const PendingFile& a, const PendingFile& b) { return a.file_row == b.file_row; }),
+              out.end());
+    if (static_cast<int64_t>(out.size()) > limit)
+        out.resize(static_cast<std::size_t>(limit));
+    return name_pending_locked(std::move(out));
+}
+
 std::expected<std::vector<PendingFile>, std::string> ImprintDb::pending_of_rows(std::span<const int64_t> file_rows) {
     const StoreCall call{*this};
     if (!call)
@@ -1664,6 +1698,22 @@ std::expected<AnswerSnapshot, std::string> ImprintDb::answer_snapshot(std::span<
         if (!matches)
             return std::unexpected(std::move(matches.error()));
         snap.matches.push_back(std::move(*matches));
+    }
+    if (snap.settings.tags_enabled && !digests.empty()) {
+        auto probe = prepare(db_.get(), kLeadPendingSql);
+        if (!probe)
+            return std::unexpected(std::move(probe.error()));
+        for (const Sha256Digest& digest : digests) {
+            sqlite3_reset(probe->get());
+            if (!bind_all(probe->get(), std::span<const std::uint8_t>{digest}))
+                return std::unexpected(std::format("leads pending: bind: {}", sqlite3_errmsg(db_.get())));
+            if (sqlite3_step(probe->get()) != SQLITE_ROW)
+                return std::unexpected(std::format("leads pending: {}", sqlite3_errmsg(db_.get())));
+            if (sqlite3_column_int64(probe->get(), 0) != 0) {
+                snap.leads_pending = true;
+                break;
+            }
+        }
     }
     return snap;
 }

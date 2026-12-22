@@ -2583,6 +2583,76 @@ TEST_CASE("imprint db: the pending files of named sizes and rows are read by ind
     CHECK(s.db->pending_of_rows(rows)->empty());
 }
 
+TEST_CASE("imprint db: the files a lookup's digests lead to are read in row order on their own cursor",
+          "[imprint][db][digest][tag]") {
+    Store s{"yuzu_test_imprint_pending_leads_"};
+    const auto fence = fence_now(*s.db);
+    const auto digest = [](std::uint8_t byte) {
+        Sha256Digest d{};
+        d.fill(byte);
+        return d;
+    };
+    const auto lead_entry = [&](std::string name, std::uint8_t id, int64_t size, std::optional<std::uint8_t> lead) {
+        auto e = enumerated("d", std::move(name), id, size);
+        if (lead) {
+            e.file.lead = digest(*lead);
+        }
+        return e;
+    };
+    // The sizes fall and then rise along the row order, and one pending file has a smaller size and no lead.
+    std::vector<EnumeratedFile> entries{lead_entry("a9", 1, 9, 0xA1), lead_entry("b4", 2, 4, 0xA1),
+                                        lead_entry("c6", 3, 6, 0xB2), lead_entry("d3", 4, 3, std::nullopt),
+                                        lead_entry("e8", 5, 8, 0xC3), lead_entry("f5", 6, 5, 0xA1)};
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, entries, {}, position(fence, "c"), 1) ==
+            EnumerationStore::stored);
+    {
+        auto raw = raw_open(s.db_path()); // the file of size 5 has been hashed since it was seen
+        raw_exec(raw.get(), "UPDATE files SET hash_state = 'hashed', sha256 = zeroblob(32) WHERE size = 5");
+    }
+    const auto names = [](const std::vector<PendingFile>& v) {
+        std::string out;
+        for (const auto& f : v)
+            out += (out.empty() ? "" : ",") + f.path.substr(f.path.rfind('/') + 1);
+        return out;
+    };
+    const std::vector<Sha256Digest> asked{digest(0xB2), digest(0xA1), digest(0xA1)}; // any order, one twice
+    CHECK(names(*s.db->pending_of_leads(asked, 0, 100)) == "a9,b4,c6");
+
+    // With a cap of one, successive calls on the cursor return every row once, in row order.
+    std::string seen;
+    int64_t cursor = 0;
+    for (int call = 0; call < 5; ++call) {
+        const auto page = *s.db->pending_of_leads(asked, cursor, 1);
+        if (page.empty())
+            break;
+        REQUIRE(page.size() == 1);
+        REQUIRE(page[0].file_row > cursor);
+        cursor = page[0].file_row;
+        seen += (seen.empty() ? "" : ",") + names(page);
+    }
+    CHECK(seen == "a9,b4,c6");
+
+    // The size phase keeps its own position: every size candidate is read, smaller ones than a lead already returned
+    // included, whatever the lead cursor did.
+    const std::vector<int64_t> sizes{3, 4, 6, 9};
+    CHECK(names(*s.db->pending_of_sizes(sizes, -1, 0, 100)) == "d3,b4,c6,a9");
+
+    // A digest nothing leads to, and no digest, read nothing.
+    CHECK(s.db->pending_of_leads(std::vector{digest(0x01)}, 0, 100)->empty());
+    CHECK(s.db->pending_of_leads({}, 0, 100)->empty());
+
+    // The answer's snapshot says a lead is waiting only while the switch for tags is on.
+    AnswerRead read;
+    read.quota = 1;
+    CHECK(s.db->answer_snapshot(std::vector{digest(0xB2)}, read)->leads_pending);
+    CHECK_FALSE(s.db->answer_snapshot(std::vector{digest(0x01)}, read)->leads_pending);
+    CHECK_FALSE(s.db->answer_snapshot({}, read)->leads_pending);
+    SettingsChange off;
+    off.tags_enabled = false;
+    REQUIRE(s.db->update_settings(off).has_value());
+    CHECK_FALSE(s.db->answer_snapshot(std::vector{digest(0xB2)}, read)->leads_pending);
+}
+
 TEST_CASE("imprint db: a hashed file is re-armed for the digest it holds and for no other", "[imprint][db][digest]") {
     Store s{"yuzu_test_imprint_rearm_"};
     const auto fence = fence_now(*s.db);

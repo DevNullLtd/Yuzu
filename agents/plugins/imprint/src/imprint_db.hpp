@@ -384,6 +384,9 @@ struct AnswerSnapshot {
     std::vector<VolumeRemainder> remainders; ///< one per volume, in the same order
     DeviceFacts facts;
     std::vector<std::vector<DigestMatch>> matches; ///< one list per digest asked for, in the same order
+    /// A pending file holds one of the digests asked for as its tag lead. Read only while the switch for tags is on
+    /// (`settings.tags_enabled`), else false whatever the store holds.
+    bool leads_pending{false};
     /// Each distinct scope a walk recorded as `operator_excluded`, in order: read only when `AnswerRead::seen_exclusions`.
     /// A walk records one per excluded directory it met on a volume (a whole-volume exclusion is the mount), so the
     /// count is bounded by the exclusion list's 256 directories for each volume.
@@ -500,6 +503,15 @@ inline constexpr const char* kPendingBatchSql =
 inline constexpr const char* kPendingOfSizeSql =
     "SELECT file_row, volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, continuity FROM files "
     "WHERE hash_state = 'pending' AND size = ?1 AND file_row > ?2 ORDER BY file_row LIMIT ?3";
+/// The pending files whose stored lead is one digest, past a file row, in file row order: the same columns. ?1 the
+/// digest, ?2 the file row to read after, ?3 the limit. The partial lead index holds each digest's pending files in
+/// file row order, so no temporary b-tree is built.
+inline constexpr const char* kPendingOfLeadSql =
+    "SELECT file_row, volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, continuity FROM files "
+    "WHERE hash_state = 'pending' AND lead_sha256 = ?1 AND file_row > ?2 ORDER BY file_row LIMIT ?3";
+/// Whether any file reads pending with the lead asked for (an index probe): ?1 the digest.
+inline constexpr const char* kLeadPendingSql =
+    "SELECT EXISTS (SELECT 1 FROM files WHERE hash_state = 'pending' AND lead_sha256 = ?1)";
 /// One file by row, when it reads pending: the same columns. ?1 the file row.
 inline constexpr const char* kPendingOfRowSql =
     "SELECT file_row, volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, continuity FROM files "
@@ -678,6 +690,10 @@ public:
     /// lookup's files are found without reading any other. A pending row with no name is passed over.
     [[nodiscard]] std::expected<std::vector<PendingFile>, std::string>
     pending_of_sizes(std::span<const int64_t> sizes, int64_t after_size, int64_t after_row, int64_t limit);
+    /// Up to `limit` pending files whose lead is one of `digests`, in file row order, after `after_lead_row`: its
+    /// own position, which no other read moves. A pending row with no name is passed over.
+    [[nodiscard]] std::expected<std::vector<PendingFile>, std::string>
+    pending_of_leads(std::span<const Sha256Digest> digests, int64_t after_lead_row, int64_t limit);
     /// The files named by row that read pending, in the order asked, each with its name; a row that is not pending,
     /// is gone or has no name is left out.
     [[nodiscard]] std::expected<std::vector<PendingFile>, std::string>
