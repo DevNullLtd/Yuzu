@@ -100,6 +100,20 @@ CALL_PINS["agents/plugins/disk_actions/src/disk_actions_linux.cpp"] = [
     ("a mountinfo literal of its own", "mounts() const {", 'mounts() const { static const char* k = "/proc/self/mountinfo";'),
     ("a private cap", "mounts() const {", "mounts() const { constexpr int kMountTableCap = 1;"),
 ]
+MACOS_PLUGIN = "agents/plugins/privacy_permissions/src/privacy_permissions_macos.cpp"
+PINNED[MACOS_PLUGIN] = (
+    "the MountFetch seam bound to the shared read_macos_network_mounts",
+    (re.compile(r"\bMountFetch = std::optional<std::vector<std::string>> \(\*\)\(\);"),
+     re.compile(r"&\s*yuzu::shared::read_macos_network_mounts\b")),
+    (("getmntinfo", re.compile(r"\bgetmntinfo\w*"), True),))
+CALL_PINS[MACOS_PLUGIN] = [
+    ("the shared reader dropped", "&yuzu::shared::read_macos_network_mounts", "nullptr"),
+    ("a direct getmntinfo call", "&yuzu::shared::read_macos_network_mounts", "&::getmntinfo_r_np"),
+    ("the seam widened back to the raw call", "std::optional<std::vector<std::string>> (*)();", "int (*)(struct statfs**, int);"),
+]
+# The one call of the shared macOS reader: the OS mount call is made in exactly one place, with the non-blocking flag.
+MACOS_READER = "agents/shared/macos_network_mounts.hpp"
+ONE_MACOS_CALL = "::getmntinfo_r_np(&raw, MNT_NOWAIT)"
 # The direct readers not yet on the shared reader: path -> ({token: hits}, why it is not migrated here). Shrink only.
 _SHARED_NEXT = "own mount-table read; moves onto the shared reader in a later change"
 ALLOWED = {
@@ -111,8 +125,6 @@ ALLOWED = {
     "agents/plugins/files/src/files_actions.cpp": (Counter({"getmntinfo_r_np": 1}), _SHARED_NEXT),
     "agents/plugins/filesystem_posture/src/filesystem_posture_linux.cpp": (
         Counter({"/proc/self/mountinfo": 1}), _SHARED_NEXT),
-    "agents/plugins/privacy_permissions/src/privacy_permissions_macos.cpp": (
-        Counter({"getmntinfo_r_np": 1}), "migrated in this change"),
     "agents/plugins/process_introspect/src/process_introspect_linux.cpp": (
         Counter({"/proc/self/mountinfo": 1}), _SHARED_NEXT),
     "agents/plugins/vuln_scan/src/config_checks.hpp": (Counter({"/proc/mounts": 1}), _SHARED_NEXT),
@@ -145,8 +157,9 @@ def problems(rel, src):
             out.append(f"{rel}: must call {NS}read_network_mounts()")
         if not LIST_FROM.search(t):
             out.append(f"{rel}: must hand the read to {label}")
-    for name, rx in forbidden:
-        if rx.search(t):
+    code = re.sub(r"\s+", " ", _BLANK.sub(" ", src))  # literals blanked too: a token string is not a call
+    for name, rx, *in_code in forbidden:
+        if rx.search(code if in_code else t):
             out.append(f"{rel}: holds a private mount-table reader ({name})")
     return out
 
@@ -279,6 +292,12 @@ class MountGuardSiblingPin(unittest.TestCase):
                     self.assertNotEqual(problems(rel, mutate(src, old, new)), [], f"mutation not caught: {name}")
             with self.subTest(file=rel, mutation="the call only in a comment"):
                 self.assertNotEqual(problems(rel, "// " + OWN_PROC_VISIBILITY + "\n"), [])
+
+    def test_the_macos_reader_makes_the_one_non_blocking_call(self):
+        t = normalise(read(MACOS_READER))
+        self.assertEqual(t.count(ONE_MACOS_CALL), 1)
+        self.assertEqual(len(re.findall(r"\bgetmntinfo\w*", _BLANK.sub(" ", read(MACOS_READER)))), 1)
+        self.assertEqual(normalise(mutate(read(MACOS_READER), "MNT_NOWAIT)", "MNT_WAIT)")).count(ONE_MACOS_CALL), 0)
 
     def test_the_migrated_readers_are_not_on_the_list(self):
         for rel in CALL_PINS:
