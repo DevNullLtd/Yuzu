@@ -86,13 +86,12 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
         note(unit.mount_path, CoverageKind::gap, std::string{kReasonPositionLost}, 0);
 
     // A volume still being built also reads each file's tag with its stamp: a lead for imprint.find, never a proof.
-    const auto volumes = ctx.db.volumes();
-    if (!volumes) {
-        spdlog::warn("Imprint: the volumes could not be read: {}", volumes.error());
+    const auto record = ctx.db.volume(volume_id);
+    if (!record) {
+        spdlog::warn("Imprint: the volume could not be read: {}", record.error());
         return SliceOutcome::store_error;
     }
-    const auto record = std::ranges::find(*volumes, volume_id, &VolumeRecord::volume_id);
-    const bool building = record != volumes->end() && record->state == VolumeState::building;
+    const bool building = record->state == VolumeState::building;
     const UnitFs fs = ctx.boundary.open_unit(unit, UnitTags{ctx.tag_key, building && ctx.tag_key != nullptr});
     bool time_listings = previous.position.dirs.empty() && previous.position.after.empty();
     const fsw::FsOps ops = paced(
