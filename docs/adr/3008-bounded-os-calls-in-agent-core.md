@@ -237,8 +237,9 @@ call together.
   and open spellings in `win_held_file.hpp`, which makes the duplicate and opens nothing of its own. The gate is
   a best-effort lexical pin on the spellings it lists: a numeric mask, or a right reached through a macro or a
   variable, is not seen.
-- The gate allow-lists no plugin for `hash_open_descriptor`: the file that first names it adds itself to the
-  gate, on purpose, in the change that adds the consumer. A plugin that spells one of its test seams
+- The gate allow-lists one file for `hash_open_descriptor` and `new_descriptor_hash_action_token`, the
+  `processes` plugin's `processes_plugin.cpp`, the first caller, which added itself to the gate on purpose in the
+  change that added the consumer; every later file that names either does the same. A plugin that spells one of its test seams
   (`open_descriptor_hash_seam.hpp`, `hash_open_descriptor_for_test`, `hash_pinned_source_for_test`) is refused,
   and over `open_descriptor_hash.hpp` and `open_descriptor_hash.cpp` the gate refuses a default argument or a
   `std::function` on the exported function and on `hash_held_file_on_worker`, the body it shares with
@@ -389,7 +390,9 @@ takes no new process after three quarters of the deadline, so a listing the budg
 set and its rows. A listing whose OS enumeration did not finish, or held no process, is `Completed` with `listed`
 false, no rows and a `fault` that says why (`os_error` with its code, `empty`, `malformed`, `over_ceiling` or
 `exception`). One plugin file may name the function, the `processes` plugin's for its `detail` action; that, the
-`getsid` call and the one `sysctl` name are pinned by `tests/test_process_detail_read_lexical.py`.
+`getsid` call and the one `sysctl` name are pinned by `tests/test_process_detail_read_lexical.py`. The `pid` is
+optional: a named pid lists that one process, and the same file's `open_files` action reads descriptors through
+`read_open_descriptors` and not through this function.
 
 `yuzu::agent::read_account_names` bounds the lookups of the account names behind process owner ids: `getpwuid_r` and
 `LookupAccountSidW` can reach a directory service and have no timeout of their own.
@@ -442,8 +445,11 @@ tables, the one handle snapshot, for each process one open and two time samples,
 duplicate and its queries on the probe lane (D2 update). The worker takes no new process or descriptor after three
 quarters of the deadline (on Windows one stall wait earlier), so a listing the budget cut returns `Completed` with `cut_time_budget` and the rows it
 has, while a call that did not complete returns an empty list with outcome `failed`. Its test seam is declared in
-`agents/core/src/open_descriptor_read_seam.hpp`; no plugin may name the seam or the reader, and
-`tests/test_open_descriptors_lexical.py` fails on any plugin text that does. The measured worst healthy
+`agents/core/src/open_descriptor_read_seam.hpp`; no plugin may name the seam, only the `processes` plugin's
+`processes_plugin.cpp` may name the reader (its `open_files` action), and
+`tests/test_open_descriptors_lexical.py` fails on any other plugin text that names either. The deadline the
+action passes is the smaller of the reader's own constant and the time left in the action's budget, so the reader's
+clamp to its constant stands whatever the action passes. The measured worst healthy
 time is reported in the pull request. What a listing proves, and what it does not, is ADR-3012.
 
 Measurement for the Windows leg of `read_open_descriptors` (2026-12-16, one Windows 11 x64 host, about 101,000
@@ -467,7 +473,12 @@ The deadline is read before the driver is asked, so a call queued behind another
 is clamped to the ceiling before it becomes a time point; a zero or negative one starts no body and answers
 `TimedOut`. The byte ceiling is the image-hash cap already in use (512 MiB), and a `static_assert` ties the longest
 deadline to it at the floor rate (2000 ms plus 128,000 ms is within 130,000 ms), so one hash holds the slot for at most the
-longest deadline. A caller that knows the file's size passes `descriptor_hash_deadline(size)`.
+longest deadline. A caller that knows the file's size passes `descriptor_hash_deadline(size)`. The first caller,
+the `processes` plugin's `open_files` action, passes only `descriptor_hash_deadline` of the byte limit it sets for
+the call, bounded by the time left in its own action budget, and carries no figure of its own. It takes the cache
+token for each action once from `yuzu::agent::new_descriptor_hash_action_token()` and gives every hash of that action
+the same token; `tests/test_open_descriptors_lexical.py` pins that one allocator call and that no other value is
+assigned to a request's token.
 
 One deadline covers, on Linux, the held `/proc/<pid>` directory, the start stamp of the process, the `O_PATH` pin of
 the descriptor (which grants no right to read it) with its `fstat`, `fstatfs` and link text, the one data open of

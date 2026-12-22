@@ -15,7 +15,7 @@ scope: >-
 builds-on: >-
   ADR-3008 (bounded OS calls in agent-core)
 related: ["3008-bounded-os-calls-in-agent-core", "3009-cap-sys-ptrace-on-the-packaged-linux-agent"]
-context-refs: ["agents/core/include/yuzu/agent/open_descriptor_read.hpp", "agents/core/src/open_descriptor_read.cpp", "agents/shared/open_descriptors.hpp", "agents/shared/proc_net_sockets.hpp", "tests/test_open_descriptors_lexical.py", "tests/unit/test_open_descriptors_linux.cpp", "tests/unit/test_open_descriptors_macos.cpp", "tests/unit/test_open_descriptor_read.cpp", "agents/core/src/open_descriptor_read_win.cpp", "agents/core/src/open_descriptor_probe_lane.hpp", "agents/shared/open_descriptors_win.hpp", "tests/unit/test_open_descriptors_win.cpp", "tests/unit/test_open_descriptor_probe_lane.cpp", "agents/core/include/yuzu/agent/open_descriptor_hash.hpp", "agents/core/src/open_descriptor_hash.cpp", "agents/core/src/open_descriptor_reopen_win.hpp", "agents/shared/open_descriptors_hash.hpp", "tests/unit/test_open_descriptor_hash.cpp", "tests/unit/test_open_descriptors_hash.cpp"]
+context-refs: ["agents/core/include/yuzu/agent/open_descriptor_read.hpp", "agents/core/src/open_descriptor_read.cpp", "agents/shared/open_descriptors.hpp", "agents/shared/proc_net_sockets.hpp", "tests/test_open_descriptors_lexical.py", "tests/unit/test_open_descriptors_linux.cpp", "tests/unit/test_open_descriptors_macos.cpp", "tests/unit/test_open_descriptor_read.cpp", "agents/core/src/open_descriptor_read_win.cpp", "agents/core/src/open_descriptor_probe_lane.hpp", "agents/shared/open_descriptors_win.hpp", "tests/unit/test_open_descriptors_win.cpp", "tests/unit/test_open_descriptor_probe_lane.cpp", "agents/core/include/yuzu/agent/open_descriptor_hash.hpp", "agents/core/src/open_descriptor_hash.cpp", "agents/core/src/open_descriptor_reopen_win.hpp", "agents/shared/open_descriptors_hash.hpp", "tests/unit/test_open_descriptor_hash.cpp", "tests/unit/test_open_descriptors_hash.cpp", "agents/plugins/processes/src/processes_plugin.cpp", "agents/shared/win_tcp_state.hpp"]
 ---
 
 # ADR-3012: the open descriptors of a process
@@ -27,8 +27,10 @@ them. A later action that answers "which process holds this file" or "which proc
 port" needs each descriptor's number, kind, name and, for a socket, its endpoints, for one process or
 for every process, in one bounded call. This decision is that primitive for Linux, macOS and Windows.
 
-No plugin action calls the reader or the hash of D1 and no instruction row exists for either. Which securable guards a
-listing of file names and socket endpoints belongs to the change that adds the action.
+The first caller of the reader and the hash of D1 is the `processes` plugin's `open_files` action
+(`agents/plugins/processes/src/processes_plugin.cpp`), the only file the lexical gate allows to name either. That
+change decides which securable guards a listing of file names and socket endpoints: `Inventory`, the securable of
+the plugin's other process listings, with no execute gate.
 
 ## Decision
 
@@ -347,6 +349,12 @@ that is not a list makes the listing `failed`.
 | `link_state` | from the link count when the answer carries it, else `unknown` | from the vnode's link count; `unknown` for a pipe or socket | a file or directory: `unlinked` when delete-pending or with no link, else `linked`; other kinds `unknown` |
 | Socket endpoints | joined by inode to the agent's own `/proc/<pid>/net/{tcp,tcp6,udp,udp6}` | taken from the same libproc answer as the socket id | per process, in `pid_endpoints`, for the processes whose rows are returned; a row is `pid_only`, `not_in_tables` or `unavailable` |
 | UNIX-domain sockets | `not_in_tables`, no path | `not_ip`, no path | a socket row in no owner-pid table: `pid_only` when its process has other endpoints, else `not_in_tables` |
+
+On Windows the state name of a TCP endpoint comes from `agents/shared/win_tcp_state.hpp`
+(`win_tcp_state_name`), the one table of the names `CLOSED`, `LISTEN`, `SYN_SENT`, `SYN_RECV`, `ESTABLISHED`,
+`FIN_WAIT1`, `FIN_WAIT2`, `CLOSE_WAIT`, `CLOSING`, `LAST_ACK`, `TIME_WAIT` and `DELETE_TCB` that the `netstat` and `echo`
+plugins read as well, so a consumer of the listing, the `processes` plugin's `open_files` action among them,
+shows one spelling of a state wherever it comes from.
 
 The Windows kind comes from the device type and the standard information, never from the name: a socket
 is the named-pipe device type whose standard query answers "not implemented", and a disk object that
