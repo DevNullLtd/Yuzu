@@ -711,6 +711,27 @@ TEST_CASE("a whole list of 10,000 is read once for each run the carry holds, nev
     CHECK(cc::scan_equal(slices_of(kept), slices_of(again)));
 }
 
+TEST_CASE("a chunk that met gaps is carried with their state and reason and no place, and the coverage is the one a read gives",
+          "[certificates_resume][carry]") {
+    cc::ListSource list;
+    list.n = 10000;
+    list.gaps.push_back({cd::CoverageState::partial, "unreadable_file", "/list/gap-a"});
+    list.gaps.push_back({cd::CoverageState::partial, "format_unsupported", "/list/gap-b"});
+    std::vector<cd::Source> plan = {list.source()};
+
+    cc::CountingCarry carry;
+    const cc::SlicesRun kept = cc::run_slices(plan, &carry);
+    REQUIRE(kept.slices.size() > 3);
+    REQUIRE_FALSE(carry.kept.empty());
+    for (const auto& k : carry.kept) {
+        CHECK(k.gaps == 2); // the read's gaps go with its tail
+        CHECK(k.gap_places == 0);
+    }
+
+    const cc::SlicesRun again = cc::run_slices(plan, nullptr);
+    CHECK(cc::scan_equal(slices_of(kept), slices_of(again)));
+}
+
 TEST_CASE("a tail of small objects with large properties is carried to the byte bound, and the rest is read again",
           "[certificates_resume][carry]") {
     cc::ListSource list;

@@ -403,6 +403,8 @@ struct CountingCarry final : cd::CarrySlot {
         std::string first;        ///< the position of its first item
         std::string end_position;
         bool finished = false;
+        std::size_t gaps = 0;         ///< the gap entries it holds
+        std::size_t gap_places = 0;   ///< those of them that name a place
     };
     bool off = false;
     std::optional<std::pair<std::string, cd::CarriedChunk>> held;
@@ -424,7 +426,9 @@ struct CountingCarry final : cd::CarrySlot {
     void keep(const std::string& key, cd::CarriedChunk&& carried) override {
         if (off)
             return;
-        kept.push_back({carried.items.size(), carried.items.front().position_before, carried.end_position, carried.finished});
+        kept.push_back({carried.items.size(), carried.items.front().position_before, carried.end_position, carried.finished,
+                        carried.gaps.size(),
+                        static_cast<std::size_t>(std::ranges::count_if(carried.gaps, [](const cd::SourceStatus& g) { return !g.at.empty(); }))});
         held.emplace(key, std::move(carried));
     }
     [[nodiscard]] bool holds() const { return held.has_value(); }

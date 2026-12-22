@@ -4842,6 +4842,13 @@ TEST_CASE("carry: the leading run that fits is bounded by items and by bytes", "
     // one item over the byte bound: no run
     const cd::Chunk huge = carry_chunk(1, 0, cd::kMaxCarryBytes);
     CHECK(cd::carry_run(huge.items, 0) == 0);
+
+    // the gap entries a carry holds are counted before its first item: each takes the room of its own struct
+    const std::size_t entries = cd::kMaxCarryBytes / sizeof(cd::SourceStatus) / 2; // half the bound
+    const std::size_t with_gaps = cd::carry_run(heavy.items, 0, entries);
+    CHECK(with_gaps == (cd::kMaxCarryBytes - entries * sizeof(cd::SourceStatus)) / each);
+    CHECK(with_gaps < fit);
+    CHECK(cd::carry_run(few.items, 0, cd::kMaxCarryBytes / sizeof(cd::SourceStatus) + 1) == 0); // gaps alone over it: nothing is kept
 }
 
 TEST_CASE("carry: a tail that fits is kept whole with what the read said of the source", "[certificates_discover][carry]") {
@@ -4861,7 +4868,10 @@ TEST_CASE("carry: a tail that fits is kept whole with what the read said of the 
     CHECK(carried->items.front().position_before == "pos-i2");
     CHECK(carried->end_position == "end");
     CHECK_FALSE(carried->finished);
-    CHECK(carried->gaps.size() == 1);
+    REQUIRE(carried->gaps.size() == 1);
+    CHECK(carried->gaps.front().state == cd::CoverageState::partial); // the state and the reason go with the tail ...
+    CHECK(carried->gaps.front().reason.view() == "unreadable_file");
+    CHECK(carried->gaps.front().at.empty()); // ... the place stays with the row the read's own slice wrote
     CHECK(carried->tally.state() == cd::CoverageState::partial);
 
     const cd::Chunk again = cd::chunk_from_carry(std::move(*carried));
@@ -4904,6 +4914,17 @@ TEST_CASE("carry: a tail that does not fit ends at the first item left out, and 
     CHECK_FALSE(carried->finished);
     CHECK(carried->complete_reason.empty()); // the source is not finished where the tail ends
     CHECK(carried->items.front().id == "i3");
+
+    // the gaps of the chunk take room of their own: enough of them push the last item that fitted out of the tail
+    cd::Chunk gapped = carry_chunk(40, 0, path);
+    const std::size_t whole = cd::carry_run(gapped.items, 0);
+    REQUIRE(whole > 1);
+    const std::size_t entries = (cd::kMaxCarryBytes - cd::carry_run(gapped.items, 0) * cd::carry_charge(gapped.items[0])) / sizeof(cd::SourceStatus) + 1;
+    gapped.gaps.assign(entries, cd::SourceStatus{cd::CoverageState::partial, "unreadable_file", {}});
+    const auto with_gaps = cd::carry_of(gapped, 0);
+    REQUIRE(with_gaps.has_value());
+    CHECK(with_gaps->items.size() == whole - 1);
+    CHECK(with_gaps->gaps.size() == entries);
 
     // nothing fits: nothing is kept
     cd::Chunk huge = carry_chunk(2, 0, cd::kMaxCarryBytes);

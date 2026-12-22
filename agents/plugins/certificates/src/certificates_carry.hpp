@@ -10,8 +10,10 @@
 // A carried read keeps what the driver needs to go on as the read itself would have: the items from the one the cursor
 // names, where the source goes on, whether it is finished, and the gaps and tally the read met (the slice that serves
 // it adds them to its own source tally again, as a read from the cursor would, but writes no gap row for them: that row
-// was written when the read was made). The tail is bounded by items and by bytes of what it holds, a run that does not
-// fit ends at the first item left out and the source goes on from that item's position.
+// was written when the read was made, so a carried gap holds its state and reason and no place). The tail is bounded by
+// items and by bytes of what it holds (carry_charge of every item and one entry for every gap), a run that does not fit
+// ends at the first item left out and the source goes on from that item's position. What the bytes leave out is fixed in
+// size: the end position of the read and a tally of at most CoverageTally::kMaxTallyReasons closed tokens.
 //
 // Included by certificates_discover.hpp after `Chunk`; it is not a header of its own.
 #pragma once
@@ -53,10 +55,12 @@ struct CarriedChunk {
 };
 
 /// How many of the items of `items` from `first` fit a carry: the leading run, at most kMaxCarryItems and
-/// kMaxCarryBytes of carry_charge.
-[[nodiscard]] inline std::size_t carry_run(const std::vector<Item>& items, std::size_t first) {
+/// kMaxCarryBytes of carry_charge, with the `gaps` entries the carry holds counted first.
+[[nodiscard]] inline std::size_t carry_run(const std::vector<Item>& items, std::size_t first, std::size_t gaps = 0) {
     std::size_t n = 0;
-    std::size_t bytes = 0;
+    std::size_t bytes = gaps * sizeof(SourceStatus);
+    if (bytes > kMaxCarryBytes)
+        return 0;
     for (std::size_t i = first; i < items.size() && n < kMaxCarryItems; ++i) {
         const std::size_t c = carry_charge(items[i]);
         if (c > kMaxCarryBytes - bytes)
@@ -71,14 +75,16 @@ struct CarriedChunk {
 /// keep: the next read asks the source). A tail that does not all fit is cut at the first item left out: the source
 /// goes on from that item's position, not from the chunk's end, and is not finished.
 [[nodiscard]] inline std::optional<CarriedChunk> carry_of(Chunk& chunk, std::size_t first) {
-    const std::size_t n = carry_run(chunk.items, first);
+    const std::size_t n = carry_run(chunk.items, first, chunk.gaps.size());
     if (n == 0)
         return std::nullopt;
     CarriedChunk c;
     c.items.reserve(n);
     for (std::size_t i = first; i < first + n; ++i)
         c.items.push_back(std::move(chunk.items[i]));
-    c.gaps = chunk.gaps;
+    c.gaps.reserve(chunk.gaps.size());
+    for (const SourceStatus& g : chunk.gaps) // state and reason: the slice that serves the tail reads no place
+        c.gaps.push_back({g.state, g.reason, {}});
     c.tally = chunk.tally;
     if (first + n < chunk.items.size()) {
         c.end_position = chunk.items[first + n].position_before;
