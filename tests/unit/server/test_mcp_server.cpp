@@ -23351,7 +23351,10 @@ TEST_CASE("MCP get_execution_targets: an unresolved identity under a confined sc
     const auto answer = rig.call({{"execution_id", id}});
     REQUIRE(answer.contains("error"));
     CHECK(answer.at("error").at("code") == kInternalError);
-    CHECK(answer.at("error").at("data").at("retry_after_ms") == 5000);
+    // The same credential resolves the same way on every try: no store-fault hint.
+    CHECK(answer.at("error").at("data").at("retry_after_ms").is_null());
+    CHECK_FALSE(answer.at("error").at("data").at("correlation_id").get<std::string>().empty());
+    CHECK(answer.dump().find("\"a1\"") == std::string::npos); // no device id in the body
     CHECK(rig.ts.audit_log.empty());
 }
 

@@ -18583,10 +18583,12 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (gate.scope && session->username.empty()) {
                     spdlog::error("get_execution_targets: confined session has empty username; "
                                   "failing closed");
+                    // No retry hint: the same credential resolves to the same empty username on
+                    // every try, and the store-fault hint tells a caller the read will recover.
                     res.set_content(
                         a4_error(kInternalError,
-                                 "unable to resolve caller identity for a confined read", {},
-                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs, cid),
+                                 "unable to resolve caller identity for a confined read", {}, -1,
+                                 cid), // retry-hint-exempt: the credential resolves the same way on every try
                         "application/json");
                     return;
                 }
