@@ -494,7 +494,8 @@ int do_ou(yuzu::CommandContext& ctx) {
 // ── site action ────────────────────────────────────────────────────────────
 
 #ifdef _WIN32
-static_assert(ERROR_NO_SITENAME == yuzu::device_identity::win::kErrorNoSiteName);
+static_assert(static_cast<std::uint32_t>(ERROR_NO_SITENAME) ==
+              yuzu::device_identity::win::kErrorNoSiteName);
 
 int do_site(yuzu::CommandContext& ctx) {
     // DsGetSiteNameW has no deadline of its own, so agent-core bounds it (win_directory_read.hpp).
