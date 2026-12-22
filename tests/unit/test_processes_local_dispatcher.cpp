@@ -54,6 +54,7 @@
 #include "trusted_scratch_dir.hpp"
 #if defined(__linux__)
 #include <sys/mman.h> // memfd_create
+#include <sys/prctl.h> // PR_SET_NAME
 #endif
 #endif
 
@@ -211,22 +212,60 @@ TEST_CASE("processes plugin: a list that could not judge a process says so in it
     // Whether some process on this host cannot be judged against a name is the host's to decide
     // (a cut name whose image the agent may not read), so the case holds the pair together: a list
     // that left one out is constrained and names it, and one that did not is not constrained.
-    for (const char* action : {"list", "query"}) {
-        const auto result = run(*plugin, action, {{"name", "no-process-has-this-long-a-name-at-all"}});
-        INFO(action);
-        const bool unjudged = result.rc != 0; // query: error|filter_unevaluated|name
-        const bool constrained = result.result_status == YUZU_RESULT_STATUS_CONSTRAINED;
-        const bool says_so =
-            result.result_provenance.find("filter_unevaluated") != std::string::npos;
-        if (unjudged || constrained) {
-            CHECK(says_so);
-            CHECK(constrained);
-        } else {
-            CHECK(captured_rows(result.captured).size() <= 1); // none, or query's found|false
-            CHECK(result.result_provenance.empty());
-        }
+    // `query` answers an unjudged name as its error row and return code: the next case holds it.
+    const auto result = run(*plugin, "list", {{"name", "no-process-has-this-long-a-name-at-all"}});
+    const bool constrained = result.result_status == YUZU_RESULT_STATUS_CONSTRAINED;
+    if (constrained) {
+        CHECK(result.result_provenance.find("filter_unevaluated") != std::string::npos);
+    } else {
+        CHECK(captured_rows(result.captured).empty());
+        CHECK(result.result_provenance.empty());
     }
 }
+
+#if defined(__linux__)
+namespace {
+
+/// Gives the calling thread a name for its lifetime and restores the one it had. The test runs on
+/// the main thread, so this is the name /proc/<pid>/status holds for the process.
+class ThreadNameGuard {
+public:
+    explicit ThreadNameGuard(const char* name) {
+        ::prctl(PR_GET_NAME, saved_);
+        ::prctl(PR_SET_NAME, name);
+    }
+    ~ThreadNameGuard() { ::prctl(PR_SET_NAME, saved_); }
+    ThreadNameGuard(const ThreadNameGuard&) = delete;
+    ThreadNameGuard& operator=(const ThreadNameGuard&) = delete;
+
+private:
+    char saved_[16]{};
+};
+
+} // namespace
+
+TEST_CASE("processes plugin: a process whose cut name the image does not hold is not judged",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    // Fifteen bytes is where the kernel cuts a name, and no test image's file name starts with it,
+    // so the whole name cannot be read back from the image: the filter has no definite answer.
+    constexpr const char* kKept = "yuzu_cutname_15";
+    const ThreadNameGuard named(kKept);
+    std::string comm;
+    std::ifstream("/proc/self/comm") >> comm;
+    REQUIRE(comm == kKept);
+
+    const auto result = run(*plugin, "list", {{"pid", own_pid()}, {"name", "no-such-name"}});
+    CHECK(result.rc == 0);
+    CHECK(captured_rows(result.captured).empty());
+    CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(result.result_provenance.find("filter_unevaluated") != std::string::npos);
+}
+#endif
 
 TEST_CASE("processes plugin: query over a real listing is never answered as not listed",
           "[processes]") {
