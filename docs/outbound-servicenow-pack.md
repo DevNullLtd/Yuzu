@@ -1,18 +1,18 @@
 # ServiceNow outbound pack
 
-The `servicenow_table` pack lets an administrator create an incident in a ServiceNow
-instance through the outbound REST engine. It is a content file, not code:
+The `servicenow_table` pack lets an administrator create an incident or a change request in a
+ServiceNow instance through the outbound REST engine. It is a content file, not code:
 `content/packs/servicenow-table.json`, format [`outbound-pack-format.md`](outbound-pack-format.md),
 embedded in the server at build time. It declares **guarantee class D** (`none`): Yuzu has no way to
 look a record up or de-duplicate by key, so every ambiguous send waits for an operator.
 
 Background: [outbound connections](outbound-connections.md), [outbound requests](outbound-requests.md),
-[operator runbook](outbound-runbook.md). The pack is at `version` 1. Any change to the pack's bytes (its digest) ends a request queued
+[operator runbook](outbound-runbook.md). The pack is at `version` 2. Any change to the pack's bytes (its digest) ends a request queued
 under the older bytes `dead`, reason `pack_changed`.
 
 ## Definitions
 
-The `create_incident` definition sends one `POST` to the Table API and asks for a two-field answer
+Each definition sends one `POST` to the Table API and asks for a two-field answer
 (`sysparm_fields=number,sys_id`, sent percent-encoded as `number%2Csys_id`) with
 `Accept: application/json`. The table is fixed in the pack; a variable cannot choose another table or
 reach the path. Every variable is required, and a submit gives every value as a string.
@@ -20,21 +20,38 @@ reach the path. Every variable is required, and a submit gives every value as a 
 | Definition id | Request | Variables |
 |---|---|---|
 | `create_incident` | `POST /api/now/table/incident` | `short_description`, `description`, `urgency`, `impact` |
+| `create_normal_change` | `POST /api/now/table/change_request` | `short_description`, `description`, `risk`, `assignment_group` |
 
-| Variable | Type and bound | Data class |
-|---|---|---|
-| `short_description` | text, at most 160 bytes | personal |
-| `description` | text, at most 4000 bytes | personal |
-| `urgency` | whole number 1 to 3 | operational |
-| `impact` | whole number 1 to 3 | operational |
+| Variable | Used by | Type and bound | Data class |
+|---|---|---|---|
+| `short_description` | both | text, at most 160 bytes | personal |
+| `description` | both | text, at most 4000 bytes | personal |
+| `urgency` | `create_incident` | whole number 1 to 3 | operational |
+| `impact` | `create_incident` | whole number 1 to 3 | operational |
+| `risk` | `create_normal_change` | whole number 1 to 4 | operational |
+| `assignment_group` | `create_normal_change` | text, at most 32 bytes | operational |
 
 The text must be well-formed UTF-8 with no NUL byte, and is sent as submitted. A whole number is
 written without a plus sign or leading zeros (`2`, not `02`). The values go into the JSON body only; a pack cannot place a `personal` variable in
 the path or query. ServiceNow's usual scale for `urgency` and `impact` is 1 high, 2 medium, 3 low
 (expected, to confirm on the target instance).
 
-An instance whose rules require more fields than these may refuse the incident; a `400`, `403` or
-`404` answer ends the request `dead`.
+**Change request.** `create_normal_change` creates a normal change. The type is fixed by the
+definition: a submit cannot choose it, and only normal changes are supported. A standard change needs
+a template, and an emergency change is not offered. `risk` is a whole number 1 to 4; which values
+ServiceNow accepts, and whether it keeps a value sent on create or works the risk out itself, is
+expected to be set by the instance, to confirm on the target instance. `assignment_group` is the
+group's `sys_id` (expected to be 32 hexadecimal characters, to confirm on the target instance), not its name; Yuzu checks only the length
+and cannot tell whether the group exists. An instance whose rules require more fields than these may
+refuse the change request (see below).
+
+**Request trace.** Every record the pack creates (incident or change request) carries the Yuzu request
+id in its `correlation_id` field and the text `Yuzu` in `correlation_display` (expected, to confirm on
+the target instance). The id is the request id that the request lists and the get call show. To find
+the record for a request, search ServiceNow by that field.
+
+An instance whose rules require more fields than these may refuse the record; a `400` answer ends the
+request `dead`. A `403` or `404` answer waits for an operator (see [Outcomes](#outcomes)).
 
 ## Set up a connection
 
@@ -46,14 +63,17 @@ Create the connection as an administrator ([connection fields](outbound-connecti
 | `port` | 443 |
 | `path_prefix` | empty (the pack's path already starts at `/api/now`) |
 | `auth_scheme` | `basic`, with the service account's user name and password as the credential |
-| `allowed_definitions` | `{"pack": "servicenow_table", "definition_id": "create_incident"}` |
+| `allowed_definitions` | `{"pack": "servicenow_table", "definition_id": "create_incident"}`, and optionally `{"pack": "servicenow_table", "definition_id": "create_normal_change"}` |
 
 ```json
 {
   "slug": "servicenow",
   "host": "example.service-now.com",
   "auth_scheme": "basic",
-  "allowed_definitions": [{"pack": "servicenow_table", "definition_id": "create_incident"}],
+  "allowed_definitions": [
+    {"pack": "servicenow_table", "definition_id": "create_incident"},
+    {"pack": "servicenow_table", "definition_id": "create_normal_change"}
+  ],
   "credential": {"user": "yuzu_svc", "secret": "..."}
 }
 ```
@@ -62,7 +82,9 @@ Create the connection as an administrator ([connection fields](outbound-connecti
   definition targets; what that takes on your instance is set in ServiceNow.
 - **The allowed list is the Yuzu-side control over what a connection can send.** The credential has
   whatever rights its ServiceNow account has, and the allowed list decides which definitions may use
-  it. A holder of `OutboundConnection:Write` can widen the list.
+  it. A holder of `OutboundConnection:Write` can widen the list. The change request definition is a
+  second, optional entry: an administrator who does not want change requests to go through a
+  connection does not list it.
 - **Submitting is not narrowed per definition.** Any caller allowed to submit (see
   [who may submit](user-manual/outbound-requests.md)) can submit against every definition the
   connection allows, with the
@@ -94,7 +116,7 @@ key (and the same payload) returns the stored request instead of queuing another
 ## What comes back
 
 On `201` with a record number in `result.number`, the request is `delivered` and the number (for
-example an incident number) is stored as the request's `external_ref` (at most 256 bytes; a longer
+example an incident or change number) is stored as the request's `external_ref` (at most 256 bytes; a longer
 one is not stored). Use it to find the record in ServiceNow. The text you submitted is not echoed back
 into Yuzu: the pack asks only for `number` and `sys_id`, and only the number is kept.
 
@@ -108,7 +130,8 @@ no rule matched ([sender: what a result does](outbound-sender.md#what-a-result-d
 | `201` with `result.number` | `delivered`, reference stored | |
 | `401` | `retry_wait`, reason `auth_failed` | the connection is held for 15 minutes; fix the credential |
 | `429` | `retry_wait`, reason `throttled` | waits for the larger of the backoff and `Retry-After`; a wait longer than the request's life ends it `dead`, reason `throttle_beyond_horizon` |
-| `400`, `403`, `404` | `dead`, reason `rejected_by_vendor` | the vendor did not act on it |
+| `400` | `dead`, reason `rejected_by_vendor` | the vendor did not act on it |
+| `403`, `404` | `needs_resolution`, reason `ambiguous_send` | waits for an operator: Yuzu cannot tell whether the record was created (whether a gateway or an access rule can answer this after the record exists is unconfirmed) |
 | other `2xx` or `3xx`, or a `201` with no number or an unreadable body | `delivered`, reason `delivered_reference_unknown` | the effect is assumed and flagged; no reference is stored |
 | `405`, `406`, `410`, `411`, `412`, `413`, `414`, `415`, `422`, `428`, `431` | `dead`, reason `rejected_by_vendor` | the engine's table for statuses that mean the vendor did not act |
 | any `1xx`, any other `4xx` (such as `408` or `409`), any `5xx`, a timeout or reset after the request was written and before a `2xx` status line was read | `needs_resolution`, reason `ambiguous_send` | waits for an operator; a timeout or reset after a `2xx` status line, with the whole request body written, ends `delivered`, reason `delivered_reference_unknown` |
@@ -116,8 +139,8 @@ no rule matched ([sender: what a result does](outbound-sender.md#what-a-result-d
 
 ## Class D in plain words
 
-A timeout or reset after the request was written and before a `2xx` status line was read, or a `5xx`,
-means Yuzu cannot know whether ServiceNow created the record. (A timeout or reset after a `2xx` status
+A timeout or reset after the request was written and before a `2xx` status line was read, a `5xx`,
+or a `403` or `404`, means Yuzu cannot know whether ServiceNow created the record. (A timeout or reset after a `2xx` status
 line, with the whole request body written, is settled as `delivered` instead.) The request goes to
 `needs_resolution` and **nothing sends it again until an operator decides**. The operator searches
 ServiceNow by hand, then resolves the request as delivered (giving the number), sends it again (`confirm_duplicate_risk: true`) or abandons it. **A "send again"
@@ -136,17 +159,31 @@ to ServiceNow, because a class D definition carries none.
   request (see the known limits in [outbound requests](outbound-requests.md)). Do not submit text
   that must not leave Yuzu or be stored there.
 - The instance must have a public address.
-- The pack creates incidents only today, with the fields above. There is no read
-  definition, so Yuzu cannot show a record's current state.
+- The pack creates incidents and normal changes only, with the fields above. Standard changes need a
+  template and are not supported, and emergency changes are not offered. Every field of the change
+  definition is required, and an instance may need more. The group is a `sys_id` that Yuzu checks
+  only for length. There is no read definition, so Yuzu cannot show a record's current state.
+- ServiceNow's behaviour for the change request fields and for `correlation_id` and
+  `correlation_display` (that they exist, accept the sent values and keep them as sent) is expected
+  from its documentation and has not been confirmed against a live instance.
+- A `403` or `404` waits for an operator. If the cause is permanent (for example the service account
+  lacks the right to create in the table), each request sent for that connection ends up
+  `needs_resolution` and holds a queue slot until an operator acts. Fix the account or the
+  connection, then resolve (send again or abandon) each one.
+- Anyone allowed to submit can raise a change request on every connection that lists the change
+  definition, with that connection's service account rights. Mitigation: list the change definition
+  only on a connection whose service account is meant to create change requests, and use separate
+  connections and service accounts for incidents and changes.
 - The vendor behaviour described here (that `sysparm_fields` is honoured, the `201` answer shape, a
   `Retry-After` on `429`, the field length limits, which account rights are needed and whether an
   incident needs more fields) follows ServiceNow's documented Table API. It has not yet been
-  confirmed against a live instance. The pack reads `400`, `401`, `403`, `404` and `429` as
+  confirmed against a live instance. The pack reads `400`, `401` and `429` as
   "ServiceNow did not act on it". `401` and `429` are sent again after the wait (a `429` ends `dead` instead when its
   `Retry-After` is longer than the request's remaining life, at most 72 hours, or when it arrives
-  after the request expired); `400`, `403` and
-  `404` end the request `dead`. Whether ServiceNow can send any of these after the record was
-  created is not confirmed against a live instance, and an end-to-end run will confirm it.
+  after the request expired); `400` ends the request `dead`. A `403` or `404` is read as ambiguous
+  and waits for an operator. Whether ServiceNow, or a gateway in front of it, can send any of these
+  after the record was created is not confirmed against a live instance, and an end-to-end run will
+  confirm it.
 - Restoring a backup or promoting a lagging standby can bring back a request that was already sent
   (see [the sender's operator notes](outbound-sender.md#for-the-operator)); check ServiceNow before
   sending such a request again.

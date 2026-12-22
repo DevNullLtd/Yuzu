@@ -112,7 +112,8 @@ std::expected<ob::RenderedRequest, ob::RenderFault> render_with(const ob::Reques
                                                                 const Subject& s,
                                                                 const ob::VariableValues& vars,
                                                                 std::string_view prefix = "") {
-    return ob::render(def, ob::RenderInput{prefix, injection_of(s), vars, kProbeKey});
+    return ob::render(def,
+                      ob::RenderInput{prefix, injection_of(s), vars, kProbeKey, kProbeRequestId});
 }
 
 ob::ResponseVerdict judge(const ob::RequestDefinition& def, const ResponseRow& r) {
@@ -293,6 +294,68 @@ TEST_CASE("T-CON render: bounds refuse", "[outbound_contract]") {
     }
 }
 
+TEST_CASE("T-CON render: the request id goes in the body only, once, and only when declared",
+          "[outbound_contract]") {
+    constexpr std::string_view kOtherId = "00000000-1111-2222-3333-444444444444";
+    for (const auto& s : subjects()) {
+        const auto pack = load_pack(s);
+        for (const auto& d : s.definitions) {
+            INFO(s.label << "/" << d.id);
+            const auto& def = find_def(pack, d.id);
+            const auto vars = values_of(d);
+            const auto with_id = [&](std::string_view id) {
+                return ob::render(def, ob::RenderInput{"", injection_of(s), vars, kProbeKey, id});
+            };
+            const auto base = with_id(kProbeRequestId);
+            REQUIRE(base.has_value());
+            if (!s.request_id_in_body) {
+                // No placeholder: the id is ignored, even an empty or a malformed one.
+                CHECK(base->body.find(kProbeRequestId) == std::string::npos);
+                for (const std::string_view id : {std::string_view{}, std::string_view{"a/b"}}) {
+                    const auto r = with_id(id);
+                    REQUIRE(r.has_value());
+                    CHECK(r->body == base->body);
+                }
+                continue;
+            }
+            // The id is written exactly once, in the body, as a JSON string, and nowhere else.
+            const auto count = [](const std::string& text, std::string_view needle) {
+                std::size_t n = 0;
+                for (auto at = text.find(needle); at != std::string::npos;
+                     at = text.find(needle, at + needle.size())) {
+                    ++n;
+                }
+                return n;
+            };
+            CHECK(count(base->body, kProbeRequestId) == 1);
+            CHECK(base->body.find("\"correlation_id\":\"" + std::string{kProbeRequestId} + "\"") !=
+                  std::string::npos);
+            CHECK(base->path_and_query.find(kProbeRequestId) == std::string::npos);
+            for (const auto& h : base->headers) {
+                CHECK(h.second.find(kProbeRequestId) == std::string::npos);
+            }
+            // A different id changes the body at that one place and nothing else.
+            const auto other = with_id(kOtherId);
+            REQUIRE(other.has_value());
+            std::string expected = base->body;
+            expected.replace(expected.find(kProbeRequestId), kProbeRequestId.size(), kOtherId);
+            CHECK(other->body == expected);
+            CHECK(other->path_and_query == base->path_and_query);
+            CHECK(other->headers == base->headers);
+            // The id is a value the server supplies; one the encoder would not accept as a key
+            // is refused, and a body is never sent with an empty trace.
+            for (const std::string id :
+                 {std::string{}, std::string{"a/b"}, std::string{"a b"}, std::string(65, 'x')}) {
+                INFO("id of " << id.size() << " bytes");
+                const auto r = with_id(id);
+                REQUIRE_FALSE(r.has_value());
+                CHECK(r.error() == ob::RenderFault::BadServerValue);
+            }
+            CHECK(with_id(std::string(64, 'x')).has_value());
+        }
+    }
+}
+
 TEST_CASE("T-CON class D sends no key; class A sends the wire key", "[outbound_contract]") {
     for (const auto& s : subjects()) {
         const auto pack = load_pack(s);
@@ -330,7 +393,8 @@ TEST_CASE("T-CON class D sends no key; class A sends the wire key", "[outbound_c
                 CHECK(r->body.find(kProbeKeyText) == std::string::npos);
                 // No valid key, no request.
                 const auto none =
-                    ob::render(def, ob::RenderInput{"", injection_of(s), vars, std::string_view{}});
+                    ob::render(def, ob::RenderInput{"", injection_of(s), vars, std::string_view{},
+                                                    kProbeRequestId});
                 REQUIRE_FALSE(none.has_value());
                 CHECK(none.error() == ob::RenderFault::BadWireKey);
             }
