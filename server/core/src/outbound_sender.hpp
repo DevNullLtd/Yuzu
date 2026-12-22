@@ -9,10 +9,11 @@
 /// worker at a time (at most one request `sending` per connection).
 ///
 /// ORDER OF ONE ATTEMPT (docs/outbound-sender.md has the table): claim; the spacing check (a
-/// connection that is still waiting gets the claim back unsent); reauthorise on one
-/// snapshot of the connection; re-validate the row; open the credential; render; prepare and
-/// inject; the intent audit row; the intent insert; the pre-send recheck; the send; wipe; classify;
-/// settle; the outcome audit row. Nothing before the intent insert writes a byte to the network,
+/// connection that is still waiting gets the claim back unsent); the circuit check (a connection
+/// whose circuit is open gets the claim back unsent); reauthorise on one snapshot of the
+/// connection; re-validate the row; open the credential; render; prepare and inject; the intent
+/// audit row; the intent insert; the pre-send recheck; the send; wipe; classify; settle; the
+/// outcome audit row. Nothing before the intent insert writes a byte to the network,
 /// and a refusal before it leaves no attempt row. An exception after the intent insert is
 /// ambiguous.
 ///
@@ -40,12 +41,14 @@
 #include <expected>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 
 #include "outbound_backoff.hpp"
+#include "outbound_circuit_breaker.hpp"
 #include "outbound_connection.hpp"
 #include "outbound_connection_store.hpp"
 #include "outbound_enqueue_service.hpp"
@@ -298,6 +301,9 @@ struct SenderDeps {
     std::chrono::milliseconds min_send_interval = kMinSendInterval;
     /// How many workers `run()` starts (at least one).
     std::size_t workers = kSenderWorkers;
+    /// The per-connection circuit breaker. A test passes one with its own thresholds and reads it
+    /// afterwards. Empty means no breaker: every send is admitted and no result is counted.
+    std::shared_ptr<OutboundCircuitBreaker> circuit = std::make_shared<OutboundCircuitBreaker>();
 };
 
 class OutboundSender {

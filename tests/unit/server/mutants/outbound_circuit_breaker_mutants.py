@@ -19,9 +19,14 @@ the script fails if one moved.
   * A patch whose anchor text is not found exactly once is an ERROR (--dry-run checks all anchors
     without building).
 
-The suite covers the breaker files only. Mutants of the sender wiring (where the breaker is called,
-what is passed to it) are judged by the breaker's lexical gate, not by a build here; they are listed
-in WIRING_MUTANTS below, which is empty until the sender change lands. The headline says so.
+Two kinds of mutant. The core mutants above patch the breaker files and are judged by building and
+running the real unit test. The wiring mutants patch the sender's text (outbound_sender.cpp or .hpp,
+read only, in memory): where the breaker is called, what is passed to it, the claim feed, the clear
+on leadership loss, the attempt number handed to the backoff. They are judged by the breaker's
+lexical gate (tests/test_outbound_circuit_breaker_lexical.py): killed when the gate that is clean on
+the real tree reports a finding on the patched text. That is a text kill, not a behaviour kill: the
+behavioural proof is test_outbound_sender.cpp, which this standalone harness does not build. The
+headline says which is which.
 
 Not a meson test: it builds one binary per mutant plus the baseline, so it is run by hand, one C++
 build at a time, at nice 19:
@@ -31,11 +36,12 @@ usage: outbound_circuit_breaker_mutants.py [--vcpkg DIR] [--cxx CXX] [--only SUB
                                            [--report FILE] [--dry-run] [--show]
   --vcpkg    vcpkg installed triplet dir (default: <repo>/vcpkg_installed/x64-linux); needs
              include/catch2, lib/libCatch2.a, lib/manual-link/libCatch2Main.a
-  --only     run only the mutants whose name contains SUBSTR. No match exits 2 before building; a
-             filtered run prints "PARTIAL RUN", never "ALL CORE MUTANTS KILLED".
+  --only     run only the mutants (core or wiring) whose name contains SUBSTR. No match exits 2
+             before building; a filtered run prints "PARTIAL RUN", never "ALL MUTANTS KILLED".
   --report   refused (exit 2) when it is one of the hashed inputs, this script, or under server/.
   --dry-run  apply every patch to the real text and check each anchor is found exactly once and
-             changes the text; build nothing; exit 0 only when all anchors are fine.
+             changes the text; build nothing; also judges the wiring mutants (they need no build);
+             exit 0 only when all anchors are fine and every wiring mutant is killed.
   --show     with --dry-run, print each patch as a unified diff.
 Exit 0 only when the baseline passes and every selected mutant is killed.
 """
@@ -56,6 +62,9 @@ REPO = Path(__file__).resolve().parents[4]
 HPP_REL = Path("server/core/src/outbound_circuit_breaker.hpp")
 CPP_REL = Path("server/core/src/outbound_circuit_breaker.cpp")
 TEST_REL = Path("tests/unit/server/test_outbound_circuit_breaker.cpp")
+GATE_REL = Path("tests/test_outbound_circuit_breaker_lexical.py")
+SENDER_HPP_REL = Path("server/core/src/outbound_sender.hpp")
+SENDER_CPP_REL = Path("server/core/src/outbound_sender.cpp")
 TAG = "[outbound_breaker]"
 TARGETS = {"hpp": HPP_REL, "cpp": CPP_REL}
 
@@ -287,16 +296,76 @@ MUTANTS = [
          "Outbound send results counted by the circuit breaker — by signal")]),
 ]
 
-# Placeholder: mutants of the sender wiring, judged by the breaker's lexical gate on the patched
-# text (not by a build), filled in when the sender change lands. Entries will be
-# (name, property, check name, [(old, new), ...]) against outbound_sender.cpp. To be defined, one per
-# item:
-#   - the breaker's admission after the intent write, or before the pacer check;
-#   - the throttle flag of the mapped result not passed to the signal;
-#   - the claim feed (append_open) removed;
-#   - the clear on leadership loss removed;
-#   - the attempt number fed to the backoff as 1.
-WIRING_MUTANTS = []
+# Mutants of the sender wiring: (name, property, "gate", target, [(old, new), ...]) with target
+# "sender_cpp" or "sender_hpp". Each patches the real sender text in memory and is killed when the
+# breaker's lexical gate, clean on the real tree, reports a finding on the patched text.
+ADMIT_BLOCK = "        if (!admit_circuit())\n            return BeforeSend::Stop;\n"
+PACER_IF = "        if (const auto wait = pacer_.wait_needed(rec_.connection_id, now());\n"
+INTENT_TRIED = "        intent_tried_ = true;\n"
+PROCEED = "        return BeforeSend::Proceed;\n"
+SNAPSHOT_LINE = "        const Connection& snapshot = *connection;\n"
+NOTE_RESULT = ("            note_circuit(breaker_signal(result.core.outcome, result.core.reason, "
+               "result.core.status,\n"
+               "                                        mapped.throttled));\n")
+MAP_LINE = "            const MappedResult mapped = map_result(in, jitter_);\n"
+THROW_NOTE = "            note_circuit(BreakerSignal::Failure);\n"
+FEED = ("        if (deps_.circuit)\n"
+        "            deps_.circuit->append_open(excluded, claimed_at);\n")
+CLAIM_CALL = "        const auto claimed = deps_.backend.claim_next(*f, kClaimTtl, excluded);\n"
+CLEAR_LINE = "                (void)deps_.circuit->clear();\n"
+SEED_CALL = "    OutboundCircuitBreaker::seed_metrics(*m);\n"
+FIRST_DESCRIBE = ('    m->describe(kRefusedMetric, "Outbound requests refused or held by a send-time '
+                  'check, by reason",\n'
+                  '                "counter");\n')
+STATUS_CLASSES = 'constexpr std::string_view kStatusClasses[] = {"2xx", "3xx", "4xx", "5xx", "none"};\n'
+DEPS_MEMBER = ("    std::shared_ptr<OutboundCircuitBreaker> circuit = "
+               "std::make_shared<OutboundCircuitBreaker>();\n")
+
+WIRING_MUTANTS = [
+    ("w01-admission-removed", "the sender asks the breaker before a send", "gate", "sender_cpp", [
+        (ADMIT_BLOCK, "")]),
+    ("w02-admission-before-the-pacer", "the pacer check comes first", "gate", "sender_cpp", [
+        (ADMIT_BLOCK, ""), (PACER_IF, ADMIT_BLOCK + PACER_IF)]),
+    ("w03-admission-after-the-connection-read", "a deferral reads nothing", "gate", "sender_cpp", [
+        (ADMIT_BLOCK, ""), (SNAPSHOT_LINE, SNAPSHOT_LINE + ADMIT_BLOCK)]),
+    ("w04-admission-after-the-intent", "a deferral writes no intent or attempt row", "gate",
+     "sender_cpp", [(ADMIT_BLOCK, ""), (INTENT_TRIED, INTENT_TRIED + ADMIT_BLOCK)]),
+    ("w05-admission-twice", "one admission per attempt", "gate", "sender_cpp", [
+        (ADMIT_BLOCK, ADMIT_BLOCK + ADMIT_BLOCK)]),
+    ("w06-throttle-flag-not-passed", "a throttled answer is neutral", "gate", "sender_cpp", [
+        ("mapped.throttled));\n", "false));\n")]),
+    ("w07-result-not-noted", "the send result reaches the breaker", "gate", "sender_cpp", [
+        (NOTE_RESULT, "")]),
+    ("w08-result-noted-before-the-result-table", "the breaker reads the settled facts", "gate",
+     "sender_cpp", [(NOTE_RESULT, ""), (MAP_LINE, NOTE_RESULT + MAP_LINE)]),
+    ("w09-transport-throw-not-noted", "a throwing transport is a failure", "gate", "sender_cpp", [
+        (THROW_NOTE, "")]),
+    ("w10-transport-throw-noted-as-success", "a throwing transport is a failure", "gate",
+     "sender_cpp", [("note_circuit(BreakerSignal::Failure);", "note_circuit(BreakerSignal::Success);")]),
+    ("w11-breaker-call-between-intent-and-send", "no breaker call between the intent and the send",
+     "gate", "sender_cpp", [(PROCEED, "        note_circuit(BreakerSignal::Neutral);\n" + PROCEED)]),
+    ("w12-claim-feed-removed", "open connections are left out of the claim", "gate", "sender_cpp", [
+        (FEED, "")]),
+    ("w13-claim-feed-after-the-claim", "the list is built before the claim", "gate", "sender_cpp", [
+        (FEED, ""), (CLAIM_CALL, CLAIM_CALL + FEED)]),
+    ("w14-claim-list-not-passed", "the claim receives the list", "gate", "sender_cpp", [
+        ("claim_next(*f, kClaimTtl, excluded)", "claim_next(*f, kClaimTtl, {})")]),
+    ("w15-leader-loss-clear-removed", "a replica that is not the leader holds no state", "gate",
+     "sender_cpp", [(CLEAR_LINE, "")]),
+    ("w16-attempt-number-fed-as-1", "the backoff grows with the claim's attempt number", "gate",
+     "sender_cpp", [("in.attempt_no = rec_.attempt_no;", "in.attempt_no = 1;")]),
+    ("w17-breaker-in-a-global", "the breaker belongs to the sender's dependencies", "gate",
+     "sender_cpp", [(STATUS_CLASSES, STATUS_CLASSES + "OutboundCircuitBreaker g_circuit;\n")]),
+    ("w18-metric-name-differs", "the sender writes the documented names", "gate", "sender_cpp", [
+        ('"yuzu_server_outbound_circuit_deferred_total"',
+         '"yuzu_server_outbound_circuit_skipped_total"')]),
+    ("w19-audit-action-differs", "the sender writes the documented actions", "gate", "sender_cpp", [
+        ('"outbound.request.circuit_closed"', '"outbound.request.circuit_shut"')]),
+    ("w20-breaker-metrics-seeded-after-the-senders-own", "the breaker's series are described first",
+     "gate", "sender_cpp", [(SEED_CALL, ""), (FIRST_DESCRIBE, FIRST_DESCRIBE + SEED_CALL)]),
+    ("w21-sender-deps-holds-a-raw-pointer", "the breaker is shared, not borrowed", "gate",
+     "sender_hpp", [(DEPS_MEMBER, "    OutboundCircuitBreaker* circuit = nullptr;\n")]),
+]
 
 
 def sha256(path):
@@ -426,9 +495,66 @@ def git_state(paths):
         return "unknown"
 
 
-def dry_run(sources, selected, show):
-    """Check every anchor of every selected mutant, without building. True when all are fine."""
-    names = [m[0] for m in MUTANTS]
+def load_gate():
+    """The breaker's lexical gate, imported from its file (never run as a test here)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("breaker_gate", REPO / GATE_REL)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def wiring_srcs(gate, sources):
+    """The gate's inputs: the real breaker files, the doc, the real sender text."""
+    srcs = gate.sources()
+    srcs[gate.SENDER_CPP] = sources["sender_cpp"]
+    srcs[gate.SENDER_HPP] = sources["sender_hpp"]
+    return srcs
+
+
+def run_wiring(gate, sources, selected, show):
+    """Judge the wiring mutants. Returns (rows, ok). The gate must be clean on the real text."""
+    rows, ok = [], True
+    real = wiring_srcs(gate, sources)
+    clean = gate.problems(real)
+    if clean:
+        print("ERROR: the lexical gate reports findings on the real tree:")
+        print("\n".join(clean))
+        return [row("(none)", "gate baseline", "clean", "**ERROR**", "; ".join(clean)[:300], 0)], False
+    for name, prop, expect, target, patches in selected:
+        try:
+            text = patched_text(sources[target], patches, name)
+        except ValueError as e:
+            ok = False
+            rows.append(row(name, prop, expect, "**ERROR**", e, 0))
+            print(rows[-1], flush=True)
+            continue
+        if text == sources[target]:
+            ok = False
+            rows.append(row(name, prop, expect, "**ERROR**", "the patch does not change the text", 0))
+            print(rows[-1], flush=True)
+            continue
+        if show:
+            diff = difflib.unified_diff(sources[target].splitlines(), text.splitlines(),
+                                        lineterm="", n=1)
+            print("\n".join(diff))
+            print()
+        mutated = dict(real)
+        mutated[gate.SENDER_CPP if target == "sender_cpp" else gate.SENDER_HPP] = text
+        found = gate.problems(mutated)
+        if found:
+            rows.append(row(name, prop, expect, "killed (gate)", found[0], 0))
+        else:
+            ok = False
+            rows.append(row(name, prop, expect, "**SURVIVED**", "the gate reports nothing", 0))
+        print(rows[-1], flush=True)
+    return rows, ok
+
+
+def dry_run(sources, selected, wiring, show):
+    """Check every anchor of every selected mutant, without building, and judge the wiring
+    mutants (they need no build). True when all are fine."""
+    names = [m[0] for m in MUTANTS] + [m[0] for m in WIRING_MUTANTS]
     ok = len(names) == len(set(names))
     if not ok:
         print("ERROR: duplicate mutant names")
@@ -449,9 +575,12 @@ def dry_run(sources, selected, show):
             diff = difflib.unified_diff(src.splitlines(), text.splitlines(), lineterm="", n=1)
             print("\n".join(diff))
             print()
-    print(f"{len(selected)} mutants, {'all anchors found exactly once' if ok else 'NOT OK'}; "
-          f"wiring mutants: {len(WIRING_MUTANTS)} defined (placeholder)")
-    return ok
+    print(f"{len(selected)} core mutants, "
+          f"{'all anchors found exactly once' if ok else 'NOT OK'}")
+    _, wok = run_wiring(load_gate(), sources, wiring, show)
+    print(f"{len(wiring)} wiring mutants, "
+          f"{'all killed by the gate' if wok else 'NOT OK'}")
+    return ok and wok
 
 
 def main():
@@ -466,15 +595,19 @@ def main():
     ap.add_argument("--show", action="store_true", help="with --dry-run, print each patch")
     args = ap.parse_args()
 
-    paths = [REPO / HPP_REL, REPO / CPP_REL, REPO / TEST_REL]
+    paths = [REPO / HPP_REL, REPO / CPP_REL, REPO / TEST_REL, REPO / GATE_REL,
+             REPO / SENDER_HPP_REL, REPO / SENDER_CPP_REL]
     selected = [m for m in MUTANTS if not args.only or args.only in m[0]]
-    if not selected:
+    wiring_sel = [m for m in WIRING_MUTANTS if not args.only or args.only in m[0]]
+    if not selected and not wiring_sel:
         print(f"error: --only {args.only!r} matches no mutant", file=sys.stderr)
         sys.exit(2)
     sources = {"hpp": paths[0].read_text(encoding="utf-8"),
-               "cpp": paths[1].read_text(encoding="utf-8")}
+               "cpp": paths[1].read_text(encoding="utf-8"),
+               "sender_hpp": paths[4].read_text(encoding="utf-8"),
+               "sender_cpp": paths[5].read_text(encoding="utf-8")}
     if args.dry_run:
-        sys.exit(0 if dry_run(sources, selected, args.show) else 1)
+        sys.exit(0 if dry_run(sources, selected, wiring_sel, args.show) else 1)
     if args.report:
         rp = Path(args.report).resolve()
         if rp in [p.resolve() for p in paths + [Path(__file__)]] or \
@@ -482,7 +615,7 @@ def main():
             print(f"error: --report {args.report} is one of the inputs or under server/",
                   file=sys.stderr)
             sys.exit(2)
-    partial = len(selected) < len(MUTANTS)
+    partial = len(selected) < len(MUTANTS) or len(wiring_sel) < len(WIRING_MUTANTS)
 
     before = [sha256(p) for p in paths]
     commit = git_state(paths + [Path(__file__)])
@@ -494,8 +627,11 @@ def main():
     base_n = 0
     try:
         t0 = time.monotonic()
-        st, failing, note, base_n = build_and_run(
-            work, "baseline", {HPP_REL: sources["hpp"], CPP_REL: sources["cpp"]}, args)
+        if selected:
+            st, failing, note, base_n = build_and_run(
+                work, "baseline", {HPP_REL: sources["hpp"], CPP_REL: sources["cpp"]}, args)
+        else:  # only wiring mutants selected: nothing to build
+            st, failing, note, base_n = "pass", [], "", 1
         base_ok = st == "pass" and base_n >= 1
         ok = base_ok
         if base_ok:
@@ -535,6 +671,10 @@ def main():
             ok = ok and killed
             lines.append(row(name, prop, expect, verdict, note, f"{time.monotonic() - t0:.0f}"))
             print(lines[-1], flush=True)
+        if base_ok and wiring_sel:
+            wrows, wok = run_wiring(load_gate(), sources, wiring_sel, False)
+            lines += wrows
+            ok = ok and wok
     finally:
         after = [sha256(p) for p in paths]
         if not args.keep:
@@ -542,16 +682,18 @@ def main():
     if after != before:
         print("FATAL: a real file changed during the run", file=sys.stderr)
         sys.exit(2)
-    wiring = (f"wiring mutants: {len(WIRING_MUTANTS)} defined (placeholder; the sender wiring is "
-              "not covered by this run)")
+    wiring = (f"core mutants: {len(selected)} judged by building and running the unit test; "
+              f"wiring mutants: {len(wiring_sel)} judged by the lexical gate on the patched sender "
+              "text (a text kill, not a behaviour kill)")
     if not base_ok:
         headline = "**NOT OK**: the baseline did not pass; no mutant was run"
     elif partial:
-        headline = (f"PARTIAL RUN (--only {args.only}): {len(selected)} of {len(MUTANTS)} mutants "
-                    f"run, " + ("all killed" if ok else "**NOT OK**") + "; not a full result")
+        headline = (f"PARTIAL RUN (--only {args.only}): {len(selected)} of {len(MUTANTS)} core and "
+                    f"{len(wiring_sel)} of {len(WIRING_MUTANTS)} wiring mutants run, "
+                    + ("all killed" if ok else "**NOT OK**") + "; not a full result")
     else:
-        headline = (f"ALL CORE MUTANTS KILLED, baseline passes ({base_n} test cases)" if ok
-                    else "**NOT OK**")
+        headline = (f"ALL MUTANTS KILLED ({len(selected)} core, baseline passes {base_n} test "
+                    f"cases; {len(wiring_sel)} wiring)" if ok else "**NOT OK**")
     txt = "\n".join(lines) + "\n\n" + headline + "\n" + wiring + "\n"
     print(txt)
     if args.keep:

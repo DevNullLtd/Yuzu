@@ -23,13 +23,25 @@ scan: it says nothing about what runs; the behavioural proof is test_outbound_ci
      only `static` in the files are constants and `seed_metrics`.
   h. No `std::thread`, `detach`, `sleep` or other thread start in the breaker files.
 
-PLACEHOLDERS (filled when the sender hooks land; each is an empty function and a skipped test):
-  c. outbound_sender.cpp calls `admit` once, after `pacer_.wait_needed(` and before
-     `open_credential(`, `kIntentAction` and `record_send_intent(`; resolves after `map_result(`
-     and in the transport-throw catch; passes `mapped.throttled`.
+Sender wiring (outbound_sender.{hpp,cpp}; the names are the sender's own functions):
+  c. `before_send` calls `admit_circuit` once, after `pacer_.wait_needed(` and before the connection
+     read, `open_credential(`, `kIntentAction` and `record_send_intent(`; `admit_circuit` is the
+     only caller of the breaker's `admit` (once); `send_and_settle` notes the result twice:
+     `note_circuit(breaker_signal(..., mapped.throttled))` after `map_result(`, and
+     `note_circuit(BreakerSignal::Failure)` in the transport-throw catch; `note_circuit` is the
+     only caller of `resolve`.
   d. No breaker call between `record_send_intent(` and `transport.send(`.
-  e. `claim_loop` feeds `append_open` before `claim_next(`.
-  g. (sender half) `SenderDeps` holds the breaker as a `shared_ptr` member.
+  e. `claim_loop` feeds `append_open` before `claim_next(`, and the same list is the claim's third
+     argument.
+  f. (sender half) the metric and audit names the sender writes are exactly the breaker's four and
+     two, and `seed_metrics` seeds the breaker's metrics before its own.
+  g. (sender half) `SenderDeps` holds the breaker as a `shared_ptr` member; the sender declares no
+     breaker at namespace scope.
+  i. `worker_loop` empties the breaker (`circuit->clear(`) in the branch taken when the replica is
+     not the leader, and refreshes the gauge after it.
+  j. `send_and_settle` hands the claim's own attempt number to the result table
+     (`in.attempt_no = rec_.attempt_no;`), so the backoff grows with it. (The sender test proves
+     the delays; this pins the text the mutation suite patches.)
 
 The self-test mutates synthetic in-memory inputs only (it needs no real tree); the real-tree test
 runs the live checks over the tree this file sits in.
@@ -44,7 +56,8 @@ SRC = "server/core/src/"
 BREAKER_HPP = SRC + "outbound_circuit_breaker.hpp"
 BREAKER_CPP = SRC + "outbound_circuit_breaker.cpp"
 BREAKER_FILES = (BREAKER_HPP, BREAKER_CPP)
-SENDER_CPP = SRC + "outbound_sender.cpp"  # placeholders only
+SENDER_HPP = SRC + "outbound_sender.hpp"
+SENDER_CPP = SRC + "outbound_sender.cpp"
 DOC = "docs/outbound-circuit-breaker.md"
 
 CONFIG_STRUCT = "CircuitBreakerConfig"
@@ -437,12 +450,222 @@ def check_no_threads(rel, text, toks):
     return out
 
 
-# --- placeholders: filled when the sender hooks land -------------------------------------------
+# --- sender wiring: checks c, d, e, f and g (sender half) ---------------------------------------
+BREAKER_NAMES = {"permit_", "breaker_signal"}
+
+
+def function_body(toks, name):
+    """(open, close) token indexes of the `{ ... }` of the first definition of a function called
+    `name` (a qualified name counts by its last part), or None. A call is not a definition."""
+    for i, t in enumerate(toks[:-1]):
+        if t.kind != "id" or base(t.text) != name or toks[i + 1].text != "(":
+            continue
+        j = match_close(toks, i + 1) + 1
+        while j < len(toks) and toks[j].text in ("const", "noexcept", "override", "final"):
+            j += 1
+        if j < len(toks) and toks[j].text == "{":
+            return j, match_close(toks, j)
+    return None
+
+
+def calls(toks, lo, hi, name):
+    """Indexes in [lo, hi) of calls of `name` (the identifier followed by an open parenthesis)."""
+    return [i for i in range(lo, hi - 1)
+            if toks[i].kind == "id" and base(toks[i].text) == name and toks[i + 1].text == "("]
+
+
+def names(toks, lo, hi, name):
+    return [i for i in range(lo, hi) if toks[i].kind == "id" and base(toks[i].text) == name]
+
+
+def member_calls(toks, lo, hi, obj, name):
+    """Indexes of `obj.name(` or `obj->name(` inside [lo, hi)."""
+    return [i for i in range(lo + 2, hi - 1)
+            if toks[i].kind == "id" and toks[i].text == name and toks[i + 1].text == "("
+            and toks[i - 1].text in (".", "->") and toks[i - 2].text == obj]
+
+
+def is_breaker_name(text):
+    return "circuit" in text.lower() or text in BREAKER_NAMES
+
+
+def check_sender_cpp(rel, toks):
+    out = []
+    fn = {}
+    for name in ("before_send", "send_and_settle", "admit_circuit", "note_circuit", "claim_loop",
+                 "seed_metrics", "worker_loop"):
+        body = function_body(toks, name)
+        if body is None:
+            out.append(f"{rel}: no definition of {name}")
+        fn[name] = body
+    if None in fn.values():
+        return out
+
+    # c. the admission
+    lo, hi = fn["before_send"]
+    admits = calls(toks, lo, hi, "admit_circuit")
+    pacer = [i for i in range(lo + 2, hi) if toks[i].text == "wait_needed"
+             and toks[i - 1].text == "." and toks[i - 2].text == "pacer_"]
+    if len(admits) != 1:
+        out.append(f"{rel}: before_send calls admit_circuit {len(admits)} times, want 1")
+    elif not pacer:
+        out.append(f"{rel}: before_send has no pacer_.wait_needed( to order the admission after")
+    else:
+        if admits[0] < pacer[0]:
+            out.append(f"{rel}: the circuit admission is before the pacer check")
+        for later in ("connection", "open_credential", "kIntentAction", "record_send_intent"):
+            hits = names(toks, lo, hi, later)
+            if not hits:
+                out.append(f"{rel}: before_send has no `{later}` to order the admission before")
+            elif hits[0] < admits[0]:
+                out.append(f"{rel}: `{later}` comes before the circuit admission in before_send")
+    lo_a, hi_a = fn["admit_circuit"]
+    if len(member_calls(toks, 0, len(toks), "circuit", "admit")) != 1 or \
+            len(member_calls(toks, lo_a, hi_a, "circuit", "admit")) != 1:
+        out.append(f"{rel}: the breaker's admit is not called exactly once, in admit_circuit")
+    if len(member_calls(toks, 0, len(toks), "permit_", "resolve")) != 1 or \
+            len(member_calls(toks, *fn["note_circuit"], "permit_", "resolve")) != 1:
+        out.append(f"{rel}: the permit's resolve is not called exactly once, in note_circuit")
+
+    # c. the two records
+    lo_s, hi_s = fn["send_and_settle"]
+    notes = calls(toks, lo_s, hi_s, "note_circuit")
+    sends = [i for i in range(lo_s + 2, hi_s) if toks[i].text == "send"
+             and toks[i - 1].text == "." and toks[i - 2].text == "transport"
+             and toks[i + 1].text == "("]
+    maps = calls(toks, lo_s, hi_s, "map_result")
+    if len(notes) != 2:
+        out.append(f"{rel}: send_and_settle calls note_circuit {len(notes)} times, want 2")
+    if len(sends) != 1 or len(maps) != 1:
+        out.append(f"{rel}: send_and_settle must hold one transport.send( and one map_result(")
+    if len(notes) == 2 and len(sends) == 1 and len(maps) == 1:
+        catch = next((i for i in range(sends[0], hi_s) if toks[i].text == "catch"), None)
+        if catch is None:
+            out.append(f"{rel}: no catch after transport.send(")
+        else:
+            c_open = next((i for i in range(catch, hi_s) if toks[i].text == "{"), hi_s)
+            c_close = match_close(toks, c_open)
+            in_catch = [i for i in notes if c_open < i < c_close]
+            after_map = [i for i in notes if i > maps[0]]
+            if len(in_catch) != 1:
+                out.append(f"{rel}: the transport-throw catch does not note the result once")
+            else:
+                args = texts(toks[in_catch[0] + 2:match_close(toks, in_catch[0] + 1)])
+                if args != ["BreakerSignal::Failure"]:
+                    out.append(f"{rel}: the transport-throw catch notes {args}, want a Failure")
+            if len(after_map) != 1:
+                out.append(f"{rel}: no note_circuit after map_result( (exactly one)")
+            else:
+                close = match_close(toks, after_map[0] + 1)
+                arg = texts(toks[after_map[0] + 2:close])
+                if "breaker_signal" not in arg:
+                    out.append(f"{rel}: the result is not noted through breaker_signal")
+                tail = ["mapped", ".", "throttled"]
+                if not any(arg[k:k + 3] == tail for k in range(len(arg))):
+                    out.append(f"{rel}: breaker_signal is not given mapped.throttled")
+
+    # d. nothing of the breaker between the intent insert and the send
+    intents = calls(toks, *fn["before_send"], "record_send_intent")
+    if len(intents) != 1 or len(sends) != 1:
+        out.append(f"{rel}: want one record_send_intent( in before_send and one transport.send(")
+    else:
+        between = list(range(intents[0], fn["before_send"][1])) + \
+            list(range(fn["send_and_settle"][0], sends[0]))
+        for i in between:
+            if toks[i].kind == "id" and is_breaker_name(toks[i].text):
+                out.append(f"{rel}: `{toks[i].text}` between record_send_intent( and "
+                           f"transport.send(")
+
+    # e. the claim feed
+    lo_c, hi_c = fn["claim_loop"]
+    feeds = member_calls(toks, lo_c, hi_c, "circuit", "append_open")
+    claims = calls(toks, lo_c, hi_c, "claim_next")
+    if len(feeds) != 1 or len(claims) != 1:
+        out.append(f"{rel}: claim_loop must call append_open once and claim_next once")
+    else:
+        if feeds[0] > claims[0]:
+            out.append(f"{rel}: claim_loop reads the claim before it appends the open circuits")
+        fed = split_args(toks, feeds[0] + 1)
+        given = split_args(toks, claims[0] + 1)
+        if not fed or not given or len(given) < 3 or texts(given[2]) != texts(fed[0]):
+            out.append(f"{rel}: the list append_open fills is not claim_next's third argument")
+
+    # f. (sender half) names, and the seed call first
+    metric_names = {m[0] for m in METRICS.values()}
+    metrics_seen = {t.text for t in toks if t.kind == "str" and t.text.startswith(METRIC_PREFIX)}
+    if metrics_seen != metric_names:
+        out.append(f"{rel}: circuit metric names {sorted(metrics_seen)}, want "
+                   f"{sorted(metric_names)}")
+    actions_seen = {t.text for t in toks if t.kind == "str" and "circuit_" in t.text
+                    and t.text.startswith("outbound.request.")}
+    if actions_seen != AUDIT_ACTIONS:
+        out.append(f"{rel}: circuit audit actions {sorted(actions_seen)}, want "
+                   f"{sorted(AUDIT_ACTIONS)}")
+    lo_m, hi_m = fn["seed_metrics"]
+    seeds = [i for i in range(lo_m, hi_m - 1)
+             if toks[i].kind == "id" and toks[i].text == f"{BREAKER_CLASS}::seed_metrics"
+             and toks[i + 1].text == "("]
+    firsts = [i for i in range(lo_m, hi_m - 1) if toks[i].text == "describe"]
+    if len(seeds) != 1:
+        out.append(f"{rel}: seed_metrics calls {BREAKER_CLASS}::seed_metrics {len(seeds)} times")
+    elif firsts and firsts[0] < seeds[0]:
+        out.append(f"{rel}: seed_metrics describes its own series before the breaker's")
+
+    # g. (sender half) no breaker at namespace scope
+    for i, t in enumerate(toks):
+        if t.kind == "id" and t.text == BREAKER_CLASS and at_namespace_scope(toks, i):
+            prev = toks[i - 1].text if i else ""
+            nxt = toks[i + 1].text if i + 1 < len(toks) else ""
+            if prev not in ("class", "struct") and nxt != "::" and not in_parameter_list(toks, i):
+                out.append(f"{rel}: {BREAKER_CLASS} declared at namespace scope (a global "
+                           f"instance)")
+
+    # i. leadership loss empties the breaker
+    lo_w, hi_w = fn["worker_loop"]
+    leaders = names(toks, lo_w, hi_w, "leader_ok")
+    clears = member_calls(toks, lo_w, hi_w, "circuit", "clear")
+    refreshes = calls(toks, lo_w, hi_w, "refresh_circuit_gauge")
+    elses = [i for i in range(lo_w, hi_w) if toks[i].text == "else" and leaders and i > leaders[0]]
+    if len(clears) != 1:
+        out.append(f"{rel}: worker_loop calls circuit->clear( {len(clears)} times, want 1")
+    elif not elses or clears[0] < elses[0]:
+        out.append(f"{rel}: the breaker is not emptied in the branch for a replica that is not "
+                   f"the leader")
+    elif not [i for i in refreshes if i > clears[0]]:
+        out.append(f"{rel}: the gauge is not refreshed after the breaker is emptied")
+
+    # j. the claim's attempt number reaches the result table
+    want = ["in", ".", "attempt_no", "=", "rec_", ".", "attempt_no", ";"]
+    body = texts(toks[lo_s:hi_s])
+    if not any(body[k:k + len(want)] == want for k in range(len(body))):
+        out.append(f"{rel}: send_and_settle does not set in.attempt_no from rec_.attempt_no")
+
+    return out
+
+
+def check_sender_hpp(rel, toks):
+    """g (sender half): SenderDeps holds the breaker as a shared_ptr member."""
+    for i, t in enumerate(toks):
+        if t.text == "SenderDeps" and i and toks[i - 1].text == "struct":
+            j = next((k for k in range(i, len(toks)) if toks[k].text == "{"), None)
+            if j is None:
+                break
+            body = texts(toks[j:match_close(toks, j)])
+            want = ["std::shared_ptr", "<", BREAKER_CLASS, ">", "circuit"]
+            if any(body[k:k + 5] == want for k in range(len(body))):
+                return []
+            return [f"{rel}: SenderDeps holds no `shared_ptr<{BREAKER_CLASS}> circuit` member"]
+    return [f"{rel}: no struct SenderDeps"]
+
+
 def check_sender_wiring(srcs):
-    """PLACEHOLDER for checks c, d, e and the sender half of g (see the module docstring). Empty on
-    purpose: it anchors on outbound_sender.cpp text that does not exist yet. Fill it in when the
-    sender hooks are written, with a skipped test below turned into a real self-test."""
-    return []
+    out = []
+    for rel, check in ((SENDER_CPP, check_sender_cpp), (SENDER_HPP, check_sender_hpp)):
+        if rel not in srcs:
+            out.append(f"{rel}: missing")
+        else:
+            out += check(rel, tokenize(srcs[rel]))
+    return out
 
 
 # --- the gate ----------------------------------------------------------------------------------
@@ -477,7 +700,7 @@ def problems(srcs):
 
 def sources():
     srcs = {}
-    for rel in (*BREAKER_FILES, DOC, SENDER_CPP):
+    for rel in (*BREAKER_FILES, DOC, SENDER_HPP, SENDER_CPP):
         p = ROOT / rel
         if p.is_file():
             srcs[rel] = p.read_text(encoding="utf-8", errors="replace")
@@ -599,8 +822,116 @@ GOOD_DOC = '''# Outbound circuit breaker
 '''
 
 
+GOOD_SENDER_HPP = '''#pragma once
+#include <memory>
+#include "outbound_circuit_breaker.hpp"
+namespace yuzu::server::outbound {
+struct SenderDeps {
+    SenderBackend& backend;
+    std::size_t workers = 4;
+    std::shared_ptr<OutboundCircuitBreaker> circuit = std::make_shared<OutboundCircuitBreaker>();
+};
+}
+'''
+
+GOOD_SENDER_CPP = '''#include "outbound_sender.hpp"
+namespace yuzu::server::outbound {
+namespace {
+constexpr const char* kCircuitTransitionsMetric = "yuzu_server_outbound_circuit_transitions_total";
+constexpr const char* kCircuitSignalsMetric = "yuzu_server_outbound_circuit_signals_total";
+constexpr const char* kCircuitDeferredMetric = "yuzu_server_outbound_circuit_deferred_total";
+constexpr const char* kCircuitConnectionsMetric = "yuzu_server_outbound_circuit_connections";
+constexpr const char* kCircuitOpenedAction = "outbound.request.circuit_opened";
+constexpr const char* kCircuitClosedAction = "outbound.request.circuit_closed";
+static_assert(OutboundCircuitBreaker::kMaxTracked >= kMaxConnections);
+void refresh_circuit_gauge(const OutboundCircuitBreaker& breaker, yuzu::MetricsRegistry* m) noexcept {
+    // admit_circuit( and note_circuit( and now() in a comment satisfy nothing
+    (void)breaker;
+}
+class AttemptRun {
+public:
+    void run() {
+        if (before_send() == BeforeSend::Stop)
+            return;
+        send_and_settle();
+    }
+private:
+    [[nodiscard]] bool admit_circuit() {
+        if (!deps_.circuit)
+            return true;
+        auto admission = deps_.circuit->admit(CircuitKey{rec_.connection_id, 1}, now());
+        permit_ = std::move(admission.permit);
+        return true;
+    }
+    void note_circuit(BreakerSignal signal) noexcept {
+        circuit_transition_ = permit_.resolve(signal, now());
+    }
+    void report_circuit() noexcept { circuit_transition_ = CircuitTransition{}; }
+    BeforeSend before_send() {
+        if (const auto wait = pacer_.wait_needed(rec_.connection_id, now()); wait > 0ms) {
+            release_paced(wait);
+            return BeforeSend::Stop;
+        }
+        if (!admit_circuit())
+            return BeforeSend::Stop;
+        const auto connection = deps_.backend.connection(rec_.connection_id);
+        auto got = deps_.backend.open_credential(snapshot);
+        audit(kIntentAction, "attempted", base_detail());
+        const auto intent = deps_.backend.record_send_intent(rec_.id, token_, *f);
+        return BeforeSend::Proceed;
+    }
+    void send_and_settle() {
+        SendResult result;
+        try {
+            result = deps_.transport.send(prepared_->request, Deadline{now() + kSendDeadline});
+        } catch (...) {
+            note_circuit(BreakerSignal::Failure);
+            settle_with(exception_result());
+            report_circuit();
+            return;
+        }
+        try {
+            in.attempt_no = rec_.attempt_no;
+            const MappedResult mapped = map_result(in, jitter_);
+            note_circuit(breaker_signal(result.core.outcome, result.core.reason,
+                                        result.core.status, mapped.throttled));
+        } catch (...) {
+        }
+        report_circuit();
+    }
+};
+}
+void OutboundSender::seed_metrics() {
+    OutboundCircuitBreaker::seed_metrics(*m);
+    m->describe(kRefusedMetric, "x", "counter");
+}
+void OutboundSender::worker_loop(bool with_housekeeping) {
+    while (!stopping()) {
+        try {
+            if (deps_.leader_ok && deps_.leader_ok()) {
+                attempted = with_housekeeping ? tick() : work();
+            } else if (deps_.circuit) {
+                (void)deps_.circuit->clear();
+                refresh_circuit_gauge(*deps_.circuit, deps_.metrics);
+            }
+        } catch (...) {
+        }
+    }
+}
+std::size_t OutboundSender::claim_loop() {
+    std::vector<std::int64_t> excluded;
+    if (deps_.circuit)
+        deps_.circuit->append_open(excluded, claimed_at);
+    const auto claimed = deps_.backend.claim_next(*f, kClaimTtl, excluded);
+    return 0;
+}
+}
+'''
+
+
 def good_srcs():
-    return {BREAKER_HPP: GOOD_HPP, BREAKER_CPP: GOOD_CPP, DOC: GOOD_DOC}
+    return {BREAKER_HPP: GOOD_HPP, BREAKER_CPP: GOOD_CPP, DOC: GOOD_DOC,
+            SENDER_HPP: GOOD_SENDER_HPP, SENDER_CPP: GOOD_SENDER_CPP}
 
 
 class RealTree(unittest.TestCase):
@@ -609,7 +940,7 @@ class RealTree(unittest.TestCase):
 
     def test_the_files_the_gate_reads_exist(self):
         srcs = sources()
-        for rel in (*BREAKER_FILES, DOC):
+        for rel in (*BREAKER_FILES, DOC, SENDER_HPP, SENDER_CPP):
             self.assertIn(rel, srcs)
 
     def test_the_gate_reads_real_values(self):
@@ -622,6 +953,13 @@ class RealTree(unittest.TestCase):
         consts = named_strings(tokenize(srcs[BREAKER_CPP]))
         self.assertEqual(set(consts), set(METRICS))
         self.assertEqual(len(re.findall(r"^\| `yuzu_server_outbound_circuit_", srcs[DOC], re.M)), 4)
+        # the sender wiring resolves: every function the checks anchor on is found
+        toks = tokenize(srcs[SENDER_CPP])
+        for name in ("before_send", "send_and_settle", "admit_circuit", "note_circuit",
+                     "claim_loop", "seed_metrics", "worker_loop"):
+            self.assertIsNotNone(function_body(toks, name), name)
+        lo, hi = function_body(toks, "send_and_settle")
+        self.assertEqual(len(calls(toks, lo, hi, "note_circuit")), 2)
 
 
 class SelfTest(unittest.TestCase):
@@ -791,32 +1129,151 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(self.appended(BREAKER_CPP, "\n// std::thread and detach and sleep in a comment\n"), [])
 
     def test_missing_files_fail(self):
-        for rel in (BREAKER_HPP, BREAKER_CPP, DOC):
+        for rel in (BREAKER_HPP, BREAKER_CPP, DOC, SENDER_HPP, SENDER_CPP):
             m = dict(self.good)
             m.pop(rel)
             self.assertIn(f"{rel}: missing", problems(m))
 
-    # placeholders: each becomes a real self-test when the sender text exists
-    @unittest.skip("placeholder: check c (admit once, after the pacer wait, before open_credential, "
-                   "kIntentAction and record_send_intent; resolve after map_result and in the "
-                   "transport-throw catch; mapped.throttled passed) waits for the sender hooks")
-    def test_placeholder_c_admit_and_resolve_positions(self):
-        pass
+    # c
+    def test_admission_position(self):
+        c = SENDER_CPP
+        admit = "        if (!admit_circuit())\n            return BeforeSend::Stop;\n"
+        pacer_if = "        if (const auto wait = pacer_.wait_needed("
+        removed = self.good[c].replace(admit, "")
+        self.check(c, admit, "")
+        # before the pacer check
+        m = dict(self.good)
+        m[c] = removed.replace(pacer_if, admit + pacer_if)
+        self.assertTrue(problems(m))
+        # after the connection read, the credential open or the intent
+        for anchor in ("        const auto connection =", "        auto got =",
+                       "        audit(kIntentAction", "        const auto intent ="):
+            line_end = removed.index("\n", removed.index(anchor)) + 1
+            m = dict(self.good)
+            m[c] = removed[:line_end] + admit + removed[line_end:]
+            self.assertTrue(problems(m), anchor)
+        # twice
+        self.check(c, "        if (!admit_circuit())", "        if (!admit_circuit() || !admit_circuit())")
 
-    @unittest.skip("placeholder: check d (no breaker call between record_send_intent and "
-                   "transport.send) waits for the sender hooks")
-    def test_placeholder_d_no_call_between_intent_and_send(self):
-        pass
+    def test_admit_is_called_once_in_admit_circuit(self):
+        c = SENDER_CPP
+        self.check(c, "deps_.circuit->admit(",
+                   "deps_.circuit->admit(CircuitKey{1, 1}, now()); deps_.circuit->admit(")
+        self.assertTrue(self.appended(c, "\nvoid f() { deps_.circuit->admit(CircuitKey{}, t); }\n"))
+        self.check(c, "permit_.resolve(", "permit_.release(")
+        self.assertTrue(self.appended(c, "\nvoid g() { permit_.resolve(s, t); }\n"))
 
-    @unittest.skip("placeholder: check e (claim_loop feeds append_open before claim_next) waits "
-                   "for the sender hooks")
-    def test_placeholder_e_claim_feed(self):
-        pass
+    def test_records(self):
+        c = SENDER_CPP
+        # the transport-throw catch must note a Failure
+        self.check(c, "            note_circuit(BreakerSignal::Failure);\n", "")
+        self.check(c, "note_circuit(BreakerSignal::Failure)", "note_circuit(BreakerSignal::Success)")
+        # the result must be noted through breaker_signal with mapped.throttled
+        self.check(c, "result.core.status, mapped.throttled)", "result.core.status, false)")
+        self.check(c, "result.core.status, mapped.throttled)", "result.core.status, mapped.pacer_hold > 0s)")
+        self.check(c, "note_circuit(breaker_signal(", "note_circuit(")
+        # after map_result, not before
+        text = self.good[c]
+        note = ("            note_circuit(breaker_signal(result.core.outcome, result.core.reason,\n"
+                "                                        result.core.status, mapped.throttled));\n")
+        mapped = "            const MappedResult mapped = map_result(in, jitter_);\n"
+        m = dict(self.good)
+        m[c] = text.replace(note, "").replace(mapped, note + mapped)
+        self.assertTrue(problems(m))
+        # a third record
+        self.check(c, "        report_circuit();\n    }\n};", "        note_circuit(BreakerSignal::Neutral);\n        report_circuit();\n    }\n};")
+        # a comment satisfies nothing
+        self.check(c, "            note_circuit(BreakerSignal::Failure);\n", "            // note_circuit(BreakerSignal::Failure);\n")
 
-    @unittest.skip("placeholder: check g, sender half (SenderDeps holds the breaker as a "
-                   "shared_ptr member, no global) waits for the sender hooks")
-    def test_placeholder_g_sender_owns_the_breaker(self):
-        pass
+    # d
+    def test_no_breaker_call_between_intent_and_send(self):
+        c = SENDER_CPP
+        text = self.good[c]
+        intent = "        const auto intent = deps_.backend.record_send_intent(rec_.id, token_, *f);\n"
+        for extra in ("        note_circuit(BreakerSignal::Neutral);\n", "        admit_circuit();\n",
+                      "        deps_.circuit->counts();\n", "        auto p = std::move(permit_);\n",
+                      "        breaker_signal(a, b, 0, false);\n"):
+            m = dict(self.good)
+            m[c] = text.replace(intent, intent + extra)
+            self.assertTrue(problems(m), extra)
+        # and at the top of send_and_settle, before the send
+        m = dict(self.good)
+        m[c] = text.replace("        SendResult result;\n", "        permit_.release();\n        SendResult result;\n")
+        self.assertTrue(problems(m))
+        # a comment between them is not a call
+        m = dict(self.good)
+        m[c] = text.replace(intent, intent + "        // admit_circuit() note_circuit() circuit\n")
+        self.assertEqual(problems(m), [])
+
+    # e
+    def test_claim_feed(self):
+        c = SENDER_CPP
+        self.check(c, "    if (deps_.circuit)\n        deps_.circuit->append_open(excluded, claimed_at);\n", "")
+        text = self.good[c]
+        feed = "    if (deps_.circuit)\n        deps_.circuit->append_open(excluded, claimed_at);\n"
+        claim = "    const auto claimed = deps_.backend.claim_next(*f, kClaimTtl, excluded);\n"
+        m = dict(self.good)
+        m[c] = text.replace(feed, "").replace(claim, claim + feed)
+        self.assertTrue(problems(m))
+        self.check(c, "claim_next(*f, kClaimTtl, excluded)", "claim_next(*f, kClaimTtl)")
+        self.check(c, "claim_next(*f, kClaimTtl, excluded)", "claim_next(*f, kClaimTtl, std::vector<std::int64_t>{})")
+        self.assertTrue(self.mutated(c, "append_open(excluded,", "append_open(other,"))
+
+    # f (sender half)
+    def test_sender_names_and_seed_order(self):
+        c = SENDER_CPP
+        self.check(c, '"yuzu_server_outbound_circuit_deferred_total"', '"yuzu_server_outbound_circuit_skipped_total"')
+        self.assertTrue(self.appended(c, '\nconstexpr const char* kX = "yuzu_server_outbound_circuit_extra";\n'))
+        self.check(c, '"outbound.request.circuit_closed"', '"outbound.request.circuit_shut"')
+        self.assertTrue(self.appended(c, '\nconstexpr const char* kY = "outbound.request.circuit_reset";\n'))
+        self.check(c, "    OutboundCircuitBreaker::seed_metrics(*m);\n", "")
+        self.check(c, "    OutboundCircuitBreaker::seed_metrics(*m);\n    m->describe(kRefusedMetric, \"x\", \"counter\");\n",
+                   "    m->describe(kRefusedMetric, \"x\", \"counter\");\n    OutboundCircuitBreaker::seed_metrics(*m);\n")
+
+    # g (sender half)
+    def test_sender_owns_the_breaker(self):
+        h, c = SENDER_HPP, SENDER_CPP
+        self.check(h, "    std::shared_ptr<OutboundCircuitBreaker> circuit = std::make_shared<OutboundCircuitBreaker>();\n", "")
+        self.check(h, "std::shared_ptr<OutboundCircuitBreaker> circuit", "OutboundCircuitBreaker* circuit")
+        self.check(h, "std::shared_ptr<OutboundCircuitBreaker> circuit", "std::shared_ptr<OutboundCircuitBreaker> breaker")
+        for extra in ("\nOutboundCircuitBreaker g_breaker;\n", "\nstatic OutboundCircuitBreaker g_b;\n",
+                      "\nstd::shared_ptr<OutboundCircuitBreaker> g_p;\n"):
+            self.assertTrue(self.appended(c, extra), extra)
+        # a parameter, a scope-qualified constant and a class member are not global state
+        self.assertEqual(self.appended(c, "\nvoid f(const OutboundCircuitBreaker& b) { (void)&b; }\n"), [])
+        self.assertEqual(self.appended(c, "\nconstexpr auto kM = OutboundCircuitBreaker::kMaxTracked;\n"), [])
+
+    # i, j
+    def test_leadership_loss_clears_the_breaker(self):
+        c = SENDER_CPP
+        self.check(c, "                (void)deps_.circuit->clear();\n", "")
+        self.check(c, "                refresh_circuit_gauge(*deps_.circuit, deps_.metrics);\n", "")
+        # cleared in the leader branch instead of the other one
+        text = self.good[c]
+        m = dict(self.good)
+        m[c] = text.replace("                (void)deps_.circuit->clear();\n", "").replace(
+            "                attempted = with_housekeeping ? tick() : work();\n",
+            "                attempted = with_housekeeping ? tick() : work();\n"
+            "                (void)deps_.circuit->clear();\n")
+        self.assertTrue(problems(m))
+
+    def test_the_attempt_number_is_the_claims(self):
+        c = SENDER_CPP
+        self.check(c, "in.attempt_no = rec_.attempt_no;", "in.attempt_no = 1;")
+        self.check(c, "in.attempt_no = rec_.attempt_no;", "in.attempt_no = rec_.attempt_no + 1;")
+        self.check(c, "            in.attempt_no = rec_.attempt_no;\n", "")
+        self.check(c, "in.attempt_no = rec_.attempt_no;", "// in.attempt_no = rec_.attempt_no;")
+
+    def test_a_sender_function_that_is_gone_is_a_finding(self):
+        for name in ("before_send", "send_and_settle", "admit_circuit", "note_circuit", "claim_loop",
+                     "worker_loop"):
+            m = dict(self.good)
+            m[SENDER_CPP] = (self.good[SENDER_CPP].replace(f"{name}()", f"{name}_renamed()")
+                             .replace(f"{name}(BreakerSignal signal)",
+                                      f"{name}_renamed(BreakerSignal signal)")
+                             .replace(f"{name}(bool with_housekeeping)",
+                                      f"{name}_renamed(bool with_housekeeping)"))
+            self.assertTrue(problems(m), name)
 
 
 class Helpers(unittest.TestCase):
