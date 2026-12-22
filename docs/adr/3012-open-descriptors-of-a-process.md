@@ -173,6 +173,22 @@ between.
   one a concurrent change to a table hid from that read all read the same, and none of them is
   proof that the socket is not an IP socket.
 - **UNIX-domain sockets** carry no path and no peer.
+
+  **Decision, 2026-12-22: the limit stays.** A UNIX-domain socket reads `not_in_tables` with no path and no peer, and
+  the socket family is still not proved by the reader. Two ways to lift it were weighed and not taken:
+  - *Read `/proc/net/unix`.* The table is one text row per UNIX-domain socket on the host, in the agent's own
+    mount namespace, with no row count to bound it by and no way to tell a complete read from a cut one. Its
+    path column is untrusted text (it may hold any byte but NUL, including newlines and `|`), and its cut
+    would have to read as partial in every consumer. That is the unbounded text read the four IP tables are
+    kept clear of.
+  - *Ask the kernel through a netlink socket diagnostic (`sock_diag`).* It names the family and the path of one
+    socket by inode, but it is a new socket the agent opens, a dump whose size the kernel chooses, and a
+    syscall surface no other part of this primitive uses. It adds a second way to learn a socket's
+    identity beside the descriptor the reader already holds.
+
+  What would reopen it: a consumer that needs the path to answer its question (the planned `unix_sockets`
+  plugin, #972, is the one named), together with a fixed-size, kernel-bounded read that reports its own
+  completeness. Until then a UNIX-domain socket is a socket row with no endpoint.
 - **Cached attributes.** `statx` is asked with `AT_STATX_DONT_SYNC`, which asks for cached
   attributes where the filesystem has them. On a network filesystem the link count can be stale, so
   `link_state` can be wrong or `unknown`. The flag is not credited with preventing a stalled call.
