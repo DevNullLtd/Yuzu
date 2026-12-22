@@ -102,10 +102,22 @@ constexpr std::chrono::seconds kWifiActionBudget{45};
 // Monotonic; started once per action.
 struct WifiActionClock {
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-    bool spent() const {
-        return (std::chrono::steady_clock::now() - start) >= kWifiActionBudget;
+    /// The deadline the next rung may run under, or nullopt when the budget is spent: EVERY rung of
+    /// every action asks this before it starts (yuzu::wifi::rung_deadline).
+    std::optional<std::chrono::milliseconds> next_deadline() const {
+        return yuzu::wifi::rung_deadline(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                             std::chrono::steady_clock::now() - start),
+                                         kWifiActionBudget, kWifiCmdDeadline);
     }
 };
+
+#if defined(__linux__)
+/// Declares a spent budget: the action stops at the rung it could not start and says so.
+void declare_budget_spent(yuzu::CommandContext& ctx) {
+    ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                          "wifi:action_budget_exhausted");
+}
+#endif
 
 /// Outcome of run_tool(): captured output PLUS the raw runner result, so a
 /// caller can forward the latter through the ABI4 result seam
@@ -124,7 +136,8 @@ struct ToolOutcome {
 /// merge_stderr=false. Strips trailing CR/LF exactly as run_command() did.
 /// `max_lines` (0 = unlimited) replicates what used to be a `| head -N`
 /// pipe stage.
-ToolOutcome run_tool(std::vector<std::string> argv, std::size_t max_lines = 0) {
+ToolOutcome run_tool(std::vector<std::string> argv, std::chrono::milliseconds deadline,
+                     std::size_t max_lines = 0) {
     if (argv.empty() || argv.front().empty()) {
         // A probe_tool_path miss (empty argv[0]): report the same shape
         // run_bounded_subprocess uses for its own runtime-reject
@@ -134,7 +147,7 @@ ToolOutcome run_tool(std::vector<std::string> argv, std::size_t max_lines = 0) {
         return ToolOutcome{std::string{}, yuzu::agent::SubprocessResult{}};
     }
     auto res = yuzu::agent::run_bounded_subprocess(
-        argv, yuzu::agent::SubprocessOptions{.deadline = kWifiCmdDeadline,
+        argv, yuzu::agent::SubprocessOptions{.deadline = deadline,
                                              .max_lines = max_lines,
                                              .stop_after_max_lines = max_lines != 0});
     std::string output = res.output;
@@ -654,9 +667,8 @@ int write_answer(yuzu::CommandContext& ctx, const wifi_win::Answer& answer,
 // ── list_networks action ──────────────────────────────────────────────────
 
 int do_list_networks(yuzu::CommandContext& ctx) {
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__)
     const WifiActionClock clock; // aggregate ladder bound; see kWifiActionBudget
-    (void)clock;
 #endif
 #ifdef _WIN32
     // Every WLAN call has no deadline of its own, so agent-core bounds the whole read.
@@ -707,7 +719,14 @@ int do_list_networks(yuzu::CommandContext& ctx) {
     // sink: wifi/do_list_networks#1 -- nmcli device wifi list (rung 2 argv;
     // replaces the deleted sh -c pipeline)
     auto nmcli_path = yuzu::agent::probe_tool_path({"/usr/bin/nmcli", "/bin/nmcli"});
-    auto nmcli_res = run_tool(yuzu::wifi::nmcli_wifi_list_argv(nmcli_path));
+    const auto nmcli_deadline = clock.next_deadline();
+    if (!nmcli_deadline) {
+        declare_budget_spent(ctx);
+        ctx.write_output("wifi|info|Wi-Fi scan stopped at the action time budget; no scan "
+                         "completed|0|0|none");
+        return 0;
+    }
+    auto nmcli_res = run_tool(yuzu::wifi::nmcli_wifi_list_argv(nmcli_path), *nmcli_deadline);
     // An ANSWERED nmcli is definitive whether or not it printed anything: an
     // idle radio, an rfkill'd interface or a genuinely empty airspace all exit
     // 0 with empty stdout. Gating on `!output.empty()` fell through to the iw
@@ -736,7 +755,14 @@ int do_list_networks(yuzu::CommandContext& ctx) {
     // sink: wifi/do_list_networks#2 -- iw dev (interface discovery for
     // the iwlist fallback)
     auto iw_path = yuzu::agent::probe_tool_path({"/usr/sbin/iw", "/sbin/iw", "/usr/bin/iw"});
-    auto iw_res = run_tool(yuzu::wifi::iw_dev_argv(iw_path));
+    const auto iw_deadline = clock.next_deadline();
+    if (!iw_deadline) {
+        declare_budget_spent(ctx);
+        ctx.write_output("wifi|info|Wi-Fi scan stopped at the action time budget; no scan "
+                         "completed|0|0|none");
+        return 0;
+    }
+    auto iw_res = run_tool(yuzu::wifi::iw_dev_argv(iw_path), *iw_deadline);
     auto ifaces = yuzu::wifi::wifi_tool_answered(iw_res.res).answered
                       ? yuzu::wifi::parse_iw_dev_interfaces(iw_res.output)
                       : std::vector<std::string>{};
@@ -748,19 +774,21 @@ int do_list_networks(yuzu::CommandContext& ctx) {
         bool any_scan_answered = false;
         bool emitted_scan_output = false;
         bool status_forwarded = false;
+        bool budget_spent = false;
         for (auto& iface : ifaces) {
-            if (clock.spent()) {
+            const auto scan_deadline = clock.next_deadline();
+            if (!scan_deadline) {
                 // Out of aggregate budget with interfaces still unscanned.
                 // Emit an explicit record: a short scan that silently stops is
                 // read as a complete one.
-                ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED,
-                                      YUZU_RESULT_COMPLETENESS_PARTIAL,
-                                      "wifi:action_budget_exhausted");
+                declare_budget_spent(ctx);
                 ctx.write_output("wifi|info|Wi-Fi scan stopped at the action time budget; "
                                  "some interfaces were not scanned|0|0|none");
+                budget_spent = true;
                 break;
             }
-            auto scan_res = run_tool(yuzu::wifi::iwlist_scan_argv(iwlist_path, iface));
+            auto scan_res =
+                run_tool(yuzu::wifi::iwlist_scan_argv(iwlist_path, iface), *scan_deadline);
             const bool this_answered = yuzu::wifi::wifi_tool_answered(scan_res.res).answered;
             if (this_answered)
                 any_scan_answered = true;
@@ -777,6 +805,10 @@ int do_list_networks(yuzu::CommandContext& ctx) {
                 ctx.write_output(std::format("wifi|scan_output|{}", sof(filtered)));
             }
         }
+        // A spent budget is already declared: neither "every scan failed" nor "no
+        // networks visible" is known of a scan that did not finish.
+        if (budget_spent)
+            return 0;
         // Interfaces exist but not one iwlist run succeeded: the scan failed,
         // it did not observe an empty airspace. Say so instead of returning
         // silently, which a consumer reads as "no networks".
@@ -845,7 +877,8 @@ int do_list_networks(yuzu::CommandContext& ctx) {
     // applied only to the platform under review.
     auto airport_res = run_tool(
         {"/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport",
-         "-s"});
+         "-s"},
+        kWifiCmdDeadline);
     const bool airport_answered = yuzu::wifi::wifi_tool_answered(airport_res.res).answered;
     if (airport_answered && !airport_res.output.empty()) {
         std::size_t emitted = 0;
@@ -863,7 +896,8 @@ int do_list_networks(yuzu::CommandContext& ctx) {
         // sink: wifi/do_list_networks#5 -- system_profiler SPAirPortDataType
         // (Location-Services-gated fallback)
         auto sp_res = run_tool(
-            {"/usr/sbin/system_profiler", "SPAirPortDataType", "-detailLevel", "basic"});
+            {"/usr/sbin/system_profiler", "SPAirPortDataType", "-detailLevel", "basic"},
+            kWifiCmdDeadline);
         const bool sp_answered = yuzu::wifi::wifi_tool_answered(sp_res.res).answered;
         auto sp_rows = (!sp_answered || sp_res.output.empty())
                            ? std::vector<yuzu::wifi::WifiNetworkRow>{}
@@ -892,6 +926,17 @@ int do_list_networks(yuzu::CommandContext& ctx) {
 // ── connected action ──────────────────────────────────────────────────────
 
 int do_connected(yuzu::CommandContext& ctx) {
+#if defined(__linux__)
+    const WifiActionClock clock; // aggregate ladder bound; see kWifiActionBudget
+    // The row a spent budget ends the action with: the state was not determined, and that is said.
+    const auto budget_spent = [&ctx] {
+        declare_budget_spent(ctx);
+        ctx.write_output(yuzu::wifi::format_connected_status(
+            "unknown", "Wi-Fi connection state could not be determined "
+                       "(the action time budget was spent)"));
+        return 0;
+    };
+#endif
 #ifdef _WIN32
     // Every WLAN call has no deadline of its own, so agent-core bounds the whole read. A failed
     // call is never reported as a disconnected station (see wifi_win.hpp connected_answer).
@@ -930,7 +975,10 @@ int do_connected(yuzu::CommandContext& ctx) {
     // is precisely where the row being searched for is most likely to be cut.
     // The runner's wall-clock deadline remains the bound. Sibling
     // do_list_networks is uncapped for the same reason.
-    auto nmcli_res = run_tool(yuzu::wifi::nmcli_connected_argv(nmcli_path));
+    const auto nmcli_deadline = clock.next_deadline();
+    if (!nmcli_deadline)
+        return budget_spent();
+    auto nmcli_res = run_tool(yuzu::wifi::nmcli_connected_argv(nmcli_path), *nmcli_deadline);
     auto parsed = yuzu::wifi::wifi_tool_answered(nmcli_res.res).answered
                       ? yuzu::wifi::parse_nmcli_wifi_list_active(nmcli_res.output)
                       : std::nullopt;
@@ -943,7 +991,10 @@ int do_connected(yuzu::CommandContext& ctx) {
     // sink: wifi/do_connected#2 -- iwconfig (ESSID/Signal blob fallback)
     auto iwconfig_path =
         yuzu::agent::probe_tool_path({"/usr/sbin/iwconfig", "/sbin/iwconfig", "/usr/bin/iwconfig"});
-    auto iwconfig_res = run_tool(yuzu::wifi::iwconfig_argv(iwconfig_path));
+    const auto iwconfig_deadline = clock.next_deadline();
+    if (!iwconfig_deadline)
+        return budget_spent();
+    auto iwconfig_res = run_tool(yuzu::wifi::iwconfig_argv(iwconfig_path), *iwconfig_deadline);
     auto filtered = yuzu::wifi::wifi_tool_answered(iwconfig_res.res).answered
                         ? yuzu::wifi::filter_iwconfig_essid_signal_lines(iwconfig_res.output)
                         : std::string{};
