@@ -378,7 +378,7 @@ inline constexpr std::uint64_t kMaxCpuInfoField = 65'536;
 [[nodiscard]] inline std::uint32_t nominal_clock_mhz(std::string_view model_name,
                                                      std::string_view base_frequency_khz,
                                                      std::string_view cpuinfo_max_freq_khz) {
-    constexpr std::uint64_t kSaneMaxMhz = 100'000; // refuses a corrupt value; no CPU is near this
+    using yuzu::hardware::estate::kSaneMaxMhz;
     if (const auto at = model_name.rfind('@'); at != std::string_view::npos) {
         std::string_view v = detail::trim_blanks(model_name.substr(at + 1));
         std::uint64_t whole = 0;

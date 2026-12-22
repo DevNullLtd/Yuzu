@@ -261,15 +261,11 @@ inline void note_walk_fault(const yuzu::shared::smbios::SmbiosTable& table, Repo
 [[nodiscard]] inline std::string model_name_from_system(std::string_view manufacturer,
                                                         std::string_view product,
                                                         std::string_view version) {
-    const std::string vendor = clean_identity(manufacturer);
+    std::string vendor = clean_identity(manufacturer);
+    std::ranges::transform(vendor, vendor.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     const std::string ver = clean_identity(version);
-    constexpr std::string_view kLenovo = "lenovo";
-    const bool lenovo =
-        vendor.size() == kLenovo.size() &&
-        std::ranges::equal(vendor, kLenovo, [](char a, char b) {
-            return std::tolower(static_cast<unsigned char>(a)) == b;
-        });
-    return lenovo && ver != "-" ? ver : clean_identity(product);
+    return vendor == "lenovo" && ver != "-" ? ver : clean_identity(product);
 }
 
 /// model_name|<name>|<source>. A name that is `-` after cleaning is `unavailable` with no row, so an
@@ -482,6 +478,9 @@ inline constexpr std::uint32_t kArchX64 = 9;
 }
 
 // -- Windows cpu / dimm row formatters --------------------------------------------------------------
+
+/// The largest clock in MHz any leg accepts; a value past it is corrupt, and no CPU is near it.
+inline constexpr std::uint64_t kSaneMaxMhz = 100'000;
 
 /// The `clock_mhz` cell: the whole number of MHz, or `-` when the OS has no clock (0). Every cpu row
 /// writer goes through this one place, so an unknown clock reads the same on all three OSes and is
