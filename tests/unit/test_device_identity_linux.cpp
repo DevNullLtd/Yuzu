@@ -21,6 +21,28 @@ namespace {
 const std::string kPrefix{kInfoPipeDomainsPrefix};
 const Rows kNotJoined{"domain|N/A", "joined|false"};
 
+using Infopipe = std::optional<Paths>;
+using Text = std::optional<std::string>;
+
+/// linux_domain_rows over fixed answers; `reads` counts the sources it actually read.
+DomainRows rows_of(const Infopipe& infopipe, const Text& realm, const Text& conf, int* reads = nullptr) {
+    int local = 0;
+    int& n = reads ? *reads : local;
+    return linux_domain_rows(
+        [&] {
+            ++n;
+            return infopipe;
+        },
+        [&] {
+            ++n;
+            return realm;
+        },
+        [&] {
+            ++n;
+            return conf;
+        });
+}
+
 } // namespace
 
 TEST_CASE("sssd_domain_from_object_path decodes an escaped label",
@@ -73,7 +95,7 @@ TEST_CASE("parse_sssd_conf_domain: ad_domain wins, else the section name under i
 }
 
 TEST_CASE("linux_domain_rows: InfoPipe names the domain", "[device_identity][linux][ladder]") {
-    const auto a = linux_domain_rows(Paths{kPrefix + "corp_2eexample_2ecom"}, "domain-name: x.test",
+    const auto a = rows_of(Paths{kPrefix + "corp_2eexample_2ecom"}, "domain-name: x.test",
                                      "[domain/y.test]\nid_provider = ad\n");
     CHECK(a.rc == 0);
     CHECK(a.rows == Rows{"domain|corp.example.com", "joined|true"});
@@ -81,7 +103,7 @@ TEST_CASE("linux_domain_rows: InfoPipe names the domain", "[device_identity][lin
 
 TEST_CASE("linux_domain_rows: an InfoPipe answer with no domain is final",
           "[device_identity][linux][ladder]") {
-    const auto a = linux_domain_rows(Paths{}, "domain-name: x.test", "[domain/y]\nid_provider = ad\n");
+    const auto a = rows_of(Paths{}, "domain-name: x.test", "[domain/y]\nid_provider = ad\n");
     CHECK(a.rc == 0);
     CHECK(a.rows == kNotJoined);
 }
@@ -89,24 +111,24 @@ TEST_CASE("linux_domain_rows: an InfoPipe answer with no domain is final",
 TEST_CASE("linux_domain_rows: falls through InfoPipe, realm and sssd.conf in order",
           "[device_identity][linux][ladder]") {
     // InfoPipe closed or undecodable -> realm list
-    const auto realm = linux_domain_rows(std::nullopt, "domain-name: x.test\n", "[domain/y]\nid_provider = ad\n");
+    const auto realm = rows_of(std::nullopt, "domain-name: x.test\n", "[domain/y]\nid_provider = ad\n");
     CHECK(realm.rows == Rows{"domain|x.test", "joined|true"});
-    const auto undecodable = linux_domain_rows(Paths{"/bad/path"}, "domain-name: x.test\n", std::nullopt);
+    const auto undecodable = rows_of(Paths{"/bad/path"}, "domain-name: x.test\n", std::nullopt);
     CHECK(undecodable.rows == Rows{"domain|x.test", "joined|true"});
     // realm closed or without a name -> sssd.conf
-    const auto conf = linux_domain_rows(std::nullopt, std::nullopt, "[domain/y.test]\nid_provider = ad\n");
+    const auto conf = rows_of(std::nullopt, std::nullopt, "[domain/y.test]\nid_provider = ad\n");
     CHECK(conf.rows == Rows{"domain|y.test", "joined|true"});
     const auto conf_after_realm =
-        linux_domain_rows(std::nullopt, "realm-name: none\n", "[domain/y.test]\nid_provider = ad\n");
+        rows_of(std::nullopt, "realm-name: none\n", "[domain/y.test]\nid_provider = ad\n");
     CHECK(conf_after_realm.rows == Rows{"domain|y.test", "joined|true"});
 }
 
 TEST_CASE("linux_domain_rows: sources that answered with no domain read N/A and false",
           "[device_identity][linux][ladder]") {
-    for (const auto& a : {linux_domain_rows(std::nullopt, "", std::nullopt),
-                          linux_domain_rows(std::nullopt, std::nullopt, ""),
-                          linux_domain_rows(std::nullopt, "no realm\n", "[sssd]\ndomains = a\n"),
-                          linux_domain_rows(Paths{"/bad/path"}, std::nullopt, std::nullopt)}) {
+    for (const auto& a : {rows_of(std::nullopt, "", std::nullopt),
+                          rows_of(std::nullopt, std::nullopt, ""),
+                          rows_of(std::nullopt, "no realm\n", "[sssd]\ndomains = a\n"),
+                          rows_of(Paths{"/bad/path"}, std::nullopt, std::nullopt)}) {
         CHECK(a.rc == 0);
         CHECK(a.rows == kNotJoined);
     }
@@ -114,13 +136,28 @@ TEST_CASE("linux_domain_rows: sources that answered with no domain read N/A and 
 
 TEST_CASE("linux_domain_rows: no source answered gives no rows and rc 1",
           "[device_identity][linux][ladder]") {
-    const auto a = linux_domain_rows(std::nullopt, std::nullopt, std::nullopt);
+    const auto a = rows_of(std::nullopt, std::nullopt, std::nullopt);
     CHECK(a.rc == 1);
     CHECK(a.rows.empty());
 }
 
 TEST_CASE("linux_domain_rows: a domain name is neutralised for the row",
           "[device_identity][linux][ladder]") {
-    const auto a = linux_domain_rows(Paths{kPrefix + "a_7cb_2etest"}, std::nullopt, std::nullopt);
+    const auto a = rows_of(Paths{kPrefix + "a_7cb_2etest"}, std::nullopt, std::nullopt);
     CHECK(a.rows == Rows{"domain|a\\|b.test", "joined|true"});
+}
+
+TEST_CASE("linux_domain_rows reads a later source only when the earlier ones did not settle it",
+          "[device_identity][linux][ladder]") {
+    int reads = 0;
+    CHECK(rows_of(Paths{kPrefix + "a_2etest"}, "domain-name: b.test", "", &reads).rows ==
+          Rows{"domain|a.test", "joined|true"});
+    CHECK(reads == 1);
+    reads = 0;
+    CHECK(rows_of(Paths{}, "domain-name: b.test", "", &reads).rows == kNotJoined);
+    CHECK(reads == 1);
+    reads = 0;
+    CHECK(rows_of(std::nullopt, "domain-name: b.test", "", &reads).rows ==
+          Rows{"domain|b.test", "joined|true"});
+    CHECK(reads == 2);
 }

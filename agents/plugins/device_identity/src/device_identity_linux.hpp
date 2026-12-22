@@ -115,32 +115,37 @@ struct DomainRows {
     int rc = 0;
 };
 
-/// The `domain` rows. Each source is nullopt when it could not be read: InfoPipe's object paths,
-/// `realm list` output (a run that exited 0), sssd.conf text (an absent file reads as ""). The
-/// sssd's answer of no domain at all is final: not joined. Otherwise the first source that names a
-/// domain wins and the host is joined; a source that answered without naming one is not a join. When no source answered, there are no rows and rc 1, so the daily sync
-/// skips the cycle instead of storing "not joined" for a host it could not read.
-inline DomainRows linux_domain_rows(const std::optional<std::vector<std::string>>& infopipe_paths,
-                                    const std::optional<std::string>& realm_output,
-                                    const std::optional<std::string>& sssd_conf_text) {
+/// The `domain` rows. Each source is a callable that reads it on demand and returns nullopt when it
+/// could not be read: InfoPipe's object paths, `realm list` output (a run that exited 0), sssd.conf
+/// text (an absent file reads as ""). A later source is read only when the earlier ones did not
+/// settle the answer. sssd's answer of no domain at all is final: not joined. Otherwise the first
+/// source that names a domain wins and the host is joined; a source that answered without naming
+/// one is not a join. When no source answered there are no rows and rc 1, so the daily sync skips
+/// the cycle instead of storing "not joined" for a host it could not read.
+template <typename InfoPipe, typename Realm, typename SssdConf>
+inline DomainRows linux_domain_rows(InfoPipe&& infopipe_paths, Realm&& realm_output,
+                                    SssdConf&& sssd_conf_text) {
     const auto joined = [](const std::string& name) {
         return DomainRows{{"domain|" + yuzu::util::safe_output_field(name), "joined|true"}, 0};
     };
-    if (infopipe_paths && infopipe_paths->empty())
+    const std::optional<std::vector<std::string>> paths = infopipe_paths();
+    if (paths && paths->empty())
         return {{"domain|N/A", "joined|false"}, 0}; // sssd answered: it has no domain
-    if (infopipe_paths) {
-        if (const auto name = sssd_domain_from_object_path(infopipe_paths->front()))
+    if (paths) {
+        if (const auto name = sssd_domain_from_object_path(paths->front()))
             return joined(*name);
     }
-    if (realm_output) {
-        if (const auto name = parse_realm_list_domain(*realm_output))
+    const std::optional<std::string> realm = realm_output();
+    if (realm) {
+        if (const auto name = parse_realm_list_domain(*realm))
             return joined(*name);
     }
-    if (sssd_conf_text) {
-        if (const auto name = parse_sssd_conf_domain(*sssd_conf_text))
+    const std::optional<std::string> conf = sssd_conf_text();
+    if (conf) {
+        if (const auto name = parse_sssd_conf_domain(*conf))
             return joined(*name);
     }
-    if (infopipe_paths || realm_output || sssd_conf_text)
+    if (paths || realm || conf)
         return {{"domain|N/A", "joined|false"}, 0};
     return {{}, 1};
 }
