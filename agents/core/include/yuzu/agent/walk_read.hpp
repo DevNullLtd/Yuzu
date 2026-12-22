@@ -206,8 +206,8 @@ struct WalkHashRead {
     /// How the tag call after the hash ended (`none` with no key). With `written` and kind `ok` the file was
     /// hashed a second time on the same handle and `hex`, `before` and `after` are that second hash's: a digest
     /// never stands beside a stamp that a tag set moved. When the confirming hash did not finish, the answer
-    /// carries that kind and no digest, and `tag` stays `written` because the tag is on the file. `changed` and
-    /// `interrupted` also set `kind`, with no digest.
+    /// carries that kind and no digest. `tag` is then `changed` or `interrupted` to match, and stays `written`
+    /// only for any other kind, because the tag is on the file.
     WalkTagKind tag{WalkTagKind::none};
 };
 
