@@ -12,8 +12,10 @@
 #include <string_view>
 #include <vector>
 
+#include <yuzu/agent/win_directory_read.hpp>
 #include <yuzu/agent/win_join_info.hpp>
 #include <yuzu/plugin.h>
+#include <yuzu/string_utils.hpp>
 
 namespace yuzu::device_identity::win {
 
@@ -69,6 +71,43 @@ inline DomainAnswer domain_answer(const yuzu::agent::win::JoinInfoRead& read) {
              joined ? "joined|true" : "joined|false"},
             0,
             std::nullopt};
+}
+
+struct OuAnswer {
+    std::vector<std::string> rows;
+    int rc = 0;
+    std::optional<TypedStatus> status; ///< set when a read answered with an error
+};
+
+inline constexpr std::string_view kComputerObjectProvenance =
+    "windows:device_identity:computer_object_name";
+
+/// The organizational unit part of a distinguished name: from its first `OU=`, "N/A" when it has none.
+inline std::string ou_from_dn(std::string_view dn) {
+    const auto at = dn.find("OU=");
+    return at == std::string_view::npos ? std::string{"N/A"} : std::string{dn.substr(at)};
+}
+
+/// The `ou` decision. `read_dn` runs only for a host joined to a domain, so a workgroup host makes
+/// no directory call. A read that did not answer gives no row and rc 1 (the shell forwards its
+/// bounded cause); so does an answered error or an empty name, which carry their own cause: no
+/// Win32 error is ever read as "no OU".
+template <typename ReadDn>
+inline OuAnswer ou_answer(const yuzu::agent::win::JoinInfoRead& join, ReadDn&& read_dn) {
+    if (join.status != yuzu::agent::BoundedStatus::Completed)
+        return {{}, 1, std::nullopt};
+    if (join.nerr != 0)
+        return {{}, 1, constrained(kJoinProvenance, win32_token(join.nerr))};
+    if (!(join.has_name && join.join_status == kJoinStatusDomain))
+        return {{"ou|N/A"}, 0, std::nullopt};
+    const yuzu::agent::win::ComputerDnRead dn = read_dn();
+    if (dn.status != yuzu::agent::BoundedStatus::Completed)
+        return {{}, 1, std::nullopt};
+    if (dn.win_error != 0)
+        return {{}, 1, constrained(kComputerObjectProvenance, win32_token(dn.win_error))};
+    if (dn.dn.empty())
+        return {{}, 1, constrained(kComputerObjectProvenance, "empty")};
+    return {{"ou|" + yuzu::util::safe_output_field(ou_from_dn(dn.dn))}, 0, std::nullopt};
 }
 
 } // namespace yuzu::device_identity::win
