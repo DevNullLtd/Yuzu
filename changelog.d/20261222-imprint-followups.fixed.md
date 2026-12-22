@@ -1,5 +1,5 @@
 - **A cut `imprint.find` digest always carries a row that continues it.** When a digest's read goes past its share and an exclusion hides every row the read held, the answer ends that digest with one `resume` row (`resume|<sha256>||-|-|-|-|at=<file row>.<path row>|excluded|more=1`) at the last position read. It names no path, size, time, volume or generation, counts in `cut`, and its `at=` is the `after` of the request that continues the digest.
-- **`imprint.find` answers `not_running` for a lookup posted to a closed queue.** A full queue still answers `busy`.
+- **`imprint.find` answers `not_running` for a lookup posted to a closed queue.** A full queue answers `busy`.
 - **A store stuck over its budget with nothing to evict is logged on entering the state, once an hour while it holds and once on leaving it.** The line is not repeated on every tick.
 - **A slice's two coverage notes on one scope are both stored.** A lost walk position and dropped gaps on the same mount path each get their own row: the note key is the scope, the kind and the reason.
 - **A file a cut `rehash` lookup left waiting is hashed at the worker's next free step.** At most 32 such files are held in memory, none twice; a file beyond that waits for the device's own pass, and a restart leaves them to the pass.
