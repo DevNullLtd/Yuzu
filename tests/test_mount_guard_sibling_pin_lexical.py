@@ -11,8 +11,16 @@ Each production binding below takes its table from it:
   * the files plugin passes `read_network_mounts()` to `mount_list_from(read.complete, ...)`, which discards a
     partial table.
 
-No file holds a private reader: no `kMountinfoCap`, no `read_strict_network_mounts`, and no open or read call that
-names a mountinfo path.
+No file of those five holds a private reader: no `kMountinfoCap`, no `read_strict_network_mounts`, and no open or read
+call that names a mountinfo path.
+
+The three Linux certificates shells (protocols, scan, discover) are the strict consumers: each binds the strict read
+(`read_strict_network_mounts`, an optional that is empty when the table cannot be had in full) and hands that optional on
+unchanged, so a table that cannot be had in full refuses every read instead of reading as "no network mounts". A shell
+holds no lenient reader, and no member access on the strict read's own call result (`.value_or(...)` there would turn an
+unreadable table into an empty one). The guarded `make_fs_ops(mounts.value_or(...))` of protocols_linux.cpp is reached only
+after `list_config_dir` has answered `mount_table_unreadable`, so it is not forbidden and the unmodified file is the
+gate's positive control.
 
 Robustness: `//` and `/* */` comments are blanked (string and character literals are kept) and whitespace is
 collapsed, so a commented-out binding cannot satisfy a pin. Lexical only. The self-test feeds mutated source and
@@ -37,15 +45,34 @@ PRIVATE = (
     ("an open or read call naming mountinfo",
      re.compile(r"\b(?:open|openat|ifstream|fopen|read_source)\s*\([^;]*mountinfo")),
 )
-PINNED = {  # file -> (label, the patterns the file must all hold; None: the files plugin's two-part binding)
-    "agents/plugins/remote_access_audit/src/remote_access_audit_linux.cpp": ("whole_mounts(read_network_mounts())", (WHOLE,)),
-    "agents/plugins/virtualization/src/virtualization_linux.cpp": ("whole_mounts(read_network_mounts())", (WHOLE,)),
+STRICT = r"\b" + NS + r"read_strict_network_mounts\s*\("
+SHELL_FORBIDDEN = (PRIVATE[0], PRIVATE[2]) + (  # kMountinfoCap and an open naming mountinfo; the strict read itself is required here
+    ("a lenient reader (read_network_mounts)", re.compile(r"\bread_network_mounts\s*\(")),
+    ("a lenient reader (read_mount_table)", re.compile(r"\bread_mount_table\s*\(")),
+    ("a member access on the strict read's own result",
+     re.compile(r"\bread_strict_network_mounts\s*\([^()]*\)\s*\.\s*(?:value_or|value|or_else)\b")),
+)
+CERT = "agents/plugins/certificates/src/"
+PINNED = {  # file -> (label, the patterns the file must all hold; None: the files plugin's two-part binding, forbidden)
+    "agents/plugins/remote_access_audit/src/remote_access_audit_linux.cpp": (
+        "whole_mounts(read_network_mounts())", (WHOLE,), PRIVATE),
+    "agents/plugins/virtualization/src/virtualization_linux.cpp": (
+        "whole_mounts(read_network_mounts())", (WHOLE,), PRIVATE),
     "agents/plugins/runtimes/src/runtimes_linux_parsers.hpp": (
-        "whole_mounts(read_mounts()) with the shared default reader", (CONFIG_WHOLE, CONFIG_DEFAULT)),
+        "whole_mounts(read_mounts()) with the shared default reader", (CONFIG_WHOLE, CONFIG_DEFAULT), PRIVATE),
     "agents/plugins/middleware/src/middleware_linux_parsers.hpp": (
-        "whole_mounts(read_mounts()) with the shared default reader", (CONFIG_WHOLE, CONFIG_DEFAULT)),
-    "agents/plugins/files/src/files_actions.cpp": ("read_network_mounts() then mount_list_from(read.complete, ...)", None),
+        "whole_mounts(read_mounts()) with the shared default reader", (CONFIG_WHOLE, CONFIG_DEFAULT), PRIVATE),
+    "agents/plugins/files/src/files_actions.cpp": (
+        "read_network_mounts() then mount_list_from(read.complete, ...)", None, PRIVATE),
+    CERT + "protocols_linux.cpp": ("the strict read, its optional handed to make_posix_boundaries", (
+        re.compile(r"\bconst RefusedMounts mounts = " + NS + r"read_strict_network_mounts\(16 \* 1024 \* 1024\);"),
+        re.compile(r"\bmake_posix_boundaries\(mounts,")), SHELL_FORBIDDEN),
+    CERT + "certificates_scan_linux.cpp": ("the strict read bound to the scan inputs", (
+        re.compile(r"\bin\.network_mounts = " + NS + r"read_strict_network_mounts\(kMountTableCap\);"),), SHELL_FORBIDDEN),
+    CERT + "certificates_discover_linux.cpp": ("the strict read handed to linux_store_plan", (
+        re.compile(r"\blinux_store_plan\(\s*" + NS + r"read_strict_network_mounts\(kMountTableCap\)\s*,"),), SHELL_FORBIDDEN),
 }
+STRICT_SHELLS = tuple(rel for rel in PINNED if rel.startswith(CERT))
 HINT = (" (this gate pins the mount-table consumers to the shared reader; if a binding was legitimately"
         " restructured, update tests/test_mount_guard_sibling_pin_lexical.py)")
 
@@ -60,7 +87,7 @@ def normalise(src):
 
 def problems(rel, src):
     t = normalise(src)
-    label, pats = PINNED[rel]
+    label, pats, forbidden = PINNED[rel]
     out = []
     if pats is not None:
         for pat in pats:
@@ -71,7 +98,7 @@ def problems(rel, src):
             out.append(f"{rel}: must call {NS}read_network_mounts()")
         if not LIST_FROM.search(t):
             out.append(f"{rel}: must hand the read to {label}")
-    for name, rx in PRIVATE:
+    for name, rx in forbidden:
         if rx.search(t):
             out.append(f"{rel}: holds a private mount-table reader ({name})")
     return out
@@ -94,7 +121,9 @@ class MountGuardSiblingPin(unittest.TestCase):
                 self.assertEqual(problems(rel, read(rel)), [], HINT)
 
     def test_mutations_are_caught(self):
-        for rel, (_, pats) in PINNED.items():
+        for rel, (_, pats, _) in PINNED.items():
+            if rel in STRICT_SHELLS:
+                continue
             src = read(rel)
             if pats is not None:
                 cases = {
@@ -116,6 +145,30 @@ class MountGuardSiblingPin(unittest.TestCase):
             for name, mutated in cases.items():
                 with self.subTest(file=rel, mutation=name):
                     self.assertNotEqual(problems(rel, mutated), [], f"mutation not caught: {name}")
+
+    def test_certificates_shell_mutations_are_caught(self):
+        strict = NS + "read_strict_network_mounts("
+        fallback = ".value_or(std::vector<std::string>{})"
+        for rel in STRICT_SHELLS:
+            src = read(rel)
+            call = re.search(re.escape(strict) + r"[^()]*\)", src).group(0)
+            cases = {
+                "reader swapped for read_network_mounts": mutate(src, strict, NS + "read_network_mounts("),
+                "reader swapped for read_mount_table": mutate(src, strict, NS + "read_mount_table("),
+                "fallback on the strict read's result": mutate(src, call, call + fallback),
+                "binding only in a comment": re.sub(r"(" + re.escape(call) + r")", r"/* \1 */ nullptr", src, count=1),
+            }
+            if rel.endswith("protocols_linux.cpp"):
+                cases["optional replaced by a fallback at the boundaries"] = mutate(
+                    src, "make_posix_boundaries(mounts,", "make_posix_boundaries(mounts" + fallback + ",")
+            for name, mutated in cases.items():
+                with self.subTest(file=rel, mutation=name):
+                    self.assertNotEqual(problems(rel, mutated), [], f"mutation not caught: {name}")
+
+    def test_protocols_guarded_value_or_is_not_forbidden(self):
+        rel = CERT + "protocols_linux.cpp"
+        self.assertIn("mounts.value_or(", read(rel))  # the positive control: reached only after mount_table_unreadable
+        self.assertEqual(problems(rel, read(rel)), [])
 
     def test_comment_does_not_satisfy_the_pin(self):
         rel = "agents/plugins/remote_access_audit/src/remote_access_audit_linux.cpp"
