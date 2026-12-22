@@ -27,7 +27,8 @@
  * and the partial outcomes. None of these is an empty success.
  *
  * `pid` names one process; without it every process is read, up to kMaxProcessDetailRows. The
- * deadline covers the wait for the one slot and the read: the worker takes no new process or
+ * deadline is held to [0, kOpenDescriptorsDeadline] (clamp_open_descriptors_deadline) and covers
+ * the wait for the one slot and the read: the worker takes no new process or
  * descriptor after three quarters of it (on Windows one stall wait earlier) and answers what it
  * has.
  *
@@ -54,6 +55,15 @@ struct OpenDescriptorRead {
 
 /// The longest a listing may take, the wait for the one slot included.
 inline constexpr std::chrono::milliseconds kOpenDescriptorsDeadline{30000};
+
+/// The deadline a call runs under: the caller's, held to [0, kOpenDescriptorsDeadline]. A zero or
+/// negative one starts nothing and answers TimedOut.
+[[nodiscard]] constexpr std::chrono::milliseconds clamp_open_descriptors_deadline(
+    std::chrono::milliseconds deadline) noexcept {
+    return deadline < std::chrono::milliseconds{0} ? std::chrono::milliseconds{0}
+           : deadline > kOpenDescriptorsDeadline   ? kOpenDescriptorsDeadline
+                                                   : deadline;
+}
 
 YUZU_EXPORT OpenDescriptorRead read_open_descriptors(std::optional<std::uint32_t> pid,
                                                      std::chrono::milliseconds deadline);

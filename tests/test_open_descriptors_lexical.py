@@ -170,10 +170,12 @@ LINK_NAME_FULL = re.compile(
     r"\bout\.full\s*=\s*static_cast\s*<\s*std::size_t\s*>\s*\(\s*n\s*\)\s*>=\s*out\.target\.size\s*\(\s*\)\s*;")
 PATH_NAME_FULL = re.compile(
     r"\bout\.path_full\s*=\s*length\s*\+\s*1\s*>=\s*sizeof\s+info\.pvip\.vip_path\s*;")
-# The start of the time budget: read in read_open_descriptors straight before the one call that
+# The deadline is held to [0, kOpenDescriptorsDeadline] once, at the entry, and the start of the
+# time budget is read in read_open_descriptors straight before the one call that
 # hands the reader to the driver, and carried into read_all by value with the unscaled deadline.
 TIME_BUDGET_CALL = re.compile(r"\btime_budget_spent\s*\(\s*started\s*,\s*deadline\s*,")
 BUDGET_STARTED_AT_CALL = re.compile(
+    r"const\s+auto\s+deadline\s*=\s*clamp_open_descriptors_deadline\s*\(\s*requested\s*\)\s*;\s*"
     r"const\s+auto\s+started\s*=\s*std::chrono::steady_clock::now\s*\(\s*\)\s*;\s*"
     r"return\s+run\s*\(\s*deadline\s*,\s*\[\s*pid\s*,\s*started\s*,\s*deadline\s*\]\s*"
     r"\{\s*return\s+read_all\s*\(\s*pid\s*,\s*started\s*,\s*deadline\s*\)\s*;\s*\}\s*\)\s*;")
@@ -1464,6 +1466,7 @@ def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, st
     if len(BUDGET_STARTED_AT_CALL.findall(ident)) != 1:
         out.append(f"{TU}: the time budget is not counted from the call: `started` must be read from "
                    "steady_clock::now() in read_open_descriptors straight before `return run(deadline, ...)`, "
+                   "after `deadline` is the caller's clamped to the cap, "
                    "outside the worker, and passed to read_all with the unscaled deadline")
     if len(WINDOWS_FORWARD.findall(ident)) != 1:
         out.append(f"{TU}: the Windows leg must forward `only, started, deadline` as given, written once")
@@ -1585,6 +1588,9 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
               "return run(deadline, [pid, deadline] {\n        const auto started = "
               "std::chrono::steady_clock::now();\n        return read_all(pid, started, deadline); });"),
          "not counted from the call"),
+        ("the caller's deadline used unclamped",
+         swap("const auto deadline = clamp_open_descriptors_deadline(requested);",
+              "const auto deadline = requested;"), "not counted from the call"),
         ("a halved deadline for the driver", swap("return run(deadline, [pid", "return run(deadline / 2, [pid"),
          "not counted from the call"),
         ("a constant deadline for the driver",

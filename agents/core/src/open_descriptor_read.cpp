@@ -386,7 +386,8 @@ sh::ProcVisibility own_proc_visibility(int proc_fd) {
 #endif
 
 OpenDescriptorRead read_open_descriptors(std::optional<std::uint32_t> pid,
-                                         std::chrono::milliseconds deadline) {
+                                         std::chrono::milliseconds requested) {
+    const auto deadline = clamp_open_descriptors_deadline(requested);
     // Read here, before the driver and its slot wait, so the time budget counts that wait.
     const auto started = std::chrono::steady_clock::now();
     return run(deadline, [pid, started, deadline] { return read_all(pid, started, deadline); });

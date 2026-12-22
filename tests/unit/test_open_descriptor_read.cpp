@@ -87,6 +87,15 @@ static_assert(sh::kProcNetTableCap == std::size_t{8} * 1024 * 1024);
 static_assert(sh::kMountInfoCap == std::size_t{1} * 1024 * 1024);
 static_assert(yuzu::agent::kOpenDescriptorsDeadline == 30000ms);
 
+// A documented cap is clamped: above it the cap, at it the cap, under zero zero.
+static_assert(yuzu::agent::clamp_open_descriptors_deadline(31s) == 30s);
+static_assert(yuzu::agent::clamp_open_descriptors_deadline(std::chrono::milliseconds::max()) == 30s);
+static_assert(yuzu::agent::clamp_open_descriptors_deadline(30000ms) == 30000ms);
+static_assert(yuzu::agent::clamp_open_descriptors_deadline(5ms) == 5ms);
+static_assert(yuzu::agent::clamp_open_descriptors_deadline(0ms) == 0ms);
+static_assert(yuzu::agent::clamp_open_descriptors_deadline(-1ms) == 0ms);
+static_assert(yuzu::agent::clamp_open_descriptors_deadline(std::chrono::milliseconds::min()) == 0ms);
+
 namespace {
 
 sh::OpenDescriptorList listed_with_one_process() {
@@ -148,6 +157,14 @@ TEST_CASE("a spent deadline lists nothing and keeps the slot free",
     CHECK(calls->load() == 0);
     CHECK(read_open_descriptors_for_test(5000ms, [] { return listed_with_one_process(); }).status ==
           BoundedStatus::Completed);
+}
+
+TEST_CASE("a negative deadline to the real call starts nothing and answers TimedOut",
+          "[open_descriptors][bounded_os_call][agent]") {
+    const auto read = read_open_descriptors(std::nullopt, -5ms);
+    CHECK(read.status == BoundedStatus::TimedOut);
+    CHECK(read.list.outcome == sh::ListOutcome::failed);
+    CHECK(read.list.processes.empty());
 }
 
 TEST_CASE("a never-returning descriptor reader times out, then Abandoned, then recovers",
