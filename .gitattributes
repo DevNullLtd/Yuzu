@@ -16,6 +16,9 @@ tests/unit/fixtures/software-estate/pkgdb/**/Packages.db binary
 tests/unit/fixtures/software-estate/pkgdb/**/rpmdb.sqlite binary
 tests/unit/fixtures/software-estate/pkgdb/**/status.d/* binary
 
+# Fuzz seeds that hold NUL and CR bytes: never normalised.
+tests/fuzz/corpus/fuzz_mount_entries/*.bin binary
+
 # Windows-specific files that need CRLF
 *.bat text eol=crlf
 *.ps1 text eol=crlf

@@ -80,7 +80,7 @@ fsw::DirEntry file_entry(std::string name) {
 TEST_CASE("imprint fs posix: a regular file is stamped from its own open", "[imprint][fs]") {
     RealTree t;
     t.write("a.txt", "hello");
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     const StampAnswer a = fs.stamp(t.walk(t.root), file_entry("a.txt"));
     REQUIRE(a.kind == StampAnswer::Kind::stamped);
     CHECK(a.stamp.size == 5);
@@ -93,7 +93,7 @@ TEST_CASE("imprint fs posix: two hard links stamp one file", "[imprint][fs]") {
     RealTree t;
     t.write("one", "same bytes");
     stdfs::create_hard_link(t.root / "one", t.root / "two");
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     const StampAnswer a = fs.stamp(t.walk(t.root), file_entry("one"));
     const StampAnswer b = fs.stamp(t.walk(t.root), file_entry("two"));
     REQUIRE(a.kind == StampAnswer::Kind::stamped);
@@ -109,7 +109,7 @@ TEST_CASE("imprint fs posix: a FIFO and a link leaf are not stamped and nothing 
     t.write("target", "data");
     stdfs::create_symlink(t.root / "target", t.root / "link");
     REQUIRE(::mkfifo((t.root / "pipe").c_str(), 0600) == 0);
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     // The listing said "file" for both (a swap after the listing): the stamp's own open decides.
     yuzu::test::must_return_within(10s, "the stamps of a FIFO and a link", [&] {
         CHECK(fs.stamp(t.walk(t.root), file_entry("pipe")).kind == StampAnswer::Kind::unreadable);
@@ -124,7 +124,7 @@ TEST_CASE("imprint fs posix: a listing names the entries by type, in name order"
     t.write("a.txt");
     stdfs::create_directories(t.root / "d");
     stdfs::create_symlink(t.root / "a.txt", t.root / "l");
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     const fsw::ListResult r = fs.ops.list(t.walk(t.root), 100);
     REQUIRE_FALSE(r.error);
     std::vector<std::string> names;
@@ -144,11 +144,11 @@ TEST_CASE("imprint fs posix: a listing names the entries by type, in name order"
 TEST_CASE("imprint fs posix: a directory of a refused filesystem is not listed whatever the plan said",
           "[imprint][fs]") {
     const ImprintUnit proc{"test\x1f/\x1f/proc", "/proc", "ext4", "/proc", {}};
-    const fsw::ListResult page = make_unit_fs(proc, nullptr).ops.list_page("/proc", {}, 100, [] { return false; });
+    const fsw::ListResult page = make_unit_fs(proc, UnitTags{}, nullptr).ops.list_page("/proc", {}, 100, [] { return false; });
     CHECK(page.error);
     CHECK(page.entries.empty());
     // an entry of it is not stamped either: the opened file's filesystem is judged
-    CHECK(make_unit_fs(proc, nullptr).stamp("/proc", file_entry("version")).kind == StampAnswer::Kind::unreadable);
+    CHECK(make_unit_fs(proc, UnitTags{}, nullptr).stamp("/proc", file_entry("version")).kind == StampAnswer::Kind::unreadable);
 }
 #endif
 
@@ -158,7 +158,7 @@ TEST_CASE("imprint fs posix: a pruned mount point is not listed and nothing unde
     t.write("keep.txt");
     t.write("mnt/inner.txt");
     const std::string pruned = t.walk(t.root / "mnt");
-    const UnitFs fs = make_unit_fs(t.unit({pruned}), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit({pruned}), UnitTags{}, nullptr);
 
     const fsw::ListResult whole = fs.ops.list(t.walk(t.root), 100);
     const fsw::ListResult page = fs.ops.list_page(t.walk(t.root), {}, 100, [] { return false; });
@@ -203,7 +203,7 @@ TEST_CASE("imprint fs posix: the scope lowers the disk priority and gives it bac
 
 TEST_CASE("imprint fs posix: the boundary plans this device and carries its own clock and load reader",
           "[imprint][fs]") {
-    const Boundary b = make_boundary({"/store"}, [](std::chrono::milliseconds) {}, [] { return std::optional<int64_t>{1}; },
+    const Boundary b = make_boundary({"/store"}, "/yuzu_test_imprint_no_such_data_dir", [](std::chrono::milliseconds) {}, [] { return std::optional<int64_t>{1}; },
                                      nullptr);
     REQUIRE(b.plan);
     const ImprintPlan plan = b.plan();
@@ -227,7 +227,7 @@ TEST_CASE("imprint fs posix: a stamp that does not come back is unanswered, neve
     RealTree t;
     t.write("a.txt");
     const auto cancel = std::make_shared<std::atomic<bool>>(true); // a set flag ends the wait after the grace
-    const UnitFs fs = make_unit_fs(t.unit(), cancel);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, cancel);
     fsw::DirEntry entry;
     entry.name = "a.txt";
     entry.type = fsw::DirEntry::Type::file;
@@ -238,7 +238,7 @@ TEST_CASE("imprint fs posix: a stamp that does not come back is unanswered, neve
     yuzu::agent::detail::set_walk_read_hook_for_test(nullptr);
     release.set_value();
     CHECK(fs.unanswered() == Unanswered::timed_out);
-    const UnitFs again = make_unit_fs(t.unit(), nullptr);
+    const UnitFs again = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     CHECK(yuzu::test::spin_until(
         [&] { return again.stamp(t.walk(t.root), entry).kind == StampAnswer::Kind::stamped; }));
 }
@@ -251,7 +251,7 @@ TEST_CASE("imprint fs posix: a listing that does not come back is unanswered, ne
     RealTree t;
     t.write("a.txt");
     const auto cancel = std::make_shared<std::atomic<bool>>(true); // a set flag ends the wait after the grace
-    const UnitFs fs = make_unit_fs(t.unit(), cancel);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, cancel);
     CHECK(fs.unanswered() == Unanswered::none);
     yuzu::agent::detail::set_walk_read_hook_for_test(+[] { gate.wait(); });
     yuzu::test::must_return_within(60s, "a stalled listing", [&] {
@@ -260,7 +260,7 @@ TEST_CASE("imprint fs posix: a listing that does not come back is unanswered, ne
     yuzu::agent::detail::set_walk_read_hook_for_test(nullptr);
     release.set_value();
     CHECK(fs.unanswered() == Unanswered::timed_out);
-    const UnitFs again = make_unit_fs(t.unit(), nullptr);
+    const UnitFs again = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     CHECK(yuzu::test::spin_until([&] { return !again.ops.list_page(t.walk(t.root), {}, 100, [] { return false; }).error; }));
 }
 
@@ -277,10 +277,10 @@ TEST_CASE("imprint fs posix: a read past its deadline stays the unit's answer af
     entry.type = fsw::DirEntry::Type::file;
     yuzu::agent::detail::set_walk_read_hook_for_test(+[] { gate.wait(); });
     // the first unit's stamp holds the volume's stamp slot with a worker that does not come back
-    const UnitFs holder = make_unit_fs(t.unit(), cancel);
+    const UnitFs holder = make_unit_fs(t.unit(), UnitTags{}, cancel);
     yuzu::test::must_return_within(60s, "a stalled stamp", [&] { (void)holder.stamp(t.walk(t.root), entry); });
     // the second unit's stamp finds the slot held and never starts; its listing then runs past its deadline
-    const UnitFs fs = make_unit_fs(t.unit(), cancel);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, cancel);
     (void)fs.stamp(t.walk(t.root), entry);
     CHECK(fs.unanswered() == Unanswered::not_asked);
     yuzu::test::must_return_within(60s, "a stalled listing", [&] {
@@ -311,7 +311,7 @@ TEST_CASE("imprint fs posix: the digest of a file is its SHA-256 and the stamps 
           "[imprint][fs][hash]") {
     RealTree t;
     t.write("abc", "abc");
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     const HashAnswer a = fs.hash(t.walk(t.root / "abc"), 10s);
     REQUIRE(a.kind == HashKind::ok);
     CHECK(hex_of(a.sha256) == kAbcSha256);
@@ -325,7 +325,7 @@ TEST_CASE("imprint fs posix: the cancel flag ends a hash with no digest", "[impr
     RealTree t;
     t.write("big", std::string(std::size_t{1} << 20, 'z'));
     const auto cancel = std::make_shared<std::atomic<bool>>(true);
-    const HashAnswer a = make_unit_fs(t.unit(), cancel).hash(t.walk(t.root / "big"), 10s);
+    const HashAnswer a = make_unit_fs(t.unit(), UnitTags{}, cancel).hash(t.walk(t.root / "big"), 10s);
     CHECK(a.kind == HashKind::interrupted);
     CHECK(hex_of(a.sha256) == std::string(64, '0'));
 }
@@ -350,7 +350,7 @@ struct CountedReads {
 TEST_CASE("imprint fs posix: a deadline that has passed answers timeout and reads nothing", "[imprint][fs][hash]") {
     RealTree t;
     t.write("abc", "abc");
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     const CountedReads reads;
     CHECK(fs.hash(t.walk(t.root / "abc"), 10s).kind == HashKind::ok);
     CHECK(g_file_reads.load() > 0); // the count sees a read that is made
@@ -364,7 +364,7 @@ TEST_CASE("imprint fs posix: a file replaced after the enumeration stamp is a di
     RealTree t;
     t.write("f", "first");
     t.write("other", "second");
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     const StampAnswer enumerated = fs.stamp(t.walk(t.root), file_entry("f"));
     REQUIRE(enumerated.kind == StampAnswer::Kind::stamped);
     stdfs::rename(t.root / "other", t.root / "f"); // the name belongs to another file from here on
@@ -387,7 +387,7 @@ TEST_CASE("imprint fs posix: what is not a plain local file is refused with no r
     stdfs::create_symlink(t.root / "target", t.root / "link");
     stdfs::create_directories(t.root / "dir");
     REQUIRE(::mkfifo((t.root / "pipe").c_str(), 0600) == 0);
-    const UnitFs fs = make_unit_fs(t.unit({t.walk(t.root / "mnt")}), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit({t.walk(t.root / "mnt")}), UnitTags{}, nullptr);
     const CountedReads reads;
     yuzu::test::must_return_within(10s, "the refusals", [&] {
         CHECK(fs.hash(t.walk(t.root / "link"), 10s).kind == HashKind::link);
@@ -398,6 +398,67 @@ TEST_CASE("imprint fs posix: what is not a plain local file is refused with no r
     });
     CHECK(g_file_reads.load() == 0);
 
+}
+
+TEST_CASE("imprint fs posix: every tag outcome of agent core maps to one stored tag state", "[imprint][fs][tag]") {
+    using K = yuzu::agent::WalkTagKind;
+    struct Row {
+        K kind;
+        std::string_view state;
+    };
+    // Every WalkTagKind, once: a state a stored digest can carry, or `none`.
+    const std::vector<Row> table{
+        {K::none, "none"},
+        {K::written, "written"},
+        {K::kept, "kept"},
+        {K::changed, "none"},
+        {K::interrupted, "none"},
+        {K::timeout, "timeout"},
+        {K::busy, "busy"},
+        {K::access_denied, "access_denied"},
+        {K::read_only, "read_only"},
+        {K::ea_limit, "ea_limit"},
+        {K::unsupported, "unsupported"},
+        {K::failed, "failed"},
+        {K::lead, "none"},
+        {K::absent, "none"},
+        {K::mismatch, "none"},
+    };
+    CHECK(table.size() == static_cast<std::size_t>(K::mismatch) + 1);
+    for (const auto& row : table)
+        CHECK(tag_state_of(row.kind) == row.state);
+    // The refusals the volume counts are the tag writes that set no tag: a timeout and a busy slot included.
+    CHECK(is_tag_refusal(tag_state_of(K::access_denied)));
+    CHECK(is_tag_refusal(tag_state_of(K::failed)));
+    CHECK(is_tag_refusal(tag_state_of(K::timeout)));
+    CHECK(is_tag_refusal(tag_state_of(K::busy)));
+    CHECK_FALSE(is_tag_refusal(tag_state_of(K::written)));
+    CHECK_FALSE(is_tag_refusal(tag_state_of(K::kept)));
+    CHECK_FALSE(is_tag_refusal(tag_state_of(K::none)));
+}
+
+TEST_CASE("imprint fs posix: the boundary's tag key open answers unsupported and names no file", "[imprint][fs][tag]") {
+    const stdfs::path dir = stdfs::path{yuzu::test::unique_temp_path("yuzu_test_imprint_nokey_")};
+    const Boundary b = make_boundary({"/store"}, dir, [](std::chrono::milliseconds) {},
+                                     [] { return std::optional<int64_t>{1}; }, nullptr);
+    REQUIRE(b.open_tag_key);
+    const TagKeyOpened opened = b.open_tag_key();
+    CHECK(opened.state == "unsupported");
+    CHECK_FALSE(opened.key);
+    CHECK_FALSE(stdfs::exists(dir)); // nothing was created, not the directory and not a key file
+}
+
+TEST_CASE("imprint fs posix: a unit opened with no tag key stamps with no lead and hashes with no tag state",
+          "[imprint][fs][tag]") {
+    RealTree t;
+    t.write("a.txt", "abc");
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
+    const StampAnswer stamped = fs.stamp(t.walk(t.root), file_entry("a.txt"));
+    REQUIRE(stamped.kind == StampAnswer::Kind::stamped);
+    CHECK_FALSE(stamped.lead.has_value());
+    const HashAnswer hashed = fs.hash(t.walk(t.root / "a.txt"), 10s);
+    REQUIRE(hashed.kind == HashKind::ok);
+    CHECK(hashed.tag == "none");
 }
 
 #endif // !_WIN32

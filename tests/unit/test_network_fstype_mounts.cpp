@@ -3,6 +3,8 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <macos_name_fold.hpp>
+#include "mount_table_fixtures.hpp"
+
 #include <network_fstype.hpp>
 
 #include <algorithm>
@@ -148,31 +150,73 @@ TEST_CASE("mount_entries: each malformed shape counts once and adds no entry", "
     CHECK(unnamed.entries[0].source.empty());
 }
 
-TEST_CASE("mount_entries: differential with network_mount_points on well-formed input",
-          "[network_fstype]") {
-    for (const std::string_view text :
-         {kRealShape, std::string_view{""},
-          std::string_view{"1 0 0:5 / /n rw - nfs4 s:/e rw\n2 0 0:6 / /a rw - autofs x rw\n"
-                           "3 0 0:7 / /f rw - fuse.sshfs u@h:/ rw\n4 0 8:1 / /l rw - ext4 /d rw\n"}}) {
-        const auto t = mount_entries(text);
-        REQUIRE(t.malformed == 0);
-        std::vector<std::string> net;
-        for (const auto& e : t.entries) {
-            if (is_network_fstype(e.fstype)) net.push_back(e.mount_point);
-        }
-        CHECK(net == network_mount_points(text));
+TEST_CASE("mount_entries: a raw NUL in any field counts once and adds no entry", "[network_fstype]") {
+    using namespace std::string_literals;
+    for (const std::string& line : {
+             "22 1 8:2 / /m\0x rw - ext4 /dev/sda rw\n"s,                          // mount point
+             "22 1 8:2 / /m rw - ext\0 /dev/sda rw\n"s,                            // fstype
+             "22 1 8:2 / /m rw - ext4 /dev/s\0da rw\n"s,                           // source
+             "22 1 8:2 / /m rw - overlay ov rw,lowerdir=/a\0b:/c\n"s,              // an overlay layer
+             "22 1 8:2 / /m rw - ext4 /dev/sda rw,x\0\n"s,                         // super-options
+         }) {
+        const auto t = mount_entries(line);
+        CHECK(t.malformed == 1);
+        CHECK(t.entries.empty());
     }
 }
 
-TEST_CASE("mount_entries: malformed device keeps the deny-list wider, allow-list fails closed",
-          "[network_fstype]") {
-    const std::string text = "40 22 8:x / /mnt/nfs rw - nfs4 srv:/e rw\n";
-    const auto points = network_mount_points(text);
-    REQUIRE(points.size() == 1);
-    CHECK(points[0] == "/mnt/nfs");
-    const auto t = mount_entries(text);
-    CHECK(t.entries.empty());
-    CHECK(t.malformed == 1);
+TEST_CASE("mount_entries: a carriage return, a CRLF line end or a CR in a layer is malformed", "[network_fstype]") {
+    for (const char* line : {
+             "22 1 8:2 / /m rw - ext4 /dev/sda rw\r\n",
+             "22 1 8:2 / /m rw - overlay ov rw,lowerdir=/a\r/b:/c\n",
+             "22 1 8:2 / /m\r rw - ext4 /dev/sda rw\n",
+         }) {
+        const auto t = mount_entries(line);
+        CHECK(t.malformed == 1);
+        CHECK(t.entries.empty());
+    }
+}
+
+TEST_CASE("mount_entries: the escapes of a NUL and a CR are malformed, other escapes still parse", "[network_fstype]") {
+    for (const char* line : {
+             "22 1 8:2 / /m\\000x rw - ext4 /dev/sda rw\n",
+             "22 1 8:2 / /m\\015 rw - ext4 /dev/sda rw\n",
+             "22 1 8:2 / /m rw - overlay ov rw,lowerdir=/a\\000b:/c\n",
+             "22 1 8:2 / /m rw - overlay ov rw,lowerdir=/a:/c\\015\n",
+         }) {
+        INFO("line: " << line);
+        const auto t = mount_entries(line);
+        CHECK(t.malformed == 1);
+        CHECK(t.entries.empty());
+    }
+    // \011 (tab), \012 (newline) and \134 (backslash) still decode; \134000 is a backslash then 000, not a NUL.
+    const auto ok = mount_entries("22 1 8:2 / /a\\011b rw - ext4 /dev/sda rw\n"
+                                  "23 1 8:2 / /a\\012b rw - ext4 /dev/sda rw\n"
+                                  "24 1 8:2 / /a\\134000 rw - ext4 /dev/sda rw\n");
+    CHECK(ok.malformed == 0);
+    REQUIRE(ok.entries.size() == 3);
+    CHECK(ok.entries[0].mount_point == "/a\tb");
+    CHECK(ok.entries[1].mount_point == "/a\nb");
+    CHECK(ok.entries[2].mount_point == "/a\\000");
+}
+
+TEST_CASE("listed_network_mounts: the network mount points of well-formed input, in table order", "[network_fstype]") {
+    const auto real = yuzu::test::listed_network_mounts(kRealShape);
+    CHECK(real.malformed == 0);
+    CHECK(real.points == std::vector<std::string>{"/mnt/my share"});
+    const auto none = yuzu::test::listed_network_mounts("");
+    CHECK(none.malformed == 0);
+    CHECK(none.points.empty());
+    const auto mixed = yuzu::test::listed_network_mounts("1 0 0:5 / /n rw - nfs4 s:/e rw\n2 0 0:6 / /a rw - autofs x rw\n"
+                                                         "3 0 0:7 / /f rw - fuse.sshfs u@h:/ rw\n4 0 8:1 / /l rw - ext4 /d rw\n");
+    CHECK(mixed.malformed == 0);
+    CHECK(mixed.points == std::vector<std::string>{"/n", "/a", "/f"});
+}
+
+TEST_CASE("mount_entries: a malformed device is a refused line, so no mount point is listed from it", "[network_fstype]") {
+    const auto listed = yuzu::test::listed_network_mounts("40 22 8:x / /mnt/nfs rw - nfs4 srv:/e rw\n");
+    CHECK(listed.points.empty());
+    CHECK(listed.malformed == 1);
 }
 
 TEST_CASE("is_searchable_local_fstype: exact allow-list", "[network_fstype]") {
@@ -382,6 +426,58 @@ TEST_CASE("StrictNetworkMounts: an escaped directory is decoded before it is com
     REQUIRE(r.size() == 2);
     CHECK(r[0] == "/mnt/my share");
     CHECK(r[1] == "/o");
+}
+
+TEST_CASE("StrictNetworkMounts: a lowerdir of two empty entries rests on a network mount at / and on no other",
+          "[network_fstype][strict]") {
+    const std::string overlay = "40 22 0:31 / /o rw - overlay overlay rw,lowerdir=:\n";
+    const std::vector<std::string> root_and_overlay{"/", "/o"};
+    CHECK(strict_of("30 22 0:25 / / rw - nfs4 srv:/e rw\n" + overlay) == root_and_overlay);
+    CHECK(strict_of("30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw\n" + overlay) ==
+          std::vector<std::string>{"/mnt/nfs"});
+}
+
+TEST_CASE("StrictNetworkMounts: an overlay on an overlay on a network mount is reported in every listing order",
+          "[network_fstype][strict]") {
+    const std::string nfs = "30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw\n";
+    const std::string inner = "31 22 0:26 / /inner rw - overlay overlay rw,lowerdir=/mnt/nfs/l,upperdir=/u1,workdir=/w1\n";
+    const std::string outer = "32 22 0:27 / /outer rw - overlay overlay rw,lowerdir=/inner/l,upperdir=/u2,workdir=/w2\n";
+    const std::vector<std::string> want{"/mnt/nfs", "/inner", "/outer"};
+    std::vector<const std::string*> lines{&nfs, &inner, &outer};
+    std::ranges::sort(lines);
+    do {
+        const auto got = strict_of(*lines[0] + *lines[1] + *lines[2]);
+        INFO("order: " << *lines[0] << *lines[1] << *lines[2]);
+        CHECK(std::vector<std::string>(got) == want);
+    } while (std::ranges::next_permutation(lines).found);
+}
+
+TEST_CASE("StrictNetworkMounts: a chain listed outermost first is reported whole, and overlays that rest on each other, or on their own mount point, report nothing",
+          "[network_fstype][strict]") {
+    const auto overlay = [](int id, const std::string& point, const std::string& lower) {
+        return std::to_string(id) + " 22 0:" + std::to_string(id) + " / " + point + " rw - overlay overlay rw,lowerdir=" +
+               lower + "\n";
+    };
+    const std::string chain = overlay(33, "/c", "/b/l") + overlay(32, "/b", "/a/l") + overlay(31, "/a", "/mnt/nfs/l") +
+                              "30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw\n";
+    CHECK(strict_of(chain) == std::vector<std::string>{"/mnt/nfs", "/a", "/b", "/c"});
+    // two overlays resting on each other, and one under its own mount point: no network mount, nothing reported
+    CHECK(strict_of(overlay(31, "/x", "/y/l") + overlay(32, "/y", "/x/l")).empty());
+    CHECK(strict_of(overlay(31, "/x", "/x/l")).empty());
+}
+
+TEST_CASE("StrictNetworkMounts: a chain of 500 overlays listed outermost first reaches the fixed point",
+          "[network_fstype][strict]") {
+    constexpr int kDepth = 500;
+    std::string text;
+    for (int i = kDepth; i >= 1; --i)
+        text += std::to_string(100 + i) + " 22 0:5 / /o" + std::to_string(i) + " rw - overlay overlay rw,lowerdir=/o" +
+                std::to_string(i - 1) + "/l\n";
+    text += "30 22 0:25 / /o0 rw - nfs4 srv:/e rw\n";
+    const auto got = strict_of(text);
+    REQUIRE(got.size() == kDepth + 1);
+    CHECK(got.front() == "/o0");
+    CHECK(got.back() == "/o" + std::to_string(kDepth));
 }
 
 TEST_CASE("StrictNetworkMounts: a bare fuse and an unlisted fuse client are reported, a known-local one is not",
@@ -731,4 +827,52 @@ TEST_CASE("overlay_backing: a layer that its spelling cannot place is unjudged, 
     CHECK(backing("rw,lowerdir=/a//b,upperdir=/u,workdir=/w") == OverlayBacking::unjudged);               // empty component
     CHECK(backing("rw,lowerdir=/a::/b,upperdir=/u,workdir=/w") == OverlayBacking::unjudged);              // data-only layers
     CHECK(backing("rw,lowerdir=/,upperdir=/u,workdir=/w") == OverlayBacking::unjudged);                   // the root itself
+}
+
+namespace {
+
+/// The answer for /c1 in a table of `n` overlays /c1..cn, each resting on the next and the last on the NFS mount.
+OverlayBacking chain_backing(int n) {
+    std::string text = kNfs;
+    for (int i = 1; i <= n; ++i) {
+        const std::string below = i == n ? std::string{"/mnt/nfs"} : "/c" + std::to_string(i + 1);
+        text += std::to_string(40 + i) + " 22 0:31 / /c" + std::to_string(i) + " rw - overlay overlay rw,lowerdir=" + below +
+                "/l\n";
+    }
+    const MountTable table = mount_entries(text);
+    for (const MountEntry& e : table.entries)
+        if (e.mount_point == "/c1")
+            return overlay_backing(e, table);
+    FAIL("no /c1 in the table");
+    return OverlayBacking::unjudged;
+}
+
+} // namespace
+
+TEST_CASE("overlay_backing: the queried overlay and four below it are judged, a sixth is unjudged",
+          "[network_fstype][overlay]") {
+    CHECK(chain_backing(1) == OverlayBacking::network);
+    CHECK(chain_backing(5) == OverlayBacking::network);
+    CHECK(chain_backing(6) == OverlayBacking::unjudged);
+}
+
+TEST_CASE("overlay_backing: a layer under the overlay's own mount point is local, two overlays on each other are never local",
+          "[network_fstype][overlay]") {
+    CHECK(backing("rw,lowerdir=/o/l,upperdir=/u,workdir=/w") == OverlayBacking::local);
+    const std::string other = "50 22 0:40 / /p rw - overlay overlay rw,lowerdir=/o/l,upperdir=/u2,workdir=/w2\n";
+    CHECK(backing("rw,lowerdir=/p/l,upperdir=/u,workdir=/w", other) == OverlayBacking::unjudged);
+}
+
+TEST_CASE("overlay_backing: a layer holding a control byte is unjudged, however it got there", "[network_fstype][overlay]") {
+    CHECK(backing("rw,lowerdir=/a\\011b,upperdir=/u,workdir=/w") == OverlayBacking::unjudged); // a decoded TAB
+    using namespace std::string_literals;
+    for (const std::string& options : {"rw,lowerdir=/a\0b,upperdir=/u,workdir=/w"s, "rw,lowerdir=/a\rb,upperdir=/u,workdir=/w"s}) {
+        MountEntry e;
+        e.mount_point = "/o";
+        e.fstype = "overlay";
+        e.super_options = options;
+        MountTable table;
+        table.entries.push_back(e);
+        CHECK(overlay_backing(table.entries[0], table) == OverlayBacking::unjudged);
+    }
 }

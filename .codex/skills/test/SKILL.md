@@ -72,7 +72,7 @@ Wall-clock order is fixed:
 1. Phase 0 preflight: `bash scripts/test/preflight.sh` or `--force-cleanup`.
 1b. Phase 0b tooling (default and full modes only): `bash scripts/test/ensure-puppeteer.sh` (a failure aborts the run) and `bash scripts/test/ensure-gcovr.sh` (a failure aborts a full run; in default mode it is a WARN and Phase 7b measures nothing).
 2. Phase 1 build HEAD: Meson compile, Erlang `rebar3 as prod release`, and docker images except in quick mode.
-3. Phase 2 upgrade test: `bash scripts/test/test-upgrade-stack.sh ...`; skipped in quick mode.
+3. Phase 2 upgrade test: `bash scripts/test/test-upgrade-stack.sh ...`; skipped in quick mode. It pulls through a throwaway docker config with no credential store, so a macOS keychain that a non-GUI session cannot read does not break the public pull; set the optional `GHCR_TOKEN` (`read:packages`) in the environment that launches `/test` only for a private image or the rate limit. See `.claude/skills/test/SKILL.md` Phase 2, "Registry credentials".
 4. Phase 3 OTA: full mode only; may record SKIP if still stubbed.
 5. Phase 7a perf: full mode only, before UAT stack; measure-and-report only.
 6. Phase 4 fresh stack: `bash scripts/start-UAT.sh`; skipped in quick mode.

@@ -414,7 +414,7 @@ private:
             // Built, used and dropped here: RenderInput holds views.
             const RenderInput input{snapshot.spec.path_prefix,
                                     AuthInjection{snapshot.spec.auth, snapshot.spec.api_key_header},
-                                    *values, *wire_key};
+                                    *values, *wire_key, rec_.id};
             auto rendered = render(*definition, input);
             if (!rendered) {
                 // A deterministic fault: retrying would loop (#10490).
