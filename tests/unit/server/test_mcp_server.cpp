@@ -23374,6 +23374,32 @@ TEST_CASE("MCP get_execution_targets (#10834): a read past its statement time li
     }
 }
 
+TEST_CASE("MCP get_execution_targets (#10828): the description states the retry hint and audit "
+          "row limits",
+          "[mcp][execution][targets][10828]") {
+    McpTestServer ts;
+    ts.start("readonly");
+    const auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":774})");
+    REQUIRE(res);
+    const auto tools = nlohmann::json::parse(res->body).at("result").at("tools");
+    const auto tool = std::find_if(tools.begin(), tools.end(), [](const nlohmann::json& t) {
+        return t.at("name") == "get_execution_targets";
+    });
+    REQUIRE(tool != tools.end());
+    const auto text = tool->at("description").get<std::string>();
+    CHECK(text.size() < 4096);
+    for (const char* clause :
+         {"retry_after_ms is set only for a store fault or an audit row that could not be saved",
+          "no fleet-read gate or no execution tracker", "identity cannot be resolved",
+          "exceeded the server's statement time limit",
+          "one generic failure audit row, best effort, so a retry loop adds one row per try",
+          "stop after 3 attempts"}) {
+        INFO(clause);
+        CHECK(text.find(clause) != std::string::npos);
+    }
+    CHECK(text.find("a few attempts") == std::string::npos);
+}
+
 TEST_CASE("MCP get_execution_targets (#10834): the failure answer follows the fault kind",
           "[mcp][execution][targets][10834]") {
     using yuzu::server::ExecutionTargetReadFault;
