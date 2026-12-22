@@ -1019,3 +1019,73 @@ spec:
 
 status:
   phase: active
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: device.hardware.model_name
+  displayName: Model Name
+  version: 1.0.0
+  description: >
+    Reports the name the machine is sold under. Windows reads the SMBIOS system
+    information structure and Linux reads the sys_vendor, product_name and
+    product_version attributes under /sys/class/dmi/id; both use the product
+    name, except that a Lenovo machine carries its sold name in the version
+    string, which is used when it is real. macOS reads the hw.model identifier
+    through sysctlbyname(3). A firmware string that is filler reads "-" and the
+    section is unavailable (smbios:model_name_absent or
+    linux:dmi:model_name_absent); a missing /sys/class/dmi/id is unavailable
+    (linux:dmi:absent); an unread hw.model is constrained
+    (macos:sysctl_hw_model:unread). It is separate from device.hardware.model,
+    which the daily device-record sync reads.
+  tags: [hardware, inventory, model]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: hardware
+    action: model_name
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties: {}
+
+  result:
+    # status|model_name|<level>|<reason>   (always first; data rows follow it on a readable section)
+    # model_name|<name>|<source>
+    columns:
+      - name: row_kind
+        type: string
+        description: 'Row shape discriminator (the wire row''s leading tag). Values: status (exactly one per result, always first), model_name (one per record read).'
+        values: [status, model_name]
+        example: status
+        platforms: [windows, linux, darwin]
+      - name: name
+        type: string
+        description: 'The sold model name, free text. Status rows: the action name.'
+        example: "ThinkPad X1 Carbon Gen 11"
+        platforms: [windows, linux, darwin]
+      - name: source
+        type: string
+        description: 'Where the name was read from. Values: smbios, sysfs, sysctl. Status rows: the level (supported, constrained or unsupported).'
+        example: "smbios"
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "Model Name"
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.1.0
+    requiredPlugins: [hardware]
+
+status:
+  phase: active
