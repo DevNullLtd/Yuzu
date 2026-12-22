@@ -43,6 +43,11 @@ struct Actions : IFixActions {
     std::vector<std::string> wrote; ///< value_name of every apply
     std::thread::id wrote_on;       ///< thread of the latest apply
     int on_that_thread{0};          ///< applies that thread has made, its latest included
+    /// Set: the gate is asked a second time before the write, as the Windows registry
+    /// action does before a second mutating call; `between` runs before that ask.
+    std::function<void()> between;
+    std::atomic<int> repeat_yes{0};
+    std::atomic<int> repeat_no{0};
 
     FixOutcome apply(const SparkSpec&, const RuleAssertion& a,
                      const FixGate& may_write) noexcept override {
@@ -64,6 +69,13 @@ struct Actions : IFixActions {
         }
         if (may_write && !may_write({ComplianceVerdict::Drifted, "seen"}))
             return FixOutcome{};
+        if (may_write && between) {
+            between();
+            const bool again = may_write({ComplianceVerdict::Drifted, "seen"});
+            ++(again ? repeat_yes : repeat_no);
+            if (!again)
+                return FixOutcome{};
+        }
         std::unique_lock<std::mutex> lk{mu};
         wrote.push_back(a.value_name);
         wrote_on = std::this_thread::get_id();
@@ -2605,4 +2617,77 @@ TEST_CASE("fix coordinator: the end of a hold asks for a held rule to be read ag
     rig.actions->set_hold(false);
     rig.rest();
     REQUIRE(yuzu::test::spin_until([&] { return rechecks_of_b() == before + 1; }));
+}
+
+namespace {
+
+/// One write of rule "a" through the observer (submit path) or the dispatcher (event path),
+/// with `between` run between the gate's two asks.
+void fix_asking_twice(Rig& rig, bool event_path, std::function<void()> between) {
+    rig.actions->between = std::move(between);
+    if (event_path)
+        REQUIRE(rig.co->dispatcher()("key", [](const FixPreRead&) {}));
+    else
+        rig.feed({bounded(rig, "a", 2, 600'000)});
+    rig.rest();
+    rig.actions->between = {};
+}
+
+std::size_t results_reported(Rig& rig) {
+    std::lock_guard<std::mutex> lk{rig.port->mu};
+    return static_cast<std::size_t>(
+        std::count_if(rig.port->records.begin(), rig.port->records.end(),
+                      [](const GuardDrift& d) { return d.remediation_attempted; }));
+}
+
+} // namespace
+
+TEST_CASE("fix coordinator: a second ask of one write is answered yes for a current rule",
+          "[guardian][fix]") {
+    const bool event_path = GENERATE(false, true);
+    CAPTURE(event_path);
+    Rig rig;
+    rig.send(bounded(rig, "a", 2, 600'000));
+    rig.expect(1, 1);
+    rig.advance(10s);
+    fix_asking_twice(rig, event_path, [] {});
+    CHECK(rig.actions->repeat_yes.load() == 1);
+    CHECK(rig.actions->repeat_no.load() == 0);
+    rig.expect(2, 2);
+    rig.advance(10s); // the repeat marked nothing dirty, so no third write is owed
+    rig.rest();
+    CHECK(rig.actions->count() == 2);
+}
+
+TEST_CASE("fix coordinator: a second ask is refused once the rule is no longer wanted",
+          "[guardian][fix]") {
+    const bool event_path = GENERATE(false, true);
+    const bool disabled = GENERATE(false, true);
+    CAPTURE(event_path, disabled);
+    Rig rig;
+    rig.send(bounded(rig, "a", 2, 600'000));
+    rig.expect(1, 1);
+    rig.advance(10s);
+    auto port = rig.port;
+    auto* co = rig.co.get();
+    fix_asking_twice(rig, event_path, [port, co, disabled] {
+        if (disabled) {
+            co->set_enabled(false);
+            return;
+        }
+        std::lock_guard<std::mutex> lk{port->mu};
+        port->current.erase("a");
+    });
+    CHECK(rig.actions->repeat_no.load() == 1);
+    CHECK(rig.actions->count() == 1);
+    CHECK(results_reported(rig) == 1); // no result for the write that was not made
+    // Nothing was written, so no attempt and no spacing: the last attempt is still there.
+    co->set_enabled(true);
+    {
+        std::lock_guard<std::mutex> lk{port->mu};
+        port->current["a"] = 1;
+    }
+    rig.send(bounded(rig, "a", 2, 600'000));
+    CHECK(yuzu::test::spin_until([&] { return rig.actions->count() == 2; }));
+    rig.rest();
 }

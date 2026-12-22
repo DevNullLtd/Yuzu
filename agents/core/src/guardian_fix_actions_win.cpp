@@ -182,6 +182,24 @@ FixOutcome apply_registry(const RegistrySparkParams& p, const RuleAssertion& a,
     if (!root)
         return out;
     const auto t0 = std::chrono::steady_clock::now();
+    // Whether a value write reached Windows. write_registry_value refuses an unparsable
+    // value without calling it.
+    const bool issued =
+        writable && registry_support::expected_is_writable(a.value_type, a.expected_value);
+    // The rule can be withdrawn or edited while the calls below run, so each further
+    // mutating call asks again first (same observation: a read can block). The window
+    // between an ask and its call stays open, as it does for the first write.
+    const auto still_wanted = [&] {
+        return !may_write || may_write(seen);
+    };
+    // With no value write issued this is no attempt, even if a key chain was already
+    // created; that chain is left in place.
+    const auto withdrawn = [&] {
+        out.attempted = issued;
+        out.action = issued ? "registry-write" : "";
+        out.latency_us = micros_since(t0);
+        return out;
+    };
     if (writable)
         out.success = fix_actions::write_registry_value(held, a.value_name, a.value_type,
                                                         a.expected_value);
@@ -202,12 +220,19 @@ FixOutcome apply_registry(const RegistrySparkParams& p, const RuleAssertion& a,
             }
             out.action = "registry-create";
             // A value the write would refuse must not create the key chain first.
-            if (!registry_support::expected_is_writable(a.value_type, a.expected_value) ||
-                !fix_actions::create_registry_key(root, p.key, again.h)) {
+            if (!registry_support::expected_is_writable(a.value_type, a.expected_value)) {
+                out.latency_us = micros_since(t0);
+                return out;
+            }
+            if (!still_wanted())
+                return withdrawn();
+            if (!fix_actions::create_registry_key(root, p.key, again.h)) {
                 out.latency_us = micros_since(t0);
                 return out;
             }
         }
+        if (!still_wanted())
+            return withdrawn();
         out.success = fix_actions::write_registry_value(at_root ? root : again.h, a.value_name,
                                                         a.value_type, a.expected_value);
     }

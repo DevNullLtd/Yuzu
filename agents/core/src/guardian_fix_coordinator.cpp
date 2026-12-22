@@ -88,8 +88,8 @@ struct Job {
     FixOutcome result;    ///< set with `returned`
     bool recorded{false}; ///< its result record is already queued
     bool owes_alert{false}; ///< a would_report signal is waiting for this write's record
-    /// The policy as it was before this write was admitted: put back if the worker writes
-    /// nothing, so a skipped write costs no attempt.
+    /// The policy as it was before this write was admitted: put back if the write is
+    /// not made after all, so a skipped or withdrawn write costs no attempt.
     std::optional<ResilienceStrategy> prior_strategy;
     std::optional<TimePoint> prior_last_write;
     bool reserved{false}; ///< a queued write: the two above are to give back
@@ -421,8 +421,15 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         FixPreRead pre;
         for (const Target& t : *current) {
             std::uint64_t job = 0;
+            bool asked = false;
             FixOutcome out = actions->apply(
-                t.spec, t.assertion, [this, &t, &pass, &job](const FixObservation& seen) {
+                t.spec, t.assertion, [this, &t, &pass, &job, &asked](const FixObservation& seen) {
+                    // A repeat must not run admit_write again: it would find this job,
+                    // refuse, and mark the rule dirty. It only asks whether the write is
+                    // still wanted.
+                    if (std::exchange(asked, true))
+                        return job != 0 && !stopping.load() && enabled.load() &&
+                               port->still_current(t.rule_id, t.generation);
                     job = admit_write(t.rule_id, t.generation, seen, pass);
                     return job != 0;
                 });
@@ -702,8 +709,16 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                 pass.done.pop_back();
                 throw;
             }
+            const auto write_before = r.last_write;
             r.last_write = now;
             refund.armed = false;
+            // Handed back if the gate's repeat refuses and nothing is written.
+            if (const auto jit = jobs.find(pass.done.back().job); jit != jobs.end()) {
+                jit->second.prior_strategy = strategy_before;
+                jit->second.prior_last_write = write_before;
+                jit->second.reserved = true;
+                jit->second.admitted = r.last_write;
+            }
             return pass.done.back().job;
         } catch (...) {
             return 0;

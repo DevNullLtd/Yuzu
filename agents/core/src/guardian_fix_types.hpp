@@ -79,7 +79,11 @@ struct FixObservation {
     std::string detected; ///< the live value or state, as a drift record spells it
 };
 
-/// Asked between the read and the write. False = do not write.
+/// Asked between the read and the write. False = do not write. An action that makes a
+/// further mutating call in the same apply() asks again immediately before it, with the same
+/// observation; a gate answers a repeat without side effects. A repeat narrows the window in
+/// which the rule can be withdrawn or edited, it cannot close it: no lock is held across the
+/// call.
 using FixGate = std::function<bool(const FixObservation&)>;
 
 /// Changes endpoint state toward a rule's desired state. Takes only a target and
@@ -88,7 +92,7 @@ class IFixActions {
 public:
     virtual ~IFixActions() = default;
     /// Read, ask `may_write` unless the target is already compliant, then write. An
-    /// empty gate writes.
+    /// empty gate writes. A further mutating call asks again (see FixGate).
     [[nodiscard]] virtual FixOutcome apply(const SparkSpec& target, const RuleAssertion& desired,
                                            const FixGate& may_write) noexcept = 0;
     [[nodiscard]] FixOutcome apply(const SparkSpec& target,

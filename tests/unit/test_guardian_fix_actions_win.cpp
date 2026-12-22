@@ -112,6 +112,49 @@ TEST_CASE("fix actions: the gate is asked only for a drifted value, and can refu
     CHECK(actions->apply(key.spec(), rule).already_compliant); // nothing was written
 }
 
+TEST_CASE("fix actions: the gate is asked again before each further mutating call",
+          "[guardian][fix]") {
+    const auto actions = make_platform_fix_actions();
+    ScratchKey key; // absent: the create and then the write each ask again
+    int asked = 0;
+    int allow = 0; ///< asks answered yes before the refusal
+    const FixGate gate = [&asked, &allow](const FixObservation&) {
+        return ++asked <= allow;
+    };
+    const auto rule = reg_rule("REG_SZ", "good");
+
+    allow = 1; // withdrawn before the create
+    const FixOutcome uncreated = actions->apply(key.spec(), rule, gate);
+    CHECK(asked == 2);
+    CHECK_FALSE(uncreated.attempted);
+    CHECK(uncreated.action.empty());
+    CHECK_FALSE(key.exists());
+
+    asked = 0;
+    allow = 2; // withdrawn after the create: the key stays, no value is written
+    const FixOutcome unwritten = actions->apply(key.spec(), rule, gate);
+    CHECK(asked == 3);
+    CHECK_FALSE(unwritten.attempted);
+    CHECK(unwritten.action.empty());
+    CHECK(key.exists());
+    CHECK(key.value() == L"<unread>");
+
+    asked = 0;
+    allow = 100; // the key is there now: one write on the first handle, one ask
+    const FixOutcome written = actions->apply(key.spec(), rule, gate);
+    CHECK(asked == 1);
+    CHECK(written.success);
+    CHECK(key.value() == L"good");
+
+    ScratchKey fresh;
+    asked = 0;
+    const FixOutcome created = actions->apply(fresh.spec(), rule, gate);
+    CHECK(asked == 3);
+    CHECK(created.success);
+    CHECK(created.action == "registry-create");
+    CHECK(fresh.value() == L"good");
+}
+
 TEST_CASE("fix actions: a value longer than the first read buffer compares whole",
           "[guardian][fix]") {
     ScratchKey key;
