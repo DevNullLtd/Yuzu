@@ -77,7 +77,11 @@ struct WinTree : yuzu::test::TempDir {
         if (want_ntfs && !volume_is_ntfs(stdfs::temp_directory_path())) {
             if (const char* pd = std::getenv("ProgramData"); pd != nullptr && *pd != '\0' &&
                                                               volume_is_ntfs(stdfs::path{pd})) {
-                path = stdfs::path{pd} / path.filename();
+                const stdfs::path moved = stdfs::path{pd} / path.filename();
+                std::error_code ec;
+                stdfs::create_directories(moved, ec);
+                if (!ec)
+                    path = moved; // an unwritable %ProgramData% leaves the tree in the temp directory
             }
         }
         stdfs::create_directories(path);
