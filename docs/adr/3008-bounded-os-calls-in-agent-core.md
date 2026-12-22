@@ -686,6 +686,12 @@ cold cache, stay unmeasured and are recorded as such; the D6 four-times rule is 
   `proc/uptime` and `SystemVersion.plist` reads are plain stream reads with no byte cap. A new fixed-path
   read of the same kind joins this entry only when the file belongs to the kernel or the base system and no
   path comes from a caller; any other path needs its own agent-core function (D1).
+- The `device_identity` reads of `/etc/sssd/sssd.conf` on Linux, on the plugin's action thread with no
+  deadline. `domain` reads it through `read_file_no_follow`, capped at 64 KiB, with links refused; `ou` reads
+  it with a plain stream, with no byte cap and following links. The path is fixed and no caller names it, but
+  the file is the sssd daemon's configuration, not a file of the kernel or the base system, so the fixed-path
+  entry above does not cover it. The residual is the one #4875 tracks for a hang on a local filesystem. A
+  further read of this file joins this entry only while the path stays fixed.
 - The frozen plugin-local `bounded_call` sites (the gate's table; a wrapper definition counts):
 
 | File under `agents/plugins/` | Sites |
