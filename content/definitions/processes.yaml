@@ -733,7 +733,7 @@ metadata:
     with the cause in the summary row. Every regular file the filters keep
     is hashed within the action's 120 second budget. Paths and socket
     addresses are personal data.
-  tags: [processes, inventory, diagnostics, forensics]
+  tags: [processes, inventory, diagnostics]
 
 spec:
   type: question
