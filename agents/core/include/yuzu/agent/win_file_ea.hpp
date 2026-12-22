@@ -37,10 +37,10 @@
  * recall attributes are judged as they are; a worker that cannot have the view answers `unsupported` and asks
  * the OS nothing.
  * The attributes of the held handle are judged first (content_read_refusal, fs_walk_win.hpp): a directory, a
- * device or a handle that answers its queries and is not a disk file is `not_regular`; a handle whose attribute
- * or stamp query fails (a pipe, a console) is `unknown` with the OS code, because those queries run before the
- * disk-file test; a file with the offline, recall-on-open or recall-on-data-access attribute is `placeholder`;
- * any other reparse point is `link`. The same judgment is
+ * device or a handle that answers its queries and is not a disk file (a pipe) is `not_regular`; a handle whose
+ * attribute or stamp query fails is `unknown` with the OS code, because those queries run before the disk-file
+ * test; a file with the offline, recall-on-open or recall-on-data-access attribute is `placeholder`; any other
+ * reparse point is `link`. The same judgment is
  * made again on the attribute handle before its first query. A write of an empty value, or of more than
  * kFileTagEaMaxValueBytes bytes, is `invalid_value` with no OS call: a zero-length set would delete the
  * attribute.

@@ -1762,7 +1762,7 @@ TEST_CASE("read and write: a handle value that is not open in the process is unk
     check_ended(read_tag_ea_bounded(file.h, 5s), FileEaOutcome::absent);
 }
 
-TEST_CASE("read and write: a handle that is not a disk file (a pipe) is unknown with the OS code, and runs no attribute-right open",
+TEST_CASE("read and write: a handle that is not a disk file (a pipe) is not_regular and runs no attribute-right open",
           "[win_file_ea][bounded_os_call][agent]") {
     HANDLE read_end = INVALID_HANDLE_VALUE;
     HANDLE write_end = INVALID_HANDLE_VALUE;
@@ -1770,11 +1770,11 @@ TEST_CASE("read and write: a handle that is not a disk file (a pipe) is unknown 
     const TestHandle reader{read_end};
     const TestHandle writer{write_end};
     const auto read = read_tag_ea_bounded(reader.h, 5s);
-    check_ended(read, FileEaOutcome::unknown);
-    CHECK(read.os_error != 0);
+    check_ended(read, FileEaOutcome::not_regular);
+    CHECK(read.os_error == 0);
     const auto write = write_tag_ea_bounded(writer.h, "tag", regular_file().stamp, nullptr, 5s);
-    check_ended(write, FileEaOutcome::unknown);
-    CHECK(write.os_error != 0);
+    check_ended(write, FileEaOutcome::not_regular);
+    CHECK(write.os_error == 0);
 }
 
 TEST_CASE("read: a file with no attribute is absent, with the file's stamp, and the caller's handle is untouched",
