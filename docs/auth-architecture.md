@@ -2138,7 +2138,7 @@ account policy)"* — this ships **both** halves.
   The limiters' key space is client-influenced, so `RateLimiter::purge_stale()` runs from the
   15 s sweep in short batches (the mutex is released between them), and each limiter is capped
   at `kMaxBuckets` keys: an at-cap miss runs at most one batch per second, and a still-full
-  map serves a NEW key from one shared overflow bucket (never a refusal of every new key, never
+  map serves a NEW key from one shared overflow bucket (never an unconditional refusal of every new key, never
   a scan per miss). Counted in `yuzu_rate_limiter_overflow_total{limiter}`.
 - **The second-factor failure budget is NOT exempted for break-glass (WP03).** The
   lockout exemption above covers failed *passwords* only. Wrong TOTP/recovery codes
