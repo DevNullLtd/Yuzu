@@ -92,8 +92,8 @@ struct Job {
     /// not made after all, so a skipped or withdrawn write costs no attempt.
     std::optional<ResilienceStrategy> prior_strategy;
     std::optional<TimePoint> prior_last_write;
-    bool reserved{false}; ///< a queued write: the two above are to give back
-    std::optional<TimePoint> admitted; ///< the `last_write` this queued write set
+    bool reserved{false}; ///< the two above are recorded, to give back
+    std::optional<TimePoint> admitted; ///< the `last_write` this write set
 };
 
 using FixReport = std::function<void(const FixPreRead&)>;
