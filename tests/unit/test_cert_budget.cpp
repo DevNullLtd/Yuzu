@@ -196,7 +196,7 @@ TEST_CASE("cert budget: a derivation is admitted against the per-call, total and
         REQUIRE(b.derivations() == 2);
         REQUIRE(b.kdf_spent() == 2'000'000); // a refused derivation is not charged
         REQUIRE_FALSE(b.admit_kdf(1));       // sticky
-        // the container's own total is asked first: a derivation over both is the container's refusal
+        // the scan's remainder reached exactly, the container's total with room left: the scan's is the refusal
         cert::Budget both(limits, {}, std::nullopt, {});
         REQUIRE(both.admit_kdf(1'000'000));
         REQUIRE(both.admit_kdf(1'000'000));
@@ -215,6 +215,36 @@ TEST_CASE("cert budget: a derivation is admitted against the per-call, total and
         cert::Budget call(limits, {}, std::nullopt, {});
         REQUIRE_FALSE(call.admit_kdf(cert::kKdfMaxIterations + 1));
         REQUIRE(call.stopped() == cert::BudgetStop::kdf_call);
+    }
+    SECTION("a derivation over two limits is refused by the first of them: the call, the container's total, the scan, the safes, the stop") {
+        cert::Budget call_and_total(cert::BudgetLimits{}, {}, std::nullopt, {}); // 3,000,001 is over the call limit and the total
+        REQUIRE_FALSE(call_and_total.admit_kdf(cert::kKdfMaxTotalIterations + 1));
+        REQUIRE(call_and_total.stopped() == cert::BudgetStop::kdf_call);
+
+        cert::BudgetLimits spent;
+        spent.kdf_scan_left = 2'500'000;
+        cert::Budget total_and_scan(spent, {}, std::nullopt, {}); // 500,001 is over the total's 500,000 left and the scan's none
+        REQUIRE(total_and_scan.admit_kdf(1'000'000));
+        REQUIRE(total_and_scan.admit_kdf(1'000'000));
+        REQUIRE(total_and_scan.admit_kdf(500'000));
+        REQUIRE_FALSE(total_and_scan.admit_kdf(500'001));
+        REQUIRE(total_and_scan.stopped() == cert::BudgetStop::kdf_total);
+
+        cert::Budget call_and_scan = cert::production_budget({}, 0); // over the call limit, and the scan has nothing left
+        REQUIRE_FALSE(call_and_scan.admit_kdf(cert::kKdfMaxIterations + 1));
+        REQUIRE(call_and_scan.stopped() == cert::BudgetStop::kdf_call);
+
+        cert::BudgetLimits few;
+        few.kdf_scan_left = cert::kKdfMaxEncryptedSafes;
+        cert::Budget scan_and_safes(few, {}, std::nullopt, {}); // the seventeenth safe: the scan has none left, and so do the safes
+        for (std::size_t i = 0; i < cert::kKdfMaxEncryptedSafes; ++i)
+            REQUIRE(scan_and_safes.admit_kdf(1, cert::KdfUse::safe));
+        REQUIRE_FALSE(scan_and_safes.admit_kdf(1, cert::KdfUse::safe));
+        REQUIRE(scan_and_safes.stopped() == cert::BudgetStop::kdf_scan);
+
+        cert::Budget limit_and_stop(cert::BudgetLimits{}, {}, std::nullopt, [] { return true; }); // over the call limit with the stop up
+        REQUIRE_FALSE(limit_and_stop.admit_kdf(cert::kKdfMaxIterations + 1));
+        REQUIRE(limit_and_stop.stopped() == cert::BudgetStop::kdf_call);
     }
     SECTION("a scan with nothing left refuses the first derivation") {
         cert::Budget b = cert::production_budget({}, 0);
