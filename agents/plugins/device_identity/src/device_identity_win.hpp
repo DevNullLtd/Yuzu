@@ -1,8 +1,8 @@
 #pragma once
 
 /**
- * device_identity_win.hpp -- the Windows `domain` decision, pure so every host tests it. The OS
- * read is agent-core's (yuzu/agent/win_join_info.hpp).
+ * device_identity_win.hpp -- the Windows `domain`, `ou` and `site` decisions, pure so every host
+ * tests them. The OS reads are agent-core's (win_join_info.hpp, win_directory_read.hpp).
  */
 
 #include <cstdint>
@@ -32,6 +32,12 @@ struct TypedStatus {
 /// An OS call that answered with an error: CONSTRAINED / PARTIAL, provenance `<prefix>:<token>`.
 inline TypedStatus constrained(std::string_view prefix, const std::string& token) {
     return {YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+            std::format("{}:{}", prefix, token)};
+}
+
+/// An OS call that answered with an error and left no usable value: UNAVAILABLE / PARTIAL.
+inline TypedStatus unavailable(std::string_view prefix, const std::string& token) {
+    return {YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
             std::format("{}:{}", prefix, token)};
 }
 
@@ -104,6 +110,25 @@ inline Answer ou_answer(const yuzu::agent::win::JoinInfoRead& join, ReadDn&& rea
     if (dn.dn.empty())
         return {{}, 1, constrained(kComputerObjectProvenance, "empty")};
     return {{"ou|" + yuzu::util::safe_output_field(ou_from_dn(dn.dn))}, 0, std::nullopt};
+}
+
+/// ERROR_NO_SITENAME: the host is in no site (a workgroup host, or a domain host with no site for
+/// its address). The plugin static_asserts it against the SDK.
+inline constexpr std::uint32_t kErrorNoSiteName = 1919;
+
+inline constexpr std::string_view kDirectorySiteProvenance = "windows:device_identity:directory_site";
+
+/// The `site` decision. A read that did not answer writes `site|-` (the shell forwards its bounded
+/// cause); a host in no site, or an empty name, reads N/A; any other answered error writes `site|-`
+/// and names its Win32 code. Never an empty name as a value.
+inline Answer site_answer(const yuzu::agent::win::DirectorySiteRead& read) {
+    if (read.status != yuzu::agent::BoundedStatus::Completed)
+        return {{"site|-"}, 0, std::nullopt};
+    if (read.win_error == kErrorNoSiteName || (read.win_error == 0 && read.site.empty()))
+        return {{"site|N/A"}, 0, std::nullopt};
+    if (read.win_error != 0)
+        return {{"site|-"}, 0, unavailable(kDirectorySiteProvenance, win32_token(read.win_error))};
+    return {{"site|" + yuzu::util::safe_output_field(read.site)}, 0, std::nullopt};
 }
 
 } // namespace yuzu::device_identity::win

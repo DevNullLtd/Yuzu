@@ -1,5 +1,5 @@
 /**
- * test_device_identity_win.cpp -- the pure Windows `domain` decision
+ * test_device_identity_win.cpp -- the pure Windows `domain`, `ou` and `site` decisions
  * (device_identity_win.hpp). Runs on every host.
  */
 
@@ -15,7 +15,9 @@ using yuzu::agent::BoundedStatus;
 using yuzu::agent::win::JoinInfoRead;
 using yuzu::agent::win::ComputerDnRead;
 using yuzu::device_identity::win::domain_answer;
+using yuzu::agent::win::DirectorySiteRead;
 using yuzu::device_identity::win::ou_answer;
+using yuzu::device_identity::win::site_answer;
 using Rows = std::vector<std::string>;
 
 namespace {
@@ -175,4 +177,49 @@ TEST_CASE("ou_answer: the OU starts at the first OU= of the DN; none reads N/A",
 
     const auto piped = ou_with(joined, dn_read("CN=desk,OU=a|b\nc,DC=x"), calls);
     CHECK(piped.rows == Rows{"ou|OU=a\\|b c,DC=x"}); // the pipe is escaped, the newline folds
+}
+
+TEST_CASE("site_answer: a name reads as the site; a pipe or newline is neutralised",
+          "[device_identity][win][bounded_os_call]") {
+    const auto a = site_answer({BoundedStatus::Completed, 0, "Default-First-Site-Name"});
+    CHECK(a.rc == 0);
+    CHECK(a.rows == Rows{"site|Default-First-Site-Name"});
+    CHECK_FALSE(a.status);
+
+    const auto odd = site_answer({BoundedStatus::Completed, 0, "a|b\nc"});
+    CHECK(odd.rows == Rows{"site|a\\|b c"});
+}
+
+TEST_CASE("site_answer: no site name and an empty name read N/A",
+          "[device_identity][win][bounded_os_call]") {
+    for (const DirectorySiteRead& read : {DirectorySiteRead{BoundedStatus::Completed, 1919, ""},
+                                          DirectorySiteRead{BoundedStatus::Completed, 1919, "x"},
+                                          DirectorySiteRead{BoundedStatus::Completed, 0, ""}}) {
+        const auto a = site_answer(read);
+        CHECK(a.rc == 0);
+        CHECK(a.rows == Rows{"site|N/A"});
+        CHECK_FALSE(a.status);
+    }
+}
+
+TEST_CASE("site_answer: another answered error reads site|- and names its Win32 code",
+          "[device_identity][win][bounded_os_call]") {
+    const auto a = site_answer({BoundedStatus::Completed, 1355, "ignored"});
+    CHECK(a.rc == 0);
+    CHECK(a.rows == Rows{"site|-"});
+    REQUIRE(a.status);
+    CHECK(a.status->status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    CHECK(a.status->completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(a.status->provenance == "windows:device_identity:directory_site:win32_1355");
+}
+
+TEST_CASE("site_answer: an unanswered read writes site|- and leaves the bounded cause to the shell",
+          "[device_identity][win][bounded_os_call]") {
+    for (const auto status : {BoundedStatus::TimedOut, BoundedStatus::Busy,
+                              BoundedStatus::Abandoned, BoundedStatus::Rejected}) {
+        const auto a = site_answer({status, 0, "ignored"});
+        CHECK(a.rc == 0);
+        CHECK(a.rows == Rows{"site|-"});
+        CHECK_FALSE(a.status);
+    }
 }
