@@ -9,8 +9,9 @@
  * The attribute calls have no deadline of their own: a stalled volume or a hung filter driver holds them for
  * ever. Bounding the wait needs a detached worker, whose code must not live in a plugin the agent can unload
  * (see bounded_single_flight.hpp). A plugin calls the exported functions and never the driver. No plugin
- * calls them in this build, and a lexical gate (tests/test_bounded_os_call_lexical.py, item (k)) refuses a
- * plugin that names either.
+ * names either call, and a lexical gate (tests/test_bounded_os_call_lexical.py, item (k)) refuses a plugin
+ * that does. Agent core's walk (walk_read.cpp) is the one caller of the two calls, and the same gate holds that
+ * (item (v)).
  *
  * WHAT ONE CALL DOES (Windows)
  * ----------------------------
@@ -158,8 +159,11 @@ inline constexpr std::size_t kFileTagEaMaxValueBytes = 128;
 /// longest name the file keeps fit with room to spare. It is never resized.
 inline constexpr std::size_t kEaQueryBufferBytes = 512;
 /// The deadline every call is clamped to. On one local NTFS volume the slowest of 200 reads took 0.65 ms and the
-/// slowest of 200 writes 0.31 ms; ADR-3008 D6 records that run and says what it did not measure (no pass under
-/// load, no ReFS, no network share, no standard-user token).
+/// slowest of 200 writes 0.31 ms (ADR-3008 D6 records that run). A Windows run of the walk's tag leg (one Windows
+/// 11 host, NTFS, debug build, as an elevated administrator and as SYSTEM, idle and under load) kept a tag read or
+/// write under 1 ms, a refused write (access denied) took 1.1 ms, and real-time antivirus scanning made no
+/// measurable difference. Not measured: a release build, the agent's service account or a standard-user token, a
+/// cloud placeholder window, ReFS, a network share.
 inline constexpr std::chrono::milliseconds kFileEaDeadline{5000};
 
 /// Why a Completed call ended. Never collapsed: each cause keeps its own value.
