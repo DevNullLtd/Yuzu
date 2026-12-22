@@ -885,6 +885,31 @@ TEST_CASE("live kind table: each newly served kind declares its recorded row, gr
     }
 }
 
+TEST_CASE("wifi: the No wireless interface sentinel is a status row of the wifi kind",
+          "[live][model]") {
+    const auto lk = live::resolve_rest_kind("wifi");
+    REQUIRE(lk);
+    // The plugin's rows carry the channel and noise cells beyond the five declared columns.
+    const auto g = live::parse_generic_rows(
+        *lk, "connected|none|No wireless interface|0|none|none|-|-\n"
+             "connected|none|Not connected|0|none|none|-|-\n"
+             "connected|home|80|WPA2-PSK|AA:BB:CC:0D:0E:0F|Intel AX200|36|-\n");
+    REQUIRE(g.rows.size() == 3);
+    CHECK(live::is_status_row(*lk, g.rows[0]));
+    CHECK(live::is_status_row(*lk, g.rows[1]));
+    CHECK_FALSE(live::is_status_row(*lk, g.rows[2]));
+}
+
+TEST_CASE("wifi: a seven-cell connected row is served as its first five cells", "[live][model]") {
+    const auto lk = live::resolve_rest_kind("wifi");
+    REQUIRE(lk);
+    const auto g = live::parse_generic_rows(
+        *lk, "connected|home|80|WPA2-PSK|AA:BB:CC:0D:0E:0F|Intel AX200|36|-92\n");
+    REQUIRE(g.rows.size() == 1);
+    CHECK(g.rows[0] == std::vector<std::string>{"home", "80", "WPA2-PSK", "AA:BB:CC:0D:0E:0F",
+                                                "Intel AX200"});
+}
+
 TEST_CASE("is_status_row: a conjunction needs every test, a negated test means differs, a missing column is empty",
           "[live][model][notes]") {
     live::LiveKind k;
