@@ -1,4 +1,4 @@
-captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-22 · LocalSystem (elevated) · leg-hash 39319322f1b1
+captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-22 · LocalSystem (elevated) · leg-hash 7638e5e0957a
 == action=posture
 status|posture|supported|-
 plane|workgroup
