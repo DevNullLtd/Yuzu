@@ -1914,6 +1914,8 @@ TEST_CASE("hardware ci page: the row ci block carries the derived cells per OS f
         CHECK(ci["cpu_family"] == "Core i7");
         CHECK(ci["cpu_generation"] == 11);
         CHECK(ci["marketing_name"].is_null());
+        for (const char* k : {"device_type_source", "cpu_family_source", "cpu_generation_source"})
+            CHECK(ci[k] == "derived");
         CHECK(ci["marketing_name_source"].is_null());
     }
     SECTION("Windows: SMBIOS chassis name, AMD processor name string") {
@@ -1925,6 +1927,9 @@ TEST_CASE("hardware ci page: the row ci block carries the derived cells per OS f
         CHECK(ci["cpu_family"] == "Ryzen 7");
         CHECK(ci["cpu_generation"] == 5);
         CHECK(ci["marketing_name"].is_null());
+        for (const char* k : {"device_type_source", "cpu_family_source", "cpu_generation_source"})
+            CHECK(ci[k] == "derived");
+        CHECK(ci["marketing_name_source"].is_null());
     }
 }
 
