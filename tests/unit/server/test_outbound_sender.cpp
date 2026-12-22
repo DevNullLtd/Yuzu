@@ -941,8 +941,8 @@ TEST_CASE("sender: a wait beyond the request's life, or a throttle after its exp
     CHECK(mapped.spec.reason == "throttle_beyond_horizon");
     CHECK(mapped.spec.delay == 0s);
     CHECK(mapped.throttled);
-    // The request itself ends; the quota group still waits the vendor's stated time, capped at the
-    // 72 hour horizon, so the other queued requests respect it.
+    // The request itself ends; the quota group still waits the larger of the backoff and the
+    // vendor's stated time, capped at the 72 hour horizon, so the other queued requests respect it.
     CHECK(mapped.group_hold == kRetryAfterHorizonCap);
     CHECK(mapped.pacer_hold == 0s);
     in.retry_after = stated(7200s, true);
@@ -1436,14 +1436,14 @@ TEST_CASE("sender: a throttle on one connection holds every connection of its gr
     CHECK(rig.counter("yuzu_server_outbound_paced_total") == 0.0);
     // No audit row for a deferral: each of the three sends wrote its two rows.
     CHECK(rig.rows.size() == 6);
-    // The hold ends with the vendor's time.
+    // The hold ends after the wait the throttled request got (120 s).
     rig.clock += 121s;
     queue(8);
     CHECK(rig.tick() == 1);
     CHECK(rig.transport.sends == 4);
 }
 
-TEST_CASE("sender: a connection that is alone in its group behaves as before",
+TEST_CASE("sender: a throttle on a connection with no group holds that connection only",
           "[outbound_sender][quota]") {
     Rig rig;
     rig.add_connection(8, "");

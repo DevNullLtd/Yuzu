@@ -890,9 +890,9 @@ MappedResult map_result(const ResultInput& in, const JitterFn& jitter) {
         spec.delay = next_delay(in.attempt_no, in.retry_after, jitter).seconds;
     };
     // A vendor's request to slow down. The quota group (every connection that shares it) waits as
-    // long as the request does; when the request itself ends, it still waits the vendor's stated
-    // time (at most the 72 hour horizon), so the requests queued behind it respect the vendor's
-    // delay too.
+    // long as the request does; when the request itself ends, it still waits the larger of the
+    // backoff and the vendor's stated time (at most the 72 hour horizon), so the requests queued
+    // behind it respect the vendor's delay too.
     const auto throttle = [&] {
         out.throttled = true;
         const Delay d = next_delay(in.attempt_no, in.retry_after, jitter);

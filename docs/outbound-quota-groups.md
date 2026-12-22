@@ -22,8 +22,9 @@ collide. The key is data an administrator states. It is never derived from the h
 
 ## The group hold
 
-A throttle answer holds the whole group for the time the vendor stated: every connection of the
-group meets the hold at its next claim and the claim is given back unsent. The hold has three rules.
+A throttle answer holds the whole group for the larger of the backoff and the vendor's stated
+time: every connection of the group meets the hold at its next claim and the claim is given back
+unsent. The hold has three rules.
 
 - **It only extends.** A second throttle with a shorter time changes nothing, and an answer read
   later never lowers a hold.
@@ -152,9 +153,9 @@ empty scope shares the bucket of the requests.
   only those.
 - **A connection moved to another group stays left out of claims until the old group's hold ends**,
   at most 72 hours: the sender learns a connection's group only from an attempt, and a left-out
-  connection is not attempted. The sender tracks at most 4096 connections in one leader term and
-  never drops one; a connection beyond that is never left out, so its held-group requests are
-  claimed and given back.
+  connection is not attempted. The sender's table of connections lives as long as the sender (one per
+  server process), holds at most 4096 connections and is never cleared or evicted; a connection
+  beyond that is never left out, so its held-group requests are claimed and given back.
 - **A give-back costs a claim and a release.** Work behind a held group or an exhausted budget is
   given back unsent until the wait ends; the known limits in [the sender](outbound-sender.md) say
   which connections the claim leaves out and what the attempt counter does.
