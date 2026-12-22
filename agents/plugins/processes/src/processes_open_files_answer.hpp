@@ -22,10 +22,12 @@
 #include <helper_budget.hpp> // HelperBudget, hash_unavailable
 #include <open_descriptors_hash.hpp>
 #include <open_descriptors_model.hpp>
+#include <row_byte_budget.hpp>
 
 #include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/agent/open_descriptor_hash.hpp>
 
+#include "processes_detail_rows.hpp" // kSummaryReserveBytes
 #include "processes_filters.hpp"
 #include "processes_open_files_rows.hpp"
 
@@ -63,6 +65,9 @@ template <typename Call>
 }
 
 /// The rows to write, the summary row last. An empty provenance is a complete answer.
+/// What an open_files answer may hold: the detail answer's 8 MiB, less the summary's reserve.
+inline constexpr std::size_t kOpenFilesMaxBytes = 8u * 1024u * 1024u;
+
 struct OpenFilesAnswer {
     std::vector<std::string> rows;
     std::string provenance;
@@ -100,7 +105,8 @@ template <typename Display, typename Hash>
 [[nodiscard]] OpenFilesAnswer
 build_open_files_answer(yuzu::agent::BoundedStatus listing_status,
                         const yuzu::shared::OpenDescriptorList& list, const Filters& filters,
-                        bool volume_map_complete, const Display& display, const Hash& hash) {
+                        bool volume_map_complete, const Display& display, const Hash& hash,
+                        std::size_t max_bytes) {
     using yuzu::agent::BoundedStatus;
     using yuzu::shared::EndpointState;
     namespace cause = open_files_cause;
@@ -122,6 +128,14 @@ build_open_files_answer(yuzu::agent::BoundedStatus listing_status,
     }
 
     bool hash_gap = false, hash_budget_cut = false, map_unevaluated = false;
+    yuzu::shared::RowByteBudget budget;
+    budget.max_bytes = max_bytes > kSummaryReserveBytes ? max_bytes - kSummaryReserveBytes : 0;
+    // A row past the cap is not written. Once one is refused, no later row is written, and no
+    // hash is started for a row that cannot be written: byte_budget names the cut.
+    const auto write = [&](std::string text) {
+        if (budget.charge(text.size() + 1))
+            out.rows.push_back(std::move(text));
+    };
     for (const yuzu::shared::ProcessDescriptors& p : list.processes) {
         if (filters.pid && p.pid != *filters.pid)
             continue;
@@ -167,6 +181,8 @@ build_open_files_answer(yuzu::agent::BoundedStatus listing_status,
             }
             if (verdict == FilterVerdict::no)
                 continue;
+            if (budget.refused)
+                continue;
             std::string sha256;
             if (d.kind == yuzu::shared::DescriptorKind::file) {
                 const DescriptorHash hashed = hash(p, d);
@@ -202,16 +218,16 @@ build_open_files_answer(yuzu::agent::BoundedStatus listing_status,
             yuzu::shared::Field<std::string> name = d.name;
             if (d.name)
                 name = shown.text;
-            out.rows.push_back(format_descriptor_row(p.pid, d, name, sha256, endpoint));
+            write(format_descriptor_row(p.pid, d, name, sha256, endpoint));
         }
 
         // Endpoints the OS ties to the process and not to one handle: no name, no file, no digest.
         for (const std::uint32_t index : p.pid_endpoints) {
             ++summary.descriptors;
             if ((filters.kind && *filters.kind != "socket") || filters.path || filters.sha256 ||
-                index >= list.endpoints.size())
+                index >= list.endpoints.size() || budget.refused)
                 continue;
-            out.rows.push_back(format_endpoint_row(p.pid, list.endpoints[index]));
+            write(format_endpoint_row(p.pid, list.endpoints[index]));
         }
     }
 
@@ -221,6 +237,8 @@ build_open_files_answer(yuzu::agent::BoundedStatus listing_status,
         causes.add_failure(cause::kProcessesNotRead);
     if (!list.endpoint_tables_complete)
         causes.add_failure(cause::kEndpointTables);
+    if (budget.refused)
+        causes.add_failure(cause::kByteBudget);
     if (hash_gap)
         causes.add_failure(cause::kHashUnavailable);
     if (hash_budget_cut)

@@ -245,11 +245,13 @@ struct Hashes {
 
 pr::OpenFilesAnswer answer(const OpenDescriptorList& list, const pr::Filters& filters, Hashes& hashes,
                            bool map_complete = true,
-                           BoundedStatus status = BoundedStatus::Completed) {
+                           BoundedStatus status = BoundedStatus::Completed,
+                           std::size_t max_bytes = pr::kOpenFilesMaxBytes) {
     return pr::build_open_files_answer(status, list, filters, map_complete, as_is,
                                        [&hashes](const ProcessDescriptors& p, const OpenDescriptor& d) {
                                            return hashes(p, d);
-                                       });
+                                       },
+                                       max_bytes);
 }
 
 pr::Filters filters_of(std::initializer_list<std::pair<const char*, std::string>> pairs) {
@@ -445,7 +447,8 @@ TEST_CASE("open_files answer: a path in device form under an incomplete volume m
         BoundedStatus::Completed, list, filters_of({{"path", "windows"}}), false, display,
         [](const ProcessDescriptors&, const OpenDescriptor&) {
             return pr::DescriptorHash{kDigest, false};
-        });
+        },
+        pr::kOpenFilesMaxBytes);
     REQUIRE(mapped.rows.size() == 2);
     CHECK(mapped.rows[0].find("|C:\\Windows\\a.dll|") != std::string::npos);
     CHECK(summary_of(mapped)[14] == "complete");
@@ -581,4 +584,43 @@ TEST_CASE("open_files answer: a joined socket row carries its endpoint", "[proce
     list.processes[0].rows[0].endpoint_index = 5;
     out = answer(list, {}, hashes);
     CHECK(fields_of(out.rows[0])[8].empty());
+}
+
+TEST_CASE("open_files answer: rows stop at the byte cap, with no hash for a row that cannot be written",
+          "[processes][agent]") {
+    Hashes hashes;
+    const auto list = listing({process(10, {file(3, "/a"), file(4, "/b"), file(5, "/c")})});
+    const auto whole = answer(list, {}, hashes);
+    REQUIRE(whole.rows.size() == 4);
+    const std::size_t row_bytes = whole.rows[0].size() + 1; // the three rows are one size
+    REQUIRE(whole.rows[1].size() + 1 == row_bytes);
+    REQUIRE(whole.rows[2].size() + 1 == row_bytes);
+
+    // Exactly two rows fit: the third is refused and its file is never hashed.
+    hashes.asked.clear();
+    auto out = answer(list, {}, hashes, true, BoundedStatus::Completed,
+                      pr::kSummaryReserveBytes + 2 * row_bytes);
+    REQUIRE(out.rows.size() == 3);
+    CHECK(hashes.asked == std::vector<std::uint64_t>{3, 4, 5}); // 5 was asked, then refused
+    CHECK(summary_of(out)[14] == "partial");
+    CHECK(summary_of(out)[15] == "byte_budget");
+    CHECK(out.provenance == "processes:open_files:byte_budget");
+
+    // One row fits: after the refusal of the second, the third is not even hashed.
+    hashes.asked.clear();
+    out = answer(list, {}, hashes, true, BoundedStatus::Completed, pr::kSummaryReserveBytes + row_bytes);
+    REQUIRE(out.rows.size() == 2);
+    CHECK(hashes.asked == std::vector<std::uint64_t>{3, 4});
+
+    // A cap that holds them all, to the byte, is complete.
+    hashes.asked.clear();
+    out = answer(list, {}, hashes, true, BoundedStatus::Completed,
+                 pr::kSummaryReserveBytes + 3 * row_bytes);
+    REQUIRE(out.rows.size() == 4);
+    CHECK(summary_of(out)[14] == "complete");
+
+    // A cap below the reserve writes no row and still ends with its summary.
+    out = answer(list, {}, hashes, true, BoundedStatus::Completed, 10);
+    REQUIRE(out.rows.size() == 1);
+    CHECK(summary_of(out)[15] == "byte_budget");
 }
