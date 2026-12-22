@@ -48,6 +48,10 @@ holders_test_() ->
        fun registry_crash_through_filter/0},
       {"registry: the same crash without the filter leaks (control)",
        fun registry_crash_without_filter_leaks_control/0},
+      {"upstream: sys:get_status shows no held or in-flight Guardian frame",
+       fun upstream_get_status_shows_no_guardian_frame/0},
+      {"upstream: a crash with Guardian frames held and in flight is redacted by the filter",
+       fun upstream_crash_through_filter/0},
       {"a child named `agent' of another supervisor is not touched",
        fun other_agent_child_unchanged/0}
      ]}.
@@ -193,6 +197,70 @@ crash_registry() ->
       end, 1, Reqs),
     ok = sys:resume(Pid),
     collect([{gen_server, terminate}, {proc_lib, crash}]).
+
+%%%===================================================================
+%%% Upstream: the Guardian hold
+%%%===================================================================
+
+%% Two frames for two agents with the drain window at one: the first is in flight
+%% (its worker waits inside the mocked client), the second is held. Both frames
+%% live only in the hold table; the process keeps their ids.
+with_guardian_frames(Fun) ->
+    catch meck:unload(yuzu_grpc_client),
+    application:set_env(yuzu_gw, guardian_forward_max_inflight, 1),
+    yuzu_gw_guardian_store:delete_table(),
+    ok = yuzu_gw_guardian_store:ensure_table(),
+    ok = meck:new(yuzu_grpc_client, [non_strict, no_link]),
+    Test = self(),
+    ok = meck:expect(yuzu_grpc_client, unary,
+                     fun(_Ctx, _Path, _Req, _Def, _Opts) ->
+                         Test ! {worker_in_client, self()},
+                         receive release -> {ok, #{acknowledged => true}, #{}}
+                         after 30000 -> {error, timeout}
+                         end
+                     end),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    try
+        ok = yuzu_gw_upstream:forward_guardian_message(
+               <<"agent-flight">>, #{plugin => <<"__guard__">>, payload => ?M_TOKEN}),
+        Worker = receive {worker_in_client, W} -> W after ?WAIT_MS -> error(no_worker) end,
+        ok = yuzu_gw_upstream:forward_guardian_message(
+               <<"agent-held">>, #{plugin => <<"__guard__">>, payload => ?M_CSR}),
+        _ = yuzu_gw_upstream:circuit_state(),
+        ?assertEqual(2, maps:get(count, yuzu_gw_guardian_store:counts())),
+        try Fun() after Worker ! release end
+    after
+        stop_named(yuzu_gw_upstream),
+        yuzu_gw_guardian_store:delete_table(),
+        catch meck:unload(yuzu_grpc_client),
+        application:unset_env(yuzu_gw, guardian_forward_max_inflight)
+    end.
+
+upstream_get_status_shows_no_guardian_frame() ->
+    with_guardian_frames(fun() ->
+        Status = unicode:characters_to_binary(io_lib:format("~0p", [sys:get_status(yuzu_gw_upstream)])),
+        [?assertNot(contains(Status, M)) || M <- ?MARKERS],
+        %% The state is the real one: the in-flight send and the held count are in it.
+        ?assert(contains(Status, <<"guardian_inflight">>)),
+        ?assert(contains(Status, <<"guardian_held">>))
+    end).
+
+%% The state is replaced by a term that wraps the real one, so the failing call's
+%% argument list (printed by OTP in the stacktrace) carries it whole.
+upstream_crash_through_filter() ->
+    ok = yuzu_gw_crash_redact:install(),
+    with_guardian_frames(fun() ->
+        capture_to_self(),
+        Pid = whereis(yuzu_gw_upstream),
+        ok = sys:suspend(Pid),
+        Pid ! guardian_tick,
+        _ = sys:replace_state(Pid, fun(S) -> {garbage, S} end),
+        ok = sys:resume(Pid),
+        Events = collect([{gen_server, terminate}, {proc_lib, crash}]),
+        assert_no_markers(Events),
+        [Crash] = by_label(Events, {proc_lib, crash}),
+        ?assert(contains(formatted(Crash), <<"function_clause">>))
+    end).
 
 %%%===================================================================
 %%% Other supervisors

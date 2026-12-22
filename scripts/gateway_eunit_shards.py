@@ -101,7 +101,9 @@ import re
 
 # Seconds per module with cover off, Linux, 2026-11-13 (see WEIGHT_HINTS above).
 WEIGHT_HINTS = {
+    "yuzu_gw_guardian_signal_tests": 29.8,  # Guardian hold signals, 41 tests, measured 29.8 s wall (niced, one module in its own VM), 2026-12-17
     "yuzu_gw_notify_ack_tests": 26.3,
+    "yuzu_gw_guardian_forward_tests": 26.2,  # Guardian hold, 101 tests, measured 26.2 s wall (niced, one module in its own VM), 2026-12-17
     "yuzu_gw_heartbeat_buffer_bound_tests": 20.7,
     "yuzu_gw_upstream_endpoint_tests": 20.0,  # #5648, measured 20.0 s on the same box, 2026-12-10
     "yuzu_gw_health_tests": 18.0,
