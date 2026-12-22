@@ -188,6 +188,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"device_identity", "device_name", kWin | kLin | kMac},
     {"device_identity", "domain", kWin | kLin | kMac},
     {"device_identity", "ou", kWin | kLin | kMac},
+    {"device_identity", "site", kWin},
     {"diagnostics", "log_level", kWin | kLin | kMac},
     {"diagnostics", "certificates", kWin | kLin | kMac},
     {"diagnostics", "connection_info", kWin | kLin | kMac},

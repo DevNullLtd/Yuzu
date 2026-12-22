@@ -53,7 +53,7 @@ namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 66> kPluginActionCatalogueB{{
+inline constexpr std::array<CommandCapability, 67> kPluginActionCatalogueB{{
     // ── hardware (agents/plugins/hardware/src/hardware_plugin.cpp) ────────
     // 13 actions, all pure fact-collection (manufacturer/model/BIOS/CPU/
     // memory/disks/drivers/drivers_inventory/serial+UUID, plus chassis/baseboard/swap/machine_id:
@@ -689,7 +689,7 @@ inline constexpr std::array<CommandCapability, 66> kPluginActionCatalogueB{{
     },
 
     // ── device_identity (agents/plugins/device_identity/src/device_identity_plugin.cpp) ──
-    // 3 actions (device_name/domain/ou). Read in full: NONE of the three
+    // 4 actions (device_name/domain/ou/site). Read in full: NONE of the four
     // writes anything — every branch on every OS only ever calls
     // ctx.write_output(). Classified ReadOnly/None against the code as
     // found, though the originating spec expected this plugin to contain a
@@ -719,6 +719,17 @@ inline constexpr std::array<CommandCapability, 66> kPluginActionCatalogueB{{
     {
         .plugin = "device_identity",
         .action = "ou",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Inventory",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::None,
+    },
+    {
+        .plugin = "device_identity",
+        .action = "site",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
         .securable = "Inventory",

@@ -286,7 +286,8 @@ FRAGMENT_FILES = [
 # imprint.find (ReadOnly/None, FileRetrieval:Read, High, gate AdminOrApproval, ForensicsRead): +1 on top of 278 = 279,
 # imprint.status (ReadOnly/None, FileRetrieval:Read, Low, gate None, ForensicsRead): +1 on top of 279 = 280.
 # Both ship enabled: no kill-switch seed.
-EXPECTED_TOTAL_ROWS = 280
+# device_identity.site (ReadOnly/None, Inventory:Read, Low, gate None): +1 on top of 280 = 281, re-derived by running this test.
+EXPECTED_TOTAL_ROWS = 281
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
 # with no catalogue row may carry — server-side handlers with no

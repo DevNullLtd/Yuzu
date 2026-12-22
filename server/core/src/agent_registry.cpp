@@ -1383,6 +1383,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"device_identity.device_name", "Machine hostname"},
         {"device_identity.domain", "DNS/AD domain and join status"},
         {"device_identity.ou", "Active Directory organizational unit path"},
+        {"device_identity.site", "Active Directory site (Windows)"},
         // discovery
         {"discovery.scan_subnet", "ARP scan + ping sweep of a subnet to find live hosts"},
         // firewall
