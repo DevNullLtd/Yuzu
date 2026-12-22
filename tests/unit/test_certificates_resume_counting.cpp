@@ -140,7 +140,7 @@ TEST_CASE("listing memo: an error and a page the stop cut are never kept, a list
     memo.keep("/r/a", fsw::ListFloor{}, 8, page_of({"x"}, false)); // below it: both are kept
     CHECK(memo.serve("/r", fsw::ListFloor{}, 8).has_value());
     CHECK(memo.serve("/r/a", fsw::ListFloor{}, 8).has_value());
-    memo.keep("/r/b", fsw::ListFloor{}, 8, page_of({"y"}, false)); // a sibling: /r/a is no longer on the path
+    memo.keep("/r/b", fsw::ListFloor{}, 8, page_of({"y"}, false)); // a sibling: /r/a is not on the path
     CHECK(memo.serve("/r", fsw::ListFloor{}, 8).has_value());
     CHECK(memo.serve("/r/b", fsw::ListFloor{}, 8).has_value());
     CHECK_FALSE(memo.serve("/r/a", fsw::ListFloor{}, 8).has_value());

@@ -4683,7 +4683,7 @@ TEST_CASE("a directory replaced before every slice is given up at the third rest
             CHECK(out.generation == 0); // the count starts again past the place
         }
     }
-    CHECK(gave_up_in == 3); // the first two restarts are read as before; the third is one too many
+    CHECK(gave_up_in == 3); // the first two restarts are read again; the third is one too many
     REQUIRE(generations.size() >= 3);
     CHECK(generations[0] == 1);
     CHECK(generations[1] == 2);
@@ -4988,7 +4988,7 @@ TEST_CASE("carry: a busy answer leaves the carry for the call that is not busy",
     CHECK(r.store.page_calls == 1);
 }
 
-TEST_CASE("carry: a plan that no longer holds the cursor's source reads none of the carry and keeps none of it",
+TEST_CASE("carry: a plan without the cursor's source reads none of the carry and keeps none of it",
           "[certificates_discover][carry]") {
     CarryRig r;
     FakeStore other;
