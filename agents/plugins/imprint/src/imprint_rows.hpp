@@ -56,10 +56,12 @@ inline constexpr std::size_t kStoreBytesPerRow = 2ull * 1024 * 1024;
 /// Bytes of one answer at most: every row at its line limit, and a newline after each.
 inline constexpr std::size_t kMaxAnswerBytes = kMaxAnswerRows * (kMaxLineBytes + 1);
 
-/// Rows of an `imprint.status` answer at most: indexing, three store figures and the baseline note, the capped kinds
-/// (exclusions, volumes, gaps), the three dropped counts, the `not_indexed` row, the coverage row and the trailer.
+/// Rows of an `imprint.status` answer at most: indexing, three store figures and the baseline note, the tag key's
+/// state and one tag row for each shown volume, the capped kinds (exclusions, volumes, gaps), the three dropped
+/// counts, the `not_indexed` row, the coverage row and the trailer.
 inline constexpr std::size_t kMaxExclusionRows = 32;
-inline constexpr std::size_t kMaxStatusRows = 5 + kMaxExclusionRows + kMaxVolumeRows + kMaxGapRows + 3 + 1 + 1 + 1;
+inline constexpr std::size_t kMaxStatusRows =
+    5 + 1 + kMaxVolumeRows + kMaxExclusionRows + kMaxVolumeRows + kMaxGapRows + 3 + 1 + 1 + 1;
 static_assert(kMaxStatusRows < kStoreRowsPerAgent && kMaxStatusRows * (kMaxLineBytes + 1) <= 1024 * 1024,
               "a status answer fits the store's row and byte caps");
 
@@ -135,7 +137,15 @@ struct Answer {
                        to_string(v.state), v.coverage_generation, v.last_reconcile_at, v.state_changed_at);
 }
 
-/// The volumes an answer shows: the first kMaxVolumeRows whose row fits a line. Every other volume is dropped,
+/// `tags|<mount>|capable=<yes|unproven>|written=<n>|hits=<n>|misses=<n>|refused=<n>`: what the tag work did on one
+/// volume (ADR-3019 D10). `capable=yes` once a tag write has succeeded there; `written` counts tags written, `hits`
+/// and `misses` the leads a hash confirmed and refuted, `refused` the completed tag calls a file refused.
+[[nodiscard]] inline std::string tags_row(const VolumeRecord& v) {
+    return std::format("tags|{}|capable={}|written={}|hits={}|misses={}|refused={}", field(v.mount_path),
+                       v.tag_capable ? "yes" : "unproven", v.tag_writes, v.tag_hits, v.tag_misses, v.tag_refusals);
+}
+
+/// The volumes an answer shows: the first kMaxVolumeRows whose row, and tag row, fit a line. Every other volume is dropped,
 /// and a dropped volume makes the remainder read as the whole device.
 struct ShownVolumes {
     std::vector<std::size_t> shown; ///< indexes into the snapshot's volumes
@@ -145,7 +155,8 @@ struct ShownVolumes {
 [[nodiscard]] inline ShownVolumes shown_volumes(const std::vector<VolumeRecord>& volumes) {
     ShownVolumes out;
     for (std::size_t i = 0; i < volumes.size(); ++i) {
-        if (out.shown.size() < kMaxVolumeRows && volume_row(volumes[i]).size() <= kMaxLineBytes)
+        if (out.shown.size() < kMaxVolumeRows && volume_row(volumes[i]).size() <= kMaxLineBytes &&
+            tags_row(volumes[i]).size() <= kMaxLineBytes)
             out.shown.push_back(i);
         else
             ++out.dropped;
@@ -320,6 +331,9 @@ struct StatusFacts {
     std::optional<int64_t> physical_bytes;
     std::optional<int64_t> entries;
     BaselineNote note{BaselineNote::starting};
+    /// The device tag key's state as the worker last saw it (`TagKeyCell`): ready, unsupported, unavailable:<reason>,
+    /// timeout, busy; empty before the first step with tags on.
+    std::string tag_key_state;
 };
 
 /// The failed status answer: the store could not be read, so there is no row but the trailer.
@@ -340,7 +354,8 @@ struct StatusFacts {
 
 /// The answer to `imprint.status` from `snapshot`, which was read in one store call with the seen exclusions:
 ///   indexing|state|<state>, store|data_bytes|<n|unknown>, store|physical_bytes|..., store|entries|...,
-///   baseline|<note>, exclusion|<dir>|not_seen (an excluded directory no walk has reached, at most
+///   baseline|<note>, tags|key|<off|pending|ready|unsupported|unavailable:<reason>|timeout|busy>, one
+///   tags|<mount>|... row for each shown volume (`tags_row`), exclusion|<dir>|not_seen (an excluded directory no walk has reached, at most
 ///   kMaxExclusionRows, then `exclusions_dropped|<n>`), the volume, gap and `not_indexed` rows of `imprint.find`,
 ///   the coverage row (`off=1` while the switch is off), and `status|ok|-|volumes=|gaps=|exclusions=|rows=` last.
 [[nodiscard]] inline Answer answer_status(const std::expected<AnswerSnapshot, std::string>& snapshot,
@@ -354,13 +369,18 @@ struct StatusFacts {
     AnswerBuilder out;
     std::vector<std::string> rows{std::format("indexing|state|{}", to_string(facts.state)),
                                   figure("data_bytes", facts.data_bytes), figure("physical_bytes", facts.physical_bytes),
-                                  figure("entries", facts.entries), std::format("baseline|{}", to_string(facts.note))};
+                                  figure("entries", facts.entries), std::format("baseline|{}", to_string(facts.note)),
+                                  std::format("tags|key|{}", !snap.settings.tags_enabled     ? std::string{"off"}
+                                                             : facts.tag_key_state.empty() ? std::string{"pending"}
+                                                                                           : facts.tag_key_state)};
     for (const auto& dir : snap.settings.excluded_dirs) {
         if (!exclusion_seen(dir, snap.seen_exclusions, fold))
             out.add(RowKind::exclusion, std::format("exclusion|{}|not_seen", field(dir)));
     }
     out.add(RowKind::fixed, std::format("exclusions_dropped|{}", out.cut(RowKind::exclusion)));
     const ShownVolumes shown = shown_volumes(snap.volumes);
+    for (const auto i : shown.shown)
+        rows.push_back(tags_row(snap.volumes[i]));
     add_volume_rows(out, snap.volumes, shown);
     add_gap_rows(out, remainder_rows(snap, shown));
     AnswerReasons reasons;
@@ -410,8 +430,8 @@ namespace detail {
 
 /// The kinds of row this build writes that answer_state counts nothing from and reads no field of.
 [[nodiscard]] inline bool is_ignored_kind(std::string_view kind) noexcept {
-    return kind == "indexing" || kind == "store" || kind == "baseline" || kind == "exclusions_dropped" ||
-           kind == "gaps_dropped";
+    return kind == "indexing" || kind == "store" || kind == "baseline" || kind == "tags" ||
+           kind == "exclusions_dropped" || kind == "gaps_dropped";
 }
 
 [[nodiscard]] inline std::optional<int64_t> whole_number(std::string_view text) {

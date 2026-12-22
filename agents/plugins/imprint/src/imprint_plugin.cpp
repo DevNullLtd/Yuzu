@@ -515,17 +515,20 @@ private:
         std::shared_ptr<imprint::ImprintDb> db;
         std::shared_ptr<imprint::StepFlags> steps;
         std::shared_ptr<NoteCell> note;
+        std::shared_ptr<imprint::TagKeyCell> key_cell;
         {
             std::lock_guard lock(mu_);
             db = db_;
             steps = steps_;
             note = note_;
+            key_cell = key_cell_;
         }
         if (!db)
             return finish_answer(ctx, imprint::status_failed("store_unavailable"), "store_unavailable");
         const auto snapshot = db->answer_snapshot({}, imprint::AnswerRead{.seen_exclusions = true});
         imprint::StatusFacts facts;
         facts.note = note->value.load();
+        facts.tag_key_state = key_cell->get();
         if (snapshot) {
             facts.state = db->indexing_state_now(snapshot->settings, free_disk_bytes(db->path(), steps->shutdown_flag()));
             const auto bytes = db->storage_bytes();

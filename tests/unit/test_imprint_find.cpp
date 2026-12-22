@@ -143,7 +143,7 @@ TEST_CASE("imprint find: the bounds are the stated ones and an answer fits its c
     CHECK(kMaxAnswerRows == 245);
     CHECK(kMaxLineBytes == 4096);
     CHECK(kMaxAnswerBytes == 245 * 4097);
-    CHECK(kMaxStatusRows == 83);
+    CHECK(kMaxStatusRows == 100);
 }
 
 TEST_CASE("imprint find: row 200 of a kind is kept and row 201 is cut and counted", "[imprint][find][rows]") {
@@ -805,11 +805,49 @@ TEST_CASE("imprint status: the figures, the baseline note and the counted traile
     CHECK(a.rows[2] == "store|physical_bytes|8192");
     CHECK(a.rows[3] == "store|entries|7");
     CHECK(a.rows[4] == "baseline|running");
+    CHECK(a.rows[5] == "tags|key|pending"); // tags are on by default and no step has opened the key
     CHECK(a.rows.back() == "status|ok|-|volumes=1|gaps=0|exclusions=0|rows=" + std::to_string(a.rows.size() - 1));
     CHECK(a.complete);
     const auto state = answer_state(a.rows);
     CHECK(state.known);
     CHECK(state.complete);
+}
+
+TEST_CASE("imprint status: the tag key's state, and a tag row for each shown volume", "[imprint][find][status][tag]") {
+    auto a_vol = in_state("/a", VolumeState::current, 1);
+    auto b_vol = in_state("/b", VolumeState::current, 2);
+    b_vol.tag_capable = true;
+    b_vol.tag_writes = 5;
+    b_vol.tag_hits = 3;
+    b_vol.tag_misses = 1;
+    b_vol.tag_refusals = 2;
+    auto snap = snapshot_of({{a_vol, {}}, {b_vol, {}}});
+    auto facts = facts_of();
+    facts.tag_key_state = "unavailable:foreign_owner";
+    const auto a = answer_status(snap, facts, kFold);
+    CHECK(lines_starting(a, "tags|key|") == std::vector<std::string>{"tags|key|unavailable:foreign_owner"});
+    CHECK(lines_starting(a, "tags|/") ==
+          std::vector<std::string>{"tags|/a|capable=unproven|written=0|hits=0|misses=0|refused=0",
+                                   "tags|/b|capable=yes|written=5|hits=3|misses=1|refused=2"});
+    CHECK(answer_state(a.rows).known); // the tag rows are rows this build writes
+    // The switch off says off whatever the key's state was, and the per-volume rows stay.
+    snap.settings.tags_enabled = false;
+    const auto off = answer_status(snap, facts, kFold);
+    CHECK(lines_starting(off, "tags|key|") == std::vector<std::string>{"tags|key|off"});
+    CHECK(lines_starting(off, "tags|/").size() == 2);
+    // A key whose state is not yet known reads pending.
+    snap.settings.tags_enabled = true;
+    facts.tag_key_state.clear();
+    CHECK(lines_starting(answer_status(snap, facts, kFold), "tags|key|") == std::vector<std::string>{"tags|key|pending"});
+}
+
+TEST_CASE("imprint status: a volume whose tag row does not fit a line is dropped with its volume row",
+          "[imprint][find][status][tag]") {
+    auto snap = snapshot_of({{in_state("/" + std::string(4040, 'm'), VolumeState::current, 1), {}}});
+    const auto a = answer_status(snap, facts_of(), kFold);
+    for (const auto& row : a.rows)
+        CHECK(row.size() <= kMaxLineBytes);
+    CHECK(answer_state(a.rows).known);
 }
 
 TEST_CASE("imprint status: a figure that could not be read is unknown, never zero", "[imprint][find][status]") {
