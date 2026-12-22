@@ -1645,10 +1645,17 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
                 // catalogue fault on this server-chosen pair (the same mapping as
                 // respond_echo_dispatch_denied in dashboard_routes.cpp, injected by server.cpp).
                 res.status = denial_status_fn_ ? denial_status_fn_(outcome) : 500;
-                const std::string message = std::format(
-                    "Not permitted: {}. {} of {} change(s) were sent, the rest were not.", token,
-                    applied, total);
-                push_refusal(res, message, message);
+                // A refusal that is not a grant verdict (four-eyes) takes the wording of its cause.
+                const std::string cause =
+                    denial_text_fn_ ? denial_text_fn_(outcome) : std::string{};
+                const std::string message =
+                    cause.empty()
+                        ? std::format(
+                              "Not permitted: {}. {} of {} change(s) were sent, the rest were not.",
+                              token, applied, total)
+                        : std::format("{}. {} of {} change(s) were sent, the rest were not.", cause,
+                                      applied, total);
+                push_refusal(res, html_escape(message), message);
                 count("dispatch_denied");
                 return;
             }

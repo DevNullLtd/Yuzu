@@ -12,6 +12,7 @@
  */
 
 #include "auth_routes.hpp"
+#include "mcp_stream.hpp"
 
 #include "analytics_event_store.hpp"
 #include "api_token_store.hpp"
@@ -35,6 +36,7 @@
 #include <yuzu/server/server.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <httplib.h>
 #include <libpq-fe.h>
 #include <nlohmann/json.hpp>
@@ -1174,6 +1176,98 @@ TEST_CASE("AuthRoutes::require_permission - supervised MCP token gets approval_r
     }
 }
 
+// PR 1.8: OutboundRequest:Execute joined the supervised-tier requires_approval() list. A submit
+// queues a call to an external service, so a supervised MCP token held by an administrator must
+// not use POST /api/v1/outbound/requests to skip the ticket the MCP tool asks for. On a REST
+// transport require_permission applies the same predicate and answers 403, and the answer names
+// the MCP tool, the caller key and the approver. The operator and readonly tiers are refused by the
+// tier policy itself (Execute is not Read). The reads are untouched. PR 1.9 added OutboundRequest:Write (cancel and resolve) to the same list.
+TEST_CASE("AuthRoutes::require_permission - a supervised MCP token cannot submit an outbound "
+          "request over REST, and is pointed at the MCP tool",
+          "[pg][auth_routes][scope][mcp]") {
+    AuthRoutesFixture fix;
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+                   .count();
+    auto sup =
+        fix.api_tokens->create_token("mcp-ob-sup", "test_user", now + 3600, "", "supervised");
+    auto op = fix.api_tokens->create_token("mcp-ob-op", "test_user", now + 3600, "", "operator");
+    auto ro = fix.api_tokens->create_token("mcp-ob-ro", "test_user", now + 3600, "", "readonly");
+    REQUIRE(sup.has_value());
+    REQUIRE(op.has_value());
+    REQUIRE(ro.has_value());
+
+    {
+        auto req = request_with_header("Authorization", "Bearer " + *sup);
+        req.method = "POST";
+        req.path = "/api/v1/outbound/requests"; // a REST (non-MCP) transport
+        httplib::Response res;
+        CHECK_FALSE(fix.ar->require_permission(req, res, "OutboundRequest", "Execute"));
+        CHECK(res.status == 403);
+        CHECK(res.body.find("approval") != std::string::npos);
+        CHECK(res.body.find("submit_outbound_request") != std::string::npos);
+        CHECK(res.body.find("caller_key") != std::string::npos);
+    }
+    for (const auto* raw : {&*op, &*ro}) {
+        auto req = request_with_header("Authorization", "Bearer " + *raw);
+        req.method = "POST";
+        req.path = "/api/v1/outbound/requests";
+        httplib::Response res;
+        CHECK_FALSE(fix.ar->require_permission(req, res, "OutboundRequest", "Execute"));
+        CHECK(res.status == 403);
+    }
+    {
+        // The reads are not approval-gated by the policy table.
+        auto req = request_with_header("Authorization", "Bearer " + *sup);
+        req.path = "/api/v1/outbound/requests";
+        httplib::Response res;
+        CHECK(fix.ar->require_permission(req, res, "OutboundRequest", "Read"));
+        CHECK(res.body.find("approval") == std::string::npos);
+    }
+}
+
+// PR 1.9: OutboundRequest:Write (cancel and resolve) is on the same list. A supervised MCP-tier
+// token held by an administrator must not end or resolve a request over REST with no ticket; an
+// operator or readonly MCP-tier token never reaches Write; a service-scoped token is refused by
+// the service-scope default-deny. The submit permission (Execute) and the reads keep their rules.
+TEST_CASE("AuthRoutes::require_permission - MCP-tier and service-scoped tokens cannot cancel or "
+          "resolve an outbound request over REST",
+          "[pg][auth_routes][scope][mcp]") {
+    AuthRoutesFixture fix;
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+    auto sup = fix.api_tokens->create_token("mcp-obw-sup", "test_user", now + 3600, "", "supervised");
+    auto op = fix.api_tokens->create_token("mcp-obw-op", "test_user", now + 3600, "", "operator");
+    auto ro = fix.api_tokens->create_token("mcp-obw-ro", "test_user", now + 3600, "", "readonly");
+    auto svc = fix.api_tokens->create_token("obw-svc", "test_user", now + 3600, "svc-outbound", "");
+    REQUIRE(sup.has_value());
+    REQUIRE(op.has_value());
+    REQUIRE(ro.has_value());
+    REQUIRE(svc.has_value());
+
+    for (const auto* path : {"/api/v1/outbound/requests/0b9b1f0e-6f0a/cancel",
+                             "/api/v1/outbound/requests/0b9b1f0e-6f0a/resolve"}) {
+        INFO(path);
+        {
+            auto req = request_with_header("Authorization", "Bearer " + *sup);
+            req.method = "POST";
+            req.path = path; // a REST (non-MCP) transport
+            httplib::Response res;
+            CHECK_FALSE(fix.ar->require_permission(req, res, "OutboundRequest", "Write"));
+            CHECK(res.status == 403);
+            CHECK(res.body.find("approval") != std::string::npos);
+        }
+        for (const auto* raw : {&*op, &*ro, &*svc}) {
+            auto req = request_with_header("Authorization", "Bearer " + *raw);
+            req.method = "POST";
+            req.path = path;
+            httplib::Response res;
+            CHECK_FALSE(fix.ar->require_permission(req, res, "OutboundRequest", "Write"));
+            CHECK(res.status == 403);
+        }
+    }
+}
+
 // Complement of the above: on the MCP JSON-RPC transport the C8 gate in
 // mcp_server.cpp is the authoritative approval gate for create_api_token
 // (ticket-then-recall, #289), so require_permission must NOT re-deny it here.
@@ -2294,6 +2388,133 @@ TEST_CASE("revalidate_stream: a dead cookie FALLS THROUGH to a live token",
     req.set_header("Cookie", "yuzu_session=dead-and-gone");
     req.set_header("Authorization", "Bearer " + token);
     CHECK(f.ar->revalidate_stream(req, "test_user", auth::CredentialReadMode::kCached) == auth::CredentialCheck::kValid);
+}
+
+TEST_CASE("revalidate_attached: a stream's recheck answers for the credential it was opened with",
+          "[pg][auth][stream]") {
+    namespace mcp = yuzu::server::mcp;
+    AuthRoutesFixture f;
+    const auto tier = GENERATE(std::string{}, std::string{"readonly"});
+    const auto scope = GENERATE(std::string{}, std::string{"web"});
+    INFO("tier=" << tier << " scope=" << scope);
+    const auto expiry = service_scope_flip_now_epoch() + 3600;
+    auto token = f.api_tokens->create_token("unit-test", "test_user", expiry, scope, tier);
+    REQUIRE(token.has_value());
+    auto cookie = f.auth_mgr.authenticate("test_user", "test_password");
+    REQUIRE(cookie.has_value());
+    const mcp::StreamRevalidateFn recheck = [&f](const httplib::Request& r,
+                                                 const std::string& principal) {
+        return f.ar->revalidate_stream(r, principal, auth::CredentialReadMode::kCached);
+    };
+    httplib::Request req;
+    req.set_header("Cookie", "yuzu_session=" + *cookie);
+    req.set_header("Authorization", "Bearer " + *token);
+    request_pin::end_request(); // a content provider runs outside any request scope
+
+    const auto by_cookie = f.ar->resolve_session(req);
+    REQUIRE(by_cookie.has_value());
+    REQUIRE(by_cookie->api_token_id.empty());
+    const auto by_token =
+        f.ar->resolve_session(request_with_header("Authorization", "Bearer " + *token));
+    REQUIRE(by_token.has_value());
+    REQUIRE_FALSE(by_token->api_token_id.empty());
+
+    CHECK(mcp::revalidate_attached(recheck, *by_cookie, req, "test_user") ==
+          auth::CredentialCheck::kValid);
+    CHECK(mcp::revalidate_attached(recheck, *by_token, req, "test_user") ==
+          auth::CredentialCheck::kValid);
+    REQUIRE(f.auth_mgr.invalidate_session(*cookie));
+    CHECK(mcp::revalidate_attached(recheck, *by_cookie, req, "test_user") ==
+          auth::CredentialCheck::kRevoked);
+    // A token-opened stream is unaffected by a dead cookie on its attach request.
+    CHECK(mcp::revalidate_attached(recheck, *by_token, req, "test_user") ==
+          auth::CredentialCheck::kValid);
+    CHECK(request_pin::first_actor() == nullptr); // the recheck leaves no pin behind
+
+    // Revoking the attach token ends the stream even with a live cookie on the request.
+    const auto fresh = f.auth_mgr.authenticate("test_user", "test_password");
+    REQUIRE(fresh.has_value());
+    httplib::Request with_live_cookie;
+    with_live_cookie.set_header("Cookie", "yuzu_session=" + *fresh);
+    with_live_cookie.set_header("Authorization", "Bearer " + *token);
+    REQUIRE(f.api_tokens->revoke_token(by_token->api_token_id));
+    CHECK(mcp::revalidate_attached(recheck, *by_token, with_live_cookie, "test_user") ==
+          auth::CredentialCheck::kRevoked);
+}
+
+TEST_CASE("revalidate_attached: a recheck looks up only the attach token", "[pg][auth][stream]") {
+    namespace mcp = yuzu::server::mcp;
+    AuthRoutesFixture f;
+    const auto attach = f.mint_token();
+    const auto other = f.mint_token();
+    const mcp::StreamRevalidateFn recheck = [&f](const httplib::Request& r,
+                                                 const std::string& principal) {
+        return f.ar->revalidate_stream(r, principal, auth::CredentialReadMode::kAuthoritative);
+    };
+    httplib::Request req;
+    req.set_header("Authorization", "Bearer " + attach);
+    req.set_header("X-Yuzu-Token", other);
+    request_pin::end_request();
+    const auto admitted = f.ar->resolve_session(req);
+    REQUIRE(admitted.has_value());
+    {
+        yuzu::server::pg::PgConn saboteur{PQconnectdb(f.api_tokens.dsn().c_str())};
+        REQUIRE(PQstatus(saboteur.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult r{
+            PQexec(saboteur.get(), "DROP TABLE api_token_store.api_tokens")};
+        REQUIRE(r.ok());
+    }
+    // The attach token cannot be read: unknown. With it absent from the request, the other
+    // token is not read at all, so an unreadable store does not soften the refusal.
+    CHECK(mcp::revalidate_attached(recheck, *admitted, req, "test_user") ==
+          auth::CredentialCheck::kIndeterminate);
+    CHECK(mcp::revalidate_attached(recheck, *admitted, request_with_header("X-Yuzu-Token", other),
+                                   "test_user") == auth::CredentialCheck::kRevoked);
+}
+
+TEST_CASE("revalidate_attached: a recheck that throws leaves no request scope open",
+          "[auth][stream]") {
+    namespace mcp = yuzu::server::mcp;
+    const mcp::StreamRevalidateFn throwing = [](const httplib::Request&,
+                                                const std::string&) -> mcp::StreamRevalidate {
+        throw std::runtime_error("recheck");
+    };
+    request_pin::end_request();
+    CHECK_THROWS_AS(mcp::revalidate_attached(throwing, auth::Session{}, httplib::Request{}, "u"),
+                    std::runtime_error);
+    CHECK_FALSE(request_pin::current().open);
+}
+
+TEST_CASE("revalidate_attached: the recheck follows the attach token",
+          "[pg][auth][stream]") {
+    namespace mcp = yuzu::server::mcp;
+    AuthRoutesFixture f;
+    const auto tier = GENERATE(std::string{}, std::string{"readonly"});
+    const auto scope = GENERATE(std::string{}, std::string{"web"});
+    const auto mode =
+        GENERATE(auth::CredentialReadMode::kCached, auth::CredentialReadMode::kAuthoritative);
+    INFO("tier=" << tier << " scope=" << scope << " mode=" << static_cast<int>(mode));
+    const auto expiry = service_scope_flip_now_epoch() + 3600;
+    // Only an MCP-tier token can open an MCP stream (mcp_admission.hpp).
+    auto first = f.api_tokens->create_token("unit-test", "test_user", expiry, {}, "readonly");
+    REQUIRE(first.has_value());
+    auto second = f.api_tokens->create_token("unit-test", "test_user", expiry, scope, tier);
+    REQUIRE(second.has_value());
+    const mcp::StreamRevalidateFn recheck = [&f, mode](const httplib::Request& r,
+                                                       const std::string& principal) {
+        return f.ar->revalidate_stream(r, principal, mode);
+    };
+    httplib::Request req;
+    req.set_header("Authorization", "Bearer " + *first);
+    req.set_header("X-Yuzu-Token", *second);
+    request_pin::end_request();
+    const auto admitted = f.ar->resolve_session(req);
+    REQUIRE(admitted.has_value());
+    CHECK(mcp::revalidate_attached(recheck, *admitted, req, "test_user") ==
+          auth::CredentialCheck::kValid);
+    REQUIRE(f.api_tokens->revoke_token(admitted->api_token_id));
+    CHECK(mcp::revalidate_attached(recheck, *admitted, req, "test_user") ==
+          auth::CredentialCheck::kRevoked);
 }
 
 TEST_CASE("revalidate_stream: X-Yuzu-Token is honoured alongside a dead Bearer",

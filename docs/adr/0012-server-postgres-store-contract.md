@@ -694,3 +694,23 @@ rows, with no actor; an actor needs a day, or a forward step of the database clo
 reaps carry no check and write no audit row, which makes the per-id `DELETE` of a missing group's id an unaudited
 exit from a decline. The reap is irreversible except from a backup, so the whole database
 is dumped and restored together.
+
+## Update (2026-12-16) -- an eleventh query owner: FourEyesState
+
+An eleventh query owner: `FourEyesState` (`four_eyes_state.{hpp,cpp}`, #6498, ADR-1009), the ONLY reader
+and writer of `approval_manager.four_eyes_state` (one row, `id = 1`, created by the approval store's
+migration v5). It follows the shape of `CredentialChangeOwner` and `MfaDisableOwner`: one
+`pool.with_txn_for` on one lease, a transaction-local `lock_timeout` and `statement_timeout`, and a
+transaction-level advisory lock (`pg_advisory_xact_lock`) so two servers decide one at a time. Its own SQL
+names ONE schema, `approval_manager`. The critical audit row is written on the SAME connection by the audit
+store's own in-transaction writer (`AuditStore::log_in_txn`, through `four_eyes_critical_audit.hpp`), not
+by SQL in this class, so the state change and its `four_eyes.enabled` / `four_eyes.disabled` row commit or
+abort together and no per-store class gained a cross-schema method. As with the other owners it is correct
+only because `ApprovalManager` and `AuditStore` share ONE pool/database (ADR-0006): a split fails the
+statement closed and changes nothing. `ApprovalManager` itself never reads or writes the table. Migration v6
+adds a trigger on the table that refuses a direct SQL turn-off and a delete of an on row unless the
+transaction set `yuzu.four_eyes_transition`, which `transition` does, and refuses any `TRUNCATE` whatever the
+setting; it is a guard against an
+accidental edit, not tamper-proof (ADR-1009, "What P1 records as residual"). There is one refresh thread
+(`four_eyes_state.refresh`, a `ReplicaSafe` row in `background_jobs.hpp`), started in `run()` and joined in
+`stop()`.

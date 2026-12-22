@@ -1,6 +1,6 @@
 /**
  * test_file_search_ntfs_source.cpp -- one slice over a volume's NTFS file records
- * (agents/plugins/file_search/src/file_search_ntfs_source.hpp), proven over a fake volume: fake pages, fake
+ * (agents/plugins/files/src/file_search_ntfs_source.hpp), proven over a fake volume: fake pages, fake
  * names answers and a fake clock. No volume, thread, real clock or sleep.
  *
  * MUTATION NOTES (each case FAILS if the named production rule is removed):

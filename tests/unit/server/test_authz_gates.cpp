@@ -23,6 +23,7 @@
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 #include "rbac_store.hpp"
+#include "tag_routes.hpp"
 #include "tag_store.hpp"
 #include "test_api_token_pg_helper.hpp"  // ApiTokenStorePg
 #include "test_mgmt_group_pg_helper.hpp" // ManagementGroupStorePg
@@ -49,6 +50,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
@@ -1010,9 +1012,12 @@ TEST_CASE("require_fleet_read: Enrollment:Read under seeded defaults => 403 for 
     }
 }
 
-// The eight literal securables fleet-read callers use (all Read). Seeded ITServiceOwner holds
-// seven; Enrollment is the documented exception. Revoking one pair refuses only that pair.
-TEST_CASE("require_fleet_read: ceiling over the eight fleet-read securables - seeded and after "
+// Nine of the literal securables fleet-read callers use (all Read; Tag joined with the tag query
+// routes). Seeded ITServiceOwner holds eight; Enrollment is the documented exception. Revoking one
+// pair refuses only that pair. For Tag the gate itself would admit a service-scoped token narrowed
+// to its ceiling: it is the routes' own deny-first step that keeps such a token out (see the tag
+// query real-gate case below), so this pin is what makes that deny load-bearing.
+TEST_CASE("require_fleet_read: ceiling over the nine fleet-read securables - seeded and after "
           "a single-pair revoke",
           "[pg][auth_routes][authz_gates][service_scope]") {
     YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
@@ -1021,7 +1026,7 @@ TEST_CASE("require_fleet_read: ceiling over the eight fleet-read securables - se
     const auto svc = r.mint("printers");
     const std::vector<std::string> securables = {"Execution", "Infrastructure", "Response",
                                                  "Inventory", "Policy",         "GuaranteedState",
-                                                 "Workflow",  "Enrollment"};
+                                                 "Workflow",  "Enrollment",     "Tag"};
     const auto admitted = [&](const std::string& securable) {
         auto req = bearer_request(svc);
         httplib::Response res;
@@ -1043,7 +1048,7 @@ TEST_CASE("require_fleet_read: ceiling over the eight fleet-read securables - se
             ++admits;
         }
     }
-    CHECK(admits == 7);
+    CHECK(admits == 8);
 
     REQUIRE(r.rbac.remove_permission("ITServiceOwner", "Policy", "Read").has_value());
     for (const auto& s : securables) {
@@ -1052,6 +1057,80 @@ TEST_CASE("require_fleet_read: ceiling over the eight fleet-read securables - se
             CHECK_FALSE(admitted(s));
         else
             CHECK(admitted(s));
+    }
+}
+
+// POST /api/tags/query over the REAL gate (the legacy route, registered the way server.cpp wires
+// it: the service-scoped deny closure then `require_fleet_read` as the sole gate). Tags in the rig:
+// service=printers on a_p, a_c1 and a_s. P's subtree is {a_p, a_c1, a_c2}; S is {a_s}.
+TEST_CASE("POST /api/tags/query over the real gate: a group-scoped operator sees exactly its "
+          "subtree, a global holder and RBAC-off see all, a service-scoped token is refused",
+          "[pg][auth_routes][authz_gates][tag]") {
+    YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
+    GatesRig r{rbac_db_.dsn()};
+    REQUIRE(r.rbac.create_role({"TagReader", "", false, 0}).has_value());
+    REQUIRE(r.rbac.set_permission({"TagReader", "Tag", "Read", "allow"}).has_value());
+
+    yuzu::server::test::TestRouteSink sink;
+    tag::Deps deps;
+    deps.store = &r.tags;
+    deps.fleet_read_fn = [&r](const httplib::Request& req, httplib::Response& res,
+                              const std::string& type,
+                              const std::string& op) -> authz::FleetReadGate {
+        auto result = r.ar->require_fleet_read(req, res, type, op);
+        if (!result)
+            return {};
+        return {true, result->visible_for_query()};
+    };
+    deps.deny_service_scoped_fn = [&r](const httplib::Request& req, httplib::Response& res,
+                                       const std::string& action, const std::string& message,
+                                       const std::string& target_type,
+                                       const std::string& target_id) -> bool {
+        return r.ar->deny_service_scoped_session(req, res, action, message, target_type,
+                                                 target_id);
+    };
+    // The legacy route's other gates are not under test here; a permissive perm_fn would mask a
+    // stacked global gate only if it were consulted, so make any consultation a hard failure.
+    deps.perm_fn = [](const httplib::Request&, httplib::Response& res, const std::string&,
+                      const std::string&) {
+        res.status = 500;
+        return false;
+    };
+    tag::register_tag_routes(sink, deps);
+
+    const auto ids_for = [&](const std::string& token, int expect_status) {
+        auto res = sink.dispatch("POST", "/api/tags/query", R"({"key":"service"})",
+                                 "application/json", {{"Authorization", "Bearer " + token}});
+        REQUIRE(res);
+        CHECK(res->status == expect_status);
+        std::set<std::string> ids;
+        if (res->status == 200) {
+            for (const auto& a : nlohmann::json::parse(res->body)["agents"])
+                ids.insert(a.get<std::string>());
+        } else {
+            CHECK(res->body.find("a_") == std::string::npos); // no id in any refusal body
+        }
+        return ids;
+    };
+
+    SECTION("a group-scoped holder is admitted and filtered to the group's subtree") {
+        r.group_assign(r.gP, "minter", "TagReader");
+        CHECK(ids_for(r.mint(), 200) == std::set<std::string>{"a_p", "a_c1"});
+    }
+    SECTION("a global holder sees every tagged agent") {
+        REQUIRE(r.rbac.assign_role({"user", "minter", "TagReader"}).has_value());
+        CHECK(ids_for(r.mint(), 200) == std::set<std::string>{"a_p", "a_c1", "a_s"});
+    }
+    SECTION("a caller with no Tag:Read grant is refused") {
+        CHECK(ids_for(r.mint(), 403).empty());
+    }
+    SECTION("a service-scoped token is refused even with a global Tag:Read grant") {
+        REQUIRE(r.rbac.assign_role({"user", "minter", "TagReader"}).has_value());
+        CHECK(ids_for(r.mint("printers"), 403).empty());
+    }
+    SECTION("with RBAC enforcement off the route still answers for an admin session") {
+        REQUIRE(r.rbac.set_rbac_enabled(false).has_value());
+        CHECK(ids_for(r.mint(), 200) == std::set<std::string>{"a_p", "a_c1", "a_s"});
     }
 }
 

@@ -41,6 +41,8 @@ struct HttpShape {
         return {500, false};
     case S::kStoreFailed:
         return {503, true};
+    case S::kDispatchDeniedRetryable: // a read failed (the four-eyes state): the same 500 a send-time refusal gives
+        return {500, true};
     case S::kWorkflowNotFound:
     case S::kDestructiveNoVisibleTarget:
         return {404, false};
@@ -77,7 +79,7 @@ std::string error_body(httplib::Response& res, const WorkflowExecuteOutcome& o, 
     const std::string cid = detail::ensure_correlation_id(res);
     detail::A4ErrorOpts opts;
     if (retry_hint)
-        opts.retry_after_ms = 5000;
+        opts.retry_after_ms = kRetryableDenialRetryAfterMs;
     opts.remediation = remediation;
     auto j = nlohmann::json::parse(detail::error_json_a4(code, o.message, cid, opts));
     if (j.contains("error") && j["error"].is_object()) {

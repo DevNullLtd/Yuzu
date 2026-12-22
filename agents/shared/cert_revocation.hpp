@@ -3,7 +3,7 @@
  * (`decode_crl`, RFC 5280) and the decoder of one DER OCSPResponse (`decode_ocsp_response`, RFC 6960). Pure and
  * portable: no I/O, no library, nothing fetched. Both are built on the DER reader of cert_der.hpp and fill an
  * ObjectRecord the way decode_ssh does: id the SHA-256 of the exact bytes, decode `ok` and
- * `walked_as_certificate` set on acceptance. `kind` is left to the caller, which stamps it.
+ * `walked_as_object` set on acceptance. `kind` is left to the caller, which stamps it.
  *
  * ACCEPTANCE is strict and structural. The bytes are one definite-length, minimally encoded DER SEQUENCE and
  * nothing after it, every TLV of it reads to a nesting depth of der::kMaxDepth, and the shape of the outer
@@ -13,7 +13,7 @@
  * a revocation reason (one defined CRLReason), the authority key identifier (DER inside an OCTET STRING, held to
  * the same framing, depth and field rules) and each carried certificate (read whole by walk_certificate).
  * A CRL's extensions and its entries' extensions need a version-2 list, and its inner and outer signature
- * algorithms are the same bytes. Anything else is returned as a record with `walked_as_certificate` false.
+ * algorithms are the same bytes. Anything else is returned as a record with `walked_as_object` false.
  * Signatures are read and never verified.
  *
  * BOUNDS. No count is read from the bytes: a revoked entry or a single response is found by walking the TLVs,
@@ -22,7 +22,7 @@
  * algorithm and times are read into short-lived strings that are not kept). An object over kMaxObjectBytes is
  * not read, and an object with a name (issuer or responder) over kMaxPropBytes, or a key identifier or responder key
  * over kMaxKeyIdBytes (kMaxPropBytes / 2 octets, whose hex is at most kMaxPropBytes), is refused (as
- * `walked_as_certificate` false), like every other relative: no value is emitted cut.
+ * `walked_as_object` false), like every other relative: no value is emitted cut.
  *
  * WHAT IS EMITTED. A CRL: issuer, thisUpdate (not_before), nextUpdate (not_after, empty when absent), the
  * signature algorithm, and the fields `crl.number`, `crl.entries`, `crl.delta` (only when the delta indicator is
@@ -357,7 +357,7 @@ inline void rev_add_hex(ObjectRecord& rec, std::string key, FieldType type, std:
     ObjectRecord rec;
     rec.id = std::move(id);
     rec.decode = DecodeStatus::ok;
-    rec.walked_as_certificate = true;
+    rec.walked_as_object = true;
     rec.not_before = this_update->rfc3339;
     rec.not_after = next_update ? next_update->rfc3339 : "";
     rec.sig_alg = d::oid_name(algid->oid);
@@ -374,7 +374,7 @@ inline void rev_add_hex(ObjectRecord& rec, std::string key, FieldType type, std:
 
 } // namespace detail
 
-/// Decodes one DER CertificateList. A refused one is a record with `walked_as_certificate` false.
+/// Decodes one DER CertificateList. A refused one is a record with `walked_as_object` false.
 [[nodiscard]] inline ObjectRecord decode_crl(std::span<const unsigned char> der) {
     ObjectRecord rec;
     if (der.size() > kMaxObjectBytes)
@@ -589,7 +589,7 @@ struct SingleResponse {
     ObjectRecord rec;
     rec.id = std::move(id);
     rec.decode = DecodeStatus::ok;
-    rec.walked_as_certificate = true;
+    rec.walked_as_object = true;
     rev_add(rec, "ocsp.status", FieldType::text, std::string(*name), status->content());
     if (!bytes)
         return rec;
@@ -611,7 +611,7 @@ struct SingleResponse {
 
 } // namespace detail
 
-/// Decodes one DER OCSPResponse. A refused one is a record with `walked_as_certificate` false.
+/// Decodes one DER OCSPResponse. A refused one is a record with `walked_as_object` false.
 [[nodiscard]] inline ObjectRecord decode_ocsp_response(std::span<const unsigned char> der) {
     ObjectRecord rec;
     if (der.size() > kMaxObjectBytes)

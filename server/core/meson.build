@@ -742,6 +742,12 @@ yuzu_server_core_lib = static_library(
     'src/outbound_outcome_rules.cpp', # outbound REST engine (PR 1.1c-2): response evaluator and extraction (pure leaf, no caller yet)
     'src/outbound_pack.cpp', # outbound REST engine (PR 1.2): pack format v1 parser and loader (pure; server.cpp calls it at boot)
     'src/outbound_connection.cpp', # outbound REST engine (PR 1.3): connection types and write validation (pure; caller: the connection store)
+    'src/outbound_request.cpp', # outbound REST engine (PR 1.5): request state table, refusals, digests (pure; callers: the request store and the enqueue service)
+    'src/outbound_connection_admin.cpp', # outbound REST engine (PR 1.4): connection administration shared by REST and MCP (body, views, destination check, audit detail)
+    'src/outbound_backoff.cpp', # outbound REST engine (PR 1.7): retry delay, capped exponential with full jitter (pure; caller: the sender)
+    'src/outbound_submitter_authority.cpp', # outbound REST engine (PR 1.8): the send-time submitter check (caller: the sender wiring)
+    'src/outbound_submitter_authority_reads.cpp', # outbound REST engine (PR 1.8): the production reads behind that check (caller: server.cpp)
+    'src/outbound_submit_ticket.cpp', # outbound REST engine (PR 1.8): MCP submit arguments, approval ticket subject and gate checks (callers: mcp_server.cpp, mcp_tools_outbound.cpp)
     'src/app_shell.cpp',
     'src/enrolment_render.cpp', # Groups and enrolment page: pure enrolment fragment renderers
     'src/groups_render.cpp', # Groups and enrolment page: pure group tree / detail / members renderers
@@ -799,6 +805,8 @@ yuzu_server_core_lib = static_library(
     'src/fleet_topology_store.cpp',
     'src/heartbeat_ingestion.cpp',
     'src/approval_manager.cpp',
+    'src/four_eyes_critical_audit.cpp', # four-eyes P1: the one critical audit row writer
+    'src/four_eyes_state.cpp', # four-eyes P1: durable flag state + the enforcing decision
     'src/approval_model.cpp',
     'src/schedule_engine.cpp',
     'src/schedule_runner.cpp',
@@ -872,6 +880,7 @@ yuzu_server_core_lib = static_library(
     'src/mcp_tools_containment.cpp',
     'src/mcp_tools_crypto.cpp',
     'src/mcp_tools_dex.cpp',
+    'src/mcp_tools_outbound.cpp',
     'src/mcp_transport.cpp',
     'src/compliance_model.cpp',
     'src/compliance_api.cpp', # ADR-0031 WS-A4: the third per-family in-process API seam
@@ -988,6 +997,13 @@ yuzu_server_core_lib = static_library(
     'src/webhook_store.cpp',
     'src/outbound_transport.cpp',   # #9380: outbound HTTP transport (no caller yet; the sender lands later)
     'src/offload_target_store.cpp',
+    'src/outbound_request_store.cpp', # outbound REST engine (PR 1.5): request store (Postgres)
+    'src/outbound_request_retention.cpp', # outbound REST engine (PR 1.10): clock-guarded prune of ended requests and dedup tombstones
+    'src/outbound_sender.cpp', # outbound REST engine (PR 1.6): claim, send intent, settle, recovery, send-time checks; PR 1.7: result table, worker pool
+    'src/outbound_send_pacer.cpp', # outbound REST engine (PR 1.7): in-memory spacing of sends per connection
+    'src/outbound_audit_reconciler.cpp', # outbound REST engine (PR 1.7): writes the outcome audit rows that are still owed
+    'src/outbound_resolution_service.cpp', # outbound REST engine (PR 1.9): operator cancel and resolve (service over the request store)
+    'src/outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service (no production caller until PR 1.8)
     'src/outbound_connection_store.cpp', # outbound REST engine (PR 1.3): connection store (Postgres, SecretCodec)
     'src/directory_sync.cpp',
     'src/patch_manager.cpp',
@@ -1119,6 +1135,9 @@ yuzu_server_routes_lib = static_library(
     'src/crypto_routes.cpp',  # /crypto slice 1: page + fragments + REST v1 route owner
     'src/crypto_ui.cpp',      # /crypto slice 1: pure HTML renderers
     'src/revocation_source_routes.cpp',  # R1: /api/v1/crypto/revocation-sources REST twins
+    'src/outbound_connection_routes.cpp', # outbound REST engine (PR 1.4): /api/v1/outbound/connections
+    'src/outbound_request_routes.cpp', # outbound REST engine (PR 1.8): /api/v1/outbound/requests
+    'src/outbound_resolution_routes.cpp', # outbound REST engine (PR 1.9): /api/v1/outbound/requests/{id}/cancel and /resolve
     'src/preflight_routes.cpp',
     'src/preflight_ui.cpp',
     'src/verify_routes.cpp',

@@ -194,16 +194,16 @@ REQUIRED: list[tuple[str, str, str]] = [
      "the dashboard results fragment's response.forensics.read row must be persisted through a real "
      "audit sink (an unwired sink reads as audit-off, not as a failure)"),
     # NOTE (file-search-job-results-fn): anchors on the field ORDER at the tail of the file search job
-    # routes' Deps initializer (`.metrics`, then the visibility fn, then `.ports`), like the hardware rows
+    # routes' Deps initializer (`.metrics`, then the fleet read gate, then `.ports`), like the hardware rows
     # above: update the pattern with a reordering, never "fix" the server to satisfy it.
     ("file-search-job-results-fn",
-     r"file_search_job_routes::Deps\{.{0,2500}?\.metrics=&metrics_,(?P<k>\." + _VF + r"=" + _VF + r"),\.ports=",
-     "the file search job results route must receive the visibility resolver (an unwired one answers 503, "
+     r"file_search_job_routes::Deps\{.{0,2500}?\.metrics=&metrics_,(?P<k>\.fleet_read_fn=fleet_read_fn),\.ports=",
+     "the file search job results route must receive the fleet read gate (an unwired one answers 503, "
      "never a read)"),
     ("file-search-job-mcp-deps",
      r"(?P<k>mcp_server_->set_file_search_job_deps\(\{\.ports=file_search_job_ports,)",
      "the MCP file search job tools must be wired with the ports the routes use (their results tool "
-     "asks the resolver the mcp-fn row pins)"),
+     "asks the server's fleet read gate)"),
     ("workflow-set",
      r"(?P<k>wf_deps\.forensics_plugins=" + _FP + r";).*?workflow_routes_->register_routes\(",
      "the workflow routes (executions drawer, bundle paths) must receive the plugin set"),
@@ -251,18 +251,11 @@ REQUIRED: list[tuple[str, str, str]] = [
      "the ONE auth-store read of a stored username: the arming check, the dispatch caller derivation "
      "and the file search job tick all read the user through it (an unwired store is an empty "
      "function, never a stub user)"),
-    ("file-search-job-visibility",
-     r"FileSearchJobRunner::Deps\{.{0,900}?(?P<k>\.forensics_for=\[this,creator_is_admin\]"
-     r"\(const std::string&username\)\{"
-     r"return yuzu::server::resolve_forensics_visible_stored\(rbac_store_\.get\(\),&metrics_,username,"
-     r"\[&creator_is_admin,&username\]\{return creator_is_admin\(username\);\}\);\})",
-     "the file search job tick must ask the stored-principal resolver for the job's creator, with "
-     "the RBAC store, the metrics registry and the creator's CURRENT legacy admin role"),
     ("file-search-job-audit",
      r"FileSearchJobRunner::Deps\{.{0,6000}?\.audit=\[this\]\(const AuditEvent&ev\)\{"
      r"(?P<k>const bool persisted=audit_store_&&audit_store_->log\(ev\);)",
-     "the audit sink of the file search job runner's rows (create, end, and the tick's "
-     "response.forensics.read) must persist through the audit store, and report whether it did "
+     "the audit sink of the file search job runner's rows (create, end) must persist through "
+     "the audit store, and report whether it did "
      "(an unwired sink or a literal true would leave a compliance row unwritten and unseen)"),
     ("file-search-job-approval-covers",
      r"FileSearchJobRunner::Deps\{.{0,8000}?\.approval_covers=\[this\]\(const std::string&approval_id,"
@@ -275,9 +268,9 @@ REQUIRED: list[tuple[str, str, str]] = [
     ("file-search-job-read",
      r"FileSearchJobRunner::Deps\{.{0,2000}?\.read_chunks=\[this\].{0,300}?"
      r"(?P<k>return yuzu::server::read_slice_chunks\(\*response_store_," + _FP +
-     r",execution_id,agent_id,visible\);)",
-     "the file search job's stored-answer read must be read_slice_chunks with the plugin set and "
-     "the resolver's answer (never a stub or a literal visibility)"),
+     r",execution_id,agent_id\);)",
+     "the file search job's stored-answer read must be read_slice_chunks with the plugin set "
+     "(never a stub)"),
     ("file-search-job-creator-exists",
      r"FileSearchJobRunner::Deps\{.{0,10000}?\.creator_exists=\[this\]\(const std::string&username\)\{"
      r"(?P<k>return yuzu::server::stored_creator_exists\(username,stored_user_read\(\),"
@@ -375,8 +368,7 @@ FORBIDDEN: list[tuple[str, str, str]] = [
 # some other way (for example a new Deps member of another type), nor a SQL arm that names the agent
 # column through a different variable; the unit tests assert the behavior (a group-scoped grant and
 # an unsupported subset both read no Forensics row) and review covers the rest.
-# The stored-principal resolver lives in its own header because it must hold the RBAC store; the
-# session resolver's two files stay store-free. Its header is pinned to one global proof.
+# The resolver's two files stay store-free.
 FORBIDDEN_TIER_TOKENS: dict[str, list[tuple[str, str, str]]] = {
     "forensics_visibility.cpp": [
         ("resolver-no-scoped-lookup", r"visible_agents_for_permission",
@@ -390,14 +382,6 @@ FORBIDDEN_TIER_TOKENS: dict[str, list[tuple[str, str, str]]] = {
         ("resolver-deps-no-stores", r"mgmt_store|ManagementGroupStore|rbac_store|RbacStore|"
          r"ScopeReadFailed|scope_read_failed",
          "ForensicsVisibilityDeps must not hold a store, and the reason set has no scope_read_failed"),
-    ],
-    "forensics_visibility_stored.hpp": [
-        ("stored-resolver-no-scoped-lookup",
-         r"visible_agents_for_permission|check_scoped_permission|holds_permission_via_any_group",
-         "the stored-principal resolver makes one global proof and never a scoped lookup "
-         "(no scoped Forensics read tier)"),
-        ("stored-resolver-no-mgmt-store-token", r"mgmt_store|ManagementGroupStore|management_group_store",
-         "the stored-principal resolver must not reference a management-group store"),
     ],
     "response_tier_filter.hpp": [
         ("filter-no-exempt-agents", r"exempt_agents",

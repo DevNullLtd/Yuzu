@@ -1525,6 +1525,8 @@ TEST_CASE("POST /api/v1/commands: a secret denial at build time is worded by its
         {detail::DispatchDenialReason::SecretNotConfigured, 400, "secret_not_configured", false},
         {detail::DispatchDenialReason::SecretUnavailable, 500, "secret_unavailable", true},
         {detail::DispatchDenialReason::SecretNotUtf8, 400, "secret_not_utf8", false},
+        {detail::DispatchDenialReason::SecondPersonRequired, 403, "second_person_required", false},
+        {detail::DispatchDenialReason::FourEyesStateUnknown, 500, "four_eyes_state_unknown", true},
     };
     for (const auto& row : rows) {
         INFO(row.token);
@@ -1549,6 +1551,38 @@ TEST_CASE("POST /api/v1/commands: a secret denial at build time is worded by its
             CHECK(err["remediation"].get<std::string>().find("will not help") == std::string::npos);
         CHECK(rig.cancelled == std::vector<std::string>{"exec-1"});
         CHECK(rig.has_audit("failure", std::string("reason=") + row.token));
+    }
+}
+
+TEST_CASE("POST /api/v1/commands: the pre-send dry run answers both four-eyes reasons by cause, the "
+          "unreadable-state one with the retry hint (C-1, the path production takes first)",
+          "[server][command_v1][dispatch][security][four_eyes]") {
+    struct Row {
+        detail::DispatchDenialReason reason;
+        int status;
+        const char* token;
+        bool retryable;
+    };
+    const Row rows[] = {
+        {detail::DispatchDenialReason::SecondPersonRequired, 403, "second_person_required", false},
+        {detail::DispatchDenialReason::FourEyesStateUnknown, 500, "four_eyes_state_unknown", true},
+    };
+    for (const auto& row : rows) {
+        INFO(row.token);
+        Rig rig;
+        rig.facts = {.legacy_open = true};
+        rig.authorize_denial =
+            detail::DispatchDenial{row.reason, "Infrastructure", authz::Operation::Write};
+        const auto res = rig.post(kRead);
+        REQUIRE(res != nullptr);
+        CHECK(res->status == row.status);
+        const auto err = body_of(res)["error"];
+        CHECK(err["reason"] == row.token);
+        if (row.retryable)
+            CHECK(err["retry_after_ms"] == 5000);
+        else
+            CHECK(err["retry_after_ms"].is_null());
+        CHECK(rig.dispatch_calls == 0);
     }
 }
 

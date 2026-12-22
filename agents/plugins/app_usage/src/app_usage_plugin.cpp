@@ -60,6 +60,7 @@
 #include <string_view>
 
 #include "app_usage_parsers.hpp"
+#include <utf8_path.hpp>
 
 #ifdef _WIN32
 #include <win_echo_db_owner_probe.hpp> // the owner / hard-link test Echo applies before it opens
@@ -151,7 +152,9 @@ DbHandle open_readonly(const fs::path& path, std::string& out_err, std::string_v
     }
 #endif
     sqlite3* raw = nullptr;
-    const int rc = sqlite3_open_v2(path.string().c_str(), &raw,
+    // SQLite takes the file name as UTF-8 on every platform; path.string() is the active code page on
+    // Windows, which spells a data directory outside it differently and opens another file or none.
+    const int rc = sqlite3_open_v2(yuzu::shared::path_to_utf8(path).c_str(), &raw,
                                    SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nullptr);
     // Round-3 review Blocker (policy floor, round 2): owns `raw` from this
     // point forward, even when `rc != SQLITE_OK` -- sqlite3_open_v2 can
@@ -404,7 +407,7 @@ private:
     // so the platform fallback is reapplied on every call.
     fs::path resolve_db_path() const {
         const std::string dir = data_dir_.empty() ? platform_default_data_dir() : data_dir_;
-        return fs::path{dir} / "echo.db";
+        return yuzu::shared::path_from_utf8(dir) / "echo.db";
     }
 
     int do_summary(yuzu::CommandContext& ctx, yuzu::Params& params) {
@@ -415,7 +418,8 @@ private:
         if (!db) {
             ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE,
                                   YUZU_RESULT_COMPLETENESS_PARTIAL, err);
-            ctx.write_output("constrained|" + std::string{token} + "|" + path.string() + "|" + err);
+            ctx.write_output("constrained|" + std::string{token} + "|" +
+                             yuzu::shared::path_to_utf8(path) + "|" + err);
             return 1;
         }
 
@@ -491,7 +495,8 @@ private:
         if (!db) {
             ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE,
                                   YUZU_RESULT_COMPLETENESS_PARTIAL, err);
-            ctx.write_output("constrained|" + std::string{token} + "|" + path.string() + "|" + err);
+            ctx.write_output("constrained|" + std::string{token} + "|" +
+                             yuzu::shared::path_to_utf8(path) + "|" + err);
             return 1;
         }
 

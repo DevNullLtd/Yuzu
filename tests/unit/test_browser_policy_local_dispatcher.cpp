@@ -50,6 +50,7 @@
 
 #include "browser_policy_parsers.hpp"
 #include "browser_policy_legs.hpp" // run_guarded, kExceptionToken
+#include "test_getenv.hpp"
 #if defined(__linux__)
 #include "browser_policy_linux_parsers.hpp" // run_linux_at: the oracle for the production leg
 #endif
@@ -238,7 +239,7 @@ constexpr const char* kPluginExt = ".so";
 #pragma warning(disable : 4996)
 #endif
 const char* env_or_null(const char* name) {
-    return std::getenv(name);
+    return yuzu::test::get_env(name);
 }
 #if defined(_MSC_VER)
 #pragma warning(pop)

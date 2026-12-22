@@ -27,6 +27,8 @@
 #include "audit_store.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
+#include "capability_fragments.hpp"
+#include "four_eyes_gate.hpp"
 #include "quarantine_reapply.hpp"
 #include "quarantine_store.hpp"
 #include "response_store.hpp"
@@ -3400,9 +3402,116 @@ TEST_CASE("reconciler (firewall): the owed leg: a record ended by force while an
                                                            std::to_string(rec.id)));
 }
 
+// ── Four-eyes P1 (ADR-1009): the reconciler keeps containment working while four-eyes enforces ──
+
+namespace {
+
+/// Judges every call the reconciler makes as the production reconciler closure does
+/// (server.cpp `quarantine_replay_dispatch_fn`: a system caller stamped StoredContainmentReplay),
+/// through the real chokepoint over the full production catalogue with four-eyes ENFORCING, and
+/// records the pairs it would refuse. An empty list means every send below would have gone out.
+void judge_under_four_eyes(ReconRig& rig, std::vector<std::string>& refused,
+                           ApprovalProvenance provenance = ApprovalProvenance::StoredContainmentReplay) {
+    static const CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
+    auto previous = rig.dispatch.on_dispatch;
+    rig.dispatch.on_dispatch = [&rig, &refused, previous, provenance] {
+        const auto& call = rig.dispatch.calls.back();
+        const DispatchCaller caller{.system = true, .approval_provenance = provenance};
+        const auto decision = yuzu::server::detail::classify_and_authorize_dispatch(
+            registry, caller, call.plugin, call.action,
+            [](std::string_view, std::string_view, authz::Operation) { return false; },
+            &call.parameters, FourEyesMode::Enforcing);
+        if (!decision)
+            refused.push_back(call.plugin + "." + call.action);
+        if (previous)
+            previous();
+    };
+}
+
+} // namespace
+
+TEST_CASE("four-eyes enforcing: the reconciler still re-applies a stored quarantine with the stored "
+          "whitelist",
+          "[pg][quarantine][reconciler][four_eyes]") {
+    RECON_RIG(rig);
+    std::vector<std::string> refused;
+    judge_under_four_eyes(rig, refused);
+    rig.quarantine();
+    rig.run(2);
+    CHECK(refused.empty());
+    REQUIRE_FALSE(rig.dispatch.calls.empty());
+    CHECK(rig.sent().front() == "firewall.quarantine");
+    CHECK_FALSE(rig.dispatch.calls.front().parameters.at("exceptions").empty());
+}
+
+TEST_CASE("four-eyes enforcing: the reconciler still sends a release it owes",
+          "[pg][quarantine][reconciler][four_eyes]") {
+    RECON_RIG(rig);
+    std::vector<std::string> refused;
+    judge_under_four_eyes(rig, refused);
+    rig.quarantine();
+    // The release was asked for before four-eyes was turned on: a new release request while
+    // enforcing is refused at its route's dry run. The reconciler still owes the device it.
+    REQUIRE(rig.qstore.request_release("agent-1").has_value());
+    int statuses = 0;
+    rig.script = [&statuses](const DispatchCall& c) -> std::string {
+        if (c.action == "quarantine_status")
+            return ++statuses == 1 ? "status|active" : "status|inactive";
+        return c.action == "release" ? "status|active" : std::string{};
+    };
+    rig.run(3);
+    CHECK(refused.empty());
+    CHECK(rig.count_sent("firewall.release") == 1);
+}
+
+// Negative control: the same sends under a system caller that is NOT stamped StoredContainmentReplay
+// are refused while four-eyes enforces, so the two cases above pass because of the stamp and not
+// because the judge admits every system caller.
+TEST_CASE("four-eyes enforcing: an unstamped system caller is refused the same containment sends",
+          "[pg][quarantine][reconciler][four_eyes]") {
+    RECON_RIG(rig);
+    std::vector<std::string> refused;
+    judge_under_four_eyes(rig, refused, ApprovalProvenance::None);
+    rig.quarantine();
+    rig.run(2);
+    REQUIRE_FALSE(rig.dispatch.calls.empty());
+    CHECK(rig.sent().front() == "firewall.quarantine");
+    REQUIRE_FALSE(refused.empty());
+    CHECK(refused.front() == "firewall.quarantine");
+}
+
 #undef RECON_RIG
 
 // ── Cases that need no rig ────────────────────────────────────────────────────
+
+// The replay stamp admits exactly the closed firewall containment set (quarantine, release,
+// quarantine_allow) for a SYSTEM caller while four-eyes enforces, and nothing else: an unstamped
+// system caller and a stamped OPERATOR caller are both refused on every one of them.
+TEST_CASE("four-eyes enforcing: the stored-containment replay admits the whole closed firewall set "
+          "(quarantine_allow included) and only for a stamped system caller",
+          "[quarantine][reconciler][four_eyes]") {
+    static const CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
+    const auto allow_all = [](std::string_view, std::string_view, authz::Operation) { return true; };
+    const DispatchCaller stamped{.system = true,
+                                 .approval_provenance = ApprovalProvenance::StoredContainmentReplay};
+    const DispatchCaller unstamped{.system = true};
+    const DispatchCaller operator_stamped{
+        .principal = "alice",
+        .principal_is_admin = true,
+        .approval_provenance = ApprovalProvenance::StoredContainmentReplay};
+    for (const char* action : {"quarantine", "release", "quarantine_allow"}) {
+        INFO(action);
+        CHECK(yuzu::server::detail::classify_and_authorize_dispatch(
+                  registry, stamped, "firewall", action, allow_all, nullptr, FourEyesMode::Enforcing)
+                  .has_value());
+        for (const auto* caller : {&unstamped, &operator_stamped}) {
+            const auto r = yuzu::server::detail::classify_and_authorize_dispatch(
+                registry, *caller, "firewall", action, allow_all, nullptr, FourEyesMode::Enforcing);
+            REQUIRE_FALSE(r.has_value());
+            CHECK(r.error().reason == yuzu::server::detail::DispatchDenialReason::SecondPersonRequired);
+        }
+    }
+}
 
 TEST_CASE("QuarantineContainmentReconciler::seed_metrics: every series exists at 0 before the first tick, "
           "every result label is present, and the last-tick gauge starts at boot time",

@@ -88,8 +88,7 @@ open circuit, a walk still running, a verdict never produced) and were not exclu
 
 ## Follow-up
 
-A follow-up issue for the lone-unknown-session full replay (and for logging the batch size when a verdict starts no
-full replay) is NOT yet filed; it awaits the project lead. Do not read its absence as a decision that none is needed.
+The lone-unknown-session full replay was filed after this record as #10414 (which also proposes logging the verdict's batch size and unknown count when no full replay starts), and record and harness gaps found in the review of this run as #10418 (both open at 2026-12-20). The text of this record above is as written on the run date.
 
 ## Evidence kept
 

@@ -107,7 +107,6 @@ Source: "{#BuildDir}\agents\plugins\os_info\os_info.dll"; DestDir: "{app}\plugin
 Source: "{#BuildDir}\agents\plugins\hardware\hardware.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\storage\storage.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\disk_space\disk_space.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
-Source: "{#BuildDir}\agents\plugins\filesystem\filesystem.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\disk_actions\disk_actions.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\san_inventory\san_inventory.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\imprint\imprint.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
@@ -137,7 +136,7 @@ Source: "{#BuildDir}\agents\plugins\pkg_inventory\pkg_inventory.dll"; DestDir: "
 Source: "{#BuildDir}\agents\plugins\middleware\middleware.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\components\components.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
 Source: "{#BuildDir}\agents\plugins\virtualization\virtualization.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
-Source: "{#BuildDir}\agents\plugins\file_search\file_search.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
+Source: "{#BuildDir}\agents\plugins\files\files.dll"; DestDir: "{app}\plugins"; Components: plugins\system; Flags: ignoreversion
 
 ; --- Plugins: network ---
 Source: "{#BuildDir}\agents\plugins\network_config\network_config.dll"; DestDir: "{app}\plugins"; Components: plugins\network; Flags: ignoreversion
@@ -333,6 +332,10 @@ Type: files; Name: "{app}\plugins\tar.dll"
 ; The same rule applies: a stale quarantine.dll left in the plugin directory would be loaded by
 ; the glob beside firewall.dll and register the retired actions again.
 Type: files; Name: "{app}\plugins\quarantine.dll"
+; files.dll carries every file and disk-search action. The loader globs the plugin directory, so
+; a file_search.dll or filesystem.dll found beside it would load and register file actions too.
+Type: files; Name: "{app}\plugins\file_search.dll"
+Type: files; Name: "{app}\plugins\filesystem.dll"
 ; Agent self-update leftovers (agents/core/src/updater.cpp): the previous executable and the
 ; marker the new one writes when it registers. Deleted so that no older executable is left beside the
 ; one this installer lays down. The agent writes the marker when it registers, before its one

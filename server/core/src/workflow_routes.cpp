@@ -36,6 +36,7 @@
 #include "schedule_model.hpp" // ADR-0031 WS-A4 (seventh family): schedule_row_json, split out of workflow_model.hpp
 #include "workflow_execution_list_model.hpp" // shared REST+MCP parser/row builder for the run list
 #include "workflow_execute_routes.hpp" // #2146 batch B: POST /api/v1/workflows/{id}/execute
+#include "workflow_four_eyes.hpp"      // four_eyes_stop_error, FourEyesRefusalTracker
 #include "workflow_model.hpp" // #4030: shared workflow/workflow-execution row builders
 
 #include <nlohmann/json.hpp>
@@ -2949,16 +2950,34 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         bool late_targeting_denied = false;
         std::string late_targeting_reason;
 
+        // Four-eyes refusal at send time (the chokepoint's SecondPersonRequired and
+        // FourEyesStateUnknown). Same capture pattern and the same reason: dispatch_fn cannot
+        // audit or answer, and without this the route below audits "success" and answers 202
+        // for a run whose step was refused. The tracker keeps the refusal the way the engine
+        // keeps its own `refusal_stop`: the one the step's LAST attempt ended on, the last of
+        // them within that attempt, forgotten only when a later attempt of the step is actually
+        // dispatched (workflow_four_eyes.hpp), never by a later send of the same attempt, and
+        // never by an attempt the engine announced but did not make (the run's deadline or a
+        // shutdown stopped it first). The chokepoint has already counted every refusal in
+        // yuzu_server_dispatch_denied_total, so this route counts nothing.
+        yuzu::server::FourEyesRefusalTracker four_eyes;
+        // True once any dispatch of this run sent to an agent, in any step, item or attempt. It
+        // decides whether the refusal answer may invite a retry: a run that sent nothing can be
+        // started again, a run that sent something must not be repeated blind.
+        bool run_sent_any = false;
+
         // Create a dispatch function that uses the real command dispatch.
         // caller is captured by value (workflow_engine->execute invokes this
         // synchronously below, but a value capture is lifetime-safe
         // regardless) so every step narrows to AND identifies the operator.
-        auto dispatch_fn =
-            [instruction_store, &cmd_dispatch, &cmd_dispatch_concurrency, caller,
-             capability_registry, &late_targeting_denied, &late_targeting_reason](  // BR2-001/BR4-001
-                const std::string& instruction_id, const std::string& agent_ids_json,
-                const std::string& parameters_json)
+        auto dispatch_fn = [instruction_store, &cmd_dispatch, &cmd_dispatch_concurrency, caller,
+                            capability_registry, &late_targeting_denied, &late_targeting_reason,
+                            &four_eyes, &run_sent_any]( // BR2-001/BR4-001
+                               const std::string& instruction_id, const std::string& agent_ids_json,
+                               const std::string& parameters_json)
             -> std::expected<std::string, yuzu::server::StepDispatchError> {
+            // The first dispatch of a (step, attempt) forgets the refusal an earlier attempt left.
+            four_eyes.on_dispatch();
             // Look up the instruction definition to get plugin + action
             if (!instruction_store || !instruction_store->is_open())
                 return std::unexpected<std::string>("instruction store not available");
@@ -3080,8 +3099,31 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             const auto& command_id = dispatch_outcome.command_id;
             const auto sent = dispatch_outcome.sent;
 
+            // A four-eyes refusal is read BEFORE the zero-reach fold below, which would turn it
+            // into "no agents reached" and let the route answer 202 and audit success. The other
+            // denial reasons (the secret refusals) still read as generic zero reach here, as
+            // before. Permanent unless the refusal is a failed state read, which the step's retry
+            // policy may try again.
+            if (dispatch_outcome.denied) {
+                const auto denial = yuzu::server::zero_reach_denial(dispatch_outcome.denied->reason);
+                // Ends the run at this step once its retries are spent, whatever the step's
+                // on_failure policy says: the steps before it stay applied, the later ones are
+                // recorded skipped with the token. The factory answers only for the two
+                // four-eyes reasons.
+                if (auto stop = yuzu::server::four_eyes_stop_error(
+                        dispatch_outcome.denied->reason,
+                        "no agents reached for " + instruction_id + " (" +
+                            std::string(denial.token) + ")",
+                        /*permanent=*/!denial.retryable, std::string(denial.token))) {
+                    four_eyes.refused(
+                        {*dispatch_outcome.denied, instruction_id, def.plugin, def.action});
+                    return std::unexpected(std::move(*stop));
+                }
+            }
+
             if (sent == 0)
                 return std::unexpected<std::string>("no agents reached for " + instruction_id);
+            run_sent_any = true;
 
             return nlohmann::json({{"status", "dispatched"},
                                    {"command_id", command_id},
@@ -3111,6 +3153,18 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 return true;
             deadline_hit = true;
             return false;
+        };
+        // The engine announces an attempt BEFORE it asks whether the run may go on, so the
+        // announcement only tells the tracker which (step, attempt) the next dispatch belongs to;
+        // the refusal is forgotten by that dispatch, not here.
+        control.on_attempt = [&four_eyes](int step_index, int attempt) {
+            four_eyes.on_attempt(step_index, attempt);
+        };
+        // The engine ended the run because the server is stopping. Recorded so the closing row can
+        // say so; nothing else changes (the engine skips the unstarted steps itself).
+        bool interrupted = false;
+        control.on_interrupted = [&interrupted] {
+            interrupted = true;
         };
         auto result = workflow_engine->execute(workflow_id, agent_ids, dispatch_fn, condition_fn,
                                                control);
@@ -3157,12 +3211,99 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             }
             audit_fn(req, "workflow.execute", "denied", "workflow", workflow_id,
                      "reason=" + late_targeting_reason + " (late; execution_id=" + *result + ")");
-        } else {
+        }
+        // Why the run ended early, when the route learned it: the run's deadline, or a server
+        // shutdown. Both ends of the closing row (success or denied) name it, so audit agrees
+        // with the stored run.
+        const std::string stop_note = deadline_hit  ? " (run stopped: deadline_exceeded)"
+                                      : interrupted ? " (run stopped: server_shutdown)"
+                                                    : "";
+        // The refusal that STANDS at the end of the run: the one the last attempt of the step the
+        // run stopped on ended on, or one the run's deadline or a shutdown stopped the retries of
+        // before any retry was dispatched (the retry never got past it).
+        const auto& four_eyes_refusal = four_eyes.standing();
+        if (four_eyes_refusal) {
+            // A step was refused by the four-eyes check at send time. docs/user-manual/four-eyes.md
+            // "Who sees a refusal": a request-driven surface answers the caller and writes a denied
+            // audit row naming the reason. The run exists (earlier steps stay applied), so the row
+            // carries its execution id and so does the answer. Like the twins' per-step row it
+            // names the step and the action; `run_outcome=partial` says something was sent first.
+            const auto reason_token = std::string(
+                yuzu::server::detail::to_string(four_eyes_refusal->denial.reason));
+            audit_fn(req, "workflow.execute", "denied", "workflow", workflow_id,
+                     "reason=" + reason_token +
+                         " step=" + audit_token(four_eyes_refusal->instruction_id) +
+                         " action=" + audit_token(four_eyes_refusal->plugin) + "." +
+                         audit_token(four_eyes_refusal->action) +
+                         (run_sent_any ? " run_outcome=partial" : "") +
+                         " (execution_id=" + *result + ")" + stop_note);
+        }
+        if (!late_targeting_denied && !four_eyes_refusal) {
             audit_fn(req, "workflow.execute", "success", "workflow", workflow_id,
-                     "execution_id=" + *result +
-                         (deadline_hit ? " (run stopped: deadline_exceeded)" : ""));
+                     "execution_id=" + *result + stop_note);
         }
         emit_fn("workflow.executed", req);
+        if (four_eyes_refusal) {
+            // The refusal, not "Workflow execution started". A run that sent nothing answers with
+            // the class status (403 permanent, 500 retryable). A refusal that stands stands even
+            // when the run's deadline or a shutdown also ended it: the step was refused and not got
+            // past, and a 202 would hide that.
+            const auto text = describe_dispatch_denial(
+                four_eyes_refusal->denial.reason, four_eyes_refusal->plugin,
+                four_eyes_refusal->action, four_eyes_refusal->denial, DenialSurface::kRest);
+            const bool retryable =
+                yuzu::server::zero_reach_denial(four_eyes_refusal->denial.reason).retryable;
+            if (run_sent_any) {
+                // The run had already sent steps when the refusal stopped it, and they stay
+                // applied. A 403/500 would invite the caller to run it again, which sends them
+                // again, so this answers like the v1 twin's aborted run: 202, status `aborted`, the
+                // refusal token as `reason`, `retryable:false`. A client branches on the body
+                // `status`, not on the HTTP code. The denied audit row above still names the
+                // reason.
+                const auto message =
+                    text.message +
+                    "; the steps before it were already sent and stay applied, the steps after it "
+                    "were skipped, and running the workflow again repeats the sent steps";
+                res.set_header("HX-Trigger",
+                               nlohmann::json({{"showToast", {{"message", message},
+                                                              {"level", "warning"}}}})
+                                   .dump());
+                res.status = 202;
+                res.set_content(
+                    nlohmann::json({{"execution_id", *result},
+                                    {"status", "aborted"},
+                                    {"reason", std::string(yuzu::server::detail::to_string(
+                                                   four_eyes_refusal->denial.reason))},
+                                    {"retryable", false},
+                                    {"message", message},
+                                    {"remediation", text.remediation}})
+                        .dump(),
+                    "application/json");
+                return;
+            }
+            const int denial_status = denial_http_status(text.cls);
+            res.set_header("HX-Trigger",
+                           nlohmann::json({{"showToast", {{"message", text.message},
+                                                          {"level", "error"}}}})
+                               .dump());
+            res.status = denial_status;
+            res.set_content(
+                nlohmann::json(
+                    {{"error",
+                      {{"code", denial_status},
+                       {"message", text.message},
+                       {"remediation", text.remediation},
+                       {"reason", std::string(yuzu::server::detail::to_string(
+                                      four_eyes_refusal->denial.reason))},
+                       {"execution_id", *result},
+                       {"retry_after_ms", retryable ? nlohmann::json(kRetryableDenialRetryAfterMs)
+                                                    : nlohmann::json(nullptr)},
+                       {"correlation_id", detail::ensure_correlation_id(res)}}},
+                     {"meta", {{"api_version", "v1"}}}})
+                    .dump(),
+                "application/json");
+            return;
+        }
         res.set_header(
             "HX-Trigger",
             R"({"showToast":{"message":"Workflow execution started","level":"success"}})");
@@ -4355,7 +4496,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                            {"message", text.message},
                            {"remediation", text.remediation},
                            {"reason", std::string(detail::to_string(build_denial->reason))},
-                           {"retry_after_ms", internal ? nlohmann::json(5000) : nlohmann::json(nullptr)},
+                           {"retry_after_ms", internal ? nlohmann::json(kRetryableDenialRetryAfterMs) : nlohmann::json(nullptr)},
                            {"correlation_id", detail::ensure_correlation_id(res)}}},
                          {"meta", {{"api_version", "v1"}}}})
                         .dump(),
@@ -4669,9 +4810,13 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             else
                 return; // auth_fn answered 401
         }
+        // The dispatch reason of the first fragment the authorizer refused (`second_person_required`,
+        // `forbidden`, ...), so a pack refused for it answers with `error.reason`. install() runs
+        // install_fn synchronously below and reports only a string error, whose prefix keeps the class.
+        std::string authz_refusal_reason;
         auto install_fn =
             [instruction_store, policy_store, workflow_engine, authorize_instruction_fn,
-             policy_binding_refusal_fn, &audit_fn, &installer, &req](
+             policy_binding_refusal_fn, &audit_fn, &installer, &req, &authz_refusal_reason](
                 const std::string& kind,
                 const std::string& yaml_source) -> std::expected<std::string, std::string> {
             if (kind == "InstructionDefinition") {
@@ -4751,6 +4896,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                                    what + " could not be authorized: " + reason);
                         if (a.status == 400) // unknown instruction: validation, not authorization
                             return std::unexpected(what + ": " + reason);
+                        if (authz_refusal_reason.empty())
+                            authz_refusal_reason = a.denial_reason;
                         // fjarvis-3: word the refusal by its dispatch reason. Only `forbidden`
                         // (or no reason) is about the installer's grants; a gate refusal is not.
                         const char* why = " is not authorized for the installing principal: ";
@@ -4758,6 +4905,9 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                             why = " needs an approval this install does not carry: ";
                         else if (a.denial_reason == "kill_switched")
                             why = " is switched off by its kill switch: ";
+                        else if (a.denial_reason == "second_person_required")
+                            why = " needs a second person's approval, which no grant lifts while "
+                                  "four-eyes is enforcing: ";
                         else if (a.denial_reason == "unclassified" || a.denial_reason == "ambiguous")
                             why = " is not an action policy evaluation can dispatch: ";
                         return std::unexpected(std::string(kProductPackAuthzDeniedPrefix) + what +
@@ -4817,6 +4967,10 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                 return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) +
                                                        "policy " + name + " could not be authorized: " +
                                                        refusal->message);
+                            // The same `error.reason` the fragment arm gives: the first refusal's
+                            // dispatch token (`second_person_required`, `forbidden`, ...).
+                            if (authz_refusal_reason.empty())
+                                authz_refusal_reason = refusal->denial_reason;
                             return std::unexpected(std::string(kProductPackAuthzDeniedPrefix) +
                                                    "policy " + name +
                                                    " is not authorized for the installing principal: " +
@@ -4880,8 +5034,12 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                      yuzu::server::genericize_db_error("product_pack.install", result.error()));
             res.status = product_pack_error_status(result.error());
             detail::A4ErrorOpts opts;
-            if (std::string_view(result.error()).starts_with(kProductPackAuthzUnavailablePrefix))
+            if (std::string_view(result.error()).starts_with(kProductPackAuthzUnavailablePrefix)) {
                 opts.retry_after_ms = kAuthorizationRetryAfterMs;
+                opts.reason = "authorization_unavailable"; // docs/user-manual/four-eyes.md
+            } else if (std::string_view(result.error()).starts_with(kProductPackAuthzDeniedPrefix)) {
+                opts.reason = authz_refusal_reason; // empty (no token) unless a fragment named one
+            }
             res.set_content(detail::a4_error(res,
                                              product_pack_client_message("POST /api/product-packs",
                                                                          result.error()),

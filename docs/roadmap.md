@@ -253,7 +253,7 @@ Capability that shipped without being scheduled on this roadmap — each item is
 - **Inventory v3 and hardware estate** (ADR-0016 extensions) — sectioned blob-v3 ingest (#7038) and agent sectioned report (#7498); deltas, change ledger and components (#7257); sync window / sync-now (#7138); per-management-group collection settings (#7316); versioned device record and hardware sections (#6729, #6860, #7048, #7089, #7157, #7370, #7394); software catalogue, per-version routes and exact rollup (#5498, #5663, #5721, #7463); typed-source exclusion/purge (#6563, #6676); new sources — Python, .NET/JVM/drivers, Store/Chocolatey/winget, snap/flatpak, MSI (#6858, #7146, #7145, #5981, #6111); Linux read capability (#6775). Software title normalisation (#6965, #7094) is what moved 10.1 to Done.
 - **Certificate inventory (server half)** — `CertificateInventoryStore` + ingestion (typed, hash-skip `certificate_inventory` daily-sync source; the agent collector has not landed) and registered CRL sources, admin-only (#6583, ADR-0070 R1). See 18.8.
 - **Read-only security-posture plugins** — `app_control`, `platform_security`, `firmware_posture`, `system_hardening`, `local_security_policy`, `mgmt_posture`, `update_source_trust`, `browser_policy`, `autoruns`, `windows_optional_features`, `peripherals`, `shares`, `middleware`, `runtimes`, `pkg_inventory`, `virtualization` (+ `runtime_posture`); registry plugin 2.x verified writes (#6492, #6506, #6549). Several map onto 12.2, 12.11, 18.6, 19.7 and 19.8.
-- **Forensics tier** — the `Forensics` securable (#4269), tier enforcement on stored-response reads (#6643), the `ForensicsAnalyst` role, and the default-off Forensics plugins `execution_artifacts`, `browser_inventory`, `privacy_permissions`, `process_introspect`, `remote_access_audit`, and the `file_search` plugin (on by default on Linux, macOS and Windows), whose stored rows are in the same read tier.
+- **Forensics tier** — the `Forensics` securable (#4269), tier enforcement on stored-response reads (#6643), the `ForensicsAnalyst` role, and the default-off Forensics plugins `execution_artifacts`, `browser_inventory`, `privacy_permissions`, `process_introspect`, `remote_access_audit`.
 - **Approvals and MFA assurance** — central MFA step-up chokepoint (#6353, #7101); ADR-1009 bound approval primitive, dormant until its first producer (#6482); approver MFA (#6163, #6664); same-site write gate for cookie sessions (#6317); RBAC A1/A2 administration surface (#4985, #5030, #5074, #5075, #5705); access-review separation of duties (#7190, #7315). Overlaps 13.1.
 - **Plugin management** (ADR-3006) — per-OS kill switch (#5355), protective-action exemption (#5768), enablement resolver + durable enablement store with a rollback anchor (#5938, #6147), System > Plugins page (#6026).
 - **DEX scoring** — DEX statistics core, stability score and score-policy model, writer and MCP (#5588, #5583, #5752, #6080, #6268, #6475, #6617, #7319, #7395, #7544); per-OS denominators and macOS DEX primitives (#4558, #4550); per-version crash/hang (#5789, #5815).
@@ -286,7 +286,7 @@ Capability that shipped without being scheduled on this roadmap — each item is
 
 `yuzu_create_temp_file()` and `yuzu_create_temp_dir()` in SDK with secure permissions (POSIX 0600/0700, Windows owner-only DACL). Filesystem plugin exposes `create_temp` and `create_temp_dir` actions.
 
-**Files:** `sdk/include/yuzu/plugin.h` (lines 207-244), `agents/plugins/filesystem/src/filesystem_plugin.cpp`
+**Files:** `sdk/include/yuzu/plugin.h` (lines 207-244), `agents/plugins/files/src/files_actions.cpp`
 
 ### Issue 0.4: SDK Utility Functions (JSON/Table Conversion) :white_check_mark:
 **Capability:** 24.6 | **Scope:** SDK | **Status:** Done
@@ -302,7 +302,7 @@ Capability that shipped without being scheduled on this roadmap — each item is
 - **4.5** `dns_cache` action: Windows `DnsGetCacheDataTable`, Linux systemd-resolved query.
 - **10.3** `offset`/`limit` parameters on filesystem `read` action (1-based line offset, configurable max).
 
-**Files:** `agents/plugins/diagnostics/src/diagnostics_plugin.cpp`, `agents/plugins/network_config/src/network_config_plugin.cpp`, `agents/plugins/filesystem/src/filesystem_plugin.cpp`
+**Files:** `agents/plugins/diagnostics/src/diagnostics_plugin.cpp`, `agents/plugins/network_config/src/network_config_plugin.cpp`, `agents/plugins/files/src/files_actions.cpp`
 
 ---
 
@@ -821,7 +821,7 @@ Extend `installed_apps` plugin:
 ### Issue 6.5: File System Advanced Operations :white_check_mark:
 **Capabilities:** 10.7-10.10, 10.14, 10.15 | **Scope:** Plugin | **Status:** Done
 
-Extend the `filesystem` plugin:
+Extend the `files` plugin:
 - **GetFilePermissions:** ACL enumeration (Windows DACL, POSIX permissions)
 - **GetDigitalSignature:** Authenticode/codesign verification (Windows WinVerifyTrust, macOS codesign)
 - **GetVersionInfo:** PE version resource extraction (Windows)
@@ -829,7 +829,7 @@ Extend the `filesystem` plugin:
 - **FindFileBySizeAndHash:** Locate files matching both size and hash criteria
 - **FindDirectoryByName:** Find directories by name pattern
 
-**Files:** `agents/plugins/filesystem/src/filesystem_plugin.cpp`
+**Files:** `agents/plugins/files/src/files_actions.cpp`
 
 ### Issue 6.6: Registry Change Trigger :white_check_mark:
 **Capability:** 17.5 | **Scope:** Agent | **Status:** Done
@@ -1446,11 +1446,11 @@ New action in `interaction` plugin: `list_windows` (Windows-only).
 ### Issue 12.6: Directory Hash (Recursive)
 **Capability:** 10.11 | **Scope:** Agent Plugin | **Status:** Open — `file_hash` and a bounded, symlink-safe `find_by_hash` exist (#6476); no recursive directory digest
 
-New action in `filesystem` plugin: `hash_directory`.
+New action in `files` plugin: `hash_directory`.
 - Recursive SHA-256 of all file contents, sorted by relative path for deterministic output
 - Returns: directory_hash, file_count, total_bytes, elapsed_ms
 
-**Files:** `agents/plugins/filesystem/src/filesystem_plugin.cpp`
+**Files:** `agents/plugins/files/src/files_actions.cpp`
 
 ### Issue 12.7: Survey Dialog
 **Capability:** 14.4 | **Scope:** Agent Plugin | **Status:** Open — delivery evidence: `device.interaction.survey` exists (`agents/plugins/interaction/README.md`); to be checked against the acceptance criteria below; issue still open
@@ -1532,7 +1532,7 @@ Server-side resource registry for versioned binary blobs:
 ### Issue 13.1: 2FA for Instruction Approval (TOTP)
 **Capability:** new | **Scope:** Server | **Status:** Open (stale — delivery evidence; issue still open: TOTP + MFA step-up landed generally and gates instruction approve and reject, and #6061 (closed 2026-10-19) and #6079 (closed COMPLETED 2026-11-09, PR #6664) require an interactive session and an enrolled factor with a fresh proof; the `totp_code` parameter this issue asked for is not wired, the code is entered at the step-up prompt)
 
-TOTP (`totp.{hpp,cpp}`) and a general step-up MFA framework (`mfa_step_up.{hpp,cpp}`) shipped as part of the auth-and-authz workstream - the step-up check is enforced centrally on 43 named REST/dashboard routes (the three JIT-elevation routes keep their own handler gate) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`, and MCP tools are not step-up gated. MFA step-up now gates `POST /api/approvals/{id}/approve` and `POST /api/approvals/{id}/reject` among those routes. This issue's specific ask, a `totp_code` request parameter on instruction approval, is not wired; the step-up check reads the session's MFA proof instead. Original sketch:
+TOTP (`totp.{hpp,cpp}`) and a general step-up MFA framework (`mfa_step_up.{hpp,cpp}`) shipped as part of the auth-and-authz workstream - the step-up check is enforced centrally on 48 named REST/dashboard routes (the three JIT-elevation routes keep their own handler gate) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`, and MCP tools are not step-up gated. MFA step-up now gates `POST /api/approvals/{id}/approve` and `POST /api/approvals/{id}/reject` among those routes. This issue's specific ask, a `totp_code` request parameter on instruction approval, is not wired; the step-up check reads the session's MFA proof instead. Original sketch:
 
 TOTP (RFC 6238) second factor on instruction approval:
 - Per-user TOTP secret stored encrypted in auth store
