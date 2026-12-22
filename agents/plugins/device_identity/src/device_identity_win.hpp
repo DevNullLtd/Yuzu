@@ -29,16 +29,12 @@ struct TypedStatus {
     std::string provenance;
 };
 
-/// An OS call that answered with an error: CONSTRAINED / PARTIAL, provenance `<prefix>:<token>`.
-inline TypedStatus constrained(std::string_view prefix, const std::string& token) {
-    return {YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
-            std::format("{}:{}", prefix, token)};
-}
-
-/// An OS call that answered with an error and left no usable value: UNAVAILABLE / PARTIAL.
-inline TypedStatus unavailable(std::string_view prefix, const std::string& token) {
-    return {YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
-            std::format("{}:{}", prefix, token)};
+/// A result status for a read that gave no usable value: `status` / PARTIAL, provenance
+/// `<prefix>:<token>`. CONSTRAINED when the action withholds its row, UNAVAILABLE when it writes
+/// `-`.
+inline TypedStatus partial(YuzuResultStatus status, std::string_view prefix,
+                           const std::string& token) {
+    return {status, YUZU_RESULT_COMPLETENESS_PARTIAL, std::format("{}:{}", prefix, token)};
 }
 
 /// `win32_<code>`, the token an answered OS error carries.
@@ -72,7 +68,9 @@ inline Answer domain_answer(const yuzu::agent::win::JoinInfoRead& read) {
     if (read.status != yuzu::agent::BoundedStatus::Completed)
         return {{}, 1, std::nullopt};
     if (read.nerr != 0)
-        return {{}, 1, constrained(kJoinProvenance, win32_token(read.nerr))};
+        return {{},
+                1,
+                partial(YUZU_RESULT_STATUS_CONSTRAINED, kJoinProvenance, win32_token(read.nerr))};
     const bool named = read.has_name;
     const bool joined = named && read.join_status == kJoinStatusDomain;
     return {{"domain|" + (named && !read.name.empty() ? read.name : std::string{"N/A"}),
@@ -99,16 +97,23 @@ inline Answer ou_answer(const yuzu::agent::win::JoinInfoRead& join, ReadDn&& rea
     if (join.status != yuzu::agent::BoundedStatus::Completed)
         return {{}, 1, std::nullopt};
     if (join.nerr != 0)
-        return {{}, 1, constrained(kJoinProvenance, win32_token(join.nerr))};
+        return {{},
+                1,
+                partial(YUZU_RESULT_STATUS_CONSTRAINED, kJoinProvenance, win32_token(join.nerr))};
     if (!(join.has_name && join.join_status == kJoinStatusDomain))
         return {{"ou|N/A"}, 0, std::nullopt};
     const yuzu::agent::win::ComputerDnRead dn = read_dn();
     if (dn.status != yuzu::agent::BoundedStatus::Completed)
         return {{}, 1, std::nullopt};
     if (dn.win_error != 0)
-        return {{}, 1, constrained(kComputerObjectProvenance, win32_token(dn.win_error))};
+        return {{},
+                1,
+                partial(YUZU_RESULT_STATUS_CONSTRAINED, kComputerObjectProvenance,
+                        win32_token(dn.win_error))};
     if (dn.dn.empty())
-        return {{}, 1, constrained(kComputerObjectProvenance, "empty")};
+        return {{},
+                1,
+                partial(YUZU_RESULT_STATUS_CONSTRAINED, kComputerObjectProvenance, "empty")};
     return {{"ou|" + yuzu::util::safe_output_field(ou_from_dn(dn.dn))}, 0, std::nullopt};
 }
 
@@ -127,7 +132,10 @@ inline Answer site_answer(const yuzu::agent::win::DirectorySiteRead& read) {
     if (read.win_error == kErrorNoSiteName || (read.win_error == 0 && read.site.empty()))
         return {{"site|N/A"}, 0, std::nullopt};
     if (read.win_error != 0)
-        return {{"site|-"}, 0, unavailable(kDirectorySiteProvenance, win32_token(read.win_error))};
+        return {{"site|-"},
+                0,
+                partial(YUZU_RESULT_STATUS_UNAVAILABLE, kDirectorySiteProvenance,
+                        win32_token(read.win_error))};
     return {{"site|" + yuzu::util::safe_output_field(read.site)}, 0, std::nullopt};
 }
 
