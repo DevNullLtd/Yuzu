@@ -249,7 +249,9 @@ WIRED = (
      r"\breport_volumes\s*\(\s*ctx\s*,\s*yuzu::agent::win::read_volumes\s*\(",
      r"\s*yuzu::agent::win::kVolumesDeadline\s*\)\s*\)\s*;", 1),
     # The mgmt_posture Windows leg binds the bounded join and registry reads and hands them to its portable decision.
-    ("mgmt_posture/src/mgmt_posture_win.cpp", r"\bread_join_info\s*\(",
+    ("mgmt_posture/src/mgmt_posture_win.cpp",
+     r"\byuzu::agent::win::read_join_info\s*\(\s*yuzu::agent::win::kJoinInfoDeadline\s*\)",
+     r"[\s\S]*?\byuzu::agent::win::read_hklm_values\s*\(\s*req\s*,\s*yuzu::agent::win::kRegistryReadDeadline\s*\)"
      r"[\s\S]*?\breport_posture\s*\(\s*ctx\s*,\s*posture_windows\s*\(\s*os\s*\)\s*\)\s*;", 1),
     # The certificates shells read the ProfileList and the HKEY_USERS names in one bounded call, and a call that did not
     # answer ends the read before any other field of it is used: `discover` as one failing source, `scan` as a cause
@@ -817,6 +819,9 @@ class BoundedOsCall(unittest.TestCase):
             (disks, r"yuzu::agent::win::read_volumes\(", "yuzu::agent::win::read_other(", 1),
             (disks, r"yuzu::agent::win::kVolumesDeadline", "std::chrono::seconds{0}", 1),
             (mgmt, r"posture_windows\(os\)", "posture_windows(other)", 1),
+            (mgmt, r"yuzu::agent::win::kJoinInfoDeadline", "std::chrono::seconds{0}", 1),
+            (mgmt, r"yuzu::agent::win::kRegistryReadDeadline", "std::chrono::seconds{0}", 1),
+            (mgmt, r"yuzu::agent::win::read_hklm_values\(", "yuzu::agent::win::read_other(", 1),
             (certs_discover, r"if \(const auto gap = bounded_gap\(listing\.status\)\) \{", "if (false) {", 1),
             (certs_discover, r"(?s)(bounded_gap\(listing\.status\)\) \{.*?)return plan;", r"\1", 1),
             (certs_scan, r"out\.profiles\.cause = gap->reason\.str\(\);", "", 1),
