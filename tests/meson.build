@@ -737,6 +737,7 @@ agent_test_exe = executable(
     'unit/test_users_tool_budget.cpp',          # users plugin per-account tool budget
     'unit/test_win_vss_snapshots.cpp',          # agent-core bounded VSS snapshot enumeration
     'unit/test_win_join_registry.cpp',          # agent-core bounded join-information and registry reads
+    'unit/test_win_directory_read.cpp',         # agent-core bounded computer-DN and directory-site reads (injected readers, own test slots)
     'unit/test_device_identity_win.cpp',        # device_identity Windows decisions
     'unit/test_win_adapter_list.cpp',           # agent-core bounded network adapter list
     'unit/test_win_etw_sessions.cpp',           # agent-core bounded ETW session read
