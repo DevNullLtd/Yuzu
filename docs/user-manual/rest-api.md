@@ -6522,8 +6522,8 @@ not available"), the caller's visible devices could not be read (`error.reason`
 `visibility_unavailable`, `retry_after_ms` 5000; nothing was claimed), the caller authorisation
 could not be answered (`error.reason` `fix_instruction_authorization_unavailable`,
 `retry_after_ms` 5000 when the instruction store, the `Forensics:Read` grant of a Forensics-tier fix, the
-RBAC or plugin-configuration store behind a refusal, or the four-eyes state at the operator check
-after the targets were claimed, could not be read; the claims are released; `retry_after_ms` `null` when no authoriser is wired, which a retry cannot
+RBAC or plugin-configuration store behind a refusal, or the four-eyes state at the operator check,
+could not be read; any claims taken are released; `retry_after_ms` `null` when no authoriser is wired, which a retry cannot
 clear), or a genuine internal store failure occurred while resolving
 the policy or its remediation targets, including (ADR-0058) InstructionStore
 resolving the fix instruction ("policy store degraded" / "policy store

@@ -2954,9 +2954,9 @@ TEST_CASE("POST /api/policies/:id/evaluate and /remediate (four-eyes P2): a refu
             "503 of an authorization that could not be answered, nothing written") {
         const auto pid = non_compliant_policy(r, "tags", "set");
         r.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
-            InstructionAuthority a = refused_authority(503, "four-eyes state unreadable");
-            a.denial_reason = "four_eyes_state_unknown";
-            return a;
+            // Production leaves denial_reason empty on an outage (server.cpp
+            // authorize_instruction).
+            return refused_authority(503, "four-eyes state unreadable");
         });
         auto res = r.sink.Post("/api/policies/" + pid + "/remediate", R"({"agent_ids":["agentA"]})",
                                "application/json");
@@ -2964,6 +2964,7 @@ TEST_CASE("POST /api/policies/:id/evaluate and /remediate (four-eyes P2): a refu
         CHECK(res->status == 503);
         CHECK(nlohmann::json::parse(res->body).at("error").at("reason") ==
               "fix_instruction_authorization_unavailable");
+        CHECK(nlohmann::json::parse(res->body).at("error").at("retry_after_ms") == 5000);
         CHECK(r.dispatch_calls == 0);
         CHECK(status_row(r, pid, "agentA") == "non_compliant");
         r.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
