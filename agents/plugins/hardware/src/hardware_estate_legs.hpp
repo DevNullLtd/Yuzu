@@ -1,6 +1,6 @@
 /**
- * hardware_estate_legs.hpp -- the `Kind` enum and string conversions for the four
- * hardware-estate actions (`chassis`, `baseboard`, `swap`, `machine_id`), shared by
+ * hardware_estate_legs.hpp -- the `Kind` enum and string conversions for the five
+ * hardware-estate actions (`chassis`, `baseboard`, `swap`, `machine_id`, `model_name`), shared by
  * hardware_plugin.cpp's dispatch.
  *
  * Windows reads these actions in hardware_estate_win.cpp and Linux in hardware_estate_linux.cpp.
@@ -17,6 +17,7 @@
  *   baseboard|<vendor>|<product>|<serial>|<source>
  *   swap|<device>|<total_mb>|<used_mb>|<source>
  *   machine_id|<hash_hex>|<algorithm>|<source>
+ *   model_name|<name>|<source>
  *
  * `machine_id` carries a KEYED HASH only -- the raw id never leaves the host.
  */
@@ -27,7 +28,7 @@
 
 namespace yuzu::hardware::estate {
 
-enum class Kind { chassis, baseboard, swap, machine_id };
+enum class Kind { chassis, baseboard, swap, machine_id, model_name };
 
 [[nodiscard]] constexpr std::string_view kind_name(Kind k) noexcept {
     switch (k) {
@@ -35,6 +36,7 @@ enum class Kind { chassis, baseboard, swap, machine_id };
     case Kind::baseboard:  return "baseboard";
     case Kind::swap:       return "swap";
     case Kind::machine_id: return "machine_id";
+    case Kind::model_name: return "model_name";
     }
     return "chassis";
 }
@@ -45,6 +47,7 @@ enum class Kind { chassis, baseboard, swap, machine_id };
     if (action == "baseboard") return Kind::baseboard;
     if (action == "swap") return Kind::swap;
     if (action == "machine_id") return Kind::machine_id;
+    if (action == "model_name") return Kind::model_name;
     return std::nullopt;
 }
 

@@ -11,6 +11,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "hardware_estate_emit.hpp" // result_code_for (the pure outcome -> typed-result mapping)
+#include "hardware_estate_legs.hpp"
 #include "hardware_estate_parsers.hpp"
 
 #include <algorithm>
@@ -185,6 +186,17 @@ TEST_CASE("estate: model_name_report from a decoded SMBIOS table", "[hardware_es
     bad.system.status = smbios::Status::malformed;
     CHECK(est::model_name_report(bad).token == "smbios:system_malformed");
     CHECK(est::model_name_report(bad).outcome == est::Outcome::constrained);
+}
+
+TEST_CASE("estate: parse_kind and kind_name round-trip every estate action", "[hardware_estate]") {
+    for (const auto k : {est::Kind::chassis, est::Kind::baseboard, est::Kind::swap,
+                         est::Kind::machine_id, est::Kind::model_name}) {
+        const auto parsed = est::parse_kind(est::kind_name(k));
+        REQUIRE(parsed.has_value());
+        CHECK(*parsed == k);
+    }
+    CHECK(est::kind_name(est::Kind::model_name) == "model_name");
+    CHECK_FALSE(est::parse_kind("model").has_value()); // the daily-sync action is not an estate kind
 }
 
 // -- chassis / baseboard from SMBIOS ---------------------------------------------------------
