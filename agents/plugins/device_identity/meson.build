@@ -1,9 +1,7 @@
 device_identity_deps = [yuzu_sdk_dep, yuzu_agent_core_dep, spdlog_dep]
 device_identity_args = []
 
-if host_machine.system() == 'windows'
-  device_identity_deps += cxx.find_library('secur32')
-elif host_machine.system() == 'linux'
+if host_machine.system() == 'linux'
   # Wave 3 (#2380/ADR-3002 promotion): do_domain's AD-join check tries
   # sssd's InfoPipe (org.freedesktop.sssd.infopipe ListDomains) over sd-bus
   # first (rung 1, zero processes) instead of unconditionally shelling out to

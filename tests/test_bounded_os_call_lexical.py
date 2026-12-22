@@ -3,9 +3,9 @@
 
 Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals blanked:
   (a) no direct call of a Windows API that agent-core reads for plugins (BANNED, the two WTS reads
-      in their unsuffixed, A, W and Ex spellings); GetAdaptersAddresses stays allowed in the
-      firewall plugin only; and no spelling at all of the three NTFS-only control codes the NTFS
-      reads use and of the volume-extents code read_volumes uses (BANNED_CODES: a code is an
+      in their unsuffixed, A, W and Ex spellings, and GetComputerObjectName in its A and W spellings);
+      GetAdaptersAddresses stays allowed in the firewall plugin only; and no spelling at all of the
+      three NTFS-only control codes the NTFS reads use and of the volume-extents code read_volumes uses (BANNED_CODES: a code is an
       argument, so a call pattern would not see it);
   (b) no include of the agent-core driver bounded_single_flight.hpp, and no use of a *_for_test
       seam declared in agents/core/include/yuzu/agent/win_*.hpp, proc_snapshot_read.hpp,
@@ -151,6 +151,7 @@ BANNED = (
     "WTSQuerySessionInformation(?:Ex)?[AW]?", "CreateVssBackupComponents", "GetAdaptersAddresses",
     "QueryAllTraces[AW]?",
     "OpenFileById",
+    "GetComputerObjectName[AW]?",
 )
 BANNED_CODES = ("FSCTL_ENUM_USN_DATA", "FSCTL_QUERY_USN_JOURNAL", "FSCTL_GET_NTFS_VOLUME_DATA",
                 "IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS")
@@ -240,6 +241,8 @@ WIRED = (
     ("device_identity/src/device_identity_plugin.cpp", r"\bread_join_info\s*\(",
      r"[^{}]*\byuzu::agent::forward_bounded_failure\s*\(\s*ctx\s*,\s*read\.status\s*,\s*\)\s*;",
      1),
+    ("device_identity/src/device_identity_plugin.cpp", r"\bread_computer_dn\s*\(",
+     r"[^{}]*\byuzu::agent::forward_bounded_failure\s*\(\s*ctx\s*,\s*dn\.status\s*,\s*\)\s*;", 1),
     ("network_config/src/network_config_plugin.cpp", r"\bread_adapters\s*\(",
      r"[^;]*;\s*yuzu::agent::forward_bounded_failure\s*\(\s*ctx\s*,\s*list\.status\s*,\s*\)\s*;"
      r"\s*if\s*\(\s*yuzu::network_config::emit_adapter_list_failure\s*\(\s*ctx\s*,\s*list\s*\)\s*\)",
@@ -791,6 +794,10 @@ class BoundedOsCall(unittest.TestCase):
             (new, "yuzu::agent::detail::set_dataless_guard_failure_for_test(true);", "seam for test binaries"),
             (new, "void f(std::thread t) { t.detach(); }", "detaches a thread"),
             (new, "void f() { QueryAllTracesW(p, 4, &n); }", "calls QueryAllTracesW"),
+            (new, "void f() { ::GetComputerObjectNameW(NameFullyQualifiedDN, b, &n); }",
+             "calls GetComputerObjectNameW"),
+            (new, "void f() { GetComputerObjectNameA(NameFullyQualifiedDN, b, &n); }",
+             "calls GetComputerObjectNameA"),
             (new, "auto r = yuzu::agent::pkgdb::read_package_files(root, n, lim, {});",
              "names read_package_files"),
             (new, "auto r = yuzu::agent::pkgdb::read_host_packages(root, lim, {});",
@@ -901,7 +908,7 @@ class BoundedOsCall(unittest.TestCase):
             (users, r"(?s)declare_partial\(ctx, yuzu::users_win::incomplete_provenance\(.*?\);",
              "", 3),
             (users, r"if \(!read\.enumerated\)\s+return 1;", "", 2),
-            (identity, r"yuzu::agent::forward_bounded_failure\([^;]*;", "", 1),
+            (identity, r"yuzu::agent::forward_bounded_failure\([^;]*;", "", 2),
             (network, r"yuzu::agent::forward_bounded_failure\([^;]*;", "", 1),
             (osinfo, r"yuzu::agent::forward_bounded_failure\([^;]*;", "", 1),
             (network, r"if \(yuzu::network_config::emit_adapter_list_failure\(ctx, list\)\)", "if (false)", 1),

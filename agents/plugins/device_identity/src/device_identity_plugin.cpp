@@ -48,10 +48,8 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#define SECURITY_WIN32
 #include <windows.h>
-#include <lm.h>       // NETSETUP_JOIN_STATUS
-#include <security.h> // GetComputerObjectNameA
+#include <lm.h> // NETSETUP_JOIN_STATUS
 
 #include "device_identity_win.hpp"
 #endif
@@ -482,26 +480,20 @@ int do_ou(yuzu::CommandContext& ctx) {
 
 #ifdef _WIN32
 int do_ou(yuzu::CommandContext& ctx) {
-    // GetComputerObjectNameA with NameFullyQualifiedDN returns the full DN,
-    // e.g. "CN=WORKSTATION01,OU=Workstations,DC=corp,DC=example,DC=com"
-    // We extract the OU components from the DN.
-    DWORD size = 0;
-    GetComputerObjectNameA(NameFullyQualifiedDN, nullptr, &size);
-    if (size > 0) {
-        std::string dn(size, '\0');
-        if (GetComputerObjectNameA(NameFullyQualifiedDN, dn.data(), &size)) {
-            dn.resize(size);
-            // Extract OU= components from the DN
-            // Find first OU= after the CN= prefix
-            auto ou_start = dn.find("OU=");
-            if (ou_start != std::string::npos) {
-                ctx.write_output(std::format("ou|{}", dn.substr(ou_start)));
-                return 0;
-            }
-        }
-    }
-    ctx.write_output("ou|N/A");
-    return 0;
+    // The computer object's DN has no deadline of its own, so agent-core bounds it
+    // (win_directory_read.hpp); a workgroup host makes no DN read at all.
+    const auto answer = yuzu::device_identity::win::ou_answer(read_join(ctx), [&ctx] {
+        const auto dn =
+            yuzu::agent::win::read_computer_dn(yuzu::agent::win::kComputerDnDeadline);
+        // Sets nothing for a completed read. TimedOut and Rejected share one token (bounded_cause).
+        yuzu::agent::forward_bounded_failure(ctx, dn.status,
+                                             "windows:device_identity:computer_object_name");
+        return dn;
+    });
+    for (const auto& row : answer.rows)
+        ctx.write_output(row);
+    yuzu::device_identity::win::emit_status(ctx, answer);
+    return answer.rc;
 }
 #endif
 
@@ -515,7 +507,7 @@ int do_ou(yuzu::CommandContext& ctx) {
 // implementation is explicitly deferred, coordinated with a parallel Wave-2
 // effort), and InfoPipe has no OU surface so "ou" on Linux stays on the
 // realm CLI rather than following "domain" onto sd-bus. Windows uses only
-// native NetGetJoinInformation (bounded, in agent-core) / GetComputerObjectNameA — rung 1.
+// native NetGetJoinInformation (bounded, in agent-core) / GetComputerObjectNameW (both bounded, in agent-core) — rung 1.
 const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "device_name",
@@ -536,7 +528,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "run_bounded_subprocess(dsconfigad -show) + native parser "
          "(device_identity_macos.hpp) [fallback: gethostname(3) + getaddrinfo(AI_CANONNAME)]",
          nullptr},
-        /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "NetGetJoinInformation", nullptr},
+        /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "NetGetJoinInformation (bounded, in agent-core)", nullptr},
     },
     {
         /* .action      = */ "ou",
@@ -548,7 +540,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "run_bounded_subprocess(dsconfigad -show) + native parser "
          "(device_identity_macos.hpp)",
          nullptr},
-        /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "GetComputerObjectNameA", nullptr},
+        /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "GetComputerObjectNameW (bounded, in agent-core)", nullptr},
     },
 };
 
