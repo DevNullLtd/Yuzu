@@ -126,6 +126,14 @@ inline constexpr uint8_t kContinuityVersion = 1;
     return out;
 }
 
+/// Whether two continuity values differ in the change time alone (the last two fields of the layout above): the one
+/// thing a tag write moves.
+[[nodiscard]] inline bool differ_in_change_time_only(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+    constexpr std::size_t kChangeTimeBytes = 16; // ctime_s, ctime_ns
+    return a.size() == b.size() && a.size() > kChangeTimeBytes && a != b &&
+           std::equal(a.begin(), a.end() - kChangeTimeBytes, b.begin());
+}
+
 /// The row a stamped file is stored as. The incarnation is the birth time in seconds when the filesystem
 /// reports one, and unknown otherwise (never a stand-in such as the modification time).
 [[nodiscard]] inline FileInfo file_info_of(int64_t volume_id, const yuzu::shared::fs_read::FileStamp& stamp) {
@@ -349,6 +357,10 @@ struct DigestOutcome {
     case Unchanged::same:
         return {Kind::hashed, {}, {}};
     case Unchanged::changed:
+        // A tag this hash set moved the change time and nothing else: the digest is the row's, recorded under the
+        // stamp the confirming hash held stable. Any other difference is the file's own change.
+        if (answer.tag == "written" && differ_in_change_time_only(row.continuity, continuity_of(answer.after)))
+            return {Kind::hashed, {}, {}};
         return {Kind::refresh, {}, answer.after};
     case Unchanged::other_volume:
     case Unchanged::other_object:

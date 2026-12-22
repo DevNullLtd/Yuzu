@@ -126,6 +126,7 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
         EnumeratedFile file{rel, e.name, {}, {}};
         if (answer.kind == StampAnswer::Kind::stamped && answer.stamp.id != 0) {
             file.file = file_info_of(volume_id, answer.stamp);
+            file.file.lead = answer.lead; // a verified tag's digest: a lead for the hash, never a digest
         } else if (answer.kind == StampAnswer::Kind::placeholder && e.file_id != 0) {
             file.file.volume_id = volume_id;
             file.file.file_id = file_id_of(e.file_id);
@@ -449,8 +450,10 @@ std::optional<BatchOutcome> digest_one(const StepCtx& ctx, const std::vector<Syn
         };
         switch (verdict.kind) {
         case Verdict::Kind::hashed: {
+            // The tag call after the hash: its closed state token, and whether it proved the volume takes tags.
+            const TagRecord tag{std::string{answer.tag}, answer.tag == "written" || answer.tag == "kept"};
             const auto r = ctx.db.record_digest(ctx.fence, file.file_row, file.size, file.mtime_ns, answer.sha256,
-                                            continuity_of(answer.before), TagRecord{}, next, ctx.now);
+                                            continuity_of(answer.before), tag, next, ctx.now);
             if (!r)
                 return std::unexpected(r.error());
             return *r == DigestRecord::stale;

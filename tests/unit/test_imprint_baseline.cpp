@@ -343,6 +343,7 @@ struct Rig {
     std::vector<std::string> excluded;                   // the operator's list, as the settings hold it
     int opened_units{0};
     std::vector<UnitTags> unit_tags;                     // what every opened unit was asked to carry
+    std::map<std::string, Sha256Digest> leads;           // path -> the digest a verified tag names at its stamp
     int key_opens{0};                                    // how many times the tag key was opened
     TagKeyOpened key_answer{nullptr, "unsupported"};     // what the open answers
     std::function<void()> on_stamp;                      // runs inside every stamp
@@ -505,6 +506,8 @@ struct Rig {
             } else if (const auto it = stamps.find(path); it != stamps.end()) {
                 a.kind = StampAnswer::Kind::stamped;
                 a.stamp = it->second;
+                if (const auto lead = leads.find(path); lead != leads.end())
+                    a.lead = lead->second;
             }
             return a;
         };
@@ -1401,6 +1404,39 @@ TEST_CASE("imprint baseline: only an unchanged file that is the row's own file i
     CHECK(classify(row, answer_of(HashKind::ok, other, other), 1).reason == "identity_mismatch");
     const fsd::FileStamp reborn = stamp_of(42, 100, 1'700'000'000, 1'650'000'000);
     CHECK(classify(row, answer_of(HashKind::ok, reborn, reborn), 1).reason == "identity_mismatch");
+}
+
+TEST_CASE("imprint baseline: a tag write's own change-time move is recorded, any other change is refreshed",
+          "[imprint][baseline][classify][tag]") {
+    using Kind = Verdict::Kind;
+    const fsd::FileStamp st = stamp_of(42, 100, 1'700'000'000, 1'600'000'000);
+    const PendingFile row = row_of(st);
+    fsd::FileStamp after_write = st; // the stamp the confirming hash held stable after the set
+    after_write.ctime_s += 5;
+    HashAnswer written = answer_of(HashKind::ok, after_write, after_write);
+    written.tag = "written";
+    CHECK(classify(row, written, 1).kind == Kind::hashed);
+    // The same stamps with no tag set are a change the file made itself.
+    HashAnswer untagged = written;
+    untagged.tag = "none";
+    CHECK(classify(row, untagged, 1).kind == Kind::refresh);
+    // A written tag does not excuse a moved size or modification time.
+    fsd::FileStamp grown = after_write;
+    grown.size += 1;
+    HashAnswer grew = answer_of(HashKind::ok, grown, grown);
+    grew.tag = "written";
+    CHECK(classify(row, grew, 1).kind == Kind::refresh);
+    fsd::FileStamp touched = after_write;
+    touched.mtime_s += 1;
+    HashAnswer edited = answer_of(HashKind::ok, touched, touched);
+    edited.tag = "written";
+    CHECK(classify(row, edited, 1).kind == Kind::refresh);
+    // The kept and refused states set nothing, so they excuse nothing either.
+    for (const std::string_view tag : {"kept", "timeout", "access_denied"}) {
+        HashAnswer a = answer_of(HashKind::ok, after_write, after_write);
+        a.tag = tag;
+        CHECK(classify(row, a, 1).kind == Kind::refresh);
+    }
 }
 
 TEST_CASE("imprint baseline: a row that differs from what was hashed is refreshed, not recorded",
@@ -3473,4 +3509,115 @@ TEST_CASE("imprint baseline: a configure that switches tags off while a hash wai
     };
     CHECK(r.batch() == BatchOutcome::stale);
     CHECK(file_state(r, "a") == "pending//1"); // no digest stored; the file waits
+}
+
+// ---- leads and tag outcomes through the steps ----
+
+namespace {
+
+/// A hasher that answers the file as stamped, with the digest `byte` and the tag state `tag`; a written tag moves the
+/// file's change time, which the confirming hash's stamp carries, so the stamp the next walk reads is the one stored.
+std::function<HashAnswer(const std::string&, std::chrono::milliseconds)> tagging_hasher(Rig& r, std::uint8_t byte,
+                                                                                          std::string_view tag) {
+    return [&r, byte, tag](const std::string& path, std::chrono::milliseconds) {
+        if (tag == "written")
+            r.stamps.at(path).ctime_s += 5;
+        HashAnswer a;
+        a.kind = HashKind::ok;
+        a.sha256.fill(byte);
+        a.before = a.after = r.stamps.at(path);
+        a.tag = tag;
+        return a;
+    };
+}
+
+std::string tag_state_of_file(Rig& r, const std::string& name) {
+    return r.text(("SELECT f.tag_state FROM files f JOIN paths p ON p.file_row = f.file_row WHERE p.name = '" + name + "'")
+                      .c_str());
+}
+
+std::string volume_tag_counts(Rig& r) {
+    return r.text("SELECT tag_capable || '/' || tag_writes || '/' || tag_hits || '/' || tag_misses || '/' || tag_refusals "
+                  "FROM volumes");
+}
+
+} // namespace
+
+TEST_CASE("imprint baseline: a stamp's lead is kept on the pending row and the hash that confirms it counts a hit",
+          "[imprint][baseline][tag]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 1, 10);
+    r.add_file("/r/b", 2, 20);
+    Sha256Digest named{};
+    named.fill(0x11);
+    r.leads["/r/a"] = named;      // the tag of a names the digest the hash will find
+    r.leads["/r/b"].fill(0x22);   // the tag of b names another one
+    r.enumerate_all();
+    CHECK(r.text("SELECT count(*) FROM files WHERE lead_sha256 IS NOT NULL AND hash_state = 'pending'") == "2");
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(file_state(r, "b") == "hashed//0"); // a lead never stands for a digest: b was hashed
+    CHECK(r.text("SELECT count(*) FROM files WHERE lead_sha256 IS NOT NULL") == "0");
+    CHECK(volume_tag_counts(r) == "0/0/1/1/0"); // one hit, one miss, and nothing written
+}
+
+TEST_CASE("imprint baseline: a file whose tag was written reads the same on the next pass", "[imprint][baseline][tag]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 1, 10);
+    r.enumerate_all();
+    r.hasher = tagging_hasher(r, 0x11, "written");
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(tag_state_of_file(r, "a") == "written");
+    CHECK(volume_tag_counts(r) == "1/1/0/0/0");
+    // The next pass stamps the file as the tag write left it: the stored row judges it the same and keeps its digest.
+    r.rewalk();
+    r.enumerate_all();
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(tag_state_of_file(r, "a") == "written");
+}
+
+TEST_CASE("imprint baseline: a tag write that timed out leaves the file hashed with that state and the volume unproven",
+          "[imprint][baseline][tag]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 1, 10);
+    r.enumerate_all();
+    r.hasher = tagging_hasher(r, 0x11, "timeout");
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(tag_state_of_file(r, "a") == "timeout");
+    CHECK(volume_tag_counts(r) == "0/0/0/0/0"); // a timeout is neither a write nor a refusal
+}
+
+TEST_CASE("imprint baseline: a tag write the file refused is hashed and counted refused", "[imprint][baseline][tag]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 1, 10);
+    r.enumerate_all();
+    r.hasher = tagging_hasher(r, 0x11, "access_denied");
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(tag_state_of_file(r, "a") == "access_denied");
+    CHECK(volume_tag_counts(r) == "0/0/0/0/1");
+}
+
+TEST_CASE("imprint baseline: a hash that answered changed after a tag call stores no digest and no tag state",
+          "[imprint][baseline][tag]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 1, 10);
+    r.enumerate_all();
+    r.hasher = [&r](const std::string& path, std::chrono::milliseconds) {
+        HashAnswer a;
+        a.kind = HashKind::changed; // the file moved under the tag write
+        a.before = a.after = r.stamps.at(path);
+        return a;
+    };
+    (void)r.batch();
+    CHECK(file_state(r, "a") == "pending/changed/1");
+    CHECK(tag_state_of_file(r, "a") == "none");
+    CHECK(volume_tag_counts(r) == "0/0/0/0/0");
 }
