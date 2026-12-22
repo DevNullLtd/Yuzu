@@ -35,7 +35,7 @@
 -export_type([reason/0, counter/0, disposition/0]).
 
 %% Every reason the gateway gives up on a Guardian forward, and what each one means
-%% (plan 3.1, "the give-up table"). `returned' says the report is handed back to the agent,
+%% (#10803, "the give-up table"). `returned' says the report is handed back to the agent,
 %% which can send it again only if it keeps its own copy (the agent half of this work); `lost' says the
 %% report is gone. `owed' says the agent is marked as owed a replay. `after_acceptance'
 %% separates the two ends a forward can have: refused at admission (never counted

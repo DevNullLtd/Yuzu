@@ -68,7 +68,7 @@ intercept_solicited_guard_reply_passthrough_test() ->
                                               command_id => <<"__guard__-push-9">>})).
 
 %%--------------------------------------------------------------------
-%% The give-up table (plan 3.1): one source for the counters, the owed marking
+%% The give-up table (#10803): one source for the counters, the owed marking
 %% and the balance.
 %%--------------------------------------------------------------------
 

@@ -1138,7 +1138,7 @@ await_replays(N) ->
     end.
 
 %%%===================================================================
-%%% The gateway sends nothing but these two commands (plan 3.11)
+%%% The gateway sends nothing but these two commands (#10803)
 %%%===================================================================
 
 command_has_two_clauses_and_no_third_test() ->

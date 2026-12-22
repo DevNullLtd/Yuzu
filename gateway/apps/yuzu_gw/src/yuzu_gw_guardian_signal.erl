@@ -7,7 +7,7 @@
 %%% sent through the agent's session process (yuzu_gw_agent:guardian_signal/4), which
 %%% writes them to the agent's stream like any command.
 %%%
-%%% SECURITY (plan 3.11). These are the ONLY two commands the gateway originates. Both
+%%% SECURITY (#10803). These are the ONLY two commands the gateway originates. Both
 %%% are built here from the closed atom, with no parameter, no payload and no argument
 %%% that any request, upstream answer or agent can influence: `command/2' has two
 %%% clauses and no other, so a third command is a new function clause that a reviewer
