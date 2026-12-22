@@ -11,6 +11,7 @@
 
 #include <open_descriptors.hpp>
 #include <process_detail_win.hpp> // detail::load_at, snapshot_capacity_for, win_cause
+#include <win_tcp_state.hpp>      // win_tcp_state_name, win_tcp_listening
 
 #include <algorithm>
 #include <array>
@@ -296,14 +297,6 @@ inline OpenDescriptor settle_windows_row(std::uint64_t number, const WinFileFact
 /// Largest owner-pid table accepted.
 inline constexpr std::size_t kWinEndpointTableCap = std::size_t{8} << 20;
 
-/// A MIB_TCP_STATE number under the names the Linux leg uses; any other number is "UNKNOWN".
-constexpr std::string_view win_tcp_state_str(std::uint32_t state) {
-    constexpr std::array<std::string_view, 11> names{
-        "CLOSE",     "LISTEN",     "SYN_SENT", "SYN_RECV", "ESTABLISHED", "FIN_WAIT1",
-        "FIN_WAIT2", "CLOSE_WAIT", "CLOSING",  "LAST_ACK", "TIME_WAIT"};
-    return state >= 1 && state <= names.size() ? names[state - 1] : "UNKNOWN";
-}
-
 struct WinEndpoint {
     std::uint32_t pid{0};
     SocketEndpoint endpoint;
@@ -386,10 +379,10 @@ parse_win_endpoint_tables(const std::array<std::span<const unsigned char>, 4>& t
             found.endpoint.local_port = port(at.local_port);
             // A UDP row leaves the remote empty: its table has none.
             if (at.tcp) {
-                found.endpoint.state =
-                    win_tcp_state_str(detail::load_at<std::uint32_t>(row, at.state));
+                const auto state = detail::load_at<std::uint32_t>(row, at.state);
+                found.endpoint.state = win_tcp_state_name(state);
                 // A listener has no peer, whatever its row holds: the zero address and port 0.
-                const bool listening = found.endpoint.state == "LISTEN";
+                const bool listening = win_tcp_listening(state);
                 static constexpr std::array<unsigned char, 16> kNoPeer{};
                 found.endpoint.remote_addr =
                     text(listening ? std::span<const unsigned char>{kNoPeer}.first(at.address_bytes)

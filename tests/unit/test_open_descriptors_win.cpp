@@ -623,17 +623,22 @@ TEST_CASE("endpoint tables: a missing, short, over-counted or over-cap table is 
 }
 
 TEST_CASE("endpoint tables: TCP state numbers", "[open_descriptors][agent]") {
-    CHECK(win_tcp_state_str(1) == "CLOSE");
-    CHECK(win_tcp_state_str(2) == "LISTEN");
-    CHECK(win_tcp_state_str(5) == "ESTABLISHED");
-    CHECK(win_tcp_state_str(11) == "TIME_WAIT");
-    for (const std::uint32_t unknown : {0u, 12u, 99u})
-        CHECK(win_tcp_state_str(unknown) == "UNKNOWN");
+    // The one table netstat and Echo emit (win_tcp_state.hpp): twelve states, any other number unknown.
+    constexpr std::array<std::string_view, 12> names{
+        "CLOSED",    "LISTEN",     "SYN_SENT", "SYN_RECV",   "ESTABLISHED", "FIN_WAIT1",
+        "FIN_WAIT2", "CLOSE_WAIT", "CLOSING",  "LAST_ACK",   "TIME_WAIT",   "DELETE_TCB"};
+    for (std::uint32_t state = 1; state <= names.size(); ++state)
+        CHECK(win_tcp_state_name(state) == names[state - 1]);
+    for (const std::uint32_t unknown : {0u, 13u, 99u})
+        CHECK(win_tcp_state_name(unknown) == "UNKNOWN");
+    CHECK(win_tcp_listening(2));
+    for (const std::uint32_t other : {0u, 1u, 3u, 5u, 12u})
+        CHECK_FALSE(win_tcp_listening(other));
 #if !defined(_WIN32)
-    // The names are the Linux leg's: the Linux number of each Windows state, in Windows order.
+    // Every state but the first reads as the Linux leg reads it (Linux has CLOSE, Windows CLOSED).
     constexpr std::array<int, 11> linux_number{7, 10, 2, 3, 1, 4, 5, 8, 11, 9, 6};
-    for (std::uint32_t state = 1; state <= linux_number.size(); ++state)
-        CHECK(win_tcp_state_str(state) == proc_net::tcp_state_str(linux_number[state - 1]));
+    for (std::uint32_t state = 2; state <= linux_number.size(); ++state)
+        CHECK(win_tcp_state_name(state) == proc_net::tcp_state_str(linux_number[state - 1]));
 #endif
 }
 
