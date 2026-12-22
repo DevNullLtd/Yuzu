@@ -4223,7 +4223,7 @@ TEST_CASE("last-Administrator guard, pinned residual: a provisioned ACTIVE SSO a
     CHECK(removed->removed);
     CHECK(holds_role(h, kOidcId, "Administrator"));
 
-    // Control: an SSO administrator grant with NO row (a SAML id never has one) is not counted, so
+    // Control: an SSO administrator grant with NO row (a SAML id that has not signed in, or whose id the store cannot hold) is not counted, so
     // the same removal is refused when it is the only other grant.
     REQUIRE(h.auth_db->upsert_user("guard_resid_local2", "hash", "salt", auth::Role::user).has_value());
     REQUIRE(h.rbac->assign_role({"user", "guard_resid_local2", "Administrator"}).has_value());

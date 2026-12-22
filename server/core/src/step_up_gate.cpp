@@ -352,7 +352,7 @@ StepUpVerdict decide_step_up(const auth::Session& session, const MfaStatusFn& mf
         if (session.auth_source == "api_token" || session.auth_source == "mcp_token")
             return v;
 
-        // SAML sessions carry no local `users` row and no MFA attestation in this release. The
+        // SAML sessions carry no local credential and no MFA attestation in this release. The
         // gate stays CLOSED with an honest denial rather than falling through to `mfa_status()`,
         // which would fail with a confusing "auth_db unavailable" message. Do NOT add an
         // exemption here.

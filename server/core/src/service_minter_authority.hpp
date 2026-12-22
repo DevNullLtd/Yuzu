@@ -42,7 +42,9 @@ enum class MinterAccountState : std::uint8_t {
 ///    Unavailable; and, when it admits (an active link, or NO SCIM record: never linked, or
 ///    `scim` is null), the account row too (an OIDC or SAML sign-in writes it): a deactivated or
 ///    removed row is Inactive and an unreadable one Unavailable. A manager with no account store
-///    attached has no row to read and keeps the SCIM answer.
+///    attached, or an id the store cannot hold (`is_valid_principal`: a SAML NameID with a
+///    space, `=`, `;`, backslash or quote, or an id over 255 bytes), has no row to read and
+///    keeps the SCIM answer.
 ///  - `engine:` principal or an empty string: Inactive.
 ///  - any other (local-style) username: `AuthManager::get_user_role`, which reads active accounts
 ///    only. No such account is Inactive; a store error is Unavailable.

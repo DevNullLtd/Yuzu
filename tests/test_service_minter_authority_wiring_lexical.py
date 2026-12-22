@@ -233,6 +233,10 @@ class Gate:
              "case IssuanceVerdict::kAdmit: { if (!auth_mgr.has_auth_db()) "
              "return MinterAccountState::Active;",
              "a manager with no account store keeps the SCIM answer (Active)"),
+            ("sso-admit-unstorable-scim-only",
+             "if (!auth_mgr.has_auth_db()) return MinterAccountState::Active; "
+             "if (!is_valid_principal(minter)) return MinterAccountState::Active;",
+             "an id the account store can never hold has no row and keeps the SCIM answer"),
             ("sso-admit-row-active",
              "const auto role = auth_mgr.get_user_role(minter); if (role) "
              "return MinterAccountState::Active;",

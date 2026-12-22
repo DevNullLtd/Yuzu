@@ -4637,8 +4637,8 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         //     /auth/oidc/start; this 400 keeps the endpoint contract honest
         //     instead of silently dead-ending them on a 401 (governance
         //     cons-B1). Audit + correlation_id keep both branches traceable.
-        //   - SAML: no local secret exists (create_saml_session never
-        //     writes a users row); MFA attestation for SAML is deferred to
+        //   - SAML: no local secret exists (the row a SAML sign-in writes
+        //     carries no credential); MFA attestation for SAML is deferred to
         //     a future release. Return a clear denial rather than the
         //     misleading API-token message (governance R12).
         //
@@ -6181,6 +6181,28 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
                 saml_name_id, saml_entity_id, result.value().groups, saml_admin_gid,
                 result.value().display_name, result.value().email);
 
+            // `create_saml_session` returns an EMPTY token when the durable session row could not
+            // be persisted (ADR-0007 fail-safe). That is a failed sign-in, as in the OIDC
+            // callback: no session cookie, no `auth.saml_login` ok row, no ok counter.
+            if (session_token.empty()) {
+                spdlog::error("SAML callback: session could not be created for '{}', login refused",
+                              ::yuzu::log_key_token(saml_principal));
+                audit_log_for_principal(req, "auth.saml_login_failed", "error", saml_principal,
+                                        "user", "User", saml_principal,
+                                        "reason=session_create_failed");
+                emit_event("auth.saml_login_failed", req,
+                           {{"source_ip", req.remote_addr},
+                            {"username", saml_principal},
+                            {"error", "session_create_failed"}},
+                           {}, Severity::kWarn);
+                if (auto* m = auth_mgr_.metrics_registry())
+                    m->counter("yuzu_auth_saml_login_total", {{"result", "error"}, {"role", "none"}})
+                        .increment();
+                res.set_header("Set-Cookie", kBindCookieClear);
+                res.set_redirect("/login?error=saml");
+                return;
+            }
+
             // Write the durable `auth.users` row of this stable principal (the OIDC callback's
             // `provision_sso_identity` twin), so the account state a service-scoped token is
             // bounded by is readable for a SAML creator as for an OIDC one. Outside
@@ -6190,7 +6212,7 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
             // later fails closed. The session just minted is ended by its own token (never
             // `invalidate_user_sessions`, which would end the user's unrelated sessions) and no
             // cookie is set. An id the store cannot hold has no row and the sign-in proceeds.
-            if (!session_token.empty()) {
+            {
                 const auto provisioned = auth_mgr_.provision_saml_identity(
                     saml_principal, saml_entity_id, saml_name_id,
                     !result.value().display_name.empty()
@@ -6653,6 +6675,18 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
                             "application/json");
             return;
         }
+        // A SAML session never elevates, however its row is flagged: a SAML sign-in writes a row
+        // (`provision_saml_identity`), SAML carries no second-factor proof of its own (step-up is
+        // refused for it), and the refusal comes before any eligibility read so the answer never
+        // hints that an administrator could grant it.
+        if (session->auth_source == "saml") {
+            audit_log_for_principal(req, "role.elevation.denied", "denied", session->username,
+                                    auth::role_to_string(session->role), "User", session->username,
+                                    "SAML sessions cannot elevate");
+            res.status = 403;
+            res.set_content(detail::error_json_a4(403, "not authorized to elevate", cid), "application/json");
+            return;
+        }
         // Eligibility (fail-closed): a store read error denies.
         auto elig = db->is_elevation_eligible(session->username);
         if (!elig || !*elig) {
@@ -6695,7 +6729,7 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         // `auth_source` — a DIRECT mapping (`local`↔`local`, `oidc`↔`oidc`,
         // `saml`↔`saml`), NOT "oidc-or-else-local". A SAML sign-in
         // writes a row with `identity_source=="saml"`, but a SAML session never gets past the
-        // explicit refusal just above (no SAML second factor exists). This comparison stays the
+        // explicit refusal before the eligibility read (no SAML second factor exists). This comparison stays the
         // direct mapping for when SAML-MFA lands: a SAML session can only ever spend a row whose
         // `identity_source` is `saml`, never a `local` or `oidc` one (Hermes cyber-review
         // finding, #1852 hardening).
@@ -6709,18 +6743,6 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         // `engine:<slug>` username would still fail (`!row`, no `users` row)
         // and deny at the branch above. Belt-and-braces default-deny, both
         // intended.
-        // A SAML sign-in now writes a durable row (`provision_saml_identity`), so the absent row
-        // that used to refuse a SAML session above no longer does. SAML has no second-factor
-        // proof of its own (step-up is refused for it), so a SAML session never elevates, however
-        // its row is flagged: refuse it here, before the identity-source comparison.
-        if (session->auth_source == "saml") {
-            audit_log_for_principal(req, "role.elevation.denied", "denied", session->username,
-                                    auth::role_to_string(session->role), "User", session->username,
-                                    "SAML sessions cannot elevate");
-            res.status = 403;
-            res.set_content(detail::error_json_a4(403, "not authorized to elevate", cid), "application/json");
-            return;
-        }
         const std::string& expected_identity_source = session->auth_source;
         if (row->identity_source != expected_identity_source) {
             audit_log_for_principal(req, "role.elevation.denied", "denied", session->username,

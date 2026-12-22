@@ -243,6 +243,28 @@ TEST_CASE("minter_account_state: SSO identities follow their SCIM record",
     }
 }
 
+TEST_CASE("minter_account_state: an SSO id the account store can never hold stays SCIM-only",
+          "[pg][authz][service_scope][minter]") {
+    Rig r;
+    // A NameID the SAML gate accepts but the store's principal validator refuses (a backslash,
+    // a space, `=`): the sign-in writes no row, so there is none to read.
+    const std::string saml_bs = saml::saml_principal_id(kSamlEntity, "CORP\\jdoe");
+    const std::string saml_dn = saml::saml_principal_id(kSamlEntity, "CN=Jane Doe,OU=x");
+    const std::string saml_long = saml::saml_principal_id(kSamlEntity, std::string(250, 'a'));
+    for (const auto& id : {saml_bs, saml_dn, saml_long}) {
+        CHECK_FALSE(yuzu::server::is_valid_principal(id));
+        CHECK(r.state(id) == MinterAccountState::Active);
+    }
+    SECTION("a deactivated SCIM link still refuses it") {
+        auto resource = r.scim.create_resource("unstorable-user", "ext-u");
+        REQUIRE(resource);
+        REQUIRE(r.scim.upsert_saml_link(kSamlEntity, "CORP\\jdoe", resource->scim_id));
+        CHECK(r.state(saml_bs) == MinterAccountState::Active);
+        REQUIRE(r.scim.set_active(resource->scim_id, false));
+        CHECK(r.state(saml_bs) == MinterAccountState::Inactive);
+    }
+}
+
 TEST_CASE("minter_account_state: an SSO identity with no SCIM record follows its account row",
           "[pg][authz][service_scope][minter]") {
     Rig r;

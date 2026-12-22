@@ -7,6 +7,7 @@
 
 #include <yuzu/log_token.hpp>
 #include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_db.hpp> // is_valid_principal: an id the store can never hold
 
 #include <spdlog/spdlog.h>
 
@@ -32,7 +33,8 @@ void warn_account_unreadable(const std::string& minter) {
                      ::yuzu::log_key_token(minter));
 }
 
-/// An SSO minter's account state: BOTH the SCIM record and the account row must admit.
+/// An SSO minter's account state: BOTH the SCIM record and the account row must admit (an id the
+/// store cannot hold has no row and is decided by its SCIM record alone).
 /// `decide_issuance` answers `kAdmit` for an identity the server holds no SCIM record for, as it
 /// does for a linked active record (that rule stays: an unrecorded identity is not refused by
 /// SCIM). The account row (`auth.users`, written at an OIDC or SAML sign-in under the
@@ -45,6 +47,12 @@ MinterAccountState sso_minter_state(const auth::AuthManager& auth_mgr, const Sci
     switch (decide_issuance(scim, minter)) {
     case IssuanceVerdict::kAdmit: {
         if (!auth_mgr.has_auth_db())
+            return MinterAccountState::Active;
+        // An id the account store cannot hold (a SAML NameID with a space, `=`, `;`, backslash
+        // or quote, or an id over 255 bytes) never gets a row, so there is none to read: it stays
+        // decided by its SCIM record alone (owner ruling 2026-12-22). A deactivation made in
+        // Yuzu cannot reach such an account; revoke its tokens instead.
+        if (!is_valid_principal(minter))
             return MinterAccountState::Active;
         // `get_user_role` reads the active-only row through the principal-aware lookup (the
         // `is_valid_username` allowlist of `user_exists` would refuse the ':' of every SSO id).

@@ -51,8 +51,8 @@ using rbac_sql::write_rbac_enabled_in_txn;
 // Keep this clause in the ONE shared fragment: the lock set, the count and the regime check
 // all read it.
 //
-// The account-side half is ONE literal, `YUZU_AUTHENTICATABLE_ACCOUNT_SQL` (column names only,
-// valid with or without the `u` alias), shared with the unassign guard's recheck of the deleted
+// The account-side half is ONE literal, `YUZU_AUTHENTICATABLE_ACCOUNT_SQL` (unqualified column
+// names of `auth.users`; no joined table has either column), shared with the unassign guard's recheck of the deleted
 // principal's own row below: a recheck on a different predicate than the count would refuse to
 // revoke a grant the count never included.
 #define YUZU_AUTHENTICATABLE_ACCOUNT_SQL "is_active AND identity_source <> 'saml'"

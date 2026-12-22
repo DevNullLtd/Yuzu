@@ -526,6 +526,11 @@ TEST_CASE("AuthManager::provision_saml_identity writes a plain saml row and neve
     // An id the store cannot hold has no row and the sign-in proceeds.
     CHECK(h.auth_mgr.provision_saml_identity(std::string(300, 'x'), entity_id, name_id, "P") ==
           auth::SsoProvisionOutcome::kInvalidPrincipal);
+    // A NameID the SAML sign-in gate accepts but the store refuses: no row, sign-in proceeds.
+    const std::string backslash_id = saml::saml_principal_id(entity_id, "CORP\\jdoe");
+    CHECK(h.auth_mgr.provision_saml_identity(backslash_id, entity_id, "CORP\\jdoe", "P") ==
+          auth::SsoProvisionOutcome::kInvalidPrincipal);
+    CHECK_FALSE(h.auth_db->get_user(backslash_id).has_value());
 
     // No durable store: nothing to write, not an error.
     auth::AuthManager bare;

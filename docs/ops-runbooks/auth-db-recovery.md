@@ -2401,6 +2401,8 @@ left alone) and no cookie is set.
 **Recovery.** There is no `auth.users` state to repair. When group provisioning applied, the refused sign-in has already synced this user's identity-provider group memberships (additions and removals), which is correct and needs no repair. Sign-ins succeed again as soon as the write can land, and each refused user
 only needs to sign in again. The alert clears once no refusal has occurred for 10 minutes.
 
+**SAML sign-ins.** A SAML sign-in writes the principal's `auth.users` row after the session is minted, and the same failure refuses it: the session just minted is ended, and the browser lands on `/login?error=saml`. The server log carries `SAML callback refused after the session was minted: the identity row for '<principal>' could not be written`. The audit row is `auth.saml_login_failed` with `detail=reason=identity_fact_write_failed` (`;db_persisted=false` when the session delete also failed), and the metric is `yuzu_auth_saml_login_total{result="error"}`. `YuzuOidcSignInAuthStoreWriteFailed` watches only the OIDC counter `yuzu_auth_sso_admin_fact_write_total` and does not fire for SAML, so watch the SAML counter or the audit row. Triage and recovery are as above. A principal id the account store cannot hold (a NameID with a space, `=`, `;`, a backslash, a quote or a backtick, or a principal over 255 bytes) is not refused: it gets no row and signs in.
+
 ## The last-Administrator guard counts a departed SSO administrator
 
 **Symptom.** An `Administrator` grant held by a signed-in-through-OIDC principal (`oidc:...`) is counted by the
@@ -2410,7 +2412,7 @@ the identity provider. Either way the guard is counting an account nobody can si
 
 **Cause.** The guard counts every `Administrator` grant whose `principal_id` names an active `auth.users` row. An
 OpenID Connect sign-in provisions that row, and no product path deactivates it: SCIM deprovisioning revokes the
-API tokens and sessions of the linked identity and denies its login, but leaves the row active. A SAML principal has no row and is
+API tokens and sessions of the linked identity and denies its login, but leaves the row active. A SAML sign-in also writes a row, but it is
 never counted. Nothing removes the grant either: a grant is deleted only by an explicit unassign.
 
 **Find the principal.** List every account row that holds the `Administrator` grant (SSO rows have a `username` starting `oidc:`), and compare them with the identity provider:

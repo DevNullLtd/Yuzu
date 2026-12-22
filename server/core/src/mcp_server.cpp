@@ -4551,7 +4551,7 @@ static const ToolDef kTools[] = {
      "check. Requires Security:Write (supervised MCP tier; approval-gated).",
      R"j({"type":"object","properties":{"enabled":{"type":"boolean","description":"true to enable RBAC enforcement, false to disable it"}},"required":["enabled"]})j",
      R"j({"type":"object","properties":{"enabled":{"type":"boolean"},"previous_enabled":{"type":"boolean"},"changed":{"type":"boolean"},)j"
-     R"j("post_transition_administrators":{"type":"integer","minimum":0,"description":"after enabling: fleet-wide Administrator grants held by principals with an active auth.users row (local accounts, and provisioned OpenID Connect principals; a SAML principal has no row and is never counted; an SSO row stays active until deactivated by other means, and SCIM deprovisioning revokes sessions, tokens and login without deactivating it); after disabling: active local accounts holding the admin role"},)j"
+     R"j("post_transition_administrators":{"type":"integer","minimum":0,"description":"after enabling: fleet-wide Administrator grants held by principals with an active auth.users row (local accounts, and provisioned OpenID Connect principals; a SAML principal is never counted, whatever its sign-in row says; an SSO row stays active until deactivated by other means, and SCIM deprovisioning revokes sessions, tokens and login without deactivating it); after disabling: active local accounts holding the admin role"},)j"
      R"j("audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this action itself failed"})j"
      R"j(},"required":["enabled","previous_enabled","changed","post_transition_administrators"]})j"},
 

@@ -1008,7 +1008,7 @@ Operator sessions are durable Postgres rows in `SessionStore` (`server/core/src/
 
 ### 18.14 Just-in-Time Privilege Elevation :white_check_mark: `T2` *(new row, v4.1)*
 
-`POST /api/v1/elevate` and `POST /api/v1/elevate/revoke`, surfaced as the dashboard's "Your elevation" panel (§18.3). Elevation windows are bounded (`kMaxElevationWindow`; a future-dated proof is rejected). Not available to SAML users, who have no local `users` row. *(Evidence: `server/core/src/auth_routes.cpp`, `auth.cpp`.)*
+`POST /api/v1/elevate` and `POST /api/v1/elevate/revoke`, surfaced as the dashboard's "Your elevation" panel (§18.3). Elevation windows are bounded (`kMaxElevationWindow`; a future-dated proof is rejected). Not available to SAML users: the endpoint refuses every SAML session. *(Evidence: `server/core/src/auth_routes.cpp`, `auth.cpp`.)*
 
 ### 18.15 Periodic Access Reviews (SOC 2 CC6.2) :white_check_mark: `T2` *(new row, v4.1)*
 

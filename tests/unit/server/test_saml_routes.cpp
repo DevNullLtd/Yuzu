@@ -36,6 +36,7 @@
 #include "test_route_sink.hpp"
 #include "../test_helpers.hpp"
 #include "test_auth_db_pg_helper.hpp" // AuthDbPg: the SAML sign-in writes its auth.users row
+#include "session_store.hpp"           // a session that cannot be persisted
 #include "../test_log_capture.hpp" // LogCapture / stray_control_bytes
 
 #include <catch2/catch_test_macros.hpp>
@@ -1161,6 +1162,34 @@ TEST_CASE("SAML ACS - a sign-in writes a saml auth.users row and a failed write 
         auto eligible = authdb->is_elevation_eligible(principal);
         REQUIRE(eligible.has_value());
         CHECK_FALSE(*eligible);
+    }
+
+    SECTION("a session that cannot be persisted is a failed sign-in, not a success") {
+        yuzu::server::SessionStore store{*fix.audit_pool};
+        REQUIRE(store.is_open());
+        fix.auth_mgr.set_session_store(&store);
+        struct Detach {
+            auth::AuthManager& mgr;
+            ~Detach() { mgr.set_session_store(nullptr); }
+        } detach{fix.auth_mgr};
+        {
+            auto lease = fix.audit_pool->acquire();
+            REQUIRE(lease);
+            yuzu::server::pg::exec_params(lease.get(), "DROP SCHEMA session_store CASCADE",
+                                          std::vector<std::string>{});
+        }
+        const auto token = run_saml_acs_flow(fix, f, name_id, {"grp-a"});
+        CHECK(token.empty());
+        CHECK_FALSE(authdb->get_user(principal).has_value()); // no row for a refused sign-in
+        const auto events = fix.audit_events();
+        REQUIRE_FALSE(events.empty());
+        CHECK(events.front().action == "auth.saml_login_failed");
+        CHECK(events.front().detail == "reason=session_create_failed");
+        CHECK(std::count_if(events.begin(), events.end(), [](const AuditEvent& e) {
+                  return e.action == "auth.saml_login" && e.result == "ok";
+              }) == 0);
+        CHECK(fix.counter("yuzu_auth_saml_login_total", {{"result", "error"}, {"role", "none"}}) ==
+              1.0);
     }
 
     SECTION("a failed row write refuses the sign-in: no session cookie, a failure audit row") {
