@@ -504,6 +504,62 @@ TEST_CASE("nominal_clock_mhz: token, then base_frequency, then cpuinfo_max_freq,
     CHECK(nominal_clock_mhz("X @ GHz", "abc", "") == 0);
 }
 
+TEST_CASE("nominal_clock_mhz: the GHz whole part is bounded before it is multiplied (#10289)",
+          "[hardware][linux][processors]") {
+    CHECK(nominal_clock_mhz("X @ 100GHz", "", "") == 100000);      // at the bound
+    CHECK(nominal_clock_mhz("X @ 101GHz", "", "") == 0);           // bound plus one
+    CHECK(nominal_clock_mhz("X @ 100.5GHz", "", "") == 0);         // the sum is past the bound
+    // 18446744073709552 * 1000 wraps to 384 in 64 bits; it must not read as a 384 MHz clock
+    CHECK(nominal_clock_mhz("X @ 18446744073709552GHz", "", "") == 0);
+    CHECK(nominal_clock_mhz("X @ -2GHz", "", "") == 0);            // negative
+    CHECK(nominal_clock_mhz("X @ twoGHz", "", "") == 0);           // non-numeric
+    CHECK(nominal_clock_mhz("X @ 933MHz", "", "") == 933);         // the MHz form has no multiply
+}
+
+TEST_CASE("nominal_clock_mhz: the kHz operand is bounded before the rounding add (#10289)",
+          "[hardware][linux][processors]") {
+    CHECK(nominal_clock_mhz("X", "100000000", "") == 100000);      // at the bound
+    CHECK(nominal_clock_mhz("X", "100000001", "") == 0);           // bound plus one
+    // UINT64_MAX + 500 wraps to 499; the value is refused and the next rung is tried
+    CHECK(nominal_clock_mhz("X", "18446744073709551615", "2000000") == 2000);
+    CHECK(nominal_clock_mhz("X", "18446744073709551615", "") == 0);
+    CHECK(nominal_clock_mhz("X", "-1", "") == 0);                  // negative
+    CHECK(nominal_clock_mhz("X", "fast", "") == 0);                // non-numeric
+}
+
+TEST_CASE("parse_cpuinfo: ids and counts are bounded before they are narrowed (#10289)",
+          "[hardware][linux][processors]") {
+    const auto block = [](std::string_view proc, std::string_view phys, std::string_view cores,
+                          std::string_view sibs) {
+        return "processor\t: " + std::string{proc} + "\nmodel name\t: X\nphysical id\t: " +
+               std::string{phys} + "\nsiblings\t: " + std::string{sibs} + "\ncpu cores\t: " +
+               std::string{cores} + "\n";
+    };
+    // at the bound the block is kept; one past it the block is skipped
+    auto at = parse_cpuinfo(block("65536", "65536", "65536", "65536"));
+    REQUIRE(at.size() == 1);
+    CHECK(at[0].physical_id == 65536);
+    CHECK(at[0].cores == 65536u);
+    CHECK(at[0].threads == 65536u);
+    CHECK(at[0].first_cpu == 65536);
+    CHECK(parse_cpuinfo(block("0", "65537", "4", "8")).empty());
+    CHECK(parse_cpuinfo(block("65537", "0", "4", "8")).empty());
+    CHECK(parse_cpuinfo(block("0", "0", "65537", "8")).empty());
+    CHECK(parse_cpuinfo(block("0", "0", "4", "65537")).empty());
+    // 2^32 would narrow to 0 as an unsigned and 4294967296+1 to 1
+    CHECK(parse_cpuinfo(block("0", "0", "4294967297", "8")).empty());
+    // a corrupt block does not take a good one down with it
+    const auto mixed = parse_cpuinfo(block("0", "0", "4", "8") + "\n" + block("1", "99999999999", "4", "8"));
+    REQUIRE(mixed.size() == 1);
+    CHECK(mixed[0].cores == 4u);
+    // negative and non-numeric values read as absent (0)
+    const auto neg = parse_cpuinfo(block("0", "-1", "-4", "x"));
+    REQUIRE(neg.size() == 1);
+    CHECK(neg[0].physical_id == 0);
+    CHECK(neg[0].cores == 0u);
+    CHECK(neg[0].threads == 0u);
+}
+
 TEST_CASE("build_cpu_rows: two cpuinfo texts that differ only in the live cpu MHz give identical rows (#6863)",
           "[hardware][linux][processors]") {
     const auto no_sysfs = [](const std::string&) { return std::string{}; };

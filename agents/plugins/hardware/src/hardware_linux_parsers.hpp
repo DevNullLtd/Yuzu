@@ -285,12 +285,17 @@ namespace detail {
 
 } // namespace detail
 
+/// The largest value a cpuinfo id or count may carry before it is narrowed to int / unsigned. Real
+/// machines are orders of magnitude below it; a block past it is corrupt and is skipped.
+inline constexpr std::uint64_t kMaxCpuInfoField = 65'536;
+
 /// Groups /proc/cpuinfo blocks (blank-line separated) by "physical id" and returns one package per id,
 /// ascending. Never throws: a numeric field that does not parse reads as absent (0). A block with no
 /// "physical id" belongs to package 0 (non-x86 kernels print none). A block that
 /// carries none of model name, cpu cores, siblings or stepping makes no package, so a kernel whose
 /// cpuinfo has none of them yields {} and the caller writes the sentinel row. The live "cpu MHz" line
-/// is deliberately not read (#6863).
+/// is deliberately not read (#6863). A block whose physical id, processor, cpu cores or siblings
+/// is past kMaxCpuInfoField is skipped whole.
 [[nodiscard]] inline std::vector<CpuPackage> parse_cpuinfo(std::string_view text) {
     struct Block {
         std::optional<std::uint64_t> physical_id, cores, threads, processor;
@@ -298,8 +303,12 @@ namespace detail {
         bool has_data = false;
     };
     std::map<int, CpuPackage> packages;
+    const auto in_range = [](const std::optional<std::uint64_t>& v) {
+        return !v || *v <= kMaxCpuInfoField;
+    };
     auto flush = [&](Block& b) {
-        if (b.has_data) {
+        if (b.has_data && in_range(b.physical_id) && in_range(b.processor) && in_range(b.cores) &&
+            in_range(b.threads)) {
             const int id = b.physical_id ? static_cast<int>(*b.physical_id) : 0;
             auto [it, fresh] = packages.try_emplace(id);
             CpuPackage& p = it->second;
@@ -376,7 +385,6 @@ namespace detail {
         const auto [wp, wec] = std::from_chars(v.data(), v.data() + v.size(), whole);
         if (wec == std::errc{}) {
             v.remove_prefix(static_cast<std::size_t>(wp - v.data()));
-            const std::uint64_t whole_ghz_mhz = whole * 1000;
             std::uint64_t frac_mhz = 0;
             bool dotted = false;
             if (!v.empty() && v.front() == '.') {
@@ -399,8 +407,11 @@ namespace detail {
                 return true;
             };
             std::uint64_t mhz = 0;
-            if (ieq(v, "ghz"))
-                mhz = whole_ghz_mhz + frac_mhz;
+            if (ieq(v, "ghz")) {
+                // The multiply is guarded: an operand past the bound would wrap and read as a real clock.
+                if (whole <= kSaneMaxMhz / 1000)
+                    mhz = whole * 1000 + frac_mhz;
+            }
             else if (ieq(v, "mhz") && !dotted)
                 mhz = whole;
             if (mhz > 0 && mhz <= kSaneMaxMhz)
@@ -409,7 +420,8 @@ namespace detail {
     }
     for (const auto khz_text : {base_frequency_khz, cpuinfo_max_freq_khz}) {
         const auto khz = detail::parse_uint(khz_text);
-        if (khz && *khz > 0 && (*khz + 500) / 1000 <= kSaneMaxMhz)
+        // The bound is checked before the +500, so a value near UINT64_MAX cannot wrap.
+        if (khz && *khz > 0 && *khz <= kSaneMaxMhz * 1000 && (*khz + 500) / 1000 <= kSaneMaxMhz)
             return static_cast<std::uint32_t>((*khz + 500) / 1000);
     }
     return 0;
