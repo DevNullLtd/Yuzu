@@ -91,11 +91,11 @@ Pipe-delimited rows, one per record via `write_output()`. Scalar actions (`manuf
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `row_kind` | string | `status` `baseboard` | Windows, Linux, macOS | `status` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), baseboard (one per record read). |
-| `vendor` | string | - | Windows, Linux, macOS | `ASUSTeK COMPUTER INC.` | Baseboard vendor, or "-" when absent. Status rows: the action name. |
-| `product` | string | - | Windows, Linux, macOS | `PRIME B450M-A` | Baseboard product name, or "-" when absent. Status rows: the level (supported, constrained or unsupported). |
-| `serial` | string | - | Windows, Linux, macOS | `-` | Baseboard serial number, or "-" when absent. Status rows: the reason token (an absent-source or failure token, or "-"). |
-| `source` | string | - | Windows, Linux, macOS | `/sys/class/dmi/id` | Where the value was read from, or "-" when absent: smbios (Windows, and the Linux live table), /sys/class/dmi/id or smbios_snapshot (Linux). Absent on status rows. |
+| `row_kind` | string | `status` `baseboard` | Windows, Linux | `status` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), baseboard (one per record read). |
+| `vendor` | string | - | Windows, Linux | `ASUSTeK COMPUTER INC.` | Baseboard vendor, or "-" when absent. Status rows: the action name. |
+| `product` | string | - | Windows, Linux | `PRIME B450M-A` | Baseboard product name, or "-" when absent. Status rows: the level (supported, constrained or unsupported). |
+| `serial` | string | - | Windows, Linux | `-` | Baseboard serial number, or "-" when absent. Status rows: the reason token (an absent-source or failure token, or "-"). |
+| `source` | string | - | Windows, Linux | `/sys/class/dmi/id` | Where the value was read from, or "-" when absent: smbios (Windows, and the Linux live table), /sys/class/dmi/id or smbios_snapshot (Linux). Absent on status rows. |
 
 **`device.hardware.bios` — `bios_vendor|bios_version|bios_date`**
 
@@ -109,11 +109,11 @@ Pipe-delimited rows, one per record via `write_output()`. Scalar actions (`manuf
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `row_kind` | string | `status` `chassis` | Windows, Linux, macOS | `status` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), chassis (one per record read). |
-| `type` | string | - | Windows, Linux, macOS | `Desktop` | Chassis type (SMBIOS type 3), or "-" when absent. Status rows: the action name. |
-| `serial` | string | - | Windows, Linux, macOS | `-` | Chassis serial number, or "-" when absent. Status rows: the level (supported, constrained or unsupported). |
-| `asset_tag` | string | - | Windows, Linux, macOS | `-` | Chassis asset tag, or "-" when absent. Status rows: the reason token (an absent-source or failure token, or "-"). |
-| `source` | string | - | Windows, Linux, macOS | `/sys/class/dmi/id` | Where the value was read from, or "-" when absent: smbios (Windows, and the Linux live table), /sys/class/dmi/id or smbios_snapshot (Linux). Absent on status rows. |
+| `row_kind` | string | `status` `chassis` | Windows, Linux | `status` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), chassis (one per record read). |
+| `type` | string | - | Windows, Linux | `Desktop` | Chassis type (SMBIOS type 3), or "-" when absent. Status rows: the action name. |
+| `serial` | string | - | Windows, Linux | `-` | Chassis serial number, or "-" when absent. Status rows: the level (supported, constrained or unsupported). |
+| `asset_tag` | string | - | Windows, Linux | `-` | Chassis asset tag, or "-" when absent. Status rows: the reason token (an absent-source or failure token, or "-"). |
+| `source` | string | - | Windows, Linux | `/sys/class/dmi/id` | Where the value was read from, or "-" when absent: smbios (Windows, and the Linux live table), /sys/class/dmi/id or smbios_snapshot (Linux). Absent on status rows. |
 
 **`device.hardware.disks` — `index|model|size_gb|media_type|interface`**
 
@@ -155,10 +155,10 @@ Pipe-delimited rows, one per record via `write_output()`. Scalar actions (`manuf
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `row_kind` | string | `status` `machine_id` | Windows, Linux, macOS | `status` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), machine_id (one per record read). |
-| `hash_hex` | string | - | Windows, Linux, macOS | `-` | Keyed hash of the machine identifier, hex, or "-" when absent. Status rows: the action name. |
-| `algorithm` | string | - | Windows, Linux, macOS | `-` | Name of the keyed hash used, or "-" when absent. Status rows: the level (supported, constrained or unsupported). |
-| `source` | string | - | Windows, Linux, macOS | `/etc/machine-id` | Where the identifier was read from (registry on Windows, /etc/machine-id on Linux), or "-" when absent. Status rows: the reason token (an absent-source or failure token, or "-"). |
+| `row_kind` | string | `status` `machine_id` | Windows, Linux | `status` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), machine_id (one per record read). |
+| `hash_hex` | string | - | Windows, Linux | `-` | Keyed hash of the machine identifier, hex, or "-" when absent. Status rows: the action name. |
+| `algorithm` | string | - | Windows, Linux | `-` | Name of the keyed hash used, or "-" when absent. Status rows: the level (supported, constrained or unsupported). |
+| `source` | string | - | Windows, Linux | `/etc/machine-id` | Where the identifier was read from (registry on Windows, /etc/machine-id on Linux), or "-" when absent. Status rows: the reason token (an absent-source or failure token, or "-"). |
 
 **`device.hardware.manufacturer` — `manufacturer`**
 
@@ -494,7 +494,7 @@ driver_inv|tun|-|-|kernel|module|-|-|-|-
 - Plugin: `agents/plugins/hardware/src/hardware_disks_macos.hpp` · `agents/plugins/hardware/src/hardware_disks_win.hpp` · `agents/plugins/hardware/src/hardware_drivers_inventory.hpp` · `agents/plugins/hardware/src/hardware_estate_emit.hpp` · `agents/plugins/hardware/src/hardware_estate_legs.hpp` · `agents/plugins/hardware/src/hardware_estate_linux.cpp` · `agents/plugins/hardware/src/hardware_estate_linux.hpp` · `agents/plugins/hardware/src/hardware_estate_parsers.hpp` · `agents/plugins/hardware/src/hardware_estate_win.cpp` · `agents/plugins/hardware/src/hardware_estate_win.hpp` · `agents/plugins/hardware/src/hardware_linux_estate.hpp` · `agents/plugins/hardware/src/hardware_linux_parsers.hpp` · `agents/plugins/hardware/src/hardware_macos_bios.hpp` · `agents/plugins/hardware/src/hardware_macos_estate.hpp` · `agents/plugins/hardware/src/hardware_plugin.cpp` · `agents/plugins/hardware/src/hardware_wmi_rows.hpp`
 - Definitions: `content/definitions/hardware.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_b.hpp`
-- Tests: `tests/test_hardware_definition.py` · `tests/unit/server/test_hardware_actions_model.cpp` · `tests/unit/server/test_hardware_actions_routes.cpp` · `tests/unit/server/test_hardware_ci_read_cap_pg.cpp` · `tests/unit/server/test_hardware_list_model.cpp` · `tests/unit/server/test_hardware_routes.cpp` · `tests/unit/server/test_hardware_sync_routes.cpp` · `tests/unit/server/test_hardware_ui.cpp` · `tests/unit/test_hardware_device_identity_posix_actions.cpp` · `tests/unit/test_hardware_disks_macos.cpp` · `tests/unit/test_hardware_disks_win.cpp` · `tests/unit/test_hardware_drivers_inventory.cpp` · `tests/unit/test_hardware_estate_parsers.cpp` · `tests/unit/test_hardware_linux_estate.cpp` · `tests/unit/test_hardware_linux_parsers.cpp` · `tests/unit/test_hardware_local_dispatcher.cpp` · `tests/unit/test_hardware_macos_bios.cpp` · `tests/unit/test_hardware_macos_estate.cpp`
+- Tests: `tests/test_hardware_definition.py` · `tests/unit/server/test_hardware_actions_model.cpp` · `tests/unit/server/test_hardware_actions_routes.cpp` · `tests/unit/server/test_hardware_ci_read_cap_pg.cpp` · `tests/unit/server/test_hardware_derived_facts.cpp` · `tests/unit/server/test_hardware_list_model.cpp` · `tests/unit/server/test_hardware_routes.cpp` · `tests/unit/server/test_hardware_sync_routes.cpp` · `tests/unit/server/test_hardware_ui.cpp` · `tests/unit/test_hardware_device_identity_posix_actions.cpp` · `tests/unit/test_hardware_disks_macos.cpp` · `tests/unit/test_hardware_disks_win.cpp` · `tests/unit/test_hardware_drivers_inventory.cpp` · `tests/unit/test_hardware_estate_parsers.cpp` · `tests/unit/test_hardware_linux_estate.cpp` · `tests/unit/test_hardware_linux_parsers.cpp` · `tests/unit/test_hardware_local_dispatcher.cpp` · `tests/unit/test_hardware_macos_bios.cpp` · `tests/unit/test_hardware_macos_estate.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
 <!-- END GENERATED -->
 
