@@ -694,9 +694,6 @@ inline constexpr std::size_t kWalkDepth = 2;
 inline constexpr std::chrono::seconds kListDeadline{20};
 /// A tier 2 candidate (certificates_scan.hpp) is first read this far to decide whether it is read at all.
 inline constexpr std::size_t kSniffBytes = 64 * 1024;
-/// One position is tried this often before what is in the way is given up: a read the action's stop cut is read again
-/// by the next slice, and the third cut consumes the file with a gap.
-inline constexpr std::uint32_t kMaxReadTries = 3;
 /// Slices that end in one source with nothing moved, one after the other, before the source ends with `no_progress`: the
 /// fourth slice does not read it.
 inline constexpr std::uint8_t kMaxSliceStalls = 3;
@@ -1071,99 +1068,6 @@ namespace detail {
 /// blob (tests/test_certificates_no_key_material.py, COPY_OUT_SITES): nothing that is or may be a secret goes through it.
 [[nodiscard]] inline std::string public_text(const yuzu::shared::SecretBytes& bytes) {
     return std::string(bytes.view());
-}
-
-struct FilePos {
-    fsr::Position pos;
-    std::size_t skip = 0;
-    std::optional<rd::FileStamp> stamp;
-    std::size_t count = 0; ///< the objects the file gave when its blocks were delivered; set exactly when `stamp` is
-    /// Reads of this position the action's stop cut before anything else of the slice was read, and listings of it that
-    /// stalled. A read cut after other files of the slice were read, and a walk that threw outside a listing, spend no
-    /// try: the next slice walks to the same position again (a listing's own throw is that directory's gap, not a try).
-    std::uint32_t tries = 0;
-};
-
-inline constexpr fsr::QueryHash kZeroQuery{};
-
-[[nodiscard]] inline std::string stamp_text(const rd::FileStamp& s) {
-    return std::to_string(s.dev) + ":" + std::to_string(s.id) + ":" + std::to_string(s.size) + ":" +
-           std::to_string(s.mtime_s) + ":" + std::to_string(s.mtime_ns) + ":" + std::to_string(s.ctime_s) + ":" +
-           std::to_string(s.ctime_ns);
-}
-
-[[nodiscard]] inline std::optional<rd::FileStamp> parse_stamp(std::string_view t) {
-    if (t.empty())
-        return std::nullopt;
-    // The device, id and size are unsigned (a volume serial can use all 64 bits); the four times are signed.
-    std::uint64_t u[3];
-    std::int64_t s[4];
-    std::size_t at = 0;
-    for (int i = 0; i < 7; ++i) {
-        const std::size_t colon = t.find(':', at);
-        const auto field = t.substr(at, (i == 6 ? t.size() : colon) - at);
-        if (i < 6 && colon == std::string_view::npos)
-            return std::nullopt;
-        if (i < 3) {
-            const auto v = sc::detail::parse_u64(field);
-            if (!v)
-                return std::nullopt;
-            u[i] = *v;
-        } else {
-            const auto v = sc::detail::parse_i64(field);
-            if (!v)
-                return std::nullopt;
-            s[i - 3] = *v;
-        }
-        at = colon + 1;
-    }
-    return rd::FileStamp{u[0], u[1], u[2], s[0], s[1], s[2], s[3]};
-}
-
-[[nodiscard]] inline std::string encode_file_pos(const FilePos& p) {
-    if (p.pos == fsr::Position{} && p.skip == 0 && !p.stamp && p.tries == 0)
-        return {};
-    fsr::Cursor c;
-    c.query_hash = kZeroQuery;
-    c.position = p.pos;
-    return fsr::encode_cursor(c) + "|" + std::to_string(p.skip) + "|" +
-           (p.stamp ? stamp_text(*p.stamp) + "|" + std::to_string(p.count) : std::string{"|"}) + "|" +
-           std::to_string(p.tries);
-}
-
-[[nodiscard]] inline std::optional<FilePos> decode_file_pos(std::string_view t) {
-    FilePos out;
-    if (t.empty())
-        return out;
-    // `<fs1 token>|<skip>|<file stamp>|<objects the file gave>|<tries>`; the stamp and the count are both set or both empty
-    const std::size_t a = t.find('|');
-    const std::size_t b = a == std::string_view::npos ? a : t.find('|', a + 1);
-    const std::size_t c = b == std::string_view::npos ? b : t.find('|', b + 1);
-    const std::size_t d = c == std::string_view::npos ? c : t.find('|', c + 1);
-    if (d == std::string_view::npos)
-        return std::nullopt;
-    const auto cursor = fsr::decode_cursor(t.substr(0, a), kZeroQuery);
-    const auto skip = sc::detail::parse_i64(t.substr(a + 1, b - a - 1));
-    if (!cursor || !skip || *skip < 0)
-        return std::nullopt;
-    out.pos = cursor->position;
-    out.skip = static_cast<std::size_t>(*skip);
-    const auto stamp_part = t.substr(b + 1, c - b - 1);
-    const auto count_part = t.substr(c + 1, d - c - 1);
-    if (stamp_part.empty() != count_part.empty())
-        return std::nullopt;
-    if (!stamp_part.empty()) {
-        const auto count = sc::detail::parse_i64(count_part);
-        out.stamp = parse_stamp(stamp_part);
-        if (!out.stamp || !count || *count < 0)
-            return std::nullopt;
-        out.count = static_cast<std::size_t>(*count);
-    }
-    const auto tries = sc::detail::parse_i64(t.substr(d + 1));
-    if (!tries || *tries < 0 || *tries >= kMaxReadTries)
-        return std::nullopt;
-    out.tries = static_cast<std::uint32_t>(*tries);
-    return out;
 }
 
 /// What a failed or cut read of one file is, as a coverage status; nothing for a file that is gone. A read the content

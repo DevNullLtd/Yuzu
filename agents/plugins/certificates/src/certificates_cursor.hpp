@@ -1,9 +1,12 @@
 // certificates_cursor.hpp -- the sealed cursor of the certificates actions: its shape, its state and the codec that
-// seals a state into a token and opens a token back into a state. Pure: sealed_token.hpp and the standard library
-// only, so the codec is tested and fuzzed with no source, no plan and no OS call (certificates_discover.hpp is the
+// seals a state into a token and opens a token back into a state, and the position of a file source, which the state
+// carries as text. Pure: the shared sealed token, file search cursor and file stamp headers and the standard library
+// only, so the codecs are tested and fuzzed with no source, no plan and no OS call (certificates_discover.hpp is the
 // driver that fills and reads it).
 #pragma once
 
+#include <file_search_cursor.hpp>
+#include <fs_read.hpp>
 #include <sealed_token.hpp>
 
 #include <algorithm>
@@ -18,6 +21,8 @@
 namespace yuzu::certificates_discover {
 
 namespace st = ::yuzu::shared::sealed_token;
+namespace fsr = ::yuzu::shared::file_search;
+namespace rd = ::yuzu::shared::fs_read;
 
 /// Bytes one cursor position may take (not a count of certificates).
 inline constexpr std::size_t kMaxPositionBytes = 4096;
@@ -233,5 +238,120 @@ inline constexpr unsigned kFlagPlanSet = 1, kFlagSourceCounted = 2, kFlagMissed 
         return std::nullopt;
     return decode_cursor_body(*body, shape);
 }
+
+// ---- the position of a file source ----
+
+/// One position is tried this often before what is in the way is given up: a read the action's stop cut is read again
+/// by the next slice, and the third cut consumes the file with a gap.
+inline constexpr std::uint32_t kMaxReadTries = 3;
+
+namespace detail {
+
+/// An exact decimal of `T` and nothing else: no sign but a leading `-` for a signed type, no space, no trailing text.
+template <class T>
+[[nodiscard]] inline std::optional<T> parse_number(std::string_view s) noexcept {
+    if (s.empty())
+        return std::nullopt;
+    T v{};
+    const auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (ec != std::errc{} || p != s.data() + s.size())
+        return std::nullopt;
+    return v;
+}
+
+struct FilePos {
+    fsr::Position pos;
+    std::size_t skip = 0;
+    std::optional<rd::FileStamp> stamp;
+    std::size_t count = 0; ///< the objects the file gave when its blocks were delivered; set exactly when `stamp` is
+    /// Reads of this position the action's stop cut before anything else of the slice was read, and listings of it that
+    /// stalled. A read cut after other files of the slice were read, and a walk that threw outside a listing, spend no
+    /// try: the next slice walks to the same position again (a listing's own throw is that directory's gap, not a try).
+    std::uint32_t tries = 0;
+};
+
+inline constexpr fsr::QueryHash kZeroQuery{};
+
+[[nodiscard]] inline std::string stamp_text(const rd::FileStamp& s) {
+    return std::to_string(s.dev) + ":" + std::to_string(s.id) + ":" + std::to_string(s.size) + ":" +
+           std::to_string(s.mtime_s) + ":" + std::to_string(s.mtime_ns) + ":" + std::to_string(s.ctime_s) + ":" +
+           std::to_string(s.ctime_ns);
+}
+
+[[nodiscard]] inline std::optional<rd::FileStamp> parse_stamp(std::string_view t) {
+    if (t.empty())
+        return std::nullopt;
+    // The device, id and size are unsigned (a volume serial can use all 64 bits); the four times are signed.
+    std::uint64_t u[3];
+    std::int64_t s[4];
+    std::size_t at = 0;
+    for (int i = 0; i < 7; ++i) {
+        const std::size_t colon = t.find(':', at);
+        const auto field = t.substr(at, (i == 6 ? t.size() : colon) - at);
+        if (i < 6 && colon == std::string_view::npos)
+            return std::nullopt;
+        if (i < 3) {
+            const auto v = parse_number<std::uint64_t>(field);
+            if (!v)
+                return std::nullopt;
+            u[i] = *v;
+        } else {
+            const auto v = parse_number<std::int64_t>(field);
+            if (!v)
+                return std::nullopt;
+            s[i - 3] = *v;
+        }
+        at = colon + 1;
+    }
+    return rd::FileStamp{u[0], u[1], u[2], s[0], s[1], s[2], s[3]};
+}
+
+[[nodiscard]] inline std::string encode_file_pos(const FilePos& p) {
+    if (p.pos == fsr::Position{} && p.skip == 0 && !p.stamp && p.tries == 0)
+        return {};
+    fsr::Cursor c;
+    c.query_hash = kZeroQuery;
+    c.position = p.pos;
+    return fsr::encode_cursor(c) + "|" + std::to_string(p.skip) + "|" +
+           (p.stamp ? stamp_text(*p.stamp) + "|" + std::to_string(p.count) : std::string{"|"}) + "|" +
+           std::to_string(p.tries);
+}
+
+[[nodiscard]] inline std::optional<FilePos> decode_file_pos(std::string_view t) {
+    FilePos out;
+    if (t.empty())
+        return out;
+    // `<fs1 token>|<skip>|<file stamp>|<objects the file gave>|<tries>`; the stamp and the count are both set or both empty
+    const std::size_t a = t.find('|');
+    const std::size_t b = a == std::string_view::npos ? a : t.find('|', a + 1);
+    const std::size_t c = b == std::string_view::npos ? b : t.find('|', b + 1);
+    const std::size_t d = c == std::string_view::npos ? c : t.find('|', c + 1);
+    if (d == std::string_view::npos)
+        return std::nullopt;
+    const auto cursor = fsr::decode_cursor(t.substr(0, a), kZeroQuery);
+    const auto skip = parse_number<std::int64_t>(t.substr(a + 1, b - a - 1));
+    if (!cursor || !skip || *skip < 0)
+        return std::nullopt;
+    out.pos = cursor->position;
+    out.skip = static_cast<std::size_t>(*skip);
+    const auto stamp_part = t.substr(b + 1, c - b - 1);
+    const auto count_part = t.substr(c + 1, d - c - 1);
+    if (stamp_part.empty() != count_part.empty())
+        return std::nullopt;
+    if (!stamp_part.empty()) {
+        const auto count = parse_number<std::int64_t>(count_part);
+        out.stamp = parse_stamp(stamp_part);
+        if (!out.stamp || !count || *count < 0)
+            return std::nullopt;
+        out.count = static_cast<std::size_t>(*count);
+    }
+    const auto tries = parse_number<std::int64_t>(t.substr(d + 1));
+    if (!tries || *tries < 0 || *tries >= kMaxReadTries)
+        return std::nullopt;
+    out.tries = static_cast<std::uint32_t>(*tries);
+    return out;
+}
+
+} // namespace detail
 
 } // namespace yuzu::certificates_discover
