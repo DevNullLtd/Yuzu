@@ -30,6 +30,7 @@
 #include <image_hash_cache.hpp>
 #endif
 #include <http_client_download.hpp>
+#include <fs_walk_posix.hpp>
 #include <local_path_policy.hpp>
 #include <outbound_address_policy.hpp>
 #include <sha256.hpp>
@@ -2003,6 +2004,56 @@ TEST_CASE("local_path: a guard's table that cannot be had in full, or holds a ro
     // an unterminated last line is a table cut short, and refuses the same way
     const lp::LocalPathGuard cut{std::string{"22 1 8:1 / / rw - ext4 /dev/sda1 rw\n30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw"}};
     CHECK(cut.refusal("/tmp/f") == lp::Refusal::mount_table_unreadable);
+}
+
+TEST_CASE("local_path: a checked open handed the guard's refused mounts refuses before it opens anything",
+          "[shared][local_path][fs_walk]") {
+    namespace fsw = yuzu::shared::fs_walk;
+    using yuzu::shared::fs_read::ReadStatus;
+    yuzu::test::TempDir tmp{"yuzu_test_lpp_refused_"};
+    REQUIRE(fs::create_directories(tmp.path / "share" / "deep"));
+    REQUIRE(fs::create_directories(tmp.path / "sharex"));
+    for (const char* f : {"share/deep/f.txt", "sharex/f.txt"})
+        std::ofstream{tmp.path / f} << "x";
+    const std::string root = fs::canonical(tmp.path).string();
+    const std::string share = root + "/share";
+    const auto table = [](const std::string& mount) {
+        return "30 1 0:27 / / rw - ext4 /dev/sda1 rw\n41 30 0:38 / " + mount + " rw - nfs4 srv:/export rw\n";
+    };
+
+    std::vector<std::string> accessed;
+    const auto open = [&](const lp::LocalPathGuard& guard, const std::string& path) {
+        accessed.clear();
+        const fsw::PosixFs fs{guard.refused_mounts(), [&accessed](const std::string& p) { accessed.push_back(p); }};
+        const auto opened = fs.open_checked(path);
+        return opened ? ReadStatus::ok : opened.error();
+    };
+
+    const lp::LocalPathGuard guard{table(share)};
+    CHECK(guard.refused_mounts() == std::vector<std::string>{share}); // the network mounts, in table order
+    CHECK(open(guard, share + "/deep/f.txt") == ReadStatus::mount_refused);
+    CHECK(accessed.empty()); // judged before any directory was opened
+    CHECK(open(guard, root + "/sharex/f.txt") == ReadStatus::ok); // a shared prefix is not the mount
+    CHECK_FALSE(accessed.empty());
+
+    // The mount spelled in capitals: refused where the filesystem folds case, a different name where it does not.
+    std::string upper = share;
+    for (char& c : upper)
+        if (c >= 'a' && c <= 'z')
+            c = static_cast<char>(c - 'a' + 'A');
+    REQUIRE(upper != share);
+    const lp::LocalPathGuard upper_guard{table(upper)};
+#if defined(__APPLE__)
+    CHECK(open(upper_guard, share + "/deep/f.txt") == ReadStatus::mount_refused);
+    CHECK(accessed.empty());
+#else
+    CHECK(open(upper_guard, share + "/deep/f.txt") == ReadStatus::ok);
+#endif
+
+    // A table that cannot be had in full refuses every path in the judge and hands out no mounts.
+    const lp::LocalPathGuard unreadable{std::string{"no separator here\n"}};
+    CHECK(unreadable.refusal(share + "/deep/f.txt") == lp::Refusal::mount_table_unreadable);
+    CHECK(unreadable.refused_mounts().empty());
 }
 #endif
 
