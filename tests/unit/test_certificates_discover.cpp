@@ -4763,17 +4763,26 @@ cd::Chunk carry_chunk(std::size_t n, std::size_t bytes = 4, std::size_t path = 0
 
 TEST_CASE("carry: an item is charged for what it holds and for its own size", "[certificates_discover][carry]") {
     const cd::Item bare = carry_item("a", 0);
-    CHECK(cd::carry_charge(bare) >= sizeof(cd::Item) + bare.id.size() + bare.position_before.size());
+    const std::size_t base = cd::carry_charge(bare);
+    CHECK(base >= sizeof(cd::Item) + bare.id.capacity() + bare.position_before.capacity());
+    // what is allocated is what is charged: a buffer or a string past its length counts at its capacity
     const cd::Item bytes = carry_item("a", 1000);
-    CHECK(cd::carry_charge(bytes) == cd::carry_charge(bare) + 1000);
+    CHECK(cd::carry_charge(bytes) == base + bytes.bytes.capacity());
+    CHECK(bytes.bytes.capacity() >= 1000);
     const cd::Item path = carry_item("a", 0, 500);
-    CHECK(cd::carry_charge(path) == cd::carry_charge(bare) + 500);
+    CHECK(cd::carry_charge(path) == base + path.occ.store_or_path.capacity() - bare.occ.store_or_path.capacity());
+    CHECK(cd::carry_charge(path) >= base + 500 - bare.occ.store_or_path.capacity());
     cd::Item text = carry_item("a", 0);
     text.row = std::string(300, 'r');
-    CHECK(cd::carry_charge(text) == cd::carry_charge(bare) + 300);
+    CHECK(cd::carry_charge(text) == base + text.row.capacity() - bare.row.capacity());
+    CHECK(text.row.capacity() >= 300);
     cd::Item props = carry_item("a", 0);
     props.occ.props.push_back({"key", sc::FieldType::text, std::string(200, 'v'), 200, false});
-    CHECK(cd::carry_charge(props) == cd::carry_charge(bare) + sizeof(sc::Prop) + 3 + 200);
+    const sc::Prop& p = props.occ.props.front();
+    CHECK(cd::carry_charge(props) == base + props.occ.props.capacity() * sizeof(sc::Prop) + p.key.capacity() + p.value.capacity());
+    cd::Item gapped = carry_item("a", 0);
+    gapped.gap = cd::SourceStatus{cd::CoverageState::partial, "unreadable_file", std::string(400, 'g')};
+    CHECK(cd::carry_charge(gapped) == base + gapped.gap->at.capacity());
 }
 
 TEST_CASE("carry: the leading run that fits is bounded by items and by bytes", "[certificates_discover][carry]") {
@@ -4803,11 +4812,11 @@ TEST_CASE("carry: the leading run that fits is bounded by items and by bytes", "
 
 TEST_CASE("carry: a tail that fits is kept whole with what the read said of the source", "[certificates_discover][carry]") {
     cd::Chunk chunk = carry_chunk(6);
-    chunk.finished = false;
+    chunk.finished = false; // a read the clock cut, or a call that did not answer: the source goes on at `end`
     chunk.interrupted = true;
     chunk.unanswered = "deadline_exceeded";
     chunk.complete_reason = cd::Reason{"absent"};
-    chunk.gaps.push_back({cd::CoverageState::partial, "unreadable_file"});
+    chunk.gaps.push_back({cd::CoverageState::partial, "unreadable_file", "/x"});
     chunk.tally.add(cd::CoverageState::partial, "prop_over_bound");
 
     auto carried = cd::carry_of(chunk, 2);
@@ -4818,8 +4827,6 @@ TEST_CASE("carry: a tail that fits is kept whole with what the read said of the 
     CHECK(carried->items.front().position_before == "pos-i2");
     CHECK(carried->end_position == "end");
     CHECK_FALSE(carried->finished);
-    CHECK(carried->interrupted);
-    CHECK(carried->unanswered == "deadline_exceeded");
     CHECK(carried->gaps.size() == 1);
     CHECK(carried->tally.state() == cd::CoverageState::partial);
 
@@ -4828,13 +4835,21 @@ TEST_CASE("carry: a tail that fits is kept whole with what the read said of the 
     CHECK(again.items.size() == 4);
     CHECK(again.end_position == "end");
     CHECK_FALSE(again.finished);
-    CHECK(again.interrupted);
-    CHECK(again.unanswered == "deadline_exceeded");
+    CHECK_FALSE(again.interrupted); // the read this tail stood for was cut: the slice that serves it reads on, it is not cut again
+    CHECK(again.unanswered.empty());
     CHECK(again.gaps.size() == 1);
     CHECK_FALSE(again.restarted);
     CHECK_FALSE(again.charged);
     CHECK_FALSE(again.changed);
     CHECK_FALSE(again.give_up.has_value());
+
+    cd::Chunk done = carry_chunk(3); // a read that finished: its tail finishes the source
+    done.finished = true;
+    done.complete_reason = cd::Reason{"absent"};
+    const auto last = cd::carry_of(done, 1);
+    REQUIRE(last.has_value());
+    CHECK(last->finished);
+    CHECK(last->complete_reason.view() == "absent");
 }
 
 TEST_CASE("carry: a tail that does not fit ends at the first item left out, and the source goes on from it",
@@ -4842,7 +4857,6 @@ TEST_CASE("carry: a tail that does not fit ends at the first item left out, and 
     const std::size_t path = 1u << 20;
     cd::Chunk chunk = carry_chunk(40, 0, path);
     chunk.finished = true;
-    chunk.unanswered = "deadline_exceeded";
     chunk.complete_reason = cd::Reason{"absent"};
     const std::size_t fit = cd::carry_run(chunk.items, 3);
     REQUIRE(fit > 0);
@@ -4854,8 +4868,7 @@ TEST_CASE("carry: a tail that does not fit ends at the first item left out, and 
     CHECK(carried->items.size() == fit);
     CHECK(carried->end_position == first_out); // not the chunk's end
     CHECK_FALSE(carried->finished);
-    CHECK(carried->unanswered.empty()); // the read this tail stood for ends where the first item left out begins
-    CHECK(carried->complete_reason.empty());
+    CHECK(carried->complete_reason.empty()); // the source is not finished where the tail ends
     CHECK(carried->items.front().id == "i3");
 
     // nothing fits: nothing is kept

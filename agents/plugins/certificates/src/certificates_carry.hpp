@@ -24,27 +24,30 @@ inline constexpr std::size_t kMaxCarryItems = sc::kMaxCertsPerSource + kChunkIte
 /// The most bytes a carry holds, as carry_charge counts them: two chunks of the bytes a read delivers.
 inline constexpr std::size_t kMaxCarryBytes = 2 * kChunkBytes;
 
-/// What one carried item holds: the object, its row text, its position and the strings of its occurrence, and the
-/// structs they live in. The item's own size is counted once, so a run of items with no bytes and a long path still
-/// reaches the bound.
+/// What one carried item holds: the object's buffer, the capacity of every string it owns, its occurrence and the properties
+/// of it, and the structs they live in. Capacity, not length: it is what stays allocated while the item is carried, and a
+/// run of items with no bytes and a long path still reaches the bound.
 [[nodiscard]] inline std::size_t carry_charge(const Item& item) {
-    std::size_t n = sizeof(Item) + item.id.size() + item.bytes.size() + item.position_before.size() + item.row.size();
+    std::size_t n = sizeof(Item) + item.id.capacity() + item.bytes.capacity() + item.position_before.capacity() + item.row.capacity();
     const sc::Occurrence& o = item.occ;
-    n += o.source_kind.size() + o.source_id.size() + o.store_id.size() + o.store_or_path.size() + o.user.size() +
-         o.container.size() + o.alias.size() + o.discriminator.size();
+    n += o.source_kind.capacity() + o.source_id.capacity() + o.store_id.capacity() + o.store_or_path.capacity() + o.user.capacity() +
+         o.container.capacity() + o.alias.capacity() + o.discriminator.capacity();
+    n += o.props.capacity() * sizeof(sc::Prop);
     for (const sc::Prop& p : o.props)
-        n += sizeof(sc::Prop) + p.key.size() + p.value.size();
+        n += p.key.capacity() + p.value.capacity();
+    if (item.gap)
+        n += item.gap->at.capacity();
     return n;
 }
 
-/// The tail of a read: what a slice that ended inside the chunk leaves for the one that continues it.
+/// The tail of a read: what a slice that ended inside the chunk leaves for the one that continues it. A read the clock cut or
+/// a call that did not answer is not carried as such: the tail ends where that read says the source goes on, and the slice
+/// that serves the tail reads on from there.
 struct CarriedChunk {
     std::vector<Item> items; ///< from the item the cursor names; never empty in a carry that is kept
     std::string end_position;
     bool finished = true;
     Reason complete_reason;
-    bool interrupted = false;
-    std::string unanswered;
     std::vector<SourceStatus> gaps;
     sc::CoverageTally tally;
 };
@@ -75,7 +78,6 @@ struct CarriedChunk {
     c.items.reserve(n);
     for (std::size_t i = first; i < first + n; ++i)
         c.items.push_back(std::move(chunk.items[i]));
-    c.interrupted = chunk.interrupted;
     c.gaps = chunk.gaps;
     c.tally = chunk.tally;
     if (first + n < chunk.items.size()) {
@@ -85,7 +87,6 @@ struct CarriedChunk {
         c.end_position = chunk.end_position;
         c.finished = chunk.finished;
         c.complete_reason = chunk.complete_reason;
-        c.unanswered = chunk.unanswered;
     }
     return c;
 }
@@ -97,8 +98,6 @@ struct CarriedChunk {
     chunk.end_position = std::move(c.end_position);
     chunk.finished = c.finished;
     chunk.complete_reason = c.complete_reason;
-    chunk.interrupted = c.interrupted;
-    chunk.unanswered = std::move(c.unanswered);
     chunk.gaps = std::move(c.gaps);
     chunk.tally = std::move(c.tally);
     return chunk;
