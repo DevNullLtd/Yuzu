@@ -1141,8 +1141,9 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                 return;
             }
             if (!result.ok && result.four_eyes) {
-                // Four-eyes P2 (ADR-1009, owner ruling D2 A): refused before any claim was taken
-                // and nothing was sent. Enforcing: 403 with the typed token, and the unclaimed
+                // Four-eyes P2 (ADR-1009, owner ruling D2 A): refused before any claim was taken,
+                // or after it by the operator check or the send (the claims released), and
+                // nothing was sent. Enforcing: 403 with the typed token, and the unclaimed
                 // devices show `blocked` with the same reason. State unknown: a failed read, 503
                 // with a retry hint, nothing written.
                 const bool unknown =

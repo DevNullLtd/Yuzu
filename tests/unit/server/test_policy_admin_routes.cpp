@@ -2919,6 +2919,61 @@ TEST_CASE("POST /api/policies/:id/evaluate and /remediate (four-eyes P2): a refu
                            {{"automation", "policy_remediation"}, {"reason", reason}})
                   .value() == 1.0);
     }
+    SECTION("/remediate, a repointed fix the dry run refuses for four-eyes: the stored-pair 409 "
+            "outranks it, and nothing is counted as four-eyes") {
+        const auto pid = non_compliant_policy(r, "tags", "set");
+        {
+            yuzu::server::pg::PgConn conn{PQconnectdb(db.dsn().c_str())};
+            REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+            yuzu::server::pg::PgResult upd{
+                PQexec(conn.get(), "UPDATE instruction_store.instruction_definitions SET action = "
+                                   "'status', plugin = 'echo' WHERE id = 'i.fix'")};
+            REQUIRE(upd.ok());
+        }
+        r.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+            InstructionAuthority a = refused_authority(403, "second person required");
+            a.denial_reason = "second_person_required";
+            a.plugin = "echo";
+            a.action = "status";
+            return a;
+        });
+        auto res = r.sink.Post("/api/policies/" + pid + "/remediate", R"({"agent_ids":["agentA"]})",
+                               "application/json");
+        REQUIRE(res);
+        CHECK(res->status == 409);
+        CHECK(nlohmann::json::parse(res->body).at("error").at("reason") ==
+              "instruction_pair_mismatch");
+        CHECK(r.dispatch_calls == 0);
+        const std::string reason = "second_person_required";
+        CHECK(r.metrics
+                  .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                           {{"automation", "policy_remediation"}, {"reason", reason}})
+                  .value() == 0.0);
+    }
+    SECTION("/remediate, the four-eyes state unreadable at the operator's dry run: the retryable "
+            "503 of an authorization that could not be answered, nothing written") {
+        const auto pid = non_compliant_policy(r, "tags", "set");
+        r.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+            InstructionAuthority a = refused_authority(503, "four-eyes state unreadable");
+            a.denial_reason = "four_eyes_state_unknown";
+            return a;
+        });
+        auto res = r.sink.Post("/api/policies/" + pid + "/remediate", R"({"agent_ids":["agentA"]})",
+                               "application/json");
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(nlohmann::json::parse(res->body).at("error").at("reason") ==
+              "fix_instruction_authorization_unavailable");
+        CHECK(r.dispatch_calls == 0);
+        CHECK(status_row(r, pid, "agentA") == "non_compliant");
+        r.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+            return authority_ok("tags", "set");
+        });
+        auto again = r.sink.Post("/api/policies/" + pid + "/remediate",
+                                 R"({"agent_ids":["agentA"]})", "application/json");
+        REQUIRE(again);
+        CHECK(again->status == 202); // the claim was released
+    }
     SECTION("/remediate, state unreadable at the send: 503, the claim released, nothing written") {
         const auto pid = non_compliant_policy(r, "tags", "set");
         r.send_gate_refusal = yuzu::server::detail::DispatchDenialReason::FourEyesStateUnknown;

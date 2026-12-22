@@ -852,8 +852,9 @@ PolicyEvaluator::dispatch_instruction(const std::string& instruction_id,
     }
 
     // WP06 F4 (F1): the operator, after the gate and before the snapshot. A refused operator
-    // causes no status write: the snapshot refusal below is only ever written for a caller who
-    // was already authorised. The pair handed over is the one about to be dispatched.
+    // causes no status write (a four-eyes refusal of an authorised operator is the exception,
+    // answered after the snapshot below): the snapshot refusal below is only ever written for a
+    // caller who was already authorised. The pair handed over is the one about to be dispatched.
     // (These two results are NOT named `refused`: tests/test_policy_dispatch_wiring_lexical.py pins
     // that the first `return refused;` in this file is the gate's, ahead of dispatch_fn.)
     bool caller_four_eyes = false;
