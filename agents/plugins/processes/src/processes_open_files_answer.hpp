@@ -11,11 +11,13 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <constraint_accumulator.hpp>
@@ -64,10 +66,11 @@ template <typename Call>
     return out;
 }
 
-/// The rows to write, the summary row last. An empty provenance is a complete answer.
-/// What an open_files answer may hold: the detail answer's 8 MiB, less the summary's reserve.
+/// What an open_files answer may hold: the detail answer's 8 MiB. The summary's reserve comes off
+/// it in build_open_files_answer.
 inline constexpr std::size_t kOpenFilesMaxBytes = 8u * 1024u * 1024u;
 
+/// The rows to write, the summary row last. An empty provenance is a complete answer.
 struct OpenFilesAnswer {
     std::vector<std::string> rows;
     std::string provenance;
@@ -130,8 +133,9 @@ build_open_files_answer(yuzu::agent::BoundedStatus listing_status,
     bool hash_gap = false, hash_budget_cut = false, map_unevaluated = false;
     yuzu::shared::RowByteBudget budget;
     budget.max_bytes = max_bytes > kSummaryReserveBytes ? max_bytes - kSummaryReserveBytes : 0;
-    // A row past the cap is not written. Once one is refused, no later row is written, and no
-    // hash is started for a row that cannot be written: byte_budget names the cut.
+    // A row past the cap is not written. The first one refused was hashed before it was charged,
+    // since its size depends on its sha256 cell and a sha256 filter needs the digest; once it is
+    // refused no later row is written and no later file is hashed: byte_budget names the cut.
     const auto write = [&](std::string text) {
         if (budget.charge(text.size() + 1))
             out.rows.push_back(std::move(text));

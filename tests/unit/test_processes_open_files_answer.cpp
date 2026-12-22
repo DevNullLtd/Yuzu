@@ -630,7 +630,7 @@ TEST_CASE("open_files answer: a joined socket row carries its endpoint", "[proce
     CHECK(fields_of(out.rows[0])[8].empty());
 }
 
-TEST_CASE("open_files answer: rows stop at the byte cap, with no hash for a row that cannot be written",
+TEST_CASE("open_files answer: rows stop at the byte cap, and no row after the first refused one is hashed",
           "[processes][agent]") {
     Hashes hashes;
     const auto list = listing({process(10, {file(3, "/a"), file(4, "/b"), file(5, "/c")})});
@@ -640,17 +640,17 @@ TEST_CASE("open_files answer: rows stop at the byte cap, with no hash for a row 
     REQUIRE(whole.rows[1].size() + 1 == row_bytes);
     REQUIRE(whole.rows[2].size() + 1 == row_bytes);
 
-    // Exactly two rows fit: the third is refused and its file is never hashed.
+    // Exactly two rows fit: the third is hashed, then refused.
     hashes.asked.clear();
     auto out = answer(list, {}, hashes, true, BoundedStatus::Completed,
                       pr::kSummaryReserveBytes + 2 * row_bytes);
     REQUIRE(out.rows.size() == 3);
-    CHECK(hashes.asked == std::vector<std::uint64_t>{3, 4, 5}); // 5 was asked, then refused
+    CHECK(hashes.asked == std::vector<std::uint64_t>{3, 4, 5}); // 5 was hashed, then refused
     CHECK(summary_of(out)[14] == "partial");
     CHECK(summary_of(out)[15] == "byte_budget");
     CHECK(out.provenance == "processes:open_files:byte_budget");
 
-    // One row fits: after the refusal of the second, the third is not even hashed.
+    // One row fits: the second is hashed and refused, and the third is not hashed.
     hashes.asked.clear();
     out = answer(list, {}, hashes, true, BoundedStatus::Completed, pr::kSummaryReserveBytes + row_bytes);
     REQUIRE(out.rows.size() == 2);
