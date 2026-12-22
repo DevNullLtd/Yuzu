@@ -333,4 +333,20 @@ TEST_CASE("device_identity plugin: ou runs the real bounded dsconfigad with PATH
     CHECK(result.captured.find("ou|") != std::string::npos);
 }
 
+TEST_CASE("device_identity plugin: site writes no row and declares itself unsupported here",
+          "[device_identity][macos][posix_actions]") {
+    auto plugin = load_plugin("device_identity");
+    if (!plugin) {
+        WARN("device_identity plugin library not found -- skipping");
+        return;
+    }
+    yuzu::agent::LocalDispatcher dispatcher;
+    auto result = dispatcher.run(plugin->descriptor, "site");
+    CHECK(result.rc == 0);
+    CHECK(result.captured.empty());
+    CHECK(result.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
+    CHECK(result.result_provenance == "device_identity:site:unsupported_os");
+}
+
 #endif // __APPLE__

@@ -5,6 +5,7 @@
  *   "device_name" — Returns the machine hostname.
  *   "domain"      — Returns DNS/AD domain and join status.
  *   "ou"          — Returns Active Directory organizational unit path.
+ *   "site"        — Returns the Active Directory site (Windows only).
  *
  * Output is pipe-delimited, one field per line via write_output():
  *   key|value
@@ -497,6 +498,33 @@ int do_ou(yuzu::CommandContext& ctx) {
 }
 #endif
 
+// ── site action ────────────────────────────────────────────────────────────
+
+#ifdef _WIN32
+static_assert(ERROR_NO_SITENAME == yuzu::device_identity::win::kErrorNoSiteName);
+
+int do_site(yuzu::CommandContext& ctx) {
+    // DsGetSiteNameW has no deadline of its own, so agent-core bounds it (win_directory_read.hpp).
+    const auto read =
+        yuzu::agent::win::read_directory_site(yuzu::agent::win::kDirectorySiteDeadline);
+    // Sets nothing for a completed read. TimedOut and Rejected share one token (bounded_cause).
+    yuzu::agent::forward_bounded_failure(ctx, read.status,
+                                         "windows:device_identity:directory_site");
+    const auto answer = yuzu::device_identity::win::site_answer(read);
+    for (const auto& row : answer.rows)
+        ctx.write_output(row);
+    yuzu::device_identity::win::emit_status(ctx, answer);
+    return answer.rc;
+}
+#else
+// The directory site is a Windows fact: no row, and a typed status that says why.
+int do_site(yuzu::CommandContext& ctx) {
+    ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
+                          "device_identity:site:unsupported_os");
+    return 0;
+}
+#endif
+
 // ABI4 capability declarations (#2204). "device_name" is a native call on
 // every OS. Wave 3 (#2380/ADR-3002 promotion): "domain"'s Linux AD-join
 // check moved onto a bounded sd-bus call to sssd's InfoPipe (rung 1, no
@@ -542,6 +570,14 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          nullptr},
         /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "GetComputerObjectNameW (bounded, in agent-core)", nullptr},
     },
+    {
+        /* .action      = */ "site",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, "the directory site is read on Windows only"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, "the directory site is read on Windows only"},
+        /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "DsGetSiteNameW (bounded, in agent-core)", nullptr},
+    },
 };
 
 } // namespace
@@ -551,11 +587,11 @@ public:
     std::string_view name() const noexcept override { return "device_identity"; }
     std::string_view version() const noexcept override { return "1.0.0"; }
     std::string_view description() const noexcept override {
-        return "Reports device hostname, domain membership, and AD organizational unit";
+        return "Reports device hostname, domain membership, AD organizational unit and directory site";
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"device_name", "domain", "ou", nullptr};
+        static const char* acts[] = {"device_name", "domain", "ou", "site", nullptr};
         return acts;
     }
 
@@ -579,6 +615,8 @@ public:
             return do_domain(ctx);
         if (action == "ou")
             return do_ou(ctx);
+        if (action == "site")
+            return do_site(ctx);
 
         ctx.write_output(std::format("unknown action: {}", action));
         return 1;
