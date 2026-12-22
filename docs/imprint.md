@@ -72,6 +72,9 @@ refused, the schema version is not 3) fails closed: the plugin stays loaded, eve
 and nothing is moved or recreated. A file that fails SQLite's integrity check, or is not a database, is set
 aside beside itself as `imprint.db.corrupt-<time>` and an empty store is built.
 
+A store whose schema version is not 3 is refused as above and is never converted or moved aside: delete
+`imprint.db` to start from an empty index.
+
 ## 3. The store
 
 The tables below are this build's design, not text of the ADR (the ADR names the four kinds of record in
