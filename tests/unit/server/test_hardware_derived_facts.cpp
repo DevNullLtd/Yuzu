@@ -5,6 +5,7 @@
 /// touches a store, a section or the network.
 
 #include "hardware_derived_facts.hpp"
+#include "smbios_parsers.hpp" // the chassis names the agents write
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -55,6 +56,17 @@ TEST_CASE("derived facts: device type from chassis maps every named chassis",
         const auto t = device_type_from_chassis(c.name);
         REQUIRE(t.has_value());
         CHECK(*t == c.device_type);
+    }
+}
+
+// The server keys on the strings the agents write: every mapped name is one the shared SMBIOS
+// table emits, so a rename there fails here instead of serving a null device type.
+TEST_CASE("derived facts: every mapped chassis name is a name the agents write",
+          "[hardware][derived]") {
+    const auto& agent_names = yuzu::shared::smbios::kChassisTypeNames;
+    for (const auto& c : kMappedChassis) {
+        INFO(c.name);
+        CHECK(std::ranges::find(agent_names, c.name) != agent_names.end());
     }
 }
 
