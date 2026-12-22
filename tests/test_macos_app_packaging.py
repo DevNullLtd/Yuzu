@@ -2316,12 +2316,14 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
             helper = result / "YuzuAgent.app/Contents/MacOS/yuzu-session-helper"
             self.assertEqual(helper.read_bytes(), b"agents/core/yuzu-session-helper")
             # Modes are explicit, not the build's umask: every directory 755, executables 755, the rest 644.
-            for directory in (result, result / "YuzuAgent.app", result / "YuzuAgent.app/Contents",
-                              result / "YuzuAgent.app/Contents/MacOS", result / "plugins"):
-                self.assertEqual(directory.stat().st_mode & 0o777, 0o755, directory)
-            self.assertEqual(helper.stat().st_mode & 0o777, 0o755)
-            self.assertEqual((result / "YuzuAgent.app/Contents/MacOS/yuzu-agent").stat().st_mode & 0o777, 0o755)
-            self.assertEqual((result / "YuzuAgent.app/Contents/Info.plist").stat().st_mode & 0o777, 0o644)
+            # Windows has no POSIX mode bits, so the build host's modes can only be read back on a POSIX host.
+            if os.name != "nt":
+                for directory in (result, result / "YuzuAgent.app", result / "YuzuAgent.app/Contents",
+                                  result / "YuzuAgent.app/Contents/MacOS", result / "plugins"):
+                    self.assertEqual(directory.stat().st_mode & 0o777, 0o755, directory)
+                self.assertEqual(helper.stat().st_mode & 0o777, 0o755)
+                self.assertEqual((result / "YuzuAgent.app/Contents/MacOS/yuzu-agent").stat().st_mode & 0o777, 0o755)
+                self.assertEqual((result / "YuzuAgent.app/Contents/Info.plist").stat().st_mode & 0o777, 0o644)
             self.assertLess(signed.index(("yuzu-session-helper", "com.yuzu.session-helper")),
                             signed.index(("YuzuAgent.app", None)))
             # The deployment target and the build-path scan both cover the helper.
