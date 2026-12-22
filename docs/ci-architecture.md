@@ -1010,7 +1010,7 @@ inventory: `.clusterfuzzlite/README.md`). Not a required status check, and
 deliberately path-gated to the fuzzed compile closure — the parser families under
 `server/core/src/` and `agents/shared/` (the ordered walker is `agents/shared/fs_walk*.hpp`, the mount-table parser `agents/shared/network_fstype*.hpp` and its reader `agents/shared/mount_table_read*.hpp` with `agents/shared/posix_secure_read*.hpp`), the components
 ZIP reader and native-library adapter under `agents/plugins/components/src/`, and the `files` search sources under
-`agents/plugins/files/src/`, plus `tests/fuzz/` and `.clusterfuzzlite/` — so
+`agents/plugins/files/src/`, plus `tests/fuzz/`, `.clusterfuzzlite/` and `scripts/ci/cflite_fetch_corpora.py` — so
 "why did the fuzz check not run on my PR" is almost always "the PR touches
 nothing a harness compiles". The two workflows share one paths list;
 KEEP-IN-SYNC banners in both plus `.clusterfuzzlite/build.sh` bind them.
@@ -1019,6 +1019,12 @@ inspects a bounded diff window (the #1978 limitation that moved `ci.yml`
 onto `detect-code-change.sh`), so a very large PR touching a fuzzed file
 can skip both legs; adopting the detect-code-change pattern here is
 tracked on #3771.
+
+`cflite-pr.yml` fetches each built target's corpus by name (a lookup and a download
+per target), then runs the fuzzers with
+`NO_CLUSTERFUZZ_DEPLOYMENT: 'true'`, which keeps the corpus directory it was
+given and makes no artifact request, and uploads `out/artifacts` as
+`cflite-pr-crashes` when the job fails.
 
 `cflite-batch.yml` (push-to-dev on those paths; manual dispatch once the
 file is on `main` — until then push-to-dev is its only live trigger) grows
@@ -1043,6 +1049,32 @@ a `cflite-batch-broken` issue (the `nightly-broken` pattern, minus the
 merge discipline — it is a repair prompt, not a gate); while it is open,
 coverage staleness silently degrades PR-time pruning **within** the 30-day
 window the age gate above doesn't cover, so treat it as same-week work.
+
+After the batch job's fuzz run, a step checks by name that the run uploaded a
+corpus for every built target (`--verify-uploads`): a missing upload fails the
+job, and an upload under half the size of the copy before it is a warning.
+
+Both workflows fetch corpora themselves, by name, with
+`scripts/ci/cflite_fetch_corpora.py` (#10137), and give `run_fuzzers` a
+placeholder instead of a token. Upstream's own lookup pages through every
+artifact in the repo and, when the one it wants does not exist, can loop until
+the repo's shared `GITHUB_TOKEN` API quota is used up, which fails unrelated
+workflows. A target with no stored corpus is new: it is fuzzed from its seeds,
+with a notice, and its first batch run creates the corpus. If a corpus may exist
+but cannot be fetched, a PR run warns and fuzzes that target from seeds, while
+a batch, coverage or prune run **fails before fuzzing**. That is deliberate:
+continuing would upload a corpus grown from seeds as the newest one. To
+recover, read the annotations of the "Fetch stored corpora" step. If it names
+damaged artifacts, a re-run cannot help: someone with write access deletes each
+with `gh api -X DELETE repos/DevNullLtd/Yuzu/actions/artifacts/<id>`, then
+re-runs. If the time budget
+is spent on every run, the corpora have outgrown it: raise it in the script.
+For anything else (HTTP 403 is usually the API quota, which resets hourly), use
+"Re-run failed jobs" later, unless a newer run is already green, and
+investigate if it fails again. Only corpora from this repo's own `dev` runs are
+used. When the quota is what failed, the alert job's own API call can fail too,
+so the red run may be the only sign. `build_fuzzers` still pages for the
+coverage report, but only when a live one exists, so that walk ends.
 
 ### Capability matrix drift gate (`check-capability-matrix.sh`, #2204)
 
@@ -4717,7 +4749,8 @@ silently turning its required jobs into successful skips. The control interface 
 runner drift from authentication, API/transport, and malformed-response
 failures; missing evidence is a failure, never an inferred healthy state.
 The query requires the `RUNNER_INVENTORY_TOKEN` PAT secret (fine-grained,
-Administration:read on Tr3kkR/Yuzu). Expected failures publish a typed
+Administration:read on DevNullLtd/Yuzu; rotation: `docs/ci-troubleshooting.md`
+§9). Expected failures publish a typed
 `failure_kind` and `failure_report`; an unexpected crash before those outputs
 still takes the sentinel's fallback issue path.
 
@@ -5416,9 +5449,9 @@ E under four overlapping test phases is an ESTIMATE, about 139 s (58% of 240 s),
 the agent shards degrade like the server suite, not a measurement.
 Shard F (#7877 R3 PR-A) is the dedicated `[r3chain]` shard for the Registry ancestor-chain
 cases, carved after E and before D. A new Registry chain case MUST carry `[r3chain]` (a case that
-does not runs in shard D, which has almost no headroom). F holds the 62 Windows chain cases of
-`test_spark_mechanism.cpp` and the 43 cross-platform pure model cases of
-`test_spark_registry_chain.cpp`, 105 cases in all, so it is non-empty on Linux and macOS (43
+does not runs in shard D, which has almost no headroom). F holds the 67 Windows chain cases of
+`test_spark_mechanism.cpp` and the 52 cross-platform pure model cases of
+`test_spark_registry_chain.cpp`, 119 cases in all, so it is non-empty on Linux and macOS (52
 cases) and the checker's `matched ZERO cases` guard holds there. The chain cases keep `[7877]`
 and every other tag; shards A, B, C and D carry `~[r3chain]`, so a `[r3chain]` case runs in F
 only, and F carries `~[f2sentinel]`, so E stays first. Shard D measured 118 s standalone on the
@@ -5430,6 +5463,7 @@ timeout, and the timeout is deliberately not raised.
 Measured on one Windows rig (an elevated Administrator token, December 2026), at 99 cases in F (three
 more, two cause-text model cases and the W10h Windows case, made it 102, and three further model
 cases of the last review round (a cut-rules case, a wide-character case and a scenario) make it 105;
+one later Windows case (#9604) makes it 106 and the later #9604 cases (model and Windows) make it 119, totals with no timing in this paragraph;
 the 102-case total was timed once, and the 105-case total in the two bursts of four whole-suite runs described below), under the real
 concurrent arrangement (`meson test --suite agent --num-processes 4`, the environment variable
 `YUZU_R3_REQUIRE_QUIET` unset, as CI runs it), three consecutive whole-suite runs of the final tree,

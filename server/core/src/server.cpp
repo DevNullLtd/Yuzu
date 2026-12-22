@@ -367,11 +367,13 @@
 #include "outbound_connection_routes.hpp" // /api/v1/outbound/connections (PR 1.4)
 #include "outbound_connection_store.hpp"
 #include "outbound_enqueue_service.hpp"
+#include "outbound_request_retention.hpp" // PR 1.10: row and tombstone retention
 #include "outbound_request_routes.hpp" // /api/v1/outbound/requests (PR 1.8)
 #include "outbound_request_store.hpp"
 #include "outbound_resolution_routes.hpp" // /api/v1/outbound/requests/{id}/cancel, /resolve (PR 1.9)
 #include "outbound_resolution_service.hpp" // PR 1.9: operator cancel and resolve
 #include "outbound_submitter_authority.hpp" // PR 1.8: the sender's OutboundRequest:Execute check
+#include "outbound_submitter_authority_reads.hpp" // the production reads behind that check
 #include "outbound_audit_reconciler.hpp" // PR 1.7: the audit_owed reconciler
 #include "outbound_sender.hpp" // PR 1.6: the sender (its header includes the transport header)
 #include "workflow_engine.hpp"
@@ -1180,7 +1182,7 @@ public:
                           "reserved in the auth store (nothing was verified)",
                           "counter");
         metrics_.describe("yuzu_auth_pbkdf2_budget_rejected_total",
-                          "Password-hash requests refused 429 by the concurrency budget, stripe or "
+                          "Password-hash requests refused 429 by the concurrency budget or "
                           "break-glass lane (labels: route, class, reason)",
                           "counter");
         // Pre-seed so the first lock / refusal reads as an increase from 0, not a new series.
@@ -1191,7 +1193,7 @@ public:
         for (const char* route : {"login", "password_change", "mfa_recovery"})
             for (const char* cls : {"unauthenticated", "authenticated", "break_glass"})
                 for (const char* reason : {"per_source", "per_principal", "class_full",
-                                           "global_full", "stripe_busy", "stripe_cap"})
+                                           "global_full"})
                     metrics_.counter("yuzu_auth_pbkdf2_budget_rejected_total",
                                      {{"route", route}, {"class", cls}, {"reason", reason}});
         metrics_.describe("yuzu_auth_client_key_degraded_total",
@@ -1214,14 +1216,6 @@ public:
             metrics_.counter("yuzu_rate_limiter_overflow_total", {{"limiter", limiter}});
         metrics_.describe("yuzu_auth_pbkdf2_budget_in_flight_peak",
                           "Peak password-hash (PBKDF2) slots in use since the previous periodic sweep",
-                          "gauge");
-        metrics_.describe("yuzu_auth_login_stripe_waiters",
-                          "Login requests now waiting (at most 150 ms each) for their username's "
-                          "serialisation stripe",
-                          "gauge");
-        metrics_.describe("yuzu_auth_login_stripe_waiter_cap",
-                          "Most login requests that may wait for a username stripe at once (and "
-                          "at most 2 per stripe)",
                           "gauge");
         metrics_.describe("yuzu_auth_pbkdf2_budget_break_glass_lane",
                           "Concurrent break-glass password attempts allowed (one per source "
@@ -4270,13 +4264,16 @@ public:
                           "Requests refused 503 by an is_store_unavailable fail-closed guard in "
                           "the initial POST /login handler or the self-service password change, "
                           "by route and by why the auth store was unavailable "
-                          "(pool_acquire_timeout / query_error / secret_unavailable)",
+                          "(pool_acquire_timeout / query_error / secret_unavailable / row_lock_timeout), plus "
+                          "lockout_refund_failed (a lockout refund write failed; the login itself may "
+                          "have succeeded)",
                           "counter");
         // route=password_change: POST /api/v1/users/me/password shares /login's
         // lockout helper (AuthRoutes::verify_password_with_lockout), so its
         // fail-closed refusals land here too (#5342).
         for (auto route : {"login", "password_change"}) {
-            for (auto reason : {"pool_acquire_timeout", "query_error", "secret_unavailable"}) {
+            for (auto reason : {"pool_acquire_timeout", "query_error", "secret_unavailable",
+                                "row_lock_timeout", "lockout_refund_failed"}) {
                 metrics_.counter("yuzu_auth_read_degrade_total",
                                  {{"route", route}, {"reason", reason}});
             }
@@ -4495,7 +4492,9 @@ public:
                           "established: read_failed (the bounded database read failed or there is "
                           "no auth store), refresh_busy (a refresh was in flight and the cache was "
                           "older than 1 s) and stale_read (a read said armed but started more than "
-                          "4.5 s earlier)",
+                          "4.5 s earlier). Driven by EVERY sso-only /login request whatever name "
+                          "it submits (not only requests naming the break-glass user); "
+                          "yuzu_auth_local_disabled_total{target=break_glass} is the probing signal",
                           "counter");
         for (const char* r : {"read_failed", "refresh_busy", "stale_read"})
             metrics_.counter("yuzu_auth_break_glass_arm_gate_total", {{"result", r}});
@@ -9617,6 +9616,12 @@ public:
                 startup_failed_ = true;
             } else {
                 outbound_request_store_->set_metrics(&metrics_);
+                // Retention of ended requests and dedup tombstones (PR 1.10). It borrows the pool
+                // and the request store; the preflight thread runs it, and stop() resets it after
+                // that thread is joined and before the request store.
+                outbound_request_retention_ = std::make_unique<outbound::OutboundRequestRetention>(
+                    *pg_pool_, *outbound_request_store_);
+                outbound_request_retention_->set_metrics(&metrics_);
                 outbound_submit_backend_ = std::make_unique<outbound::StoreSubmitBackend>(
                     *outbound_request_store_, *outbound_connection_store_);
                 // The sink reads `audit_store_` at call time; stop() resets the service first.
@@ -9679,45 +9684,29 @@ public:
                     *outbound_request_store_, *outbound_connection_store_);
                 // The sender's check of who submitted a request (PR 1.8): the submitter must still
                 // hold OutboundRequest:Execute (Administrator only by default) and, for a local
-                // account, the account must still be active. A read that cannot be completed is
-                // Unknown, a hold; a federated id is Denied. The first release's "holds the
-                // Administrator role" wiring is gone: this is the only path.
-                {
-                    outbound::SubmitterAuthorityReads reads;
-                    // rbac_enforcement_label() is read-only here: it only chooses which send-time
-                    // check applies (the grant under enforcement, the Administrator role when it
-                    // is off) and grants nothing. The check fails closed: a degraded read is
-                    // Unknown, and Unknown holds the request instead of sending it.
-                    reads.enforcement = [this] {
-                        switch (rbac_enforcement_label(rbac_store_.get())) {
-                        case RbacEnforcementLabel::kEnabled:
-                            return outbound::RbacEnforcement::Enforced;
-                        case RbacEnforcementLabel::kDisabled:
-                            return outbound::RbacEnforcement::Off;
-                        case RbacEnforcementLabel::kDegraded:
-                            break;
-                        }
-                        return outbound::RbacEnforcement::Unknown;
-                    };
-                    reads.holds_execute =
-                        [this](const std::string& username) -> std::optional<bool> {
-                        if (!rbac_store_)
-                            return std::nullopt;
-                        const auto held = rbac_store_->check_permission_checked(
-                            username, "OutboundRequest", "Execute");
-                        if (!held)
-                            return std::nullopt;
-                        return *held;
-                    };
-                    reads.holds_administrator = [this](const std::string& username) {
-                        return auth_mgr_.holds_administrator_grant(username);
-                    };
-                    reads.account_active = [this](const std::string& username) {
-                        return auth_mgr_.account_is_active(username);
-                    };
-                    outbound_submitter_authority_ =
-                        std::make_unique<outbound::OutboundSubmitterAuthority>(std::move(reads));
-                }
+                // account, the account must still be active. With RBAC off the check is the local
+                // account's admin role, the record submit admission reads. A read that cannot be
+                // completed is Unknown, a hold; a federated id is Denied. The first release's
+                // "holds the Administrator role" wiring is gone: this is the only path.
+                outbound_submitter_authority_ =
+                    std::make_unique<outbound::OutboundSubmitterAuthority>(
+                        outbound::make_submitter_authority_reads(
+                            auth_mgr_, rbac_store_.get(), [this] {
+                                // rbac_enforcement_label() is read-only here: it only chooses
+                                // which send-time check applies (the grant under enforcement, the
+                                // local admin role when it is off) and grants nothing. The check
+                                // fails closed: a degraded read is Unknown, and Unknown holds the
+                                // request instead of sending it.
+                                switch (rbac_enforcement_label(rbac_store_.get())) {
+                                case RbacEnforcementLabel::kEnabled:
+                                    return outbound::RbacEnforcement::Enforced;
+                                case RbacEnforcementLabel::kDisabled:
+                                    return outbound::RbacEnforcement::Off;
+                                case RbacEnforcementLabel::kDegraded:
+                                    break;
+                                }
+                                return outbound::RbacEnforcement::Unknown;
+                            }));
                 // The sender and the reconciler write the same kind of row, so they share the sink.
                 const outbound::SubmitAuditSink sender_audit =
                     [this](const outbound::SubmitAuditRow& row) {
@@ -11793,8 +11782,6 @@ public:
                         // 50-150 ms hash.
                         metrics_.gauge("yuzu_auth_pbkdf2_budget_in_flight_peak")
                             .set(static_cast<double>(auth_routes_->pbkdf2_budget().take_peak()));
-                        metrics_.gauge("yuzu_auth_login_stripe_waiters")
-                            .set(static_cast<double>(auth_routes_->stripe_waiters()));
                     }
                 } catch (const std::exception& e) {
                     spdlog::warn("mfa binding gauge publish failed: {}", e.what());
@@ -14314,6 +14301,9 @@ public:
         // goes first, then the backend, then the request store, then the connection store.
         outbound_resolution_service_.reset();
         outbound_resolution_backend_.reset();
+        // The retention object borrows the request store and runs on the preflight thread, which
+        // is joined above; it goes before the enqueue service and the store.
+        outbound_request_retention_.reset();
         outbound_enqueue_service_.reset();
         outbound_submit_backend_.reset();
         outbound_request_store_.reset();
@@ -18567,26 +18557,21 @@ private:
             const auto sz = yuzu::server::login_sizing(pool_max, cfg_.auth_pbkdf2_per_source_cap);
             auth_routes_->set_pbkdf2_cap(sz.cap);
             auth_routes_->pbkdf2_budget().set_per_source_cap(cfg_.auth_pbkdf2_per_source_cap);
-            auth_routes_->set_stripe_waiter_cap(sz.stripe_waiters);
             metrics_.gauge("yuzu_auth_pbkdf2_budget_capacity").set(static_cast<double>(sz.cap));
-            metrics_.gauge("yuzu_auth_login_stripe_waiter_cap")
-                .set(static_cast<double>(sz.stripe_waiters));
             metrics_.gauge("yuzu_auth_pbkdf2_budget_break_glass_lane")
                 .set(static_cast<double>(sz.break_glass_lane));
-            metrics_.gauge("yuzu_auth_login_stripe_waiters").set(0.0);
             metrics_.gauge("yuzu_auth_pbkdf2_budget_in_flight_peak").set(0.0);
             spdlog::info("login concurrency limits: worker pool {}, hashing cap {} (unauthenticated "
-                         "lane {}, authenticated lane {}), stripe waiter cap {} (2 per stripe), "
-                         "break-glass lane {}, per-address cap {}",
+                         "lane {}, authenticated lane {}), break-glass lane {}, per-address cap {}",
                          pool_max, sz.cap, sz.unauthenticated_lane, sz.authenticated_lane,
-                         sz.stripe_waiters, sz.break_glass_lane, cfg_.auth_pbkdf2_per_source_cap);
+                         sz.break_glass_lane, cfg_.auth_pbkdf2_per_source_cap);
             if (sz.small_pool || sz.pool_crowded) {
                 spdlog::warn("login concurrency limits are reduced by the small HTTP worker pool "
-                             "({} workers): hashing cap {}, stripe waiter cap {}, break-glass lane {} "
+                             "({} workers): hashing cap {}, break-glass lane {} "
                              "(full size {} from a pool of 64). A modest flood of logins can occupy "
                              "most of the pool and a few addresses can keep the break-glass lane "
                              "busy; raise --http-worker-threads",
-                             pool_max, sz.cap, sz.stripe_waiters, sz.break_glass_lane,
+                             pool_max, sz.cap, sz.break_glass_lane,
                              yuzu::server::kBreakGlassLaneMax);
             }
             if (sz.per_source_covers_lane) {
@@ -21570,6 +21555,47 @@ private:
                                       e.what());
                     } catch (...) {
                         spdlog::error("file search job prune threw unknown exception; "
+                                      "continuing");
+                    }
+                }
+                // Outbound request retention (PR 1.10): ended requests 30 days after they ended,
+                // then their dedup tombstones 30 days after the row went. Hourly, on its own tick
+                // constant. Each drain repeats a pass that deleted a full cap, at most
+                // kPruneDrainPasses times; any other result (under the cap, a decline, an error)
+                // ends it until the next hour. ReplicaSafe, no leader_gate call: the guard's
+                // advisory lock lets one replica win a tick. stop() joins this thread before it
+                // resets the retention object, and a stop request ends a drain.
+                constexpr int kOutboundRetentionPruneEveryNTicks = 60; // ~1h at 60s/tick
+                if (outbound_request_retention_ &&
+                    !stop_requested_.load(std::memory_order_acquire) &&
+                    tick % kOutboundRetentionPruneEveryNTicks == 1) {
+                    try {
+                        YUZU_ASSERT_BACKGROUND_JOB("outbound_request_store.run_retention_prune");
+                        for (int drain = 0; drain < outbound::kPruneDrainPasses &&
+                                            !stop_requested_.load(std::memory_order_acquire);
+                             ++drain) {
+                            const int pruned = outbound_request_retention_->run_request_pass();
+                            if (pruned < 0)
+                                spdlog::warn("outbound request prune did not run (store not open "
+                                             "or the pass failed); retrying next hour");
+                            if (pruned != outbound::kRowPruneCapPerPass)
+                                break;
+                        }
+                        for (int drain = 0; drain < outbound::kPruneDrainPasses &&
+                                            !stop_requested_.load(std::memory_order_acquire);
+                             ++drain) {
+                            const int pruned = outbound_request_retention_->run_tombstone_pass();
+                            if (pruned < 0)
+                                spdlog::warn("outbound tombstone prune did not run (store not "
+                                             "open or the pass failed); retrying next hour");
+                            if (pruned != outbound::kTombstonePruneCapPerPass)
+                                break;
+                        }
+                    } catch (const std::exception& e) {
+                        spdlog::error("outbound retention prune threw ({}); thread continuing",
+                                      e.what());
+                    } catch (...) {
+                        spdlog::error("outbound retention prune threw unknown exception; "
                                       "continuing");
                     }
                 }
@@ -29571,6 +29597,9 @@ private:
     // Outbound requests (ADR-0078). Declared after the connection store they read, so they are
     // destroyed before it: the service, then the backend, then the request store.
     std::unique_ptr<outbound::OutboundRequestStore> outbound_request_store_;
+    // Retention of the request store (PR 1.10): borrows the pool and the request store, so it is
+    // declared after the store and reset before it. The preflight thread runs it.
+    std::unique_ptr<outbound::OutboundRequestRetention> outbound_request_retention_;
     std::unique_ptr<outbound::StoreSubmitBackend> outbound_submit_backend_;
     std::unique_ptr<outbound::OutboundEnqueueService> outbound_enqueue_service_;
     std::unique_ptr<outbound::StoreResolutionBackend> outbound_resolution_backend_;

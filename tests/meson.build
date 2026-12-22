@@ -623,6 +623,7 @@ agent_test_exe = executable(
     'unit/test_certificates_governor.cpp',    # cert actions: the one admission rule (the family slot first, the device-load check second), pure
     'unit/test_certificates_pipeline_table.cpp', # cert actions: every source state through discover, scan, walk and protocols, one verdict column, pure
     'unit/test_sealed_token.cpp',             # cert discover: the keyed mac, keystream and whole-token seal (agents/shared/sealed_token.hpp), pure
+    'unit/test_certificates_cursor.cpp',      # cert actions: the sealed cursor (certificates_cursor.hpp), the body codec apart from the seal, pure
     'unit/test_tag_key_store.cpp',            # Imprint tag key custody: the key file format (agents/shared/tag_key_format.hpp) and the key store (agents/core) over injected and real file operations
     'unit/test_file_tag_codec.cpp',           # Imprint file tag: the 50-byte tag layout and the keyed MAC binding (agents/shared/file_tag_codec.hpp), pure
     'unit/test_ntfs_ea_parsers.cpp',          # NTFS extended attribute record encode and decode, the returned-count rule and the status table (agents/shared/ntfs_ea_parsers.hpp), pure
@@ -657,6 +658,7 @@ agent_test_exe = executable(
                                                 # (netstat_parsers.hpp, portable, every host)
     'unit/test_proc_net_sockets.cpp',         # /proc/net address, port and TCP-state helpers (agents/shared/proc_net_sockets.hpp), [open_descriptors][agent], POSIX (no-op TU on Windows)
     'unit/test_os_info_macos.cpp',            # Wave 3 PR3.1: os_info_macos.hpp SystemVersion.plist extractor (pure, every host)
+    'unit/test_os_info_parsers.cpp',          # os_info_parsers.hpp: registry field states, zone/btime/FILETIME parsers, fact rows (pure, every host)
     'unit/agent/test_wave3_pr31_macos_actions.cpp', # Wave 3 PR3.1 remediation: real os_info/processes/
                                                 # network_diag/ioc .dylib driven end to end via
                                                 # LocalDispatcher (Darwin-only, self-gated) -- same
@@ -855,6 +857,7 @@ agent_test_exe = executable(
     'unit/test_imprint_baseline.cpp',                 # imprint: the baseline's mappings (walk gap to coverage, stamp to row, hash answer to verdict) and its slice and batch steps over a fake tree, clock and temp store
     'unit/test_imprint_evidence.cpp',                 # imprint: judge_unchanged, the one unchanged-since-last-seen decision (hash time and walk time); pure, portable
     'unit/test_imprint_verdict.cpp',                  # imprint: reconcile_due and the coverage verdict decisions; pure, portable
+    'unit/test_imprint_find.cpp',                     # imprint: imprint.find and imprint.status, the pure core (request, rows, bounds, remainder, reading rule, lookup deadline and queue); portable
     'unit/test_utf8_path.cpp',                        # utf8_path.hpp: the one path <-> UTF-8 text conversion (agent.data_dir, the walk's paths); Windows-only cases are _WIN32-gated
     'unit/test_imprint_fs_posix.cpp',                 # imprint: the POSIX shell over a real temp directory (stamps, pruned mounts, the disk-priority scope); body POSIX-only
     'unit/test_imprint_fs_win.cpp',                   # imprint: the Windows shell over a real temp directory (stamps, links, placeholders, the thread scope); body Windows-only
@@ -1489,9 +1492,9 @@ endif
 # it. The budget is a trigger of 120 s standalone for D, which is the 50% rule
 # (docs/testing/unit-test-conventions.md) applied to D's 240 s timeout: past it D is split, never
 # given a longer timeout. A NEW REGISTRY CHAIN CASE MUST CARRY [r3chain]: a case without the tag
-# runs in D, which has almost no headroom. F holds the 62 Windows chain cases of
+# runs in D, which has almost no headroom. F holds the 67 Windows chain cases of
 # test_spark_mechanism.cpp ("Registry chain (real mechanism)", all
-# under #ifdef _WIN32) and the 43 cross-platform pure model cases of test_spark_registry_chain.cpp,
+# under #ifdef _WIN32) and the 52 cross-platform pure model cases of test_spark_registry_chain.cpp,
 # so F is non-empty on Linux and macOS (the model cases) and the checker's 'matched ZERO cases'
 # guard holds there; the chain cases keep their [7877] tag and every other tag, and D, A, B and C
 # carry ~[r3chain], so a [r3chain] case runs in F only. The wall times of D and F standalone on
@@ -2305,12 +2308,14 @@ if build_server
       'unit/server/test_outbound_outcome_rules.cpp', # outbound REST engine (PR 1.1c-2): response rules, unmatched tables, A3 (pure, no PG)
       'unit/server/test_outbound_extraction.cpp', # outbound REST engine (PR 1.1c-2): value and header extraction (pure, no PG)
       'unit/server/test_outbound_pack.cpp', # outbound REST engine (PR 1.2): pack format v1, caps, evidence, boot-load refusal (pure, no PG)
+      'unit/server/outbound_contract/test_outbound_contract.cpp', # outbound REST engine (PR 1.11): vendor contract suite, pure layer and loopback wire layer (no PG)
       'unit/server/test_outbound_connection.cpp', # outbound REST engine (PR 1.3): connection types and write rules (pure, no PG)
       'unit/server/test_outbound_connection_store.cpp', # outbound REST engine (PR 1.3): connection store, [pg][outbound_connection] (one case needs no PG)
       'unit/server/test_outbound_request.cpp', # outbound REST engine (PR 1.5): request state table, refusals, digests (pure, no PG)
       'unit/server/test_outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service over a fake backend (no PG)
       'unit/server/test_outbound_sender.cpp', # outbound REST engine (PR 1.6): the sender over fakes (no PG)
       'unit/server/test_outbound_submitter_authority.cpp', # outbound REST engine (PR 1.8): the send-time submitter check over fakes (no PG)
+      'unit/server/test_outbound_submitter_authority_reads.cpp', # outbound REST engine (PR 1.8): the production reads behind that check over a real AuthDB + RbacStore, [pg][auth_db][outbound_authority_reads]
       'unit/server/test_outbound_backoff.cpp', # outbound REST engine (PR 1.7): retry delay (pure, no PG)
       'unit/server/test_outbound_send_pacer.cpp', # outbound REST engine (PR 1.7): per-connection spacing (pure, no PG)
       'unit/server/test_outbound_audit_reconciler.cpp', # outbound REST engine (PR 1.7): audit_owed reconciler over a fake store (no PG)
@@ -2318,6 +2323,7 @@ if build_server
       'unit/server/test_outbound_request_store_resolution.cpp', # outbound REST engine (PR 1.9): cancel, resolve, attempts, gauges, [pg][outbound_resolution]
       'unit/server/test_outbound_request_store_claim.cpp', # outbound REST engine (PR 1.6): claim, intent, settle, reclaim, [pg][outbound_claim]
       'unit/server/test_outbound_request_store.cpp', # outbound REST engine (PR 1.5): request store, [pg][outbound_request] (some cases need no PG)
+      'unit/server/test_outbound_request_retention.cpp', # outbound REST engine (PR 1.10): row and tombstone retention, [pg][outbound_retention] (some cases need no PG)
       'unit/server/test_outbound_connection_admin.cpp', # outbound REST engine (PR 1.4): body reading, views, destination check, audit detail (pure, no PG)
       'unit/server/test_outbound_connection_routes.cpp', # outbound REST engine (PR 1.4): /api/v1/outbound/connections, [pg][outbound_connection_routes]
       'unit/server/test_outbound_request_routes.cpp', # outbound REST engine (PR 1.8): /api/v1/outbound/requests over fakes (no PG)
@@ -4985,6 +4991,15 @@ test('disk_actions definition columns',
   timeout: 30,
 )
 
+# The gateway registry-cost EUnit suite registers an agent with every plugin directory of
+# agents/plugins: its plugin list and the directories must agree.
+test('gateway registry-cost plugin list',
+  _python3_test,
+  args: [files('test_gateway_registry_cost_plugins.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # san_inventory's definition-column contract (content/definitions/san_inventory.yaml): the two
 # on-demand definitions (no gather block, row_kind first, the action row in wire order; the test
 # holds the expected literals; it does not read the C++).
@@ -5161,6 +5176,15 @@ test('workflow step extractor selftest',
   args: [files('test_extract_run_block.py')],
   suite: 'docs',
   timeout: 30,
+)
+
+# #10137: the cflite workflows fetch corpora by name, and batch stops rather than
+# overwrite a good one. Runs the real script against a local fake GitHub.
+test('cflite corpus fetch',
+  _python3_test,
+  args: [files('test_cflite_fetch_corpora.py')],
+  suite: 'docs',
+  timeout: 60,
 )
 
 # #4800: pins scripts/test_gateway.py's summary/deadline guards and CT directory.
@@ -5590,6 +5614,32 @@ test('outbound REST engine seam lexical gate (PR 1.1a)',
   timeout: 60,
 )
 
+# Outbound REST engine (PR 1.10): the retention gate. Rows of the request, attempt and dedup tombstone
+# tables leave only through the two shared clock-guarded passes, the attempt cascade and the store's
+# tombstone trigger (no hand-written DELETE); both passes keep the pinned windows, caps, Decline policy,
+# distinct advisory and meta keys and no process clock; the prunable-at expression and the migration
+# index share one text and list exactly the five ended states and both audit flags; the tombstone
+# window covers the longest dedup window a pack may declare; the key lookup is one statement; and
+# server.cpp runs the passes only under the background-job assertion with a stop check, and resets
+# the retention object after the preflight thread is joined and before the request store. Lexical;
+# carries its own mutation self-tests.
+test('outbound REST engine retention lexical gate (PR 1.10)',
+  _python3_test,
+  args: [files('test_outbound_retention_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# The shipped outbound packs' content rules (PR 1.11): strict JSON, every mutation declares class
+# none with no repeat_safe, no credential-named key or URL in a pack, plain path segments. Lexical;
+# carries its own self-tests.
+test('outbound REST engine pack content lexical gate (PR 1.11)',
+  _python3_test,
+  args: [files('test_outbound_pack_content_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
 # The device tag key's custody rules (tag_key_store.hpp): no accessor returns the key bytes, every log
 # call in its files is a frozen bare literal, no privilege is named or enabled, no file outside the key's
 # own names the store, TagMacCheck has exactly two answers, and the Windows leg creates the key file with
@@ -5692,9 +5742,9 @@ test('HKEY_USERS listing callers refuse a failed listing lexical gate (#7035)',
   timeout: 30,
 )
 
-# Row-12 mount-table consumers: source-text gate that remote_access_audit, virtualization and
-# filesystem each read the mount table through the shared reader composition and hold no reader of
-# their own (the unit tests rebuild the composition, so only this gate fails when a binding changes).
+# Row-12 mount-table consumers: source-text gate that remote_access_audit, virtualization, runtimes,
+# middleware and files each read the mount table through the shared reader composition and hold no
+# reader of their own (the unit tests rebuild the composition, so only this gate fails when a binding changes).
 test('mount-table consumers read through the shared reader lexical gate (ADR-3013)',
   _python3_test,
   args: [files('test_mount_guard_sibling_pin_lexical.py')],
@@ -7111,6 +7161,21 @@ test('software lookup wiring lexical',
 test('software read wiring lexical',
   _python3_test,
   args: [files('test_software_read_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+# #10137: every workflow upload sets a short retention-days, the PR fuzz job runs with the no-op
+# ClusterFuzz deployment, and no script lists repository artifacts without name=. Both also run in
+# .github/workflows/docs-lint.yml.
+test('workflow artifact bounds',
+  _python3_test,
+  args: [files('test_workflow_artifact_bounds.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+test('workflow artifact bounds selftest',
+  _python3_test,
+  args: [files('test_workflow_artifact_bounds_selftest.py')],
   suite: 'docs',
   timeout: 30,
 )

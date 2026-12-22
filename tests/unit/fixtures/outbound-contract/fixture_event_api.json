@@ -1,0 +1,40 @@
+{
+  "pack_format": 1,
+  "registry_version": 4,
+  "name": "fixture_event_api",
+  "version": 1,
+  "evidence": {
+    "receiver_dedup": {
+      "source": "recorded_test",
+      "reference": "Synthetic fixture for the vendor contract suite",
+      "note": "Not a real vendor. The suite's fake vendor stands in for one that keeps one effect per key for 24 hours."
+    }
+  },
+  "definitions": [
+    {
+      "id": "post_event",
+      "effect": "mutation",
+      "method": "post",
+      "path_segments": ["v1", "events"],
+      "variables": [
+        {"name": "kind", "type": "string", "data_class": "operational", "max_len": 64},
+        {"name": "n", "type": "integer", "data_class": "operational", "min": 0, "max": 1000}
+      ],
+      "body_template": {
+        "kind": {"$var": "kind"},
+        "n": {"$var": "n"}
+      },
+      "rules": [
+        {"status_lo": 202, "status_hi": 202, "pointer": "/id", "outcome": "delivered"},
+        {"status_lo": 401, "status_hi": 401, "outcome": "auth_failed"},
+        {"status_lo": 429, "status_hi": 429, "outcome": "throttled"},
+        {"status_lo": 422, "status_hi": 422, "outcome": "rejected"}
+      ],
+      "extraction": [
+        {"name": "id", "source": "json_pointer", "pointer": "/id", "is_reference": true}
+      ],
+      "guarantee": {"class": "receiver_dedup", "carrier": "header", "header": "Idempotency-Key",
+                    "scope": "account", "same_key_diff": "refused", "window_seconds": 86400}
+    }
+  ]
+}

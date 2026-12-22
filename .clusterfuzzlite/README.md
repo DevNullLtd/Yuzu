@@ -4,7 +4,7 @@
 touching the fuzzed compile closure — the parser families under `server/core/src/`
 and `agents/shared/` (the ordered walker, `fs_walk*.hpp`, among them), the components ZIP reader and native-library (ELF and Mach-O) adapter under
 `agents/plugins/components/src/`, and the file_search sources under
-`agents/plugins/files/src/`, plus `tests/fuzz/` and `.clusterfuzzlite/` (see the
+`agents/plugins/files/src/`, plus `tests/fuzz/`, `.clusterfuzzlite/` and the corpus fetch script (see the
 workflow's `paths:`) — and fuzzes **what the PR changed** for a short budget
 (code-change mode, ASan). Findings surface as the workflow's SARIF / crash
 artifacts — file them as issues; don't fix them inside unrelated PRs.
@@ -16,21 +16,23 @@ grows a persistent corpus in batch mode, publishes the coverage report the
 PR job prunes against, and (dispatch-only) prunes the corpus. State lives in GHA
 artifacts (`cifuzz-corpus-<target>`, `cifuzz-coverage-latest`, 90-day
 retention); a red run auto-files a `cflite-batch-broken` issue. Two accepted
-limits, both candidly load-bearing: artifact consumption trusts NAMES
+limits, both candidly load-bearing: the coverage artifact is trusted by NAME
 repository-wide, so any workflow run in this repo (including an approved
-fork-PR run) could upload shadow corpus/coverage artifacts — and because
-upstream's filestore untars downloads with an unguarded `tarfile.extractall`
-(a standing upstream TODO), a malicious archive member (`../build-out/...`)
-can overwrite a freshly-built fuzzer and execute attacker-controlled code
-inside the fuzz job, bounded by the ephemeral runner and its read-scoped
-token (the PR fuzz job additionally holds `security-events: write`, so a
-poisoned run there could also tamper with code-scanning alerts); the
+fork-PR run) could upload a shadow `cifuzz-coverage-latest`; the
 routine-case ceiling is misdirected pruning and crash noise on a
 non-required check. Revisit if the check ever becomes required (tracked on
-#3773/#3775). And every artifact download FAILS OPEN
-(missing/expired corpus → seeds, missing coverage → keep-all), so a
-degraded run is distinguishable from a corpus-fed one only by the
-download-miss warnings in the job logs.
+#3773/#3775). Corpora do not share that limit: the workflows fetch them with
+`scripts/ci/cflite_fetch_corpora.py` (#10137), which takes only artifacts from
+this repo's own `dev` runs and refuses archive members that leave the target
+directory. And PR runs FAIL OPEN (missing/expired corpus → seeds, missing
+coverage → keep-all), so a degraded run is distinguishable from a corpus-fed
+one only by the notices and warnings on the run. Batch, coverage and prune runs
+do the opposite when a stored corpus cannot be fetched: they stop, so that a
+corpus grown from seeds never replaces a good one.
+The PR job runs the fuzzers with the no-op ClusterFuzz deployment, so the
+run step makes no artifact request of its own; because that deployment skips
+the crash upload, a failed run uploads `out/artifacts` as the
+`cflite-pr-crashes` workflow artifact.
 
 ## Current targets (tests/fuzz/)
 
@@ -46,7 +48,8 @@ download-miss warnings in the job logs.
 | `fuzz_cert_keystore` | the JKS, JCEKS and BKS layout readers of the certificate scan (entry walk, certificate views, the ranges an integrity value covers) | the bytes of a keystore found on disk decide every length, count and string length the reader follows; each must be judged against the bytes that remain, nothing may be allocated from a stated count, and no view may leave the input |
 | `fuzz_cert_carried` | the CMS SignedData reader with its signer roles, and the JWK and JWKS reader with the decoder of a key's canonical form | a signed binary's signature, a catalogue file or a key-set file found on disk decides every length, count and nesting depth these readers follow; each must be judged against the bytes that remain, no span may leave the input, and a file with a private key member must yield no key and no certificate |
 | `fuzz_cert_relatives` | the pure decoders of revocation lists, OCSP responses, certificate requests, attribute certificates, card verifiable certificates, trust lists and timestamp tokens (with the SignedData content walk under them) and EFI signature lists | a planted file or a firmware variable supplies every tag, length and count these decoders follow; each must be judged against the bytes that remain, nothing may be allocated from a stated count, and the content and certificate spans handed back must stay inside the input |
-| `fuzz_mount_entries` | the host's mountinfo table (`mount_entries`), the lenient network-mount reading, the strict rule (`StrictNetworkMounts`) and the strict stream reader (`read_strict_network_mounts_stream`), including a table read in two batches cut at a line end and a stream read cut at any byte | the table is a host file, so each reading must be total on any bytes, count every line as an entry or as malformed, answer a batched read as it answers the whole, and refuse a table with a row the parser cannot take |
+| `fuzz_cert_cursor` | the sealed cursor of the certificates actions: the seal around the body, the body codec and its bounds | the token is wholly caller controlled, so the decoder must be total and everything it accepts must be the canonical spelling of what it decodes to; a count or length must be judged against the bytes that remain |
+| `fuzz_mount_entries` | the host's mountinfo table (`mount_entries`), the strict rule (`StrictNetworkMounts`), the strict stream reader (`read_strict_network_mounts_stream`) and the listed stream reader (`read_mount_entries_stream`, with its keep-and-bound rule `keep_mounts`), including a table read in two batches cut at a line end and a stream read cut at any byte | the table is a host file, so each reading must be total on any bytes, count every line as an entry or as malformed, answer a batched read as it answers the whole, keep what an independent working-out of the kept table keeps, and refuse a table with a row the parser cannot take or with no entry |
 | `fuzz_ntfs_usn` | the NTFS enumeration output (`FSCTL_ENUM_USN_DATA` records), the hard-link information buffer and the volume-name grammar | lengths, offsets and file names come from the volume and from whoever created a file; each decoder must be total, all-or-nothing and inside its limits |
 | `fuzz_deployment_parse` | deployment config fields + content_dist output | operator strings + agent bytes gate the mutating deploy step |
 | `fuzz_yaml_scan` | the in-tree YAML-subset scanner | only runtime consumer of `yaml_source`; authorization-load-bearing since #1215 |

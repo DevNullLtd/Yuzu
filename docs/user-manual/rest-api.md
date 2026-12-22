@@ -712,7 +712,7 @@ A repeated parameter keeps its first value and an unknown parameter is ignored.
 **Response:** `{ "data": { "devices": [...], "next_cursor": "", "next_changed_since": 1762689700 }, "meta": { "api_version": "v1" } }` (`next_changed_since` is on the first response of a walk only; see below). A caller whose read is confined to a scope (a management-group or service-scoped caller) also gets `scope_basis: "authority_scoped"` inside `data`. `scope_basis` is a status, set whether or not any device lies outside the scope; a confined caller is never given a count of hidden devices, and never an out-of-scope row or id, in the body, in the cursor or in the audit row. Each device is `{ "agent_id", "hostname", "ci", "content_hash", "blob_version", "changed_at" }`:
 
 - `hostname` is the hostname in the CI record, which is the last daily sync (up to about a day old), not the live roster's. It is `null` when empty or the literal `unknown`.
-- `ci` has the scalar fields of `GET /api/v1/hardware/{id}` (`manufacturer` through `machine_id_source`, with the same null rules, so a record from an agent that predates the v2 record has `null` chassis, board and machine-id values).
+- `ci` has the scalar fields of `GET /api/v1/hardware/{id}` (`manufacturer` through `machine_id_source`, with the same null rules, so a Mac, which reads no chassis, baseboard or machine id, has `null` chassis, board and machine-id values).
 - `content_hash` is the stored hash of the record (`null` when none is stored). Equal to your copy means the stored record is unchanged apart from `ci.first_seen` and `ci.last_seen`; unequal means re-read. It also covers section rows this route does not return, so it can change while every field you were given is the same, and it changes when an agent moves from the v1 to the v2 record with identical scalars. `ci.first_seen` and `ci.last_seen` can change without a hash change, so read `last_seen` even when the hash matches.
 - `blob_version` is `1` for the older record and `2` for the versioned one.
 - `changed_at` is when the stored record last changed content, in epoch seconds from the database clock (the same unit as `ci.last_seen`). It moves only when `content_hash` changes. It does not move on the daily sync that finds nothing new, which is why it, and not `ci.last_seen`, is the change signal. It is required on every row. It lives and dies with the `device_ci` row (and so does its index): a decommission deletes it.
@@ -2370,7 +2370,7 @@ No replacement session is issued: the caller is signed out and signs in again wi
 | `409` | `not_local` | OIDC/SAML session, or the account is SSO/SCIM-managed (nothing changed) |
 | `409` | `conflict` | The stored password changed between the check and the write (nothing changed). Sign in with the current password and retry |
 | `415` | *(not audited)* | `Content-Type` is not `application/json` |
-| `429` | `pbkdf2_busy` | A concurrency limit was reached (the authenticated lane, at most 3 slots per principal, or the per-username stripe waiter limits or 150 ms wait): nothing was verified or counted toward lockout. Carries `Retry-After: 2` and `retry_after_ms`. Retry |
+| `429` | `pbkdf2_busy` | A concurrency limit was reached (the authenticated lane, or at most 3 slots per principal): nothing was verified or counted toward lockout. Carries `Retry-After: 2` and `retry_after_ms`. Retry |
 | `503` | `verify_transient` | The current password could not be verified (store read failure, or a concurrent change). Retry |
 | `503` | `audit_unavailable` | The audit row could not be written, so the change was not made (`Sec-Audit-Failed: true`). Retry |
 | `503` | `store_unavailable` | The auth store is unavailable (`retry_after_ms: 2000`), or the server runs without the Postgres auth store (`retry_after_ms: 5000`) |
@@ -6755,9 +6755,9 @@ field rather than a header/status code.
 
 **Forensics-tier checks.** The one case where `check_result` is not the check's output: when
 the check instruction runs a Forensics-tier plugin (`app_usage`, `browser_inventory`,
-`certificates`, `execution_artifacts`, `interaction`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), policy evaluation refuses it when the action carries an execute gate (every action of the tier except `interaction`'s `survey_result` and `survey_cancel`, which carry none (below), and the read actions `list`, `details`, `discover` and `protocols` of `certificates`; `certificates.scan`, `certificates.walk` and `certificates.delete` carry one), so the
+`certificates`, `execution_artifacts`, `imprint`, `interaction`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), policy evaluation refuses it when the action carries an execute gate (every action of the tier except `interaction`'s `survey_result` and `survey_cancel`, which carry none (below), `imprint`'s `status`, and the read actions `list`, `details`, `discover` and `protocols` of `certificates`; `certificates.scan`, `certificates.walk` and `certificates.delete` carry one), so the
 check is not sent and the agent's `status` is `blocked` with a `check_result` of
-`{"phase":"check","result":"blocked","reason":"gated","plugin":...,"action":...}`. A check on a `certificates` read action (`list`, `details`, `discover` or `protocols`) or on `interaction.survey_result` has no
+`{"phase":"check","result":"blocked","reason":"gated","plugin":...,"action":...}`. A check on a `certificates` read action (`list`, `details`, `discover` or `protocols`), on `imprint.status` or on `interaction.survey_result` has no
 execute gate: it is dispatched and scored. The agent's `status` is the verdict the policy's compliance expression gives
 (`compliant` or `non_compliant`, `error` when the response cannot be evaluated or the plugin fails, `unknown` when the
 device did not answer in the grace window), and its `check_result` is the fixed token
@@ -14788,7 +14788,10 @@ string; an unknown or repeated key is refused):
 | `caller_key` | no | 1 to 128 characters of letters, digits and `. _ : -` |
 | `ttl_seconds` | no | integer, 1 second to 7 days, default 24 hours |
 
-`data` is `{request_id, state, existing}` and the `Location` header names the request. When the
+`data` is `{request_id, state, existing}` and the `Location` header names the request. For a repeat
+of a caller key whose request was deleted by retention (30 days after it ended), the answer is the
+same `200` with the original `request_id` and final `state` for another 30 days; the `Location` then
+names an id that `GET /api/v1/outbound/requests/{id}` answers `404`. When the
 success audit row could not be stored, `data` also holds `audit_persisted: false` and the response
 carries `Sec-Audit-Failed: true`; the request is queued and the row is written later (for a new
 request only: the lost row of an `existing: true` re-post is not repaired).
@@ -14796,7 +14799,7 @@ request only: the lost row of an `existing: true` re-post is not repaired).
 | Status | When |
 |---|---|
 | `202` | queued |
-| `200` | the same caller key and payload: the first request is returned (`existing: true`) |
+| `200` | the same caller key and payload: the first request is returned (`existing: true`), from the request or, within 30 days after it was deleted, from its dedup record |
 | `400` | a caller fault: malformed body (`bad_body`), unknown definition, bad variables, bad key, bad lifetime, unknown connection (the `reason` field says which) |
 | `403` | no `OutboundRequest:Execute`, a federated principal, or a lower-tier token |
 | `409` | the caller key was used with a different payload, the connection is paused, or the definition is not allowed on it |
@@ -14817,7 +14820,10 @@ page); a bad or repeated parameter is `400` `bad_query`. `data` is `{requests, n
 
 #### `GET /api/v1/outbound/requests/{id}`
 
-One request. **Permission:** `OutboundRequest:Read`. `404` for an unknown id. Not audited.
+One request. **Permission:** `OutboundRequest:Read`. `404` for an unknown id, and for a request that
+retention deleted: a request that has ended is deleted 30 days after it ended, with its variable
+values and attempt records, and a repeat submit with its caller key still returns the original id
+and final state for another 30 days. Not audited.
 
 Fields of a list entry: `id`, `connection_id`, `connection_slug`, `pack`, `definition_id`, `state`,
 `outcome`, `outcome_reason`, `attempt_no`, `created_at_ms`, `updated_at_ms`, `expires_at_ms`,
@@ -17452,7 +17458,7 @@ username=admin&password=secretpass
 | `202` (`mfa_required`) | Credentials valid; user **has** TOTP MFA enrolled | `{"status":"mfa_required","mfa_pending_token":"<opaque>","expires_in":120}` — complete the challenge by posting the pending token + TOTP code (or recovery code) to `POST /login/mfa` |
 | `202` (`mfa_enrollment_required`) | Credentials valid; user is **un-enrolled** and `--mfa-enforcement` (`admin-only` for admins / `required` for all) requires MFA | `{"status":"mfa_enrollment_required","mfa_pending_token":"<opaque>","otpauth_uri":"otpauth://...","secret_base32":"...","qr_svg":"<inline SVG, or empty>","expires_in":120}` — show the QR/secret and complete enrollment via `POST /login/mfa/enroll` |
 | `401` | Invalid credentials — also a locked account, a password over 1024 bytes (rejected without hashing; no setting site accepts one), and an enforced user's enrolment bootstrap whose password was changed or reset while the provisional secret was being issued (#5342 — nothing revealed, no pending token; audited `mfa.enroll.failed` detail `credential_changed`, not `auth.login_failed`, and no lockout strike). Under `--auth-mode=sso-only` the same `401` also answers every name except an armed break-glass account, and it answers a break-glass account whose arm state could not be read and a request refused by a full break-glass lane; see [Authentication](authentication.md) | `{"error":{"code":401,"message":"Invalid username or password"}}` |
-| `429` + `Retry-After: 2` | A concurrency limit refused the request before any password was hashed or counted: a hashing lane is full (unauthenticated, per source address or authenticated; every login attempt takes a slot, including a password over 1024 bytes; the break-glass lane is the exception: it answers the generic `401`, see the `401` row), or the request would have had to wait for a per-username stripe and the per-stripe limit of 2 waiters, the global waiter ceiling or the 150 ms wait was reached. Identical for a locked, unlocked or unknown account. A busy break-glass lane is answered with the generic `401`, never a `429`, so the status does not depend on the name. `--auth-pbkdf2-per-source-cap` tunes the per-address share; see [Authentication](authentication.md#second-factor-failure-budget) | A4 envelope, `retry_after_ms: 2000` |
+| `429` + `Retry-After: 2` | A concurrency limit refused the request before any password was hashed or counted: a hashing lane is full (unauthenticated, per source address or authenticated; every login attempt takes a slot, including a password over 1024 bytes; the break-glass lane is the exception: it answers the generic `401`, see the `401` row). Identical for a locked, unlocked or unknown account. A busy break-glass lane is answered with the generic `401`, never a `429`, so the status does not depend on the name. `--auth-pbkdf2-per-source-cap` tunes the per-address share; see [Authentication](authentication.md#second-factor-failure-budget) | A4 envelope, `retry_after_ms: 2000` |
 | `503` + `Retry-After: 2` | The password could not be **verified** (#5342, #5274): reading the account from the auth store failed, or its stored password changed while it was being checked (a concurrent change or reset). Nothing was guessed, so no `auth.login_failed` row is written and nothing counts toward lockout (before this release a store read failure answered `401` and counted a strike) | `{"error":{"code":503,"message":"authentication store is temporarily unavailable","retry_after_ms":2000},"meta":{"api_version":"v1"}}` — retry. A store read failure increments `yuzu_auth_read_degrade_total{route="login",reason="query_error"}` and `yuzu_auth_secret_unavailable_total{route="login"}`; a concurrent change increments `yuzu_auth_credential_changed_during_verify_total` |
 | `503` | Enforcement applies but the auth store is unavailable (fail-closed; no session minted) | `{"error":{"code":503,"message":"MFA enrollment is required but the authentication store is unavailable"}}` |
 | `503` | The in-memory pending-challenge map is at capacity (server under a `/login` flood; transient load-shed) | `{"error":{"code":503,"message":"too many pending authentications, retry shortly"}}` — retry after a short back-off; emits `yuzu_auth_mfa_pending_load_shed_total` |
