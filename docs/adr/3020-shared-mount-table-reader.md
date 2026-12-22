@@ -44,7 +44,8 @@ list that only shrinks.
 `agents/shared/mount_table_read.hpp` owns every read of the host's mount table on Linux and macOS:
 
 - **The table** (`read_mount_table(keep, max_kept)`): the entries a consumer keeps, each with its mount
-  point, filesystem type, source and super options.
+  point, filesystem type and source; an overlay's entry also keeps its super options (the layers it rests
+  on).
 - **The strict network form** (`read_strict_network_mounts(max_total)`): the network mounts, or no answer
   at all. It is the form for a consumer that refuses on doubt.
 - **The visibility form** (`read_proc_visibility(proc_fd, max_total)`): whether `/proc` hides other
@@ -112,10 +113,12 @@ below it, so the list only shrinks. The scan is lexical: a path assembled at run
 | `certificates` discover, scan, protocols (Linux and macOS shells) | strict network | path refused |
 | `certificates` walk | table | no volume plan is built |
 | `files` search, `components` | table or network list; the path test is not D6's (Migration debt) | no candidate opened; token and `CONSTRAINED` where the plugin answers one |
-| `runtimes`, `middleware`, `pkg_inventory`, `remote_access_audit` | table or network list, matcher of D6 (`runtimes` and `pkg_inventory` take the macOS call on macOS) | no candidate opened; token and `CONSTRAINED` where the plugin answers one |
+| `runtimes` (Linux), `middleware`, `remote_access_audit` | network list, matcher of D6 (`remote_access_audit` takes the macOS call on macOS) | no candidate opened; token and `CONSTRAINED` where the plugin answers one |
+| `runtimes` (macOS) | `read_macos_network_mounts`, matcher of D6 | token and `CONSTRAINED`; the walk still runs (Migration debt) |
+| `pkg_inventory` (macOS) | `read_macos_network_mounts`, matcher of D6 | no home is opened; token and `CONSTRAINED` |
 | `virtualization` runtime posture | network list, matcher of D6 | the plugin's own refusal row |
 | `disk_actions` volumes (Linux) | table, bounded as D3 | `UNAVAILABLE` |
-| `privacy_permissions` (macOS) | `read_macos_network_mounts` | failure row; no source is read |
+| `privacy_permissions` (macOS) | `read_macos_network_mounts` | the `mounts:getmntinfo_failed` failure row beside the location `unsupported` row; no source is read |
 | `own_proc_visibility` (agent core) | visibility form | `unknown` |
 | `ioc`, `procfetch` | `LocalPathGuard::refused_mounts()` into `PosixFs` | guard refuses at start |
 
@@ -154,6 +157,7 @@ never added for new code.
 | Decision | Shipped behaviour that does not meet it | Where |
 |---|---|---|
 | D1, D8 | A direct read of `/proc/mounts`, `/proc/self/mountinfo`, `getmntinfo_r_np` or `getfsstat` with its own bounds and parse. | `agents/core/src/dex_linux_collector.cpp`, `agents/plugins/echo/src/echo_mapdrive_collector.cpp`, `echo_removable_collector.cpp`, `echo_removable_diskarb.mm`, `agents/plugins/files/src/files_actions.cpp`, `agents/plugins/filesystem_posture/src/filesystem_posture_linux.cpp`, `agents/plugins/process_introspect/src/process_introspect_linux.cpp`, `agents/plugins/vuln_scan/src/config_checks.hpp` |
+| D4, invariant 2 | A walk that still opens candidate paths when the mount table cannot be read. | `agents/plugins/runtimes/src/runtimes_macos_parsers.hpp` |
 | D6, invariant 4 | A path judged against the mounts by a matcher other than the one of D6. | `agents/shared/local_path_policy.hpp`, `agents/shared/fs_walk_posix.hpp`, `agents/core/src/file_content_write.cpp`, `agents/plugins/files/src/files_actions.cpp`, `agents/plugins/files/src/file_search_request.hpp` |
 | D6, invariant 4 | A path judged against the mounts by a matcher of the plugin's own. | `agents/plugins/components/src/component_fs_posix.cpp` |
 | D7 | A default-constructed `PosixFs` with no run-start mounts. | `agents/plugins/processes/src/processes_plugin.cpp`, `agents/core/src/open_descriptor_hash.cpp` |
