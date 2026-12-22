@@ -15,11 +15,13 @@
 // one, for the first way) and the two bodies they seal (for the other two), and one file position (the fourth way).
 // The key is the one below.
 //
-// It includes sealed_token.hpp and the standard library only: the container build (.clusterfuzzlite/build.sh)
+// It includes certificates_cursor.hpp, which reaches cert_budget.hpp, file_search_cursor.hpp (and with it
+// file_search_position.hpp and base64.hpp), fs_read.hpp (and with it secret_bytes.hpp) and sealed_token.hpp (and with
+// it hmac_sha256.hpp and sha256.hpp), and the standard library: the container build (.clusterfuzzlite/build.sh)
 // compiles in-tree sources with no dependency manager.
 //
 // Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh - keep the two in sync when adding sources. A
-// source outside agents/shared/sealed_token* needs the path filter of both cflite workflows (cflite-pr.yml,
+// source in agents/shared that this target reaches needs the path filter of both cflite workflows (cflite-pr.yml,
 // cflite-batch.yml); the .clusterfuzzlite/README.md targets table carries this target's row.
 
 #include "../../agents/plugins/certificates/src/certificates_cursor.hpp"
