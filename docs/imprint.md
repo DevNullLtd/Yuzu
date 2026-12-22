@@ -726,7 +726,7 @@ flowchart LR
 
 ## 9. Capability by OS
 
-All three actions are supported on every OS the plugin supports; the answers of `find` and `status` come from the store alone. The `configure` leg per OS:
+All three actions are supported on every OS the plugin supports; the answers of `find` and `status` come from the store; on Windows with tags on, a `find` may first hash the pending files a tag led to. The `configure` leg per OS:
 
 | OS | `configure` |
 |---|---|
