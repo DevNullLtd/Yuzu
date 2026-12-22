@@ -23,6 +23,8 @@
 #include <open_descriptors_model.hpp>
 #include <row_field.hpp>
 
+#include <yuzu/agent/win_volumes.hpp> // Volumes, VolumeFacts: what the names-only read answers
+
 #include "processes_detail_rows.hpp" // field_cause_token
 
 namespace yuzu::processes {
@@ -174,6 +176,62 @@ format_endpoint_row(std::uint32_t pid, const yuzu::shared::SocketEndpoint& endpo
     endpoint_cells(out, &endpoint);
     out.append(kOpenFilesColumns.size() - kOpenFilesDescriptorColumns, '|');
     return out;
+}
+
+/// A Windows path as shown: under its drive letter when a volume's NT device name starts it.
+struct DosPath {
+    std::string text;
+    bool mapped{false}; ///< a volume with a mount point matched; `text` is the path under it
+};
+
+/// `nt_path` (`\Device\HarddiskVolume3\Windows\x.dll`) under the mount point of the volume whose
+/// NT device name is its longest prefix on a component boundary, so HarddiskVolume1 never matches a
+/// path on HarddiskVolume10. A drive letter is preferred to a folder mount; the first of either
+/// kind wins. A path no volume names, or one whose volume has no mount point, is returned
+/// unchanged and not mapped.
+[[nodiscard]] inline DosPath dos_path(std::string_view nt_path,
+                                      const yuzu::agent::win::Volumes& volumes) {
+    const yuzu::agent::win::VolumeFacts* best = nullptr;
+    for (const auto& volume : volumes.volumes) {
+        const std::string_view device = volume.device_name;
+        if (volume.unread || device.empty() || !nt_path.starts_with(device) ||
+            (nt_path.size() > device.size() && nt_path[device.size()] != '\\'))
+            continue;
+        if (!best || device.size() > best->device_name.size())
+            best = &volume;
+    }
+    if (!best || best->mount_points.empty())
+        return {std::string{nt_path}, false};
+    const auto is_drive_letter = [](std::string_view mount) {
+        return mount.size() == 3 && mount[1] == ':' && mount[2] == '\\' &&
+               ((mount[0] >= 'A' && mount[0] <= 'Z') || (mount[0] >= 'a' && mount[0] <= 'z'));
+    };
+    std::string_view mount = best->mount_points.front();
+    for (const std::string& candidate : best->mount_points)
+        if (is_drive_letter(candidate)) {
+            mount = candidate;
+            break;
+        }
+    const std::string_view rest = nt_path.substr(best->device_name.size());
+    if (rest.empty())
+        return {std::string{mount}, true}; // the volume's root keeps its trailing backslash
+    if (mount.ends_with('\\'))
+        mount.remove_suffix(1);
+    return {std::string{mount} + std::string{rest}, true};
+}
+
+/// Whether every path on the host that has a mount point can be shown under it: the names read
+/// completed and listed every volume, and no volume's mount points or device name is missing. A
+/// path left in device form under a map that is not complete may still be on a volume the map
+/// lacks.
+[[nodiscard]] inline bool volume_map_complete(const yuzu::agent::win::Volumes& volumes) {
+    if (volumes.status != yuzu::agent::BoundedStatus::Completed ||
+        volumes.enum_end != yuzu::agent::win::VolumeEnumEnd::Complete)
+        return false;
+    for (const auto& volume : volumes.volumes)
+        if (volume.unread || volume.mounts_error || volume.device_error || volume.device_name.empty())
+            return false;
+    return true;
 }
 
 /// The tokens `list_causes` carries, joined by a comma. A listing that did not read is

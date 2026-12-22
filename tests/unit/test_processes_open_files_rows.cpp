@@ -232,3 +232,110 @@ TEST_CASE("open_files rows: every outcome that is not complete has its own cause
     CHECK(pr::list_outcome_cause(ListOutcome::cut_list_cap) == "list_row_cap");
     CHECK(pr::list_outcome_cause(ListOutcome::cut_time_budget) == "list_time_budget");
 }
+
+namespace {
+
+using yuzu::agent::BoundedStatus;
+using yuzu::agent::win::VolumeEnumEnd;
+using yuzu::agent::win::VolumeFacts;
+using yuzu::agent::win::Volumes;
+
+VolumeFacts volume(std::string device, std::vector<std::string> mounts) {
+    VolumeFacts v;
+    v.name = "\\\\?\\Volume{1}\\";
+    v.device_name = std::move(device);
+    v.mount_points = std::move(mounts);
+    return v;
+}
+
+Volumes map_of(std::vector<VolumeFacts> volumes) {
+    Volumes out;
+    out.status = BoundedStatus::Completed;
+    out.enum_end = VolumeEnumEnd::Complete;
+    out.volumes = std::move(volumes);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("open_files rows: a device path is shown under its drive letter", "[processes][agent]") {
+    const Volumes map = map_of({volume("\\Device\\HarddiskVolume3", {"C:\\"}),
+                                volume("\\Device\\HarddiskVolume10", {"D:\\"})});
+    auto shown = pr::dos_path("\\Device\\HarddiskVolume3\\Windows\\System32\\x.dll", map);
+    CHECK(shown.mapped);
+    CHECK(shown.text == "C:\\Windows\\System32\\x.dll");
+    // HarddiskVolume1 is not a prefix of HarddiskVolume10 and the other way round.
+    shown = pr::dos_path("\\Device\\HarddiskVolume10\\data\\y.txt", map);
+    CHECK(shown.text == "D:\\data\\y.txt");
+    const Volumes one = map_of({volume("\\Device\\HarddiskVolume1", {"E:\\"})});
+    shown = pr::dos_path("\\Device\\HarddiskVolume10\\data\\y.txt", one);
+    CHECK_FALSE(shown.mapped);
+    CHECK(shown.text == "\\Device\\HarddiskVolume10\\data\\y.txt");
+    // The volume's root.
+    CHECK(pr::dos_path("\\Device\\HarddiskVolume3", map).text == "C:\\");
+    CHECK(pr::dos_path("\\Device\\HarddiskVolume3\\", map).text == "C:\\");
+}
+
+TEST_CASE("open_files rows: a drive letter is preferred to a folder mount", "[processes][agent]") {
+    const Volumes map = map_of(
+        {volume("\\Device\\HarddiskVolume5", {"C:\\Mounts\\data\\", "F:\\", "G:\\"})});
+    CHECK(pr::dos_path("\\Device\\HarddiskVolume5\\a.txt", map).text == "F:\\a.txt");
+    const Volumes folder_only =
+        map_of({volume("\\Device\\HarddiskVolume5", {"C:\\Mounts\\data\\"})});
+    const auto shown = pr::dos_path("\\Device\\HarddiskVolume5\\a.txt", folder_only);
+    CHECK(shown.mapped);
+    CHECK(shown.text == "C:\\Mounts\\data\\a.txt");
+}
+
+TEST_CASE("open_files rows: a path no mount point names is returned as it was", "[processes][agent]") {
+    const Volumes map = map_of({volume("\\Device\\HarddiskVolume3", {"C:\\"}),
+                                volume("\\Device\\HarddiskVolume4", {}),
+                                volume("", {"Z:\\"})});
+    for (const std::string path :
+         {"\\Device\\HarddiskVolume4\\x", "\\Device\\Mup\\server\\share\\x",
+          "\\Device\\HarddiskVolume33\\x", "C:\\already\\a\\drive\\path", ""}) {
+        INFO(path);
+        const auto shown = pr::dos_path(path, map);
+        CHECK_FALSE(shown.mapped);
+        CHECK(shown.text == path);
+    }
+    CHECK_FALSE(pr::dos_path("\\Device\\HarddiskVolume3\\x", Volumes{}).mapped);
+    VolumeFacts unread = volume("\\Device\\HarddiskVolume3", {"C:\\"});
+    unread.unread = true;
+    CHECK_FALSE(pr::dos_path("\\Device\\HarddiskVolume3\\x", map_of({unread})).mapped);
+}
+
+TEST_CASE("open_files rows: a volume map is complete only when nothing in it was left unread",
+          "[processes][agent]") {
+    const auto complete = [] {
+        return map_of({volume("\\Device\\HarddiskVolume3", {"C:\\"}),
+                       volume("\\Device\\HarddiskVolume4", {"D:\\"})});
+    };
+    CHECK(pr::volume_map_complete(complete()));
+    CHECK(pr::volume_map_complete(map_of({}))); // a host with no volume lacks none
+
+    for (const BoundedStatus status : {BoundedStatus::TimedOut, BoundedStatus::Busy,
+                                       BoundedStatus::Abandoned, BoundedStatus::Rejected}) {
+        Volumes map = complete();
+        map.status = status;
+        CHECK_FALSE(pr::volume_map_complete(map));
+    }
+    for (const VolumeEnumEnd end : {VolumeEnumEnd::FirstFailed, VolumeEnumEnd::NextFailed,
+                                    VolumeEnumEnd::Capped, VolumeEnumEnd::Threw}) {
+        Volumes map = complete();
+        map.enum_end = end;
+        CHECK_FALSE(pr::volume_map_complete(map));
+    }
+    Volumes unread = complete();
+    unread.volumes[1].unread = true;
+    CHECK_FALSE(pr::volume_map_complete(unread));
+    Volumes mounts = complete();
+    mounts.volumes[0].mounts_error = 5u;
+    CHECK_FALSE(pr::volume_map_complete(mounts));
+    Volumes device = complete();
+    device.volumes[0].device_error = 2u;
+    CHECK_FALSE(pr::volume_map_complete(device));
+    Volumes nameless = complete();
+    nameless.volumes[0].device_name.clear();
+    CHECK_FALSE(pr::volume_map_complete(nameless));
+}
