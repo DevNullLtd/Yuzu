@@ -18171,9 +18171,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // non-owner.
             if (tool_name == "get_execution_status") {
                 if (!fleet_read_fn_) {
-                    spdlog::error("get_execution_status: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Execution", "Read");
@@ -18426,9 +18424,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // Rule 1) -- not re-derived here.
             if (tool_name == "get_execution_children") {
                 if (!fleet_read_fn_) {
-                    spdlog::error("get_execution_children: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Execution", "Read");
@@ -18583,11 +18579,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // verb and body builder (docs/api-twin-recipe.md Rule 1).
             if (tool_name == "get_execution_targets") {
                 if (!fleet_read_fn_) {
-                    spdlog::error("get_execution_targets: fleet_read_fn_ unwired; failing closed");
-                    // No retry hint: server.cpp sets the gate once, before any request is served, so a retry
-                    // finds it as unset as this call did.
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Execution", "Read");
@@ -18732,9 +18724,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // (the REST list twin's admission), never the owner-only filter.
             if (tool_name == "list_executions") {
                 if (!fleet_read_fn_) {
-                    spdlog::error("list_executions: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Execution", "Read");
@@ -19153,10 +19143,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // list_workflows above.
             if (tool_name == "get_workflow_execution") {
                 if (!fleet_read_fn_) {
-                    spdlog::error(
-                        "get_workflow_execution: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Workflow", "Read");
@@ -19232,10 +19219,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // dependencies are set once in server.cpp before any request is served, so a retry
                 // finds them as unset as this call did.
                 if (!fleet_read_fn_) {
-                    spdlog::error(
-                        "list_workflow_executions: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Workflow", "Read");
@@ -19322,10 +19306,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // performs the RBAC check internally) rather than being
                 // paired with it — same pattern as list_echo_process_tree_devices.
                 if (!fleet_read_fn_) {
-                    spdlog::error("preview_scope_targets: fleet_read_fn_ unwired — "
-                                  "misconfigured call site; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Infrastructure", "Read");
@@ -20395,10 +20376,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // preview_scope_targets above; REST's twin needs the identical
                 // fix (tracked together, not two separate defects).
                 if (!fleet_read_fn_) {
-                    spdlog::error("create_result_set_from_inventory_query: fleet_read_fn_ "
-                                  "unwired — misconfigured call site; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
@@ -27626,10 +27604,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // precedent dex.app_perf.compare.drill.
             if (tool_name == "list_dex_app_perf_devices") {
                 if (!fleet_read_fn_) {
-                    spdlog::error("list_dex_app_perf_devices: fleet_read_fn_ unwired — "
-                                  "misconfigured call site; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 const auto app = param_str(args, "app");
@@ -31366,10 +31341,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     // axis, and `confined` needs a real downstream mechanism
                     // for EVERY kind (routed row, service-scope clause 3).
                     if (!fleet_read_fn_) {
-                        spdlog::error("summarize_working_set(execution): fleet_read_fn_ "
-                                      "unwired; failing closed");
-                        res.set_content(a4_error(kInternalError, "service unavailable"),
-                                        "application/json");
+                        answer_gate_unwired();
                         return;
                     }
                     auto gate = fleet_read_fn_(req, res, "Execution", "Read");
@@ -33318,10 +33290,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // visible agents. A service-scoped token is still refused earlier by the
                 // generic C8 gate (`denied` ServiceScopeClass), so this does not widen it.
                 if (!fleet_read_fn_) {
-                    spdlog::error("get_execution_statistics_by_agent: fleet_read_fn_ unwired; "
-                                  "failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto stats_gate = fleet_read_fn_(req, res, "Execution", "Read");
@@ -34807,9 +34776,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!perm_fn(req, res, "Execution", "Execute"))
                     return;
                 if (!fleet_read_fn_) {
-                    spdlog::error("cancel_execution: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Execution", "Read");
@@ -34900,9 +34867,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!perm_fn(req, res, "Execution", "Execute"))
                     return;
                 if (!fleet_read_fn_) {
-                    spdlog::error("record_execution_rerun: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Execution", "Read");
