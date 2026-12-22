@@ -7,6 +7,7 @@
 /// error and never ignored. Every message is built from server literals, never caller bytes.
 
 #include "execution_tracker.hpp"
+#include "mcp_retry.hpp"
 #include "model_param_helpers.hpp"
 
 #include <nlohmann/json.hpp>
@@ -128,6 +129,25 @@ parse_execution_targets_args(const nlohmann::json& args) {
 [[nodiscard]] inline std::string execution_targets_failure_detail(std::string_view execution_id,
                                                                   std::string_view cid) {
     return "execution_id=" + std::string(execution_id) + " cid=" + std::string(cid);
+}
+
+/// How a read that could not be served is answered: the message, the remediation (empty for none)
+/// and the retry hint (negative for none). A read cut off by its statement time limit usually
+/// fails identically on a retry, so it carries no hint; every other fault is the store-fault
+/// answer. The strings are server literals.
+struct ExecutionTargetsReadFailure {
+    std::string_view message;
+    std::string_view remediation;
+    std::int64_t retry_after_ms;
+};
+
+[[nodiscard]] constexpr ExecutionTargetsReadFailure
+execution_targets_read_failure(ExecutionTargetReadFault fault) noexcept {
+    if (fault == ExecutionTargetReadFault::kStatementTimeout)
+        return {"execution targets unavailable: the read exceeded the server's statement time "
+                "limit",
+                "narrow the disposition or outcome filters or lower the limit", -1};
+    return {"execution tracker degraded", {}, kMcpStoreFaultRetryMs};
 }
 
 } // namespace yuzu::server::mcp

@@ -23333,6 +23333,63 @@ TEST_CASE("MCP get_execution_targets (#10828): a degraded read's row names the r
     }
 }
 
+TEST_CASE("MCP get_execution_targets (#10834): a read past its statement time limit answers no "
+          "retry hint, alike for every id",
+          "[pg][mcp][integration][execution][targets][10834]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    const auto visible = rig.make_run("carol", {{"a1", TargetDisposition::Offline}});
+    const auto hidden = rig.make_run("carol", {{"z1", TargetDisposition::Offline}});
+    yuzu::test::TargetReadTimeoutFault fault(rig.bundle.pool());
+    fault.arm();
+
+    for (const bool confined : {false, true}) {
+        INFO("confined=" << confined);
+        rig.scope = confined ? mcp_visible({"a1"}) : yuzu::server::authz::VisibleSet{std::nullopt};
+        rig.ts.audit_log.clear();
+        rig.ts.audit_details.clear();
+
+        const auto answer = rig.call({{"execution_id", visible}});
+        REQUIRE(answer.contains("error"));
+        CHECK_FALSE(answer.contains("result"));
+        CHECK(answer.at("error").at("code") == kInternalError);
+        CHECK(answer.at("error").at("message") ==
+              "execution targets unavailable: the read exceeded the server's statement time limit");
+        const auto& data = answer.at("error").at("data");
+        CHECK(data.at("retry_after_ms").is_null());
+        CHECK(data.at("remediation") ==
+              "narrow the disposition or outcome filters or lower the limit");
+        const auto cid = data.at("correlation_id").get<std::string>();
+        CHECK_FALSE(cid.empty());
+        // One generic failure row, naming the run and carrying the answer's cid.
+        REQUIRE(rig.ts.audit_log == std::vector<std::string>{"mcp.get_execution_targets|failure"});
+        CHECK(rig.ts.audit_details.back() == "execution_id=" + visible + " cid=" + cid);
+
+        CHECK(stable_error(answer, visible) ==
+              stable_error(rig.call({{"execution_id", hidden}}), hidden));
+        CHECK(stable_error(answer, visible) ==
+              stable_error(rig.call({{"execution_id", "no-such-run"}}), "no-such-run"));
+    }
+}
+
+TEST_CASE("MCP get_execution_targets (#10834): the failure answer follows the fault kind",
+          "[mcp][execution][targets][10834]") {
+    using yuzu::server::ExecutionTargetReadFault;
+    using yuzu::server::mcp::execution_targets_read_failure;
+    constexpr auto timeout =
+        execution_targets_read_failure(ExecutionTargetReadFault::kStatementTimeout);
+    constexpr auto unavailable =
+        execution_targets_read_failure(ExecutionTargetReadFault::kUnavailable);
+    static_assert(timeout.retry_after_ms < 0);
+    static_assert(!timeout.remediation.empty());
+    static_assert(unavailable.retry_after_ms == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+    static_assert(unavailable.remediation.empty());
+    CHECK(timeout.message != unavailable.message);
+    CHECK(unavailable.message == "execution tracker degraded");
+}
+
 TEST_CASE("MCP get_execution_targets (#10828): the degraded row's detail names the run and the "
           "call",
           "[mcp][execution][targets][10828]") {

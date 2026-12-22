@@ -18603,14 +18603,16 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 const std::string& exec_id = parsed->execution_id;
-                const auto degraded = [&] {
+                const auto degraded = [&](ExecutionTargetReadFault fault =
+                                              ExecutionTargetReadFault::kUnavailable) {
                     // The generic row records a read that could not be served, best effort: the
                     // answer is the same whether or not the row lands, and it is the same for a
                     // run that exists, one the caller cannot see and one that does not exist. It
                     // names the run the caller asked about, so a retry loop is attributable.
                     (void)mcp_audit("failure", mcp::execution_targets_failure_detail(exec_id, cid));
-                    res.set_content(a4_error(kInternalError, "execution tracker degraded", {},
-                                             /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs, cid),
+                    const auto failure = mcp::execution_targets_read_failure(fault);
+                    res.set_content(a4_error(kInternalError, failure.message, failure.remediation,
+                                             failure.retry_after_ms, cid),
                                     "application/json");
                 };
 
@@ -18637,7 +18639,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 auto page =
                     execution_tracker->get_targets_checked(exec_id, parsed->query, scope_arg);
                 if (!page) {
-                    degraded();
+                    degraded(page.error());
                     return;
                 }
 
