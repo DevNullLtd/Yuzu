@@ -17,11 +17,14 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFINITIONS = ROOT / "content" / "definitions"
-ROWS_HEADER = ROOT / "agents" / "plugins" / "processes" / "src" / "processes_detail_rows.hpp"
+SRC = ROOT / "agents" / "plugins" / "processes" / "src"
+ROWS_HEADER = SRC / "processes_detail_rows.hpp"
+OPEN_FILES_ROWS_HEADER = SRC / "processes_open_files_rows.hpp"
 MATCHER_TEST = ROOT / "tests" / "unit" / "server" / "test_result_set_matcher.cpp"
 DETAIL_ID = "crossplatform.process.detail"
 HASHED_ID = "crossplatform.process.list_hashed"
 TREE_ID = "crossplatform.process.list_tree"
+OPEN_FILES_ID = "crossplatform.process.open_files"
 
 
 def _definition(definition_id: str) -> dict:
@@ -74,6 +77,7 @@ class ProcessDetailDefinition(unittest.TestCase):
             "crossplatform.process.query",
             HASHED_ID,
             TREE_ID,
+            OPEN_FILES_ID,
         ):
             with self.subTest(definition_id):
                 result = _definition(definition_id)["spec"]["result"]
@@ -114,6 +118,31 @@ class ProcessDetailDefinition(unittest.TestCase):
                     (spec["execution"]["plugin"], spec["execution"]["action"]), ("processes", action))
                 self.assertEqual([c["name"] for c in spec["result"]["columns"]], columns)
 
+    def test_open_files_columns_are_the_wire_columns_in_order(self):
+        header = OPEN_FILES_ROWS_HEADER.read_text(encoding="utf-8")
+        array = re.search(r"kOpenFilesColumns\{(.*?)\};", header, re.S)
+        self.assertIsNotNone(array, "kOpenFilesColumns not found in the open_files rows header")
+        wire = re.findall(r'"([a-z0-9_]+)"', array.group(1))
+        self.assertTrue(wire)
+        spec = _definition(OPEN_FILES_ID)["spec"]
+        self.assertEqual((spec["execution"]["plugin"], spec["execution"]["action"]),
+                         ("processes", "open_files"))
+        columns = spec["result"]["columns"]
+        self.assertEqual([c["name"] for c in columns], wire)
+        # The same opt-in as detail: without the discriminator no column matcher sees the width.
+        self.assertEqual([c["name"] for c in columns if c.get("discriminator")], ["row_kind"])
+        self.assertEqual(columns[0]["values"], ["descriptor", "summary"])
+
+    def test_open_files_parameters_are_the_filters_the_plugin_takes(self):
+        filters = (SRC / "processes_filters.hpp").read_text(encoding="utf-8")
+        accepted = re.search(r"kOpenFilesFilters\{(.*?)\};", filters, re.S)
+        self.assertIsNotNone(accepted)
+        properties = _definition(OPEN_FILES_ID)["spec"]["parameters"]["properties"]
+        self.assertEqual(sorted(properties), sorted(re.findall(r'"([a-z0-9_]+)"', accepted.group(1))))
+        self.assertEqual(properties["sha256"]["validation"]["pattern"], "^[0-9A-Fa-f]{64}$")
+        kinds = re.search(r"kKindValues\{(.*?)\};", filters, re.S)
+        self.assertEqual(properties["kind"]["validation"]["enum"], re.findall(r'"([a-z]+)"', kinds.group(1)))
+
     def test_the_user_filter_is_bounded_where_the_plugin_bounds_it(self):
         filters = (ROOT / "agents" / "plugins" / "processes" / "src" / "processes_filters.hpp").read_text(
             encoding="utf-8")
@@ -125,7 +154,7 @@ class ProcessDetailDefinition(unittest.TestCase):
     def test_the_process_software_set_holds_it(self):
         text = (DEFINITIONS / "process_software_set.yaml").read_text(encoding="utf-8")
         contents = yaml.safe_load(text)["metadata"]["contents"]
-        for definition_id in (DETAIL_ID, HASHED_ID, TREE_ID):
+        for definition_id in (DETAIL_ID, HASHED_ID, TREE_ID, OPEN_FILES_ID):
             self.assertIn(definition_id, contents["instructionDefinitions"])
 
 

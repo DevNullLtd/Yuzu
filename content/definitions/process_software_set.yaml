@@ -25,6 +25,7 @@ metadata:
       - crossplatform.process.list_hashed
       - crossplatform.process.list_tree
       - crossplatform.process.detail
+      - crossplatform.process.open_files
       # Deep process fetch with SHA-1 hashing (procfetch plugin)
       - crossplatform.process.fetch
       # Service enumeration (services plugin)

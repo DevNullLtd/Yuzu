@@ -709,3 +709,211 @@ spec:
 
 status:
   phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.process.open_files
+  displayName: Open Files of a Process
+  version: 1.0.0
+  description: >
+    Lists the descriptors (Linux and macOS) or handles (Windows) that
+    running processes hold open: the object each one refers to, its path,
+    the SHA-256 of a regular file's content and, for a socket, its endpoint,
+    then one summary row that says whether the answer is whole. Optional
+    filters narrow it by pid, path text, file hash or descriptor kind, so
+    "which processes hold this file open" is one question to the fleet. An
+    agent without privilege is refused the descriptors of other accounts'
+    processes on most hosts, so its unfiltered answer is usually partial,
+    with the cause in the summary row. Every regular file the filters keep
+    is hashed within the action's 120 second budget. Paths and socket
+    addresses are personal data.
+  tags: [processes, inventory, diagnostics, forensics]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: processes
+    action: open_files
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties:
+      pid:
+        type: int64
+        displayName: Process ID
+        description: >
+          Only the descriptors of the process with this numeric identifier,
+          e.g. 1936. Unset covers every process.
+        validation:
+          minimum: 0
+          maximum: 4294967295
+      path:
+        type: string
+        displayName: Path Filter
+        description: >
+          Only descriptors whose path contains this text, compared without
+          regard to ASCII case, e.g. "/var/log". A descriptor whose path
+          could not be read is left out and makes the answer partial.
+        validation:
+          maxLength: 4096
+      sha256:
+        type: string
+        displayName: File SHA-256 Filter
+        description: >
+          Only regular files whose content has this SHA-256, 64 hexadecimal
+          digits in either case. Anonymous memory and objects that are not
+          regular files never match. A file whose content could not be hashed
+          is left out and makes the answer partial.
+        validation:
+          pattern: "^[0-9A-Fa-f]{64}$"
+      kind:
+        type: string
+        displayName: Descriptor Kind
+        description: >
+          Only descriptors of this kind: file, directory, pipe, socket,
+          device or other. Any other value is refused.
+        validation:
+          enum: [file, directory, pipe, socket, device, other]
+
+  result:
+    # Read by the server (docs/yaml-dsl-spec.md, spec.result): a device whose answer is partial or
+    # not listed, and satisfies no result-set column matcher on a declared column, is counted in
+    # the set's agents_failed. It could not rule a descriptor out.
+    partialWhenConstrained: true
+    columns:
+      - name: row_kind
+        type: string
+        discriminator: true
+        description: 'Row shape discriminator (the wire row''s leading tag). Values: descriptor (one per open descriptor that passed the filters, and one per socket endpoint Windows could not tie to a handle), summary (exactly one, always last). Both kinds have every column: a descriptor row leaves the summary columns empty and the summary row leaves the descriptor columns empty.'
+        values: [descriptor, summary]
+        example: "descriptor"
+        platforms: [windows, linux, darwin]
+      - name: pid
+        type: int64
+        description: 'descriptor rows: the identifier of the process that holds the descriptor. Values: integer; empty on the summary row.'
+        example: "1936"
+        platforms: [windows, linux, darwin]
+      - name: descriptor
+        type: string
+        description: 'descriptor rows: the descriptor number (Linux and macOS) or the handle value (Windows). Values: integer; empty on a socket row Windows could not tie to one handle and on the summary row.'
+        example: "3"
+        platforms: [windows, linux, darwin]
+      - name: kind
+        type: string
+        description: 'descriptor rows: what the descriptor refers to. Values: file, directory, pipe, socket, device, other; empty on the summary row.'
+        example: "file"
+        platforms: [windows, linux, darwin]
+      - name: path
+        type: string
+        description: 'descriptor rows: the object''s path as the OS names it (on Windows under its drive letter when a volume maps it, otherwise in device form). When the path was not read this carries the cause token of the field (permission_denied, resource_exhausted, oversized, budget_exhausted, unreadable). Values: free text; empty on the summary row.'
+        example: "/var/log/syslog"
+        platforms: [windows, linux, darwin]
+      - name: link_state
+        type: string
+        description: 'descriptor rows: whether the file the descriptor names has a directory entry. Values: linked, unlinked, unknown; empty on the summary row.'
+        example: "linked"
+        platforms: [windows, linux, darwin]
+      - name: sha256
+        type: string
+        description: 'descriptor rows of kind file: SHA-256 of the file''s content, lowercase hex, taken only for a regular file on a trusted filesystem. Values: 64 hex digits, empty when the row was not hashed, or hash_unavailable:<cause> (timeout, skipped, too_large, changed, unverifiable_filesystem, not_regular, memfd). Empty on the summary row.'
+        example: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        platforms: [windows, linux, darwin]
+      - name: endpoint_state
+        type: string
+        description: 'descriptor rows: how a socket was tied to its endpoint. Values: none (not a socket), joined, not_ip, not_in_tables, unavailable, pid_only (Windows: the process owns the endpoint and no one handle is tied to it); empty on the summary row.'
+        example: "none"
+        platforms: [windows, linux, darwin]
+      - name: proto
+        type: string
+        description: 'socket rows: the transport. Values: free text such as tcp or udp; empty when the descriptor is no joined socket and on the summary row.'
+        example: "tcp"
+        platforms: [windows, linux, darwin]
+      - name: local_addr
+        type: string
+        description: 'socket rows: the local address. Values: free text; empty when the descriptor is no joined socket and on the summary row. Personal data.'
+        example: "10.0.0.5"
+        platforms: [windows, linux, darwin]
+      - name: local_port
+        type: int64
+        description: 'socket rows: the local port. Values: integer; empty when the descriptor is no joined socket and on the summary row.'
+        example: "22"
+        platforms: [windows, linux, darwin]
+      - name: remote_addr
+        type: string
+        description: 'socket rows: the remote address; empty on a listening socket. Values: free text; empty on the summary row. Personal data.'
+        example: "10.0.0.9"
+        platforms: [windows, linux, darwin]
+      - name: remote_port
+        type: int64
+        description: 'socket rows: the remote port. Values: integer; empty when the descriptor is no joined socket and on the summary row.'
+        example: "51234"
+        platforms: [windows, linux, darwin]
+      - name: tcp_state
+        type: string
+        description: 'socket rows: the TCP state of the endpoint. Values: free text such as ESTABLISHED or LISTEN; empty when the descriptor is no joined socket and on the summary row.'
+        example: "ESTABLISHED"
+        platforms: [windows, linux, darwin]
+      - name: verdict
+        type: string
+        description: 'summary row: whether the answer is whole. Values: complete, partial (see list_causes), not_listed (no process could be listed). Empty on descriptor rows.'
+        example: "complete"
+        platforms: [windows, linux, darwin]
+      - name: list_causes
+        type: string
+        description: 'summary row: why the answer is partial or not listed, comma-joined; empty when complete and on descriptor rows. Values: list_process_cap, list_row_cap, list_time_budget, processes_not_read, descriptors_vanished, descriptors_refused, handles_stalled, endpoint_tables, hash_unavailable, hash_budget, byte_budget, filter_unevaluated, volume_names, process_descriptor_cap, process_row_cap, process_time_budget, process_enumeration_error, process_name_cap, process_refused, process_exited, process_changed, process_leader_exited, process_unreadable, and for not_listed not_listed:<cause>.'
+        example: ""
+        platforms: [windows, linux, darwin]
+      - name: processes
+        type: int64
+        description: 'summary row: processes the listing returned, before filters. Values: integer; empty on descriptor rows.'
+        example: "212"
+        platforms: [windows, linux, darwin]
+      - name: processes_unread
+        type: int64
+        description: 'summary row: processes the OS gave no descriptor list for. Values: integer; empty on descriptor rows.'
+        example: "0"
+        platforms: [windows, linux, darwin]
+      - name: descriptors
+        type: int64
+        description: 'summary row: descriptors the listing returned, before filters. Values: integer; empty on descriptor rows.'
+        example: "1840"
+        platforms: [windows, linux, darwin]
+      - name: descriptors_unread
+        type: int64
+        description: 'summary row: descriptors the OS gave no row for. Values: integer; empty on descriptor rows.'
+        example: "0"
+        platforms: [windows, linux, darwin]
+      - name: hash_unavailable
+        type: int64
+        description: 'summary row: file rows whose digest could not be obtained. Values: integer; empty on descriptor rows.'
+        example: "0"
+        platforms: [windows, linux, darwin]
+      - name: filter_unevaluated
+        type: int64
+        description: 'summary row: rows a set filter could not be checked against; they have no row. Values: integer; empty on descriptor rows.'
+        example: "0"
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "Show the open files of running processes"
+
+  gather:
+    ttlSeconds: 120
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.17.0
+    requiredPlugins: [processes]
+
+status:
+  phase: active
