@@ -8,7 +8,7 @@ kind: InstructionDefinition
 metadata:
   id: crossplatform.process.list
   displayName: List Running Processes
-  version: 1.2.0
+  version: 1.3.0
   description: >
     Enumerates all running processes on the endpoint, returning each
     process's PID and executable name. Uses native in-process APIs on
@@ -47,10 +47,12 @@ spec:
           Only processes whose name contains this text, compared without
           regard to ASCII case, e.g. "svchost". Unset lists every process.
           On Linux and macOS the kernel cuts a long name (on Linux to 15
-          bytes). A process whose name may have been cut, and ends with the
-          start of this text ("systemd-resolve" for "resolved"), is left out
-          and makes the answer partial. Text that lies wholly after the cut
-          is not matched.
+          bytes), so the agent reads the whole name from the process's image
+          path when it can and matches against that. A process whose name may
+          have been cut, whose image path cannot be read, and whose cut name
+          ends with the start of this text ("systemd-resolve" for "resolved"),
+          is left out and makes the answer partial. Text that lies wholly
+          after the cut of such a name is not matched.
         validation:
           maxLength: 256
 
@@ -103,7 +105,7 @@ kind: InstructionDefinition
 metadata:
   id: crossplatform.process.query
   displayName: Query Processes by Name
-  version: 1.2.0
+  version: 1.3.0
   description: >
     Searches running processes by case-insensitive partial name match.
     Returns a found/not-found indicator followed by matching process
@@ -133,13 +135,14 @@ spec:
           whose name contains this string are returned; an empty
           string is rejected by the plugin as a missing parameter.
           On Linux and macOS the kernel cuts a long name (on Linux to 15
-          bytes). A process whose name may have been cut, and ends with the
-          start of this text ("systemd-resolve" for "systemd-resolved"),
-          cannot be judged: beside a match the answer is partial, and with
-          no match it is the one row error|filter_unevaluated|name. So on
-          Linux a value longer than 15 bytes is answered that way while the
-          process it names runs. Text that lies wholly after the cut is not
-          matched.
+          bytes), so the agent reads the whole name from the process's image
+          path when it can and matches against that. A process whose name may
+          have been cut, whose image path cannot be read, and whose cut name
+          ends with the start of this text ("systemd-resolve" for
+          "systemd-resolved"), cannot be judged: beside a match the answer is
+          partial, and with no match it is the one row
+          error|filter_unevaluated|name. Text that lies wholly after the cut
+          of such a name is not matched.
         validation:
           minLength: 1
           maxLength: 256
@@ -199,7 +202,7 @@ kind: InstructionDefinition
 metadata:
   id: crossplatform.process.detail
   displayName: Process Detail
-  version: 1.0.0
+  version: 1.1.0
   description: >
     Returns one row per running process with its owner, start time, state,
     CPU time, memory, threads, handles and I/O, then one summary row that
@@ -236,10 +239,14 @@ spec:
         description: >
           Only processes whose name contains this text, compared without
           regard to ASCII case, e.g. "sshd". On Linux and macOS the kernel cuts
-          a long name (on Linux to 15 bytes). A process whose name may have
-          been cut, and ends with the start of this text ("systemd-resolve"
-          for "resolved"), is left out and counted as unevaluated. Text that
-          lies wholly after the cut is not matched.
+          a long name (on Linux to 15 bytes), so the agent reads the whole name
+          from the process's image path when it can and matches against that.
+          A process whose name may have been cut, whose image path cannot be
+          read, and whose cut name ends with the start of this text
+          ("systemd-resolve" for "resolved"), is left out and counted as
+          unevaluated. Text that lies wholly after the cut of such a name is
+          not matched. On Windows the name is compared without regard to ASCII
+          case by the OS's own ordinal comparison.
         validation:
           maxLength: 256
       user:
@@ -248,11 +255,13 @@ spec:
         description: >
           Only processes owned by this account: a decimal uid or an account
           name on Linux and macOS, a SID, DOMAIN\name or name on Windows.
-          Names are compared exactly on Linux and macOS and without regard
-          to ASCII case on Windows. An id is compared by its value. Under an
-          account name, a process whose owner has no name is counted as
-          unevaluated, so a host with owners that no account has reads
-          partial.
+          An id is compared by its value. A name is resolved once to the
+          account's id, and processes are compared by that id (on Windows by
+          its SID, for a bare name and for DOMAIN\name alike). A name that no account has is compared with
+          each owner's name instead: exactly on Linux and macOS, without
+          regard to ASCII case on Windows. A process whose owner has no name
+          is then counted as unevaluated, so a host with owners that no
+          account has reads partial. A value over 512 bytes is refused.
         validation:
           maxLength: 512
       min_age:
