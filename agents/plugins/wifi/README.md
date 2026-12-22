@@ -127,7 +127,7 @@ Rows are pipe-delimited. `list_networks` emits zero or more `wifi|...` rows, or 
 |---|---|---|---|
 | `UNDECLARED` (default) | UNKNOWN | (empty) | Windows `list_networks` (every path, including the error rows), Windows `connected` when no interface is connected, macOS `connected`, and every Linux or macOS result that completed without a degrade. The plugin sets no status on these paths. |
 | `OK` | FULL | `wifi:nm_dbus_fallthrough` | Linux, both actions: the NetworkManager D-Bus rung did not answer and the action fell through to nmcli. This is provenance, not a failure, because the next rung answers in full. |
-| `CONSTRAINED` | PARTIAL | `wifi:action_budget_exhausted` | Linux, both actions: the 45 second budget was spent before a rung could start (`list_networks` with a status row; `connected` with a `connected|unknown` row) |
+| `CONSTRAINED` | PARTIAL | `wifi:action_budget_exhausted` | Linux, both actions: the 45 second budget was spent before a rung could start (`list_networks` with a status row; `connected` with a `connected\|unknown` row) |
 | `CONSTRAINED` | PARTIAL | `wifi:macos_scan_requires_location_services` | macOS `list_networks`: neither `airport` nor `system_profiler` produced rows |
 | `UNAVAILABLE` | PARTIAL | `wifi:iwlist_scan_failed` | Linux `list_networks`: interfaces were discovered but no `iwlist scan` exited zero |
 | `UNAVAILABLE` | PARTIAL | `wifi:no_wireless_tools` | Linux `list_networks`: neither nmcli nor `iw` answered and no runner-level failure was already forwarded |
