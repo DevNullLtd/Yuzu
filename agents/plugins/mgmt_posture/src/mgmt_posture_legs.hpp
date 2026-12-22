@@ -6,8 +6,9 @@
  * of the `status|posture|...` row (no leg and no parser writes one), pairing each
  * status with its result status/completeness, (c) execute_posture, the plugin's
  * whole execute() body (dispatch + ABI containment), and (d) the OS-free per-OS
- * DECISION logic, `posture_linux` / `posture_macos`, over injected boundaries (a file
- * reader, a conf.d lister, a keytab probe, a command runner) so the refused-vs-absent
+ * DECISION logic, `posture_linux` / `posture_macos` / `posture_windows`, over injected
+ * boundaries (a file reader, a conf.d lister, a keytab probe, a command runner, the two
+ * bounded Windows reads) so the refused-vs-absent
  * rules are unit-tested with canned results and no disk, spawn or uid dependence
  * (local_security_policy_legs.hpp precedent). The leg TUs keep only the OS shell.
  *
@@ -20,11 +21,14 @@
 #include <constraint_accumulator.hpp>
 #include <yuzu/agent/runner_status.hpp>
 #include <yuzu/agent/subprocess_runner.hpp>
+#include <yuzu/agent/win_join_info.hpp>
+#include <yuzu/agent/win_registry_read.hpp>
 #include <yuzu/plugin.hpp>
 #include <yuzu/string_utils.hpp>
 
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <algorithm>
@@ -90,11 +94,9 @@ inline void report_posture(yuzu::CommandContext& ctx, const std::vector<std::str
     }
 }
 
-inline constexpr const char* kWindowsPlannedToken = "windows:planned";
-
 /// A leg that reads nothing: ONE `unsupported` status row and UNAVAILABLE/UNKNOWN
 /// carrying the same token, routed through report_posture (the sole status-row owner).
-/// Callers: the Windows placeholder and execute_posture's catch arm (`<os>:leg:exception`).
+/// Caller: execute_posture's catch arm (`<os>:leg:exception`).
 inline void report_unavailable(yuzu::CommandContext& ctx, std::string_view token) {
     report_posture(ctx, {}, StatusState::unsupported, token);
 }
@@ -346,6 +348,139 @@ inline Posture posture_macos(const RunFn& run) {
     if (!parsed.recognised())
         return constrained("macos:mgmt_posture:profiles:unrecognised_output");
     return {StatusState::supported, {}, macos_rows(parsed)};
+}
+
+// ---------------------------------------------------------------------------
+// Windows decision logic (OS-free; the shell in mgmt_posture_win.cpp binds the two bounded calls)
+// ---------------------------------------------------------------------------
+
+/// The two injected Windows boundaries (agent-core's bounded join and registry reads).
+struct WindowsOs {
+    std::function<yuzu::agent::win::JoinInfoRead()> join_info;
+    std::function<yuzu::agent::win::RegRead(const yuzu::agent::win::RegRequest&)> reg;
+};
+
+inline constexpr const char* kCloudJoinKey =
+    "SYSTEM\\CurrentControlSet\\Control\\CloudDomainJoin\\JoinInfo";
+inline constexpr const char* kEnrollmentsKey = "SOFTWARE\\Microsoft\\Enrollments";
+
+/// Three reads: join status, Entra tenant, MDM enrolment. A refusal is never absence: a
+/// refused or failed read at the root, a child or a value leaves its answer unknown (`-`, or
+/// a plane of `unknown`); only a root that is absent (2 or 3), or a clean complete read with
+/// nothing found, answers "not joined" / "not enrolled".
+inline Posture posture_windows(const WindowsOs& os) {
+    using yuzu::agent::BoundedStatus;
+    yuzu::shared::ConstraintAccumulator acc;
+    std::vector<std::string> denied; // permission_denied reasons, in order
+    const auto token = [](std::string_view part, std::string_view cause) {
+        return "windows:mgmt_posture:" + std::string(part) + ":" + std::string(cause);
+    };
+    const auto refuse = [&](std::string_view part) {
+        const auto t = token(part, "permission_denied");
+        if (std::find(denied.begin(), denied.end(), t) == denied.end())
+            denied.push_back(t);
+    };
+    const auto fail = [&](std::string_view part, std::string_view cause) {
+        acc.add_failure(token(part, cause));
+    };
+    const auto note = [&](std::string_view part, const std::vector<Fault>& faults) {
+        for (const auto& f : faults) {
+            if (f.refused)
+                refuse(part);
+            else
+                fail(part, f.cause);
+        }
+    };
+
+    // --- join status ---
+    const auto j = os.join_info();
+    bool join_ok = false;
+    if (j.status != BoundedStatus::Completed)
+        fail("join_info", yuzu::agent::bounded_cause(j.status));
+    else if (j.nerr == 5)
+        refuse("join_info");
+    else if (j.nerr != 0)
+        fail("join_info", "nerr_" + std::to_string(j.nerr));
+    else
+        join_ok = true;
+
+    // --- a registry read: true when the key was read (its keys are usable); `clean` is set
+    // when the answer is complete (key read in full, or the key is absent) ---
+    const auto read_key = [&](std::string_view part, const char* subkey,
+                              std::vector<std::string> names, yuzu::agent::win::RegRead& out,
+                              bool& clean) {
+        yuzu::agent::win::RegRequest req;
+        req.hklm_subkey = subkey;
+        req.value_names = std::move(names);
+        req.each_child = true;
+        out = os.reg(req);
+        clean = false;
+        if (out.status != BoundedStatus::Completed) {
+            fail(part, yuzu::agent::bounded_cause(out.status));
+            return false;
+        }
+        if (out.win_error == 2 || out.win_error == 3) {
+            clean = true;
+            return false;
+        }
+        if (out.win_error == 5) {
+            refuse(part);
+            return false;
+        }
+        if (out.win_error != 0) {
+            fail(part, "win32_" + std::to_string(out.win_error));
+            return false;
+        }
+        if (out.truncated)
+            fail(part, "too_many");
+        clean = !out.truncated;
+        return true;
+    };
+
+    // --- Entra tenant ---
+    yuzu::agent::win::RegRead cloud_raw;
+    bool cloud_clean = false;
+    CloudJoin cloud;
+    if (read_key("cloud_join", kCloudJoinKey, {"TenantId"}, cloud_raw, cloud_clean)) {
+        cloud = parse_cloud_join(cloud_raw);
+        note("cloud_join", cloud.faults);
+        cloud_clean = cloud_clean && !cloud.undetermined;
+    }
+    const Entra entra = !cloud.tenants.empty() ? Entra::yes : cloud_clean ? Entra::no : Entra::unknown;
+
+    // --- MDM enrolment ---
+    yuzu::agent::win::RegRead enrol_raw;
+    bool enrol_clean = false;
+    Enrolments enrol;
+    if (read_key("enrollments", kEnrollmentsKey, {"EnrollmentState", "DiscoveryServiceFullURL"},
+                 enrol_raw, enrol_clean)) {
+        enrol = parse_enrollments(enrol_raw);
+        note("enrollments", enrol.faults);
+        enrol_clean = enrol_clean && !enrol.undetermined;
+    }
+    std::optional<bool> mdm;
+    if (!enrol.enrolled.empty())
+        mdm = true;
+    else if (enrol_clean)
+        mdm = false;
+
+    const Plane plane = join_ok ? classify_windows(j.join_status, entra) : Plane::unknown;
+    auto rows = windows_rows(plane, mdm, enrol.enrolled.empty() ? std::string{} : enrol.enrolled[0],
+                             cloud.tenants.empty() ? std::string{} : cloud.tenants[0]);
+
+    if (!denied.empty()) {
+        std::string reason;
+        for (const auto& t : denied) {
+            if (!reason.empty())
+                reason += ',';
+            reason += t;
+        }
+        if (acc.any_failure())
+            reason += ',' + acc.reason();
+        return {StatusState::permission_denied, std::move(reason), std::move(rows)};
+    }
+    return {acc.any_failure() ? StatusState::constrained : StatusState::supported, acc.reason(),
+            std::move(rows)};
 }
 
 } // namespace yuzu::mgmt_posture
