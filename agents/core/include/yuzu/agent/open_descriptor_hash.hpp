@@ -135,6 +135,12 @@ struct DescriptorHashRead {
     bool from_cache = false;
 };
 
+/// A token for ONE action's digest cache (DescriptorHashRequest::action_token): never 0, and never one this
+/// process has answered before, so the cache that outlives an action is emptied by the next action's first call.
+/// A caller takes its token here, once for each action, and never makes one up: a constant or a reused token would
+/// serve one action's digests to the next. No argument.
+[[nodiscard]] YUZU_EXPORT std::uint64_t new_descriptor_hash_action_token();
+
 /// The SHA-256 of the file behind `request`'s descriptor, waiting at most `deadline` (clamped as above). No
 /// default argument and no callable parameter: a plugin never supplies code the worker runs.
 [[nodiscard]] YUZU_EXPORT DescriptorHashRead hash_open_descriptor(const DescriptorHashRequest& request,

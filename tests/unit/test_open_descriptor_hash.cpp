@@ -53,8 +53,10 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(__linux__) || defined(__APPLE__)
@@ -336,6 +338,30 @@ TEST_CASE("descriptor_hash_deadline is the base plus the bytes at the floor rate
         CHECK(deadline <= yuzu::agent::kDescriptorHashDeadlineCeiling);
         last = deadline;
     }
+}
+
+TEST_CASE("an action token is never 0 and never answered twice",
+          "[open_descriptors][bounded_os_call][agent]") {
+    std::set<std::uint64_t> seen;
+    for (int i = 0; i < 1000; ++i) {
+        const std::uint64_t token = yuzu::agent::new_descriptor_hash_action_token();
+        CHECK(token != 0);
+        CHECK(seen.insert(token).second);
+    }
+    // Calls from several threads are all distinct too.
+    std::vector<std::vector<std::uint64_t>> per_thread(4);
+    std::vector<std::thread> threads;
+    for (auto& mine : per_thread)
+        threads.emplace_back([&mine] {
+            for (int i = 0; i < 250; ++i)
+                mine.push_back(yuzu::agent::new_descriptor_hash_action_token());
+        });
+    for (auto& thread : threads)
+        thread.join();
+    for (const auto& mine : per_thread)
+        for (const auto token : mine)
+            CHECK(seen.insert(token).second);
+    CHECK(seen.size() == 2000);
 }
 
 TEST_CASE("descriptor_hash_bytes_within is the largest file the time left covers",

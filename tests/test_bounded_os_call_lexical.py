@@ -38,7 +38,8 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       timeout of their own, so a plugin reaches them through the bounded agent-core function and a second caller
       is added to ALLOWED here, on purpose, in the change that adds it;
   (i) no spelling of `hash_file_handle_bounded` (agents/core/include/yuzu/agent/win_file_hash.hpp), of
-      `hash_held_file_on_worker` (agents/core/src/win_held_file.hpp) or of `hash_open_descriptor`
+      `hash_held_file_on_worker` (agents/core/src/win_held_file.hpp), of `hash_open_descriptor` or of
+      `new_descriptor_hash_action_token` (the token a caller scopes that hash's digest cache with)
       (agents/core/include/yuzu/agent/open_descriptor_hash.hpp) in a plugin: the first hashes a handle the caller
       already holds, bounded and cancellable, and no plugin names it (agent core's walk_read.cpp calls it); the
       second is the body the descriptor hash shares with it and only agent core calls it; the third hashes the
@@ -282,7 +283,8 @@ WRITE_ACTIONS = "files/src/files_actions.cpp"
 DIRECT_WRITE = re.compile(
     r"\b(ofstream|write_file_atomic\w*|(?:fs|std::filesystem)::(?:rename|remove\w*|create_director\w*|copy\w*))")
 ONE_CALLER_READ = re.compile(r"\b(read_efi_variable|read_volume_names|read_macos_firmlinks)\b")
-HANDLE_HASH = re.compile(r"\b(hash_file_handle_bounded|hash_held_file_on_worker|hash_open_descriptor)\b")
+HANDLE_HASH = re.compile(r"\b(hash_file_handle_bounded|hash_held_file_on_worker|hash_open_descriptor|"
+                         r"new_descriptor_hash_action_token)\b")
 # (o): a shared atomic made in a plugin's own text. Only the Imprint plugin hands such a flag to an agent-core worker.
 PLUGIN_FLAG_DIRS = ("imprint/",)
 SHARED_FLAG = re.compile(r"\b(?:make_shared|allocate_shared)\s*<\s*(?:const\s+)?(?:std::)?atomic\b"
@@ -717,6 +719,8 @@ class BoundedOsCall(unittest.TestCase):
              "seam for test binaries"),
             (new, "auto r = yuzu::agent::hash_open_descriptor(q, d);", "names hash_open_descriptor"),
             (processes, "auto r = hash_open_descriptor(q, d);", "names hash_open_descriptor"),
+            (processes, "auto t = yuzu::agent::new_descriptor_hash_action_token();",
+             "names new_descriptor_hash_action_token"),
             ("imprint/src/imprint_plugin.cpp", "auto r = yuzu::agent::hash_open_descriptor(q, d);",
              "names hash_open_descriptor"),
             (new, "auto r = yuzu::agent::hash_open_descriptor_for_test(s, b, q, d);", "seam for test binaries"),

@@ -110,6 +110,10 @@ private:
 
 ActionCache& g_action_cache = *new ActionCache;
 
+// The next token of new_descriptor_hash_action_token. It starts at 1 and counts up, so it answers 0 never and
+// repeats never in the life of the process (2^64 calls are not made).
+std::atomic<std::uint64_t> g_next_action_token{1};
+
 /// The flow of one request over a source, on the worker: the OS legs bind a source and call this. The cache is
 /// asked inside the flow, after the data open and its checks and before the first read.
 [[nodiscard]] DescriptorHashRead run_pinned(const sh::DescriptorHashSource& source, const DescriptorHashRequest& request,
@@ -589,6 +593,10 @@ DescriptorHashRead hash_pinned_source_for_test(SingleFlightSlot& slot, const sh:
                [source](const DescriptorHashRequest& asked, std::chrono::steady_clock::time_point stop_at) {
                    return run_pinned(source, asked, stop_at);
                });
+}
+
+std::uint64_t new_descriptor_hash_action_token() {
+    return g_next_action_token.fetch_add(1, std::memory_order_relaxed);
 }
 
 } // namespace yuzu::agent
