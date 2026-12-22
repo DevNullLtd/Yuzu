@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifndef _WIN32
@@ -385,6 +386,7 @@ TEST_CASE("yuzu::shared::row_field: exact output on the thin spots", "[plugin][r
     CHECK(row_field("|") == "\\|");
     CHECK(row_field("a\r\nb") == "a  b");
     CHECK(row_field("a\n") == "a ");
+    CHECK(row_field(std::string_view("a\0b\0", 4)) == "a b "); // a NUL folds, it never cuts the field
     CHECK(row_field("caf\xc3\xa9 \xe2\x82\xac\\") == "caf\xc3\xa9 \xe2\x82\xac/");
     // idempotent on already-safe text, and never leaves a trailing backslash
     for (const char* in : {"", "\\", "x\\", "a|\\", "\\|\\", "end\r\n\\"}) {

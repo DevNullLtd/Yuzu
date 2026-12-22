@@ -117,6 +117,16 @@ TEST_CASE("open_files rows: a name cannot add a column or a row", "[processes][a
     CHECK_FALSE(row[4].ends_with('\\')); // a trailing backslash would glue onto the delimiter
 }
 
+TEST_CASE("open_files rows: a NUL in a name does not cut the row", "[processes][agent]") {
+    const OpenDescriptor d = descriptor(3, DescriptorKind::file, std::string("C:\\a\0b", 6));
+    const std::string text = pr::format_descriptor_row(1, d, d.name, "", nullptr);
+    CHECK(text.find('\0') == std::string::npos);
+    const auto row = fields_of(text);
+    REQUIRE(row.size() == pr::kOpenFilesColumns.size());
+    CHECK(row.size() == 22);
+    CHECK(row[4] == "C:\\a b");
+}
+
 TEST_CASE("open_files rows: a joined socket carries its endpoint", "[processes][agent]") {
     OpenDescriptor d = descriptor(9, DescriptorKind::socket, "socket:[123]");
     d.endpoint_state = EndpointState::joined;
