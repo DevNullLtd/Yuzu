@@ -37,6 +37,9 @@
 #include <open_descriptors_hash.hpp> // yuzu::shared::hash_fd_stable (image hash: refuses what it cannot vouch for)
 #include <proc_stat.hpp>           // parse_stat_start_ticks / same_process: detect a recycled pid
 #include <proc_status_parsers.hpp> // status_name: the comm of a Name: line, byte for byte
+#ifdef __linux__
+#include <process_detail.hpp> // linux_kernel_thread; proc_perf::parse_linux_pid_stat_fields
+#endif
 #include <bounded_wait.hpp>      // bounded_call_ex: a stalled filesystem cannot hold the command worker
 #ifndef _WIN32
 #include <image_hash_cache.hpp>   // identity-keyed (dev, inode, size, mtime) hash cache
@@ -52,6 +55,7 @@
 #include <chrono>
 #include <cstddef>
 #include <format>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -93,6 +97,7 @@ struct ProcessInfo {
     unsigned long ppid = 0; // parent PID (0 when unknown / a root) — for list_tree
     std::string name;
     std::optional<std::uint64_t> start_ticks; // Linux: /proc/<pid>/stat starttime at enumeration
+    bool no_image = false;                    // Linux: a kernel thread (PF_KTHREAD in the stat flags)
 };
 
 // One enumeration. A non-zero `error` is the code of the call that starts it (errno, or
@@ -128,11 +133,27 @@ Listing enumerate_processes() {
     return out;
 }
 #elif defined(__linux__)
-std::optional<std::uint64_t> read_start_ticks(unsigned long pid) {
+// What one read of /proc/<pid>/stat says: the start time, and whether the process is a kernel thread.
+struct StatFacts {
+    std::optional<std::uint64_t> start_ticks;
+    bool kernel_thread = false;
+};
+
+StatFacts read_stat_facts(unsigned long pid) {
     std::ifstream ifs("/proc/" + std::to_string(pid) + "/stat");
+    StatFacts out;
     if (!ifs.is_open())
-        return std::nullopt;
-    return yuzu::shared::read_stat_start_ticks(ifs); // the whole stream: see the helper
+        return out;
+    // The whole stream, as read_stat_start_ticks reads it: a name may hold a newline.
+    const std::string text{std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>()};
+    out.start_ticks = yuzu::shared::parse_stat_start_ticks(text);
+    if (const auto stat = yuzu::shared::proc_perf::parse_linux_pid_stat_fields(text))
+        out.kernel_thread = yuzu::shared::linux_kernel_thread(*stat);
+    return out;
+}
+
+std::optional<std::uint64_t> read_start_ticks(unsigned long pid) {
+    return read_stat_facts(pid).start_ticks;
 }
 
 Listing enumerate_processes() {
@@ -163,7 +184,8 @@ Listing enumerate_processes() {
         pi.pid = std::stoul(entry->d_name);
         // The start time is read BEFORE the status file (the name) is read and once more AFTER it:
         // a pid recycled in between would otherwise pair one process's name with another's start time.
-        const auto ticks_before = read_start_ticks(pi.pid);
+        const auto stat_before = read_stat_facts(pi.pid);
+        const auto ticks_before = stat_before.start_ticks;
         std::string status_path = std::string("/proc/") + entry->d_name + "/status";
         std::ifstream ifs(status_path);
         if (!ifs.is_open())
@@ -188,6 +210,7 @@ Listing enumerate_processes() {
         if (ticks_before && ticks_after && *ticks_before != *ticks_after)
             continue; // recycled while its name was read: the row would carry two processes' fields
         pi.start_ticks = ticks_before;
+        pi.no_image = stat_before.kernel_thread;
         procs.push_back(std::move(pi));
     }
     closedir(proc_dir);
@@ -533,6 +556,7 @@ yuzu::processes::Subject listed_subject(const ProcessInfo& p) {
     subject.name = p.name;
     subject.name_may_be_cut =
         yuzu::processes::may_be_cut(p.name, yuzu::processes::kHostListingNames);
+    subject.no_image = p.no_image;
     return subject;
 }
 

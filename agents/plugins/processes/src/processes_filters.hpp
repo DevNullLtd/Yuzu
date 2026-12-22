@@ -152,6 +152,10 @@ struct Subject {
     std::optional<std::string_view> name, owner_id, owner_name, path, sha256;
     std::optional<std::uint64_t> age_seconds;
     bool name_may_be_cut{false}; ///< may_be_cut() of the name and the source it was read from
+    /// The process has no executable image to read (a Linux kernel thread): a `path` or `sha256`
+    /// filter rules it out, and no image path is resolved or hashed for it. An image that could
+    /// not be read is NOT this: it stays unevaluated.
+    bool no_image{false};
 };
 
 namespace detail {
@@ -239,10 +243,11 @@ inline FilterVerdict owner_is(const std::string& user, const Subject& subject, N
     if (filters.name)
         add(detail::name_is(subject, *filters.name));
     if (filters.path)
-        add(detail::contains(subject.path, *filters.path));
+        add(subject.no_image ? FilterVerdict::no : detail::contains(subject.path, *filters.path));
     if (filters.sha256)
-        add(subject.sha256 ? detail::verdict_of(ascii_lower(*subject.sha256) == *filters.sha256)
-                           : FilterVerdict::unevaluated);
+        add(subject.no_image ? FilterVerdict::no
+            : subject.sha256 ? detail::verdict_of(ascii_lower(*subject.sha256) == *filters.sha256)
+                             : FilterVerdict::unevaluated);
     if (filters.user)
         add(detail::owner_is(*filters.user, subject, rule));
     if (filters.min_age)
@@ -299,7 +304,8 @@ struct HashedRow {
     std::string path, hash;
 };
 
-/// `listed` is the process as it was enumerated: its pid and its name. `resolve()` returns the
+/// `listed` is the process as it was enumerated: its pid, its name and whether it has no image.
+/// `resolve()` returns the
 /// image path, `hash(path)` its digest or a marker, and `settle(path, hash)` may drop or replace
 /// either. A pid or name that does not match stops before `resolve`, a resolved path that does not
 /// match stops before `hash`, and the verdict is over the path and hash that `settle` left.
@@ -313,6 +319,10 @@ template <typename Resolve, typename Hash, typename Settle>
     before_reads.name = filters.name;
     if (matches(before_reads, subject) == FilterVerdict::no)
         return out;
+    if (listed.no_image) { // nothing to resolve or hash: the verdict is over the filters alone
+        out.verdict = matches(filters, subject);
+        return out;
+    }
     out.path = resolve();
     if (filters.path && !out.path.empty() &&
         ascii_lower(out.path).find(*filters.path) == std::string::npos)

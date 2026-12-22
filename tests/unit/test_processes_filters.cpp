@@ -318,12 +318,14 @@ struct Reads {
     std::string hash = kDigest;
     bool drop_path{false};
     std::string settled_hash;
+    bool no_image = false;
     std::vector<std::string> calls;
 
     pf::HashedRow judge(const pf::Filters& f) {
         pf::Subject listed;
         listed.pid = 4321;
         listed.name = "bash";
+        listed.no_image = no_image;
         return pf::judge_hashed_row(
             f, listed,
             [this] {
@@ -465,4 +467,39 @@ TEST_CASE("not_listed: the causes are the tokens detail reports", "[processes][a
     const std::string empty{pf::list_fault_token(ListFault::empty)};
     CHECK(pf::not_listed(1, 0)->row == "error|not_listed|" + os_error + "_1");
     CHECK(pf::not_listed(0, 0)->row == "error|not_listed|" + empty);
+}
+
+TEST_CASE("judge_hashed_row: a process with no image does not match a path or sha256 filter",
+          "[processes][agent]") {
+    Reads kthread;
+    kthread.no_image = true;
+    kthread.path.clear();
+    kthread.hash.clear();
+    CHECK(kthread.judge(filters({{"path", "bash"}})).verdict == V::no);
+    CHECK(kthread.judge(filters({{"sha256", kDigest}})).verdict == V::no);
+    CHECK(kthread.judge(filters({{"name", "bash"}, {"path", "usr"}})).verdict == V::no);
+    CHECK(kthread.calls.empty()); // nothing was resolved, hashed or settled
+
+    // The filters it can answer still decide it, and with no image filter it is listed.
+    CHECK(kthread.judge(filters({{"pid", "4321"}})).verdict == V::yes);
+    CHECK(kthread.judge(filters({{"pid", "1"}, {"path", "x"}})).verdict == V::no);
+    CHECK(kthread.judge({}).verdict == V::yes);
+    CHECK(kthread.calls.empty());
+
+    // An image that could not be read is not a missing image: it stays unevaluated.
+    Reads unread;
+    unread.path.clear();
+    unread.hash.clear();
+    CHECK(unread.judge(filters({{"path", "bash"}})).verdict == V::unevaluated);
+}
+
+TEST_CASE("matches: a subject with no image is ruled out by a path or sha256 filter",
+          "[processes][agent]") {
+    pf::Subject s;
+    s.pid = 2;
+    s.name = "kthreadd";
+    s.no_image = true;
+    CHECK(pf::matches(filters({{"path", "/"}}), s) == V::no);
+    CHECK(pf::matches(filters({{"sha256", kDigest}}), s) == V::no);
+    CHECK(pf::matches(filters({{"name", "kthreadd"}}), s) == V::yes);
 }
