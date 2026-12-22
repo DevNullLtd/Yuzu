@@ -585,6 +585,43 @@ TEST_CASE("LX-09a2 the list keeps only the endpoints a row names and renumbers t
     CHECK(row_of(first, 4).endpoint_index == row_of(second, 3).endpoint_index);
 }
 
+TEST_CASE("LX-09a2b the list renumbers a process's pid_endpoints with the rows' endpoints",
+          "[open_descriptors][agent]") {
+    EndpointJoin join;
+    join.intern(1, listener(1111)); // named by no process
+    join.intern(2, listener(2222)); // a pid endpoint of both processes
+    join.intern(3, listener(3333)); // named by no process
+    join.intern(4, listener(4444)); // a row's endpoint and a pid endpoint of the first process
+    PidEnumeration pids;
+    pids.pids = {10, 11};
+    const auto list = assemble_descriptor_list(
+        pids, join, {}, [](std::uint32_t pid, DescriptorBudget&, EndpointJoin&) {
+            ProcessDescriptors process;
+            process.pid = pid;
+            process.outcome = ProcessOutcome::complete;
+            if (pid == 10) {
+                OpenDescriptor row;
+                row.number = 3;
+                row.kind = DescriptorKind::socket;
+                row.endpoint_state = EndpointState::joined;
+                row.endpoint_index = 3;
+                process.rows.push_back(row);
+                process.pid_endpoints = {1, 3};
+            } else {
+                process.pid_endpoints = {1};
+            }
+            return process;
+        });
+    // First use: the first process's row, then its pid endpoints in order, then the second process.
+    REQUIRE(list.endpoints.size() == 2);
+    CHECK(list.endpoints.at(0).local_port == 4444);
+    CHECK(list.endpoints.at(1).local_port == 2222);
+    const auto& first = list.processes.at(0);
+    CHECK(first.rows.at(0).endpoint_index == 0);
+    CHECK(first.pid_endpoints == std::vector<std::uint32_t>{1, 0});
+    CHECK(list.processes.at(1).pid_endpoints == std::vector<std::uint32_t>{1});
+}
+
 TEST_CASE("LX-09a3 a process with no socket gets no endpoint from the host's tables",
           "[open_descriptors][agent]") {
     EndpointJoin join;
