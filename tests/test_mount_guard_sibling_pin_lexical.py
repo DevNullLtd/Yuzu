@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Static lexical gate over the Linux mount-table consumers of three plugins.
+"""Static lexical gate over the Linux mount-table consumers of five plugins.
 
 The shared reader (agents/shared/mount_table_read.hpp) is the one place that streams the mount table to its own bounds.
 Each production binding below takes its table from it:
 
   * remote_access_audit and virtualization pass `whole_mounts(read_network_mounts())`, the composition that answers
     nullopt when the table is not had in full;
+  * the runtimes and middleware parser headers build their production config from `whole_mounts(read_mounts())`, where
+    `read_mounts` defaults to `read_network_mounts`, so a table not had in full refuses the walk;
   * the files plugin passes `read_network_mounts()` to `mount_list_from(read.complete, ...)`, which discards a
     partial table.
 
@@ -26,6 +28,8 @@ ROOT = Path(__file__).resolve().parent.parent
 NS = r"yuzu::shared::fs_walk::"
 WHOLE = re.compile(r"\b" + NS + r"whole_mounts\(\s*" + NS + r"read_network_mounts\(\s*\)\s*\)")
 READ = re.compile(r"\b" + NS + r"read_network_mounts\(\s*\)")
+CONFIG_WHOLE = re.compile(r"\b" + NS + r"whole_mounts\(\s*read_mounts\(\s*\)\s*\)")
+CONFIG_DEFAULT = re.compile(r"\(\s*\*\s*read_mounts\s*\)\s*\(\s*\)\s*=\s*&\s*" + NS + r"read_network_mounts\b")
 LIST_FROM = re.compile(r"\bmount_list_from\(\s*read\.complete\s*,\s*std::move\(\s*read\.mounts\s*\)\s*\)")
 PRIVATE = (
     ("kMountinfoCap", re.compile(r"\bkMountinfoCap\b")),
@@ -33,9 +37,13 @@ PRIVATE = (
     ("an open or read call naming mountinfo",
      re.compile(r"\b(?:open|openat|ifstream|fopen|read_source)\s*\([^;]*mountinfo")),
 )
-PINNED = {  # file -> (label, the pattern the file must hold)
-    "agents/plugins/remote_access_audit/src/remote_access_audit_linux.cpp": ("whole_mounts(read_network_mounts())", WHOLE),
-    "agents/plugins/virtualization/src/virtualization_linux.cpp": ("whole_mounts(read_network_mounts())", WHOLE),
+PINNED = {  # file -> (label, the patterns the file must all hold; None: the files plugin's two-part binding)
+    "agents/plugins/remote_access_audit/src/remote_access_audit_linux.cpp": ("whole_mounts(read_network_mounts())", (WHOLE,)),
+    "agents/plugins/virtualization/src/virtualization_linux.cpp": ("whole_mounts(read_network_mounts())", (WHOLE,)),
+    "agents/plugins/runtimes/src/runtimes_linux_parsers.hpp": (
+        "whole_mounts(read_mounts()) with the shared default reader", (CONFIG_WHOLE, CONFIG_DEFAULT)),
+    "agents/plugins/middleware/src/middleware_linux_parsers.hpp": (
+        "whole_mounts(read_mounts()) with the shared default reader", (CONFIG_WHOLE, CONFIG_DEFAULT)),
     "agents/plugins/files/src/files_actions.cpp": ("read_network_mounts() then mount_list_from(read.complete, ...)", None),
 }
 HINT = (" (this gate pins the mount-table consumers to the shared reader; if a binding was legitimately"
@@ -52,11 +60,12 @@ def normalise(src):
 
 def problems(rel, src):
     t = normalise(src)
-    label, pat = PINNED[rel]
+    label, pats = PINNED[rel]
     out = []
-    if pat is not None:
-        if not pat.search(t):
-            out.append(f"{rel}: must read the mount table through {label}")
+    if pats is not None:
+        for pat in pats:
+            if not pat.search(t):
+                out.append(f"{rel}: must read the mount table through {label}")
     else:
         if not READ.search(t):
             out.append(f"{rel}: must call {NS}read_network_mounts()")
@@ -85,14 +94,17 @@ class MountGuardSiblingPin(unittest.TestCase):
                 self.assertEqual(problems(rel, read(rel)), [], HINT)
 
     def test_mutations_are_caught(self):
-        for rel, (_, pat) in PINNED.items():
+        for rel, (_, pats) in PINNED.items():
             src = read(rel)
-            if pat is not None:
+            if pats is not None:
                 cases = {
                     "composition removed": mutate(src, "whole_mounts(", "("),
-                    "reader removed": mutate(src, NS + "read_network_mounts()", "std::vector<int>{}"),
-                    "composition only in a comment": re.sub(WHOLE, lambda m: "/* " + m.group(0) + " */ nullptr", src),
+                    "composition only in a comment": re.sub(pats[0], lambda m: "/* " + m.group(0) + " */ nullptr", src),
                 }
+                if NS + "read_network_mounts()" in src:
+                    cases["reader removed"] = mutate(src, NS + "read_network_mounts()", "std::vector<int>{}")
+                else:  # a parser header: the production reader is the default of its injected one
+                    cases["default reader replaced"] = mutate(src, "= &" + NS + "read_network_mounts", "= nullptr")
             else:
                 cases = {
                     "reader removed": mutate(src, NS + "read_network_mounts()", "MountRead{}"),

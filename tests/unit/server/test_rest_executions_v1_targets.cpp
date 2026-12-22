@@ -11,6 +11,7 @@
  * 404, the 503 paths, the paging fields and the audit.
  */
 
+#include "execution_model.hpp"
 #include "execution_tracker.hpp"
 #include "rest_api_v1.hpp"
 #include "test_execution_tracker_pg_helper.hpp"
@@ -776,4 +777,49 @@ TEST_CASE("GET /api/v1/executions/:id/targets: an over-long stored id reads as a
     const auto rows = agent_ids(h.get_json("/api/v1/executions/" + id + "/targets"));
     REQUIRE(rows.size() == 1);
     CHECK_FALSE(auth::is_valid_new_agent_id(rows[0]));
+}
+
+TEST_CASE("GET /api/v1/executions/:id/targets: the body is the shared page builder's output, "
+          "with an outcome beside its disposition and for an engine session",
+          "[pg][rest][executions][v1][targets]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::execution_tracker_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    TargetsHarness h(pool);
+    const auto id = h.make_run("tester", {{"a-contacted", TargetDisposition::Contacted},
+                                          {"b-offline", TargetDisposition::Offline},
+                                          {"c-contacted", TargetDisposition::Contacted}});
+    AgentExecStatus answered;
+    answered.agent_id = "a-contacted";
+    answered.status = "success";
+    answered.completed_at = 1735689660;
+    REQUIRE(h.execution_tracker->update_agent_status(id, answered));
+
+    // The route serves what the builder builds from the same page, whole: no field added,
+    // renamed or dropped on either side of the move onto the shared builder.
+    const auto page = h.execution_tracker->get_targets_checked(id, ExecutionTargetQuery{}, std::nullopt);
+    REQUIRE(page.has_value());
+    CHECK(h.get_json("/api/v1/executions/" + id + "/targets")["data"] ==
+          execution_targets_page_json(id, *page, /*page_size=*/100, /*confined=*/false));
+    CHECK(h.get_json("/api/v1/executions/" + id + "/targets")["data"]["targets"][0]["outcome"] ==
+          "success");
+
+    // A disposition and an outcome together keep only the rows that carry both.
+    const auto both = h.get_json("/api/v1/executions/" + id +
+                                 "/targets?disposition=contacted&outcome=success");
+    CHECK(agent_ids(both) == std::vector<std::string>{"a-contacted"});
+    CHECK(both["data"]["targets"][0]["disposition"] == "contacted");
+    CHECK(both["data"]["targets"][0]["outcome"] == "success");
+    CHECK(agent_ids(h.get_json("/api/v1/executions/" + id +
+                               "/targets?disposition=offline&outcome=success"))
+              .empty());
+
+    // An engine principal is an ordinary confined session keyed on its own name: its own run is
+    // admitted with no visible device, and carries a null population like any confined answer.
+    h.session_username = "engine:planner";
+    h.fleet_read_scope = visible({});
+    const auto engines = h.make_run("engine:planner", {{"z1", TargetDisposition::Offline}});
+    const auto own = h.get_json("/api/v1/executions/" + engines + "/targets");
+    CHECK(own["data"]["targets"].empty());
+    CHECK(own["data"]["population"].is_null());
+    CHECK(h.sink.Get("/api/v1/executions/" + id + "/targets")->status == 404);
 }

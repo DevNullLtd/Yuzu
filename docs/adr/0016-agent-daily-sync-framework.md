@@ -772,7 +772,9 @@ initiator name, target name and target portal address (an initiator name can con
 name). No column holds a CHAP user, a secret or any other credential attribute, and no leg reads
 or stores one. The `volume` and `partition` mount-point column can name an
 account or a personal label as the OS reports it, so the agent redacts such entries before sending
-(2026-11-01 entry, "Mount points (personal data)"). As of the 2026-11-04 entry at the end of this
+(2026-11-01 entry, "Mount points (personal data)"). On macOS the `volume`, `partition` and `topology`
+rows also carry the BSD names (`disk<N>`, `disk<N>s<M>`), the APFS container reference and the APFS
+container UUID: stable device identifiers, in the same tier. As of the 2026-11-04 entry at the end of this
 file (H.7), the sections are served on REST and MCP behind the audited `inventory.device.ci` read.
 
 ### 2026-11-01 — `device_ci` blob v2 (agent writer)
@@ -849,12 +851,13 @@ drive letters against `Win32_LogicalDisk`, through the bounded WMI helper (`agen
 worker like the other section actions; only Windows `topology` is status-only (`windows:planned`). No other section is affected.
 
 **Pipes inside a field.** The plugins write a literal `|` as `\|` and fold a literal `\` to `/`
-(`safe_output_field`). The writer splits the list rows and the three scalar groups on an unescaped
+(`safe_output_field`); the `network_config` adapter rows are written through `yuzu::shared::row_field`,
+which escapes the pipe and keeps an interior backslash. The writer splits the list rows and the three scalar groups on an unescaped
 pipe and unescapes before the clamp, so a pipe in a label or a firmware string stays in its field and
-moves no later column. The v1 cpu and dimm aggregations (`cpu_model`, `cpu_cores`, `cpu_threads`,
-`ram_bytes`) split on an unescaped pipe too since #7040, and the Linux and macOS legs escape at the
+moves no later column. The v1 cpu, dimm and adapter aggregations (`cpu_model`, `cpu_cores`, `cpu_threads`,
+`ram_bytes`, the MAC roll-up) split on an unescaped pipe too (#7040, #8152), and the Linux and macOS legs escape at the
 source as the Windows leg already did; a device whose fields hold no pipe, backslash or line break
-produces the same bytes as before. The disk, adapter and key|value positions of the 22 keep the raw
+produces identical bytes under either split. The disk and key|value positions of the 22 keep the raw
 split: their bytes are frozen.
 
 **Caps and the reserved reason slot.** Rows are projected to the wire columns, sorted
@@ -2333,6 +2336,20 @@ only call it can resume.
   `coverage` row, more than one `coverage` or `cursor` row, a cursor beside a pass that is over or a
   `coverage|complete` row beside a cursor is a malformed answer, which is status-only.
 - **No operator root.** The sync passes no `root`; the roots are the plugin's machine roots.
+
+### 2026-12-20 -- the macOS swap row, and the required `memory` action
+
+**Decision.** A Mac answers `swap` with exactly one row, whatever the total (device, total, used, source
+`sysctl`). The daily record sends that row without its sizes: the `used_mb` column is not part of any daily
+`swap` row, and a row whose source is `sysctl` writes its `total_mb` as `-`, because macOS grows swap on demand
+and the total moves between collections. The server stores the literal `-` and serves `total_mb` as null.
+Windows and Linux rows keep their total, which is stable between collections.
+
+- **`memory` is a required action.** `device_ci` skips the cycle when the answer of `memory` carries a bounded
+  cause (ADR-3008 D4), as it does for a section action, so the stored record stands. On a Mac the cause is the
+  `system_profiler` run that passed its deadline or was cancelled (`macos:system_profiler_memory:deadline_exceeded`),
+  and it is reported ahead of an unread `hw.memsize`. A `system_profiler` run that completes and fails is not a
+  skip: the row is sent, `constrained`, with the cause and the type `unknown`.
 
 ## Routed-concern invariants
 

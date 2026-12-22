@@ -72,8 +72,10 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -194,6 +196,10 @@ struct ToolCallContext {
     // test contexts built from nine values still compile. nullptr means "not
     // wired" and a handler that needs it must answer an internal error.
     const ToolDeps* deps = nullptr;
+    // submit_outbound_request only: the lifetime that remains of the requested one when the
+    // approval is used, worked out by the approval gate BEFORE it consumed the ticket. Empty for
+    // every other call, and for a call that carried no approval.
+    std::optional<std::chrono::seconds> submit_remaining_ttl{};
 };
 
 /// One registry-resident tool. A literal type, so a domain file can hold its

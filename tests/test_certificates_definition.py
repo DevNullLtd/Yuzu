@@ -35,6 +35,7 @@ CERT_COVERAGE = SHARED / "cert_coverage.hpp"
 CERT_FILTER = SHARED / "cert_filter.hpp"
 CERT_OBJECT = SHARED / "cert_object.hpp"
 DISCOVER = PLUGIN_SRC / "certificates_discover.hpp"
+CURSOR = PLUGIN_SRC / "certificates_cursor.hpp"
 GOVERNOR = PLUGIN_SRC / "certificates_governor.hpp"
 CONTAINED = PLUGIN_SRC / "certificates_contained.hpp"
 BUNDLE_SERVICE = REPO_ROOT / "server" / "core" / "src" / "bundle_service.hpp"
@@ -211,7 +212,7 @@ class CertificatesDiscoverParameters(unittest.TestCase):
     def test_bounds_equal_the_ones_the_agent_enforces(self):
         props = self._params()["properties"]
         self.assertEqual(props["where"]["validation"]["maxLength"], _int_constant(CERT_FILTER, "kMaxWhereBytes"))
-        self.assertEqual(props["cursor"]["validation"]["maxLength"], _int_constant(DISCOVER, "kMaxCursorBytes"))
+        self.assertEqual(props["cursor"]["validation"]["maxLength"], _int_constant(CURSOR, "kMaxCursorBytes"))
         self.assertEqual(props["as_of"]["validation"]["maxLength"], AS_OF_MAX_LENGTH)
         self.assertIn("text.size() != 20", _text(DISCOVER), "the as_of length literal moved")
         # A cursor the definition admits must be one a client can pass back through every execute surface.
@@ -462,7 +463,7 @@ class CertificatesProtocolsDefinition(unittest.TestCase):
                          _expr(PROTOCOLS_ACTION, "kMaxImplementationBytes"))
         # the parameter is NAMED `cursor`: the server erases it from approvals and records by that key name
         self.assertEqual(params["cursor"]["validation"]["maxLength"], _expr(PROTOCOLS_ACTION, "kMaxProtocolsCursorBytes"))
-        self.assertIn('inline constexpr std::string_view kUnretainedInstructionParamKeys[] = {"cursor"}',
+        self.assertIn('inline constexpr std::string_view kUnretainedInstructionParamKeys[] = {"cursor", "digests"}',
                       _text(REPO_ROOT / "server" / "core" / "src" / "sensitive_instruction_params.hpp"))
         for name in params:
             self.assertNotIn("default", params[name], "no parameter has a default")

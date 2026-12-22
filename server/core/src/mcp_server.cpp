@@ -49,6 +49,7 @@
 #include "engine_principal_store.hpp"   // EnginePrincipalStore (fwd-declared only in mcp_server.hpp)
 #include "openapi_spec_access.hpp"      // openapi_spec_json() (discover_routes tool)
 #include "outbound_url_policy.hpp"       // url_audit_detail: audit rows never carry a destination URL in full
+#include "outbound_submit_ticket.hpp" // submit_outbound_request: the approval gate's own checks and ticket subject
 #include "guardian_order_json.hpp"       // UP-14: the shared JSON of a device's ordering block (REST twin)
 #include "guardian_rule_body_shape.hpp" // SG-5: the one rule type table and value sets
 #include "guardian_rule_spec.hpp"        // #2146 Batch B1: derive_rule_spec / dangerous_enforce_in_spec (create/update)
@@ -1443,11 +1444,17 @@ static const ToolDef kTools[] = {
      "(its id); for the response text, call query_responses with the same execution_id. "
      "Each row has agent_id, disposition (what dispatch did; only contacted means the "
      "command was accepted for sending), outcome (what is known of the answer; empty means "
-     "undecided), resolved_at and last_signal_at. Filter with the disposition and outcome arrays; "
+     "undecided), resolved_at and last_signal_at (the time the server last recorded an answer or "
+     "gateway outcome for the device in this run; 0 when none was recorded, which a reconciled "
+     "outcome can leave). Filter with the disposition and outcome arrays; "
      "none in outcome selects devices with no outcome decided, which a row shows as an empty "
      "outcome. Rows are ordered by agent_id: while has_more is true, pass next_cursor back as "
-     "cursor (follow has_more, not the cursor: a stored id can be empty). Each page is read when "
-     "it is called, so a later page can differ while the run is still being recorded. The list "
+     "cursor (follow has_more, not the cursor: a stored id can be empty). A page holds at most "
+     "limit rows (up to 1000), counted in rows and not in bytes, and the answer carries the "
+     "page twice (as text and as structured content), so a large page is a large answer. Each "
+     "page is read when it is called and the pages are not one snapshot: a later page can differ "
+     "while the run is still being recorded, and a row whose agent_id sorts before the cursor, "
+     "recorded after that earlier page was read, is not on any later page. The list "
      "can be partial: targets_incomplete true means devices may be missing or a send's list is "
      "not saved yet; targets_state is empty when no list was recorded, expected while it is being "
      "saved and recorded once saved; population connected_only means only connected agents were "
@@ -1460,10 +1467,13 @@ static const ToolDef kTools[] = {
      "error. Input is strict: an unknown argument, a token outside the vocabulary or a limit "
      "outside 1-1000 is an error, never ignored. Each served page is audited and is refused if "
      "the audit row cannot be saved; the denied row for a confined caller's not-found is best "
-     "effort. A read that cannot be served is a retryable error with retry_after_ms, never an "
-     "empty page. Twin of GET /api/v1/executions/{id}/targets.",
-     R"j({"type":"object","properties":{"execution_id":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,128}$","maxLength":128,"description":"Execution ID"},"disposition":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","enum":["contacted","offline","not_sent","quarantined","plugin_absent","os_kill_switched","concurrency_skipped","withheld"]},"description":"Keep only rows with one of these dispositions"},"outcome":{"type":"array","minItems":1,"maxItems":9,"items":{"type":"string","enum":["success","failure","timeout","rejected","timed_out","unknown","not_delivered","undetermined","none"]},"description":"Keep only rows with one of these outcomes; none selects rows with no outcome decided"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":100,"description":"Rows per page"},"cursor":{"type":"string","maxLength":512,"description":"next_cursor of the previous page (at most 512 bytes); omit for the first page"}},"required":["execution_id"],"additionalProperties":false})j",
-     R"j({"type":"object","properties":{"execution_id":{"type":"string"},"population":{"type":["string","null"],"enum":["listed","connected_only",null],"description":"listed, or connected_only when a scope or broadcast chose the targets; null for a confined caller and for a run with no saved list"},"targets_state":{"type":"string","enum":["","expected","recorded"],"description":"Empty when the list was not recorded, expected while it is being saved, recorded once saved"},"targets_incomplete":{"type":"boolean","description":"True when the list may be partial or a send's list is not saved yet"},"targets":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"disposition":{"type":"string","enum":["contacted","offline","not_sent","quarantined","plugin_absent","os_kill_switched","concurrency_skipped","withheld"]},"outcome":{"type":"string","enum":["","success","failure","timeout","rejected","timed_out","unknown","not_delivered","undetermined"],"description":"Empty while undecided"},"resolved_at":{"type":"integer","description":"Epoch seconds the outcome was decided; 0 while undecided"},"last_signal_at":{"type":"integer","description":"Epoch seconds of the last signal from the device for this run; 0 if none"}},"required":["agent_id","disposition","outcome","resolved_at","last_signal_at"]}},"page_size":{"type":"integer","description":"The limit used"},"has_more":{"type":"boolean"},"next_cursor":{"type":"string"}},"required":["execution_id","population","targets_state","targets_incomplete","targets","page_size","has_more","next_cursor"]})j"},
+     "effort. A read that cannot be served is an error with retry_after_ms, never an "
+     "empty page; a confined caller's read of a very large set of visible devices that fails "
+     "the same way on each try repeats the same retry_after_ms, so stop after a few attempts "
+     "and narrow the filters or the limit. A call for a server built without the fleet-read "
+     "gate carries no retry_after_ms. Twin of GET /api/v1/executions/{id}/targets.",
+     R"j({"type":"object","properties":{"execution_id":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,128}$","maxLength":128,"description":"Execution ID"},"disposition":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","enum":["contacted","offline","not_sent","quarantined","plugin_absent","os_kill_switched","concurrency_skipped","withheld"]},"description":"Keep only rows with one of these dispositions"},"outcome":{"type":"array","minItems":1,"maxItems":9,"items":{"type":"string","enum":["success","failure","timeout","rejected","timed_out","unknown","not_delivered","undetermined","none"]},"description":"Keep only rows with one of these outcomes; none selects rows with no outcome decided"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":100,"description":"Rows per page"},"cursor":{"type":"string","maxLength":512,"description":"next_cursor of the previous page; omit for the first page. The limit is 512 BYTES, not characters (a multi-byte character counts for each of its bytes), and the value must be well-formed UTF-8 with no NUL; any other value is refused with invalid cursor. A device id that holds another control byte is a valid cursor as it is returned"}},"required":["execution_id"],"additionalProperties":false})j",
+     R"j({"type":"object","properties":{"execution_id":{"type":"string"},"population":{"type":["string","null"],"enum":["listed","connected_only",null],"description":"listed, or connected_only when a scope or broadcast chose the targets; null for a confined caller and for a run with no saved list"},"targets_state":{"type":"string","enum":["","expected","recorded"],"description":"Empty when the list was not recorded, expected while it is being saved, recorded once saved"},"targets_incomplete":{"type":"boolean","description":"True when the list may be partial or a send's list is not saved yet"},"targets":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"disposition":{"type":"string","enum":["contacted","offline","not_sent","quarantined","plugin_absent","os_kill_switched","concurrency_skipped","withheld"]},"outcome":{"type":"string","enum":["","success","failure","timeout","rejected","timed_out","unknown","not_delivered","undetermined"],"description":"Empty while undecided"},"resolved_at":{"type":"integer","description":"Epoch seconds the outcome was decided; 0 while undecided"},"last_signal_at":{"type":"integer","description":"Epoch seconds the server last recorded an answer or gateway outcome for the device in this run; 0 if none was recorded (a reconciled outcome can leave it 0)"}},"required":["agent_id","disposition","outcome","resolved_at","last_signal_at"]}},"page_size":{"type":"integer","description":"The limit used"},"has_more":{"type":"boolean"},"next_cursor":{"type":"string"}},"required":["execution_id","population","targets_state","targets_incomplete","targets","page_size","has_more","next_cursor"]})j"},
 
     // Cancel/rerun twins (#2146 batch B). Both run execution_mutation.hpp's
     // apply_execution_mutation, the same sequence POST /api/v1/executions/{id}/cancel and
@@ -7378,14 +7388,11 @@ constexpr std::string_view kRbacOps[] = {"Read",   "Write",  "Execute", "Delete"
 // today (#4028 ships those 8 routes REST-only per #520 — see docs/mcp-server.md); they are mirrored
 // here purely to keep this catalogue in lockstep with the seeded set, same as every other entry.
 constexpr std::string_view kRbacSecurables[] = {
-    "Infrastructure", "UserManagement",     "InstructionDefinition", "InstructionSet",
-    "Execution",      "Schedule",           "Approval",              "Tag",
-    "AuditLog",       "Response",           "ManagementGroup",       "ApiToken",
-    "Security",       "Policy",             "DeviceToken",           "SoftwareDeployment",
-    "License",        "FileRetrieval",      "GuaranteedState",       "Inventory",
-    "AccessReview",   "SoftwareLicensing",  "EnginePrincipal",       "PluginConfig",
-    "PluginSecret",   "UploadGrant",
-    "PowerManagement",
+    "Infrastructure", "UserManagement", "InstructionDefinition", "InstructionSet", "Execution",
+    "Schedule", "Approval", "Tag", "AuditLog", "Response", "ManagementGroup", "ApiToken",
+    "Security", "Policy", "DeviceToken", "SoftwareDeployment", "License", "FileRetrieval",
+    "GuaranteedState", "Inventory", "AccessReview", "SoftwareLicensing", "EnginePrincipal",
+    "PluginConfig", "PluginSecret", "UploadGrant", "PowerManagement",
     // #4030/#4032: mirrors rbac_store.cpp's types[] addition — see that
     // array's comment for the full seeding-gap rationale.
     "Workflow",
@@ -7393,15 +7400,13 @@ constexpr std::string_view kRbacSecurables[] = {
     // addition — ProductPack was used as an RBAC securable string by the
     // already-shipped /api/product-packs* routes but was never seeded on
     // either side, so no role could ever be granted ProductPack:*.
-    "ProductPack",
-    "TlsConfig",      "PluginSigning",      "ServerConfig",          "AnalyticsConfig",
+    "ProductPack", "TlsConfig", "PluginSigning", "ServerConfig", "AnalyticsConfig",
     // #4031: mirrors rbac_store.cpp's types[] additions (MOVE TOGETHER; same
     // binding test) — Directory (AD/Entra directory-sync, prerequisite 1 fix),
     // Enrollment (auto-approve rules + pending-agent visibility), OidcConfig
     // (OIDC SSO config read — deliberately NOT "Directory", see the naming
     // trap called out in the issue and in discovery_routes.cpp).
-    "Directory", "Enrollment", "OidcConfig",
-    "Forensics",
+    "Directory", "Enrollment", "OidcConfig", "Forensics",
     // Decommission has NO MCP consumer by design — the erasure verb is
     // REST-only (ADR-1005 twin-existence exception #2102). It is listed so
     // the seeded-catalogues binding test in test_rbac_store.cpp keeps the
@@ -7411,7 +7416,9 @@ constexpr std::string_view kRbacSecurables[] = {
     // Administrator only and ALSO behind the administrator predicate.
     "RevocationSource",
     // Outbound connections (PR 1.4): mirrors rbac_store.cpp's types[] addition.
-    "OutboundConnection"};
+    "OutboundConnection",
+    // Outbound requests (PR 1.8): mirrors rbac_store.cpp's types[] addition.
+    "OutboundRequest"};
 
 // Borrowed (name, input_schema_json) row for the registration validator's
 // 4th sequence (#2405). Views are valid only for the duration of the call.
@@ -11372,6 +11379,11 @@ McpServer::HandlerFn McpServer::build_handler(
                     "application/json");
             };
 
+            // submit_outbound_request only: what is left of the requested lifetime when its
+            // approval is used, worked out by the approval gate below BEFORE the ticket is consumed
+            // and handed to the handler in the context. Empty for every other call.
+            std::optional<std::chrono::seconds> submit_remaining_ttl;
+
             // ── C8: Generic tier + approval checks via catalogue().security ──
             // Look up the tool's (securable_type, operation) pair and run
             // tier_allows() / requires_approval() generically.  This fires
@@ -11595,6 +11607,89 @@ McpServer::HandlerFn McpServer::build_handler(
                         }
                     }
 
+                    // submit_outbound_request (PR 1.8): the checks that make a refusal free, then
+                    // the ticket's own subject. RBAC FIRST, because the checks read the stores (a
+                    // key lookup, the queue size, the connection), so a token without
+                    // OutboundRequest:Execute learns nothing. Then, before any ticket is minted
+                    // or consumed: a federated principal, the arguments, the enqueue service's dry
+                    // run and the caller-key lookup (outbound_submit_ticket.hpp). A refusal
+                    // there spends no approval; a caller key already stored for this payload is
+                    // answered as that request with no ticket at all. Otherwise the ticket's
+                    // subject is the dedicated text of build_ticket_subject (names and lengths
+                    // only, never a value or the key), which binds the payload digest, the caller
+                    // key and the lifetime; the mint and the recall both reach this line, so both
+                    // compute the same string.
+                    // cancel_outbound_request and resolve_outbound_request (PR 1.9): RBAC before
+                    // any ticket is minted, the same order, so a token without
+                    // OutboundRequest:Write creates no approval row for an approver to see. The
+                    // handler repeats the check after the ticket is consumed.
+                    if (tool_name == "cancel_outbound_request" ||
+                        tool_name == "resolve_outbound_request") {
+                        if (!perm_fn(req, res, "OutboundRequest", "Write"))
+                            return;
+                        // The ticket's subject is the dedicated text of
+                        // build_operator_ticket_subject, not the canonical arguments: the note
+                        // and the external reference are bound by digest and length and never
+                        // stored in the approval (which approvals reads serve). The mint and the
+                        // recall both reach this line, so both compute the same string.
+                        const auto operator_subject =
+                            yuzu::server::outbound::build_operator_ticket_subject(tool_name, args);
+                        if (!operator_subject) {
+                            const std::string cid = yuzu::server::detail::make_correlation_id();
+                            const bool audit_ok = mcp_audit(
+                                "failure", "reason=digest_unavailable correlation_id=" + cid);
+                            res.set_content(
+                                a4_error(kInternalError,
+                                         "the approval subject could not be computed",
+                                         "retry shortly; no approval ticket was created or "
+                                         "consumed",
+                                         mcp::kMcpStoreFaultRetryMs, cid, audit_ok,
+                                         "digest_unavailable"),
+                                "application/json");
+                            return;
+                        }
+                        canon = *operator_subject;
+                    }
+                    if (tool_name == "submit_outbound_request") {
+                        namespace ob = yuzu::server::outbound;
+                        if (!perm_fn(req, res, "OutboundRequest", "Execute"))
+                            return;
+                        const std::string submit_cid =
+                            yuzu::server::detail::ensure_correlation_id(res);
+                        const auto gate = ob::evaluate_submit_gate(
+                            args, session->username, tool_deps_.outbound_request_ports);
+                        if (const auto* refusal = std::get_if<ob::GateRefusal>(&gate)) {
+                            const bool audit_ok = mcp_audit(
+                                refusal->caller_fault ? "denied" : "failure",
+                                "reason=" + refusal->reason + " correlation_id=" + submit_cid);
+                            const int code = refusal->code == ob::GateCode::InvalidParams
+                                                 ? kInvalidParams
+                                                 : (refusal->code == ob::GateCode::PermissionDenied
+                                                        ? kPermissionDenied
+                                                        : kInternalError);
+                            res.set_content(a4_error(code, refusal->message, refusal->remediation,
+                                                     refusal->retry_after_ms, submit_cid, audit_ok,
+                                                     refusal->reason),
+                                            "application/json");
+                            return;
+                        }
+                        if (const auto* existing = std::get_if<ob::GateExisting>(&gate)) {
+                            nlohmann::json existing_body{
+                                {"request_id", existing->request_id},
+                                {"state", std::string{ob::state_name(existing->state)}},
+                                {"existing", true}};
+                            if (!mcp_audit("success",
+                                           "request_id=" + existing->request_id +
+                                               " existing=true correlation_id=" + submit_cid))
+                                existing_body["audit_persisted"] = false;
+                            res.set_content(
+                                success_response(id, tool_result(existing_body.dump(),
+                                                                 ob::kMcpSubmitOutputSchema)),
+                                "application/json");
+                            return;
+                        }
+                        canon = std::get<ob::GateProceed>(gate).subject;
+                    }
                     // #2437: the two bounds the CLOSED subset cannot express
                     // (params key count, params key length) get checked HERE
                     // too, not only in the handler. A handler-only check would
@@ -11691,7 +11786,7 @@ McpServer::HandlerFn McpServer::build_handler(
                         // instruction, reevaluate_* from the instruction the stored set was
                         // minted from (an echo-query set is the fixed echo.sql). Resolve it here,
                         // on the mint AND the recall, with the same read the handler makes, and
-                        // bind it exactly as above. RBAC FIRST (the sg-b1 order): this reads
+                        // bind it exactly as above. RBAC FIRST, because this reads
                         // stored rows, so a token without Execution:Execute learns nothing.
                         // Read-only and side-effect free: no audit of its own, no heal. Anything
                         // the handler will itself refuse (empty or oversize id, absent or
@@ -12166,7 +12261,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
 
                     // #2146 batch C: the instruction authoring tools that carry a ticket. Three
-                    // checks run HERE, before a ticket is minted or consumed (the sg-b1 order:
+                    // checks run HERE, before a ticket is minted or consumed (in this order:
                     // schema above, then RBAC, then the call's own preconditions), so a call that
                     // is going to be refused creates no approval row and burns no approval.
                     {
@@ -12371,6 +12466,25 @@ McpServer::HandlerFn McpServer::build_handler(
                         }
                     }
 
+                    // What a minted ticket tells the caller. submit_outbound_request names its
+                    // approvers (a second administrator with MFA, holding OutboundRequest:Execute).
+                    // cancel_outbound_request and resolve_outbound_request (PR 1.9) name theirs too:
+                    // the approval covers this one action on this request, with these arguments.
+                    const std::string mint_remediation =
+                        tool_name == "submit_outbound_request"
+                            ? std::string{yuzu::server::outbound::kApproverRemediation}
+                        : (tool_name == "cancel_outbound_request" ||
+                           tool_name == "resolve_outbound_request")
+                            ? std::string{
+                                  "a second administrator must approve this approval_id (see "
+                                  "status_url), with MFA; the person who made the call cannot "
+                                  "approve it. Then call again with the SAME arguments plus "
+                                  "approval_id. The approval covers this one action on this "
+                                  "request; a call without approval_id mints a new approval"}
+                            : std::string{
+                                  "an admin must approve this approval_id (see status_url), then "
+                                  "re-call this tool with the approval_id argument to execute"};
+
                     if (supplied_id.empty()) {
                         // First call → mint a ticket, but DEDUP first (governance
                         // UP-1 BLOCKING): if this principal already has a pending
@@ -12386,12 +12500,8 @@ McpServer::HandlerFn McpServer::build_handler(
                             mcp_audit("pending",
                                       mint_detail_prefix + "approval_id=" + existing->id +
                                           " (deduped)");
-                            res.set_content(
-                                approval_required_error(
-                                    existing->id,
-                                    "an admin must approve this approval_id (see status_url), then "
-                                    "re-call this tool with the approval_id argument to execute"),
-                                "application/json");
+                            res.set_content(approval_required_error(existing->id, mint_remediation),
+                                            "application/json");
                             return;
                         }
                         // Per-submitter sub-cap (governance sec8-MEDIUM-1): dedup
@@ -12568,12 +12678,8 @@ McpServer::HandlerFn McpServer::build_handler(
                             return;
                         }
                         mcp_audit("pending", mint_detail_prefix + "approval_id=" + *submitted);
-                        res.set_content(
-                            approval_required_error(
-                                *submitted,
-                                "an admin must approve this approval_id (see status_url), then "
-                                "re-call this tool with the approval_id argument to execute"),
-                            "application/json");
+                        res.set_content(approval_required_error(*submitted, mint_remediation),
+                                        "application/json");
                         return;
                     }
 
@@ -12644,6 +12750,34 @@ McpServer::HandlerFn McpServer::build_handler(
                             "application/json");
                         return;
                     }
+                    // submit_outbound_request: the same tool and principal, an unspent ticket, but
+                    // a different subject: the arguments (the payload, the caller key or the
+                    // lifetime) changed after the approval was requested. Told apart from an
+                    // ordinary mismatch for the principal who requested the ticket only, while it
+                    // is unspent, as for the effect move above. The ticket is not consumed.
+                    if (tool_name == "submit_outbound_request" && appr &&
+                        appr->definition_id == definition_id &&
+                        appr->submitted_by == session->username && appr->consumed_at == 0 &&
+                        (appr->status == "pending" || appr->status == "approved") &&
+                        yuzu::server::outbound::is_submit_subject(appr->scope_expression) &&
+                        appr->scope_expression != canon) {
+                        const std::string changed_cid =
+                            yuzu::server::detail::ensure_correlation_id(res);
+                        const bool audit_ok = mcp_audit(
+                            "denied",
+                            "reason=" + std::string{yuzu::server::outbound::kDigestMismatchReason} +
+                                " approval_id=" + supplied_id +
+                                " refused: the request differs from the approved one (ticket not "
+                                "consumed) correlation_id=" +
+                                changed_cid);
+                        res.set_content(a4_error(kPermissionDenied,
+                                                 yuzu::server::outbound::kDigestMismatchMessage,
+                                                 yuzu::server::outbound::kDigestMismatchRemediation,
+                                                 -1, changed_cid, audit_ok,
+                                                 yuzu::server::outbound::kDigestMismatchReason),
+                                        "application/json");
+                        return;
+                    }
                     if (!appr || appr->definition_id != definition_id ||
                         appr->scope_expression != canon) {
                         // Absent, or for a different tool / different arguments, or a
@@ -12693,6 +12827,62 @@ McpServer::HandlerFn McpServer::build_handler(
                                      "approval ticket"),
                             "application/json");
                         return;
+                    }
+                    // submit_outbound_request: the lifetime is counted from the creation of the
+                    // approval, so an approval older than the lifetime asked for is refused HERE,
+                    // before the ticket is consumed, from the creation time of the approval read
+                    // above (not a second read after the consume). The lifetime that remains is
+                    // handed to the handler. An already-spent ticket is left to the uniform
+                    // replay refusal at the consume.
+                    if (tool_name == "submit_outbound_request" && appr->consumed_at == 0) {
+                        namespace ob = yuzu::server::outbound;
+                        const std::string ttl_cid =
+                            yuzu::server::detail::ensure_correlation_id(res);
+                        const auto parsed = ob::parse_submit_arguments(args);
+                        if (!parsed) {
+                            // The gate accepted these arguments a moment ago: failing here is a
+                            // fault, and nothing is consumed.
+                            const bool audit_ok = mcp_audit(
+                                "denied", "reason=" + std::string{parsed.error().reason} +
+                                              " approval_id=" + supplied_id +
+                                              " refused: the arguments are not valid (ticket not "
+                                              "consumed) correlation_id=" +
+                                              ttl_cid);
+                            res.set_content(
+                                a4_error(kInvalidParams, std::string{parsed.error().message},
+                                         "correct the arguments and re-call; the approval was "
+                                         "not consumed",
+                                         -1, ttl_cid, audit_ok), // retry-hint-exempt: caller fault
+                                "application/json");
+                            return;
+                        }
+                        const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
+                                               std::chrono::system_clock::now().time_since_epoch())
+                                               .count();
+                        const auto left =
+                            ob::remaining_ttl(ob::requested_ttl(*parsed),
+                                              std::chrono::seconds{now_s - appr->submitted_at});
+                        if (!left) {
+                            const bool audit_ok = mcp_audit(
+                                "denied", "reason=ticket_ttl_elapsed approval_id=" + supplied_id +
+                                              " refused: the lifetime asked for ended before the "
+                                              "approval was used (ticket not consumed) "
+                                              "correlation_id=" +
+                                              ttl_cid);
+                            res.set_content(
+                                a4_error(kInvalidParams,
+                                         "the lifetime asked for ended before the approval was "
+                                         "used",
+                                         "the approval was not consumed but cannot be used for "
+                                         "this lifetime; call again without approval_id and with "
+                                         "a larger ttl_seconds (at most 86400)",
+                                         -1, ttl_cid, audit_ok,
+                                         "ticket_ttl_elapsed"), // retry-hint-exempt: the lifetime
+                                                                // has ended
+                                "application/json");
+                            return;
+                        }
+                        submit_remaining_ttl = *left;
                     }
                     // CONTINUATION COVER (approval_continuation.hpp). A row that declares a
                     // continuation parameter lets ONE approval cover every slice of a read: the
@@ -13236,9 +13426,17 @@ McpServer::HandlerFn McpServer::build_handler(
                         return a4_error(code, message, remediation, retry_after_ms, cid_override,
                                         audit_ok);
                     };
-                const ToolCallContext ctx{req,     res,       id,           args,
-                                          tier,    perm_fn,   ctx_audit,    ctx_a4_error,
-                                          &tool_result, &tool_deps_};
+                const ToolCallContext ctx{req,
+                                          res,
+                                          id,
+                                          args,
+                                          tier,
+                                          perm_fn,
+                                          ctx_audit,
+                                          ctx_a4_error,
+                                          &tool_result,
+                                          &tool_deps_,
+                                          submit_remaining_ttl};
                 dispatch_registry_handler(registry_handler, tool_name, ctx);
                 return;
             }
@@ -13255,7 +13453,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     spdlog::error("list_agents: fleet_read_fn_ unwired — misconfigured "
                                   "call site; failing closed");
                     mcp_audit("failure");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -13351,7 +13549,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     spdlog::error("list_echo_process_tree_devices: fleet_read_fn_/"
                                   "all_devices_fn_ unwired — misconfigured call site; "
                                   "failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -13383,7 +13581,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     spdlog::error("list_echo_capture_sources_devices: fleet_read_fn_/"
                                   "all_devices_fn_ unwired — misconfigured call site; "
                                   "failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -13414,7 +13612,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!fleet_read_fn_) {
                     spdlog::error("list_echo_retention_paused: fleet_read_fn_ unwired — "
                                   "misconfigured call site; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -13452,7 +13650,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!fleet_read_fn_) {
                     spdlog::error("get_agent_details: fleet_read_fn_ unwired — "
                                   "misconfigured call site; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -14164,7 +14362,7 @@ McpServer::HandlerFn McpServer::build_handler(
             if (tool_name == "query_responses") {
                 if (!fleet_read_fn_) {
                     spdlog::error("query_responses: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -14447,7 +14645,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!fleet_read_fn_) {
                     spdlog::error("query_installed_software: fleet_read_fn_ unwired — "
                                   "misconfigured call site; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -14572,7 +14770,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!fleet_read_fn_) {
                     spdlog::error("query_software_components: fleet_read_fn_ unwired — "
                                   "misconfigured call site; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -14642,7 +14840,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     spdlog::error("{}: fleet_read_fn_ unwired — misconfigured call site; failing "
                                   "closed",
                                   tool_name);
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -14856,7 +15054,7 @@ McpServer::HandlerFn McpServer::build_handler(
                                           "failing closed",
                                           tool_name);
                             res.set_content(
-                                error_response(id, kInternalError, "service unavailable"),
+                                a4_error(kInternalError, "service unavailable"),
                                 "application/json");
                             return;
                         }
@@ -15748,7 +15946,7 @@ McpServer::HandlerFn McpServer::build_handler(
             if (tool_name == "aggregate_responses") {
                 if (!fleet_read_fn_) {
                     spdlog::error("aggregate_responses: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -15943,7 +16141,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     spdlog::error("query_inventory: fleet_read_fn_ unwired - misconfigured call site; "
                                   "failing closed");
                     mcp_audit("failure");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -16004,7 +16202,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     spdlog::error("list_inventory_tables: fleet_read_fn_ unwired - misconfigured call site; "
                                   "failing closed");
                     mcp_audit("failure");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -16049,7 +16247,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     spdlog::error("get_agent_inventory: fleet_read_fn_ unwired - misconfigured call site; "
                                   "failing closed");
                     mcp_audit("failure");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -16385,7 +16583,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     spdlog::error("search_agents_by_tag: fleet_read_fn_ unwired - misconfigured "
                                   "call site; failing closed");
                     mcp_audit("failure");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -16685,7 +16883,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!fleet_read_fn_) {
                     spdlog::error("get_policy_agent_statuses: fleet_read_fn_ unwired — "
                                   "misconfigured call site; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -17995,7 +18193,7 @@ McpServer::HandlerFn McpServer::build_handler(
             if (tool_name == "get_execution_status") {
                 if (!fleet_read_fn_) {
                     spdlog::error("get_execution_status: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -18250,7 +18448,7 @@ McpServer::HandlerFn McpServer::build_handler(
             if (tool_name == "get_execution_children") {
                 if (!fleet_read_fn_) {
                     spdlog::error("get_execution_children: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -18407,7 +18605,8 @@ McpServer::HandlerFn McpServer::build_handler(
             if (tool_name == "get_execution_targets") {
                 if (!fleet_read_fn_) {
                     spdlog::error("get_execution_targets: fleet_read_fn_ unwired; failing closed");
-                    // No retry hint: the gate is wired once at construction.
+                    // No retry hint: server.cpp sets the gate once, before any request is served, so a retry
+                    // finds it as unset as this call did.
                     res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
@@ -18446,9 +18645,16 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 const std::string& exec_id = parsed->execution_id;
+                // One key, `cid=`, on every row this call writes, so the domain row and the
+                // generic row of one call read as a pair.
+                const std::string cid = yuzu::server::detail::make_correlation_id();
                 const auto degraded = [&] {
+                    // The generic row records a read that could not be served, best effort: the
+                    // answer is the same whether or not the row lands, and it is the same for a
+                    // run that exists, one the caller cannot see and one that does not exist.
+                    (void)mcp_audit("failure", "cid=" + cid);
                     res.set_content(a4_error(kInternalError, "execution tracker degraded", {},
-                                             /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                             /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs, cid),
                                     "application/json");
                 };
 
@@ -18483,14 +18689,18 @@ McpServer::HandlerFn McpServer::build_handler(
                                                             gate.scope, owner)) {
                     // Audited only under an engaged scope, best effort: nothing is served, so
                     // the not-found answer stands and a lost row reads audit_persisted:false.
-                    const std::string cid = yuzu::server::detail::make_correlation_id();
+                    // Both rows are written, the domain row and the generic one; an
+                    // unrestricted caller's not-found leaves neither, because it discloses
+                    // nothing a scoped read withholds.
                     bool audit_ok = true;
                     if (gate.scope) {
-                        audit_ok = yuzu::server::detail::try_persist_audit(
+                        const bool domain_ok = yuzu::server::detail::try_persist_audit(
                             audit_fn, req, "execution.targets.fetch", "denied", "Execution",
                             exec_id,
                             "surface=mcp not found or outside caller's fleet-read scope "
-                            "correlation_id=" + cid);
+                            "cid=" + cid);
+                        const bool tool_ok = mcp_audit("denied", "cid=" + cid);
+                        audit_ok = domain_ok && tool_ok;
                     }
                     res.set_content(a4_error(kInvalidParams, "Execution not found: " + exec_id, {}, -1, cid, audit_ok), // retry-hint-exempt: not found
                                     "application/json");
@@ -18501,8 +18711,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 // one lost withholds the data (the error carries no audit_persisted field).
                 const bool domain_audit_ok = yuzu::server::detail::try_persist_audit(
                     audit_fn, req, "execution.targets.fetch", "success", "Execution", exec_id,
-                    "surface=mcp rows=" + std::to_string(page->rows.size()));
-                const bool tool_audit_ok = mcp_audit("success", exec_id);
+                    "surface=mcp rows=" + std::to_string(page->rows.size()) + " cid=" + cid);
+                const bool tool_audit_ok = mcp_audit("success", "cid=" + cid);
                 if (!domain_audit_ok || !tool_audit_ok) {
                     res.set_content(
                         a4_error(kInternalError,
@@ -18544,7 +18754,7 @@ McpServer::HandlerFn McpServer::build_handler(
             if (tool_name == "list_executions") {
                 if (!fleet_read_fn_) {
                     spdlog::error("list_executions: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -18966,7 +19176,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!fleet_read_fn_) {
                     spdlog::error(
                         "get_workflow_execution: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -19040,7 +19250,8 @@ McpServer::HandlerFn McpServer::build_handler(
             // success-path audit beyond the generic mcp_audit (REST writes none).
             if (tool_name == "list_workflow_executions") {
                 // The two unwired branches carry the A4 envelope with no retry hint: both
-                // dependencies are wired once at construction, so a retry cannot succeed.
+                // dependencies are set once in server.cpp before any request is served, so a retry
+                // finds them as unset as this call did.
                 if (!fleet_read_fn_) {
                     spdlog::error(
                         "list_workflow_executions: fleet_read_fn_ unwired; failing closed");
@@ -27438,7 +27649,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!fleet_read_fn_) {
                     spdlog::error("list_dex_app_perf_devices: fleet_read_fn_ unwired — "
                                   "misconfigured call site; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -31178,7 +31389,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     if (!fleet_read_fn_) {
                         spdlog::error("summarize_working_set(execution): fleet_read_fn_ "
                                       "unwired; failing closed");
-                        res.set_content(error_response(id, kInternalError, "service unavailable"),
+                        res.set_content(a4_error(kInternalError, "service unavailable"),
                                         "application/json");
                         return;
                     }
@@ -33134,7 +33345,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!fleet_read_fn_) {
                     spdlog::error("get_execution_statistics_by_agent: fleet_read_fn_ unwired; "
                                   "failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -34622,7 +34833,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 if (!fleet_read_fn_) {
                     spdlog::error("cancel_execution: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -34715,7 +34926,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 if (!fleet_read_fn_) {
                     spdlog::error("record_execution_rerun: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }

@@ -49,6 +49,7 @@
 
 #include "test_helpers.hpp"
 #include "test_log_capture.hpp"
+#include "win_junction_test_support.hpp" // empty off Windows
 
 #include <base64.hpp>
 #include <tag_key_format.hpp>
@@ -66,7 +67,9 @@
 #include <latch>
 #include <map>
 #include <memory>
+#include <new>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -772,6 +775,124 @@ TEST_CASE("tag key store: a failed draw, wrap, write or publish is unavailable a
     }
 }
 
+TEST_CASE("tag key store: an operation that throws is unavailable/io_error and touches no file",
+          "[tag_key][store]") {
+    enum class Throws { check_volume, read_file, random, write_temp, publish, unwrap };
+    for (const Throws where : {Throws::check_volume, Throws::read_file, Throws::random, Throws::write_temp,
+                               Throws::publish, Throws::unwrap}) {
+        INFO(static_cast<int>(where));
+        // `unwrap` is only called for a file that is there, so that row loads a wrapped key.
+        FakeFiles fs;
+        fs.wrapped = where == Throws::unwrap;
+        if (where == Throws::unwrap)
+            fs.put(envelope_text(FakeFiles::xor_all(payload_text(0, key_of(0x22)))));
+        auto ops = fs.ops();
+        switch (where) {
+        case Throws::check_volume:
+            ops.check_volume = [](const std::filesystem::path&) -> TagKeyReason { throw std::runtime_error("volume"); };
+            break;
+        case Throws::read_file:
+            ops.read_file = [](const std::filesystem::path&) -> ag::TagKeyFileRead { throw std::runtime_error("read"); };
+            break;
+        case Throws::random:
+            ops.random = [](unsigned char*, std::size_t) -> bool { throw std::bad_alloc(); };
+            break;
+        case Throws::write_temp:
+            ops.write_temp = [](const std::filesystem::path&, std::string_view) -> ag::TagKeyTempWrite {
+                throw std::runtime_error("write");
+            };
+            break;
+        case Throws::publish:
+            ops.publish = [](const std::filesystem::path&, const std::filesystem::path&, bool) -> ag::TagKeyPublish {
+                throw std::runtime_error("publish");
+            };
+            break;
+        case Throws::unwrap:
+            ops.unwrap = [](std::string_view) -> std::optional<yuzu::shared::SecretBytes> {
+                throw std::runtime_error("unwrap");
+            };
+            break;
+        }
+        const auto before = fs.snapshot();
+        const auto opened = ag::TagKey::open_or_create_for_test(kDir, ops);
+        CHECK(opened.status == ag::TagKeyStatus::unavailable);
+        CHECK(opened.reason == TagKeyReason::io_error);
+        CHECK_FALSE(opened.key.has_value());
+        if (where != Throws::publish) // a throw at the publish leaves the temporary file the removal then takes
+            CHECK(fs.snapshot() == before);
+        else
+            CHECK_FALSE(fs.has_temp());
+        const auto rotated = ag::TagKey::rotate_for_test(kDir, ops);
+        CHECK(rotated.status == ag::TagKeyStatus::unavailable);
+        CHECK(rotated.reason == TagKeyReason::io_error);
+    }
+}
+
+TEST_CASE("tag key store: a remove_temp that throws after a failed publish is io_error and no exception leaves",
+          "[tag_key][store]") {
+    FakeFiles fs;
+    fs.publish_answers_failed = ag::TagKeyPublish::failed;
+    auto ops = fs.ops();
+    ops.remove_temp = [&fs](const std::filesystem::path&) { ++fs.removes; throw std::runtime_error("remove"); };
+    const auto opened = ag::TagKey::open_or_create_for_test(kDir, ops);
+    CHECK(opened.status == ag::TagKeyStatus::unavailable);
+    CHECK(opened.reason == TagKeyReason::io_error);
+    CHECK(fs.removes == 1);
+    CHECK(fs.has_temp()); // the removal failed: the temporary file stays, and the call still ends
+    CHECK_FALSE(fs.files.contains(std::string(ag::kTagKeyFileName)));
+}
+
+TEST_CASE("tag key store: a wrap that does not unwrap to the key publishes nothing", "[tag_key][store]") {
+    for (const bool unwrap_answers_nothing : {false, true}) {
+        INFO((unwrap_answers_nothing ? "unwrap answers nothing" : "unwrap answers other bytes"));
+        FakeFiles fs;
+        fs.wrapped = true;
+        auto ops = fs.ops();
+        ops.unwrap = [unwrap_answers_nothing](std::string_view blob) -> std::optional<yuzu::shared::SecretBytes> {
+            if (unwrap_answers_nothing)
+                return std::nullopt;
+            yuzu::shared::SecretBytes other;
+            other.assign(std::string(blob.size(), 'x')); // the right length, not the key
+            return other;
+        };
+        const auto opened = ag::TagKey::open_or_create_for_test(kDir, ops);
+        CHECK(opened.status == ag::TagKeyStatus::unavailable);
+        CHECK(opened.reason == TagKeyReason::io_error);
+        CHECK_FALSE(opened.key.has_value());
+        CHECK(fs.writes == 0);
+        CHECK(fs.publishes == 0);
+        CHECK(fs.files.empty());
+    }
+}
+
+TEST_CASE("tag key store: an operation set with an empty field is refused before any call", "[tag_key][store]") {
+    enum class Empty { read_file, random, write_temp, publish, remove_temp, wrap_only, unwrap_only };
+    for (const Empty which : {Empty::read_file, Empty::random, Empty::write_temp, Empty::publish, Empty::remove_temp,
+                              Empty::wrap_only, Empty::unwrap_only}) {
+        INFO(static_cast<int>(which));
+        FakeFiles fs;
+        fs.wrapped = which == Empty::wrap_only || which == Empty::unwrap_only;
+        auto ops = fs.ops();
+        switch (which) {
+        case Empty::read_file: ops.read_file = nullptr; break;
+        case Empty::random: ops.random = nullptr; break;
+        case Empty::write_temp: ops.write_temp = nullptr; break;
+        case Empty::publish: ops.publish = nullptr; break;
+        case Empty::remove_temp: ops.remove_temp = nullptr; break;
+        case Empty::wrap_only: ops.unwrap = nullptr; break;
+        case Empty::unwrap_only: ops.wrap = nullptr; break;
+        }
+        for (const bool rotate : {false, true}) {
+            const auto opened = rotate ? ag::TagKey::rotate_for_test(kDir, ops)
+                                       : ag::TagKey::open_or_create_for_test(kDir, ops);
+            CHECK(opened.status == ag::TagKeyStatus::unavailable);
+            CHECK(opened.reason == TagKeyReason::io_error);
+        }
+        CHECK(fs.volume_checks + fs.reads + fs.writes + fs.publishes + fs.removes == 0);
+        CHECK(fs.files.empty());
+    }
+}
+
 TEST_CASE("tag key store: the create path holds its payload, wrapped blob and envelope in the wiping type",
           "[tag_key][store][wipe]") {
     struct Case {
@@ -779,14 +900,14 @@ TEST_CASE("tag key store: the create path holds its payload, wrapped blob and en
         bool wrapped;
         bool wrap_fails;
         TagKeyReason write_fails;
-        std::size_t blocks; ///< payload; wrapped adds blob and envelope; a created key is read back (and unwrapped)
+        std::size_t blocks; ///< payload; wrapped adds blob, the blob unwrapped for the pairing check, and envelope; a created key is read back (and unwrapped)
     };
     const std::vector<Case> cases = {
         {"created, unwrapped", false, false, TagKeyReason::none, 2},
-        {"created, wrapped", true, false, TagKeyReason::none, 5},
+        {"created, wrapped", true, false, TagKeyReason::none, 6},
         {"a failed wrap", true, true, TagKeyReason::none, 1},
         {"a failed write, unwrapped", false, false, TagKeyReason::io_error, 1},
-        {"a failed write, wrapped", true, false, TagKeyReason::io_error, 3},
+        {"a failed write, wrapped", true, false, TagKeyReason::io_error, 4},
     };
     for (const auto& c : cases) {
         const yuzu::test::WipeProbe probe;
@@ -1036,7 +1157,7 @@ TEST_CASE("tag key store (real files): the key is created under the platform pro
     REQUIRE(second.key.has_value());
     CHECK_FALSE(second.created);
     CHECK(second.key->mac(bytes_of("m")) == first.key->mac(bytes_of("m")));
-    CHECK(read_all(file) == stored);
+    CHECK((read_all(file) == stored));
 }
 
 TEST_CASE("tag key store (real files): a hard-linked or corrupt key file is refused and left as it was",
@@ -1053,7 +1174,7 @@ TEST_CASE("tag key store (real files): a hard-linked or corrupt key file is refu
     CHECK(linked.status == ag::TagKeyStatus::unavailable);
     CHECK(linked.reason == TagKeyReason::extra_links);
     CHECK_FALSE(linked.key.has_value());
-    CHECK(read_all(file) == stored);
+    CHECK((read_all(file) == stored));
     std::filesystem::remove(link);
 
     write_all(file, "short");
@@ -1130,7 +1251,7 @@ TEST_CASE("tag key store (Windows): a key file whose DACL is not the protected o
         CHECK(refused.status == ag::TagKeyStatus::unavailable);
         CHECK(refused.reason == TagKeyReason::insecure_mode);
         CHECK_FALSE(refused.key.has_value());
-        CHECK(read_all(file) == stored);
+        CHECK((read_all(file) == stored));
         const acl::DaclFacts after = acl::dacl_facts(file);
         CHECK(after.dacl_protected == before.dacl_protected);
         CHECK(after.allowed == before.allowed);
@@ -1156,7 +1277,54 @@ TEST_CASE("tag key store (Windows): a key file whose DACL is not the protected o
     acl::set_only_dacl(file, FILE_ALL_ACCESS, owner_only);
     const auto loaded = ag::TagKey::open_or_create(dir.path);
     CHECK(loaded.status == ag::TagKeyStatus::ready);
-    CHECK(read_all(file) == stored);
+    CHECK((read_all(file) == stored));
+}
+
+TEST_CASE("tag key store (Windows): the DACL rule is protected, allow entries only, no trustee but SYSTEM, "
+          "Administrators and the agent's account",
+          "[tag_key][store][windows]") {
+    namespace acl = yuzu::test::win_acl;
+    const yuzu::test::TempDir dir("yuzu_test_tagkey_");
+    std::filesystem::create_directories(dir.path);
+    REQUIRE(ag::TagKey::open_or_create(dir.path).key.has_value());
+    const auto file = key_file_in(dir.path);
+    const std::string stored = read_all(file);
+
+    // A DACL that names fewer of the three is accepted: the rule is a subset, not an equality.
+    acl::set_only_dacl(file, FILE_ALL_ACCESS, {acl::kSystem, acl::token_user_sid()});
+    const auto fewer = ag::TagKey::open_or_create(dir.path);
+    CHECK(fewer.status == ag::TagKeyStatus::ready);
+    CHECK((read_all(file) == stored));
+
+    // A deny entry, on a protected DACL that otherwise names only the three: refused, and left as it is.
+    PSID users = nullptr;
+    REQUIRE(::ConvertStringSidToSidW(L"S-1-5-32-545", &users));
+    const acl::LocalPtr users_guard{users, ::LocalFree};
+    const acl::LocalPtr allowed = acl::grant_only_acl(FILE_ALL_ACCESS, {acl::kSystem, acl::token_user_sid()});
+    REQUIRE(allowed.get() != nullptr);
+    EXPLICIT_ACCESS_W deny{};
+    // FILE_EXECUTE is a right no open in this case asks for: the test's own account is in Users, and a deny of a
+    // right the key open asks for (FILE_GENERIC_READ) would fail that open before the entry type is read.
+    deny.grfAccessPermissions = FILE_EXECUTE;
+    deny.grfAccessMode = DENY_ACCESS;
+    deny.grfInheritance = NO_INHERITANCE;
+    deny.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    deny.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+    deny.Trustee.ptstrName = reinterpret_cast<LPWSTR>(users);
+    PACL with_deny = nullptr;
+    REQUIRE(::SetEntriesInAclW(1, &deny, static_cast<PACL>(allowed.get()), &with_deny) == ERROR_SUCCESS);
+    const acl::LocalPtr with_deny_guard{with_deny, ::LocalFree};
+    std::wstring name = file.wstring();
+    REQUIRE(::SetNamedSecurityInfoW(name.data(), SE_FILE_OBJECT,
+                                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr,
+                                    nullptr, with_deny, nullptr) == ERROR_SUCCESS);
+    const acl::DaclFacts before = acl::dacl_facts(file);
+    const auto denied = ag::TagKey::open_or_create(dir.path);
+    CHECK(denied.status == ag::TagKeyStatus::unavailable);
+    CHECK(denied.reason == TagKeyReason::insecure_mode);
+    CHECK_FALSE(denied.key.has_value());
+    CHECK((read_all(file) == stored));
+    CHECK(acl::dacl_facts(file).dacl_protected == before.dacl_protected);
 }
 
 TEST_CASE("tag key store (Windows): a key file owned by another account is refused untouched",
@@ -1176,7 +1344,7 @@ TEST_CASE("tag key store (Windows): a key file owned by another account is refus
     CHECK(refused.status == ag::TagKeyStatus::unavailable);
     CHECK(refused.reason == TagKeyReason::foreign_owner);
     CHECK_FALSE(refused.key.has_value());
-    CHECK(read_all(file) == stored);
+    CHECK((read_all(file) == stored));
     const acl::DaclFacts after = acl::dacl_facts(file);
     CHECK(after.dacl_protected == before.dacl_protected);
     CHECK(after.allowed == before.allowed);
@@ -1195,6 +1363,60 @@ TEST_CASE("tag key store (Windows): a directory at the key name is not_regular a
     CHECK_FALSE(refused.key.has_value());
     CHECK(std::filesystem::is_directory(file));
     CHECK(entries_in(dir.path) == 1);
+}
+
+TEST_CASE("tag key store (Windows): a junction, a file link or a directory link at the key name is not_regular and "
+          "is left in place",
+          "[tag_key][store][windows]") {
+    enum class Kind { junction, file_link, directory_link };
+    for (const Kind kind : {Kind::junction, Kind::file_link, Kind::directory_link}) {
+        const char* const name =
+            kind == Kind::junction ? "junction" : (kind == Kind::file_link ? "file link" : "directory link");
+        INFO(name);
+        const yuzu::test::TempDir dir("yuzu_test_tagkey_");
+        const yuzu::test::TempDir outside("yuzu_test_tagkey_target_");
+        std::filesystem::create_directories(dir.path);
+        std::filesystem::create_directories(outside.path);
+        const auto target = outside.path / (kind == Kind::file_link ? "target.bin" : "target_dir");
+        if (kind == Kind::file_link)
+            write_all(target, "not a key");
+        else
+            std::filesystem::create_directory(target);
+        const auto link = key_file_in(dir.path);
+        std::error_code ec;
+        bool made = false;
+        switch (kind) {
+        case Kind::junction:
+            made = yuzu::test::create_junction(link, target);
+            if (!made)
+                ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+            break;
+        case Kind::file_link:
+            std::filesystem::create_symlink(target, link, ec);
+            made = !ec;
+            break;
+        case Kind::directory_link:
+            std::filesystem::create_directory_symlink(target, link, ec);
+            made = !ec;
+            break;
+        }
+        // A link this account cannot make fails the case with the cause: a skipped row would pass for nothing.
+        if (!made)
+            FAIL("cannot create a " << name << " at the key name: " << ec.message());
+
+        const auto refused = ag::TagKey::open_or_create(dir.path);
+        CHECK(refused.status == ag::TagKeyStatus::unavailable);
+        CHECK(refused.reason == TagKeyReason::not_regular);
+        CHECK_FALSE(refused.key.has_value());
+        const DWORD attributes = GetFileAttributesW(link.c_str());
+        REQUIRE(attributes != INVALID_FILE_ATTRIBUTES);
+        CHECK((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0); // the entry is the link it was
+        CHECK(entries_in(dir.path) == 1);
+        if (kind == Kind::file_link)
+            CHECK(read_all(target) == "not a key"); // the target is never read as a key or written
+        else
+            CHECK(entries_in(target) == 0);
+    }
 }
 
 #endif // _WIN32
@@ -1220,7 +1442,7 @@ TEST_CASE("tag key store (macOS): a key file that is not owner-only, a link or a
         const auto facts = open_facts(file);
         REQUIRE(facts.has_value());
         CHECK(facts->mode == mode);
-        CHECK(read_all(file) == stored);
+        CHECK((read_all(file) == stored));
     }
     REQUIRE(::chmod(file.c_str(), 0600) == 0);
     REQUIRE(ag::TagKey::open_or_create(dir.path).key.has_value());
@@ -1235,7 +1457,7 @@ TEST_CASE("tag key store (macOS): a key file that is not owner-only, a link or a
     CHECK(linked.status == ag::TagKeyStatus::unavailable);
     CHECK(linked.reason == TagKeyReason::not_regular);
     CHECK(std::filesystem::is_symlink(file));
-    CHECK(read_all(outside) == stored);
+    CHECK((read_all(outside) == stored));
 
     // A directory at the name is not a key file either.
     std::filesystem::remove(file);

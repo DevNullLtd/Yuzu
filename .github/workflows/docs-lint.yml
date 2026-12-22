@@ -311,6 +311,12 @@ jobs:
       - name: Four-eyes automation wiring gate self-test (P2)
         run: python3 -I tests/test_four_eyes_automation_wiring_lexical.py --selftest
 
+      # PR 3 gate (docs/yuzu-guardian-design-v1.1.md 7.4): the server's ForwardGuardianMessage
+      # handler may not answer INVALID_ARGUMENT until a mass-rejection rule has shipped and been
+      # proven on the rig. Lexical; the same file carries its in-memory mutation self-test.
+      - name: Guardian forward INVALID_ARGUMENT gate (PR 3 gate)
+        run: python3 -I tests/test_guardian_forward_no_invalid_argument_lexical.py
+
       # WP01: the agent re-registration proof gate stays wired into the direct and gateway ingest
       # paths (unit tests use fake hooks, so a deleted wiring line would leave them green).
       - name: Re-registration gate wiring gate (WP01)
@@ -507,6 +513,15 @@ jobs:
 
       - name: Forensics tier wiring gate self-test (#4990)
         run: python3 -I tests/test_forensics_tier_wiring_lexical_selftest.py
+
+      # #10137: one action that pages the whole artifact list can use up the API quota every job
+      # shares. Uploads keep a short retention, the PR fuzz job runs with the no-op ClusterFuzz
+      # deployment, and artifact listings carry name=.
+      - name: Workflow artifact bounds gate (#10137)
+        run: python3 -I tests/test_workflow_artifact_bounds.py
+
+      - name: Workflow artifact bounds gate self-test (#10137)
+        run: python3 -I tests/test_workflow_artifact_bounds_selftest.py
 
       # #2146: server.cpp's wiring of the device action list (REST, MCP and the Actions tab), and
       # the InstructionDefinition:Read rule over its definition-derived parameters. No unit test

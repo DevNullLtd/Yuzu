@@ -43,10 +43,19 @@ struct ProcessInfo {
     std::string exec_path;
 };
 
-/**
- * Enumerate all running processes on the current host.
- * Returns an empty vector on unsupported platforms or on failure.
- */
+/// One enumeration and the code of the call that starts it. A non-zero `error` means that call
+/// failed and `processes` is empty: errno on Linux and macOS, GetLastError on Windows. An
+/// unsupported platform reports 0 and no process.
+struct ProcessEnumeration {
+    std::vector<ProcessInfo> processes;
+    int error{0};
+};
+
+/// Enumerate all running processes on the current host, with the error of the call that starts
+/// the enumeration.
+YUZU_EXPORT ProcessEnumeration enumerate_processes_checked();
+
+/// The processes of enumerate_processes_checked() alone: a failure reads as an empty vector.
 YUZU_EXPORT std::vector<ProcessInfo> enumerate_processes();
 
 namespace detail {
@@ -78,6 +87,8 @@ YUZU_EXPORT void trim_incomplete_utf8_tail(std::string& s) noexcept;
 /// name. The whole stream is read (it is no longer cut after the three fields, so later fields
 /// are reachable); the first occurrence of each field wins. Never throws: a malformed PPid or
 /// Uid leaves that field at its default, and a stream that fails mid-read keeps what parsed.
+/// The name is what follows `Name:` and its one tab, leading whitespace kept, then scrubbed to
+/// well-formed UTF-8 (scrub_wire_bytes).
 /// Exposed for the unit test.
 YUZU_EXPORT void parse_proc_status(std::istream& in, ProcessInfo& pi) noexcept;
 #endif // __linux__ || __APPLE__

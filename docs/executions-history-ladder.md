@@ -256,6 +256,14 @@ event and leave an orphan `agent_exec_status` row that the executions drawer /
   `query_by_execution`; there is no `ExecutionTracker` row, and `FileSearchJobStore` is the job's
   completion authority, deliberately outside this ladder.
 
+**`gwg-` is reserved and is not on that list.** It is the command-id prefix of the two fixed
+commands the Erlang gateway sends its own agents (`__guard__` `hold` and `replay`), minted only by
+`yuzu_gw_guardian_signal:new_id/0`. It is gateway-minted, never server-minted: the gateway's session
+looks its own pending commands up first, and a reply that matches none and carries the prefix is
+read by the gateway as the answer to a signal and never reaches the server. So no server code sees
+a gateway-minted id and none may mint one. A server-side prefix must not start with `gwg-`: a server
+command id that did would still complete (the pending lookup comes first), but the prefix is reserved.
+
 All ids are **server-minted, never caller-supplied** into `notify_exec_tracker`,
 and their namespaces are disjoint from real tracker ids (32-hex, no prefix), so a
 caller cannot collide a real execution into the skip. **Any new correlation-id
@@ -377,8 +385,8 @@ out through `unrestricted_internal_consumer()` are frozen by
 dispatched itself from a fixed non-Forensics plugin (the pre-flight check collation, the quarantine
 containment poll, the `echo.fleet_snapshot` topology poll and the deployment collect), none of which returns raw rows
 to an operator. The server-side consumers apply the tier
-through a real filter: the policy evaluator refuses a gated Forensics check at dispatch (every action of seven of these
-plugins has an execute gate, and so do `certificates.scan`, `walk` and `delete`; the policy shows `blocked`) and reads the stored answer of an ungated one (the `certificates` actions `list`, `details`, `discover` and `protocols`, and `interaction.survey_result`) through `ResponseTierFilter::policy_verdict_read`, which admits the Forensics plugins to the evaluator for the check phase only, because it reduces each row to a verdict and stores the fixed token `{"reason":"restricted_answer"}` in `policy_status.check_result`; that factory has one production call site, frozen by `tests/test_response_store_read_tripwire.py` (CHECK 2c), and the read of a fix's own answer excludes the tier; the post-fix check is read as a check. The result-set materializer excludes the tier outright (and the result-set producers refuse
+through a real filter: the policy evaluator refuses a gated Forensics check at dispatch (every action of six of these
+plugins has an execute gate, and so do `certificates.scan`, `walk` and `delete` and `imprint.configure` and `find`; the policy shows `blocked`) and reads the stored answer of an ungated one (the `certificates` actions `list`, `details`, `discover` and `protocols`, `imprint.status` and `interaction.survey_result`) through `ResponseTierFilter::policy_verdict_read`, which admits the Forensics plugins to the evaluator for the check phase only, because it reduces each row to a verdict and stores the fixed token `{"reason":"restricted_answer"}` in `policy_status.check_result`; that factory has one production call site, frozen by `tests/test_response_store_read_tripwire.py` (CHECK 2c), and the read of a fix's own answer excludes the tier; the post-fix check is read as a check. The result-set materializer excludes the tier outright (and the result-set producers refuse
 such a command as a source), and bundle collation applies the caller's own decision
 (approval to dispatch a step does not imply reading its output; a step the caller may not read stays
 `pending` with an empty output; a collation that serves a Forensics-tier step's output writes the

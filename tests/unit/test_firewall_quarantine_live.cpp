@@ -81,6 +81,7 @@
 #include "firewall_restore_compare.hpp"
 #include "local_dispatcher.hpp"
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <yuzu/agent/kv_store.hpp>
 #include <yuzu/agent/network_interfaces.hpp>
@@ -150,7 +151,7 @@ namespace {
 using namespace std::chrono_literals;
 
 [[nodiscard]] std::string env_or(const char* name) {
-    const char* v = std::getenv(name);
+    const char* v = yuzu::test::get_env(name);
     return v ? v : "";
 }
 
@@ -172,7 +173,7 @@ std::optional<fs::path> find_firewall_plugin_file() {
         fs::path{".."} / "agents" / "plugins" / "firewall",
         fs::path{"builddir"} / "agents" / "plugins" / "firewall",
     };
-    if (auto* root = std::getenv("MESON_BUILD_ROOT"))
+    if (auto* root = yuzu::test::get_env("MESON_BUILD_ROOT"))
         dirs.push_back(fs::path{root} / "agents" / "plugins" / "firewall");
     for (const char* os_dir : {"build-macos", "build-linux", "build-windows"})
         dirs.push_back(fs::path{os_dir} / "agents" / "plugins" / "firewall");
@@ -878,7 +879,7 @@ inline void note_status(std::string s) {
 
 inline std::string host_label() {
 #if defined(_WIN32)
-    const char* h = std::getenv("COMPUTERNAME");
+    const char* h = yuzu::test::get_env("COMPUTERNAME");
     return h ? h : "this host";
 #else
     char b[256]{};
@@ -1126,7 +1127,7 @@ struct LiveEnv {
 /// skips, like the neighbouring local-dispatcher tests.
 [[nodiscard]] bool firewall_plugin_built() {
     if (!find_firewall_plugin_file()) {
-        if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+        if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
             FAIL("firewall plugin not found under MESON_BUILD_ROOT: the agent shards depend on "
                  "its build, so it must exist");
         return false;

@@ -278,10 +278,15 @@ FRAGMENT_FILES = [
 # san_inventory fc_hba and iscsi (ReadOnly/None, Inventory:Read, Low, gate None): the total is 270,
 # re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
 # UCB-6 printing.printer_connections and network_config.mapped_drives: +2 (ReadOnly/None, Windows session actions, gate None, no stored-row tier) on top of 270 = 272, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
-# imprint.configure (Mutating/Reversible, Infrastructure:Write, Medium, gate AdminOrApproval): +1 on top of 272 = 273,
+# imprint.configure (Mutating/Irreversible, Infrastructure:Write, Medium, gate AdminOrApproval): +1 on top of 272 = 273,
 # re-derived by running this test. Ships enabled: no kill-switch seed.
 # processes.detail: +1 on top of 273 = 274, re-derived by running this test.
-EXPECTED_TOTAL_ROWS = 274
+# os_info.os_display_version, timezone, last_boot and install_date (ReadOnly/None, Inventory:Read, Low, gate None): +4 on top of 274 = 278,
+# re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
+# imprint.find (ReadOnly/None, FileRetrieval:Read, High, gate AdminOrApproval, ForensicsRead): +1 on top of 278 = 279,
+# imprint.status (ReadOnly/None, FileRetrieval:Read, Low, gate None, ForensicsRead): +1 on top of 279 = 280.
+# Both ship enabled: no kill-switch seed.
+EXPECTED_TOTAL_ROWS = 280
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
 # with no catalogue row may carry — server-side handlers with no

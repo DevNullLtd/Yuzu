@@ -1593,7 +1593,7 @@ one core replica a server-only restart now recovers through the replay described
   code, not run): the agent stayed stranded without a signal. The disconnect makes the strand visible and
   lets the agent follow its own registration path. Released agents that wedge after any disconnect still
   need the agent service restarted until a release containing #5183 ships.
-- **Replay failures feed the shared breaker (INFERRED from `yuzu_gw_upstream.erl`).** A flush never feeds
+- **Replay failures feed the shared breaker (INFERRED from `yuzu_gw_upstream.erl`; historical, as of this 2026-10-04 update: the breaker has been per endpoint since PR #10090, see 7g consequence item 2).** A flush never feeds
   the circuit breaker, but a failed replay `ProxyRegister` does, like any other `ProxyRegister` (a server
   answer of superseded or `accepted=false` counts as a success). The breaker policy is unchanged; verdict
   replays are a new source of failures that count. With the default threshold of 5 and 20 ms spacing, a

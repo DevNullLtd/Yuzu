@@ -1010,7 +1010,7 @@ inventory: `.clusterfuzzlite/README.md`). Not a required status check, and
 deliberately path-gated to the fuzzed compile closure — the parser families under
 `server/core/src/` and `agents/shared/` (the ordered walker is `agents/shared/fs_walk*.hpp`, the mount-table parser `agents/shared/network_fstype*.hpp` and its reader `agents/shared/mount_table_read*.hpp` with `agents/shared/posix_secure_read*.hpp`), the components
 ZIP reader and native-library adapter under `agents/plugins/components/src/`, and the `files` search sources under
-`agents/plugins/files/src/`, plus `tests/fuzz/` and `.clusterfuzzlite/` — so
+`agents/plugins/files/src/`, plus `tests/fuzz/`, `.clusterfuzzlite/` and `scripts/ci/cflite_fetch_corpora.py` — so
 "why did the fuzz check not run on my PR" is almost always "the PR touches
 nothing a harness compiles". The two workflows share one paths list;
 KEEP-IN-SYNC banners in both plus `.clusterfuzzlite/build.sh` bind them.
@@ -1019,6 +1019,12 @@ inspects a bounded diff window (the #1978 limitation that moved `ci.yml`
 onto `detect-code-change.sh`), so a very large PR touching a fuzzed file
 can skip both legs; adopting the detect-code-change pattern here is
 tracked on #3771.
+
+`cflite-pr.yml` fetches each built target's corpus by name (a lookup and a download
+per target), then runs the fuzzers with
+`NO_CLUSTERFUZZ_DEPLOYMENT: 'true'`, which keeps the corpus directory it was
+given and makes no artifact request, and uploads `out/artifacts` as
+`cflite-pr-crashes` when the job fails.
 
 `cflite-batch.yml` (push-to-dev on those paths; manual dispatch once the
 file is on `main` — until then push-to-dev is its only live trigger) grows
@@ -1043,6 +1049,32 @@ a `cflite-batch-broken` issue (the `nightly-broken` pattern, minus the
 merge discipline — it is a repair prompt, not a gate); while it is open,
 coverage staleness silently degrades PR-time pruning **within** the 30-day
 window the age gate above doesn't cover, so treat it as same-week work.
+
+After the batch job's fuzz run, a step checks by name that the run uploaded a
+corpus for every built target (`--verify-uploads`): a missing upload fails the
+job, and an upload under half the size of the copy before it is a warning.
+
+Both workflows fetch corpora themselves, by name, with
+`scripts/ci/cflite_fetch_corpora.py` (#10137), and give `run_fuzzers` a
+placeholder instead of a token. Upstream's own lookup pages through every
+artifact in the repo and, when the one it wants does not exist, can loop until
+the repo's shared `GITHUB_TOKEN` API quota is used up, which fails unrelated
+workflows. A target with no stored corpus is new: it is fuzzed from its seeds,
+with a notice, and its first batch run creates the corpus. If a corpus may exist
+but cannot be fetched, a PR run warns and fuzzes that target from seeds, while
+a batch, coverage or prune run **fails before fuzzing**. That is deliberate:
+continuing would upload a corpus grown from seeds as the newest one. To
+recover, read the annotations of the "Fetch stored corpora" step. If it names
+damaged artifacts, a re-run cannot help: someone with write access deletes each
+with `gh api -X DELETE repos/DevNullLtd/Yuzu/actions/artifacts/<id>`, then
+re-runs. If the time budget
+is spent on every run, the corpora have outgrown it: raise it in the script.
+For anything else (HTTP 403 is usually the API quota, which resets hourly), use
+"Re-run failed jobs" later, unless a newer run is already green, and
+investigate if it fails again. Only corpora from this repo's own `dev` runs are
+used. When the quota is what failed, the alert job's own API call can fail too,
+so the red run may be the only sign. `build_fuzzers` still pages for the
+coverage report, but only when a live one exists, so that walk ends.
 
 ### Capability matrix drift gate (`check-capability-matrix.sh`, #2204)
 
@@ -4002,7 +4034,7 @@ triggers. A `priority:` on `gateway eunit` is a separate, later axis (Push 2b be
   the `Ok:`, `Fail:` and `Skipped:` lines: Ok 100, Fail 0, Skipped 5 for the first
   invocation and Ok 8 for the second.
 - Timeouts are not in the log: read `timeout:` in `tests/meson.build`. The ones
-  that matter: agent shard C 480 s (shards A, B, D, E and F 240 s), `blocked log sink
+  that matter: agent shard C 480 s (shards A, B, D, E, F and G 240 s), `blocked log sink
   SIGTERM harness` 300 s, echo 180 s (`echo unit tests`; `echo fold sizing` and `echo v10 migration` are 300 s), `gateway eunit` and `gateway ct` 600 s. (Shard
   C was 240 s until #7135, a deliberate, temporary raise: see the sizing comment in
   `tests/meson.build`, and #7177 for the split that brings C back down. Echo was 90 s
@@ -4011,7 +4043,7 @@ triggers. A `priority:` on `gateway eunit` is a separate, later axis (Push 2b be
   192 s and 72 s 80% thresholds for them in the decision rule are against those old
   values; the current marks are 384 s for shard C and 144 s for echo, so while the
   raise stands neither warns as early as it did. Shards A and B are unchanged at
-  240 s and a 192 s mark, and shards D (#8852), E (#7877 F2) and F (#7877 R3 A-9) have the same 240 s and 192 s mark.)
+  240 s and a 192 s mark, and shards D (#8852), E (#7877 F2), F (#7877 R3 A-9) and G (the Imprint cases) have the same 240 s and 192 s mark.)
 - Not usable: the step summaries are not exposed by the jobs API, the meson-logs
   artifact uploads only on failure, and the runner telemetry database does not
   carry these entries (the junit import runs once at job end and reads the last
@@ -4028,7 +4060,7 @@ applied to this step (now the non-pg half, timed as above): (a) the `Test (non-p
 more (about 40 s); (b) no entry of 5 s or more at np=2 takes more than 1.5x the
 mean of its two np=2 times (shorter entries have no stable ratio); (c) no entry
 reaches 80% of its own meson timeout (480 s for `gateway eunit` and `gateway ct`,
-240 s for the harness, 192 s for agent shards A, B, D, E and F, 192 s for shard C before #7135
+240 s for the harness, 192 s for agent shards A, B, D, E, F and G, 192 s for shard C before #7135
 and 384 s now, 72 s for echo before #7135 and 144 s now); and the entry
 count (105 when this rule was written; agent shard D, #8852, and the Registry guard lexical gate, #7877 R2, add two to the first invocation, and agent shard E and the File parent-watch floor lexical gate, #7877 F2, two more, and agent shard F, #7877 R3 A-9, one more, so
 compare with a contemporaneous baseline, not the literal) and skip count (5) are unchanged. Revert at once on any of: a spark or
@@ -4717,7 +4749,8 @@ silently turning its required jobs into successful skips. The control interface 
 runner drift from authentication, API/transport, and malformed-response
 failures; missing evidence is a failure, never an inferred healthy state.
 The query requires the `RUNNER_INVENTORY_TOKEN` PAT secret (fine-grained,
-Administration:read on Tr3kkR/Yuzu). Expected failures publish a typed
+Administration:read on DevNullLtd/Yuzu; rotation: `docs/ci-troubleshooting.md`
+§9). Expected failures publish a typed
 `failure_kind` and `failure_report`; an unexpected crash before those outputs
 still takes the sentinel's fallback issue path.
 
@@ -5359,9 +5392,9 @@ one file is one PG-instance event, not a test bug.
 ## Agent unit-test shards (#5073)
 
 The agent suite's single `agent unit tests` entry (one serial Catch2 process,
-240 s budget) is six entries over the same `yuzu_agent_tests` binary:
-`agent unit tests shard A`, `shard B`, `shard C`, `shard D`, `shard E`, `shard F`, each `suite: ['agent',
-'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A, B, D, E and F 240 s;
+240 s budget) is eight entries over the same `yuzu_agent_tests` binary:
+`agent unit tests shard A`, `shard B`, `shard C`, `shard D`, `shard E`, `shard F`, `shard G`, `shard H`, each `suite: ['agent',
+'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A, B, D, E, F, G and H 240 s;
 C 480 s, raised from the old single entry's 240 s by #7135 as a deliberate,
 temporary exception to the 50% budget rule in `docs/testing/unit-test-conventions.md`,
 to come back down with the split tracked as #7177). #7135 measured shard C at
@@ -5376,7 +5409,7 @@ also take
 failing when `meson test --suite agent --test-args '[tag]'` appends a second
 positional spec. It does not make that a targeted run: Catch2 binds the extra
 spec to the LAST comma-separated OR term only, so it is exact only for the
-comma-free shards C, D and F, it widens shards A, B and E, and a mistyped tag is not loud. Run the binary
+comma-free shards C, D, F, G and H, it widens shards A, B and E, and a mistyped tag is not loud. Run the binary
 directly for a targeted run (`build-*/tests/yuzu_agent_tests '[tag]'`, see
 `docs/build-guide.md` "Direct binary invocation"). Repro (2026-10-01, Linux
 `build-linux/tests/yuzu_agent_tests`, `<shard spec> '[nonexistent_zzz]'
@@ -5416,9 +5449,9 @@ E under four overlapping test phases is an ESTIMATE, about 139 s (58% of 240 s),
 the agent shards degrade like the server suite, not a measurement.
 Shard F (#7877 R3 PR-A) is the dedicated `[r3chain]` shard for the Registry ancestor-chain
 cases, carved after E and before D. A new Registry chain case MUST carry `[r3chain]` (a case that
-does not runs in shard D, which has almost no headroom). F holds the 62 Windows chain cases of
-`test_spark_mechanism.cpp` and the 43 cross-platform pure model cases of
-`test_spark_registry_chain.cpp`, 105 cases in all, so it is non-empty on Linux and macOS (43
+does not runs in shard D, which has almost no headroom). F holds the 67 Windows chain cases of
+`test_spark_mechanism.cpp` and the 52 cross-platform pure model cases of
+`test_spark_registry_chain.cpp`, 119 cases in all, so it is non-empty on Linux and macOS (52
 cases) and the checker's `matched ZERO cases` guard holds there. The chain cases keep `[7877]`
 and every other tag; shards A, B, C and D carry `~[r3chain]`, so a `[r3chain]` case runs in F
 only, and F carries `~[f2sentinel]`, so E stays first. Shard D measured 118 s standalone on the
@@ -5430,6 +5463,7 @@ timeout, and the timeout is deliberately not raised.
 Measured on one Windows rig (an elevated Administrator token, December 2026), at 99 cases in F (three
 more, two cause-text model cases and the W10h Windows case, made it 102, and three further model
 cases of the last review round (a cut-rules case, a wide-character case and a scenario) make it 105;
+one later Windows case (#9604) makes it 106 and the later #9604 cases (model and Windows) make it 119, totals with no timing in this paragraph;
 the 102-case total was timed once, and the 105-case total in the two bursts of four whole-suite runs described below), under the real
 concurrent arrangement (`meson test --suite agent --num-processes 4`, the environment variable
 `YUZU_R3_REQUIRE_QUIET` unset, as CI runs it), three consecutive whole-suite runs of the final tree,
@@ -5517,10 +5551,34 @@ direct-child change of the node every chain shares (the exception is the first c
 notes on shard F above record that sibling writers under `HKCU\Software` have broken exact-count checks, so this is not
 a new class of exposure, but the entry has not been run concurrently with the other shards.
 
+Shard G is the dedicated `[imprint]` shard for the Imprint plugin's cases, carved first, ahead of E, F and D. A new Imprint
+case MUST carry `[imprint]` (a case that does not runs in shard C, the complement). The set opens a SQLite file for
+each case, which costs most on Windows, and shard C sat at 444 s to 480 s of its 480 s on the Windows MSVC debug leg, so
+the cases do not join it. G is non-empty on every platform. The budget is at most 120 s standalone on the rig (50% of
+240 s); past that G is split, never given a longer timeout. Measured, with scope: on a Mac (macOS debug, a build of
+`ea647e47d8`, not a CI runner) 320 `[imprint]` cases ran in 16.7 s standalone and the meson entry took 47 s with other
+work on the host. The Windows MSVC debug figure for G is not measured: the only Windows reading is from before the carve
+(270 Imprint cases took 38.8 s of the 473 s shard C ran in one lab run of `35cd3623c9`, about 8%, on a host that also ran a
+build and a Linux leg, where the cases common to that run and to two lab runs of `dev` took 1.26 to 1.32 times as long), so it is
+likely an overestimate of the cost the carve moves, and not G's own time. The first Windows CI run of G replaces this paragraph's
+figure.
+
+Shard H is the dedicated `[echo]` shard for the Echo plugin's dispatcher cases, carved first, ahead of G, E, F and D. In
+`yuzu_agent_tests` the one source carrying `[echo]` is `tests/unit/test_echo_local_dispatcher.cpp`: 15 cases, each starting
+the real Echo plugin over its own SQLite store. A new case there MUST carry `[echo]` (one that does not runs in shard C, the
+complement). The other Echo sources are in the separate `yuzu_echo_tests` binary, suite `echo`. H is non-empty on every
+platform. Shard C ended at 480.12 s to 480.13 s of its 480 s on the Windows MSVC debug leg in three lab runs of the Imprint
+reconcile change (491 s with no limit), and its slowest stretches are these cases, so they do not join it. C keeps its 480 s
+and the split stays tracked as #7177. Measured, with scope: the Windows MSVC debug run of shard C at `dd2bfb0797` (a lab run of
+another change on 2026-12-16; C timed out at 480.12 s with 7,688 of its 8,113 cases logged, and the other agent shards ran
+beside it) timed 13 of the 15 cases at 144.4 s together. At the carve's head the same leg (Windows MSVC debug, a lab run, 2026-12-19) timed C at 347.85 s of 480 s and H at 187.49 s of 240 s (78%); H alone, one process, a quiet box, took 183.07 s (76%). The five longest cases alone were 41.4, 25.0, 21.9, 13.8 and 13.3 s, and about 4 s of every plugin start is a fixed wait. That is above the 120 s standalone budget (50% of 240 s) the dedicated shards keep, so H is over budget on Windows and is never given a longer timeout. On a Mac (macOS debug, a build of `f32cfd8ca0`, not a CI runner) the 15 cases ran in 2.4 s.
+
 Partition rule and measured balance live in the comment above the entries in
 `tests/meson.build`: a case runs in the lowest-numbered shard holding any of its
-tags (except the dedicated shards D, E and F, which are carved first, in the order E, F, D: every
-other shard carries `~[f2sentinel]`, so an `[f2sentinel]` case runs in E whatever other
+tags (except the dedicated shards H, G, D, E and F, which are carved first, in the order H, G, E, F, D: H holds the
+`[echo]` cases and every other shard carries `~[echo]`, so an `[echo]` case runs in H whatever other tags it has; G holds the
+`[imprint]` cases and every shard but H and G carries `~[imprint]`, so an `[imprint]` case without `[echo]` runs in G whatever other tags it has;
+every shard but H, G and E carries `~[f2sentinel]`, so an `[f2sentinel]` case without `[echo]` or `[imprint]` runs in E whatever other
 tags it has, F comes next with `~[r3chain]` on A, B, C and D, so an `[r3chain]` case without
 `[f2sentinel]` runs in F whatever other tags it has, and shards A, B and C carry `~[7877]`, so a
 `[7877]` case without `[f2sentinel]` or `[r3chain]` runs in D whatever other tags it has), shard C is the AND-NOT

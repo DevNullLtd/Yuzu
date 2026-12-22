@@ -165,18 +165,17 @@ enum class AuthorityVerdict : std::uint8_t {
     Unknown, ///< it could not be told: the request is held, never sent
 };
 
-/// Is the principal that submitted a request still allowed to have it sent? The securable that
-/// will answer this arrives with the submit surface (PR 1.8); until then server.cpp wires "the
-/// principal still holds the Administrator role on an active account" (the first release is
-/// administrator-only).
+/// Is the principal that submitted a request still allowed to have it sent? The submit surface
+/// answers it with OutboundSubmitterAuthority (outbound_submitter_authority.hpp): the principal
+/// still holds `OutboundRequest:Execute` on an active local account. A federated submitter (its
+/// id contains a colon) is refused by the sender itself before it asks.
 class SubmitterAuthority {
 public:
     virtual ~SubmitterAuthority() = default;
     [[nodiscard]] virtual AuthorityVerdict check(std::string_view submitter) const = 0;
 };
 
-/// A SubmitterAuthority that asks a function: how server.cpp wires the administrator check, and how
-/// a test supplies its own.
+/// A SubmitterAuthority that asks a function: how a test supplies its own check.
 class FunctionSubmitterAuthority final : public SubmitterAuthority {
 public:
     explicit FunctionSubmitterAuthority(std::function<AuthorityVerdict(std::string_view)> fn)

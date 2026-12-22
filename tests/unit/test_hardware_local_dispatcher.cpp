@@ -13,6 +13,7 @@
 #include <yuzu/plugin.hpp>
 
 #include "local_dispatcher.hpp"
+#include "test_getenv.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -72,7 +73,7 @@ std::vector<std::string> split_pipes(const std::string& row) {
 
 // Under `meson test` a missing plugin means the build is broken -- never "All tests passed".
 void require_plugin_or_skip() {
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
         FAIL("hardware plugin library not found under meson test -- the plugin did not build, or "
              "link_depends does not order it before this test");
     WARN("hardware plugin library not found -- skipping (run from the build root)");
@@ -87,7 +88,7 @@ std::optional<LoadedPlugin> load_plugin() {
     const fs::path rel =
         fs::path{"agents"} / "plugins" / "hardware" / (std::string{"hardware"} + kPluginExt);
     std::vector<fs::path> candidates;
-    if (auto* root = std::getenv("MESON_BUILD_ROOT")) candidates.push_back(fs::path{root} / rel);
+    if (auto* root = yuzu::test::get_env("MESON_BUILD_ROOT")) candidates.push_back(fs::path{root} / rel);
     for (const char* dir : {".", "..", "build-macos", "build-windows", "build-linux"})
         candidates.push_back(fs::path{dir} / rel);
     for (const auto& p : candidates) {
@@ -197,23 +198,25 @@ TEST_CASE("hardware plugin (macos): swap is read from the sysctl", "[hardware][a
     auto result = dispatcher.run(plugin->descriptor, "swap");
     CHECK(result.rc == 0);
     const auto rows = captured_rows(result.captured);
-    REQUIRE_FALSE(rows.empty());
-    // A native sysctl has no environmental failure: any other answer is a broken read.
+    // A native sysctl has no environmental failure: any other answer is a broken read. A Mac
+    // always answers one swap row, whatever the total.
+    REQUIRE(rows.size() == 2);
     CHECK(rows[0] == "status|swap|supported|-");
     CHECK(result.result_status == YUZU_RESULT_STATUS_OK);
     CHECK(result.result_provenance.empty());
-    for (std::size_t i = 1; i < rows.size(); ++i) {
-        INFO("row: " << rows[i]);
-        const auto f = split_pipes(rows[i]);
-        REQUIRE(f.size() == 5);
-        CHECK(f[0] == "swap");
-        CHECK(f[4] == "sysctl");
-    }
+    const auto f = split_pipes(rows[1]);
+    REQUIRE(f.size() == 5);
+    CHECK(f[0] == "swap");
+    CHECK(f[2].find_first_not_of("0123456789") == std::string::npos);
+    CHECK_FALSE(f[2].empty());
+    CHECK(f[3].find_first_not_of("0123456789") == std::string::npos);
+    CHECK_FALSE(f[3].empty());
+    CHECK(f[4] == "sysctl");
 }
 #endif // __APPLE__
 
 #if !defined(_WIN32)
-TEST_CASE("hardware plugin: cpu and dimm rows carry the appended columns (macOS '-', Linux a value or '-')",
+TEST_CASE("hardware plugin: cpu rows carry the appended columns (macOS '-', Linux a value or '-')",
           "[hardware][actions]") {
     auto plugin = load_plugin();
     if (!plugin) return require_plugin_or_skip();
@@ -241,6 +244,16 @@ TEST_CASE("hardware plugin: cpu and dimm rows carry the appended columns (macOS 
             CHECK(std::all_of(f[7].begin(), f[7].end(), [](char c) { return c >= '0' && c <= '9'; }));
 #endif
     }
+}
+
+// Real host: the memory action runs system_profiler (macOS) or dmidecode (Linux), so it is not part of
+// the default suite (the same hidden tag as the other cases that spawn a real tool).
+TEST_CASE("hardware plugin: dimm rows carry the appended columns (macOS '-', Linux a value or '-')",
+          "[hardware][actions][.live_tools]") {
+    auto plugin = load_plugin();
+    if (!plugin) return require_plugin_or_skip();
+
+    yuzu::agent::LocalDispatcher dispatcher;
 
     auto mem = dispatcher.run(plugin->descriptor, "memory");
     CHECK(mem.rc == 0);
