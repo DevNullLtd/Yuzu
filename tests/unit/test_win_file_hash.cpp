@@ -1499,7 +1499,7 @@ TEST_CASE("a null or invalid handle is unknown with ERROR_INVALID_HANDLE, never 
     }
 }
 
-TEST_CASE("a handle that is not a disk file (a pipe) is unknown with the OS code and reads nothing",
+TEST_CASE("a handle that is not a disk file (a pipe) is not_regular and reads nothing",
           "[win_file_hash][bounded_os_call][agent]") {
     HANDLE read_end = INVALID_HANDLE_VALUE;
     HANDLE write_end = INVALID_HANDLE_VALUE;
@@ -1508,8 +1508,8 @@ TEST_CASE("a handle that is not a disk file (a pipe) is unknown with the OS code
     const TestHandle writer{write_end};
     const auto r = hash_of(reader.h);
     CHECK(r.status == BoundedStatus::Completed);
-    CHECK(r.outcome == HandleHashOutcome::unknown);
-    CHECK(r.os_error != 0);
+    CHECK(r.outcome == HandleHashOutcome::not_regular);
+    CHECK(r.os_error == 0);
     CHECK(r.hex.empty());
     CHECK(r.bytes_hashed == 0);
 }
