@@ -23,10 +23,9 @@
  */
 #pragma once
 
-#include <format>
 #include <string>
 
-#include <yuzu/string_utils.hpp> // yuzu::util::safe_output_field (plg-H1)
+#include "wifi_parsers.hpp" // WifiConnectedRow, format_connected_row: the one seven-cell writer
 
 namespace yuzu::wifi {
 
@@ -39,6 +38,7 @@ struct WifiConnection {
     std::string ssid;             // valid only when ssid_available
     std::string bssid;            // empty when name unavailable / not associated
     int rssi = 0;                 // dBm; 0 when not associated
+    int noise = 0;                // dBm (CWInterface noiseMeasurement); 0 when not associated or unread
     int channel = 0;              // 0 when not associated
     std::string security;         // human-readable; empty when unknown
     std::string interface;        // e.g. "en0"; empty when no Wi-Fi hardware
@@ -46,7 +46,7 @@ struct WifiConnection {
 
 // Formats the macOS `connected` action output line from a WifiConnection.
 // Single source of truth for the record contract, in the established macOS field
-// order: SSID | RSSI | Security | BSSID | Channel. An associated link whose SSID
+// order: SSID | RSSI | Security | BSSID | Channel | Channel | Noise (dBm). An associated link whose SSID
 // name is unavailable (usually Location Services withholding on 14+, sometimes a
 // hidden SSID) reports "<ssid-withheld>" (an honest connection), never a false
 // "Not connected". Pure — unit-tested cross-platform.
@@ -60,12 +60,17 @@ struct WifiConnection {
 // branch applies (users desc, certificates subject/issuer, event_logs message).
 inline std::string format_connected_record(const WifiConnection& c) {
     if (!c.associated)
-        return "connected|none|Not connected|0|none|none";
-    const std::string ssid =
-        c.ssid_available ? yuzu::util::safe_output_field(c.ssid) : "<ssid-withheld>";
-    return std::format("connected|{}|{}|{}|{}|{}", ssid, c.rssi,
-                       c.security.empty() ? "Unknown" : yuzu::util::safe_output_field(c.security),
-                       c.bssid.empty() ? "-" : yuzu::util::safe_output_field(c.bssid), c.channel);
+        return format_connected_status("none", "Not connected");
+    WifiConnectedRow row;
+    row.ssid = c.ssid_available ? c.ssid : "<ssid-withheld>";
+    row.signal = std::to_string(c.rssi);
+    row.security = c.security.empty() ? "Unknown" : c.security;
+    row.bssid = c.bssid.empty() ? "-" : c.bssid;
+    row.connection = std::to_string(c.channel); // cell 5: the channel number, as on every macOS record
+    row.channel = channel_cell(std::to_string(c.channel));
+    // A noise floor is a negative dBm figure; zero or positive is no reading.
+    row.noise = c.noise < 0 ? std::to_string(c.noise) : "-";
+    return format_connected_row(row);
 }
 
 #ifdef __APPLE__
