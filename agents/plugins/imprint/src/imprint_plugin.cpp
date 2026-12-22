@@ -269,7 +269,7 @@ public:
                 return 0;
             },
             [&] {
-                release();
+                stop_load(); // first: it holds no allocation, so nothing can stop it before the join
                 spdlog::error("Imprint: init failed; the plugin is not loaded");
             });
         if (rc != 0)
@@ -277,29 +277,7 @@ public:
         return {};
     }
 
-    void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {
-        std::unique_ptr<imprint::MaintenanceWorker> worker;
-        std::shared_ptr<imprint::ImprintDb> db;
-        {
-            std::lock_guard lock(mu_);
-            worker = std::move(worker_);
-            db = std::move(db_);
-            steps_->latch(); // a hash in flight ends at its next read, before the stop request; no later step starts
-            // a lookup waiting for the worker is answered with what the store holds: the old owner closes its queue
-            lookups_ = imprint::LookupQueueOwner::ended();
-        }
-        if (db)
-            db->request_stop(); // the store's statements and lock waits end before the join
-        // The worker's destructor signals its thread and joins it. A nap ends on the stop request and a step
-        // between its batches. A listing, stamp, hash or mount table read is a bounded agent-core call that the
-        // cancel flag ends within the give-up grace, stalled in the kernel or not; the Windows volume list and
-        // the load reading return at their own deadlines, and the free-space probe is a bounded call too. A
-        // store statement or lock wait ends on request_stop; a system call that itself blocks inside SQLite or
-        // the file system holds the worker and this join until it returns, or until the agent's shutdown deadline
-        // ends the process (ADR-3019 D6). The store closes after.
-        worker.reset();
-        db.reset();
-    }
+    void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override { stop_load(); }
 
     int execute(yuzu::CommandContext& ctx, std::string_view action,
                 yuzu::Params params) override {
@@ -355,15 +333,32 @@ private:
             imprint::kTickInterval);
     }
 
-    /// Drops the worker (its destructor joins the thread) and the store.
-    void release() {
-        std::lock_guard lock(mu_);
-        steps_->latch();
-        lookups_ = imprint::LookupQueueOwner::ended();
-        if (db_)
-            db_->request_stop();
-        worker_.reset();
-        db_.reset();
+    /// Ends the load: shutdown calls it, and so does the handler of a failed init. It allocates nothing, so nothing
+    /// in it can throw and none of it can be skipped: the mutex, moves, the step latch, the store's stop request and
+    /// destructors only.
+    void stop_load() noexcept {
+        std::unique_ptr<imprint::MaintenanceWorker> worker;
+        std::shared_ptr<imprint::ImprintDb> db;
+        {
+            std::lock_guard lock(mu_);
+            worker = std::move(worker_);
+            db = std::move(db_);
+            steps_->latch(); // a hash in flight ends at its next read, before the stop request; no later step starts
+            // a lookup waiting for the worker is ended: dropping its owner closes the queue, and it is empty until the
+            // next start
+            lookups_.reset();
+        }
+        if (db)
+            db->request_stop(); // the store's statements and lock waits end before the join
+        // The worker's destructor signals its thread and joins it. A nap ends on the stop request and a step
+        // between its batches. A listing, stamp, hash or mount table read is a bounded agent-core call that the
+        // cancel flag ends within the give-up grace, stalled in the kernel or not; the Windows volume list and
+        // the load reading return at their own deadlines, and the free-space probe is a bounded call too. A
+        // store statement or lock wait ends on request_stop; a system call that itself blocks inside SQLite or
+        // the file system holds the worker and this join until it returns, or until the agent's shutdown deadline
+        // ends the process (ADR-3019 D6). The store closes after.
+        worker.reset();
+        db.reset();
     }
 
     int do_configure(yuzu::CommandContext& ctx, yuzu::Params params) {
@@ -474,9 +469,10 @@ private:
         {
             std::lock_guard lock(mu_);
             db = db_;
-            lookups = lookups_->queue();
+            if (lookups_)
+                lookups = lookups_->queue();
         }
-        if (!db)
+        if (!db || !lookups)
             return finish_answer(ctx, imprint::find_failed("store_unavailable"), "store_unavailable");
         const auto store_dirs = store_dirs_of(*db);
         if (!store_dirs)
@@ -582,7 +578,8 @@ private:
     /// Why the latest baseline step could not go on, copied here after each tick (diagnostic only: `status` reads it).
     std::shared_ptr<NoteCell> note_{std::make_shared<NoteCell>()};
     std::shared_ptr<imprint::TagKeyCell> key_cell_{std::make_shared<imprint::TagKeyCell>()}; // the tag key's state, for status
-    /// The lookups waiting for the worker; one queue to a load, closed when the load ends (its owner goes).
+    /// The lookups waiting for the worker; one queue to a load, closed when the load ends (its owner goes) and empty
+    /// between a stop and the next start.
     std::unique_ptr<imprint::LookupQueueOwner> lookups_{imprint::LookupQueueOwner::open()};
     std::unique_ptr<imprint::MaintenanceWorker> worker_;
     std::string open_error_;

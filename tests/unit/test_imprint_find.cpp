@@ -1312,15 +1312,14 @@ TEST_CASE("imprint lookup queue: dropping its owner wakes a waiter with closed a
     CHECK(queue->post({8}, {}).error() == PostRefusal::closed);
 }
 
-TEST_CASE("imprint lookup queue: replacing its owner closes the queue it held, and an ended owner holds one that takes none",
+TEST_CASE("imprint lookup queue: replacing its owner closes the queue it held, and the new owner's queue takes tickets",
           "[imprint][find][queue]") {
     auto owner = LookupQueueOwner::open();
     const auto held = owner->queue();
     CHECK(held->post({1}, {}).has_value());
-    owner = LookupQueueOwner::ended(); // what a plugin does at shutdown and at release
-    CHECK_FALSE(held->post({2}, {}).has_value());
-    CHECK_FALSE(owner->queue()->post({3}, {}).has_value());
-    CHECK(LookupQueueOwner::open()->queue()->post({4}, {}).has_value());
+    owner = LookupQueueOwner::open(); // what a plugin does at its next start
+    CHECK(held->post({2}, {}).error() == PostRefusal::closed);
+    CHECK(owner->queue()->post({3}, {}).has_value());
 }
 
 TEST_CASE("imprint lookup queue: a posted ticket whose poster leaves frees its place, and one handed on stays",
