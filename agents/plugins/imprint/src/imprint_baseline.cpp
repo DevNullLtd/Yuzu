@@ -640,7 +640,9 @@ std::optional<TickOutcome> serve_lookup(const StepCtx& ctx, const std::vector<Sy
 /// The files a cut rehash batch left waiting, hashed at the step's next free turn: one read of which are still
 /// pending (a row that is not is dropped), then the pass's own body for the rest under the held digest position. A
 /// row leaves the list only once its result is stored, so one that was cut, found busy or refused as stale stays.
-/// Answers the tick's outcome when this step is spent on the list, and nothing when it is free to go on.
+/// Answers the tick's outcome when this step is spent on the list, and nothing when it is free to go on. A drain that
+/// ended on a busy device is not the step's end: a volume whose read stalled holds back no other volume's walk, so
+/// the listed rows stay and the step goes on to the walk and the pass.
 std::optional<TickOutcome> drain_rehash_left(const StepCtx& ctx, const std::vector<SyncedUnit>& synced,
                                              const ExclusionPolicy& policy, const fsr::GovernorLimits& limits,
                                              fsr::LoadTracker* load, std::vector<int64_t>& left) {
@@ -665,6 +667,8 @@ std::optional<TickOutcome> drain_rehash_left(const StepCtx& ctx, const std::vect
     const auto ended = digest_files(
         ctx, synced, policy, limits, load, *pending, [&](const PendingFile&) { return held; },
         [&](const PendingFile& file) { std::erase(left, file.file_row); });
+    if (ended == BatchOutcome::yielded)
+        return std::nullopt;
     return ended ? tick_of(*ended) : TickOutcome::more;
 }
 

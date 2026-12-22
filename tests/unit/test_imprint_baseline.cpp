@@ -3456,6 +3456,20 @@ TEST_CASE("imprint baseline: a left file whose next hash answers busy stays list
     CHECK(r.step_state.rehash_left.size() == 1);
 }
 
+TEST_CASE("imprint baseline: a left file whose hash answers busy holds back no volume still to walk",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    LookupQueue queue;
+    cut_rehash(r, queue);
+    // the volume has a pass to walk, begun as a step begins one: from the identity the store holds
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, r.progress().volume_identity, r.now).value() == FencedWrite::stored);
+    const BaselineProgress before = r.progress();
+    r.hasher = answering(r, HashKind::busy, false);
+    CHECK(r.step() == TickOutcome::more); // the walk took the step
+    CHECK_FALSE(r.progress() == before);
+    CHECK(r.step_state.rehash_left.size() == 1); // the row waits for the next step
+}
+
 TEST_CASE("imprint baseline: a left file whose fenced write is stale stays listed",
           "[imprint][baseline][lookup][rehash][fence]") {
     Rig r;
