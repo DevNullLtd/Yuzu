@@ -18070,11 +18070,11 @@ void RestApiV1::register_routes(
                       auto session = auth_fn(req, res);
                       if (!session)
                           return;
-                      // The MCP twin create_result_set_from_inventory_query is Inventory:Write,
-                      // which the supervised tier tickets; this route materializes the same
-                      // durable set, so it refuses a supervised token the same way. The read
-                      // permission below is unchanged for every other caller.
-                      if (session->mcp_tier == "supervised" &&
+                      // The MCP twin create_result_set_from_inventory_query is Inventory:Write and
+                      // this route materializes the same durable set, so every tiered token meets
+                      // the same tier rule here (readonly and operator refused, supervised
+                      // ticketed). The read permission below is unchanged for untiered callers.
+                      if (!session->mcp_tier.empty() &&
                           !tier_ok(req, res, *session, "Inventory", "Write"))
                           return;
                       // SECURITY (CWE-862, missing authorization) — guardian-
@@ -20407,10 +20407,18 @@ void RestApiV1::register_routes(
                  res.set_content(catalog.json, "application/json");
              });
 
+    // Not a gate: it refuses nothing (the response is discarded and the route's own gate answers).
+    // It decides only whether stored Guardian state may be consulted for the audit-only fact, so a
+    // caller who cannot read that state learns nothing from the refusal it gets.
+    auto may_read_guardian = [perm_fn](const httplib::Request& req) -> bool {
+        httplib::Response discarded;
+        return perm_fn(req, discarded, "GuaranteedState", "Read");
+    };
+
     sink.Post("/api/v1/guaranteed-state/rules", [auth_fn, perm_fn, audit_fn, step_up_fn,
                                                  guaranteed_state_store,
                                                  iso_now,
-                                                 deny_fleet_wide_service_scoped, baseline_store](
+                                                 deny_fleet_wide_service_scoped, baseline_store, may_read_guardian](
                                                      const httplib::Request& req,
                                                      httplib::Response& res) {
         // Same confinement gap as the read routes above, on the mutating
@@ -20444,9 +20452,7 @@ void RestApiV1::register_routes(
         std::optional<guardian::AuditOnlyAdmissionScope> audit_only_scope;
         if (session->mcp_tier == "supervised") {
             auto fact = guardian::AuditFact::kNeedsTicket;
-            httplib::Response scratch; // Read decides whether stored state may be consulted
-            if (guardian::rule_create_body_is_audit_only(req.body) &&
-                perm_fn(req, scratch, "GuaranteedState", "Read")) {
+            if (guardian::rule_create_body_is_audit_only(req.body) && may_read_guardian(req)) {
                 // A rule id a deployed Baseline still lists (its rule was deleted) would put the
                 // new rule straight into the enforced set: that keeps its ticket.
                 const auto deployed = baseline_store && baseline_store->is_open()
@@ -21291,7 +21297,7 @@ void RestApiV1::register_routes(
     sink.Post("/api/v1/guaranteed-state/push", [auth_fn, perm_fn, audit_fn, step_up_fn,
                                                 guaranteed_state_store, baseline_store,
                                                 guardian_push_fn, deny_fleet_wide_service_scoped,
-                                                trusted_origins = csrf_trusted_origins_](
+                                                trusted_origins = csrf_trusted_origins_, may_read_guardian](
                                                     const httplib::Request& req,
                                                     httplib::Response& res) {
         // BLOCKING finding from external review (PR #3156): ITServiceOwner
@@ -21319,8 +21325,7 @@ void RestApiV1::register_routes(
         std::optional<guardian::AuditOnlyAdmissionScope> audit_only_scope;
         if (session->mcp_tier == "supervised") {
             auto fact = guardian::AuditFact::kUnreadable;
-            httplib::Response scratch; // Read decides whether stored state may be consulted
-            if (!perm_fn(req, scratch, "GuaranteedState", "Read")) {
+            if (!may_read_guardian(req)) {
                 fact = guardian::AuditFact::kNeedsTicket;
             } else if (guaranteed_state_store && baseline_store && baseline_store->is_open()) {
                 const auto all_rules = guaranteed_state_store->list_rules();
