@@ -156,8 +156,8 @@ TEST_CASE("processes filters: a name the kernel may have cut does not rule its p
     CHECK(judged("systemd-resolve", "systemd-resolve") == V::yes);
     CHECK(judged("systemd-resolv", "systemd-resolv") == V::yes);
     CHECK(judged("systemd-resolved", "systemd-resolv") == V::no); // 14 bytes are whole
-    CHECK(judged("systemd-resolved", "systemd-networ") == V::no);
-    CHECK(judged("systemd-resolved", "systemd-network") == V::no); // not a prefix
+    CHECK(judged("systemd-resolved", "systemd-networ") == V::no); // 14 bytes are whole
+    CHECK(judged("systemd-resolved", "systemd-network") == V::unevaluated); // no image was read
     CHECK(judged("systemd-resolved", "systemd-resolve", pf::NameSource::windows) == V::no);
     CHECK(judged("sshd", "nginx") == V::no);
 
@@ -165,7 +165,7 @@ TEST_CASE("processes filters: a name the kernel may have cut does not rule its p
     CHECK(judged("resolved", "systemd-resolve") == V::unevaluated);
     CHECK(judged("shell-calendar-server", "gnome-shell-cal") == V::unevaluated);
     CHECK(judged("nginx", "systemd-timesyn") == V::unevaluated); // one byte in common is enough
-    CHECK(judged("cron", "systemd-timesyn") == V::no);
+    CHECK(judged("cron", "systemd-timesyn") == V::unevaluated); // it can lie wholly after the cut
 
     // The same text against a name that is whole.
     CHECK(judged("resolved", "systemd-resolv") == V::no); // 14 bytes
@@ -193,7 +193,7 @@ TEST_CASE("processes filters: a name cut inside a UTF-8 character does not rule 
     CHECK(judged("x\xF0\x9F\x98\x80-menu", "app-bar-de-x___") == V::unevaluated);
     // The value begins with the split character.
     CHECK(judged("\xC3\xA9-menu", "app-bar-de-caf_") == V::unevaluated);
-    CHECK(judged("menu", "app-bar-de-caf_") == V::no);
+    CHECK(judged("menu", "app-bar-de-caf_") == V::unevaluated);
 }
 
 TEST_CASE("processes filters: user is the owner id or the account name", "[processes][agent]") {
@@ -436,6 +436,64 @@ TEST_CASE("status_name: a 15-byte comm that starts with a space is still cut-nam
     stripped.name = std::string_view{"abcdefghijklmn"};
     stripped.name_may_be_cut = pf::may_be_cut(*stripped.name, pf::NameSource::linux_comm);
     CHECK(pf::matches(filters({{"name", "mnop"}}), stripped) == V::no);
+}
+
+TEST_CASE("uncut_from_image: the image's file name when it starts with the kept name",
+          "[processes][agent]") {
+    CHECK(pf::uncut_from_image("systemd-timesyn", "/usr/lib/systemd/systemd-timesyncd") ==
+          "systemd-timesyncd");
+    CHECK(pf::uncut_from_image("systemd-timesyn", "/usr/lib/systemd/systemd-timesyncd (deleted)") ==
+          "systemd-timesyncd");
+    CHECK(pf::uncut_from_image("abcdefghijklmno", "abcdefghijklmno") == "abcdefghijklmno");
+    // A cut inside a UTF-8 character: the kept name holds one stand-in for each byte left.
+    CHECK(pf::uncut_from_image("app-bar-de-caf_", "/opt/app-bar-de-caf\xC3\xA9-menu") ==
+          "app-bar-de-caf\xC3\xA9-menu");
+    CHECK(pf::uncut_from_image("app-bar-de-zx__", "/opt/app-bar-de-zx\xE2\x82\xAC-rate") ==
+          "app-bar-de-zx\xE2\x82\xAC-rate");
+    CHECK(pf::uncut_from_image("app-bar-de-caf?", "/opt/app-bar-de-caf\xC3\xA9-menu").has_value());
+    // The image is another file: a script and its interpreter, or a name the process set.
+    CHECK_FALSE(pf::uncut_from_image("myscript-runner", "/usr/bin/python3").has_value());
+    CHECK_FALSE(pf::uncut_from_image("systemd-timesyn", "/usr/lib/systemd/systemd-networkd")
+                    .has_value());
+    CHECK_FALSE(pf::uncut_from_image("systemd-timesyn", "").has_value());
+    CHECK_FALSE(pf::uncut_from_image("systemd-timesyn", "/usr/lib/systemd/").has_value());
+    CHECK_FALSE(pf::uncut_from_image("", "/usr/bin/x").has_value());
+    // A name that is only stand-ins is no prefix to speak of.
+    CHECK_FALSE(pf::uncut_from_image("___", "/usr/bin/abc").has_value());
+}
+
+TEST_CASE("processes filters: a cut name is judged against the image's name",
+          "[processes][agent]") {
+    const auto judged = [](const char* wanted, const char* image, bool no_image = false) {
+        pf::Subject s = shell();
+        s.name = "systemd-timesyn";
+        s.name_may_be_cut = true;
+        s.no_image = no_image;
+        const auto whole = pf::uncut_from_image(*s.name, image);
+        std::string held = whole.value_or("");
+        if (whole)
+            s.uncut_name = held;
+        return pf::matches(filters({{"name", wanted}}), s);
+    };
+    CHECK(judged("timesyncd", "/usr/lib/systemd/systemd-timesyncd") == V::yes); // after the cut
+    CHECK(judged("SYSTEMD-TIMESYNCD", "/usr/lib/systemd/systemd-timesyncd") == V::yes);
+    CHECK(judged("timesyn", "/usr/lib/systemd/systemd-timesyncd") == V::yes);
+    CHECK(judged("nginx", "/usr/lib/systemd/systemd-timesyncd") == V::no);
+    CHECK(judged("networkd", "/usr/lib/systemd/systemd-timesyncd") == V::no);
+    // A script whose image is its interpreter says nothing about the name.
+    CHECK(judged("timesyncd", "/usr/bin/python3") == V::unevaluated);
+    CHECK(judged("nginx", "/usr/bin/python3") == V::unevaluated);
+    CHECK(judged("timesyn", "/usr/bin/python3") == V::yes); // the kept name holds it
+    // No image to read: only a value that runs past the cut is left open.
+    CHECK(judged("timesyncd", "", true) == V::unevaluated);
+    CHECK(judged("nginx", "", true) == V::unevaluated); // one byte in common is enough
+    CHECK(judged("cron", "", true) == V::no);
+
+    // The kept name is whole: the image is not consulted.
+    pf::Subject whole = shell();
+    whole.name = "sshd";
+    whole.name_may_be_cut = false;
+    CHECK(pf::matches(filters({{"name", "sshd-session"}}), whole) == V::no);
 }
 
 TEST_CASE("not_listed: a listing the OS did not give is answered with its cause",

@@ -23,6 +23,7 @@
 #include <system_error>
 
 #include <account_names.hpp> // parse_uid_text, parse_sid_text
+#include <proc_perf.hpp>      // sanitize_comm: how a process name is written
 
 namespace yuzu::processes {
 
@@ -146,12 +147,37 @@ inline constexpr NameSource kHostDetailNames = NameSource::linux_comm;
     return false;
 }
 
+/// The whole name of a process whose kept name may be cut, read from its image: the image's file
+/// name, when it starts with the kept name (as sanitize_comm writes it, up to three trailing
+/// characters standing for a UTF-8 character the cut split dropped). A process whose image is
+/// another file (a script run by its interpreter, a name the process set itself) has no such name.
+[[nodiscard]] inline std::optional<std::string> uncut_from_image(std::string_view kept,
+                                                                 std::string_view image_path) {
+    constexpr std::string_view kDeleted = " (deleted)";
+    if (image_path.ends_with(kDeleted))
+        image_path.remove_suffix(kDeleted.size());
+    const std::string_view file = image_path.substr(image_path.find_last_of('/') + 1);
+    if (kept.empty() || file.empty())
+        return std::nullopt;
+    std::string whole = yuzu::shared::proc_perf::sanitize_comm(file);
+    for (int split = 0; split <= 3 && !kept.empty(); ++split) {
+        if (whole.starts_with(kept))
+            return whole;
+        if (kept.back() != '_' && kept.back() != '?')
+            break;
+        kept.remove_suffix(1);
+    }
+    return std::nullopt;
+}
+
 /// What was read of one process. An unset member was not read.
 struct Subject {
     std::uint32_t pid{0};
     std::optional<std::string_view> name, owner_id, owner_name, path, sha256;
     std::optional<std::uint64_t> age_seconds;
     bool name_may_be_cut{false}; ///< may_be_cut() of the name and the source it was read from
+    /// The whole name, read from the image (uncut_from_image) when the kept name may be cut.
+    std::optional<std::string_view> uncut_name;
     /// The process has no executable image to read (a Linux kernel thread): a `path` or `sha256`
     /// filter rules it out, and no image path is resolved or hashed for it. An image that could
     /// not be read is NOT this: it stays unevaluated.
@@ -180,13 +206,18 @@ inline bool runs_past(std::string_view kept, std::string_view wanted) {
     return false;
 }
 
-/// The `name` filter. A name that may be cut cannot rule its process out when the value can start
-/// inside it and go on past the cut. Text that lies wholly after the cut is not in the kept name,
-/// so it is not matched.
+/// The `name` filter. The kept name is matched first. A name that may be cut is then matched as
+/// the image names it; where there is no such name, it cannot rule its process out, since the
+/// value can lie wholly after the cut. A process with no image keeps no more name than it has, so
+/// for it only a value that starts inside the kept name and goes on past the cut is left open.
 inline FilterVerdict name_is(const Subject& subject, const std::string& wanted_lower) {
     const FilterVerdict verdict = contains(subject.name, wanted_lower);
     if (verdict != FilterVerdict::no || !subject.name_may_be_cut)
         return verdict;
+    if (subject.uncut_name)
+        return contains(subject.uncut_name, wanted_lower);
+    if (!subject.no_image)
+        return FilterVerdict::unevaluated;
     const std::string held = ascii_lower(*subject.name);
     std::string_view kept{held};
     // A UTF-8 character the cut split leaves up to three bytes: as they are, or written as one '_'
