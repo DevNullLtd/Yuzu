@@ -8,6 +8,7 @@
 #include <processes_open_files_answer.hpp>
 
 #include <chrono>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -232,14 +233,17 @@ OpenDescriptorList listing(std::vector<ProcessDescriptors> processes) {
 
 pr::DosPath as_is(std::string_view name) { return {std::string{name}, false}; }
 
-/// The hash a test file answers: by path, the digest it holds; any other the marker.
+/// The hash a test file answers: the digest of its descriptor number when `by_number` holds one,
+/// else `field`.
 struct Hashes {
     std::string field = kDigest;
     bool budget_cut = false;
+    std::map<std::uint64_t, std::string> by_number;
     std::vector<std::uint64_t> asked;
     pr::DescriptorHash operator()(const ProcessDescriptors&, const OpenDescriptor& d) {
         asked.push_back(d.number);
-        return {field, budget_cut};
+        const auto own = by_number.find(d.number);
+        return {own == by_number.end() ? field : own->second, budget_cut};
     }
 };
 
@@ -331,11 +335,50 @@ TEST_CASE("open_files answer: the pid, kind and path filters run before any hash
     CHECK(summary_of(out)[16] == "1");
 }
 
+TEST_CASE("open_files answer: a path or a digest finds its row in the other process", "[processes][agent]") {
+    Hashes hashes;
+    hashes.by_number = {{3, kDigest}, {5, kOther}, {6, std::string(64, 'c')}};
+    const auto list = listing({process(10, {file(3, "/var/a")}),
+                               process(11, {file(5, "/var/b"), file(6, "/var/c")})});
+
+    // The path finds descriptor 5 of the second process, and nothing else is hashed.
+    auto out = answer(list, filters_of({{"path", "/var/b"}}), hashes);
+    REQUIRE(out.rows.size() == 2);
+    CHECK(out.rows[0].starts_with("descriptor|11|5|file|/var/b|linked|" + kOther));
+    CHECK(hashes.asked == std::vector<std::uint64_t>{5});
+    CHECK(summary_of(out)[14] == "complete");
+
+    // The digest finds the same row through the hash each file answers.
+    hashes.asked.clear();
+    out = answer(list, filters_of({{"sha256", kOther}}), hashes);
+    REQUIRE(out.rows.size() == 2);
+    CHECK(out.rows[0].starts_with("descriptor|11|5|file|/var/b|linked|" + kOther));
+    CHECK(hashes.asked == std::vector<std::uint64_t>{3, 5, 6});
+    CHECK(summary_of(out)[14] == "complete");
+}
+
+TEST_CASE("open_files answer: one cause in two processes is named once", "[processes][agent]") {
+    Hashes hashes;
+    auto list = listing({process(10, {file(3, "/a")}), process(11, {file(4, "/b")})});
+    list.processes[0].stalled = 1;
+    list.processes[1].stalled = 2;
+    auto out = answer(list, {}, hashes);
+    CHECK(summary_of(out)[15] == "handles_stalled");
+    CHECK(out.provenance == "processes:open_files:handles_stalled");
+
+    list = listing({process(10, {}, ProcessOutcome::refused), process(11, {}, ProcessOutcome::refused)});
+    out = answer(list, {}, hashes);
+    CHECK(summary_of(out)[15] == "process_refused");
+    CHECK(out.provenance == "processes:open_files:process_refused");
+}
+
 TEST_CASE("open_files answer: the sha256 filter regards regular files only", "[processes][agent]") {
     Hashes hashes;
     const auto list = listing({process(10, {file(3, "/a"), other_kind(4, DescriptorKind::socket, "socket:[1]"),
                                             other_kind(5, DescriptorKind::pipe, ""),
-                                            other_kind(6, DescriptorKind::device, "/dev/null")})});
+                                            other_kind(6, DescriptorKind::device, "/dev/null"),
+                                            other_kind(7, DescriptorKind::directory, "/var"),
+                                            other_kind(8, DescriptorKind::other, "anon_inode:[eventfd]")})});
     auto out = answer(list, filters_of({{"sha256", kDigest}}), hashes);
     REQUIRE(out.rows.size() == 2);
     CHECK(out.rows[0].starts_with("descriptor|10|3|file|/a|"));
@@ -459,6 +502,7 @@ TEST_CASE("open_files answer: a listing that did not read is one summary row wit
     Hashes hashes;
     for (const auto& [status, cause] :
          {std::pair{BoundedStatus::TimedOut, "deadline_exceeded"},
+          std::pair{BoundedStatus::Rejected, "deadline_exceeded"},
           std::pair{BoundedStatus::Busy, "call_in_progress"},
           std::pair{BoundedStatus::Abandoned, "abandoned_call_pending"}}) {
         const auto out = answer(listing({process(10, {file(3, "/a")})}), {}, hashes, true, status);
