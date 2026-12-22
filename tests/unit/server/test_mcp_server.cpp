@@ -23488,10 +23488,29 @@ TEST_CASE("MCP get_execution_targets: an unwired gate or tracker fails closed",
     CHECK(answer.at("error").at("code") == kInternalError);
     const auto& data = answer.at("error").at("data");
     CHECK_FALSE(data.at("correlation_id").get<std::string>().empty());
-    // An unwired gate cannot succeed on a retry; a missing tracker answers as a store fault does.
-    CHECK(data.at("retry_after_ms") == (no_gate ? nlohmann::json() : nlohmann::json(5000)));
+    // Neither an unwired gate nor an unwired tracker can succeed on a retry.
+    CHECK(data.at("retry_after_ms").is_null());
     CHECK(answer.dump().find("agent-secret") == std::string::npos);
     CHECK(rig.ts.audit_log.empty());
+}
+
+TEST_CASE("MCP get_execution_targets (#10834): an unwired tracker answers no retry hint and "
+          "carries a correlation id",
+          "[mcp][execution][targets][10834]") {
+    McpTestServer ts; // no tracker wired
+    ts.start("operator");
+    const auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":773,"params":{"name":"get_execution_targets",)"
+        R"("arguments":{"execution_id":"exec-1"}}})");
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body.at("error").at("code") == kInternalError);
+    CHECK(body.at("error").at("message") == "Execution tracker unavailable");
+    const auto& data = body.at("error").at("data");
+    CHECK_FALSE(data.at("correlation_id").get<std::string>().empty());
+    CHECK(data.at("retry_after_ms").is_null());
+    CHECK(ts.audit_log.empty());
 }
 
 TEST_CASE("MCP tools behind the fleet-read gate: an unwired gate answers an A4 error with error.data",

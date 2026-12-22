@@ -18570,9 +18570,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 // the rows it left.
                 const std::string cid = yuzu::server::detail::make_correlation_id();
                 if (!execution_tracker) {
+                    // No retry hint: the tracker is wired once, before any request is served, so a
+                    // retry finds it as unset as this call did.
                     res.set_content(
-                        a4_error(kInternalError, "Execution tracker unavailable", {},
-                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs, cid),
+                        a4_error(kInternalError, "Execution tracker unavailable", {}, -1, cid), // retry-hint-exempt: the tracker is not wired
                         "application/json");
                     return;
                 }
