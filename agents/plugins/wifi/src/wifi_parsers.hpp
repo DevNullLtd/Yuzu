@@ -30,6 +30,8 @@
  * the plugin wire-safety helper.
  */
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -646,6 +648,22 @@ inline std::string nm_security_flags_to_string(std::uint32_t wpa_flags, std::uin
     // purely because the host degraded from D-Bus to nmcli -- exactly the
     // cross-rung inconsistency the ordering above exists to prevent.
     return "Open";
+}
+
+// ── the ladder's time budget ──────────────────────────────────────────────
+
+// The deadline for the next rung of one action's ladder: the smaller of the per-tool deadline and
+// what is left of the action budget (`elapsed` since the action began), and nothing at all when
+// less than one whole second is left, so a rung never starts that the budget cannot cover and no
+// rung is granted more than remains. Pure: the caller passes the clock reading, so a fake
+// duration tests every branch. nullopt = skip this rung and every later one.
+inline std::optional<std::chrono::milliseconds> rung_deadline(std::chrono::milliseconds elapsed,
+                                                              std::chrono::seconds budget,
+                                                              std::chrono::seconds per_tool) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(budget) - elapsed;
+    if (left < std::chrono::seconds{1})
+        return std::nullopt;
+    return std::min(std::chrono::duration_cast<std::chrono::milliseconds>(per_tool), left);
 }
 
 // ── argv vectors, as pure data ────────────────────────────────────────────

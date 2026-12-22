@@ -28,6 +28,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
+
 #include <algorithm>
 
 using namespace yuzu::wifi;
@@ -622,4 +624,26 @@ TEST_CASE("wifi: nm_ap_to_connected_row — an empty interface name defaults to 
     NmAccessPointProps ap;
     auto row = nm_ap_to_connected_row(ap, "");
     CHECK(row.connection == "-");
+}
+
+// ── rung_deadline: the ladder's time budget (fake durations, no clock) ──────
+
+TEST_CASE("wifi: rung_deadline grants the per-tool deadline while the budget covers it", "[wifi]") {
+    using namespace std::chrono_literals;
+    CHECK(rung_deadline(0ms, 45s, 20s) == 20000ms);
+    CHECK(rung_deadline(25s, 45s, 20s) == 20000ms); // exactly covered
+}
+
+TEST_CASE("wifi: rung_deadline never grants more than remains", "[wifi]") {
+    using namespace std::chrono_literals;
+    CHECK(rung_deadline(30s, 45s, 20s) == 15000ms);
+    CHECK(rung_deadline(44s, 45s, 20s) == 1000ms);
+    CHECK(rung_deadline(43999ms, 45s, 20s) == 1001ms);
+}
+
+TEST_CASE("wifi: rung_deadline grants nothing once under one whole second is left", "[wifi]") {
+    using namespace std::chrono_literals;
+    CHECK_FALSE(rung_deadline(44001ms, 45s, 20s).has_value()); // 999 ms left
+    CHECK_FALSE(rung_deadline(45s, 45s, 20s).has_value());     // spent
+    CHECK_FALSE(rung_deadline(90s, 45s, 20s).has_value());     // overspent
 }
