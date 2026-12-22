@@ -108,3 +108,38 @@ split `[9604]` out then if CI shows a timeout risk. This box is one runner, not 
 | `yuzu-9604-h1fix3-a-r3chain.log` | `c519968e3be4fabc` |
 | `yuzu-9604-h1fix3-a-ch2-1.log` | `7c68b7fa4549666f` |
 | `yuzu-9604-h1fix3-shardB.log` | `aec4e01a2bf89c37` |
+
+## Mid-check rename run (commit `994895120e`)
+
+Author-run on the same box, one run of the mutant, five of each case. The new case is "an ancestor
+renamed while a held check is parked is not answered as a held Same": the held check is parked ahead
+of its name read (the name hook), an ancestor is renamed and the path re-created, and the check is
+released. The check reads the moved tree's name, falls through, and the by-path check faults the
+watch as moved.
+
+| Run | Result |
+|---|---|
+| compile (MSVC, rc 0) | 26 s |
+| the new case | 5 of 5 passed, 20 assertions each |
+| the confirmation-window case, with the added `name_names_key` check | 5 of 5 passed |
+| `[9604]` | 3 of 3 runs passed, 17 cases, 692 assertions, 26 s each |
+| mutant: `held_answer` returns `Same` whatever the name compare says | the new case failed 1 of 14 assertions (the wait for the moved fault), the confirmation-window case failed 2 of 25 |
+
+Not covered: the by-path "renamed ancestor falls through" case was not run against the mutant (its
+name contains a comma, which Catch2 reads as a filter separator, so the filter matched nothing:
+exit code 2, no case run); the mutation run proves the new case can fail, not that the older one
+can. A rename landing after the name read is reasoned (the nodes were registered again before the
+read, so the rename fires one and owes another verification; lexical pin 17 holds that order), not
+measured. The mutant was built in the checkout and reverted (`git checkout -- <file>`, status clean,
+rebuilt rc 0) before the lock was released.
+
+| File | Hash |
+|---|---|
+| `yuzu-9604-h1fix4-run.log` | `bac5dd218d48cfa4` |
+| `yuzu-9604-h1fix4-compile.log` | `e1c6fe777a06253b` |
+| `yuzu-9604-h1fix4-mid-1.log` | `c2d08ed38a27c6b3` |
+| `yuzu-9604-h1mut-run.log` | `c4c035572a9b47b4` |
+| `yuzu-9604-h1mut-compile.log` | `7185a72e256fa3a9` |
+| mutant log, the new case | `999b599d7f5ad7c0` |
+| mutant log, the confirmation-window case | `d625b779a96e0171` |
+| mutant log, the filter that matched nothing | `5b8cbb3069c2d8c1` |
