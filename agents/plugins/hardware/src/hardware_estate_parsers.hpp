@@ -44,6 +44,7 @@
 #include <yuzu/string_utils.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -245,6 +246,56 @@ inline void note_walk_fault(const yuzu::shared::smbios::SmbiosTable& table, Repo
     r.rows.push_back("baseboard|" + clean_identity_opt(b.manufacturer) + "|" +
                      clean_identity_opt(b.product) + "|" + clean_identity_opt(b.serial) + "|" +
                      std::string{source});
+    detail::note_walk_fault(table, r);
+    return r;
+}
+
+// -- model_name -----------------------------------------------------------------------------
+
+/// The sold name of a machine from the three system-information strings (SMBIOS type 1 or the sysfs
+/// `sys_vendor` / `product_name` / `product_version` attributes). Each is cleaned first, so a
+/// placeholder or empty string is `-`. A LENOVO machine (ASCII case-insensitive) carries the sold
+/// name ("ThinkPad X1 Carbon Gen 11") in the version field and a part number in the product field,
+/// so the version wins when it is real; every other vendor uses the product field.
+// ponytail: one vendor rule; add a vendor when a capture shows its product field is not the sold name.
+[[nodiscard]] inline std::string model_name_from_system(std::string_view manufacturer,
+                                                        std::string_view product,
+                                                        std::string_view version) {
+    const std::string vendor = clean_identity(manufacturer);
+    const std::string ver = clean_identity(version);
+    constexpr std::string_view kLenovo = "lenovo";
+    const bool lenovo =
+        vendor.size() == kLenovo.size() &&
+        std::ranges::equal(vendor, kLenovo, [](char a, char b) {
+            return std::tolower(static_cast<unsigned char>(a)) == b;
+        });
+    return lenovo && ver != "-" ? ver : clean_identity(product);
+}
+
+/// model_name|<name>|<source>. A name that is `-` after cleaning is `unavailable` with no row, so an
+/// empty firmware string never reads as a value.
+[[nodiscard]] inline Report model_name_report(std::string_view name, std::string_view source,
+                                              std::string_view absent_token) {
+    if (name == "-")
+        return Report::failure(Outcome::unavailable, std::string{absent_token});
+    Report r;
+    r.rows.push_back("model_name|" + std::string{name} + "|" + std::string{source});
+    return r;
+}
+
+/// The SMBIOS type 1 read behind the Windows leg (and any table rung): rule plus report.
+[[nodiscard]] inline Report model_name_report(const yuzu::shared::smbios::SmbiosTable& table,
+                                              std::string_view source = kSourceSmbios) {
+    if (auto bad = detail::undecoded(table, table.system, "smbios:system_malformed")) {
+        if (bad->outcome == Outcome::ok)
+            return Report::failure(Outcome::unavailable, "smbios:model_name_absent");
+        return *bad;
+    }
+    const auto& s = table.system.data;
+    Report r = model_name_report(model_name_from_system(s.manufacturer.value_or(""),
+                                                        s.product.value_or(""),
+                                                        s.version.value_or("")),
+                                 source, "smbios:model_name_absent");
     detail::note_walk_fault(table, r);
     return r;
 }

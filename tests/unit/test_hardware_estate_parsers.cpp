@@ -132,6 +132,61 @@ TEST_CASE("estate: an identity string is capped on a UTF-8 boundary", "[hardware
     CHECK(est::clean_identity(std::string(est::kMaxIdentityBytes, 'B')).size() == est::kMaxIdentityBytes);
 }
 
+// -- model name ------------------------------------------------------------------------------
+
+TEST_CASE("estate: model_name_from_system uses the version for Lenovo, the product otherwise",
+          "[hardware_estate]") {
+    // unequal product and version, so a swapped field fails
+    CHECK(est::model_name_from_system("LENOVO", "21HM0001US", "ThinkPad X1 Carbon Gen 11") ==
+          "ThinkPad X1 Carbon Gen 11");
+    CHECK(est::model_name_from_system("Lenovo", "21HM0001US", "ThinkPad X1") == "ThinkPad X1");
+    // a placeholder version falls to the product
+    CHECK(est::model_name_from_system("LENOVO", "21HM0001US", "To Be Filled By O.E.M.") == "21HM0001US");
+    CHECK(est::model_name_from_system("LENOVO", "21HM0001US", "") == "21HM0001US");
+    // other vendors use the product
+    CHECK(est::model_name_from_system("Dell Inc.", "Latitude 7440", "A01") == "Latitude 7440");
+    CHECK(est::model_name_from_system("", "Latitude 7440", "A01") == "Latitude 7440");
+    // nothing real anywhere
+    CHECK(est::model_name_from_system("LENOVO", "Default string", "Unknown") == "-");
+    CHECK(est::model_name_from_system("Dell Inc.", "", "A01") == "-");
+    // a pipe is neutralised
+    CHECK(est::model_name_from_system("Dell Inc.", "A|B", "") == "A\\|B");
+}
+
+TEST_CASE("estate: model_name_report writes the row, or unavailable with the absent token",
+          "[hardware_estate]") {
+    const est::Report ok = est::model_name_report("Latitude 7440", "smbios", "smbios:model_name_absent");
+    CHECK(ok.outcome == est::Outcome::ok);
+    REQUIRE(ok.rows.size() == 1);
+    CHECK(ok.rows[0] == "model_name|Latitude 7440|smbios");
+    CHECK(est::status_row_for("model_name", ok) == "status|model_name|supported|-");
+
+    const est::Report none = est::model_name_report("-", "smbios", "smbios:model_name_absent");
+    CHECK(none.outcome == est::Outcome::unavailable);
+    CHECK(none.token == "smbios:model_name_absent");
+    CHECK(none.rows.empty());
+}
+
+TEST_CASE("estate: model_name_report from a decoded SMBIOS table", "[hardware_estate]") {
+    smbios::SmbiosTable t;
+    t.system.status = smbios::Status::ok;
+    t.system.data.manufacturer = "LENOVO";
+    t.system.data.product = "21HM0001US";
+    t.system.data.version = "ThinkPad X1 Carbon Gen 11";
+    const est::Report r = est::model_name_report(t);
+    REQUIRE(r.rows.size() == 1);
+    CHECK(r.rows[0] == "model_name|ThinkPad X1 Carbon Gen 11|smbios");
+
+    smbios::SmbiosTable none; // clean walk, no type 1
+    CHECK(est::model_name_report(none).outcome == est::Outcome::unavailable);
+    CHECK(est::model_name_report(none).token == "smbios:model_name_absent");
+
+    smbios::SmbiosTable bad;
+    bad.system.status = smbios::Status::malformed;
+    CHECK(est::model_name_report(bad).token == "smbios:system_malformed");
+    CHECK(est::model_name_report(bad).outcome == est::Outcome::constrained);
+}
+
 // -- chassis / baseboard from SMBIOS ---------------------------------------------------------
 
 TEST_CASE("estate: chassis from the real Windows capture", "[hardware_estate]") {
