@@ -574,6 +574,35 @@ TEST_CASE("a page a kept pass was cut in after names were read moves the pass on
     CHECK(last.gaps[0].at == "/r");
 }
 
+TEST_CASE("slices that move only a kept pass count no stall: more of them in a row than the stall bound leave the source running",
+          "[certificates_resume][kept_pass]") {
+    PassRig rig;
+    rig.tree.add("/r/a.pem", pem_file(1));
+    const cd::ReadFn reader = cd::file_reader(cc::counting_root("/r"), rig.leg());
+    cd::Source src;
+    src.id = "test:/r";
+    src.kind = "file";
+    src.read = [&](const std::string& position, std::size_t items, std::size_t bytes) {
+        rig.stop_up = false;
+        return reader(position, items, bytes);
+    };
+    std::vector<cd::Source> plan = {src};
+    constexpr std::size_t kSlices = cd::kMaxSliceStalls + 4;
+    static_assert(kSlices < cd::kMaxPassSlices);
+    std::string cursor;
+    for (std::size_t n = 1; n <= kSlices; ++n) {
+        CAPTURE(n);
+        const cc::OneSlice slice = cc::run_one_slice(plan, nullptr, cursor);
+        REQUIRE_FALSE(slice.cursor.empty()); // the source is still running
+        CHECK(slice.cursor != cursor);       // the pass moved the position on
+        CHECK(std::ranges::none_of(slice.rows, [](const std::string& r) { return r.find("no_progress") != std::string::npos; }));
+        const auto decoded = cd::decode_cursor(slice.cursor, cc::test_key());
+        REQUIRE(decoded.has_value());
+        CHECK(decoded->stalls == 0);
+        cursor = slice.cursor;
+    }
+}
+
 TEST_CASE("a page cut at the first ask, or by a leg that keeps no pass, or by the device's load, is not a moved pass",
           "[certificates_resume][kept_pass]") {
     PassRig rig;

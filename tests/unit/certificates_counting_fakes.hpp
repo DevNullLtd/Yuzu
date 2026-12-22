@@ -459,6 +459,14 @@ struct SlicesRun {
     }
 };
 
+/// The key the slices of these tests seal their cursors under.
+[[nodiscard]] inline st::Key test_key() {
+    st::Key key{};
+    for (std::size_t i = 0; i < key.size(); ++i)
+        key[i] = static_cast<unsigned char>(0x42 + i);
+    return key;
+}
+
 /// What one slice wrote and the cursor it answered with (empty: the scan is done).
 struct OneSlice {
     SliceRows rows;
@@ -471,14 +479,11 @@ struct OneSlice {
 [[nodiscard]] inline OneSlice run_one_slice(std::vector<cd::Source>& plan, cd::CarrySlot* carry, const std::string& cursor,
                                             std::size_t slice_bytes = 1u << 20, std::size_t tail = 256u << 10,
                                             const std::function<void(cd::SliceEnv&)>& adjust = {}) {
-    st::Key key{};
-    for (std::size_t i = 0; i < key.size(); ++i)
-        key[i] = static_cast<unsigned char>(0x42 + i);
     const cd::Request req = cd::parse_request([&](std::string_view name) { return name == "cursor" ? cursor : std::string{}; });
     cd::SliceEnv env;
     env.request = &req;
     env.make_plan = [&plan] { return plan; };
-    env.key.value = key;
+    env.key.value = test_key();
     env.decode = counting_decode;
     env.slice_bytes = slice_bytes;
     env.tail_reserve = tail;
