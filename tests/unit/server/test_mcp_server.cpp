@@ -12,6 +12,7 @@
 
 #include "access_review_model.hpp" // kScopeGroupIdMaxLen (record_attestation schema pin)
 #include "access_review_store.hpp" // kHistoryJustificationPreviewChars (description drift pin)
+#include "mcp_execution_targets.hpp" // execution_targets_failure_detail (#10828)
 #include "mcp_input_schema.hpp" // #2405: input-schema subset compiler
 #include "mcp_jsonrpc.hpp"
 #include "secure_random.hpp" // test_hooks: force the next CSPRNG failure
@@ -23294,9 +23295,49 @@ TEST_CASE("MCP get_execution_targets: a degraded read is a retryable error, alik
             CHECK(details[i - 1].ends_with(details[i]));
         } else {
             CHECK(log[i] == "mcp.get_execution_targets|failure");
-            CHECK(details[i].starts_with("cid="));
+            CHECK(details[i].starts_with("execution_id="));
+            CHECK(details[i].find(" cid=") != std::string::npos);
         }
     }
+}
+
+TEST_CASE("MCP get_execution_targets (#10828): a degraded read's row names the run and carries "
+          "the answer's correlation id",
+          "[pg][mcp][integration][execution][targets][10828]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.start("operator");
+    const auto id = rig.make_run("carol", {{"a1", yuzu::server::TargetDisposition::Offline}});
+    yuzu::test::SqlFault targets(
+        rig.bundle.pool(),
+        "ALTER TABLE execution_tracker.execution_target RENAME TO target_hidden",
+        "ALTER TABLE execution_tracker.target_hidden RENAME TO execution_target");
+    targets.arm();
+
+    SECTION("the row is saved: one failure row per degraded read") {
+        for (std::size_t n = 1; n <= 3; ++n) {
+            const auto answer = rig.call({{"execution_id", id}});
+            REQUIRE(answer.contains("error"));
+            const auto cid = answer.at("error").at("data").at("correlation_id").get<std::string>();
+            REQUIRE(rig.ts.audit_log.size() == n);
+            CHECK(rig.ts.audit_log.back() == "mcp.get_execution_targets|failure");
+            CHECK(rig.ts.audit_details.back() == "execution_id=" + id + " cid=" + cid);
+        }
+    }
+    SECTION("the row cannot be saved: the same code and hint") {
+        rig.ts.audit_succeeds_ = false;
+        const auto answer = rig.call({{"execution_id", id}});
+        REQUIRE(answer.contains("error"));
+        CHECK(answer.at("error").at("code") == kInternalError);
+        CHECK(answer.at("error").at("data").at("retry_after_ms") == 5000);
+    }
+}
+
+TEST_CASE("MCP get_execution_targets (#10828): the degraded row's detail names the run and the "
+          "call",
+          "[mcp][execution][targets][10828]") {
+    CHECK(yuzu::server::mcp::execution_targets_failure_detail("exec-1_A", "req-1-2") ==
+          "execution_id=exec-1_A cid=req-1-2");
 }
 
 TEST_CASE("MCP get_execution_targets: an unresolved identity under a confined scope fails closed",

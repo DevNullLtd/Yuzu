@@ -2,8 +2,8 @@
 
 /// @file mcp_execution_targets.hpp
 /// Argument parser of the MCP tool `get_execution_targets`, the twin of
-/// GET /api/v1/executions/{id}/targets. Pure (no server, no store), so the input contract is
-/// tested without one. Strict: an argument it does not know, or a value out of bounds, is an
+/// GET /api/v1/executions/{id}/targets, and the detail text of its failure audit row. Pure (no
+/// server, no store), so the input contract is tested without one. Strict: an argument it does not know, or a value out of bounds, is an
 /// error and never ignored. Every message is built from server literals, never caller bytes.
 
 #include "execution_tracker.hpp"
@@ -120,6 +120,14 @@ parse_execution_targets_args(const nlohmann::json& args) {
         out.query.after_agent_id = cursor->get<std::string>();
     }
     return out;
+}
+
+/// The detail of the generic failure row a degraded read leaves: the run the read was about and
+/// the correlation id of the answer, so a row and its answer read as a pair. `execution_id` has
+/// passed parse_execution_targets_args, so it holds only A-Z, a-z, 0-9, _ and -.
+[[nodiscard]] inline std::string execution_targets_failure_detail(std::string_view execution_id,
+                                                                  std::string_view cid) {
+    return "execution_id=" + std::string(execution_id) + " cid=" + std::string(cid);
 }
 
 } // namespace yuzu::server::mcp

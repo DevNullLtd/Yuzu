@@ -18603,8 +18603,9 @@ McpServer::HandlerFn McpServer::build_handler(
                 const auto degraded = [&] {
                     // The generic row records a read that could not be served, best effort: the
                     // answer is the same whether or not the row lands, and it is the same for a
-                    // run that exists, one the caller cannot see and one that does not exist.
-                    (void)mcp_audit("failure", "cid=" + cid);
+                    // run that exists, one the caller cannot see and one that does not exist. It
+                    // names the run the caller asked about, so a retry loop is attributable.
+                    (void)mcp_audit("failure", mcp::execution_targets_failure_detail(exec_id, cid));
                     res.set_content(a4_error(kInternalError, "execution tracker degraded", {},
                                              /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs, cid),
                                     "application/json");
