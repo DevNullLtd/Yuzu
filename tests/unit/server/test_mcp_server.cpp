@@ -7134,6 +7134,112 @@ TEST_CASE("MCP list_agents (#4041): an unwired DeviceApi is an error, never an e
     CHECK(ts.audit_log.back() == "mcp.list_agents|failure");
 }
 
+TEST_CASE("MCP gate refusals (#10831): every gate's REST refusal is a JSON-RPC error with the "
+          "request id, error.data and the gate's status",
+          "[mcp][gate][10831]") {
+    using yuzu::server::detail::A4ErrorOpts;
+    using yuzu::server::detail::error_json_a4;
+    const auto tool_call = [](const std::string& id_json, const std::string& tool,
+                              const std::string& args = "{}") {
+        return R"({"jsonrpc":"2.0","method":"tools/call","id":)" + id_json +
+               R"(,"params":{"name":")" + tool + R"(","arguments":)" + args + "}}";
+    };
+    // The refusal as the caller reads it: status kept, JSON-RPC envelope, the request's id, the
+    // code, and an error.data that carries a correlation id. Returns error.data.
+    const auto refusal_of = [](const std::unique_ptr<httplib::Response>& res, int status, int code,
+                               const nlohmann::json& id) {
+        REQUIRE(res);
+        CHECK(res->status == status);
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body.at("jsonrpc") == "2.0");
+        CHECK(body.at("id") == id);
+        CHECK(body.at("error").at("code") == code);
+        CHECK_FALSE(body.at("error").at("data").at("correlation_id").get<std::string>().empty());
+        return body.at("error").at("data");
+    };
+
+    SECTION("authentication") {
+        McpTestServer ts;
+        ts.mock_auth_enabled = false;
+        ts.start();
+        const auto data = refusal_of(ts.call(tool_call("7", "list_agents")), 401, kPermissionDenied, 7);
+        CHECK(data.at("retry_after_ms").is_null());
+    }
+    SECTION("permission gate, with a fractional id") {
+        McpTestServer ts;
+        ts.perm_override_for_test = [](const std::string& securable, const std::string& op) {
+            return !(securable == "ApiToken" && op == "Read");
+        };
+        ts.start();
+        refusal_of(ts.call(tool_call("1.5", "list_api_tokens")), 403, kPermissionDenied, 1.5);
+    }
+    SECTION("fleet read gate carries the gate's own retry hint and correlation id") {
+        McpTestServer ts;
+        ts.fleet_read_fn_for_test = [](const httplib::Request&, httplib::Response& res,
+                                       const std::string&, const std::string&)
+            -> yuzu::server::authz::FleetReadGate {
+            res.status = 503;
+            res.set_content(error_json_a4(503, "unreadable", "cid-fleet",
+                                          A4ErrorOpts{.retry_after_ms = 5000}),
+                            "application/json");
+            return {};
+        };
+        ts.start();
+        const auto data = refusal_of(ts.call(tool_call(R"("req-9")", "list_agents")), 503,
+                                     kInternalError, "req-9");
+        CHECK(data.at("correlation_id") == "cid-fleet");
+        CHECK(data.at("retry_after_ms") == 5000);
+    }
+    SECTION("list read gate: a 429 has its own code") {
+        McpTestServer ts;
+        ts.list_read_fn_for_test = [](const httplib::Request&, httplib::Response& res,
+                                      const std::string&,
+                                      const std::string&) -> yuzu::server::ListReadGate {
+            res.status = 429;
+            res.set_content(error_json_a4(429, "slow down", "cid-list"), "application/json");
+            return {};
+        };
+        ts.start();
+        refusal_of(ts.call(tool_call("7", "list_plugin_config")), 429, kMcpRateLimited, 7);
+    }
+    SECTION("per-device scoped gate") {
+        McpTestServer ts;
+        ts.scoped_perm_fn_for_test = [](const httplib::Request&, httplib::Response& res,
+                                        const std::string&, const std::string&,
+                                        const std::string&) -> bool {
+            res.status = 403;
+            res.set_content(R"({"error":"forbidden"})", "application/json");
+            return false;
+        };
+        ts.start("readonly");
+        refusal_of(ts.call(tool_call("7", "get_guardian_agent_status", R"({"agent_id":"WS-9"})")),
+                   403, kPermissionDenied, 7);
+    }
+    SECTION("GET and DELETE answer a null id whatever body the client sent") {
+        McpSessionRegistry reg;
+        McpTestServer ts;
+        ts.session_registry_for_test = &reg;
+        ts.mock_auth_enabled = false;
+        ts.start();
+        const auto sent = tool_call("9", "list_agents");
+        refusal_of(ts.call_raw("GET", sent, {{"Accept", "text/event-stream"}}), 401,
+                   kPermissionDenied, nullptr);
+        refusal_of(ts.call_raw("DELETE", sent, {{"Mcp-Session-Id", std::string(32, 'a')}}), 401,
+                   kPermissionDenied, nullptr);
+    }
+    SECTION("an answer a handler already wrote as JSON-RPC is left alone") {
+        McpSessionRegistry reg;
+        McpTestServer ts;
+        ts.session_registry_for_test = &reg;
+        ts.start();
+        auto res = ts.call_raw("GET", "", {{"Accept", "text/event-stream"},
+                                           {"Mcp-Session-Id", std::string(32, 'a')}});
+        REQUIRE(res);
+        CHECK(res->status == 404);
+        CHECK(nlohmann::json::parse(res->body).at("error").at("code") == kMcpUnknownSession);
+    }
+}
+
 TEST_CASE("MCP list_agents (#4041): tools/list states the scope contract",
           "[mcp][integration][a5]") {
     McpTestServer ts;
