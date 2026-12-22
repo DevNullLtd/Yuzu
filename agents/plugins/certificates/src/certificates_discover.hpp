@@ -223,6 +223,12 @@ struct Chunk {
     std::string unanswered;
 };
 
+} // namespace yuzu::certificates_discover
+
+#include "certificates_carry.hpp" // the tail of a chunk a slice ends inside of: it names Item and Chunk, above
+
+namespace yuzu::certificates_discover {
+
 /// The read of one source: the chunk that starts at `position`, at most `max_items` items and `max_bytes` of them.
 using ReadFn = std::function<Chunk(const std::string& position, std::size_t max_items, std::size_t max_bytes)>;
 

@@ -4737,3 +4737,139 @@ TEST_CASE("the restarts a source may make in a row are the environment's", "[cer
     out = rig.slice(out.answer.cursor());
     CHECK(has_gap_row(out, "/r/a/x")); // the first restart is the one too many
 }
+
+// ---- the carried tail of a read (certificates_carry.hpp) ----
+
+namespace {
+
+cd::Item carry_item(const std::string& name, std::size_t bytes = 4, std::size_t path = 0) {
+    cd::Item item;
+    item.id = name;
+    item.bytes.assign(std::vector<unsigned char>(bytes, 'x'));
+    item.position_before = "pos-" + name;
+    item.occ.store_or_path = std::string(path, 'p');
+    return item;
+}
+
+cd::Chunk carry_chunk(std::size_t n, std::size_t bytes = 4, std::size_t path = 0) {
+    cd::Chunk chunk;
+    for (std::size_t i = 0; i < n; ++i)
+        chunk.items.push_back(carry_item("i" + std::to_string(i), bytes, path));
+    chunk.end_position = "end";
+    return chunk;
+}
+
+} // namespace
+
+TEST_CASE("carry: an item is charged for what it holds and for its own size", "[certificates_discover][carry]") {
+    const cd::Item bare = carry_item("a", 0);
+    CHECK(cd::carry_charge(bare) >= sizeof(cd::Item) + bare.id.size() + bare.position_before.size());
+    const cd::Item bytes = carry_item("a", 1000);
+    CHECK(cd::carry_charge(bytes) == cd::carry_charge(bare) + 1000);
+    const cd::Item path = carry_item("a", 0, 500);
+    CHECK(cd::carry_charge(path) == cd::carry_charge(bare) + 500);
+    cd::Item text = carry_item("a", 0);
+    text.row = std::string(300, 'r');
+    CHECK(cd::carry_charge(text) == cd::carry_charge(bare) + 300);
+    cd::Item props = carry_item("a", 0);
+    props.occ.props.push_back({"key", sc::FieldType::text, std::string(200, 'v'), 200, false});
+    CHECK(cd::carry_charge(props) == cd::carry_charge(bare) + sizeof(sc::Prop) + 3 + 200);
+}
+
+TEST_CASE("carry: the leading run that fits is bounded by items and by bytes", "[certificates_discover][carry]") {
+    const cd::Chunk few = carry_chunk(10);
+    CHECK(cd::carry_run(few.items, 0) == 10);
+    CHECK(cd::carry_run(few.items, 7) == 3);
+    CHECK(cd::carry_run(few.items, 10) == 0);
+
+    const cd::Chunk many = carry_chunk(cd::kMaxCarryItems + 5);
+    CHECK(cd::carry_run(many.items, 0) == cd::kMaxCarryItems); // the item bound
+    CHECK(cd::carry_run(many.items, 5) == cd::kMaxCarryItems);
+
+    // items that hold no bytes and a long path: the bound is on what they hold, not on their object bytes
+    const std::size_t path = 1u << 20;
+    const cd::Chunk heavy = carry_chunk(40, 0, path);
+    const std::size_t each = cd::carry_charge(heavy.items[0]);
+    const std::size_t fit = cd::carry_run(heavy.items, 0);
+    CHECK(fit == cd::kMaxCarryBytes / each);
+    CHECK(fit < 40);
+    CHECK(fit * each <= cd::kMaxCarryBytes);
+    CHECK((fit + 1) * each > cd::kMaxCarryBytes);
+
+    // one item over the byte bound: no run
+    const cd::Chunk huge = carry_chunk(1, 0, cd::kMaxCarryBytes);
+    CHECK(cd::carry_run(huge.items, 0) == 0);
+}
+
+TEST_CASE("carry: a tail that fits is kept whole with what the read said of the source", "[certificates_discover][carry]") {
+    cd::Chunk chunk = carry_chunk(6);
+    chunk.finished = false;
+    chunk.interrupted = true;
+    chunk.unanswered = "deadline_exceeded";
+    chunk.complete_reason = cd::Reason{"absent"};
+    chunk.gaps.push_back({cd::CoverageState::partial, "unreadable_file"});
+    chunk.tally.add(cd::CoverageState::partial, "prop_over_bound");
+
+    auto carried = cd::carry_of(chunk, 2);
+    REQUIRE(carried.has_value());
+    REQUIRE(carried->items.size() == 4);
+    CHECK(carried->items.front().id == "i2"); // the item the cursor names
+    CHECK(carried->items.back().id == "i5");
+    CHECK(carried->items.front().position_before == "pos-i2");
+    CHECK(carried->end_position == "end");
+    CHECK_FALSE(carried->finished);
+    CHECK(carried->interrupted);
+    CHECK(carried->unanswered == "deadline_exceeded");
+    CHECK(carried->gaps.size() == 1);
+    CHECK(carried->tally.state() == cd::CoverageState::partial);
+
+    const cd::Chunk again = cd::chunk_from_carry(std::move(*carried));
+    CHECK(again.ok);
+    CHECK(again.items.size() == 4);
+    CHECK(again.end_position == "end");
+    CHECK_FALSE(again.finished);
+    CHECK(again.interrupted);
+    CHECK(again.unanswered == "deadline_exceeded");
+    CHECK(again.gaps.size() == 1);
+    CHECK_FALSE(again.restarted);
+    CHECK_FALSE(again.charged);
+    CHECK_FALSE(again.changed);
+    CHECK_FALSE(again.give_up.has_value());
+}
+
+TEST_CASE("carry: a tail that does not fit ends at the first item left out, and the source goes on from it",
+          "[certificates_discover][carry]") {
+    const std::size_t path = 1u << 20;
+    cd::Chunk chunk = carry_chunk(40, 0, path);
+    chunk.finished = true;
+    chunk.unanswered = "deadline_exceeded";
+    chunk.complete_reason = cd::Reason{"absent"};
+    const std::size_t fit = cd::carry_run(chunk.items, 3);
+    REQUIRE(fit > 0);
+    REQUIRE(3 + fit < 40);
+    const std::string first_out = chunk.items[3 + fit].position_before;
+
+    const auto carried = cd::carry_of(chunk, 3);
+    REQUIRE(carried.has_value());
+    CHECK(carried->items.size() == fit);
+    CHECK(carried->end_position == first_out); // not the chunk's end
+    CHECK_FALSE(carried->finished);
+    CHECK(carried->unanswered.empty()); // the read this tail stood for ends where the first item left out begins
+    CHECK(carried->complete_reason.empty());
+    CHECK(carried->items.front().id == "i3");
+
+    // nothing fits: nothing is kept
+    cd::Chunk huge = carry_chunk(2, 0, cd::kMaxCarryBytes);
+    CHECK_FALSE(cd::carry_of(huge, 0).has_value());
+    cd::Chunk done = carry_chunk(3);
+    CHECK_FALSE(cd::carry_of(done, 3).has_value());
+}
+
+TEST_CASE("carry: the key is the digest of the token, and two tokens never share one", "[certificates_discover][carry]") {
+    const std::string a = cd::carry_key("cursor-token-a");
+    CHECK(a.size() == 32);
+    CHECK(a == cd::carry_key("cursor-token-a"));
+    CHECK(a != cd::carry_key("cursor-token-b"));
+    CHECK(a != cd::carry_key("cursor-token-a "));
+    CHECK(cd::carry_key("").size() == 32);
+}
