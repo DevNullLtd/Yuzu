@@ -30,7 +30,7 @@
 namespace yuzu::processes {
 
 /// What one lookup of a listed process's image answered: its path, or that it has none. Neither
-/// when the image could not be read or the process is no longer the one listed.
+/// when the image could not be read or the pid belongs to a different process than the one listed.
 struct ImageFact {
     std::string path;
     bool no_image{false};
