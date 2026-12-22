@@ -1577,3 +1577,31 @@ TEST_CASE("sender: the metrics are seeded at zero before any tick, and the audit
     rig.tick();
     CHECK(rig.metrics.serialize().find("yuzu_server_outbound_audit_owed 1") != std::string::npos);
 }
+
+TEST_CASE("sender: the retry delay follows the claim's attempt number, grows and stops at the cap",
+          "[outbound_sender]") {
+    // One fresh Rig per attempt number, so each row has its own sender and no other attempt's
+    // history can shape the answer. The Rig's jitter answers the ceiling, so the delay is exact.
+    // The map_result cases above pass explicit numbers; this one proves the sender hands the
+    // claimed record's own attempt number to the backoff.
+    const int attempts[] = {1, 2, 3, 5, 8, 9, 10, 12, 2'000'000'000};
+    std::chrono::seconds previous{0};
+    for (const int k : attempts) {
+        INFO("claimed attempt_no " << k);
+        Rig rig;
+        rig.backend.queue.front().attempt_no = k;
+        rig.transport.result = {};
+        rig.transport.result.core.outcome = SendOutcome::NotSent;
+        rig.transport.result.core.reason = OutcomeReason::PreWriteError;
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.backend.settles.size() == 1);
+        const auto& spec = rig.backend.settles.front();
+        CHECK(spec.to == S::RetryWait);
+        CHECK(spec.delay == backoff_ceiling(k));
+        CHECK(spec.delay <= kBackoffCap);
+        CHECK(spec.delay >= previous); // never shrinks as the attempt number rises
+        if (k >= 9)
+            CHECK(spec.delay == kBackoffCap);
+        previous = spec.delay;
+    }
+}
