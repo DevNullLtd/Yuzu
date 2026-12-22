@@ -7213,14 +7213,31 @@ the boot-time opt-in for the Windows Registry spark mechanism's rename check. A 
 86400, non-numeric, or with a trailing `#` comment, which `EnvironmentFile=` does not strip) stops the agent at start on every OS,
 including where the setting is ignored, and `--spark-disable` does not bypass that validation. Enabling it re-opens every watched
 registry key every interval, duplicates the held handle and reads canonical names (a watch whose target key does not exist yet
-holds its nearest existing ancestor and re-walks the path instead, one open per level; the Security-log cost of that walk is not
-measured), which on keys with an auditing SACL writes Security-log events (measured once on one key, per check: 1 with
-Registry auditing alone, 6 with Handle Manipulation also on;
-leave it at `0` where SACLs audit object access). With it on, three checks in a row that cannot decide fault the watch
-(reason `registry watch unverifiable`), and every establishment, re-arm and retry of a non-root Target
-watch whose first name read succeeds also opens the key a second time to confirm its name (derived from the
-by-path open measurement, not measured for this open: one more event, four with Handle Manipulation on); with it off
-there is no second open, only one name read per establishment on the handle already held: read
+holds its nearest existing ancestor and re-walks the path instead, one open per level). A check registers no change
+notification on the key it opens. Measured on one box (Windows 11 build 26100.2605, 2026-12-20, a debug build of the agent core,
+measured by the author, one run per case, with an audit rule for the Notify right only on the root of a scratch hive, 10 watches
+at depth 8, a 5 second interval, 60 checks): a check that succeeds and leaves the watch where it is wrote 0 Security-log records
+with Registry auditing alone (1 before #9604 for a healthy watch; 7 for a watch whose target key does not exist yet (it holds the
+nearest existing ancestor)) and 7.6 with Handle Manipulation also on (per check about 1 open (4656), 3.8 closes (4658) and 2.8
+duplicate-handle records (4690), and no 4663; 8.6 before #9604 for a healthy watch, 38.6 for an Ancestor-mode watch). A check of a watch whose chain is partial that repaired it wrote 6 (38.6
+with Handle Manipulation), and an event verification of the chain 7 (41.3), because both reinstall the chain (a periodic check
+repairs a partial chain at every check for a transient, stale or install-failed chain, and for a permanent cause (an ancestor refused,
+absent or unreadable, a registration error that is not a resource error, a path too deep) only while the
+watch's warning is unclaimed, so once, usually at the first check, and a chain whose armed nodes have no wait is repaired at every check whatever its cause: one run of 46 s on the same box measured 6 records at that
+check (repair count inferred) and 0 at every later one with Registry auditing alone, and 38.6 then 7.6 with Handle Manipulation also on, the later figures
+equal to a healthy watch's; the every-check cases are by construction from the code, not measured). After that one repair a
+periodic check does not retry a permanent partial chain: if the cause clears, only an event verification, a fire of the watched key, the retry after a fault, a
+move of the shelter, a fresh watch (the rule pushed again) or an agent restart re-arms it (see the Registry paragraph linked below). A check that finds a
+moved shelter or an appeared target re-establishes the watch (which opens and registers and so writes events), and a check that
+faults the watch is followed by a retry that re-establishes it (both by construction from the code, not measured). Not
+measured: real fleet SACLs (which may audit other rights), many keys, checks that start together after a boot, and a release
+build; leave it at `0` where SACLs audit object access. With it on, three checks in a row that cannot decide fault the watch
+(reason `registry watch unverifiable`), and every establishment, re-arm and retry of a non-root Target watch whose first name read
+succeeds also opens the key a second time to confirm its name (derived from the 2026-12-13 per-operation measurement of an open,
+name read and close, and still not measured on this code for this second open: no event with Registry auditing alone, about four
+with Handle Manipulation on; the same per-operation derivation put a whole periodic check at about four with Handle Manipulation,
+and a periodic check then measured 7.6 (it also duplicates the held handle), so about four is a derivation, not an estimate of the
+measured cost); with it off there is no second open, only one name read per establishment on the handle already held: read
 [the Registry paragraph](guaranteed-state.md#sparkengine--the-next-generation-detection-engine-observe-only) first. The mechanism is not
 enabled in production. Rollback is to unset the variable (or set it to `0`) and restart the agent: nothing is persisted.
 
