@@ -6531,6 +6531,15 @@ test('leader alert metric names match the exporter',
   timeout: 30,
 )
 
+# Outbound request alert rules: every metric an outbound alert references must be an exported name.
+# Source-text only, so Python.
+test('outbound alert metric names match the exporter',
+  _python3_test,
+  args: [files('test_outbound_alert_metric_names.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # Access reviews: pins the production wiring in server.cpp (the loud perm_fn gate, the scratch-response
 # Attest probe, the fail-closed store reads, the grant-table read). Source-text only, so Python.
 test('access reviews production wiring lexical gate',
