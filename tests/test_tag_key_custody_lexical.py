@@ -258,7 +258,7 @@ def check_rotate(rel: str, raw: str):
     """Check 5: `TagKey::rotate` (and its test seam) is named only by the key's own files. The consumer list above
     lets a file read the key, never replace it: the custody row makes a rotate caller a security decision, and the
     two Imprint files are listed consumers whole, so check 4 alone cannot see one."""
-    if rel in OWNING:
+    if rel in OWNING or ROTATE_CALL.search(raw) is None:  # raw is a superset of code_only: skip the slow lexer
         return []
     return [f"{rel}: names {m.group(0)!r}: no production caller of the key's replacement is allowed"
             for m in list(ROTATE_CALL.finditer(lexh.code_only(raw)))[:1]]
