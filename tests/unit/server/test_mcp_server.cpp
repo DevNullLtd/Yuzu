@@ -7182,6 +7182,7 @@ TEST_CASE("MCP gate refusals (#10831): every gate's REST refusal is a JSON-RPC e
         CHECK(body.at("id") == id);
         CHECK(body.at("error").at("code") == code);
         CHECK_FALSE(body.at("error").at("data").at("correlation_id").get<std::string>().empty());
+        CHECK(body.at("error").at("data").contains("retry_after_ms")); // A4: always present, nullable
         return body.at("error").at("data");
     };
 
@@ -23192,6 +23193,8 @@ TEST_CASE("MCP get_execution_targets: a bad argument answers alike for a hidden 
         for_unknown["execution_id"] = "no-such-run";
         const auto a = rig.call(for_hidden);
         CHECK(a.at("error").at("code") == kInvalidParams);
+        // stable_error drops the correlation id, so read it here: the answer still carries one.
+        CHECK_FALSE(a.at("error").at("data").at("correlation_id").get<std::string>().empty());
         CHECK(stable_error(a, hidden) == stable_error(rig.call(for_unknown), "no-such-run"));
     }
     CHECK(rig.ts.audit_log.empty());
