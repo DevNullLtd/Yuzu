@@ -399,8 +399,8 @@ replay_is_paced_oldest_first() ->
     ?assertEqual(450, yuzu_gw_guardian_store:asked_count()),
     ?assertEqual(0, length(yuzu_gw_guardian_store:owed_rows())).
 
-%% The room (#10803, node level): each agent holding a round reserves a full tail, 384
-%% entries and 768 KiB, and the reservation IS the count of rows in state `asked'. With the
+%% The room (#10803, node level): each agent holding a round counts as a full tail, 384
+%% entries and 768 KiB, and that count IS the count of rows in state `asked'. With the
 %% hold already holding some, the room is what is left under half of each bound.
 reservation_bounds_the_replays() ->
     Agents = [agent(I) || I <- lists:seq(1, 40)],

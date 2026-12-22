@@ -2796,8 +2796,8 @@ read "What can still be lost" below before you rely on it.
     and it is asked again after `min(5 minutes, 30 s * 2^unanswered)`. This is counted in
     `yuzu_gw_guardian_signal_unanswered_total`. A row of a live session is never deleted for silence:
     no answer says nothing about whether the agent keeps a copy. (An agent that never answers is
-    therefore asked again, at intervals that grow to 5 minutes, for as long as its session lasts; an agent of an old
-    build does not do this, because it answers, with a failure.)
+    therefore asked again, at intervals that grow to 5 minutes, for as long as its session lasts; an agent that keeps
+    no copy does not do this, because it answers, with a failure.)
   - **Agents that keep no copy.** An agent that does not know the actions (every agent today)
     answers with a failure ("unknown __guard__ action"). A reply to a signal is recognised by its command id (it starts `gwg-`, which
     the gateway mints only for these two commands, and a Guardian event carries no command id); it is

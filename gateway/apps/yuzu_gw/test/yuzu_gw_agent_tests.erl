@@ -89,7 +89,7 @@ agent_test_() ->
        fun signal_to_a_connecting_agent_is_dropped/0},
       {"#10803: a signal for an agent with no session is refused and counted; only the two atoms are accepted",
        fun signal_for_no_session_and_only_two_signals/0},
-      {"#10803: an old agent's answer to a signal is dropped and counted, never forwarded upstream; a real command with such an id still completes",
+      {"#10803: an answer to a signal from an agent that keeps no copy is dropped and counted, never forwarded upstream; a real command with such an id still completes",
        fun signal_reply_is_dropped_not_forwarded/0},
       {"qe2-3: an unsolicited Guardian frame is forwarded with the session's own id and peer address as its origin, and the agent id it is bound to, never a field of the frame",
        fun a_guardian_frame_is_forwarded_with_the_sessions_origin/0},

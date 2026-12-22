@@ -70,9 +70,9 @@
 %%%                  with `held' and its replay with a FULL tail, YUZU_GW_SCALE_WAVE_FRAMES (384)
 %%%                  frames of YUZU_GW_SCALE_WAVE_BYTES (1792) output bytes, then `done'. A frame is
 %%%                  then about 1.96 KB on the wire, so a tail is about 735 KiB of the 768 KiB
-%%%                  (384 x 2 KiB) that a replay reserves: the BYTE half of the reservation is
+%%%                  (384 x 2 KiB) that a replay is counted as: the BYTE half of the count is
 %%%                  exercised as well as the entry half, and at every size the node-wide byte
-%%%                  bound (half of guardian_hold_max_bytes) is the tighter one (a replay reserves
+%%%                  bound (half of guardian_hold_max_bytes) is the tighter one (a replay counts as
 %%%                  768 KiB per 384 entries, so the byte bound admits fewer replays than the
 %%%                  entry bound does). The harness's gun connections are opened with
 %%%                  stream_window_data_threshold => 0 (see yuzu_gw_scale_fleet): without it a
@@ -799,7 +799,7 @@ guardian_burst(Config) ->
 
 %% @doc Every agent owed at once, then replayed in full tails, by the gateway's own pacing.
 %% The default frame (1792 output bytes, about 1.96 KB with its wrapper) makes a tail about 735 KiB,
-%% close to the 768 KiB one replay reserves, so the byte reservation is exercised, not only the
+%% close to the 768 KiB one replay is counted as, so the byte count is exercised, not only the
 %% entry count. Frames of this size once stalled a harness stream after its first 64 KiB window and
 %% the replay was never answered; the cause was the harness's gun client (it waits for a 16 KiB
 %% stream window by default, which cowboy never refills below the per-frame credit), fixed by
@@ -1642,13 +1642,13 @@ invariants(guardian_replay_wave, R) ->
      inv(nothing_refused_or_given_up, maps:get(refused_or_given_up, W) =:= 0,
          "no report was refused at admission or given up (no peer_full, agent_full, queue_full, "
          "bytes_full and no lost reason)"),
-     %% The reservation arithmetic: a replay reserves a full tail, 384 entries and 768 KiB. Written
-     %% as literals, not read from yuzu_gw_guardian_constants, so a smaller reservation in the
+     %% The counted-tail arithmetic: a replay counts as a full tail, 384 entries and 768 KiB. Written
+     %% as literals, not read from yuzu_gw_guardian_constants, so a smaller counted tail in the
      %% gateway (the agent's tail is what it is) fails here. peak_asked is sampled every 500 ms, so
-     %% it can miss the true peak. A mutant that halved the byte reservation passed this check with
+     %% it can miss the true peak. A mutant that halved the byte count passed this check with
      %% the 16-byte frames the case once used (156 replays out at once, nothing else failed); with
      %% the real-sized frames (1792 output bytes, about 1.96 KB each, 384 of them about 735 KiB of the
-     %% 768 KiB reserved) the same mutant makes the byte bound refuse reports, which
+     %% 768 KiB counted) the same mutant makes the byte bound refuse reports, which
      %% `nothing_refused_or_given_up' reports (in gate mode it fails the case).
      inv(replays_within_the_reservation,
          maps:get(peak_asked, W) =< min(maps:get(bound_bytes, W) div 786432,
