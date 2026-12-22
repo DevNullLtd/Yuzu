@@ -18,7 +18,8 @@
 ///   - Learning: the bucket has learned nothing yet (or its window just ended), so one send at a
 ///     time goes until its answer is read. Wait 1 second.
 ///   - BudgetExhausted: the learned window has no send left. Wait until the window ends, at least
-///     1 second.
+///     1 second. A window is held at kRetryAfterHorizonCap from its answer, however far the
+///     vendor's reset is.
 /// A call with `budgeted` false (a pack that declares no budget headers) draws on the group hold
 /// only and makes no bucket.
 ///

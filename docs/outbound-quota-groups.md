@@ -56,7 +56,7 @@ An answer is read into a reading with up to three fields: a limit, a remaining c
 the reset. What the engine does with it:
 
 - **A count and a reset** (a remaining count, or a limit, and a reset) make the bucket Budgeted until
-  the reset. With a remaining count, the units left are that count less the sends that are in
+  the reset, held at 72 hours from the answer. With a remaining count, the units left are that count less the sends that are in
   flight or kept (below). With only a limit, the units left are the limit less the sends the engine
   itself has let go in the window, so the vendor's other consumers are not seen.
 - **No field at all** (the answer carried none of the declared headers) makes the bucket Unlimited.
@@ -100,9 +100,10 @@ of a younger request on another connection of the group. There is no round-robin
 share.
 
 The tests run seeded random schedules of admissions, cancellations, late and lost answers and clock
-steps against a fake vendor with a fixed budget per window. In every schedule the vendor sees no more
-requests in a window than its budget, with and without a remaining count, when the engine is the
-vendor's only consumer.
+steps against a fake vendor with a fixed budget per window. In every schedule, once the engine has
+read an answer of a window, the vendor sees no more requests in that window than its budget, with
+and without a remaining count, when the engine is the vendor's only consumer. Before an answer of a
+window is read, one send at a time goes, so no two sends are out together.
 
 ## Bounds
 
@@ -134,6 +135,10 @@ empty scope shares the bucket of the requests.
   again. The number of sends that can meet a throttle in that time is bounded by the workers: one
   learning send per bucket for a pack that declares a budget, and up to four in flight for a pack
   that does not.
+- **A window whose answers are all lost is not budgeted.** While the engine has read no answer of a
+  window, it lets one send at a time go; if each of those sends ends without an answer, each lets
+  the next go, and together they can pass the vendor's budget for that window. The group hold
+  applies once the vendor throttles.
 - **The vendor's other consumers are not counted** when a pack declares only a limit. A vendor that
   enforces late can still answer a throttle; the group hold then applies.
 - **A vendor's reset time is read against the server's clock.** A difference of a few seconds moves
@@ -145,6 +150,11 @@ empty scope shares the bucket of the requests.
   on the group's connections. The group is the administrator's choice.
 - **The structured RateLimit headers are not read.** A pack declares header names; the engine reads
   only those.
+- **A connection moved to another group stays left out of claims until the old group's hold ends**,
+  at most 72 hours: the sender learns a connection's group only from an attempt, and a left-out
+  connection is not attempted. The sender tracks at most 4096 connections in one leader term and
+  never drops one; a connection beyond that is never left out, so its held-group requests are
+  claimed and given back.
 - **A give-back costs a claim and a release.** Work behind a held group or an exhausted budget is
   given back unsent until the wait ends; the known limits in [the sender](outbound-sender.md) say
   which connections the claim leaves out and what the attempt counter does.

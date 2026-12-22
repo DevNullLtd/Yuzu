@@ -275,11 +275,12 @@ std::optional<std::string_view> declared_value(HeaderView headers, std::string_v
     return v;
 }
 
-/// The seconds from `now` to the reset `v` in the declared form, held at kRetryAfterHorizonCap;
-/// nullopt when `v` is not of that form.
+/// The seconds from `now` to the reset `v` in the declared form, held at kMaxRetryAfterSaturation
+/// (the same hold as Retry-After, so a reset further away than the horizon is told from one at
+/// it); nullopt when `v` is not of that form.
 std::optional<chr::seconds> read_reset(std::string_view v, ResetForm form,
                                        Clock::time_point now) noexcept {
-    constexpr std::int64_t kCap = kRetryAfterHorizonCap.count();
+    constexpr std::int64_t kCap = kMaxRetryAfterSaturation.count();
     switch (form) {
     case ResetForm::DeltaSeconds: {
         const auto n = read_digits(v, kCap);
@@ -299,7 +300,7 @@ std::optional<chr::seconds> read_reset(std::string_view v, ResetForm form,
         const auto n = read_date_delay(v, now);
         if (!n)
             return std::nullopt;
-        return chr::seconds{std::min(*n, kCap)};
+        return chr::seconds{*n};
     }
     case ResetForm::kCount:
         break;

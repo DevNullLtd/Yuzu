@@ -51,7 +51,9 @@
 ///     Unix time in whole seconds; the seconds from now are the time less `now` cut toward
 ///     negative infinity to whole seconds, 0 when that is not positive. For `http_date`, one of
 ///     the three date forms parse_retry_after reads, by the same code. In every form the result
-///     is held at kRetryAfterHorizonCap, so a header never asks for a longer wait than that.
+///     is held at kMaxRetryAfterSaturation, as Retry-After is, so a reset further away than the
+///     horizon reads as further than the horizon. The quota engine holds a window at
+///     kRetryAfterHorizonCap.
 ///   - A reset is read against the server's clock. A vendor clock that differs by a few seconds
 ///     moves the end of the window by that much.
 ///   - The result is empty when no declared header is present and readable.
@@ -107,7 +109,7 @@ struct BudgetHeaders {
 struct BudgetReading {
     std::optional<std::int64_t> limit;
     std::optional<std::int64_t> remaining;
-    /// The time to the end of the window, 0 to kRetryAfterHorizonCap.
+    /// The time to the end of the window, 0 to kMaxRetryAfterSaturation.
     std::optional<std::chrono::seconds> reset_in;
 };
 

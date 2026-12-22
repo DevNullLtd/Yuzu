@@ -89,6 +89,9 @@ MUTANTS = [
     ("21-held-query-ignores-the-end-of-the-hold", [
         (CPP, "return found != holds_.end() && found->second > now;",
          "return found != holds_.end();")]),
+    ("22-window-end-not-held-at-the-cap", [
+        (CPP, "bucket.reset_at = now + std::min(*reading->reset_in, kRetryAfterHorizonCap);",
+         "bucket.reset_at = now + *reading->reset_in;")]),
 ]
 
 

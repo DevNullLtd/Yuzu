@@ -225,7 +225,7 @@ TEST_CASE("registry: bounds are the pinned numbers", "[outbound_registry]") {
     STATIC_REQUIRE(kMaxExtractedBytes == 1024);
     STATIC_REQUIRE(kMinDedupWindow == std::chrono::seconds{1});
     STATIC_REQUIRE(kMaxDedupWindow == std::chrono::seconds{30 * 24 * 3600});
-    // Added in registry version 5: the throttle declaration bounds.
+    // Registry version 5 includes the throttle declaration bounds.
     STATIC_REQUIRE(kMaxThrottleHeaderNameBytes == 64);
     STATIC_REQUIRE(kMaxBudgetCount == 1'000'000'000);
 }

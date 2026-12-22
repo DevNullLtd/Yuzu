@@ -626,7 +626,7 @@ TEST_CASE("T-BUD read_budget: a header sent more than once is unreadable",
     CHECK(partial->remaining == 3);
 }
 
-TEST_CASE("T-BUD read_budget: an epoch reset is the time from now, held between 0 and 72 hours",
+TEST_CASE("T-BUD read_budget: an epoch reset is the time from now, held between 0 and 366 days",
           "[outbound_retry_after]") {
     const auto E = ResetForm::EpochSeconds;
     CHECK(reset_of(std::to_string(kT0 + 90), E) == 90);
@@ -635,14 +635,17 @@ TEST_CASE("T-BUD read_budget: an epoch reset is the time from now, held between 
     CHECK(reset_of(std::to_string(kT0 - 1), E) == 0); // in the past
     CHECK(reset_of("0", E) == 0);
     CHECK(reset_of("0000" + std::to_string(kT0 + 4), E) == 4); // leading zeros
-    // Held at 72 hours, however far the reset is.
-    CHECK(reset_of(std::to_string(kT0 + kCap72h - 1), E) == kCap72h - 1);
-    CHECK(reset_of(std::to_string(kT0 + kCap72h), E) == kCap72h);
-    CHECK(reset_of(std::to_string(kT0 + kCap72h + 1), E) == kCap72h);
-    CHECK(reset_of("99999999999999999999999999999999", E) == kCap72h);
-    CHECK(reset_of(std::string(128, '9'), E) == kCap72h);
+    // Not cut at 72 hours: a reset further away than the horizon reads as further than it.
+    CHECK(reset_of(std::to_string(kT0 + kCap72h + 1), E) == kCap72h + 1);
+    CHECK(reset_of(std::to_string(kT0 + 80 * 3600), E) == 80 * 3600);
+    // Held at 366 days, however far the reset is, as Retry-After is.
+    CHECK(reset_of(std::to_string(kT0 + kSaturated - 1), E) == kSaturated - 1);
+    CHECK(reset_of(std::to_string(kT0 + kSaturated), E) == kSaturated);
+    CHECK(reset_of(std::to_string(kT0 + kSaturated + 1), E) == kSaturated);
+    CHECK(reset_of("99999999999999999999999999999999", E) == kSaturated);
+    CHECK(reset_of(std::string(128, '9'), E) == kSaturated);
     // A time in milliseconds is read as the far future and held at the cap.
-    CHECK(reset_of(std::to_string((kT0 + 5) * 1000), E) == kCap72h);
+    CHECK(reset_of(std::to_string((kT0 + 5) * 1000), E) == kSaturated);
     // The seconds from now are measured from `now` cut toward negative infinity to a whole second.
     const auto frac = [&](std::int64_t reset, milliseconds into) {
         const EvalContext c{at(kT0) + into, at(kT0) + into + seconds{3600}};
@@ -661,7 +664,7 @@ TEST_CASE("T-BUD read_budget: an epoch reset is the time from now, held between 
     CHECK_FALSE(reset_of(std::string(129, '1'), E).has_value());
 }
 
-TEST_CASE("T-BUD read_budget: a delta reset is whole seconds, held at 72 hours",
+TEST_CASE("T-BUD read_budget: a delta reset is whole seconds, held at 366 days",
           "[outbound_retry_after]") {
     const auto D = ResetForm::DeltaSeconds;
     CHECK(reset_of("0", D) == 0);
@@ -669,8 +672,10 @@ TEST_CASE("T-BUD read_budget: a delta reset is whole seconds, held at 72 hours",
     CHECK(reset_of("0030", D) == 30);
     CHECK(reset_of(" 30 ", D) == 30);
     CHECK(reset_of(std::to_string(kCap72h), D) == kCap72h);
-    CHECK(reset_of(std::to_string(kCap72h + 1), D) == kCap72h);
-    CHECK(reset_of("99999999999999999999999999999999", D) == kCap72h);
+    CHECK(reset_of(std::to_string(kCap72h + 1), D) == kCap72h + 1);
+    CHECK(reset_of(std::to_string(kSaturated), D) == kSaturated);
+    CHECK(reset_of(std::to_string(kSaturated + 1), D) == kSaturated);
+    CHECK(reset_of("99999999999999999999999999999999", D) == kSaturated);
     for (const char* bad : {"", "-1", "+1", "1.5", "5s", "soon", "Sun, 06 Nov 1994 08:49:37 GMT"})
         CHECK_FALSE(reset_of(bad, D).has_value());
     CHECK_FALSE(reset_of(std::string(129, '1'), D).has_value());
@@ -690,11 +695,12 @@ TEST_CASE("T-BUD read_budget: a date reset reads the three date forms as Retry-A
     // At or before now is 0.
     CHECK(reset_of("Sun, 06 Nov 1994 08:49:37 GMT", H, kT0) == 0);
     CHECK(reset_of("Sun, 06 Nov 1994 08:49:37 GMT", H, kT0 + 1) == 0);
-    // A date 72 hours or more away is held at 72 hours; Retry-After holds at 366 days.
+    // A date further away than 72 hours reads as that far; the hold is at 366 days, as in
+    // Retry-After.
     CHECK(reset_of("Sun, 06 Nov 1994 08:49:37 GMT", H, kT0 - kCap72h) == kCap72h);
-    CHECK(reset_of("Sun, 06 Nov 1994 08:49:37 GMT", H, kT0 - kCap72h - 1) == kCap72h);
+    CHECK(reset_of("Sun, 06 Nov 1994 08:49:37 GMT", H, kT0 - kCap72h - 1) == kCap72h + 1);
     CHECK(reset_of("Sun, 06 Nov 1994 08:49:37 GMT", H, kT0 - kCap72h + 1) == kCap72h - 1);
-    CHECK(reset_of("Fri, 31 Dec 9999 23:59:59 GMT", H, kT0) == kCap72h);
+    CHECK(reset_of("Fri, 31 Dec 9999 23:59:59 GMT", H, kT0) == kSaturated);
     // The date rounds up to a whole second, as in Retry-After.
     const auto at_ms = [&](std::int64_t ms_before) {
         const auto n = at(kT0) - milliseconds{ms_before};
@@ -713,7 +719,7 @@ TEST_CASE("T-BUD read_budget: a date reset reads the three date forms as Retry-A
                             "Sun, 06 Nov 1994 08:49:37 GMT, Sun, 06 Nov 1994 08:49:37 GMT"})
         CHECK_FALSE(reset_of(bad, H, now).has_value());
     CHECK_FALSE(reset_of(std::string(129, 'x'), H, now).has_value());
-    // The two readers agree on every date value, up to the cap.
+    // The two readers agree on every date value.
     for (const char* v : {"Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT",
                           "Sun Nov  6 08:49:37 1994", "Sun, 06 Nov 1994 08:49:37 GMT",
                           "Sun, 06 Nov 1994 08:47:37 GMT", "Wed, 29 Feb 1995 00:00:00 GMT"}) {
@@ -723,7 +729,7 @@ TEST_CASE("T-BUD read_budget: a date reset reads the three date forms as Retry-A
             const auto reset = reset_of(v, H, n);
             REQUIRE(retry.has_value() == reset.has_value());
             if (retry)
-                CHECK(*reset == std::min(*retry, kCap72h));
+                CHECK(*reset == *retry);
         }
     }
 }

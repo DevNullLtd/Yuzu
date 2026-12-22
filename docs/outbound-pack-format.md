@@ -130,7 +130,9 @@ spelling use the codes of any other object.
 
 How a response is read, for each declared header: the name is found without regard to letter case;
 a header sent more than once, a value that is empty, over 128 bytes or not of the declared form is
-ignored, as if the vendor had not sent it. A count is held at 1,000,000,000. A reset is held at 72
+ignored, as if the vendor had not sent it. A count is held at 1,000,000,000. A reset is read as a
+Retry-After is: one further away than the request's life (at most 72 hours) ends a throttled request
+`dead` with the reason `throttle_beyond_horizon`, and a learned window or a group hold is held at 72
 hours from now, so no header holds a group for longer than that. A reset is read against
 the server's clock: a vendor clock a few seconds off moves the end of a window by that much.
 

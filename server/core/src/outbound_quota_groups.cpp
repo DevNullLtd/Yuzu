@@ -263,7 +263,7 @@ void OutboundQuotaGroups::apply_locked(Bucket& bucket, const QuotaTicket& ticket
         bucket.avail = reading->remaining
                            ? std::max<std::int64_t>(0, *reading->remaining - unsettled)
                            : std::max<std::int64_t>(0, *reading->limit - bucket.sent);
-        bucket.reset_at = now + *reading->reset_in;
+        bucket.reset_at = now + std::min(*reading->reset_in, kRetryAfterHorizonCap);
         bucket.state = BucketState::Budgeted;
         break;
     }
