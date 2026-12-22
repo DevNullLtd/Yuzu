@@ -23,6 +23,16 @@ its job (`docs/user-session-bridge.md` section 3.2):
 | `/usr/local/bin/yuzu-session-helper` (loose lane) or `/Library/Application Support/YuzuAgent/YuzuAgent.app/Contents/MacOS/yuzu-session-helper` (bundle lane) | root:wheel, 755 | The program launchd starts in a signed-in user's session. It takes no argument. The bundle's copy is signed under the identifier `com.yuzu.session-helper` before the app is sealed. |
 | `/Library/LaunchAgents/com.yuzu.session-helper.plist` | root:wheel, 644 | The job: `Label`, `ProgramArguments` (the lane's helper path), `LimitLoadToSessionType` `Aqua`, `ThrottleInterval` `1`. It has no `RunAtLoad` and no `KeepAlive`: launchd loads it in each graphical session and only the agent starts it. |
 
+**What the owner sees in System Settings.** Under General > Login Items & Extensions >
+Allow in the Background, a loose-lane install lists two entries: `yuzu-agent` (the
+daemon, `/Library/LaunchDaemons/com.yuzu.agent.plist`) and `yuzu-session-helper` (the
+per-user job, `/Library/LaunchAgents/com.yuzu.session-helper.plist`). Both are switched
+on and no notification is raised. Measured on one Apple silicon Mac, macOS 27.2, with a
+debug build signed ad hoc: both entries carry no developer name (the system
+dump shows "Unknown Developer"). A build signed with a Team ID is expected to show its
+developer name; that has not been measured. The bundle lane's entries have not been
+measured either, and what switching an entry off does has not been measured.
+
 `/Library/LaunchDaemons/com.yuzu.agent.plist` declares the Mach service
 `com.yuzu.agent.session-bridge`, which the helper dials. The loose lane's helper
 bytes are hash-checked with the agent's before the service is touched, and the
