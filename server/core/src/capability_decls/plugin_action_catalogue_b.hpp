@@ -53,7 +53,7 @@ namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 66> kPluginActionCatalogueB{{
+inline constexpr std::array<CommandCapability, 67> kPluginActionCatalogueB{{
     // ── hardware (agents/plugins/hardware/src/hardware_plugin.cpp) ────────
     // 13 actions, all pure fact-collection (manufacturer/model/BIOS/CPU/
     // memory/disks/drivers/drivers_inventory/serial+UUID, plus chassis/baseboard/swap/machine_id:
@@ -602,7 +602,7 @@ inline constexpr std::array<CommandCapability, 66> kPluginActionCatalogueB{{
     },
 
     // ── processes (agents/plugins/processes/src/processes_plugin.cpp) ─────
-    // 5 actions, all process-enumeration reads (list/hashed/tree/query/detail) —
+    // 6 actions, all process-enumeration reads (list/hashed/tree/query/detail/open_files) —
     // never sends a signal or otherwise touches a process.
     {
         .plugin = "processes",
@@ -651,6 +651,17 @@ inline constexpr std::array<CommandCapability, 66> kPluginActionCatalogueB{{
     {
         .plugin = "processes",
         .action = "detail",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Inventory",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::None,
+    },
+    {
+        .plugin = "processes",
+        .action = "open_files",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
         .securable = "Inventory",
