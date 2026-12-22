@@ -494,3 +494,108 @@ TEST_CASE("a file whose stamp moved names the position after it, and a batch tha
         CHECK(c.give_up->position.empty());
     }
 }
+
+namespace {
+
+/// A directory whose page listing asks its stop hook `asks` times and answers interrupted at the last ask, which the leg's
+/// stop turns true on: the page a held leg reads names of, the way the POSIX pass polls (one ask before the first name,
+/// then one every 1,024 names), without a name read.
+struct PassRig {
+    cc::CountingFs tree;
+    bool stop_up = false;
+    bool yielding = false;
+    bool keeps = true;
+    std::size_t asks = 2;
+
+    cd::FileLeg leg() {
+        cd::FileLeg l = tree.leg();
+        l.keeps_pass = keeps;
+        l.stop = [this] { return stop_up; };
+        l.yielding = [this] { return yielding; };
+        const auto page = l.fs.list_page;
+        l.fs.list_page = [this, page](const std::string& dir, const fsw::ListFloor& floor, std::size_t cap,
+                                      const std::function<bool()>& stop) {
+            for (std::size_t ask = 1; ask <= asks; ++ask) {
+                if (ask == asks)
+                    stop_up = true;
+                if (stop && stop()) {
+                    fsw::ListResult cut;
+                    cut.error = true;
+                    cut.cause = fsw::ListError::interrupted;
+                    return cut;
+                }
+            }
+            return page(dir, floor, cap, stop);
+        };
+        return l;
+    }
+
+    cd::Chunk read(const std::string& position) {
+        stop_up = false;
+        return cd::file_reader(cc::counting_root("/r"), leg())(position, 256, 1u << 24);
+    }
+};
+
+cd::detail::FilePos pos_of(const cd::Chunk& c) {
+    const auto p = cd::detail::decode_file_pos(c.end_position);
+    REQUIRE(p.has_value());
+    return *p;
+}
+
+} // namespace
+
+TEST_CASE("a page a kept pass was cut in after names were read moves the pass on: no try, and the sixteenth in a row gives the directory up",
+          "[certificates_resume][kept_pass]") {
+    PassRig rig;
+    rig.tree.add("/r/a.pem", pem_file(1));
+    std::string position;
+    for (std::uint32_t n = 1; n < cd::kMaxPassSlices; ++n) {
+        const cd::Chunk c = rig.read(position);
+        REQUIRE(c.ok);
+        CHECK_FALSE(c.finished);
+        CHECK(c.interrupted);
+        CHECK_FALSE(c.charged); // nothing was spent: the driver does not take it back
+        CHECK(pos_of(c).tries == 0);
+        CHECK(pos_of(c).passes == n);
+        position = c.end_position;
+    }
+    const cd::Chunk last = rig.read(position);
+    CHECK(last.finished); // the root is the directory given up: the source ends
+    REQUIRE(last.gaps.size() == 1);
+    CHECK(last.gaps[0].reason.view() == "walk_budget");
+    CHECK(last.gaps[0].at == "/r");
+}
+
+TEST_CASE("a page cut at the first ask, or by a leg that keeps no pass, or by the device's load, is not a moved pass",
+          "[certificates_resume][kept_pass]") {
+    PassRig rig;
+    rig.tree.add("/r/a.pem", pem_file(1));
+    SECTION("cut at the first ask: a try") {
+        rig.asks = 1;
+        const cd::Chunk c = rig.read({});
+        CHECK(pos_of(c).tries == 1);
+        CHECK(pos_of(c).passes == 0);
+        CHECK(c.charged);
+    }
+    SECTION("a leg that keeps no pass: a try each time, and the third gives the directory up as no_progress") {
+        rig.keeps = false;
+        std::string position;
+        for (std::uint32_t n = 1; n < cd::kMaxReadTries; ++n) {
+            const cd::Chunk c = rig.read(position);
+            CHECK(pos_of(c).tries == n);
+            CHECK(pos_of(c).passes == 0);
+            position = c.end_position;
+        }
+        const cd::Chunk last = rig.read(position);
+        CHECK(last.finished);
+        REQUIRE(last.gaps.size() == 1);
+        CHECK(last.gaps[0].reason.view() == "no_progress");
+    }
+    SECTION("the device's load cut it: no verdict on the position") {
+        rig.yielding = true;
+        const cd::Chunk c = rig.read({});
+        CHECK(pos_of(c).tries == 0);
+        CHECK(pos_of(c).passes == 0);
+        CHECK_FALSE(c.charged);
+    }
+}

@@ -607,6 +607,56 @@ TEST_CASE("discover file leg: the POSIX leg's page listing is interrupted by the
     CHECK(names == std::vector<std::string>{"a.pem", "b.pem", "c.pem"});
 }
 
+TEST_CASE("walk file leg: the held leg continues the directory pass a slice cut, and the reader counts the asks that moved it",
+          "[certificates_discover_legs][kept_pass]") {
+    // 2,100 names: the POSIX pass asks its stop hook before the first name and then every 1,024 names, so a hook that turns
+    // true at the third ask cuts it after 2,048 names, and a call that continues the pass asks no more (names 2,049 to 2,100)
+    yuzu::test::TempDir tmp("yuzu_test_certkeptpass_");
+    for (int i = 0; i < 2100; ++i)
+        write_file(tmp.path / "certs" / ("f" + std::to_string(10000 + i) + ".pem"), "");
+    const std::string root = fs::canonical(tmp.path / "certs").string();
+    cd::walk_held_leg().drop();
+    std::size_t page_asks = 0; // asks of the walker's hook that reached the pass, in the call being made
+    std::size_t cut_at = 3;
+    bool in_page = false;
+    cd::FileLeg leg = cd::make_held_posix_file_leg(root, {}, {}, [&] { return in_page && page_asks >= cut_at; });
+    REQUIRE(leg.keeps_pass); // the held leg continues the pass it was cut in
+    const auto page = leg.fs.list_page;
+    leg.fs.list_page = [&, page](const std::string& dir, const cd::fsw::ListFloor& floor, std::size_t cap,
+                                 const std::function<bool()>& stop) {
+        in_page = true;
+        const std::function<bool()> asked = [&] {
+            ++page_asks;
+            return stop && stop();
+        };
+        auto result = page(dir, floor, cap, asked);
+        in_page = false;
+        return result;
+    };
+    cd::FileRoot file_root;
+    file_root.id = "test:" + root;
+    file_root.kind = "file";
+    file_root.root = root;
+    file_root.store_id = root;
+    file_root.paged_dirs = true;
+    file_root.parse = [](const std::string& name, std::string_view bytes, sc::Budget& budget) { return cd::parse_cert_file(name, bytes, budget); };
+    const cd::Chunk first = cd::file_reader(file_root, leg)("", 256, 1u << 24);
+    CHECK(page_asks == 3);
+    REQUIRE(first.ok);
+    CHECK_FALSE(first.finished);
+    const auto at = cd::detail::decode_file_pos(first.end_position);
+    REQUIRE(at.has_value());
+    CHECK(at->passes == 1); // the pass moved: no try, the pass count is one
+    CHECK(at->tries == 0);
+    // the next call continues the kept pass: its hook is asked for names no earlier call asked at, here none
+    cut_at = 1'000'000;
+    page_asks = 0;
+    const cd::Chunk second = cd::file_reader(file_root, leg)(first.end_position, 256, 1u << 24);
+    CHECK(page_asks == 0); // a pass read again from its start would ask three times
+    CHECK(second.ok);
+    cd::walk_held_leg().drop();
+}
+
 TEST_CASE("walk file leg: a folded network mount of the unit is a mount the held leg never opens, one it was not given is a directory",
           "[certificates_discover_legs]") {
     yuzu::test::TempDir tmp("yuzu_test_certfolded_");

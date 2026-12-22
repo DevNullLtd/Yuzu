@@ -816,6 +816,9 @@ struct FileLeg {
     /// True while the device's load has cut the slice (the governor's yield, or a pace hook that threw): a read it cut says
     /// nothing about the file, so it spends no try. Empty: never.
     std::function<bool()> yielding;
+    /// True when the leg keeps the directory pass a cut page was reading and a later call continues it (the held legs of
+    /// `walk`): a call that cut a page after its stop hook was asked more than once read names the position does not show.
+    bool keeps_pass = false;
 };
 
 /// Runs `pace`, the slice governor's duty cycle and yield, and says whether the read that follows may be made: false when
@@ -1466,6 +1469,9 @@ private:
     const auto memo = std::make_shared<detail::ListingMemo>();
     // What each read of the reader's walks finds replaced of the directories its resume position entered
     const auto replaced = std::make_shared<detail::ReplacedProbe>();
+    // How many times the walker's stop hook was asked of the legs' page listings in the call being made: a page a leg
+    // reads and a memo serves are told apart by it (a served page makes no leg call and no ask)
+    const auto polls = std::make_shared<std::size_t>(0);
     if (leg.fs.list)
         leg.fs.list = [inner = std::move(leg.fs.list), memo, replaced](const std::string& dir, std::size_t cap) {
             if (auto kept = memo->serve(dir, cap)) {
@@ -1478,19 +1484,23 @@ private:
             return listed;
         };
     if (leg.fs.list_page)
-        leg.fs.list_page = [inner = std::move(leg.fs.list_page), memo, replaced](
+        leg.fs.list_page = [inner = std::move(leg.fs.list_page), memo, replaced, polls](
                                const std::string& dir, const fsw::ListFloor& floor, std::size_t cap, const std::function<bool()>& stop) {
             if (auto kept = memo->serve(dir, floor, cap)) {
                 replaced->note(dir, *kept);
                 return std::move(*kept);
             }
-            fsw::ListResult listed = inner(dir, floor, cap, stop);
+            const std::function<bool()> counted = stop ? std::function<bool()>{[&stop, polls] {
+                ++*polls;
+                return stop();
+            }} : stop;
+            fsw::ListResult listed = inner(dir, floor, cap, counted);
             replaced->note(dir, listed);
             memo->keep(dir, floor, cap, listed);
             return listed;
         };
-    ReadFn reader = [root = std::move(root), leg = std::move(leg), replaced](const std::string& position, std::size_t max_items,
-                                                                          std::size_t max_bytes) {
+    ReadFn reader = [root = std::move(root), leg = std::move(leg), replaced, polls](const std::string& position,
+                                                                                  std::size_t max_items, std::size_t max_bytes) {
         Chunk chunk;
         const auto resume = detail::decode_file_pos(position);
         if (!resume) {
@@ -1499,6 +1509,7 @@ private:
             return chunk;
         }
         replaced->arm(root.root, resume->pos);
+        *polls = 0;
         if (position.empty()) { // the first read of this source: the root itself, once
             fsw::RootState root_state = fsw::RootState::other; // a check that throws could not tell what the root is
             try {
@@ -2069,22 +2080,28 @@ private:
         // A stall: the walk was cut inside a listing before it entered a directory, completed an entry or restarted, so
         // nothing else was read to decide it (OrderedResult.advanced and .restarted only). Each stall at one position
         // is a try; the third gives up what is in the way: the innermost directory of the position is skipped and the
-        // walk goes on in its parent, or, with no directory entered, the root's own listing ends the source.
+        // walk goes on in its parent, or, with no directory entered, the root's own listing ends the source. A leg that keeps
+        // its pass (FileLeg::keeps_pass) read names of the page when the hook was asked twice or more, the first ask being
+        // before any name: that stall moved the kept pass on. It spends no try and the position's pass count rises; the
+        // kMaxPassSlices-th such slice in a row gives the directory up as `walk_budget`.
         if (read_done == 0 && name_gaps.empty() && res.stop != fsw::Stop::complete && !res.advanced && !res.restarted) {
             chunk.finished = false;
             const bool load_cut = yielded(); // the device's load cut the walk before it moved: no verdict on the position
-            const std::uint32_t tries = resume->tries + (load_cut ? 0 : 1);
-            chunk.charged = stop_seen && !load_cut; // a stall the driver reads again in the same slice is not taken back
-            if (tries < kMaxReadTries) { // the driver reads again while the action's budget lasts
+            const bool pass_moved = leg.keeps_pass && !load_cut && *polls >= 2;
+            const bool pass_cap = pass_moved && resume->passes + 1 >= kMaxPassSlices;
+            const std::uint32_t tries = resume->tries + (load_cut || pass_moved ? 0 : 1);
+            chunk.charged = stop_seen && !load_cut && !pass_moved; // a stall the driver reads again in the same slice is not taken back
+            if (!pass_cap && (pass_moved || tries < kMaxReadTries)) { // the driver reads again while the action's budget lasts
                 chunk.interrupted = stop_seen || load_cut;
                 chunk.end_position = detail::encode_file_pos({res.position, resume->skip, resume->stamp, resume->count, tries,
-                                                              resume->passed, resume->guard, resume->passes});
+                                                              resume->passed, resume->guard,
+                                                              resume->passes + (pass_moved ? 1u : 0u)});
                 return chunk;
             }
             std::string stalled = root.root; // the directory the walk gives up: the root, or the innermost one it was in
             for (const auto& frame : res.position.dirs)
                 stalled = fsw::walk_detail::join(std::move(stalled), frame.name);
-            chunk.gaps.push_back({CoverageState::partial, "no_progress", std::move(stalled)});
+            chunk.gaps.push_back({CoverageState::partial, pass_cap ? Reason{"walk_budget"} : Reason{"no_progress"}, std::move(stalled)});
             if (res.position.dirs.empty()) {
                 chunk.finished = true;
                 return chunk;

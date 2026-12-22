@@ -194,7 +194,9 @@ template <class PosixOf>
         });
         return *static_cast<const fsw::PosixFs*>(leg.get());
     };
-    return detail::posix_file_leg(std::move(posix_of), std::move(mounts), std::move(stop));
+    FileLeg leg = detail::posix_file_leg(std::move(posix_of), std::move(mounts), std::move(stop));
+    leg.keeps_pass = true; // the PosixFs the holder keeps continues the pass a cut page was reading
+    return leg;
 }
 
 } // namespace yuzu::certificates_discover
