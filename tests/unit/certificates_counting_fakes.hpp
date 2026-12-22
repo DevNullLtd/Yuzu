@@ -489,9 +489,12 @@ struct SlicesRun {
 }
 
 /// A source of `n` small objects that answers a read at the position of item k with the items from k on in ONE chunk, as a
-/// whole-file or whole-list source does, and counts the positions it was asked at. Every read of it meets `gaps`.
+/// whole-file or whole-list source does, and counts the positions it was asked at. Every read of it meets `gaps`. Each
+/// object carries `props` properties of `prop_bytes` text bytes: small bytes, heavy metadata.
 struct ListSource {
     std::size_t n = 0;
+    std::size_t props = 0;
+    std::size_t prop_bytes = 0;
     std::vector<std::string> reads;
     std::vector<cd::SourceStatus> gaps;
     std::string id = "fake:list";
@@ -518,6 +521,8 @@ struct ListSource {
                 item.occ.store_or_path = "/list/" + std::to_string(k);
                 item.occ.discriminator = std::to_string(k);
                 item.position_before = position_of(k);
+                for (std::size_t p = 0; p < props; ++p)
+                    item.occ.props.push_back({"p" + std::to_string(p), sc::FieldType::text, std::string(prop_bytes, 'v'), prop_bytes, false});
                 c.items.push_back(std::move(item));
             }
             return c;

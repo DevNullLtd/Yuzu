@@ -30,6 +30,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cd = yuzu::certificates_discover;
@@ -708,6 +709,71 @@ TEST_CASE("a whole list of 10,000 is read once for each run the carry holds, nev
     const cc::SlicesRun again = cc::run_slices(plan, nullptr);
     CHECK(list.reads.size() == again.slices.size());
     CHECK(cc::scan_equal(slices_of(kept), slices_of(again)));
+}
+
+TEST_CASE("a tail of small objects with large properties is carried to the byte bound, and the rest is read again",
+          "[certificates_resume][carry]") {
+    cc::ListSource list;
+    list.n = 80;
+    list.props = 4;
+    list.prop_bytes = 60u << 10; // 240 KiB of properties on each small object: the entry bound is far off, the byte bound is near
+    std::vector<cd::Source> plan = {list.source()};
+    const cd::Chunk probe = plan[0].read("pos-0", 1, 1);
+    const std::size_t each = cd::carry_charge(probe.items.front());
+    const std::size_t fit = cd::kMaxCarryBytes / each;
+    REQUIRE(fit > 8);
+    REQUIRE(fit < list.n - 8);
+    list.reads.clear();
+
+    cc::CountingCarry carry;
+    const cc::SlicesRun kept = cc::run_slices(plan, &carry);
+    REQUIRE(kept.slices.size() > 3);
+    CHECK(kept.count("cert") == list.n);
+    REQUIRE_FALSE(carry.kept.empty());
+    const auto& cut = carry.kept.front();
+    CHECK(cut.items == fit); // the leading run that carry_charge lets in: one item more would pass the bound
+    CHECK_FALSE(cut.finished);
+    REQUIRE(list.reads.size() == 2); // the first read, and one more where the carried run ended
+    CHECK(list.reads[0].empty());
+    CHECK(list.reads[1] == cut.end_position);
+
+    list.reads.clear();
+    const cc::SlicesRun again = cc::run_slices(plan, nullptr);
+    CHECK(list.reads.size() == again.slices.size());
+    CHECK(cc::scan_equal(slices_of(kept), slices_of(again)));
+}
+
+TEST_CASE("a slice that consumed the carry has made its first read: a cut after it spends no try", "[certificates_resume][carry]") {
+    cc::ListSource list;
+    list.n = 600;
+    const std::string end = "list-end";
+    std::vector<std::string> asked;
+    bool cut_once = true;
+    cd::Source src = list.source();
+    const cd::ReadFn items = src.read;
+    src.read = [&](const std::string& position, std::size_t max_items, std::size_t max_bytes) {
+        asked.push_back(position);
+        if (position == end || position == "list-end+try") { // the read past the list: the stop cuts it once
+            cd::Chunk c;
+            c.interrupted = position == end && std::exchange(cut_once, false);
+            c.finished = !c.interrupted;
+            c.charged = c.interrupted; // the cut that is a try when it is the slice's first read
+            c.end_position = c.interrupted ? "list-end+try" : end;
+            return c;
+        }
+        cd::Chunk c = items(position, max_items, max_bytes);
+        c.finished = false; // the list goes on at `end`
+        c.end_position = end;
+        return c;
+    };
+    std::vector<cd::Source> plan = {src};
+    cc::CountingCarry carry;
+    const cc::SlicesRun run = cc::run_slices(plan, &carry, 32u << 10, 8u << 10);
+    REQUIRE(run.slices.size() > 3);
+    CHECK(run.count("cert") == 600);
+    CHECK(carry.hits > 0);
+    CHECK(std::ranges::count(asked, end) == 2); // cut once, then read
+    CHECK(std::ranges::count(asked, "list-end+try") == 0); // the cut spent no try: the next slice asked where this one did
 }
 
 TEST_CASE("a resumed scan reads no source before the cursor's, and each source after it once", "[certificates_resume][carry][resume_source]") {
