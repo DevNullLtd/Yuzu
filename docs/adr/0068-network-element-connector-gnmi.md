@@ -24,34 +24,33 @@ authorization store is keyed by `agent_id`, and `CONTEXT.md` "Reachability" decl
 knowledge out of scope with a seam left to consume it from an upstream source.
 
 gNMI/OpenConfig is the modern, streaming, vendor-neutral management protocol on data-centre and
-service-provider gear (Arista EOS, Cisco IOS-XR/NX-OS/IOS-XE, Junos, Nokia, SONiC). It is thin or
-absent on firewalls, load balancers, wireless controllers and older campus/branch switches, which
-a bank estate has many of. No endpoint fleet-management platform speaks gNMI natively; the
-incumbents (ServiceNow Discovery, Device42, Tanium Discover) use SNMP/SSH, and the network-only
-platforms (CloudVision, Crosswork, Apstra) know nothing about endpoints. The join of the
-endpoint's view and the network's own view is unoccupied ground, and the collector half of it is
-a solved open-source problem (gnmic).
+service-provider gear, from the major commercial network operating systems to open ones. It is thin
+or absent on firewalls, load balancers, wireless controllers and older campus/branch switches, which
+a bank estate has many of. No endpoint fleet-management platform speaks gNMI natively; the incumbent
+IT-asset discovery products use SNMP/SSH, and the network vendors' own management platforms know
+nothing about endpoints. The join of the endpoint's view and the network's own view is unoccupied
+ground, and the collector half of it is a solved open-source problem (gnmic).
 
-**Market check (web, 2026-10-03; sources at the end of this section):** Datadog NDM remains
-SNMP/traps/syslog/API only; Zabbix has no native gNMI (open feature request ZBXNEXT-9074; the
-community workaround is gnmic → Prometheus); LibreNMS declined gNMI as philosophically SNMP-bound;
-SuzieQ's transports are SSH/REST/JSON-RPC/NETCONF, not gNMI (which is exactly why it is the
-candidate *second* adapter, not the first). The closest thing to this ADR is **NetBox Discovery's
-gNMI backend** (NetBox Labs' Orb agent): it subscribes `ON_CHANGE` with `SAMPLE`/`GET` fallback,
-auto-detects a vendor gNMI profile with per-target override, and ingests devices, interfaces,
-modules, IPs and VRFs into NetBox — the same vendor-profile shape as D11 — but it collects **no
-LLDP, FDB or ARP**, has no endpoint view, and feeds a source-of-truth, not a fleet control plane.
-Batfish (the candidate for the fabric-level reachability seam, outside this ADR) is actively
-released (pybatfish 2026.9).
+**Market check (web, 2026-10-03; sources at the end of this section):** the commercial SaaS
+network-monitoring products checked remain SNMP/traps/syslog/API only; the open-source monitoring
+suites checked either have no native gNMI (the community workaround is gnmic → Prometheus) or have
+declined it as outside an SNMP-bound design; SuzieQ's transports are SSH/REST/JSON-RPC/NETCONF, not
+gNMI (which is exactly why it is the candidate *second* adapter, not the first). The closest thing
+to this ADR is **the gNMI discovery backend of an open-source network source-of-truth**: it
+subscribes `ON_CHANGE` with `SAMPLE`/`GET` fallback, auto-detects a vendor gNMI profile with
+per-target override, and ingests devices, interfaces, modules, IPs and VRFs into that
+source-of-truth — the same vendor-profile shape as D11 — but it collects **no LLDP, FDB or ARP**,
+has no endpoint view, and feeds a source-of-truth, not a fleet control plane. Batfish (the candidate
+for the fabric-level reachability seam, outside this ADR) is actively released (pybatfish 2026.9).
 
-Sources: gnmic docs — HTTP discovery (`gnmic.openconfig.net/user_guide/targets/target_discovery/http_discovery/`),
-target options (`…/user_guide/targets/targets/`), gNMI server (`…/user_guide/gnmi_server/`), REST
-API (`…/user_guide/api/api_intro/`, `…/api/targets/`), Prometheus output
+Sources: gnmic docs — HTTP discovery
+(`gnmic.openconfig.net/user_guide/targets/target_discovery/http_discovery/`), target options
+(`…/user_guide/targets/targets/`), gNMI server (`…/user_guide/gnmi_server/`), REST API
+(`…/user_guide/api/api_intro/`, `…/api/targets/`), Prometheus output
 (`…/user_guide/outputs/prometheus_output/`), HA (`…/user_guide/HA/`); loader source
-`github.com/openconfig/gnmic/pkg/loaders/http_loader/http_loader.go`; NetBox Discovery gNMI
-backend (`netboxlabs.com/docs/discovery/agent/backends/gnmi_discovery/`); Datadog NDM integrations
-(`docs.datadoghq.com/network_monitoring/devices/integrations/`); Zabbix ZBXNEXT-9074; LibreNMS
-community thread 2329; SuzieQ docs (`suzieq.readthedocs.io`); pybatfish on PyPI.
+`github.com/openconfig/gnmic/pkg/loaders/http_loader/http_loader.go`; the comparison above names
+product categories, not products, so its product-specific sources are deliberately omitted; SuzieQ
+docs (`suzieq.readthedocs.io`); pybatfish on PyPI.
 
 Two existing decisions bound the design: ADR-1005 Decision 2 (estate-fact *collection* is core
 mechanism; *interpretation* is engine territory) and the ADR-0032 split merge-gate, which is red,
@@ -699,14 +698,14 @@ subscriptions only; there is no on-demand device RPC. So under D3 there is no *l
 ## Considered and rejected
 
 - **Yuzu-written gNMI client (in core, or a "collector agent" — an agent daemon hosting the
-  dialer).** The collector-agent shape is the incumbents' pattern (MID server, Datadog NDM, Zabbix
-  proxy) and was the recommendation until gnmic was weighed. Both shapes need the **same** new
-  southbound seam this ADR registers as B8, so the seam is not the discriminator; the
-  discriminators are: a Yuzu-written dialer is code Yuzu must own and harden against every vendor's
-  gNMI quirks; the agent-hosted variant needs gRPC in agent core (no plugin links gRPC; Windows
-  linkage is fragile), the agent secret-delivery threat model ADR-3005 demands before
-  `yuzu_ctx_get_secret` is wired, and the agent's first `/metrics` endpoint. gnmic gives the same
-  data plane for a compose pin.
+  dialer).** The collector-agent shape is the incumbents' pattern (the on-premises discovery
+  collectors and monitoring proxies of ITSM and monitoring products) and was the recommendation
+  until gnmic was weighed. Both shapes need the **same** new southbound seam this ADR registers as
+  B8, so the seam is not the discriminator; the discriminators are: a Yuzu-written dialer is code
+  Yuzu must own and harden against every vendor's gNMI quirks; the agent-hosted variant needs gRPC
+  in agent core (no plugin links gRPC; Windows linkage is fragile), the agent secret-delivery threat
+  model ADR-3005 demands before `yuzu_ctx_get_secret` is wired, and the agent's first `/metrics`
+  endpoint. gnmic gives the same data plane for a compose pin.
 - **A new standalone Yuzu southbound binary** (`yuzu-netcollector` as our code): all of the above,
   plus a new artifact that resembles an engine while the merge gate is red.
 - **Engine-hosted** (UCE): fails the Decision 2 test (collection is mechanism) and cannot merge.
