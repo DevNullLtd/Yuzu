@@ -385,5 +385,5 @@ series are created at 0 at start-up.
 - `yuzu_server_outbound_retention_deleted_total{target}`: rows deleted.
 - `yuzu_server_outbound_tombstones`: dedup records held, read after each dedup-record pass.
 
-A sample alert rule reads the pass counter (see the [runbook](outbound-runbook.md#alerts-and-what-to-do)); no rule reads the other two series. After a pass that deletes requests, the
+Two sample alert rules read the pass counter (see the [runbook](outbound-runbook.md#alerts-and-what-to-do)); no rule reads the other two series. After a pass that deletes requests, the
 `yuzu_server_outbound_queue_depth{state}` gauges for the ended states fall.

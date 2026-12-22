@@ -265,7 +265,7 @@ when it began.
 
 `YuzuOutboundCredentialRefused`.
 
-- **Meaning.** One of three things in the last 30 minutes: the vendor refused the credential (a
+- **Meaning.** One of four things in the last 30 minutes: the vendor refused the credential (a
   refused credential holds that connection for 15 minutes, and its requests wait in `retry_wait`),
   a sealed credential could not be opened (its requests are tried again every minute until they
   expire), no sealed value was stored for a scheme that needs one (its requests end `dead`), or a
