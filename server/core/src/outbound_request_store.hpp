@@ -14,12 +14,13 @@
 /// one guarded UPDATE, plus head_of, attempts_for and needs_resolution_stats reads.
 ///
 /// Writes here: enqueue (a new `pending` request, deduplicated by caller key, under a global queue
-/// cap), expire_due (an unsent request past its time becomes `expired`) and, for the sender (PR
-/// 1.6), claim_next, record_send_intent, settle, release_unsent, record_late_result,
-/// reclaim_expired and mark_audit_written. Each of those but record_late_result and
-/// mark_audit_written embeds the leader epoch fence (LeaderElector::epoch_fence_sql) in its write,
-/// so a former leader changes nothing; a zero-row answer there means "fenced out or stale", never
-/// an error. The `attempt` table holds one row per send intent and is written by the sender only.
+/// cap), expire_due (a `pending` or `retry_wait` request past its expiry becomes `expired`) and,
+/// for the sender (PR 1.6), claim_next, record_send_intent, settle, release_unsent,
+/// record_late_result, reclaim_expired and mark_audit_written. Each of those but
+/// record_late_result and mark_audit_written embeds the leader epoch fence
+/// (LeaderElector::epoch_fence_sql) in its write, so a former leader changes nothing; a zero-row
+/// answer there means "fenced out or stale", never an error. The `attempt` table holds one row per
+/// send intent and is written by the sender only.
 ///
 /// Deleting a request: a row trigger (`request_keep_tombstone`, BEFORE DELETE, one row at a time)
 /// copies the caller key, payload digest, request id, final state, outcome, reason and vendor

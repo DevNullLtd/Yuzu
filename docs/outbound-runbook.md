@@ -158,7 +158,7 @@ the detail: `GET /api/v1/outbound/requests?state=<state>` (or `list_outbound_req
 |---|---|---|---|
 | `YuzuOutboundRequestDead` | warning | a request ended `dead` in the last 15 minutes | [A request ended dead](#a-request-ended-dead) |
 | `YuzuOutboundRequestExpiredUnsent` | warning | a request ended `expired` in the last 15 minutes | [A request ended dead](#a-request-ended-dead) |
-| `YuzuOutboundNeedsResolution` | info | the number of requests in `needs_resolution` stayed between 1 and 99 for 30 minutes | [Requests waiting for an operator](#requests-waiting-for-an-operator) |
+| `YuzuOutboundNeedsResolution` | info | the number of requests in `needs_resolution` stayed between 1 and 99 for 30 minutes, and the oldest has not waited over 4 hours | [Requests waiting for an operator](#requests-waiting-for-an-operator) |
 | `YuzuOutboundNeedsResolutionBacklog` | warning | 100 or more requests in `needs_resolution` for 10 minutes | [Requests waiting for an operator](#requests-waiting-for-an-operator) |
 | `YuzuOutboundNeedsResolutionOverdue` | critical | the oldest `needs_resolution` request has waited over 4 hours (for 5 minutes) | [Requests waiting for an operator](#requests-waiting-for-an-operator) |
 | `YuzuOutboundQueueNearCap` | critical | more than 8,000 requests held (80 percent of the global cap of 10,000) on one replica for 10 minutes | [The queue is filling](#the-queue-is-filling) |
@@ -210,9 +210,9 @@ when it began.
 - **Meaning.** This is the designed behaviour for the one pack in this release (class D): an
   ambiguous send waits for you (see [Why a request waits in
   needs_resolution](#why-a-request-waits-in-needs_resolution)). The first alert tells you there is
-  work (1 to 99 waiting). The backlog alert replaces it at 100 or more and says many are waiting at once, which usually means the vendor was
+  work (1 to 99 waiting, and the oldest has not waited over 4 hours). The backlog alert replaces it at 100 or more and says many are waiting at once, which usually means the vendor was
   failing or slow for a while. The overdue alert says the oldest has waited over 4 hours: a possible
-  duplicate or lost action is ageing, and the request holds queue capacity.
+  duplicate or lost action is ageing, and the request holds queue capacity. While the oldest has waited over 4 hours, the first alert does not fire.
 - **Read.** `GET /api/v1/outbound/requests?state=needs_resolution`; the gauges
   `yuzu_server_outbound_needs_resolution` and
   `yuzu_server_outbound_needs_resolution_oldest_age_seconds`.

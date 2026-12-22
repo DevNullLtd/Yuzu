@@ -10542,10 +10542,16 @@ groups:
         # Informational: at least one request is waiting for an operator, which is the designed
         # outcome of an ambiguous send. 30 minutes lets the rows of a short vendor blip be looked
         # at before this is raised. It covers 1 to 99 waiting requests; 100 or more is the
-        # YuzuOutboundNeedsResolutionBacklog band, so only one of the two fires at a time.
+        # YuzuOutboundNeedsResolutionBacklog band, so only one of the two fires at a time. It
+        # does not fire while the oldest waiting request has waited over 4 hours: the critical
+        # YuzuOutboundNeedsResolutionOverdue alert covers that case.
         expr: |
-          max by (job) (yuzu_server_outbound_needs_resolution) > 0
-          and max by (job) (yuzu_server_outbound_needs_resolution) < 100
+          (
+            max by (job) (yuzu_server_outbound_needs_resolution) > 0
+            and max by (job) (yuzu_server_outbound_needs_resolution) < 100
+          )
+          unless on (job)
+          (max by (job) (yuzu_server_outbound_needs_resolution_oldest_age_seconds) > 14400)
         for: 30m
         labels:
           severity: info

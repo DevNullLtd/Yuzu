@@ -15449,6 +15449,46 @@ tests:
         eval_time: 45m
         exp_samples: []
 
+  # CASE - 5 waiting for 40 minutes with the oldest at 600 seconds fires the
+  # informational alert and not the overdue alert. RED if the informational rule
+  # stops firing below the 4 hour age.
+  - interval: 1m
+    name: outbound needs_resolution - a young wait raises info and not overdue
+    input_series:
+      - series: 'yuzu_server_outbound_needs_resolution{job="yuzu",instance="s1"}'
+        values: "5x50"
+      - series: 'yuzu_server_outbound_needs_resolution_oldest_age_seconds{job="yuzu",instance="s1"}'
+        values: "600x50"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing", job="yuzu", severity="info"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionOverdue", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples: []
+
+  # CASE - 5 waiting for 40 minutes with the oldest at 15000 seconds fires the
+  # critical overdue alert and not the informational one. RED if the informational
+  # rule stops yielding to the overdue condition.
+  - interval: 1m
+    name: outbound needs_resolution - an overdue wait fires overdue and not info
+    input_series:
+      - series: 'yuzu_server_outbound_needs_resolution{job="yuzu",instance="s1"}'
+        values: "5x50"
+      - series: 'yuzu_server_outbound_needs_resolution_oldest_age_seconds{job="yuzu",instance="s1"}'
+        values: "15000x50"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionOverdue", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundNeedsResolutionOverdue", alertstate="firing", job="yuzu", severity="critical"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples: []
+
   # CASE - 100 waiting requests for 10 minutes fires a warning. RED if the
   # comparison becomes strict or the threshold moves.
   - interval: 1m
