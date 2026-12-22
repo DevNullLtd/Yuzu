@@ -16,6 +16,7 @@
 
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
+#include "win_clock_tick_test_support.hpp" // empty off Windows
 
 #include <array>
 #include <atomic>
@@ -611,6 +612,7 @@ TEST_CASE("walk read: a hash of a file with a key writes its tag, hashes again, 
     TagFixture f;
     const int pass = reads_of_one_pass(f);
     REQUIRE(pass > 0);
+    yuzu::test::wait_for_clock_tick(); // the tag write lands in a later tick than the file's change time
     const FileStamp before_call = stamp_now(f.file);
 
     g_reads = 0;

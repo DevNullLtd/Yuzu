@@ -26,6 +26,7 @@
 #include "test_helpers.hpp"
 #include "bounded_run.hpp" // agents/core/src
 #include "win_junction_test_support.hpp" // empty off Windows
+#include "win_clock_tick_test_support.hpp" // empty off Windows
 #include "test_getenv.hpp"
 
 #include <ntfs_ea_parsers.hpp>
@@ -1854,18 +1855,7 @@ std::string tag_bytes() {
     return v;
 }
 
-/// The file system stamps with the coarse system clock: a write made in the tick a file was created in would
-/// carry the change time the file already had. Waits for the clock to move, so every stamp the cases below
-/// compare differs when it should. It ends within one tick; nothing under test is waited for.
-void wait_for_clock_tick() {
-    FILETIME first{};
-    GetSystemTimeAsFileTime(&first);
-    FILETIME now{};
-    do {
-        std::this_thread::yield();
-        GetSystemTimeAsFileTime(&now);
-    } while (now.dwLowDateTime == first.dwLowDateTime && now.dwHighDateTime == first.dwHighDateTime);
-}
+using yuzu::test::wait_for_clock_tick;
 
 } // namespace
 
