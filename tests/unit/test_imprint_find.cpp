@@ -627,6 +627,50 @@ TEST_CASE("imprint find: only the last shown row of a cut digest carries more=1 
     CHECK(answer.rows[answer.rows.size() - 2] == "coverage|partial|truncated=1");
 }
 
+namespace {
+
+/// One digest's window of `count` stored names, the first `hidden` of them under an excluded directory.
+FindAnswer answer_with_hidden(int64_t count, int64_t hidden) {
+    std::vector<DigestMatch> window;
+    for (int64_t i = 1; i <= count; ++i)
+        window.push_back(match_of(1, i, i + 1000, std::string{i <= hidden ? "/x/f" : "/f"} + std::to_string(i)));
+    return answer_find(request_of({1}), found({window}), [](const std::string& path) { return path.starts_with("/x/"); });
+}
+
+} // namespace
+
+TEST_CASE("imprint find: a cut window with a shown row gets no resume row", "[imprint][find][answer]") {
+    const auto answer = answer_with_hidden(201, 150); // over the share of 200, with 51 names shown
+    CHECK(rows_starting(answer, "resume|") == 0);
+    CHECK(rows_starting(answer, "match|") == 51);
+    CHECK(answer.rows[50].ends_with("|more=1"));
+}
+
+TEST_CASE("imprint find: a cut window that an exclusion hid is continued by one pathless resume row",
+          "[imprint][find][answer]") {
+    const auto answer = answer_with_hidden(201, 201);
+    CHECK(rows_starting(answer, "match|") == 0);
+    REQUIRE(rows_starting(answer, "resume|") == 1);
+    CHECK(answer.rows[0] == "resume|" + hex_of_byte(1) + "||-|-|-|-|at=201.1201|excluded|more=1");
+    CHECK(answer.rows.back().find("|cut=1|") != std::string::npos);
+    CHECK(answer.rows[answer.rows.size() - 2].starts_with("coverage|partial|"));
+    CHECK(answer.rows[answer.rows.size() - 2].find("truncated=1") != std::string::npos);
+    CHECK(answer.rows[answer.rows.size() - 2].find("excluded=201") != std::string::npos);
+    // the position the row names is one a lookup resumes after
+    const auto next = parse_find_request(hex_of_byte(1), "201.1201");
+    REQUIRE(next);
+    CHECK(next->after_file == 201);
+    CHECK(next->after_path == 1201);
+}
+
+TEST_CASE("imprint find: a window within its share that an exclusion hid writes no resume row and is not truncated",
+          "[imprint][find][answer]") {
+    const auto answer = answer_with_hidden(200, 200);
+    CHECK(rows_starting(answer, "resume|") == 0);
+    CHECK(answer.rows.back().find("|cut=0|") != std::string::npos);
+    CHECK(answer.rows[answer.rows.size() - 2].find("truncated") == std::string::npos);
+}
+
 TEST_CASE("imprint find: a path longer than a line is shown with an empty path field and counted unnamed",
           "[imprint][find][answer]") {
     const auto answer = answer_find(request_of({3}),

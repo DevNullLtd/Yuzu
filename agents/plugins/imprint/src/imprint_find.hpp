@@ -214,6 +214,14 @@ using FindAnswer = Answer;
     return unnamed ? build("") : row;
 }
 
+/// `resume|<sha256>||-|-|-|-|at=<file row>.<path row>|excluded|more=1`: the position of the last row a window read,
+/// for a window whose rows an exclusion all hid, so a truncated digest always carries a row that continues it. It
+/// names no path, size, time, volume or generation.
+[[nodiscard]] inline std::string resume_row(const DigestMatch& last) {
+    return std::format("resume|{}||-|-|-|-|at={}.{}|excluded|more=1", hex_of(last.digest), last.file_row,
+                       last.path_row);
+}
+
 /// What a rehash found for each file asked about: empty is a file the worker read again to the same digest, anything
 /// else is the closed reason it was not confirmed.
 using RehashStatus = std::map<int64_t, std::string>;
@@ -269,7 +277,9 @@ using RehashStatus = std::map<int64_t, std::string>;
             }
             const bool more = window.size() > quota; // the read stops one past the share
             reasons.truncated += more ? 1 : 0;
-            cut += more && !shown.empty() ? 1 : 0; // the rows that carry `more=1`, which the trailer counts
+            cut += more ? 1 : 0; // the rows that carry `more=1`, which the trailer counts
+            if (more && shown.empty())
+                (void)out.add(RowKind::match, resume_row(window.back()));
             for (std::size_t i = 0; i < shown.size(); ++i) {
                 bool no_name = false;
                 const DigestMatch& m = *shown[i];
