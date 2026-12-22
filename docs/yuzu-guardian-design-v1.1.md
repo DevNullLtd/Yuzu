@@ -3044,8 +3044,9 @@ Guardian ladder must check these.
   first capture wins, one entry per rule_id, no cap) and the engine-owned
   `GuardianBaselinePersister` writes it through `guardian_persist_baseline`'s
   overwrite guard by snapshot and erase-by-identity: a pass copies staging, writes
-  in rotation order under a budget (at most 64 tuples, 3 failed writes and 2 s of
-  wall between tuples; stop() has no tuple cap, 1 failure and 1 s), and erases only the
+  in rotation order under a budget (at most 64 tuples, 3 failed writes, 3 refused re-check reads and
+  2 s of wall between tuples; stop() has no tuple cap, 1 failed write, 3 refused re-check reads and
+  1 s), and erases only the
   entries whose write returned Written or Refused and that are still identical, so
   nothing is ever "out" of staging and a throw cannot lose a capture. The rotation
   cursor (the last attempted rule_id) makes the next pass start after it, so a
@@ -3104,7 +3105,7 @@ Guardian ladder must check these.
   (`stage_unstaged_baselines`: a stop withdraws no rule, so no withdrawal staging would run),
   then runs its pass LAST, after
   the journal flush and the loss-ledger write, under the stop budget, per call (no tuple cap, 1
-  failure, 1 s of wall between tuples). The pass is skipped in ONE case: it would start
+  failed write, 3 refused re-check reads, 1 s of wall between tuples). The pass is skipped in ONE case: it would start
   `kBaselineStopLatestStart` (18 s: the 20 s grace minus the pass's 1 s wall and one 1 s stop
   busy budget) or more after the `begin_stop()` mark AND this shutdown (any stop call so far) has shown the store to
   be slow. The mark is taken at the very top of the first `stop()` call before it waits for `mtx_` (and again
@@ -3115,7 +3116,7 @@ Guardian ladder must check these.
   measurement slack: a BUSY stage is timed by a different clock reading than the
   handler's own deadline check, so it can measure a little under the budget;
   `note_stop_store_trouble`), or (b) the latest persist pass that recorded a result (typically the
-  worker's), if its failed write took at least that long and ended at or after the mark (a stall that ends while `stop()` is
+  worker's), if its failed write or refused re-check read took at least that long and ended at or after the mark (a stall that ends while `stop()` is
   queued behind an `apply_rules` counts as this shutdown's). The worker join is NOT a stage in
   this sense: it is a thread join, not a store call, so a slow join is no evidence. A stage
   that failed FAST is not evidence: a BUSY store costs a whole busy budget per write, so it
@@ -3161,8 +3162,8 @@ Guardian ladder must check these.
   license scan's writes. TARGET, per stop call: at most seven stop budgets (7 s): six enumerated waits plus
   one budget of allowance for sleep overshoot and a queued caller. The six are journal flush
   1, the loss ledger, journal flush 2, the Stop pass (its wall is checked only from the
-  second tuple on, so it can make two 1 s writes, a slow success followed by a failing one,
-  because the stop budget allows one failure) and an in-flight worker write; the
+  second tuple on, so it can make two 1 s writes, a slow success or refused read followed by a failing write,
+  because the stop budget allows one failed write; a refused re-check read is skipped, up to three per pass, #10553) and an in-flight worker write; the
   enumeration (3 + 2 + 1) is not enforced by code and assumes WAL, the mode `open()` always
   requests (in the rollback-journal fallback `del_keys`, `insert_if_absent` and `rename_key`
   can each cost two waits: 1.81 s measured against a 1.0 s budget). A `static_assert` keeps
@@ -3268,7 +3269,7 @@ Guardian ladder must check these.
   capture staged with no KV store (logged once, kept). Stop-time losses that are NOT counted:
   a stop call's flush that ran out of its wall
   budget with captures left that no later call saves, and one skipped, which stays skipped (it started 18 s or more after the first stop call's mark and that
-  shutdown had shown a slow store: a slow failed write or a stage that ran slow), each logged with
+  shutdown had shown a slow store: a slow failed write or refused re-check read, or a stage that ran slow), each logged with
   its own
   line (the skips by the persister, the others by the engine), and lifecycle-journal records
   still pending after the last stop-time flush (one engine ERROR line with the count;
@@ -3295,7 +3296,7 @@ Guardian ladder must check these.
   legacy's synchronous write and wake-driven rather than clocked), including
   captures an `apply_rules` pass left for the worker; a shutdown that loses waiting
   captures that none of its stop calls (usually two or three) saves (a call's single allowed
-  write failing, its 1 s wall budget running out, on a
+  write failing or its third refused re-check read, its 1 s wall budget running out, on a
   slow store or on a healthy one holding more than roughly 2,000 to 3,000 captures,
   its flush skipped because it could not start within 18 s of the start of the first stop call, with a slow failure during that
   shutdown or an earlier stop stage that ran slow (later calls then skip it too), an allocation or lock failure
@@ -3311,7 +3312,7 @@ Guardian ladder must check these.
   re-authored while the first capture was unwritten (counted), and A to B to A
   re-baselines A even with a healthy store, as legacy does, since there is one
   record per rule; a failed re-check read in `guardian_persist_baseline`, which refuses the
-  write and returns `Failed` (#9077), so the capture stays staged on the Spark path
+  write and returns `RecheckReadFailed` (#9077; split from `Failed` by #10553), so the capture stays staged on the Spark path
   and is not retried on the legacy path; the refused window
   (a failed arm-time seed read with a valid record on disk: the rule is judged
   against freshly captured content until its next re-arm or restart, the record is

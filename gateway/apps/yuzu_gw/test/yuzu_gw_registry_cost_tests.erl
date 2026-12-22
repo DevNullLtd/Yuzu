@@ -9,7 +9,7 @@
 %%%  * pg traffic. A registration used to join one `pg' group per plugin plus
 %%%    `all_agents' and `{agent, Id}', each a `gen_server:call' with an
 %%%    infinite timeout made from inside the registry: about 74 synchronous
-%%%    calls for an agent with the 72 plugins a full build ships. Nothing in
+%%%    calls for an agent with every plugin a full build ships. Nothing in
 %%%    production read the per-plugin or `all_agents' groups. The registry now
 %%%    makes no `pg' call at all; the agent process joins `{agent, Id}' itself.
 %%%
@@ -27,23 +27,24 @@
 -export([plugin_names/0]).
 
 %% The plugin directory names of a full agent build (agents/plugins), the
-%% shape of `info.plugins' in a real RegisterRequest.
+%% shape of `info.plugins' in a real RegisterRequest. tests/test_gateway_registry_cost_plugins.py
+%% fails when this list and the directories disagree.
 -define(PLUGINS,
         [<<"agent_actions">>, <<"agent_logging">>, <<"antivirus">>, <<"app_control">>,
          <<"app_usage">>, <<"asset_tags">>, <<"autoruns">>, <<"bitlocker">>,
          <<"browser_inventory">>, <<"browser_policy">>, <<"certificates">>, <<"chargen">>,
-         <<"content_dist">>, <<"device_identity">>, <<"diagnostics">>, <<"discovery">>,
+         <<"components">>, <<"content_dist">>, <<"device_identity">>, <<"diagnostics">>, <<"discovery">>,
          <<"disk_actions">>, <<"disk_space">>, <<"event_logs">>, <<"example">>,
          <<"execution_artifacts">>, <<"files">>, <<"filesystem_posture">>,
          <<"firewall">>, <<"firmware_posture">>, <<"hardware">>, <<"http_client">>,
-         <<"installed_apps">>, <<"interaction">>, <<"ioc">>, <<"license_scan">>,
+         <<"imprint">>, <<"installed_apps">>, <<"interaction">>, <<"ioc">>, <<"license_scan">>,
          <<"local_security_policy">>, <<"mgmt_posture">>, <<"middleware">>, <<"msi_packages">>,
          <<"netprobe">>, <<"netstat">>, <<"network_actions">>, <<"network_config">>,
          <<"network_diag">>, <<"os_info">>, <<"peripherals">>, <<"pkg_inventory">>,
          <<"platform_security">>, <<"power_health">>, <<"printing">>,
-         <<"privacy_permissions">>, <<"processes">>, <<"procfetch">>,
+         <<"privacy_permissions">>, <<"process_introspect">>, <<"processes">>, <<"procfetch">>,
          <<"rdp_control">>, <<"registry">>, <<"remote_access_audit">>, <<"runtimes">>,
-         <<"sccm">>, <<"script_exec">>, <<"services">>, <<"shares">>, <<"software_actions">>, <<"status">>, <<"storage">>,
+         <<"san_inventory">>, <<"sccm">>, <<"script_exec">>, <<"services">>, <<"shares">>, <<"software_actions">>, <<"status">>, <<"storage">>,
          <<"system_hardening">>, <<"tags">>, <<"echo">>, <<"update_source_trust">>,
          <<"users">>, <<"virtualization">>, <<"vuln_scan">>, <<"wifi">>, <<"windows_optional_features">>,
          <<"windows_updates">>, <<"wmi">>, <<"wol">>]).
@@ -62,7 +63,7 @@ cost_test_() ->
     {setup,
      fun setup/0,
      fun cleanup/1,
-     [{"72 plugins: the registry makes no pg call to register or deregister an agent",
+     [{"every plugin: the registry makes no pg call to register or deregister an agent",
        fun register_makes_no_pg_calls/0},
       {"the registry joins no pg group on an agent's behalf",
        fun registry_joins_no_group/0},
@@ -74,7 +75,7 @@ cost_test_() ->
                       fun down_is_linear/0}}]}.
 
 setup() ->
-    ?assertEqual(72, length(?PLUGINS)),
+    ?assertEqual(length(?PLUGINS), length(lists:usort(?PLUGINS))), %% no name twice
     yuzu_gw_test_registry:ensure_fresh(),
     catch meck:unload(telemetry),
     meck:new(telemetry, [passthrough, no_link]),

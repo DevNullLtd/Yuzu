@@ -28,6 +28,13 @@ name: CLA Assistant
 #     a separate, deliberate decision, not a rename. Do not "fix" the
 #     `remote-organization-name` below to match the new repo owner.
 #   - Guard: runs only on the canonical repo; forks of Yuzu are skipped.
+#   - Actions policy (owner setting): since 2026-12-02 GitHub blocks
+#     `pull_request_target` in public repositories unless an Actions policy
+#     allows it, and a blocked run ends in `startup_failure` before any job
+#     starts. A repository policy allows `pull_request_target` and
+#     `issue_comment` for this file only (docs/dependency-updates.md, "The
+#     Actions policy for the CLA bot"). Renaming this file or adding a
+#     trigger means changing that policy too.
 #
 # To make the CLA *block* merges (not just comment), add this job's status
 # context to the `Protect Dev` / `Protect Main` rulesets' required checks.
