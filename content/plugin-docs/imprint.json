@@ -542,7 +542,7 @@
           "values": null
         },
         {
-          "description": "volume: changed=<time>, seconds since the epoch. tags (a mount): refused=<n>, the tag writes the file or volume refused. status: rows=<n>, the number of rows before this one.",
+          "description": "volume: changed=<time>, seconds since the epoch. tags (a mount): refused=<n>, the tag writes that set no tag (refused by the file or volume, failed, timed out or busy). status: rows=<n>, the number of rows before this one.",
           "example": "changed=1763251200",
           "name": "field_6",
           "platforms": [

@@ -133,7 +133,7 @@ Rows are pipe-delimited `<row_kind>|<name>|<value>`. `configure` answers five `s
 | `field_3` | string | - | Windows, Linux, macOS | `current` | volume: the volume state. tags (a mount): written=<n>, the tags written. gap: entries=<n> or entries=unknown. status: volumes=<n>. |
 | `field_4` | string | - | Windows, Linux, macOS | `gen=3` | volume: gen=<n>, the volume coverage generation. tags (a mount): hits=<n>, the tags a hash confirmed (a lead it matched, or a tag already right). status: gaps=<n>. |
 | `field_5` | string | - | Windows, Linux, macOS | `reconciled=1763251200` | volume: reconciled=<time>, seconds since the epoch. tags (a mount): misses=<n>, the leads a hash refuted. status: exclusions=<n>, the exclusion rows. |
-| `field_6` | string | - | Windows, Linux, macOS | `changed=1763251200` | volume: changed=<time>, seconds since the epoch. tags (a mount): refused=<n>, the tag writes the file or volume refused. status: rows=<n>, the number of rows before this one. |
+| `field_6` | string | - | Windows, Linux, macOS | `changed=1763251200` | volume: changed=<time>, seconds since the epoch. tags (a mount): refused=<n>, the tag writes that set no tag (refused by the file or volume, failed, timed out or busy). status: rows=<n>, the number of rows before this one. |
 <!-- END GENERATED -->
 
 ### Result status
