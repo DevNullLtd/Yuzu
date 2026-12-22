@@ -19,7 +19,8 @@
 /// registry keys through bounded agent-core calls. No leg touches the
 /// network, takes an operator-supplied argument, or changes host state, and
 /// the action reports which management plane controls the device as a FACT
-/// -- it never enforces or judges. A refused read is reported as `permission_denied`, never as "not joined".
+/// -- it never enforces or judges. A refused read is reported as
+/// `permission_denied`, never as "not joined".
 ///
 /// Grouped under `Inventory`, not `Security` (roadmap decision): the rows
 /// describe what manages the device (plane, MDM enrolment), which is
