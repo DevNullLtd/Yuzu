@@ -319,7 +319,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Reads what a device holds for an answer-later survey (device.interaction.survey sent with answer_window_minutes): the state of the survey (pending, complete, expired or cancelled), and for each user the survey was sent to, whether that user answered, declined or was suppressed (Do Not Disturb), the answers, and a short trail of when the form was requested, requested again or closed. Select the survey by stream_id (the handle the survey call returned, one per device) or by survey_command_id (the command id of the survey dispatch, which reaches every device it was sent to, so one read covers a fleet); give exactly one. A device that holds no such survey answers state|not_found and succeeds, so a fleet read is not a wall of failures. Answers name the account that gave them and are personal data: the stored result is readable only with Forensics:Read. Windows and macOS only; Linux answers status|error|answer-later surveys are not available on this OS.",
+      "description": "Reads what a device holds for an answer-later survey (device.interaction.survey sent with answer_window_minutes): the state of the survey (pending, complete, expired or cancelled), and for each user the survey was sent to, whether that user answered, declined or was suppressed (Do Not Disturb), the answers, and a short trail of when the daemon recorded the intent to request the form, to request it again, or closed it (an entry is written before a helper is acquired, so it does not show that a request was sent or a form drawn). Select the survey by stream_id (the handle the survey call returned, one per device) or by survey_command_id (the command id of the survey dispatch, which reaches every device it was sent to, so one read covers a fleet); give exactly one. A device that holds no such survey answers state|not_found and succeeds, so a fleet read is not a wall of failures. Answers name the account that gave them and are personal data: the stored result is readable only with Forensics:Read. Windows and macOS only; Linux answers status|error|answer-later surveys are not available on this OS.",
       "display_name": "User Survey Result",
       "execute_roles": [
         "endpoint-admin",
@@ -1057,7 +1057,7 @@
           "values": null
         },
         {
-          "description": "When the form was requested of the helper, requested again or closed for this user and why, newest events last, each with a UTC time; the count is capped, and an elided count says how many older events were dropped. Values: <event> [<reason>] <time>, or elided <count>.",
+          "description": "When the daemon recorded the intent to request the form of the helper, to request it again, or closed it for this user and why, newest events last, each with a UTC time; an entry is written before a helper is acquired, so it records intent, not that a request was sent or a form drawn; the count is capped, and an elided count says how many older events were dropped. Values: <event> [<reason>] <time>, or elided <count>.",
           "example": "-",
           "name": "trail",
           "platforms": [

@@ -183,7 +183,7 @@ Each action writes one or more `key|value` lines via `write_output()`. The dashb
 | `question_count` | int32 | - | Windows, macOS | `3` | The number of questions answered by this user. Only present for a submitted survey. Values: integer. |
 | `answer_0` | string | - | Windows, macOS | `-` | This user's answer to question 0 (0-indexed), in the form the survey call documents; the later questions follow as answer_1, answer_2 and so on, up to the survey's question_count. Values: free text, or yes/no for a yesno question. |
 | `gap` | string | - | Windows, macOS | `-` | A stretch of the user's collection that was not kept, as <from>/<to> <reason> (epoch seconds), so a missing answer is never silent; its presence makes the answer partial. Values: <from>/<to> <reason>. |
-| `trail` | string | - | Windows, macOS | `-` | When the form was requested of the helper, requested again or closed for this user and why, newest events last, each with a UTC time; the count is capped, and an elided count says how many older events were dropped. Values: <event> [<reason>] <time>, or elided <count>. |
+| `trail` | string | - | Windows, macOS | `-` | When the daemon recorded the intent to request the form of the helper, to request it again, or closed it for this user and why, newest events last, each with a UTC time; an entry is written before a helper is acquired, so it records intent, not that a request was sent or a form drawn; the count is capped, and an elided count says how many older events were dropped. Values: <event> [<reason>] <time>, or elided <count>. |
 <!-- END GENERATED -->
 
 ### Result status

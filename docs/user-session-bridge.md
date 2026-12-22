@@ -651,9 +651,10 @@ session does not keep the bridge thread for one start per survey.
 helper: `requested`, `re_requested` (once any earlier one was), and `closed <reason>` (`answered`, `suppressed`,
 `declined`, `cancelled`, `retry`, `disconnect`, `window_end`). A member holds at most 16 entries; at
 the cap the second entry is folded into a count (`trail|elided <n>`), so the first time a form was
-requested is never lost and the loss is never silent. A `requested` entry says the daemon asked the
-helper to show the form; it does not say a form was drawn, so a member whose helper never drew it
-carries `requested` and no later entry.
+requested is never lost and the loss is never silent. A `requested` entry records the daemon's intent
+to ask the helper to show the form. It is written before a helper is acquired, so it does not say the
+request was sent or a form drawn: a member whose helper never started, or never drew the form, carries
+`requested` and no later entry.
 
 **Reading a survey: `survey_result`.** The agent core answers it from its store, by exactly one of:
 
