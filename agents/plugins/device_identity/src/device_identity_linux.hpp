@@ -113,33 +113,36 @@ struct DomainRows {
 /// could not be read: InfoPipe's object paths, `realm list` output (a run that exited 0), sssd.conf
 /// text (an absent file reads as ""). A later source is read only when the earlier ones did not
 /// settle the answer. sssd's answer of no domain at all is final: not joined. Otherwise the first
-/// source that names a domain wins and the host is joined; a source that answered without naming
-/// one is not a join. When no source answered there are no rows and rc 1, so the daily sync skips
-/// the cycle instead of storing "not joined" for a host it could not read.
+/// source that names a domain wins and the host is joined. A realm list or sssd.conf that answered
+/// without naming one is "not joined"; an InfoPipe list none of whose paths decodes answered
+/// nothing, so it is not. When no source answered there are no rows and rc 1, so the daily sync
+/// skips the cycle instead of storing "not joined" for a host it could not read.
 template <typename InfoPipe, typename Realm, typename SssdConf>
 inline DomainRows linux_domain_rows(InfoPipe&& infopipe_paths, Realm&& realm_output,
                                     SssdConf&& sssd_conf_text) {
     const auto joined = [](const std::string& name) {
         return DomainRows{{"domain|" + yuzu::util::safe_output_field(name), "joined|true"}, 0};
     };
-    const std::optional<std::vector<std::string>> paths = infopipe_paths();
-    if (paths && paths->empty())
-        return {{"domain|N/A", "joined|false"}, 0}; // sssd answered: it has no domain
-    if (paths) {
-        if (const auto name = sssd_domain_from_object_path(paths->front()))
-            return joined(*name);
+    if (const auto paths = infopipe_paths()) {
+        if (paths->empty())
+            return {{"domain|N/A", "joined|false"}, 0}; // sssd answered: it has no domain
+        for (const auto& path : *paths) {
+            if (const auto name = sssd_domain_from_object_path(path))
+                return joined(*name);
+        }
     }
-    const std::optional<std::string> realm = realm_output();
-    if (realm) {
+    bool answered = false; // a source read cleanly and named no domain
+    if (const auto realm = realm_output()) {
         if (const auto name = parse_realm_list_domain(*realm))
             return joined(*name);
+        answered = true;
     }
-    const std::optional<std::string> conf = sssd_conf_text();
-    if (conf) {
+    if (const auto conf = sssd_conf_text()) {
         if (const auto name = parse_sssd_conf_domain(*conf))
             return joined(*name);
+        answered = true;
     }
-    if (paths || realm || conf)
+    if (answered)
         return {{"domain|N/A", "joined|false"}, 0};
     return {{}, 1};
 }

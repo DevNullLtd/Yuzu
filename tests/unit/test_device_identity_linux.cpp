@@ -121,6 +121,12 @@ TEST_CASE("linux_domain_rows: falls through InfoPipe, realm and sssd.conf in ord
     const auto conf_after_realm =
         rows_of(std::nullopt, "realm-name: none\n", "[domain/y.test]\nid_provider = ad\n");
     CHECK(conf_after_realm.rows == Rows{"domain|y.test", "joined|true"});
+    // an undecodable InfoPipe path does not stop the later sources, nor a later decodable path
+    const auto conf_after_bad_path =
+        rows_of(Paths{"/bad/path"}, std::nullopt, "[domain/y.test]\nid_provider = ad\n");
+    CHECK(conf_after_bad_path.rows == Rows{"domain|y.test", "joined|true"});
+    const auto later_path = rows_of(Paths{"/bad/path", kPrefix + "z_2etest"}, std::nullopt, std::nullopt);
+    CHECK(later_path.rows == Rows{"domain|z.test", "joined|true"});
 }
 
 TEST_CASE("linux_domain_rows: sources that answered with no domain read N/A and false",
@@ -128,7 +134,7 @@ TEST_CASE("linux_domain_rows: sources that answered with no domain read N/A and 
     for (const auto& a : {rows_of(std::nullopt, "", std::nullopt),
                           rows_of(std::nullopt, std::nullopt, ""),
                           rows_of(std::nullopt, "no realm\n", "[sssd]\ndomains = a\n"),
-                          rows_of(Paths{"/bad/path"}, std::nullopt, std::nullopt)}) {
+                          rows_of(Paths{"/bad/path"}, "no realm\n", std::nullopt)}) {
         CHECK(a.rc == 0);
         CHECK(a.rows == kNotJoined);
     }
@@ -136,9 +142,13 @@ TEST_CASE("linux_domain_rows: sources that answered with no domain read N/A and 
 
 TEST_CASE("linux_domain_rows: no source answered gives no rows and rc 1",
           "[device_identity][linux][ladder]") {
-    const auto a = rows_of(std::nullopt, std::nullopt, std::nullopt);
-    CHECK(a.rc == 1);
-    CHECK(a.rows.empty());
+    // every source closed, or an InfoPipe list whose paths do not decode with nothing else answering
+    for (const auto& a : {rows_of(std::nullopt, std::nullopt, std::nullopt),
+                          rows_of(Paths{"/bad/path"}, std::nullopt, std::nullopt),
+                          rows_of(Paths{"/bad/path", kPrefix + "x_2"}, std::nullopt, std::nullopt)}) {
+        CHECK(a.rc == 1);
+        CHECK(a.rows.empty());
+    }
 }
 
 TEST_CASE("linux_domain_rows: a domain name is neutralised for the row",
