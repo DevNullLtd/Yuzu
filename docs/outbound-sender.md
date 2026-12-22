@@ -32,6 +32,7 @@ step 8 leaves no `attempt` row.
 | 1 | The job runs on the leader only (`outbound_request.deliver`, its own thread, which runs four workers). One worker's pass expires requests past their time and reclaims expired claims; every worker then claims, each pass handling at most 20 requests. |
 | 2 | **Claim**: one statement moves the oldest due `pending` or `retry_wait` request of a connection that has nothing `sending` to `sending`, gives it a new attempt token and a claim that ends two minutes later, and returns it. The statement carries the leader epoch fence, so a former leader claims nothing. See "One request in flight per connection". |
 | 2a | **Spacing**: when the connection is inside its minimum interval, or is held after a throttle or a refused credential (see "Spacing"), the claim is given back unsent: the request goes to `retry_wait` with the reason `paced` (the stored reason is kept when an audit row is still owed, see "The audit reconciler"), due when the wait ends (rounded up to whole seconds, at least one). No audit row, no `attempt` row, nothing read or sent. |
+| 2b | **Circuit breaker**: when the connection's breaker is open, or half-open with its one test already in flight, the claim is given back unsent like step 2a (`retry_wait`, reason `paced`, due when the wait ends, at least one second). No audit row, no `attempt` row, nothing read or sent. A connection whose breaker is open is normally not claimed at all, so this is the rare case (see "Circuit breaker"). When the wait has ended and no test is in flight, this request becomes the test and the attempt goes on. |
 | 3 | **Reauthorise** on one snapshot of the connection (below). |
 | 4 | **Re-validate** the connection row: host, port, path prefix and scheme are judged again, because rows are not re-validated when read. The URL is always built `https`. |
 | 5 | **Open the credential** on that snapshot. A scheme `none` connection has none. |
@@ -171,6 +172,26 @@ handover a queued request can get one more throttle answer before the hold is le
 table is bounded (4096 connections): when it is full of live entries a connection not yet tracked is
 simply not spaced.
 
+## Circuit breaker
+
+The sender keeps, in memory and per connection, a circuit breaker. Five consecutive failed sends to
+one connection (a failure before any byte was written, a timeout or a reset after the request may
+have been written, or a 5xx answer that was not read as a throttle), each within 300 seconds of the
+one before, open it. While it is open the claim leaves that connection's queued requests unclaimed,
+so they get no attempt number, no due-time rewrite and no audit or `attempt` row. After 30 seconds
+(a failed test doubles the wait, up to 240 seconds) one request is claimed as the test and nothing
+else is sent to that connection until the test has a result; a success closes the breaker. A
+throttle answer (429, or any answer read as a throttle) counts for nothing. The check sits at step 2b,
+before anything is read, so nothing is sent while the breaker is open.
+
+Pause wins over the breaker, and a pause, a resume or an edit does not reset it. The state is lost
+on a restart or a change of leader (the new leader starts closed), and a request's own expiry still
+ends it `expired` while it waits. The breaker is checked once per claim and never held across a send
+or a store call. If it fails itself, the send goes ahead as if there were no breaker. The page
+[outbound circuit breaker](outbound-circuit-breaker.md) has the signal table, the constants, the
+metrics, the audit rows (`outbound.request.circuit_opened` and `outbound.request.circuit_closed`)
+and the known limits.
+
 ## The audit reconciler
 
 An outcome audit row can be missing: the audit store was down, or the process stopped between the
@@ -249,8 +270,9 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
   `retry_wait` (its own expiry still bounds it) and the whole connection is held for the same time,
   so a wrong or rotated credential delays every request queued behind it until an operator fixes it
   or the hold ends; see "Spacing".
-- **Spacing and holds are memory only.** After a restart or a handover a queued request can get one
-  more throttle answer; see "Spacing".
+- **Spacing, holds and the circuit breaker are memory only.** After a restart or a handover a queued
+  request can get one more throttle answer, and up to five more sends can go to a vendor the former
+  leader had found failing; see "Spacing" and "Circuit breaker".
 - **The reconciler can write a second row** (at least once), and a request holds one flag, not one
   per attempt: while the flag is set, a later claim that goes back to `retry_wait`, or a request
   that expires, keeps the earlier attempt's reason, the one row carries the later claim's attempt number, and the earlier

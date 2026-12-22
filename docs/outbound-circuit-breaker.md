@@ -8,9 +8,9 @@ not marked as attempted and are not given an `attempt` row. They stay queued and
 connection recovers.
 
 The breaker exists to stop one failing vendor from turning every queued request into a failed or
-ambiguous send. Without it, an outage drains the whole queue through the vendor one request at a
-time, and each ambiguous answer ends a request in `needs_resolution` for an operator to decide. With
-it, an outage costs about five such requests, plus one more for each test of the vendor.
+ambiguous send. Each ambiguous answer ends a request in `needs_resolution` for an operator to
+decide; during an outage the breaker holds that cost to about five such requests, plus one more for
+each test of the vendor, and the rest of the queue waits.
 
 Background: [outbound sender](outbound-sender.md) (the order of one attempt, spacing and the
 backoff), [outbound requests](outbound-requests.md), [operator runbook](outbound-runbook.md).
@@ -116,17 +116,17 @@ read or opened. A deferred request:
   [sender's known limits](outbound-sender.md).
 
 A paused connection that is also open is deferred as open. When the wait ends, the test request
-meets the pause as it does today and goes back unsent, without counting; pause and resume do not
+meets the pause and goes back unsent, without counting; pause and resume do not
 reset the breaker, and a pause wins over it.
 
 A host or credential edit does not reset the breaker either. The worst case is the longest open wait
 of four minutes.
 
-### A request's own expiry still applies
+### A request's own expiry
 
 An open breaker never extends a request's life and never makes a request send after its expiry. The
 sweep that ends unsent requests as `expired` does not depend on the breaker, so a request still
-queued behind an open breaker when its expiry passes ends `expired` as usual (24 hours by default,
+queued behind an open breaker when its expiry passes ends `expired` (24 hours by default,
 7 days at most). During a long outage the queue holds those requests and counts them toward the
 queue cap, as it does for requests waiting in `needs_resolution`, so new submits are refused with
 `queue_full` once the cap is reached.
@@ -137,14 +137,14 @@ The breaker lives in the memory of the replica that is the leader. Nothing is wr
 database.
 
 - After a change of leader, or after a restart, the breaker on the new leader **starts closed** and
-  learns again from new sends. Until it has seen five consecutive failures it will send to a vendor
+  learns from new sends. Until it has seen five consecutive failures it will send to a vendor
   the previous leader had already found to be failing. Each of those that is ambiguous ends a request
   in `needs_resolution`, so the limit is five more requests to such a vendor after a handover. The
   sender's spacing and throttle holds are lost the same way.
 - Every admission and every result carries the leader's epoch. A higher epoch clears the whole table
   (a new term starts empty), a lower epoch (a late worker of an older term) is let through untracked
   and its result ignored, and a call with no fence is let through untracked and stopped later by the
-  fence check, as today.
+  fence check.
 - A replica that is not the leader clears the breaker and sets its gauge to 0, so a follower never
   exports a stale count of open circuits.
 
@@ -163,7 +163,7 @@ database.
 - **If the breaker itself fails** (for example a lock or memory failure inside it), the send is
   admitted as if there were no breaker and its result is dropped. The breaker reduces load on a
   failing vendor; it is not a safety control, and an internal fault must not stop delivery. A
-  persistent internal fault would show only as the signals counter below no longer moving.
+  persistent internal fault would show only as the signals counter below not moving.
 - **It never changes how an answer settles.** The breaker reads the result after the sender has
   classified it and affects only whether a later request is sent now or later.
 
@@ -224,9 +224,9 @@ closes.
 - **State is lost at a handover or restart.** See "Leadership and restarts": up to five more sends
   go to a vendor the previous leader knew was failing.
 - **A request can stay queued for its whole life behind an open breaker.** It then ends `expired`
-  without a send. See "A request's own expiry still applies".
+  without a send. See "A request's own expiry".
 - **No per-connection thresholds, no manual reset, no per-definition breaker.** The constants are
-  fixed in this release, and a pause, a resume or an edit does not reset the breaker.
+  fixed, and a pause, a resume or an edit does not reset the breaker.
 - **No read surface and no alert rule.** The gauge, the audit rows and the log are the ways to see a
   breaker; the state of one connection is not shown in the connection screens or tools. Queued
   requests behind an open breaker stay due and unclaimed, so a reading that only looks at the age of

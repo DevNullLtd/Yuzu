@@ -22,7 +22,7 @@ decision is yours, and the server asks you to confirm it each time.
 |---|---|---|
 | `pending` | queued, not yet claimed | `cancel` if it should not be sent |
 | `sending` | the sender holds it and is sending now | none. `cancel` is refused (`in_flight`); wait for the attempt to finish |
-| `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential) |
+| `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential, a vendor that keeps failing: see "When a connection's breaker is open"). A `pending` or `retry_wait` request behind an open breaker keeps its state until the breaker closes |
 | `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor | decide, then `resolve` (below). Nothing moves this request on its own |
 | `delivered` | finished: sent, or marked delivered by an operator | none |
 | `dead` | finished: refused by the vendor or ended by a send-time check | none. To try again, submit a new request with a new caller key |
@@ -35,6 +35,32 @@ payload again returns that finished request, not a new one. Use a new caller key
 payload again.
 
 There is no replay of a `dead` request in this release.
+
+## When a connection's breaker is open
+
+After five consecutive failed sends to one connection (the vendor is unreachable, times out, resets
+or answers 5xx), the sender stops sending that connection's queued requests for 30 seconds, then
+sends one request to test the vendor. A failed test doubles the wait, up to 240 seconds. The queued
+requests stay `pending` or `retry_wait`, with their attempt number and reason as they were, and no
+audit or `attempt` row is written for them. A throttle answer (429) does not count.
+
+What you see: the gauge `yuzu_server_outbound_circuit_connections{state="open"}` above 0, the
+`warn` log line "circuit open" with the connection id, and an `outbound.request.circuit_opened` audit
+row. The age of the oldest due request does not show it. What to do:
+
+1. Find the connection from the audit row or the log line, and check the vendor.
+2. Fix the cause (the vendor's outage, the network path, the connection's host). Nothing needs
+   resetting: the next test that gets an answer closes the breaker (`outbound.request.circuit_closed`)
+   and the queue is sent at the connection's usual pace. There is no manual reset, and pausing,
+   resuming or editing the connection does not reset the breaker.
+3. A request that is still queued when its own expiry passes ends `expired`, and until then it holds
+   a queue slot. A long outage can fill the queue, and new submits are then refused.
+4. The test is a real request. If it fails with an ambiguous answer (a timeout or a reset after the
+   request may have been written) it waits in `needs_resolution` for you like any ambiguous send;
+   at the longest wait that is at most about 360 tests a day. A restart or a change of leader starts
+   the breaker closed, so up to five more requests can go to a vendor that was already failing.
+
+See [outbound circuit breaker](outbound-circuit-breaker.md).
 
 ## Why a request waits in needs_resolution
 
