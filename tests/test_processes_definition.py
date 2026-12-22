@@ -20,6 +20,8 @@ DEFINITIONS = ROOT / "content" / "definitions"
 ROWS_HEADER = ROOT / "agents" / "plugins" / "processes" / "src" / "processes_detail_rows.hpp"
 MATCHER_TEST = ROOT / "tests" / "unit" / "server" / "test_result_set_matcher.cpp"
 DETAIL_ID = "crossplatform.process.detail"
+HASHED_ID = "crossplatform.process.list_hashed"
+TREE_ID = "crossplatform.process.list_tree"
 
 
 def _definition(definition_id: str) -> dict:
@@ -70,6 +72,8 @@ class ProcessDetailDefinition(unittest.TestCase):
             DETAIL_ID,
             "crossplatform.process.list",
             "crossplatform.process.query",
+            HASHED_ID,
+            TREE_ID,
         ):
             with self.subTest(definition_id):
                 result = _definition(definition_id)["spec"]["result"]
@@ -95,11 +99,34 @@ class ProcessDetailDefinition(unittest.TestCase):
             return sorted(_definition(definition_id)["spec"]["parameters"]["properties"])
         self.assertEqual(parameters(DETAIL_ID), ["min_age", "name", "pid", "user"])
         self.assertEqual(parameters("crossplatform.process.list"), ["name", "pid"])
+        # The four filters kHashedFilters accepts, for both hashed actions.
+        for definition_id in (HASHED_ID, TREE_ID):
+            self.assertEqual(parameters(definition_id), ["name", "path", "pid", "sha256"])
+
+    def test_the_hashed_actions_are_declared_with_the_columns_their_rows_have(self):
+        for definition_id, action, columns in (
+            (HASHED_ID, "list_hashed", ["pid", "name", "sha256", "path"]),
+            (TREE_ID, "list_tree", ["pid", "ppid", "name", "sha256", "path"]),
+        ):
+            with self.subTest(definition_id):
+                spec = _definition(definition_id)["spec"]
+                self.assertEqual(
+                    (spec["execution"]["plugin"], spec["execution"]["action"]), ("processes", action))
+                self.assertEqual([c["name"] for c in spec["result"]["columns"]], columns)
+
+    def test_the_user_filter_is_bounded_where_the_plugin_bounds_it(self):
+        filters = (ROOT / "agents" / "plugins" / "processes" / "src" / "processes_filters.hpp").read_text(
+            encoding="utf-8")
+        bound = re.search(r"kMaxUserFilterBytes\s*=\s*(\d+)", filters)
+        self.assertIsNotNone(bound)
+        user = _definition(DETAIL_ID)["spec"]["parameters"]["properties"]["user"]
+        self.assertEqual(user["validation"]["maxLength"], int(bound.group(1)))
 
     def test_the_process_software_set_holds_it(self):
         text = (DEFINITIONS / "process_software_set.yaml").read_text(encoding="utf-8")
         contents = yaml.safe_load(text)["metadata"]["contents"]
-        self.assertIn(DETAIL_ID, contents["instructionDefinitions"])
+        for definition_id in (DETAIL_ID, HASHED_ID, TREE_ID):
+            self.assertIn(definition_id, contents["instructionDefinitions"])
 
 
 if __name__ == "__main__":

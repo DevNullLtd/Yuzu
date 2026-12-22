@@ -1,6 +1,6 @@
 ## Process Listing Definitions
 ## Enumerates and queries running processes on any platform.
-## Plugin: processes | Actions: list, query, detail
+## Plugin: processes | Actions: list, list_hashed, list_tree, query, detail
 
 ---
 apiVersion: yuzu.io/v1alpha1
@@ -457,6 +457,241 @@ spec:
         platforms: [windows, linux, darwin]
 
   readablePayload: "Show running processes with their detail"
+
+  gather:
+    ttlSeconds: 120
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.17.0
+    requiredPlugins: [processes]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.process.list_hashed
+  displayName: List Processes with Image Hashes
+  version: 1.0.0
+  description: >
+    Lists running processes with the SHA-256 of each one's on-disk image and
+    its path. Optional filters narrow it by pid, name, image path or image
+    hash. A process the filters could not be checked against is left out and
+    makes the answer partial.
+  tags: [processes, inventory, diagnostics]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: processes
+    action: list_hashed
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties:
+      pid:
+        type: int64
+        displayName: Process ID
+        description: >
+          Only the process with this numeric identifier, e.g. 1936. Unset
+          lists every process.
+        validation:
+          minimum: 0
+          maximum: 4294967295
+      name:
+        type: string
+        displayName: Process Name Filter
+        description: >
+          Only processes whose name contains this text, compared without
+          regard to ASCII case, e.g. "svchost". The agent reads the whole
+          name from the process's image path when it can; a process whose cut
+          name cannot be judged is left out and makes the answer partial.
+        validation:
+          maxLength: 256
+      path:
+        type: string
+        displayName: Image Path Filter
+        description: >
+          Only processes whose image path contains this text, compared
+          without regard to ASCII case, e.g. "/usr/sbin". A process whose
+          image path cannot be read is left out and makes the answer partial.
+        validation:
+          maxLength: 4096
+      sha256:
+        type: string
+        displayName: Image SHA-256 Filter
+        description: >
+          Only processes whose image has this SHA-256, 64 hexadecimal digits
+          in either case. A process whose image could not be hashed is left
+          out and makes the answer partial.
+        validation:
+          pattern: "^[0-9A-Fa-f]{64}$"
+
+  result:
+    # Read by the server (docs/yaml-dsl-spec.md, spec.result): a device whose answer is partial and
+    # satisfies no result-set column matcher on a declared column is counted in the set's
+    # agents_failed. It could not rule a process out.
+    partialWhenConstrained: true
+    columns:
+      - name: pid
+        type: int64
+        description: >-
+          The process's numeric identifier, as assigned by the OS kernel at process creation. Values: integer.
+        example: "1936"
+        platforms: [windows, linux, darwin]
+      - name: name
+        type: string
+        description: >-
+          The process's short name, as the list action gives it. '|', CR and LF are replaced with a space before the row is emitted. Values: free text.
+        example: "sshd"
+        platforms: [windows, linux, darwin]
+      - name: sha256
+        type: string
+        description: >-
+          SHA-256 of the process's on-disk image, lowercase hex. Empty when the image path could not be resolved or the file is gone. Values: 64 hex digits, empty, or hash_unavailable:<cause> (timeout, skipped, too_large, changed, unverifiable_filesystem, pid_reused, pid_unverified, pid_exited).
+        example: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        platforms: [windows, linux, darwin]
+      - name: path
+        type: string
+        description: >-
+          The process's resolved image path. Empty when it could not be read. Values: free text.
+        example: "/usr/sbin/sshd"
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "List running processes with their image hashes"
+
+  gather:
+    ttlSeconds: 120
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.17.0
+    requiredPlugins: [processes]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.process.list_tree
+  displayName: List Process Tree with Image Hashes
+  version: 1.0.0
+  description: >
+    Lists running processes with each one's parent pid, the SHA-256 of its
+    on-disk image and its path, for rebuilding the process tree. Optional
+    filters narrow it by pid, name, image path or image hash. A process the
+    filters could not be checked against is left out and makes the answer
+    partial.
+  tags: [processes, inventory, diagnostics]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: processes
+    action: list_tree
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties:
+      pid:
+        type: int64
+        displayName: Process ID
+        description: >
+          Only the process with this numeric identifier, e.g. 1936. Unset
+          lists every process.
+        validation:
+          minimum: 0
+          maximum: 4294967295
+      name:
+        type: string
+        displayName: Process Name Filter
+        description: >
+          Only processes whose name contains this text, compared without
+          regard to ASCII case, e.g. "svchost". The agent reads the whole
+          name from the process's image path when it can; a process whose cut
+          name cannot be judged is left out and makes the answer partial.
+        validation:
+          maxLength: 256
+      path:
+        type: string
+        displayName: Image Path Filter
+        description: >
+          Only processes whose image path contains this text, compared
+          without regard to ASCII case, e.g. "/usr/sbin". A process whose
+          image path cannot be read is left out and makes the answer partial.
+        validation:
+          maxLength: 4096
+      sha256:
+        type: string
+        displayName: Image SHA-256 Filter
+        description: >
+          Only processes whose image has this SHA-256, 64 hexadecimal digits
+          in either case. A process whose image could not be hashed is left
+          out and makes the answer partial.
+        validation:
+          pattern: "^[0-9A-Fa-f]{64}$"
+
+  result:
+    # Read by the server (docs/yaml-dsl-spec.md, spec.result): a device whose answer is partial and
+    # satisfies no result-set column matcher on a declared column is counted in the set's
+    # agents_failed. It could not rule a process out.
+    partialWhenConstrained: true
+    columns:
+      - name: pid
+        type: int64
+        description: >-
+          The process's numeric identifier, as assigned by the OS kernel at process creation. Values: integer.
+        example: "1936"
+        platforms: [windows, linux, darwin]
+      - name: ppid
+        type: int64
+        description: >-
+          The parent process's identifier; 0 for a root or a parent that could not be read. Values: integer.
+        example: "1"
+        platforms: [windows, linux, darwin]
+      - name: name
+        type: string
+        description: >-
+          The process's short name, as the list action gives it. '|', CR and LF are replaced with a space before the row is emitted. Values: free text.
+        example: "sshd"
+        platforms: [windows, linux, darwin]
+      - name: sha256
+        type: string
+        description: >-
+          SHA-256 of the process's on-disk image, lowercase hex. Empty when the image path could not be resolved or the file is gone. Values: 64 hex digits, empty, or hash_unavailable:<cause> (timeout, skipped, too_large, changed, unverifiable_filesystem, pid_reused, pid_unverified, pid_exited).
+        example: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        platforms: [windows, linux, darwin]
+      - name: path
+        type: string
+        description: >-
+          The process's resolved image path. Empty when it could not be read. Values: free text.
+        example: "/usr/sbin/sshd"
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "List the process tree with image hashes"
 
   gather:
     ttlSeconds: 120
