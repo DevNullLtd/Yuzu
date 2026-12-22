@@ -13,7 +13,10 @@
  * --------------
  * The Terminal Services session list names each signed-in user as DOMAIN\name and carries no SID
  * (win_wts_sessions.hpp). The bridge needs the SID to name the user in the helper pipe's access
- * list. The caller passes names the session list gave it, never operator input.
+ * list. The session bridge passes names the session list gave it. The `processes` plugin passes
+ * the one name an operator gave its `user` filter, to compare process owners by SID: the answer
+ * is only compared with the SIDs the listing read, and grants no access and names no account in a
+ * row.
  *
  * One read is in flight process-wide. A second caller waits for a healthy read inside its own
  * deadline; after a deadline hit, callers are answered Abandoned until the blocked worker returns.

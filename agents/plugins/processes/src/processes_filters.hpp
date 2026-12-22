@@ -289,6 +289,12 @@ inline FilterVerdict owner_is(const std::string& user, const std::optional<std::
 
 } // namespace detail
 
+/// Whether a `user` value is itself an id (a decimal uid, or a SID on Windows), so that no account
+/// lookup can add to it.
+[[nodiscard]] inline bool user_is_id(std::string_view user, NameRule rule = kHostNameRule) {
+    return detail::same_id(user, user, rule).has_value();
+}
+
 /// One process against every set filter. A `no` from any filter is the answer; otherwise one
 /// filter that could not be checked makes it `unevaluated`.
 [[nodiscard]] inline FilterVerdict matches(const Filters& filters, const Subject& subject,

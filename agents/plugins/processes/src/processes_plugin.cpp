@@ -23,6 +23,7 @@
  */
 
 #include <yuzu/agent/account_name_read.hpp>   // yuzu::agent::read_account_names
+#include <yuzu/agent/passwd_lookup.hpp>       // yuzu::agent::resolve_passwd_bounded
 #include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/agent/process_detail_read.hpp> // yuzu::agent::read_process_details
 #include <yuzu/plugin.hpp>
@@ -70,6 +71,7 @@
 #endif
 #include <windows.h>
 #include <tlhelp32.h>
+#include <yuzu/agent/win_account_sid.hpp> // read_account_sids: the SID a `user` name stands for
 #include <fs_walk_win.hpp>          // content_stamp(HANDLE): the stamp of the open image, before and after the read
 #include <win_no_reparse_open.hpp> // handle-relative OBJ_DONT_REPARSE open of the judged image path
 #include <win_str.hpp> // shared yuzu::win wide<->UTF-8 helpers (#1681)
@@ -584,6 +586,27 @@ yuzu::processes::Subject listed_subject(const ProcessInfo& p,
     return subject;
 }
 
+// How long a `user` filter's account may take to resolve.
+constexpr std::chrono::milliseconds kUserResolveDeadline{5000};
+
+// A `user` filter that is a name is resolved once, through the bounded lookups, to the id of the
+// account it names; the owners are then compared by that id. Only a definite answer sets it: a
+// lookup that failed, timed out or found nothing leaves the name comparison in force.
+void resolve_user_filter(yuzu::processes::Filters& filters) {
+    if (!filters.user || yuzu::processes::user_is_id(*filters.user))
+        return;
+#if defined(_WIN32)
+    const auto read = yuzu::agent::win::read_account_sids({*filters.user}, kUserResolveDeadline);
+    if (read.status == yuzu::agent::BoundedStatus::Completed && read.entries.size() == 1 &&
+        read.entries.front().win_error == 0 && !read.entries.front().sid.empty())
+        filters.user_id = read.entries.front().sid;
+#else
+    const auto found = yuzu::agent::resolve_passwd_bounded(*filters.user, kUserResolveDeadline);
+    if (found.ok())
+        filters.user_id = found.record.uid;
+#endif
+}
+
 // The image behind one row of the detail listing, asked for only to name a process whose name is
 // cut. `start_token` is the start time the row was read with: on Linux it is the stat start time,
 // and an image read for another start time is no answer. macOS has no start time to compare, and a
@@ -898,9 +921,10 @@ private:
     // Two bounded agent-core reads, the listing and then the names behind its owner ids. What is
     // written and what the answer says about itself is processes_detail_answer.hpp.
     int do_detail(yuzu::CommandContext& ctx, yuzu::Params params) {
-        const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kDetailFilters);
+        auto filters = filters_or_refuse(ctx, params, yuzu::processes::kDetailFilters);
         if (!filters)
             return 1;
+        resolve_user_filter(*filters);
         const auto read = yuzu::agent::read_process_details(filters->pid, yuzu::agent::kProcessDetailDeadline);
         const std::int64_t now_unix_ms =
             std::chrono::duration_cast<std::chrono::milliseconds>(

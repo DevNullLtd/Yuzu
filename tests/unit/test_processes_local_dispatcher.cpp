@@ -289,6 +289,41 @@ TEST_CASE("processes plugin: detail with a pid filter answers that process and a
     CHECK(fields_of(owned_rows[0])[1] == own_pid());
 }
 
+TEST_CASE("processes plugin: detail with a user filter given as this account's name matches by id",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto first = run(*plugin, "detail", {{"pid", own_pid()}});
+    const auto first_rows = captured_rows(first.captured);
+    REQUIRE(first_rows.size() == 2);
+    const auto process = fields_of(first_rows[0]);
+    const std::string& owner = process[5]; // owner_name, with its status in [6]
+    if (process[6] != "ok" || owner.empty())
+        return; // no account name for this process: this host cannot show the name path
+    const auto named = run(*plugin, "detail", {{"pid", own_pid()}, {"user", owner}});
+    const auto rows = captured_rows(named.captured);
+    REQUIRE(rows.size() == 2);
+    CHECK(fields_of(rows[0])[1] == own_pid());
+}
+
+TEST_CASE("processes plugin: a user filter over 512 bytes is refused before anything is read",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto result = run(*plugin, "detail", {{"user", std::string(513, 'u')}});
+    const auto rows = captured_rows(result.captured);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0] == "error|filter_invalid|user");
+    CHECK(rows[0].find("summary") == std::string::npos);
+    CHECK(run(*plugin, "detail", {{"pid", own_pid()}, {"user", std::string(512, 'u')}}).rc == 0);
+}
+
 TEST_CASE("processes plugin: detail for a pid no process has writes no process row",
           "[processes]") {
     auto plugin = load_plugin();
