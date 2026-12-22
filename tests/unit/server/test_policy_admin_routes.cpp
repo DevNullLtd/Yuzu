@@ -581,6 +581,7 @@ struct RefusalRoutes {
         d.instruction_store = &is;
         d.mgmt_group_store = &mg;
         d.capability_registry = registry;
+        d.metrics = &metrics; // constructed before this body runs
         d.four_eyes_refusal = [this, registry](const std::string& plugin, const std::string& action)
             -> std::optional<yuzu::server::detail::DispatchDenialReason> {
             if (registry == nullptr)
@@ -2862,6 +2863,11 @@ TEST_CASE("POST /api/policies/:id/evaluate and /remediate (four-eyes P2): a refu
         CHECK(nlohmann::json::parse(res->body).at("error").at("reason") ==
               "check_blocked_four_eyes");
         CHECK(status_row(r, pid, "agentA") == "blocked");
+        const std::string reason = "second_person_required";
+        CHECK(r.metrics
+                  .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                           {{"automation", "policy_check"}, {"reason", reason}})
+                  .value() == 1.0);
     }
     SECTION("/evaluate, state unreadable at the send: 503, no status written") {
         const auto check = r.define("i.tagcheck", "tags", "set");
@@ -2884,6 +2890,34 @@ TEST_CASE("POST /api/policies/:id/evaluate and /remediate (four-eyes P2): a refu
         CHECK(res->status == 403);
         CHECK(nlohmann::json::parse(res->body).at("error").at("reason") == "fix_blocked_four_eyes");
         CHECK(status_row(r, pid, "agentA") == "blocked");
+        const std::string reason = "second_person_required";
+        CHECK(r.metrics
+                  .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                           {{"automation", "policy_remediation"}, {"reason", reason}})
+                  .value() == 1.0);
+    }
+    SECTION("/remediate, the operator's dry run answers second_person_required after the early "
+            "check admitted: 403 fix_blocked_four_eyes, the device blocked, nothing sent") {
+        const auto pid = non_compliant_policy(r, "tags", "set");
+        r.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+            InstructionAuthority a = refused_authority(403, "second person required");
+            a.denial_reason = "second_person_required";
+            a.plugin = "tags";
+            a.action = "set";
+            return a;
+        });
+        auto res = r.sink.Post("/api/policies/" + pid + "/remediate", R"({"agent_ids":["agentA"]})",
+                               "application/json");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(nlohmann::json::parse(res->body).at("error").at("reason") == "fix_blocked_four_eyes");
+        CHECK(r.dispatch_calls == 0);
+        CHECK(status_row(r, pid, "agentA") == "blocked");
+        const std::string reason = "second_person_required";
+        CHECK(r.metrics
+                  .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                           {{"automation", "policy_remediation"}, {"reason", reason}})
+                  .value() == 1.0);
     }
     SECTION("/remediate, state unreadable at the send: 503, the claim released, nothing written") {
         const auto pid = non_compliant_policy(r, "tags", "set");

@@ -856,6 +856,7 @@ PolicyEvaluator::dispatch_instruction(const std::string& instruction_id,
     // was already authorised. The pair handed over is the one about to be dispatched.
     // (These two results are NOT named `refused`: tests/test_policy_dispatch_wiring_lexical.py pins
     // that the first `return refused;` in this file is the gate's, ahead of dispatch_fn.)
+    bool caller_four_eyes = false;
     if (caller_authorize) {
         DispatchInstructionResult caller_result;
         if (!*caller_authorize) {
@@ -865,8 +866,16 @@ PolicyEvaluator::dispatch_instruction(const std::string& instruction_id,
             return caller_result;
         }
         if (auto refusal = (*caller_authorize)(instruction_id, def.plugin, def.action)) {
-            caller_result.caller_refusal = std::move(*refusal);
-            return caller_result;
+            // Four-eyes P2: the dry run reads the four-eyes state again, so it can answer
+            // second_person_required for a fix refuse_fix_for_four_eyes admitted (the state
+            // changed in between). The route has checked that the refusal names this pair. It is
+            // answered below as the early refusal is, after the snapshot, which outranks it.
+            if (refusal->denial_reason !=
+                detail::to_string(detail::DispatchDenialReason::SecondPersonRequired)) {
+                caller_result.caller_refusal = std::move(*refusal);
+                return caller_result;
+            }
+            caller_four_eyes = true;
         }
     }
 
@@ -881,6 +890,16 @@ PolicyEvaluator::dispatch_instruction(const std::string& instruction_id,
         snapshot_result.approved_plugin = approved_plugin;
         snapshot_result.approved_action = approved_action;
         return snapshot_result;
+    }
+    if (caller_four_eyes) {
+        count_four_eyes_automation_refusal(d_.metrics, "policy_remediation",
+                                           detail::DispatchDenialReason::SecondPersonRequired);
+        DispatchInstructionResult four_eyes_result;
+        four_eyes_result.denied_plugin = def.plugin;
+        four_eyes_result.denied_action = def.action;
+        four_eyes_result.denial =
+            PolicyDispatchDenial{PolicyDispatchDenialReason::FixBlockedFourEyes};
+        return four_eyes_result;
     }
 
     // Four-eyes P2 (CA-M1, owner ruling 2026-12-20): while four-eyes is enforcing, a check or
