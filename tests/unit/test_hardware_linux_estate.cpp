@@ -178,6 +178,61 @@ TEST_CASE("linux estate: no dmi directory is unavailable with linux:dmi:absent a
     }
 }
 
+// -- model_name -------------------------------------------------------------------------------
+
+TEST_CASE("linux estate: model_name from the sysfs attributes", "[hardware_linux_estate]") {
+    lx::SysfsDmi d;
+    d.present = true;
+    d.sys_vendor = ok("LENOVO\n");
+    d.product_name = ok("21HM0001US\n");
+    d.product_version = ok("ThinkPad X1 Carbon Gen 11\n");
+    auto r = lx::model_name_report_linux(d);
+    CHECK(r.outcome == est::Outcome::ok);
+    REQUIRE(r.rows.size() == 1);
+    CHECK(r.rows[0] == "model_name|ThinkPad X1 Carbon Gen 11|sysfs");
+
+    d.sys_vendor = ok("Dell Inc.\n");
+    d.product_name = ok("Latitude 7440\n");
+    d.product_version = ok("A01\n");
+    r = lx::model_name_report_linux(d);
+    REQUIRE(r.rows.size() == 1);
+    CHECK(r.rows[0] == "model_name|Latitude 7440|sysfs");
+}
+
+TEST_CASE("linux estate: model_name with no dmi directory is unavailable linux:dmi:absent",
+          "[hardware_linux_estate]") {
+    const auto r = lx::model_name_report_linux(lx::SysfsDmi{});
+    CHECK(r.outcome == est::Outcome::unavailable);
+    CHECK(r.token == "linux:dmi:absent");
+    CHECK(r.rows.empty());
+}
+
+TEST_CASE("linux estate: a placeholder product and version is unavailable model_name_absent",
+          "[hardware_linux_estate]") {
+    lx::SysfsDmi d;
+    d.present = true;
+    d.sys_vendor = ok("LENOVO\n");
+    d.product_name = ok("To Be Filled By O.E.M.\n");
+    d.product_version = ok("Default string\n");
+    const auto r = lx::model_name_report_linux(d);
+    CHECK(r.outcome == est::Outcome::unavailable);
+    CHECK(r.token == "linux:dmi:model_name_absent");
+    CHECK(r.rows.empty());
+}
+
+TEST_CASE("linux estate: an unreadable system attribute constrains model_name", "[hardware_linux_estate]") {
+    lx::SysfsDmi d;
+    d.present = true;
+    d.sys_vendor = ok("Dell Inc.\n");
+    d.product_name = ok("Latitude 7440\n");
+    d.product_version = failed();
+    const auto r = lx::model_name_report_linux(d);
+    CHECK(r.outcome == est::Outcome::constrained);
+    CHECK(r.token == "linux:dmi:read_failed");
+    REQUIRE(r.rows.size() == 1);
+    CHECK(r.rows[0] == "model_name|Latitude 7440|sysfs");
+}
+
 // -- chassis and baseboard: table rung -------------------------------------------------------
 
 TEST_CASE("linux estate: a refused serial with a decoded table entry gives the table row and its source",

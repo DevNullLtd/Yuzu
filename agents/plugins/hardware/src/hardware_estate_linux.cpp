@@ -71,6 +71,7 @@ SysfsDmi read_sysfs_dmi() {
         const SysRead why{yuzu::hardware::drivers_inventory::detail::status_from_errno(dir.err), {}};
         d.chassis_type = d.chassis_serial = d.chassis_asset_tag = why;
         d.board_vendor = d.board_name = d.board_serial = why;
+        d.sys_vendor = d.product_name = d.product_version = why;
         return d;
     }
     d.present = true;
@@ -81,6 +82,9 @@ SysfsDmi read_sysfs_dmi() {
     d.board_vendor = read_attr(fd, "board_vendor", false);
     d.board_name = read_attr(fd, "board_name", false);
     d.board_serial = read_attr(fd, "board_serial", true);
+    d.sys_vendor = read_attr(fd, "sys_vendor", false);
+    d.product_name = read_attr(fd, "product_name", false);
+    d.product_version = read_attr(fd, "product_version", false);
     return d;
 }
 
@@ -104,6 +108,8 @@ est::Report build(est::Kind kind, std::string_view data_dir) {
             table = read_system_dmi_table(data_dir);
         return chassis ? chassis_report_linux(d, table) : baseboard_report_linux(d, table);
     }
+    case est::Kind::model_name:
+        return model_name_report_linux(read_sysfs_dmi());
     case est::Kind::machine_id:
         return machine_id_report_linux(sys_read(yuzu::shared::read_file_no_follow("/etc/machine-id", kAttrCap)));
     case est::Kind::swap:
