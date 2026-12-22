@@ -1138,6 +1138,89 @@ TEST_CASE("imprint plugin: a lookup made while the index is paused is released b
     CHECK(unverified.find("|not_running|more=") != std::string::npos);
 }
 
+// A lookup waiting on its ticket while the worker is held in its tick is ended by shutdown: the plugin drops its queue
+// owner, which closes the queue. The lookup's last store read races the store's own stop request (run_lookup reads
+// again after the wait, and the store refuses a call once stop is set), so the answer is one of two, and either names
+// the end: the row `interrupted`, or the failed answer. A ticket released by the tick or timed out would read
+// `not_running` or `budget` instead. Which end reaches a waiter when the owner is dropped is fixed without a race at
+// queue level (test_imprint_find.cpp, "dropping its owner wakes a waiter with closed").
+TEST_CASE("imprint plugin: shutdown ends a lookup that is waiting on its ticket", "[imprint][lifecycle][find]") {
+    static std::promise<void> inside;
+    static std::promise<void> release;
+    static std::atomic<int> entered;
+    inside = std::promise<void>{};
+    release = std::promise<void>{};
+    entered = 0;
+    static std::shared_future<void> gate;
+    gate = release.get_future().share();
+    auto inside_read = inside.get_future();
+
+    Running r;
+    r.seed_roots = false;
+    exclude_host_roots(r.store());
+    seed_hashed_file(r.store(), "vol/find", "report.pdf", "07");
+    r.start();
+    // a floor no disk meets: the index is paused, so a lookup is released by the worker's tick
+    REQUIRE(r.run({{"free_disk_floor_bytes", "4611686018427387904"}}).rc == 0);
+    const auto first = r.find(repeated_digest("07"), nullptr, "48213", "true");
+    CHECK(captured_rows(first.captured).front().find("|not_running|") != std::string::npos); // the worker's tick ended
+    const auto first_answered = std::chrono::steady_clock::now();
+
+    bool released = false;
+    const auto open_gate = [&] {
+        if (!released) {
+            released = true;
+            release.set_value();
+        }
+    };
+    yuzu::agent::detail::set_walk_read_hook_for_test(+[] {
+        if (entered.fetch_add(1) == 0) {
+            inside.set_value();
+            gate.wait();
+        }
+    });
+    auto second = std::async(std::launch::async, [&] { return r.find(repeated_digest("07"), nullptr, "48213", "true"); });
+    // Declared after `second`: a failing REQUIRE ends the held read before the future waits for it.
+    const yuzu::test::ScopeExit cleanup{[&] {
+        yuzu::agent::detail::set_walk_read_hook_for_test(nullptr);
+        open_gate();
+    }};
+    REQUIRE(inside_read.wait_for(std::chrono::seconds{60}) == std::future_status::ready); // the worker is in its tick
+    if (std::chrono::steady_clock::now() - first_answered >= kTickInterval)
+        SKIP("the timer's tick may have entered the walk read, not the lookup's wake");
+
+    r.stop(); // closes the queue the lookup waits on and sets the flag the held read takes; the gate stays closed
+    REQUIRE(second.wait_for(std::chrono::seconds{60}) == std::future_status::ready);
+    open_gate();
+    const auto rows = captured_rows(second.get().captured);
+    const bool interrupted_row = std::ranges::any_of(rows, [](const std::string& row) {
+        return row.rfind("unverified|", 0) == 0 && row.find("|interrupted|more=") != std::string::npos;
+    });
+    const bool failed_answer = rows.size() == 1 && rows[0].rfind("find|failed|store_unavailable|", 0) == 0;
+    INFO(rows.front());
+    CHECK((interrupted_row || failed_answer));
+    CHECK(std::ranges::none_of(rows, [](const std::string& row) {
+        return row.rfind("unverified|", 0) == 0 && (row.find("|not_running|") != std::string::npos ||
+                                                    row.find("|budget|") != std::string::npos);
+    }));
+}
+
+TEST_CASE("imprint plugin: a lookup after a second load takes that load's queue and is answered", "[imprint][lifecycle][find]") {
+    Running r;
+    r.seed_roots = false;
+    exclude_host_roots(r.store());
+    seed_hashed_file(r.store(), "vol/find", "report.pdf", "07");
+    r.start();
+    r.stop();
+    r.start(); // the new load takes a queue of its own: a lookup made to it is not answered store_unavailable
+    const auto result = r.find(repeated_digest("07"), nullptr, "1");
+    CHECK(result.rc == 0);
+    const auto rows = captured_rows(result.captured);
+    REQUIRE_FALSE(rows.empty());
+    CHECK(rows.front().rfind("match|" + repeated_digest("07") + "|vol/find/report.pdf|", 0) == 0);
+    CHECK(rows.back().rfind("find|ok|-|digests=1|matches=1|", 0) == 0);
+}
+
 TEST_CASE("imprint plugin: find refuses a rehash value it cannot read with the trailer alone", "[imprint][actions][find]") {
     Running r;
     r.start();
