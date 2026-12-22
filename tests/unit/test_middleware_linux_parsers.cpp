@@ -43,6 +43,7 @@
 #include "middleware_linux_parsers.hpp"
 #include "middleware_parsers.hpp"
 
+#include "mount_table_fixtures.hpp"
 #include "test_helpers.hpp" // yuzu::test::TempDir, ScopeExit
 
 #include <algorithm>
@@ -424,21 +425,32 @@ TEST_CASE("middleware linux: a path touches a network mount when on or under or 
     CHECK_FALSE(lnx::touches_network_mount("/etc/opt/mqm", std::vector<std::string>{}));
 }
 
-TEST_CASE("middleware linux: production_config arms the guard from the shared reader's answer",
+TEST_CASE("middleware linux: production_config arms the guard only from a table read whole",
           "[middleware][linux][mounts]") {
-    // MUTATION: a config that never calls the reader (or drops its mounts, or reads `complete` the wrong way
-    // round) leaves the guard unarmed or the table wrongly reported unreadable.
+    // MUTATION: taking read.mounts without whole_mounts keeps the mounts of an incomplete read; inverting `!whole`
+    // reports a clean table unreadable.
     using yuzu::shared::fs_walk::NetworkMounts;
+    using yuzu::test::listed_read_of;
+    using yuzu::test::network_mount_lines;
     const auto failed = lnx::production_config(+[]() { return NetworkMounts{}; });
     CHECK(failed.network_mounts.empty());
     CHECK(failed.mountinfo_unreadable);
-    // A line the parser refused: the mounts that were parsed still guard the walk, and the table is reported.
+    // A line the parser refused: the mounts that were parsed are not a guard, and the table is unreadable.
     const auto partial = lnx::production_config(+[]() { return NetworkMounts{{"/mnt/nfs"}, false}; });
-    CHECK(partial.network_mounts == std::vector<std::string>{"/mnt/nfs"});
+    CHECK(partial.network_mounts.empty());
     CHECK(partial.mountinfo_unreadable);
     const auto clean = lnx::production_config(+[]() { return NetworkMounts{{"/mnt/nfs"}, true}; });
     CHECK(clean.network_mounts == std::vector<std::string>{"/mnt/nfs"});
     CHECK_FALSE(clean.mountinfo_unreadable);
+    // the kept-mount bound of the shared reader
+    const auto over = lnx::production_config(
+        +[]() { return listed_read_of(network_mount_lines(yuzu::shared::fs_walk::kMaxKeptMounts + 1)); });
+    CHECK(over.network_mounts.empty());
+    CHECK(over.mountinfo_unreadable);
+    const auto at = lnx::production_config(
+        +[]() { return listed_read_of(network_mount_lines(yuzu::shared::fs_walk::kMaxKeptMounts)); });
+    CHECK(at.network_mounts.size() == yuzu::shared::fs_walk::kMaxKeptMounts);
+    CHECK_FALSE(at.mountinfo_unreadable);
 }
 
 // == the budget ====================================================================================
@@ -905,11 +917,15 @@ TEST_CASE("middleware linux: a network mount on the enumeration root skips it wi
     // Not even `etc`: a path on a (possibly dead) network mount is refused before any open.
     check_touched(run, dir.path, {}, {"etc", "etc/opt", "etc/opt/mqm", "opt", "opt/mqm"});
 
-    lnx::WalkConfig unreadable; // the guard could not be built: the walk runs, and says so
+    // the guard could not be built: nothing under the root is opened, no data row is answered, and the answer says so
+    // MUTATION: removing the early return in run_linux_at walks the tree and answers its row beside the token.
+    lnx::WalkConfig unreadable;
     unreadable.mountinfo_unreadable = true;
     run = run_leg(dir.path, unreadable);
     CHECK(tokens_of(run) == tok("mountinfo", "unreadable"));
-    CHECK(data_rows(run) == std::vector<std::string>{mq_row("Installation1", "9.4.5", "/opt/mqm")});
+    CHECK(data_rows(run).empty());
+    CHECK(run.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    check_touched(run, dir.path, {}, {"etc", "etc/opt", "etc/opt/mqm", "opt", "opt/mqm"});
 }
 
 #endif // !defined(_WIN32)

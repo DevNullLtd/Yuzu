@@ -339,6 +339,47 @@ TEST_CASE("submit: an existing key is returned as existing", "[outbound_enqueue]
     CHECK(out->request_id == "99999999-2222-3333-4444-555555555555");
 }
 
+TEST_CASE("submit and dry run: an answer from a dedup record of a deleted request is the same as "
+          "one from a live row",
+          "[outbound_enqueue][outbound_retention]") {
+    // After retention deletes a keyed request, the store answers its key from the dedup record: the
+    // original id and final state, existing true. The service passes it on unchanged, whatever the
+    // ended state, and a record under another payload is the same key conflict as a live row.
+    const std::string old_id = "99999999-2222-3333-4444-555555555555";
+    for (const auto state :
+         {RequestState::Delivered, RequestState::Dead, RequestState::Cancelled,
+          RequestState::Expired, RequestState::Abandoned}) {
+        INFO(state_name(state));
+        Rig rig;
+        rig.backend.result = EnqueueOutcome{old_id, state, true};
+        const auto out = rig.service.submit(rig.request());
+        REQUIRE(out.has_value());
+        CHECK(out->existing);
+        CHECK(out->state == state);
+        CHECK(out->request_id == old_id);
+        REQUIRE(rig.rows.size() == 2);
+        CHECK(rig.rows[1].result == "success");
+        CHECK(rig.rows[1].target_id == old_id);
+        // An existing answer set no repair flag, so none is cleared.
+        CHECK(rig.backend.cleared_ids.empty());
+
+        Rig dry;
+        const auto first = dry.service.dry_run(dry.request());
+        REQUIRE(first.has_value());
+        dry.backend.key_hit =
+            std::optional<KeyHit>{KeyHit{old_id, state, to_hex(first->payload_digest)}};
+        dry.backend.room = std::unexpected(Err::QueueFull);
+        const auto again = dry.service.dry_run(dry.request());
+        REQUIRE(again.has_value());
+        REQUIRE(again->existing.has_value());
+        CHECK(again->existing->request_id == old_id);
+        CHECK(again->existing->state == state);
+    }
+    Rig conflict;
+    conflict.backend.result = std::unexpected(Err::KeyConflict);
+    CHECK(error_of(conflict.service.submit(conflict.request())) == Err::KeyConflict);
+}
+
 TEST_CASE("submit: a store refusal is passed on and its outcome row says failure",
           "[outbound_enqueue]") {
     for (const auto e : {Err::KeyConflict, Err::QueueFull, Err::Busy, Err::DbError}) {
