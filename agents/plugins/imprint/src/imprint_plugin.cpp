@@ -157,6 +157,7 @@ struct NoteCell {
 struct BaselineRun {
     std::optional<std::vector<std::string>> store_dirs;
     imprint::StepState step;
+    imprint::StuckLog stuck_log;
 };
 
 /// A baseline run whose tag key state is published to `cell`, which the run's owner keeps for status.
@@ -191,7 +192,7 @@ imprint::TickOutcome run_baseline_step(imprint::ImprintDb& db, BaselineRun& run,
     const imprint::CancelFlag cancel = flags.begin(yuzu::agent::win::make_hash_cancel_flag());
     const auto stop = [cancel, &env] { return cancel->load() || env.stop_requested(); };
     const int64_t now = epoch_seconds_now();
-    const auto outcome = imprint::run_tick(db, stop, now);
+    const auto outcome = imprint::run_tick(db, stop, now, run.stuck_log);
     if (outcome != imprint::TickOutcome::idle || stop())
         return outcome;
     if (!run.store_dirs) {
