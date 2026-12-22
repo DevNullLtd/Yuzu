@@ -42,11 +42,19 @@ inline constexpr std::array<std::string_view, 4> kDetailFilters{"pid", "name", "
     return out;
 }
 
+/// The longest `user` value, the definition's maxLength: a longer one is refused, so no account
+/// lookup is asked for text the definition does not allow.
+inline constexpr std::size_t kMaxUserFilterBytes = 512;
+
 /// The set filters. `name`, `path` and `sha256` are held lower-case; `user` as given.
 struct Filters {
     std::optional<std::uint32_t> pid;
     std::optional<std::string> name, user, path, sha256;
     std::optional<std::uint64_t> min_age; ///< whole seconds
+    /// The id (a decimal uid or an S-1-... SID) of the account `user` names, once the shell has
+    /// resolved it. Set, an owner is compared to it by value and needs no name; unset, a `user`
+    /// that is not itself an id is compared to the owner's name.
+    std::optional<std::string> user_id;
 };
 
 /// The filters in the parameters, or the one output row that refuses them: a filter the action does
@@ -91,8 +99,11 @@ parse_filters(const Get& get, std::span<const std::string_view> taken) {
         out.name = ascii_lower(text);
     if (const std::string_view text{get("path")}; !text.empty())
         out.path = ascii_lower(text);
-    if (const std::string_view text{get("user")}; !text.empty())
+    if (const std::string_view text{get("user")}; !text.empty()) {
+        if (text.size() > kMaxUserFilterBytes)
+            return invalid("user");
         out.user = std::string{text};
+    }
     return out;
 }
 
@@ -236,20 +247,33 @@ inline FilterVerdict name_is(const Subject& subject, const std::string& wanted_l
     return FilterVerdict::no;
 }
 
-inline FilterVerdict owner_is(const std::string& user, const Subject& subject, NameRule rule) {
-    if (!subject.owner_id)
-        return FilterVerdict::unevaluated;
-    // A filter that is itself an id is settled by the ids' values, however either is spelled: no
-    // name is needed.
+/// Whether `owner` and `wanted` are one id, however either is spelled; nothing when `wanted` is
+/// not an id.
+inline std::optional<FilterVerdict> same_id(std::string_view wanted, std::string_view owner,
+                                            NameRule rule) {
     if (rule == NameRule::windows) {
-        std::string sid = user;
+        std::string sid{wanted};
         if (sid.starts_with("s-"))
             sid.front() = 'S';
-        if (const auto wanted = yuzu::shared::parse_sid_text(sid))
-            return verdict_of(yuzu::shared::parse_sid_text(*subject.owner_id) == wanted);
-    } else if (const auto wanted = yuzu::shared::parse_uid_text(user)) {
-        return verdict_of(yuzu::shared::parse_uid_text(*subject.owner_id) == wanted);
+        if (const auto id = yuzu::shared::parse_sid_text(sid))
+            return verdict_of(yuzu::shared::parse_sid_text(owner) == id);
+    } else if (const auto id = yuzu::shared::parse_uid_text(wanted)) {
+        return verdict_of(yuzu::shared::parse_uid_text(owner) == id);
     }
+    return std::nullopt;
+}
+
+inline FilterVerdict owner_is(const std::string& user, const std::optional<std::string>& user_id,
+                              const Subject& subject, NameRule rule) {
+    if (!subject.owner_id)
+        return FilterVerdict::unevaluated;
+    // A filter that is itself an id is settled by the ids' values: no name is needed. So is one
+    // the shell resolved to the id of the account it names, even for an owner no account has.
+    if (const auto settled = same_id(user, *subject.owner_id, rule))
+        return *settled;
+    if (user_id)
+        if (const auto settled = same_id(*user_id, *subject.owner_id, rule))
+            return *settled;
     // An owner with no name cannot be ruled out: a lookup that could not reach its directory can
     // answer that no account has the id.
     if (!subject.owner_name)
@@ -282,7 +306,7 @@ inline FilterVerdict owner_is(const std::string& user, const Subject& subject, N
             : subject.sha256 ? detail::verdict_of(ascii_lower(*subject.sha256) == *filters.sha256)
                              : FilterVerdict::unevaluated);
     if (filters.user)
-        add(detail::owner_is(*filters.user, subject, rule));
+        add(detail::owner_is(*filters.user, filters.user_id, subject, rule));
     if (filters.min_age)
         add(subject.age_seconds ? detail::verdict_of(*subject.age_seconds >= *filters.min_age)
                                 : FilterVerdict::unevaluated);

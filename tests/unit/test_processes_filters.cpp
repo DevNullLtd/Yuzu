@@ -98,6 +98,9 @@ TEST_CASE("processes filters: a value that does not parse names its key", "[proc
         CHECK(error("sha256", digest) == "error|filter_invalid|sha256");
     for (const char* age : {"-1", "soon", "1.5", "60s"})
         CHECK(error("min_age", age) == "error|filter_invalid|min_age");
+    CHECK(error("user", std::string(pf::kMaxUserFilterBytes + 1, 'u')) ==
+          "error|filter_invalid|user");
+    CHECK(error("user", std::string(pf::kMaxUserFilterBytes, 'u')).empty());
     CHECK(error("pid", "4294967295").empty());
     CHECK(error("sha256", std::string(64, 'F')).empty());
     CHECK(error("min_age", "0").empty());
@@ -235,6 +238,37 @@ TEST_CASE("processes filters: a user that is an id is compared by value", "[proc
     CHECK(judged("s-1-5-18", "S-1-5-18", R::windows) == V::yes);
     CHECK(judged("S-1-5-19", "S-1-5-18", R::windows) == V::no);
     CHECK(judged("S-1-5", "S-1-5-18", R::windows) == V::no);
+}
+
+TEST_CASE("processes filters: a user the shell resolved to an id is compared by value",
+          "[processes][agent]") {
+    using R = pf::NameRule;
+    const auto judged = [](const char* user, const char* resolved, std::optional<const char*> name,
+                           const char* owner_id, R rule) {
+        pf::Filters f = filters({{"user", user}});
+        if (resolved)
+            f.user_id = resolved;
+        pf::Subject s = shell();
+        s.owner_id = owner_id;
+        s.owner_name = name ? std::optional<std::string_view>{*name} : std::nullopt;
+        return pf::matches(f, s, rule);
+    };
+    // An owner no account has is judged yes or no under a resolved name, not left unevaluated.
+    CHECK(judged("alice", "1001", std::nullopt, "1001", R::posix) == V::yes);
+    CHECK(judged("alice", "1001", std::nullopt, "1002", R::posix) == V::no);
+    CHECK(judged("alice", "1001", "somebody-else", "1001", R::posix) == V::yes); // by id
+    CHECK(judged("alice", "0501", std::nullopt, "501", R::posix) == V::yes);
+    CHECK(judged("desk\\alice", "S-1-5-21-1-2-3-1001", std::nullopt, "S-1-5-21-1-2-3-1001",
+                 R::windows) == V::yes);
+    CHECK(judged("alice", "S-1-5-21-1-2-3-1001", std::nullopt, "S-1-5-21-1-2-3-1002",
+                 R::windows) == V::no);
+    // Not resolved: the name comparison stands, and an owner with no name is unevaluated.
+    CHECK(judged("alice", nullptr, std::nullopt, "1001", R::posix) == V::unevaluated);
+    CHECK(judged("alice", nullptr, "alice", "1001", R::posix) == V::yes);
+    // An owner whose id was not read cannot be judged either way.
+    pf::Filters f = filters({{"user", "alice"}});
+    f.user_id = "1001";
+    CHECK(pf::matches(f, pf::Subject{}) == V::unevaluated);
 }
 
 TEST_CASE("processes filters: a Windows account name is compared without ASCII case only",

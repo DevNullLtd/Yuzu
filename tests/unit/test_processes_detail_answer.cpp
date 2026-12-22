@@ -267,6 +267,23 @@ TEST_CASE("processes detail answer: the user filter matches an id or a name", "[
     }
 }
 
+TEST_CASE("processes detail answer: a user resolved to an id keeps an owner no account has",
+          "[processes]") {
+    const auto list = listing({process(10, "a", 501), process(11, "b", 502)});
+    pd::Filters filters;
+    filters.user = "alice";
+    filters.user_id = "501";
+    // The names read answers no account for 501: the row is still judged, by its id.
+    const auto out = answer(list, {unnamed(AccountNameCause::not_found), named("bob")}, filters);
+    REQUIRE(out.rows.size() == 2);
+    CHECK(has(out.rows[0], "process|10|"));
+    CHECK(out.rows.back().ends_with("|complete||2|1|1|0|0|0|0|0|0"));
+    CHECK(out.provenance.empty());
+    // Both ids are looked up: the filter's id narrows nothing before the names are read.
+    CHECK(pd::owner_ids_to_look_up(list, filters, {}, kNow, pd::NameRule::posix) ==
+          std::vector<std::string>{"501", "502"});
+}
+
 TEST_CASE("processes detail answer: a row a filter could not be checked against is not written",
           "[processes]") {
     pd::Filters filters;

@@ -123,6 +123,7 @@ owner_ids_to_look_up(const yuzu::shared::ProcessDetailList& listing, Filters fil
                      const std::vector<NameFact>& facts, std::int64_t now_unix_ms,
                      NameRule rule = kHostNameRule, NameSource name_source = kHostDetailNames) {
     filters.user.reset();
+    filters.user_id.reset();
     std::vector<std::string> out;
     std::unordered_set<std::string> seen;
     for (std::size_t i = 0; i < listing.rows.size(); ++i) {
