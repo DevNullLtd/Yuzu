@@ -353,6 +353,70 @@ TEST_CASE("read_strict_network_mounts_stream: a table with a row the parser refu
     CHECK_FALSE(read_strict_network_mounts_stream(one_line_per_call(text)).has_value());
 }
 
+// ---- the hidepid judgement of the streamed table ----
+
+namespace {
+const std::string kRoot = "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n";
+[[nodiscard]] std::string proc_line(const std::string& options, const std::string& fstype = "proc") {
+    return "23 28 0:21 / /proc rw,nosuid shared:5 - " + fstype + " proc " + options + "\n";
+}
+} // namespace
+
+TEST_CASE("read_proc_visibility_stream: hidepid absent, 0, off, 1 and noaccess are visible", "[mount_table_read][proc_visibility]") {
+    CHECK(read_proc_visibility_stream(serve(kRoot + proc_line("rw"), 4096)) == ProcVisibility::visible);
+    for (const char* v : {"rw,hidepid=0", "rw,hidepid=off", "rw,hidepid=1", "rw,hidepid=noaccess"})
+        CHECK(read_proc_visibility_stream(serve(kRoot + proc_line(v), 4096)) == ProcVisibility::visible);
+}
+
+TEST_CASE("read_proc_visibility_stream: hidepid 2, invisible, 4, ptraceable and an unknown value are hidden",
+          "[mount_table_read][proc_visibility]") {
+    for (const char* v : {"rw,hidepid=2", "rw,hidepid=invisible", "rw,hidepid=4", "rw,hidepid=ptraceable",
+                          "rw,hidepid=something_new"})
+        CHECK(read_proc_visibility_stream(serve(kRoot + proc_line(v), 4096)) == ProcVisibility::hidden);
+}
+
+TEST_CASE("read_proc_visibility_stream: the last /proc line decides, in both orders", "[mount_table_read][proc_visibility]") {
+    const std::string visible = proc_line("rw");
+    const std::string hidden = proc_line("rw,hidepid=2");
+    CHECK(read_proc_visibility_stream(one_line_per_call(kRoot + hidden + visible)) == ProcVisibility::visible);
+    CHECK(read_proc_visibility_stream(one_line_per_call(kRoot + visible + hidden)) == ProcVisibility::hidden);
+}
+
+TEST_CASE("read_proc_visibility_stream: only a proc filesystem at /proc is judged", "[mount_table_read][proc_visibility]") {
+    CHECK(read_proc_visibility_stream(serve(kRoot + proc_line("rw,hidepid=2", "tmpfs"), 4096)) == ProcVisibility::unknown);
+    CHECK(read_proc_visibility_stream(serve(kRoot, 4096)) == ProcVisibility::unknown); // no /proc line
+    CHECK(read_proc_visibility_stream(serve(kRoot + "40 23 0:35 / /proc/sys/fs/binfmt_misc rw - binfmt_misc b rw,hidepid=2\n", 4096)) ==
+          ProcVisibility::unknown);
+}
+
+TEST_CASE("read_proc_visibility_stream: a row the parser refuses, anywhere, is unknown", "[mount_table_read][proc_visibility]") {
+    const std::string bad = "no separator here\n";
+    CHECK(read_proc_visibility_stream(one_line_per_call(kRoot + proc_line("rw") + bad)) == ProcVisibility::unknown);
+    CHECK(read_proc_visibility_stream(one_line_per_call(bad + kRoot + proc_line("rw,hidepid=2"))) == ProcVisibility::unknown);
+    // an unterminated last line is refused by the parser, well-formed or not
+    CHECK(read_proc_visibility_stream(serve(kRoot + proc_line("rw") + "50 22 0:50 / /mnt/x rw - nfs4 s rw", 7)) ==
+          ProcVisibility::unknown);
+}
+
+TEST_CASE("read_proc_visibility_stream: a failed read is unknown, never the part read so far", "[mount_table_read][proc_visibility]") {
+    CHECK(read_proc_visibility_stream(one_line_per_call(kRoot + proc_line("rw,hidepid=2"), EIO)) == ProcVisibility::unknown);
+    CHECK(read_proc_visibility_stream(serve("", 4096, EIO)) == ProcVisibility::unknown);
+    CHECK(read_proc_visibility_stream(serve("", 4096)) == ProcVisibility::unknown); // no bytes: no entry
+}
+
+TEST_CASE("read_proc_visibility_stream: a table past the bound is unknown, one exactly at it is judged",
+          "[mount_table_read][proc_visibility]") {
+    const std::string table = kRoot + proc_line("rw,hidepid=2");
+    CHECK(read_proc_visibility_stream(serve(table, 7), table.size()) == ProcVisibility::hidden);
+    CHECK(read_proc_visibility_stream(serve(table, 7), table.size() - 1) == ProcVisibility::unknown);
+}
+
+TEST_CASE("read_proc_visibility_stream: one line per read answers as one whole read", "[mount_table_read][proc_visibility]") {
+    const std::string table = kRoot + proc_line("rw,hidepid=2") + "30 22 0:25 / /mnt/n rw - nfs4 srv:/e rw\n";
+    CHECK(read_proc_visibility_stream(one_line_per_call(table)) == read_proc_visibility_stream(serve(table, 1 << 16)));
+    CHECK(read_proc_visibility_stream(serve(table, 1)) == ProcVisibility::hidden);
+}
+
 // ---- the network-mount reduction ----
 
 TEST_CASE("network_mounts_of: a failed read is incomplete and holds no mounts", "[mount_table_read][network_mounts]") {
