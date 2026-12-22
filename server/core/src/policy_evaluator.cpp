@@ -910,6 +910,30 @@ PolicyEvaluator::dispatch_instruction(const std::string& instruction_id,
         *send_started = true; // UP-g8-1: past this point the instruction may have been sent
     auto outcome = d_.dispatch_fn(def.plugin, def.action, targets, /*scope_expr=*/"", parameters,
                                   execid);
+    // Four-eyes P2: the send gate reads the four-eyes state again, so it can refuse a pair the
+    // early check above (or refuse_fix_for_four_eyes) admitted, when the state changed in
+    // between. That refusal comes before any targeting (nothing was sent), and is answered
+    // exactly as the early one: a check or post-fix check is held or blocked with
+    // check_blocked_four_eyes, and a fix is blocked with fix_blocked_four_eyes or held.
+    if (outcome.sent == 0 && outcome.denied &&
+        (outcome.denied->reason == detail::DispatchDenialReason::SecondPersonRequired ||
+         outcome.denied->reason == detail::DispatchDenialReason::FourEyesStateUnknown)) {
+        if (send_started)
+            *send_started = false;
+        const auto reason = outcome.denied->reason;
+        count_four_eyes_automation_refusal(
+            d_.metrics, phase == "fix" ? "policy_remediation" : "policy_check", reason);
+        DispatchInstructionResult four_eyes_result;
+        four_eyes_result.denied_plugin = def.plugin;
+        four_eyes_result.denied_action = def.action;
+        if (reason == detail::DispatchDenialReason::FourEyesStateUnknown)
+            four_eyes_result.four_eyes_held = true;
+        else
+            four_eyes_result.denial = PolicyDispatchDenial{
+                phase == "fix" ? PolicyDispatchDenialReason::FixBlockedFourEyes
+                               : PolicyDispatchDenialReason::CheckBlockedFourEyes};
+        return four_eyes_result;
+    }
     return DispatchInstructionResult{.execution_id = execid,
                                      .outcome = std::move(outcome),
                                      .denial = std::nullopt,
@@ -1760,13 +1784,22 @@ PolicyEvaluator::remediate_impl(const std::string& policy_id,
         out.error = "fix dispatch failed (unknown instruction or no agents)";
         return out;
     }
+    if (dispatch_result->four_eyes_held) {
+        // Four-eyes P2: the send gate could not read the four-eyes state. Nothing was sent or
+        // written; the claims are released unchanged, as refuse_fix_for_four_eyes answers it.
+        claim_guard.release("after a four-eyes state that could not be read");
+        out.four_eyes = detail::DispatchDenialReason::FourEyesStateUnknown;
+        out.degraded = true;
+        out.error = "the four-eyes state could not be read, so the fix was not sent; try again";
+        return out;
+    }
     if (dispatch_result->denial) {
-        // Refused (G01). Write `blocked` FIRST, fenced on this claim's generation while the
-        // claim is still held, then release: releasing first would leave a window in which a
-        // sibling replica or an operator reclaims the row and an unfenced write overwrites
-        // their `fixing`. Fenced, the write matches no row after a reclaim.
-        // The audit row is written after the release: AuditStore::log is synchronous and can
-        // wait on the pool, and the claim must not be held across it.
+        // Refused (G01), or by four-eyes at the send (fix_blocked_four_eyes). Write `blocked`
+        // FIRST, fenced on this claim's generation while the claim is still held, then release:
+        // releasing first would leave a window in which a sibling replica or an operator reclaims
+        // the row and an unfenced write overwrites their `fixing`. Fenced, the write matches no row
+        // after a reclaim. The audit row is written after the release: AuditStore::log is
+        // synchronous and can wait on the pool, and the claim must not be held across it.
         const auto pending = record_denial_status(policy_id, "fix", claimed, *dispatch_result,
                                                   DispatchOrigin::Operator, claim_gen);
         claim_guard.release("after a refused dispatch");
@@ -1774,6 +1807,8 @@ PolicyEvaluator::remediate_impl(const std::string& policy_id,
         // Not a store failure: `degraded` stays false. The message is neutral; the route
         // answers on `denial`.
         out.denial = dispatch_result->denial;
+        if (dispatch_result->denial->reason == PolicyDispatchDenialReason::FixBlockedFourEyes)
+            out.four_eyes = detail::DispatchDenialReason::SecondPersonRequired;
         out.error = "policy dispatch refused";
         return out;
     }

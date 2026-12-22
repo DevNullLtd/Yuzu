@@ -25756,6 +25756,9 @@ private:
                     yuzu::server::DenialSurface::kRest);
                 out.status = 403;
                 out.denial_reason = std::string(yuzu::server::detail::to_string(denial.reason));
+                // The pair the refusal is about, so a caller can tell it from the pair it read.
+                out.plugin = (*def)->plugin;
+                out.action = (*def)->action;
                 out.message = "instruction " + ::yuzu::log_token(instruction_id) + " (" +
                               (*def)->plugin + "." + (*def)->action + "): " + text.message;
                 return out;

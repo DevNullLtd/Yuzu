@@ -5031,8 +5031,19 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     if (!policy_store || !policy_store->is_open())
                         return {};
                     const auto frag = policy_store->get_fragment(fragment_ref);
-                    if (!frag || !*frag)
-                        return {}; // unreadable or unknown: install_fn answers it
+                    if (!frag) {
+                        // A failed read is an authorization that could not be checked: refused
+                        // here, before anything is stored, with the row install_fn would write.
+                        const auto name = PolicyStore::peek_fragment_name(yaml_source);
+                        if (audit_fn)
+                            audit_fn(req, "policy.create", "error", "policy", name,
+                                     "reason=authorization_unavailable source=product_pack");
+                        return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) +
+                                               "policy " + name +
+                                               ": its fragment could not be read");
+                    }
+                    if (!*frag)
+                        return {}; // unknown: install_fn answers it
                     instruction_pairs = (*frag)->instruction_pairs;
                 }
                 return authorize_policy_pairs(PolicyStore::peek_fragment_name(yaml_source),

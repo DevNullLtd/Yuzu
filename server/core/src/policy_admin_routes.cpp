@@ -1101,6 +1101,17 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                     return PolicyEvaluator::CallerRefusal{
                         503, "instruction authorization is not available", /*retryable=*/false};
                 const auto a = authorize_instruction_fn_(req, instruction_id);
+                // A second_person_required refusal is taken as authority over the fix pair
+                // (four-eyes P2), so it must be about that pair: one for another pair (the fix
+                // was repointed between the two reads, or the refusal names none) is the
+                // changed-instruction answer below.
+                if (!a.ok &&
+                    a.denial_reason ==
+                        detail::to_string(detail::DispatchDenialReason::SecondPersonRequired) &&
+                    (a.plugin != plugin || a.action != action))
+                    return PolicyEvaluator::CallerRefusal{
+                        409, "the fix instruction changed while the request was being authorized; "
+                             "try again"};
                 if (!a.ok) {
                     PolicyEvaluator::CallerRefusal refusal{a.status == 0 ? 403 : a.status,
                                                            a.message};

@@ -10072,6 +10072,44 @@ TEST_CASE("POST /api/product-packs (#10614): a Policy's binding outage at the pr
     CHECK(stored_policies(policies) == 0);
 }
 
+TEST_CASE("POST /api/product-packs (#10614): a stored fragment the pre-check cannot read is a "
+          "retryable 503 before anything is stored",
+          "[pg][workflow][product_pack][authoring][outage]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    const auto stored = pack_policy_on_fragment(policies, "certificates", "discover");
+    int asks = 0;
+    h.policy_binding_refusal_fn =
+        [&asks](const httplib::Request&,
+                const std::string&) -> std::optional<yuzu::server::InstructionAuthority> {
+        ++asks;
+        return std::nullopt;
+    };
+    // The fragment read fails from here on (the table is gone); the instruction store is untouched.
+    PgConn conn{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    PgResult drop = yuzu::server::pg::exec_params(
+        conn.get(), "ALTER TABLE policy_store.policy_fragments RENAME TO policy_fragments_gone",
+        std::vector<std::string>{});
+    REQUIRE(drop.status() == PGRES_COMMAND_OK);
+    h.audit_calls.clear();
+
+    auto res =
+        h.sink.Post("/api/product-packs",
+                    pack_of({kPackOwnDefinition, policy_using(stored.fragment_id)}), "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    const auto err = nlohmann::json::parse(res->body).at("error");
+    CHECK(err.value("reason", "") == "authorization_unavailable");
+    CHECK(err.at("retry_after_ms") == 5000);
+    CHECK(res->body.find("compensated") == std::string::npos); // nothing was stored to undo
+    CHECK(asks == 0);
+    CHECK(stored_own_definitions(h) == 0);
+    const auto* row = find_audit(h.audit_calls, "policy.create");
+    REQUIRE(row != nullptr);
+    CHECK(row->result == "error");
+    CHECK(row->detail == "reason=authorization_unavailable source=product_pack");
+}
+
 TEST_CASE("POST /api/product-packs (#10614): a Policy on a stored fragment is asked by the "
           "pre-check over the stored pairs, and its refusal stores nothing",
           "[pg][workflow][product_pack][authoring]") {
