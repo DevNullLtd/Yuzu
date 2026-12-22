@@ -1,5 +1,6 @@
 /// @file outbound_retry_after.cpp
-/// Reading Retry-After (PR 1.1c-1). See outbound_retry_after.hpp for the rules.
+/// Reading Retry-After (PR 1.1c-1) and declared budget headers. See outbound_retry_after.hpp for
+/// the rules.
 
 #include "outbound_retry_after.hpp"
 
@@ -213,18 +214,97 @@ std::optional<std::int64_t> resolve(const DateFields& f, Clock::time_point now) 
     return std::nullopt;
 }
 
-/// Delta-seconds, held at kMaxRetryAfterSaturation; nullopt when `s` is not all digits.
-std::optional<std::int64_t> read_delta(std::string_view s) noexcept {
+/// A whole number of ASCII digits, held at `cap` (`cap` is at most one tenth of the largest
+/// int64, so no step overflows); nullopt when `s` is empty or not all digits.
+std::optional<std::int64_t> read_digits(std::string_view s, std::int64_t cap) noexcept {
     if (s.empty())
         return std::nullopt;
-    constexpr std::int64_t kCap = kMaxRetryAfterSaturation.count();
     std::int64_t v = 0;
     for (const char c : s) {
         if (!is_digit(c))
             return std::nullopt;
-        v = std::min(kCap, v * 10 + (c - '0')); // v <= kCap before each step: no overflow
+        v = std::min(cap, v * 10 + (c - '0')); // v <= cap before each step: no overflow
     }
     return v;
+}
+
+/// Delta-seconds, held at kMaxRetryAfterSaturation; nullopt when `s` is not all digits.
+std::optional<std::int64_t> read_delta(std::string_view s) noexcept {
+    return read_digits(s, kMaxRetryAfterSaturation.count());
+}
+
+/// The time to the HTTP date `s` (one of the three forms), in whole seconds rounded up, 0 at or
+/// before `now`, held at kMaxRetryAfterSaturation; nullopt when `s` is not a date of those forms
+/// or does not exist. The one date reader of Retry-After and of a date reset.
+std::optional<std::int64_t> read_date_delay(std::string_view s, Clock::time_point now) noexcept {
+    std::optional<DateFields> fields = read_imf(s);
+    if (!fields)
+        fields = read_rfc850(s);
+    if (!fields)
+        fields = read_asctime(s);
+    if (!fields)
+        return std::nullopt;
+    const auto date = resolve(*fields, now);
+    if (!date)
+        return std::nullopt;
+    // The time to the date, to the second, rounded up: with `now` between two whole seconds
+    // the date is that many whole seconds after the second `now` falls in, less a fraction.
+    const std::int64_t away = *date - floor_seconds(now);
+    return std::clamp<std::int64_t>(away, 0, kMaxRetryAfterSaturation.count());
+}
+
+/// The value of the one header called `name`, SP and HTAB trimmed; nullopt when `name` is empty,
+/// the response holds it zero times or more than once, or the trimmed value is empty or over
+/// kMaxValueBytes.
+std::optional<std::string_view> declared_value(HeaderView headers, std::string_view name) noexcept {
+    if (name.empty())
+        return std::nullopt;
+    const std::string* found = nullptr;
+    for (const auto& [n, value] : headers) {
+        if (!detail::ascii_iequals(n, name))
+            continue;
+        if (found != nullptr)
+            return std::nullopt;
+        found = &value;
+    }
+    if (found == nullptr)
+        return std::nullopt;
+    const std::string_view v = trim_sp_htab(*found);
+    if (v.empty() || v.size() > kMaxValueBytes)
+        return std::nullopt;
+    return v;
+}
+
+/// The seconds from `now` to the reset `v` in the declared form, held at kRetryAfterHorizonCap;
+/// nullopt when `v` is not of that form.
+std::optional<chr::seconds> read_reset(std::string_view v, ResetForm form,
+                                       Clock::time_point now) noexcept {
+    constexpr std::int64_t kCap = kRetryAfterHorizonCap.count();
+    switch (form) {
+    case ResetForm::DeltaSeconds: {
+        const auto n = read_digits(v, kCap);
+        if (!n)
+            return std::nullopt;
+        return chr::seconds{*n};
+    }
+    case ResetForm::EpochSeconds: {
+        // Held far above any real Unix time, so the difference below cannot overflow.
+        constexpr std::int64_t kEpochCap = 1'000'000'000'000'000;
+        const auto n = read_digits(v, kEpochCap);
+        if (!n)
+            return std::nullopt;
+        return chr::seconds{std::clamp<std::int64_t>(*n - floor_seconds(now), 0, kCap)};
+    }
+    case ResetForm::HttpDate: {
+        const auto n = read_date_delay(v, now);
+        if (!n)
+            return std::nullopt;
+        return chr::seconds{std::min(*n, kCap)};
+    }
+    case ResetForm::kCount:
+        break;
+    }
+    return std::nullopt;
 }
 
 } // namespace
@@ -246,20 +326,9 @@ std::optional<RetryAfter> parse_retry_after(std::string_view value, const EvalCo
         return std::nullopt;
     std::optional<std::int64_t> delay = read_delta(v);
     if (!delay) {
-        std::optional<DateFields> fields = read_imf(v);
-        if (!fields)
-            fields = read_rfc850(v);
-        if (!fields)
-            fields = read_asctime(v);
-        if (!fields)
+        delay = read_date_delay(v, ctx.now);
+        if (!delay)
             return std::nullopt;
-        const auto date = resolve(*fields, ctx.now);
-        if (!date)
-            return std::nullopt;
-        // The time to the date, to the second, rounded up: with `now` between two whole seconds
-        // the date is that many whole seconds after the second `now` falls in, less a fraction.
-        const std::int64_t away = *date - floor_seconds(ctx.now);
-        delay = std::clamp<std::int64_t>(away, 0, kMaxRetryAfterSaturation.count());
     }
     const chr::seconds horizon = retry_horizon(ctx);
     const chr::seconds d{*delay};
@@ -284,6 +353,27 @@ std::optional<RetryAfter> read_throttle(ThrottleSource source, HeaderView header
         break;
     }
     return std::nullopt;
+}
+
+std::optional<BudgetReading> read_budget(const BudgetHeaders& declared, HeaderView headers,
+                                         const EvalContext& ctx) {
+    BudgetReading out;
+    bool found = false;
+    if (const auto v = declared_value(headers, declared.limit)) {
+        out.limit = read_digits(*v, kMaxBudgetCount);
+        found = found || out.limit.has_value();
+    }
+    if (const auto v = declared_value(headers, declared.remaining)) {
+        out.remaining = read_digits(*v, kMaxBudgetCount);
+        found = found || out.remaining.has_value();
+    }
+    if (const auto v = declared_value(headers, declared.reset)) {
+        out.reset_in = read_reset(*v, declared.form, ctx.now);
+        found = found || out.reset_in.has_value();
+    }
+    if (!found)
+        return std::nullopt;
+    return out;
 }
 
 } // namespace yuzu::server::outbound

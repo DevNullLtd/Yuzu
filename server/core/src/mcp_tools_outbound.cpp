@@ -68,9 +68,9 @@ constexpr const char* kGetInputSchema =
     R"j({"type":"object","properties":{"id":{"type":"integer","minimum":1,"description":"The connection id, from list_outbound_connections"}},"required":["id"],"additionalProperties":false})j";
 
 constexpr const char* kListOutputSchema =
-    R"j({"type":"object","properties":{"connections":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"slug":{"type":"string"},"paused":{"type":"boolean"},"auth_scheme":{"type":"string","enum":["none","basic","bearer_static","api_key_header"]},"origin":{"type":"string","description":"https, host and port; no path or query"},"allowed_definitions":{"type":"array","items":{"type":"object","properties":{"pack":{"type":"string"},"definition_id":{"type":"string"}},"required":["pack","definition_id"],"additionalProperties":false}}},"required":["id","slug","paused","auth_scheme","origin","allowed_definitions"],"additionalProperties":false}},"total":{"type":"integer"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit row for this read failed to persist"}},"required":["connections","total"],"additionalProperties":false})j";
+    R"j({"type":"object","properties":{"connections":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"slug":{"type":"string"},"paused":{"type":"boolean"},"auth_scheme":{"type":"string","enum":["none","basic","bearer_static","api_key_header"]},"origin":{"type":"string","description":"https, host and port; no path or query"},"quota_group":{"type":"string","description":"Connections with the same non-empty group share one request budget and one throttle pause; empty means this connection alone"},"allowed_definitions":{"type":"array","items":{"type":"object","properties":{"pack":{"type":"string"},"definition_id":{"type":"string"}},"required":["pack","definition_id"],"additionalProperties":false}}},"required":["id","slug","paused","auth_scheme","origin","quota_group","allowed_definitions"],"additionalProperties":false}},"total":{"type":"integer"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit row for this read failed to persist"}},"required":["connections","total"],"additionalProperties":false})j";
 constexpr const char* kGetOutputSchema =
-    R"j({"type":"object","properties":{"id":{"type":"integer"},"slug":{"type":"string"},"paused":{"type":"boolean"},"auth_scheme":{"type":"string","enum":["none","basic","bearer_static","api_key_header"]},"origin":{"type":"string","description":"https, host and port; no path or query"},"allowed_definitions":{"type":"array","items":{"type":"object","properties":{"pack":{"type":"string"},"definition_id":{"type":"string"}},"required":["pack","definition_id"],"additionalProperties":false}},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit row for this read failed to persist"}},"required":["id","slug","paused","auth_scheme","origin","allowed_definitions"],"additionalProperties":false})j";
+    R"j({"type":"object","properties":{"id":{"type":"integer"},"slug":{"type":"string"},"paused":{"type":"boolean"},"auth_scheme":{"type":"string","enum":["none","basic","bearer_static","api_key_header"]},"origin":{"type":"string","description":"https, host and port; no path or query"},"quota_group":{"type":"string","description":"Connections with the same non-empty group share one request budget and one throttle pause; empty means this connection alone"},"allowed_definitions":{"type":"array","items":{"type":"object","properties":{"pack":{"type":"string"},"definition_id":{"type":"string"}},"required":["pack","definition_id"],"additionalProperties":false}},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit row for this read failed to persist"}},"required":["id","slug","paused","auth_scheme","origin","quota_group","allowed_definitions"],"additionalProperties":false})j";
 
 /// The handler's own tier and RBAC checks. False = the call is answered.
 bool admitted(const ToolCallContext& ctx, const char* securable = kSecurable,
@@ -647,17 +647,17 @@ void handle_resolve_outbound_request(const ToolCallContext& ctx) {
 constexpr ToolRecord kToolRecords[] = {
     {"list_outbound_connections",
      "List the outbound connections: each one's id, slug, paused flag, authentication scheme, "
-     "origin (https, host and port) and the request definitions it allows. Read-only. No "
-     "credential, path prefix or header name is returned. Connections are created and changed "
-     "over REST only. Requires OutboundConnection:Read.",
+     "origin (https, host and port), quota group and the request definitions it allows. "
+     "Read-only. No credential, path prefix or header name is returned. Connections are created "
+     "and changed over REST only. Requires OutboundConnection:Read.",
      kListInputSchema, kListOutputSchema, "OutboundConnection", "Read", ServiceScopeClass::denied,
      ToolEffect::ReadOnly, true, "List outbound connections", &handle_list_outbound_connections},
     {"get_outbound_connection",
      "One outbound connection by its id (from list_outbound_connections): slug, paused flag, "
-     "authentication scheme, origin (https, host and port) and the request definitions it allows. "
-     "Read-only. No credential, path prefix or header name is returned, and no MCP tool creates "
-     "or changes a connection. An unknown id is refused as invalid params. Requires "
-     "OutboundConnection:Read.",
+     "authentication scheme, origin (https, host and port), quota group and the request "
+     "definitions it allows. Read-only. No credential, path prefix or header name is returned, "
+     "and no MCP tool creates or changes a connection. An unknown id is refused as invalid "
+     "params. Requires OutboundConnection:Read.",
      kGetInputSchema, kGetOutputSchema, "OutboundConnection", "Read", ServiceScopeClass::denied,
      ToolEffect::ReadOnly, true, "Get outbound connection", &handle_get_outbound_connection},
     {"submit_outbound_request",
