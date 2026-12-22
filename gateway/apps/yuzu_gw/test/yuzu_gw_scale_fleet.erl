@@ -58,7 +58,7 @@
 
 %% Control API (called in the load-generator node through peer:call).
 -export([start/1, stop_all/0, spawn_agents/1, set_config/1, status/0, mark/0, attempts/0,
-         attempts/1, truth/0, disconnect/1, fanout/1, counters/0, ended/1]).
+         attempts/1, truth/0, disconnect/1, fanout/1, counters/0, ended/1, guardian_burst/1]).
 %% Agent process entry
 -export([agent_init/2]).
 %% gen_server
@@ -113,6 +113,11 @@
 %%   hb_tags         the heartbeat's status_tags (map, default none)
 %%   hb_snapshot     the fleet_snapshot_json bytes (default none)
 %%   hb_snapshot_every  attach the snapshot to every Nth heartbeat (default 1)
+%%   guard_tail      {Frames, Bytes}: what an agent that keeps a copy of its Guardian reports
+%%                   (the agent side of #10803: the hold and replay signals) does on a
+%%                   `__guard__' command. `hold': it answers `held'. `replay': it sends
+%%                   Frames unsolicited `__guard__' frames of Bytes output bytes, then answers
+%%                   `done'. `none' (the default) answers every command as any other.
 -spec start(map()) -> ok.
 start(Cfg) ->
     {ok, _} = application:ensure_all_started(gun),
@@ -200,6 +205,14 @@ ended(Ids) ->
 %% @doc Make these agents drop their connection (a flap). They come back by
 %% their own retry rule when `reconnect' is true.
 -spec disconnect([binary()]) -> ok.
+%% @doc Every live agent sends Count unsolicited Guardian frames of Bytes output bytes on
+%% its Subscribe stream. Returns the number of agents asked.
+-spec guardian_burst(#{per_agent := pos_integer(), bytes := non_neg_integer()}) -> non_neg_integer().
+guardian_burst(#{per_agent := Count, bytes := Bytes}) ->
+    Pids = [P || {_Id, P, live, _, _, _, _, _, _, _} <- ets:tab2list(?AGENTS), is_pid(P)],
+    [P ! {guardian, Count, Bytes} || P <- Pids],
+    length(Pids).
+
 disconnect(Ids) ->
     [P ! drop || Id <- Ids, {_, P, _, _, _, _, _, _, _, _} <- ets:lookup(?AGENTS, Id), is_pid(P)],
     ok.
@@ -219,11 +232,13 @@ init(Cfg) ->
     persistent_term:put({?MODULE, seq}, atomics:new(1, [{signed, false}])),
     ets:insert(?COUNTERS, [{K, 0} || K <- [commands_received, responses_sent, heartbeats_sent,
                                            heartbeats_not_found, heartbeats_failed,
-                                           connections_lost, subscribe_ended]]),
+                                           connections_lost, subscribe_ended, guardian_sent,
+                                           guard_holds, guard_replays]]),
     set_config(maps:merge(#{hb_interval_ms => 0, reply_delay_ms => {0, 0}, output_bytes => 1024,
                             backoff_unit_ms => 1000, register_timeout_ms => 30000,
                             reconnect => true, prefix => <<"scale">>, tls => false,
-                            hb_tags => #{}, hb_snapshot => <<>>, hb_snapshot_every => 1},
+                            hb_tags => #{}, hb_snapshot => <<>>, hb_snapshot_every => 1,
+                            guard_tail => none},
                           Cfg)),
     {ok, #{}}.
 
@@ -379,6 +394,45 @@ live(#a{conn = Conn, mref = MRef, sub = Sub, hb = Hb, gen = Gen} = A) ->
             live(A);
         {reply, _OldGen, _CmdId} ->
             live(A);
+        {guard_signal, Gen, CmdId, Action} ->
+            %% hold -> held; replay -> the tail, then done (#10803)
+            {Frames, Bytes} = cfg(guard_tail),
+            Answer = case Action of
+                         <<"replay">> ->
+                             Payload = binary:copy(<<"g">>, Bytes),
+                             [begin
+                                  F = #{command_id => <<>>, plugin => <<"__guard__">>,
+                                        status => 'SUCCESS', exit_code => 0, output => Payload},
+                                  ok = gun:data(Conn, Sub, nofin,
+                                                yuzu_grpc_frame:encode(
+                                                  agent_pb:encode_msg(F, 'yuzu.agent.v1.CommandResponse'))),
+                                  bump(guardian_sent)
+                              end || _ <- lists:seq(1, Frames)],
+                             <<"done">>;
+                         _ ->
+                             <<"held">>
+                     end,
+            Done = #{command_id => CmdId, status => 'SUCCESS', exit_code => 0, output => Answer},
+            ok = gun:data(Conn, Sub, nofin,
+                          yuzu_grpc_frame:encode(
+                            agent_pb:encode_msg(Done, 'yuzu.agent.v1.CommandResponse'))),
+            bump(responses_sent),
+            bump(case Answer of <<"done">> -> guard_replays; _ -> guard_holds end),
+            live(A);
+        {guard_signal, _OldGen, _CmdId, _Action} ->
+            live(A);
+        {guardian, Count, Bytes} ->
+            %% Unsolicited __guard__ frames on the open Subscribe stream: no command id,
+            %% as the agent's Guardian engine sends them (yuzu_gw_guardian:intercept/2).
+            [begin
+                 Resp = #{command_id => <<>>, plugin => <<"__guard__">>, status => 'SUCCESS',
+                          exit_code => 0, output => binary:copy(<<"g">>, Bytes)},
+                 Frame = yuzu_grpc_frame:encode(
+                           agent_pb:encode_msg(Resp, 'yuzu.agent.v1.CommandResponse')),
+                 ok = gun:data(Conn, Sub, nofin, Frame),
+                 bump(guardian_sent)
+             end || _ <- lists:seq(1, Count)],
+            live(A);
         {heartbeat, Gen} ->
             Beat = A#a.beats + 1,
             Ref = gun:post(Conn, ?HEARTBEAT, grpc_headers(10000),
@@ -467,7 +521,12 @@ commands(#a{buf = Buf, gen = Gen} = A) ->
             Cmd = agent_pb:decode_msg(Msg, 'yuzu.agent.v1.CommandRequest'),
             bump(commands_received),
             CmdId = maps:get(command_id, Cmd, <<>>),
-            erlang:send_after(delay(cfg(reply_delay_ms)), self(), {reply, Gen, CmdId}),
+            case {maps:get(plugin, Cmd, <<>>), cfg(guard_tail)} of
+                {<<"__guard__">>, {_, _}} ->
+                    self() ! {guard_signal, Gen, CmdId, maps:get(action, Cmd, <<>>)};
+                _ ->
+                    erlang:send_after(delay(cfg(reply_delay_ms)), self(), {reply, Gen, CmdId})
+            end,
             commands(A#a{buf = Rest});
         {more, Rest} ->
             A#a{buf = Rest};
@@ -500,6 +559,16 @@ heartbeat_request(Session, Beat) ->
         {_, _} -> WithTags
     end.
 
+%% gun's HTTP/2 options. `stream_window_data_threshold => 0': by default gun's cowlib
+%% (cow_http2_machine) holds queued data until the stream window is at least 16 KiB. cowboy
+%% refills a stream window only when it falls below the handler's flow credit, and
+%% yuzu_grpc_stream_h credits about one frame, so the window never reaches 16 KiB again and a
+%% stream with frames of 1.5 to 8 KiB stops taking data after about 64 KiB (worse when the
+%% connection window was short, e.g. after an 11 KB Register on the same connection). A real
+%% gRPC client sends whenever the window is above 0, which is what 0 gives. Not a gateway
+%% defect (minimal repro: stall.erl of the diagnosis; every case delivers with this option).
+-define(H2_OPTS, #{keepalive => infinity, stream_window_data_threshold => 0}).
+
 %% gun's options for an agent connection: plaintext, or TLS verifying the
 %% gateway against the run's CA (and presenting a client certificate when the
 %% map has one). The agent's TLS stack offers TLS 1.3 and 1.2; the gateway's
@@ -507,7 +576,7 @@ heartbeat_request(Session, Beat) ->
 transport_opts(false, Inet) ->
     #{protocols => [http2], retry => 0, connect_timeout => 10000,
       tcp_opts => [{linger, {true, 0}}, {nodelay, true} | Inet],
-      http2_opts => #{keepalive => infinity}};
+      http2_opts => ?H2_OPTS};
 transport_opts(#{cacertfile := Ca, server_name := Sni} = Tls, Inet) ->
     Client = case Tls of
                  #{certfile := C, keyfile := K} -> [{certfile, C}, {keyfile, K}];
@@ -518,7 +587,7 @@ transport_opts(#{cacertfile := Ca, server_name := Sni} = Tls, Inet) ->
       tls_opts => [{verify, verify_peer}, {cacertfile, Ca}, {server_name_indication, Sni},
                    {versions, ['tlsv1.3', 'tlsv1.2']}, {reuse_sessions, false},
                    {linger, {true, 0}}, {nodelay, true} | Client ++ Inet],
-      http2_opts => #{keepalive => infinity}}.
+      http2_opts => ?H2_OPTS}.
 
 cancel_heartbeat(#a{hb_timer = undefined}) -> ok;
 cancel_heartbeat(#a{hb_timer = T}) -> erlang:cancel_timer(T), ok.
@@ -579,7 +648,7 @@ mgmt_open(Ip, Port) ->
     Inet = case tuple_size(Ip) of 8 -> [inet6]; _ -> [] end,
     {ok, Conn} = gun:open(Ip, Port, #{protocols => [http2], retry => 0,
                                       tcp_opts => [{nodelay, true} | Inet],
-                                      http2_opts => #{keepalive => infinity}}),
+                                      http2_opts => ?H2_OPTS}),
     MRef = monitor(process, Conn),
     {ok, http2} = gun:await_up(Conn, 15000, MRef),
     {Conn, MRef}.

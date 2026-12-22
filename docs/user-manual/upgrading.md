@@ -151,6 +151,55 @@ The server now runs two extra background threads, on the leader only: the outbou
 
 See [outbound sender](../outbound-sender.md).
 
+## Behaviour change: outbound request retention
+
+This build deletes ended outbound requests. Nothing is deleted from a request that has not
+ended. There is nothing to configure and no switch to turn the prune off. What this build does:
+
+- **Schema:** the `outbound_request_store` schema is created at version 3 at the first start (migration 3),
+  in one transaction. It adds the table `dedup_tombstone` (the short-lived dedup record, below), the table
+  `retention_meta` (the stored clock reading the prune keeps), two indexes (the retention index on
+  `request` and one on the dedup records' age), a trigger on `request` that writes the dedup record
+  when a request is deleted, and `ON DELETE CASCADE` on the foreign key from `attempt` to `request`.
+  The retention index and the foreign-key change are plain (not concurrent) builds inside that
+  transaction, so writes to `request` and `attempt` wait until the migration commits; this
+  release supports fresh databases only (see "Deployment contract (hard cutover)" below), where
+  those tables are small. `pg_dump` covers the new tables and the
+  trigger. The server checks at start that the trigger, the cascade, the record table and the
+  indexes exist and refuses to start without them.
+- **Behaviour:** a request that has ended (`delivered`, `dead`, `cancelled`, `expired` or
+  `abandoned`) is deleted 30 days after it ended, with its variable values and its attempt records.
+  A request in `pending`, `sending`, `retry_wait` or `needs_resolution` is never deleted, however
+  old, and neither is an ended request whose audit row is still owed.
+- **Caller keys:** for a request submitted with a caller key, a record of the key, the payload
+  digest, the final state and reason, the vendor reference and the request id is kept for another 30
+  days. A repeat of the same key and payload within 60 days of the request ending still returns the
+  original request id and final state (`200`, `existing: true`); the same key with another payload is
+  still `key_conflict`. No sooner than 60 days after the request ended the key is free again; the
+  hourly pass, a declined pass or a backlog can make it later. A read of a deleted request by its id
+  answers not found (`404` over REST).
+- **The first passes can decline.** The prune keeps a stored clock reading and declines a pass,
+  with a warning in the log, when it has none and requests are already old enough to delete. So
+  the first pass that finds requests due deletes nothing; the next hourly pass
+  deletes, or the one after it when every ended request (one whose audit row is written) is
+  already old enough to delete. A
+  server that was stopped for a day or more declines on restart in the same way, but only when
+  requests are due.
+  This is expected and is not an alert.
+- **Metrics:** new series, per replica and created at 0:
+  `yuzu_server_outbound_retention_passes_total{target,result}`,
+  `yuzu_server_outbound_retention_deleted_total{target}` and the gauge
+  `yuzu_server_outbound_tombstones` (see [metrics](metrics.md)). The
+  `yuzu_server_outbound_queue_depth{state}` gauges for the ended states fall after a pass. There is no
+  alert rule for them yet.
+- **Background job:** a new hourly job, `outbound_request_store.run_retention_prune`, runs on every
+  replica beside the other hourly prunes, under a database advisory lock, so one replica runs a pass
+  at a time.
+- **Backups:** deleted rows remain in database backups and write-ahead log until those expire. Apply
+  your backup retention policy accordingly.
+
+See [outbound requests](../outbound-requests.md#retention).
+
 ## ⚠️ Breaking: the files on the local disks are one plugin, `files`, and what it stores is read with `Response:Read` alone
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.
@@ -560,6 +609,20 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - **Mixed gateways:** the flags are node-local VM settings, not part of the distribution protocol, so they add no constraint of their own on gateways with and without them running side by side; the deployment contract still governs the build as a whole.
 - **Not breaking:** nothing is removed or renamed. Size container memory limits for the storm peak; the per-agent figures are idle steady state.
 - Details, measurements and how to run without a flag: [Gateway guide](gateway.md#idle-memory-and-cpu-the-vm-settings).
+
+## ⚠️ Breaking: the gateway holds Guardian events it cannot forward at once, and `yuzu_gw_guardian_forward_dropped_total` is retired
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every gateway runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+- **What changed:** a Guardian drift event that the gateway cannot forward at once (every slot busy, the circuit breaker not closed, or the call failed) used to be dropped and counted in `yuzu_gw_guardian_forward_dropped_total`. The gateway now holds it in memory and sends it again, up to 250,000 events for the node, 256 MiB of encoded frames (clamped to 0.15 of the gateway's memory limit when that is smaller and you set no value, but never below 8 MiB: `guardian_hold_max_bytes` accepts 8 MiB to 1 GiB only), 512 events and a share of the bytes (1/16, at least 1 MiB) for one agent, and 10 minutes. A report over 128 KiB (its payload, or the whole encoded frame past 128 KiB plus 4 KiB) is refused at once (`too_large`). The hold is a short shock absorber, not storage for a long server outage. When a cap is hit the newest event is refused and the older ones are kept, so after a long outage the server can show a superseded verdict until the agent reports again.
+- **What you need to do about alerts:** `yuzu_gw_guardian_forward_dropped_total` stays at 0 and is retired. Move any alert or dashboard that read it to `yuzu_gw_guardian_forward_returned_total` and `yuzu_gw_guardian_forward_lost_total` (all reasons of both, or the ones you mean: `returned` is the give-ups the agent can send again, `ttl`, `attempts`, `poison` and `crashed` after acceptance and `queue_full`, `bytes_full`, `agent_full` and `peer_full` refused at arrival; `lost` is the ones it cannot, `rejected` and `no_custody` after acceptance and `too_large`, `unavailable` and `no_custody_refused` refused at arrival (`no_custody` is a report given up for an agent that answered a gateway signal with a failure that says it keeps no copy: every agent before a later agent release that keeps a copy, so keep the two `no_custody` reasons off a page until that release is out); until your agents keep their own copy a returned report is as gone as a lost one), and watch `yuzu_gw_guardian_forward_held` and `yuzu_gw_guardian_forward_oldest_age_seconds`. The gateway also sends its own connected agents a fixed `hold` and later `replay` command (the `__guard__` plugin) when it gave up on a returned report: an agent that keeps its own copy of its recent reports resends them on a `replay`; an agent whose failure answer starts with "unknown __guard__ action" or "guardian engine not initialised" (what every agent answers today) is recorded as keeping no copy (`yuzu_gw_guardian_no_custody_total`), and the gateway sends it no further signal that session; the answer is never forwarded to the server. An agent that does not answer at all is asked again at growing intervals (`yuzu_gw_guardian_signal_unanswered_total`), and its row is never deleted for silence while its session lasts. The gauges `yuzu_gw_guardian_owed_agents` and `yuzu_gw_guardian_owed_oldest_age_seconds` fall as agents are asked or end their session. No alert ships for these series yet.
+- **What you need to do before you restart a gateway:** the hold is in memory, so a restart, a crash or a kill of the gateway discards what it holds, and the owed rows with it, and does not count it. Before a planned restart, wait for `yuzu_gw_guardian_forward_held` and `yuzu_gw_guardian_owed_agents` to reach 0, or accept the loss. Changing any of the new keys (`guardian_hold_max`, `guardian_hold_max_bytes`, `guardian_hold_max_per_agent`, `guardian_hold_ttl_ms`, `guardian_hold_peer_divisor`, `guardian_forward_max_inflight`) needs that restart. None is set in a shipped `sys.config`, so the defaults apply.
+- **What you need to do about the per-address share:** one source address may now hold at most a quarter of the hold (`guardian_hold_peer_divisor`, default 4, `1` turns it off); a frame over it is refused as `peer_full` and returned, and the agent is owed a replay. Agents behind one NAT address or an address-hiding balancer share that quarter, so set the divisor to 1 or configure the listener's origin to see real addresses if you run that way. See the Gateway guide, "Per-address share".
+- **What you need to do about `guardian_hold_max_per_agent`:** its lowest valid value is 384 (one replay tail). A value from 1 to 383 is raised to 384 at start, with a warning that names the key, the value and the tail (it is not replaced by the default 512), and an explicit `guardian_hold_max_bytes` below 8 MiB is raised to 8 MiB the same way; a value that is not a positive integer, or is above the top of the range, still falls back to the default. Reports given up on the gateway's own inference (the `poison` label) are returned and the agent is owed a replay, not lost: they appear on `yuzu_gw_guardian_forward_returned_total{reason="poison"}`.
+- **Memory:** at the defaults the hold can add about 390 MB resident to a gateway during a long server outage, and it counts toward the memory shedder's limit. Give the gateway container about 1.5 GiB as a starting point for a fleet of a few thousand agents (an estimate, with every buffer full at once; the assumptions are in the Gateway guide, and a larger fleet needs its own sizing). See "Memory" under [Guardian forward hold](gateway.md#guardian-forward-hold).
+- **A delivered event is not proof of storage:** `yuzu_gw_guardian_forward_delivered_total` counts events the server answered `acknowledged=true`. Until the server change that answers each of these honestly the server can acknowledge an event it did not store (a payload it cannot read, an empty rule id, a store error, an event id that collides with a stored event of different fields, a `__guard__` frame whose action is not `event`, or a server with no Guardian store wired). It never answers `INVALID_ARGUMENT` on this call, so `lost{rejected}` stays at 0 until then.
+- **Mass rejection and the replay path:** the gateway ends a report the server answers `INVALID_ARGUMENT` as `lost{rejected}`, counted, and has no defence against a server that rejects reports in bulk; the server never answers `INVALID_ARGUMENT` on this call today, and the server change that would may not do so until that defence has shipped (design document section 7.4). **A replay answered `done` or `busy` has not been run against a real device client** (only the hold, which today's agents answer with a failure, has), and a report that arrives while an agent's owner process restarts (up to 5 seconds) is discarded and not counted. See "Pilot residuals" in the Gateway guide.
+- **Breaking:** `yuzu_gw_guardian_forward_dropped_total` is kept but stays at 0, so an alert or dashboard on it goes quiet without an error; move it as described under alerts above. No key or flag is removed or renamed.
 
 ## New: a plugin secret reaches a plugin only with the command that names it, over a directly connected agent's own certificate (#9310)
 
@@ -1282,7 +1345,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 - **Failure budget.** Wrong TOTP/recovery codes at `/login/mfa` and `/login/mfa/stepup` are counted per account and lock the second factor for `--auth-lockout-window-secs` (default 900 s) after `--auth-lockout-threshold` of them. It **cannot be disabled**: threshold `0` falls back to 5 attempts. See [Second-factor failure budget](authentication.md#second-factor-failure-budget).
 - **Auth schema v4.** The `auth` store's migration v4 adds `mfa_failed_count`, `mfa_locked_until` and `mfa_last_attempt_at` to `auth.users` (inert defaults). A v4 that cannot apply (the `ALTER TABLE` has a 3 s `lock_timeout`) stops the auth store opening, so the server does not start; see the [recovery runbook](../ops-runbooks/auth-db-recovery.md#second-factor-mfa-lock-429-and-503-on-sign-in).
-- **Process-wide PBKDF2 cap.** Concurrent password hashing is capped by lane (a quarter of the HTTP worker pool, at least 8 and never more than half the pool): a break-glass lane, an unauthenticated lane and an authenticated lane (at most 3 slots per principal); a login that waits more than 150 ms for its username's serialisation stripe also answers `429`. A full lane answers `429` + `Retry-After: 2`; the numbers are in [Authentication](authentication.md#second-factor-failure-budget). `--auth-pbkdf2-per-source-cap` tunes the per-address share.
+- **Process-wide PBKDF2 cap.** Concurrent password hashing is capped by lane (a quarter of the HTTP worker pool, at least 8 and never more than half the pool): a break-glass lane, an unauthenticated lane and an authenticated lane (at most 3 slots per principal); a password attempt that cannot be reserved in the auth store answers `503` and is never checked (fail closed; see [Authentication](authentication.md#second-factor-failure-budget)). A full lane answers `429` + `Retry-After: 2`; the numbers are in [Authentication](authentication.md#second-factor-failure-budget). `--auth-pbkdf2-per-source-cap` tunes the per-address share.
 - **Break-glass sign-in under `--auth-mode=sso-only`.** The arm window authorises the sign-in, not the session: `POST /login/mfa` checks the arm state before a code is verified and again before the session is created, and refuses with the generic `401` when the arm was removed or its window ended. An arm state that cannot be read is not treated as "not armed" (before verification nothing is spent and the pending token stays usable). A session minted inside the window lives its full 8 hours and is not revoked when the window ends. See [Authentication](authentication.md) and the [recovery runbook](../ops-runbooks/auth-db-recovery.md).
 - **First-run prompt (Linux, macOS).** The administrator password is read with echo off, and the prompt **refuses (exit without writing a config) when stdin is not a terminal** or echo cannot be turned off. Windows still accepts a piped password. A container entrypoint that pipes the password into first-run exits, and under a restart policy crash-loops.
 

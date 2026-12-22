@@ -637,6 +637,53 @@ TEST_CASE("T-PACK template parts", "[outbound_pack]") {
     CHECK(f.definition == Def::WireKeyWithoutClass);
 }
 
+TEST_CASE("T-PACK request id placeholder: a body leaf parses, any other place is refused",
+          "[outbound_pack]") {
+    // A body leaf of a definition with a receiver-dedup guarantee (header carrier) and of one
+    // with none.
+    auto j = full();
+    def0(j)["body_template"]["trace"] = json{{"$request_id", true}};
+    const auto r = parse(j);
+    REQUIRE(r.has_value());
+    CHECK(r->definitions()[0].body_template ==
+          json::parse(R"({"title":{"$var":"title"},"n":3,"trace":{"$request_id":true}})"));
+
+    // A class none mutation: the placeholder needs no guarantee and no evidence note.
+    const auto none = json::parse(R"json({
+      "pack_format": 1, "registry_version": 4, "name": "plain_api", "version": 1,
+      "definitions": [{
+        "id": "create_record", "effect": "mutation", "method": "post",
+        "path_segments": ["api", "records"],
+        "body_template": {"trace": {"$request_id": true}},
+        "rules": [{"status_lo": 201, "status_hi": 201, "pointer": "/id", "outcome": "delivered"}],
+        "extraction": [{"name": "ref", "source": "json_pointer", "pointer": "/id",
+                        "is_reference": true}],
+        "guarantee": {"class": "none"}
+      }]
+    })json");
+    expect_ok(none);
+
+    // Not a path segment, a query value or a header part: those parts read $var and $wire_key
+    // only.
+    for (const char* at : {"/definitions/0/path_segments/0", "/definitions/0/query/0/value",
+                           "/definitions/0/headers/0/value/0"}) {
+        auto bad = full();
+        bad[json::json_pointer{at}] = json{{"$request_id", true}};
+        INFO(at);
+        CHECK(fault_of(bad).code == Fault::BadPart);
+    }
+
+    // In the body, any value but true is a placeholder fault from the validator.
+    for (const auto& value : {json(false), json("true"), json(1), json(nullptr)}) {
+        auto bad = full();
+        def0(bad)["body_template"]["trace"] = json{{"$request_id", value}};
+        INFO(value.dump());
+        const auto f = fault_of(bad);
+        CHECK(f.code == Fault::Definition);
+        CHECK(f.definition == Def::BadPlaceholder);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Strict JSON, caps and counts
 // ---------------------------------------------------------------------------------------------

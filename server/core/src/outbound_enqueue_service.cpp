@@ -20,6 +20,10 @@ constexpr const char* kSubmitAction = "outbound.request.submit";
 /// A fixed 32-character stand-in, in the dry render, for the key a receiver-dedup definition sends:
 /// the real key is not known at enqueue.
 constexpr std::string_view kPlaceholderWireKey = "00000000000000000000000000000000";
+/// A fixed 36-character stand-in, in the dry render, for the request id a definition with the
+/// request id placeholder sends: the id is chosen by the store after this render. Same length as
+/// the real id, so the rendered body size is exact.
+constexpr std::string_view kPlaceholderRequestId = "00000000-0000-0000-0000-000000000000";
 /// Hex characters of the payload digest an audit row shows.
 constexpr std::size_t kDigestPrefixChars = 16;
 
@@ -137,7 +141,7 @@ OutboundEnqueueService::prepare(const SubmitRequest& request) const {
         const RenderInput input{
             connection->spec.path_prefix,
             AuthInjection{connection->spec.auth, connection->spec.api_key_header},
-            request.variables, kPlaceholderWireKey};
+            request.variables, kPlaceholderWireKey, kPlaceholderRequestId};
         const auto rendered = render(*out.definition, input);
         if (!rendered)
             return std::unexpected(rendered.error() == RenderFault::BodyTooLarge ? E::BodyTooLarge

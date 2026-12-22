@@ -1036,6 +1036,7 @@ TEST_CASE("imprint plugin: status answers the state, the store and the volumes w
     CHECK(rows.front().rfind("indexing|state|", 0) == 0);
     CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("store|", 0) == 0; }) == 3);
     CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("baseline|", 0) == 0; }) == 1);
+    CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("tags|key|", 0) == 0; }) == 1);
     CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("coverage|", 0) == 0; }) == 1);
     CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("volume|", 0) == 0; }) >= 1);
     CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("status|", 0) == 0; }) == 1);
@@ -1069,6 +1070,7 @@ TEST_CASE("imprint plugin: status while the switch is off reads partial and says
     const auto rows = captured_rows(result.captured);
     CHECK(rows.front() == "indexing|state|off");
     CHECK(std::ranges::any_of(rows, [](const std::string& row) { return row == "baseline|off"; }));
+    CHECK(std::ranges::any_of(rows, [](const std::string& row) { return row.rfind("tags|key|", 0) == 0; }));
     CHECK(std::ranges::any_of(rows, [](const std::string& row) { return row.rfind("coverage|partial|", 0) == 0 && row.find("off=1") != std::string::npos; }));
 }
 
