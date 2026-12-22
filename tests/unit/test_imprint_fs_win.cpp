@@ -15,6 +15,9 @@
  *    fails the listing-device case: the row would read volume_mismatch and no file would be hashed.
  *  - scope: not ending background mode on release fails the scope case (a second BEGIN is refused while
  *    the first is in force).
+ *  - tags: dropping the key or the read flag between Boundary::open_unit and the WalkVolume fails the
+ *    production-chain case (no attribute is written, or the stamp carries no lead); a tag leg that runs on
+ *    an empty UnitTags fails its last two checks.
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -35,9 +38,11 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #if !defined(_WIN32)
 
@@ -345,6 +350,51 @@ TEST_CASE("imprint fs win: a file symbolic link is a link and is never read", "[
     const HashAnswer a = fs.hash(WinTree::walk(t.root / "link"), std::chrono::seconds{10});
     CHECK(a.kind == HashKind::link);
     CHECK(hex_of(a.sha256) == std::string(64, '0'));
+}
+
+TEST_CASE("imprint fs win: the boundary's production chain tags a real file after its hash and reads the tag back as a lead",
+          "[imprint][fs][tag]") {
+    using namespace std::chrono_literals;
+    WinTree t;
+    REQUIRE(t.on_ntfs()); // a tag is an NTFS extended attribute: a temp root that is not NTFS fails here, it does not skip
+    yuzu::test::TempDir data{"yuzu_test_imprint_keydir_"};
+    stdfs::create_directories(data.path);
+    // The same Boundary the plugin builds: its key open and its unit open, never unit_fs_of directly.
+    const Boundary b = make_boundary(std::vector<std::string>{}, data.path, [](std::chrono::milliseconds) {},
+                                     [] { return std::optional<std::int64_t>{1}; }, nullptr);
+    REQUIRE(b.open_tag_key);
+    const TagKeyOpened opened = b.open_tag_key();
+    REQUIRE(opened.state == "ready");
+    REQUIRE(opened.key);
+    t.write("a.txt", "hello");
+    t.write("b.txt", "world");
+    const ImprintUnit unit = t.unit();
+    const std::string dir = WinTree::walk(t.root);
+    const std::string a_path = WinTree::walk(t.root / "a.txt");
+
+    const UnitFs tagged = b.open_unit(unit, UnitTags{opened.key, true});
+    const HashAnswer first = tagged.hash(a_path, 10s);
+    REQUIRE(first.kind == HashKind::ok);
+    CHECK(first.tag == "written");
+    // The next stamp is the stamp the hash answered: the file's own tag write is not a change of it.
+    const StampAnswer stamped = tagged.stamp(dir, file_entry("a.txt"));
+    REQUIRE(stamped.kind == StampAnswer::Kind::stamped);
+    CHECK(continuity_of(stamped.stamp) == continuity_of(first.before));
+    REQUIRE(stamped.lead.has_value());
+    CHECK(*stamped.lead == first.sha256);
+    // Hashed again, the attribute already holds the right bytes: nothing is set and the change time does not move.
+    const HashAnswer second = tagged.hash(a_path, 10s);
+    REQUIRE(second.kind == HashKind::ok);
+    CHECK(second.tag == "kept");
+    CHECK(continuity_of(second.before) == continuity_of(first.before));
+
+    // The same calls with an empty UnitTags leave a file with no attribute and no lead.
+    const UnitFs plain = b.open_unit(unit, UnitTags{});
+    const HashAnswer untagged = plain.hash(WinTree::walk(t.root / "b.txt"), 10s);
+    REQUIRE(untagged.kind == HashKind::ok);
+    CHECK(untagged.tag == "none");
+    CHECK_FALSE(tagged.stamp(dir, file_entry("b.txt")).lead.has_value()); // nothing was written, so nothing leads
+    CHECK_FALSE(plain.stamp(dir, file_entry("a.txt")).lead.has_value());  // and an empty UnitTags reads no tag
 }
 
 TEST_CASE("imprint fs win: the name fold is the shared windows_upcase and folds the same names as the file search",
