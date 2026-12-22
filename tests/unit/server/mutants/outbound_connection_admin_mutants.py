@@ -79,6 +79,20 @@ MUTANTS = [
     ("13-added-and-removed-swapped", "outbound_connection_admin.cpp", [
         ('" added=" + difference(spec.allowed, before->allowed)',
          '" added=" + difference(before->allowed, spec.allowed)')]),
+    ("14-quota-group-not-read", "outbound_connection_admin.cpp", [
+        ("spec.quota_group = *group;", "static_cast<void>(group);")]),
+    ("15-quota-group-key-refused", "outbound_connection_admin.cpp", [
+        ('key != "credential" && key != "quota_group" && ', 'key != "credential" && ')]),
+    ("16-quota-group-not-in-view", "outbound_connection_admin.cpp", [
+        ('                {"quota_group", c.spec.quota_group},\n                {"has_credential"',
+         '                {"has_credential"')]),
+    ("17-quota-group-not-in-projection", "outbound_connection_admin.cpp", [
+        ('                {"quota_group", c.spec.quota_group},\n                {"allowed_definitions"',
+         '                {"allowed_definitions"')]),
+    ("18-quota-group-not-in-audit-detail", "outbound_connection_admin.cpp", [
+        ("audit_token(spec.quota_group)", "std::string{}")]),
+    ("19-quota-group-audit-text-unneutralised", "outbound_connection_admin.cpp", [
+        ("audit_token(spec.quota_group)", "spec.quota_group")]),
 ]
 
 
