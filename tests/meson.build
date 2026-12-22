@@ -1736,6 +1736,20 @@ if host_machine.system() != 'windows'
   )
 endif
 
+# The open_files descriptor-count case, hidden by its [.] tag for the same reason: it counts this
+# process's descriptors around a second open_files call and asserts them equal, which only holds
+# while no other test thread opens or closes one. Not on Windows. No --allow-running-no-tests.
+if host_machine.system() != 'windows'
+  test(
+    'processes open_files descriptor count',
+    agent_test_exe,
+    args: ['[open_files_fd]', '--durations=yes'],
+    suite: 'agent',
+    timeout: 60,
+    depends: agent_shard_deps,
+  )
+endif
+
 # The Registry sweeper scale cases (#10013), four hidden cases. They arm 257, 256 and 500 real
 # registry watches and watch the sweeper's pass counter, which costs seconds per case, and agent
 # shards B and D have almost no headroom (see the shard budget notes above), so the cases are hidden

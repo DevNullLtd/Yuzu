@@ -13,6 +13,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <yuzu/agent/plugin_loader.hpp>
+#include <yuzu/agent/process_detail_read.hpp> // read_process_details: this process's descriptor count
 #include "plugin_pin.hpp"
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
@@ -700,3 +701,39 @@ TEST_CASE("processes plugin: open_files refuses a filter it does not take before
     CHECK(invalid.rc == 1);
     CHECK(captured_rows(invalid.captured) == std::vector<std::string>{"error|filter_invalid|kind"});
 }
+
+#if !defined(_WIN32)
+// Hidden from every shard by its [.] tag and run alone through its own meson entry: no other test
+// thread of the process opens or closes a descriptor between the two counts, so they are exact. A
+// descriptor opened to hash the file, or a pin the hash left behind, would move the second.
+TEST_CASE("processes plugin: open_files leaves this process's descriptor count as it found it",
+          "[.][open_files_fd]") {
+    auto plugin = load_plugin();
+    REQUIRE(plugin);
+    const OwnDescriptors held;
+    const auto count = [] {
+        const auto read = yuzu::agent::read_process_details(
+            static_cast<std::uint32_t>(::getpid()), yuzu::agent::kProcessDetailDeadline);
+        REQUIRE(read.status == yuzu::agent::BoundedStatus::Completed);
+        REQUIRE(read.list.rows.size() == 1);
+        REQUIRE(read.list.rows[0].handles.has_value());
+        return *read.list.rows[0].handles;
+    };
+    const auto warm = run(*plugin, "open_files", {{"pid", own_pid()}});
+    REQUIRE(warm.rc == 0);
+    const std::uint64_t before = count();
+    const auto second = run(*plugin, "open_files", {{"pid", own_pid()}});
+    REQUIRE(second.rc == 0);
+    // The second call hashed the file (or was refused it) and, on Linux, was refused the memfd.
+    const auto rows = descriptor_rows(captured_rows(second.captured));
+    const auto* file = row_for(rows, held.file_number());
+    REQUIRE(file != nullptr);
+    CHECK(held.digest_expected((*file)[kColSha256]));
+#if defined(__linux__)
+    const auto* memory = row_for(rows, std::to_string(held.memory.get()));
+    REQUIRE(memory != nullptr);
+    CHECK((*memory)[kColSha256] == "hash_unavailable:memfd");
+#endif
+    CHECK(count() == before);
+}
+#endif
