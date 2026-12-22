@@ -82,16 +82,19 @@ DirectorySiteRead read_site_raw() {
 
 #else
 
-ComputerDnRead read_dn_raw() {
-    ComputerDnRead out;
-    out.win_error = 120; // ERROR_CALL_NOT_IMPLEMENTED: no directory on this OS
+/// No directory on this OS: ERROR_CALL_NOT_IMPLEMENTED.
+template <typename Read> Read not_implemented() {
+    Read out;
+    out.win_error = 120;
     return out;
 }
 
+ComputerDnRead read_dn_raw() {
+    return not_implemented<ComputerDnRead>();
+}
+
 DirectorySiteRead read_site_raw() {
-    DirectorySiteRead out;
-    out.win_error = 120;
-    return out;
+    return not_implemented<DirectorySiteRead>();
 }
 
 #endif
