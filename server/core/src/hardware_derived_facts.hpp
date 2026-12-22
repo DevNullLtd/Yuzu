@@ -270,6 +270,11 @@ constexpr int digit_at(std::string_view s, std::size_t i) noexcept {
     return s[i] - '0';
 }
 
+/// A Core or Ryzen tier: the single digit 3, 5, 7 or 9.
+constexpr bool is_tier(std::string_view s) noexcept {
+    return s.size() == 1 && (s[0] == '3' || s[0] == '5' || s[0] == '7' || s[0] == '9');
+}
+
 constexpr bool all_upper_letters(std::string_view s) noexcept {
     for (const char c : s)
         if (!is_upper(c))
@@ -315,8 +320,7 @@ inline std::optional<CpuLineage> core_lineage(const std::vector<std::string_view
         return std::nullopt;
     const auto next = t[at + 1];
     if (next == "Ultra") {
-        if (at + 2 >= t.size() || !(t[at + 2] == "3" || t[at + 2] == "5" || t[at + 2] == "7" ||
-                                    t[at + 2] == "9"))
+        if (at + 2 >= t.size() || !is_tier(t[at + 2]))
             return std::nullopt;
         CpuLineage out{"Core Ultra " + std::string(t[at + 2]), std::nullopt};
         if (at + 3 >= t.size())
@@ -329,11 +333,9 @@ inline std::optional<CpuLineage> core_lineage(const std::vector<std::string_view
             out.generation = digit_at(m->lead, 0);
         return out;
     }
-    if (next.size() == 2 && next[0] == 'i' && (next[1] == '3' || next[1] == '5' ||
-                                               next[1] == '7' || next[1] == '9'))
+    if (next.size() == 2 && next[0] == 'i' && is_tier(next.substr(1)))
         return CpuLineage{"Core " + std::string(next), std::nullopt};
-    if (next.size() < 4 || next[0] != 'i' || next[2] != '-' ||
-        !(next[1] == '3' || next[1] == '5' || next[1] == '7' || next[1] == '9'))
+    if (next.size() < 4 || next[0] != 'i' || next[2] != '-' || !is_tier(next.substr(1, 1)))
         return std::nullopt;
     const auto m = parse_model_token(next.substr(3));
     if (!m)
@@ -347,7 +349,7 @@ inline std::optional<CpuLineage> ryzen_lineage(const std::vector<std::string_vie
         return std::nullopt;
     if (t[at + 1] == "Threadripper")
         return CpuLineage{"Ryzen Threadripper", std::nullopt};
-    if (!(t[at + 1] == "3" || t[at + 1] == "5" || t[at + 1] == "7" || t[at + 1] == "9"))
+    if (!is_tier(t[at + 1]))
         return std::nullopt;
     CpuLineage out{"Ryzen " + std::string(t[at + 1]), std::nullopt};
     std::size_t next = at + 2;
