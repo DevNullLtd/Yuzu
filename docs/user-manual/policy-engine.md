@@ -361,7 +361,8 @@ What this means in use:
   While four-eyes is enforcing, a fix that changes a device, that the action check admits, that the
   person may run and whose stored pair matches is refused with `403` `fix_blocked_four_eyes` (a
   retryable `503` `four_eyes_state_unknown` when the four-eyes state cannot be read, which writes
-  no status), before anything is claimed. A person who may not run the fix gets their own answer
+  no status), before anything is claimed; if four-eyes starts enforcing after that check, the
+  same answer comes from the person check or the send, and the claims taken are released. A person who may not run the fix gets their own answer
   instead, with no status written, and a fix whose stored pair does not match (or is missing) is
   refused under that reason (`409`, `blocked`, counted), also before anything is claimed. The order of refusals is otherwise: the action itself (`409`, `blocked`, as above), then the person
   (`403`, or `503` when their authority cannot be checked; no device status written, claims
