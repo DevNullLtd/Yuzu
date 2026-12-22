@@ -5,7 +5,7 @@
  * rules are tested with it. What is here is what the OS says to the shell's calls.
  *
  * The body is Windows-only; one always-run case keeps the TU from being empty elsewhere. Cases that need
- * NTFS (hard links) say so and skip with a message on another filesystem; none passes by skipping silently.
+ * NTFS (hard links, the tag chain) say so and skip with a message on another filesystem; none passes by skipping silently.
  *
  * MUTATION NOTES (each case FAILS if the named production rule is removed):
  *  - stamp: reading the id from anything but the opened handle, or opening a file whose listing carries a
