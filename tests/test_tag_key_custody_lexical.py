@@ -46,11 +46,14 @@ KEY_FILES = (HEADER, FORMAT, RANDOM, COMMON_TU, WINDOWS_TU, MACOS_TU)
 # Files that name the key store without being a consumer of it: the key's own files and the build list.
 OWNING = set(KEY_FILES) | {"agents/core/meson.build"}
 # Files that may read the key, each added on purpose with its own review: the walk's pure tag rules and the
-# agent-core reads that open the key and hold it for the walk.
+# agent-core reads that open the key and hold it for the walk, and the two Imprint files that hold the opened key
+# and hand it to the walk (neither calls the key: tests/test_imprint_source_tripwire.py pins that).
 CONSUMERS: set[str] = {
     "agents/core/include/yuzu/agent/walk_tag.hpp",
     "agents/core/include/yuzu/agent/walk_read.hpp",
     "agents/core/src/walk_read.cpp",
+    "agents/plugins/imprint/src/imprint_baseline.hpp",
+    "agents/plugins/imprint/src/imprint_baseline.cpp",
 }
 CONSUMER_ROOTS = ("agents", "server", "common", "sdk")
 SKIPPED_DIRS = {".git", "vcpkg_installed", "subprojects", "node_modules", "__pycache__"}

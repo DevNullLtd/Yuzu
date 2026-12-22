@@ -99,6 +99,31 @@ struct WalkTagKeyRead {
                                                            std::shared_ptr<std::atomic<bool>> cancel,
                                                            std::chrono::milliseconds deadline);
 
+/// The closed state token of the device tag key, for `imprint.status`: `ready`, `unsupported`,
+/// `unavailable:<reason>` (a refused key file, never repaired), `timeout` (the open outlived its deadline) or
+/// `busy` (another open is in flight, its worker has not returned, or none could start).
+[[nodiscard]] inline std::string walk_tag_key_state_of(const WalkTagKeyRead& read) {
+    switch (read.status) {
+    case BoundedStatus::Completed:
+        break;
+    case BoundedStatus::TimedOut:
+        return "timeout";
+    case BoundedStatus::Busy:
+    case BoundedStatus::Abandoned:
+    case BoundedStatus::Rejected:
+        return "busy";
+    }
+    switch (read.key_status) {
+    case TagKeyStatus::ready:
+        return read.key ? "ready" : "unavailable:io_error";
+    case TagKeyStatus::unsupported:
+        return "unsupported";
+    case TagKeyStatus::unavailable:
+        break;
+    }
+    return "unavailable:" + std::string(to_string(read.reason));
+}
+
 /// The volume a read is made on.
 struct WalkVolume {
     std::string walk_root;          ///< The volume's key for its read slots. Windows: "X:/", also opened.

@@ -15,7 +15,6 @@
 #include <device_load_read.hpp>
 
 #include <yuzu/agent/walk_read.hpp>
-#include <yuzu/agent/walk_tag.hpp> // walk_tag_key_state_of
 
 #include <atomic>
 #include <chrono>

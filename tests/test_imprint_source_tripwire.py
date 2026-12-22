@@ -48,6 +48,11 @@ home file, named below; a call anywhere else is a finding.
       digest step (hash, digest_one, digest_files), and no sleep: the waiting is the queue's own condition
       variable. A file is read again only by the worker, on the lookup's behalf (ADR-3019 D12).
 
+  (j) the plugin seals, verifies and names no tag call: no include of walk_tag.hpp or file_tag_codec.hpp (the
+      tag rules and the codec are agent core's, run inside the walk's own hash), no `.mac(` or `.verify(` call
+      on a key, and no privilege name (a backup-intent open flag, a token open, a privilege adjustment or a
+      privilege constant). The plugin holds the device tag key and hands it to the walk; it reads no byte of it.
+
 Stated limits: lexical only. A call through a wrapper with another name is not seen; (d) does not
 see sqlite's own opens. The self-tests plant each violation in memory and require it flagged, and
 require comments and literals not to be sites.
@@ -78,6 +83,12 @@ STD_THREAD = re.compile(r"\bstd::thread\b")
 FILE_OPEN = re.compile(
     r"\b(std::[iow]?fstream|[iow]?fstream|fopen|_wfopen|freopen|openat|creat|CreateFile(?:2|[AW])?|mmap"
     r"|read_file_content_chunk)\b|(?<![\w>)\]])::\s*open\s*\(")
+# The tag rules, the codec and the key's two calls are agent core's; a plugin holds the key and passes it on.
+TAG_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"][^<>"\n]*\b(?:walk_tag|file_tag_codec)\.hpp[>"]', re.M)
+KEY_CALL = re.compile(r"(?:\.|->)\s*(?:mac|verify)\s*\(")
+PRIVILEGE = re.compile(
+    r"\b(FILE_FLAG_BACKUP_SEMANTICS|AdjustTokenPrivileges|LookupPrivilegeValue\w*|OpenProcessToken|OpenThreadToken"
+    r"|Se[A-Z]\w*Privilege|SE_\w+_NAME)\b")
 # The free-space probe of a stalled volume never returns: agent core's bounded read_free_space is the one.
 SPACE = re.compile(r"\b(filesystem::space|fs::space|statvfs|fstatvfs|f?statfs(?:64)?|GetDiskFreeSpace(?:Ex)?[AW]?)\b")
 # `space(` with no qualifier is std::filesystem::space after a using-declaration; `x.space(` and `p->space(` are members.
@@ -164,6 +175,12 @@ def file_findings(name, raw):
         found.append(f"{name}: calls {m[1]}: the plugin spawns no process")
     if RUNNER.search(raw):  # raw: an include path in quotes is a literal that blank() would hide
         found.append(f"{name}: includes the argv runner: the plugin spawns no process")
+    if TAG_INCLUDE.search(raw):  # raw: an include path in quotes is a literal that blank() would hide
+        found.append(f"{name}: includes the tag rules or the tag codec: they are agent core's")
+    for m in KEY_CALL.finditer(code):
+        found.append(f"{name}: calls {m[0].strip(' .>-(')} on a key: the plugin seals and verifies no tag")
+    for m in PRIVILEGE.finditer(code):
+        found.append(f"{name}: names {m[1]}: the plugin enables and asks for no privilege")
     if DETACH.search(code):
         found.append(f"{name}: detaches a thread, which can outlive the plugin (ADR-3008)")
     for m in OTHER_THREAD.finditer(code):
@@ -268,6 +285,15 @@ class ImprintSourceTripwire(unittest.TestCase):
             ("imprint_db.cpp", "void f(){ CreateProcessW(a, b, 0, 0, 0, 0, 0, 0, &s, &i); }",
              "CreateProcessW"),
             ("imprint_db.cpp", '#include <yuzu/agent/subprocess_runner.hpp>', "argv runner"),
+            ("imprint_db.cpp", '#include <yuzu/agent/walk_tag.hpp>', "tag rules"),
+            ("imprint_db.cpp", '#include "file_tag_codec.hpp"', "tag rules"),
+            ("imprint_db.cpp", "void f(){ auto m = key.mac(msg); }", "calls mac on a key"),
+            ("imprint_db.cpp", "void f(){ auto v = key_->verify(msg, tag); }", "calls verify on a key"),
+            ("imprint_db.cpp", "void f(){ auto h = CreateFileW(p, 0, 0, 0, 3, FILE_FLAG_BACKUP_SEMANTICS, 0); }",
+             "FILE_FLAG_BACKUP_SEMANTICS"),
+            ("imprint_db.cpp", "void f(){ AdjustTokenPrivileges(t, 0, &n, 0, 0, 0); }", "AdjustTokenPrivileges"),
+            ("imprint_db.cpp", "void f(){ OpenProcessToken(p, 0x20, &t); }", "OpenProcessToken"),
+            ("imprint_db.cpp", "void f(){ auto n = SE_BACKUP_NAME; }", "SE_BACKUP_NAME"),
             ("imprint_db.cpp", "void f(){ t.detach(); }", "detaches"),
             ("imprint_db.cpp", "void f(){ t->detach(); }", "detaches"),
             ("imprint_db.cpp", "void f(){ std::jthread t; }", "std::jthread"),
@@ -416,6 +442,10 @@ class ImprintSourceTripwire(unittest.TestCase):
                 'auto m = "fchmod( SetFileAttributesW( NtSetEaFile( futimens( permissions(";\n'
                 'void g() { my_chmod(); set_utime(); mode.permissions(); x.space(); p->space(); my_space(1); }\n'
                 '// statfs( fstatfs( space(\nauto q = "statfs( space(";\n'
+                '// key.mac(m) key->verify(m, t) SE_BACKUP_NAME AdjustTokenPrivileges FILE_FLAG_BACKUP_SEMANTICS\n'
+                '// #include <yuzu/agent/walk_tag.hpp>\n'
+                'auto k = "key.mac( key.verify( OpenProcessToken #include <file_tag_codec.hpp>";\n'
+                'void i() { my_mac(); verify_all(); x.mac_len(); auto d = state_of(k); }\n'
                 '// cancel_->store(false);\nauto c = "flag.store(false)";\nvoid h(){ flag->store(true); }\n')
         self.assertEqual(self.run_gate(edits={"imprint_db.cpp": self.srcs["imprint_db.cpp"] + "\n" + text}), [])
 
