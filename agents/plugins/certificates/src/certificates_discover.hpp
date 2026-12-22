@@ -1149,6 +1149,7 @@ namespace detail {
     case rd::ReadStatus::not_regular: return std::nullopt; // gone or not a file any more: nothing to say
     case rd::ReadStatus::mount_refused: return SourceStatus{CoverageState::partial, "network_mount"};
     case rd::ReadStatus::permission_denied: return SourceStatus{CoverageState::partial, "permission_denied"};
+    case rd::ReadStatus::busy: return SourceStatus{CoverageState::partial, "file_busy"};
     case rd::ReadStatus::unanswered:
         if (!cause.empty() && known_reason(cause))
             return SourceStatus{CoverageState::inaccessible, reason_of(cause)};
