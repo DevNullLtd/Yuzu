@@ -542,7 +542,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .action      = */ "domain",
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
-         "sd-bus org.freedesktop.sssd.infopipe ListDomains "
+         "sd-bus org.freedesktop.sssd.infopipe ListDomains + Domain provider "
          "[fallback: run_bounded_subprocess(realm list); further fallback: "
          "/etc/sssd/sssd.conf byte-capped read]",
          nullptr},
