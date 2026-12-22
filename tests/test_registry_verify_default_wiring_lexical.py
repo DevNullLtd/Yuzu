@@ -2,7 +2,7 @@
 """Static lexical gate: the Registry path verification is OFF unless the operator opts in (REG-15-I2).
 
 The Registry mechanism's periodic path verification opens every watched key by path once per
-interval; on a key with an auditing SACL each open writes a Security-log event (#5719 item 5,
+interval; on a key with an auditing SACL verification can write Security-log events (#5719 item 5,
 #7836). It is OFF by default and opt-in at boot through --spark-registry-path-verify-interval
 (env YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL). The Catch2 cases observe the FACTORY default
 (make_registry_mechanism(counter)) and the Config field default and its clamp, but nothing unit
