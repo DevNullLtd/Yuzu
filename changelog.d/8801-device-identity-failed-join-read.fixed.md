@@ -1,0 +1,1 @@
+- **`device_identity.domain` reports a failed join read as a failed read, never as not joined (#8801).** A failed Windows join-information read answers no row and return code 1, with a `CONSTRAINED` result status naming the Win32 error (`windows:device_identity:join_information:win32_<code>`), so a failed read is never shown as a workgroup host.
