@@ -1892,15 +1892,17 @@ re-`initialize` the same way.
 ### -32016: A gate refused the call as rate limited (HTTP 429)
 
 **Symptom**: A tool call returns `-32016` with HTTP `429`, echoing your request id,
-with an A4 `error.data` (`correlation_id`, `retry_after_ms`, `remediation`).
+with an A4 `error.data`: a `correlation_id`, the nullable `retry_after_ms` and, when
+the gate wrote one, a `remediation`.
 
 **Cause**: A server-side gate in front of the tool (the fleet-read, list-read or
 scoped gate) refused the call because the caller is over that gate's rate limit.
 Nothing was run and nothing was read. This is distinct from `-32012`, which is the
 stream cap.
 
-**Fix**: Wait `retry_after_ms` (the gate's own value), then repeat the call. A caller
-that keeps getting `-32016` should slow its call rate rather than retry at once.
+**Fix**: Wait `retry_after_ms` when it is set (the gate's own value), then repeat the
+call; when it is null, back off before repeating. A caller that keeps getting `-32016`
+should slow its call rate rather than retry at once.
 
 ### A streamed final can be dropped entirely
 
