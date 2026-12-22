@@ -2536,11 +2536,27 @@ yuzu::certificates_discover::SliceResult run_walk(const ActionCall& call) {
 /// The protocols action: the sources of this OS, one slice at a time under a sealed cursor (protocols_action.hpp).
 /// The cursor key is discover's: one key per process. The family slot is held for the whole call and the device-load
 /// check is the one discover and scan make: a second call or a busy device answers `busy` ahead of any boundary.
+/// What a slice of `protocols` keeps of the source it stands in (protocols_action.hpp), one per process.
+yuzu::certificates_protocols::CollectionHolder& protocols_collection() {
+    static yuzu::certificates_protocols::CollectionHolder held{yuzu::certificates_discover::kWalkHeldIdleLimit};
+    return held;
+}
+
 yuzu::certificates_discover::SliceResult run_protocols(const ActionCall& call) {
+    namespace cd = yuzu::certificates_discover;
     namespace cp = yuzu::certificates_protocols;
     const cp::ProtoRequest req = cp::parse_protocols_request(call.param());
+    // The collection is touched only by the call that holds the action's slot: the guard drops it at construction when this
+    // call starts a new report or finds it expired, and at the end of the call unless the answer carries a cursor to continue
+    // (a refused cursor, a failed slice and a throw drop it too).
+    cp::CollectionHolder& kept = protocols_collection();
+    cd::KeptRelease<cp::CollectionHolder> release(kept, static_cast<bool>(call.hold),
+                                                  cd::release_before_slice(!call.hold, req.cursor.empty(),
+                                                                           [&kept] { return kept.expired(cp::CollectionHolder::Clock::now()); }));
+    cp::HeldCollection collection(kept);
     cp::ProtoEnv env;
     env.request = &req;
+    env.collection = &collection;
 #if defined(_WIN32)
     env.plan = cp::plan_windows();
     env.windows = true;
@@ -2556,7 +2572,9 @@ yuzu::certificates_discover::SliceResult run_protocols(const ActionCall& call) {
     };
     env.make_boundaries = [](std::chrono::steady_clock::time_point deadline) { return cp::make_os_boundaries(deadline); };
     env.clock = [] { return std::chrono::steady_clock::now(); };
-    return yuzu::certificates_discover::run_slice(cp::protocols_slice_env(env), call.write);
+    const cd::SliceResult result = cd::run_slice(cp::protocols_slice_env(env), call.write);
+    release.settle(cd::leaves_carry_to_continue(result.status, result.continues));
+    return result;
 }
 
 /// One paged action: its name, the family slot it holds, the kind its trailer carries and the body that parses its request,
@@ -2873,6 +2891,10 @@ public:
                                          std::pair{yuzu::agent::ActionSlotId::certificates_scan, &cd::scan_carry()}}) {
             const yuzu::agent::ActionSlotHold hold = yuzu::agent::try_hold_action_slot(slot);
             const cd::KeptRelease<cd::CarryHolder> release(*kept, static_cast<bool>(hold));
+        }
+        {
+            const yuzu::agent::ActionSlotHold hold = yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_protocols);
+            const cd::KeptRelease<yuzu::certificates_protocols::CollectionHolder> release(protocols_collection(), static_cast<bool>(hold));
         }
         const yuzu::agent::ActionSlotHold hold = yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_walk);
         const cd::HeldLegRelease release(cd::walk_held_leg(), static_cast<bool>(hold));
