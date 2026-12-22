@@ -329,3 +329,198 @@ TEST_CASE("mgmt_posture: row formatters", "[mgmt_posture]") {
     for (const auto& r : macos_rows(hostile))
         CHECK_FALSE(r.starts_with("status|"));
 }
+
+// ---------------------------------------------------------------------------
+// Windows registry reads. SYNTHETIC from the documented key layout, except the not-enrolled
+// shape (a child with a ProviderID and EnrollmentState but no DiscoveryServiceFullURL), which
+// is a real capture. Every per-value case keeps the root result clean (win_error 0, not
+// truncated): that is how the bounded reader reports a refused value or child.
+// ---------------------------------------------------------------------------
+namespace {
+
+using yuzu::agent::win::RegKeyValues;
+using yuzu::agent::win::RegRead;
+using yuzu::agent::win::RegValue;
+
+RegValue text_val(std::string name, std::string text, std::uint32_t type = 1) {
+    RegValue v;
+    v.name = std::move(name);
+    v.present = true;
+    v.type = type;
+    v.text = std::move(text);
+    return v;
+}
+RegValue dword_val(std::string name, std::uint64_t n) {
+    RegValue v;
+    v.name = std::move(name);
+    v.present = true;
+    v.type = 4;
+    v.number = n;
+    return v;
+}
+RegValue missing_val(std::string name, std::uint32_t err = 2) {
+    RegValue v;
+    v.name = std::move(name);
+    v.win_error = err;
+    return v;
+}
+RegValue broken_val(RegValue v, std::uint32_t err) {
+    v.win_error = err;
+    return v;
+}
+RegKeyValues child(std::string name, std::vector<RegValue> values, std::uint32_t err = 0) {
+    RegKeyValues k;
+    k.child = std::move(name);
+    k.win_error = err;
+    k.values = std::move(values);
+    return k;
+}
+RegRead reg(std::vector<RegKeyValues> keys) {
+    RegRead r;
+    r.status = yuzu::agent::BoundedStatus::Completed;
+    r.keys = std::move(keys);
+    return r;
+}
+RegKeyValues enrol(std::string name, RegValue url, RegValue state = dword_val("EnrollmentState", 1)) {
+    return child(std::move(name), {std::move(url), std::move(state)});
+}
+RegValue url_of(std::string u) { return text_val("DiscoveryServiceFullURL", std::move(u)); }
+RegValue no_url() { return missing_val("DiscoveryServiceFullURL"); }
+RegKeyValues tenant(std::string name, RegValue v) { return child(std::move(name), {std::move(v)}); }
+RegValue tenant_id(std::string t) { return text_val("TenantId", std::move(t)); }
+
+} // namespace
+
+TEST_CASE("parse_enrollments: a discovery URL makes the enrolment, order by key name",
+          "[mgmt_posture][windows]") {
+    const auto e = parse_enrollments(reg({
+        enrol("B-2", url_of("https://mdm.b.example.com/enroll?x=1")),
+        enrol("A-1", url_of("https://mdm.a.example.com:8443/path")),
+        child("Context", {no_url(), missing_val("EnrollmentState")}),
+        enrol("C-3", url_of("https://mdm.c.example.com"), dword_val("EnrollmentState", 2)),
+        enrol("D-4", url_of("https://mdm.d.example.com"), missing_val("EnrollmentState")),
+        // the real not-enrolled capture: OS-internal child, no URL, state 1
+        enrol("E-5", no_url()),
+        enrol("F-6", url_of("")),
+    }));
+    CHECK(e.enrolled == std::vector<std::string>{"mdm.a.example.com", "mdm.b.example.com",
+                                                 "mdm.d.example.com"});
+    CHECK_FALSE(e.undetermined);
+    CHECK(e.faults.empty());
+}
+
+TEST_CASE("parse_enrollments: refused and failed values and children, root clean",
+          "[mgmt_posture][windows]") {
+    SECTION("URL refused") {
+        const auto e = parse_enrollments(reg({enrol("A", missing_val("DiscoveryServiceFullURL", 5))}));
+        CHECK(e.undetermined);
+        CHECK(e.enrolled.empty());
+        REQUIRE(e.faults.size() == 1);
+        CHECK(e.faults[0].refused);
+    }
+    SECTION("URL failed with 13") {
+        const auto e = parse_enrollments(
+            reg({enrol("A", broken_val(url_of("https://x.example.com"), 13))}));
+        CHECK(e.undetermined);
+        REQUIRE(e.faults.size() == 1);
+        CHECK(e.faults[0].cause == "win32_13");
+    }
+    SECTION("URL present, state refused") {
+        const auto e = parse_enrollments(
+            reg({enrol("A", url_of("https://x.example.com"), missing_val("EnrollmentState", 5))}));
+        CHECK(e.undetermined);
+        CHECK(e.enrolled.empty());
+    }
+    SECTION("URL absent, state refused: not an enrolment, state not consulted") {
+        const auto e = parse_enrollments(reg({enrol("A", no_url(), missing_val("EnrollmentState", 5))}));
+        CHECK_FALSE(e.undetermined);
+        CHECK(e.faults.empty());
+    }
+    SECTION("state of the wrong type") {
+        const auto e = parse_enrollments(reg(
+            {enrol("A", url_of("https://x.example.com"), text_val("EnrollmentState", "1"))}));
+        CHECK(e.undetermined);
+        REQUIRE(e.faults.size() == 1);
+        CHECK(e.faults[0].cause == "bad_value");
+    }
+    SECTION("a requested name with no entry: the total cap ended the walk") {
+        const auto e = parse_enrollments(reg({child("A", {})}));
+        CHECK(e.undetermined);
+        CHECK(e.faults[0].cause == "too_many");
+    }
+    SECTION("child refused, child failed, child deleted since listed") {
+        const auto e = parse_enrollments(reg({child("A", {}, 5), child("B", {}, 1450),
+                                              child("C", {}, 2), child("D", {}, 3),
+                                              enrol("E", url_of("https://x.example.com"))}));
+        CHECK(e.undetermined);
+        CHECK(e.enrolled == std::vector<std::string>{"x.example.com"});
+        REQUIRE(e.faults.size() == 2);
+        CHECK(e.faults[0].refused);
+        CHECK(e.faults[1].cause == "win32_1450");
+    }
+}
+
+TEST_CASE("parse_cloud_join: tenants, de-duplication and faults", "[mgmt_posture][windows]") {
+    SECTION("one child, one tenant") {
+        const auto c = parse_cloud_join(reg({tenant("t1", tenant_id("aaaa"))}));
+        CHECK(c.tenants == std::vector<std::string>{"aaaa"});
+        CHECK_FALSE(c.undetermined);
+    }
+    SECTION("duplicates collapse, empty and absent are not join records") {
+        const auto c = parse_cloud_join(reg({tenant("t1", tenant_id("bbbb")),
+                                             tenant("t2", tenant_id("aaaa")),
+                                             tenant("t3", tenant_id("bbbb")), tenant("t4", tenant_id("")),
+                                             tenant("t5", missing_val("TenantId"))}));
+        CHECK(c.tenants == std::vector<std::string>{"aaaa", "bbbb"});
+        CHECK_FALSE(c.undetermined);
+    }
+    SECTION("TenantId refused") {
+        const auto c = parse_cloud_join(reg({tenant("t1", missing_val("TenantId", 5))}));
+        CHECK(c.undetermined);
+        CHECK(c.tenants.empty());
+        CHECK(c.faults[0].refused);
+    }
+    SECTION("child refused") {
+        const auto c = parse_cloud_join(reg({child("t1", {}, 5)}));
+        CHECK(c.undetermined);
+    }
+    SECTION("TenantId of the wrong type") {
+        const auto c = parse_cloud_join(reg({tenant("t1", dword_val("TenantId", 7))}));
+        CHECK(c.undetermined);
+        CHECK(c.faults[0].cause == "bad_value");
+    }
+    SECTION("a tenant read beside a failed child keeps the tenant and the fault") {
+        const auto c = parse_cloud_join(reg({tenant("t1", tenant_id("aaaa")), child("t2", {}, 1450)}));
+        CHECK(c.tenants == std::vector<std::string>{"aaaa"});
+        CHECK(c.undetermined);
+        CHECK(c.faults[0].cause == "win32_1450");
+    }
+}
+
+TEST_CASE("classify_windows: join status with the Entra answer", "[mgmt_posture][windows]") {
+    CHECK(classify_windows(3, Entra::yes) == Plane::hybrid);
+    CHECK(classify_windows(3, Entra::no) == Plane::ad);
+    CHECK(classify_windows(2, Entra::yes) == Plane::aad);
+    CHECK(classify_windows(1, Entra::yes) == Plane::aad);
+    CHECK(classify_windows(2, Entra::no) == Plane::workgroup);
+    CHECK(classify_windows(1, Entra::no) == Plane::none);
+    CHECK(classify_windows(0, Entra::no) == Plane::unknown);
+    CHECK(classify_windows(0, Entra::yes) == Plane::unknown);
+    for (const std::uint32_t js : {1u, 2u, 3u})
+        CHECK(classify_windows(js, Entra::unknown) == Plane::unknown);
+}
+
+TEST_CASE("windows_rows: four rows, host-only provider, escaped values", "[mgmt_posture][windows]") {
+    using V = std::vector<std::string>;
+    CHECK(windows_rows(Plane::hybrid, true, "mdm.example.com", "aaaa") ==
+          V{"plane|hybrid", "mdm_enrolled|true", "mdm_provider|mdm.example.com", "tenant_id|aaaa"});
+    CHECK(windows_rows(Plane::workgroup, false, "", "") ==
+          V{"plane|workgroup", "mdm_enrolled|false", "mdm_provider|-", "tenant_id|-"});
+    CHECK(windows_rows(Plane::unknown, std::nullopt, "", "")[1] == "mdm_enrolled|-");
+    CHECK(windows_rows(Plane::aad, true, "a|b", "")[2] == "mdm_provider|a\\|b");
+    const auto e = parse_enrollments(reg({enrol("A", url_of("https://mdm.example.com/p?token=s"))}));
+    REQUIRE(e.enrolled.size() == 1);
+    CHECK(windows_rows(Plane::ad, true, e.enrolled[0], "")[2] == "mdm_provider|mdm.example.com");
+    CHECK(windows_rows(Plane::ad, true, detail::url_host("https:///only-a-path"), "")[2] ==
+          "mdm_provider|-");
+}
