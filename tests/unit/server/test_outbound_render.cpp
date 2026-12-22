@@ -1087,7 +1087,8 @@ TEST_CASE("T12r render auth: checked, never applied", "[outbound_render]") {
     CHECK(go_auth(AuthScheme::ApiKeyHeader, "X-Request-Id2").has_value());
     // The other schemes carry no header name here: they use the reserved Authorization header,
     // which a later step sets.
-    for (const AuthScheme s : {AuthScheme::None, AuthScheme::Basic, AuthScheme::BearerStatic}) {
+    for (const AuthScheme s : {AuthScheme::None, AuthScheme::Basic, AuthScheme::BearerStatic,
+                               AuthScheme::OAuth2ClientCredentials}) {
         const auto r = go_auth(s, "");
         REQUIRE(r.has_value());
         CHECK(r->auth.scheme == s);

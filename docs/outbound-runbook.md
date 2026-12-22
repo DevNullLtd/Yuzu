@@ -22,7 +22,7 @@ decision is yours, and the server asks you to confirm it each time.
 |---|---|---|
 | `pending` | queued, not yet claimed | `cancel` if it should not be sent |
 | `sending` | the sender holds it and is sending now | none. `cancel` is refused (`in_flight`); wait for the attempt to finish |
-| `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential) |
+| `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential, a token endpoint that is down or refuses the client) |
 | `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor | decide, then `resolve` (below). Nothing moves this request on its own |
 | `delivered` | finished: sent, or marked delivered by an operator | none |
 | `dead` | finished: refused by the vendor or ended by a send-time check | none. To try again, submit a new request with a new caller key |
@@ -138,6 +138,44 @@ for an operator**; Yuzu never decides it for you.
 
 When a later release adds lookups for this pack (class C), a probe will answer step 4 for you. Until
 then it is manual.
+
+## The token endpoint refuses or is down
+
+This applies to a connection whose `auth_scheme` is `oauth2_client_credentials`
+([connections](outbound-connections.md#oauth-20-client-credentials)). Before a request is sent, Yuzu
+needs an access token from the connection's token endpoint. When it cannot get one, **nothing is sent
+to the destination**, the request is not ambiguous, and it has no `attempt` row: it stays `retry_wait`
+(with the claim given back) until the token call works or the request expires. You do not need to
+`resolve` it. Nothing was sent, so there is no duplicate risk.
+
+| Hold | What it means | What to do |
+|---|---|---|
+| `token_unavailable` | the token endpoint was unreachable, timed out, answered `5xx`, `408`, `425` or `429`, or answered `200` with something that is not a usable token (not JSON, no `access_token`, a `token_type` other than bearer, a bad `expires_in`) or a redirect | Check that the endpoint is up and the token host, port and path are right. Yuzu retries with a backoff (5 seconds doubling to 15 minutes), longer when the endpoint sent a `Retry-After`. Nothing to resolve |
+| `token_refused` | the token endpoint answered `401`, `403` or another `4xx` to the client | The client id, the client secret, the client authentication style (`basic` or `form`), the scope or an extra field is wrong, or the vendor's policy refuses this client. Fix the connection (replace it with the right credential or settings) and the next attempt uses it. Yuzu waits 15 minutes between calls while the endpoint keeps refusing |
+
+**A `401` can be a policy and not a wrong password.** Some vendors answer `401` with the same body
+for a wrong password and for an access policy that blocks the client, so Yuzu decides on the status
+and ignores the vendor's error text. When the credential is right and the refusal persists, look at
+the vendor's access policies, authentication profiles and which APIs the client is allowed to call.
+On ServiceNow see [use OAuth with ServiceNow](outbound-servicenow-pack.md#use-oauth-with-servicenow).
+
+Where to look:
+
+- `yuzu_server_outbound_authorization_refused_total{reason="token_unavailable"}` and
+  `{reason="token_refused"}` count the holds; `yuzu_server_outbound_token_fetches_total{result}`
+  counts the token calls by `ok`, `refused`, `unavailable` and `invalid_response`;
+  `yuzu_server_outbound_token_cache_total{result}` and `yuzu_server_outbound_tokens_cached` show
+  cache use. See [metrics](user-manual/metrics.md).
+- The audit log has one `outbound.request.token_fetch` row per token call (failures are throttled to
+  one per connection and result per window): the connection id, the result and the status class.
+  No token, client id, secret or vendor text is recorded, and none is logged.
+- A queue of requests behind a failing token endpoint makes one token call, not one per request: the
+  connection is held for the wait and the other requests are given back unsent.
+
+A token that was accepted and then refused with a `401` (a revoked token, or one the vendor expired
+early) is dropped, and a request whose pack rule declares that `401` as `auth_failed` is tried again
+after about a second with a new token. If the new token is refused too, the request waits 15 minutes
+as for any refused credential ([outbound sender](outbound-sender.md#a-rejected-token)).
 
 ## What the audit trail records
 

@@ -68,7 +68,19 @@ inline std::span<const std::uint8_t> as_bytes(std::string_view s) {
     return {reinterpret_cast<const std::uint8_t*>(s.data()), s.size()};
 }
 
-/// A valid spec of each scheme; `none` for the default.
+/// The token endpoint of a valid oauth2_client_credentials connection: client authentication
+/// `basic`, no scope, no extra fields.
+inline outbound::OAuthSettings oauth_settings() {
+    outbound::OAuthSettings oauth;
+    oauth.token_host = "login.example.com";
+    oauth.token_port = 443;
+    oauth.token_path = "/oauth/token";
+    oauth.client_auth = outbound::OAuthClientAuth::Basic;
+    return oauth;
+}
+
+/// A valid spec of each scheme; `none` for the default. oauth2_client_credentials carries
+/// oauth_settings() and needs a client id as the credential user.
 inline outbound::ConnectionSpec spec_for(outbound::AuthScheme auth, std::string slug = "records") {
     outbound::ConnectionSpec spec;
     spec.slug = std::move(slug);
@@ -77,6 +89,8 @@ inline outbound::ConnectionSpec spec_for(outbound::AuthScheme auth, std::string 
     spec.auth = auth;
     if (auth == outbound::AuthScheme::ApiKeyHeader)
         spec.api_key_header = "X-Service-Key";
+    if (auth == outbound::AuthScheme::OAuth2ClientCredentials)
+        spec.oauth = oauth_settings();
     spec.allowed = {{"example_api", "create_record"}, {"example_api", "get_record"}};
     return spec;
 }

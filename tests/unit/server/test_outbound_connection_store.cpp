@@ -162,6 +162,8 @@ struct Fixture {
         std::optional<CredentialInput> cred;
         if (spec.auth != AuthScheme::None)
             cred = CredentialInput{as_bytes(user), as_bytes(secret)};
+        if (spec.auth == AuthScheme::OAuth2ClientCredentials && user.empty())
+            cred = CredentialInput{as_bytes("client-1"), as_bytes(secret)};
         const auto id = store->create(spec, cred);
         INFO(connection_error_name(id ? Err::kCount : id.error()));
         REQUIRE(id.has_value());
@@ -199,14 +201,17 @@ struct Fixture {
                                                     SecretCodec::encode_bigint_pk(id)},
                               bytes);
     }
-    /// The sealed plaintext of `id`, decrypted with the codec and split: after the version byte 1,
-    /// host, port, path prefix, scheme, key header, user and secret, each with a u32-BE length.
-    std::vector<std::string> sealed(std::int64_t id) {
+    /// The sealed plaintext of `id`, decrypted with the codec and split: after the version byte
+    /// (1, or 2 for oauth2_client_credentials), host, port, path prefix, scheme, key header, for
+    /// version 2 the token host, token port and token path, then user and secret, each with a
+    /// u32-BE length.
+    std::vector<std::string> sealed(std::int64_t id, std::uint8_t version = 1,
+                                    std::size_t count = 7) {
         const auto plain = decrypt(id, blob(id));
         REQUIRE(plain.has_value());
         const auto all = plain->span();
         REQUIRE(!all.empty());
-        REQUIRE(all[0] == 1);
+        REQUIRE(all[0] == version);
         std::vector<std::string> fields;
         for (std::size_t pos = 1; pos < all.size();) {
             REQUIRE(all.size() - pos >= 4);
@@ -219,7 +224,7 @@ struct Fixture {
                                 all.begin() + static_cast<std::ptrdiff_t>(pos + n));
             pos += n;
         }
-        REQUIRE(fields.size() == 7);
+        REQUIRE(fields.size() == count);
         return fields;
     }
 };
@@ -328,9 +333,9 @@ TEST_CASE("connection store[pg]: a fresh database is migrated", "[pg][outbound_c
     PgPool pool{{.conninfo = db.dsn(), .size = 2}};
     OutboundConnectionStore store{pool, codec, catalogue()};
     REQUIRE(store.is_open());
-    CHECK(query(db.dsn(),
-                "SELECT table_name FROM information_schema.tables WHERE table_schema = "
-                "'outbound_connection_store' ORDER BY 1") == "connection\nconnection_definition");
+    CHECK(query(db.dsn(), "SELECT table_name FROM information_schema.tables WHERE table_schema = "
+                          "'outbound_connection_store' ORDER BY 1") ==
+          "connection\nconnection_definition\nconnection_oauth");
     const auto columns = codec.registered_columns();
     REQUIRE(columns.size() == 1);
     CHECK(columns[0].store == "outbound_connection_store");
@@ -362,7 +367,7 @@ TEST_CASE("connection store[pg]: a broken or foreign schema leaves the store clo
     CHECK(codec.registered_columns().empty());
 }
 
-TEST_CASE("connection store[pg]: a database stamped v1 that lost a table or column leaves the "
+TEST_CASE("connection store[pg]: a migrated database that lost a table or column leaves the "
           "store closed",
           "[pg][outbound_connection]") {
     YUZU_REQUIRE_PG_MIGRATION_DB(db);
@@ -377,8 +382,16 @@ TEST_CASE("connection store[pg]: a database stamped v1 that lost a table or colu
     SECTION("the allowed-list table") {
         run_sql(db.dsn(), "DROP TABLE outbound_connection_store.connection_definition");
     }
+    SECTION("the token endpoint table") {
+        run_sql(db.dsn(), "DROP TABLE outbound_connection_store.connection_oauth");
+    }
+    SECTION("a column of the token endpoint table") {
+        run_sql(db.dsn(), "ALTER TABLE outbound_connection_store.connection_oauth DROP COLUMN "
+                          "client_auth");
+    }
     SECTION("the connection table") {
-        run_sql(db.dsn(), "DROP TABLE outbound_connection_store.connection_definition;"
+        run_sql(db.dsn(), "DROP TABLE outbound_connection_store.connection_oauth;"
+                          "DROP TABLE outbound_connection_store.connection_definition;"
                           "DROP TABLE outbound_connection_store.connection");
     }
     SECTION("a column the runtime reads") {
@@ -402,7 +415,7 @@ TEST_CASE("connection store[pg]: create, get and list round trip each scheme",
     std::vector<ConnectionSpec> specs;
     int n = 0;
     for (const auto auth : {AuthScheme::None, AuthScheme::Basic, AuthScheme::BearerStatic,
-                            AuthScheme::ApiKeyHeader}) {
+                            AuthScheme::ApiKeyHeader, AuthScheme::OAuth2ClientCredentials}) {
         auto spec = spec_for(auth, "c" + std::to_string(n++));
         spec.host = n == 2 ? "2606:4700::1111" : "records.example.com";
         spec.port = static_cast<std::uint16_t>(8000 + n);
@@ -413,7 +426,7 @@ TEST_CASE("connection store[pg]: create, get and list round trip each scheme",
     }
     const auto listed = f.store->list();
     REQUIRE(listed.has_value());
-    REQUIRE(listed->size() == 4);
+    REQUIRE(listed->size() == 5);
     for (std::size_t i = 0; i < ids.size(); ++i) {
         INFO(i);
         const auto c = f.get(ids[i]);
@@ -426,7 +439,7 @@ TEST_CASE("connection store[pg]: create, get and list round trip each scheme",
         CHECK((*listed)[i].spec == specs[i]);
     }
     CHECK(f.value("SELECT (credential IS NULL)::int FROM outbound_connection_store.connection "
-                  "ORDER BY id") == "1\n0\n0\n0");
+                  "ORDER BY id") == "1\n0\n0\n0\n0");
 
     auto empty = spec_for(AuthScheme::None, "nothing_allowed");
     empty.allowed = {};
@@ -1112,7 +1125,12 @@ TEST_CASE("connection store[pg]: T-LEAK no credential byte in a row, a log line 
     const auto bearer =
         f.create(spec_for(AuthScheme::BearerStatic, "leak_bearer"), "", bearer_secret);
     const auto key = f.create(spec_for(AuthScheme::ApiKeyHeader, "leak_key"), "", key_secret);
-    for (const auto id : {basic, bearer, key}) {
+    const std::string client_id = "client+id/leak==";
+    const std::string client_secret = "Client+S3cret/value==&?";
+    auto oauth_spec = spec_for(AuthScheme::OAuth2ClientCredentials, "leak_oauth");
+    oauth_spec.oauth.client_auth = OAuthClientAuth::Form;
+    const auto oauth = f.create(oauth_spec, client_id, client_secret);
+    for (const auto id : {basic, bearer, key, oauth}) {
         REQUIRE(f.store->set_paused(id, true).has_value());
     }
     // Drive the codec's failure path too, so that the audit hook has output to scan.
@@ -1124,15 +1142,18 @@ TEST_CASE("connection store[pg]: T-LEAK no credential byte in a row, a log line 
     const std::string rows =
         f.value("SELECT row_to_json(t)::text FROM outbound_connection_store.connection t") +
         f.value("SELECT row_to_json(t)::text FROM outbound_connection_store.connection_definition "
-                "t");
+                "t") +
+        f.value("SELECT row_to_json(t)::text FROM outbound_connection_store.connection_oauth t");
     REQUIRE(rows.find("leak_basic") != std::string::npos); // the scan reads the rows
     REQUIRE(audit.find("secret.decrypt_failure") != std::string::npos);
     REQUIRE(logs.text().find("outbound_connection_store") != std::string::npos);
 
-    std::vector<std::string> needles{user, basic_secret, bearer_secret, key_secret,
-                                     base64(user + ":" + basic_secret)};
-    for (std::size_t i = 0; i < 4; ++i) {
-        const std::string raw = needles[i];
+    const std::vector<std::string> raws{user,       basic_secret, bearer_secret,
+                                        key_secret, client_id,    client_secret};
+    std::vector<std::string> needles{raws};
+    needles.push_back(base64(user + ":" + basic_secret));
+    needles.push_back(base64(client_id + ":" + client_secret));
+    for (const auto& raw : raws) {
         needles.push_back(base64(raw));
         needles.push_back(url_encoded(raw));
         needles.push_back(hex(raw));
@@ -1365,4 +1386,423 @@ TEST_CASE("connection store[pg]: a connection with 256 allowed definitions opens
     const auto snapshot = f.get(id);
     REQUIRE(snapshot.spec.allowed.size() == 256);
     CHECK(f.store->open_credential(snapshot).has_value());
+}
+
+// ── oauth2_client_credentials ──────────────────────────────────────────────
+
+namespace {
+
+/// A spec with client authentication `form`, a scope, extra fields that need encoding, and a token
+/// endpoint on its own host, port and path.
+ConnectionSpec oauth_form_spec(std::string slug = "oauth_form") {
+    auto spec = spec_for(AuthScheme::OAuth2ClientCredentials, std::move(slug));
+    spec.oauth.token_host = "tokens.example.net";
+    spec.oauth.token_port = 8443;
+    spec.oauth.token_path = "/v2/oauth/token";
+    spec.oauth.client_auth = OAuthClientAuth::Form;
+    spec.oauth.scope = "read write";
+    spec.oauth.extra = {{"audience", "https://api.example.com/x y"}, {"resource", "a&b=c%d+e"}};
+    return spec;
+}
+
+CredentialInput client(std::string_view id, std::string_view secret) {
+    return CredentialInput{as_bytes(id), as_bytes(secret)};
+}
+
+std::string oauth_where(std::int64_t id) {
+    return " WHERE connection_id = " + std::to_string(id);
+}
+
+constexpr const char* kOAuthTable = "outbound_connection_store.connection_oauth";
+
+} // namespace
+
+TEST_CASE("connection store[pg]: oauth2_client_credentials round trips its token endpoint",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    const auto basic = f.create(spec_for(AuthScheme::OAuth2ClientCredentials, "oauth_basic"));
+    const auto form = f.create(oauth_form_spec(), "id%40x", "p@ss/w+rd=&?");
+    const auto bearer = f.create(spec_for(AuthScheme::BearerStatic, "bearer_one"), "", "tok");
+
+    CHECK(f.get(basic).spec.oauth == yuzu::test::oauth_settings());
+    CHECK(f.get(basic).spec == spec_for(AuthScheme::OAuth2ClientCredentials, "oauth_basic"));
+    const auto want = oauth_form_spec();
+    CHECK(f.get(form).spec == want);
+    CHECK(f.get(form).spec.oauth.extra ==
+          std::vector<OAuthField>{{"audience", "https://api.example.com/x y"},
+                                  {"resource", "a&b=c%d+e"}});
+    CHECK(f.get(bearer).spec.oauth == OAuthSettings{});
+
+    const auto listed = f.store->list();
+    REQUIRE(listed.has_value());
+    REQUIRE(listed->size() == 3);
+    CHECK((*listed)[0].spec.oauth == yuzu::test::oauth_settings());
+    CHECK((*listed)[1].spec.oauth == want.oauth);
+    CHECK((*listed)[2].spec.oauth == OAuthSettings{});
+
+    // One row of the endpoint table for each connection of the scheme, and none for the others.
+    CHECK(f.value(std::string{"SELECT connection_id FROM "} + kOAuthTable + " ORDER BY 1") ==
+          std::to_string(basic) + "\n" + std::to_string(form));
+    CHECK(f.value(std::string{"SELECT extra FROM "} + kOAuthTable + oauth_where(form)) ==
+          "audience=https%3A%2F%2Fapi.example.com%2Fx%20y&resource=a%26b%3Dc%25d%2Be");
+    CHECK(f.value(std::string{"SELECT scope || '|' || client_auth || '|' || token_port FROM "} +
+                  kOAuthTable + oauth_where(form)) == "read write|form|8443");
+    CHECK(f.value(std::string{"SELECT extra FROM "} + kOAuthTable + oauth_where(basic)).empty());
+
+    // The credential is the client id and the client secret, byte for byte.
+    const auto opened = f.store->open_credential(f.get(form));
+    REQUIRE(opened.has_value());
+    CHECK(str(opened->user()) == "id%40x");
+    CHECK(str(opened->secret()) == "p@ss/w+rd=&?");
+
+    // Removing the connection removes its endpoint row.
+    REQUIRE(f.store->remove(form).has_value());
+    CHECK(f.value(std::string{"SELECT count(*) FROM "} + kOAuthTable) == "1");
+}
+
+TEST_CASE("connection store[pg]: a refused oauth2_client_credentials write stores nothing",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    const auto spec = spec_for(AuthScheme::OAuth2ClientCredentials, "oauth_refused");
+    CHECK(error_of(f.store->create(spec, std::nullopt)) == Err::CredentialRequired);
+    CHECK(error_of(f.store->create(spec, client("", "sec-ret"))) == Err::BadCredential);
+    CHECK(error_of(f.store->create(spec, client("client-1", ""))) == Err::BadCredential);
+    CHECK(error_of(f.store->create(spec, client("client-1", "s e"))) == Err::BadCredential);
+    // Client authentication `basic` takes unreserved characters only.
+    CHECK(error_of(f.store->create(spec, client("client-1", "a+b"))) == Err::BadCredential);
+    CHECK(error_of(f.store->create(spec, client("a b", "secret"))) == Err::BadCredential);
+    auto without = spec;
+    without.oauth = {};
+    CHECK(error_of(f.store->create(without, client("client-1", "sec-ret"))) == Err::BadOAuth);
+    auto other = spec_for(AuthScheme::BearerStatic, "bearer_oauth");
+    other.oauth = yuzu::test::oauth_settings();
+    CHECK(error_of(f.store->create(other, CredentialInput{as_bytes(""), as_bytes("tok")})) ==
+          Err::BadOAuth);
+    auto private_host = spec;
+    private_host.oauth.token_host = "10.0.0.1";
+    CHECK(error_of(f.store->create(private_host, client("client-1", "sec-ret"))) ==
+          Err::DestinationRefused);
+    auto echoes = spec;
+    echoes.oauth.extra = {{"audience", "has-sec-ret-value-inside"}};
+    CHECK(error_of(f.store->create(echoes, client("client-1", "sec-ret-value"))) == Err::BadOAuth);
+    CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "0");
+    CHECK(f.value(std::string{"SELECT count(*) FROM "} + kOAuthTable) == "0");
+
+    // The same refusals on a replace leave the row as it is.
+    const auto id = f.create(spec);
+    CHECK(error_of(f.update(id, spec, client("client-1", "a+b"))) == Err::BadCredential);
+    CHECK(error_of(f.update(id, without, client("client-1", "sec-ret"))) == Err::BadOAuth);
+    CHECK(error_of(f.update(id, private_host, client("client-1", "sec-ret"))) ==
+          Err::DestinationRefused);
+    CHECK(f.get(id).spec == spec);
+}
+
+TEST_CASE("connection store[pg]: a replace keeps the endpoint row in step with the scheme",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    const auto spec = oauth_form_spec("oauth_replace");
+    const auto id = f.create(spec, "client-2", "form-secret");
+
+    // Settings that are not the endpoint change without the credential, and the credential stays.
+    auto next = spec;
+    next.oauth.scope = "other";
+    next.oauth.extra = {{"audience", "b"}};
+    REQUIRE(f.update(id, next, std::nullopt).has_value());
+    CHECK(f.get(id).spec.oauth == next.oauth);
+    CHECK(f.value(std::string{"SELECT count(*) FROM "} + kOAuthTable) == "1");
+    auto opened = f.store->open_credential(f.get(id));
+    REQUIRE(opened.has_value());
+    CHECK(str(opened->user()) == "client-2");
+    CHECK(str(opened->secret()) == "form-secret");
+
+    // A move from `form` to `basic` needs the credential again: it is held to the stricter rule.
+    next.oauth.client_auth = OAuthClientAuth::Basic;
+    CHECK(error_of(f.update(id, next, std::nullopt)) == Err::CredentialRequired);
+    CHECK(f.get(id).spec.oauth.client_auth == OAuthClientAuth::Form);
+    CHECK(error_of(f.update(id, next, client("client-2", "a+b"))) == Err::BadCredential);
+    REQUIRE(f.update(id, next, client("client-2", "form-secret")).has_value());
+    CHECK(f.get(id).spec.oauth.client_auth == OAuthClientAuth::Basic);
+    // And from `basic` to `form` does not.
+    next.oauth.client_auth = OAuthClientAuth::Form;
+    REQUIRE(f.update(id, next, std::nullopt).has_value());
+    CHECK(f.get(id).spec.oauth.client_auth == OAuthClientAuth::Form);
+
+    // Another scheme drops the endpoint row; a scheme without a credential cannot come back.
+    auto bearer = spec_for(AuthScheme::BearerStatic, "oauth_replace");
+    REQUIRE(f.update(id, bearer, CredentialInput{as_bytes(""), as_bytes("tok")}).has_value());
+    CHECK(f.get(id).spec.oauth == OAuthSettings{});
+    CHECK(f.value(std::string{"SELECT count(*) FROM "} + kOAuthTable) == "0");
+    CHECK(error_of(f.update(id, spec, std::nullopt)) == Err::CredentialRequired);
+    REQUIRE(f.update(id, spec, client("client-2", "form-secret")).has_value());
+    CHECK(f.get(id).spec.oauth == spec.oauth);
+    CHECK(f.value(std::string{"SELECT count(*) FROM "} + kOAuthTable) == "1");
+}
+
+TEST_CASE("connection store[pg]: a change of the token endpoint needs the credential again",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto spec = spec_for(AuthScheme::OAuth2ClientCredentials, "oauth_moved");
+    const auto id = f.create(spec, "client-1", "first-secret");
+    const auto refused = [&](const char* what, const ConnectionSpec& next) {
+        INFO(what);
+        const auto r = f.update(id, next, std::nullopt);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == Err::CredentialRequired);
+    };
+    auto next = spec;
+    next.oauth.token_host = "other.example.com";
+    refused("token host", next);
+    next = spec;
+    next.oauth.token_port = 444;
+    refused("token port", next);
+    next = spec;
+    next.oauth.token_path = "/other/token";
+    refused("token path", next);
+    next = spec;
+    next.host = "other.example.com";
+    refused("host", next);
+    auto bearer = spec_for(AuthScheme::BearerStatic, "oauth_moved");
+    refused("scheme", bearer);
+    CHECK(f.get(id).spec == spec);
+
+    // An unchanged endpoint keeps the stored credential.
+    next = spec;
+    next.allowed = {{"example_api", "ping"}};
+    REQUIRE(f.update(id, next, std::nullopt).has_value());
+    CHECK(f.sealed(id, 2, 10)[9] == "first-secret");
+
+    // A new endpoint with a credential is sealed anew for it.
+    next.oauth.token_host = "other.example.com";
+    next.oauth.token_port = 8443;
+    next.oauth.token_path = "/other/token";
+    REQUIRE(f.update(id, next, client("client-1", "second-secret")).has_value());
+    const auto sealed = f.sealed(id, 2, 10);
+    CHECK(sealed[5] == "other.example.com");
+    CHECK(sealed[6] == "8443");
+    CHECK(sealed[7] == "/other/token");
+    CHECK(sealed[9] == "second-secret");
+    CHECK(f.store->open_credential(f.get(id)).has_value());
+}
+
+TEST_CASE("connection store[pg]: the sealed plaintext of oauth2_client_credentials binds the "
+          "token endpoint",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto id = f.create(oauth_form_spec("oauth_sealed"), "client-2", "form-secret");
+    CHECK(f.sealed(id, 2, 10) ==
+          std::vector<std::string>{"records.example.com", "443", "/a/b",
+                                   "oauth2_client_credentials", "", "tokens.example.net", "8443",
+                                   "/v2/oauth/token", "client-2", "form-secret"});
+    // How the id and secret are sent, the scope and the extra fields are not bound.
+    for (const auto& field : f.sealed(id, 2, 10)) {
+        CHECK(field != "form");
+        CHECK(field.find("read write") == std::string::npos);
+        CHECK(field.find("audience") == std::string::npos);
+    }
+    // Every other scheme keeps the layout that binds one destination.
+    const auto bearer = f.create(spec_for(AuthScheme::BearerStatic, "bearer_one"), "", "tok");
+    CHECK(f.sealed(bearer, 1, 7) == std::vector<std::string>{"records.example.com", "443", "/a/b",
+                                                             "bearer_static", "", "", "tok"});
+}
+
+TEST_CASE("connection store[pg]: a credential of oauth2_client_credentials does not follow an "
+          "edited endpoint",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto id =
+        f.create(spec_for(AuthScheme::OAuth2ClientCredentials, "oauth_edited"), "client-1", "sec");
+    const std::string table = std::string{"UPDATE "} + kOAuthTable + " SET ";
+    const std::string where = oauth_where(id);
+    REQUIRE(f.store->open_credential(f.get(id)).has_value());
+
+    SECTION("token host") {
+        f.sql(table + "token_host = 'other.example.com'" + where);
+        CHECK(f.open_error(id) == Err::CredentialMismatch);
+    }
+    SECTION("token port") {
+        f.sql(table + "token_port = 444" + where);
+        CHECK(f.open_error(id) == Err::CredentialMismatch);
+    }
+    SECTION("token path") {
+        f.sql(table + "token_path = '/other'" + where);
+        CHECK(f.open_error(id) == Err::CredentialMismatch);
+    }
+    SECTION("the scheme of the row moved to a scheme that binds one destination") {
+        f.sql("DELETE FROM " + std::string{kOAuthTable} + where);
+        f.sql("UPDATE outbound_connection_store.connection SET auth_scheme = 'bearer_static' "
+              "WHERE id = " +
+              std::to_string(id));
+        CHECK(f.open_error(id) == Err::CredentialMismatch);
+    }
+    SECTION("how the id and secret are sent, the scope and the extra fields are not bound") {
+        f.sql(table + "client_auth = 'form', scope = 'x', extra = 'a=b'" + where);
+        CHECK(f.open_error(id) == Err::kCount);
+    }
+}
+
+TEST_CASE("connection store[pg]: a sealed plaintext of the wrong layout is a mismatch for "
+          "oauth2_client_credentials and for the other schemes",
+          "[pg][outbound_connection][security]") {
+    const auto field = [](std::string_view s) {
+        std::string out{'\0', '\0', '\0', static_cast<char>(s.size())};
+        return out + std::string{s};
+    };
+    const std::string destination = field("records.example.com") + field("443") + field("/a/b");
+    const auto oauth_body =
+        [&](std::string_view scheme, std::string_view token_host = "login.example.com",
+            std::string_view token_port = "443", std::string_view token_path = "/oauth/token") {
+            return destination + field(scheme) + field("") + field(token_host) + field(token_port) +
+                   field(token_path) + field("client-1") + field("tok");
+        };
+    const auto plain_body = [&](std::string_view scheme) {
+        return destination + field(scheme) + field("") + field("") + field("tok");
+    };
+
+    SECTION("an oauth2_client_credentials row") {
+        Fixture f;
+        const auto id = f.create(spec_for(AuthScheme::OAuth2ClientCredentials), "client-1", "tok");
+        const auto seal = [&](const std::string& plain) {
+            const auto blob = f.codec->encrypt(
+                SecretCodec::SecretId{"outbound_connection_store", "connection", "credential",
+                                      SecretCodec::encode_bigint_pk(id)},
+                as_bytes(plain));
+            REQUIRE(blob.has_value());
+            f.sql("UPDATE outbound_connection_store.connection SET credential = decode('" +
+                  hex(std::string_view{reinterpret_cast<const char*>(blob->data()), blob->size()}) +
+                  "', 'hex')");
+        };
+        const std::string good = oauth_body("oauth2_client_credentials");
+        seal('\x02' + good);
+        const auto opened = f.store->open_credential(f.get(id));
+        REQUIRE(opened.has_value());
+        CHECK(str(opened->user()) == "client-1");
+        CHECK(str(opened->secret()) == "tok");
+
+        const std::vector<std::pair<const char*, std::string>> bad{
+            {"the layout of the other schemes", '\x01' + plain_body("oauth2_client_credentials")},
+            {"the layout of the other schemes, version 2",
+             '\x02' + plain_body("oauth2_client_credentials")},
+            {"version 1 over the long layout", '\x01' + good},
+            {"an unknown version", '\x03' + good},
+            {"no version", good},
+            {"a token host that is not the row's",
+             '\x02' + oauth_body("oauth2_client_credentials", "evil.example.com")},
+            {"a token port that is not the row's",
+             '\x02' + oauth_body("oauth2_client_credentials", "login.example.com", "444")},
+            {"a token path that is not the row's",
+             '\x02' + oauth_body("oauth2_client_credentials", "login.example.com", "443", "/evil")},
+            {"a scheme that is not the row's", '\x02' + oauth_body("bearer_static")},
+            {"a trailing byte", '\x02' + good + "x"},
+            {"a truncated plaintext", '\x02' + good.substr(0, good.size() - 1)},
+        };
+        for (const auto& [what, plain] : bad) {
+            INFO(what);
+            seal(plain);
+            CHECK(f.open_error(id) == Err::CredentialMismatch);
+        }
+    }
+    SECTION("a row of a scheme that binds one destination") {
+        Fixture f;
+        const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "tok");
+        const auto seal = [&](const std::string& plain) {
+            const auto blob = f.codec->encrypt(
+                SecretCodec::SecretId{"outbound_connection_store", "connection", "credential",
+                                      SecretCodec::encode_bigint_pk(id)},
+                as_bytes(plain));
+            REQUIRE(blob.has_value());
+            f.sql("UPDATE outbound_connection_store.connection SET credential = decode('" +
+                  hex(std::string_view{reinterpret_cast<const char*>(blob->data()), blob->size()}) +
+                  "', 'hex')");
+        };
+        seal('\x01' + plain_body("bearer_static"));
+        REQUIRE(f.store->open_credential(f.get(id)).has_value());
+        seal('\x02' + oauth_body("bearer_static"));
+        CHECK(f.open_error(id) == Err::CredentialMismatch);
+        seal('\x01' + oauth_body("bearer_static"));
+        CHECK(f.open_error(id) == Err::CredentialMismatch);
+    }
+}
+
+TEST_CASE("connection store[pg]: a connection and its token endpoint row exist together",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    const auto id = f.create(spec_for(AuthScheme::OAuth2ClientCredentials, "oauth_one"));
+    const auto other = f.create(spec_for(AuthScheme::BearerStatic, "bearer_one"), "", "tok");
+    const auto snapshot = f.get(id);
+
+    SECTION("an endpoint row that is missing is a database error, never a connection without one") {
+        f.sql(std::string{"DELETE FROM "} + kOAuthTable);
+        CHECK(error_of(f.store->get(id)) == Err::DbError);
+        CHECK(error_of(f.store->list()) == Err::DbError);
+        CHECK(error_of(f.store->open_credential(snapshot)) == Err::DbError);
+        CHECK(f.degrades("query_error") >= 3.0);
+    }
+    SECTION("an endpoint row on a connection of another scheme is a database error") {
+        f.sql(std::string{"INSERT INTO "} + kOAuthTable +
+              " (connection_id, token_host, token_port, token_path, client_auth) VALUES (" +
+              std::to_string(other) + ", 'login.example.com', 443, '/t', 'basic')");
+        CHECK(error_of(f.store->get(other)) == Err::DbError);
+        CHECK(error_of(f.store->list()) == Err::DbError);
+        CHECK(f.store->get(id).has_value()); // a read of one id reads that connection only
+    }
+    SECTION("an extra field text the store did not write is a database error") {
+        for (const char* bad : {"a", "a=%zz", "a=b&", "=b"}) {
+            INFO(bad);
+            f.sql(std::string{"UPDATE "} + kOAuthTable + " SET extra = '" + bad + "'");
+            CHECK(error_of(f.store->get(id)) == Err::DbError);
+        }
+        f.sql(std::string{"UPDATE "} + kOAuthTable + " SET extra = 'a=b'");
+        CHECK(f.get(id).spec.oauth.extra == std::vector<OAuthField>{{"a", "b"}});
+    }
+    SECTION("the database refuses an endpoint it cannot hold") {
+        const std::string insert = std::string{"INSERT INTO "} + kOAuthTable +
+                                   " (connection_id, token_host, token_port, token_path, "
+                                   "client_auth) VALUES (" +
+                                   std::to_string(other) + ", 'h.example', ";
+        CHECK(sql_refused(f.dsn(), insert + "0, '/t', 'basic')"));
+        CHECK(sql_refused(f.dsn(), insert + "65536, '/t', 'basic')"));
+        CHECK(sql_refused(f.dsn(), insert + "443, '/t', 'private_key_jwt')"));
+        CHECK(sql_refused(f.dsn(), std::string{"INSERT INTO "} + kOAuthTable +
+                                       " (connection_id, token_host, token_port, token_path, "
+                                       "client_auth) VALUES (99999, 'h.example', 443, '/t', "
+                                       "'basic')")); // no such connection
+        CHECK(sql_refused(f.dsn(), std::string{"INSERT INTO "} + kOAuthTable +
+                                       " (connection_id, token_host, token_port, token_path, "
+                                       "client_auth) VALUES (" +
+                                       std::to_string(id) +
+                                       ", 'h.example', 443, '/t', 'basic')")); // one row each
+    }
+    SECTION("the scheme column accepts the scheme and no other name") {
+        const std::string set = "UPDATE outbound_connection_store.connection SET auth_scheme = '";
+        CHECK(sql_refused(f.dsn(), set + "oauth2' WHERE id = " + std::to_string(id)));
+        CHECK(sql_refused(f.dsn(),
+                          set + "oauth2_client_credentials ' WHERE id = " + std::to_string(id)));
+        CHECK_FALSE(sql_refused(
+            f.dsn(), set + "oauth2_client_credentials' WHERE id = " + std::to_string(id)));
+    }
+    SECTION("deleting a connection deletes its endpoint row") {
+        f.sql("DELETE FROM outbound_connection_store.connection WHERE id = " + std::to_string(id));
+        CHECK(f.value(std::string{"SELECT count(*) FROM "} + kOAuthTable) == "0");
+    }
+}
+
+TEST_CASE("connection store[pg]: a connection and its token endpoint row are written together or "
+          "not at all",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    const auto bearer = f.create(spec_for(AuthScheme::BearerStatic, "bearer_one"), "", "tok");
+    f.sql("CREATE FUNCTION public.refuse_insert() RETURNS trigger LANGUAGE plpgsql AS "
+          "$$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$;"
+          "CREATE TRIGGER refuse_insert BEFORE INSERT ON " +
+          std::string{kOAuthTable} + " FOR EACH ROW EXECUTE FUNCTION public.refuse_insert()");
+
+    const auto spec = spec_for(AuthScheme::OAuth2ClientCredentials, "oauth_one");
+    CHECK(error_of(f.store->create(spec, client("client-1", "sec-ret"))) == Err::DbError);
+    CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "1");
+
+    // A replace that fails after the connection row changed leaves the connection as it was.
+    auto next = spec_for(AuthScheme::OAuth2ClientCredentials, "bearer_one");
+    CHECK(error_of(f.update(bearer, next, client("client-1", "sec-ret"))) == Err::DbError);
+    CHECK(f.get(bearer).spec == spec_for(AuthScheme::BearerStatic, "bearer_one"));
+    REQUIRE(f.store->open_credential(f.get(bearer)).has_value());
 }

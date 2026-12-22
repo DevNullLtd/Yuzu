@@ -1,0 +1,1527 @@
+/**
+ * test_outbound_token.cpp -- PR 3.1 (outbound REST engine): access tokens for connections that
+ * authenticate with the OAuth 2.0 client credentials grant (outbound_token.hpp).
+ *
+ * Three groups. The pure parts (the request builder, the answer parser, the margin) run on their
+ * own. The token source runs over a scripted transport and a fake clock: the cache, the
+ * fingerprint, the failure memory, single-flight with real threads, the proven-token rule and the
+ * metrics. The wire cases send the source's request through the real transport to the fake vendor
+ * on loopback and check what arrives, byte for byte.
+ *
+ * Every leak case looks for the client secret, the client id and the access token in raw, Base64,
+ * URL-encoded and hex form (and the Basic `id:secret` form) in every place a value could land:
+ * faults, audit text, metrics text, log lines and the request body of the Basic style.
+ */
+#include "outbound_token.hpp"
+
+#include "outbound_encoders.hpp"
+#include "outbound_test_support.hpp"
+
+#include "../test_log_capture.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <yuzu/metrics.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+using namespace yuzu::server::outbound;
+using namespace std::chrono_literals;
+using yuzu::server::DestinationPolicy;
+
+namespace {
+
+namespace tst = yuzu::test::outbound;
+namespace fv = yuzu::test::fake_vendor;
+using Clk = std::chrono::steady_clock;
+
+constexpr std::string_view kClientId = "client-id";
+constexpr std::string_view kClientSecret = "s3cret.value~1";
+constexpr std::string_view kToken = "tok.ABC-123_xyz~";
+/// Base64 of "client-id:s3cret.value~1".
+constexpr std::string_view kBasicHeader = "Basic Y2xpZW50LWlkOnMzY3JldC52YWx1ZX4x";
+
+[[nodiscard]] std::span<const std::uint8_t> bytes_of(std::string_view s) {
+    return {reinterpret_cast<const std::uint8_t*>(s.data()), s.size()};
+}
+
+[[nodiscard]] std::string text_of(std::span<const std::uint8_t> b) {
+    return std::string{reinterpret_cast<const char*>(b.data()), b.size()};
+}
+
+[[nodiscard]] Connection make_connection(std::int64_t id = 7, std::int64_t revision = 1) {
+    Connection c;
+    c.id = id;
+    c.revision = revision;
+    c.spec.slug = "records";
+    c.spec.host = "records.example.test";
+    c.spec.port = 443;
+    c.spec.path_prefix = "/api";
+    c.spec.auth = AuthScheme::OAuth2ClientCredentials;
+    c.spec.oauth.token_host = "login.example.test";
+    c.spec.oauth.token_port = 443;
+    c.spec.oauth.token_path = "/oauth/token";
+    c.spec.oauth.client_auth = OAuthClientAuth::Basic;
+    return c;
+}
+
+[[nodiscard]] OpenedCredential opened(std::string_view id, std::string_view secret) {
+    std::string both{id};
+    both += secret;
+    SecureBuffer buf{bytes_of(both)};
+    return OpenedCredential{std::move(buf), 0, id.size(), id.size(), secret.size()};
+}
+
+[[nodiscard]] std::string token_json(std::string_view token, std::optional<int> expires_in = 1799,
+                                     std::string_view extra = {}) {
+    std::string out = "{\"access_token\":\"";
+    out += token;
+    out += "\",\"token_type\":\"Bearer\"";
+    if (expires_in)
+        out += ",\"expires_in\":" + std::to_string(*expires_in);
+    if (!extra.empty()) {
+        out += ',';
+        out += extra;
+    }
+    out += '}';
+    return out;
+}
+
+[[nodiscard]] SendResult answer(int status, std::string body = {}, Headers headers = {}) {
+    SendResult r;
+    r.core.outcome = SendOutcome::Definite;
+    r.core.reason = OutcomeReason::Complete;
+    r.core.status = status;
+    r.core.response_body = std::move(body);
+    r.core.response_headers = std::move(headers);
+    return r;
+}
+
+[[nodiscard]] SendResult no_answer(SendOutcome outcome, OutcomeReason reason) {
+    SendResult r;
+    r.core.outcome = outcome;
+    r.core.reason = reason;
+    return r;
+}
+
+class ScriptedTransport final : public OutboundTransport {
+public:
+    std::function<SendResult(const PreparedRequest&)> handler;
+    std::atomic<int> calls{0};
+    std::mutex mu;
+    std::vector<PreparedRequest> requests;
+    std::vector<Deadline> deadlines;
+
+    SendResult send(const PreparedRequest& request, Deadline deadline) override {
+        {
+            std::lock_guard lock(mu);
+            requests.push_back(request);
+            deadlines.push_back(deadline);
+        }
+        ++calls;
+        return handler(request);
+    }
+};
+
+struct FakeClock {
+    std::atomic<std::int64_t> ns{0};
+    [[nodiscard]] Clk::time_point operator()() const {
+        return Clk::time_point{} + std::chrono::hours(1) + std::chrono::nanoseconds(ns.load());
+    }
+    void advance(std::chrono::nanoseconds d) { ns += d.count(); }
+};
+
+class Gate {
+public:
+    void wait() {
+        std::unique_lock lock(mu_);
+        cv_.wait_for(lock, 10s, [&] { return open_; });
+    }
+    void release() {
+        {
+            std::lock_guard lock(mu_);
+            open_ = true;
+        }
+        cv_.notify_all();
+    }
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool open_ = false;
+};
+
+[[nodiscard]] bool wait_for(const std::function<bool()>& pred,
+                            std::chrono::milliseconds limit = 5s) {
+    const auto end = Clk::now() + limit;
+    while (Clk::now() < end) {
+        if (pred())
+            return true;
+        std::this_thread::sleep_for(2ms);
+    }
+    return pred();
+}
+
+struct Rig {
+    ScriptedTransport transport;
+    FakeClock clock;
+    yuzu::MetricsRegistry metrics;
+    std::atomic<int> opens{0};
+    std::string client_id{kClientId};
+    std::string client_secret{kClientSecret};
+    std::optional<ConnectionError> open_error;
+    std::unique_ptr<OAuthTokenSource> source;
+
+    explicit Rig(std::chrono::milliseconds wait_timeout = 15s) {
+        transport.handler = [](const PreparedRequest&) {
+            return answer(200, token_json(kToken));
+        };
+        source = std::make_unique<OAuthTokenSource>(OAuthTokenSource::Config{
+            .transport = transport,
+            .open = [this](const Connection&) -> std::expected<OpenedCredential, ConnectionError> {
+                ++opens;
+                if (open_error)
+                    return std::unexpected(*open_error);
+                return opened(client_id, client_secret);
+            },
+            .now = [this] { return clock(); },
+            .jitter = {},
+            .metrics = &metrics,
+            .url_scheme = "https",
+            .policy = std::nullopt,
+            .fetch_deadline = 10s,
+            .wait_timeout = wait_timeout});
+        source->seed_metrics();
+    }
+
+    [[nodiscard]] double count(const char* name, const char* key, const char* label) {
+        return metrics.counter(name, {{key, label}}).value();
+    }
+    [[nodiscard]] double fetches(const char* result) {
+        return count("yuzu_server_outbound_token_fetches_total", "result", result);
+    }
+    [[nodiscard]] double cache(const char* result) {
+        return count("yuzu_server_outbound_token_cache_total", "result", result);
+    }
+    [[nodiscard]] double rejections(const char* action) {
+        return count("yuzu_server_outbound_token_rejections_total", "action", action);
+    }
+};
+
+[[nodiscard]] std::string lease_text(const TokenLease& lease) {
+    return text_of(lease.bytes());
+}
+
+// -- leak scan ---------------------------------------------------------------------------------
+
+[[nodiscard]] std::string base64_of(std::string_view in) {
+    constexpr std::string_view kAlphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    std::size_t i = 0;
+    for (; i + 3 <= in.size(); i += 3) {
+        const std::uint32_t n = (static_cast<unsigned char>(in[i]) << 16) |
+                                (static_cast<unsigned char>(in[i + 1]) << 8) |
+                                static_cast<unsigned char>(in[i + 2]);
+        for (const int shift : {18, 12, 6, 0})
+            out.push_back(kAlphabet[(n >> shift) & 0x3F]);
+    }
+    if (const auto rest = in.size() - i; rest > 0) {
+        std::uint32_t n = static_cast<unsigned char>(in[i]) << 16;
+        if (rest == 2)
+            n |= static_cast<unsigned char>(in[i + 1]) << 8;
+        out.push_back(kAlphabet[(n >> 18) & 0x3F]);
+        out.push_back(kAlphabet[(n >> 12) & 0x3F]);
+        out.push_back(rest == 2 ? kAlphabet[(n >> 6) & 0x3F] : '=');
+        out.push_back('=');
+    }
+    return out;
+}
+
+[[nodiscard]] std::string hex_of(std::string_view in, bool upper) {
+    const char* digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    std::string out;
+    for (const char c : in) {
+        out.push_back(digits[(static_cast<unsigned char>(c) >> 4) & 0xF]);
+        out.push_back(digits[static_cast<unsigned char>(c) & 0xF]);
+    }
+    return out;
+}
+
+/// Every spelling of `value` the scan looks for: raw, Base64, URL-encoded, hex in both cases.
+[[nodiscard]] std::vector<std::string> spellings(std::string_view value) {
+    std::vector<std::string> out{std::string{value}, base64_of(value), hex_of(value, false),
+                                 hex_of(value, true)};
+    if (auto encoded = encode_query_value(value))
+        out.push_back(*encoded);
+    return out;
+}
+
+/// The needles of the client secret, the client id, the token and the Basic `id:secret` form.
+[[nodiscard]] std::vector<std::string> all_needles() {
+    std::vector<std::string> out;
+    for (const auto v : {kClientSecret, kClientId, kToken}) {
+        auto s = spellings(v);
+        out.insert(out.end(), s.begin(), s.end());
+    }
+    out.push_back(base64_of(std::string{kClientId} + ":" + std::string{kClientSecret}));
+    return out;
+}
+
+void expect_no_needle(std::string_view haystack, const std::vector<std::string>& needles) {
+    for (const auto& n : needles) {
+        INFO("needle: " << n);
+        CHECK(haystack.find(n) == std::string_view::npos);
+    }
+}
+
+[[nodiscard]] std::string fault_text(const TokenFault& f) {
+    std::string out{token_fault_kind_name(f.kind)};
+    out += ' ';
+    out += connection_error_name(f.credential_error);
+    out += ' ';
+    out += std::to_string(f.retry_in.count());
+    if (f.fetch)
+        out += ' ' + token_fetch_audit_detail(7, *f.fetch);
+    return out;
+}
+
+} // namespace
+
+// ==================================================================================================
+// The request builder
+// ==================================================================================================
+
+TEST_CASE("T-TOK request: the basic style sends the credentials in the header only",
+          "[outbound_token]") {
+    OAuthSettings oauth = make_connection().spec.oauth;
+    const auto request = build_token_request(oauth, "https", DestinationPolicy::public_only(),
+                                             bytes_of(kClientId), bytes_of(kClientSecret));
+    REQUIRE(request.has_value());
+    CHECK(request->url == "https://login.example.test:443/oauth/token");
+    CHECK(request->method == "POST");
+    CHECK(request->content_type == "application/x-www-form-urlencoded");
+    CHECK(request->body == "grant_type=client_credentials");
+    CHECK(request->policy.tier() == DestinationPolicy::AddressTier::PublicOnly);
+    REQUIRE(request->headers.size() == 2);
+    CHECK(request->headers[0] == std::pair<std::string, std::string>{"Accept", "application/json"});
+    CHECK(request->headers[1].first == "Authorization");
+    CHECK(request->headers[1].second == kBasicHeader);
+    expect_no_needle(request->body, all_needles());
+    expect_no_needle(request->url, all_needles());
+}
+
+TEST_CASE(
+    "T-TOK request: the form style sends scope, the credentials and the extra fields in order",
+    "[outbound_token]") {
+    OAuthSettings oauth = make_connection().spec.oauth;
+    oauth.client_auth = OAuthClientAuth::Form;
+    oauth.scope = "read write";
+    oauth.extra = {{"audience", "https://api.example.test/ x"}, {"tenant", "t-1"}};
+    const std::string id = "id&=+%";
+    const std::string secret = "p@ss/w+rd=";
+    const auto request = build_token_request(oauth, "https", DestinationPolicy::public_only(),
+                                             bytes_of(id), bytes_of(secret));
+    REQUIRE(request.has_value());
+    CHECK(request->body ==
+          "grant_type=client_credentials&scope=read%20write&client_id=id%26%3D%2B%25"
+          "&client_secret=p%40ss%2Fw%2Brd%3D&audience=https%3A%2F%2Fapi.example.test%2F%20x"
+          "&tenant=t-1");
+    REQUIRE(request->headers.size() == 1);
+    CHECK(request->headers[0].first == "Accept");
+}
+
+TEST_CASE("T-TOK request: scope and extra fields are sent in the basic style as well",
+          "[outbound_token]") {
+    OAuthSettings oauth = make_connection().spec.oauth;
+    oauth.scope = "a b";
+    oauth.extra = {{"resource", "r 1"}};
+    const auto request = build_token_request(oauth, "https", DestinationPolicy::public_only(),
+                                             bytes_of(kClientId), bytes_of(kClientSecret));
+    REQUIRE(request.has_value());
+    CHECK(request->body == "grant_type=client_credentials&scope=a%20b&resource=r%201");
+}
+
+TEST_CASE("T-TOK request: a credential the style cannot send is refused", "[outbound_token]") {
+    const auto build = [](OAuthClientAuth style, std::string_view id, std::string_view secret) {
+        OAuthSettings oauth = make_connection().spec.oauth;
+        oauth.client_auth = style;
+        return build_token_request(oauth, "https", DestinationPolicy::public_only(), bytes_of(id),
+                                   bytes_of(secret));
+    };
+    SECTION("basic needs unreserved characters only") {
+        CHECK(build(OAuthClientAuth::Basic, "abc", "A-z_0.9~").has_value());
+        CHECK_FALSE(build(OAuthClientAuth::Basic, "a+b", "secret").has_value());
+        CHECK_FALSE(build(OAuthClientAuth::Basic, "abc", "p@ss").has_value());
+        CHECK_FALSE(build(OAuthClientAuth::Basic, "abc", "a%20b").has_value());
+        CHECK(build(OAuthClientAuth::Form, "a+b", "p@ss%20").has_value());
+    }
+    SECTION("empty, out of range, colon in the id, too long") {
+        for (const auto style : {OAuthClientAuth::Basic, OAuthClientAuth::Form}) {
+            CHECK_FALSE(build(style, "", "secret").has_value());
+            CHECK_FALSE(build(style, "id", "").has_value());
+            CHECK_FALSE(build(style, "i d", "secret").has_value());
+            CHECK_FALSE(build(style, "id", "sec\tret").has_value());
+            CHECK_FALSE(build(style, "id", "sec\x7f").has_value());
+            CHECK_FALSE(build(style, "id", "sec\xc3\xa9").has_value());
+            CHECK_FALSE(build(style, "a:b", "secret").has_value());
+            CHECK_FALSE(
+                build(style, std::string(kMaxCredentialUserBytes + 1, 'a'), "s").has_value());
+            CHECK_FALSE(
+                build(style, "id", std::string(kMaxCredentialSecretBytes + 1, 'a')).has_value());
+            CHECK(build(style, std::string(kMaxCredentialUserBytes, 'a'),
+                        std::string(kMaxCredentialSecretBytes, 'b'))
+                      .has_value());
+        }
+    }
+}
+
+TEST_CASE("T-TOK request: the URL carries the scheme, host, port and path", "[outbound_token]") {
+    OAuthSettings oauth = make_connection().spec.oauth;
+    oauth.token_host = "2001:db8::1";
+    oauth.token_port = 8443;
+    oauth.token_path = "/v2/token";
+    const auto request = build_token_request(oauth, "http", DestinationPolicy::legacy_delivery(),
+                                             bytes_of(kClientId), bytes_of(kClientSecret));
+    REQUIRE(request.has_value());
+    CHECK(request->url == "http://[2001:db8::1]:8443/v2/token");
+    CHECK(request->policy.tier() == DestinationPolicy::AddressTier::LegacyDelivery);
+}
+
+TEST_CASE("T-TOK request: the encoder agrees with the engine's query-value encoder",
+          "[outbound_token]") {
+    OAuthSettings oauth = make_connection().spec.oauth;
+    oauth.client_auth = OAuthClientAuth::Form;
+    for (int c = 0x21; c <= 0x7E; ++c) {
+        const std::string secret(1, static_cast<char>(c));
+        const auto request = build_token_request(oauth, "https", DestinationPolicy::public_only(),
+                                                 bytes_of("id"), bytes_of(secret));
+        REQUIRE(request.has_value());
+        const auto expected = encode_query_value(secret);
+        REQUIRE(expected.has_value());
+        INFO("byte " << c);
+        CHECK(request->body ==
+              "grant_type=client_credentials&client_id=id&client_secret=" + *expected);
+    }
+}
+
+// ==================================================================================================
+// The answer parser
+// ==================================================================================================
+
+TEST_CASE("T-TOK response: a well-formed answer is read", "[outbound_token]") {
+    const auto parsed = parse_token_response(token_json(kToken, 1799));
+    REQUIRE(parsed.has_value());
+    CHECK(text_of(parsed->token.span()) == kToken);
+    CHECK(parsed->lifetime == 1799s);
+}
+
+TEST_CASE("T-TOK response: token_type is read without regard to letter case", "[outbound_token]") {
+    for (const char* type : {"bearer", "Bearer", "BEARER", "bEaReR"}) {
+        const std::string body =
+            std::string{"{\"access_token\":\"t\",\"token_type\":\""} + type + "\"}";
+        INFO(type);
+        CHECK(parse_token_response(body).has_value());
+    }
+    for (const char* body :
+         {"{\"access_token\":\"t\",\"token_type\":\"mac\"}",
+          "{\"access_token\":\"t\",\"token_type\":\"Bearer \"}",
+          "{\"access_token\":\"t\",\"token_type\":1}",
+          "{\"access_token\":\"t\",\"token_type\":null}", "{\"access_token\":\"t\"}"}) {
+        INFO(body);
+        const auto parsed = parse_token_response(body);
+        REQUIRE_FALSE(parsed.has_value());
+        CHECK(parsed.error() == TokenParseFault::BadTokenType);
+    }
+}
+
+TEST_CASE("T-TOK response: expires_in is an integer from 1 to 86400, and absent means 300",
+          "[outbound_token]") {
+    const auto with = [](std::string_view value) {
+        return parse_token_response(
+            "{\"access_token\":\"t\",\"token_type\":\"bearer\",\"expires_in\":" +
+            std::string{value} + "}");
+    };
+    CHECK(parse_token_response("{\"access_token\":\"t\",\"token_type\":\"bearer\"}")->lifetime ==
+          kDefaultTokenLifetime);
+    CHECK(kDefaultTokenLifetime == 300s);
+    CHECK(with("1")->lifetime == 1s);
+    CHECK(with("86400")->lifetime == 86400s);
+    for (const char* bad : {"0", "-1", "1.5", "1.0", "\"60\"", "86401", "true", "null",
+                            "18446744073709551615", "1e3", "[]"}) {
+        INFO(bad);
+        const auto parsed = with(bad);
+        REQUIRE_FALSE(parsed.has_value());
+        CHECK(parsed.error() == TokenParseFault::BadExpiresIn);
+    }
+}
+
+TEST_CASE("T-TOK response: the access token is visible ASCII within its bound",
+          "[outbound_token]") {
+    const auto with = [](std::string_view value_json) {
+        return parse_token_response("{\"access_token\":" + std::string{value_json} +
+                                    ",\"token_type\":\"bearer\"}");
+    };
+    CHECK(with("\"ab\\u0043d\"").has_value());
+    CHECK(text_of(with("\"ab\\u0043d\"")->token.span()) == "abCd");
+    CHECK(with("\"" + std::string(kMaxAccessTokenBytes, 'a') + "\"").has_value());
+    CHECK(kMaxAccessTokenBytes + 7 == kMaxHeaderValueBytes);
+    for (const std::string bad :
+         {std::string{"\"\""}, std::string{"\"a b\""}, std::string{"\"a\\tb\""},
+          std::string{"\"a\\u007fb\""}, std::string{"\"a\xc3\xa9\""}, std::string{"null"},
+          std::string{"12"}, std::string{"[\"a\"]"},
+          "\"" + std::string(kMaxAccessTokenBytes + 1, 'a') + "\""}) {
+        INFO(bad.substr(0, 20));
+        const auto parsed = with(bad);
+        REQUIRE_FALSE(parsed.has_value());
+        CHECK(parsed.error() == TokenParseFault::BadAccessToken);
+    }
+    const auto missing = parse_token_response("{\"token_type\":\"bearer\"}");
+    REQUIRE_FALSE(missing.has_value());
+    CHECK(missing.error() == TokenParseFault::NoAccessToken);
+}
+
+TEST_CASE("T-TOK response: other members are ignored and the body shape is strict",
+          "[outbound_token]") {
+    const auto ignored = parse_token_response(
+        token_json(kToken, 60,
+                   "\"refresh_token\":\"r\",\"instance_url\":\"https://elsewhere.example.test\","
+                   "\"scope\":\"x\",\"id\":\"i\",\"signature\":\"s\",\"issued_at\":\"1\","
+                   "\"nested\":{\"a\":[1]}"));
+    REQUIRE(ignored.has_value());
+    CHECK(text_of(ignored->token.span()) == kToken);
+    CHECK(ignored->lifetime == 60s);
+
+    CHECK(parse_token_response("{\"access_token\":\"a\",\"access_token\":\"b\","
+                               "\"token_type\":\"bearer\"}")
+              .error() == TokenParseFault::NotJson);
+    CHECK(parse_token_response("not json").error() == TokenParseFault::NotJson);
+    CHECK(parse_token_response("").error() == TokenParseFault::NotJson);
+    CHECK(parse_token_response("{\"access_token\":\"a\",\"token_type\":\"bearer\"} x").error() ==
+          TokenParseFault::NotJson);
+    CHECK(parse_token_response("[\"a\"]").error() == TokenParseFault::NotObject);
+    CHECK(parse_token_response("\"a\"").error() == TokenParseFault::NotObject);
+
+    const std::string big =
+        token_json(kToken, 60, "\"pad\":\"" + std::string(kMaxTokenResponseBytes, 'x') + "\"");
+    CHECK(parse_token_response(big).error() == TokenParseFault::TooLarge);
+}
+
+// ==================================================================================================
+// Margin and audit text
+// ==================================================================================================
+
+TEST_CASE("T-TOK margin: a quarter of the lifetime, at most 120 seconds", "[outbound_token]") {
+    using D = std::chrono::steady_clock::duration;
+    CHECK(token_margin(1799s) == std::chrono::duration_cast<D>(120s));
+    CHECK(token_margin(480s) == std::chrono::duration_cast<D>(120s));
+    CHECK(token_margin(479s) == std::chrono::duration_cast<D>(119750ms));
+    CHECK(token_margin(300s) == std::chrono::duration_cast<D>(75s));
+    CHECK(token_margin(10s) == std::chrono::duration_cast<D>(2500ms));
+    CHECK(token_margin(1s) == std::chrono::duration_cast<D>(250ms));
+    CHECK(token_margin(86400s) == std::chrono::duration_cast<D>(120s));
+}
+
+TEST_CASE("T-TOK audit detail: ids, a fixed result and a status class only", "[outbound_token]") {
+    CHECK(token_fetch_audit_detail(42, TokenFetchNote{"refused", "4xx"}) ==
+          "connection=42 result=refused status_class=4xx");
+}
+
+// ==================================================================================================
+// The token source: cache and expiry
+// ==================================================================================================
+
+TEST_CASE("T-TOK source: a fetched token is cached and a hit opens no credential",
+          "[outbound_token]") {
+    Rig rig;
+    const Connection c = make_connection();
+    auto first = rig.source->acquire(c);
+    REQUIRE(first.has_value());
+    CHECK(lease_text(*first) == kToken);
+    REQUIRE(first->fetch().has_value());
+    CHECK(first->fetch()->result == "ok");
+    CHECK(first->fetch()->status_class == "2xx");
+    CHECK(rig.transport.calls == 1);
+    CHECK(rig.opens == 1);
+    CHECK(rig.source->cached() == 1);
+
+    auto second = rig.source->acquire(c);
+    REQUIRE(second.has_value());
+    CHECK(lease_text(*second) == kToken);
+    CHECK_FALSE(second->fetch().has_value());
+    CHECK(second->generation() == first->generation());
+    CHECK(rig.transport.calls == 1);
+    CHECK(rig.opens == 1);
+    CHECK(rig.cache("miss") == 1);
+    CHECK(rig.cache("hit") == 1);
+    CHECK(rig.fetches("ok") == 1);
+    CHECK(rig.metrics.gauge("yuzu_server_outbound_tokens_cached").value() == 1.0);
+}
+
+TEST_CASE("T-TOK source: the token is replaced from the margin before its expiry",
+          "[outbound_token]") {
+    Rig rig;
+    const Connection c = make_connection();
+    REQUIRE(rig.source->acquire(c).has_value());
+    rig.clock.advance(1678s);
+    REQUIRE(rig.source->acquire(c).has_value());
+    CHECK(rig.transport.calls == 1);
+    rig.clock.advance(1s); // 1679 s: 1799 - 120
+    auto renewed = rig.source->acquire(c);
+    REQUIRE(renewed.has_value());
+    CHECK(renewed->fetch().has_value());
+    CHECK(rig.transport.calls == 2);
+    CHECK(rig.opens == 2);
+}
+
+TEST_CASE("T-TOK source: an answer without expires_in lives 300 seconds less its margin",
+          "[outbound_token]") {
+    Rig rig;
+    rig.transport.handler = [](const PreparedRequest&) {
+        return answer(200, token_json(kToken, std::nullopt));
+    };
+    const Connection c = make_connection();
+    REQUIRE(rig.source->acquire(c).has_value());
+    rig.clock.advance(224s);
+    REQUIRE(rig.source->acquire(c).has_value());
+    CHECK(rig.transport.calls == 1);
+    rig.clock.advance(1s); // 225 s: 300 - 75
+    REQUIRE(rig.source->acquire(c).has_value());
+    CHECK(rig.transport.calls == 2);
+}
+
+TEST_CASE("T-TOK source: the lifetime counts from before the request was sent",
+          "[outbound_token]") {
+    Rig rig;
+    rig.transport.handler = [&rig](const PreparedRequest&) {
+        rig.clock.advance(100s); // the answer took 100 seconds
+        return answer(200, token_json(kToken, 1799));
+    };
+    const Connection c = make_connection();
+    REQUIRE(rig.source->acquire(c).has_value());
+    rig.clock.advance(1578s); // 100 + 1578 = 1678 s after the fetch began
+    REQUIRE(rig.source->acquire(c).has_value());
+    CHECK(rig.transport.calls == 1);
+    rig.clock.advance(1s); // 1679 s after it began
+    REQUIRE(rig.source->acquire(c).has_value());
+    CHECK(rig.transport.calls == 2);
+}
+
+TEST_CASE("T-TOK source: a change to any covered field drops the entry", "[outbound_token]") {
+    Rig rig;
+    const Connection base = make_connection();
+    REQUIRE(rig.source->acquire(base).has_value());
+    REQUIRE(rig.source->acquire(base).has_value());
+    CHECK(rig.transport.calls == 1);
+
+    const std::vector<std::pair<const char*, std::function<void(Connection&)>>> changes = {
+        {"revision",
+         [](Connection& c) {
+             c.revision += 1;
+         }},
+        {"host",
+         [](Connection& c) {
+             c.spec.host = "other.example.test";
+         }},
+        {"port",
+         [](Connection& c) {
+             c.spec.port = 8443;
+         }},
+        {"path prefix",
+         [](Connection& c) {
+             c.spec.path_prefix = "/v2";
+         }},
+        {"token host",
+         [](Connection& c) {
+             c.spec.oauth.token_host = "other-login.example.test";
+         }},
+        {"token port",
+         [](Connection& c) {
+             c.spec.oauth.token_port = 8443;
+         }},
+        {"token path",
+         [](Connection& c) {
+             c.spec.oauth.token_path = "/v2/token";
+         }},
+    };
+    for (const auto& [what, change] : changes) {
+        INFO(what);
+        const int before = rig.transport.calls;
+        Connection changed = base;
+        change(changed);
+        auto lease = rig.source->acquire(changed);
+        REQUIRE(lease.has_value());
+        CHECK(lease->fetch().has_value());
+        CHECK(rig.transport.calls == before + 1);
+        REQUIRE(rig.source->acquire(changed).has_value());
+        CHECK(rig.transport.calls == before + 1);
+    }
+}
+
+TEST_CASE("T-TOK source: a connection that does not use this scheme gets no token",
+          "[outbound_token]") {
+    Rig rig;
+    Connection c = make_connection();
+    c.spec.auth = AuthScheme::BearerStatic;
+    const auto lease = rig.source->acquire(c);
+    REQUIRE_FALSE(lease.has_value());
+    CHECK(lease.error().kind == TokenFaultKind::Credential);
+    CHECK(lease.error().credential_error == ConnectionError::CredentialMismatch);
+    CHECK(rig.transport.calls == 0);
+    CHECK(rig.opens == 0);
+}
+
+TEST_CASE("T-TOK source: forget drops the entry and a lease in use keeps its bytes",
+          "[outbound_token]") {
+    Rig rig;
+    const Connection c = make_connection();
+    auto lease = rig.source->acquire(c);
+    REQUIRE(lease.has_value());
+    CHECK(rig.source->cached() == 1);
+    rig.source->forget(c.id);
+    CHECK(rig.source->cached() == 0);
+    CHECK(lease_text(*lease) == kToken);
+    rig.source->forget(999); // an unknown id is nothing
+    REQUIRE(rig.source->acquire(c).has_value());
+    CHECK(rig.transport.calls == 2);
+}
+
+TEST_CASE("T-TOK source: at most 1000 entries are held", "[outbound_token]") {
+    Rig rig;
+    for (std::int64_t id = 1; id <= static_cast<std::int64_t>(kMaxConnections) + 1; ++id)
+        REQUIRE(rig.source->acquire(make_connection(id)).has_value());
+    CHECK(rig.source->cached() == kMaxConnections);
+    const int calls = rig.transport.calls;
+    auto newest =
+        rig.source->acquire(make_connection(static_cast<std::int64_t>(kMaxConnections) + 1));
+    REQUIRE(newest.has_value());
+    CHECK_FALSE(newest->fetch().has_value());
+    CHECK(rig.transport.calls == calls);
+    // The entry that expires first went to make room.
+    auto evicted = rig.source->acquire(make_connection(1));
+    REQUIRE(evicted.has_value());
+    CHECK(evicted->fetch().has_value());
+    CHECK(rig.source->cached() == kMaxConnections);
+}
+
+TEST_CASE("T-TOK source: an expired entry is dropped before a live one is evicted",
+          "[outbound_token]") {
+    Rig rig;
+    rig.transport.handler = [](const PreparedRequest&) {
+        return answer(200, token_json(kToken, 10));
+    };
+    for (std::int64_t id = 1; id <= 3; ++id)
+        REQUIRE(rig.source->acquire(make_connection(id)).has_value());
+    rig.clock.advance(60s);
+    for (std::int64_t id = 4; id <= static_cast<std::int64_t>(kMaxConnections) + 3; ++id)
+        REQUIRE(rig.source->acquire(make_connection(id)).has_value());
+    CHECK(rig.source->cached() == kMaxConnections);
+    const int calls = rig.transport.calls;
+    auto kept = rig.source->acquire(make_connection(4)); // created after the advance: still held
+    REQUIRE(kept.has_value());
+    CHECK_FALSE(kept->fetch().has_value());
+    CHECK(rig.transport.calls == calls);
+}
+
+// ==================================================================================================
+// The token source: failures
+// ==================================================================================================
+
+TEST_CASE("T-TOK source: each answer of the endpoint is classified", "[outbound_token]") {
+    struct Row {
+        const char* what;
+        SendResult result;
+        TokenFaultKind kind;
+        std::chrono::seconds retry_in;
+        const char* label;
+        const char* status_class;
+    };
+    const std::vector<Row> rows = {
+        {"401", answer(401, "{\"error\":\"invalid_client\"}"), TokenFaultKind::Refused, kAuthHold,
+         "refused", "4xx"},
+        {"403", answer(403), TokenFaultKind::Refused, kAuthHold, "refused", "4xx"},
+        {"400", answer(400, "{\"error\":\"invalid_grant\"}"), TokenFaultKind::Refused, kAuthHold,
+         "refused", "4xx"},
+        {"404", answer(404), TokenFaultKind::Refused, kAuthHold, "refused", "4xx"},
+        {"500", answer(500), TokenFaultKind::Unavailable, 5s, "unavailable", "5xx"},
+        {"503", answer(503), TokenFaultKind::Unavailable, 5s, "unavailable", "5xx"},
+        {"408", answer(408), TokenFaultKind::Unavailable, 5s, "unavailable", "4xx"},
+        {"425", answer(425), TokenFaultKind::Unavailable, 5s, "unavailable", "4xx"},
+        {"429", answer(429), TokenFaultKind::Unavailable, 5s, "unavailable", "4xx"},
+        {"200 with no JSON", answer(200, "<html>"), TokenFaultKind::InvalidResponse, 5s,
+         "invalid_response", "2xx"},
+        {"200 with no token", answer(200, "{\"token_type\":\"bearer\"}"),
+         TokenFaultKind::InvalidResponse, 5s, "invalid_response", "2xx"},
+        {"200 with a mac token", answer(200, "{\"access_token\":\"t\",\"token_type\":\"mac\"}"),
+         TokenFaultKind::InvalidResponse, 5s, "invalid_response", "2xx"},
+        {"201", answer(201, token_json(kToken)), TokenFaultKind::InvalidResponse, 5s,
+         "invalid_response", "2xx"},
+        {"204", answer(204), TokenFaultKind::InvalidResponse, 5s, "invalid_response", "2xx"},
+        {"302", answer(302, "", {{"Location", "https://elsewhere.example.test/"}}),
+         TokenFaultKind::InvalidResponse, 5s, "invalid_response", "3xx"},
+        {"not sent", no_answer(SendOutcome::NotSent, OutcomeReason::DestinationRefused),
+         TokenFaultKind::Unavailable, 5s, "unavailable", "none"},
+        {"ambiguous", no_answer(SendOutcome::Ambiguous, OutcomeReason::DeadlineExceeded),
+         TokenFaultKind::Unavailable, 5s, "unavailable", "none"},
+    };
+    for (const auto& row : rows) {
+        INFO(row.what);
+        Rig rig;
+        rig.transport.handler = [&row](const PreparedRequest&) {
+            return row.result;
+        };
+        const auto lease = rig.source->acquire(make_connection());
+        REQUIRE_FALSE(lease.has_value());
+        CHECK(lease.error().kind == row.kind);
+        CHECK(lease.error().retry_in == row.retry_in);
+        REQUIRE(lease.error().fetch.has_value());
+        CHECK(lease.error().fetch->result == row.label);
+        CHECK(lease.error().fetch->status_class == row.status_class);
+        CHECK(rig.source->cached() == 0);
+        CHECK(rig.fetches(row.label) == 1);
+    }
+}
+
+TEST_CASE("T-TOK source: an unusable answer of the endpoint is decided by status, not by text",
+          "[outbound_token]") {
+    Rig rig;
+    rig.transport.handler = [](const PreparedRequest&) {
+        return answer(401, "{\"error\":\"server_error\",\"error_description\":\"" +
+                               std::string{kClientSecret} + " " + std::string{kToken} + "\"}");
+    };
+    const auto lease = rig.source->acquire(make_connection());
+    REQUIRE_FALSE(lease.has_value());
+    CHECK(lease.error().kind == TokenFaultKind::Refused);
+    expect_no_needle(fault_text(lease.error()), all_needles());
+    expect_no_needle(rig.metrics.serialize(), all_needles());
+}
+
+TEST_CASE("T-TOK source: the wait after a failure is the backoff, raised to Retry-After",
+          "[outbound_token]") {
+    SECTION("the backoff doubles to its cap and a success starts it over") {
+        Rig rig;
+        bool failing = true;
+        rig.transport.handler = [&failing](const PreparedRequest&) {
+            return failing ? answer(500) : answer(200, token_json(kToken, 5));
+        };
+        const Connection c = make_connection();
+        for (const int want : {5, 10, 20, 40, 80, 160, 320, 640, 900, 900}) {
+            const auto lease = rig.source->acquire(c);
+            REQUIRE_FALSE(lease.has_value());
+            CHECK(lease.error().retry_in == std::chrono::seconds{want});
+            rig.clock.advance(std::chrono::seconds{want});
+        }
+        failing = false;
+        REQUIRE(rig.source->acquire(c).has_value());
+        rig.clock.advance(10s); // the 5 s token is stale
+        failing = true;
+        const auto again = rig.source->acquire(c);
+        REQUIRE_FALSE(again.has_value());
+        CHECK(again.error().retry_in == 5s);
+    }
+    SECTION("a longer Retry-After is the floor, a shorter one changes nothing") {
+        Rig rig;
+        rig.transport.handler = [](const PreparedRequest&) {
+            return answer(503, "", {{"Retry-After", "120"}});
+        };
+        const Connection c = make_connection();
+        CHECK(rig.source->acquire(c).error().retry_in == 120s);
+        rig.clock.advance(120s);
+        rig.transport.handler = [](const PreparedRequest&) {
+            return answer(503, "", {{"Retry-After", "1"}});
+        };
+        CHECK(rig.source->acquire(c).error().retry_in == 10s);
+    }
+    SECTION("a refused client waits fifteen minutes whatever Retry-After says") {
+        Rig rig;
+        rig.transport.handler = [](const PreparedRequest&) {
+            return answer(401, "", {{"Retry-After", "1"}});
+        };
+        CHECK(rig.source->acquire(make_connection()).error().retry_in == kAuthHold);
+    }
+}
+
+TEST_CASE("T-TOK source: a failure is remembered and no call is made inside its wait",
+          "[outbound_token]") {
+    Rig rig;
+    rig.transport.handler = [](const PreparedRequest&) {
+        return answer(500);
+    };
+    const Connection c = make_connection();
+    const auto first = rig.source->acquire(c);
+    REQUIRE_FALSE(first.has_value());
+    REQUIRE(first.error().fetch.has_value());
+    CHECK(rig.transport.calls == 1);
+
+    rig.clock.advance(1s);
+    for (int i = 0; i < 20; ++i) {
+        const auto again = rig.source->acquire(c);
+        REQUIRE_FALSE(again.has_value());
+        CHECK(again.error().kind == TokenFaultKind::Unavailable);
+        CHECK(again.error().retry_in == 4s);
+        CHECK_FALSE(again.error().fetch.has_value());
+    }
+    CHECK(rig.transport.calls == 1);
+    CHECK(rig.opens == 1);
+
+    rig.clock.advance(3s + 500ms);
+    CHECK(rig.source->acquire(c).error().retry_in == 1s); // half a second left rounds up
+    rig.clock.advance(500ms);
+    CHECK(rig.source->acquire(c).error().retry_in == 10s);
+    CHECK(rig.transport.calls == 2);
+}
+
+TEST_CASE("T-TOK source: a refused client is held fifteen minutes without a call",
+          "[outbound_token]") {
+    Rig rig;
+    rig.transport.handler = [](const PreparedRequest&) {
+        return answer(401);
+    };
+    const Connection c = make_connection();
+    REQUIRE_FALSE(rig.source->acquire(c).has_value());
+    rig.clock.advance(899s);
+    const auto held = rig.source->acquire(c);
+    REQUIRE_FALSE(held.has_value());
+    CHECK(held.error().kind == TokenFaultKind::Refused);
+    CHECK(held.error().retry_in == 1s);
+    CHECK(rig.transport.calls == 1);
+    rig.clock.advance(1s);
+    REQUIRE_FALSE(rig.source->acquire(c).has_value());
+    CHECK(rig.transport.calls == 2);
+}
+
+TEST_CASE("T-TOK source: a changed connection clears the failure memory", "[outbound_token]") {
+    Rig rig;
+    bool failing = true;
+    rig.transport.handler = [&failing](const PreparedRequest&) {
+        return failing ? answer(401) : answer(200, token_json(kToken));
+    };
+    Connection c = make_connection();
+    REQUIRE_FALSE(rig.source->acquire(c).has_value());
+    failing = false;
+    c.revision += 1; // an administrator fixed the connection
+    REQUIRE(rig.source->acquire(c).has_value());
+    CHECK(rig.transport.calls == 2);
+}
+
+TEST_CASE("T-TOK source: a credential that cannot be opened is reported as it is, not remembered",
+          "[outbound_token]") {
+    Rig rig;
+    for (const auto error :
+         {ConnectionError::CredentialUnavailable, ConnectionError::CredentialMismatch,
+          ConnectionError::CredentialMissing, ConnectionError::Changed,
+          ConnectionError::NotFound}) {
+        rig.open_error = error;
+        const int opens = rig.opens;
+        const auto lease = rig.source->acquire(make_connection());
+        REQUIRE_FALSE(lease.has_value());
+        CHECK(lease.error().kind == TokenFaultKind::Credential);
+        CHECK(lease.error().credential_error == error);
+        CHECK(lease.error().retry_in == 0s);
+        CHECK_FALSE(lease.error().fetch.has_value());
+        CHECK(rig.opens == opens + 1);
+    }
+    CHECK(rig.transport.calls == 0);
+    rig.open_error.reset();
+    REQUIRE(rig.source->acquire(make_connection()).has_value());
+}
+
+TEST_CASE("T-TOK source: a credential the style cannot send makes no call", "[outbound_token]") {
+    Rig rig;
+    rig.client_secret = "has+reserved@bytes";
+    const auto lease = rig.source->acquire(make_connection());
+    REQUIRE_FALSE(lease.has_value());
+    CHECK(lease.error().kind == TokenFaultKind::Refused);
+    CHECK(lease.error().retry_in == kAuthHold);
+    CHECK_FALSE(lease.error().fetch.has_value());
+    CHECK(rig.transport.calls == 0);
+}
+
+TEST_CASE("T-TOK source: the call is bounded by the fetch deadline and carries the request",
+          "[outbound_token]") {
+    Rig rig;
+    const auto before = Clk::now();
+    REQUIRE(rig.source->acquire(make_connection()).has_value());
+    const auto after = Clk::now();
+    REQUIRE(rig.transport.requests.size() == 1);
+    const auto& request = rig.transport.requests[0];
+    CHECK(request.url == "https://login.example.test:443/oauth/token");
+    CHECK(request.body == "grant_type=client_credentials");
+    CHECK(request.policy.tier() == DestinationPolicy::AddressTier::PublicOnly);
+    REQUIRE(rig.transport.deadlines.size() == 1);
+    CHECK(rig.transport.deadlines[0].at >= before + kTokenFetchDeadline);
+    CHECK(rig.transport.deadlines[0].at <= after + kTokenFetchDeadline);
+}
+
+// ==================================================================================================
+// Rejected and accepted tokens
+// ==================================================================================================
+
+TEST_CASE("T-TOK reject: a token never accepted is dropped and the caller holds",
+          "[outbound_token]") {
+    Rig rig;
+    const Connection c = make_connection();
+    auto lease = rig.source->acquire(c);
+    REQUIRE(lease.has_value());
+    CHECK(rig.source->report_rejected(c.id, lease->generation()) == RejectAction::Hold);
+    CHECK(rig.source->cached() == 0);
+    CHECK(rig.rejections("hold") == 1);
+    CHECK(rig.rejections("refresh") == 0);
+    auto next = rig.source->acquire(c);
+    REQUIRE(next.has_value());
+    CHECK(next->generation() != lease->generation());
+}
+
+TEST_CASE("T-TOK reject: a token that was accepted before is dropped and refreshed",
+          "[outbound_token]") {
+    Rig rig;
+    const Connection c = make_connection();
+    auto lease = rig.source->acquire(c);
+    REQUIRE(lease.has_value());
+    rig.source->report_accepted(c.id, lease->generation());
+    CHECK(rig.source->report_rejected(c.id, lease->generation()) == RejectAction::Refresh);
+    CHECK(rig.source->cached() == 0);
+    CHECK(rig.rejections("refresh") == 1);
+    // The new token has not been accepted yet: one early retry per token, no more.
+    auto next = rig.source->acquire(c);
+    REQUIRE(next.has_value());
+    CHECK(rig.transport.calls == 2);
+    CHECK(rig.source->report_rejected(c.id, next->generation()) == RejectAction::Hold);
+}
+
+TEST_CASE("T-TOK reject: a generation that is not the cached one changes nothing",
+          "[outbound_token]") {
+    Rig rig;
+    const Connection c = make_connection();
+    auto lease = rig.source->acquire(c);
+    REQUIRE(lease.has_value());
+    rig.source->report_accepted(c.id, lease->generation() + 100); // another token's acceptance
+    CHECK(rig.source->report_rejected(c.id, lease->generation() + 100) == RejectAction::Hold);
+    CHECK(rig.source->cached() == 1);
+    // The acceptance of another generation did not prove this token.
+    CHECK(rig.source->report_rejected(c.id, lease->generation()) == RejectAction::Hold);
+    CHECK(rig.source->report_rejected(12345, 1) == RejectAction::Hold);
+}
+
+// ==================================================================================================
+// Single-flight, with real threads
+// ==================================================================================================
+
+namespace {
+
+using Result = std::expected<TokenLease, TokenFault>;
+
+/// Runs `n` callers of `acquire(c)` at once and returns their results once `release` was called
+/// after the first transport call began.
+[[nodiscard]] std::vector<std::optional<Result>> run_callers(Rig& rig, Gate& gate,
+                                                             const Connection& c, int n) {
+    std::vector<std::optional<Result>> results(static_cast<std::size_t>(n));
+    std::atomic<int> entered{0};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < n; ++i) {
+        threads.emplace_back([&, i] {
+            ++entered;
+            results[static_cast<std::size_t>(i)].emplace(rig.source->acquire(c));
+        });
+    }
+    CHECK(wait_for([&] { return entered == n; }));
+    CHECK(wait_for([&] { return rig.transport.calls >= 1; }));
+    std::this_thread::sleep_for(150ms); // the others reach the wait
+    gate.release();
+    for (auto& t : threads)
+        t.join();
+    return results;
+}
+
+} // namespace
+
+TEST_CASE("T-TOK single-flight: sixteen callers make one call and share its token",
+          "[outbound_token]") {
+    Rig rig;
+    Gate gate;
+    rig.transport.handler = [&gate](const PreparedRequest&) {
+        gate.wait();
+        return answer(200, token_json(kToken));
+    };
+    const auto results = run_callers(rig, gate, make_connection(), 16);
+    CHECK(rig.transport.calls == 1);
+    CHECK(rig.opens == 1);
+    int fetchers = 0;
+    std::uint64_t generation = 0;
+    for (const auto& r : results) {
+        REQUIRE(r.has_value());
+        REQUIRE(r->has_value());
+        CHECK(lease_text(**r) == kToken);
+        if ((*r)->fetch())
+            ++fetchers;
+        if (generation == 0)
+            generation = (*r)->generation();
+        CHECK((*r)->generation() == generation);
+    }
+    CHECK(fetchers == 1);
+    CHECK(rig.cache("miss") == 1);
+    CHECK(rig.cache("joined") + rig.cache("hit") == 15);
+    CHECK(rig.cache("joined") >= 1);
+}
+
+TEST_CASE("T-TOK single-flight: when the call fails every caller gets the fault, from one call",
+          "[outbound_token]") {
+    Rig rig;
+    Gate gate;
+    rig.transport.handler = [&gate](const PreparedRequest&) {
+        gate.wait();
+        return answer(503);
+    };
+    const auto results = run_callers(rig, gate, make_connection(), 16);
+    CHECK(rig.transport.calls == 1);
+    int fetchers = 0;
+    for (const auto& r : results) {
+        REQUIRE(r.has_value());
+        REQUIRE_FALSE(r->has_value());
+        CHECK(r->error().kind == TokenFaultKind::Unavailable);
+        CHECK(r->error().retry_in >= 1s);
+        if (r->error().fetch)
+            ++fetchers;
+    }
+    CHECK(fetchers == 1);
+}
+
+TEST_CASE("T-TOK single-flight: a caller that waits too long is told to wait, and starts no call",
+          "[outbound_token]") {
+    Rig rig{100ms};
+    Gate gate;
+    rig.transport.handler = [&gate](const PreparedRequest&) {
+        gate.wait();
+        return answer(200, token_json(kToken));
+    };
+    std::optional<Result> first;
+    std::thread fetcher([&] { first.emplace(rig.source->acquire(make_connection())); });
+    REQUIRE(wait_for([&] { return rig.transport.calls == 1; }));
+
+    const auto started = Clk::now();
+    const auto waited = rig.source->acquire(make_connection());
+    const auto took = Clk::now() - started;
+    REQUIRE_FALSE(waited.has_value());
+    CHECK(waited.error().kind == TokenFaultKind::Unavailable);
+    CHECK(waited.error().retry_in == kTokenWaitFault);
+    CHECK_FALSE(waited.error().fetch.has_value());
+    CHECK(took >= 90ms);
+    CHECK(took < 5s);
+    CHECK(rig.transport.calls == 1);
+
+    gate.release();
+    fetcher.join();
+    REQUIRE(first.has_value());
+    CHECK(first->has_value());
+}
+
+TEST_CASE("T-TOK single-flight: an exception in the call resets the entry and wakes the waiters",
+          "[outbound_token]") {
+    Rig rig;
+    Gate gate;
+    rig.transport.handler = [&gate](const PreparedRequest&) -> SendResult {
+        gate.wait();
+        throw std::runtime_error("transport blew up");
+    };
+    std::atomic<bool> threw{false};
+    std::thread fetcher([&] {
+        try {
+            (void)rig.source->acquire(make_connection());
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+    });
+    REQUIRE(wait_for([&] { return rig.transport.calls == 1; }));
+    std::optional<Result> waiter_result;
+    std::thread waiter([&] { waiter_result.emplace(rig.source->acquire(make_connection())); });
+    std::this_thread::sleep_for(100ms);
+    gate.release();
+    fetcher.join();
+    waiter.join();
+
+    CHECK(threw.load());
+    REQUIRE(waiter_result.has_value());
+    REQUIRE_FALSE(waiter_result->has_value());
+    CHECK(waiter_result->error().kind == TokenFaultKind::Unavailable);
+    CHECK(waiter_result->error().retry_in == kTokenWaitFault);
+    CHECK(rig.transport.calls == 1);
+
+    // The entry is usable again once the short wait is over.
+    rig.transport.handler = [](const PreparedRequest&) {
+        return answer(200, token_json(kToken));
+    };
+    rig.clock.advance(kTokenWaitFault);
+    REQUIRE(rig.source->acquire(make_connection()).has_value());
+    CHECK(rig.transport.calls == 2);
+}
+
+TEST_CASE("T-TOK single-flight: two connections fetch at the same time", "[outbound_token]") {
+    Rig rig;
+    std::mutex mu;
+    std::condition_variable cv;
+    int inflight = 0;
+    int peak = 0;
+    rig.transport.handler = [&](const PreparedRequest&) {
+        std::unique_lock lock(mu);
+        ++inflight;
+        peak = std::max(peak, inflight);
+        cv.notify_all();
+        cv.wait_for(lock, 5s, [&] { return inflight >= 2; });
+        return answer(200, token_json(kToken));
+    };
+    std::optional<Result> a;
+    std::optional<Result> b;
+    std::thread ta([&] { a.emplace(rig.source->acquire(make_connection(1))); });
+    std::thread tb([&] { b.emplace(rig.source->acquire(make_connection(2))); });
+    ta.join();
+    tb.join();
+    REQUIRE(a.has_value());
+    REQUIRE(b.has_value());
+    CHECK(a->has_value());
+    CHECK(b->has_value());
+    CHECK(peak == 2);
+    CHECK(rig.transport.calls == 2);
+}
+
+// ==================================================================================================
+// Metrics and the leak scan
+// ==================================================================================================
+
+TEST_CASE("T-TOK metrics: the four series are described and pre-seeded", "[outbound_token]") {
+    Rig rig;
+    const std::string text = rig.metrics.serialize();
+    for (const char* name :
+         {"yuzu_server_outbound_token_fetches_total", "yuzu_server_outbound_token_cache_total",
+          "yuzu_server_outbound_token_rejections_total", "yuzu_server_outbound_tokens_cached"}) {
+        INFO(name);
+        CHECK(text.find(std::string{"# HELP "} + name + " ") != std::string::npos);
+    }
+    for (const char* label : {"\"ok\"", "\"refused\"", "\"unavailable\"", "\"invalid_response\"",
+                              "\"hit\"", "\"miss\"", "\"joined\"", "\"refresh\"", "\"hold\""}) {
+        INFO(label);
+        CHECK(text.find(label) != std::string::npos);
+    }
+    CHECK(std::ranges::all_of(text, [](char c) { return static_cast<unsigned char>(c) < 0x80; }));
+}
+
+TEST_CASE(
+    "T-TOK leak: no secret, id or token reaches a fault, an audit text, a metric or a log line",
+    "[outbound_token][security]") {
+    yuzu::test::LogCapture logs;
+    {
+        Rig rig;
+        const Connection c = make_connection();
+        std::vector<std::string> seen;
+        auto lease = rig.source->acquire(c);
+        REQUIRE(lease.has_value());
+        REQUIRE(lease->fetch().has_value());
+        seen.push_back(token_fetch_audit_detail(c.id, *lease->fetch()));
+        rig.source->report_accepted(c.id, lease->generation());
+        (void)rig.source->report_rejected(c.id, lease->generation());
+
+        rig.transport.handler = [](const PreparedRequest&) {
+            return answer(400,
+                          "{\"error\":\"invalid_client\",\"error_description\":\"" +
+                              std::string{kClientSecret} + " " + std::string{kClientId} + " " +
+                              std::string{kToken} + "\"}",
+                          {{"X-Echo", std::string{kClientSecret}}});
+        };
+        const auto refused = rig.source->acquire(c);
+        REQUIRE_FALSE(refused.has_value());
+        seen.push_back(fault_text(refused.error()));
+        rig.open_error = ConnectionError::CredentialMismatch;
+        rig.clock.advance(kAuthHold);
+        const auto mismatch = rig.source->acquire(make_connection(8));
+        REQUIRE_FALSE(mismatch.has_value());
+        seen.push_back(fault_text(mismatch.error()));
+        seen.push_back(rig.metrics.serialize());
+
+        const auto needles = all_needles();
+        for (const auto& s : seen)
+            expect_no_needle(s, needles);
+    }
+    logs.stop();
+    expect_no_needle(logs.text(), all_needles());
+}
+
+// ==================================================================================================
+// The wire: the real transport against the fake vendor
+// ==================================================================================================
+
+namespace {
+
+[[nodiscard]] std::vector<std::string> header_values_of(const std::string& head,
+                                                        std::string_view name) {
+    std::vector<std::string> out;
+    std::size_t at = head.find("\r\n");
+    while (at != std::string::npos) {
+        const std::size_t start = at + 2;
+        const std::size_t end = head.find("\r\n", start);
+        if (end == std::string::npos || end == start)
+            break;
+        const std::string line = head.substr(start, end - start);
+        const auto colon = line.find(':');
+        if (colon != std::string::npos && line.size() > name.size() &&
+            std::equal(name.begin(), name.end(), line.begin(),
+                       [](char a, char b) {
+                           return std::tolower(static_cast<unsigned char>(a)) ==
+                                  std::tolower(static_cast<unsigned char>(b));
+                       }) &&
+            colon == name.size()) {
+            auto v = line.substr(colon + 1);
+            while (!v.empty() && v.front() == ' ')
+                v.erase(v.begin());
+            out.push_back(v);
+        }
+        at = end;
+    }
+    return out;
+}
+
+struct WireRig {
+    std::unique_ptr<fv::Listener> listener;
+    std::unique_ptr<HttplibOutboundTransport> transport;
+    std::unique_ptr<OAuthTokenSource> source;
+    std::string client_id{"wire-client"};
+    std::string client_secret{"Wire-Secret_9"};
+
+    explicit WireRig(fv::ListenerOptions options, std::chrono::milliseconds deadline = 3s) {
+        listener = std::make_unique<fv::Listener>(std::move(options));
+        REQUIRE(listener->ok());
+        transport = std::make_unique<HttplibOutboundTransport>(
+            tst::test_config(), tst::fixed_lookup({"127.0.0.1"}),
+            std::make_shared<tst::net::ResolverPool>());
+        source = std::make_unique<OAuthTokenSource>(OAuthTokenSource::Config{
+            .transport = *transport,
+            .open = [this](const Connection&) -> std::expected<OpenedCredential, ConnectionError> {
+                return opened(client_id, client_secret);
+            },
+            .now = {},
+            .jitter = {},
+            .metrics = nullptr,
+            .url_scheme = "http",
+            .policy = DestinationPolicy::legacy_delivery(),
+            .fetch_deadline = deadline,
+            .wait_timeout = 15s});
+    }
+
+    [[nodiscard]] Connection connection(OAuthClientAuth style = OAuthClientAuth::Basic,
+                                        std::string path = "/oauth/token") const {
+        Connection c = make_connection();
+        c.spec.oauth.token_host = "127.0.0.1";
+        c.spec.oauth.token_port = static_cast<std::uint16_t>(listener->port());
+        c.spec.oauth.token_path = std::move(path);
+        c.spec.oauth.client_auth = style;
+        return c;
+    }
+
+    [[nodiscard]] std::vector<fv::ConnectionRecord> records(std::size_t n) const {
+        return tst::settled(*listener, n);
+    }
+};
+
+[[nodiscard]] fv::ListenerOptions answering(fv::Script script) {
+    fv::ListenerOptions options;
+    options.fallback = std::move(script);
+    return options;
+}
+
+} // namespace
+
+TEST_CASE("T-TOK wire: the basic style on the wire", "[outbound_token][outbound_contract]") {
+    WireRig rig{answering(fv::Script::token_response("wire-token-1", 1799))};
+    const auto lease = rig.source->acquire(rig.connection());
+    REQUIRE(lease.has_value());
+    CHECK(lease_text(*lease) == "wire-token-1");
+
+    const auto cs = rig.records(1);
+    REQUIRE(cs.size() == 1);
+    const auto& head = cs[0].request_head;
+    CHECK(head.substr(0, head.find("\r\n")) == "POST /oauth/token HTTP/1.1");
+    CHECK(header_values_of(head, "Authorization") ==
+          std::vector<std::string>{"Basic d2lyZS1jbGllbnQ6V2lyZS1TZWNyZXRfOQ=="});
+    CHECK(header_values_of(head, "Content-Type") ==
+          std::vector<std::string>{"application/x-www-form-urlencoded"});
+    CHECK(header_values_of(head, "Accept") == std::vector<std::string>{"application/json"});
+    CHECK(cs[0].request_body == "grant_type=client_credentials");
+    CHECK(cs[0].body_complete);
+}
+
+TEST_CASE("T-TOK wire: the form style with a scope and an extra field",
+          "[outbound_token][outbound_contract]") {
+    WireRig rig{answering(fv::Script::token_response("wire-token-2", 600))};
+    Connection c = rig.connection(OAuthClientAuth::Form);
+    c.spec.oauth.scope = "records.read records.write";
+    c.spec.oauth.extra = {{"audience", "records"}};
+    REQUIRE(rig.source->acquire(c).has_value());
+
+    const auto cs = rig.records(1);
+    REQUIRE(cs.size() == 1);
+    CHECK(cs[0].request_body ==
+          "grant_type=client_credentials&scope=records.read%20records.write"
+          "&client_id=wire-client&client_secret=Wire-Secret_9&audience=records");
+    CHECK(header_values_of(cs[0].request_head, "Authorization").empty());
+}
+
+TEST_CASE("T-TOK wire: the secret of the basic style is nowhere in the request body",
+          "[outbound_token][outbound_contract][security]") {
+    WireRig rig{answering(fv::Script::token_response("wire-token-3", 600))};
+    REQUIRE(rig.source->acquire(rig.connection()).has_value());
+    const auto cs = rig.records(1);
+    REQUIRE(cs.size() == 1);
+    for (const auto& n : spellings(rig.client_secret))
+        CHECK(cs[0].request_body.find(n) == std::string::npos);
+    for (const auto& n : spellings(rig.client_id))
+        CHECK(cs[0].request_body.find(n) == std::string::npos);
+}
+
+TEST_CASE("T-TOK wire: a refusal, a server error and an unparseable answer",
+          "[outbound_token][outbound_contract]") {
+    struct Row {
+        int status;
+        std::string body;
+        TokenFaultKind kind;
+    };
+    const std::vector<Row> rows = {
+        {401, "{\"error\":\"invalid_client\"}", TokenFaultKind::Refused},
+        {500, "", TokenFaultKind::Unavailable},
+        {200, "not json", TokenFaultKind::InvalidResponse},
+    };
+    for (const auto& row : rows) {
+        INFO(row.status);
+        fv::Response r;
+        r.status = row.status;
+        r.body = row.body;
+        WireRig rig{answering(fv::Script::respond(r))};
+        const auto lease = rig.source->acquire(rig.connection());
+        REQUIRE_FALSE(lease.has_value());
+        CHECK(lease.error().kind == row.kind);
+        CHECK(rig.records(1).size() == 1);
+        CHECK(rig.listener->accepted() == 1);
+    }
+}
+
+TEST_CASE("T-TOK wire: a slow endpoint ends at the deadline",
+          "[outbound_token][outbound_contract]") {
+    fv::Script slow = fv::Script::token_response("late", 600);
+    slow.pause = 3000ms;
+    WireRig rig{answering(slow), 500ms};
+    const auto started = Clk::now();
+    const auto lease = rig.source->acquire(rig.connection());
+    const auto took = Clk::now() - started;
+    REQUIRE_FALSE(lease.has_value());
+    CHECK(lease.error().kind == TokenFaultKind::Unavailable);
+    CHECK(took < 2500ms);
+    CHECK(rig.records(1).size() == 1);
+    CHECK(rig.listener->accepted() == 1);
+}
+
+TEST_CASE("T-TOK wire: a redirect is not followed", "[outbound_token][outbound_contract]") {
+    fv::Listener target;
+    REQUIRE(target.ok());
+    WireRig rig{answering(fv::Script::redirect(302, target.url("/steal")))};
+    const auto lease = rig.source->acquire(rig.connection());
+    REQUIRE_FALSE(lease.has_value());
+    CHECK(lease.error().kind == TokenFaultKind::InvalidResponse);
+    CHECK(rig.records(1).size() == 1);
+    std::this_thread::sleep_for(tst::kQuiet);
+    CHECK(target.accepted() == 0);
+}
+
+TEST_CASE("T-TOK wire: an answer over 16 KiB or without an end is not read as a token",
+          "[outbound_token][outbound_contract]") {
+    SECTION("a body over 16 KiB") {
+        WireRig rig{answering(fv::Script::token_response(
+            "wire-token-4", 600, "\"pad\":\"" + std::string(kMaxTokenResponseBytes, 'x') + "\""))};
+        const auto lease = rig.source->acquire(rig.connection());
+        REQUIRE_FALSE(lease.has_value());
+        CHECK(lease.error().kind == TokenFaultKind::InvalidResponse);
+    }
+    SECTION("a body that never ends") {
+        fv::Response r;
+        r.framing = fv::Framing::Chunked;
+        r.body = "{";
+        r.endless = true;
+        WireRig rig{answering(fv::Script::respond(r)), 4000ms};
+        const auto lease = rig.source->acquire(rig.connection());
+        REQUIRE_FALSE(lease.has_value());
+        CHECK(lease.error().kind == TokenFaultKind::Unavailable);
+    }
+}
+
+TEST_CASE("T-TOK wire: an endpoint that echoes the credentials leaks nothing",
+          "[outbound_token][outbound_contract][security]") {
+    yuzu::test::LogCapture logs;
+    std::string echoed;
+    {
+        fv::Response r;
+        r.status = 401;
+        r.headers.emplace_back("X-Echo", "Wire-Secret_9");
+        r.body = "{\"error\":\"invalid_client\",\"error_description\":\"wire-client Wire-Secret_9 "
+                 "Basic d2lyZS1jbGllbnQ6V2lyZS1TZWNyZXRfOQ==\"}";
+        WireRig rig{answering(fv::Script::respond(r))};
+        const auto lease = rig.source->acquire(rig.connection());
+        REQUIRE_FALSE(lease.has_value());
+        echoed = fault_text(lease.error());
+        (void)rig.records(1);
+    }
+    logs.stop();
+    std::vector<std::string> needles = spellings("Wire-Secret_9");
+    for (auto& n : spellings("wire-client"))
+        needles.push_back(std::move(n));
+    needles.push_back("d2lyZS1jbGllbnQ6V2lyZS1TZWNyZXRfOQ==");
+    expect_no_needle(echoed, needles);
+    expect_no_needle(logs.text(), needles);
+}
+
+TEST_CASE(
+    "T-TOK wire: two endpoint styles run through the same code with only connection data differing",
+    "[outbound_token][outbound_contract]") {
+    struct Style {
+        const char* label;
+        OAuthClientAuth auth;
+        std::string path;
+        std::string scope;
+        std::string extra_members; // extra members the endpoint adds to its answer
+        bool expects_authorization;
+        std::string expected_body;
+    };
+    const std::vector<Style> styles = {
+        {"header credentials", OAuthClientAuth::Basic, "/oauth/token", "", "", true,
+         "grant_type=client_credentials"},
+        {"body credentials", OAuthClientAuth::Form, "/v2/auth/issue", "api",
+         "\"instance_url\":\"https://elsewhere.example.test\",\"signature\":\"s\"", false,
+         "grant_type=client_credentials&scope=api&client_id=wire-client&client_secret=Wire-Secret_"
+         "9"},
+    };
+    for (const auto& s : styles) {
+        INFO(s.label);
+        WireRig rig{answering(fv::Script::token_response("neutral-token", 1799, s.extra_members))};
+        Connection c = rig.connection(s.auth, s.path);
+        c.spec.oauth.scope = s.scope;
+        const auto lease = rig.source->acquire(c);
+        REQUIRE(lease.has_value());
+        CHECK(lease_text(*lease) == "neutral-token");
+        const auto cs = rig.records(1);
+        REQUIRE(cs.size() == 1);
+        CHECK(cs[0].request_head.substr(0, cs[0].request_head.find("\r\n")) ==
+              "POST " + s.path + " HTTP/1.1");
+        CHECK(cs[0].request_body == s.expected_body);
+        CHECK(header_values_of(cs[0].request_head, "Authorization").empty() !=
+              s.expects_authorization);
+    }
+}

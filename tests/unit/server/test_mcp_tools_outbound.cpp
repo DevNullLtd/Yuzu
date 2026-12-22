@@ -66,6 +66,25 @@ ob::Connection make_connection(std::int64_t id, const std::string& slug) {
     return c;
 }
 
+/// An oauth2_client_credentials connection with every oauth field set to a marker, so a test can
+/// look for the token endpoint in an answer.
+ob::Connection make_oauth_connection(std::int64_t id, const std::string& slug) {
+    ob::Connection c;
+    c.id = id;
+    c.spec = yuzu::test::spec_for(ob::AuthScheme::None, slug);
+    c.spec.auth = ob::AuthScheme::OAuth2ClientCredentials;
+    c.spec.oauth.token_host = "token-host-marker.example.com";
+    c.spec.oauth.token_port = 9443;
+    c.spec.oauth.token_path = "/token-path-marker";
+    c.spec.oauth.client_auth = ob::OAuthClientAuth::Form;
+    c.spec.oauth.scope = "scope-marker";
+    c.spec.oauth.extra = {{"audience", "extra-value-marker"}};
+    c.revision = 1;
+    c.created_at = 1;
+    c.updated_at = 2;
+    return c;
+}
+
 struct Harness {
     McpServer mcp;
     McpServer::HandlerFn handler;
@@ -252,6 +271,28 @@ TEST_CASE("outbound tools: every tier reads the projection, matching the served 
     }
 }
 
+TEST_CASE("outbound tools: an oauth connection shows the scheme name and no token endpoint",
+          "[mcp][outbound_connection]") {
+    Harness h;
+    h.connections.push_back(make_oauth_connection(3, "tokens"));
+    const auto listed = structured_of(*h.call(kList, json::object()));
+    REQUIRE(listed["total"] == 3);
+    const auto got = structured_of(*h.call(kGet, {{"id", 3}}));
+    CHECK(got["auth_scheme"] == "oauth2_client_credentials");
+    CHECK(got == ob::connection_projection(h.connections[2]));
+    CHECK(listed["connections"][2] == got);
+    // Both answers satisfy the served output schemas, so the schemas list the new scheme name.
+    CHECK(yuzu::test::schema_violation(h.served_tool(kList)["outputSchema"], listed) == "");
+    CHECK(yuzu::test::schema_violation(h.served_tool(kGet)["outputSchema"], got) == "");
+    // The projection keeps its six keys: the token endpoint, style, scope and fields stay out.
+    CHECK(got.size() == 6);
+    const auto text = listed.dump() + got.dump();
+    for (const std::string needle :
+         {"token-host-marker", "9443", "token-path-marker", "scope-marker", "extra-value-marker",
+          "client_auth", "has_credential", "oauth\""})
+        CHECK(text.find(needle) == std::string::npos);
+}
+
 TEST_CASE("outbound tools: the permission gate decides", "[mcp][outbound_connection]") {
     Harness h;
     h.perm_result = false;
@@ -318,11 +359,22 @@ TEST_CASE("outbound tools[pg]: T-LEAK the projection holds no credential, path o
     const std::string secret = "Leak+S3cret/value==&?";
     std::vector<std::int64_t> ids;
     for (const auto scheme :
-         {ob::AuthScheme::Basic, ob::AuthScheme::BearerStatic, ob::AuthScheme::ApiKeyHeader}) {
+         {ob::AuthScheme::Basic, ob::AuthScheme::BearerStatic, ob::AuthScheme::ApiKeyHeader,
+          ob::AuthScheme::OAuth2ClientCredentials}) {
         auto spec =
             yuzu::test::spec_for(scheme, "leak_" + std::to_string(static_cast<int>(scheme)));
         spec.path_prefix = "/prefix-marker";
-        const std::string u = scheme == ob::AuthScheme::Basic ? user : std::string{};
+        if (scheme == ob::AuthScheme::OAuth2ClientCredentials) {
+            spec.oauth.token_host = "token-host-marker.example.com";
+            spec.oauth.token_path = "/token-path-marker";
+            spec.oauth.client_auth = ob::OAuthClientAuth::Form;
+            spec.oauth.scope = "scope-marker";
+            spec.oauth.extra = {{"audience", "extra-value-marker"}};
+        }
+        const std::string u =
+            scheme == ob::AuthScheme::Basic || scheme == ob::AuthScheme::OAuth2ClientCredentials
+                ? user
+                : std::string{};
         const auto id = pg.store->create(
             spec, ob::CredentialInput{yuzu::test::as_bytes(u), yuzu::test::as_bytes(secret)});
         REQUIRE(id.has_value());
@@ -335,8 +387,12 @@ TEST_CASE("outbound tools[pg]: T-LEAK the projection holds no credential, path o
         replies += h.call(kGet, {{"id", id}})->body;
     replies += h.call(kGet, {{"id", 999999}})->body;
     REQUIRE(replies.find("leak_1") != std::string::npos);
-    for (const std::string needle : {user, secret, std::string{"prefix-marker"},
-                                     std::string{"X-Service-Key"}, std::string{"has_credential"}}) {
+    REQUIRE(replies.find("oauth2_client_credentials") != std::string::npos);
+    for (const std::string needle :
+         {user, secret, std::string{"prefix-marker"}, std::string{"X-Service-Key"},
+          std::string{"has_credential"}, std::string{"token-host-marker"},
+          std::string{"token-path-marker"}, std::string{"scope-marker"},
+          std::string{"extra-value-marker"}, std::string{"client_auth"}}) {
         INFO(needle);
         CHECK(replies.find(needle) == std::string::npos);
     }

@@ -109,8 +109,8 @@ Create the connection as an administrator ([connection fields](outbound-connecti
   service account's rights in ServiceNow. Today only the connection's allowed list narrows that; a
   finer submit scope is planned.
 - The destination must be a public HTTPS address (see [destination rules](outbound-connections.md#destination-rules)).
-  An instance that is only reachable on a private network is refused. Only Basic authentication is
-  described here.
+  An instance that is only reachable on a private network is refused. This section describes Basic
+  authentication; OAuth client credentials follow in the next section.
 
 Then submit a request ([submit surface](user-manual/outbound-requests.md)):
 
@@ -131,6 +131,84 @@ Then submit a request ([submit surface](user-manual/outbound-requests.md)):
 The MCP tool `submit_outbound_request` also requires a `caller_key`; submitting again with the same
 key (and the same payload) returns the stored request instead of queuing another.
 
+## Use OAuth with ServiceNow
+
+A connection can use `oauth2_client_credentials` instead of Basic ([how it works](outbound-connections.md#oauth-20-client-credentials)).
+Yuzu fetches an access token with the client credentials grant, keeps it in memory and sends it as a
+bearer token. The pack needs no change: the pack's `401` rule is the same for both.
+
+**Set up in ServiceNow.** On a ServiceNow developer instance this was needed:
+
+1. Create the system property `glide.oauth.inbound.client.credential.grant_type.enabled` set to
+   `true`. It did not exist on the instance that was tried, so it was created there.
+2. Create the integration in the Machine Identity Console (Inbound integrations, OAuth - Client
+   credentials grant). The classic Application Registry form is marked deprecated on the release
+   that was tried. Choose the OAuth application user, the account whose rights the token carries.
+3. Optionally limit it with an authentication scope. See the limits below: a scope is not by itself a
+   restriction.
+
+**The connection.** Create it as an administrator, with the same host and an empty `path_prefix` as
+for Basic:
+
+```json
+{
+  "slug": "servicenow_oauth",
+  "host": "example.service-now.com",
+  "auth_scheme": "oauth2_client_credentials",
+  "oauth": {
+    "token_path": "/oauth_token.do",
+    "client_auth": "basic"
+  },
+  "allowed_definitions": [
+    {"pack": "servicenow_table", "definition_id": "create_incident"}
+  ],
+  "credential": {"user": "<client id>", "secret": "<client secret>"}
+}
+```
+
+The token host is the connection's host unless `token_host` says otherwise. `user` is the OAuth
+client id and `secret` the client secret, not the integration user's name and password.
+
+What was observed on a ServiceNow developer instance:
+
+- The token call is `POST /oauth_token.do` with the form body `grant_type=client_credentials` and the
+  client id and secret in the body (`client_auth` `form`). It answered `200` with an `access_token`,
+  `token_type` `Bearer`, a `scope` and `expires_in` 1799 (the integration's access token lifespan was
+  set to 1800 seconds), and no `refresh_token`. Yuzu does not use refresh tokens: the token is simply
+  fetched again.
+- Client authentication by an HTTP Basic header with the client id and secret (the same call, the
+  body holding only `grant_type`) also answered `200`. Either `client_auth` style works there.
+- A token the instance does not accept, and a wrong password, both answered `401` with the same
+  body. A token call made with the integration user's name and password in place of the client
+  credentials answered `401` with the error `server_error` and the description `access_denied`.
+  Yuzu decides on the status only and never on that text.
+- The token worked as a bearer token on the Table API, acting as the OAuth application user.
+
+Whether your integration's client id and secret use only the characters `basic` allows
+(`A-Z a-z 0-9 - . _ ~`) is for you to check; if they do not, use `form`.
+
+**A `401` can be a policy, not a wrong password.** ServiceNow answers `401` for a token or a Basic
+password that its access rules refuse, with the same body as for a wrong password. On a ServiceNow
+developer instance, turning on "Enforce token restriction" without an API access policy made the
+Table API answer `401` to a valid token, and an API access policy that allowed one authentication
+profile made Basic authentication answer `401`. Yuzu cannot tell these apart: a `401` from the token
+endpoint holds the connection's requests for 15 minutes (`token_refused`), and a `401` from the Table
+API follows the pack's rule. When a `401` persists with a credential that is right, check the
+instance's access policies and authentication profiles as well as the credential.
+
+**Limits of an authentication scope.** Scopes are opt-in per API. On a ServiceNow developer instance
+with default settings, a token whose scope names only the Table API still read another API that had
+no scope link. A restriction that holds needs the instance's token restriction and an access policy
+with an authentication profile for this client, which is the instance administrator's setting.
+The OAuth application user's roles and ACLs are the security boundary: give it only the rights the
+pack's definitions need. Per ServiceNow's documentation, scopes never apply to Basic authentication,
+where the only limit is the user's roles. Linking an API to an authentication scope changes access
+for every OAuth client and API key that uses that API, so do that with the instance's owner.
+
+**Token life.** A token lasted 1799 seconds on that instance, and no refresh token was issued. Yuzu
+fetches a new token shortly before the old one expires, and the first request after a restart or a
+change of leader makes one extra token call.
+
 ## What comes back
 
 On `201` with a record number in `result.number`, the request is `delivered` and the number (for
@@ -148,7 +226,7 @@ no rule matched ([sender: what a result does](outbound-sender.md#what-a-result-d
 | Answer | Request ends up | Notes |
 |---|---|---|
 | `201` with `result.number` | `delivered`, reference stored | |
-| `401` | `retry_wait`, reason `auth_failed` | the connection is held for 15 minutes; fix the credential (on a ServiceNow developer instance an unknown user gave `401`, one send, and this outcome) |
+| `401` | `retry_wait`, reason `auth_failed` | the connection is held for 15 minutes; fix the credential (on a ServiceNow developer instance an unknown user gave `401`, one send, and this outcome). For an OAuth connection, a token that had been accepted before is dropped and the request is tried again after about a second with a new token; a new token's `401` waits the 15 minutes ([outbound sender](outbound-sender.md#a-rejected-token)) |
 | `429` | `retry_wait`, reason `throttled` | waits for the larger of the backoff and `Retry-After`; a wait longer than the request's life ends it `dead`, reason `throttle_beyond_horizon` |
 | `400` | `dead`, reason `rejected_by_vendor` | the vendor did not act on it |
 | `403`, `404` | `needs_resolution`, reason `ambiguous_send` | waits for an operator: Yuzu cannot tell whether the record was created (whether a gateway or an access rule can answer this after the record exists is unconfirmed) |
@@ -175,6 +253,11 @@ to ServiceNow, because a class D definition carries none.
 - There is no lookup or probe: the operator searches ServiceNow by hand.
 - Basic authentication with a static service-account password. The credential is sealed in the
   connection store and exists in a request header only while a send runs.
+- OAuth client credentials: the access token is held in the server's memory, per connection and per
+  process, and sent in a request header only while a send runs. The client secret is sealed in the
+  connection store and sent only to the token endpoint named on the connection. The OAuth behaviour
+  above was observed on a ServiceNow developer instance only; the token lifespan, the access
+  policies and the scope behaviour of the target instance are to be confirmed there.
 - The free text is sent to ServiceNow as submitted, and it is kept in Yuzu's database with the
   request (see the known limits in [outbound requests](outbound-requests.md)). Do not submit text
   that must not leave Yuzu or be stored there.

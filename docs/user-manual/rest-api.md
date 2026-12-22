@@ -14706,17 +14706,30 @@ List every connection (at most 1000, not paged). **Permission:** `OutboundConnec
 
 #### `GET /api/v1/outbound/connections/{id}`
 
-One connection. **Permission:** `OutboundConnection:Read`. Not audited.
+One connection. **Permission:** `OutboundConnection:Read`. Not audited. An
+`oauth2_client_credentials` connection also returns its `oauth` object; no view returns the client
+id, the client secret or an access token.
 
 #### `POST /api/v1/outbound/connections`
 
 Create a connection (`201`, `Location`). **Permission:** `OutboundConnection:Write`, MFA step-up.
 Body and errors: [Outbound connections](outbound-connections.md#rest).
 
+`auth_scheme` is one of `none`, `basic`, `bearer_static`, `api_key_header` and
+`oauth2_client_credentials`. The last takes a nested `oauth` object (token path, client
+authentication `basic` or `form`, and optionally token host, token port, scope and extra form
+fields) and a `credential` whose `user` is the client id; the object is required for that scheme
+and refused for every other. The token host is checked like `host`: public addresses only, looked
+up on create and when it changes. Fields and rules:
+[OAuth 2.0 client credentials](outbound-connections.md#oauth-20-client-credentials).
+
 #### `PUT /api/v1/outbound/connections/{id}`
 
 Replace everything but the slug and the pause flag; the body states the `revision` read.
-**Permission:** `OutboundConnection:Write`, MFA step-up.
+**Permission:** `OutboundConnection:Write`, MFA step-up. A replace that omits `credential` keeps the
+stored one, unless the host, port, path prefix, scheme or key header changed, the token host, port
+or path of an `oauth2_client_credentials` connection changed, or its client authentication moved
+to `basic`: `400`, send the credential again.
 
 #### `DELETE /api/v1/outbound/connections/{id}`
 

@@ -51,12 +51,17 @@ constexpr const char* kReasonQueryError = "query_error";
 constexpr const char* kUnavailableMetric = "yuzu_server_outbound_credential_unavailable_total";
 constexpr const char* kMismatchMetric = "yuzu_server_outbound_credential_binding_mismatch_total";
 
-/// First byte of the sealed plaintext.
-constexpr std::uint8_t kSealVersion = 1;
-/// Fields of the sealed plaintext, each a u32 big-endian length and that many bytes: host, port,
-/// path prefix, scheme name, key header name (these five name the destination), user, secret.
-constexpr std::size_t kSealFields = 7;
-constexpr std::size_t kBoundFields = 5;
+/// First byte of the sealed plaintext: 1 for every scheme that has one destination, 2 for
+/// oauth2_client_credentials, whose secret also goes to the token endpoint.
+constexpr std::uint8_t kSealVersionPlain = 1;
+constexpr std::uint8_t kSealVersionOAuth = 2;
+/// Fields of the sealed plaintext, each a u32 big-endian length and that many bytes: first the
+/// bound fields that name the destination, then user and secret. Version 1 binds five: host,
+/// port, path prefix, scheme name, key header name. Version 2 binds those and the token host, the
+/// token port and the token path.
+constexpr std::size_t kBoundFieldsPlain = 5;
+constexpr std::size_t kBoundFieldsOAuth = 8;
+constexpr std::size_t kSealFieldsMax = kBoundFieldsOAuth + 2;
 
 const std::vector<pg::PgMigration>& migrations() {
     // Unqualified DDL: the runner sets search_path to the store schema for the migration txn.
@@ -88,6 +93,24 @@ const std::vector<pg::PgMigration>& migrations() {
             "  definition_id  TEXT   NOT NULL,"
             "  PRIMARY KEY (connection_id, pack_name, definition_id)"
             ");"},
+        {2,
+         "ALTER TABLE connection DROP CONSTRAINT connection_auth_scheme_check;"
+         "ALTER TABLE connection ADD CONSTRAINT connection_auth_scheme_check"
+         "  CHECK (auth_scheme IN"
+         "         ('none','basic','bearer_static','api_key_header','oauth2_client_credentials'));"
+         // The token endpoint of an oauth2_client_credentials connection. The store keeps this
+         // row present exactly when the scheme is that one: it writes both in one transaction
+         // and reads them in one statement.
+         "CREATE TABLE connection_oauth ("
+         "  connection_id  BIGINT  PRIMARY KEY REFERENCES connection(id) ON DELETE CASCADE,"
+         "  token_host     TEXT    NOT NULL,"
+         "  token_port     INTEGER NOT NULL CHECK (token_port BETWEEN 1 AND 65535),"
+         "  token_path     TEXT    NOT NULL,"
+         "  client_auth    TEXT    NOT NULL CHECK (client_auth IN ('basic','form')),"
+         "  scope          TEXT    NOT NULL DEFAULT '',"
+         // The constant extra form fields as one canonical fragment (oauth_extra_encode).
+         "  extra          TEXT    NOT NULL DEFAULT ''"
+         ");"},
     };
     return kMigrations;
 }
@@ -147,10 +170,12 @@ bool schema_readable(PGconn* conn) {
         const char* table;
         const char* columns;
     };
-    static constexpr std::array<Probe, 2> kProbes{{
+    static constexpr std::array<Probe, 3> kProbes{{
         {"connection", "id, slug, host, port, path_prefix, auth_scheme, api_key_header, "
                        "credential, paused, revision, created_at, updated_at"},
         {"connection_definition", "connection_id, pack_name, definition_id"},
+        {"connection_oauth", "connection_id, token_host, token_port, token_path, client_auth, "
+                             "scope, extra"},
     }};
     for (const auto& probe : kProbes) {
         const std::string sql = std::string{"SELECT "} + probe.columns +
@@ -207,15 +232,40 @@ std::optional<AuthScheme> auth_from_name(std::string_view text) {
     return std::nullopt;
 }
 
-/// The connections, or the one `id`, with their allowed lists, in ONE statement, so a row and its
-/// list are read from the same snapshot. Ordered by id, then pack, then definition id.
+/// The token endpoint of a connection from the columns of its connection_oauth row, which start at
+/// `first`. nullopt when a column is not a value the store writes.
+std::optional<OAuthSettings> oauth_at(const pg::PgResult& res, int row, int first) {
+    OAuthSettings oauth;
+    oauth.token_host = text_at(res, row, first);
+    const auto port = int_at(res, row, first + 1);
+    if (port < 1 || port > 65535)
+        return std::nullopt;
+    oauth.token_port = static_cast<std::uint16_t>(port);
+    oauth.token_path = text_at(res, row, first + 2);
+    const auto client_auth = oauth_client_auth_from_name(text_at(res, row, first + 3));
+    auto extra = oauth_extra_decode(text_at(res, row, first + 5));
+    if (!client_auth || !extra)
+        return std::nullopt;
+    oauth.client_auth = *client_auth;
+    oauth.scope = text_at(res, row, first + 4);
+    oauth.extra = std::move(*extra);
+    return oauth;
+}
+
+/// The connections, or the one `id`, with their allowed lists and, for oauth2_client_credentials,
+/// their token endpoints, in ONE statement, so a row and its list are read from the same
+/// snapshot. A connection of that scheme with no connection_oauth row, or of another scheme with
+/// one, is a read failure. Ordered by id, then pack, then definition id.
 std::optional<std::vector<Connection>> read_connections(PGconn* conn,
                                                         std::optional<std::int64_t> id) {
     std::string sql =
         "SELECT c.id, c.slug, c.host, c.port, c.path_prefix, c.auth_scheme, c.api_key_header, "
-        "c.paused, c.created_at, c.updated_at, c.revision, d.pack_name, d.definition_id "
+        "c.paused, c.created_at, c.updated_at, c.revision, d.pack_name, d.definition_id, "
+        "o.connection_id, o.token_host, o.token_port, o.token_path, o.client_auth, o.scope, "
+        "o.extra "
         "FROM outbound_connection_store.connection c "
-        "LEFT JOIN outbound_connection_store.connection_definition d ON d.connection_id = c.id ";
+        "LEFT JOIN outbound_connection_store.connection_definition d ON d.connection_id = c.id "
+        "LEFT JOIN outbound_connection_store.connection_oauth o ON o.connection_id = c.id ";
     std::vector<std::string> params;
     if (id) {
         sql += "WHERE c.id = $1::bigint ";
@@ -249,6 +299,22 @@ std::optional<std::vector<Connection>> read_connections(PGconn* conn,
             c.created_at = int_at(res, row, 8);
             c.updated_at = int_at(res, row, 9);
             c.revision = int_at(res, row, 10);
+            const bool has_oauth = PQgetisnull(res.get(), row, 13) == 0;
+            if (has_oauth != (*auth == AuthScheme::OAuth2ClientCredentials)) {
+                spdlog::error("outbound_connection_store: connection {} has {} oauth row", row_id,
+                              has_oauth ? "an unexpected" : "no");
+                return std::nullopt;
+            }
+            if (has_oauth) {
+                auto oauth = oauth_at(res, row, 14);
+                if (!oauth) {
+                    spdlog::error("outbound_connection_store: connection {} has an unreadable "
+                                  "oauth row",
+                                  row_id);
+                    return std::nullopt;
+                }
+                c.spec.oauth = std::move(*oauth);
+            }
             out.push_back(std::move(c));
         }
         if (PQgetisnull(res.get(), row, 11) == 0)
@@ -281,6 +347,22 @@ bool insert_allowed(PGconn* conn, std::int64_t id, const std::vector<DefinitionR
     return true;
 }
 
+/// The one insert of a token endpoint row.
+bool insert_oauth(PGconn* conn, std::int64_t id, const OAuthSettings& oauth, Error& fault) {
+    const pg::PgResult res = pg::exec_params(
+        conn,
+        "INSERT INTO outbound_connection_store.connection_oauth "
+        "(connection_id, token_host, token_port, token_path, client_auth, scope, extra) "
+        "VALUES ($1::bigint, $2, $3::integer, $4, $5, $6, $7)",
+        std::vector<std::string>{std::to_string(id), oauth.token_host,
+                                 std::to_string(oauth.token_port), oauth.token_path,
+                                 std::string{name(oauth.client_auth)}, oauth.scope,
+                                 oauth_extra_encode(oauth.extra)});
+    if (res.status() != PGRES_COMMAND_OK)
+        return statement_failed(res, "oauth row insert failed", id, fault);
+    return true;
+}
+
 pg::SecretCodec::SecretId secret_id(std::int64_t id) {
     return {kStoreName, kTable, kSecretColumn, pg::SecretCodec::encode_bigint_pk(id)};
 }
@@ -289,12 +371,19 @@ Bytes bytes_of(std::string_view text) {
     return {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()};
 }
 
-/// The five destination fields of `spec` as they are sealed.
+/// The destination fields of `spec` as they are sealed: host, port, path prefix, scheme name and
+/// key header name, and for oauth2_client_credentials also the token host, token port and token
+/// path.
 struct Binding {
     explicit Binding(const ConnectionSpec& spec)
-        : port(std::to_string(spec.port)),
-          fields{bytes_of(spec.host), bytes_of(port), bytes_of(spec.path_prefix),
-                 bytes_of(name(spec.auth)), bytes_of(spec.api_key_header)} {}
+        : port(std::to_string(spec.port)), token_port(std::to_string(spec.oauth.token_port)),
+          count(spec.auth == AuthScheme::OAuth2ClientCredentials ? kBoundFieldsOAuth
+                                                                 : kBoundFieldsPlain),
+          version(count == kBoundFieldsOAuth ? kSealVersionOAuth : kSealVersionPlain),
+          fields{bytes_of(spec.host),           bytes_of(port),
+                 bytes_of(spec.path_prefix),    bytes_of(name(spec.auth)),
+                 bytes_of(spec.api_key_header), bytes_of(spec.oauth.token_host),
+                 bytes_of(token_port),          bytes_of(spec.oauth.token_path)} {}
     Binding(const Binding&) = delete;
     Binding& operator=(const Binding&) = delete;
     Binding(Binding&&) = delete;
@@ -302,7 +391,10 @@ struct Binding {
     ~Binding() = default;
 
     std::string port;
-    std::array<Bytes, kBoundFields> fields; ///< borrows from `port` and from the spec
+    std::string token_port;
+    std::size_t count;                           ///< how many of `fields` are bound
+    std::uint8_t version;                        ///< the first byte of the plaintext
+    std::array<Bytes, kBoundFieldsOAuth> fields; ///< borrows from the strings above and the spec
 };
 
 /// Seal `credential` for the row `id` with the destination of `spec`. The plaintext is built at
@@ -311,22 +403,23 @@ std::optional<std::vector<std::uint8_t>> seal(pg::SecretCodec& codec, std::int64
                                               const ConnectionSpec& spec,
                                               const CredentialInput& credential) {
     const Binding binding{spec};
-    std::array<Bytes, kSealFields> fields{};
+    std::array<Bytes, kSealFieldsMax> fields{};
     std::ranges::copy(binding.fields, fields.begin());
-    fields[kBoundFields] = credential.user;
-    fields[kBoundFields + 1] = credential.secret;
+    fields[binding.count] = credential.user;
+    fields[binding.count + 1] = credential.secret;
+    const std::size_t total = binding.count + 2;
 
     std::size_t size = 1;
-    for (const auto& field : fields)
-        size += 4 + field.size();
+    for (std::size_t i = 0; i < total; ++i)
+        size += 4 + fields[i].size();
     SecureBuffer plain(size);
     std::uint8_t* out = plain.data();
-    *out++ = kSealVersion;
-    for (const auto& field : fields) {
-        const auto length = static_cast<std::uint32_t>(field.size());
+    *out++ = binding.version;
+    for (std::size_t i = 0; i < total; ++i) {
+        const auto length = static_cast<std::uint32_t>(fields[i].size());
         for (const int shift : {24, 16, 8, 0})
             *out++ = static_cast<std::uint8_t>(length >> shift);
-        out = std::ranges::copy(field, out).out;
+        out = std::ranges::copy(fields[i], out).out;
     }
 
     auto blob = codec.encrypt(secret_id(id), plain.span());
@@ -387,15 +480,18 @@ std::expected<std::string, Error> seal_under_kek_lock(PGconn* conn, pg::SecretCo
 }
 
 /// The user and secret of a decrypted blob, or nullopt when it is not a well-formed plaintext
-/// sealed for the destination of `spec`.
+/// sealed for the destination of `spec`. The layout is the one `spec`'s scheme seals with: a blob
+/// of the other layout is refused.
 std::optional<OpenedCredential> unseal(SecureBuffer plain, const ConnectionSpec& spec) {
+    const Binding binding{spec};
     const Bytes all = plain.span();
-    if (all.empty() || all[0] != kSealVersion)
+    if (all.empty() || all[0] != binding.version)
         return std::nullopt;
-    std::array<std::size_t, kSealFields> at{};
-    std::array<std::size_t, kSealFields> length{};
+    const std::size_t total = binding.count + 2;
+    std::array<std::size_t, kSealFieldsMax> at{};
+    std::array<std::size_t, kSealFieldsMax> length{};
     std::size_t pos = 1;
-    for (std::size_t i = 0; i < kSealFields; ++i) {
+    for (std::size_t i = 0; i < total; ++i) {
         if (all.size() - pos < 4)
             return std::nullopt;
         std::size_t n = 0;
@@ -410,14 +506,13 @@ std::optional<OpenedCredential> unseal(SecureBuffer plain, const ConnectionSpec&
     }
     if (pos != all.size())
         return std::nullopt;
-    const Binding binding{spec};
-    for (std::size_t i = 0; i < kBoundFields; ++i) {
+    for (std::size_t i = 0; i < binding.count; ++i) {
         if (!std::ranges::equal(all.subspan(at[i], length[i]), binding.fields[i]))
             return std::nullopt;
     }
-    return std::optional<OpenedCredential>{std::in_place,        std::move(plain),
-                                           at[kBoundFields],     length[kBoundFields],
-                                           at[kBoundFields + 1], length[kBoundFields + 1]};
+    const std::size_t user = binding.count;
+    return std::optional<OpenedCredential>{std::in_place, std::move(plain), at[user],
+                                           length[user],  at[user + 1],     length[user + 1]};
 }
 
 void count_degrade(yuzu::MetricsRegistry* metrics, const char* reason) {
@@ -530,7 +625,7 @@ OutboundConnectionStore::create(const ConnectionSpec& spec,
         return std::unexpected(Error::StoreUnavailable);
     if (const auto fault = validate_connection(spec, catalogue_))
         return std::unexpected(*fault);
-    if (const auto fault = validate_credential(spec.auth, credential))
+    if (const auto fault = validate_credential(spec, credential))
         return std::unexpected(*fault);
 
     // The id is allocated before sealing (it is part of the envelope's binding), on its own lease.
@@ -591,6 +686,9 @@ OutboundConnectionStore::create(const ConnectionSpec& spec,
             fault = Error::SlugTaken;
             return false;
         }
+        if (spec.auth == AuthScheme::OAuth2ClientCredentials &&
+            !insert_oauth(conn, id, spec.oauth, fault))
+            return false;
         return insert_allowed(conn, id, spec.allowed, fault);
     });
     if (!done)
@@ -620,7 +718,7 @@ OutboundConnectionStore::update(std::int64_t id, std::int64_t revision, const Co
     if (const auto fault = validate_connection(spec, catalogue_))
         return std::unexpected(*fault);
     if (credential) {
-        if (const auto fault = validate_credential(spec.auth, credential))
+        if (const auto fault = validate_credential(spec, credential))
             return std::unexpected(*fault);
     }
     const bool authenticated = spec.auth != AuthScheme::None;
@@ -657,11 +755,34 @@ OutboundConnectionStore::update(std::int64_t id, std::int64_t revision, const Co
             fault = Error::SlugImmutable;
             return false;
         }
-        const bool moved = text_at(old, 0, 1) != spec.host || int_at(old, 0, 2) != spec.port ||
-                           text_at(old, 0, 3) != spec.path_prefix ||
-                           text_at(old, 0, 4) != name(spec.auth) ||
-                           text_at(old, 0, 5) != spec.api_key_header;
-        if (keep && (moved || !flag_at(old, 0, 6))) {
+        bool moved = text_at(old, 0, 1) != spec.host || int_at(old, 0, 2) != spec.port ||
+                     text_at(old, 0, 3) != spec.path_prefix ||
+                     text_at(old, 0, 4) != name(spec.auth) ||
+                     text_at(old, 0, 5) != spec.api_key_header;
+        bool resend = false;
+        if (keep && spec.auth == AuthScheme::OAuth2ClientCredentials && !moved) {
+            // The scheme is unchanged, so the stored row has a token endpoint: the sealed
+            // credential stays valid only for the endpoint it was sealed for. Under `form` the
+            // stored client id and secret are not held to the unreserved-character rule that
+            // `basic` takes, so a move to `basic` needs them sent again.
+            const pg::PgResult endpoint = pg::exec_params(
+                conn,
+                "SELECT token_host, token_port, token_path, client_auth FROM "
+                "outbound_connection_store.connection_oauth WHERE connection_id = $1::bigint",
+                std::vector<std::string>{std::to_string(id)});
+            if (endpoint.status() != PGRES_TUPLES_OK)
+                return statement_failed(endpoint, "token endpoint read failed", id, fault);
+            if (PQntuples(endpoint.get()) != 1) {
+                fault = Error::DbError; // a row of this scheme with no endpoint: fail closed
+                return false;
+            }
+            moved = text_at(endpoint, 0, 0) != spec.oauth.token_host ||
+                    int_at(endpoint, 0, 1) != spec.oauth.token_port ||
+                    text_at(endpoint, 0, 2) != spec.oauth.token_path;
+            resend = spec.oauth.client_auth == OAuthClientAuth::Basic &&
+                     text_at(endpoint, 0, 3) != name(OAuthClientAuth::Basic);
+        }
+        if (keep && (moved || resend || !flag_at(old, 0, 6))) {
             fault = Error::CredentialRequired;
             return false;
         }
@@ -684,6 +805,16 @@ OutboundConnectionStore::update(std::int64_t id, std::int64_t revision, const Co
             return statement_failed(changed, "update failed", id, fault);
         if (cleared.status() != PGRES_COMMAND_OK)
             return statement_failed(cleared, "allowed list delete failed", id, fault);
+        const pg::PgResult dropped =
+            pg::exec_params(conn,
+                            "DELETE FROM outbound_connection_store.connection_oauth "
+                            "WHERE connection_id = $1::bigint",
+                            std::vector<std::string>{std::to_string(id)});
+        if (dropped.status() != PGRES_COMMAND_OK)
+            return statement_failed(dropped, "oauth row delete failed", id, fault);
+        if (spec.auth == AuthScheme::OAuth2ClientCredentials &&
+            !insert_oauth(conn, id, spec.oauth, fault))
+            return false;
         return insert_allowed(conn, id, spec.allowed, fault);
     });
     if (done)

@@ -17,8 +17,9 @@ Requests are submitted over REST and MCP; queued requests are described in
 | host | a lower-case DNS name (labels of `a-z 0-9 - _`, no trailing dot) or an IP literal without brackets; at most 253 bytes |
 | port | 1 to 65535 (default 443) |
 | path prefix | empty, `/`, or a canonical path such as `/a/b`, a trailing `/` allowed (the rules of the path encoder); at most 1024 bytes |
-| authentication | `none`, `basic`, `bearer_static` or `api_key_header` |
+| authentication | `none`, `basic`, `bearer_static`, `api_key_header` or `oauth2_client_credentials` |
 | key header | `api_key_header` only: a request header name (letters, digits and `-`) that is not reserved, or `X-Api-Key`; at most 256 bytes |
+| OAuth settings | `oauth2_client_credentials` only, and required for it: the token endpoint (host, port, path), the client authentication style, an optional scope and optional extra form fields; see [OAuth 2.0 client credentials](#oauth-20-client-credentials) |
 | allowed definitions | (pack name, definition id) pairs from the shipped packs, each once, at most 256; an empty list allows nothing |
 | paused | a pause flag (stored; nothing reads it yet) |
 
@@ -37,7 +38,8 @@ sender](outbound-sender.md#what-is-checked-at-send-time)).
 
 Every connection is `https`. There is no scheme field and no switch for cleartext.
 
-The destination must be a public address:
+The destination must be a public address. The same rules apply to the token endpoint of an
+`oauth2_client_credentials` connection (its token host and port):
 
 - An IP literal is judged when the connection is written. Loopback, private (RFC 1918),
   carrier-grade NAT, unique-local, link-local, cloud metadata, multicast, reserved and the other
@@ -67,18 +69,22 @@ is stored, under the server's key-encryption key, and key rotation and re-wrap c
 | `none` | none | none |
 | `basic` | may be empty, no `:`, at most 256 bytes | not empty, at most 4096 bytes |
 | `bearer_static`, `api_key_header` | must be empty | visible ASCII (`0x21` to `0x7E`), not empty, at most 4096 bytes |
+| `oauth2_client_credentials` | the client id: visible ASCII, no `:`, 1 to 256 bytes | the client secret: visible ASCII, 1 to 4096 bytes |
 
 The header value a credential becomes is at most 4096 bytes (`kMaxHeaderValueBytes`), which limits
 a `bearer_static` secret to 4089 bytes, an `api_key_header` secret to 4096, and a `basic` user, `:`
 and secret to 3066 bytes together.
 
 The sealed value also carries the destination it was stored for: host, port, path prefix,
-authentication and key header, so that a sender can refuse a row that was changed directly in the
+authentication and key header (and, for `oauth2_client_credentials`, the token host, token port and
+token path), so that a sender can refuse a row that was changed directly in the
 database. The sender opens the credential for one send (`open_credential`) and refuses when the sealed
 destination is not the row's: that is audited as `outbound_connection.credential.binding_mismatch`
 (the connection id only) and counted, and the request ends `dead`. So that the sealed destination
-is the row's own, **a change to any of those five needs the credential again** (a change to `none`
-drops the credential). A change to the allowed list alone keeps the stored one.
+is the row's own, **a change to any of those five, or to the token host, port or path of an
+OAuth connection, needs the credential again** (a change to `none` drops the credential). A change
+to the allowed list alone keeps the stored one, and so does a change to an OAuth connection's client
+authentication style, scope or extra fields, which decide how the secret is sent and not where.
 
 A credential is written under the same database lock a KEK rotation or re-wrap holds. A write that
 starts while one is running is refused at once with `store_unavailable`; nothing is stored, and it
@@ -96,10 +102,104 @@ catalogue does not find it (a sender must refuse it), and an update of the conne
 until the entry is dropped from the list (pause and remove still work). It does not stop the server
 from starting.
 
+## OAuth 2.0 client credentials
+
+A connection can authenticate with the OAuth 2.0 client credentials grant. Yuzu asks the token
+endpoint you name for an access token, keeps it in memory only, asks again shortly before it
+expires, and sends it as a bearer token. The client secret is sealed with the other connection
+credentials and is sent only to the token endpoint named on the connection. No pack names an
+authentication scheme, a token endpoint or a credential: the endpoint belongs to the connection.
+
+The credential carries the client id as `user` and the client secret as `secret`. The OAuth
+settings are:
+
+| Setting | Rule |
+|---|---|
+| token host | the rules of `host` (a public IP literal or a DNS name). On a create or replace body it defaults to the connection's own host, and the default is stored, so a stored row always holds an explicit value. It may differ from `host` |
+| token port | 1 to 65535 (default 443) |
+| token path | a canonical path that starts with `/`, with no query, at most 1024 bytes; independent of the path prefix |
+| client authentication | `basic` (the client id and secret in an `Authorization: Basic` header) or `form` (both in the request body) |
+| scope | empty, or space-separated scope tokens: visible ASCII, no `"` or `\`, at most 256 bytes. Sent as the `scope` form field when set |
+| extra fields | at most 8 name and value pairs, sent as extra form fields. Constants only (see below) |
+
+The token endpoint is always `https`. Its host is judged like the connection's host when the
+connection is written, and the REST surface looks a DNS name up on a create or a change of the token
+host ([user manual](user-manual/outbound-connections.md#the-host-check)). The transport vets every
+address again on every token call, never follows a redirect and does not decompress the answer.
+
+**Client authentication and the credential.** With `basic`, both the client id and the secret must
+hold unreserved characters only (`A-Z a-z 0-9 - . _ ~`), so the form-encoded and the raw reading of
+the header (RFC 6749 section 2.3.1) are the same text. A client id or secret with any other
+character must use `form`, where both are percent-encoded.
+
+**Extra fields** are public constants, stored and returned in the clear: do not put a secret in one.
+A name is 1 to 64 bytes of `A-Z a-z 0-9 . _ -`, with no repeat; a value is 0 to 256 bytes of visible
+ASCII and spaces. These names are refused: `grant_type`, `client_id`, `client_secret`, `scope`,
+`refresh_token`, `code`, `username`, `password`, `assertion`, `client_assertion`,
+`client_assertion_type` and `redirect_uri`, and any name that contains `secret`, `password`,
+`token`, `authorization`, `bearer`, `api_key` or `apikey` in any letter case. A value of 8 bytes or
+more that equals or contains the client secret is refused. Settings sent with another
+authentication scheme, or missing with this one, are refused.
+
+**The token request** is `POST` to `https://<token host>:<token port><token path>` with
+`Content-Type: application/x-www-form-urlencoded` and `Accept: application/json`. The body is
+`grant_type=client_credentials`, then `scope` when set, then, for `form`, `client_id` and
+`client_secret`, then the extra fields in stored order. The access token is never put in a query
+string. A token call has a deadline of 10 seconds.
+
+**The token answer** is accepted only when it is HTTP 200 with a body of at most 16 KiB that is
+strict JSON (no duplicate key) with an object at the top level, holding:
+
+- `access_token`: a string of 1 to 4089 bytes, each byte visible ASCII (4089 so that `Bearer ` and
+  the token fit the 4096-byte header limit above);
+- `token_type`: `bearer`, in any letter case. Any other type is refused, so a token of another type is
+  never sent as a bearer token;
+- `expires_in`: optional, a whole number of seconds from 1 to 86400. A missing value means 300
+  seconds; a value that is not a whole number or is out of range refuses the answer.
+
+Every other member of the answer (`scope`, `refresh_token`, `instance_url`, `id`, `signature` and
+anything else) is ignored and never stored or logged. Refresh tokens are not used.
+
+**How long a token is used.** The lifetime is counted from before the request was sent, so network
+time shortens it and never lengthens it. A token is used until its lifetime less a margin has
+passed; the margin is 2 minutes, or a quarter of the lifetime when that is shorter (for an
+`expires_in` of 1799 seconds, a new token is fetched from 1679 seconds on).
+
+**Memory only.** The access token is held in a wiping buffer in the sender's memory, per connection,
+and is never written to the database, a log, an audit row, a metric or a reply. Two requests for the
+same connection that need a token at the same moment make one token call. A token is dropped when
+the connection is changed, when the row no longer matches what the cache saw (a direct database
+edit; the next send then opens the credential again and its destination check applies), or when the
+connection is deleted; the process wipes every cached token when it stops.
+
+**What a failed token call does.** The request is held, nothing is sent to the destination, and no
+`attempt` row is written. The wait depends on the answer ([outbound sender](outbound-sender.md#a-token-call-that-fails)):
+a transport failure, a timeout, a `5xx`, `408`, `425` or `429`, or an answer the rules above refuse,
+waits for a backoff (and for `Retry-After` when the endpoint gave one); a `401`, `403` or any other
+`4xx` is a refused client and waits 15 minutes. The decision uses the status only, never the
+`error` text or description the endpoint sent, and none of that text is logged or audited.
+
+**A `401` from the destination.** A rule of the pack that declares the connection's `401` as
+`auth_failed` lets Yuzu drop a token the destination had accepted before and retry with a new one
+after about a second; see [outbound sender](outbound-sender.md#a-rejected-token). Otherwise the
+15-minute hold applies.
+
+Design limits:
+
+- The token cache is per process and per connection. A restarted process, or a newly elected
+  leader, starts with no tokens and makes one token call per connection when its first request is
+  tried. Two connections that hold the same client credentials each fetch their own token.
+- The token host may differ from the connection's host, but the connection's own host is always the
+  destination of the request. An address the token endpoint returns (for example an `instance_url`)
+  never selects a destination: name the vendor's own host on the connection.
+- Extra fields are not secret.
+- An answer with no `expires_in` is given an assumed life of 300 seconds, so a token endpoint that
+  omits it costs one extra call every 5 minutes.
+
 ## Start-up and observability
 
-The server refuses to start if it cannot open the schema, read both of its tables with every column
-it uses, register the credential column or initialise the secret codec. `/health` and `/readyz` report the store as
+The server refuses to start if it cannot open the schema, read its three tables (`connection`,
+`connection_definition` and `connection_oauth`) with every column it uses, register the credential column or initialise the secret codec. `/health` and `/readyz` report the store as
 `outbound_connection_store`. A failed read is counted in
 `yuzu_server_outbound_connection_read_degrade_total{reason}`. The store's secret codec is wired to
 the same audit event and counter as the other secret stores

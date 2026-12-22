@@ -14,7 +14,9 @@
 /// inject; the intent audit row; the intent insert; the pre-send recheck; the send; wipe; classify;
 /// settle; the outcome audit row. Nothing before the intent insert writes a byte to the network,
 /// and a refusal before it leaves no attempt row. An exception after the intent insert is
-/// ambiguous.
+/// ambiguous. A connection that authenticates with the OAuth 2.0 client credentials grant gets an
+/// access token at the "open the credential" step (a cached one, or one fetched from its token
+/// endpoint, see outbound_token.hpp) instead of a sealed credential.
 ///
 /// THE RESULT TABLE (outbound_sender.cpp, `map_result`; docs/outbound-sender.md has it row by
 /// row): delivered and a success whose reference could not be read end `delivered`; a definite
@@ -52,6 +54,7 @@
 #include "outbound_prepare.hpp"
 #include "outbound_request.hpp"
 #include "outbound_send_pacer.hpp"
+#include "outbound_token.hpp"
 #include "outbound_transport.hpp"
 
 namespace yuzu {
@@ -90,6 +93,8 @@ enum class SendRefusal : std::uint8_t {
     AuditUnavailable,      ///< hold: the intent audit row could not be stored
     InternalError,         ///< hold: an exception before the intent insert
     ClaimTooShort,         ///< hold: the claim has no room left for a whole send
+    TokenUnavailable,      ///< hold: no access token now (the token endpoint is down or unusable)
+    TokenRefused,          ///< hold: the token endpoint refused the connection's client credentials
     kCount,
 };
 
@@ -135,6 +140,10 @@ inline constexpr std::size_t kSendRefusalCount = static_cast<std::size_t>(SendRe
         return "internal_error";
     case SendRefusal::ClaimTooShort:
         return "claim_too_short";
+    case SendRefusal::TokenUnavailable:
+        return "token_unavailable";
+    case SendRefusal::TokenRefused:
+        return "token_refused";
     case SendRefusal::kCount:
         break;
     }
@@ -152,6 +161,8 @@ inline constexpr std::size_t kSendRefusalCount = static_cast<std::size_t>(SendRe
     case SendRefusal::AuditUnavailable:
     case SendRefusal::InternalError:
     case SendRefusal::ClaimTooShort:
+    case SendRefusal::TokenUnavailable:
+    case SendRefusal::TokenRefused:
         return true;
     default:
         return false;
@@ -341,6 +352,7 @@ private:
     AuditThrottle hold_throttle_; ///< rows for held requests: one per connection and reason
     JitterFn jitter_fn_; ///< the backoff's random source (deps.jitter, or a process-local one)
     OutboundSendPacer pacer_;
+    OAuthTokenSource tokens_; ///< access tokens of the OAuth connections; memory only
     std::mutex in_flight_mutex_;
     std::int64_t in_flight_ = 0; ///< attempts in progress; guarded by in_flight_mutex_
 };

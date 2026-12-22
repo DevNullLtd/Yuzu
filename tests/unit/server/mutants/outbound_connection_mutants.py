@@ -64,8 +64,8 @@ MUTANTS = [
         ("        if (header_reserved(h.name))\n",
          "        if (header_reserved(h.name) && !connection_header_allowed(h.name))\n")]),
     ("05-destination-change-rule-removed", "outbound_connection_store.cpp", [
-        ("if (keep && (moved || !flag_at(old, 0, 6))) {",
-         "if (static_cast<void>(moved), keep && !flag_at(old, 0, 6)) {")]),
+        ("if (keep && (moved || resend || !flag_at(old, 0, 6))) {",
+         "if (static_cast<void>(moved), static_cast<void>(resend), keep && !flag_at(old, 0, 6)) {")]),
     ("06-literal-host-check-removed", "outbound_connection.cpp", [
         ("return judged->allowed ? std::nullopt : std::optional{Error::DestinationRefused};",
          "return std::nullopt;")]),
@@ -112,7 +112,89 @@ MUTANTS = [
         ("std::to_string(kStatementInWriteTimeout.count())", 'std::string{"0"}')]),
     ("23-stricter-lock-timeout-replaced", "outbound_connection_store.cpp", [
         ("(CASE WHEN s.cur > 0 AND s.cur < s.cap THEN s.cur ELSE s.cap ",
-         "(CASE WHEN s.name <> 'lock_timeout' AND s.cur > 0 AND s.cur < s.cap THEN s.cur ELSE s.cap ")]),
+         "(CASE WHEN s.name <> 'lock_timeout' AND s.cur > 0 AND s.cur < s.cap THEN s.cur ELSE s.cap ")]),    ("25-token-host-not-sealed", "outbound_connection_store.cpp", [
+        ("bytes_of(spec.oauth.token_host),", 'bytes_of(""),')]),
+    ("26-token-port-not-sealed", "outbound_connection_store.cpp", [
+        ("bytes_of(token_port),", 'bytes_of(""),')]),
+    ("27-token-path-not-sealed", "outbound_connection_store.cpp", [
+        ("bytes_of(spec.oauth.token_path)} {}", 'bytes_of("")} {}')]),
+    ("28-oauth-layout-version-not-set", "outbound_connection_store.cpp", [
+        ("version(count == kBoundFieldsOAuth ? kSealVersionOAuth : kSealVersionPlain),",
+         "version(count == kBoundFieldsOAuth ? static_cast<std::uint8_t>(kSealVersionOAuth - 1) "
+         ": kSealVersionPlain),")]),
+    ("29-token-host-move-rule-removed", "outbound_connection_store.cpp", [
+        ("moved = text_at(endpoint, 0, 0) != spec.oauth.token_host ||", "moved = false ||")]),
+    ("30-token-port-move-rule-removed", "outbound_connection_store.cpp", [
+        ("int_at(endpoint, 0, 1) != spec.oauth.token_port ||", "false ||")]),
+    ("31-token-path-move-rule-removed", "outbound_connection_store.cpp", [
+        ("text_at(endpoint, 0, 2) != spec.oauth.token_path;", "false;")]),
+    ("32-form-to-basic-rule-removed", "outbound_connection_store.cpp", [
+        ("resend = spec.oauth.client_auth == OAuthClientAuth::Basic &&", "resend = false &&")]),
+    ("33-endpoint-row-consistency-removed", "outbound_connection_store.cpp", [
+        ("if (has_oauth != (*auth == AuthScheme::OAuth2ClientCredentials)) {", "if (false) {")]),
+    ("34-endpoint-row-not-written-on-create", "outbound_connection_store.cpp", [
+        ("!insert_oauth(conn, id, spec.oauth, fault))\n            return false;\n"
+         "        return insert_allowed(conn, id, spec.allowed, fault);\n    });\n    if (!done)",
+         "false)\n            return false;\n"
+         "        return insert_allowed(conn, id, spec.allowed, fault);\n    });\n    if (!done)")]),
+    ("35-endpoint-row-not-written-on-update", "outbound_connection_store.cpp", [
+        ("!insert_oauth(conn, id, spec.oauth, fault))\n            return false;\n"
+         "        return insert_allowed(conn, id, spec.allowed, fault);\n    });\n    if (done)",
+         "false)\n            return false;\n"
+         "        return insert_allowed(conn, id, spec.allowed, fault);\n    });\n    if (done)")]),
+    ("36-old-endpoint-row-kept-on-update", "outbound_connection_store.cpp", [
+        ('"WHERE connection_id = $1::bigint",\n                            '
+         'std::vector<std::string>{std::to_string(id)});\n        if (dropped.status()',
+         '"WHERE connection_id = $1::bigint AND false",\n                            '
+         'std::vector<std::string>{std::to_string(id)});\n        if (dropped.status()')]),
+    ("37-endpoint-column-not-probed", "outbound_connection_store.cpp", [
+        ('token_path, client_auth, "\n                             "scope, extra"},',
+         'token_path, "\n                             "scope, extra"},')]),
+    ("38-token-host-check-removed", "outbound_connection.cpp", [
+        ("if (auto fault = check_host(oauth.token_host))",
+         "if (auto fault = (static_cast<void>(check_host(oauth.token_host)), "
+         "std::optional<Error>{}))")]),
+    ("39-reserved-field-names-allowed", "outbound_connection.cpp", [
+        ("if (std::ranges::find(kReservedFieldNames, folded_view) != std::end(kReservedFieldNames))",
+         "if (static_cast<void>(&kReservedFieldNames), false)")]),
+    ("40-credential-word-names-allowed", "outbound_connection.cpp", [
+        ("return folded_view.find(word) != std::string_view::npos;",
+         "return static_cast<void>(word), false;")]),
+    ("41-scope-quote-rule-removed", "outbound_connection.cpp", [
+        ("} else if (c >= 0x21 && c <= 0x7E && c != '\"' && c != '\\\\') {",
+         "} else if (c >= 0x21 && c <= 0x7E) {")]),
+    ("42-duplicate-extra-field-allowed", "outbound_connection.cpp", [
+        ("!seen.insert(lower_ascii(field.name)).second)", "false)")]),
+    ("43-extra-field-cap-removed", "outbound_connection.cpp", [
+        ("oauth.extra.size() > kMaxOAuthExtraFields", "false")]),
+    ("44-token-path-not-canonical", "outbound_connection.cpp", [
+        ("join_and_canonicalise(path, {}).has_value();", "true;")]),
+    ("45-basic-unreserved-rule-removed", "outbound_connection.cpp", [
+        ("(!all_unreserved(user) || !all_unreserved(secret) ||",
+         "(static_cast<void>(&all_unreserved), false ||")]),
+    ("46-secret-echo-check-removed", "outbound_connection.cpp", [
+        ("if (field.value.find(secret_text) != std::string::npos)",
+         "if (static_cast<void>(secret_text), false)")]),
+    ("47-settings-on-other-scheme-allowed", "outbound_connection.cpp", [
+        ("} else if (spec.oauth != OAuthSettings{}) {", "} else if (false) {")]),
+    ("48-fingerprint-ignores-revision", "outbound_connection.cpp", [
+        ("append_field(out, std::to_string(connection.revision));",
+         "static_cast<void>(connection.revision);")]),
+    ("49-fingerprint-ignores-token-host", "outbound_connection.cpp", [
+        ("append_field(out, spec.oauth.token_host);", "static_cast<void>(spec.oauth.token_host);")]),
+    ("50-extra-fields-not-escaped", "outbound_connection.cpp", [
+        ("if (is_unreserved(c)) {\n                out.push_back(ch);",
+         "if (true) {\n                out.push_back(ch);")]),
+    ("51-oauth-injects-no-header", "outbound_credential_injection.hpp", [
+        ('    case AuthScheme::OAuth2ClientCredentials:\n        name = "Authorization";',
+         '    case AuthScheme::OAuth2ClientCredentials:\n        name = "";')]),
+    ("52-oauth-header-name-not-refused", "outbound_render.cpp", [
+        ("Check check_auth(const RequestDefinition& def, const AuthInjection& auth, "
+         "const KeyUse& key) {\n    switch (auth.scheme) {",
+         "Check check_auth(const RequestDefinition& def, const AuthInjection& auth, "
+         "const KeyUse& key) {\n    if (auth.scheme == AuthScheme::OAuth2ClientCredentials)\n"
+         "        return std::nullopt;\n    switch (auth.scheme) {")]),
+
 ]
 WIRING_MUTANTS = [
     ("11-codec-enrolment-removed", "out.push_back(outbound_secret_codec_.get());", ""),
