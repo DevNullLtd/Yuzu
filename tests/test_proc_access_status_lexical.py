@@ -7,8 +7,8 @@ shared ProcAccessTally from the failing call's own errno, AND the CONSUMER side 
 `tally.constrained()` test that turns the count into a CONSTRAINED/PARTIAL status, and each
 walker's call to it):
 
-  processes   both enumerations call `resolve_exe_path(p.pid, tally)` then `report_exe_gaps(ctx,
-              tally)`; the Linux resolver reads through `readlink_noting(tally, ...)`
+  processes   the four listing actions call `resolve_exe_path(p.pid, tally)` then
+              `report_exe_gaps(ctx, tally)`; the Linux resolver reads through `readlink_noting(tally, ...)`
   processes   (not-listed guard) list, list_tree, list_hashed and query each take the listing
               through `listing_or_refuse(ctx)` and return 1 without one; that helper writes the
               CONSTRAINED/PARTIAL status and the one `error|not_listed|<cause>` row
@@ -37,10 +37,10 @@ PINS = {
 }
 # (path, regex on code_only text, minimum count, description)
 SITES = [
-    ("agents/plugins/processes/src/processes_plugin.cpp", r"resolve_exe_path\(p\.pid, tally\)", 2,
-     "list_hashed and list_tree each pass the tally to resolve_exe_path"),
-    ("agents/plugins/processes/src/processes_plugin.cpp", r"report_exe_gaps\(ctx, tally\);", 2,
-     "list_hashed and list_tree each report the gaps"),
+    ("agents/plugins/processes/src/processes_plugin.cpp", r"resolve_exe_path\(p\.pid, tally\)", 4,
+     "list, list_hashed, list_tree and query each pass the tally to resolve_exe_path"),
+    ("agents/plugins/processes/src/processes_plugin.cpp", r"report_exe_gaps\(ctx, tally\);", 4,
+     "list, list_hashed, list_tree and query each report the gaps"),
     ("agents/plugins/processes/src/processes_plugin.cpp",
      r"if \(tally\.constrained\(\)\) ctx\.set_result_status\(YUZU_RESULT_STATUS_CONSTRAINED", 1,
      "report_exe_gaps turns the tally into CONSTRAINED"),
