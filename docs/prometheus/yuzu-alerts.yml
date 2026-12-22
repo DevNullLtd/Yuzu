@@ -10540,18 +10540,20 @@ groups:
       - alert: YuzuOutboundNeedsResolution
         # Informational: at least one request is waiting for an operator, which is the designed
         # outcome of an ambiguous send. 30 minutes lets the rows of a short vendor blip be looked
-        # at before this is raised.
+        # at before this is raised. It covers 1 to 99 waiting requests; 100 or more is the
+        # YuzuOutboundNeedsResolutionBacklog band, so only one of the two fires at a time.
         expr: |
           max by (job) (yuzu_server_outbound_needs_resolution) > 0
+          and max by (job) (yuzu_server_outbound_needs_resolution) < 100
         for: 30m
         labels:
           severity: info
         annotations:
           summary: "Outbound requests are waiting for an operator ({{ $labels.job }})"
           description: >-
-            {{ $value | printf "%.0f" }} outbound requests have waited for resolution for over 30
-            minutes. Read them with GET /api/v1/outbound/requests?state=needs_resolution and
-            resolve each one.
+            {{ $value | printf "%.0f" }} outbound requests are waiting for resolution, and for at
+            least the last 30 minutes there has been at least one. Read them with GET
+            /api/v1/outbound/requests?state=needs_resolution and resolve each one.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundNeedsResolutionBacklog
@@ -10632,8 +10634,9 @@ groups:
 
       - alert: YuzuOutboundAuditOwed
         # The leader's reconcile pass runs every 30 seconds and writes the outcome audit row of a
-        # settled request; 15 minutes of an owed row means the audit store is failing. Nothing is sent a second
-        # time because of it, but the trail is incomplete. Only the replica that currently leads
+        # request that settled; 15 minutes of an owed row means the audit store is failing. An
+        # owed row never causes a second send (a request waiting in retry_wait is still retried as
+        # usual), but the trail is incomplete. Only the replica that currently leads
         # is read: a former leader's gauge is frozen at its last value.
         expr: |
           max by (job) (
@@ -10646,9 +10649,10 @@ groups:
         annotations:
           summary: "Outbound audit rows are owed ({{ $labels.job }})"
           description: >-
-            {{ $value | printf "%.0f" }} settled outbound requests have an audit row that could
-            not be written, for over 15 minutes. Check that the audit store is reachable and
-            writable. The requests themselves are settled and are not sent again.
+            {{ $value | printf "%.0f" }} outbound requests currently have an audit row that could
+            not be written, and for at least the last 15 minutes there has been at least one.
+            Check that the audit store is reachable and writable. The owed row does not cause a
+            second send; a request waiting in retry_wait is retried as usual.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundCredentialRefused

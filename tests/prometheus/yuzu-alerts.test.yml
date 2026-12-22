@@ -15411,6 +15411,28 @@ tests:
         eval_time: 50m
         exp_samples: []
 
+  # CASE - 99 waiting for 40 minutes fires the informational alert; 100 waiting
+  # for 40 minutes does not (that is the backlog band). RED if the upper bound of
+  # the informational rule moves or is dropped.
+  - interval: 1m
+    name: outbound needs_resolution - bands are disjoint at 99 and 100
+    input_series:
+      - series: 'yuzu_server_outbound_needs_resolution{job="yuzu",instance="s1"}'
+        values: "99x40"
+      - series: 'yuzu_server_outbound_needs_resolution{job="other",instance="o1"}'
+        values: "100x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing"}'
+        eval_time: 35m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing", job="yuzu", severity="info"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionBacklog", alertstate="firing"}'
+        eval_time: 35m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundNeedsResolutionBacklog", alertstate="firing", job="other", severity="warning"}'
+            value: 1
+
   # CASE - none waiting, and a wait shorter than 30 minutes, stay quiet.
   - interval: 1m
     name: outbound needs_resolution - none waiting and a short wait stay quiet

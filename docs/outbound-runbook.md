@@ -152,7 +152,7 @@ the detail: `GET /api/v1/outbound/requests?state=<state>` (or `list_outbound_req
 |---|---|---|---|
 | `YuzuOutboundRequestDead` | warning | a request ended `dead` in the last 15 minutes | [A request ended dead](#a-request-ended-dead) |
 | `YuzuOutboundRequestExpiredUnsent` | warning | a request ended `expired` in the last 15 minutes | [A request ended dead](#a-request-ended-dead) |
-| `YuzuOutboundNeedsResolution` | info | one or more requests have been in `needs_resolution` for 30 minutes without the count reaching 0 | [Requests waiting for an operator](#requests-waiting-for-an-operator) |
+| `YuzuOutboundNeedsResolution` | info | 1 to 99 requests in `needs_resolution`, with the count not reaching 0 for 30 minutes | [Requests waiting for an operator](#requests-waiting-for-an-operator) |
 | `YuzuOutboundNeedsResolutionBacklog` | warning | 100 or more requests in `needs_resolution` for 10 minutes | [Requests waiting for an operator](#requests-waiting-for-an-operator) |
 | `YuzuOutboundNeedsResolutionOverdue` | critical | the oldest `needs_resolution` request has waited over 4 hours (for 5 minutes) | [Requests waiting for an operator](#requests-waiting-for-an-operator) |
 | `YuzuOutboundQueueNearCap` | critical | more than 8,000 requests held (80 percent of the global cap of 10,000) on one replica for 10 minutes | [The queue is filling](#the-queue-is-filling) |
@@ -196,7 +196,7 @@ when it began.
 - **Meaning.** This is the designed behaviour for the one pack in this release (class D): an
   ambiguous send waits for you (see [Why a request waits in
   needs_resolution](#why-a-request-waits-in-needs_resolution)). The first alert tells you there is
-  work. The backlog alert says many are waiting at once, which usually means the vendor was
+  work (1 to 99 waiting). The backlog alert replaces it at 100 or more and says many are waiting at once, which usually means the vendor was
   failing or slow for a while. The overdue alert says the oldest has waited over 4 hours: a possible
   duplicate or lost action is ageing, and the request holds queue capacity.
 - **Read.** `GET /api/v1/outbound/requests?state=needs_resolution`; the gauges
@@ -251,8 +251,9 @@ when it began.
 
 - **Meaning.** A request's outcome audit row could not be stored and has been owed for 15
   minutes, so the reconciler (which retries every 30 seconds) is failing: the audit store is
-  unavailable or refusing. The request itself is settled and nothing is sent twice because of it;
-  the audit trail is incomplete until the row is written.
+  unavailable or refusing. The owed row does not cause a second send: a request whose settle
+  left it in `retry_wait` is retried as usual, and any other request is not sent again. The audit
+  trail is incomplete until the row is written.
 - **Read.** `yuzu_server_outbound_audit_owed`, read from the leader's replica only (the gauge is
   written by the leader's sender and holds its last value on a replica that is no longer leader),
   and `yuzu_server_outbound_audit_reconciled_total{result}`.
