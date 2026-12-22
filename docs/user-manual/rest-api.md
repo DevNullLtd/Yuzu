@@ -6483,11 +6483,14 @@ device status is written and the claims are released. It is decided after the di
 (a gated or destructive fix is still the `409` below) and before the stored-pair check below.
 **Response (403), four-eyes:** four-eyes is enforcing on this server and the fix instruction changes
 a device (`error.reason` `fix_blocked_four_eyes`). It is decided before any target is claimed and
-nothing is sent; if four-eyes starts enforcing after that check, the operator check or the send
-refuses the claimed targets with the same answer and the claims are released. The targeted devices that are `non_compliant` (or already `blocked`), that no
+nothing is sent. The targeted devices that are `non_compliant` (or already `blocked`), that no
 other remediation owns and that are below the retry cap show `blocked`, phase `fix`, reason
 `fix_blocked_four_eyes`; a device with a remediation in flight, at its retry cap, or named in
-`agent_ids` while compliant, unknown, in error or never checked, keeps its status. A fix whose
+`agent_ids` while compliant, unknown, in error or never checked, keeps its status. If four-eyes
+starts enforcing after that check, the operator check or the send refuses with the same answer
+after the targets were claimed: every claimed target then shows `blocked`, phase `fix`,
+reason `fix_blocked_four_eyes` (a device named in `agent_ids` included, whatever its status),
+and the claims are released. A fix whose
 action is also switched off for every OS by its kill switch answers `403`
 `fix_instruction_not_authorized` (the answer it gets with four-eyes off) rather than
 `fix_blocked_four_eyes`, and writes no status. A fix the dispatch gate refuses for another reason
@@ -6513,12 +6516,14 @@ per-`(policy, agent)` claim in `PolicyStore`, safe across replicas, HA WS-3
 message is `"remediation already in flight or retry cap reached for this
 policy"`.
 **Response (503):** either the four-eyes state could not be read (`error.reason`
-`four_eyes_state_unknown`, `retry_after_ms` 5000; nothing was sent or written, and a claim taken before the send found the state unreadable is released), the policy evaluator isn't wired ("policy evaluation
+`four_eyes_state_unknown`, `retry_after_ms` 5000; nothing was sent or written, and a claim taken
+before the send found the state unreadable is released), the policy evaluator isn't wired ("policy evaluation
 not available"), the caller's visible devices could not be read (`error.reason`
 `visibility_unavailable`, `retry_after_ms` 5000; nothing was claimed), the caller authorisation
 could not be answered (`error.reason` `fix_instruction_authorization_unavailable`,
-`retry_after_ms` 5000 when the instruction store, the `Forensics:Read` grant of a Forensics-tier fix, or the
-RBAC or plugin-configuration store behind a refusal, could not be read; `retry_after_ms` `null` when no authoriser is wired, which a retry cannot
+`retry_after_ms` 5000 when the instruction store, the `Forensics:Read` grant of a Forensics-tier fix, the
+RBAC or plugin-configuration store behind a refusal, or the four-eyes state at the operator check
+after the targets were claimed, could not be read; the claims are released; `retry_after_ms` `null` when no authoriser is wired, which a retry cannot
 clear), or a genuine internal store failure occurred while resolving
 the policy or its remediation targets, including (ADR-0058) InstructionStore
 resolving the fix instruction ("policy store degraded" / "policy store
