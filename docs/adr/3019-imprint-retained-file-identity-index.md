@@ -476,7 +476,7 @@ Imprint is not called ready on any operating system until, on a real device of t
    representative devices, against stated budgets, and the index size against the default budget.
 4. A forged tag and a copied tag are each refused: neither is a lead. A tag on a file changed with its
    size and modification time restored is never taken as proof of the file's content: it is at most a
-   lead, the file's change time no longer matches its continuity record, and the file is hashed again
+   lead, the file's change time no longer matches its continuity record, and the file is hashed again <!-- cutover-ok: a file's change time against its record, not an earlier build -->
    before a digest is stored or answered for it.
 5. After a restore from backup, a cloned image and a snapshot revert, every tag is a lead and the affected
    volume is rebuilt by rehashing; none is trusted.

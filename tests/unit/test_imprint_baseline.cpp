@@ -3977,7 +3977,7 @@ TEST_CASE("imprint baseline: an empty store over tagged files holds leads and no
     CHECK(volume_tag_counts(lost) == "1/0/2/0/0");  // two leads, both confirmed by their hashes
 }
 
-TEST_CASE("imprint baseline: a snapshot rollback that keeps the volume's identity re-arms the rows and hashes them first",
+TEST_CASE("imprint baseline: a snapshot rollback that keeps the volume's identity re-arms the rows and hashes them first", // cutover-ok: a volume snapshot revert, not an earlier build
           "[imprint][baseline][tag][acceptance]") {
     Rig r;
     r.listing_ids["/r"] = 77;
@@ -3987,7 +3987,7 @@ TEST_CASE("imprint baseline: a snapshot rollback that keeps the volume's identit
     REQUIRE(r.batch() == BatchOutcome::pass_done); // v1 hashed and tagged
     const std::string v1_tag = disk.tags.at("/r/a");
     const fsd::FileStamp v1_stamp = r.stamps.at("/r/a");
-    // The file is rewritten, a later pass stores its digest, then the volume is rolled back to the snapshot.
+    // The file is rewritten, a later pass stores its digest, then the volume is rolled back to the snapshot. // cutover-ok: a volume snapshot revert, not an earlier build
     disk.content["/r/a"] = "v2";
     r.stamps.at("/r/a").mtime_s += 60;
     r.stamps.at("/r/a").ctime_s += 60;
@@ -4002,7 +4002,7 @@ TEST_CASE("imprint baseline: a snapshot rollback that keeps the volume's identit
     r.rewalk();
     r.enumerate_all();
     CHECK(file_state(r, "a") == "pending//1");
-    CHECK(answered_names(r, TagDisk::digest_of("v2")) == 0); // the digest of the file before the rollback is not answered
+    CHECK(answered_names(r, TagDisk::digest_of("v2")) == 0); // the digest of the file before the rollback is not answered cutover-ok: a volume snapshot revert, not an earlier build
     CHECK(answered_names(r, TagDisk::digest_of("v1")) == 0); // and nothing is answered for it until it is hashed
     REQUIRE(r.batch() == BatchOutcome::pass_done);
     CHECK(answered_names(r, TagDisk::digest_of("v1")) == 1);
