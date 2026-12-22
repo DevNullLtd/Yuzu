@@ -180,6 +180,32 @@ namespace derived_detail {
     return nullptr;
 }
 
+struct ModelFacts {
+    std::optional<std::string_view> device_type;
+    std::optional<std::string_view> marketing_name;
+};
+
+/// Both facts of an identifier from ONE table lookup. A table row gives both; any other identifier
+/// gives a device type from the whole-string prefix grammar (`MacBookPro`, `MacBookAir`, `MacBook`
+/// -> laptop; `iMacPro`, `iMac`, `Macmini`, `MacPro` -> desktop) and no name. An input over
+/// `kDerivationMaxInputBytes` gives nothing.
+[[nodiscard]] constexpr ModelFacts model_facts(std::string_view identifier) noexcept {
+    if (identifier.size() > kDerivationMaxInputBytes)
+        return {};
+    if (const auto* row = find_model(identifier))
+        return {row->device_type, row->marketing_name};
+    const auto prefix = identifier_prefix(identifier);
+    if (!prefix)
+        return {};
+    for (const std::string_view laptop : {"MacBookPro", "MacBookAir", "MacBook"})
+        if (*prefix == laptop)
+            return {kDeviceTypeLaptop, std::nullopt};
+    for (const std::string_view desktop : {"iMacPro", "iMac", "Macmini", "MacPro"})
+        if (*prefix == desktop)
+            return {kDeviceTypeDesktop, std::nullopt};
+    return {};
+}
+
 } // namespace derived_detail
 
 /// The device type a stored chassis name maps to: exact, case-sensitive; nullopt for every
@@ -203,32 +229,15 @@ device_type_from_chassis(std::string_view chassis) noexcept {
 /// `kDerivationMaxInputBytes` yields nothing.
 [[nodiscard]] constexpr std::optional<std::string_view>
 marketing_name_from_model_identifier(std::string_view identifier) noexcept {
-    if (identifier.size() > kDerivationMaxInputBytes)
-        return std::nullopt;
-    if (const auto* row = derived_detail::find_model(identifier))
-        return row->marketing_name;
-    return std::nullopt;
+    return derived_detail::model_facts(identifier).marketing_name;
 }
 
 /// The device type for a model identifier: the table row first, else the whole-string prefix
-/// grammar (`MacBookPro`, `MacBookAir`, `MacBook` -> laptop; `iMacPro`, `iMac`, `Macmini`,
-/// `MacPro` -> desktop). A bare `Mac<N>,<M>` resolves only through the table.
+/// grammar (see `derived_detail::model_facts`). A bare `Mac<N>,<M>` resolves only through the
+/// table.
 [[nodiscard]] constexpr std::optional<std::string_view>
 device_type_from_model_identifier(std::string_view identifier) noexcept {
-    if (identifier.size() > kDerivationMaxInputBytes)
-        return std::nullopt;
-    if (const auto* row = derived_detail::find_model(identifier))
-        return row->device_type;
-    const auto prefix = derived_detail::identifier_prefix(identifier);
-    if (!prefix)
-        return std::nullopt;
-    for (const std::string_view laptop : {"MacBookPro", "MacBookAir", "MacBook"})
-        if (*prefix == laptop)
-            return kDeviceTypeLaptop;
-    for (const std::string_view desktop : {"iMacPro", "iMac", "Macmini", "MacPro"})
-        if (*prefix == desktop)
-            return kDeviceTypeDesktop;
-    return std::nullopt;
+    return derived_detail::model_facts(identifier).device_type;
 }
 
 /// A CPU model token is read only up to this many bytes.
@@ -431,16 +440,16 @@ derive_device_facts(std::optional<std::string_view> chassis_type,
                     std::optional<std::string_view> model,
                     std::optional<std::string_view> cpu_model) {
     DerivedDeviceFacts out;
-    std::optional<std::string_view> type;
+    derived_detail::ModelFacts from_model;
+    if (model)
+        from_model = derived_detail::model_facts(*model);
+    auto type = from_model.device_type;
     if (chassis_type)
         type = device_type_from_chassis(*chassis_type);
-    else if (model)
-        type = device_type_from_model_identifier(*model);
     if (type)
         out.device_type = std::string(*type);
-    if (model)
-        if (const auto name = marketing_name_from_model_identifier(*model))
-            out.marketing_name = std::string(*name);
+    if (from_model.marketing_name)
+        out.marketing_name = std::string(*from_model.marketing_name);
     if (cpu_model)
         if (const auto lineage = cpu_lineage_from_model(*cpu_model)) {
             out.cpu_family = lineage->family;
