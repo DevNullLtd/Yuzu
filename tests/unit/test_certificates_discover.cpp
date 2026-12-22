@@ -1340,6 +1340,93 @@ TEST_CASE("discover slices: an object split across a slice boundary joins its ro
     CHECK(cc::scan_equal(rows_of(paged), rows_of(whole)));
 }
 
+TEST_CASE("file position: each field is refused over its bound, a guard is fourteen lower-case hex digits exactly when a candidate was passed",
+          "[certificates_discover][file_position]") {
+    cd::detail::FilePos part;
+    part.skip = 3;
+    part.stamp = cd::rd::FileStamp{1, 2, 3, 4, 5, 6, 7};
+    part.count = 5;
+    part.tries = 1;
+    part.passed = cd::kBatchCandidates;
+    part.guard = std::string(cd::kPosGuardHex, 'a');
+    part.passes = cd::kMaxPassSlices - 1;
+    const std::string whole = cd::detail::encode_file_pos(part);
+    const auto back = cd::detail::decode_file_pos(whole);
+    REQUIRE(back.has_value());
+    CHECK(back->skip == 3);
+    CHECK(back->stamp == part.stamp);
+    CHECK(back->count == 5);
+    CHECK(back->tries == 1);
+    CHECK(back->passed == 999);
+    CHECK(back->guard == part.guard);
+    CHECK(back->passes == 15);
+    CHECK(cd::detail::encode_file_pos(*back) == whole);
+
+    const std::string token = whole.substr(0, whole.find('|'));
+    const std::string stamp = cd::detail::stamp_text(*part.stamp);
+    const std::string hex(cd::kPosGuardHex, 'a');
+    const auto decodes = [&](const std::string& skip, const std::string& count, const std::string& tries,
+                             const std::string& passed, const std::string& guard, const std::string& passes) {
+        return cd::detail::decode_file_pos(token + "|" + skip + "|" + stamp + "|" + count + "|" + tries + "|" + passed + "|" +
+                                           guard + "|" + passes)
+            .has_value();
+    };
+    CHECK(decodes("3", "5", "1", "999", hex, "15")); // the control: the spelling is right
+    CHECK(decodes("9999999", "9999999", "2", "999", hex, "15")); // every number at its bound
+    CHECK(decodes("0", "0", "0", "0", "", "0"));                  // and at its least
+    CHECK_FALSE(decodes("10000000", "5", "1", "999", hex, "15")); // skip over its bound
+    CHECK_FALSE(decodes("3", "10000000", "1", "999", hex, "15")); // count over its bound
+    CHECK_FALSE(decodes("3", "5", "3", "999", hex, "15"));        // tries at kMaxReadTries
+    CHECK_FALSE(decodes("3", "5", "1", "1000", hex, "15"));       // passed over 999
+    CHECK_FALSE(decodes("3", "5", "1", "999", hex, "16"));        // passes at kMaxPassSlices
+    for (const char* bad : {"", "-1", "+1", " 1", "1 ", "1x", "0x1", "99999999999999999999999"}) {
+        CHECK_FALSE(decodes(bad, "5", "1", "999", hex, "15"));
+        CHECK_FALSE(decodes("3", bad, "1", "999", hex, "15"));
+        CHECK_FALSE(decodes("3", "5", bad, "999", hex, "15"));
+        CHECK_FALSE(decodes("3", "5", "1", bad, hex, "15"));
+        CHECK_FALSE(decodes("3", "5", "1", "999", hex, bad));
+    }
+    // the guard: exactly fourteen lower-case hex digits, and present exactly when a candidate was passed
+    CHECK_FALSE(decodes("3", "5", "1", "999", std::string(cd::kPosGuardHex - 1, 'a'), "15"));
+    CHECK_FALSE(decodes("3", "5", "1", "999", std::string(cd::kPosGuardHex + 1, 'a'), "15"));
+    CHECK_FALSE(decodes("3", "5", "1", "999", std::string(cd::kPosGuardHex, 'A'), "15"));
+    CHECK_FALSE(decodes("3", "5", "1", "999", std::string(cd::kPosGuardHex, 'g'), "15"));
+    CHECK_FALSE(decodes("3", "5", "1", "999", "", "15"));  // a candidate passed, nothing to check it by
+    CHECK_FALSE(decodes("3", "5", "1", "0", hex, "15"));   // nothing passed, a guard for it
+    // the number of fields: seven and nine are refused
+    CHECK_FALSE(cd::detail::decode_file_pos(whole.substr(0, whole.rfind('|'))).has_value());
+    CHECK_FALSE(cd::detail::decode_file_pos(whole + "|0").has_value());
+    // tests/fuzz/corpus/fuzz_cert_cursor/seed-file-position.bin is this text: the fuzz target's feed of a position
+    const std::string seed =
+        "fs1:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABwAAAAAAAAAJAAAAAAAAAAAAAAAAAAABAwBldGMLAAAAAAAAAAwAAAAAAAAAAAAAAAAAAAUAY2VydHM=|"
+        "3|1:2:4096:1700000000:5:1700000001:6|5|1|40|0123456789abcd|2";
+    const auto seeded = cd::detail::decode_file_pos(seed);
+    REQUIRE(seeded.has_value());
+    CHECK(seeded->skip == 3);
+    CHECK(seeded->count == 5);
+    CHECK(seeded->tries == 1);
+    CHECK(seeded->passed == 40);
+    CHECK(seeded->guard == "0123456789abcd");
+    CHECK(seeded->passes == 2);
+    CHECK(cd::detail::encode_file_pos(*seeded) == seed);
+    // a position at the start of a walk with nothing passed is the empty text
+    CHECK(cd::detail::encode_file_pos({}).empty());
+    cd::detail::FilePos kept;
+    kept.passes = 2; // a kept pass at the start of a walk is a position
+    const std::string kept_text = cd::detail::encode_file_pos(kept);
+    CHECK_FALSE(kept_text.empty());
+    const auto kept_back = cd::detail::decode_file_pos(kept_text);
+    REQUIRE(kept_back.has_value());
+    CHECK(kept_back->passes == 2);
+    cd::detail::FilePos batch;
+    batch.passed = 7;
+    batch.guard = hex;
+    const auto batch_back = cd::detail::decode_file_pos(cd::detail::encode_file_pos(batch));
+    REQUIRE(batch_back.has_value());
+    CHECK(batch_back->passed == 7);
+    CHECK(batch_back->guard == hex);
+}
+
 TEST_CASE("discover cursor key: a source id is its own key to 256 bytes, a longer one is cut and carries a hash of the whole",
           "[certificates_discover]") {
     CHECK(cd::cursor_key("win:A") == "win:A");

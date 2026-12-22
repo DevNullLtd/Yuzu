@@ -244,6 +244,17 @@ inline constexpr unsigned kFlagPlanSet = 1, kFlagSourceCounted = 2, kFlagMissed 
 /// One position is tried this often before what is in the way is given up: a read the action's stop cut is read again
 /// by the next slice, and the third cut consumes the file with a gap.
 inline constexpr std::uint32_t kMaxReadTries = 3;
+/// The most the skip and the count of a file position hold, in digits seven: a file gives far fewer objects, and the text
+/// bound keeps a decoded position inside the sealed size the walk's cursor is sized for (certificates_walk.hpp).
+inline constexpr std::size_t kMaxFilePosCount = 9'999'999;
+/// Name-qualified candidates one walk of the file source passes before it ends at the walker's own position: the most
+/// `passed` of a position holds (three digits).
+inline constexpr std::size_t kBatchCandidates = 999;
+/// Hex digits of the guard of a position: the first seven bytes of the SHA-256 of the path of the last candidate passed.
+inline constexpr std::size_t kPosGuardHex = 14;
+/// Slices in a row that spent a kept directory pass and moved nothing else: the sixteenth gives the directory up, so a
+/// position holds `passes` below this (two digits).
+inline constexpr std::uint32_t kMaxPassSlices = 16;
 
 namespace detail {
 
@@ -268,6 +279,14 @@ struct FilePos {
     /// stalled. A read cut after other files of the slice were read, and a walk that threw outside a listing, spend no
     /// try: the next slice walks to the same position again (a listing's own throw is that directory's gap, not a try).
     std::uint32_t tries = 0;
+    /// The candidates of the walk that begins at `pos` this position is beyond (a name-qualified file, whatever it gave),
+    /// and the guard of the last of them; both empty at the start of a walk. The walker gives one position a call, so a
+    /// position inside a batch of candidates is the walk's start plus these two: a walk that finds the guard is not that
+    /// candidate's path, or fewer candidates than `passed`, begins again at the start of its batch.
+    std::size_t passed = 0;
+    std::string guard{}; ///< kPosGuardHex lower-case hex, set exactly when `passed` is
+    /// Slices in a row that spent a kept directory pass and moved nothing else (kMaxPassSlices).
+    std::uint32_t passes = 0;
 };
 
 inline constexpr fsr::QueryHash kZeroQuery{};
@@ -307,48 +326,60 @@ inline constexpr fsr::QueryHash kZeroQuery{};
 }
 
 [[nodiscard]] inline std::string encode_file_pos(const FilePos& p) {
-    if (p.pos == fsr::Position{} && p.skip == 0 && !p.stamp && p.tries == 0)
+    if (p.pos == fsr::Position{} && p.skip == 0 && !p.stamp && p.tries == 0 && p.passed == 0 && p.passes == 0)
         return {};
     fsr::Cursor c;
     c.query_hash = kZeroQuery;
     c.position = p.pos;
     return fsr::encode_cursor(c) + "|" + std::to_string(p.skip) + "|" +
            (p.stamp ? stamp_text(*p.stamp) + "|" + std::to_string(p.count) : std::string{"|"}) + "|" +
-           std::to_string(p.tries);
+           std::to_string(p.tries) + "|" + std::to_string(p.passed) + "|" + p.guard + "|" + std::to_string(p.passes);
 }
 
+/// `<fs1 token>|<skip>|<file stamp>|<objects the file gave>|<tries>|<passed>|<guard>|<passes>`, eight fields. The stamp and
+/// the count are both set or both empty, the guard is empty exactly when `passed` is zero, and every number is an unsigned
+/// decimal under its own bound: skip and count kMaxFilePosCount, tries kMaxReadTries, passed kBatchCandidates, passes
+/// kMaxPassSlices. Anything else, and a ninth field, is refused.
 [[nodiscard]] inline std::optional<FilePos> decode_file_pos(std::string_view t) {
     FilePos out;
     if (t.empty())
         return out;
-    // `<fs1 token>|<skip>|<file stamp>|<objects the file gave>|<tries>`; the stamp and the count are both set or both empty
-    const std::size_t a = t.find('|');
-    const std::size_t b = a == std::string_view::npos ? a : t.find('|', a + 1);
-    const std::size_t c = b == std::string_view::npos ? b : t.find('|', b + 1);
-    const std::size_t d = c == std::string_view::npos ? c : t.find('|', c + 1);
-    if (d == std::string_view::npos)
-        return std::nullopt;
-    const auto cursor = fsr::decode_cursor(t.substr(0, a), kZeroQuery);
-    const auto skip = parse_number<std::int64_t>(t.substr(a + 1, b - a - 1));
-    if (!cursor || !skip || *skip < 0)
+    std::array<std::string_view, 8> f;
+    std::size_t at = 0;
+    for (std::size_t i = 0; i < 7; ++i) {
+        const std::size_t bar = t.find('|', at);
+        if (bar == std::string_view::npos)
+            return std::nullopt;
+        f[i] = t.substr(at, bar - at);
+        at = bar + 1;
+    }
+    f[7] = t.substr(at);
+    const auto cursor = fsr::decode_cursor(f[0], kZeroQuery);
+    const auto skip = parse_number<std::uint64_t>(f[1]);
+    const auto tries = parse_number<std::uint64_t>(f[4]);
+    const auto passed = parse_number<std::uint64_t>(f[5]);
+    const auto passes = parse_number<std::uint64_t>(f[7]);
+    if (!cursor || !skip || *skip > kMaxFilePosCount || !tries || *tries >= kMaxReadTries || !passed ||
+        *passed > kBatchCandidates || !passes || *passes >= kMaxPassSlices)
         return std::nullopt;
     out.pos = cursor->position;
     out.skip = static_cast<std::size_t>(*skip);
-    const auto stamp_part = t.substr(b + 1, c - b - 1);
-    const auto count_part = t.substr(c + 1, d - c - 1);
-    if (stamp_part.empty() != count_part.empty())
+    out.tries = static_cast<std::uint32_t>(*tries);
+    out.passed = static_cast<std::size_t>(*passed);
+    out.passes = static_cast<std::uint32_t>(*passes);
+    if (f[2].empty() != f[3].empty())
         return std::nullopt;
-    if (!stamp_part.empty()) {
-        const auto count = parse_number<std::int64_t>(count_part);
-        out.stamp = parse_stamp(stamp_part);
-        if (!out.stamp || !count || *count < 0)
+    if (!f[2].empty()) {
+        const auto count = parse_number<std::uint64_t>(f[3]);
+        out.stamp = parse_stamp(f[2]);
+        if (!out.stamp || !count || *count > kMaxFilePosCount)
             return std::nullopt;
         out.count = static_cast<std::size_t>(*count);
     }
-    const auto tries = parse_number<std::int64_t>(t.substr(d + 1));
-    if (!tries || *tries < 0 || *tries >= kMaxReadTries)
+    const bool hex = std::ranges::all_of(f[6], [](char ch) { return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'); });
+    if (f[6].empty() != (out.passed == 0) || (!f[6].empty() && (f[6].size() != kPosGuardHex || !hex)))
         return std::nullopt;
-    out.tries = static_cast<std::uint32_t>(*tries);
+    out.guard = std::string(f[6]);
     return out;
 }
 

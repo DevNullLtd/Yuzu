@@ -2334,7 +2334,11 @@ TEST_CASE("walk cursor: the deepest position seals under the walk's label within
         stamp.dev = stamp.id = stamp.size = UINT64_MAX;
         stamp.mtime_s = stamp.mtime_ns = stamp.ctime_s = stamp.ctime_ns = INT64_MAX;
         cd::CursorState c;
-        c.position = cd::detail::encode_file_pos({p, SIZE_MAX, stamp, SIZE_MAX, 2});
+        // every field at the bound its decode holds: the longest text a position can have
+        c.position = cd::detail::encode_file_pos({p, cd::kMaxFilePosCount, stamp, cd::kMaxFilePosCount, cd::kMaxReadTries - 1,
+                                                  cd::kBatchCandidates, std::string(cd::kPosGuardHex, 'f'),
+                                                  cd::kMaxPassSlices - 1});
+        REQUIRE(cd::detail::decode_file_pos(c.position).has_value());
         c.sequence = UINT64_MAX;
         c.generation = UINT32_MAX;
         c.prior_gaps = UINT32_MAX;

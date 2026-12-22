@@ -697,6 +697,9 @@ inline constexpr std::size_t kSniffBytes = 64 * 1024;
 /// Slices that end in one source with nothing moved, one after the other, before the source ends with `no_progress`: the
 /// fourth slice does not read it.
 inline constexpr std::uint8_t kMaxSliceStalls = 3;
+/// The skip and the count of a file position are objects of one source, so the source's cap is under the text bound the
+/// position's decode holds.
+static_assert(sc::kMaxCertsPerSource <= kMaxFilePosCount, "a file position holds every count a source can give");
 
 /// One certificate found in a file: its exact bytes, where its block starts, and its properties.
 struct FileObject {

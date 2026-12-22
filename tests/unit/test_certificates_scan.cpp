@@ -5143,13 +5143,16 @@ TEST_CASE("scan rotation: a position carries a stamp and a count together, or ne
     CHECK(back->stamp == part.stamp);
     const std::string token = whole.substr(0, whole.find('|'));
     const std::string stamp = cd::detail::stamp_text(*part.stamp);
-    CHECK(whole == token + "|1|" + stamp + "|4|0"); // the fields: token, skip, stamp, count, tries
-    CHECK(cd::detail::decode_file_pos(token + "|1|" + stamp + "|4|0").has_value()); // the control: the spelling is right
-    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "||0").has_value());   // a stamp and no count
-    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1||4|0").has_value());               // a count and no stamp
-    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|x|0").has_value());  // a count that is no number
-    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|-1|0").has_value());
-    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|4").has_value());    // no tries field
+    const std::string tail = "|0||0"; // passed, guard, passes: none
+    // the fields: token, skip, stamp, count, tries, passed, guard, passes
+    CHECK(whole == token + "|1|" + stamp + "|4|0" + tail);
+    CHECK(cd::detail::decode_file_pos(token + "|1|" + stamp + "|4|0" + tail).has_value()); // the control: the spelling is right
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "||0" + tail).has_value());  // a stamp and no count
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1||4|0" + tail).has_value());              // a count and no stamp
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|x|0" + tail).has_value()); // a count that is no number
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|-1|0" + tail).has_value());
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|4").has_value());          // no tries, passed, guard or passes
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|4|0|0|").has_value());     // no passes field
 }
 
 TEST_CASE("scan rotation: a stamp's device, id and size read as unsigned 64-bit values and its times as signed",
