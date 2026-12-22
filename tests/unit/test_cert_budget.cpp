@@ -135,6 +135,8 @@ TEST_CASE("cert budget: the production limits are pinned", "[cert][budget]") {
     STATIC_REQUIRE(cert::kKdfMaxIterations == 1'000'000);
     STATIC_REQUIRE(cert::kKdfMaxTotalIterations == 3'000'000);
     STATIC_REQUIRE(cert::kKdfMaxEncryptedSafes == 16);
+    STATIC_REQUIRE(cert::kScanKdfBudget == 64 * cert::kKdfMaxTotalIterations);
+    STATIC_REQUIRE(cert::kScanKdfBudget == 192'000'000);
 
     const cert::BudgetLimits l;
     REQUIRE(l.steps == 16'777'216);
@@ -143,6 +145,7 @@ TEST_CASE("cert budget: the production limits are pinned", "[cert][budget]") {
     REQUIRE(l.kdf_call == 1'000'000);
     REQUIRE(l.kdf_total == 3'000'000);
     REQUIRE(l.kdf_safes == 16);
+    REQUIRE(l.kdf_scan_left == cert::kScanKdfBudget);
 }
 
 TEST_CASE("cert budget: production_budget carries the production limits and the stop, and stops for nothing else",
@@ -181,6 +184,45 @@ TEST_CASE("cert budget: a derivation is admitted against the per-call, total and
         REQUIRE(b.stopped() == cert::BudgetStop::kdf_total);
         REQUIRE(b.derivations() == 3);
     }
+    SECTION("the scan's remainder, asked after the container's total") {
+        cert::BudgetLimits limits;
+        limits.kdf_scan_left = 2'500'000; // the scan has spent all but 2.5 million units of its budget
+        cert::Budget b(limits, {}, std::nullopt, {});
+        REQUIRE(b.admit_kdf(1'000'000));
+        REQUIRE(b.admit_kdf(1'000'000));
+        REQUIRE(b.kdf_spent() == 2'000'000);
+        REQUIRE_FALSE(b.admit_kdf(500'001)); // within the container's total, over what the scan has left
+        REQUIRE(b.stopped() == cert::BudgetStop::kdf_scan);
+        REQUIRE(b.derivations() == 2);
+        REQUIRE(b.kdf_spent() == 2'000'000); // a refused derivation is not charged
+        REQUIRE_FALSE(b.admit_kdf(1));       // sticky
+        // the container's own total is asked first: a derivation over both is the container's refusal
+        cert::Budget both(limits, {}, std::nullopt, {});
+        REQUIRE(both.admit_kdf(1'000'000));
+        REQUIRE(both.admit_kdf(1'000'000));
+        REQUIRE(both.admit_kdf(500'000));
+        REQUIRE_FALSE(both.admit_kdf(1));
+        REQUIRE(both.stopped() == cert::BudgetStop::kdf_scan);
+        cert::BudgetLimits wide;
+        wide.kdf_scan_left = cert::kScanKdfBudget;
+        cert::Budget total(wide, {}, std::nullopt, {});
+        REQUIRE(total.admit_kdf(1'000'000));
+        REQUIRE(total.admit_kdf(1'000'000));
+        REQUIRE(total.admit_kdf(1'000'000));
+        REQUIRE_FALSE(total.admit_kdf(1));
+        REQUIRE(total.stopped() == cert::BudgetStop::kdf_total);
+        // one derivation over its own limit is kdf_call whatever is left of the scan
+        cert::Budget call(limits, {}, std::nullopt, {});
+        REQUIRE_FALSE(call.admit_kdf(cert::kKdfMaxIterations + 1));
+        REQUIRE(call.stopped() == cert::BudgetStop::kdf_call);
+    }
+    SECTION("a scan with nothing left refuses the first derivation") {
+        cert::Budget b = cert::production_budget({}, 0);
+        REQUIRE_FALSE(b.admit_kdf(1));
+        REQUIRE(b.stopped() == cert::BudgetStop::kdf_scan);
+        REQUIRE(cert::budget_reason(b.stopped()) == "walk_budget");
+        REQUIRE(b.kdf_spent() == 0);
+    }
     SECTION("the encrypted-safe count") {
         cert::Budget b(cert::BudgetLimits{}, {}, std::nullopt, {});
         for (std::size_t i = 0; i < cert::kKdfMaxEncryptedSafes; ++i)
@@ -215,7 +257,7 @@ TEST_CASE("cert budget: halted asks the stop and the deadline without charging a
     REQUIRE(b.halted()); // sticky
 }
 
-TEST_CASE("cert budget: every stop has a reason and the reasons are the three table tokens", "[cert][budget]") {
+TEST_CASE("cert budget: every stop has a reason and the reasons are the table tokens", "[cert][budget]") {
     using S = cert::BudgetStop;
     REQUIRE(cert::budget_reason(S::none).empty());
     for (S s : {S::deadline, S::stop}) {
@@ -225,6 +267,7 @@ TEST_CASE("cert budget: every stop has a reason and the reasons are the three ta
         REQUIRE(cert::budget_reason(s) == "resource_exhausted");
     }
     REQUIRE(cert::budget_reason(S::kdf_call) == "kdf_over_bound");
+    REQUIRE(cert::budget_reason(S::kdf_scan) == "walk_budget");
 
     cert::Budget b(small(), {}, std::nullopt, {});
     b.note_memory();
