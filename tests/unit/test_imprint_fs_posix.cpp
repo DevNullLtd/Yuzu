@@ -144,11 +144,11 @@ TEST_CASE("imprint fs posix: a listing names the entries by type, in name order"
 TEST_CASE("imprint fs posix: a directory of a refused filesystem is not listed whatever the plan said",
           "[imprint][fs]") {
     const ImprintUnit proc{"test\x1f/\x1f/proc", "/proc", "ext4", "/proc", {}};
-    const fsw::ListResult page = make_unit_fs(proc, nullptr).ops.list_page("/proc", {}, 100, [] { return false; });
+    const fsw::ListResult page = make_unit_fs(proc, UnitTags{}, nullptr).ops.list_page("/proc", {}, 100, [] { return false; });
     CHECK(page.error);
     CHECK(page.entries.empty());
     // an entry of it is not stamped either: the opened file's filesystem is judged
-    CHECK(make_unit_fs(proc, nullptr).stamp("/proc", file_entry("version")).kind == StampAnswer::Kind::unreadable);
+    CHECK(make_unit_fs(proc, UnitTags{}, nullptr).stamp("/proc", file_entry("version")).kind == StampAnswer::Kind::unreadable);
 }
 #endif
 
