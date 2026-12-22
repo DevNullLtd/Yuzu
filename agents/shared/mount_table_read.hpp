@@ -244,9 +244,23 @@ struct NetworkMounts {
 
 namespace posix_detail {
 
-/// /proc/<pid>/mountinfo reached hop by hop from "/" with no link followed (/proc/self is itself a link), and
-/// `use(read_chunk)` over the open file. nullopt when it cannot be opened. `use` answers an optional, which is what this
-/// returns.
+/// This process's mountinfo reached hop by hop from an open /proc directory with no link followed (the numeric
+/// directory of getpid(), then `mountinfo`), and `use(read_chunk)` over the open file. nullopt when it cannot be opened.
+/// `use` answers an optional, which is what this returns.
+template <typename Use>
+[[nodiscard]] inline auto with_mountinfo_at(int proc_fd, Use&& use) -> decltype(use(std::declval<const ReadChunk&>())) {
+    const std::string pid = std::to_string(::getpid());
+    const shared::DirOpen mine = shared::open_dir_no_follow_at(proc_fd, pid.c_str());
+    if (!mine.opened())
+        return std::nullopt;
+    const shared::FileOpen table = shared::open_file_no_follow_at(mine.dir.fd(), "mountinfo");
+    if (!table.opened())
+        return std::nullopt;
+    return use(ReadChunk{[fd = table.file.fd()](char* buf, std::size_t len) { return ::read(fd, buf, len); }});
+}
+
+/// /proc/<pid>/mountinfo reached hop by hop from "/" with no link followed (/proc/self is itself a link):
+/// with_mountinfo_at over the opened /proc directory. nullopt when it cannot be opened.
 template <typename Use>
 [[nodiscard]] inline auto with_mountinfo(Use&& use) -> decltype(use(std::declval<const ReadChunk&>())) {
     const shared::DirOpen top = shared::open_dir_no_follow("/");
@@ -255,14 +269,7 @@ template <typename Use>
     const shared::DirOpen proc = shared::open_dir_no_follow_at(top.dir.fd(), "proc");
     if (!proc.opened())
         return std::nullopt;
-    const std::string pid = std::to_string(::getpid());
-    const shared::DirOpen mine = shared::open_dir_no_follow_at(proc.dir.fd(), pid.c_str());
-    if (!mine.opened())
-        return std::nullopt;
-    const shared::FileOpen table = shared::open_file_no_follow_at(mine.dir.fd(), "mountinfo");
-    if (!table.opened())
-        return std::nullopt;
-    return use(ReadChunk{[fd = table.file.fd()](char* buf, std::size_t len) { return ::read(fd, buf, len); }});
+    return with_mountinfo_at(proc.dir.fd(), std::forward<Use>(use));
 }
 
 } // namespace posix_detail
