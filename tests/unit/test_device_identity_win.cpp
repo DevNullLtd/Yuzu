@@ -38,6 +38,12 @@ TEST_CASE("domain_answer: joined is true only for a domain join",
     }
 }
 
+TEST_CASE("domain_answer: a pipe or newline in the name is neutralised for the row",
+          "[device_identity][win][bounded_os_call]") {
+    const auto a = domain_answer(answered("corp|x\ny", 3));
+    CHECK(a.rows == Rows{"domain|corp\\|x y", "joined|true"});
+}
+
 TEST_CASE("domain_answer: an empty name reads N/A", "[device_identity][win][bounded_os_call]") {
     const auto a = domain_answer(answered("", 3));
     CHECK(a.rc == 0);

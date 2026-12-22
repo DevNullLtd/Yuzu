@@ -73,7 +73,8 @@ inline Answer domain_answer(const yuzu::agent::win::JoinInfoRead& read) {
                 partial(YUZU_RESULT_STATUS_CONSTRAINED, kJoinProvenance, win32_token(read.nerr))};
     const bool named = read.has_name;
     const bool joined = named && read.join_status == kJoinStatusDomain;
-    return {{"domain|" + (named && !read.name.empty() ? read.name : std::string{"N/A"}),
+    return {{"domain|" + (named && !read.name.empty() ? yuzu::util::safe_output_field(read.name)
+                                                       : std::string{"N/A"}),
              joined ? "joined|true" : "joined|false"},
             0,
             std::nullopt};
