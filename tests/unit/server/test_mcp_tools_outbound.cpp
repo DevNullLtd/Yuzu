@@ -388,7 +388,7 @@ TEST_CASE("outbound tools[pg]: T-LEAK the projection holds no credential, path o
     replies += h.call(kGet, {{"id", 999999}})->body;
     REQUIRE(replies.find("leak_1") != std::string::npos);
     REQUIRE(replies.find("oauth2_client_credentials") != std::string::npos);
-    for (const std::string needle :
+    for (const std::string& needle :
          {user, secret, std::string{"prefix-marker"}, std::string{"X-Service-Key"},
           std::string{"has_credential"}, std::string{"token-host-marker"},
           std::string{"token-path-marker"}, std::string{"scope-marker"},

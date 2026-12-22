@@ -237,7 +237,7 @@ private:
             return false;
         try {
             return deps_.audit(
-                SubmitAuditRow{kPrincipal, kCorrelation, action, result, rec_.id, detail});
+                SubmitAuditRow{kPrincipal, kCorrelation, action, result, rec_.id, detail, {}});
         } catch (...) {
             return false;
         }

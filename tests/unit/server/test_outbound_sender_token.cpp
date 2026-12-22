@@ -13,6 +13,7 @@
  */
 #include "outbound_sender.hpp"
 
+#include "outbound_credential_injection.hpp" // detail::append_base64
 #include "outbound_pack.hpp"
 #include "outbound_render.hpp"
 

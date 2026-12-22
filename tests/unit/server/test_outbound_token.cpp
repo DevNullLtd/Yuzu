@@ -16,6 +16,7 @@
 
 #include "outbound_encoders.hpp"
 #include "outbound_test_support.hpp"
+#include "secure_buffer.hpp"
 
 #include "../test_log_capture.hpp"
 
@@ -42,6 +43,7 @@
 using namespace yuzu::server::outbound;
 using namespace std::chrono_literals;
 using yuzu::server::DestinationPolicy;
+using yuzu::server::SecureBuffer;
 
 namespace {
 
@@ -480,7 +482,7 @@ TEST_CASE("T-TOK response: the access token is visible ASCII within its bound",
     CHECK(text_of(with("\"ab\\u0043d\"")->token.span()) == "abCd");
     CHECK(with("\"" + std::string(kMaxAccessTokenBytes, 'a') + "\"").has_value());
     CHECK(kMaxAccessTokenBytes + 7 == kMaxHeaderValueBytes);
-    for (const std::string bad :
+    for (const std::string& bad :
          {std::string{"\"\""}, std::string{"\"a b\""}, std::string{"\"a\\tb\""},
           std::string{"\"a\\u007fb\""}, std::string{"\"a\xc3\xa9\""}, std::string{"null"},
           std::string{"12"}, std::string{"[\"a\"]"},
