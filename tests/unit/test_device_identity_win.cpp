@@ -40,15 +40,33 @@ TEST_CASE("domain_answer: an empty name reads N/A", "[device_identity][win][boun
     CHECK(a.rows == Rows{"domain|N/A", "joined|true"});
 }
 
-TEST_CASE("domain_answer: an answered failure reads N/A and false at rc 0",
+TEST_CASE("domain_answer: a nameless answer reads N/A and false at rc 0",
           "[device_identity][win][bounded_os_call]") {
-    const JoinInfoRead failed{BoundedStatus::Completed, 5, true, "ignored", 3};
     const JoinInfoRead nameless{BoundedStatus::Completed, 0, false, "ignored", 3};
-    for (const auto& read : {failed, nameless}) {
-        const auto a = domain_answer(read);
-        CHECK(a.rc == 0);
-        CHECK(a.rows == Rows{"domain|N/A", "joined|false"});
-    }
+    const auto a = domain_answer(nameless);
+    CHECK(a.rc == 0);
+    CHECK(a.rows == Rows{"domain|N/A", "joined|false"});
+    CHECK_FALSE(a.status);
+}
+
+TEST_CASE("domain_answer: an answered failure writes no row and names the Win32 code (#8801)",
+          "[device_identity][win][bounded_os_call]") {
+    const JoinInfoRead failed{BoundedStatus::Completed, 1717, true, "ignored", 3};
+    const auto a = domain_answer(failed);
+    CHECK(a.rc == 1);
+    CHECK(a.rows.empty());
+    REQUIRE(a.status);
+    CHECK(a.status->status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(a.status->completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(a.status->provenance == "windows:device_identity:join_information:win32_1717");
+}
+
+TEST_CASE("domain_answer: a workgroup answer reads the name and false at rc 0",
+          "[device_identity][win][bounded_os_call]") {
+    const auto a = domain_answer(answered("WORKGROUP", 2));
+    CHECK(a.rc == 0);
+    CHECK(a.rows == Rows{"domain|WORKGROUP", "joined|false"});
+    CHECK_FALSE(a.status);
 }
 
 TEST_CASE("domain_answer: an unanswered read gives no rows and rc 1",
@@ -60,5 +78,6 @@ TEST_CASE("domain_answer: an unanswered read gives no rows and rc 1",
         const auto a = domain_answer(read);
         CHECK(a.rc == 1);
         CHECK(a.rows.empty());
+        CHECK_FALSE(a.status); // the shell forwards the bounded cause
     }
 }

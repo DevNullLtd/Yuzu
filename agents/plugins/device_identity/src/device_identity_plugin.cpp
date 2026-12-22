@@ -359,15 +359,22 @@ int do_domain(yuzu::CommandContext& ctx) {
 static_assert(static_cast<std::uint32_t>(NetSetupDomainName) ==
               yuzu::device_identity::win::kJoinStatusDomain);
 
-int do_domain(yuzu::CommandContext& ctx) {
+/// The one bounded join read; `domain` and `ou` both come here. A call that did not answer is
+/// forwarded as its bounded cause.
+yuzu::agent::win::JoinInfoRead read_join(yuzu::CommandContext& ctx) {
     // The join read has no deadline of its own, so agent-core bounds it (win_join_info.hpp).
     const auto read = yuzu::agent::win::read_join_info(yuzu::agent::win::kJoinInfoDeadline);
-    const auto answer = yuzu::device_identity::win::domain_answer(read);
-    for (const auto& row : answer.rows)
-        ctx.write_output(row);
     // Sets nothing for a completed read.
     yuzu::agent::forward_bounded_failure(ctx, read.status,
                                          "windows:device_identity:join_information");
+    return read;
+}
+
+int do_domain(yuzu::CommandContext& ctx) {
+    const auto answer = yuzu::device_identity::win::domain_answer(read_join(ctx));
+    for (const auto& row : answer.rows)
+        ctx.write_output(row);
+    yuzu::device_identity::win::emit_status(ctx, answer);
     return answer.rc;
 }
 #endif
