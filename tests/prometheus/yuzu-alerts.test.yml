@@ -15255,8 +15255,8 @@ tests:
   # tests/test_outbound_alert_metric_names.py fails if a name here drifts from
   # the exporter (promtool alone cannot know it, so a renamed series would leave
   # every case green against input series nothing ever emits). The thresholds
-  # are design choices, not fleet data. Each rule has a firing case, a near-miss
-  # that must stay quiet, and where the rule resolves a case that shows it does.
+  # are design choices, not fleet data. Each rule has a firing case and a near-miss
+  # that must stay quiet; some rules also have a case that shows them resolving.
 
   # CASE - a request ending dead fires one warning for the job (the second replica
   # did nothing: `sum by (job)` gives one alert) and clears once the 15 minute
@@ -15306,10 +15306,10 @@ tests:
         eval_time: 19m
         exp_samples: []
 
-  # CASE - a request expiring unsent fires a warning and clears after the window.
+  # CASE - a request expiring before delivery fires a warning and clears after the window.
   # RED if the state label drifts or the rule stops reading `expired`.
   - interval: 1m
-    name: outbound expired - a request expiring unsent fires, then clears
+    name: outbound expired - a request expiring before delivery fires, then clears
     input_series:
       - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s1",state="expired"}'
         values: "0 0 0 1 1x40"

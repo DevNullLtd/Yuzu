@@ -117,7 +117,7 @@ Ended requests are deleted, and the dedup record of a deleted keyed request is k
    stored clock reading declines the first pass that has data, and the next pass drains.
 6. **Counters.** `yuzu_server_outbound_retention_passes_total{target,result}`,
    `yuzu_server_outbound_retention_deleted_total{target}` and the gauge
-   `yuzu_server_outbound_tombstones`, all per replica, pre-seeded at 0; no alert rule ships with them.
+   `yuzu_server_outbound_tombstones`, all per replica, pre-seeded at 0. Two sample alert rules (`docs/prometheus/yuzu-alerts.yml`, not loaded by anything shipped) read the pass counter; no rule reads the other two series.
    No audit row is written per pass: a pass is a system job, and the audit store keeps its own
    `outbound.request.*` rows, which outlive the request.
 

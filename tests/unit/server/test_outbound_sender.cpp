@@ -1388,7 +1388,7 @@ TEST_CASE("sender: housekeeping and claim errors are survived and never send",
     }
 }
 
-TEST_CASE("sender: requests that expired unsent are logged as a count and nothing else",
+TEST_CASE("sender: requests that expired undelivered are logged as a count and nothing else",
           "[outbound_sender]") {
     const auto run = [](const std::function<void(Rig&)>& arrange) {
         std::ostringstream log;
@@ -1412,19 +1412,19 @@ TEST_CASE("sender: requests that expired unsent are logged as a count and nothin
             rig.backend.expired_ids = {first, "22222222-2222-4222-8222-222222222222",
                                        "33333333-3333-4333-8333-333333333333"};
         });
-        CHECK(text.find("3 request(s) expired before they were sent") != std::string::npos);
+        CHECK(text.find("3 request(s) expired before they were delivered") != std::string::npos);
         CHECK(text.find("[warning]") != std::string::npos);
         CHECK(text.find(first) == std::string::npos);
         CHECK(text.find("alice") == std::string::npos);
     }
     SECTION("none expired: nothing is logged about it") {
         const std::string text = run([](Rig&) {});
-        CHECK(text.find("expired before they were sent") == std::string::npos);
+        CHECK(text.find("expired before they were delivered") == std::string::npos);
     }
     SECTION("the read fails: today's warning, and no count") {
         const std::string text = run([](Rig& rig) { rig.backend.expire_error = Err::DbError; });
         CHECK(text.find("expiring requests failed") != std::string::npos);
-        CHECK(text.find("expired before they were sent") == std::string::npos);
+        CHECK(text.find("expired before they were delivered") == std::string::npos);
     }
 }
 

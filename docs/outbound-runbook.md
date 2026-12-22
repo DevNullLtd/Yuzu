@@ -27,7 +27,7 @@ decision is yours, and the server asks you to confirm it each time.
 | `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor | decide, then `resolve` (below). Nothing moves this request on its own |
 | `delivered` | finished: sent, or marked delivered by an operator | none |
 | `dead` | finished: refused by the vendor or ended by a send-time check | none. To try again, submit a new request with a new caller key |
-| `expired` | finished unsent: it was not sent before its expiry | none. Submit again with a new caller key |
+| `expired` | finished undelivered: it ran out of life before it was delivered | none. Submit again with a new caller key |
 | `cancelled` | finished: an operator cancelled it before it was sent | none |
 | `abandoned` | finished: an operator decided it was not delivered and should not be sent again | none |
 
@@ -152,7 +152,7 @@ the detail: `GET /api/v1/outbound/requests?state=<state>` (or `list_outbound_req
 |---|---|---|---|
 | `YuzuOutboundRequestDead` | warning | a request ended `dead` in the last 15 minutes | [A request ended dead](#a-request-ended-dead) |
 | `YuzuOutboundRequestExpiredUnsent` | warning | a request ended `expired` in the last 15 minutes | [A request ended dead](#a-request-ended-dead) |
-| `YuzuOutboundNeedsResolution` | info | 1 to 99 requests in `needs_resolution`, with the count not reaching 0 for 30 minutes | [Requests waiting for an operator](#requests-waiting-for-an-operator) |
+| `YuzuOutboundNeedsResolution` | info | the number of requests in `needs_resolution` stayed between 1 and 99 for 30 minutes | [Requests waiting for an operator](#requests-waiting-for-an-operator) |
 | `YuzuOutboundNeedsResolutionBacklog` | warning | 100 or more requests in `needs_resolution` for 10 minutes | [Requests waiting for an operator](#requests-waiting-for-an-operator) |
 | `YuzuOutboundNeedsResolutionOverdue` | critical | the oldest `needs_resolution` request has waited over 4 hours (for 5 minutes) | [Requests waiting for an operator](#requests-waiting-for-an-operator) |
 | `YuzuOutboundQueueNearCap` | critical | more than 8,000 requests held (80 percent of the global cap of 10,000) on one replica for 10 minutes | [The queue is filling](#the-queue-is-filling) |
@@ -172,8 +172,9 @@ first scrape interval after a restart is therefore not seen by them; the alerts 
 `YuzuOutboundRequestDead` and `YuzuOutboundRequestExpiredUnsent`.
 
 - **Meaning.** A request ended `dead` (the vendor refused it, a throttle outlasted its life, its
-  pack or definition changed, or its submitter lost the right to send) or `expired` (it was not
-  sent before its expiry). Neither state is sent again and nothing else raises a notice for it: the
+  pack or definition changed, or its submitter lost the right to send) or `expired` (it ran
+  out of life before it was delivered: it was never sent, or it was tried without effect and was
+  waiting for another try). Neither state is sent again and nothing else raises a notice for it: the
   action its submitter asked for did not happen.
 - **Read.** `GET /api/v1/outbound/requests?state=dead` (or `state=expired`). The reason is on the
   request. The alert does not split by reason; the request read is where the reason is.
@@ -213,10 +214,11 @@ when it began.
 `YuzuOutboundQueueNearCap` and `YuzuOutboundSubmitsRefusedQueueFull`.
 
 - **Meaning.** The queue holds at most 10,000 requests in the states `pending`, `sending`,
-  `retry_wait` and `needs_resolution`, and 2,500 per submitter. The near-cap alert fires above
-  8,000 on one replica's reading of the table. The refused alert fires when any submit was
-  refused as `queue_full` (the global cap, or one submitter's cap); the submitter cap shows only
-  in this counter, because no metric carries a submitter.
+  `retry_wait` and `needs_resolution`, and 2,500 per submitter, holding at most 64 MiB of rendered
+  body bytes. The near-cap alert fires above 8,000 requests on one replica's reading of the table.
+  The refused alert fires when any submit was refused as `queue_full` (the global request cap, one
+  submitter's cap, or the 64 MiB body-byte cap, which can be reached with fewer requests); the
+  submitter cap shows only in this counter, because no metric carries a submitter.
 - **Read.** `yuzu_server_outbound_queue_depth{state}`; `GET /api/v1/outbound/requests?state=...` for
   the state that holds the most. Each replica refreshes the depth gauges every 30 seconds, so the
   reading is at most that stale.
@@ -266,9 +268,10 @@ when it began.
 - **Meaning.** One of three things in the last 30 minutes: the vendor refused the credential (a
   refused credential holds that connection for 15 minutes, and its requests wait in `retry_wait`),
   a sealed credential could not be opened (its requests are tried again every minute until they
-  expire), or a sealed credential was sealed for a different destination than the connection now
-  names. The last is the one that can mean a tampered or mis-restored connection; its requests end
-  `dead`.
+  expire), no sealed value was stored for a scheme that needs one (its requests end `dead`), or a
+  sealed credential was sealed for a different destination than the connection now names. The
+  last is the one that can mean a tampered or mis-restored connection; its requests end `dead`.
+  The `credential_unavailable` counter counts both the unopened and the missing case.
 - **Read.** `yuzu_server_outbound_retries_total{reason="auth_failed"}`,
   `yuzu_server_outbound_credential_unavailable_total` and
   `yuzu_server_outbound_credential_binding_mismatch_total` tell which; the connection's own record

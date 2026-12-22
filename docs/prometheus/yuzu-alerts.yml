@@ -10503,18 +10503,19 @@ groups:
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundRequestExpiredUnsent
-        # A request passed its expiry before it was sent. It was never sent and is not sent
-        # again; the submitter's action did not happen.
+        # A request passed its expiry before it was delivered: it was never sent, or it was sent
+        # without effect and was waiting in retry_wait for another try. It is not sent again; the
+        # submitter's action did not happen.
         expr: |
           sum by (job) (increase(yuzu_server_outbound_requests_total{state="expired"}[15m])) > 0
         for: 0m
         labels:
           severity: warning
         annotations:
-          summary: "An outbound request expired without being sent ({{ $labels.job }})"
+          summary: "An outbound request expired before it was delivered ({{ $labels.job }})"
           description: >-
-            One or more outbound requests passed their expiry without being sent in the last 15
-            minutes. Read them with GET /api/v1/outbound/requests?state=expired. A connection that
+            In the last 15 minutes one or more outbound requests passed their expiry before they
+            were delivered. Read them with GET /api/v1/outbound/requests?state=expired. A connection that
             stays paused, held or unreachable for longer than the request lifetime can cause this.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
@@ -10552,7 +10553,7 @@ groups:
           summary: "Outbound requests are waiting for an operator ({{ $labels.job }})"
           description: >-
             {{ $value | printf "%.0f" }} outbound requests are waiting for resolution, and for at
-            least the last 30 minutes there has been at least one. Read them with GET
+            least the last 30 minutes the count has stayed between 1 and 99. Read them with GET
             /api/v1/outbound/requests?state=needs_resolution and resolve each one.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
@@ -10593,9 +10594,9 @@ groups:
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundSubmitsRefusedQueueFull
-        # Submits are being refused because a cap is full (one submitter's 2,500 or the global
-        # 10,000). This counter is the only place the per-submitter cap shows, since no metric
-        # carries a submitter label.
+        # Submits are being refused because a cap is full (one submitter's 2,500 requests, the
+        # global 10,000 requests, or the 64 MiB of queued body bytes). This counter is the only
+        # place the per-submitter cap shows, since no metric carries a submitter label.
         expr: |
           sum by (job) (increase(yuzu_server_outbound_submit_refused_total{reason="queue_full"}[10m])) > 0
         for: 0m
@@ -10612,8 +10613,9 @@ groups:
         # Work is due and older than 5 minutes AND nothing was claimed for sending in the last 5
         # minutes. The claim lease is 120 s and a send deadline 30 s, so a healthy sender claims
         # within seconds; a long backlog drains slowly (pacing) but keeps claiming, so the second
-        # leg keeps a legitimate backlog from paging. No leader, a dead sender thread or a wedged
-        # store does fire it. It overlaps YuzuLeaderNoLeader on purpose (that one says why, this
+        # leg keeps a legitimate backlog from paging. With no leader or a dead sender thread the
+        # gauge keeps rising and nothing is claimed, so it fires. If the store cannot be read, the
+        # gauge keeps its last value, so this rule may not fire for that. It overlaps YuzuLeaderNoLeader on purpose (that one says why, this
         # one says the effect); the runbook says to check leadership first. The due-age gauge
         # counts only due, unexpired work, so a paused connection or an authentication hold does
         # not raise it.
@@ -10657,10 +10659,10 @@ groups:
 
       - alert: YuzuOutboundCredentialRefused
         # A credential was refused by the vendor (the connection is then held for 15 minutes) or
-        # the server could not use it: the stored secret was unavailable, or the stored binding no
-        # longer matches the connection row (a tampered or mis-restored row). Each counter is
-        # summed to the job on its own before the three are combined, because their label sets
-        # differ.
+        # the server could not use it: the stored secret could not be opened or was missing, or
+        # the stored binding no longer matches the connection row (a tampered or mis-restored
+        # row). Each counter is summed to the job on its own before the three are combined,
+        # because their label sets differ.
         expr: |
           (sum by (job) (increase(yuzu_server_outbound_retries_total{reason="auth_failed"}[30m])) > 0)
           or (sum by (job) (increase(yuzu_server_outbound_credential_unavailable_total[30m])) > 0)
@@ -10694,8 +10696,8 @@ groups:
       - alert: YuzuOutboundRetentionDeclined
         # A retention pass declined to delete because the clock reading was not trusted
         # (declined_clock) or the pass has no anchor yet (declined_bootstrap). Nothing is deleted
-        # on a declined pass. Informational: a declined pass is the guard working, and a
-        # bootstrap decline is expected once on a new store.
+        # on a declined pass, and the next pass with the same facts deletes. Informational: a
+        # declined pass is the guard working.
         expr: |
           sum by (job) (increase(yuzu_server_outbound_retention_passes_total{result=~"declined_.*"}[24h])) > 0
         for: 0m
