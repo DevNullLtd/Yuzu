@@ -110,6 +110,7 @@ struct Fixture {
 };
 
 constexpr const char* kDegrade = "yuzu_server_outbound_request_read_degrade_total";
+constexpr const char* kOldestDue = "yuzu_server_outbound_oldest_due_age_seconds";
 
 /// A request with the digests filled in as the service does. `payload` stands for the variables.
 NewRequest make(std::optional<std::string> key, const std::string& submitter = "alice",
@@ -164,6 +165,9 @@ TEST_CASE("request store: a store that did not open refuses everything", "[outbo
     for (std::size_t i = 0; i < kRequestStateCount; ++i)
         CHECK(text.find("yuzu_server_outbound_requests_total{state=\"" +
                         std::string{state_name(static_cast<S>(i))} + "\"} 0") != std::string::npos);
+    // The oldest-due-age gauge is registered and described at zero before anything is read.
+    CHECK(text.find(std::string{"# TYPE "} + kOldestDue + " gauge") != std::string::npos);
+    CHECK(metrics.gauge(kOldestDue).value() == 0);
     // The read-degrade series are pre-seeded at zero too; the three reads above each counted a
     // closed store (enqueue and expire_due are writes and do not count).
     for (const char* reason : {"pool_acquire_timeout", "query_error"})
@@ -1548,4 +1552,97 @@ TEST_CASE("request store[pg]: refresh_depth_gauges sets the depth gauges from th
     f.store->refresh_depth_gauges();
     CHECK(depth("delivered") == 0);
     CHECK(depth("dead") == 0);
+}
+
+// --- PR 1.12: the periodic refresh and the oldest-due-age gauge ---------------------------------
+
+TEST_CASE("request store[pg]: the oldest due age counts only due, unexpired, unsent work",
+          "[pg][outbound_request]") {
+    Fixture f;
+    const auto age = [&] {
+        f.store->refresh_liveness_gauges();
+        return f.metrics.gauge(kOldestDue).value();
+    };
+    CHECK(age() == 0); // an empty queue
+    std::vector<std::string> ids;
+    for (int i = 0; i < 7; ++i)
+        ids.push_back(f.store->enqueue(make("due" + std::to_string(i))).value().id);
+    const auto set = [&](const std::string& id, const std::string& assign) {
+        f.sql("UPDATE outbound_request_store.request SET " + assign + " WHERE id = '" + id + "'");
+    };
+    set(ids[0], "next_attempt_at = now() - interval '100 seconds'");
+    set(ids[1], "state = 'retry_wait', next_attempt_at = now() - interval '300 seconds'");
+    // Not work that is due: dated ahead (a held or paused connection), or not waiting to be sent.
+    set(ids[2], "next_attempt_at = now() + interval '1 hour'");
+    set(ids[3],
+        "created_at = now() - interval '2 hours', expires_at = now() - interval '1 second', "
+        "next_attempt_at = now() - interval '1000 seconds'"); // past its life, not yet swept
+    set(ids[4], "state = 'sending', attempt_token = gen_random_uuid(), "
+                "claim_expires_at = now() + interval '1 minute', "
+                "next_attempt_at = now() - interval '2000 seconds'");
+    set(ids[5], "state = 'needs_resolution', next_attempt_at = now() - interval '3000 seconds'");
+    set(ids[6], "state = 'delivered', outcome_reason = 'delivered', "
+                "next_attempt_at = now() - interval '4000 seconds'");
+    // The oldest due row is the retry_wait one, 300 seconds late.
+    const double oldest = age();
+    CHECK(oldest >= 300);
+    CHECK(oldest < 330);
+    // It leaves the queue: the next oldest due row, 100 seconds late, is the age.
+    set(ids[1], "state = 'delivered', outcome_reason = 'delivered'");
+    const double next = age();
+    CHECK(next >= 100);
+    CHECK(next < 130);
+    // Nothing due is left: the gauge falls back to 0 rather than keeping the last age.
+    set(ids[0], "next_attempt_at = now() + interval '1 hour'");
+    CHECK(age() == 0);
+}
+
+TEST_CASE("request store[pg]: refresh_liveness_gauges needs no write on the replica that reads",
+          "[pg][outbound_request]") {
+    Fixture f;
+    // A second store on the same database stands for a replica that has written nothing.
+    yuzu::MetricsRegistry quiet_metrics;
+    OutboundRequestStore quiet{*f.pool};
+    REQUIRE(quiet.is_open());
+    quiet.set_metrics(&quiet_metrics);
+    f.sql(bulk_insert(3, "pending", 10));
+    f.sql("UPDATE outbound_request_store.request SET next_attempt_at = now() - interval '60 "
+          "seconds'");
+    const auto pending = [&] {
+        return quiet_metrics.gauge("yuzu_server_outbound_queue_depth", {{"state", "pending"}})
+            .value();
+    };
+    CHECK(pending() == 0);
+    CHECK(quiet_metrics.gauge(kOldestDue).value() == 0);
+    quiet.refresh_liveness_gauges();
+    CHECK(pending() == 3);
+    CHECK(quiet_metrics.gauge("yuzu_server_outbound_queue_bytes").value() == 30);
+    CHECK(quiet_metrics.gauge(kOldestDue).value() >= 60);
+    CHECK(quiet_metrics.gauge(kOldestDue).value() < 90);
+}
+
+TEST_CASE("request store[pg]: an unreadable store keeps the oldest due age and counts the read",
+          "[pg][outbound_request]") {
+    Fixture f;
+    f.sql(bulk_insert(1, "pending", 10));
+    f.sql("UPDATE outbound_request_store.request SET next_attempt_at = now() - interval '500 "
+          "seconds'");
+    f.store->refresh_liveness_gauges();
+    const double before = f.metrics.gauge(kOldestDue).value();
+    REQUIRE(before >= 500);
+    const auto degrades = [&] {
+        return f.metrics.counter(kDegrade, {{"reason", "query_error"}}).value();
+    };
+    f.sql("DROP TABLE outbound_request_store.attempt;"
+          "DROP TABLE outbound_request_store.request");
+    // The depth read fails and counts once; the liveness refresh adds the due-age read's own
+    // failure on top of that.
+    const double start = degrades();
+    f.store->refresh_depth_gauges();
+    const double depth_only = degrades() - start;
+    CHECK(depth_only > 0);
+    const double mid = degrades();
+    f.store->refresh_liveness_gauges();
+    CHECK(degrades() - mid == depth_only + 1);
+    CHECK(f.metrics.gauge(kOldestDue).value() == before);
 }
