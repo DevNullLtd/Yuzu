@@ -12,18 +12,24 @@
  *   "query"       — Filter process list by case-insensitive name match.
  *   "detail"      — One row per process with its owner, times, memory, I/O and state, then
  *                   one summary row. Filters: pid, name, user, min_age.
+ *   "open_files"  — One row per open descriptor of a process (or of every process) with its kind,
+ *                   path and, for a file, its SHA-256, then one summary row. Filters: pid, path,
+ *                   sha256, kind.
  *
  * Output is pipe-delimited via write_output():
  *   proc|pid|name                  (list / query)
  *   proc|pid|name|sha256|path      (list_hashed; sha256/path empty if unresolved)
  *   proc|pid|ppid|name|sha256|path (list_tree; ppid 0 = root; sha256/path empty if unresolved)
  *   process|... and summary|...    (detail; the columns are kDetailColumns)
+ *   descriptor|... and summary|... (open_files; the columns are kOpenFilesColumns)
  *   error|not_listed|<cause>       (list / list_hashed / list_tree / query, when the OS gave no
  *                                   listing: <cause> is os_error_<code> or empty; the command fails)
  */
 
 #include <yuzu/agent/account_name_read.hpp>   // yuzu::agent::read_account_names
 #include <yuzu/agent/passwd_lookup.hpp>       // yuzu::agent::resolve_passwd_bounded
+#include <yuzu/agent/open_descriptor_hash.hpp> // hash_open_descriptor, new_descriptor_hash_action_token
+#include <yuzu/agent/open_descriptor_read.hpp> // yuzu::agent::read_open_descriptors
 #include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/agent/process_detail_read.hpp> // yuzu::agent::read_process_details
 #include <yuzu/plugin.hpp>
@@ -31,6 +37,7 @@
 
 #include "processes_detail_answer.hpp"
 #include "processes_filters.hpp"
+#include "processes_open_files_answer.hpp"
 #include "processes_rows.hpp"
 
 #include <bounded_file_hash.hpp> // yuzu::shared::ScopedFile (the image descriptor)
@@ -73,6 +80,7 @@
 #include <tlhelp32.h>
 #include "processes_name_equal_win.hpp"
 #include <yuzu/agent/win_account_sid.hpp> // read_account_sids: the SID a `user` name stands for
+#include <yuzu/agent/win_volumes.hpp>      // read_volume_names: the NT device name behind each drive letter
 #include <fs_walk_win.hpp>          // content_stamp(HANDLE): the stamp of the open image, before and after the read
 #include <win_no_reparse_open.hpp> // handle-relative OBJ_DONT_REPARSE open of the judged image path
 #include <win_str.hpp> // shared yuzu::win wide<->UTF-8 helpers (#1681)
@@ -735,6 +743,29 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "owner_id is the token user's SID; real_uid and controlling_tty are unsupported; "
          "CONSTRAINED/PARTIAL when a process refuses a query: processes:detail:permission_denied"},
     },
+    {
+        /* .action      = */ "open_files",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "/proc/<pid>/fd and /proc/net tables through agent core's bounded descriptor read + the "
+         "bounded descriptor hash",
+         "CONSTRAINED/PARTIAL when a listing, process, descriptor, hash or filter could not be read "
+         "or judged, or the answer is cut: processes:open_files:<list_causes>; when the OS gave "
+         "no listing: processes:open_files:not_listed:<cause>"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "libproc through agent core's bounded descriptor read + the bounded descriptor hash",
+         "CONSTRAINED/PARTIAL when a listing, process, descriptor, hash or filter could not be read "
+         "or judged, or the answer is cut: processes:open_files:<list_causes>; when the OS gave "
+         "no listing: processes:open_files:not_listed:<cause>"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "the handle snapshot (File-object handles only) and the volume names through agent core's "
+         "bounded reads + the bounded descriptor hash",
+         "CONSTRAINED/PARTIAL when a listing, process, handle, hash or filter could not be read or "
+         "judged, or the answer is cut: processes:open_files:<list_causes>; when the OS gave no "
+         "listing: processes:open_files:not_listed:<cause>"},
+    },
 };
 
 } // namespace
@@ -748,8 +779,8 @@ public:
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"list", "list_hashed", "list_tree", "query", "detail",
-                                     nullptr};
+        static const char* acts[] = {"list",   "list_hashed", "list_tree", "query",
+                                     "detail", "open_files",  nullptr};
         return acts;
     }
 
@@ -780,6 +811,9 @@ public:
         }
         if (action == "detail") {
             return do_detail(ctx, params);
+        }
+        if (action == "open_files") {
+            return do_open_files(ctx, params);
         }
 
         ctx.write_output(std::format("unknown action: {}", action));
@@ -949,6 +983,63 @@ private:
             read.status, read.list, ids, names.status, names.list, *filters, name_facts,
             now_unix_ms, yuzu::processes::kDetailMaxBytes, yuzu::processes::kHostNameRule,
             yuzu::processes::kHostDetailNames, kHostNameEqual);
+        for (const std::string& row : answer.rows)
+            ctx.write_output(row);
+        if (!answer.provenance.empty())
+            ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                  answer.provenance);
+        return 0;
+    }
+
+    // Two bounded agent-core reads and a hash per file row, all inside one action budget: the
+    // listing, on Windows the volume names, and each hash. What is written and what the answer says
+    // about itself is processes_open_files_answer.hpp.
+    int do_open_files(yuzu::CommandContext& ctx, yuzu::Params params) {
+        const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kOpenFilesFilters);
+        if (!filters)
+            return 1;
+        const auto action_deadline = std::chrono::steady_clock::now() + kActionBudget;
+        const auto time_left = [&] {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                action_deadline - std::chrono::steady_clock::now());
+        };
+        const auto read = yuzu::agent::read_open_descriptors(
+            filters->pid, std::min(yuzu::agent::kOpenDescriptorsDeadline, time_left()));
+#if defined(_WIN32)
+        const auto volumes = yuzu::agent::win::read_volume_names(
+            std::min(yuzu::agent::win::kVolumeNamesDeadline, time_left()));
+        const bool map_complete = yuzu::processes::volume_map_complete(volumes);
+        const auto display = [&volumes](const std::string& name) {
+            return yuzu::processes::dos_path(name, volumes);
+        };
+#else
+        constexpr bool map_complete = true;
+        const auto display = [](const std::string& name) {
+            return yuzu::processes::DosPath{name, false};
+        };
+#endif
+        yuzu::shared::HelperBudget budget{kMaxStuckHelpers};
+        // One token for this action's digest cache, taken here and nowhere else (the core cache
+        // outlives an action and is emptied only by a different token).
+        const std::uint64_t action_token = yuzu::agent::new_descriptor_hash_action_token();
+        const auto hash = [&](const yuzu::shared::ProcessDescriptors& process,
+                              const yuzu::shared::OpenDescriptor& descriptor) {
+            return yuzu::processes::hash_descriptor_within(
+                budget, time_left(),
+                [&](std::uint64_t max_bytes, std::chrono::milliseconds deadline) {
+                    yuzu::agent::DescriptorHashRequest request;
+                    request.pid = process.pid;
+                    request.start_token = process.start_token;
+                    request.descriptor = descriptor.number;
+                    request.expected_object_id = descriptor.object_id;
+                    request.max_bytes = max_bytes;
+                    request.action_token = action_token;
+                    return yuzu::agent::hash_open_descriptor(request, deadline);
+                });
+        };
+        const auto answer = yuzu::processes::build_open_files_answer(
+            read.status, read.list, *filters, map_complete, display, hash,
+            yuzu::processes::kOpenFilesMaxBytes);
         for (const std::string& row : answer.rows)
             ctx.write_output(row);
         if (!answer.provenance.empty())

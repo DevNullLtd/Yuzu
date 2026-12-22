@@ -29,8 +29,11 @@ source text:
   * the public header includes exactly the six headers named here and keeps std::function, default
     arguments and the test seam out;
   * no plugin is spelled in the files, and no plugin names the reader, its public header or its test
-    seam: READER_ALLOWED, the plugin files that may, is empty and a plugin that needs the reader
-    adds its file there in the change that adds the action (ADR-3008);
+    seam: READER_ALLOWED, the plugin files that may, holds the processes plugin (its `open_files` action)
+    and a plugin that needs the reader adds its file there in the change that adds the action
+    (ADR-3008);
+  * the processes plugin takes the digest-cache token of an action once, in `do_open_files`, outside
+    the lambda that hashes, and gives a hash request that token and no other;
   * the descriptor hash's own TU (open_descriptor_hash.cpp, ADR-3008 D6) opens the file behind a
     descriptor once per OS leg (Linux: an O_PATH pin of the held fd entry, then one read-only open
     through /proc/self/fd; macOS: one checked open of the vnode path), reads only the data
@@ -185,7 +188,18 @@ SEAM = re.compile(r"\b(?:read_open_descriptors_for_test|parked_descriptor_probes
 # The reader and its public header are agent-core's: a plugin that names either is a plugin that
 # reads another process's descriptors, which is a new action with its own review (ADR-3012 D8).
 READER = re.compile(r"\bread_open_descriptors\b|\bopen_descriptor_read\.hpp\b")
-READER_ALLOWED: set[str] = set()
+PROCESSES_PLUGIN = "agents/plugins/processes/src/processes_plugin.cpp"
+# the processes plugin's `open_files` action lists descriptors, then hashes the files behind them
+READER_ALLOWED: set[str] = {PROCESSES_PLUGIN}
+
+# The token that scopes the descriptor hash's digest cache to ONE action. The core cache outlives an action and is
+# emptied only by a different token, so a token that is a constant, or one taken per hash, serves one action's
+# digests to the next (or never serves a hit): the plugin takes it once per action, in the function that runs it.
+TOKEN_ALLOCATOR = re.compile(r"\bnew_descriptor_hash_action_token\s*\(")
+TOKEN_DECLARATION = re.compile(r"\bconst\s+std::uint64_t\s+action_token\s*=\s*"
+                               r"yuzu::agent::new_descriptor_hash_action_token\s*\(\s*\)\s*;")
+TOKEN_ASSIGNMENT = re.compile(r"\baction_token\s*=(?!=)\s*([^;]*);")
+OPEN_FILES_SHELL = re.compile(r"\bint\s+do_open_files\s*\(")
 
 
 # ── the Windows leg's own TU ────────────────────────────────────────────────
@@ -1403,6 +1417,32 @@ def agent_texts() -> dict[str, str]:
     return found
 
 
+def action_token_findings(code: str) -> list[str]:
+    """The processes plugin's digest-cache token: one allocator call, in do_open_files, at the top level
+    of its body (not in the hash lambda), and every hash request takes that token and no other."""
+    name = PROCESSES_PLUGIN
+    shell = OPEN_FILES_SHELL.search(code)
+    if not shell:
+        return [f"{name}: has no do_open_files: the action token pin would pass vacuously"]
+    lo, hi = braced(code, shell.end())
+    calls = [m.start() for m in TOKEN_ALLOCATOR.finditer(code)]
+    out = []
+    if len(calls) != 1 or not lo <= calls[0] < hi:
+        out.append(f"{name}: calls new_descriptor_hash_action_token {len(calls)} times: an action takes its "
+                   "digest-cache token once, inside do_open_files")
+    else:
+        before = code[lo:calls[0]]
+        if before.count("{") - before.count("}") != 1:
+            out.append(f"{name}: takes the action token inside a nested block: it is taken once, outside "
+                       "the lambda that hashes")
+    if len(TOKEN_DECLARATION.findall(code)) != 1:
+        out.append(f"{name}: does not declare `const std::uint64_t action_token` from the allocator once")
+    for m in TOKEN_ASSIGNMENT.finditer(TOKEN_DECLARATION.sub("", code)):
+        if " ".join(m[1].split()) != "action_token":
+            out.append(f"{name}: sets action_token from `{m[1].strip()}`: from the action's one token only")
+    return out
+
+
 def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, str]) -> list[str]:
     """One message per violation. The arguments are source texts; comments are not matched."""
     out = []
@@ -1498,10 +1538,12 @@ def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, st
             for m in READER.finditer(code):
                 out.append(f"{name}: a plugin names the descriptor reader ({m.group(0)}): only a file "
                            "in READER_ALLOWED may, added on purpose in the change that adds its action")
+        if name == PROCESSES_PLUGIN:
+            out.extend(action_token_findings(code))
     return out
 
 
-def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
+def self_check(tu: str, public: str, shared: dict[str, str], plugins: dict[str, str]) -> list[str]:
     """Every planted mutant must be flagged by the check it is planted for."""
     opened = SHARED[0]
     net = SHARED[1]
@@ -1682,6 +1724,20 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         mutated = {n: t for n, t in {"agents/plugins/x/src/x.cpp": text}.items() if mentions_reader(t)}
         if not any(expected in f for f in findings(tu, public, shared, mutated)):
             errs.append(f"self-check: did not flag the plugin mutant: {name}")
+    real = plugins.get(PROCESSES_PLUGIN)
+    if real is None:
+        errs.append("self-check: the processes plugin does not name the reader: the action token pin is vacuous")
+    for name, old, new, expected in (
+            ("a literal token", "request.action_token = action_token;", "request.action_token = 7;",
+             "sets action_token from `7`"),
+            ("a token taken in the hash lambda", "request.action_token = action_token;",
+             "request.action_token = yuzu::agent::new_descriptor_hash_action_token();",
+             "calls new_descriptor_hash_action_token 2 times")) if real else ():
+        if old not in real:
+            errs.append(f"self-check anchor {old!r} not found in the processes plugin")
+        elif not any(expected in f for f in findings(
+                tu, public, shared, {**plugins, PROCESSES_PLUGIN: real.replace(old, new, 1)})):
+            errs.append(f"self-check: did not flag the token mutant: {name}")
     quiet = {"agents/plugins/x/src/x.cpp":
              "// read_open_descriptors is agent-core's, in open_descriptor_read.hpp\nint f() { return 0; }\n"}
     if findings(tu, public, shared, quiet):
@@ -1726,9 +1782,10 @@ def main() -> int:
     if not others:
         print("FAIL: no agent source duplicates a handle: the repo-wide rule would pass vacuously")
         return 1
-    errs = (findings(tu, public, shared, plugin_texts()) + win_findings(win) + hash_findings(hash_tu)
+    plugins = plugin_texts()
+    errs = (findings(tu, public, shared, plugins) + win_findings(win) + hash_findings(hash_tu)
             + hash_shared_findings(hash_header) + scope_findings(shared, others)
-            or self_check(tu, public, shared) + win_self_check(win) + hash_self_check(hash_tu)
+            or self_check(tu, public, shared, plugins) + win_self_check(win) + hash_self_check(hash_tu)
             + hash_shared_self_check(hash_header) + scope_self_check(shared))
     for e in errs:
         print("FAIL:", e)

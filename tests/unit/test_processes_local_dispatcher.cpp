@@ -18,6 +18,7 @@
 #include <yuzu/plugin.hpp>
 
 #include <processes_detail_rows.hpp> // kDetailColumns
+#include <processes_open_files_rows.hpp> // kOpenFilesColumns
 
 #include "local_dispatcher.hpp"
 #include "pkg_inventory_test_support.hpp"
@@ -418,4 +419,39 @@ TEST_CASE("processes plugin: detail refuses a filter it does not take before it 
     const auto invalid = run(*plugin, "detail", {{"min_age", "soon"}});
     CHECK(invalid.rc == 1);
     CHECK(captured_rows(invalid.captured) == std::vector<std::string>{"error|filter_invalid|min_age"});
+}
+
+TEST_CASE("processes plugin: open_files on this process ends in one summary that agrees with its status",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto result = run(*plugin, "open_files", {{"pid", own_pid()}});
+    CHECK(result.rc == 0);
+    const auto rows = captured_rows(result.captured);
+    INFO(result.captured);
+    REQUIRE(rows.size() >= 1);
+    std::size_t summaries = 0;
+    for (const auto& row : rows) {
+        const auto fields = fields_of(row);
+        REQUIRE(fields.size() == yuzu::processes::kOpenFilesColumns.size());
+        if (fields[0] == "summary")
+            ++summaries;
+        else
+            CHECK(fields[1] == own_pid());
+    }
+    CHECK(summaries == 1);
+    const auto summary = fields_of(rows.back());
+    REQUIRE(summary[0] == "summary");
+    if (summary[yuzu::processes::kOpenFilesDescriptorColumns] == "complete") {
+        CHECK(result.result_provenance.empty());
+        CHECK(result.result_status != YUZU_RESULT_STATUS_CONSTRAINED);
+    } else {
+        CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+        CHECK(result.result_provenance ==
+              "processes:open_files:" + summary[yuzu::processes::kOpenFilesDescriptorColumns + 1]);
+    }
 }
