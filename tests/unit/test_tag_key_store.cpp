@@ -1157,7 +1157,7 @@ TEST_CASE("tag key store (real files): the key is created under the platform pro
     REQUIRE(second.key.has_value());
     CHECK_FALSE(second.created);
     CHECK(second.key->mac(bytes_of("m")) == first.key->mac(bytes_of("m")));
-    CHECK(read_all(file) == stored);
+    CHECK((read_all(file) == stored));
 }
 
 TEST_CASE("tag key store (real files): a hard-linked or corrupt key file is refused and left as it was",
@@ -1174,7 +1174,7 @@ TEST_CASE("tag key store (real files): a hard-linked or corrupt key file is refu
     CHECK(linked.status == ag::TagKeyStatus::unavailable);
     CHECK(linked.reason == TagKeyReason::extra_links);
     CHECK_FALSE(linked.key.has_value());
-    CHECK(read_all(file) == stored);
+    CHECK((read_all(file) == stored));
     std::filesystem::remove(link);
 
     write_all(file, "short");
@@ -1251,7 +1251,7 @@ TEST_CASE("tag key store (Windows): a key file whose DACL is not the protected o
         CHECK(refused.status == ag::TagKeyStatus::unavailable);
         CHECK(refused.reason == TagKeyReason::insecure_mode);
         CHECK_FALSE(refused.key.has_value());
-        CHECK(read_all(file) == stored);
+        CHECK((read_all(file) == stored));
         const acl::DaclFacts after = acl::dacl_facts(file);
         CHECK(after.dacl_protected == before.dacl_protected);
         CHECK(after.allowed == before.allowed);
@@ -1277,7 +1277,7 @@ TEST_CASE("tag key store (Windows): a key file whose DACL is not the protected o
     acl::set_only_dacl(file, FILE_ALL_ACCESS, owner_only);
     const auto loaded = ag::TagKey::open_or_create(dir.path);
     CHECK(loaded.status == ag::TagKeyStatus::ready);
-    CHECK(read_all(file) == stored);
+    CHECK((read_all(file) == stored));
 }
 
 TEST_CASE("tag key store (Windows): the DACL rule is protected, allow entries only, no trustee but SYSTEM, "
@@ -1294,7 +1294,7 @@ TEST_CASE("tag key store (Windows): the DACL rule is protected, allow entries on
     acl::set_only_dacl(file, FILE_ALL_ACCESS, {acl::kSystem, acl::token_user_sid()});
     const auto fewer = ag::TagKey::open_or_create(dir.path);
     CHECK(fewer.status == ag::TagKeyStatus::ready);
-    CHECK(read_all(file) == stored);
+    CHECK((read_all(file) == stored));
 
     // A deny entry, on a protected DACL that otherwise names only the three: refused, and left as it is.
     PSID users = nullptr;
@@ -1303,7 +1303,9 @@ TEST_CASE("tag key store (Windows): the DACL rule is protected, allow entries on
     const acl::LocalPtr allowed = acl::grant_only_acl(FILE_ALL_ACCESS, {acl::kSystem, acl::token_user_sid()});
     REQUIRE(allowed.get() != nullptr);
     EXPLICIT_ACCESS_W deny{};
-    deny.grfAccessPermissions = FILE_GENERIC_READ;
+    // FILE_EXECUTE is a right no open in this case asks for: the test's own account is in Users, and a deny of a
+    // right the key open asks for (FILE_GENERIC_READ) would fail that open before the entry type is read.
+    deny.grfAccessPermissions = FILE_EXECUTE;
     deny.grfAccessMode = DENY_ACCESS;
     deny.grfInheritance = NO_INHERITANCE;
     deny.Trustee.TrusteeForm = TRUSTEE_IS_SID;
@@ -1321,7 +1323,7 @@ TEST_CASE("tag key store (Windows): the DACL rule is protected, allow entries on
     CHECK(denied.status == ag::TagKeyStatus::unavailable);
     CHECK(denied.reason == TagKeyReason::insecure_mode);
     CHECK_FALSE(denied.key.has_value());
-    CHECK(read_all(file) == stored);
+    CHECK((read_all(file) == stored));
     CHECK(acl::dacl_facts(file).dacl_protected == before.dacl_protected);
 }
 
@@ -1342,7 +1344,7 @@ TEST_CASE("tag key store (Windows): a key file owned by another account is refus
     CHECK(refused.status == ag::TagKeyStatus::unavailable);
     CHECK(refused.reason == TagKeyReason::foreign_owner);
     CHECK_FALSE(refused.key.has_value());
-    CHECK(read_all(file) == stored);
+    CHECK((read_all(file) == stored));
     const acl::DaclFacts after = acl::dacl_facts(file);
     CHECK(after.dacl_protected == before.dacl_protected);
     CHECK(after.allowed == before.allowed);
@@ -1440,7 +1442,7 @@ TEST_CASE("tag key store (macOS): a key file that is not owner-only, a link or a
         const auto facts = open_facts(file);
         REQUIRE(facts.has_value());
         CHECK(facts->mode == mode);
-        CHECK(read_all(file) == stored);
+        CHECK((read_all(file) == stored));
     }
     REQUIRE(::chmod(file.c_str(), 0600) == 0);
     REQUIRE(ag::TagKey::open_or_create(dir.path).key.has_value());
@@ -1455,7 +1457,7 @@ TEST_CASE("tag key store (macOS): a key file that is not owner-only, a link or a
     CHECK(linked.status == ag::TagKeyStatus::unavailable);
     CHECK(linked.reason == TagKeyReason::not_regular);
     CHECK(std::filesystem::is_symlink(file));
-    CHECK(read_all(outside) == stored);
+    CHECK((read_all(outside) == stored));
 
     // A directory at the name is not a key file either.
     std::filesystem::remove(file);
