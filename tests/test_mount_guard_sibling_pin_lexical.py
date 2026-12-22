@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static lexical gate over the Linux mount-table consumers of five plugins.
+"""Static lexical gate over the host's mount-table consumers: the shared-reader bindings, the call pins and the tree scan.
 
 The shared reader (agents/shared/mount_table_read.hpp) is the one place that streams the mount table to its own bounds.
 Each production binding below takes its table from it:
@@ -13,6 +13,15 @@ Each production binding below takes its table from it:
 
 No file of those five holds a private reader: no `kMountinfoCap`, no `read_strict_network_mounts`, and no open or read
 call that names a mountinfo path.
+
+Call pins: the consumers that call the shared reader or its matchers directly are pinned file by file, and each pin fails
+under a named mutation. They are `own_proc_visibility` in agent core (`read_proc_visibility`), `disk_actions` on Linux
+(`read_mount_table`), the virtualization data-root and socket-bind tests (`touches_network_mount`, `under_network_mount`,
+no matcher of their own), and the `ioc` and `procfetch` checked opens (`PosixFs` built from `guard.refused_mounts()`, never
+default-constructed, and `ioc` answering a refused mount as `network_or_device`).
+
+macOS reader pin: `privacy_permissions` binds its `MountFetch` seam to `read_macos_network_mounts` and calls no `getmntinfo*`
+itself, and the shared macOS reader makes exactly one OS call, `getmntinfo_r_np(MNT_NOWAIT)`.
 
 The three Linux certificates shells (protocols, scan, discover) are the strict consumers: each binds the strict read
 (`read_strict_network_mounts`, an optional that is empty when the table cannot be had in full) and hands that optional on
