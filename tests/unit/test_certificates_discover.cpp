@@ -43,6 +43,7 @@
 #include <certificates_walk.hpp>
 #include <protocols_action.hpp>
 
+#include "certificates_counting_fakes.hpp"
 #include "secret_wipe_probe.hpp"
 
 #include <algorithm>
@@ -1249,6 +1250,94 @@ TEST_CASE("discover slices: a replayed cursor repeats its slice exactly and skip
         cursor = ans.cursor();
     }
     CHECK(ids.size() == 600);
+}
+
+namespace {
+
+namespace cc = yuzu::test::certcount;
+
+/// The rows of every slice of one run, in the order the slices ran.
+std::vector<cc::SliceRows> rows_of(const std::vector<Answer>& answers) {
+    std::vector<cc::SliceRows> out;
+    for (const Answer& a : answers)
+        out.push_back(a.rows);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("discover slices: one object id on both sides of a slice boundary is scan-equal to the unpaged answer",
+          "[certificates_discover][equivalence]") {
+    FakeStore store;
+    for (int i = 0; i < 200; ++i)
+        store.certs.push_back("the-same-certificate"); // one id, two hundred occurrences
+    store.certs.push_back("another-certificate");
+    std::vector<cd::Source> plan = {keyed("win:A", "machine", store)};
+    const auto req = request_of();
+    const std::vector<Answer> whole = run_all(env_for(req, &plan));
+    REQUIRE(whole.size() == 1);
+    const std::vector<Answer> paged = run_all(env_for(req, &plan, 20u << 10, 12u << 10));
+    REQUIRE(paged.size() > 2);
+    const std::string id = sc::object_id(bytes_of("the-same-certificate"));
+    std::size_t slices_with_identity = 0;
+    for (const Answer& a : paged)
+        slices_with_identity += std::ranges::any_of(a.rows, [&](const std::string& r) { return r.starts_with("cert|" + id + "|"); });
+    CHECK(slices_with_identity >= 2); // the identity's rows are written in each slice that holds an occurrence
+    CHECK(cc::scan_equal(rows_of(paged), rows_of(whole)));
+    // the negative control: a run that lost one occurrence is not equal
+    store.certs.pop_back();
+    store.certs.pop_back();
+    CHECK_FALSE(cc::scan_equal(rows_of(run_all(env_for(req, &plan, 20u << 10, 12u << 10))), rows_of(whole)));
+}
+
+TEST_CASE("discover slices: an object split across a slice boundary joins its rows to the unpaged rows",
+          "[certificates_discover][equivalence]") {
+    constexpr std::size_t kSans = 3000;
+    cd::Source src;
+    src.id = "fake:split";
+    src.kind = "file";
+    src.read = [](const std::string& position, std::size_t, std::size_t) {
+        cd::Chunk c;
+        for (const std::string name : {"first", "second"}) {
+            if (position == "second" && name == "first")
+                continue; // a read from the second object's position starts at it
+            cd::Item item;
+            item.id = "unused";
+            item.bytes.assign(bytes_of(name));
+            item.der_len = item.bytes.size();
+            item.occ.source_kind = "file";
+            item.occ.source_id = "fake:split";
+            item.occ.store_or_path = "/tmp/split.pem";
+            item.occ.discriminator = name;
+            item.position_before = name == "first" ? "" : "second";
+            c.items.push_back(std::move(item));
+        }
+        return c;
+    };
+    std::vector<cd::Source> plan = {src};
+    const auto req = request_of();
+    auto env = env_for(req, &plan, 4u << 20, 512u << 10);
+    env.decode = [](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t>, sc::Budget&) {
+        sc::ObjectRecord rec;
+        rec.id = sc::object_id(bytes);
+        rec.decode = sc::DecodeStatus::ok;
+        rec.walked_as_object = true;
+        rec.subject = "CN=split";
+        if (bytes.size() == 5) // the first object holds the SANs
+            for (std::size_t i = 0; i < kSans; ++i)
+                rec.sans.push_back({"subject", i, "dns", "host" + std::to_string(i) + ".example.com", sc::Span{0, 1}});
+        return rec;
+    };
+    const std::vector<Answer> whole = run_all(env);
+    REQUIRE(whole.size() == 1);
+    auto small = env_for(req, &plan, 64u << 10, 16u << 10);
+    small.decode = env.decode;
+    const std::vector<Answer> paged = run_all(small);
+    REQUIRE(paged.size() > 3);
+    const auto first_cursor = cd::decode_cursor(paged.front().cursor(), test_key());
+    REQUIRE(first_cursor.has_value());
+    CHECK(first_cursor->pending_row > 0); // the boundary falls inside the first object's group
+    CHECK(cc::scan_equal(rows_of(paged), rows_of(whole)));
 }
 
 TEST_CASE("discover cursor key: a source id is its own key to 256 bytes, a longer one is cut and carries a hash of the whole",
