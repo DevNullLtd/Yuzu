@@ -4843,3 +4843,142 @@ TEST_CASE("mcp list_device_removals: a failed or unwired epoch provider is a ret
         CHECK(t.removals_store.queries.empty());
     }
 }
+
+// ───────────────────────── derived hardware facts ──────────────────────────────
+
+namespace {
+
+struct DerivedFixture {
+    const char* id;
+    const char* chassis_type;
+    const char* model;
+    const char* cpu_model;
+    // The literal cells the serving build must write, from the rule definitions and never from
+    // calling the derivation header. An empty string stands for null.
+    const char* device_type;
+    const char* cpu_family;
+    int cpu_generation; // 0 = null
+    const char* marketing_name;
+};
+
+// One derivable fixture per OS. Provenance: the macOS estate reports hw.model and the CPU brand
+// string, the Linux and Windows estates report the SMBIOS chassis name, a product string and the
+// processor name string.
+constexpr std::array<DerivedFixture, 3> kDerivedFixtures{{
+    {"mac", "", "Mac16,10", "Apple M4", "desktop", "Apple M4", 4, "Mac mini (2024)"},
+    {"lin", "Notebook", "20XW0055GE", "Intel(R) Core(TM) i7-1185G7 @ 3.00GHz", "laptop", "Core i7", 11,
+     ""},
+    {"win", "Desktop", "", "AMD Ryzen 7 5800X 8-Core Processor", "desktop", "Ryzen 7", 5, ""},
+}};
+
+void expect_derived_cells(const json& ci, const DerivedFixture& f) {
+    const auto text = [](const char* s) { return *s == '\0' ? json(nullptr) : json(s); };
+    const auto source = [&](bool set) { return set ? json("derived") : json(nullptr); };
+    CHECK(ci["device_type"] == text(f.device_type));
+    CHECK(ci["device_type_source"] == source(*f.device_type != '\0'));
+    CHECK(ci["cpu_family"] == text(f.cpu_family));
+    CHECK(ci["cpu_family_source"] == source(*f.cpu_family != '\0'));
+    CHECK(ci["cpu_generation"] == (f.cpu_generation == 0 ? json(nullptr) : json(f.cpu_generation)));
+    CHECK(ci["cpu_generation_source"] == source(f.cpu_generation != 0));
+    CHECK(ci["marketing_name"] == text(f.marketing_name));
+    CHECK(ci["marketing_name_source"] == source(*f.marketing_name != '\0'));
+}
+
+} // namespace
+
+TEST_CASE("mcp hardware twins: get_hardware_ci serves the derived cells, equal to REST byte for byte",
+          "[mcp][hardware][derived]") {
+    Twin t;
+    REQUIRE(kDerivedFixtures.size() == 3);
+    for (const auto& f : kDerivedFixtures) {
+        HardwareCiDetail d = full_detail(f.id);
+        auto rec = **d.ci;
+        rec.chassis_type = f.chassis_type;
+        rec.model = f.model;
+        rec.cpu_model = f.cpu_model;
+        d.ci = std::optional<DeviceCiRecord>{rec};
+        t.ci_by_id[f.id] = d;
+    }
+    auto res = t.post(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
+    REQUIRE(res);
+    const json get_schema = tool_entry(json::parse(res->body), "get_hardware_ci")["outputSchema"];
+    for (const auto& f : kDerivedFixtures) {
+        INFO("device " << f.id);
+        const json mcp = t.call("get_hardware_ci", {{"agent_id", f.id}});
+        REQUIRE_FALSE(mcp.contains("error"));
+        // The literal values first, then the byte identity with the REST record.
+        expect_derived_cells(mcp["result"]["structuredContent"]["ci"], f);
+        const json rest = t.rest_data(std::string("/api/v1/hardware/") + f.id);
+        CHECK(mcp["result"]["structuredContent"].dump() == rest.dump());
+        CHECK(schema_violation(get_schema, mcp["result"]["structuredContent"]) == "");
+    }
+}
+
+TEST_CASE("mcp list_hardware_ci_records: rows carry the derived cells, equal to the REST page byte for byte",
+          "[mcp][hardware][ci_page][derived]") {
+    Twin t;
+    for (const auto& f : kDerivedFixtures) {
+        auto rec = yuzu::server::test::make_ci_record(f.id);
+        rec.chassis_type = f.chassis_type;
+        rec.model = f.model;
+        rec.cpu_model = f.cpu_model;
+        t.ci_store.add(std::move(rec));
+    }
+    auto res = t.post(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
+    REQUIRE(res);
+    const json schema = tool_entry(json::parse(res->body), "list_hardware_ci_records")["outputSchema"];
+    const json mcp = t.call("list_hardware_ci_records");
+    REQUIRE_FALSE(mcp.contains("error"));
+    const json page = mcp["result"]["structuredContent"];
+    REQUIRE(page["devices"].size() == kDerivedFixtures.size());
+    for (const auto& row : page["devices"])
+        for (const auto& f : kDerivedFixtures)
+            if (row["agent_id"] == f.id)
+                expect_derived_cells(row["ci"], f);
+    CHECK(page == t.rest_data("/api/v1/hardware-ci"));
+    CHECK(schema_violation(schema, page) == "");
+}
+
+TEST_CASE("mcp hardware twins: the output schemas list the eight derived keys as required",
+          "[mcp][hardware][derived]") {
+    Twin t;
+    auto res = t.post(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
+    REQUIRE(res);
+    const json listed = json::parse(res->body);
+    const json get_ci = tool_entry(listed, "get_hardware_ci")["outputSchema"]["properties"]["ci"];
+    const json records_ci =
+        tool_entry(listed, "list_hardware_ci_records")["outputSchema"]["properties"]["devices"]["items"]
+                  ["properties"]["ci"];
+    for (const json* ci : {&get_ci, &records_ci}) {
+        for (const char* key : {"device_type", "device_type_source", "cpu_family", "cpu_family_source",
+                                "cpu_generation", "cpu_generation_source", "marketing_name",
+                                "marketing_name_source"}) {
+            INFO(key);
+            CHECK((*ci)["properties"].contains(key));
+            CHECK(std::find((*ci)["required"].begin(), (*ci)["required"].end(), key) !=
+                  (*ci)["required"].end());
+        }
+        CHECK((*ci)["properties"]["cpu_generation"]["type"] == json::array({"integer", "null"}));
+    }
+}
+
+TEST_CASE("mcp hardware twins: the descriptions name the derived cells and the refresh contract",
+          "[mcp][hardware][derived]") {
+    Twin t;
+    auto res = t.post(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
+    REQUIRE(res);
+    const json listed = json::parse(res->body);
+    const std::string get_desc = tool_entry(listed, "get_hardware_ci")["description"].get<std::string>();
+    for (const char* needle : {"ci.device_type", "ci.cpu_family", "ci.cpu_generation", "ci.marketing_name",
+                               "a _source key of derived", "null when no rule or table row matches"})
+        CHECK(get_desc.find(needle) != std::string::npos);
+    const std::string list_desc =
+        tool_entry(listed, "list_hardware_ci_records")["description"].get<std::string>();
+    for (const char* needle :
+         {"The derived cells device_type, cpu_family, cpu_generation and marketing_name",
+          "each carry a _source key of derived",
+          "always take last_seen and the derived cells from the row",
+          "a delta pull does not deliver a derived cell on a record whose stored content did not change",
+          "the scheduled full walk is what delivers them"})
+        CHECK(list_desc.find(needle) != std::string::npos);
+}
