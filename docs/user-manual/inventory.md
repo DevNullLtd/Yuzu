@@ -1405,7 +1405,10 @@ place, **Hardware** and **Software**, each its own page:
     vendor, product and serial, machine-ID hash and algorithm, each group with its source and
     its status) and one table per stored section in registry order: **Processors**,
     **Memory**, **Disks**, **Swap**, **Volumes**, **Partitions**, **Storage topology**,
-    **Fibre Channel adapters** and **iSCSI sessions**.
+    **Fibre Channel adapters** and **iSCSI sessions**. The Identity block shows the chassis
+    type the agent stored; the derived cells (`device_type`, `cpu_family`, `cpu_generation`
+    and `marketing_name`) are not on the page and are described under Versioned record (v2)
+    below.
     They are the sections, statuses, reasons, sources and rows that
     `GET /api/v1/hardware/{id}` serves, and every status is written in words: **OK**,
     **Constrained** (rows shown, with the reason), **Unavailable** or **Permission denied**
