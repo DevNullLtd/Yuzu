@@ -609,11 +609,16 @@ TEST_CASE("discover file leg: the POSIX leg's page listing is interrupted by the
 
 TEST_CASE("walk file leg: the held leg continues the directory pass a slice cut, and the reader counts the asks that moved it",
           "[certificates_discover_legs][kept_pass]") {
-    // 2,100 names: the POSIX pass asks its stop hook before the first name and then every 1,024 names, so a hook that turns
-    // true at the third ask cuts it after 2,048 names, and a call that continues the pass asks no more (names 2,049 to 2,100)
+    // Real files, because this is the one proof that the held POSIX leg continues a kept directory pass and answers the new
+    // call's stop hook across the pass's own ask boundary, which a fake page listing cannot show (the fake-leg tests cover
+    // the driver's rules). 2,100 names: the pass asks its stop hook before the first name and then every 1,024 names, so a
+    // hook that turns true at the third ask cuts it after 2,048 names, and a call that continues the pass asks no more
+    // (names 2,049 to 2,100); fewer names do not reach the third ask. The directory is a yuzu_test_ TempDir, one small file
+    // for each name.
+    const std::string certificate = "-----BEGIN CERTIFICATE-----\nY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n";
     yuzu::test::TempDir tmp("yuzu_test_certkeptpass_");
     for (int i = 0; i < 2100; ++i)
-        write_file(tmp.path / "certs" / ("f" + std::to_string(10000 + i) + ".pem"), "");
+        write_file(tmp.path / "certs" / ("f" + std::to_string(10000 + i) + ".pem"), certificate);
     const std::string root = fs::canonical(tmp.path / "certs").string();
     cd::walk_held_leg().drop();
     std::size_t page_asks = 0; // asks of the walker's hook that reached the pass, in the call being made
@@ -653,7 +658,24 @@ TEST_CASE("walk file leg: the held leg continues the directory pass a slice cut,
     page_asks = 0;
     const cd::Chunk second = cd::file_reader(file_root, leg)(first.end_position, 256, 1u << 24);
     CHECK(page_asks == 0); // a pass read again from its start would ask three times
-    CHECK(second.ok);
+    REQUIRE(second.ok);
+    // the directory is read to its end: every file once, and no gap of a stall or a restart
+    std::size_t delivered = first.items.size() + second.items.size();
+    std::vector<cd::SourceStatus> gaps = first.gaps;
+    gaps.insert(gaps.end(), second.gaps.begin(), second.gaps.end());
+    bool finished = second.finished;
+    std::string position = second.end_position;
+    for (int reads = 0; !finished && reads < 20; ++reads) {
+        const cd::Chunk next = cd::file_reader(file_root, leg)(position, 256, 1u << 24);
+        REQUIRE(next.ok);
+        delivered += next.items.size();
+        gaps.insert(gaps.end(), next.gaps.begin(), next.gaps.end());
+        finished = next.finished;
+        position = next.end_position;
+    }
+    CHECK(finished);
+    CHECK(delivered == 2100);
+    CHECK(gaps.empty()); // no no_progress and no walk_budget
     cd::walk_held_leg().drop();
 }
 
