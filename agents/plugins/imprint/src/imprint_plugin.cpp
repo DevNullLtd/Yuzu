@@ -485,10 +485,11 @@ private:
         ops.now = [] { return std::chrono::steady_clock::now(); };
         ops.read = [&](const imprint::AnswerRead& read) { return db->answer_snapshot(request->digests, read); };
         ops.post = [&](std::vector<int64_t> sizes, std::vector<imprint::RehashRow> rows,
-                       std::vector<imprint::Sha256Digest> digests) -> std::optional<std::uint64_t> {
+                       std::vector<imprint::Sha256Digest> digests)
+            -> std::expected<std::uint64_t, imprint::PostRefusal> {
             const auto ticket = lookups->post(std::move(sizes), std::move(rows), std::move(digests));
             if (!ticket)
-                return std::nullopt;
+                return std::unexpected(ticket.error());
             imprint::PostedTicket held{*lookups, *ticket}; // anything thrown before the wait takes the ticket away
             {
                 std::lock_guard lock(mu_);
