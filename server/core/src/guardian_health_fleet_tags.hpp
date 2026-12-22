@@ -545,7 +545,7 @@ inline constexpr const char* kGuardianHealthTagRejectedGauge =
 inline constexpr const char* kGuardianHealthTagRejectedHelp =
     "Guardian health tags PRESENT on a heartbeat this sweep but rejected by the "
     "forged-value parse (non-numeric, negative, over 10 digits, or above the "
-    "1000000000 plausibility ceiling; the two cumulative volume rows of #7658 instead reject "
+    "1000000000 plausibility ceiling; the three cumulative volume rows (#7658, #10475) instead reject "
     "over 16 digits or above 9007199254740991), including the #5403 pending-Disarm and #4472 "
     "compensation age tags. "
     "An EMPTY value is skipped before the parse and is NOT counted here (the agent never writes "
