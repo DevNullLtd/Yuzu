@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -388,5 +389,41 @@ inline WalkedSource walk_source(const cd::ReadFn& read, std::size_t max_items = 
     FAIL("the walk did not finish");
     return out;
 }
+
+/// A carry holder that keeps one carry as the plugin's does (the one under the token a slice ended with; a key that is not
+/// the kept one finds nothing and forgets it), and counts what is asked of it. `off` makes it a holder that keeps nothing:
+/// the run the carried one must be scan-equal to.
+struct CountingCarry final : cd::CarrySlot {
+    struct Kept {
+        std::size_t items = 0;
+        std::string first;        ///< the position of its first item
+        std::string end_position;
+        bool finished = false;
+    };
+    bool off = false;
+    std::optional<std::pair<std::string, cd::CarriedChunk>> held;
+    std::size_t hits = 0;
+    std::size_t misses = 0;
+    std::vector<Kept> kept; ///< every carry kept, in order
+
+    [[nodiscard]] std::optional<cd::CarriedChunk> take(const std::string& key) override {
+        if (held && held->first == key) {
+            ++hits;
+            std::optional<cd::CarriedChunk> out(std::move(held->second));
+            held.reset();
+            return out;
+        }
+        ++misses;
+        held.reset();
+        return std::nullopt;
+    }
+    void keep(const std::string& key, cd::CarriedChunk&& carried) override {
+        if (off)
+            return;
+        kept.push_back({carried.items.size(), carried.items.front().position_before, carried.end_position, carried.finished});
+        held.emplace(key, std::move(carried));
+    }
+    [[nodiscard]] bool holds() const { return held.has_value(); }
+};
 
 } // namespace yuzu::test::certcount

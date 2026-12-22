@@ -4873,3 +4873,266 @@ TEST_CASE("carry: the key is the digest of the token, and two tokens never share
     CHECK(a != cd::carry_key("cursor-token-a "));
     CHECK(cd::carry_key("").size() == 32);
 }
+
+// ---- the driver continues from the tail the last slice ended inside of ----
+
+namespace {
+
+/// A source of `n` small objects that answers a read at the position of item k with the items from k on in ONE chunk, as a
+/// whole-file or whole-list source does, and counts the positions it was asked at. Every read of it meets `gaps`.
+struct ListSource {
+    std::size_t n = 0;
+    std::vector<std::string> reads;
+    std::vector<cd::SourceStatus> gaps;
+    std::string id = "fake:list";
+
+    static std::string position_of(std::size_t k) { return "pos-" + std::to_string(k); }
+
+    [[nodiscard]] cd::Source source() {
+        cd::Source src;
+        src.id = id;
+        src.kind = "file";
+        src.read = [this](const std::string& position, std::size_t, std::size_t) {
+            reads.push_back(position);
+            const std::size_t start = position.empty() ? 0 : std::stoull(position.substr(4));
+            cd::Chunk c;
+            c.gaps = gaps;
+            for (std::size_t k = start; k < n; ++k) {
+                cd::Item item;
+                item.id = "unused";
+                item.bytes.assign(bytes_of("list-item-" + std::to_string(k)));
+                item.der_len = item.bytes.size();
+                item.occ.source_kind = "file";
+                item.occ.source_id = id;
+                item.occ.store_or_path = "/list/" + std::to_string(k);
+                item.occ.discriminator = std::to_string(k);
+                item.position_before = position_of(k);
+                c.items.push_back(std::move(item));
+            }
+            return c;
+        };
+        return src;
+    }
+};
+
+/// One scan of a keyed store of `certs` certificates in small slices, with a carry holder to count with.
+struct CarryRig {
+    FakeStore store;
+    std::vector<cd::Source> plan;
+    cc::CountingCarry carry;
+    cd::Request req = request_of();
+    std::size_t slice_bytes = 20u << 10;
+    std::size_t tail = 12u << 10;
+
+    explicit CarryRig(int certs = 600) {
+        for (int i = 0; i < certs; ++i)
+            store.certs.push_back("carry-certificate-" + std::to_string(i));
+        plan = {keyed("win:A", "machine", store)};
+    }
+    [[nodiscard]] cd::SliceEnv env() {
+        cd::SliceEnv e = env_for(req, &plan, slice_bytes, tail);
+        e.carry = &carry;
+        return e;
+    }
+    void forget_reads() {
+        store.page_calls = 0;
+        store.floors.clear();
+    }
+};
+
+[[nodiscard]] std::size_t gap_rows_in(const std::vector<Answer>& answers) {
+    std::size_t n = 0;
+    for (const Answer& a : answers)
+        n += a.count("gap");
+    return n;
+}
+
+} // namespace
+
+TEST_CASE("carry: the slices of a keyed scan read each page once and are scan-equal to slices that read it again",
+          "[certificates_discover][carry]") {
+    CarryRig r;
+    r.carry.off = true; // the control: the holder keeps nothing, every slice asks the store
+    const std::vector<Answer> again = run_all(r.env());
+    const int pages_again = r.store.page_calls;
+    r.carry.off = false;
+    r.carry.misses = 0;
+    r.forget_reads();
+
+    const std::vector<Answer> kept = run_all(r.env());
+    REQUIRE(kept.size() > 3);
+    CHECK(kept.size() == again.size());
+    CHECK(cc::scan_equal(rows_of(kept), rows_of(again)));
+    CHECK(r.store.page_calls == 3); // 600 certificates over pages of 256: each page once, whatever the slices
+    CHECK(std::set<std::string>(r.store.floors.begin(), r.store.floors.end()).size() == r.store.floors.size());
+    CHECK(pages_again > r.store.page_calls); // fails without the carry: every slice reads the page it stands in again
+    CHECK(r.carry.hits > 0);
+    CHECK(r.carry.hits + r.carry.misses == kept.size() - 1); // every slice with a cursor asked the holder once
+    CHECK_FALSE(r.carry.holds());                            // the slice that ended the scan left none
+    CHECK(kept.back().cursor().empty());
+}
+
+TEST_CASE("carry: only the token the carry was kept under is served it, and a call that names another forgets it",
+          "[certificates_discover][carry]") {
+    CarryRig r;
+    const Answer first = run(r.env(), r.req);
+    const std::string c1 = first.cursor();
+    REQUIRE_FALSE(c1.empty());
+    REQUIRE(r.carry.holds());
+    REQUIRE(r.store.page_calls == 1);
+
+    const Answer second = run(r.env(), request_of({{"cursor", c1}}));
+    const std::string c2 = second.cursor();
+    REQUIRE_FALSE(c2.empty());
+    CHECK(r.carry.hits == 1);
+    CHECK(r.store.page_calls == 1); // served from the tail: the store was not asked
+
+    // the first cursor again: the carry now held is for the second, so this slice reads the store and gives the same answer
+    const Answer replay = run(r.env(), request_of({{"cursor", c1}}));
+    CHECK(r.carry.hits == 1);
+    CHECK(r.carry.misses == 1);
+    CHECK(r.store.page_calls == 2);
+    CHECK(replay.rows == second.rows);
+}
+
+TEST_CASE("carry: a busy answer leaves the carry for the call that is not busy", "[certificates_discover][carry]") {
+    CarryRig r;
+    const std::string c1 = run(r.env(), r.req).cursor();
+    REQUIRE(r.carry.holds());
+    cd::SliceEnv busy_env = r.env();
+    busy_env.busy_reason = [] { return std::string_view("device_busy"); };
+    const Answer busy = run(busy_env, request_of({{"cursor", c1}}));
+    CHECK(busy.result.status == "busy");
+    CHECK(r.carry.holds());
+    CHECK(r.carry.hits == 0);
+    CHECK(r.carry.misses == 0);
+    const Answer next = run(r.env(), request_of({{"cursor", c1}}));
+    CHECK(next.result.status == "ok");
+    CHECK(r.carry.hits == 1);
+    CHECK(r.store.page_calls == 1);
+}
+
+TEST_CASE("carry: a plan that no longer holds the cursor's source reads none of the carry and keeps none of it",
+          "[certificates_discover][carry]") {
+    CarryRig r;
+    FakeStore other;
+    other.certs = {"another-certificate"};
+    const std::string c1 = run(r.env(), r.req).cursor();
+    REQUIRE(r.carry.holds());
+    r.plan = {keyed("win:0", "machine", other)}; // before the cursor's source, and not the cursor's
+    const Answer changed = run(r.env(), request_of({{"cursor", c1}}));
+    CHECK(changed.count("cert") == 0);
+    CHECK(std::ranges::any_of(changed.rows, [](const std::string& row) { return row.contains("plan_changed"); }));
+    CHECK(r.carry.hits == 1); // taken before the plan was looked at
+    CHECK_FALSE(r.carry.holds());
+    CHECK(r.store.page_calls == 1); // and the cursor's source was not read again
+}
+
+TEST_CASE("carry: slices that move nothing keep the carry in place and the third one's successor closes the source",
+          "[certificates_discover][carry]") {
+    CarryRig r;
+    std::string cursor = run(r.env(), r.req).cursor();
+    REQUIRE(r.carry.holds());
+    REQUIRE(r.carry.kept.size() == 1);
+    bool halt = true; // the action's stop answers true before any read
+    for (std::uint32_t slice = 1; slice <= cd::kMaxSliceStalls; ++slice) {
+        cd::SliceEnv e = r.env();
+        e.stop = [&halt] { return halt; };
+        const Answer a = run(e, request_of({{"cursor", cursor}}));
+        cursor = a.cursor();
+        REQUIRE_FALSE(cursor.empty());
+        CHECK(r.carry.holds());
+        REQUIRE(r.carry.kept.size() == 1 + slice);
+        CHECK(r.carry.kept.back().first == r.carry.kept.front().first); // the same item
+        CHECK(r.carry.kept.back().items == r.carry.kept.front().items);
+        CHECK(r.store.page_calls == 1);
+    }
+    cd::SliceEnv e = r.env();
+    e.stop = [&halt] { return halt; };
+    const Answer closed = run(e, request_of({{"cursor", cursor}}));
+    CHECK(std::ranges::any_of(closed.rows, [](const std::string& row) { return row.contains("no_progress"); }));
+    CHECK(closed.cursor().empty());
+    CHECK_FALSE(r.carry.holds()); // taken, never given back
+    CHECK(r.store.page_calls == 1);
+}
+
+TEST_CASE("carry: a half-written object and the one after it are served from the carry, the source is read once",
+          "[certificates_discover][carry]") {
+    ListSource list;
+    list.n = 400;
+    std::vector<cd::Source> plan = {list.source()};
+    const auto req = request_of();
+    cc::CountingCarry carry;
+    auto small = env_for(req, &plan, 8u << 10, 4u << 10); // a slice of a few objects: it ends often
+    small.carry = &carry;
+    const std::vector<Answer> kept = run_all(small);
+    REQUIRE(kept.size() > 10);
+    CHECK(list.reads == std::vector<std::string>{""}); // one read of the whole list, every other slice from its tail
+    CHECK(carry.hits == kept.size() - 1);
+    CHECK_FALSE(carry.holds());
+
+    list.reads.clear();
+    carry.off = true;
+    const std::vector<Answer> again = run_all(small);
+    CHECK(list.reads.size() == again.size()); // without it each slice reads from the cursor's position
+    CHECK(cc::scan_equal(rows_of(kept), rows_of(again)));
+}
+
+TEST_CASE("carry: a gap the carried read met is written once held and once for each slice that reads it again, and counts in both",
+          "[certificates_discover][carry]") {
+    ListSource list;
+    list.n = 200;
+    list.gaps.push_back({cd::CoverageState::partial, "unreadable_file", "/list/bad"});
+    std::vector<cd::Source> plan = {list.source()};
+    const auto req = request_of();
+    cc::CountingCarry carry;
+    auto small = env_for(req, &plan, 8u << 10, 4u << 10);
+    small.carry = &carry;
+    const std::vector<Answer> kept = run_all(small);
+    REQUIRE(kept.size() > 3);
+    carry.off = true;
+    list.reads.clear();
+    const std::vector<Answer> again = run_all(small);
+    REQUIRE(again.size() >= kept.size()); // each repeated gap row takes room from its slice
+
+    CHECK(gap_rows_in(kept) == 1);            // the slice that read the file wrote the row
+    CHECK(gap_rows_in(again) == again.size()); // every slice that read the file from its position met the gap again
+    CHECK(cc::scan_equal(rows_of(kept), rows_of(again)));
+    // the slice that finished the source reports it partial on both
+    for (const auto* run : {&kept, &again}) {
+        const auto coverage = std::ranges::find_if(run->back().rows, [](const std::string& r) { return r.starts_with("coverage|"); });
+        REQUIRE(coverage != run->back().rows.end());
+        CHECK(col(*coverage)[3] == "partial");
+        CHECK(col(*coverage)[4].contains("unreadable_file"));
+        CHECK(run->back().trailer().contains("|coverage=partial|"));
+        CHECK(run->back().trailer().contains("|gaps=1|"));
+    }
+}
+
+TEST_CASE("carry: a tail over the bound is carried to the bound and the source is read on from the first item left out",
+          "[certificates_discover][carry]") {
+    ListSource list;
+    list.n = 9000;
+    std::vector<cd::Source> plan = {list.source()};
+    const auto req = request_of();
+    cc::CountingCarry carry;
+    auto env = env_for(req, &plan);
+    env.carry = &carry;
+    const std::vector<Answer> kept = run_all(env);
+    REQUIRE(kept.size() > 2);
+    REQUIRE_FALSE(carry.kept.empty());
+    const auto& cut = carry.kept.front();
+    CHECK(cut.items == cd::kMaxCarryItems);
+    CHECK_FALSE(cut.finished);
+    const std::size_t first = std::stoull(cut.first.substr(4));
+    CHECK(cut.end_position == ListSource::position_of(first + cd::kMaxCarryItems));
+    REQUIRE(list.reads.size() == 2); // the whole list once, then the rest of it from where the carry ended
+    CHECK(list.reads[0].empty());
+    CHECK(list.reads[1] == cut.end_position);
+
+    carry.off = true;
+    list.reads.clear();
+    const std::vector<Answer> again = run_all(env);
+    CHECK(list.reads.size() == again.size());
+    CHECK(cc::scan_equal(rows_of(kept), rows_of(again)));
+}

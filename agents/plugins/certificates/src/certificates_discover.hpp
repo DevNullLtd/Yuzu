@@ -2365,6 +2365,9 @@ struct SliceEnv {
     /// Asked when a slice ends having moved nothing past the cursor it was given: a token means the device's load cut it, so
     /// it ends as `busy|<token>` with that cursor, counts no stall and writes no coverage row. Empty: never.
     std::function<std::string_view()> yield_reason{};
+    /// Where a slice that ends inside a read keeps the rest of it for the slice that continues it (certificates_carry.hpp).
+    /// Null: nothing is kept, and a slice always asks its source. The holder is the caller's and outlives the call.
+    CarrySlot* carry = nullptr;
 };
 
 struct SliceResult {
@@ -2450,6 +2453,8 @@ struct SliceRun {
     KdfLedger kdf;    // the scan's derivation work: the cursor's count, and what this slice's parses add to it
     std::size_t next_index = 0; ///< the plan index of the source the slice ended in; stand_in writes it into `next`
     bool failed = false;
+    std::optional<CarriedChunk> carried; ///< what the cursor's slice kept: the first read of the source the cursor stands in
+    std::optional<CarriedChunk> keep;    ///< what this slice keeps, under the token it ends with
 
     SliceRun(const SliceEnv& e, const RowWriter& w) : env(e), write(w) { budget.max_bytes = e.slice_bytes - e.tail_reserve; }
 };
@@ -2627,15 +2632,22 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
         run.tally.add(CoverageState::partial, "no_progress");
         return;
     }
+    // the rest of the read the last slice ended inside of, when it is the one the cursor names
+    std::optional<CarriedChunk> carried;
+    if (resume && s.carried && !s.carried->items.empty() && s.carried->items.front().position_before == at.position)
+        carried = std::exchange(s.carried, std::nullopt);
     bool source_done = false;
     bool first_read = true; // this slice's first read of the source: the one a missed read of the last slice is asked again by
     while (!source_done && !s.ended) {
         if (env.stop && env.stop()) { // between two reads: a deadline ends the slice
             end_in_source(s, run, si, at.position, at);
             s.next.missed = first_read && resume && resume->missed; // no read was made: the retry the cursor owes is still owed
+            s.keep = std::exchange(carried, std::nullopt);         // and so is the rest of the read, at the same place
             break;
         }
-        Chunk chunk = src.read(at.position, env.chunk_items, env.chunk_bytes);
+        const bool replayed = carried.has_value();
+        Chunk chunk = replayed ? chunk_from_carry(std::move(*std::exchange(carried, std::nullopt)))
+                               : src.read(at.position, env.chunk_items, env.chunk_bytes);
         if (chunk.ok && chunk.changed) { // a changed keyed page is read once more with the same floor
             Chunk again = src.read(at.position, env.chunk_items, env.chunk_bytes);
             const bool still = again.changed;
@@ -2683,10 +2695,12 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
         }
         for (const SourceStatus& g : chunk.gaps) {
             run.tally.add(g.state, g.reason);
-            write_gap_row(s, run, g);
+            if (!replayed) // the row of a gap a carried read met was written with the slice that read it
+                write_gap_row(s, run, g);
         }
         run.tally.merge(chunk.tally);
-        for (std::size_t ii = 0; ii < chunk.items.size() && !s.ended; ++ii) {
+        std::size_t ii = 0;
+        for (; ii < chunk.items.size() && !s.ended; ++ii) {
             Item& item = chunk.items[ii];
             if (!item.row.empty())
                 emit_text(s, run, si, item, at);
@@ -2695,8 +2709,11 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
             else
                 emit_object(s, run, si, item, at, chunk.interrupted);
         }
-        if (s.ended)
+        if (s.ended) { // the slice ended at the item before `ii`: the rest of this read is what the next slice starts from
+            if (env.carry)
+                s.keep = carry_of(chunk, ii - 1);
             break;
+        }
         if (!chunk.unanswered.empty()) {
             // A call this read made did not answer: the rows before it are written and the read is asked again at the
             // next slice. When that slice's first read of the source made no progress and did not answer either, the
@@ -2857,6 +2874,8 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
             return ans.result;
         }
         ans.cursor(token);
+        if (s.env.carry && s.keep) // the next slice that presents this token is served the rest of the read
+            s.env.carry->keep(carry_key(token), std::move(*s.keep));
     }
     // a call that finished at once with no source in its plan read nothing: that is an answer, not an empty success
     const bool no_source = !s.ended && s.plan_sources == 0 && cur.sequence == 0;
@@ -2881,6 +2900,8 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
 
     // the stages: each one's plan is built when the slice reaches it, then its sources are read
     detail::SliceRun s(env, write);
+    if (env.carry && !req.cursor.empty()) // after the busy answer: a busy call leaves what was kept
+        s.carried = env.carry->take(carry_key(req.cursor));
     s.gaps = cur.prior_gaps;
     s.not_attempted = cur.prior_not_attempted;
     s.next = cur;
