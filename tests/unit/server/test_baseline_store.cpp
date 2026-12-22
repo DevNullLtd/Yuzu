@@ -1050,3 +1050,55 @@ TEST_CASE("BaselineStore: a create fires the baseline-mutation hook only when th
     CHECK_FALSE(store.create_baseline(bad).has_value());
     CHECK(fired == 1);
 }
+
+TEST_CASE("BaselineStore restores a deploy only while the row still holds it", "[pg][baseline_store]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    const auto id = store.create_baseline(make_baseline("Restore me"));
+    REQUIRE(id.has_value());
+    const auto prior = store.get_baseline(*id);
+    REQUIRE(prior.has_value());
+    Baseline written = *prior;
+    written.lifecycle = kBaselineDeployed;
+    written.deployed_snapshot = R"(["r1"])";
+    written.deployed_at = 1000;
+    REQUIRE(store.update_baseline(written).has_value());
+
+    // Another deploy landed meanwhile: nothing is touched.
+    CHECK(store.restore_baseline_if_unchanged(*prior, R"(["other"])", 1000) ==
+          std::expected<bool, std::string>{false});
+    CHECK(store.restore_baseline_if_unchanged(*prior, written.deployed_snapshot, 999) ==
+          std::expected<bool, std::string>{false});
+    CHECK(store.get_baseline(*id)->lifecycle == kBaselineDeployed);
+
+    CHECK(store.restore_baseline_if_unchanged(*prior, written.deployed_snapshot, 1000) ==
+          std::expected<bool, std::string>{true});
+    CHECK(store.get_baseline(*id)->lifecycle == kBaselineDraft);
+    CHECK(store.get_baseline(*id)->deployed_snapshot.empty());
+}
+
+TEST_CASE("BaselineStore edits the row and its members together or not at all",
+          "[pg][baseline_store]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    REQUIRE(store.create_baseline(make_baseline("Taken")).has_value());
+    const auto id = store.create_baseline(make_baseline("Edited"));
+    REQUIRE(id.has_value());
+    REQUIRE(store.set_members(*id, {"r1"}).has_value());
+
+    auto b = store.get_baseline(*id);
+    REQUIRE(b.has_value());
+    b->name = "Taken"; // name conflict: the member replace must not happen either
+    CHECK_FALSE(store.update_baseline_with_members(*b, {"r2"}).has_value());
+    CHECK(store.get_baseline(*id)->name == "Edited");
+    CHECK(store.get_members(*id) == std::vector<std::string>{"r1"});
+
+    b->name = "Renamed";
+    REQUIRE(store.update_baseline_with_members(*b, {"r2", "r3"}).has_value());
+    CHECK(store.get_baseline(*id)->name == "Renamed");
+    CHECK(store.get_members(*id) == std::vector<std::string>{"r2", "r3"});
+}

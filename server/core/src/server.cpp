@@ -27128,14 +27128,11 @@ private:
                 // while the set sent is exactly that: judged here, on the very rows about to be
                 // sent, so a rule deleted and re-created between the handler's first look and
                 // this read cannot slip through. Nothing is sent on a refusal.
-                {
-                    std::string refused_rule;
-                    if (guardian::push_set_refused_by_admission(rules, &refused_rule)) {
-                        spdlog::warn("Guardian push: audit-only admission refused the send set "
-                                     "(rule={}); nothing sent",
-                                     ::yuzu::log_key_token(refused_rule));
-                        return guardian::kPushAuditOnlyRefused;
-                    }
+                if (const auto refused = guardian::push_set_refused_by_admission(rules)) {
+                    spdlog::warn("Guardian push: audit-only admission refused the send set "
+                                 "(rule={}); nothing sent",
+                                 ::yuzu::log_key_token(*refused));
+                    return guardian::kPushAuditOnlyRefused;
                 }
 
                 // Resolve the agent set this push is ADDRESSED to. H1 scopes a single

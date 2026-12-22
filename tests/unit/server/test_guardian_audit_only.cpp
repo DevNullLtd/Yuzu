@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -238,9 +239,7 @@ TEST_CASE("audit-only: a set is admitted only when every rule is", "[guardian][a
     CHECK(rules_are_audit_only(rules));
     CHECK(rules_are_audit_only({})); // an empty set sends nothing
     rules[1].enforcement_mode = "enforce";
-    std::string refused;
-    CHECK_FALSE(rules_are_audit_only(rules, &refused));
-    CHECK(refused == "b");
+    CHECK_FALSE(rules_are_audit_only(rules));
     // An enforce rule that is DISABLED is still in the set the push reads: refused all the same.
     rules[1].enabled = false;
     CHECK_FALSE(rules_are_audit_only(rules));
@@ -296,17 +295,11 @@ TEST_CASE("audit-only: the rule-create body fact needs an explicit audit mode an
 
 TEST_CASE("audit-only: the route table is closed and matches on segment boundaries",
           "[guardian][audit_only][security]") {
-    AuditOnlyRoute r{};
-    CHECK(audit_only_route_for("POST", "/api/v1/guaranteed-state/rules", &r));
-    CHECK(r == AuditOnlyRoute::kRuleCreate);
-    CHECK(audit_only_route_for("POST", "/api/v1/guaranteed-state/push", &r));
-    CHECK(r == AuditOnlyRoute::kPush);
-    CHECK(audit_only_route_for("POST", "/fragments/guardian/baselines", &r));
-    CHECK(r == AuditOnlyRoute::kBaselineCreate);
-    CHECK(audit_only_route_for("POST", "/fragments/guardian/baseline/bl-1.x_2", &r));
-    CHECK(r == AuditOnlyRoute::kBaselineEdit);
-    CHECK(audit_only_route_for("POST", "/fragments/guardian/baseline/bl1/deploy", &r));
-    CHECK(r == AuditOnlyRoute::kBaselineDeploy);
+    CHECK(audit_only_route_for("POST", "/api/v1/guaranteed-state/rules") == AuditOnlyRoute::kRuleCreate);
+    CHECK(audit_only_route_for("POST", "/api/v1/guaranteed-state/push") == AuditOnlyRoute::kPush);
+    CHECK(audit_only_route_for("POST", "/fragments/guardian/baselines") == AuditOnlyRoute::kBaselineCreate);
+    CHECK(audit_only_route_for("POST", "/fragments/guardian/baseline/bl-1.x_2") == AuditOnlyRoute::kBaselineEdit);
+    CHECK(audit_only_route_for("POST", "/fragments/guardian/baseline/bl1/deploy") == AuditOnlyRoute::kBaselineDeploy);
     for (const char* no : {"/api/v1/guaranteed-state/rules/", "/api/v1/guaranteed-state/rules/r1",
                            "/api/v1/guaranteed-state/pushx", "/api/v1/guaranteed-state/push/x",
                            "/fragments/guardian/baseline/bl1/delete", "/fragments/guardian/baseline/",
@@ -417,9 +410,7 @@ TEST_CASE("audit-only: a set a ticket-free call would store or send must be non-
     one[0].spec_json = R"({"assertion":{"type":"service-running","params":{"service_name":"wuauserv"}}})";
     CHECK(audit_set_admitted(one));
     one[0].enforcement_mode = "enforce";
-    std::string refused;
-    CHECK_FALSE(audit_set_admitted(one, &refused));
-    CHECK(refused == "a1");
+    CHECK_FALSE(audit_set_admitted(one));
 }
 
 TEST_CASE("audit-only: the admission scope chain survives nesting, unwinding and threads",
@@ -475,9 +466,29 @@ TEST_CASE("audit-only: the push fan-out refuses a send set the admission does no
     }
     // The push and deploy scopes: an enforce rule, or nothing at all, is refused; an audit set not.
     AuditOnlyAdmissionScope s(AuditOnlyRoute::kPush, true, /*require_all_audit=*/true);
-    std::string refused;
-    CHECK(push_set_refused_by_admission(mixed, &refused));
-    CHECK(refused == "e1");
+    CHECK(push_set_refused_by_admission(mixed) == std::optional<std::string>{"e1"});
     CHECK(push_set_refused_by_admission(none));
     CHECK_FALSE(push_set_refused_by_admission(audit));
+}
+
+TEST_CASE("audit-only: an unreadable fact admits nothing and is told apart from a ticket",
+          "[guardian][audit_only][security]") {
+    CHECK_FALSE(admission_unreadable());
+    {
+        AuditOnlyAdmissionScope scope(AuditOnlyRoute::kPush, AuditFact::kUnreadable, true);
+        CHECK(admission_unreadable());
+        CHECK_FALSE(admitted_without_ticket());
+        CHECK_FALSE(rest_audit_only_admits("supervised", "GuaranteedState", "Push", "POST",
+                                           "/api/v1/guaranteed-state/push"));
+    }
+    AuditOnlyAdmissionScope refused(AuditOnlyRoute::kPush, AuditFact::kNeedsTicket, true);
+    CHECK_FALSE(admission_unreadable());
+}
+
+TEST_CASE("audit-only: a create that names a rule id a deployed Baseline still lists is not admitted",
+          "[guardian][audit_only][security]") {
+    const std::unordered_set<std::string> deployed{"gone-rule"};
+    CHECK(rule_create_reuses_deployed_id(R"({"rule_id":"gone-rule"})", deployed));
+    CHECK_FALSE(rule_create_reuses_deployed_id(R"({"rule_id":"new-rule"})", deployed));
+    CHECK(rule_create_reuses_deployed_id("not json", deployed)); // unjudgeable: keeps the ticket
 }

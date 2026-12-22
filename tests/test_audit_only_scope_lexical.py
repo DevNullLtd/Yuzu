@@ -133,6 +133,13 @@ def problems() -> list[str]:
         if filter_at < 0 or not calls[0] < refusals[0]:
             out.append("server.cpp: the audit-only refusal must follow the filter_deployed_members( "
                        "call that resolves the send set, and come from the push_set_refused_by_admission( check")
+    # The fan-out check reads the admission from the calling thread, so the push function must not
+    # hand the send to another thread before it.
+    if calls:
+        start = srv.rfind("guardian_push_fn_ = [this]", 0, calls[0])
+        if start < 0 or re.search(r"std::(?:thread|jthread|async)\b|\.detach\(|submit\(", srv[start:calls[0]]):
+            out.append("server.cpp: the push function must reach push_set_refused_by_admission( on "
+                       "the calling thread (no thread, async or pool hop before it)")
     gr = read("guardian_routes.cpp")
     if len(re.findall(r"AuditOnlyAdmissionScope::current\(\)", gr)) != 2:
         out.append("guardian_routes.cpp: deploy_baseline must read the scope exactly twice: before it "

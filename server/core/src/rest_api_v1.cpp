@@ -20403,7 +20403,7 @@ void RestApiV1::register_routes(
     sink.Post("/api/v1/guaranteed-state/rules", [auth_fn, perm_fn, audit_fn, step_up_fn,
                                                  guaranteed_state_store,
                                                  iso_now,
-                                                 deny_fleet_wide_service_scoped](
+                                                 deny_fleet_wide_service_scoped, baseline_store](
                                                      const httplib::Request& req,
                                                      httplib::Response& res) {
         // Same confinement gap as the read routes above, on the mutating
@@ -20435,9 +20435,21 @@ void RestApiV1::register_routes(
         // from the raw body BEFORE the gate, and the gate reads it. Every other caller keeps the
         // order it had: no scope, no pre-authorization parse. Default and failure: ticket required.
         std::optional<guardian::AuditOnlyAdmissionScope> audit_only_scope;
-        if (session->mcp_tier == "supervised")
-            audit_only_scope.emplace(guardian::AuditOnlyRoute::kRuleCreate,
-                                     guardian::rule_create_body_is_audit_only(req.body));
+        if (session->mcp_tier == "supervised") {
+            auto fact = guardian::AuditFact::kNeedsTicket;
+            if (guardian::rule_create_body_is_audit_only(req.body)) {
+                // A rule id a deployed Baseline still lists (its rule was deleted) would put the
+                // new rule straight into the enforced set: that keeps its ticket.
+                const auto deployed = baseline_store && baseline_store->is_open()
+                                          ? std::optional(baseline_store->deployed_member_rule_ids())
+                                          : std::nullopt;
+                if (!deployed || !*deployed)
+                    fact = guardian::AuditFact::kUnreadable;
+                else if (!guardian::rule_create_reuses_deployed_id(req.body, **deployed))
+                    fact = guardian::AuditFact::kAuditOnly;
+            }
+            audit_only_scope.emplace(guardian::AuditOnlyRoute::kRuleCreate, fact);
+        }
         if (!perm_fn(req, res, "GuaranteedState", "Write"))
             return;
         if (step_up_fn && !step_up_fn(req, res, *session, "POST /api/v1/guaranteed-state/rules"))
@@ -21297,15 +21309,17 @@ void RestApiV1::register_routes(
         // required".
         std::optional<guardian::AuditOnlyAdmissionScope> audit_only_scope;
         if (session->mcp_tier == "supervised") {
-            bool audit_only = false;
+            auto fact = guardian::AuditFact::kUnreadable;
             if (guaranteed_state_store && baseline_store && baseline_store->is_open()) {
                 const auto all_rules = guaranteed_state_store->list_rules();
                 const auto deployed = baseline_store->deployed_member_rule_ids();
                 if (all_rules && deployed)
-                    audit_only = guardian::audit_set_admitted(
-                        guardian::filter_deployed_members(*all_rules, *deployed));
+                    fact = guardian::audit_set_admitted(
+                               guardian::filter_deployed_members(*all_rules, *deployed))
+                               ? guardian::AuditFact::kAuditOnly
+                               : guardian::AuditFact::kNeedsTicket;
             }
-            audit_only_scope.emplace(guardian::AuditOnlyRoute::kPush, audit_only,
+            audit_only_scope.emplace(guardian::AuditOnlyRoute::kPush, fact,
                                      /*require_all_audit=*/true);
         }
         if (!perm_fn(req, res, "GuaranteedState", "Push"))

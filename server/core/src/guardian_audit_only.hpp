@@ -29,10 +29,12 @@
 
 #include "guardian_types.hpp"
 
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_set>
 #include <vector>
 
 namespace yuzu::server::guardian {
@@ -65,25 +67,23 @@ struct AuditOnlyVerdict {
 inline constexpr std::string_view kAdmissionMarker = "tier=supervised admission=audit_only_no_ticket";
 
 /// True when EVERY rule is admitted. Vacuously true for an empty set, so a caller that admits a
-/// SEND or a STORE must use `audit_set_admitted` below. On a refusal, `first_refused` (when
-/// given) receives the refused rule's id.
-[[nodiscard]] bool rules_are_audit_only(std::span<const GuaranteedStateRuleRow> rules,
-                                        std::string* first_refused = nullptr);
+/// SEND or a STORE must use `audit_set_admitted` below.
+[[nodiscard]] bool rules_are_audit_only(std::span<const GuaranteedStateRuleRow> rules);
 
 /// The push fan-out's own check, on the rows it is about to send: true when an admission is in
 /// force on this thread that requires every sent rule to be an audit rule (the push and deploy
 /// handlers) and the set is not admitted (empty, or holding a rule that is not). False with no
 /// scope in force, which is every other caller of the fan-out (no admission was given, so there
-/// is nothing to refuse). `first_refused` receives the refused rule's id.
-[[nodiscard]] bool push_set_refused_by_admission(std::span<const GuaranteedStateRuleRow> rules,
-                                                 std::string* first_refused = nullptr);
+/// is nothing to refuse). Engaged = refused, holding the first refused rule's id (empty for an
+/// empty set).
+[[nodiscard]] std::optional<std::string>
+push_set_refused_by_admission(std::span<const GuaranteedStateRuleRow> rules);
 
 /// The admission decision for a set of rules a ticket-free call would store or send: the set must
 /// be NON-EMPTY (an empty or all-dangling set converges agents to no guards, which withdraws
 /// protection and so keeps its ticket) and every rule must be admitted. One definition for the
 /// rule-create, baseline create/edit/deploy and push sites, so they cannot disagree.
-[[nodiscard]] bool audit_set_admitted(std::span<const GuaranteedStateRuleRow> rules,
-                                      std::string* first_refused = nullptr);
+[[nodiscard]] bool audit_set_admitted(std::span<const GuaranteedStateRuleRow> rules);
 
 /// Is this registry target on the allow-list? `hive`, `key` and `value_name` are the raw
 /// assertion params. Exposed so the tests can pin the normaliser.
@@ -110,6 +110,18 @@ inline constexpr std::string_view kAdmissionMarker = "tier=supervised admission=
 /// reason is false (the handler then answers its own error after the ticket denial).
 [[nodiscard]] bool rule_create_body_is_audit_only(std::string_view raw_body);
 
+/// What a handler found out before its gate. `kUnreadable` is a store read that failed: nothing
+/// is admitted, and the refusal says "retry" (503) instead of "this needs a ticket".
+enum class AuditFact { kAuditOnly, kNeedsTicket, kUnreadable };
+
+/// True when a rule-create body names a `rule_id` that a deployed Baseline still lists: creating
+/// that id would put the new rule straight into the enforced set, so it keeps its ticket.
+[[nodiscard]] bool rule_create_reuses_deployed_id(std::string_view raw_body,
+                                                  const std::unordered_set<std::string>& deployed);
+
+/// True when the scope on this thread could not read what it needed to judge.
+[[nodiscard]] bool admission_unreadable() noexcept;
+
 // ── the request-scoped admission fact ──────────────────────────────────────────────────────────
 
 /// The closed route table. Each row is a (method, route shape, pair): adding a row is a security
@@ -124,8 +136,8 @@ enum class AuditOnlyRoute {
 
 /// The route a (method, path) names, if it is one of the five; segment-boundary matching, never a
 /// bare prefix test.
-[[nodiscard]] bool audit_only_route_for(std::string_view method, std::string_view path,
-                                        AuditOnlyRoute* out);
+[[nodiscard]] std::optional<AuditOnlyRoute> audit_only_route_for(std::string_view method,
+                                                                 std::string_view path);
 
 /// RAII, thread-local, never copied or moved: a handler builds one after it has resolved the
 /// session (the three /fragments handlers also after their service-scope and cross-site
@@ -137,13 +149,17 @@ enum class AuditOnlyRoute {
 /// the fast first look.
 class AuditOnlyAdmissionScope {
 public:
-    AuditOnlyAdmissionScope(AuditOnlyRoute route, bool audit_only, bool require_all_audit = false);
+    AuditOnlyAdmissionScope(AuditOnlyRoute route, AuditFact fact, bool require_all_audit = false);
+    AuditOnlyAdmissionScope(AuditOnlyRoute route, bool audit_only, bool require_all_audit = false)
+        : AuditOnlyAdmissionScope(route, audit_only ? AuditFact::kAuditOnly : AuditFact::kNeedsTicket,
+                                  require_all_audit) {}
     ~AuditOnlyAdmissionScope();
     AuditOnlyAdmissionScope(const AuditOnlyAdmissionScope&) = delete;
     AuditOnlyAdmissionScope& operator=(const AuditOnlyAdmissionScope&) = delete;
 
     [[nodiscard]] AuditOnlyRoute route() const noexcept { return route_; }
-    [[nodiscard]] bool audit_only() const noexcept { return audit_only_; }
+    [[nodiscard]] bool audit_only() const noexcept { return fact_ == AuditFact::kAuditOnly; }
+    [[nodiscard]] bool unreadable() const noexcept { return fact_ == AuditFact::kUnreadable; }
     [[nodiscard]] bool require_all_audit() const noexcept { return require_all_audit_; }
 
     /// The innermost scope on this thread, or nullptr.
@@ -151,7 +167,7 @@ public:
 
 private:
     AuditOnlyRoute route_;
-    bool audit_only_;
+    AuditFact fact_;
     bool require_all_audit_;
     const AuditOnlyAdmissionScope* prev_;
 };

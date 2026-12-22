@@ -1600,6 +1600,15 @@ bool AuthRoutes::require_tier_policy(const httplib::Request& req, httplib::Respo
         mcp::requires_approval(session.mcp_tier, securable_type, operation) &&
         !guardian::rest_audit_only_admits(session.mcp_tier, securable_type, operation, req.method,
                                           req.path)) {
+        // A handler that could not read what it needed to judge the call admits nothing, and
+        // says so: a retry can succeed, a ticket is not what was missing.
+        if (guardian::admission_unreadable() && guardian::is_audit_only_route(req.method, req.path)) {
+            res.status = 503;
+            res.set_content(detail::a4_error(res, "cannot check this call right now; nothing was changed",
+                                             {.retry_after_ms = 5000}),
+                            "application/json");
+            return false;
+        }
         audit_log(req, "auth.approval_required", "denied", "", "",
                   "MCP token tier '" + session.mcp_tier + "' requires approval for " +
                       securable_type + ":" + operation + " on a non-MCP transport");
@@ -1743,6 +1752,15 @@ ScopedGateOutcome AuthRoutes::require_scoped_permission_outcome(const httplib::R
             mcp::requires_approval(session->mcp_tier, securable_type, operation) &&
             !guardian::rest_audit_only_admits(session->mcp_tier, securable_type, operation,
                                               req.method, req.path)) {
+            // A handler that could not read what it needed to judge the call admits nothing, and
+            // says so: a retry can succeed, a ticket is not what was missing.
+            if (guardian::admission_unreadable() && guardian::is_audit_only_route(req.method, req.path)) {
+                res.status = 503;
+                res.set_content(detail::a4_error(res, "cannot check this call right now; nothing was changed",
+                                                 {.retry_after_ms = 5000}),
+                                "application/json");
+                return ScopedGateOutcome::Unavailable;
+            }
             audit_log(req, "auth.approval_required", "denied", "", "",
                       "MCP token tier '" + session->mcp_tier + "' requires approval for " +
                           securable_type + ":" + operation + " on a non-MCP transport");

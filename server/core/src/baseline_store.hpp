@@ -186,6 +186,16 @@ public:
     // Members + assignment are managed by their own methods. Unknown id is a
     // non-conflict error; a name collision is a kConflictPrefix error.
     std::expected<void, std::string> update_baseline(const Baseline& b);
+    // Puts a row back to `prior`, in ONE statement, only while it still holds the deploy the
+    // caller wrote (`written_snapshot`, `written_deployed_at`). True = restored; false = another
+    // writer changed it (or deleted it) meanwhile and nothing was touched.
+    std::expected<bool, std::string> restore_baseline_if_unchanged(const Baseline& prior,
+                                                                   const std::string& written_snapshot,
+                                                                   int64_t written_deployed_at);
+    // update_baseline and set_members in ONE transaction: the row and the member set change
+    // together or not at all. Same errors as the two.
+    std::expected<void, std::string>
+    update_baseline_with_members(const Baseline& b, const std::vector<std::string>& rule_ids);
     // Deletes the Baseline and (via ON DELETE CASCADE) its member + assignment
     // rows. Unknown id is a non-conflict error.
     std::expected<void, std::string> delete_baseline(const std::string& baseline_id);

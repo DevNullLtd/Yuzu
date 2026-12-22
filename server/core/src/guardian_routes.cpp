@@ -1610,30 +1610,19 @@ template <class AuditFn>
                                    std::string(guardian::kAdmissionMarker));
 }
 
-bool rule_ids_are_audit_only(GuaranteedStateStore* store,
-                             const std::unordered_set<std::string>& ids) {
-    if (!store || !store->is_open())
-        return false;
-    const auto rules = store->list_rules();
-    if (!rules)
-        return false;
-    const auto set = guardian::filter_deployed_members(*rules, ids);
-    // A dangling id (a rule deleted after it was saved into a member list or a deployed
-    // snapshot) is dropped by the same filter the fan-out uses, so deploy, edit and push judge
-    // the one set; an empty or all-dangling set is not admitted.
-    return guardian::audit_set_admitted(set);
+/// The set `ids` resolves to in `rules`, judged. A dangling id (a rule deleted after it was saved
+/// into a member list or a deployed snapshot) is dropped by the same filter the fan-out uses, so
+/// deploy, edit and push judge the one set; an empty or all-dangling set is not admitted.
+bool ids_admitted(const std::vector<GuaranteedStateRuleRow>& rules,
+                  const std::unordered_set<std::string>& ids) {
+    return guardian::audit_set_admitted(guardian::filter_deployed_members(rules, ids));
 }
 
-} // namespace
-
-bool GuardianRoutes::posted_guards_are_audit_only(const httplib::Request& req) const {
-    if (!store_ || !store_->is_open())
-        return false;
-    const auto rules = store_->list_rules();
-    if (!rules)
-        return false;
+/// The posted `guards` (names) of a Baseline form, resolved against one rule read.
+bool posted_guards_admitted(const std::vector<GuaranteedStateRuleRow>& rules,
+                            const httplib::Request& req) {
     std::unordered_map<std::string, std::string> name_to_id;
-    for (const auto& r : *rules)
+    for (const auto& r : rules)
         name_to_id.emplace(r.name, r.rule_id);
     std::unordered_set<std::string> ids;
     // One pass over the posted values (a multimap range), capped: indexing the n-th value walks
@@ -1652,37 +1641,55 @@ bool GuardianRoutes::posted_guards_are_audit_only(const httplib::Request& req) c
             return false; // the handler refuses an unknown name; never admit on a guess
         ids.insert(it->second);
     }
-    return rule_ids_are_audit_only(store_, ids);
+    return ids_admitted(rules, ids);
 }
 
-bool GuardianRoutes::baseline_members_are_audit_only(const std::string& baseline_id) const {
+guardian::AuditFact fact_of(bool admitted) {
+    return admitted ? guardian::AuditFact::kAuditOnly : guardian::AuditFact::kNeedsTicket;
+}
+
+} // namespace
+
+guardian::AuditFact GuardianRoutes::posted_guards_fact(const httplib::Request& req) const {
+    if (!store_ || !store_->is_open())
+        return guardian::AuditFact::kUnreadable;
+    const auto rules = store_->list_rules();
+    if (!rules)
+        return guardian::AuditFact::kUnreadable;
+    return fact_of(posted_guards_admitted(*rules, req));
+}
+
+guardian::AuditFact GuardianRoutes::baseline_edit_fact(const std::string& baseline_id,
+                                                       const httplib::Request& req) const {
     if (!baseline_store_ || !baseline_store_->is_open() || !store_ || !store_->is_open())
-        return false;
+        return guardian::AuditFact::kUnreadable;
     const auto members = baseline_store_->get_members_checked(baseline_id);
     const auto rules = store_->list_rules();
     if (!members || !rules)
-        return false;
+        return guardian::AuditFact::kUnreadable;
     const std::unordered_set<std::string> ids(members->begin(), members->end());
     // An edit replaces the member set, so no member the Baseline holds today may be an enforce
     // rule (it would be dropped without the ticket the enforce rule's removal needs). An empty
     // Baseline holds nothing to drop.
-    return guardian::rules_are_audit_only(guardian::filter_deployed_members(*rules, ids));
+    return fact_of(posted_guards_admitted(*rules, req) &&
+                   guardian::rules_are_audit_only(guardian::filter_deployed_members(*rules, ids)));
 }
 
-bool GuardianRoutes::deploy_set_is_audit_only(const std::string& baseline_id) const {
-    if (!baseline_store_ || !baseline_store_->is_open())
-        return false;
+guardian::AuditFact GuardianRoutes::deploy_set_fact(const std::string& baseline_id) const {
+    if (!baseline_store_ || !baseline_store_->is_open() || !store_ || !store_->is_open())
+        return guardian::AuditFact::kUnreadable;
     const auto members = baseline_store_->get_members_checked(baseline_id);
     const auto deployed = baseline_store_->deployed_member_rule_ids();
-    if (!members || !deployed)
-        return false;
+    const auto rules = store_->list_rules();
+    if (!members || !deployed || !rules)
+        return guardian::AuditFact::kUnreadable;
     std::unordered_set<std::string> ids(members->begin(), members->end());
     // Deploying a Baseline whose own member set is empty (or all dangling) would withdraw its
     // guards from the fleet: not a ticket-free act.
-    if (!rule_ids_are_audit_only(store_, ids))
-        return false;
+    if (!ids_admitted(*rules, ids))
+        return guardian::AuditFact::kNeedsTicket;
     ids.insert(deployed->begin(), deployed->end());
-    return rule_ids_are_audit_only(store_, ids);
+    return fact_of(ids_admitted(*rules, ids));
 }
 
 void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
@@ -1857,7 +1864,7 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     // the send set once more.
     if (const auto* admission = guardian::AuditOnlyAdmissionScope::current();
         admission != nullptr && admission->audit_only()) {
-        if (!deploy_set_is_audit_only(baseline_id)) {
+        if (deploy_set_fact(baseline_id) != guardian::AuditFact::kAuditOnly) {
             (void)detail::emit_behavioral_audit(
                 audit_fn_, req, res, "guaranteed_state.baseline.deploy", "denied",
                 "GuaranteedState", baseline_id, "audit-only admission refused the deploy set");
@@ -1872,25 +1879,22 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     // wrote turns out not to be an audit set (see the re-judgement after the write below).
     const Baseline prior = *b;
     enum class PutBack { kRestored, kSuperseded, kFailed };
-    // Put the row back to `prior` after an admission refused what this request just wrote. It
-    // restores only while the row still holds what THIS request wrote: a concurrent edit or deploy
-    // of the same Baseline is not overwritten with the older copy (that request's own judgement
-    // stands). One retry on a store fault; the generation moves again so the reconcile converges
-    // the agents to the restored set. The write itself cannot be made conditional without a
-    // BaselineStore change, so the check-then-write window is a few milliseconds, not zero.
+    // Put the row back to `prior` after an admission refused what this request just wrote. The
+    // store restores in one conditional statement, only while the row still holds what THIS
+    // request wrote, so a concurrent deploy of the same Baseline is never overwritten. One retry
+    // on a store fault; the generation moves again so the reconcile converges the agents to the
+    // restored set.
     const auto put_back = [&]() -> PutBack {
         for (int attempt = 0; attempt < 2; ++attempt) {
-            const auto stored = baseline_store_->get_baseline(baseline_id);
-            if (!stored)
+            const auto restored = baseline_store_->restore_baseline_if_unchanged(
+                prior, b->deployed_snapshot, b->deployed_at);
+            if (!restored)
                 continue;
-            if (stored->deployed_snapshot != b->deployed_snapshot ||
-                stored->deployed_at != b->deployed_at)
+            if (!*restored)
                 return PutBack::kSuperseded;
-            if (baseline_store_->update_baseline(prior).has_value()) {
-                if (store_)
-                    store_->bump_policy_generation();
-                return PutBack::kRestored;
-            }
+            if (store_)
+                store_->bump_policy_generation();
+            return PutBack::kRestored;
         }
         spdlog::error("Guardian deploy: Baseline {} could not be put back after an audit-only "
                       "refusal; its stored snapshot is not covered by the admission",
@@ -1946,7 +1950,8 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     // the write and the put-back; it does not remove it (the reconcile has no caller to judge,
     // so the write is the one place the judgement can sit).
     if (const auto* admission = guardian::AuditOnlyAdmissionScope::current();
-        admission != nullptr && admission->audit_only() && !deploy_set_is_audit_only(baseline_id)) {
+        admission != nullptr && admission->audit_only() &&
+        deploy_set_fact(baseline_id) != guardian::AuditFact::kAuditOnly) {
         const PutBack result = put_back();
         (void)detail::emit_behavioral_audit(
             audit_fn_, req, res, "guaranteed_state.baseline.deploy",
@@ -2100,10 +2105,9 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
                                                 "GuaranteedState", baseline_id, "name=" + name);
         fail(msg);
     };
-    if (auto r = baseline_store_->update_baseline(*b); !r)
+    // Name and members in one transaction: a failure leaves the Baseline as it was.
+    if (auto r = baseline_store_->update_baseline_with_members(*b, member_ids); !r)
         return fail_after_attempt("Save failed: " + std::string(strip_conflict_prefix(r.error())));
-    if (auto r = baseline_store_->set_members(baseline_id, member_ids); !r)
-        return fail_after_attempt("Saved name, but updating Guards failed: " + r.error());
 
     const bool deployed = b->lifecycle == kBaselineDeployed;
     (void)detail::emit_behavioral_audit(
@@ -3418,7 +3422,7 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
                  std::optional<guardian::AuditOnlyAdmissionScope> audit_only_scope;
                  if (who && who->mcp_tier == "supervised")
                      audit_only_scope.emplace(guardian::AuditOnlyRoute::kBaselineCreate,
-                                              posted_guards_are_audit_only(req));
+                                              posted_guards_fact(req));
                  if (!perm_fn_(req, res, "GuaranteedState", "Write")) return;
                  create_baseline_from_form(req, res);
              });
@@ -3441,7 +3445,7 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
                  std::optional<guardian::AuditOnlyAdmissionScope> audit_only_scope;
                  if (who && who->mcp_tier == "supervised")
                      audit_only_scope.emplace(guardian::AuditOnlyRoute::kBaselineDeploy,
-                                              deploy_set_is_audit_only(id),
+                                              deploy_set_fact(id),
                                               /*require_all_audit=*/true);
                  if (!perm_fn_(req, res, "GuaranteedState", "Push")) return;
                  deploy_baseline(req, res, id);
@@ -3475,8 +3479,7 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
                  std::optional<guardian::AuditOnlyAdmissionScope> audit_only_scope;
                  if (who && who->mcp_tier == "supervised")
                      audit_only_scope.emplace(guardian::AuditOnlyRoute::kBaselineEdit,
-                                              posted_guards_are_audit_only(req) &&
-                                                  baseline_members_are_audit_only(id));
+                                              baseline_edit_fact(id, req));
                  if (!perm_fn_(req, res, "GuaranteedState", "Write")) return;
                  update_baseline_from_form(req, res, id);
              });

@@ -14879,3 +14879,31 @@ TEST_CASE("REST gs.rules create and push: an admitted ticket-free call writes it
     CHECK(cookie->status == 202);
     CHECK_FALSE(marked("guaranteed_state.push"));
 }
+
+TEST_CASE("REST gs.rules create: a supervised token cannot re-use a rule id a deployed Baseline "
+          "still lists",
+          "[pg][rest][guaranteed_state][create][audit_only][security]") {
+    RestGsHarness h;
+    h.mirror_supervised_gate = true;
+    REQUIRE(h.baseline_store != nullptr);
+    Baseline b;
+    b.baseline_id = "bl-old";
+    b.name = "bl-old";
+    REQUIRE(h.baseline_store->create_baseline(b));
+    auto got = h.baseline_store->get_baseline("bl-old");
+    REQUIRE(got.has_value());
+    got->lifecycle = kBaselineDeployed;
+    got->deployed_snapshot = nlohmann::json(std::vector<std::string>{"r-gone"}).dump();
+    REQUIRE(h.baseline_store->update_baseline(*got));
+
+    h.session_mcp_tier = "supervised";
+    auto reused = h.sink.Post("/api/v1/guaranteed-state/rules", audit_rule_body("r-gone", "Back").dump());
+    REQUIRE(reused);
+    CHECK(reused->status == 403);
+    auto row = h.store->get_rule("r-gone");
+    REQUIRE(row.has_value());
+    CHECK_FALSE(row->has_value());
+    auto fresh = h.sink.Post("/api/v1/guaranteed-state/rules", audit_rule_body("r-new", "New").dump());
+    REQUIRE(fresh);
+    CHECK(fresh->status == 201);
+}

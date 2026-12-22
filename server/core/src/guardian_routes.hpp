@@ -20,6 +20,7 @@
 /// Spark / Assertion); the RBAC securable stays "GuaranteedState" and the REST
 /// surface stays /api/v1/guaranteed-state/* until the dedicated rename PR.
 
+#include "guardian_audit_only.hpp" // guardian::AuditFact
 #include "auth_routes.hpp" // ListReadGate (S3, #4041)
 #include "mfa_step_up.hpp" // StepUpFn
 
@@ -279,15 +280,16 @@ private:
     // -- Audit-only admission facts (guardian_audit_only.hpp) -------------------
     // Computed BEFORE the gate for a supervised token only; every failure to read or judge is
     // "false", which means "ticket required". They read the stores and never write.
-    /// The posted `guards` (names) of a Baseline create or edit: every one resolves to a rule that
-    /// is an audit rule on an allow-listed target. An unknown name is false.
-    [[nodiscard]] bool posted_guards_are_audit_only(const httplib::Request& req) const;
+    /// The posted `guards` (names) of a Baseline create: every one resolves to a rule that is an
+    /// audit rule on an allow-listed target. An unknown name needs a ticket.
+    [[nodiscard]] guardian::AuditFact posted_guards_fact(const httplib::Request& req) const;
+    /// An edit: the posted guards, and the members the Baseline holds now (an empty Baseline
+    /// counts), since the edit replaces that set.
+    [[nodiscard]] guardian::AuditFact baseline_edit_fact(const std::string& baseline_id,
+                                                         const httplib::Request& req) const;
     /// The set a deploy of this Baseline would persist and then push: its live members together
-    /// with every already-deployed member, all audit rules on allow-listed targets.
-    [[nodiscard]] bool deploy_set_is_audit_only(const std::string& baseline_id) const;
-    /// The members this Baseline holds now are all audit rules on allow-listed targets (an empty
-    /// Baseline counts): the precondition for an edit that replaces the member set.
-    [[nodiscard]] bool baseline_members_are_audit_only(const std::string& baseline_id) const;
+    /// with every already-deployed member.
+    [[nodiscard]] guardian::AuditFact deploy_set_fact(const std::string& baseline_id) const;
 
     // -- Dependency pointers (stored by register_routes) -----------------------
     AuthFn auth_fn_;

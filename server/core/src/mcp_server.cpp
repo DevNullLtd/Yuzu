@@ -11529,8 +11529,9 @@ McpServer::HandlerFn McpServer::build_handler(
                             a4_error(kTierDenied,
                                      "This operation requires approval, but the approval manager "
                                      "is not available on this server.",
-                                     "approval-gated MCP execution is unavailable here; use the "
-                                     "REST API or dashboard"),
+                                     "approval-gated MCP execution is unavailable here; use a "
+                                     "credential without an MCP tier or a signed-in browser "
+                                     "session"),
                             "application/json");
                         return;
                     }

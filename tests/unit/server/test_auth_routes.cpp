@@ -3381,3 +3381,22 @@ TEST_CASE("AuthRoutes::require_scoped_permission_outcome - the second mirror sit
         gate(bearer("plain_user", "supervised"), "/api/v1/guaranteed-state/rules");
     CHECK(plain_supervised.first == plain_untiered.first);
 }
+
+TEST_CASE("AuthRoutes::require_tier_policy - a call the handler could not judge is a retryable 503, "
+          "not a ticket refusal",
+          "[pg][auth_routes][mcp][tier_policy][audit_only][security]") {
+    AuthRoutesFixture fix;
+    auth::Session session;
+    session.username = "test_user";
+    session.mcp_tier = "supervised";
+    httplib::Request req;
+    req.method = "POST";
+    req.path = "/api/v1/guaranteed-state/push";
+    httplib::Response res;
+    yuzu::server::guardian::AuditOnlyAdmissionScope scope(
+        yuzu::server::guardian::AuditOnlyRoute::kPush,
+        yuzu::server::guardian::AuditFact::kUnreadable, true);
+    CHECK_FALSE(fix.ar->require_tier_policy(req, res, session, "GuaranteedState", "Push", true));
+    CHECK(res.status == 503);
+    CHECK(res.body.find("retry_after_ms") != std::string::npos);
+}
