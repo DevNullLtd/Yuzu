@@ -49,6 +49,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "certificates_contained.hpp"
+#include "certificates_counting_fakes.hpp"
 #include "certificates_discover.hpp"
 #if !defined(_WIN32)
 #include "certificates_file_leg.hpp"
@@ -2007,9 +2008,10 @@ struct Slice {
 };
 
 Slice run_slice_rows(std::vector<cd::Source> plan, const cd::Request& req, std::size_t slice_bytes = sc::kSliceBytes,
-                     std::size_t tail_reserve = sc::kTailReserve, const cd::CursorShape& shape = {}) {
+                     std::size_t tail_reserve = sc::kTailReserve, const cd::CursorShape& shape = {}, cd::CarrySlot* carry = nullptr) {
     cd::SliceEnv env;
     env.request = &req;
+    env.carry = carry;
     env.cursor = shape;
     env.make_plan = [&plan] { return std::move(plan); };
     env.key.value.fill(0x42);
@@ -6438,7 +6440,7 @@ struct DerivingRun {
 /// Slices of the scan until it ends, each resumed from the cursor the slice before it wrote. A slice may end before the
 /// certificates of a file it parsed are written, and the file is then parsed again: the work of both parses ran, so the
 /// cursor's count is compared with what the budget admitted, not with the sum over the distinct files.
-DerivingRun run_deriving_slices(DerivingRoot& deriving, FakeTree& tree) {
+DerivingRun run_deriving_slices(DerivingRoot& deriving, FakeTree& tree, cd::CarrySlot* carry = nullptr) {
     yuzu::shared::sealed_token::Key key;
     key.fill(0x42);
     DerivingRun out;
@@ -6449,7 +6451,7 @@ DerivingRun run_deriving_slices(DerivingRoot& deriving, FakeTree& tree) {
         const cd::Request req = request_with(cursor.empty() ? std::map<std::string, std::string>{}
                                                             : std::map<std::string, std::string>{{"cursor", cursor}},
                                              cd::kScanSourceKinds);
-        out.slices.push_back(run_slice_rows(std::move(plan), req, 24u << 10, 8u << 10));
+        out.slices.push_back(run_slice_rows(std::move(plan), req, 24u << 10, 8u << 10, {}, carry));
         REQUIRE(out.slices.back().exit_code == 0);
         cursor.clear();
         for (const std::string& row : out.slices.back().rows)
@@ -6572,4 +6574,25 @@ TEST_CASE("scan budget: a container over its own total is resource_exhausted", "
     CHECK(deriving.refusals[0] == "resource_exhausted");
     CHECK(deriving.admitted == sc::kKdfMaxTotalIterations + 1000);
     CHECK(any_row_has(slice, "partial|resource_exhausted"));
+}
+
+TEST_CASE("scan budget: a slice served from the carry spends no derivation work", "[certificates_scan][budget][kdf]") {
+    // 48 files of one batch, each with one derivation: the first slice parses them all and ends inside the batch
+    const std::vector<std::vector<std::uint64_t>> per_file(48, std::vector<std::uint64_t>{1000});
+    constexpr std::uint64_t kOnce = 48 * 1000;
+    FakeTree tree;
+    DerivingRoot deriving;
+    put_pems(tree, deriving, per_file);
+    yuzu::test::certcount::CountingCarry carry;
+    const DerivingRun kept = run_deriving_slices(deriving, tree, &carry);
+    REQUIRE(kept.slices.size() > 2);
+    CHECK(carry.hits > 0);
+    CHECK(deriving.admitted == kOnce); // each file was parsed once, however many slices delivered it
+    for (const std::uint64_t spent : kept.carried)
+        CHECK(spent == kOnce); // and the count the cursor holds never moved after the first slice
+
+    DerivingRoot again;
+    again.asks = deriving.asks;
+    const DerivingRun dropped = run_deriving_slices(again, tree);
+    CHECK(again.admitted > kOnce); // the control: a slice that reads the batch again derives again
 }
