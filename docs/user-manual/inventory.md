@@ -2331,7 +2331,7 @@ and levels the agent sends.
   layer it cannot list; Windows reports `windows:planned` for topology, meaning not read; Fibre
   Channel adapters and iSCSI sessions are planned everywhere. A Mac reports chassis, baseboard and
   machine-id as unsupported (`macos:public_smbios_api:absent`, `macos:os_machine_id:absent`),
-  and its one DIMM row is the memory total, constrained `macos:per_dimm_api:absent`; its one
+  and its one DIMM row is the memory total, constrained `macos:per_dimm_api:absent`; its `cpu` section is constrained with `macos:sysctl_hw_physicalcpu:unread`, `macos:sysctl_hw_logicalcpu:unread` or `macos:sysctl_machdep_cpu_brand_string:unread` when the core count, thread count or brand string could not be read; its one
   swap row names the swap device and carries no sizes, because macOS grows swap on demand and the
   total moves: `total_mb` reads null. A Linux `/proc/swaps` read that is refused is
   `permission_denied` with `linux:swap:denied`. The stored sections are served by
