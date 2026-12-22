@@ -1032,3 +1032,119 @@ TEST_CASE("pkcs12 wipe: a safe's certificate DER is one block that moves into it
                                    nullptr, false);
     }
 }
+
+// ---- the certificates of a PKCS#7 are counted before OpenSSL is given the blob ----
+
+namespace {
+
+/// DER: tag, definite length, content.
+std::string tlv(unsigned char tag, const std::string& content) {
+    std::string out(1, static_cast<char>(tag));
+    const std::size_t n = content.size();
+    if (n < 0x80) {
+        out += static_cast<char>(n);
+    } else if (n < 0x100) {
+        out += static_cast<char>(0x81);
+        out += static_cast<char>(n);
+    } else if (n < 0x10000) {
+        out += static_cast<char>(0x82);
+        out += static_cast<char>(n >> 8);
+        out += static_cast<char>(n & 0xFF);
+    } else {
+        out += static_cast<char>(0x83);
+        out += static_cast<char>(n >> 16);
+        out += static_cast<char>((n >> 8) & 0xFF);
+        out += static_cast<char>(n & 0xFF);
+    }
+    return out + content;
+}
+
+const std::string kSignedDataOidTlv = std::string("\x06\x09\x2A\x86\x48\x86\xF7\x0D\x01\x07\x02", 11);
+const std::string kDataOidTlv = std::string("\x06\x09\x2A\x86\x48\x86\xF7\x0D\x01\x07\x01", 11);
+
+/// A SignedData with no signer whose certificate set holds `certs`, in definite lengths (DER) or, with `ber`, an outer
+/// ContentInfo of indefinite length (the form the framing leaves to OpenSSL).
+std::string signed_data(const std::vector<std::string>& certs, bool ber = false) {
+    std::string set;
+    for (const std::string& c : certs)
+        set += c;
+    const std::string body = tlv(0x02, std::string(1, '\x01')) + tlv(0x31, "") + tlv(0x30, kDataOidTlv) + tlv(0xA0, set) + tlv(0x31, "");
+    const std::string sd = tlv(0x30, body);
+    if (!ber)
+        return tlv(0x30, kSignedDataOidTlv + tlv(0xA0, sd));
+    return std::string("\x30\x80", 2) + kSignedDataOidTlv + tlv(0xA0, sd) + std::string("\x00\x00", 2);
+}
+
+/// The smallest SEQUENCE: a set entry the framing counts and no certificate decoder reads.
+const std::string kMinimalEntry = tlv(0x30, tlv(0x02, std::string(1, '\x07')));
+
+} // namespace
+
+TEST_CASE("pkcs7: a set over the cap is listed by framing, the first 4,096 elements, and OpenSSL never sees the blob",
+          "[certificates_keystore][pkcs7][framing]") {
+    // OpenSSL refuses these entries (a SEQUENCE of one INTEGER is no Certificate): objects can only come from the framing
+    const std::string blob = signed_data(std::vector<std::string>(sc::kMaxCertsPerSource + 1, kMinimalEntry));
+    auto budget = sc::production_budget({});
+    const auto parsed = ks::parse_pkcs7_der(blob, 0, budget);
+    REQUIRE(parsed.has_value());
+    CHECK(parsed->objects.size() == sc::kMaxCertsPerSource);
+    CHECK(has_gap(*parsed, "partial", "resource_exhausted")); // the budget's own cut
+    CHECK(budget.stopped() == sc::BudgetStop::objects);
+    const std::string expected = sc::object_id({reinterpret_cast<const unsigned char*>(kMinimalEntry.data()), kMinimalEntry.size()});
+    for (std::size_t i = 0; i < parsed->objects.size(); ++i) {
+        CHECK(sha_of(parsed->objects[i]) == expected); // the exact bytes of each element
+        CHECK(parsed->objects[i].index == i);
+    }
+}
+
+TEST_CASE("pkcs7: a set at the cap reads as it does through OpenSSL and the first elements equal the ones framing gives",
+          "[certificates_keystore][pkcs7][framing]") {
+    const std::vector<std::string> certs(sc::kMaxCertsPerSource, kCa);
+    const std::string expected = sc::object_id({reinterpret_cast<const unsigned char*>(kCa.data()), kCa.size()});
+    auto budget = sc::production_budget({});
+    const auto parsed = ks::parse_pkcs7_der(signed_data(certs), 0, budget);
+    REQUIRE(parsed.has_value());
+    CHECK(parsed->objects.size() == sc::kMaxCertsPerSource);
+    CHECK(parsed->gaps.empty()); // exactly the cap is complete
+    CHECK(budget.ok());
+    for (const cd::FileObject& o : parsed->objects)
+        CHECK(sha_of(o) == expected);
+
+    // one more is over the cap: framing takes the first 4,096 with the same ids
+    auto over_budget = sc::production_budget({});
+    const auto over = ks::parse_pkcs7_der(signed_data(std::vector<std::string>(sc::kMaxCertsPerSource + 1, kCa)), 0, over_budget);
+    REQUIRE(over.has_value());
+    REQUIRE(over->objects.size() == sc::kMaxCertsPerSource);
+    CHECK(has_gap(*over, "partial", "resource_exhausted"));
+    for (std::size_t i = 0; i < over->objects.size(); ++i)
+        CHECK(sha_of(over->objects[i]) == sha_of(parsed->objects[i]));
+}
+
+TEST_CASE("pkcs7: input the framing cannot read is handed to OpenSSL up to one MiB and cut beyond it, never a plain DER blob",
+          "[certificates_keystore][pkcs7][framing]") {
+    {   // BER lengths under the bound: OpenSSL reads it
+        auto budget = sc::production_budget({});
+        const auto parsed = ks::parse_pkcs7_der(signed_data({kCa, kLeaf}, true), 0, budget);
+        REQUIRE(parsed.has_value());
+        CHECK(parsed->objects.size() == 2);
+        CHECK(parsed->gaps.empty());
+        CHECK(budget.ok());
+    }
+    {   // the same form over the bound: OpenSSL is not given it, and the budget says why
+        std::vector<std::string> many(1000, kLeaf); // under the cap by count: the size alone is what is cut
+        const std::string blob = signed_data(many, true);
+        REQUIRE(blob.size() > ks::kPkcs7UnframedBytes);
+        auto budget = sc::production_budget({});
+        const auto parsed = ks::parse_pkcs7_der(blob, 0, budget);
+        REQUIRE(parsed.has_value());
+        CHECK(parsed->objects.empty());
+        CHECK(has_gap(*parsed, "partial", "resource_exhausted"));
+        CHECK_FALSE(budget.ok());
+    }
+    {   // a large DER blob that is no SignedData is not a PKCS#7 at all: it is never cut for its size
+        const std::string other = tlv(0x30, std::string(2u << 20, '\x00'));
+        auto budget = sc::production_budget({});
+        CHECK_FALSE(ks::parse_pkcs7_der(other, 0, budget).has_value());
+        CHECK(budget.ok());
+    }
+}
