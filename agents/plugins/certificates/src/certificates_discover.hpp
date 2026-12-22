@@ -1252,6 +1252,87 @@ struct Located {
 } // namespace detail
 
 /// The reader of a walk source over `root`.
+namespace detail {
+
+/// The listings one reader keeps for the slice it lives in: the listing of a directory the walk is in and of the directories
+/// above it, so a later walk of the slice (a batch of files ends a walk, the next read walks to the same place) is served
+/// what the directory listed and the directory is listed once. A listing of another directory drops the ones that are not
+/// above it or itself. What is kept is charged as the walker charges a held page and never exceeds
+/// fsw::kMaxOrderedRetainedBytes. An error, a page the stop cut and a listing that did not fit the cap are never kept, and
+/// the empty remainder of a truncated page is never served (the directory has more past it).
+class ListingMemo {
+public:
+    /// A whole listing (FsOps::list) of `dir` cut at `cap`, as it was answered.
+    [[nodiscard]] std::optional<fsw::ListResult> serve(const std::string& dir, std::size_t cap) const {
+        for (const Entry& e : entries_)
+            if (!e.paged && e.dir == dir && e.cap == cap)
+                return e.result;
+        return std::nullopt;
+    }
+
+    /// The entries of a kept page above `floor`, when the floor is the page's own floor or the name of one of its entries
+    /// (found by exact name, bytes compared as the walker sorts them): the page a directory would give from that floor, cut
+    /// where the kept one was.
+    [[nodiscard]] std::optional<fsw::ListResult> serve(const std::string& dir, const fsw::ListFloor& floor, std::size_t cap) const {
+        for (const Entry& e : entries_) {
+            if (!e.paged || e.dir != dir || e.cap != cap)
+                continue;
+            const auto& all = e.result.entries;
+            const bool own_floor = floor.name == e.floor.name && floor.inclusive == e.floor.inclusive;
+            const bool named = std::ranges::any_of(all, [&](const fsw::DirEntry& x) { return x.name == floor.name; });
+            if (!own_floor && !(named && !floor.name.empty()))
+                return std::nullopt;
+            fsw::ListResult out = e.result;
+            if (!own_floor)
+                std::erase_if(out.entries, [&](const fsw::DirEntry& x) {
+                    return floor.inclusive ? x.name < floor.name : x.name <= floor.name;
+                });
+            if (out.entries.empty() && out.truncated)
+                return std::nullopt;
+            return out;
+        }
+        return std::nullopt;
+    }
+
+    void keep(const std::string& dir, std::size_t cap, const fsw::ListResult& r) { put({dir, false, {}, cap, r, 0}); }
+    void keep(const std::string& dir, const fsw::ListFloor& floor, std::size_t cap, const fsw::ListResult& r) {
+        put({dir, true, floor, cap, r, 0});
+    }
+
+private:
+    struct Entry {
+        std::string dir;
+        bool paged;
+        fsw::ListFloor floor;
+        std::size_t cap;
+        fsw::ListResult result;
+        std::size_t charge;
+    };
+
+    void put(Entry e) {
+        if (e.result.error || e.result.cause != fsw::ListError::none)
+            return;
+        std::erase_if(entries_, [&](const Entry& k) {
+            const bool drop = !inside_root(e.dir, k.dir) || (k.dir == e.dir && k.paged == e.paged);
+            if (drop)
+                retained_ -= k.charge;
+            return drop;
+        });
+        e.charge = e.result.entries.size() * sizeof(fsw::DirEntry);
+        for (const fsw::DirEntry& x : e.result.entries)
+            e.charge += x.name.size();
+        if (e.charge > fsw::kMaxOrderedRetainedBytes - retained_)
+            return;
+        retained_ += e.charge;
+        entries_.push_back(std::move(e));
+    }
+
+    std::vector<Entry> entries_;
+    std::size_t retained_ = 0;
+};
+
+} // namespace detail
+
 [[nodiscard]] inline ReadFn file_reader(FileRoot root, FileLeg leg) {
     // A listing that ends with an exception is that directory's gap: the walker reads an error listing as one gap and goes
     // on, so a throwing directory costs the walk that directory and nothing after it. Every leg, rig and wrapper reaches the
@@ -1272,6 +1353,26 @@ struct Located {
             } catch (...) {
                 return detail::listing_threw();
             }
+        };
+    // The listings of this reader's slice are kept (detail::ListingMemo): a directory is listed once however many walks the
+    // slice makes in it. A reader made again lists again.
+    const auto memo = std::make_shared<detail::ListingMemo>();
+    if (leg.fs.list)
+        leg.fs.list = [inner = std::move(leg.fs.list), memo](const std::string& dir, std::size_t cap) {
+            if (auto kept = memo->serve(dir, cap))
+                return std::move(*kept);
+            fsw::ListResult listed = inner(dir, cap);
+            memo->keep(dir, cap, listed);
+            return listed;
+        };
+    if (leg.fs.list_page)
+        leg.fs.list_page = [inner = std::move(leg.fs.list_page), memo](const std::string& dir, const fsw::ListFloor& floor,
+                                                                      std::size_t cap, const std::function<bool()>& stop) {
+            if (auto kept = memo->serve(dir, floor, cap))
+                return std::move(*kept);
+            fsw::ListResult listed = inner(dir, floor, cap, stop);
+            memo->keep(dir, floor, cap, listed);
+            return listed;
         };
     ReadFn reader = [root = std::move(root), leg = std::move(leg)](const std::string& position, std::size_t, std::size_t) {
         Chunk chunk;

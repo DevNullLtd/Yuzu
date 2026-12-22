@@ -1962,7 +1962,8 @@ TEST_CASE("walk governor: a device that stays busy ends the slice with a cursor 
     CHECK(rows_of_kind({yielded.answer}, "cert") < 40); // it stopped inside the unit
     // the control: a calm device is not stopped by the governor, so the slice runs on to its own deadline
     FakeDevice calm;
-    const Governed to_deadline = governed_slice(rig, calm, std::chrono::seconds(12), "");
+    // a slice that costs 250 ms a file read and lists the directory once is out of time after 24 of the 40 files
+    const Governed to_deadline = governed_slice(rig, calm, std::chrono::seconds(6), "");
     REQUIRE_FALSE(to_deadline.answer.cursor().empty());
     CHECK(to_deadline.ended >= to_deadline.deadline);
     CHECK(to_deadline.paced > yielded.paced);
