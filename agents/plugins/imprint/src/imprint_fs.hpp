@@ -129,8 +129,8 @@ namespace yuzu::imprint {
 [[nodiscard]] ImprintPlan plan_of_host(std::shared_ptr<std::atomic<bool>> cancel = nullptr);
 
 /// The filesystem of one unit, for the length of one slice or batch. `tags` are the tag legs it carries (empty:
-/// none; the walk shell hands them to agent core's hash and stamp reads). `cancel` is the plugin's flag that a
-/// shutdown sets (null: none).
+/// none; the walk shell hands them to agent core's hash and stamp reads). `cancel` is the step's flag, set by a
+/// committed configure or by shutdown (null: none).
 [[nodiscard]] UnitFs make_unit_fs(const ImprintUnit& unit, const UnitTags& tags, std::shared_ptr<std::atomic<bool>> cancel);
 
 /// The guard held around a walk or a hash: agent core's thread scope; null when work cannot be made safe.
@@ -140,8 +140,8 @@ namespace yuzu::imprint {
 /// once per spelling the store is reached by. `data_dir` is the agent's data directory, where the device tag key is
 /// kept (opened only when tags are on).
 /// `nap` waits (the worker passes a wait that a stop request ends), `free_disk` probes the volume holding the
-/// store, and `cancel` is the plugin's flag that a shutdown sets: a hash in flight stops at its next read and
-/// a read stalled in the OS is left behind.
+/// store, and `cancel` is the step's flag, set by a committed configure or by shutdown: a hash in flight stops at
+/// its next read and a read stalled in the OS is left behind.
 /// Nothing here is held between ticks: each tick copies the load reader and takes a fresh device-load baseline.
 [[nodiscard]] inline Boundary make_boundary(std::vector<std::string> store_dirs, std::filesystem::path data_dir,
                                             std::function<void(std::chrono::milliseconds)> nap,
