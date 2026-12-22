@@ -25,8 +25,11 @@
 using namespace std::chrono_literals;
 using yuzu::agent::BoundedStatus;
 using yuzu::agent::win::ComputerDnRead;
+using yuzu::agent::win::DirectorySiteRead;
 using yuzu::agent::win::read_computer_dn;
 using yuzu::agent::win::read_computer_dn_for_test;
+using yuzu::agent::win::read_directory_site;
+using yuzu::agent::win::read_directory_site_for_test;
 
 namespace {
 
@@ -103,6 +106,43 @@ TEST_CASE("a blocked test reader leaves the production computer-DN slot answerin
 #ifndef _WIN32
             CHECK(r.win_error == 120); // no directory on this OS
             CHECK(r.dn.empty());
+#endif
+        });
+}
+
+TEST_CASE("read_directory_site_for_test returns the injected answer", "[bounded_os_call][agent]") {
+    const auto r = read_directory_site_for_test(5000ms, [] {
+        DirectorySiteRead out;
+        out.win_error = 1919;
+        out.site = "site-a";
+        return out;
+    });
+    REQUIRE(r.status == BoundedStatus::Completed);
+    CHECK(r.win_error == 1919);
+    CHECK(r.site == "site-a");
+}
+
+TEST_CASE("a never-returning directory-site reader times out, then Abandoned, then recovers",
+          "[bounded_os_call][agent]") {
+    check_stall_and_recovery<DirectorySiteRead>(
+        [](std::chrono::milliseconds deadline, const std::function<DirectorySiteRead()>& reader) {
+            return read_directory_site_for_test(deadline, reader);
+        },
+        [] {});
+}
+
+TEST_CASE("a blocked test reader leaves the production directory-site slot answering",
+          "[bounded_os_call][agent]") {
+    check_stall_and_recovery<DirectorySiteRead>(
+        [](std::chrono::milliseconds deadline, const std::function<DirectorySiteRead()>& reader) {
+            return read_directory_site_for_test(deadline, reader);
+        },
+        [] {
+            const auto r = read_directory_site(5000ms);
+            CHECK(r.status == BoundedStatus::Completed);
+#ifndef _WIN32
+            CHECK(r.win_error == 120); // no directory on this OS
+            CHECK(r.site.empty());
 #endif
         });
 }

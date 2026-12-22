@@ -15,8 +15,11 @@
 #endif
 #define SECURITY_WIN32
 #include <windows.h>
+#include <lm.h>       // NetApiBufferFree
+#include <dsgetdc.h>  // DsGetSiteNameW
 #include <security.h> // GetComputerObjectNameW
 
+#include <memory>
 #include <string>
 
 #include "win_str.hpp" // yuzu::win::from_wide (agents/shared)
@@ -27,14 +30,21 @@ namespace yuzu::agent::win {
 
 namespace {
 
-// Process-wide: one read in flight; the test seam has a slot of its own.
+// Process-wide: one read of each kind in flight; each test seam has a slot of its own.
 SingleFlightSlot& g_dn_slot = bounded_run::new_slot();
+SingleFlightSlot& g_site_slot = bounded_run::new_slot();
 SingleFlightSlot& g_dn_test_slot = bounded_run::new_slot();
+SingleFlightSlot& g_site_test_slot = bounded_run::new_slot();
 
 #ifdef _WIN32
 
 /// A DN is far shorter than this; a longer answer is refused rather than read.
 constexpr ULONG kMaxDnChars = 4096;
+
+/// RAII owner of a buffer the NetApi functions allocated.
+struct NetFree {
+    void operator()(void* p) const noexcept { ::NetApiBufferFree(p); }
+};
 
 ComputerDnRead read_dn_raw() {
     ComputerDnRead out;
@@ -59,11 +69,28 @@ ComputerDnRead read_dn_raw() {
     return out;
 }
 
+DirectorySiteRead read_site_raw() {
+    DirectorySiteRead out;
+    LPWSTR raw = nullptr;
+    out.win_error = ::DsGetSiteNameW(nullptr, &raw);
+    const std::unique_ptr<wchar_t, NetFree> name{raw};
+    if (out.win_error != ERROR_SUCCESS)
+        return out;
+    out.site = yuzu::win::from_wide(name.get());
+    return out;
+}
+
 #else
 
 ComputerDnRead read_dn_raw() {
     ComputerDnRead out;
     out.win_error = 120; // ERROR_CALL_NOT_IMPLEMENTED: no directory on this OS
+    return out;
+}
+
+DirectorySiteRead read_site_raw() {
+    DirectorySiteRead out;
+    out.win_error = 120;
     return out;
 }
 
@@ -78,10 +105,22 @@ ComputerDnRead read_computer_dn(std::chrono::milliseconds deadline) {
                                                          [] { return read_dn_raw(); });
 }
 
+DirectorySiteRead read_directory_site(std::chrono::milliseconds deadline) {
+    return bounded_run::run_bounded_read<DirectorySiteRead>(g_site_slot, deadline,
+                                                            "directory_site",
+                                                            [] { return read_site_raw(); });
+}
+
 ComputerDnRead read_computer_dn_for_test(std::chrono::milliseconds deadline,
                                          const std::function<ComputerDnRead()>& reader) {
     return bounded_run::run_bounded_read<ComputerDnRead>(g_dn_test_slot, deadline, "computer_dn",
                                                          reader);
+}
+
+DirectorySiteRead read_directory_site_for_test(std::chrono::milliseconds deadline,
+                                               const std::function<DirectorySiteRead()>& reader) {
+    return bounded_run::run_bounded_read<DirectorySiteRead>(g_site_test_slot, deadline,
+                                                            "directory_site", reader);
 }
 
 } // namespace yuzu::agent::win
