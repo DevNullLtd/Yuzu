@@ -64,8 +64,10 @@ SERVER_CPP = ROOT / "server" / "core" / "src" / "server.cpp"
 METRICS_MD = ROOT / "docs" / "user-manual" / "metrics.md"
 ALERTS_YML = ROOT / "docs" / "prometheus" / "yuzu-alerts.yml"
 
-ROUTINE_TAGS = ("yuzu.guardian_rules_skipped", "yuzu.guardian_rules_rebuilt_unhealthy")
-ROUTINE_GAUGES = ("yuzu_fleet_guardian_rules_skipped", "yuzu_fleet_guardian_rules_rebuilt_unhealthy")
+ROUTINE_TAGS = ("yuzu.guardian_rules_skipped", "yuzu.guardian_rules_rebuilt_unhealthy",
+                "yuzu.guardian_valve_forced_reapplies")
+ROUTINE_GAUGES = ("yuzu_fleet_guardian_rules_skipped", "yuzu_fleet_guardian_rules_rebuilt_unhealthy",
+                  "yuzu_fleet_guardian_valve_forced_reapplies")
 TAG_RE = r"yuzu\.guardian_[a-z0-9_]+"
 FAULT_GAUGE_RE = r"yuzu_fleet_agents_guardian_[a-z0-9_]+"
 EMIT_FN = "emit_guardian_spark_fault_tags"
@@ -291,11 +293,13 @@ def problems() -> list:
          "the tag_rejected meta gauge must be named ..._guardian_spark_fault_tag_rejected"),
         ("kMaxGuardianHealthVolumeCount=(1ULL<<53)-1ULL;", "the volume ceiling must be 2^53 - 1"),
         ("kMaxHealthVolumeTokenDigits=16;", "the volume digit gate must be 16"),
-        ("kNGuardianHealthVolumeRows=2;", "there must be exactly two volume rows"),
-        ('kGuardianHealthMetrics[kNGuardianHealthMetrics-2].tag}=="yuzu.guardian_rules_skipped"',
-         "the second-last SUM row must be the rules_skipped volume row"),
-        ('kGuardianHealthMetrics[kNGuardianHealthMetrics-1].tag}=="yuzu.guardian_rules_rebuilt_unhealthy"',
-         "the last SUM row must be the rules_rebuilt_unhealthy volume row"),
+        ("kNGuardianHealthVolumeRows=3;", "there must be exactly three volume rows"),
+        ('kGuardianHealthMetrics[kNGuardianHealthMetrics-3].tag}=="yuzu.guardian_rules_skipped"',
+         "the third-last SUM row must be the rules_skipped volume row"),
+        ('kGuardianHealthMetrics[kNGuardianHealthMetrics-2].tag}=="yuzu.guardian_rules_rebuilt_unhealthy"',
+         "the second-last SUM row must be the rules_rebuilt_unhealthy volume row"),
+        ('kGuardianHealthMetrics[kNGuardianHealthMetrics-1].tag}=="yuzu.guardian_valve_forced_reapplies"',
+         "the last SUM row must be the valve_forced_reapplies volume row"),
     ):
         if needle not in hpp:
             out.append(f"guardian_health_fleet_tags.hpp: {why}")

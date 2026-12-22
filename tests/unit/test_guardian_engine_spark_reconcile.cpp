@@ -6865,6 +6865,7 @@ TEST_CASE("#10432/#10476/#10475 valve spent by AGE through the engine: the push 
     r.suppressed_repushes(2); // a few Suppresses, nowhere near the count bound
     CHECK(r.f.engine->ack_valve_forced_for_test().by_age == 0);
     CHECK(r.f.engine->ack_valve_forced_for_test().by_count == 0);
+    CHECK(r.f.engine->valve_forced_reapplies() == 0); // Suppresses are not counted
 
     advance(yuzu::agent::kWedgeSuppressMaxAge - seconds{1});
     r.suppressed_repush(); // one second young: still a Suppress
@@ -6876,6 +6877,7 @@ TEST_CASE("#10432/#10476/#10475 valve spent by AGE through the engine: the push 
     CHECK(r.f.engine->ack_valve_forced_for_test().by_age == 1);
     CHECK(r.f.engine->ack_valve_forced_for_test().by_count == 0);
     r.require_generation_held(); // forced, never acknowledged
+    CHECK(r.f.engine->valve_forced_reapplies() == 1); // the heartbeat-tag source (#10475)
 }
 
 // FU-10 (AC-16, a flip precondition). The per-type mechanism lock is why a Service-type sibling

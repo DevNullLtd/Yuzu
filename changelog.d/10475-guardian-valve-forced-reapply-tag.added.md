@@ -1,0 +1,1 @@
+- Spark only (not live while `prefer_spark` is off): new heartbeat tag `yuzu.guardian_valve_forced_reapplies` and fleet gauge `yuzu_fleet_guardian_valve_forced_reapplies`, a routine volume sum of pushes the wedge retry-suppression valve turned into a full Reapply. Roll out the server before the agent (#10475).

@@ -130,6 +130,12 @@ inline constexpr char kGuardianRulesSkippedTag[] = "yuzu.guardian_rules_skipped"
 /// unhealthy or unproven (is_unhealthy_reason() on the effective rebuild reason). Sparse,
 /// cumulative since process start, structurally absent while prefer_spark_ is false.
 inline constexpr char kGuardianRulesRebuiltUnhealthyTag[] = "yuzu.guardian_rules_rebuilt_unhealthy";
+/// #10475: GuardianEngine::valve_forced_reapplies(): pushes the retry-suppression valve
+/// (kWedgeSuppressMaxDecisions / kWedgeSuppressMaxAge) turned into a full Reapply, by count or by
+/// age. A routine volume counter on a held device (about one per 302 s while a wedge is retained),
+/// sparse (0 omits the tag), cumulative since process start, structurally absent while
+/// prefer_spark_ is false (decide_retry runs only on the Spark path).
+inline constexpr char kGuardianValveForcedReappliesTag[] = "yuzu.guardian_valve_forced_reapplies";
 /// GuardianEngine::ack_maint_exceptions(): throws caught by the engine's ack-bookkeeping
 /// maintenance firewall (the heartbeat-thread ack drain and apply_rules' ack preamble).
 inline constexpr char kGuardianAckMaintExceptionsTag[] = "yuzu.guardian_ack_maint_exceptions";
@@ -182,6 +188,7 @@ struct GuardianHealthStats {
     std::uint64_t fix_writes_stalled{0};              ///< engine-owned, a current count
     std::uint64_t rules_skipped{0};                   ///< #7658: engine-owned, filled by the engine
     std::uint64_t rules_rebuilt_unhealthy{0};         ///< #7658: engine-owned, filled by the engine
+    std::uint64_t valve_forced_reapplies{0};          ///< #10475: engine-owned, filled by the engine
 };
 
 /// Populate `tags` with the (sparse) Guardian health telemetry. `TagMap` is any map with a
@@ -240,6 +247,8 @@ void emit_guardian_health_heartbeat_tags(TagMap& tags, const GuardianHealthStats
         tags[kGuardianRulesSkippedTag] = std::to_string(s.rules_skipped);
     if (s.rules_rebuilt_unhealthy != 0)
         tags[kGuardianRulesRebuiltUnhealthyTag] = std::to_string(s.rules_rebuilt_unhealthy);
+    if (s.valve_forced_reapplies != 0)
+        tags[kGuardianValveForcedReappliesTag] = std::to_string(s.valve_forced_reapplies);
 }
 
 /// #5404 (P1), #4472 and #5403: read the twelve GuardianSparkRuntime claim-lifecycle values into

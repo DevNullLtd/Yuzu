@@ -2311,6 +2311,7 @@ GuardianHealthStats GuardianEngine::spark_claim_health_stats() const { // #5404
     s.ack_maint_exceptions = ack_maint_exceptions();
     s.rules_skipped = rules_skipped();
     s.rules_rebuilt_unhealthy = rules_rebuilt_unhealthy();
+    s.valve_forced_reapplies = valve_forced_reapplies();
     return s;
 }
 
@@ -2496,6 +2497,7 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
         // #10475: a Reapply the safety valve forced is otherwise indistinguishable from any
         // other; say so, once per forced push (a Suppress logs nothing, above).
         if (const auto forced = ack_ledger_->last_valve_force()) {
+            valve_forced_reapplies_.fetch_add(1, std::memory_order_relaxed);
             spdlog::info("Guardian: retry-suppression valve forced a Reapply (cause={}, "
                          "suppressed {} of {}, application age {} s of {} s)",
                          forced->cause == GuardianArmAckLedger::ValveForce::Cause::Age ? "age"
