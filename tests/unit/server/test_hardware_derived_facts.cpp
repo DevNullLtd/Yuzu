@@ -8,6 +8,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <string>
 #include <string_view>
@@ -82,4 +83,78 @@ TEST_CASE("derived facts: device type from chassis refuses everything else",
 
 TEST_CASE("derived facts: kDerivedSource is the wire word", "[hardware][derived]") {
     CHECK(kDerivedSource == "derived");
+}
+
+TEST_CASE("derived facts: model identifier table is well formed", "[hardware][derived]") {
+    REQUIRE(kModelIdentifiers.size() == 47);
+    for (std::size_t i = 0; i < kModelIdentifiers.size(); ++i) {
+        const auto& row = kModelIdentifiers[i];
+        INFO(row.identifier);
+        CHECK(derived_detail::identifier_prefix(row.identifier).has_value());
+        CHECK((row.device_type == kDeviceTypeLaptop || row.device_type == kDeviceTypeDesktop));
+        CHECK_FALSE(row.marketing_name.empty());
+        CHECK(row.marketing_name.size() <= kDeviceCiMaxFieldLen);
+        // No identifier appears twice.
+        const auto dup = std::count_if(kModelIdentifiers.begin(), kModelIdentifiers.end(),
+                                       [&](const ModelIdentifierRow& o) {
+                                           return o.identifier == row.identifier;
+                                       });
+        CHECK(dup == 1);
+    }
+}
+
+TEST_CASE("derived facts: marketing name is an exact table hit", "[hardware][derived]") {
+    CHECK(marketing_name_from_model_identifier("Mac16,10") == "Mac mini (2024)");
+    CHECK(marketing_name_from_model_identifier("MacBookAir10,1") == "MacBook Air (M1, 2020)");
+    CHECK(marketing_name_from_model_identifier("Mac14,8") == "Mac Pro (2023)");
+    constexpr std::array<std::string_view, 9> nearMisses{
+        "Mac14,2 ", "mac14,2", "Mac14,20", "Mac14", "MacBookPro18,3x", "Mac99,1", "",
+        "MacBookPro16,1", // grammar-valid, absent from the table: no marketing name
+        "Mac14,2\n"};
+    REQUIRE(nearMisses.size() == 9);
+    for (const auto n : nearMisses) {
+        INFO(n);
+        CHECK_FALSE(marketing_name_from_model_identifier(n).has_value());
+    }
+    const std::string over(kDerivationMaxInputBytes + 1, 'M');
+    CHECK_FALSE(marketing_name_from_model_identifier(over).has_value());
+}
+
+TEST_CASE("derived facts: device type from a model identifier", "[hardware][derived]") {
+    // Table hits.
+    CHECK(device_type_from_model_identifier("Mac16,10") == kDeviceTypeDesktop);
+    CHECK(device_type_from_model_identifier("Mac14,2") == kDeviceTypeLaptop);
+    // Prefix grammar outside the table.
+    CHECK(device_type_from_model_identifier("MacBookPro16,1") == kDeviceTypeLaptop);
+    CHECK(device_type_from_model_identifier("MacBookAir9,1") == kDeviceTypeLaptop);
+    CHECK(device_type_from_model_identifier("MacBook10,1") == kDeviceTypeLaptop);
+    CHECK(device_type_from_model_identifier("iMac20,1") == kDeviceTypeDesktop);
+    CHECK(device_type_from_model_identifier("iMacPro1,1") == kDeviceTypeDesktop);
+    CHECK(device_type_from_model_identifier("Macmini8,1") == kDeviceTypeDesktop);
+    CHECK(device_type_from_model_identifier("MacPro7,1") == kDeviceTypeDesktop);
+    // Digit bounds: one and two digits on each side are accepted.
+    CHECK(device_type_from_model_identifier("iMac1,1") == kDeviceTypeDesktop);
+    CHECK(device_type_from_model_identifier("iMac12,12") == kDeviceTypeDesktop);
+    constexpr std::array<std::string_view, 14> refused{
+        "Mac99,1",       // a bare Mac<N>,<M> outside the table
+        "iMac123,1",     // three digits before the comma
+        "iMac1,123",     // three digits after the comma
+        "iMac,1",        // zero digits before the comma
+        "iMac1,",        // zero digits after the comma
+        "iMac-1,1",      // sign
+        "iMacx,1",       // non-numeric
+        "iMac11",        // no comma
+        "iMac11;1",      // wrong separator
+        "iMac11,1 ",     // trailing space
+        "imac11,1",      // wrong case
+        "MacBookPro",    // no digits
+        "Macmini8,1x",   // trailing byte
+        ""};
+    REQUIRE(refused.size() == 14);
+    for (const auto n : refused) {
+        INFO(n);
+        CHECK_FALSE(device_type_from_model_identifier(n).has_value());
+    }
+    const std::string over = "iMac1,1" + std::string(kDerivationMaxInputBytes, ' ');
+    CHECK_FALSE(device_type_from_model_identifier(over).has_value());
 }
