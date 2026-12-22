@@ -23130,6 +23130,49 @@ TEST_CASE("MCP get_execution_targets: a lost denied row is reported and the answ
     CHECK(answer.at("error").at("data").at("audit_persisted") == false);
 }
 
+TEST_CASE("MCP get_execution_targets (#10828): a refusal carries the correlation id of the rows "
+          "the call wrote",
+          "[pg][mcp][integration][execution][targets][10828]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    const auto cid_of = [](const nlohmann::json& answer) {
+        return answer.at("error").at("data").at("correlation_id").get<std::string>();
+    };
+    using yuzu::server::TargetDisposition;
+
+    SECTION("a lost domain success row: the generic row that survived names the answer's cid") {
+        rig.ts.audit_fail_action_result_ = "execution.targets.fetch|success";
+        rig.ts.start("operator");
+        const auto id = rig.make_run("carol", {{"a1", TargetDisposition::Offline}});
+        const auto answer = rig.call({{"execution_id", id}});
+        REQUIRE(answer.contains("error"));
+        CHECK(answer.at("error").at("code") == kInternalError);
+        REQUIRE(rig.ts.audit_log.back() == "mcp.get_execution_targets|success");
+        CHECK(rig.ts.audit_details.back() == "cid=" + cid_of(answer));
+    }
+    SECTION("a lost generic success row: the domain row that survived names the answer's cid") {
+        rig.ts.audit_fail_action_result_ = "mcp.get_execution_targets|success";
+        rig.ts.start("operator");
+        const auto id = rig.make_run("carol", {{"a1", TargetDisposition::Offline}});
+        const auto answer = rig.call({{"execution_id", id}});
+        REQUIRE(answer.contains("error"));
+        CHECK(answer.at("error").at("code") == kInternalError);
+        REQUIRE(rig.ts.audit_log.front() == "execution.targets.fetch|success");
+        CHECK(rig.ts.audit_details.front().ends_with("cid=" + cid_of(answer)));
+    }
+    SECTION("a lost domain denied row: the generic row that survived names the answer's cid") {
+        rig.ts.audit_fail_action_result_ = "execution.targets.fetch|denied";
+        rig.ts.start("operator");
+        rig.scope = mcp_visible({"a1"});
+        const auto hidden = rig.make_run("carol", {{"z1", TargetDisposition::Offline}});
+        const auto answer = rig.call({{"execution_id", hidden}});
+        REQUIRE(answer.contains("error"));
+        CHECK(answer.at("error").at("data").at("audit_persisted") == false);
+        REQUIRE(rig.ts.audit_log.back() == "mcp.get_execution_targets|denied");
+        CHECK(rig.ts.audit_details.back() == "cid=" + cid_of(answer));
+    }
+}
+
 TEST_CASE("MCP get_execution_targets: a bad argument answers alike for a hidden and an unknown "
           "run",
           "[pg][mcp][integration][execution][targets][scope][notfound]") {

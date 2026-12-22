@@ -18565,10 +18565,14 @@ McpServer::HandlerFn McpServer::build_handler(
                 auto gate = fleet_read_fn_(req, res, "Execution", "Read");
                 if (!gate.admitted)
                     return; // gate already wrote the response.
+                // One key on every answer and every row this call writes: the body's
+                // correlation_id is the `cid=` of the rows, so a caller reading an answer finds
+                // the rows it left.
+                const std::string cid = yuzu::server::detail::make_correlation_id();
                 if (!execution_tracker) {
                     res.set_content(
                         a4_error(kInternalError, "Execution tracker unavailable", {},
-                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs, cid),
                         "application/json");
                     return;
                 }
@@ -18581,7 +18585,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     res.set_content(
                         a4_error(kInternalError,
                                  "unable to resolve caller identity for a confined read", {},
-                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs, cid),
                         "application/json");
                     return;
                 }
@@ -18591,14 +18595,11 @@ McpServer::HandlerFn McpServer::build_handler(
                 // validation answer.
                 const auto parsed = mcp::parse_execution_targets_args(args);
                 if (!parsed) {
-                    res.set_content(a4_error(kInvalidParams, parsed.error()), // retry-hint-exempt: caller-input rejection
+                    res.set_content(a4_error(kInvalidParams, parsed.error(), {}, -1, cid), // retry-hint-exempt: caller-input rejection
                                     "application/json");
                     return;
                 }
                 const std::string& exec_id = parsed->execution_id;
-                // One key, `cid=`, on every row this call writes, so the domain row and the
-                // generic row of one call read as a pair.
-                const std::string cid = yuzu::server::detail::make_correlation_id();
                 const auto degraded = [&] {
                     // The generic row records a read that could not be served, best effort: the
                     // answer is the same whether or not the row lands, and it is the same for a
@@ -18670,7 +18671,7 @@ McpServer::HandlerFn McpServer::build_handler(
                                  "audit subsystem unavailable; refusing to serve target data "
                                  "without durable evidence",
                                  "retry the request",
-                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs, cid),
                         "application/json");
                     return;
                 }
