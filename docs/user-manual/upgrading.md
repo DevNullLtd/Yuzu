@@ -132,7 +132,10 @@ The server now runs two extra background threads, on the leader only: the outbou
   counters `yuzu_server_outbound_credential_unavailable_total` and
   `yuzu_server_outbound_credential_binding_mismatch_total`, and from the delivery handling the
   retries by reason, throttles, throttles beyond the horizon, the in-flight gauge, the paced claims
-  and the reconciler's results (see [metrics](metrics.md)). There is no alert rule for them yet.
+  and the reconciler's results (see [metrics](metrics.md)). The sample rule file
+  `docs/prometheus/yuzu-alerts.yml` reads some of them: the `audit_owed` gauge, the two credential
+  counters and the `auth_failed` retries. The others have no alert rule. See
+  [Alerts and what to do](../outbound-runbook.md#alerts-and-what-to-do).
 - **Audit:** four new audit actions (`outbound.request.send_intent`, `outbound.request.outcome`,
   `outbound.request.authorization_revoked`, `outbound_connection.credential.binding_mismatch`) for a
   SIEM mapping. They are written once requests are submitted. See
@@ -185,13 +188,17 @@ ended. There is nothing to configure and no switch to turn the prune off. What t
   already old enough to delete. A
   server that was stopped for a day or more declines on restart in the same way, but only when
   requests are due.
-  This is expected and is not an alert.
+  This is expected and needs no action. A declined pass raises the information-level alert
+  `YuzuOutboundRetentionDeclined` when the sample rule file is loaded (see
+  [Alerts and what to do](../outbound-runbook.md#alerts-and-what-to-do)).
 - **Metrics:** new series, per replica and created at 0:
   `yuzu_server_outbound_retention_passes_total{target,result}`,
   `yuzu_server_outbound_retention_deleted_total{target}` and the gauge
   `yuzu_server_outbound_tombstones` (see [metrics](metrics.md)). The
-  `yuzu_server_outbound_queue_depth{state}` gauges for the ended states fall after a pass. There is no
-  alert rule for them yet.
+  `yuzu_server_outbound_queue_depth{state}` gauges for the ended states fall after a pass. The sample rule file
+  `docs/prometheus/yuzu-alerts.yml` has two rules that read the passes counter
+  (`YuzuOutboundRetentionPassFailed` and `YuzuOutboundRetentionDeclined`); the deleted counter and
+  the tombstones gauge have no alert rule.
 - **Background job:** a new hourly job, `outbound_request_store.run_retention_prune`, runs on every
   replica beside the other hourly prunes, under a database advisory lock, so one replica runs a pass
   at a time.
