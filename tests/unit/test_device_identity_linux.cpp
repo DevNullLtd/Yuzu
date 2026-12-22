@@ -135,6 +135,13 @@ TEST_CASE("parse_sssd_conf_domain: ad_domain wins, else the section name under i
     CHECK(parse_sssd_conf_domain("[domain/ldap.test]\nid_provider = ldap\n") == std::nullopt);
     CHECK(parse_sssd_conf_domain("[sssd]\nad_domain = not-a-domain-section\n") == std::nullopt);
     CHECK(parse_sssd_conf_domain("[domain/a]\nid_provider = ad\nad_domain =\n") == "a");
+    // sections are read in file order: the first one that names a domain decides, by whichever key
+    CHECK(parse_sssd_conf_domain("[domain/a]\nid_provider = ad\n"
+                                 "[domain/b]\nad_domain = corp.example.com\n") == "a");
+    CHECK(parse_sssd_conf_domain("[domain/a]\nad_domain = a.example.com\n"
+                                 "[domain/b]\nid_provider = ad\n") == "a.example.com");
+    CHECK(parse_sssd_conf_domain("[domain/a]\nid_provider = ldap\n"
+                                 "[domain/b]\nad_domain = corp.example.com\n") == "corp.example.com");
     CHECK(parse_sssd_conf_domain("") == std::nullopt);
 }
 
