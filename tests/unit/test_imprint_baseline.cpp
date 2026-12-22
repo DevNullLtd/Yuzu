@@ -3456,7 +3456,7 @@ TEST_CASE("imprint baseline: a left file whose next hash answers busy stays list
     CHECK(r.step_state.rehash_left.size() == 1);
 }
 
-TEST_CASE("imprint baseline: a left file whose hash answers busy holds back no volume still to walk",
+TEST_CASE("imprint baseline: a left file whose hash answers busy holds back no volume that has a walk to run",
           "[imprint][baseline][lookup][rehash]") {
     Rig r;
     LookupQueue queue;
