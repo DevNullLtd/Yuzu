@@ -805,6 +805,42 @@ TEST_CASE("discover file leg: an object over 4 MiB of a kind that is not pieced 
     CHECK(walked.gaps.empty()); // the object bound stands for it: no unreadable_file
 }
 
+TEST_CASE("discover file leg: a batch holds the property values of its files, and ends at a file boundary once the bytes and values reach the cap",
+          "[certificates_discover_legs][pieces]") {
+    // six files of one small certificate each and a 1 MiB property: the bytes alone are a few hundred, the values are 6 MiB
+    const std::string small = raw_of(corpus::kEd25519Hex);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    for (int i = 0; i < 6; ++i)
+        write_file(root / ("f" + std::to_string(i) + ".der"), small);
+    constexpr std::size_t kValue = 1u << 20;
+    const auto reader = [&] {
+        cd::FileRoot r = root_of(root);
+        r.parse = [&small](const std::string&, std::string_view bytes, sc::Budget&) {
+            cd::ParsedFile parsed;
+            cd::FileObject o;
+            cd::assign_der(o, bytes);
+            o.props.push_back({"test.long", sc::FieldType::text, std::string(kValue, 'v'), kValue, false, false});
+            parsed.objects.push_back(std::move(o));
+            return parsed;
+        };
+        return cd::file_reader(std::move(r), real_leg());
+    };
+    // 2.5 MiB: the third file is the one that takes the batch over it, and the batch ends after it
+    const cd::Chunk first = reader()("", 256, 5u << 19);
+    REQUIRE(first.ok);
+    CHECK(first.items.size() == 3);
+    CHECK_FALSE(first.finished);
+    for (const cd::Item& item : first.items)
+        CHECK(item.bytes.size() < 1024); // the bytes alone would never have ended it
+    // a cap past everything the six files hold delivers them in the one read (the control)
+    const cd::Chunk all = reader()("", 256, 1u << 24);
+    REQUIRE(all.ok);
+    CHECK(all.items.size() == 6);
+    CHECK(all.finished);
+}
+
 TEST_CASE("discover file leg: a DER file over 4 MiB that is a key is no certificate file at all",
           "[certificates_discover_legs][pieces]") {
     yuzu::test::TempDir tmp("yuzu_test_certdiscover_");

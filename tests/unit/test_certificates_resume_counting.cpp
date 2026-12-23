@@ -1228,6 +1228,8 @@ struct PiecedFile {
             for (const cd::Item& i : c.items) {
                 widest_item = (std::max)(widest_item, i.bytes.size());
                 held += i.bytes.size();
+                for (const sc::Prop& p : i.occ.props) // what a chunk holds is its bytes and every property value
+                    held += p.value.size();
             }
             widest_chunk = (std::max)(widest_chunk, held);
             return c;

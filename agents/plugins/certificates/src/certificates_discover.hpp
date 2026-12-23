@@ -2148,6 +2148,8 @@ private:
                 }
                 for (auto& pr : key_answer(o.key_association)) // a file says nothing about a key unless its container does
                     item.occ.props.push_back(std::move(pr));
+                for (const sc::Prop& pr : item.occ.props) // what the batch holds is the bytes and every value, none of them cut to fit
+                    held_bytes += pr.value.size();
                 item.position_before = position_at(k, offset);
                 const std::uint64_t delivered_to = offset + item.bytes.size();
                 held_items.push_back(std::move(item));
