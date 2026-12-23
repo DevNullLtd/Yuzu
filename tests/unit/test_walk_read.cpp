@@ -160,8 +160,8 @@ TEST_CASE("walk read: a second caller waits behind a healthy read", "[walk_read]
     CHECK(second_saw_first_left.load());
 }
 
-#if !defined(_WIN32)
-TEST_CASE("walk read: the tag key is unsupported here and no file is named or made", "[walk_read][agent]") {
+#if defined(__linux__)
+TEST_CASE("walk read (Linux): the tag key is unsupported and no file is named or made", "[walk_read][agent]") {
     yuzu::test::TempDir tmp{"yuzu_test_walk_tag_key_"};
     std::filesystem::create_directories(tmp.path);
     const auto r = yuzu::agent::open_walk_tag_key(tmp.path, nullptr, 10s);
@@ -173,8 +173,9 @@ TEST_CASE("walk read: the tag key is unsupported here and no file is named or ma
 }
 #endif
 
-#if defined(_WIN32)
-TEST_CASE("walk read: the tag key of a data directory is created once and a second open reads the same key",
+#if defined(_WIN32) || defined(__APPLE__)
+TEST_CASE("walk read (Windows, macOS): the tag key of a data directory is created once and a second open reads the "
+          "same key",
           "[walk_read][agent]") {
     yuzu::test::TempDir tmp{"yuzu_test_walk_tag_key_"};
     std::filesystem::create_directories(tmp.path);
@@ -189,6 +190,14 @@ TEST_CASE("walk read: the tag key of a data directory is created once and a seco
     const std::array<std::byte, 3> message{std::byte{1}, std::byte{2}, std::byte{3}};
     const auto mac = first.key->mac(message);
     CHECK(second.key->verify(message, mac) == yuzu::agent::TagMacCheck::authentic_needs_continuity);
+#if defined(__APPLE__)
+    // the key file is one link at mode 0600: owner and mode are the custody on this system
+    struct stat st {};
+    REQUIRE(::stat((tmp.path / "tag.key").c_str(), &st) == 0);
+    CHECK((st.st_mode & 07777) == 0600);
+    CHECK(st.st_nlink == 1);
+    CHECK(S_ISREG(st.st_mode));
+#endif
 }
 #endif
 

@@ -718,14 +718,14 @@ WalkTagKeyRead open_walk_tag_key(const std::filesystem::path& data_dir, std::sha
                                  std::chrono::milliseconds deadline) {
     return bounded<WalkTagKeyRead>(g_tag_key_slot, deadline, cancel, [dir = data_dir] {
         WalkTagKeyRead out;
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
         auto opened = TagKey::open_or_create(dir);
         out.key_status = opened.status;
         out.reason = opened.reason;
         if (opened.key)
             out.key = std::make_shared<const TagKey>(std::move(*opened.key));
 #else
-        (void)dir; // no key on this build: no file is named, opened or made
+        (void)dir; // Linux keeps no key: no file is named, opened or made
         out.key_status = TagKeyStatus::unsupported;
         out.reason = TagKeyReason::none;
 #endif

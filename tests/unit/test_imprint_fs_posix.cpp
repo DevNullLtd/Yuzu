@@ -437,7 +437,9 @@ TEST_CASE("imprint fs posix: every tag outcome of agent core maps to one stored 
     CHECK_FALSE(is_tag_refusal(tag_state_of(K::none)));
 }
 
-TEST_CASE("imprint fs posix: the boundary's tag key open answers unsupported and names no file", "[imprint][fs][tag]") {
+#if defined(__linux__)
+TEST_CASE("imprint fs posix (Linux): the boundary's tag key open answers unsupported and names no file",
+          "[imprint][fs][tag]") {
     const stdfs::path dir = stdfs::path{yuzu::test::unique_temp_path("yuzu_test_imprint_nokey_")};
     const Boundary b = make_boundary({"/store"}, dir, [](std::chrono::milliseconds) {},
                                      [] { return std::optional<int64_t>{1}; }, nullptr);
@@ -447,6 +449,7 @@ TEST_CASE("imprint fs posix: the boundary's tag key open answers unsupported and
     CHECK_FALSE(opened.key);
     CHECK_FALSE(stdfs::exists(dir)); // nothing was created, not the directory and not a key file
 }
+#endif
 
 TEST_CASE("imprint fs posix: a unit opened with no tag key stamps with no lead and hashes with no tag state",
           "[imprint][fs][tag]") {
