@@ -3,11 +3,11 @@
 <!-- BEGIN GENERATED: plugin-doc-gen header -->
 | | |
 |---|---|
-| **What it does** | Reports device hostname, domain membership, and AD organizational unit |
+| **What it does** | Reports device hostname, domain membership, AD organizational unit and directory site |
 | **Version** | 1.0.0 |
-| **Kind** | Collector · read-only · gathered (device.device_identity.device_name, device.device_identity.domain, device.device_identity.ou) |
+| **Kind** | Collector · read-only · gathered (device.device_identity.device_name, device.device_identity.domain, device.device_identity.ou, device.device_identity.site) |
 | **Platforms** | Windows ✅ · macOS ✅ · Linux ✅ |
-| **Actions** | `device_name` (definition `device.device_identity.device_name`) · `domain` (definition `device.device_identity.domain`) · `ou` (definition `device.device_identity.ou`) |
+| **Actions** | `device_name` (definition `device.device_identity.device_name`) · `domain` (definition `device.device_identity.domain`) · `ou` (definition `device.device_identity.ou`) · `site` (definition `device.device_identity.site`) |
 | **Security** | securable `Inventory` · operation Read · risk Low · dispatch ReadOnly · approval gate None |
 | **Roles** | execute: endpoint-admin, endpoint-operator · author: content-author |
 <!-- END GENERATED -->
@@ -43,8 +43,14 @@ flowchart LR
 | Action | Windows | macOS | Linux |
 |---|---|---|---|
 | `device_name` | ✅ supported · rung 1 · GetComputerNameExA | ✅ supported · rung 1 · gethostname(3) | ✅ supported · rung 1 · gethostname(3) |
-| `domain` | ✅ supported · rung 1 · NetGetJoinInformation | ✅ supported · rung 2 · run_bounded_subprocess(dsconfigad -show) + native parser (device_identity_macos.hpp) [fallback: gethostname(3) + getaddrinfo(AI_CANONNAME)] | ✅ supported · rung 1 · /etc/resolv.conf read + sd-bus org.freedesktop.sssd.infopipe ListDomains [fallback: run_bounded_subprocess(realm list); further fallback: /etc/sssd/sssd.conf read] |
-| `ou` | ✅ supported · rung 1 · GetComputerObjectNameA | ✅ supported · rung 2 · run_bounded_subprocess(dsconfigad -show) + native parser (device_identity_macos.hpp) | ✅ supported · rung 2 · run_bounded_subprocess(realm list) [fallback: /etc/sssd/sssd.conf read] |
+| `domain` | ✅ supported · rung 1 · NetGetJoinInformation (bounded, in agent-core) | ✅ supported · rung 2 · run_bounded_subprocess(dsconfigad -show) + native parser (device_identity_macos.hpp) [fallback: gethostname(3) + getaddrinfo(AI_CANONNAME)] | ✅ supported · rung 1 · sd-bus org.freedesktop.sssd.infopipe ListDomains + Domain provider [fallback: run_bounded_subprocess(realm list); further fallback: /etc/sssd/sssd.conf byte-capped read] |
+| `ou` | ✅ supported · rung 1 · GetComputerObjectNameW (bounded, in agent-core) | ✅ supported · rung 2 · run_bounded_subprocess(dsconfigad -show) + native parser (device_identity_macos.hpp) | ✅ supported · rung 2 · run_bounded_subprocess(realm list) [fallback: /etc/sssd/sssd.conf read] |
+| `site` | ✅ supported · rung 1 · DsGetSiteNameW (bounded, in agent-core) | ⛔ unsupported | ⛔ unsupported |
+
+**Declared limits per leg** (descriptor fallback text, verbatim):
+
+- **`site` / macOS** — the directory site is read on Windows only
+- **`site` / Linux** — the directory site is read on Windows only
 <!-- END GENERATED -->
 
 ## Privileges and prerequisites
@@ -88,6 +94,12 @@ Each action writes one or more `key|value` lines via `write_output()`; there is 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
 | `ou` | string | - | Windows, Linux, macOS | `N/A` | The Active Directory organizational unit distinguished-name path, or "N/A" if the device is not domain-joined or the OU could not be read. Values: free text (AD DN fragment) or the literal "N/A". |
+
+**`device.device_identity.site` — `site`**
+
+| Field | Type | Values | Available | Example | Description |
+|---|---|---|---|---|---|
+| `site` | string | - | Windows | `Default-First-Site-Name` | The Active Directory site name, "N/A" if the device is in no site, or "-" if the read failed. Values: free text, "N/A" or "-". |
 <!-- END GENERATED -->
 
 ### Result status
@@ -115,7 +127,7 @@ Windows `domain`, `ou` and `site` set a typed result status when a read does not
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM · leg-hash fdf67a9b8831
+**Windows** — captured: windows Microsoft Windows NT 10.0.26300.0 x64 · bare-metal · 2026-12-23 · SYSTEM · leg-hash c6ca58839480
 
 ```
 == action=device_name
@@ -130,9 +142,13 @@ joined|false
 == action=ou
 ou|N/A
 [result_status] UNDECLARED / UNKNOWN
+
+== action=site
+site|N/A
+[result_status] UNDECLARED / UNKNOWN
 ```
 
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith) · leg-hash fdf67a9b8831
+**macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-22 · euid 501 (jsmith) · leg-hash c6ca58839480
 
 ```
 == action=device_name
@@ -147,9 +163,12 @@ joined|false
 == action=ou
 ou|N/A
 [result_status] UNDECLARED / UNKNOWN
+
+== action=site
+[result_status] UNAVAILABLE / UNKNOWN / device_identity:site:unsupported_os
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash fdf67a9b8831
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · container · 2026-12-22 · euid 0 · leg-hash c6ca58839480
 
 ```
 == action=device_name
@@ -164,6 +183,9 @@ joined|false
 == action=ou
 ou|N/A
 [result_status] UNDECLARED / UNKNOWN
+
+== action=site
+[result_status] UNAVAILABLE / UNKNOWN / device_identity:site:unsupported_os
 ```
 <!-- END GENERATED -->
 
@@ -178,9 +200,9 @@ ou|N/A
 ## Source and tests
 
 <!-- BEGIN GENERATED: plugin-doc-gen source -->
-- Plugin: `agents/plugins/device_identity/src/device_identity_macos.hpp` · `agents/plugins/device_identity/src/device_identity_plugin.cpp` · `agents/plugins/device_identity/src/device_identity_win.hpp`
+- Plugin: `agents/plugins/device_identity/src/device_identity_linux.hpp` · `agents/plugins/device_identity/src/device_identity_macos.hpp` · `agents/plugins/device_identity/src/device_identity_plugin.cpp` · `agents/plugins/device_identity/src/device_identity_win.hpp`
 - Definitions: `content/definitions/device_identity.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_b.hpp`
-- Tests: `tests/unit/test_device_identity_macos.cpp` · `tests/unit/test_device_identity_win.cpp`
+- Tests: `tests/unit/test_device_identity_linux.cpp` · `tests/unit/test_device_identity_macos.cpp` · `tests/unit/test_device_identity_win.cpp`
 - Privilege row: `docs/agent-privilege-model.md` (no row yet)
 <!-- END GENERATED -->
