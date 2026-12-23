@@ -70,6 +70,8 @@
 /// constant only, its one runtime value (the cutoff) arrives as the bound `$1`.
 /// The same holds for the optional `every_pass_sql` statement text (see below): a
 /// compile-time constant only, its one runtime value (`now_unit`) arrives as `$1`.
+/// The same holds for the optional `update_set_sql` text (see below): a compile-time constant
+/// only, interpolated into the one capped statement and carrying no `$` parameter.
 ///
 /// OPTIONAL in-transaction hook (an EXTENSION of the seven parts, not a fork of
 /// them). `after_delete_sql`, when non-empty, runs inside the SAME transaction,
@@ -102,6 +104,23 @@
 /// then the capped delete, then `after_delete_sql`. A pass whose statement changed at least
 /// one row logs a WARN and reports the count in
 /// `ClockGuardedPruneOutcome::every_pass_changed`.
+///
+/// OPTIONAL update mode (`update_set_sql`, a VERB option, not a third statement slot). When
+/// non-empty, the ONE capped statement is `UPDATE <target> SET <update_set_sql> WHERE ctid IN
+/// (SELECT ctid FROM <target> WHERE <ts_column> < $1 LIMIT $2) RETURNING 1` in place of the capped
+/// DELETE. Everything before the statement (the advisory lock, the anchor, the probes, the anomaly
+/// decision, the cap) and after it (`after_delete_sql`) is the same code path, in the same order,
+/// as for the delete: a declined, lock-skipped or nothing-expired pass runs no capped statement, a
+/// failure of the statement or of the hook undoes the whole pass (`error=true`), and `$1` of the
+/// hook is still the cutoff. `ClockGuardedPruneOutcome::deleted` then counts the rows the statement
+/// changed. CONTRACT: the SET must leave the row with a `ts_column` value that is NULL or not
+/// below the cutoff (a `ts_column` that is a CASE expression returning NULL once the row is
+/// changed, as the outbound request store's payload drop does). A SET that leaves the value
+/// below the cutoff makes the next pass select the same rows again, for ever; the helper cannot
+/// check this and the caller must test it. The statement runs under the advisory lock like the
+/// delete, and its WHERE names the rows by `ctid`, so a row another transaction rewrote after the
+/// subselect read it is meant to be left as that transaction wrote it (a rewritten row has a new
+/// `ctid`); a test pins this. Empty (the default) leaves every other call site as it was.
 
 #include "pg_pool.hpp"
 
@@ -182,10 +201,17 @@ struct ClockGuardedPruneSpec {
     /// clock steps backward. A value above 2147483647
     /// (PostgreSQL's ceiling) is clamped to it. A plain integer, never text.
     std::int64_t lock_timeout_ms = 0;
+    /// Optional update mode. Empty (the default) = the capped statement is a DELETE. When non-empty
+    /// it is the SET list of an UPDATE that replaces the DELETE (see the header: `UPDATE <target>
+    /// SET <this> WHERE ctid IN (...)`), so the pass changes rows instead of removing them.
+    /// Compile-time constant text only, with no `$` parameter (see the TRUSTED-CONSTANTS
+    /// CONTRACT). The SET must make `ts_column` NULL or not below the cutoff for the changed rows,
+    /// or the next pass selects them again.
+    std::string_view update_set_sql = {};
 };
 
 struct ClockGuardedPruneOutcome {
-    int deleted = 0;                                          ///< rows deleted this pass
+    int deleted = 0; ///< rows deleted this pass (rows the capped statement changed, in update mode)
     audit_retention::Anomaly anomaly = audit_retention::Anomaly::None;
     bool declined = false;    ///< a new anomaly declined this pass
     bool skipped_lock = false;///< another replica held the advisory lock this tick

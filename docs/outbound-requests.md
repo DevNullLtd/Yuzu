@@ -156,8 +156,8 @@ the connection, the registry version and the canonical variable bytes.
 - A pack edited without a version bump is another pack (its digest differs), so a key does not
   return a request made against the old text.
 - A finished request keeps its key: to try again after `dead`, `expired`, `cancelled` or `abandoned`,
-  use a new key. The key is held for the dedup horizon of 60 days after the request ended (see
-  [Retention](#retention)); no sooner than 60 days after the request ended the key is free again. The
+  use a new key. The key is held for the dedup horizon of 210 days after the request ended (see
+  [Retention](#retention)); no sooner than 210 days after the request ended the key is free again. The
   hourly cadence, a declined pass or a backlog can make it later.
 - A caller key is **not a complete duplicate guard**: a new key for the same payload queues a second
   request, and after a pack upgrade the same key with the same variables is a conflict.
@@ -236,47 +236,71 @@ its statements within 2 and 5 seconds is refused as `busy`.
 
 ## Retention
 
-Ended requests are deleted; requests that have not ended never are.
+Ended requests lose their variable values first and are deleted later; requests that have not ended
+are never changed or deleted.
 
-- **What is deleted, and when.** A request in `delivered`, `dead`, `cancelled`, `expired` or
-  `abandoned` is deleted 30 days after it ended, together with its variable values and its attempt
-  records. The 30 days are counted from the last update of the row, which for an ended request is the
-  moment it ended.
-- **What is never deleted.** A request in `pending`, `sending`, `retry_wait` or `needs_resolution` is
-  never deleted, however old, so a request waiting for an operator keeps its variable values until it
-  ends. An ended request whose audit row is still owed (`audit_pending`) is not deleted either, until the
-  audit row is stored and the flag is cleared.
+- **Windows.** All three are counted from the moment the request ended (the last update of the row,
+  which for an ended request is the moment it ended):
+
+  | After the request ended | What happens |
+  |---|---|
+  | 30 days | its variable values are removed |
+  | 180 days | the request and its attempt records are deleted |
+  | 210 days | the dedup record of a keyed request is deleted (it is written at day 180 and kept 30 days) |
+
+- **Variable values are removed at 30 days.** A request in `delivered`, `dead`, `cancelled`, `expired`
+  or `abandoned` has its variable values replaced by an empty value 30 days after it ended, and the
+  time of the removal is recorded on the row. Nothing else on the row changes: its state, outcome,
+  reason, vendor reference, submitter, token id, caller key, connection, definition, payload digest and
+  attempt records stay until the row is deleted. The removal does not restart the 180 days. The
+  values were never returned by REST or MCP, so no read changes. A request whose values were removed
+  cannot be sent again: the store refuses to move it back to a queued state.
+- **What is deleted, and when.** The same ended states are deleted 180 days after they ended,
+  together with their attempt records.
+- **What is never changed or deleted.** A request in `pending`, `sending`, `retry_wait` or
+  `needs_resolution` keeps its variable values and its row, however old, so a request waiting for an
+  operator can still be sent. An ended request whose audit row is still owed (`audit_pending`) has its
+  variable values removed at 30 days like any other, but its row is not deleted until the audit row is
+  stored and the flag is cleared.
 - **Dedup record.** When a request that was submitted with a caller key is deleted, the database
   keeps a small record in the same transaction: the namespace, the caller key, the payload digest, the
   final state and reason, the vendor reference and the request id. It holds no variable values,
   submitter, token id or connection id. The record is kept for another 30 days and then deleted. A
   request without a caller key leaves no record.
-- **Dedup horizon.** A keyed request answers a repeat of its key by the request itself for 30 days
-  after it ended and by its dedup record for 30 days after that: 60 days in all. The same key and
-  payload returns the original request id and final state (`200`, `existing: true`); the same key
-  and another payload is `key_conflict`. These answers do not depend on the queue cap. The horizon
-  covers the longest receiver dedup window a pack may declare (30 days). After it, the same key and
-  payload queue a new request.
-- **Reads.** A request id that was deleted answers `404` on `GET /api/v1/outbound/requests/{id}` and not
-  found on `get_outbound_request`, and the list no longer holds it. A repeat submit with the caller
-  key still returns that id and its final state. The dedup record is not readable by id.
-- **How it runs.** Two passes run every hour on every replica, one for requests and one for dedup
-  records, through the shared clock guard ([clock-guarded retention](clock-guarded-retention.md),
-  which records the part-by-part decisions in its adoption register). Each pass takes a database
-  advisory lock first, so one replica runs it at a time, and reads the database clock in the
-  statement; no server clock value is used. A pass deletes at most 1,000 requests or 5,000 dedup
-  records. Each hour a replica runs up to 12 passes in a row and stops at the first one that deletes
-  fewer than that cap, so a backlog drains over several hours. A pass that finds an implausible
-  clock declines and deletes nothing (see below).
-- **A first or quiet pass can decline.** The guard declines a pass, with one warning in the log,
-  when it has no stored clock reading and rows are already old enough to delete, when a day or more has passed since the previous pass and rows are due (a server that
-  was stopped), or when every dated row is old enough to delete (for example after a quiet 30 days).
-  The next pass with the same facts deletes. This is expected, not an alarm. A first pass with no
-  stored clock reading is counted as `declined_bootstrap`, unless every dated row is old enough to
-  delete: then the would-wipe check ranks first and it is counted as `declined_clock`.
+- **Dedup horizon.** A keyed request answers a repeat of its key by the request itself for 180 days
+  after it ended, whether or not its variable values were removed, and by its dedup record for 30 days
+  after that: 210 days in all. The same key and payload returns the original request id and final
+  state (`200`, `existing: true`); the same key and another payload is `key_conflict`. These answers
+  do not depend on the queue cap. The horizon covers the longest receiver dedup window a pack may
+  declare (30 days). After it, the same key and payload queue a new request.
+- **Reads.** A request id stays readable on `GET /api/v1/outbound/requests/{id}` and
+  `get_outbound_request`, and stays in the list, until the request is deleted at 180 days; a request
+  whose values were removed reads as before. A request id that was deleted answers `404` and not
+  found, and the list no longer holds it. A repeat submit with the caller key still returns that id
+  and its final state. The dedup record is not readable by id.
+- **How it runs.** Three passes run every hour on every replica, in this order: one removes variable
+  values, one deletes requests and one deletes dedup records. They run through the shared clock guard
+  ([clock-guarded retention](clock-guarded-retention.md), which records the part-by-part decisions in
+  its adoption register), each with its own stored clock reading. Each pass takes a database advisory
+  lock first, so one replica runs it at a time, and reads the database clock in the statement; no
+  server clock value is used. A pass changes at most 1,000 requests (removing values or deleting) or
+  deletes at most 5,000 dedup records. Each hour a replica runs up to 12 passes of each kind in a row
+  and stops at the first one that changes fewer than that cap, so a backlog drains over several
+  hours. A pass that finds an implausible clock declines and changes nothing (see below).
+- **A first or quiet pass can decline.** The guard declines a pass, with one warning in the log
+  naming the pass and the reason, when it has no stored clock reading and rows are already old enough
+  to change, when a day or more has passed since the previous pass and rows are due (a server that
+  was stopped), when the stored reading is ahead of the database clock or unusable (the clock stepped
+  back), or when every dated row is old enough to change (for example after a quiet 30 days for the
+  pass that removes values). The next pass with the same facts runs; after a backward step or an
+  unusable stored reading the guard replaces the stored reading with the current one and the next
+  pass runs. This is expected, not an alarm. A first pass with no stored clock reading is counted as `declined_bootstrap`, unless every
+  dated row is old enough: then the would-wipe check ranks first and it is counted as
+  `declined_clock`. Each decline is also counted by reason (see the metrics below).
 - **Delete and dedup record are one step.** The dedup record is written by a database trigger in the
   same statement and transaction as the delete, so a pass that fails keeps both the request and its
-  attempt records, and a pass that succeeds has written the record. The pass is one transaction.
+  attempt records, and a pass that succeeds has written the record. The pass is one transaction. A pass
+  that removes values is one transaction too: when it fails, no request loses its values.
 - **No switch.** The windows are fixed in the build: there is no setting to change them or to turn the
   prune off.
 
@@ -286,18 +310,23 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
 
 ## Known limits
 
-- **Payloads are kept for 30 days after the request ended.** A request that has ended (delivered,
-  dead, cancelled, expired or abandoned) is deleted 30 days after it ended, with its variable values
-  and its attempt records. A request that has not ended is never deleted, however old. For a request
-  submitted with a caller key, a small record (the key, the payload digest, the final state and
-  reason, the vendor reference and the request id) is kept for another 30 days, so a repeat of the
-  same key and payload within 60 days of the request ending still returns the original answer. A
-  request id read after deletion answers not found. Variables can hold `Personal`-class values, and
-  they are not encrypted at rest. A credential is never in them: it is injected at send time.
+- **Variable values are kept for 30 days after the request ended, the rest of the request for 180.** A
+  request that has ended (delivered, dead, cancelled, expired or abandoned) has its variable values
+  removed 30 days after it ended and is deleted, with its attempt records, 180 days after it ended.
+  Until then the request keeps its submitter, token id, caller key, connection, definition, outcome,
+  reason, vendor reference and payload digest. A request that has not ended keeps everything,
+  however old. For a request submitted with a caller key, a small record (the key, the payload digest,
+  the final state and reason, the vendor reference and the request id) is kept for another 30 days, so
+  a repeat of the same key and payload within 210 days of the request ending still returns the
+  original answer. A request id read after deletion answers not found. Variables can hold
+  `Personal`-class values, and they are not encrypted at rest. A credential is never in them: it is
+  injected at send time.
+- **A request whose values were removed cannot be sent again.** The store refuses to move it back to a
+  queued state.
 - **A forward jump of the database clock can shorten the dedup horizon.** Every window is measured
   on the Postgres server's clock. If that clock steps forward by more than the window and stays
   there, the prune first declines with a warning in the log (counted as `declined_clock`), then
-  accepts the new time and deletes requests and dedup records by it, so a repeat of a caller key
+  accepts the new time and removes variable values, deletes requests and deletes dedup records by it, so a repeat of a caller key
   after that can queue a second request instead of returning the original answer. This is the
   shared clock guard's design for every store that uses it. Keep the database host's clock
   synchronised, and treat a `declined_clock` warning as a prompt to check that clock before the
@@ -306,10 +335,15 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
   write-ahead log until those expire; the deployment's backup policy applies.
 - **A caller key is stored in the clear**, on the request and then on its dedup record. A caller key
   must not carry personal data.
-- **Attempt records go with the request.** The audit store keeps the `outbound.request.*` audit rows on
+- **Attempt records go with the request,** 180 days after it ended. The audit store keeps the `outbound.request.*` audit rows on
   its own retention.
 - **A request whose audit row stays owed is not deleted.** If the reconciler can never store the row,
-  the request is kept; the `yuzu_server_outbound_audit_owed` gauge shows it.
+  the request is kept beyond 180 days, without its variable values; the
+  `yuzu_server_outbound_audit_owed` gauge shows it.
+- **The ended-state depth gauges are not updated on every event.** The queue depth gauges for the
+  four queued states and the queue bytes are read again after each change to a request. The gauges
+  for the five ended states are read again about every 30 seconds on each replica and after a
+  retention pass that deleted requests.
 - **Queued requests of a deleted connection** are not removed with it (there is no foreign key
   between the two stores). The sender ends each as `dead` with the reason `connection_removed`.
 - **Submit checks are advisory** (above).
@@ -327,7 +361,7 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
   same caller key is then a key conflict: use a new key.
 - **Local administrators only.** A federated principal cannot submit (see How to submit).
 - **A caller key is not a complete duplicate guard** (see above).
-- **A `dead`, `expired`, `cancelled` or `abandoned` request keeps its caller key** for the 60 days of
+- **A `dead`, `expired`, `cancelled` or `abandoned` request keeps its caller key** for the 210 days of
   the dedup horizon. To try the same payload again after one, the submitter uses a new caller key: a
   repeat of the old key returns the first request.
 - **No replay of a `dead` request.** A `dead` or `expired` request is tried again by a new submit with a
@@ -357,8 +391,9 @@ variable value or the caller key (only whether there was one).
 
 The server refuses to start if it cannot migrate the schema or if a table, column, column type, the
 unique anchor, the `id` default, the `audit_owed` index, the dedup record table and its primary key,
-the retention index, the cascade from a request to its attempt records or the trigger that writes the
-dedup record (present, enabled, before each delete of a row) is missing: a store opened without the
+the retention index, the payload column, its constraint and its index, the cascade from a request to
+its attempt records or the trigger that writes the dedup record (present, enabled, before each delete
+of a row) is missing: a store opened without the
 trigger would delete requests without their dedup records. Metrics (no label names a
 connection, pack or definition): `yuzu_server_outbound_requests_total{state}`,
 `yuzu_server_outbound_queue_depth{state}`, `yuzu_server_outbound_queue_bytes` and
@@ -368,7 +403,8 @@ connection, pack or definition): `yuzu_server_outbound_requests_total{state}`,
 `yuzu_server_outbound_oldest_due_age_seconds` (seconds the oldest due, unexpired `pending` or
 `retry_wait` request has waited, 0 when none; it is how a sender that is not claiming shows) and the counter
 `yuzu_server_outbound_operator_actions_total{action,result}`. The queue depth gauges and the three gauges above
-are read again every 30 seconds on each replica. A read of the store that fails (`get`,
+are read again every 30 seconds on each replica, and so are the depth gauges of the five ended states
+(see Known limits). A read of the store that fails (`get`,
 `list_by_state`, `count_queue`) is counted in
 `yuzu_server_outbound_request_read_degrade_total{reason}` (`store_not_open`, `pool_acquire_timeout`
 or `query_error`, pre-seeded at 0). `/health` and `/readyz` report the store as
@@ -377,13 +413,22 @@ or `query_error`, pre-seeded at 0). `/health` and `/readyz` report the store as
 Retention is counted per replica, with no label that names a request, key, connection or pack. All
 series are created at 0 at start-up.
 
-- `yuzu_server_outbound_retention_passes_total{target,result}`: `target` is `request` or `tombstone`
-  (the dedup records); `result` is `deleted`, `nothing_due`, `declined_clock` (a clock anomaly),
+- `yuzu_server_outbound_retention_passes_total{target,result}`: `target` is `payload` (the pass that
+  removes variable values), `request` or `tombstone` (the dedup records); `result` is `deleted` (rows
+  deleted or, for `payload`, rows whose values were removed), `nothing_due`, `declined_clock` (a clock
+  anomaly),
   `declined_bootstrap` (no stored clock reading yet, and some dated row not yet due; counted apart
   so it does not read as a clock alarm; a first pass with no reading where every dated row is due
   is `declined_clock`), `skipped_lock`, `lock_held` or `error`.
 - `yuzu_server_outbound_retention_deleted_total{target}`: rows deleted.
+- `yuzu_server_outbound_retention_payloads_dropped_total`: requests whose variable values were
+  removed.
+- `yuzu_server_outbound_retention_declines_total{target,reason}`: passes the clock guard declined, by
+  `reason`: `no_anchor` (no stored clock reading yet), `wipe` (every dated row was due), `step` (a day
+  or more since the previous pass) or `bad_state` (the stored reading was ahead of the database clock
+  or unusable). The three targets and four reasons are created at 0. It tells a quiet table
+  (`wipe`) from a clock stepping back (`bad_state`).
 - `yuzu_server_outbound_tombstones`: dedup records held, read after each dedup-record pass.
 
-Two sample alert rules read the pass counter (see the [runbook](outbound-runbook.md#alerts-and-what-to-do)); no rule reads the other two series. After a pass that deletes requests, the
-`yuzu_server_outbound_queue_depth{state}` gauges for the ended states fall.
+Two sample alert rules read the pass counter (see the [runbook](outbound-runbook.md#alerts-and-what-to-do)); no rule reads the other series. After a retention pass that deletes requests, the
+`yuzu_server_outbound_queue_depth{state}` gauges for the ended states are read again and fall.

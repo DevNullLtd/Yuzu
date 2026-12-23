@@ -100,7 +100,7 @@ database-stamped `removed_at`, 90 days, Decline). The pass also advances the rem
 `file_search_job_store.run_retention_prune` (#9229), adopts it on the same thread (keyed on the replica-stamped
 settle time of a device row, 90 days, Decline, an adapting cap of at most 5,000 device rows a pass); it sets both
 optional slots to one statement that removes a terminal job row once it has no device row left. An eighth,
-`outbound_request_store.run_retention_prune` (PR 1.10), adopts it on the same thread with two passes (ended requests, then their dedup records; both keyed on a database-stamped time, 30 days, Decline, caps of 1,000 and 5,000 rows); it sets neither optional slot, because a row trigger of the store writes the dedup record inside the delete. See [clock-guarded retention](clock-guarded-retention.md). The
+`outbound_request_store.run_retention_prune` (PR 1.10), adopts it on the same thread with three passes, in this order (the variable values of ended requests, then the ended requests themselves, then their dedup records; all keyed on a database-stamped time, Decline, windows of 30, 180 and 30 days, caps of 1,000, 1,000 and 5,000 rows); the first pass runs the helper's update mode (`update_set_sql`, which empties the values instead of deleting the row), and none of the three sets an optional slot, because a row trigger of the store writes the dedup record inside the delete. See [clock-guarded retention](clock-guarded-retention.md). The
 `concurrency_claims` reconciler gained the same advisory lock, but **not** the shared
 clock — its clock authority stays replica-local and its part-3 sanitiser is
 floors-only, so it is **DisabledUntilFixed**, not ReplicaSafe, until the

@@ -71,22 +71,33 @@ schema change.
 - The queue is shown on `/health` and `/readyz` as `outbound_request_store` (boot state, as for
   the connection store), and failed reads are counted in
   `yuzu_server_outbound_request_read_degrade_total{reason}`.
-- Request payloads stay in Postgres until the retention prune deletes the request, 30 days after it
+- Request payloads stay in Postgres until the payload drop empties them, 30 days after the request
   ended (see "Update: retention"; documented as a known limit).
 
 ## Update: retention
 
-Ended requests are deleted, and the dedup record of a deleted keyed request is kept in the
-`dedup_tombstone` table.
+Ended requests lose their variable values, then are deleted, and the dedup record of a deleted keyed
+request is kept in the `dedup_tombstone` table.
 
-1. **One stage, 30 days.** A request in `delivered`, `dead`, `cancelled`, `expired` or `abandoned` is
-   deleted 30 days after its last update, which for an ended request is the moment it ended. The
-   request row, its variable values and its attempt records go together (the foreign key from
+1. **Two stages: values at 30 days, the row at 180.** Both are counted from the last update of the
+   row, which for an ended request is the moment it ended. At 30 days a request in `delivered`,
+   `dead`, `cancelled`, `expired` or `abandoned` has its `variables` set to an empty value and
+   `payload_dropped_at` set to the database time (the payload drop, an update). It changes nothing
+   else: not `updated_at`, so the drop does not restart the second window, and not the state,
+   outcome, reason, vendor reference, submitter, token id, caller key, connection, definition,
+   payload digest or attempt records. The identity fields and the digest are kept on purpose: the
+   audit store keeps its own rows that name the submitter and the connection, under its own
+   retention, and the dedup answer needs the digest. At 180 days the request row, with its attempt records, is deleted (the foreign key from
    `attempt` to `request` cascades). A request in `pending`, `sending`, `retry_wait` or
-   `needs_resolution` is never selected, at any age. An ended request whose audit row is still owed
-   (`audit_owed` or `submit_audit_owed`) is not selected until the flag clears. `dead` is pruned like
-   the others; the rule for an ordered key's blocking head is a later decision and will amend the
-   one expression that selects rows (`kPrunableAtSql`).
+   `needs_resolution` is never selected by either stage, at any age. An ended request whose audit row
+   is still owed (`audit_owed` or `submit_audit_owed`) is not selected by the delete stage until the
+   flag clears, but the payload drop does not wait for the flag: the values are not the evidence the
+   flag protects. `dead` is dropped and pruned like the others; the rule for an ordered key's
+   blocking head is a later decision and will amend the two expressions that select rows
+   (`kPrunableAtSql` and `kPayloadDroppableAtSql`). Migrations 3 and 4 build their indexes from
+   frozen literal copies of those expressions, not from the constants, so amending a constant does
+   not change the text of an applied migration (the runner refuses a stored version whose text
+   differs).
 2. **A trigger writes the dedup record.** A `BEFORE DELETE ... FOR EACH ROW` trigger
    (`request_keep_tombstone`) inserts, for each deleted row that has a caller key and an ended
    state, the namespace, caller key, payload digest, request id, state, reason and vendor reference
@@ -105,23 +116,52 @@ Ended requests are deleted, and the dedup record of a deleted keyed request is k
    inserts in one transaction). The same key and payload returns `existing` with the original request
    id and state; another payload is `key_conflict`. The answer is given before the queue cap check,
    as for a live row. A request id read after deletion is not found: the record is not readable by id.
-4. **Windows.** The record is deleted 30 days after it was written. The dedup horizon of a keyed
-   request is therefore 60 days from the moment it ended. It is at least the longest receiver dedup
+4. **Windows.** The record is deleted 30 days after it was written, and it is written when the
+   request row is deleted at day 180. The dedup horizon of a keyed request is therefore 210 days from
+   the moment it ended (the request row answers the key for 180 days, its record for 30 more). It is
+   at least the longest receiver dedup
    window a pack may declare (30 days), and a compile-time check ties the record's window to that
    limit. After the horizon the same key and payload queue a new request. The windows are
    compile-time constants; there is no setting and no switch to turn the prune off.
-5. **Two guarded passes**, one for requests and one for the dedup records, through the shared
-   clock-guarded prune helper, hourly on every replica (the helper takes a transaction-scoped
-   advisory lock and reads the Postgres clock in the statement). The seven parts and the cap are
-   decided and recorded in the adoption register of `docs/clock-guarded-retention.md`; a missing
-   stored clock reading declines the first pass that has data, and the next pass drains.
-6. **Counters.** `yuzu_server_outbound_retention_passes_total{target,result}`,
-   `yuzu_server_outbound_retention_deleted_total{target}` and the gauge
-   `yuzu_server_outbound_tombstones`, all per replica, pre-seeded at 0. Two sample alert rules (`docs/prometheus/yuzu-alerts.yml`, not loaded by anything shipped) read the pass counter; no rule reads the other two series.
+5. **Three guarded passes**, one for the payload drop, one for requests and one for the dedup
+   records, through the shared clock-guarded prune helper, hourly on every replica, in that order
+   (the helper takes a transaction-scoped advisory lock and reads the Postgres clock in the
+   statement). Each has its own stored clock reading, fact set and advisory lock, so a decline in one
+   never marks another. The seven parts and the caps (1,000, 1,000 and 5,000 rows a pass, at most 12
+   passes an hour) are decided and recorded in the adoption register of
+   `docs/clock-guarded-retention.md`; a missing stored clock reading declines the first pass that has
+   data, and the next pass drains.
+6. **Counters.** `yuzu_server_outbound_retention_passes_total{target,result}` (`target` gains
+   `payload`), `yuzu_server_outbound_retention_deleted_total{target}`,
+   `yuzu_server_outbound_retention_payloads_dropped_total`,
+   `yuzu_server_outbound_retention_declines_total{target,reason}` (`reason` is `no_anchor`, `wipe`,
+   `step` or `bad_state`, so an operator can tell a quiet table from a clock that stepped back) and
+   the gauge `yuzu_server_outbound_tombstones`, all per replica, pre-seeded at 0. Two sample alert rules (`docs/prometheus/yuzu-alerts.yml`, not loaded by anything shipped) read the pass counter; no rule reads the other series.
    No audit row is written per pass: a pass is a system job, and the audit store keeps its own
    `outbound.request.*` rows, which outlive the request.
 
-Accepted limits: attempt records are deleted with the request at 30 days, not on a longer window of
-their own; deleted rows remain in database backups and write-ahead log until those expire; a caller
+7. **The payload drop is an update through the shared helper.** The helper gained one optional
+   field, `update_set_sql`: when set, its capped statement is an `UPDATE ... SET <that list>` over the
+   same `ctid` sub-select instead of the `DELETE`, and the lock, the clock reading, the probes, the
+   decision and the cap are the helper's own. The alternatives were to run the update in the helper's
+   every-pass slot (unsafe: that slot runs on a pass with nothing due, where a forward clock step is
+   not classified), to copy the guard (forbidden), or to move the variables to a side table (a change
+   to the claim path). The caller's SET list must make the row's timestamp expression NULL, or the
+   next pass selects the same rows again.
+8. **A constraint ties a dropped payload to an ended state.** Migration 4 adds the column
+   `payload_dropped_at`, the check `request_payload_drop_needs_end` (the column is NULL, or the state
+   is one of the five ended states) and the partial index `request_payload_drop_idx`. A request whose
+   values were removed can therefore never be `pending`, `retry_wait`, `sending` or
+   `needs_resolution`, so the sender cannot claim it and render it from empty values, and a later
+   replay of a dead request must refuse a dropped one before it moves the state. The store's probe
+   refuses to open a schema without the column, the validated check or the index.
+9. **The queue gauges are split.** Keeping ended rows for 180 days makes a count over the whole table
+   on every claim and settle more expensive, so the write paths read only the four queued states and
+   the queued bytes again (`refresh_queued_gauges`, served by the claim index). The depth gauges for
+   the five ended states are read again about every 30 seconds and after a retention pass that
+   deleted requests.
+
+Accepted limits: the identity fields and the payload digest stay on a request for 180 days after it
+ended, 150 days longer than its variable values; a request id is readable for 180 days; deleted rows remain in database backups and write-ahead log until those expire; a caller
 key is stored in the clear on the request and then on its record, so a caller key must not carry
 personal data; a request whose audit row stays owed is not deleted.

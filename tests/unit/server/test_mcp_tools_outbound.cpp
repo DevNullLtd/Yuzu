@@ -670,9 +670,9 @@ TEST_CASE(
     CHECK(description.find("Nothing sends") == std::string::npos);
     // The retention rule: a repeat of the key after the request was deleted still answers the
     // original request, and a read by that id does not.
-    CHECK(description.find("after the request was deleted (30 days after it ended) still returns "
-                           "the original request id and final state for another 30 days; a read "
-                           "by that id answers not found") != std::string::npos);
+    CHECK(description.find("after the request was deleted (180 days after it ended) still returns "
+                           "the original request id and final state for another 30 days (210 days "
+                           "in all); a read by that id answers not found") != std::string::npos);
     const std::string read_description = h.served_tool(kGet)["description"].get<std::string>();
     CHECK(read_description.find("a read by that id answers not found") != std::string::npos);
 }

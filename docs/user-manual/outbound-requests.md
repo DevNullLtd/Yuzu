@@ -112,7 +112,7 @@ leader and are dropped by a restart or a change of leader. The
 - Revoking a token does not recall requests it already queued.
 - A pack change after a request is queued ends the request `dead`; resubmitting with the same
   caller key then conflicts, so use a new key. A `dead`, `expired`, `cancelled` or `abandoned` request keeps its caller key
-  for 60 days after it ended (see "Data kept").
+  for 210 days after it ended (see "Data kept").
 - One outbound pack ships ([ServiceNow](../outbound-servicenow-pack.md): create an incident, or create a
   normal change request; only normal changes are supported). Data leaves only when an account holding `OutboundConnection:Write`
   creates a connection that allows one of its definitions and a local account holding
@@ -124,21 +124,25 @@ leader and are dropped by a restart or a change of leader. The
 
 ## Data kept
 
-A request keeps its variable values in Postgres in clear text until it is deleted. A request that has
-ended (delivered, dead, cancelled, expired or abandoned) is deleted 30 days after it ended, with its
-variable values and its attempt records. A request that has not ended is never deleted, however
-old. For a request submitted with a caller key, a small record (the key, the payload digest, the
-final state and reason, the vendor reference and the request id) is kept for another 30 days, so a
-repeat of the same key and payload within 60 days of the request ending still returns the original
-answer. A request id read after deletion answers not found. No sooner than 60 days after the request
-ended the same caller key is free again; the hourly pass, a declined pass or a backlog can make it
-later.
+A request keeps its variable values in Postgres in clear text until they are removed. A request that
+has ended (delivered, dead, cancelled, expired or abandoned) loses its variable values 30 days after
+it ended. Its other fields (its state, outcome, reason, vendor reference, submitter, token id, caller
+key, connection, definition and payload digest) and its attempt records are kept until the request is
+deleted, 180 days after it ended. A request whose variable values were removed cannot be sent again.
+A request that has not ended is never changed or deleted, however old. For a request submitted with
+a caller key, a small record (the key, the payload digest, the final state and reason, the vendor
+reference and the request id) is kept for another 30 days after the request is deleted, so a repeat
+of the same key and payload within 210 days of the request ending still returns the original answer.
+A request id stays readable until the request is deleted and then answers not found. No sooner than
+210 days after the request ended the same caller key is free again; the hourly pass, a declined pass
+or a backlog can make it later.
 
 Deleted rows remain in database backups and write-ahead log until those expire, so your backup policy
 applies. A caller key is stored in the clear; do not put personal data in one. Credentials are never
 stored in a request. Reads never return the variables.
 
-The prune runs every hour on every replica. When it has no stored clock reading, or after the server was stopped for a
-day or more with requests then due, the first pass can decline with a warning in the log and
-delete nothing; the next pass deletes, or the one after it when every ended request (one whose
-audit row is written) is already old enough to delete. There is nothing to configure and no switch.
+Three passes run every hour on every replica: one removes variable values, one deletes requests and
+one deletes dedup records. When a pass has no stored clock reading, or after the server was stopped
+for a day or more with requests then due, the first pass can decline with a warning in the log and
+change nothing; the next pass runs, or the one after it when every ended request (one whose audit
+row is written) is already old enough to change. There is nothing to configure and no switch.

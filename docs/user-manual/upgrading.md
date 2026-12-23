@@ -164,11 +164,13 @@ See [outbound sender](../outbound-sender.md).
 
 ## Behaviour change: outbound request retention
 
-This build deletes ended outbound requests. Nothing is deleted from a request that has not
-ended. There is nothing to configure and no switch to turn the prune off. What this build does:
+This build removes the variable values of ended outbound requests and then deletes the requests
+(the windows are in "Behaviour change: outbound request retention windows" below). Nothing is
+changed or deleted on a request that has not ended. There is nothing to configure and no switch to
+turn the prune off. What this build does:
 
-- **Schema:** the `outbound_request_store` schema is created at version 3 at the first start (migration 3),
-  in one transaction. It adds the table `dedup_tombstone` (the short-lived dedup record, below), the table
+- **Schema:** the `outbound_request_store` schema is created at the first start, and migration 3 (in one
+  transaction; migration 4 follows, see below) adds the table `dedup_tombstone` (the short-lived dedup record, below), the table
   `retention_meta` (the stored clock reading the prune keeps), two indexes (the retention index on
   `request` and one on the dedup records' age), a trigger on `request` that writes the dedup record
   when a request is deleted, and `ON DELETE CASCADE` on the foreign key from `attempt` to `request`.
@@ -179,16 +181,17 @@ ended. There is nothing to configure and no switch to turn the prune off. What t
   trigger. The server checks at start that the trigger, the cascade, the record table and the
   indexes exist and refuses to start without them.
 - **Behaviour:** a request that has ended (`delivered`, `dead`, `cancelled`, `expired` or
-  `abandoned`) is deleted 30 days after it ended, with its variable values and its attempt records.
-  A request in `pending`, `sending`, `retry_wait` or `needs_resolution` is never deleted, however
-  old, and neither is an ended request whose audit row is still owed.
+  `abandoned`) has its variable values removed 30 days after it ended and is deleted, with its
+  attempt records, 180 days after it ended. A request in `pending`, `sending`, `retry_wait` or
+  `needs_resolution` is never deleted, however old, and neither is an ended request whose audit row
+  is still owed.
 - **Caller keys:** for a request submitted with a caller key, a record of the key, the payload
   digest, the final state and reason, the vendor reference and the request id is kept for another 30
-  days. A repeat of the same key and payload within 60 days of the request ending still returns the
-  original request id and final state (`200`, `existing: true`); the same key with another payload is
-  still `key_conflict`. No sooner than 60 days after the request ended the key is free again; the
-  hourly pass, a declined pass or a backlog can make it later. A read of a deleted request by its id
-  answers not found (`404` over REST).
+  days after the request is deleted. A repeat of the same key and payload within 210 days of the
+  request ending still returns the original request id and final state (`200`, `existing: true`); the
+  same key with another payload is still `key_conflict`. No sooner than 210 days after the request
+  ended the key is free again; the hourly pass, a declined pass or a backlog can make it later. A
+  read of a deleted request by its id answers not found (`404` over REST).
 - **The first passes can decline.** The prune keeps a stored clock reading and declines a pass,
   with a warning in the log, when it has none and requests are already old enough to delete. So
   the first pass that finds requests due deletes nothing; the next hourly pass
@@ -212,6 +215,61 @@ ended. There is nothing to configure and no switch to turn the prune off. What t
   at a time.
 - **Backups:** deleted rows remain in database backups and write-ahead log until those expire. Apply
   your backup retention policy accordingly.
+
+See [outbound requests](../outbound-requests.md#retention).
+
+## Behaviour change: outbound request retention windows
+
+The retention above is now in two stages with longer windows. All windows are counted from the moment
+the request ended. There is nothing to configure and no switch. What this build does:
+
+- **Windows:** the variable values of an ended request are removed 30 days after it ended (they were
+  deleted with the request at 30 days before). The request, with its attempt records, is now deleted
+  180 days after it ended (it was 30). The dedup record of a keyed request is kept 30 days after that,
+  as before. A request that has not ended is never changed or deleted.
+- **What a request keeps after its values are removed:** its state, outcome, reason, vendor
+  reference, submitter, token id, caller key, connection, definition, payload digest and attempt
+  records, until the request is deleted at 180 days. A request whose values were removed cannot be
+  sent again; the store refuses to move it back to a queued state. Personal identifiers on the row
+  (the submitter, the token id and the caller key) are therefore kept 150 days longer than before.
+- **Caller keys:** a keyed request answers a repeat of its key and payload for 210 days after it ended
+  (it was 60): 180 days from the request itself, whether or not its values were removed, and 30 more
+  from its dedup record. No sooner than 210 days after the request ended the same key queues a new
+  request.
+- **Reads:** a request id stays readable by id and in the list until the request is deleted at 180
+  days (it answered not found after 30). REST and MCP never returned the variable values, so no
+  response changes shape.
+- **Schema:** the `outbound_request_store` schema is created at version 4 at the first start
+  (migration 4, in one transaction, after migration 3). It adds the column `payload_dropped_at` to
+  `request`, the check `request_payload_drop_needs_end` (a request whose values were removed can only
+  be in an ended state) and the partial index `request_payload_drop_idx`. The check and the index are
+  plain (not concurrent) builds, so writes to `request` wait until the migration commits; this
+  release supports fresh databases only (see "Deployment contract (hard cutover)" in the Forensics
+  section of this page), where the table is small. The server checks at start that the column, the
+  validated check and the index exist and refuses to start without them.
+- **Table size:** ended requests are kept six times as long, so the `request` table holds about six
+  times as many ended rows once the build has run for 180 days. This is an estimate from the windows,
+  not a measurement; each row is smaller after its values are removed.
+- **The first payload pass can decline.** The pass that removes values keeps its own stored clock
+  reading, so its first pass that finds requests due declines once with a warning in the log and the
+  next hourly pass removes the values. This is expected and needs no action. A declined pass raises
+  the information-level alert `YuzuOutboundRetentionDeclined` when the sample rule file is loaded.
+- **Metrics:** the passes counter `yuzu_server_outbound_retention_passes_total{target,result}` has a
+  new `target`, `payload`. Two new series, per replica and created at 0:
+  `yuzu_server_outbound_retention_payloads_dropped_total` and
+  `yuzu_server_outbound_retention_declines_total{target,reason}`, which counts each declined pass by
+  `no_anchor`, `wipe`, `step` or `bad_state` (see [metrics](metrics.md)). The sample alert rules read
+  the passes counter over every `target` and need no change.
+- **Depth gauges:** the `yuzu_server_outbound_queue_depth{state}` gauges for the four queued states
+  and `yuzu_server_outbound_queue_bytes` are read again after each change to a request, as before. The
+  gauges for the five ended states (`delivered`, `dead`, `cancelled`, `expired`, `abandoned`) are now
+  read again about every 30 seconds on each replica and after a retention pass that deleted requests,
+  not after each event, so a dashboard that reads them can lag a settled request by up to 30 seconds.
+- **Background job:** the existing hourly job `outbound_request_store.run_retention_prune` now runs
+  three passes in a row (values, requests, dedup records), each for up to 12 passes while they are
+  full.
+- **Backups:** removed values and deleted rows remain in database backups and write-ahead log until
+  those expire. Apply your backup retention policy accordingly.
 
 See [outbound requests](../outbound-requests.md#retention).
 

@@ -21559,11 +21559,13 @@ private:
                                       "continuing");
                     }
                 }
-                // Outbound request retention (PR 1.10): ended requests 30 days after they ended,
-                // then their dedup tombstones 30 days after the row went. Hourly, on its own tick
-                // constant. Each drain repeats a pass that deleted a full cap, at most
-                // kPruneDrainPasses times; any other result (under the cap, a decline, an error)
-                // ends it until the next hour. ReplicaSafe, no leader_gate call: the guard's
+                // Outbound request retention: the variables of an ended request are dropped 30
+                // days after it ended, the row and its attempt records are deleted 180 days after
+                // it ended, then its dedup tombstone is deleted 30 days after the row went.
+                // Hourly, on its own tick constant, in that order (payload, request, tombstone).
+                // Each drain repeats a pass that changed a full cap, at most kPruneDrainPasses
+                // times; any other result (under the cap, a decline, an error) ends it until the
+                // next hour. ReplicaSafe, no leader_gate call: the guard's
                 // advisory lock lets one replica win a tick. stop() joins this thread before it
                 // resets the retention object, and a stop request ends a drain.
                 constexpr int kOutboundRetentionPruneEveryNTicks = 60; // ~1h at 60s/tick
@@ -21572,6 +21574,16 @@ private:
                     tick % kOutboundRetentionPruneEveryNTicks == 1) {
                     try {
                         YUZU_ASSERT_BACKGROUND_JOB("outbound_request_store.run_retention_prune");
+                        for (int drain = 0; drain < outbound::kPruneDrainPasses &&
+                                            !stop_requested_.load(std::memory_order_acquire);
+                             ++drain) {
+                            const int dropped = outbound_request_retention_->run_payload_pass();
+                            if (dropped < 0)
+                                spdlog::warn("outbound payload drop did not run (store not open "
+                                             "or the pass failed); retrying next hour");
+                            if (dropped != outbound::kPayloadDropCapPerPass)
+                                break;
+                        }
                         for (int drain = 0; drain < outbound::kPruneDrainPasses &&
                                             !stop_requested_.load(std::memory_order_acquire);
                              ++drain) {

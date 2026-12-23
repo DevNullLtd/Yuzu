@@ -360,16 +360,24 @@ when it began.
 
 `YuzuOutboundRetentionPassFailed` and `YuzuOutboundRetentionDeclined`.
 
-- **Meaning.** The retention pass that deletes ended requests and dedup records ended `error` (it
-  rolled back and nothing was deleted), or the clock guard declined it (`declined_clock`, or
-  `declined_bootstrap` when there was no stored clock reading yet). A declined pass deletes nothing
-  and the next identical pass deletes; a repeated decline means the clock readings look wrong.
+- **Meaning.** One of the three retention passes (`payload`, which removes the variable values of
+  ended requests; `request`, which deletes ended requests; `tombstone`, which deletes dedup records)
+  ended `error` (it rolled back and nothing was changed), or the clock guard declined it
+  (`declined_clock`, or `declined_bootstrap` when there was no stored clock reading yet). A declined
+  pass changes nothing and the next identical pass runs; a repeated decline means the clock readings
+  look wrong.
 - **Read.** `yuzu_server_outbound_retention_passes_total{target,result}`,
-  `yuzu_server_outbound_retention_deleted_total{target}` and `yuzu_server_outbound_tombstones`; the
-  server log of the replica that counted it.
+  `yuzu_server_outbound_retention_deleted_total{target}`,
+  `yuzu_server_outbound_retention_payloads_dropped_total`,
+  `yuzu_server_outbound_retention_declines_total{target,reason}` and
+  `yuzu_server_outbound_tombstones`; the server log of the replica that counted it, which names the
+  pass and the reason of each decline. A `reason` of `bad_state` means the stored clock reading was
+  ahead of the database clock or unusable (the clock stepped back); `wipe` and `no_anchor` are the
+  expected declines after a quiet table or a first pass.
 - **Do.** For `error`, read the log for the cause (a lock wait is counted as `lock_held`, not as
   `error`). For a decline, check the server's clock and the time since the last pass. Until
-  retention runs again, ended requests stay in the table; that costs storage, not queue capacity.
+  retention runs again, ended requests stay in the table and keep their variable values; that costs
+  storage and keeps personal values longer, not queue capacity.
 
 ## What the audit trail records
 
@@ -381,9 +389,9 @@ written to the audit row (only whether one was given and its length). See the
 [audit log](user-manual/audit-log.md).
 
 Ending a request as `expired` writes no audit row of its own; the count is logged. What stays for an
-expired request is its record in the store, which is deleted 30 days after it ended (with its
-attempt records; a request whose audit row is still owed is kept until it is written), and the audit
-rows already written for it (its submit row, and the rows of any attempt that was made).
+expired request is its record in the store, whose variable values are removed 30 days after it ended
+and which is deleted 180 days after it ended (with its attempt records; a request whose audit row is
+still owed is kept until it is written), and the audit rows already written for it (its submit row, and the rows of any attempt that was made).
 
 ## Who to ask
 

@@ -231,8 +231,9 @@ inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
      "software change ledger prune; piggybacks the preflight thread"},
     {"outbound_request_store.run_retention_prune", "preflight_runner_thread_",
      BackgroundJobClass::ReplicaSafe,
-     "clock-guarded + pg_try_advisory_xact_lock, PG now() in-SQL (ended outbound requests and "
-     "their dedup tombstones, 30 days each); piggybacks the preflight thread"},
+     "clock-guarded + pg_try_advisory_xact_lock, PG now() in-SQL (ended outbound requests: "
+     "variables dropped at 30 days, rows deleted at 180 days, then their dedup tombstones at 30 "
+     "more); piggybacks the preflight thread"},
 
     // ---- policy_eval_thread_ (10s tick) — tick() SPLITS into two passes (PR #4134) ----
     {"policy_evaluator.collect_ready", "policy_eval_thread_", BackgroundJobClass::ReplicaSafe,

@@ -1168,3 +1168,490 @@ TEST_CASE("retention guard: a held-lock failure does not write an anchor the pas
     }
     CHECK_FALSE(meta_int(pool, "t_last_pass_now").has_value()); // still none: nothing was advanced
 }
+
+// ---------------------------------------------------------------------------------------------
+// Update mode (`ClockGuardedPruneSpec::update_set_sql`): the one capped statement is an UPDATE ...
+// SET in place of the DELETE; the lock, the anchor, the probes, the anomaly decision, the cap and
+// the after-delete hook are the same path. The scratch table `rg_test.u` carries a `dropped_at`
+// marker and a `payload`; the spec's timestamp expression is NULL once `dropped_at` is set, so a
+// changed row is never selected again (the contract the header states for the SET).
+// ---------------------------------------------------------------------------------------------
+namespace {
+
+constexpr const char* kUpdTs = "CASE WHEN dropped_at IS NULL THEN ts END";
+constexpr const char* kUpdSet = "payload = '', dropped_at = 1";
+
+void setup_update_schema(PgPool& pool) {
+    setup_schema(pool);
+    REQUIRE(pool.with_txn_for(2000ms, [](PGconn* c) {
+        PgResult r{PQexec(
+            c,
+            "CREATE TABLE IF NOT EXISTS rg_test.u (id BIGSERIAL PRIMARY KEY, ts BIGINT NOT NULL, "
+            "dropped_at BIGINT, payload TEXT NOT NULL DEFAULT 'v');"
+            "TRUNCATE rg_test.u;")};
+        return r.status() == PGRES_COMMAND_OK || r.status() == PGRES_TUPLES_OK;
+    }));
+}
+
+// Seed `n` rows stamped `age_ms` in the past; returns their ids in insertion order.
+std::vector<std::int64_t> seed_u(PgPool& pool, int n, std::int64_t age_ms) {
+    const std::int64_t ts = db_now_ms(pool) - age_ms;
+    std::vector<std::int64_t> ids;
+    REQUIRE(pool.with_txn_for(2000ms, [&](PGconn* c) {
+        for (int i = 0; i < n; ++i) {
+            PgResult r = yuzu::server::pg::exec_params(
+                c, "INSERT INTO rg_test.u (ts) VALUES ($1::bigint) RETURNING id",
+                std::vector<std::string>{std::to_string(ts)});
+            if (r.status() != PGRES_TUPLES_OK || PQntuples(r.get()) != 1)
+                return false;
+            ids.push_back(std::stoll(PQgetvalue(r.get(), 0, 0)));
+        }
+        return true;
+    }));
+    return ids;
+}
+
+std::int64_t count_u(PgPool& pool, const std::string& where = "TRUE") {
+    std::int64_t n = -1;
+    pool.with_txn_for(2000ms, [&](PGconn* c) {
+        PgResult r = yuzu::server::pg::exec_params(
+            c, ("SELECT COUNT(*) FROM rg_test.u WHERE " + where).c_str(),
+            std::vector<std::string>{});
+        if (r.status() != PGRES_TUPLES_OK)
+            return false;
+        n = std::stoll(PQgetvalue(r.get(), 0, 0));
+        return true;
+    });
+    return n;
+}
+
+// A row the update never touched: marker unset, payload as seeded.
+std::int64_t count_u_intact(PgPool& pool) {
+    return count_u(pool, "dropped_at IS NULL AND payload = 'v'");
+}
+// A row the update changed: marker set, payload emptied.
+std::int64_t count_u_changed(PgPool& pool) {
+    return count_u(pool, "dropped_at = 1 AND payload = ''");
+}
+
+ClockGuardedPruneSpec update_spec(std::int64_t window_ms, std::int64_t cap,
+                                  MissingAnchorPolicy policy) {
+    auto s = spec(window_ms, cap, policy);
+    s.target_table = "rg_test.u";
+    s.ts_column = kUpdTs;
+    s.update_set_sql = kUpdSet;
+    return s;
+}
+
+// A session that holds a row lock on one `rg_test.u` row until it commits or rolls back.
+struct UpdateRowHolder {
+    UpdateRowHolder(PgPool& pool, std::int64_t id, const std::string& set) : lease(pool.acquire()) {
+        REQUIRE(lease);
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), "BEGIN", std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+        REQUIRE(yuzu::server::pg::exec_params(
+                    lease.get(), ("UPDATE rg_test.u SET " + set + " WHERE id = $1::bigint").c_str(),
+                    std::vector<std::string>{std::to_string(id)})
+                    .status() == PGRES_COMMAND_OK);
+    }
+    void end(const char* verb) {
+        if (lease)
+            (void)yuzu::server::pg::exec_params(lease.get(), verb, std::vector<std::string>{});
+    }
+    PgPool::Lease lease;
+};
+
+// How many sessions are waiting on a lock inside this scratch table's UPDATE.
+std::int64_t updates_waiting_on_a_lock(PgPool& pool) {
+    std::int64_t n = 0;
+    pool.with_txn_for(2000ms, [&](PGconn* c) {
+        PgResult r = yuzu::server::pg::exec_params(
+            c,
+            "SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database() "
+            "AND wait_event_type = 'Lock' AND query LIKE 'UPDATE rg_test.u SET%'",
+            std::vector<std::string>{});
+        if (r.status() != PGRES_TUPLES_OK)
+            return false;
+        n = std::stoll(PQgetvalue(r.get(), 0, 0));
+        return true;
+    });
+    return n;
+}
+
+constexpr const char* kHookDroppedCountSql =
+    "INSERT INTO rg_test.every_log (tag, n) VALUES ('hook', "
+    "(SELECT count(*) FROM rg_test.u WHERE dropped_at IS NOT NULL) + $1::bigint * 0)";
+
+} // namespace
+
+// H1. Kills: an update mode that still deletes, changes a row that is not expired, leaves an
+// expired row alone, rewrites the timestamp, or reports a count other than the rows it changed.
+TEST_CASE("retention guard update mode: changes exactly the expired rows with the SET and keeps "
+          "every row",
+          "[pg][store][retention-guard][update-mode]") {
+    CHECK(
+        ClockGuardedPruneSpec{}.update_set_sql.empty()); // the default: every other adopter deletes
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_update_schema(pool);
+    seed_u(pool, 3, 3'600'000); // 3 expired (1h old, 60 s window)
+    seed_u(pool, 1, 0);         // 1 recent: not would_wipe
+
+    const auto r = run_clock_guarded_prune(
+        pool, update_spec(60'000, 100, MissingAnchorPolicy::Proceed), 2000ms);
+    CHECK_FALSE(r.error);
+    CHECK_FALSE(r.declined);
+    CHECK(r.deleted == 3); // the rows the statement changed
+    CHECK(r.every_pass_changed == 0);
+    CHECK(count_u(pool) == 4); // no row was removed
+    CHECK(count_u_changed(pool) == 3);
+    CHECK(count_u_intact(pool) == 1); // the recent row is untouched
+    // The SET named no timestamp: the three changed rows still carry their original age.
+    CHECK(count_u(pool,
+                  "ts < " + std::to_string(db_now_ms(pool) - 60'000) + " AND dropped_at = 1") == 3);
+}
+
+// H2. Kills: a cap that does not apply to the update, and a statement that selects an already
+// changed row again (the pass would never reach the rest, and the drain would not end).
+TEST_CASE("retention guard update mode: the cap holds and later passes take the rest, never a "
+          "changed row again",
+          "[pg][store][retention-guard][update-mode]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_update_schema(pool);
+    seed_u(pool, 5, 3'600'000);
+    seed_u(pool, 1, 0);
+
+    const auto s = update_spec(60'000, 2, MissingAnchorPolicy::Proceed);
+    const auto r1 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK(r1.deleted == 2); // exactly the cap
+    CHECK(count_u_changed(pool) == 2);
+    const auto r2 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r2.declined);
+    CHECK(r2.deleted == 2);
+    CHECK(count_u_changed(pool) == 4);
+    const auto r3 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK(r3.deleted == 1);
+    CHECK(count_u_changed(pool) == 5);
+    const auto r4 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r4.error);
+    CHECK_FALSE(r4.declined);
+    CHECK(r4.deleted == 0); // nothing is selected again
+    CHECK(count_u(pool) == 6);
+    CHECK(count_u_changed(pool) == 5);
+    CHECK(count_u_intact(pool) == 1);
+}
+
+// H3. Kills: an update that runs on a pass the guard declined, for each of the four anomalies, or a
+// hook that runs on one. The identical repeat then drains, as for the delete (part 4).
+TEST_CASE(
+    "retention guard update mode: a declined pass changes nothing, for each of the four anomalies",
+    "[pg][store][retention-guard][update-mode]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_update_schema(pool);
+    setup_hook_log(pool);
+    using yuzu::server::audit_retention::Anomaly;
+
+    Anomaly expect = Anomaly::None;
+    const int expired = 3;
+    SECTION("NoAnchor: a Decline store with no settled marker") {
+        seed_u(pool, expired, 3'600'000);
+        seed_u(pool, 1, 0);
+        expect = Anomaly::NoAnchor;
+    }
+    SECTION("BadState: a stored reading below the plausible floor") {
+        seed_u(pool, expired, 3'600'000);
+        seed_u(pool, 1, 0);
+        set_meta(pool, "t_bootstrap_settled", "1");
+        set_meta(pool, "t_last_pass_now", "123");
+        expect = Anomaly::BadState;
+    }
+    SECTION("BadState: a stored reading ahead of the database clock (a backward step)") {
+        seed_u(pool, expired, 3'600'000);
+        seed_u(pool, 1, 0);
+        set_meta(pool, "t_bootstrap_settled", "1");
+        set_meta(pool, "t_last_pass_now", std::to_string(db_now_ms(pool) + 3'600'000));
+        expect = Anomaly::BadState;
+    }
+    SECTION("Step: a stored reading ten days old") {
+        seed_u(pool, expired, 3'600'000);
+        seed_u(pool, 1, 0);
+        set_meta(pool, "t_bootstrap_settled", "1");
+        set_meta(pool, "t_last_pass_now", std::to_string(db_now_ms(pool) - 10LL * 86'400'000));
+        expect = Anomaly::Step;
+    }
+    SECTION("Wipe: every datable row is expired") {
+        seed_u(pool, expired, 3'600'000);
+        set_meta(pool, "t_bootstrap_settled", "1");
+        set_meta(pool, "t_last_pass_now", std::to_string(db_now_ms(pool)));
+        expect = Anomaly::Wipe;
+    }
+
+    auto s = update_spec(60'000, 100, MissingAnchorPolicy::Decline);
+    s.after_delete_sql = kHookSql;
+    const auto total = count_u(pool);
+    const auto r1 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r1.error);
+    CHECK(r1.declined);
+    CHECK(r1.anomaly == expect);
+    CHECK(r1.deleted == 0);
+    CHECK(count_u(pool) == total);
+    CHECK(count_u_changed(pool) == 0); // not one row changed
+    CHECK(count_u_intact(pool) == total);
+    CHECK(hook_cutoffs(pool).empty()); // and the hook did not run
+    // The next pass is not a repeat of the same anomaly (or is the identical repeat, which drains).
+    const auto r2 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r2.error);
+    CHECK_FALSE(r2.declined);
+    CHECK(r2.deleted == expired);
+    CHECK(count_u_changed(pool) == expired);
+    CHECK(count_u(pool) == total);
+}
+
+// H4. Kills: an update that runs on a pass another replica holds the advisory lock for.
+TEST_CASE(
+    "retention guard update mode: a held advisory lock makes the pass skip and change nothing",
+    "[pg][store][retention-guard][update-mode]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_update_schema(pool);
+    seed_u(pool, 4, 3'600'000);
+    seed_u(pool, 1, 0);
+    set_meta(pool, "t_bootstrap_settled", "1");
+    set_meta(pool, "t_last_pass_now", std::to_string(db_now_ms(pool)));
+    PgConn holder{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+    PgResult lk{PQexec(holder.get(), "SELECT pg_advisory_lock(hashtext('rg_test:t_prune'))")};
+    REQUIRE(lk.status() == PGRES_TUPLES_OK);
+
+    const auto r = run_clock_guarded_prune(
+        pool, update_spec(60'000, 100, MissingAnchorPolicy::Decline), 2000ms);
+    CHECK(r.skipped_lock);
+    CHECK(r.deleted == 0);
+    CHECK(count_u_changed(pool) == 0);
+    CHECK(count_u_intact(pool) == 5);
+    PgResult unlock{PQexec(holder.get(), "SELECT pg_advisory_unlock(hashtext('rg_test:t_prune'))")};
+    CHECK(unlock.status() == PGRES_TUPLES_OK);
+}
+
+// H5. Kills: a SET that fails halfway and leaves some rows changed, an error reported as success,
+// and an anchor stamped by a pass that rolled back.
+TEST_CASE("retention guard update mode: a SET that violates a constraint fails the whole pass",
+          "[pg][store][retention-guard][update-mode]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_update_schema(pool);
+    seed_u(pool, 3, 3'600'000);
+    seed_u(pool, 1, 0);
+
+    auto s = update_spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    s.update_set_sql = "payload = NULL, dropped_at = 1"; // payload is NOT NULL
+    const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK(r.error);
+    CHECK_FALSE(r.lock_held);
+    CHECK(r.deleted == 0);
+    CHECK(count_u_intact(pool) == 4);
+    CHECK(count_u(pool, "dropped_at IS NOT NULL") == 0);
+    // The whole pass rolled back, so no anchor or settled marker was written.
+    CHECK_FALSE(meta_value(pool, "t_last_pass_now").has_value());
+
+    // A valid SET then prunes the same table: nothing about the failed pass stuck.
+    s.update_set_sql = kUpdSet;
+    const auto r2 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r2.error);
+    CHECK(r2.deleted == 3);
+    CHECK(count_u_changed(pool) == 3);
+}
+
+// H5b. Kills: a failure of the capped update that is not named as such (an operator reading the
+// warning must be told which statement waited), and one that leaves the pass half done.
+TEST_CASE(
+    "retention guard update mode: a lock wait inside the update names the capped update stage",
+    "[pg][store][retention-guard][update-mode][lock-held]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4, .statement_timeout_ms = 0, .lock_timeout_ms = 0}};
+    setup_update_schema(pool);
+    const auto expired = seed_u(pool, 3, 3'600'000);
+    seed_u(pool, 1, 0);
+
+    auto s = update_spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    s.lock_timeout_ms = 300;
+    {
+        UpdateRowHolder holder{pool, expired.front(), "payload = payload"};
+        const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+        CHECK(r.error);
+        CHECK(r.lock_held);
+        CHECK(r.lock_held_stage == "capped update");
+        CHECK(r.deleted == 0);
+        holder.end("ROLLBACK");
+    }
+    CHECK(count_u_intact(pool) ==
+          4); // the rows the pass could change before the wait were rolled back too
+    const auto r2 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r2.error);
+    CHECK(r2.deleted == 3);
+    CHECK(count_u_changed(pool) == 3);
+}
+
+// H6. A row another transaction rewrites between the capped subselect and the UPDATE is left as
+// that transaction wrote it: the UPDATE names rows by ctid and a rewritten row has a new ctid. Here
+// the other transaction makes the row recent, so changing it would be a wrong outcome. The wait is
+// observed in pg_stat_activity, not slept for. Kills: an update that overwrites a row after waiting
+// for another transaction's rewrite of it.
+TEST_CASE("retention guard update mode: a row rewritten by a concurrent transaction is not changed",
+          "[pg][store][retention-guard][update-mode]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4, .statement_timeout_ms = 0, .lock_timeout_ms = 0}};
+    setup_update_schema(pool);
+    const auto expired = seed_u(pool, 3, 3'600'000);
+    seed_u(pool, 1, 0);
+    const std::int64_t rewritten = expired.front();
+    const auto s = update_spec(60'000, 100, MissingAnchorPolicy::Proceed);
+
+    UpdateRowHolder holder{pool, rewritten, "ts = " + std::to_string(db_now_ms(pool))};
+    yuzu::server::pg::ClockGuardedPruneOutcome outcome;
+    std::thread runner([&] { outcome = run_clock_guarded_prune(pool, s, 2000ms); });
+    bool waiting = false;
+    for (int i = 0; i < 500 && !waiting; ++i) {
+        waiting = updates_waiting_on_a_lock(pool) > 0;
+        if (!waiting)
+            std::this_thread::sleep_for(10ms);
+    }
+    holder.end("COMMIT"); // always end the holder, so the runner can be joined whatever happened
+    runner.join();
+    REQUIRE(waiting); // the pass really waited on the other transaction's row lock
+
+    CHECK_FALSE(outcome.error);
+    CHECK(outcome.deleted == 2); // the two rows nobody rewrote
+    CHECK(count_u_changed(pool) == 2);
+    CHECK(count_u(pool, "id = " + std::to_string(rewritten) +
+                            " AND dropped_at IS NULL AND payload = 'v'") == 1);
+    CHECK(count_u(pool, "id = " + std::to_string(rewritten) + " AND ts > " +
+                            std::to_string(db_now_ms(pool) - 60'000)) ==
+          1); // the other transaction's write stands
+}
+
+// H7. Kills: a hook that runs before the update (it must see the changed rows), more than once,
+// with a cutoff other than the one the statement used, or that survives its own failure.
+TEST_CASE(
+    "retention guard update mode: after_delete_sql runs once, after the update, with the cutoff",
+    "[pg][store][retention-guard][update-mode][after-delete-hook]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_update_schema(pool);
+    setup_hook_log(pool);
+    setup_every_log(pool);
+    seed_u(pool, 3, 3'600'000);
+    seed_u(pool, 1, 0);
+    auto s = update_spec(60'000, 100, MissingAnchorPolicy::Proceed);
+
+    SECTION("once, with the cutoff the statement used") {
+        s.after_delete_sql = kHookSql;
+        const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+        CHECK_FALSE(r.error);
+        CHECK(r.deleted == 3);
+        const auto cutoffs = hook_cutoffs(pool);
+        REQUIRE(cutoffs.size() == 1);
+        const auto anchor = meta_value(pool, "t_last_pass_now");
+        REQUIRE(anchor.has_value());
+        CHECK(cutoffs[0] == *anchor - 60'000);
+    }
+    SECTION("after the update: the hook sees every changed row") {
+        s.after_delete_sql = kHookDroppedCountSql;
+        const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+        CHECK_FALSE(r.error);
+        const auto log = every_log(pool);
+        REQUIRE(log.size() == 1);
+        CHECK(log[0].first == "hook");
+        CHECK(log[0].second == 3);
+    }
+    SECTION("a failing hook undoes the update and reports the error") {
+        s.after_delete_sql =
+            "INSERT INTO rg_test.hook_log (cutoff) VALUES ($1::bigint / 0)"; // division by zero
+        const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+        CHECK(r.error);
+        CHECK(r.deleted == 0);
+        CHECK(count_u_changed(pool) == 0);
+        CHECK(count_u_intact(pool) == 4);
+        CHECK_FALSE(meta_value(pool, "t_last_pass_now").has_value());
+    }
+}
+
+// H8. Kills: a default that is not empty, an empty SET that stops deleting, and (pinning the
+// documented contract) the loss of the reselection a SET that leaves the timestamp expression
+// unchanged causes.
+TEST_CASE("retention guard update mode: an empty SET still deletes, and a SET that does not move "
+          "the timestamp reselects",
+          "[pg][store][retention-guard][update-mode]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_update_schema(pool);
+    seed_u(pool, 3, 3'600'000);
+    seed_u(pool, 1, 0);
+
+    SECTION("empty update_set_sql: the capped statement is the DELETE") {
+        auto s = update_spec(60'000, 100, MissingAnchorPolicy::Proceed);
+        s.update_set_sql = {};
+        const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+        CHECK_FALSE(r.error);
+        CHECK(r.deleted == 3);
+        CHECK(count_u(pool) == 1);
+        CHECK(count_u_changed(pool) == 0);
+    }
+    SECTION("a SET that leaves the timestamp expression unchanged selects the same rows again") {
+        auto s = update_spec(60'000, 100, MissingAnchorPolicy::Proceed);
+        s.update_set_sql = "payload = 'x'"; // violates the documented contract on purpose
+        const auto r1 = run_clock_guarded_prune(pool, s, 2000ms);
+        CHECK(r1.deleted == 3);
+        const auto r2 = run_clock_guarded_prune(pool, s, 2000ms);
+        CHECK_FALSE(r2.declined);
+        CHECK(r2.deleted == 3); // the same three rows, selected again
+        CHECK(count_u(pool, "payload = 'x'") == 3);
+        CHECK(count_u(pool) == 4);
+    }
+}
+
+// Kills: a log line that says "deleted" for an update, one that keeps saying "deleted" on a decline
+// in update mode, and any change to the wording of the delete's own lines.
+TEST_CASE(
+    "retention guard update mode: the log says changed, and the delete's wording is unchanged",
+    "[pg][store][retention-guard][update-mode]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    const auto fresh = [&] {
+        setup_update_schema(pool);
+        seed_u(pool, 3, 3'600'000);
+        seed_u(pool, 1, 0);
+    };
+    // One pass under a capture; the log text is read after the capture has stopped.
+    const auto logged = [&](const ClockGuardedPruneSpec& s) {
+        yuzu::test::LogCapture capture;
+        const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+        capture.stop();
+        return std::make_pair(r, capture.text());
+    };
+
+    fresh();
+    const auto [changed, changed_log] =
+        logged(update_spec(60'000, 100, MissingAnchorPolicy::Proceed));
+    REQUIRE(changed.deleted == 3);
+    CHECK(changed_log.find("clock_guarded_prune[rg_test]: changed 3 row(s)") != std::string::npos);
+    CHECK(changed_log.find("clock_guarded_prune[rg_test]: deleted") == std::string::npos);
+
+    fresh();
+    const auto [declined, declined_log] =
+        logged(update_spec(60'000, 100, MissingAnchorPolicy::Decline));
+    REQUIRE(declined.declined);
+    CHECK(declined_log.find("retention paused this pass, changed 0 (possible clock anomaly)") !=
+          std::string::npos);
+    CHECK(declined_log.find("retention paused this pass, deleted") == std::string::npos);
+
+    fresh();
+    auto del = update_spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    del.update_set_sql = {};
+    const auto [deleted, deleted_log] = logged(del);
+    REQUIRE(deleted.deleted == 3);
+    CHECK(deleted_log.find("clock_guarded_prune[rg_test]: deleted 3 row(s)") != std::string::npos);
+    CHECK(deleted_log.find("clock_guarded_prune[rg_test]: changed") == std::string::npos);
+}

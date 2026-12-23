@@ -374,7 +374,7 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
 - **Audit rows per attempt are not throttled.** Each send writes a `send_intent` and an outcome
   row. Only the pre-send holds are throttled. A vendor that keeps failing therefore gets two audit
   rows and an `attempt` row per request for each retry until the request expires. The `attempt`
-  rows are deleted with their request, 30 days after it ended (see [outbound
+  rows are deleted with their request, 180 days after it ended (see [outbound
   requests](outbound-requests.md#retention)); the audit rows stay on the audit store's retention.
 - **Alert rules are samples.** `docs/prometheus/yuzu-alerts.yml` carries a group `yuzu-outbound`
   (dead and expired requests, requests waiting for an operator, a filling queue, a sender that is
@@ -389,10 +389,11 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
   it from changing any state; they cannot stop a request it already sent.
 - A request that ends `dead` or `expired` keeps its caller key: to try again the submitter uses a new
   key.
-- Request variables are kept in plain text in the queue until the request is deleted. A request that
-  has ended is deleted 30 days after it ended, with its variable values and its `attempt` rows (one
-  per send intent, including each retry of a not-sent answer); a request that has not ended is never
-  deleted ([outbound requests](outbound-requests.md#retention)).
+- Request variables are kept in plain text in the queue until they are removed. A request that has
+  ended has its variable values removed 30 days after it ended and is deleted 180 days after it
+  ended, with its `attempt` rows (one per send intent, including each retry of a not-sent answer); a
+  request that has not ended is never changed or deleted
+  ([outbound requests](outbound-requests.md#retention)).
 - **Real-socket cases beyond the transport tests are not covered.** The sender's tests run it over a
   scripted transport and the real request store; the transport's own tests use a fake vendor.
 
