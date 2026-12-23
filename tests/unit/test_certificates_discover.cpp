@@ -1350,6 +1350,7 @@ TEST_CASE("file position: each field is refused over its bound, a guard is fourt
     part.passed = cd::kBatchCandidates;
     part.guard = std::string(cd::kPosGuardHex, 'a');
     part.passes = cd::kMaxPassSlices - 1;
+    part.piece = cd::kCursorPieceBytes;
     const std::string whole = cd::detail::encode_file_pos(part);
     const auto back = cd::detail::decode_file_pos(whole);
     REQUIRE(back.has_value());
@@ -1360,22 +1361,24 @@ TEST_CASE("file position: each field is refused over its bound, a guard is fourt
     CHECK(back->passed == 999);
     CHECK(back->guard == part.guard);
     CHECK(back->passes == 15);
+    CHECK(back->piece == cd::kCursorPieceBytes);
     CHECK(cd::detail::encode_file_pos(*back) == whole);
 
     const std::string token = whole.substr(0, whole.find('|'));
     const std::string stamp = cd::detail::stamp_text(*part.stamp);
     const std::string hex(cd::kPosGuardHex, 'a');
     const auto decodes = [&](const std::string& skip, const std::string& count, const std::string& tries,
-                             const std::string& passed, const std::string& guard, const std::string& passes) {
+                             const std::string& passed, const std::string& guard, const std::string& passes,
+                             const std::string& piece = "0") {
         return cd::detail::decode_file_pos(token + "|" + skip + "|" + stamp + "|" + count + "|" + tries + "|" + passed + "|" +
-                                           guard + "|" + passes)
+                                           guard + "|" + passes + "|" + piece)
             .has_value();
     };
     CHECK(decodes("3", "5", "1", "999", hex, "15")); // the control: the spelling is right
-    CHECK(decodes("9999999", "9999999", "2", "999", hex, "15")); // every number at its bound
+    CHECK(decodes("999999", "999999", "2", "999", hex, "15")); // every number at its bound
     CHECK(decodes("0", "0", "0", "0", "", "0"));                  // and at its least
-    CHECK_FALSE(decodes("10000000", "5", "1", "999", hex, "15")); // skip over its bound
-    CHECK_FALSE(decodes("3", "10000000", "1", "999", hex, "15")); // count over its bound
+    CHECK_FALSE(decodes("1000000", "5", "1", "999", hex, "15")); // skip over its bound
+    CHECK_FALSE(decodes("3", "1000000", "1", "999", hex, "15")); // count over its bound
     CHECK_FALSE(decodes("3", "5", "3", "999", hex, "15"));        // tries at kMaxReadTries
     CHECK_FALSE(decodes("3", "5", "1", "1000", hex, "15"));       // passed over 999
     CHECK_FALSE(decodes("3", "5", "1", "999", hex, "16"));        // passes at kMaxPassSlices
@@ -1386,6 +1389,19 @@ TEST_CASE("file position: each field is refused over its bound, a guard is fourt
         CHECK_FALSE(decodes("3", "5", "1", bad, hex, "15"));
         CHECK_FALSE(decodes("3", "5", "1", "999", hex, bad));
     }
+    // the piece is an index: 1 to 4 are the pieces under the 16 MiB ceiling, 5 would start past it
+    constexpr std::size_t kLastPiece = cd::kCursorMaxPiecedBytes / cd::kCursorPieceBytes;
+    static_assert(kLastPiece == 4 && kLastPiece * cd::kCursorPieceBytes < cd::kCursorMaxPiecedBytes &&
+                  (kLastPiece + 1) * cd::kCursorPieceBytes >= cd::kCursorMaxPiecedBytes);
+    for (std::size_t i = 1; i <= kLastPiece; ++i)
+        CHECK(decodes("3", "5", "1", "999", hex, "15", std::to_string(i)));
+    CHECK_FALSE(decodes("3", "5", "1", "999", hex, "15", std::to_string(kLastPiece + 1))); // past the ceiling
+    CHECK_FALSE(decodes("3", "5", "1", "999", hex, "15", ""));
+    CHECK_FALSE(decodes("3", "5", "1", "999", hex, "15", "-1"));
+    CHECK_FALSE(decodes("3", "5", "1", "999", hex, "15", std::to_string(cd::kCursorPieceBytes))); // an offset is not an index
+    // a piece needs the file's stamp and count: it is the place in a file the first piece was read from
+    CHECK(cd::detail::decode_file_pos(token + "|0|||0|0||0|0").has_value()); // the control: the same with no piece
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|0|||0|0||0|1").has_value());
     // the guard: exactly fourteen lower-case hex digits, and present exactly when a candidate was passed
     CHECK_FALSE(decodes("3", "5", "1", "999", std::string(cd::kPosGuardHex - 1, 'a'), "15"));
     CHECK_FALSE(decodes("3", "5", "1", "999", std::string(cd::kPosGuardHex + 1, 'a'), "15"));
@@ -1393,13 +1409,13 @@ TEST_CASE("file position: each field is refused over its bound, a guard is fourt
     CHECK_FALSE(decodes("3", "5", "1", "999", std::string(cd::kPosGuardHex, 'g'), "15"));
     CHECK_FALSE(decodes("3", "5", "1", "999", "", "15"));  // a candidate passed, nothing to check it by
     CHECK_FALSE(decodes("3", "5", "1", "0", hex, "15"));   // nothing passed, a guard for it
-    // the number of fields: seven and nine are refused
+    // the number of fields: eight and ten are refused
     CHECK_FALSE(cd::detail::decode_file_pos(whole.substr(0, whole.rfind('|'))).has_value());
     CHECK_FALSE(cd::detail::decode_file_pos(whole + "|0").has_value());
     // tests/fuzz/corpus/fuzz_cert_cursor/seed-file-position.bin is this text: the fuzz target's feed of a position
     const std::string seed =
         "fs1:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABwAAAAAAAAAJAAAAAAAAAAAAAAAAAAABAwBldGMLAAAAAAAAAAwAAAAAAAAAAAAAAAAAAAUAY2VydHM=|"
-        "3|1:2:4096:1700000000:5:1700000001:6|5|1|40|0123456789abcd|2";
+        "3|1:2:4096:1700000000:5:1700000001:6|5|1|40|0123456789abcd|2|1";
     const auto seeded = cd::detail::decode_file_pos(seed);
     REQUIRE(seeded.has_value());
     CHECK(seeded->skip == 3);
@@ -1408,6 +1424,7 @@ TEST_CASE("file position: each field is refused over its bound, a guard is fourt
     CHECK(seeded->passed == 40);
     CHECK(seeded->guard == "0123456789abcd");
     CHECK(seeded->passes == 2);
+    CHECK(seeded->piece == cd::kCursorPieceBytes);
     CHECK(cd::detail::encode_file_pos(*seeded) == seed);
     // a position at the start of a walk with nothing passed is the empty text
     CHECK(cd::detail::encode_file_pos({}).empty());

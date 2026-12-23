@@ -1,6 +1,6 @@
 /**
  * test_certificates_cursor.cpp -- the sealed cursor of the certificates actions
- * (agents/plugins/certificates/src/certificates_cursor.hpp): the version 4 body codec apart from the seal, the size
+ * (agents/plugins/certificates/src/certificates_cursor.hpp): the version 6 body codec apart from the seal, the size
  * function, and the seal around it. Pure: a state in, a body or a token out, no source and no plan.
  *
  * MUTATION NOTES (each case FAILS if the named rule is removed):
@@ -104,7 +104,7 @@ TEST_CASE("cursor codec: a source cursor and a parked cursor round-trip through 
     for (const cd::CursorState& c : {populated(), parked()}) {
         const std::string body = cd::encode_cursor_body(c);
         REQUIRE_FALSE(body.empty());
-        CHECK(static_cast<unsigned char>(body[kVersionAt]) == 5);
+        CHECK(static_cast<unsigned char>(body[kVersionAt]) == 6);
         const auto back = cd::decode_cursor_body(body);
         REQUIRE(back.has_value());
         check_same(*back, c);
@@ -117,7 +117,7 @@ TEST_CASE("cursor codec: a source cursor and a parked cursor round-trip through 
 TEST_CASE("cursor codec: another version, an unknown flag bit and a string over its bound are refused",
           "[certificates_discover]") {
     const std::string body = cd::encode_cursor_body(populated());
-    for (const unsigned char version : {0, 4, 6, 255}) {
+    for (const unsigned char version : {0, 4, 5, 7, 255}) { // 5 is the previous body layout
         std::string bad = body;
         bad[kVersionAt] = static_cast<char>(version);
         CHECK_FALSE(cd::decode_cursor_body(bad).has_value());
@@ -258,21 +258,21 @@ TEST_CASE("cursor codec: each action seals under its own label, and the token of
     // the same state and key under four labels: the mac names no label, the sealed body differs by it
     const std::array<Action, 4> actions = {{
         {"discover", cd::CursorShape{},
-        "cd1.it2+Rpor5TihFm5YailJvzJSGIeUbqS8NVl8EKP4YINUtShC2Pgh606iW/S4Sx7WHFIoLym04FO2hQxs/uIKRe"
-        "DdN1gvsfN8pxgg3KYoh6CshGPcJkdxd3/3EBT2tld1QZ/xCBwz4VlZ8hKNtsq+E5OQ.0a7e9a3ba495a961aa9a1b2"
-        "c6bcfc5be"},
+        "cd1.vS5VVcNCrqId1KK/neE7XDxO9N3hllwjnMlr7p6fdhFmO5BX4/6ZNqbBG5NssfXGrwbPQYk3k+0teKywgkG2"
+        "ne5Bm9M4Es9gd4ueON0g8usONlAcsuDUjcVoo3McdxrwhCvHy84mSwtMF3wfCFKmWDuS.f395e4cd5cd4bf1ace3"
+        "7cb1fb3a6d290"},
         {"scan", yuzu::certificates_scan::kScanCursor,
-        "cd1.byv6nC2zFRqyPJV8nLRQwZLtu6TSKro+6ne/gv+wDW5X9/PdUKvXrQ/jOvL1oEUoOJKDGAdYmu3kG6gGwtsdWW"
-        "wHQhBuMXxKezJIKHTPq8iG3ntzFDMnzMa0vhDdqcQKIDKjc6NeWukZp2ojYA6UWUFZ.0a7e9a3ba495a961aa9a1b2"
-        "c6bcfc5be"},
+        "cd1.PQPWvYJgMWHQ1Wp9OHzgJZkj/ezdSERuXet+0NRHTrMHuaV5DKLK6Q2aKW7Gc4RaIoQkkBGJQi0hPor3EfHf"
+        "vpkp8H2K20polBzvH8rJgGtavnjbFhV95BFPZGKNkXPYYtBhnTbBwKAr/L5IMgk1L/45.f395e4cd5cd4bf1ace3"
+        "7cb1fb3a6d290"},
         {"walk", yuzu::certificates_walk::kWalkCursor,
-        "cd1.wQs6HPT02DoYbU3n8TlJMfvj5V5c704Ae36pyp6e0Sx/8r+yOpHXcluv9n5gLgw95nnM15BlP4mdvzcSqQxo7J"
-        "uK+po1DTBh9EKy1v4WQmInBZ9j4vb1QRH1pEfR+PdffX2yg7EVjex6o1D/Fo7OfG4z.0a7e9a3ba495a961aa9a1b2"
-        "c6bcfc5be"},
+        "cd1.c6cTy2jqB1KlTUzz+xQ56jhdruvpUL2SGShB8SSzkrf/ZCDIXLZnFPIMPkpVcx/SWjD8oBIaBBUrnR4USehL"
+        "Rorc00TLjKy0UTTXqE4fh6ye9i6rr5NLleRxsGYbibBSEbDtUlj0aP8GbvC/MxsZW9Bd.f395e4cd5cd4bf1ace3"
+        "7cb1fb3a6d290"},
         {"protocols", cd::CursorShape{.label = yuzu::certificates_protocols::kProtocolsCursorLabel},
-        "cd1.vuSiJFuQtDh9/CiECWXI3D96ADxqJvkBzkb2GldvbiPf1zuXEAqjKnuFKW3lwuqw0B7VRSMBpYlhhZ51QtCxCD"
-        "VwRQ35gPMr1CZVkw5BmmhxVYeWf0gT3SnnP9EnET+FX5H8EqHnz2Gryqc/iU4nhbuB.0a7e9a3ba495a961aa9a1b2"
-        "c6bcfc5be"},
+        "cd1.L8VlH3upDoqkToINJrtNEbG1oTw2f00P0pKOYLc5K0ZRVea+RfA9eFC4SB9J8Jc3R4Nu2gfWY7U+IO5vi9Hf"
+        "mmpa8gpyyiRp9BUyfq49DjB9UcV+yyltasMaO92keMtMrCQz/NNWbsksUZGoCg5t/Z7t.f395e4cd5cd4bf1ace3"
+        "7cb1fb3a6d290"},
     }};
     for (std::size_t i = 0; i < actions.size(); ++i) {
         INFO(actions[i].name);
@@ -315,12 +315,12 @@ TEST_CASE("cursor codec: the fuzz corpus seeds are the tokens the harness key se
     parked_stage.sequence = 9;
     const std::array<std::pair<cd::CursorState, std::string_view>, 2> seeds = {{
         {first,
-            "cd1.9uF4tpog9tzGno3z9vcs66hsmXLXnqI2Gu49MwxYRp1Tmgxrt0xL39m4DepGoiaOCTKKyaUl37oFn2MTz2Q5av"
-            "0XeXgTOTAkm/wDBQQ6qt843WO5mNzuqDh4m4bRL+QXOD2Pqv9YzQgBBC8jBqU/Ox1CRVq4GKsTbw==.f4a55893ceb"
-            "c0780fc3d35db5fb20eb9"},
+        "cd1.dD7UrL72wHv72W7ZzVG+k4q0WzSWw8frwA0RUUuOxWe3yX8CdOD+Q3nLz6yMncNfXXSM0FhacJdmIpNYEpob"
+        "aWH72lTTmPUbQ43gwM0xEtQ3N6BwGs9Pu4TdmLsCmvupTinr9nxWVJUgwyQaYbqkHz9t2D0pQ/VHcg==.32ec466"
+        "e4491eb50e0d57e1b90b067b3"},
         {parked_stage,
-            "cd1.B5CLew1oxaRdhKR+0CgihH7G1SQyKJNTW97gZMlwPSM/WV2lkKFgb1YbsjDgr8aL/zHF5EpfQ3IMSXB9vvraes"
-            "AnVTPtzxQ8d1ejUX1MoYed1qYHSw==.c50b6a3bf64079d2c34ee319e3e75c5a"},
+        "cd1.BydbOORzXeSib8xes05nAPbA+8eO+Jka6yCA2HV6Y8wXPrv5HwFsb46E4JiSU08QBTV8z0efO2mdP4n9h0TP"
+        "MG1EXNkxYu8qpqhBtOrivaR9Yixezg==.63cb8aabc95291f671df9667798203da"},
     }};
     for (const auto& [state, token] : seeds) {
         CHECK(cd::encode_cursor(state, fixed_key(0x5a)) == token);
@@ -331,4 +331,48 @@ TEST_CASE("cursor codec: the fuzz corpus seeds are the tokens the harness key se
         REQUIRE(back.has_value());
         check_same(*back, state);
     }
+}
+
+TEST_CASE("cursor position: a piece suffix is `+<offset>@<id>` with a canonical offset and a 64-digit id, and nothing else",
+          "[certificates_discover][pieces]") {
+    const std::string id(64, 'a');
+    const std::string floor = "0123#2@" + std::string(64, 'b') + "/3";
+    // text with no suffix comes back whole, whatever it holds
+    for (const std::string_view plain : {std::string_view{}, std::string_view{"abc"}, std::string_view{floor}}) {
+        const auto split = cd::detail::split_piece_suffix(plain);
+        REQUIRE(split.has_value());
+        CHECK(split->position == plain);
+        CHECK(split->offset == 0);
+        CHECK(split->id.empty());
+    }
+    // the suffix and the text before it, for every piece of the largest object
+    for (std::size_t offset = cd::kCursorPieceBytes; offset < cd::kCursorMaxPiecedBytes; offset += cd::kCursorPieceBytes) {
+        const std::string text = floor + cd::detail::piece_suffix(offset, id);
+        const auto split = cd::detail::split_piece_suffix(text);
+        REQUIRE(split.has_value());
+        CHECK(split->position == floor);
+        CHECK(split->offset == offset);
+        CHECK(split->id == id);
+    }
+    CHECK(cd::detail::split_piece_suffix(cd::detail::piece_suffix(cd::kCursorPieceBytes, id))->position.empty());
+    // the largest piece offset is the last multiple under the ceiling: 4 pieces fit, so the offsets are 1 to 4 pieces
+    CHECK(cd::detail::split_piece_suffix(cd::detail::piece_suffix(4 * cd::kCursorPieceBytes, id)).has_value());
+    CHECK_FALSE(cd::detail::split_piece_suffix(cd::detail::piece_suffix(cd::kCursorMaxPiecedBytes, id)).has_value());
+    CHECK_FALSE(cd::detail::split_piece_suffix(cd::detail::piece_suffix(5 * cd::kCursorPieceBytes, id)).has_value());
+    // refused: zero, a number that is not a multiple, a non-canonical number, no id, a short, long or upper-case id
+    const auto refused = [&](const std::string& suffix) { return !cd::detail::split_piece_suffix(floor + suffix).has_value(); };
+    CHECK(refused("+0@" + id));
+    CHECK(refused("+" + std::to_string(cd::kCursorPieceBytes + 1) + "@" + id));
+    CHECK(refused("+0" + std::to_string(cd::kCursorPieceBytes) + "@" + id));
+    CHECK(refused("+-" + std::to_string(cd::kCursorPieceBytes) + "@" + id));
+    CHECK(refused("+" + std::to_string(cd::kCursorPieceBytes)));
+    CHECK(refused("+" + std::to_string(cd::kCursorPieceBytes) + "@"));
+    CHECK(refused("+" + std::to_string(cd::kCursorPieceBytes) + "@" + id.substr(1)));
+    CHECK(refused("+" + std::to_string(cd::kCursorPieceBytes) + "@" + id + "a"));
+    CHECK(refused("+" + std::to_string(cd::kCursorPieceBytes) + "@" + std::string(64, 'A')));
+    CHECK(refused("+" + std::to_string(cd::kCursorPieceBytes) + "@" + std::string(64, 'g')));
+    CHECK(refused("+" + std::to_string(cd::kCursorPieceBytes) + "@" + id + "+" + std::to_string(cd::kCursorPieceBytes) + "@" + id.substr(1)));
+    // the cursor's constants are the row layer's
+    CHECK(cd::kCursorPieceBytes == yuzu::shared::cert::kPieceBytes);
+    CHECK(cd::kCursorMaxPiecedBytes == yuzu::shared::cert::kMaxPiecedObjectBytes);
 }

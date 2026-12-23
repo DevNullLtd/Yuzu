@@ -30,7 +30,12 @@ inline constexpr std::size_t kMaxPositionBytes = 4096;
 inline constexpr std::size_t kMaxCursorBytes = 12 * 1024;
 inline constexpr std::string_view kCursorPrefix = "cd1";
 inline constexpr std::string_view kCursorLabel = "yuzu.certificates.discover.cursor";
-inline constexpr unsigned char kCursorVersion = 5;
+inline constexpr unsigned char kCursorVersion = 6;
+/// The bytes of one piece of an object over 4 MiB, and the most an object delivered in pieces is: the row layer's kPieceBytes
+/// and kMaxPiecedObjectBytes (cert_rows.hpp), pinned equal by static_asserts in certificates_discover.hpp, which the cursor
+/// codec does not include.
+inline constexpr std::size_t kCursorPieceBytes = 85u * 48 * 1024;
+inline constexpr std::size_t kCursorMaxPiecedBytes = 16u * 1024 * 1024;
 /// The most bytes a source key takes (a source id is written to its coverage row at most this long) and a source kind.
 inline constexpr std::size_t kMaxSourceKeyBytes = 256;
 inline constexpr std::size_t kMaxSourceKindBytes = 64;
@@ -252,9 +257,11 @@ inline constexpr unsigned kFlagPlanSet = 1, kFlagSourceCounted = 2, kFlagMissed 
 /// One position is tried this often before what is in the way is given up: a read the action's stop cut is read again
 /// by the next slice, and the third cut consumes the file with a gap.
 inline constexpr std::uint32_t kMaxReadTries = 3;
-/// The most the skip and the count of a file position hold, in digits seven: a file gives far fewer objects, and the text
-/// bound keeps a decoded position inside the sealed size the walk's cursor is sized for (certificates_walk.hpp).
-inline constexpr std::size_t kMaxFilePosCount = 9'999'999;
+/// The most the skip and the count of a file position hold, in digits six: a file gives far fewer objects (kMaxCertsPerSource),
+/// and the text bound keeps a decoded position inside the sealed size the walk's cursor is sized for (certificates_walk.hpp:
+/// it sizes the position with skip and count of seven digits and no piece field, which is the length of this one: the piece
+/// field's separator and digit are the two digits the skip and the count give up).
+inline constexpr std::size_t kMaxFilePosCount = 999'999;
 /// Name-qualified candidates one walk of the file source passes before it ends at the walker's own position: the most
 /// `passed` of a position holds (three digits).
 inline constexpr std::size_t kBatchCandidates = 999;
@@ -295,6 +302,11 @@ struct FilePos {
     std::string guard{}; ///< kPosGuardHex lower-case hex, set exactly when `passed` is
     /// Slices in a row that spent a kept directory pass and moved nothing else (kMaxPassSlices).
     std::uint32_t passes = 0;
+    /// The byte offset into the object at `skip` (the first object, for a skip of zero) that this position delivers next: a
+    /// multiple of kCursorPieceBytes under kCursorMaxPiecedBytes, zero for a position at an object's start. Nonzero only with
+    /// a stamp and a count: the file is the one the first piece was read from, or it is read again from its start. The text
+    /// of a position carries it as the piece's index (offset / kCursorPieceBytes), one digit.
+    std::size_t piece = 0;
 };
 
 inline constexpr fsr::QueryHash kZeroQuery{};
@@ -334,47 +346,52 @@ inline constexpr fsr::QueryHash kZeroQuery{};
 }
 
 [[nodiscard]] inline std::string encode_file_pos(const FilePos& p) {
-    if (p.pos == fsr::Position{} && p.skip == 0 && !p.stamp && p.tries == 0 && p.passed == 0 && p.passes == 0)
+    if (p.pos == fsr::Position{} && p.skip == 0 && !p.stamp && p.tries == 0 && p.passed == 0 && p.passes == 0 && p.piece == 0)
         return {};
     fsr::Cursor c;
     c.query_hash = kZeroQuery;
     c.position = p.pos;
     return fsr::encode_cursor(c) + "|" + std::to_string(p.skip) + "|" +
            (p.stamp ? stamp_text(*p.stamp) + "|" + std::to_string(p.count) : std::string{"|"}) + "|" +
-           std::to_string(p.tries) + "|" + std::to_string(p.passed) + "|" + p.guard + "|" + std::to_string(p.passes);
+           std::to_string(p.tries) + "|" + std::to_string(p.passed) + "|" + p.guard + "|" + std::to_string(p.passes) + "|" +
+           std::to_string(p.piece / kCursorPieceBytes);
 }
 
-/// `<fs1 token>|<skip>|<file stamp>|<objects the file gave>|<tries>|<passed>|<guard>|<passes>`, eight fields. The stamp and
-/// the count are both set or both empty, the guard is empty exactly when `passed` is zero, and every number is an unsigned
+/// `<fs1 token>|<skip>|<file stamp>|<objects the file gave>|<tries>|<passed>|<guard>|<passes>|<piece>`, nine fields. The stamp
+/// and the count are both set or both empty, the guard is empty exactly when `passed` is zero, and every number is an unsigned
 /// decimal under its own bound: skip and count kMaxFilePosCount, tries kMaxReadTries, passed kBatchCandidates, passes
-/// kMaxPassSlices. Anything else, and a ninth field, is refused.
+/// kMaxPassSlices, piece the index of a piece (its offset over kCursorPieceBytes, under kCursorMaxPiecedBytes) that needs the
+/// stamp. Anything else, and a tenth field, is refused.
 [[nodiscard]] inline std::optional<FilePos> decode_file_pos(std::string_view t) {
     FilePos out;
     if (t.empty())
         return out;
-    std::array<std::string_view, 8> f;
+    std::array<std::string_view, 9> f;
     std::size_t at = 0;
-    for (std::size_t i = 0; i < 7; ++i) {
+    for (std::size_t i = 0; i < 8; ++i) {
         const std::size_t bar = t.find('|', at);
         if (bar == std::string_view::npos)
             return std::nullopt;
         f[i] = t.substr(at, bar - at);
         at = bar + 1;
     }
-    f[7] = t.substr(at);
+    f[8] = t.substr(at);
     const auto cursor = fsr::decode_cursor(f[0], kZeroQuery);
     const auto skip = parse_number<std::uint64_t>(f[1]);
     const auto tries = parse_number<std::uint64_t>(f[4]);
     const auto passed = parse_number<std::uint64_t>(f[5]);
     const auto passes = parse_number<std::uint64_t>(f[7]);
+    const auto piece = parse_number<std::uint64_t>(f[8]);
     if (!cursor || !skip || *skip > kMaxFilePosCount || !tries || *tries >= kMaxReadTries || !passed ||
-        *passed > kBatchCandidates || !passes || *passes >= kMaxPassSlices)
+        *passed > kBatchCandidates || !passes || *passes >= kMaxPassSlices || !piece || *piece * kCursorPieceBytes >= kCursorMaxPiecedBytes ||
+        (*piece != 0 && f[2].empty()))
         return std::nullopt;
     out.pos = cursor->position;
     out.skip = static_cast<std::size_t>(*skip);
     out.tries = static_cast<std::uint32_t>(*tries);
     out.passed = static_cast<std::size_t>(*passed);
     out.passes = static_cast<std::uint32_t>(*passes);
+    out.piece = static_cast<std::size_t>(*piece) * kCursorPieceBytes;
     if (f[2].empty() != f[3].empty())
         return std::nullopt;
     if (!f[2].empty()) {
@@ -389,6 +406,38 @@ inline constexpr fsr::QueryHash kZeroQuery{};
         return std::nullopt;
     out.guard = std::string(f[6]);
     return out;
+}
+
+/// A keyed or indexed position that stands inside an object delivered in pieces: the position the source would have had at the
+/// object, then `+<offset>@<object id>`.
+struct PiecePos {
+    std::string_view position; ///< the position before the suffix (the whole text when there is none)
+    std::size_t offset = 0;    ///< a canonical nonzero multiple of kCursorPieceBytes under kCursorMaxPiecedBytes; zero: no suffix
+    std::string_view id;       ///< 64 lower-case hex digits; empty with no suffix
+};
+
+[[nodiscard]] inline std::string piece_suffix(std::size_t offset, std::string_view id) {
+    return "+" + std::to_string(offset) + "@" + std::string(id);
+}
+
+/// Splits the piece suffix off a keyed or indexed position. Text with no `+` is returned whole. A suffix that is not exactly
+/// `+<offset>@<id>` (an offset that is not canonical decimal, zero, not a multiple of the piece size or not under the ceiling,
+/// an id that is not 64 lower-case hex digits) answers nullopt.
+[[nodiscard]] inline std::optional<PiecePos> split_piece_suffix(std::string_view position) {
+    const std::size_t plus = position.rfind('+');
+    if (plus == std::string_view::npos)
+        return PiecePos{position, 0, {}};
+    const std::string_view rest = position.substr(plus + 1);
+    const std::size_t at = rest.find('@');
+    if (at == std::string_view::npos)
+        return std::nullopt;
+    const std::string_view digits = rest.substr(0, at), id = rest.substr(at + 1);
+    const auto offset = parse_number<std::uint64_t>(digits);
+    const bool hex = std::ranges::all_of(id, [](char ch) { return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'); });
+    if (!offset || *offset == 0 || *offset >= kCursorMaxPiecedBytes || *offset % kCursorPieceBytes != 0 || digits.front() == '0' ||
+        id.size() != 64 || !hex)
+        return std::nullopt;
+    return PiecePos{position.substr(0, plus), static_cast<std::size_t>(*offset), id};
 }
 
 } // namespace detail
