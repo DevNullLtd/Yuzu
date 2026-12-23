@@ -13,6 +13,19 @@
  * bytes, and a count past the buffer is `failed`, never clamped. The stamp is taken after the get, so an answer
  * holds at the stamp the file had when the get returned.
  *
+ * A WRITE sets the one attribute with ONE fsetxattr, and only over the file the caller's hash described: the
+ * value is refused before any call when it is empty or longer than the buffer; the stamp must equal the hash's
+ * stamp; the attribute is read and, when it already holds exactly these bytes, nothing is set (`kept`); the stamp
+ * is taken again; and the stop point and then the stop flag are read immediately before the set. After the set
+ * the stamp must still hold the hash's device, file id, size and modification time; the change time is the one
+ * field a set moves, and the stamp the write returns is the post-set stamp.
+ *
+ * THE STOP POINT AND THE STOP FLAG DECIDE WHETHER THE ONE SET STARTS. They are not a completion guarantee: a set
+ * already entered is not recalled, and it can land after the caller was told it timed out. A set that is made is
+ * answered as made, and neither the clock nor the flag is read again after it. A late set moves the change time
+ * only, and the caller records no digest from it, so the next hash of that file reads the stored bytes, finds
+ * them equal and sets nothing (`kept`), or sets once when the bytes differ.
+ *
  * WHAT THE FLOWS ARE. Pure functions over an `Ops` the caller supplies (get, set, stamp, now): no call is made
  * here, so every host tests them over fakes. Every flow is noexcept: a throw from an op answers `failed`.
  *
@@ -26,6 +39,7 @@
 #include <fs_read.hpp>
 
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -81,6 +95,27 @@ struct MacTagVolume {
     return WalkTagKind::none;
 }
 
+/// The closed kind of the errno of a refused set: the account's rights (EACCES, EPERM), a read-only volume
+/// (EROFS), a full attribute space or a value too large for it (ENOSPC, E2BIG), and a volume that keeps no
+/// attribute (ENOTSUP). Any other errno is `failed`.
+[[nodiscard]] constexpr WalkTagKind tag_kind_of_errno(int err) noexcept {
+    switch (err) {
+    case EACCES:
+    case EPERM:
+        return WalkTagKind::access_denied;
+    case EROFS:
+        return WalkTagKind::read_only;
+    case ENOSPC:
+    case E2BIG:
+        return WalkTagKind::ea_limit;
+    case ENOTSUP:
+        return WalkTagKind::unsupported;
+    default:
+        break;
+    }
+    return WalkTagKind::failed;
+}
+
 /// The tag attribute of the file, over `ops`: `ops.get(buffer, size)` is the one fgetxattr, answering an
 /// XattrGet, and `ops.stamp()` the file's stamp (an optional). Never throws.
 template <class Ops>
@@ -112,6 +147,55 @@ template <class Ops>
         out.value.assign(reinterpret_cast<const char*>(buffer.data()), static_cast<std::size_t>(got.count));
         out.stamp = *stamp;
         return out;
+    } catch (...) {
+        return {};
+    }
+}
+
+/// Sets the tag attribute to `value` over the file the hash described by `expected`, over `ops`: `ops.set(value)`
+/// is the one fsetxattr (0, or its errno), `ops.stamp()` the file's stamp and `ops.now()` the clock a hash's
+/// deadline reads. `stop_at` and `cancel` (null never cancels) are read once, immediately before the set, and
+/// never after it. The answer is `written` with the post-set stamp, `kept` (the attribute held these bytes; no
+/// set), `changed` (the file is not the one `expected` describes, before or after the set), `timeout` or
+/// `interrupted` (no set was made), the kind of the errno of a refused set, or `failed`. Never throws.
+template <class Ops>
+[[nodiscard]] WalkTagWrite write_tag(Ops& ops, std::string_view value, const yuzu::shared::fs_read::FileStamp& expected,
+                                     const std::atomic<bool>* cancel, Clock::time_point stop_at) noexcept {
+    try {
+        if (value.empty() || value.size() > kBufferBytes)
+            return {}; // a zero-length set would delete the attribute; nothing is asked of the OS
+        const auto before = ops.stamp();
+        if (!before)
+            return {};
+        if (!(*before == expected))
+            return {WalkTagKind::changed, {}};
+        const WalkTagAttr current = read_tag(ops);
+        if (current.state == WalkTagAttrState::failed)
+            return {};
+        if (current.state == WalkTagAttrState::value && current.value == value) {
+            if (!(current.stamp == expected))
+                return {WalkTagKind::changed, {}};
+            return {WalkTagKind::kept, current.stamp};
+        }
+        const auto again = ops.stamp();
+        if (!again)
+            return {};
+        if (!(*again == expected))
+            return {WalkTagKind::changed, {}};
+        if (ops.now() >= stop_at)
+            return {WalkTagKind::timeout, {}};
+        if (cancel != nullptr && cancel->load(std::memory_order_acquire))
+            return {WalkTagKind::interrupted, {}};
+        if (const int err = ops.set(value); err != 0) // the one set: no clock and no flag is read after it
+            return {tag_kind_of_errno(err), {}};
+        const auto after = ops.stamp();
+        if (!after)
+            return {};
+        // the set moves the change time; a file that moved in any other way is not the one the hash described
+        if (after->dev != expected.dev || after->id != expected.id || after->size != expected.size ||
+            after->mtime_s != expected.mtime_s || after->mtime_ns != expected.mtime_ns)
+            return {WalkTagKind::changed, {}};
+        return {WalkTagKind::written, *after};
     } catch (...) {
         return {};
     }
