@@ -2159,6 +2159,12 @@ void GuardianEngine::set_ack_drain_after_accounting_hook_for_test(
         });
 }
 
+void GuardianEngine::set_ack_clock_for_test(
+    std::function<std::chrono::steady_clock::time_point()> clock) {
+    std::lock_guard lock(mtx_);
+    ack_ledger_->set_clock_for_test(std::move(clock));
+}
+
 bool GuardianEngine::ack_latched_for_test() const {
     std::lock_guard lock(mtx_);
     return ack_ledger_->latched_failure_for_test();
@@ -2299,6 +2305,7 @@ GuardianHealthStats GuardianEngine::spark_claim_health_stats() const { // #5404
     s.ack_maint_exceptions = ack_maint_exceptions();
     s.rules_skipped = rules_skipped();
     s.rules_rebuilt_unhealthy = rules_rebuilt_unhealthy();
+    s.valve_forced_reapplies = valve_forced_reapplies();
     return s;
 }
 
@@ -2476,10 +2483,25 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
     // and a rule that is not healthy is rebuilt (#4415, described in the comment above this
     // check). Storm cases S1 to S7 in test_guardian_spark_reapply_skip_engine.cpp pin this for
     // three flagged pushes in a row.
-    if (!push.emit_verdicts() && spark_runtime_ &&
-        ack_ledger_->decide_retry(push.policy_generation(), content_id, push.full_sync(),
-                                  *spark_runtime_) == GuardianArmAckLedger::RetryDecision::Suppress)
-        return ack_ledger_->applied_count();
+    if (!push.emit_verdicts() && spark_runtime_) {
+        if (ack_ledger_->decide_retry(push.policy_generation(), content_id, push.full_sync(),
+                                      *spark_runtime_) ==
+            GuardianArmAckLedger::RetryDecision::Suppress)
+            return ack_ledger_->applied_count();
+        // #10475: a Reapply the safety valve forced is otherwise indistinguishable from any
+        // other; say so, once per forced push (a Suppress logs nothing, above). Counted at the
+        // decision, before begin_*_application(): a push that then fails there is retried and
+        // decided (and counted) again, a deliberate over-count on that rare path.
+        if (const auto forced = ack_ledger_->last_valve_force()) {
+            valve_forced_reapplies_.fetch_add(1, std::memory_order_relaxed);
+            spdlog::info("Guardian: retry-suppression valve forced a Reapply (cause={}, "
+                         "suppressed {} of {}, application age {} s of {} s)",
+                         forced->cause == GuardianArmAckLedger::ValveForce::Cause::Age ? "age"
+                                                                                       : "count",
+                         forced->suppressed, kWedgeSuppressMaxDecisions, forced->age.count(),
+                         kWedgeSuppressMaxAge.count());
+        }
+    }
 
     // A push identical to the last one applied, while this agent still reports another
     // generation, is taken for the server retrying: it must not restart a given-up fix
