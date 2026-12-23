@@ -11,6 +11,8 @@
 
 #include "../test_helpers.hpp"
 
+#include <yuzu/metrics.hpp>
+
 #include <libpq-fe.h>
 
 #include <optional>
@@ -285,4 +287,119 @@ TEST_CASE("ProtectionStore: an empty agent id is refused", "[protection_store][p
     PROT_SHARED(store, pool);
     CHECK_FALSE(store.replace_report("", "h", full_report()));
     CHECK(store.touch_if_current("", "h") == ProtectionTouch::degraded);
+}
+
+TEST_CASE("ProtectionStore: snapshot round-trips every column", "[protection_store][pg]") {
+    PROT_SHARED(store, pool);
+    ProtectionReport r = full_report();
+    r.sections[2] = {"constrained", "plugin:partial"};
+    REQUIRE(store.replace_report("a1", "hash-1", full_report()));
+    REQUIRE(store.replace_report("a1", "hash-2", r));
+    exec(pool, "UPDATE protection_store.agent_state SET first_seen = to_timestamp(1700000000), "
+               "last_seen = to_timestamp(1700000500)");
+    exec(pool, "UPDATE protection_store.section_status SET confirmed_at = to_timestamp(1700000900) "
+               "WHERE section = 'av_status'");
+
+    auto snap = store.snapshot("a1");
+    REQUIRE(snap.has_value());
+    CHECK(snap->content_hash == "hash-2");
+    CHECK(snap->first_seen_ms == 1700000000000);
+    CHECK(snap->last_seen_ms == 1700000500000);
+    CHECK(snap->confirmed_at_ms[1] == 1700000900000);
+    CHECK(snap->confirmed_at_ms[0].has_value());
+    CHECK(snap->report.sections[0].level == "ok");
+    CHECK(snap->report.sections[0].reason.empty());
+    CHECK(snap->report.sections[2].level == "constrained");
+    CHECK(snap->report.sections[2].reason == "plugin:partial");
+    REQUIRE(snap->report.av_products.size() == 2);
+    CHECK(snap->report.av_products[0].name == "Defender");
+    CHECK(snap->report.av_products[0].state == "enabled");
+    CHECK(snap->report.av_products[1].name == "Other AV");
+    CHECK(snap->report.av_products[1].state == "snoozed");
+    REQUIRE(snap->report.av_status.has_value());
+    CHECK(snap->report.av_status->realtime == "enabled");
+    CHECK(snap->report.av_status->definitions_date == "2026-12-01");
+    // The constrained section's rows from the earlier ok report are still stored.
+    REQUIRE(snap->report.volumes.size() == 2);
+    CHECK(snap->report.volumes[0].volume == "C:");
+    CHECK(snap->report.volumes[0].state == "encrypted");
+    CHECK(snap->report.volumes[0].method == "XtsAes256");
+    CHECK(snap->report.volumes[1].volume == "D:");
+    CHECK(snap->report.volumes[1].method.empty());
+}
+
+TEST_CASE("ProtectionStore: snapshot of a section never read has no confirmation",
+          "[protection_store][pg]") {
+    PROT_SHARED(store, pool);
+    ProtectionReport r;
+    for (auto& s : r.sections)
+        s = {"unavailable", "agent:no_status_row"};
+    REQUIRE(store.replace_report("a1", "h", r));
+    auto snap = store.snapshot("a1");
+    REQUIRE(snap.has_value());
+    for (const auto& c : snap->confirmed_at_ms)
+        CHECK_FALSE(c.has_value());
+    CHECK_FALSE(snap->report.av_status.has_value());
+    CHECK(snap->report.volumes.empty());
+}
+
+TEST_CASE("ProtectionStore: snapshot of an unknown agent is not-found, a closed store is degraded",
+          "[protection_store][pg]") {
+    PROT_SHARED(store, pool);
+    auto none = store.snapshot("nobody");
+    REQUIRE_FALSE(none.has_value());
+    CHECK(none.error() == yuzu::server::ProtectionReadError::kNotFound);
+
+    // A pool whose connections cannot be made leaves the store closed: a typed outage.
+    PgPool dead{{.conninfo = "host=/nonexistent port=1 dbname=none connect_timeout=1", .size = 1}};
+    ProtectionStore closed{dead};
+    REQUIRE_FALSE(closed.is_open());
+    auto deg = closed.snapshot("a1");
+    REQUIRE_FALSE(deg.has_value());
+    CHECK(deg.error() == yuzu::server::ProtectionReadError::kDegraded);
+    CHECK_FALSE(closed.replace_report("a1", "h", full_report()));
+    CHECK(closed.touch_if_current("a1", "h") == ProtectionTouch::degraded);
+    CHECK_FALSE(closed.delete_agent("a1"));
+    CHECK_FALSE(closed.count_stale_agents(0).has_value());
+}
+
+TEST_CASE("ProtectionStore: a degraded read counts on the read-degrade metric",
+          "[protection_store][pg]") {
+    PROT_SHARED(store, pool);
+    yuzu::MetricsRegistry metrics;
+    PgPool dead{{.conninfo = "host=/nonexistent port=1 dbname=none connect_timeout=1", .size = 1}};
+    ProtectionStore closed{dead};
+    closed.set_metrics(&metrics);
+    (void)closed.snapshot("a1");
+    CHECK(metrics.counter("yuzu_inventory_read_degrade_total",
+                          {{"reason", "store_not_open"}, {"source", "protection"}})
+              .value() == 1);
+}
+
+TEST_CASE("ProtectionStore: delete_agent erases all five tables and leaves other agents",
+          "[protection_store][pg]") {
+    PROT_SHARED(store, pool);
+    REQUIRE(store.replace_report("a1", "h1", full_report()));
+    REQUIRE(store.replace_report("a2", "h2", full_report()));
+    REQUIRE(store.delete_agent("a1"));
+    for (const char* t : {"agent_state", "section_status", "av_product", "av_status",
+                          "encryption_volume"}) {
+        CHECK(count(pool, t, "a1") == "0");
+        CHECK(count(pool, t, "a2") != "0");
+    }
+    // The next report of an erased agent is stored from scratch: a touch finds nothing.
+    CHECK(store.touch_if_current("a1", "h1") == ProtectionTouch::no_match);
+    CHECK_FALSE(store.delete_agent(""));
+}
+
+TEST_CASE("ProtectionStore: count_stale_agents counts only agents past the window",
+          "[protection_store][pg]") {
+    PROT_SHARED(store, pool);
+    REQUIRE(store.replace_report("old", "h", full_report()));
+    REQUIRE(store.replace_report("new", "h", full_report()));
+    exec(pool, "UPDATE protection_store.agent_state SET last_seen = to_timestamp(1000) "
+               "WHERE agent_id = 'old'");
+    CHECK(store.count_stale_agents(2000) == 1);
+    CHECK(store.count_stale_agents(500) == 0);
+    CHECK(store.count_stale_agents(4'000'000'000) == 2);
 }

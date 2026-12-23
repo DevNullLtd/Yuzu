@@ -25,7 +25,16 @@
 
 #include "protection_ingestion.hpp" // ProtectionReport and its row types
 
+#include <array>
+#include <cstdint>
+#include <expected>
+#include <optional>
+#include <string>
 #include <string_view>
+
+namespace yuzu {
+class MetricsRegistry;
+}
 
 namespace yuzu::server::pg {
 class PgPool;
@@ -40,6 +49,24 @@ enum class ProtectionTouch {
     degraded, ///< the store or the statement failed: nothing is known
 };
 
+/// A read that did not produce a record: `kNotFound` = the agent has never stored a report (a
+/// normal answer), `kDegraded` = the store could not answer (an outage; never an empty record).
+enum class ProtectionReadError { kNotFound, kDegraded };
+
+/// One agent's stored protection record, read in one REPEATABLE READ transaction. Times are server
+/// receipt time in epoch milliseconds, never an agent clock.
+struct ProtectionSnapshot {
+    std::string content_hash;
+    std::int64_t first_seen_ms{0};
+    std::int64_t last_seen_ms{0};
+    /// Per section, in `kProtectionSectionNames` order: when its rows were last confirmed, nullopt
+    /// when they never were (the section has never been read in full).
+    std::array<std::optional<std::int64_t>, 3> confirmed_at_ms;
+    /// The stored levels, reasons and rows. A section's rows are whatever was last stored for it,
+    /// whatever its level says now: read the level with `confirmed_at_ms`.
+    ProtectionReport report;
+};
+
 class ProtectionStore {
 public:
     /// Borrows the shared pool and runs the `protection_store` migration on a pinned lease.
@@ -51,6 +78,10 @@ public:
     ProtectionStore& operator=(const ProtectionStore&) = delete;
 
     [[nodiscard]] bool is_open() const noexcept { return open_; }
+
+    /// Wire a metrics registry for the read-degrade counter
+    /// (`yuzu_inventory_read_degrade_total{source="protection"}`). Optional; null = no counter.
+    void set_metrics(yuzu::MetricsRegistry* m) noexcept { metrics_ = m; }
 
     /// Store one accepted report for `agent_id` in ONE transaction under the agent's advisory
     /// lock: upsert the header (hash verbatim, `first_seen` kept, `last_seen` = now), upsert each
@@ -66,8 +97,24 @@ public:
     [[nodiscard]] ProtectionTouch touch_if_current(std::string_view agent_id,
                                                    std::string_view content_hash);
 
+    /// The agent's stored record. `kNotFound` when it has none, `kDegraded` on a closed store, an
+    /// empty id's lookup failure, a lease timeout or a SQL failure.
+    [[nodiscard]] std::expected<ProtectionSnapshot, ProtectionReadError>
+    snapshot(std::string_view agent_id);
+
+    /// Decommission erasure: the header and, by cascade, every section and row of the agent, in
+    /// one transaction under the same advisory lock the writes take. False on an empty id, a
+    /// closed store or a failed commit (the cascade records that as a failed erasure).
+    [[nodiscard]] bool delete_agent(std::string_view agent_id);
+
+    /// Agents whose `last_seen` is older than `stale_before_secs` (epoch seconds), for the
+    /// staleness gauge. Short lease and a per-statement cap so a metrics sweep never stalls on
+    /// it; nullopt on any failure.
+    [[nodiscard]] std::optional<std::int64_t> count_stale_agents(std::int64_t stale_before_secs);
+
 private:
     pg::PgPool& pool_;
+    yuzu::MetricsRegistry* metrics_{nullptr};
     bool open_{false};
 };
 

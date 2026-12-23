@@ -6,11 +6,17 @@
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 
+#include <yuzu/metrics.hpp>
+
 #include <libpq-fe.h>
 #include <spdlog/spdlog.h>
 
+#include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <system_error>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,6 +31,9 @@ constexpr const char* kStoreName = "protection_store";
 // the gateway ProxyInventory), so they give up fast on a saturated pool; the agent resends next
 // cycle.
 constexpr std::chrono::milliseconds kIngestAcquireTimeout{500};
+constexpr std::chrono::milliseconds kQueryAcquireTimeout{3000};
+// The staleness count may run on a shared serial sweep: a short acquire and a per-statement cap.
+constexpr std::chrono::milliseconds kStaleCountAcquireTimeout{250};
 
 const std::vector<pg::PgMigration>& migrations() {
     // Unqualified DDL: the runner sets `search_path` to the store schema for the migration
@@ -72,6 +81,51 @@ const std::vector<pg::PgMigration>& migrations() {
 }
 
 using Params = std::vector<std::string>;
+
+// ── Read-degrade observability (#1675 convention) ────────────────────────────
+constexpr const char* kReasonStoreNotOpen = "store_not_open";
+constexpr const char* kReasonPoolTimeout = "pool_acquire_timeout";
+constexpr const char* kReasonQueryError = "query_error";
+constexpr std::uint64_t kReadDegradeLogSample = 100;
+constexpr std::int64_t kDegradeEpisodeGapSecs = 60;
+
+struct DegradeSampler {
+    std::atomic<std::uint64_t> count{0};
+    std::atomic<std::int64_t> last_ts{0};
+};
+
+// Counts one degraded read and says whether to log it: the first of an episode, then every
+// hundredth, so an outage cannot flood the log.
+bool note_read_degrade(yuzu::MetricsRegistry* metrics, const char* reason, DegradeSampler& s) {
+    if (metrics)
+        metrics->counter("yuzu_inventory_read_degrade_total",
+                         {{"reason", reason}, {"source", "protection"}})
+            .increment();
+    const std::int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                                 std::chrono::system_clock::now().time_since_epoch())
+                                 .count();
+    const std::int64_t prev = s.last_ts.exchange(now, std::memory_order_relaxed);
+    const std::uint64_t n = s.count.fetch_add(1, std::memory_order_relaxed) + 1;
+    return prev == 0 || (now - prev) > kDegradeEpisodeGapSecs || (n % kReadDegradeLogSample) == 0;
+}
+
+std::int64_t result_i64(const pg::PgResult& res, int row, int col) {
+    const char* txt = PQgetvalue(res.get(), row, col);
+    const auto len = static_cast<std::size_t>(PQgetlength(res.get(), row, col));
+    std::int64_t v = 0;
+    std::from_chars(txt, txt + len, v);
+    return v;
+}
+
+std::optional<std::int64_t> result_opt_i64(const pg::PgResult& res, int row, int col) {
+    if (PQgetisnull(res.get(), row, col))
+        return std::nullopt;
+    return result_i64(res, row, col);
+}
+
+std::string result_str(const pg::PgResult& res, int row, int col) {
+    return PQgetvalue(res.get(), row, col);
+}
 
 bool ok_cmd(const pg::PgResult& r) {
     return r.status() == PGRES_COMMAND_OK;
@@ -251,6 +305,161 @@ ProtectionTouch ProtectionStore::touch_if_current(std::string_view agent_id,
     }
     return std::string_view(PQgetvalue(res.get(), 0, 0)) == "1" ? ProtectionTouch::touched
                                                                 : ProtectionTouch::no_match;
+}
+
+std::expected<ProtectionSnapshot, ProtectionReadError>
+ProtectionStore::snapshot(std::string_view agent_id) {
+    static DegradeSampler sampler;
+    const auto degraded = [&](const char* reason, const std::string& why) {
+        if (note_read_degrade(metrics_, reason, sampler))
+            spdlog::warn("ProtectionStore: snapshot degraded for agent={}: {}", agent_id, why);
+        return std::unexpected(ProtectionReadError::kDegraded);
+    };
+    if (!open_)
+        return degraded(kReasonStoreNotOpen, "store not open");
+    if (agent_id.empty())
+        return std::unexpected(ProtectionReadError::kNotFound);
+
+    // One REPEATABLE READ transaction, so a replace or erasure landing between the reads cannot
+    // pair rows from one report with a status from another.
+    ProtectionSnapshot snap;
+    bool found = false;
+    std::string error_msg;
+    const std::string id{agent_id};
+    const bool ok = pool_.with_txn_for(kQueryAcquireTimeout, [&](PGconn* c) -> bool {
+        pg::PgResult iso{PQexec(c, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")};
+        if (iso.status() != PGRES_COMMAND_OK) {
+            error_msg = std::string("isolation: ") + PQerrorMessage(c);
+            return false;
+        }
+        pg::PgResult hdr = pg::exec_params(
+            c,
+            "SELECT content_hash, (extract(epoch from first_seen)*1000)::bigint, "
+            "(extract(epoch from last_seen)*1000)::bigint "
+            "FROM protection_store.agent_state WHERE agent_id = $1",
+            Params{id});
+        if (hdr.status() != PGRES_TUPLES_OK) {
+            error_msg = std::string("header: ") + PQerrorMessage(c);
+            return false;
+        }
+        if (PQntuples(hdr.get()) == 0)
+            return true; // never stored: found stays false
+        found = true;
+        snap.content_hash = result_str(hdr, 0, 0);
+        snap.first_seen_ms = result_i64(hdr, 0, 1);
+        snap.last_seen_ms = result_i64(hdr, 0, 2);
+
+        // A section the header has no row for cannot occur (replace_report writes all three);
+        // the default level keeps such a record from reading as healthy.
+        for (auto& s : snap.report.sections)
+            s.level = "unavailable";
+        pg::PgResult sec = pg::exec_params(
+            c,
+            "SELECT section, level, reason, (extract(epoch from confirmed_at)*1000)::bigint "
+            "FROM protection_store.section_status WHERE agent_id = $1",
+            Params{id});
+        if (sec.status() != PGRES_TUPLES_OK) {
+            error_msg = std::string("sections: ") + PQerrorMessage(c);
+            return false;
+        }
+        for (int i = 0; i < PQntuples(sec.get()); ++i) {
+            const std::string name = result_str(sec, i, 0);
+            for (std::size_t k = 0; k < kProtectionSectionNames.size(); ++k) {
+                if (name != kProtectionSectionNames[k])
+                    continue;
+                snap.report.sections[k] = {result_str(sec, i, 1), result_str(sec, i, 2)};
+                snap.confirmed_at_ms[k] = result_opt_i64(sec, i, 3);
+            }
+        }
+        pg::PgResult prod = pg::exec_params(
+            c,
+            "SELECT name, state FROM protection_store.av_product WHERE agent_id = $1 "
+            "ORDER BY name",
+            Params{id});
+        if (prod.status() != PGRES_TUPLES_OK) {
+            error_msg = std::string("av_product: ") + PQerrorMessage(c);
+            return false;
+        }
+        for (int i = 0; i < PQntuples(prod.get()); ++i)
+            snap.report.av_products.push_back({result_str(prod, i, 0), result_str(prod, i, 1)});
+        pg::PgResult st = pg::exec_params(
+            c,
+            "SELECT realtime, coalesce(to_char(definitions_date, 'YYYY-MM-DD'), '') "
+            "FROM protection_store.av_status WHERE agent_id = $1",
+            Params{id});
+        if (st.status() != PGRES_TUPLES_OK) {
+            error_msg = std::string("av_status: ") + PQerrorMessage(c);
+            return false;
+        }
+        if (PQntuples(st.get()) == 1)
+            snap.report.av_status = ProtectionAvStatus{result_str(st, 0, 0), result_str(st, 0, 1)};
+        pg::PgResult vol = pg::exec_params(
+            c,
+            "SELECT volume, state, method FROM protection_store.encryption_volume "
+            "WHERE agent_id = $1 ORDER BY volume",
+            Params{id});
+        if (vol.status() != PGRES_TUPLES_OK) {
+            error_msg = std::string("encryption_volume: ") + PQerrorMessage(c);
+            return false;
+        }
+        for (int i = 0; i < PQntuples(vol.get()); ++i)
+            snap.report.volumes.push_back(
+                {result_str(vol, i, 0), result_str(vol, i, 1), result_str(vol, i, 2)});
+        return true;
+    });
+    if (!ok) {
+        // An empty message means the transaction never ran: no connection inside the lease bound.
+        if (error_msg.empty())
+            return degraded(kReasonPoolTimeout, "no connection: " + pool_.last_error());
+        return degraded(kReasonQueryError, error_msg);
+    }
+    if (!found)
+        return std::unexpected(ProtectionReadError::kNotFound);
+    return snap;
+}
+
+bool ProtectionStore::delete_agent(std::string_view agent_id) {
+    if (agent_id.empty()) {
+        spdlog::warn("ProtectionStore: delete_agent called with an empty agent_id — refusing");
+        return false;
+    }
+    if (!open_)
+        return false;
+    const std::string id{agent_id};
+    // The header's foreign keys cascade to the other four tables, so one DELETE erases the agent
+    // whole. The lock is the one the writes take (decommission against an in-flight replace).
+    const bool committed = pool_.with_txn_for(kIngestAcquireTimeout, [&](PGconn* c) -> bool {
+        if (pg::exec_params(
+                c, "SELECT pg_advisory_xact_lock(hashtextextended('protection:' || $1, 0))",
+                Params{id})
+                .status() != PGRES_TUPLES_OK)
+            return false;
+        return ok_cmd(pg::exec_params(
+            c, "DELETE FROM protection_store.agent_state WHERE agent_id = $1", Params{id}));
+    });
+    if (!committed)
+        spdlog::debug("ProtectionStore: delete_agent did not commit for agent={} ({})", agent_id,
+                      pool_.last_error());
+    return committed;
+}
+
+std::optional<std::int64_t> ProtectionStore::count_stale_agents(std::int64_t stale_before_secs) {
+    if (!open_)
+        return std::nullopt;
+    std::optional<std::int64_t> result;
+    pool_.with_txn_for(kStaleCountAcquireTimeout, [&](PGconn* c) -> bool {
+        if (!ok_cmd(pg::exec_params(c, "SET LOCAL statement_timeout = '250ms'", Params{})))
+            return false;
+        pg::PgResult res = pg::exec_params(
+            c,
+            "SELECT count(*) FROM protection_store.agent_state WHERE last_seen < to_timestamp($1)",
+            Params{std::to_string(stale_before_secs)});
+        if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) != 1)
+            return false;
+        result = result_i64(res, 0, 0);
+        return true;
+    });
+    return result;
 }
 
 } // namespace yuzu::server
