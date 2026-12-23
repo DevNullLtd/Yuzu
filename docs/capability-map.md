@@ -560,6 +560,8 @@ Remediator/MRT engine versions (`security.antivirus.xprotect_status`). `av_exclu
 an unreadable field to `"unknown"` rather than guessing — the honest-empty pattern
 this claim describes is real in the source. Claim holds.)*
 
+The `protection` daily-sync source reads the `products` and `status` actions once a day and stores the answer per device on the server (`protection_store`), with a status per section; it is switched off with the plugin's kill switch.
+
 ### 9.2 Firewall Status and Rule Enumeration :white_check_mark: `T1`
 
 `firewall` plugin (cross-platform). macOS `state` reports the Application
@@ -593,6 +595,8 @@ enumeration + plain `/sys/class/block/dm-*/dm/uuid` reads (`list_luks_volumes`,
 rung 1, no subprocess), and macOS FileVault (`fdesetup` + per-APFS-volume
 `diskutil apfs list`, direct argv through the bounded subprocess runner,
 rung 2) — all three dispatched from the plugin's `state` action.
+
+The `protection` daily-sync source reads the `state` action once a day and stores the per-volume state and method per device on the server (`protection_store`); it is switched off with the plugin's kill switch.
 
 ### 9.4 Vulnerability Scanning :large_orange_diamond: `T1`
 
