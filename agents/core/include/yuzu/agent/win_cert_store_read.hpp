@@ -32,10 +32,17 @@
  * under another certificate's identity. `changed` is set when a selected identity was not met the same
  * number of times in pass 2, or the two passes counted different numbers of contexts: the store changed
  * between them, and the caller reads the page once more. The page always carries at least one item when
- * one exists above the floor, even when that item alone is over `max_bytes` (up to kMaxObjectBytes of
- * certificate: a larger one is an item with its `id` and `der_len` and no bytes); a run of identical
- * certificates longer than `max_items` is not split and gives an empty page with `more` set, which the
- * caller reports as duplicate_run_over_page.
+ * one exists above the floor, even when that item alone is over `max_bytes` (up to kMaxCertObjectBytes of
+ * certificate); a run of identical certificates longer than `max_items`, or one whose bytes no page holds,
+ * is not split and gives an empty page with `more` set, which the caller reports as duplicate_run_over_page.
+ *
+ * PIECES. A certificate over kMaxCertObjectBytes and at most kMaxCertPiecedBytes is returned as ONE WINDOW of
+ * kCertPieceBytes: `der` holds the window, `der_len` the whole object's length and `piece_offset` the window's
+ * start. The caller names the window it wants with `piece_id` and `piece_offset`: the window at `piece_offset` is
+ * copied only for a context whose RECOMPUTED identity is `piece_id`, and the window at offset 0 for any other
+ * (a store that changed since the caller read the previous piece answers from the start in the same call, never
+ * with bytes of one object under the offset of another). A larger certificate is an item with its `id` and
+ * `der_len` and no bytes.
  *
  * PROPERTIES. Ids come from CertEnumCertificateContextProperties. `cert_prop_readable` refuses, by id,
  * every property that yields or transfers a key handle or carries smart-card data; every other id is
@@ -85,6 +92,26 @@ inline constexpr std::size_t kMaxCertStoreNames = 1024;
 inline constexpr std::size_t kMaxCertProps = 64;
 inline constexpr std::size_t kMaxCertPropBytes = 64u * 1024;
 inline constexpr std::size_t kMaxCertObjectBytes = 4u * 1024 * 1024;
+/// The most one certificate delivered in pieces is, and the bytes of one piece (85 rows of 48 KiB): the row layer's
+/// kMaxPiecedObjectBytes and kPieceBytes, pinned by certificates_win_blob.hpp.
+inline constexpr std::size_t kMaxCertPiecedBytes = 16u * 1024 * 1024;
+inline constexpr std::size_t kCertPieceBytes = 85u * 48 * 1024;
+
+/// The bytes of an object of `size` that one item carries, and where they start: the whole object up to
+/// kMaxCertObjectBytes; over it and up to kMaxCertPiecedBytes the piece of kCertPieceBytes at `asked`, or at 0 when
+/// `asked` is not the start of a piece inside the object; none past kMaxCertPiecedBytes. Pure.
+struct CertWindow {
+    std::size_t offset = 0;
+    std::size_t length = 0;
+};
+[[nodiscard]] constexpr CertWindow cert_window(std::size_t size, std::size_t asked) noexcept {
+    if (size <= kMaxCertObjectBytes)
+        return {0, size};
+    if (size > kMaxCertPiecedBytes)
+        return {0, 0};
+    const std::size_t at = asked < size && asked % kCertPieceBytes == 0 ? asked : 0;
+    return {at, (std::min)(kCertPieceBytes, size - at)};
+}
 
 [[nodiscard]] constexpr const char* cert_store_location_name(CertStoreLocation l) noexcept {
     switch (l) {
@@ -187,9 +214,10 @@ struct CertStoreProp {
 
 struct CertStoreItem {
     std::string id; ///< SHA-256 of the encoded bytes, 64 lowercase hex digits
-    std::vector<std::uint8_t> der;     ///< empty when over_object_bound
-    std::uint64_t der_len = 0;
-    bool over_object_bound = false;    ///< der_len is over kMaxCertObjectBytes: not copied
+    std::vector<std::uint8_t> der;     ///< the encoded bytes, or the window of them at piece_offset; empty when over_object_bound
+    std::uint64_t der_len = 0;         ///< the whole encoding's length
+    std::uint64_t piece_offset = 0;    ///< where `der` starts in the encoding: 0, or the start of a piece of an object over kMaxCertObjectBytes
+    bool over_object_bound = false;    ///< der_len is over kMaxCertPiecedBytes: not copied
     std::uint32_t dup_index = 0;       ///< the index of this context among those with the same id, in enumeration order
     std::vector<CertStoreProp> props;  ///< every readable property but the key provider information
     bool props_cut = false;            ///< more than kMaxCertProps properties: the rest are not read
@@ -286,10 +314,13 @@ YUZU_EXPORT CertStoreNames read_cert_store_names(CertStoreLocation location, std
 
 /// One page of the store `store_name` of `location`, opened read-only and existing-only, whose ids are
 /// above `floor_id` (empty: from the start), at most `max_items` items and, past the first, about
-/// `max_bytes` of certificate bytes. `max_items` of 0 reads one. In ONE bounded call.
+/// `max_bytes` of certificate bytes. `max_items` of 0 reads one. `piece_id` and `piece_offset` name the window
+/// of a certificate over kMaxCertObjectBytes that the caller goes on from (empty and 0: none; see PIECES). In ONE
+/// bounded call.
 YUZU_EXPORT CertStorePage read_cert_store_page(CertStoreLocation location, const std::string& store_name,
                                                const std::string& floor_id, std::size_t max_items,
-                                               std::size_t max_bytes, std::chrono::milliseconds deadline);
+                                               std::size_t max_bytes, const std::string& piece_id,
+                                               std::size_t piece_offset, std::chrono::milliseconds deadline);
 
 /// The certificate of `store_name` in `location` (opened read-only and existing-only) whose SHA-1 thumbprint
 /// is `sha1`, in ONE bounded call. A `store_name` that is not valid_cert_store_name answers Completed with
@@ -327,7 +358,8 @@ namespace detail {
 
 /// The two passes. See the banner. Pure apart from the calls on `ops`.
 [[nodiscard]] inline CertStorePage page_cert_store(CertStoreOps& ops, const std::string& floor_id,
-                                                   std::size_t max_items, std::size_t max_bytes) {
+                                                   std::size_t max_items, std::size_t max_bytes,
+                                                   const std::string& piece_id, std::size_t piece_offset) {
     namespace fw = ::yuzu::shared::fs_walk;
     CertStorePage page;
     page.status = BoundedStatus::Completed;
@@ -354,17 +386,21 @@ namespace detail {
     fw::ListResult listing = selector.finish();
     page.more = listing.truncated;
 
-    // the bytes cap: keep whole runs of equal ids, at least the first
+    // the bytes cap: keep whole runs of equal ids, at least the first. A run is counted by the bytes its items carry (a
+    // window of an object over kMaxCertObjectBytes, none of one over kMaxCertPiecedBytes); a run of several such objects
+    // whose windows alone are over `max_bytes` is not held by any page, whatever its place: an empty page with `more` set.
     std::map<std::string, std::uint32_t> expected; // id -> how many contexts carry it
     std::size_t bytes = 0;
     std::size_t keep = 0;
     for (std::size_t i = 0; i < listing.entries.size();) {
         std::size_t j = i, run_bytes = 0;
+        const std::size_t window_asked = listing.entries[i].name == piece_id ? piece_offset : 0;
         while (j < listing.entries.size() && listing.entries[j].name == listing.entries[i].name) {
-            run_bytes += static_cast<std::size_t>(listing.entries[j].file_id);
+            run_bytes += cert_window(static_cast<std::size_t>(listing.entries[j].file_id), window_asked).length;
             ++j;
         }
-        if (keep != 0 && bytes + run_bytes > max_bytes) {
+        const bool several_pieced = j - i > 1 && listing.entries[i].file_id > kMaxCertObjectBytes;
+        if ((keep != 0 || several_pieced) && bytes + run_bytes > max_bytes) {
             page.more = true;
             break;
         }
@@ -394,10 +430,13 @@ namespace detail {
         item.id = id;
         item.dup_index = seen[id]++;
         item.der_len = der->size();
-        if (der->size() > kMaxCertObjectBytes)
+        const CertWindow window = cert_window(der->size(), id == piece_id ? piece_offset : 0);
+        item.piece_offset = window.offset;
+        if (der->size() > kMaxCertPiecedBytes)
             item.over_object_bound = true;
         else
-            item.der.assign(der->begin(), der->end());
+            item.der.assign(der->begin() + static_cast<std::ptrdiff_t>(window.offset),
+                            der->begin() + static_cast<std::ptrdiff_t>(window.offset + window.length));
         ops.read_props(item);
         page.items.push_back(std::move(item));
     }

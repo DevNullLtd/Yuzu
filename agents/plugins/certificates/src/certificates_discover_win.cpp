@@ -61,7 +61,7 @@ Source store_source(const LocationInfo& loc, const std::string& system_name) {
     s.kind = loc.kind;
     s.read = keyed_reader([loc, system_name, where](const std::string& floor, std::size_t items, std::size_t bytes) {
         KeyedPage page;
-        const wcs::CertStorePage read = wcs::read_cert_store_page(loc.location, system_name, floor, items, bytes,
+        const wcs::CertStorePage read = wcs::read_cert_store_page(loc.location, system_name, floor, items, bytes, {}, 0,
                                                                   wcs::kCertStorePageDeadline);
         if (const auto gap = bounded_gap(read.status)) {
             page.ok = false;

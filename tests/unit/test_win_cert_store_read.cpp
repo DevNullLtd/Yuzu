@@ -212,7 +212,7 @@ TEST_CASE("pages above a floor are disjoint and cover a 3,000-item store exactly
     for (;;) {
         FakeStore pass_store = store; // a fresh handle per page, as each call opens the store
         auto ops = pass_store.ops();
-        const auto page = win::detail::page_cert_store(ops, floor, 256, 64u * 1024 * 1024);
+        const auto page = win::detail::page_cert_store(ops, floor, 256, 64u * 1024 * 1024, "", 0);
         REQUIRE(page.status == BoundedStatus::Completed);
         CHECK(page.win_error == 0);
         CHECK_FALSE(page.changed);
@@ -242,7 +242,7 @@ TEST_CASE("a store that cannot be opened is an OS error on a Completed answer, n
           "[bounded_os_call][agent][cert_store]") {
     win::CertStoreOps ops;
     ops.open_error = 5; // ERROR_ACCESS_DENIED
-    const auto page = win::detail::page_cert_store(ops, "", 256, 1024);
+    const auto page = win::detail::page_cert_store(ops, "", 256, 1024, "", 0);
     CHECK(page.status == BoundedStatus::Completed);
     CHECK(page.win_error == 5);
     CHECK(page.items.empty());
@@ -252,7 +252,7 @@ TEST_CASE("a store that cannot be opened is an OS error on a Completed answer, n
 TEST_CASE("an empty store is an empty, complete page", "[bounded_os_call][agent][cert_store]") {
     FakeStore store;
     auto ops = store.ops();
-    const auto page = win::detail::page_cert_store(ops, "", 256, 1024);
+    const auto page = win::detail::page_cert_store(ops, "", 256, 1024, "", 0);
     CHECK(page.status == BoundedStatus::Completed);
     CHECK(page.win_error == 0);
     CHECK(page.items.empty());
@@ -269,7 +269,7 @@ TEST_CASE("a store that changes between the two passes copies nothing under an i
         // the context at ordinal 3 is replaced; by ordinal the page would hand its bytes to the old identity
         (*store.second)[3] = der_of("a different certificate altogether");
         auto ops = store.ops();
-        const auto page = win::detail::page_cert_store(ops, "", 256, 1u << 20);
+        const auto page = win::detail::page_cert_store(ops, "", 256, 1u << 20, "", 0);
         CHECK(page.changed);
         CHECK(page.items.size() == 9);
         for (const auto& it : page.items)
@@ -284,7 +284,7 @@ TEST_CASE("a store that changes between the two passes copies nothing under an i
         store.second = store.first;
         store.second->push_back(der_of("a late arrival"));
         auto ops = store.ops();
-        const auto page = win::detail::page_cert_store(ops, "", 256, 1u << 20);
+        const auto page = win::detail::page_cert_store(ops, "", 256, 1u << 20, "", 0);
         CHECK(page.changed);
         CHECK(page.items.size() == 5); // the arrival was not selected in pass 1
     }
@@ -295,7 +295,7 @@ TEST_CASE("a store that changes between the two passes copies nothing under an i
         store.second->push_back(store.first[2]);
         store.second->push_back(store.first[2]);
         auto ops = store.ops();
-        const auto page = win::detail::page_cert_store(ops, "", 256, 1u << 20);
+        const auto page = win::detail::page_cert_store(ops, "", 256, 1u << 20, "", 0);
         CHECK(page.changed);
         CHECK(page.items.size() == 5); // not 7: the page is bounded by what pass 1 selected
         std::set<std::string> ids;
@@ -308,7 +308,7 @@ TEST_CASE("a store that changes between the two passes copies nothing under an i
         store.second = store.first;
         store.second->pop_back();
         auto ops = store.ops();
-        const auto page = win::detail::page_cert_store(ops, "", 256, 1u << 20);
+        const auto page = win::detail::page_cert_store(ops, "", 256, 1u << 20, "", 0);
         CHECK(page.changed);
         CHECK(page.items.size() == 4);
     }
@@ -318,7 +318,7 @@ TEST_CASE("a store that changes between the two passes copies nothing under an i
         store.second = store.first;
         std::ranges::reverse(*store.second);
         auto ops = store.ops();
-        const auto page = win::detail::page_cert_store(ops, "", 256, 1u << 20);
+        const auto page = win::detail::page_cert_store(ops, "", 256, 1u << 20, "", 0);
         CHECK_FALSE(page.changed);
         CHECK(page.items.size() == 8);
         for (const auto& it : page.items)
@@ -331,7 +331,7 @@ TEST_CASE("one item larger than max_bytes is still returned alone, and an object
     FakeStore store;
     store.first = {Der(10000, 0x41), Der(10000, 0x42), Der(10000, 0x43)}; // each larger than max_bytes
     auto ops = store.ops();
-    const auto page = win::detail::page_cert_store(ops, "", 256, 100);
+    const auto page = win::detail::page_cert_store(ops, "", 256, 100, "", 0);
     REQUIRE(page.items.size() == 1); // the first run alone, whatever it weighs
     CHECK(page.more);
     CHECK(id_of(page.items[0].der) == page.items[0].id);
@@ -343,7 +343,7 @@ TEST_CASE("one item larger than max_bytes is still returned alone, and an object
         FakeStore again;
         again.first = store.first;
         auto o = again.ops();
-        const auto next = win::detail::page_cert_store(o, floor, 256, 100);
+        const auto next = win::detail::page_cert_store(o, floor, 256, 100, "", 0);
         if (next.items.empty())
             break;
         REQUIRE(next.items.size() == 1);
@@ -354,16 +354,152 @@ TEST_CASE("one item larger than max_bytes is still returned alone, and an object
     }
     CHECK(ids.size() == 3);
 
-    // an object over kMaxCertObjectBytes keeps its id and length and no bytes
+    // an object over kMaxCertPiecedBytes keeps its id and length and no bytes
     FakeStore huge;
-    huge.first = {Der(win::kMaxCertObjectBytes + 1, 0x42)};
+    huge.first = {Der(win::kMaxCertPiecedBytes + 1, 0x42)};
     auto ops3 = huge.ops();
-    const auto big = win::detail::page_cert_store(ops3, "", 256, 1u << 20);
+    const auto big = win::detail::page_cert_store(ops3, "", 256, 1u << 20, "", 0);
     REQUIRE(big.items.size() == 1);
     CHECK(big.items[0].over_object_bound);
     CHECK(big.items[0].der.empty());
-    CHECK(big.items[0].der_len == win::kMaxCertObjectBytes + 1);
+    CHECK(big.items[0].der_len == win::kMaxCertPiecedBytes + 1);
     CHECK(big.items[0].id.size() == 64);
+}
+
+namespace {
+
+/// An object of `n` bytes whose every byte says where it is, so a window at the wrong place is a different window.
+Der patterned(std::size_t n, std::uint8_t salt = 0) {
+    Der d(n);
+    for (std::size_t i = 0; i < n; ++i)
+        d[i] = static_cast<std::uint8_t>((i * 131 + (i >> 12) + salt) & 0xFF);
+    return d;
+}
+
+win::CertStorePage page_of(const std::vector<Der>& contents, const std::string& floor, std::size_t max_items,
+                           std::size_t max_bytes, const std::string& piece_id, std::size_t piece_offset) {
+    FakeStore store;
+    store.first = contents;
+    auto ops = store.ops();
+    return win::detail::page_cert_store(ops, floor, max_items, max_bytes, piece_id, piece_offset);
+}
+
+} // namespace
+
+TEST_CASE("cert_window: an object at the bound is whole, over it one piece at a time, over the ceiling none",
+          "[bounded_os_call][agent][cert_store][pieces]") {
+    using W = win::CertWindow;
+    const auto same = [](W a, W b) { return a.offset == b.offset && a.length == b.length; };
+    CHECK(same(win::cert_window(0, 0), W{0, 0}));
+    CHECK(same(win::cert_window(win::kMaxCertObjectBytes, 0), W{0, win::kMaxCertObjectBytes}));
+    CHECK(same(win::cert_window(win::kMaxCertObjectBytes, win::kCertPieceBytes), W{0, win::kMaxCertObjectBytes})); // whole: no piece
+    const std::size_t over = win::kMaxCertObjectBytes + 1;
+    CHECK(same(win::cert_window(over, 0), W{0, win::kCertPieceBytes}));
+    CHECK(same(win::cert_window(over, win::kCertPieceBytes), W{win::kCertPieceBytes, over - win::kCertPieceBytes}));
+    // an offset that is not the start of a piece inside the object is the first piece
+    CHECK(same(win::cert_window(over, 1), W{0, win::kCertPieceBytes}));
+    CHECK(same(win::cert_window(over, win::kCertPieceBytes + 1), W{0, win::kCertPieceBytes}));
+    CHECK(same(win::cert_window(over, 2 * win::kCertPieceBytes), W{0, win::kCertPieceBytes})); // past the end
+    CHECK(same(win::cert_window(win::kMaxCertPiecedBytes, 0), W{0, win::kCertPieceBytes}));
+    // the last piece of an object of exactly the ceiling is the short one
+    CHECK(same(win::cert_window(win::kMaxCertPiecedBytes, 4 * win::kCertPieceBytes),
+               W{4 * win::kCertPieceBytes, win::kMaxCertPiecedBytes - 4 * win::kCertPieceBytes}));
+    CHECK(same(win::cert_window(win::kMaxCertPiecedBytes + 1, 0), W{0, 0}));
+    CHECK(win::kCertPieceBytes <= win::kMaxCertObjectBytes);
+    CHECK(win::kCertPieceBytes % (48u * 1024) == 0);
+}
+
+TEST_CASE("an object over 4 MiB is a window of it, at the offset asked for the id asked for and at 0 for any other id",
+          "[bounded_os_call][agent][cert_store][pieces]") {
+    const Der whole = patterned(5u << 20);
+    const Der other = patterned(5u << 20, 7);
+    const std::string id = id_of(whole);
+    const std::string other_id = id_of(other);
+    REQUIRE(id != other_id);
+
+    const auto first = page_of({whole}, "", 256, 8u << 20, "", 0);
+    REQUIRE(first.items.size() == 1);
+    const auto& a = first.items[0];
+    CHECK_FALSE(a.over_object_bound);
+    CHECK(a.der_len == whole.size());
+    CHECK(a.piece_offset == 0);
+    CHECK(a.der == Der(whole.begin(), whole.begin() + static_cast<std::ptrdiff_t>(win::kCertPieceBytes)));
+    CHECK(a.id == id);
+
+    const auto second = page_of({whole}, "", 256, 8u << 20, id, win::kCertPieceBytes);
+    REQUIRE(second.items.size() == 1);
+    const auto& b = second.items[0];
+    CHECK(b.piece_offset == win::kCertPieceBytes);
+    CHECK(b.der_len == whole.size());
+    CHECK(b.der == Der(whole.begin() + static_cast<std::ptrdiff_t>(win::kCertPieceBytes), whole.end()));
+    Der joined = a.der;
+    joined.insert(joined.end(), b.der.begin(), b.der.end());
+    CHECK(joined == whole);
+    CHECK(id_of(joined) == id);
+
+    // the store holds another object under the id the caller went on from: the window of it is the first one
+    const auto changed = page_of({other}, "", 256, 8u << 20, id, win::kCertPieceBytes);
+    REQUIRE(changed.items.size() == 1);
+    CHECK(changed.items[0].id == other_id);
+    CHECK(changed.items[0].piece_offset == 0);
+    CHECK(changed.items[0].der == Der(other.begin(), other.begin() + static_cast<std::ptrdiff_t>(win::kCertPieceBytes)));
+    // a window asked of the other object's id is not applied to an object that is not that one
+    const auto two = page_of({whole, other}, "", 256, 16u << 20, other_id, win::kCertPieceBytes);
+    REQUIRE(two.items.size() == 2);
+    for (const auto& it : two.items)
+        CHECK(it.piece_offset == (it.id == other_id ? win::kCertPieceBytes : 0));
+    // an offset that is no piece of the object is the first piece, and a small object ignores the ask
+    CHECK(page_of({whole}, "", 256, 8u << 20, id, 12345).items[0].piece_offset == 0);
+    CHECK(page_of({whole}, "", 256, 8u << 20, id, 2 * win::kCertPieceBytes).items[0].piece_offset == 0);
+    const Der small = patterned(1000);
+    const auto flat = page_of({small}, "", 256, 8u << 20, id_of(small), win::kCertPieceBytes);
+    REQUIRE(flat.items.size() == 1);
+    CHECK(flat.items[0].der == small);
+    CHECK(flat.items[0].piece_offset == 0);
+}
+
+TEST_CASE("the ceiling of an object in pieces is exactly 16 MiB, and its last piece is the short one",
+          "[bounded_os_call][agent][cert_store][pieces]") {
+    const Der at = patterned(win::kMaxCertPiecedBytes);
+    const std::string id = id_of(at);
+    Der joined;
+    for (std::size_t off = 0; off < at.size(); off += win::kCertPieceBytes) {
+        const auto page = page_of({at}, "", 256, 8u << 20, id, off);
+        REQUIRE(page.items.size() == 1);
+        CHECK(page.items[0].piece_offset == off);
+        CHECK_FALSE(page.items[0].over_object_bound);
+        CHECK(page.items[0].der.size() == (std::min)(win::kCertPieceBytes, at.size() - off));
+        joined.insert(joined.end(), page.items[0].der.begin(), page.items[0].der.end());
+    }
+    CHECK(joined == at);
+    const Der over = patterned(win::kMaxCertPiecedBytes + 1);
+    const auto none = page_of({over}, "", 256, 8u << 20, "", 0);
+    REQUIRE(none.items.size() == 1);
+    CHECK(none.items[0].over_object_bound);
+    CHECK(none.items[0].der.empty());
+}
+
+TEST_CASE("identical objects over 4 MiB are held by a page only while their windows fit it",
+          "[bounded_os_call][agent][cert_store][pieces]") {
+    const Der whole = patterned(5u << 20);
+    // two windows of 4,080 KiB are under 8 MiB: both copies, in dup order
+    const auto two = page_of({whole, whole}, "", 256, 8u << 20, "", 0);
+    REQUIRE(two.items.size() == 2);
+    CHECK(two.items[0].dup_index == 0);
+    CHECK(two.items[1].dup_index == 1);
+    // three are not: no page holds the run, whatever its place in the store (the duplicate run over the page)
+    const auto three = page_of({whole, whole, whole}, "", 256, 8u << 20, "", 0);
+    CHECK(three.items.empty());
+    CHECK(three.more);
+    // one copy is a page of its own however small the byte cap
+    const auto one = page_of({whole}, "", 256, 100, "", 0);
+    CHECK(one.items.size() == 1);
+    // a run of them that does not fit the cap is never in a page, whichever place its id has among the others
+    const Der small = patterned(1000);
+    const std::string whole_id = id_of(whole);
+    const auto mixed = page_of({small, whole, whole}, "", 256, 5u << 20, "", 0);
+    CHECK(std::ranges::none_of(mixed.items, [&](const auto& it) { return it.id == whole_id; }));
+    CHECK(mixed.more);
 }
 
 TEST_CASE("identical certificates are never split across pages, and a run over the page is reported",
@@ -373,7 +509,7 @@ TEST_CASE("identical certificates are never split across pages, and a run over t
     store.first.push_back(store.first[0]);
     store.first.push_back(store.first[0]); // three of the same
     auto ops = store.ops();
-    const auto page = win::detail::page_cert_store(ops, "", 256, 1u << 20);
+    const auto page = win::detail::page_cert_store(ops, "", 256, 1u << 20, "", 0);
     REQUIRE(page.items.size() == 5);
     std::vector<std::uint32_t> dups;
     for (const auto& it : page.items)
@@ -386,7 +522,7 @@ TEST_CASE("identical certificates are never split across pages, and a run over t
         FakeStore s2;
         s2.first = store.first;
         auto o2 = s2.ops();
-        const auto p = win::detail::page_cert_store(o2, "", cap, 1u << 20);
+        const auto p = win::detail::page_cert_store(o2, "", cap, 1u << 20, "", 0);
         const auto in_page = std::ranges::count_if(p.items, [&](const auto& it) { return it.id == id_of(store.first[0]); });
         CHECK((in_page == 0 || in_page == 3));
     }
@@ -394,7 +530,7 @@ TEST_CASE("identical certificates are never split across pages, and a run over t
     FakeStore run;
     run.first = {store.first[0], store.first[0], store.first[0], store.first[0]};
     auto o3 = run.ops();
-    const auto stuck = win::detail::page_cert_store(o3, "", 3, 1u << 20);
+    const auto stuck = win::detail::page_cert_store(o3, "", 3, 1u << 20, "", 0);
     CHECK(stuck.items.empty());
     CHECK(stuck.more);
 }
@@ -712,7 +848,7 @@ TEST_CASE("a never-returning find times out, and a second find answers on its ow
 TEST_CASE("the shipped reads answer with this OS's answer", "[bounded_os_call][agent][cert_store]") {
     const auto names = win::read_cert_store_names(win::CertStoreLocation::LocalMachine, win::kCertStoreNamesDeadline);
     REQUIRE(names.status == BoundedStatus::Completed);
-    const auto page = win::read_cert_store_page(win::CertStoreLocation::LocalMachine, "Root", "", 8, 1u << 20,
+    const auto page = win::read_cert_store_page(win::CertStoreLocation::LocalMachine, "Root", "", 8, 1u << 20, "", 0,
                                                 win::kCertStorePageDeadline);
     REQUIRE(page.status == BoundedStatus::Completed);
 #ifdef _WIN32
@@ -801,7 +937,7 @@ struct ScratchStore {
 TEST_CASE("a store name the validator admits names a real LocalMachine store, and a refused name never reaches the store API (Windows)",
           "[bounded_os_call][agent][cert_store][windows]") {
     // one certificate of the Root store, copied into a salted store of each spelling the validator admits beyond the plain ones
-    const auto page = win::read_cert_store_page(win::CertStoreLocation::LocalMachine, "Root", "", 8, 1u << 20, win::kCertStorePageDeadline);
+    const auto page = win::read_cert_store_page(win::CertStoreLocation::LocalMachine, "Root", "", 8, 1u << 20, "", 0, win::kCertStorePageDeadline);
     REQUIRE(page.status == BoundedStatus::Completed);
     const auto with_der = std::ranges::find_if(page.items, [](const win::CertStoreItem& it) { return !it.der.empty(); });
     REQUIRE(with_der != page.items.end());

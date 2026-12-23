@@ -33,6 +33,8 @@ namespace cd = ::yuzu::certificates_discover;
 // 4 MiB is reported skipped).
 static_assert(wcs::kMaxCertPropBytes == sc::kMaxPropBytes, "the store reader and the row layer bound a property alike");
 static_assert(wcs::kMaxCertObjectBytes == sc::kMaxObjectBytes, "the store reader and the row layer bound an object alike");
+static_assert(wcs::kMaxCertPiecedBytes == sc::kMaxPiecedObjectBytes && wcs::kCertPieceBytes == sc::kPieceBytes,
+              "the store reader and the row layer deliver an object in pieces of one size under one ceiling");
 
 // ---- the property mapping ----
 
