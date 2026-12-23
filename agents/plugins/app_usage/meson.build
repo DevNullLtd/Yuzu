@@ -1,9 +1,12 @@
 app_usage_deps = [yuzu_sdk_dep, yuzu_agent_core_dep, sqlite3_dep]
+app_usage_sources = files('src/app_usage_plugin.cpp')
 if host_machine.system() == 'windows'
   # GetSecurityInfo / EqualSid: win_echo_db_owner_probe.hpp (owner test on the echo.db it reads)
   app_usage_deps += cxx.find_library('advapi32')
+  # SetWinEventHook, GetForegroundWindow, OpenInputDesktop: the foreground collector
+  app_usage_deps += cxx.find_library('user32')
+  app_usage_sources += files('src/app_usage_foreground_win.cpp')
 endif
-app_usage_sources = files('src/app_usage_plugin.cpp')
 
 # Assigned to a variable (mirrors power_health_plugin_lib in
 # agents/plugins/power_health/meson.build) so tests/meson.build's
