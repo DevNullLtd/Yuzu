@@ -675,6 +675,12 @@
     },
     {
       "completeness": "partial",
+      "provenance": "`bridge:store_reset`",
+      "status": "`CONSTRAINED`",
+      "when": "`foreground` on Windows, after a start at which the agent moved its store aside: the answer holds no switch and no stored day (`state|off|0` alone), so the device cannot tell a switch or a day it never held from one that went with the old store."
+    },
+    {
+      "completeness": "partial",
       "provenance": "`bridge:no_backend`, `bridge:store_unavailable`",
       "status": "`UNAVAILABLE`",
       "when": "`foreground` or `foreground_switch` on Windows: no session bridge on this agent (`status|not_reachable`), or the agent's store could not be read or written. rc 1."
