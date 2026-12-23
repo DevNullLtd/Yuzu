@@ -144,3 +144,19 @@ rebuilt rc 0) before the lock was released.
 | mutant log, the new case | `999b599d7f5ad7c0` |
 | mutant log, the confirmation-window case | `d625b779a96e0171` |
 | mutant log, the filter that matched nothing | `5b8cbb3069c2d8c1` |
+
+## Fix round: runs on weecolin (2026-12-23)
+
+Same box and procedure as above. Run 1 was on `b1505b310d`, run 2 on `da576b2e4c` (the Gate 8 round 3 fixes).
+
+| Step | Run 1 (`b1505b310d`) | Run 2 (`da576b2e4c`) |
+|---|---|---|
+| Compile | rc 0, 138 s, 0 warnings in `test_spark_mechanism` | rc 0, 29 s (incremental), 0 warnings in `test_spark_mechanism` |
+| `[9604]` | 3 runs, 880 assertions in 17 cases, all passed | 1 run, 883 assertions in 17 cases, passed |
+| `[r3chain]` | passed (129 s) | not run |
+| Strike-streak case | 5 of 5 | not run |
+| Handle-release case (8 cycles, bound +4) | 5 of 5 | not run |
+| Periodic-first case | not run (the case name holds commas, which Catch2 reads as filter separators, so the filter matched nothing, rc 2) | 8 of 8 (39 assertions each, 8 to 9 s) |
+| Shard B | 219.04 s of 240 s (91%) | not run |
+
+The handle count before and after the loop is not printed on success, so the margin under the bound of 4 is not measured. Logs pulled back to the session scratch directory; the lock was released after each run.
