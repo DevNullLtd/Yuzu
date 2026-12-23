@@ -467,6 +467,34 @@ struct Gate {
     bool wait() { return future.wait_for(kHang) == std::future_status::ready; }
 };
 
+/// Counts the bridge thread's listings of the sessions (each pass makes one when poked) and holds one
+/// of them before the pass has done anything else: what a read sees then is exactly what the pass
+/// before it left. Declare it before the Harness (the bridge thread calls it until the Harness is
+/// gone) and attach it before the collector is switched on.
+struct ListGate {
+    std::atomic<int> lists{0};
+    std::atomic<int> hold_at{0}; ///< the listing, by count, to hold; 0 holds none
+    Gate gate;
+    void attach(Harness& h) {
+        h.backend->on_list = [this] {
+            if (++lists == hold_at.load())
+                (void)gate.wait();
+        };
+    }
+    /// The clock moves on by `by`, a poke starts one whole pass, and a second poke starts the next,
+    /// which is held at its listing. Returns with the first pass over and the second not begun.
+    void run_one_pass_then_hold(Harness& h, std::chrono::steady_clock::duration by) {
+        const int first = lists;
+        hold_at = first + 2;
+        advance(by);
+        h.bridge->poke();
+        REQUIRE(yuzu::test::spin_until([&] { return lists > first; }, kHang));
+        h.bridge->poke(); // the thread takes it only when the first pass has ended
+        REQUIRE(yuzu::test::spin_until([&] { return lists == first + 2; }, kHang));
+    }
+    void release() { gate.open(); }
+};
+
 } // namespace
 
 TEST_CASE("session bridge: a call reaches every session", "[session_bridge][call]") {
@@ -2993,6 +3021,18 @@ TEST_CASE("standing: switch on writes the key; on twice is unchanged", "[session
     CHECK(h.stored(kTickKey) == stored);
 }
 
+TEST_CASE("standing: the switch is stored before the first helper is asked for", "[session_bridge][standing]") {
+    Harness h;
+    std::atomic<int> keyed{-1}; // 1: the key was in the store when the first helper was asked for
+    h.backend->on_start = [&](const SessionTarget&) {
+        int first = -1;
+        keyed.compare_exchange_strong(first, h.stored(kTickKey).has_value() ? 1 : 0);
+    };
+    REQUIRE(h.tick_on().rc == 0);
+    REQUIRE(wait_stream_starts(h.backend->pipe(0), 1));
+    CHECK(keyed == 1);
+}
+
 TEST_CASE("standing: switch off deletes the key; off twice is unchanged", "[session_bridge][standing]") {
     Harness h;
     const auto never = h.tick_off();
@@ -3114,19 +3154,6 @@ TEST_CASE("standing: enabled before anybody signs in, then a poke looks again",
     const int before = lists;
     h.bridge->poke(); // a session change: the macOS console watch, the Windows session notification
     REQUIRE(yuzu::test::spin_until([&] { return lists > before; }, kHang));
-}
-
-TEST_CASE("standing: the sessions are listed again every kRelistSeconds while on, with every run live",
-          "[session_bridge][standing]") {
-    Harness h;
-    std::atomic<int> lists{0};
-    h.backend->on_list = [&] { ++lists; };
-    REQUIRE(h.tick_on().rc == 0);
-    REQUIRE(yuzu::test::spin_until([&] { return lists >= 1; }, kHang));
-    const int first = lists;
-    advance(std::chrono::seconds{stream::kRelistSeconds + 1});
-    h.bridge->poke(); // any wake: the thread finds that it is time
-    REQUIRE(yuzu::test::spin_until([&] { return lists > first; }, kHang));
 }
 
 TEST_CASE("standing: a listing that fails is tried again at the next poke", "[session_bridge][standing]") {
@@ -3312,6 +3339,14 @@ void send_slice(const std::shared_ptr<Pipe>& pipe, std::uint32_t run, const std:
     pipe->push(run, wire::StreamEnd{rc});
 }
 
+bool wait_cancel(const std::shared_ptr<Pipe>& pipe, std::uint32_t run) {
+    return pipe->wait([run](Pipe& p) {
+        return std::ranges::any_of(p.sent, [run](const auto& f) {
+            return f.id == run && std::holds_alternative<wire::Cancel>(f.body);
+        });
+    });
+}
+
 } // namespace
 
 TEST_CASE("standing: a slice folds at DONE, its marker goes, and the next slice starts at once",
@@ -3346,6 +3381,61 @@ TEST_CASE("standing: a slice folds at DONE, its marker goes, and the next slice 
                again->open == std::map<std::uint32_t, std::int64_t>{{1, 1'800'000'600}};
     }));
     CHECK(stored_day(h, key)->gaps.empty()); // slices that follow each other leave no gap
+}
+
+TEST_CASE("standing: the sessions are listed again every kRelistSeconds while on, with every run live",
+          "[session_bridge][standing]") {
+    ListGate listing; // before the harness: the bridge thread calls it until the harness is gone
+    Harness h;
+    listing.attach(h);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto first = run_of(pipe, 0);
+    const int listed = listing.lists;
+    // A slice's end wakes the thread without asking for a new look (a poke asks for one). Its next
+    // slice starts in the pass that decides about the listing, so that start is the barrier.
+    advance(299s);
+    send_slice(pipe, first, {"foreground|notepad.exe|299000"});
+    const auto second = run_of(pipe, 1);
+    CHECK(listing.lists == listed); // the last listing is 299 s old
+    advance(300s);
+    send_slice(pipe, second, {"foreground|notepad.exe|1000"});
+    (void)run_of(pipe, 2);
+    CHECK(listing.lists == listed + 1); // the last listing is 599 s old: one look, then the next slice
+}
+
+TEST_CASE("standing: a listing that fails keeps the live run and the session it is on",
+          "[session_bridge][standing]") {
+    ListGate listing;
+    Harness h;
+    listing.attach(h);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    (void)run_of(pipe, 0);
+    h.backend->listing = {ListingState::unavailable, {}};
+    listing.run_one_pass_then_hold(h, 5s); // the first pass lists and fails; the second is held
+    const auto reply = h.tick_result();
+    CHECK(has_line(reply, "listing|unavailable"));
+    CHECK(has_line(reply, "session|1|collecting"));
+    CHECK(count_sent(pipe, [](const auto& f) { return std::holds_alternative<wire::Cancel>(f.body); }) == 0);
+    CHECK(stream_starts_sent(*h.backend) == 1);
+    h.backend->listing = one_user(); // the held listing answers with this one
+    listing.release();
+}
+
+TEST_CASE("standing: switching off ends the listing of the sessions, however long since the last",
+          "[session_bridge][standing]") {
+    ListGate listing;
+    Harness h;
+    listing.attach(h);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto run = run_of(pipe, 0);
+    const int listed = listing.lists;
+    advance(std::chrono::seconds{stream::kRelistSeconds + 1}); // a listing is due
+    REQUIRE(h.tick_off().rc == 0);
+    REQUIRE(wait_cancel(pipe, run)); // sent in the pass after it has decided about the listing
+    CHECK(listing.lists == listed);
 }
 
 TEST_CASE("standing: two sessions fold under their own user keys and never cross",
@@ -3591,14 +3681,6 @@ TEST_CASE("standing: a fold still held when the bridge goes leaves its marker, r
 
 namespace {
 
-bool wait_cancel(const std::shared_ptr<Pipe>& pipe, std::uint32_t run) {
-    return pipe->wait([run](Pipe& p) {
-        return std::ranges::any_of(p.sent, [run](const auto& f) {
-            return f.id == run && std::holds_alternative<wire::Cancel>(f.body);
-        });
-    });
-}
-
 } // namespace
 
 TEST_CASE("standing: off before the start is sent takes the marker back and sends nothing",
@@ -3663,6 +3745,27 @@ TEST_CASE("standing: off mid-slice cancels it; its time becomes gap slice_lost a
         return again && !again->open.empty();
     }));
     CHECK_FALSE(stored_day(h, key)->gaps.contains("not_collected"));
+}
+
+TEST_CASE("standing: the switch is deleted before the collector's run is cancelled", "[session_bridge][standing]") {
+    Harness h;
+    std::atomic<int> keyed{-1}; // 0: the key was gone when the cancel went out
+    h.backend->setup = [&](Pipe& p, std::size_t) {
+        p.send_outcome = [&](const wire::Frame& f) {
+            if (std::holds_alternative<wire::Cancel>(f.body)) {
+                int first = -1;
+                keyed.compare_exchange_strong(first, h.stored(kTickKey).has_value() ? 1 : 0);
+            }
+            return ChannelStatus::ok;
+        };
+    };
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto run = run_of(pipe, 0);
+    REQUIRE(h.stored(kTickKey));
+    REQUIRE(h.tick_off().rc == 0);
+    REQUIRE(wait_cancel(pipe, run));
+    CHECK(keyed == 0);
 }
 
 TEST_CASE("standing: a session that goes away is stopped, and no gap covers the time until it returns",
@@ -3814,34 +3917,6 @@ template <class Pred> RouteReply tick_result_when(Harness& h, Pred ready, std::v
     REQUIRE(yuzu::test::spin_until([&] { reply = h.tick_result(params); return ready(reply); }, kHang));
     return reply;
 }
-
-/// Counts the bridge thread's listings of the sessions (each pass makes one when poked) and holds one
-/// of them before the pass has done anything else: what a read sees then is exactly what the pass
-/// before it left. Declare it before the Harness (the bridge thread calls it until the Harness is
-/// gone) and attach it before the collector is switched on.
-struct ListGate {
-    std::atomic<int> lists{0};
-    std::atomic<int> hold_at{0}; ///< the listing, by count, to hold; 0 holds none
-    Gate gate;
-    void attach(Harness& h) {
-        h.backend->on_list = [this] {
-            if (++lists == hold_at.load())
-                (void)gate.wait();
-        };
-    }
-    /// The clock moves on by `by`, a poke starts one whole pass, and a second poke starts the next,
-    /// which is held at its listing. Returns with the first pass over and the second not begun.
-    void run_one_pass_then_hold(Harness& h, std::chrono::steady_clock::duration by) {
-        const int first = lists;
-        hold_at = first + 2;
-        advance(by);
-        h.bridge->poke();
-        REQUIRE(yuzu::test::spin_until([&] { return lists > first; }, kHang));
-        h.bridge->poke(); // the thread takes it only when the first pass has ended
-        REQUIRE(yuzu::test::spin_until([&] { return lists == first + 2; }, kHang));
-    }
-    void release() { gate.open(); }
-};
 
 } // namespace
 
