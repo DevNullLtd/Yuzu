@@ -604,8 +604,8 @@ struct Window {
 /// the cert row's note `value_unlocated` (no range of bytes is delivered for a span to name).
 /// `window`: `bytes` are one piece of an object over kMaxObjectBytes. The piece at offset 0 writes the group as for any
 /// object, its `bytes` rows written although the object is not decoded (decode `skipped`); a later piece writes `bytes` rows
-/// only, their offsets absolute and their total the object's, and the row index counts from its first row. A request (kind
-/// csr) gets no `bytes` row in any window.
+/// only (none without `with_identity_rows`, as the first piece's), their offsets absolute and their total the object's, and
+/// the row index counts from its first row. A request (kind csr) gets no `bytes` row in any window.
 template <class Fn>
 bool for_each_row(const ObjectRecord& rec, std::span<const unsigned char> bytes, const Occurrence& occ,
                   bool with_identity_rows, std::size_t first_row, Fn&& fn, const std::optional<Window>& window = std::nullopt) {
@@ -641,8 +641,8 @@ bool for_each_row(const ObjectRecord& rec, std::span<const unsigned char> bytes,
         }
         return true;
     };
-    if (window && window->offset != 0) // a later piece: its `bytes` rows and nothing else
-        return write_bytes();
+    if (window && window->offset != 0) // a later piece: its `bytes` rows and nothing else, none for a lean occurrence
+        return with_identity_rows ? write_bytes() : true;
 
     if (!emit([&] {
             std::string row = "occ";

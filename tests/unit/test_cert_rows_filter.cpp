@@ -1211,6 +1211,12 @@ TEST_CASE("cert_rows: the first piece writes the group and its bytes rows, a lat
     CHECK(joined == whole);
     CHECK(cert::object_id({joined.data(), joined.size()}) == rec.id);
 
+    // an occurrence without identity rows writes no bytes row in any piece: the first piece is its occ row alone
+    const auto lean0 = write(rec, first, occ, false, 0, cert::Window{0, whole.size()});
+    REQUIRE(lean0.rows.size() == 1);
+    CHECK(kind_of(lean0.rows[0]) == "occ");
+    CHECK(write(rec, second, occ, false, 0, cert::Window{cert::kPieceBytes, whole.size()}).rows.empty());
+
     // first_row resumes inside a piece at the same row, whether the piece is the first or a later one
     for (const std::size_t first_row : {std::size_t{1}, std::size_t{2}, std::size_t{40}}) {
         const auto r0 = write(rec, first, occ, true, first_row, cert::Window{0, whole.size()});
