@@ -384,3 +384,132 @@ TEST_CASE("owed_ms: 0, 1 s, a day, a clock that went back", "[session_bridge][st
     CHECK(standing::owed_ms(1000, 1000 + 5 * 86400) == standing::kDayMs);
     CHECK(standing::owed_ms(1000, 900) == 0);
 }
+
+// ── The run plan ─────────────────────────────────────────────────────────────
+
+namespace {
+
+constexpr std::int64_t kNowW = 1'800'000'000;
+const std::string kTick = "app_usage.foreground";
+
+yuzu::agent::SessionTarget target(std::uint32_t id, std::string user = kSid) {
+    return {id, "CORP\\user" + std::to_string(id), std::move(user)};
+}
+
+standing::Wants on() { return {{kTick, standing::Wanted{kNowW - 10}}}; }
+
+standing::RunKey run_key(std::uint32_t id) { return {kTick, id}; }
+
+standing::SessionStatus status_in(const standing::Plan& plan, std::uint32_t id) {
+    for (const auto& row : plan.sessions)
+        if (row.run.session_id == id)
+            return row.status;
+    FAIL("a session was left out of the plan");
+    return standing::SessionStatus::not_reachable;
+}
+
+} // namespace
+
+TEST_CASE("plan: enable before sign-in starts nothing, then starts when a session appears",
+          "[session_bridge][standing]") {
+    const auto none = standing::plan_runs(on(), {}, {}, {}, {}, kNowW);
+    CHECK(none.starts.empty());
+    CHECK(none.sessions.empty());
+    const auto one = standing::plan_runs(on(), {target(2)}, {}, {}, {}, kNowW);
+    REQUIRE(one.starts.size() == 1);
+    CHECK(one.starts[0] == run_key(2));
+    CHECK(status_in(one, 2) == standing::SessionStatus::collecting);
+}
+
+TEST_CASE("plan: session gone stops its run; switch off stops all and restarts none",
+          "[session_bridge][standing]") {
+    standing::Runs runs;
+    runs[run_key(2)].live = true;
+    runs[run_key(3)].live = true;
+    const auto gone = standing::plan_runs(on(), {target(2)}, runs, {}, {}, kNowW);
+    CHECK(gone.stops == std::vector<standing::RunKey>{run_key(3)});
+    CHECK(gone.starts.empty());
+
+    const auto off = standing::plan_runs({}, {target(2), target(3)}, runs, {}, {}, kNowW);
+    CHECK(off.stops.size() == 2);
+    CHECK(off.starts.empty());
+    CHECK(off.sessions.empty());
+
+    // A run that was told to stop is not told again.
+    runs[run_key(3)].cancel_sent = true;
+    CHECK(standing::plan_runs({}, {target(2), target(3)}, runs, {}, {}, kNowW).stops.size() == 1);
+}
+
+TEST_CASE("plan: unresolved identity is not_reachable, never left out", "[session_bridge][standing]") {
+    const auto plan = standing::plan_runs(on(), {target(2, ""), target(3, "a/b"), target(4)}, {}, {},
+                                          {}, kNowW);
+    CHECK(status_in(plan, 2) == standing::SessionStatus::not_reachable);
+    CHECK(status_in(plan, 3) == standing::SessionStatus::not_reachable);
+    CHECK(status_in(plan, 4) == standing::SessionStatus::collecting);
+    CHECK(plan.starts == std::vector<standing::RunKey>{run_key(4)});
+}
+
+TEST_CASE("plan: a backoff holds a start and shows the last write result",
+          "[session_bridge][standing]") {
+    standing::Runs runs;
+    runs[run_key(2)] = {.attempts = 1, .next_attempt_at = kNowW + 5};
+    runs[run_key(3)] = {.attempts = 1, .next_attempt_at = kNowW + 5};
+    standing::Writes writes{{run_key(3), standing::WriteResult::user_cap}};
+    const auto plan = standing::plan_runs(on(), {target(2), target(3)}, runs, {}, writes, kNowW);
+    CHECK(plan.starts.empty());
+    CHECK(status_in(plan, 2) == standing::SessionStatus::waiting);
+    CHECK(status_in(plan, 3) == standing::SessionStatus::user_cap);
+    // Once the backoff ends both start.
+    CHECK(standing::plan_runs(on(), {target(2), target(3)}, runs, {}, writes, kNowW + 5).starts.size() == 2);
+    for (const auto [w, s] : {std::pair{standing::WriteResult::store_full, standing::SessionStatus::store_full},
+                              std::pair{standing::WriteResult::store_failed, standing::SessionStatus::store_failed},
+                              std::pair{standing::WriteResult::ok, standing::SessionStatus::waiting}})
+        CHECK(standing::status_of(w) == s);
+}
+
+TEST_CASE("plan: a held fold blocks the next start for that session only", "[session_bridge][standing]") {
+    standing::Held held{{run_key(2), {1, kNowW + 5}}};
+    const auto plan = standing::plan_runs(on(), {target(2), target(3)}, {}, held, {}, kNowW);
+    CHECK(plan.starts == std::vector<standing::RunKey>{run_key(3)});
+    CHECK(status_in(plan, 2) == standing::SessionStatus::store_failed);
+}
+
+TEST_CASE("plan: wants_sessions is true with every run live; backoff_ended_since; next_wake picks the earliest",
+          "[session_bridge][standing]") {
+    standing::Runs runs;
+    runs[run_key(2)] = {.live = true, .slice_end_w = kNowW + 200};
+    CHECK(standing::wants_sessions(on()));
+    CHECK_FALSE(standing::wants_sessions({}));
+    CHECK(standing::plan_runs(on(), {target(2)}, runs, {}, {}, kNowW).starts.empty());
+
+    // A backoff that ended after the listing is looked at; one already due at the listing is not.
+    standing::Runs waiting;
+    waiting[run_key(3)] = {.attempts = 1, .next_attempt_at = kNowW - 5};
+    CHECK(standing::backoff_ended_since(waiting, kNowW - 20, kNowW));
+    CHECK_FALSE(standing::backoff_ended_since(waiting, kNowW - 5, kNowW));
+    CHECK_FALSE(standing::backoff_ended_since(runs, kNowW - 20, kNowW)); // a live run has no backoff
+
+    runs[run_key(3)] = {.attempts = 2, .next_attempt_at = kNowW + 40};
+    standing::Held held{{run_key(4), {1, kNowW + 25}}};
+    CHECK(standing::next_wake(runs, held, kNowW, 10) == kNowW + 25);
+    CHECK(standing::next_wake(runs, {}, kNowW, 10) == kNowW + 40);
+    CHECK(standing::next_wake({{run_key(2), {.live = true, .slice_end_w = kNowW + 20}}}, {}, kNowW, 10) ==
+          kNowW + 30);
+    // A told-to-stop run is the overdue-run check's business, not a wake of its own.
+    CHECK_FALSE(standing::next_wake({{run_key(2), {.live = true, .cancel_sent = true}}}, {}, kNowW, 10));
+    CHECK_FALSE(standing::next_wake({}, {}, kNowW, 10));
+}
+
+TEST_CASE("plan: backoff steps follow the survey schedule and an early DONE counts as a failure",
+          "[session_bridge][standing]") {
+    CHECK(standing::next_attempt_at(1, kNowW) == kNowW + 5);
+    CHECK(standing::next_attempt_at(2, kNowW) == kNowW + 15);
+    CHECK(standing::next_attempt_at(4, kNowW) == kNowW + 135);
+    CHECK(standing::next_attempt_at(5, kNowW) == kNowW + 300);
+    CHECK(standing::next_attempt_at(9, kNowW) == kNowW + 300);
+    CHECK_FALSE(standing::ended_early(kNowW + 300, kNowW + 298));
+    CHECK(standing::ended_early(kNowW + 300, kNowW + 297));
+    // A slice of two seconds or less is never early.
+    CHECK_FALSE(standing::ended_early(kNowW + 2, kNowW));
+    CHECK_FALSE(standing::ended_early(kNowW + 1, kNowW));
+}

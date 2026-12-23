@@ -12,6 +12,9 @@
 // Everything a helper sends is untrusted (routed row: user-session bridge, clause 2): a slice is
 // refused WHOLE, never truncated, on any row, frame or total that breaks a bound below.
 
+#include "session_bridge_route.hpp" // SessionTarget
+#include "session_stream_state.hpp" // the backoff schedule and the 30-day retention
+
 #include <yuzu/plugin.h>
 
 #include <session_bridge_wire.hpp>
@@ -26,6 +29,7 @@
 #include <cstdint>
 #include <format>
 #include <map>
+#include <tuple>
 #include <optional>
 #include <set>
 #include <span>
@@ -500,6 +504,166 @@ inline std::size_t settle_stale(DayRecord& rec, const std::set<std::uint32_t>& l
         return 0;
     const auto gap = static_cast<std::uint64_t>(now_s - covered_until_s);
     return (std::min)(gap * 1000, kDayMs);
+}
+
+// ── Which runs start and stop, and when the bridge must look again ───────────
+
+namespace stream = yuzu::agent::stream;
+
+/// A run is one collector in one session.
+struct RunKey {
+    std::string collector; ///< `<plugin>.<collector>`
+    std::uint32_t session_id{0};
+
+    auto operator<=>(const RunKey&) const = default;
+};
+
+/// What the bridge knows about one run that is not in the day record.
+struct RunState {
+    bool live{false};                 ///< a slice is running
+    bool cancel_sent{false};          ///< and has been told to stop
+    std::int64_t slice_end_w{0};      ///< wall second the live slice must end
+    std::uint32_t attempts{0};        ///< slices in a row that did not end whole
+    std::int64_t next_attempt_at{0};  ///< wall second a new slice may start
+};
+
+/// A fold the store did not take: held and tried again on the survey backoff schedule.
+struct HeldFold {
+    std::uint32_t attempts{0};
+    std::int64_t next_attempt_at{0};
+};
+
+/// What a session reads as, per collector. A closed set (the read renders exactly these).
+enum class SessionStatus { collecting, waiting, not_reachable, user_cap, store_full, store_failed };
+inline constexpr std::array<std::string_view, 6> kSessionStatusNames{
+    "collecting", "waiting", "not_reachable", "user_cap", "store_full", "store_failed"};
+
+[[nodiscard]] constexpr std::string_view name_of(SessionStatus s) noexcept {
+    return kSessionStatusNames[static_cast<std::size_t>(s)];
+}
+
+/// How a day-record write ended; the last of a session is what its status repeats.
+enum class WriteResult { ok, user_cap, store_full, store_failed };
+
+[[nodiscard]] constexpr SessionStatus status_of(WriteResult w) noexcept {
+    switch (w) {
+    case WriteResult::user_cap: return SessionStatus::user_cap;
+    case WriteResult::store_full: return SessionStatus::store_full;
+    case WriteResult::store_failed: return SessionStatus::store_failed;
+    case WriteResult::ok: break;
+    }
+    return SessionStatus::waiting;
+}
+
+using Wants = std::map<std::string, Wanted>; ///< collector name to its switch
+using Runs = std::map<RunKey, RunState>;
+using Held = std::map<RunKey, HeldFold>;
+/// The last write result of each run (kept apart so a run that ended can still show it).
+using Writes = std::map<RunKey, WriteResult>;
+
+struct SessionRow {
+    RunKey run;
+    SessionStatus status{SessionStatus::waiting};
+};
+
+struct Plan {
+    std::vector<RunKey> starts;
+    std::vector<RunKey> stops;
+    std::vector<SessionRow> sessions; ///< one per wanted collector and kept target, none left out
+};
+
+/// A collector wants sessions whenever it is switched on, also when every one of its runs is live:
+/// a session that signs in later is found by the next listing.
+[[nodiscard]] inline bool wants_sessions(const Wants& wanted) noexcept { return !wanted.empty(); }
+
+/// The runs to start and stop given the switches and the targets of the last usable listing. A
+/// start needs a wanted collector, a target with a proven user key, no live run, no held fold and an
+/// elapsed backoff. A run whose collector is no longer wanted, or whose session left the targets, is
+/// stopped. A target with no usable user key is `not_reachable`, never left out. What is not
+/// decided here: the caps; the day-record writer is the authority and a refusal sets the ordinary
+/// backoff.
+[[nodiscard]] inline Plan plan_runs(const Wants& wanted, const std::vector<SessionTarget>& targets,
+                                    const Runs& runs, const Held& held, const Writes& writes,
+                                    std::int64_t now_w) {
+    Plan plan;
+    for (const auto& [name, w] : wanted) {
+        for (const auto& target : targets) {
+            const RunKey key{name, target.session_id};
+            const auto run = runs.find(key);
+            const auto last = writes.find(key);
+            const SessionStatus failed =
+                last == writes.end() ? SessionStatus::waiting : status_of(last->second);
+            SessionStatus status = SessionStatus::waiting;
+            if (!valid_user_key(target.user_key)) {
+                status = SessionStatus::not_reachable;
+            } else if (run != runs.end() && run->second.live) {
+                status = SessionStatus::collecting;
+            } else if (held.contains(key)) {
+                status = SessionStatus::store_failed;
+            } else if (run != runs.end() &&
+                       !stream::attempt_due(run->second.next_attempt_at, now_w)) {
+                status = failed;
+            } else {
+                plan.starts.push_back(key);
+                status = SessionStatus::collecting;
+            }
+            plan.sessions.push_back({key, status});
+        }
+    }
+    for (const auto& [key, run] : runs) {
+        if (!run.live || run.cancel_sent)
+            continue;
+        const bool want = wanted.contains(key.collector);
+        const bool kept = std::ranges::any_of(
+            targets, [&key](const SessionTarget& t) { return t.session_id == key.session_id; });
+        if (!want || !kept)
+            plan.stops.push_back(key);
+    }
+    return plan;
+}
+
+/// True when a run's backoff ended after the sessions were listed at `listed_at_w`: the listing did
+/// not know it was due. A run that was due at that listing is the five-minute look's.
+[[nodiscard]] inline bool backoff_ended_since(const Runs& runs, std::int64_t listed_at_w,
+                                              std::int64_t now_w) {
+    return std::ranges::any_of(runs, [&](const auto& entry) {
+        const RunState& run = entry.second;
+        return !run.live && run.next_attempt_at > listed_at_w &&
+               stream::attempt_due(run.next_attempt_at, now_w);
+    });
+}
+
+/// The next wall second the bridge must act, or nullopt: a backoff end, a live slice's end plus the
+/// grace it is given to stop, or a held fold's next try.
+[[nodiscard]] inline std::optional<std::int64_t> next_wake(const Runs& runs, const Held& held,
+                                                           std::int64_t now_w,
+                                                           std::int64_t stop_grace_s) {
+    std::optional<std::int64_t> next;
+    const auto soonest = [&next](std::int64_t t) { next = next ? (std::min)(*next, t) : t; };
+    for (const auto& [key, run] : runs) {
+        if (run.live) {
+            if (!run.cancel_sent)
+                soonest(run.slice_end_w + stop_grace_s);
+        } else if (!stream::attempt_due(run.next_attempt_at, now_w)) {
+            soonest(run.next_attempt_at);
+        }
+    }
+    for (const auto& [key, fold] : held)
+        if (!stream::attempt_due(fold.next_attempt_at, now_w))
+            soonest(fold.next_attempt_at);
+    return next;
+}
+
+/// The seconds to wait after the nth failed slice: the survey schedule, 5, 15, 45, 135, then 300.
+[[nodiscard]] constexpr std::int64_t next_attempt_at(std::uint32_t attempts, std::int64_t now_w) noexcept {
+    return now_w + stream::backoff_seconds(attempts);
+}
+
+/// A slice that ends DONE more than two seconds before its end is a collector that returned early:
+/// it counts as a failure for the backoff, so it can never be restarted in a tight loop. Never true
+/// for a slice of two seconds or less.
+[[nodiscard]] constexpr bool ended_early(std::int64_t slice_end_w, std::int64_t ended_w) noexcept {
+    return ended_w < slice_end_w - 2;
 }
 
 } // namespace yuzu::agent::standing
