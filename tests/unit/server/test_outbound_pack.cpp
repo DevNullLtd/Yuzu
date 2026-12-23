@@ -34,7 +34,7 @@ using namespace std::string_literals;
 namespace {
 
 const char* const kExample = R"json({
-  "pack_format": 1, "registry_version": 4, "name": "example_api", "version": 1,
+  "pack_format": 1, "registry_version": 5, "name": "example_api", "version": 1,
   "evidence": {"receiver_dedup": {"source": "vendor_documentation",
       "reference": "Example API guide, section 4", "note": "One effect per key for 24 hours."}},
   "definitions": [{
@@ -53,7 +53,7 @@ const char* const kExample = R"json({
 /// Three definitions that use every part of the model: both carriers, both extraction sources,
 /// every variable type, a null literal, every other literal type and a rule with no literal.
 const char* const kFull = R"json({
-  "pack_format": 1, "registry_version": 4, "name": "full_api", "version": 7,
+  "pack_format": 1, "registry_version": 5, "name": "full_api", "version": 7,
   "evidence": {"receiver_dedup": {"source": "recorded_test", "reference": "run 1",
       "note": "Replayed twice, one record."}},
   "definitions": [
@@ -93,7 +93,7 @@ const char* const kFull = R"json({
 })json";
 
 const char* const kMinimal =
-    R"json({"pack_format":1,"registry_version":4,"name":"tiny","version":1,
+    R"json({"pack_format":1,"registry_version":5,"name":"tiny","version":1,
   "definitions":[{"id":"ping","effect":"read","method":"get"}]})json";
 
 json example() {
@@ -650,7 +650,7 @@ TEST_CASE("T-PACK request id placeholder: a body leaf parses, any other place is
 
     // A class none mutation: the placeholder needs no guarantee and no evidence note.
     const auto none = json::parse(R"json({
-      "pack_format": 1, "registry_version": 4, "name": "plain_api", "version": 1,
+      "pack_format": 1, "registry_version": 5, "name": "plain_api", "version": 1,
       "definitions": [{
         "id": "create_record", "effect": "mutation", "method": "post",
         "path_segments": ["api", "records"],
@@ -773,7 +773,7 @@ TEST_CASE("T-PACK pack_format and registry_version: equal accepted; older, newer
           "refused; a future format with unknown keys reports the version",
           "[outbound_pack]") {
     static_assert(kPackFormatVersion == 1);
-    static_assert(kOutboundRegistryVersion == 4);
+    static_assert(kOutboundRegistryVersion == 5);
     expect_ok(minimal());
     const auto with = [](const char* key, json v) {
         auto j = minimal();
@@ -784,10 +784,11 @@ TEST_CASE("T-PACK pack_format and registry_version: equal accepted; older, newer
     CHECK(with("pack_format", 2) == Fault::PackFormatVersion);
     CHECK(with("pack_format", -1) == Fault::PackFormatVersion);
     CHECK(with("pack_format", "1") == Fault::WrongType);
+    CHECK(with("registry_version", 4) == Fault::RegistryVersionTooOld);
     CHECK(with("registry_version", 3) == Fault::RegistryVersionTooOld);
     CHECK(with("registry_version", 0) == Fault::RegistryVersionTooOld);
     CHECK(with("registry_version", -4) == Fault::RegistryVersionTooOld);
-    CHECK(with("registry_version", 5) == Fault::RegistryVersionTooNew);
+    CHECK(with("registry_version", 6) == Fault::RegistryVersionTooNew);
     CHECK(with("registry_version", UINT64_MAX) == Fault::RegistryVersionTooNew);
     for (const char* key : {"pack_format", "registry_version"}) {
         auto j = minimal();
@@ -801,7 +802,7 @@ TEST_CASE("T-PACK pack_format and registry_version: equal accepted; older, newer
     def0(j)["added_later"] = 1;
     CHECK(fault_of(j).code == Fault::PackFormatVersion);
     j = minimal();
-    j["registry_version"] = 5;
+    j["registry_version"] = 6;
     j["added_later"] = 1;
     CHECK(fault_of(j).code == Fault::RegistryVersionTooNew);
     // pack_format is judged first.
@@ -825,6 +826,287 @@ TEST_CASE("T-PACK pack name is an identifier", "[outbound_pack]") {
     expect_ok(j);
     j["name"] = std::string(65, 'a');
     CHECK(fault_of(j).code == Fault::BadName);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Throttle declaration
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+/// A complete declaration: both counts, an epoch reset and the definition scope.
+json throttle_decl() {
+    return json::parse(R"json({
+  "limit": "X-RateLimit-Limit", "remaining": "X-RateLimit-Remaining",
+  "reset": {"header": "X-RateLimit-Reset", "form": "epoch_seconds"}, "scope": "definition"
+})json");
+}
+
+json with_throttle(json t) {
+    auto j = minimal();
+    j["throttle"] = std::move(t);
+    return j;
+}
+
+json throttled_pack() {
+    return with_throttle(throttle_decl());
+}
+
+} // namespace
+
+TEST_CASE("T-PACK throttle: a declaration loads and is exposed", "[outbound_pack]") {
+    // No declaration: nothing is exposed.
+    for (const auto& j : {minimal(), example(), full()}) {
+        const auto r = parse(j);
+        REQUIRE(r.has_value());
+        CHECK_FALSE(r->throttle().has_value());
+    }
+    // A full declaration, names kept as written.
+    {
+        const auto r = parse(throttled_pack());
+        REQUIRE(r.has_value());
+        REQUIRE(r->throttle().has_value());
+        const auto& t = *r->throttle();
+        CHECK(t.limit == "X-RateLimit-Limit");
+        CHECK(t.remaining == "X-RateLimit-Remaining");
+        CHECK(t.reset == "X-RateLimit-Reset");
+        CHECK(t.form == ResetForm::EpochSeconds);
+        CHECK(t.scope == ThrottleScope::Definition);
+    }
+    // The scope is optional and defaults to the group.
+    {
+        auto d = throttle_decl();
+        d.erase("scope");
+        const auto r = parse(with_throttle(d));
+        REQUIRE(r.has_value());
+        REQUIRE(r->throttle().has_value());
+        CHECK(r->throttle()->scope == ThrottleScope::Group);
+    }
+    {
+        auto d = throttle_decl();
+        d["scope"] = "group";
+        const auto r = parse(with_throttle(d));
+        REQUIRE(r.has_value());
+        CHECK(r->throttle()->scope == ThrottleScope::Group);
+    }
+    // Either count alone is enough; the missing one stays empty.
+    {
+        auto d = throttle_decl();
+        d.erase("limit");
+        const auto r = parse(with_throttle(d));
+        REQUIRE(r.has_value());
+        CHECK(r->throttle()->limit.empty());
+        CHECK(r->throttle()->remaining == "X-RateLimit-Remaining");
+    }
+    {
+        auto d = throttle_decl();
+        d.erase("remaining");
+        const auto r = parse(with_throttle(d));
+        REQUIRE(r.has_value());
+        CHECK(r->throttle()->limit == "X-RateLimit-Limit");
+        CHECK(r->throttle()->remaining.empty());
+    }
+    // Every reset form by its registry name.
+    const std::pair<const char*, ResetForm> forms[] = {{"epoch_seconds", ResetForm::EpochSeconds},
+                                                       {"delta_seconds", ResetForm::DeltaSeconds},
+                                                       {"http_date", ResetForm::HttpDate}};
+    for (const auto& [text, form] : forms) {
+        auto d = throttle_decl();
+        d["reset"]["form"] = text;
+        const auto r = parse(with_throttle(d));
+        INFO(text);
+        REQUIRE(r.has_value());
+        CHECK(r->throttle()->form == form);
+    }
+    // A declaration sits beside definitions and evidence.
+    auto j = example();
+    j["throttle"] = throttle_decl();
+    const auto both = parse(j);
+    REQUIRE(both.has_value());
+    CHECK(both->throttle().has_value());
+    CHECK(both->receiver_dedup_evidence().has_value());
+    CHECK(pack_fault_name(Fault::Throttle) == "throttle");
+}
+
+TEST_CASE("T-PACK throttle: every strict rule refuses with its code and place", "[outbound_pack]") {
+    // `edit` sets, and `drop` removes, the member of the declaration at a JSON pointer.
+    const auto edit = [](const char* pointer, json v) {
+        return [pointer, v = std::move(v)](json& j) {
+            j["throttle"][json::json_pointer{pointer}] = v;
+        };
+    };
+    const auto drop = [](const char* pointer) {
+        return [pointer](json& j) {
+            const json::json_pointer p{pointer};
+            j["throttle"].at(p.parent_pointer()).erase(p.back());
+        };
+    };
+    run(
+        {
+            // The shape of the object.
+            {"throttle is a number", [](json& j) { j["throttle"] = 5; }, Fault::WrongType,
+             "throttle"},
+            {"throttle is a string", [](json& j) { j["throttle"] = "x"; }, Fault::WrongType,
+             "throttle"},
+            {"throttle is an array", [](json& j) { j["throttle"] = json::array(); },
+             Fault::WrongType, "throttle"},
+            {"throttle is null", [](json& j) { j["throttle"] = nullptr; }, Fault::WrongType,
+             "throttle"},
+            {"unknown key", edit("/extra", 1), Fault::UnknownKey, "throttle"},
+            {"unknown key in reset", edit("/reset/extra", 1), Fault::UnknownKey, "throttle.reset"},
+            {"reset is a string", edit("/reset", "X-RateLimit-Reset"), Fault::WrongType,
+             "throttle.reset"},
+            {"reset is null", edit("/reset", nullptr), Fault::WrongType, "throttle.reset"},
+            // A count is required, and the reset with it.
+            {"no counts",
+             [](json& j) {
+                 j["throttle"].erase("limit");
+                 j["throttle"].erase("remaining");
+             },
+             Fault::Throttle, "throttle"},
+            {"empty declaration", [](json& j) { j["throttle"] = json::object(); }, Fault::Throttle,
+             "throttle"},
+            {"a reset alone",
+             [](json& j) {
+                 j["throttle"] = json{{"reset", throttle_decl()["reset"]}};
+             },
+             Fault::Throttle, "throttle"},
+            {"a scope alone",
+             [](json& j) {
+                 j["throttle"] = json{{"scope", "group"}};
+             },
+             Fault::Throttle, "throttle"},
+            {"no reset", drop("/reset"), Fault::MissingKey, "throttle.reset"},
+            {"no reset header", drop("/reset/header"), Fault::MissingKey, "throttle.reset.header"},
+            {"no reset form", drop("/reset/form"), Fault::MissingKey, "throttle.reset.form"},
+            // Wrong JSON types.
+            {"limit is a number", edit("/limit", 5), Fault::WrongType, "throttle.limit"},
+            {"remaining is an array", edit("/remaining", json::array()), Fault::WrongType,
+             "throttle.remaining"},
+            {"reset header is null", edit("/reset/header", nullptr), Fault::WrongType,
+             "throttle.reset.header"},
+            {"reset form is a number", edit("/reset/form", 1), Fault::WrongType,
+             "throttle.reset.form"},
+            {"scope is a number", edit("/scope", 1), Fault::WrongType, "throttle.scope"},
+            // Spellings: exact case, closed set.
+            {"unknown form", edit("/reset/form", "epoch"), Fault::UnknownName,
+             "throttle.reset.form"},
+            {"form in another case", edit("/reset/form", "Epoch_Seconds"), Fault::UnknownName,
+             "throttle.reset.form"},
+            {"empty form", edit("/reset/form", ""), Fault::UnknownName, "throttle.reset.form"},
+            {"unknown scope", edit("/scope", "global"), Fault::UnknownName, "throttle.scope"},
+            {"scope in another case", edit("/scope", "Group"), Fault::UnknownName,
+             "throttle.scope"},
+            // Header names: 1 to 64 letters, digits and hyphens.
+            {"empty limit name", edit("/limit", ""), Fault::Throttle, "throttle.limit"},
+            {"65-byte limit name", edit("/limit", "X" + std::string(64, 'a')), Fault::Throttle,
+             "throttle.limit"},
+            {"space in a name", edit("/remaining", "X Remaining"), Fault::Throttle,
+             "throttle.remaining"},
+            {"underscore in a name", edit("/remaining", "X_Remaining"), Fault::Throttle,
+             "throttle.remaining"},
+            {"colon in a name", edit("/reset/header", "X-Reset:"), Fault::Throttle,
+             "throttle.reset.header"},
+            {"newline in a name", edit("/limit", "X-Limit\n"), Fault::Throttle, "throttle.limit"},
+            {"non-ASCII in a name", edit("/limit", "X-Lim\xC3\xA9t"), Fault::Throttle,
+             "throttle.limit"},
+            {"empty reset name", edit("/reset/header", ""), Fault::Throttle,
+             "throttle.reset.header"},
+            // A request header the registry reserves, or a name that reads as a credential.
+            {"reserved Content-Type", edit("/limit", "Content-Type"), Fault::Throttle,
+             "throttle.limit"},
+            {"reserved Host in any case", edit("/remaining", "hOsT"), Fault::Throttle,
+             "throttle.remaining"},
+            {"reserved Proxy- prefix", edit("/reset/header", "Proxy-Reset"), Fault::Throttle,
+             "throttle.reset.header"},
+            {"reserved X-Forwarded- prefix", edit("/limit", "X-Forwarded-Limit"), Fault::Throttle,
+             "throttle.limit"},
+            {"named like authorization", edit("/limit", "X-Authorization-Limit"), Fault::Throttle,
+             "throttle.limit"},
+            {"named like a token", edit("/remaining", "X-Token-Left"), Fault::Throttle,
+             "throttle.remaining"},
+            {"named like a token, any case", edit("/remaining", "X-TOKEN-Left"), Fault::Throttle,
+             "throttle.remaining"},
+            {"named like a bearer", edit("/reset/header", "X-Bearer-Reset"), Fault::Throttle,
+             "throttle.reset.header"},
+            {"named like a secret", edit("/limit", "X-Secret-Limit"), Fault::Throttle,
+             "throttle.limit"},
+            {"named like a password", edit("/limit", "X-Password-Limit"), Fault::Throttle,
+             "throttle.limit"},
+            // The names given must differ.
+            {"limit equals remaining", edit("/remaining", "X-RateLimit-Limit"), Fault::Throttle,
+             "throttle"},
+            {"limit equals remaining in another case", edit("/remaining", "x-ratelimit-limit"),
+             Fault::Throttle, "throttle"},
+            {"limit equals reset", edit("/reset/header", "X-RateLimit-Limit"), Fault::Throttle,
+             "throttle"},
+            {"remaining equals reset", edit("/reset/header", "X-RateLimit-Remaining"),
+             Fault::Throttle, "throttle"},
+        },
+        throttled_pack);
+    // Equal names are refused only against a name that is given: with one count, a reset of a
+    // different name is accepted.
+    auto one = throttle_decl();
+    one.erase("remaining");
+    expect_ok(with_throttle(one));
+}
+
+TEST_CASE("T-PACK throttle: name length boundary, and a declaration is root-only",
+          "[outbound_pack]") {
+    // 64 bytes is accepted, 65 is not (the row above): letters, digits and hyphens.
+    auto d = throttle_decl();
+    d["limit"] = std::string(64, 'a');
+    d["remaining"] = "X-0123456789-" + std::string(10, 'Z');
+    expect_ok(with_throttle(d));
+    d["limit"] = "a";
+    expect_ok(with_throttle(d));
+    // The key belongs to the root only.
+    auto j = minimal();
+    def0(j)["throttle"] = throttle_decl();
+    CHECK(fault_of(j).code == Fault::UnknownKey);
+    CHECK(fault_of(j).where == "definitions[0]");
+    // An older registry version is refused whatever the declaration holds.
+    j = throttled_pack();
+    j["registry_version"] = 4;
+    CHECK(fault_of(j).code == Fault::RegistryVersionTooOld);
+}
+
+TEST_CASE("T-PACK throttle: a fault comes before the definitions' and carries no pack value",
+          "[outbound_pack]") {
+    // The declaration is judged before the definitions, so its fault wins over a bad definition.
+    auto j = throttled_pack();
+    j["throttle"]["limit"] = "Content-Type";
+    def0(j)["method"] = "nope";
+    CHECK(fault_of(j).code == Fault::Throttle);
+    // With a good declaration the definition's own fault is reported.
+    j = throttled_pack();
+    def0(j)["method"] = "nope";
+    CHECK(fault_of(j).code == Fault::UnknownName);
+    CHECK(fault_of(j).where == "definitions[0].method");
+    // No place holds a value, a name or an unknown key from the declaration.
+    const std::string s = "SENTINEL-7d3b19";
+    const std::vector<std::function<void(json&)>> edits = {
+        [&](json& t) { t[s] = 1; },
+        [&](json& t) { t["reset"][s] = 1; },
+        [&](json& t) { t["limit"] = s + " x"; },
+        [&](json& t) { t["limit"] = "X-Token-" + s; },
+        [&](json& t) { t["remaining"] = s + "\n"; },
+        [&](json& t) { t["reset"]["header"] = "Content-Type-" + s + " "; },
+        [&](json& t) { t["reset"]["form"] = s; },
+        [&](json& t) { t["scope"] = s; },
+        [&](json& t) {
+            t["limit"] = s;
+            t["remaining"] = s;
+        },
+    };
+    for (std::size_t i = 0; i < edits.size(); ++i) {
+        auto k = throttled_pack();
+        edits[i](k["throttle"]);
+        const auto f = fault_of(k);
+        INFO("edit " << i << " " << pack_fault_name(f.code) << " at " << f.where);
+        CHECK(f.where.find(s) == std::string::npos);
+        CHECK(f.definition_id.find(s) == std::string::npos);
+    }
 }
 
 TEST_CASE("T-PACK evidence: receiver_dedup needs a note; empty, too long, control byte refused; "

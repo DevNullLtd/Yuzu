@@ -1,0 +1,1 @@
+- **Spark fix path (not enabled in production):** when queuing the report for an overdue write fails to allocate, the agent retries queuing it on a later tick (#10471).

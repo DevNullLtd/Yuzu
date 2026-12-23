@@ -561,6 +561,12 @@ public:
     [[nodiscard]] std::uint64_t rules_rebuilt_unhealthy() const noexcept {
         return rules_rebuilt_unhealthy_.load(std::memory_order_relaxed);
     }
+    /// #10475: pushes the retry-suppression valve turned into a full Reapply (by count or by age),
+    /// counted in apply_rules under mtx_ at the one decide_retry call. Cumulative since process
+    /// start, never reset by a push. Zero while prefer_spark_ is false. Lock-free.
+    [[nodiscard]] std::uint64_t valve_forced_reapplies() const noexcept {
+        return valve_forced_reapplies_.load(std::memory_order_relaxed);
+    }
     /// #5404 (P2): throws caught by the ack-bookkeeping maintenance firewall - the heartbeat
     /// thread's ack drain / generation advance in journal_maintenance_tick, and in apply_rules the
     /// content-id hash, the push-rule id indexing (the duplicate-id pre-scan) and the
@@ -980,6 +986,11 @@ public:
     /// mid-drain throw would leave a receipt counted but still pending. Runs under mtx_ (the
     /// tick drains under it); must not re-enter the engine. Null clears it. No production caller.
     void set_ack_drain_after_accounting_hook_for_test(std::function<void(std::string_view)> hook);
+
+    /// TEST-ONLY (#10475, shared with #10476): replaces the clock behind the ack ledger's
+    /// kWedgeSuppressMaxAge, so an engine-level test can spend the safety valve by AGE. Takes
+    /// mtx_. Call before the first push. No production caller.
+    void set_ack_clock_for_test(std::function<std::chrono::steady_clock::time_point()> clock);
 
     /// TEST-ONLY (#5547): whether the CURRENT ack application holds an application-wide latched
     /// failure (this application's own, not the inherited debt). Defined out-of-line like
@@ -1772,6 +1783,7 @@ private:
     /// rebuild_tally_, which reset at the top of every apply_rules.
     std::atomic<std::uint64_t> rules_skipped_{0};
     std::atomic<std::uint64_t> rules_rebuilt_unhealthy_{0};
+    std::atomic<std::uint64_t> valve_forced_reapplies_{0}; // #10475: see valve_forced_reapplies()
     std::atomic<std::uint64_t> lower_generation_refusals_{0}; // #5611: refused lower-label full_sync
     /// Durable lifecycle-audit journal (item 7 PR-Ag). Engine-owned (NOT the runtime: the runtime
     /// must borrow no KvStore); borrows kv_ (the agent owns it and destroys it AFTER the engine).
