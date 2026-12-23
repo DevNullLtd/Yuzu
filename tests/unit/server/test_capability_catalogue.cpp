@@ -57,6 +57,7 @@
 #include "capability_decls/plugin_action_catalogue_interaction.hpp"
 #include "approval_continuation.hpp"
 #include "command_capability.hpp"
+#include "dispatch_destructive_gate.hpp"
 #include "forensics_plugin_set.hpp"
 #include "live_model.hpp" // the live kind table the pairs below are read from
 #include "sensitive_instruction_params.hpp"
@@ -814,6 +815,26 @@ TEST_CASE("capability catalogue: app_usage.foreground_switch pins its exact clas
     const auto classified = registry.classify("app_usage", "foreground_switch");
     REQUIRE(classified.has_value());
     check_row(*classified);
+}
+
+/// ADR-3020 D5: the switch is on one explicit device, never a group or the fleet. The row is
+/// Mutating, not Destructive, so it is the Forensics securable that puts it under the single-target
+/// rule: the first Mutating row there, and the one place that pins it. A route that omits the target,
+/// names two, or names a scope is refused by the shared gate. (The schedule path is a separate matter.)
+TEST_CASE("capability catalogue: app_usage.foreground_switch requires one explicit target",
+          "[server][dispatch][capability]") {
+    auto registry = build_registry(all_labeled_sources());
+    const auto classified = registry.classify("app_usage", "foreground_switch");
+    REQUIRE(classified.has_value());
+    CHECK(yuzu::server::requires_explicit_targets(*classified));
+    using yuzu::server::DestructiveTargetingVerdict;
+    const auto verdict = [&](bool agent_ids, bool scope, std::size_t count) {
+        return yuzu::server::evaluate_destructive_targeting(classified, agent_ids, scope, count).verdict;
+    };
+    CHECK(verdict(true, false, 1) == DestructiveTargetingVerdict::Targeted);
+    CHECK(verdict(false, false, 0) == DestructiveTargetingVerdict::RefuseUntargeted);
+    CHECK(verdict(true, false, 2) == DestructiveTargetingVerdict::RefuseUntargeted);
+    CHECK(verdict(true, true, 1) == DestructiveTargetingVerdict::RefuseUntargeted);
 }
 
 /// Exact-row pin for the `files` rows. `search` and `package_files`: dispatched under the existing
