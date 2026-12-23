@@ -10,14 +10,17 @@ Best-effort text pins over agents/plugins/app_usage/src/*.{cpp,hpp}, read throug
 after the compiler's line splice (a name split by backslash-newline is one token): a name built at
 run time or reached through a function pointer is not caught. Checks, over every file:
   1. no window-text or class-name read, and no message sent to another window: GetWindowText*,
-     InternalGetWindowText, WM_GETTEXT*, SendMessage*, GetClassName* (comments and string contents
-     do not count);
-  2. no thread of the plugin's own: std::thread, `.detach(` (a detached thread in a library the
-     host can unload is a use after unload; the collector runs on the helper's worker thread).
+     InternalGetWindowText, WM_GETTEXT*, SendMessage*, PostMessage*, SendNotifyMessage*,
+     GetClassName* (comments and string contents do not count);
+  2. no idle time and no input hook (ADR-3020 D1, idle time is not separated): GetLastInputInfo,
+     SetWindowsHookEx*;
+  3. no thread of the plugin's own (ADR-3020 D2): std::thread, std::jthread, std::async, CreateThread,
+     _beginthread, _beginthreadex, `.detach(` (a detached thread in a library the host can unload is
+     a use after unload; the collector runs on the helper's worker thread).
 Over app_usage_foreground.hpp:
-  3. exactly one safe_output_field call, and exactly one `{}|{}` row format, both inside slice_row.
+  4. exactly one safe_output_field call, and exactly one `{}|{}` row format, both inside slice_row.
 Over app_usage_foreground_win.cpp:
-  4. no string literal that formats a pipe row (`{}|`, `|{}`), and every `.emit(` call is given
+  5. no string literal that formats a pipe row (`{}|`, `|{}`), and every `.emit(` call is given
      slice_row(...), so no second writer exists. (The plugin's other actions write their own rows.)
 """
 import pathlib
@@ -33,8 +36,10 @@ HEADER = "app_usage_foreground.hpp"
 SHELL = "app_usage_foreground_win.cpp"
 
 BANNED = re.compile(
-    r"\b(?:GetWindowText\w*|InternalGetWindowText\w*|WM_GETTEXT\w*|SendMessage\w*|GetClassName\w*"
-    r"|std\s*::\s*thread)\b|\.\s*detach\s*\("
+    r"\b(?:GetWindowText\w*|InternalGetWindowText\w*|WM_GETTEXT\w*|SendMessage\w*|PostMessage\w*"
+    r"|SendNotifyMessage\w*|GetClassName\w*|GetLastInputInfo|SetWindowsHookEx\w*"
+    r"|std\s*::\s*thread|std\s*::\s*jthread|std\s*::\s*async|CreateThread|_beginthread(?:ex)?)\b"
+    r"|\.\s*detach\s*\("
 )
 ROW_FORMAT = re.compile(r"\{\}\s*\|\s*\{\}")
 PIPE_FORMAT = re.compile(r"\{\}\s*\||\|\s*\{\}")
@@ -68,7 +73,7 @@ def findings(name: str, src: str) -> list[str]:
     out = []
     for m in BANNED.finditer(code):
         out.append(f"{name}: spells {m.group(0).strip()!r} (no window text, no message to a "
-                   "window, no thread of the plugin's own)")
+                   "window, no idle time or input hook, no thread of the plugin's own)")
     if name == HEADER:
         body = function_body(strings, "slice_row")
         if not body:
@@ -93,13 +98,22 @@ def self_check() -> list[str]:
                 "SendMessageW(h, WM_GETTEXT, 0, 0);", "SendMessageTimeoutW(h, 0, 0, 0, 0, 0, 0);",
                 "GetClassNameW(h, b, n);", "std::thread t{f};", "std ::thread t{f};",
                 "t.detach();", "t . detach ();",
+                "GetLastInputInfo(&lii);",  # D1: idle time is not separated
+                "SetWindowsHookExW(WH_KEYBOARD_LL, f, m, 0);",
+                "CreateThread(nullptr, 0, f, p, 0, nullptr);",  # D2: no thread of its own
+                "_beginthread(f, 0, p);", "_beginthreadex(nullptr, 0, f, p, 0, nullptr);",
+                "std::jthread t{f};", "auto r = std::async(std::launch::async, f);",
+                "PostMessageW(h, WM_CLOSE, 0, 0);",  # D2: no message to another window
+                "SendNotifyMessageW(h, WM_CLOSE, 0, 0);",
                 "GetWindow\\\nTextW(h, b, n);",  # a split token: the splice joins it
                 "Get\\\r\nClassNameA(h, b, n);"):
         if not findings(other, bad):
             errs.append(f"self-check: did not flag {bad!r}")
     for good in ("// GetWindowTextW is never called\nint x;", '/* SendMessageW */ int x;',
                  'auto s = "GetClassNameW";', "auto w = GetForegroundWindow();",
-                 "auto t = std::this_thread::get_id();"):
+                 "auto t = std::this_thread::get_id();",
+                 "auto h = SetWinEventHook(a, b, nullptr, f, 0, 0, 0);",  # the one hook the collector uses
+                 "// GetLastInputInfo is never called\nint x;"):
         if findings(other, good):
             errs.append(f"self-check: flagged {good!r}")
     good_header = (
