@@ -46,10 +46,11 @@ struct WifiConnection {
 
 // Formats the macOS `connected` action output line from a WifiConnection.
 // Single source of truth for the record contract, in the established macOS field
-// order: SSID | RSSI | Security | BSSID | Channel | Channel | Noise (dBm). An associated link whose SSID
-// name is unavailable (usually Location Services withholding on 14+, sometimes a
-// hidden SSID) reports "<ssid-withheld>" (an honest connection), never a false
-// "Not connected". Pure — unit-tested cross-platform.
+// order: SSID | RSSI | Security | BSSID | channel (cell 5, the per-OS cell, here the channel
+// number) | channel (cell 6) | Noise (dBm). An associated link whose SSID name is unavailable
+// (usually Location Services withholding on 14+, sometimes a hidden SSID) reports
+// "<ssid-withheld>" (an honest connection), never a false "Not connected". Pure — unit-tested
+// cross-platform.
 //
 // SSID/security/BSSID are the most attacker-controllable fields in the plugin
 // set (an AP can broadcast an SSID containing '|' — a legal 802.11 octet — or,

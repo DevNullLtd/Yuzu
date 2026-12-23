@@ -83,7 +83,6 @@ inline std::string bss_type_name(std::uint32_t bss) {
     }
 }
 
-
 /// The result status an answer asks the plugin to set; none for a plain complete answer.
 struct Status {
     YuzuResultStatus status = YUZU_RESULT_STATUS_UNDECLARED;
