@@ -120,7 +120,7 @@ def problems(files: dict) -> list:
     opens = sq("protection_store_ = std::make_unique<ProtectionStore>(*pg_pool_); "
                "if (!protection_store_->is_open()) {")
     if not re.search(re.escape(opens) + r"[^}]*startup_failed_=true;\}", server):
-        found.append("server.cpp: a protection store that does not open no longer sets "
+        found.append("server.cpp: a protection store that does not open must set "
                      "startup_failed_")
     for needle in ("agent_service_.set_protection_store(protection_store_.get());",
                    "gateway_service_->set_protection_store(protection_store_.get());",
@@ -205,7 +205,7 @@ class ProtectionWiring(unittest.TestCase):
                 "ProtectionTouch ProtectionStore::touch_if_current(std::string_view agent_id,\n"
                 "                                                  std::string_view content_hash) {\n"
                 '    const char* stray = "' + lock + '";'),
-            "a store that fails to open no longer refuses boot": mutated(
+            "a store that fails to open does not refuse boot": mutated(
                 "server.cpp",
                 "created/opened)\");\n                startup_failed_ = true;\n            } else {\n"
                 "                protection_store_->set_metrics",
