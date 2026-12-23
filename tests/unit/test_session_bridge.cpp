@@ -3815,6 +3815,34 @@ template <class Pred> RouteReply tick_result_when(Harness& h, Pred ready, std::v
     return reply;
 }
 
+/// Counts the bridge thread's listings of the sessions (each pass makes one when poked) and holds one
+/// of them before the pass has done anything else: what a read sees then is exactly what the pass
+/// before it left. Declare it before the Harness (the bridge thread calls it until the Harness is
+/// gone) and attach it before the collector is switched on.
+struct ListGate {
+    std::atomic<int> lists{0};
+    std::atomic<int> hold_at{0}; ///< the listing, by count, to hold; 0 holds none
+    Gate gate;
+    void attach(Harness& h) {
+        h.backend->on_list = [this] {
+            if (++lists == hold_at.load())
+                (void)gate.wait();
+        };
+    }
+    /// The clock moves on by `by`, a poke starts one whole pass, and a second poke starts the next,
+    /// which is held at its listing. Returns with the first pass over and the second not begun.
+    void run_one_pass_then_hold(Harness& h, std::chrono::steady_clock::duration by) {
+        const int first = lists;
+        hold_at = first + 2;
+        advance(by);
+        h.bridge->poke();
+        REQUIRE(yuzu::test::spin_until([&] { return lists > first; }, kHang));
+        h.bridge->poke(); // the thread takes it only when the first pass has ended
+        REQUIRE(yuzu::test::spin_until([&] { return lists == first + 2; }, kHang));
+    }
+    void release() { gate.open(); }
+};
+
 } // namespace
 
 TEST_CASE("standing result: off and empty is a complete answer", "[session_bridge][standing]") {
@@ -3919,28 +3947,46 @@ TEST_CASE("standing result: a failed listing and a refused user are shown", "[se
         CHECK(reply.provenance == "bridge:sessions_unavailable");
     }
     SECTION("the 33rd user of a day") {
+        ListGate listing; // before the harness: the bridge thread calls it until the harness is gone
         Harness h{one_user(), {}, [](yuzu::test::FakeJournalStore& store) {
                       for (int i = 0; i < 32; ++i)
                           seed_day(store, tick_day_key(("S-1-5-21-9-9-9-" + std::to_string(2000 + i)).c_str()),
                                    standing::day_record_to_json({}));
                   }};
+        listing.attach(h);
         REQUIRE(h.tick_on().rc == 0);
         const auto reply = tick_result_when(h, [](const RouteReply& r) { return has_line(r, "session|1|user_cap"); });
         CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
         CHECK(reply.provenance == "bridge:rows_limited");
+        // The backoff ends and the start is refused again: the session is never read as collecting.
+        listing.run_one_pass_then_hold(h, 5s);
+        const auto again = h.tick_result();
+        CHECK(has_line(again, "session|1|user_cap"));
+        CHECK_FALSE(has_line(again, "session|1|collecting"));
+        listing.release();
     }
 }
 
 TEST_CASE("standing result: a session whose store write failed reads store_failed, then collecting again",
           "[session_bridge][standing]") {
     UsageWrites writes;
+    ListGate listing; // before the harness: the bridge thread calls it until the harness is gone
     Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) { writes.attach(store); }};
+    listing.attach(h);
     writes.always = true;
     REQUIRE(h.tick_on().rc == 0);
     const auto reply = tick_result_when(h, [](const RouteReply& r) { return has_line(r, "session|1|store_failed"); });
     CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    // The backoff ends and the start fails again: the session is never read as collecting.
+    const int failed = writes.failed;
+    listing.run_one_pass_then_hold(h, 5s);
+    CHECK(writes.failed > failed); // the start was tried again
+    const auto again = h.tick_result();
+    CHECK(has_line(again, "session|1|store_failed"));
+    CHECK_FALSE(has_line(again, "session|1|collecting"));
+    listing.release();
     writes.always = false;
-    advance(5s);
+    advance(15s); // the second failure doubled the wait
     h.bridge->poke();
     tick_result_when(h, [](const RouteReply& r) { return has_line(r, "session|1|collecting"); });
 }

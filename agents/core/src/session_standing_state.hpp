@@ -592,9 +592,10 @@ struct Plan {
 /// The runs to start and stop given the switches and the targets of the last usable listing. A
 /// start needs a wanted collector, a target with a proven user key, no live run, no held fold and an
 /// elapsed backoff. A run whose collector is not wanted, or whose session is not among the targets, is
-/// stopped. A target with no usable user key is `not_reachable`, never left out. What is not
-/// decided here: the caps; the day-record writer is the authority and a refusal sets the ordinary
-/// backoff.
+/// stopped. A target with no usable user key is `not_reachable`, never left out. A session reads
+/// `collecting` only while its run is live: one still to start reads as its last write result (or
+/// `waiting`). What is not decided here: the caps; the day-record writer is the authority and a
+/// refusal sets the ordinary backoff.
 [[nodiscard]] inline Plan plan_runs(const Wants& wanted, const std::vector<SessionTarget>& targets,
                                     const Runs& runs, const Held& held, const Writes& writes,
                                     std::int64_t now_w) {
@@ -617,8 +618,11 @@ struct Plan {
                        !stream::attempt_due(run->second.next_attempt_at, now_w)) {
                 status = failed;
             } else {
+                // Not `collecting` yet: a start can be refused or fail, and a refusal reads as the
+                // write result that caused it. The bridge plans again once the starts are done, and
+                // a slice that did start is live by then.
                 plan.starts.push_back(key);
-                status = SessionStatus::collecting;
+                status = failed;
             }
             plan.sessions.push_back({key, status});
         }

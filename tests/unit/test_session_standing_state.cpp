@@ -418,7 +418,25 @@ TEST_CASE("plan: enable before sign-in starts nothing, then starts when a sessio
     const auto one = standing::plan_runs(on(), {target(2)}, {}, {}, {}, kNowW);
     REQUIRE(one.starts.size() == 1);
     CHECK(one.starts[0] == run_key(2));
-    CHECK(status_in(one, 2) == standing::SessionStatus::collecting);
+    // Not collecting until the start has gone through: the bridge plans again after its starts.
+    CHECK(status_in(one, 2) == standing::SessionStatus::waiting);
+}
+
+TEST_CASE("plan: a start still to be made reads as the write result that refused the last one",
+          "[session_bridge][standing]") {
+    standing::Runs runs;
+    runs[run_key(2)] = {.attempts = 1, .next_attempt_at = kNowW - 1}; // its backoff has ended
+    runs[run_key(3)] = {.attempts = 1, .next_attempt_at = kNowW - 1};
+    runs[run_key(4)] = {.live = true, .slice_end_w = kNowW + 100};
+    standing::Writes writes{{run_key(2), standing::WriteResult::user_cap},
+                            {run_key(3), standing::WriteResult::store_full}};
+    const auto plan = standing::plan_runs(on(), {target(2), target(3), target(4), target(5)}, runs, {},
+                                          writes, kNowW);
+    CHECK(plan.starts == std::vector<standing::RunKey>{run_key(2), run_key(3), run_key(5)});
+    CHECK(status_in(plan, 2) == standing::SessionStatus::user_cap);
+    CHECK(status_in(plan, 3) == standing::SessionStatus::store_full);
+    CHECK(status_in(plan, 4) == standing::SessionStatus::collecting); // a live run is the one that collects
+    CHECK(status_in(plan, 5) == standing::SessionStatus::waiting);    // no write yet
 }
 
 TEST_CASE("plan: session gone stops its run; switch off stops all and restarts none",
@@ -445,7 +463,7 @@ TEST_CASE("plan: unresolved identity is not_reachable, never left out", "[sessio
                                           {}, kNowW);
     CHECK(status_in(plan, 2) == standing::SessionStatus::not_reachable);
     CHECK(status_in(plan, 3) == standing::SessionStatus::not_reachable);
-    CHECK(status_in(plan, 4) == standing::SessionStatus::collecting);
+    CHECK(status_in(plan, 4) == standing::SessionStatus::waiting); // to start; collecting once it has
     CHECK(plan.starts == std::vector<standing::RunKey>{run_key(4)});
 }
 

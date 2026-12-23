@@ -1887,6 +1887,11 @@ void SessionBridge::Impl::step_streams(bool relist_now, SteadyTime& next) {
     sl.lock();
     now_s = now();
     now_w = env.wall();
+    // What each session reads as, once the starts are done: only a slice that is running reads
+    // `collecting`; a start that was refused or failed reads as the write result that caused it.
+    standing_sessions = standing::plan_runs(standing_wanted, standing_targets, standing_runs,
+                                            standing_held, standing_writes, now_w)
+                            .sessions;
     for (const auto& [id, o] : open) {
         if (const auto at = stream::next_wake(o.rec, runtime_of(o), now_w))
             next = (std::min)(next, after_seconds(now_s, (std::max)(std::int64_t{1}, *at - now_w)));
