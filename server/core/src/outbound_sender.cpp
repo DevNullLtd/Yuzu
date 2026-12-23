@@ -36,6 +36,13 @@ constexpr const char* kThrottledMetric = "yuzu_server_outbound_throttled_total";
 constexpr const char* kThrottleBeyondMetric = "yuzu_server_outbound_throttle_beyond_horizon_total";
 constexpr const char* kInFlightMetric = "yuzu_server_outbound_in_flight";
 constexpr const char* kPacedMetric = "yuzu_server_outbound_paced_total";
+constexpr const char* kCircuitTransitionsMetric = "yuzu_server_outbound_circuit_transitions_total";
+constexpr const char* kCircuitSignalsMetric = "yuzu_server_outbound_circuit_signals_total";
+constexpr const char* kCircuitDeferredMetric = "yuzu_server_outbound_circuit_deferred_total";
+constexpr const char* kCircuitConnectionsMetric = "yuzu_server_outbound_circuit_connections";
+
+// The breaker's table is never smaller than the number of connections the store allows.
+static_assert(OutboundCircuitBreaker::kMaxTracked >= kMaxConnections);
 
 /// The reasons a request goes back to retry_wait after a send (the label of the retries counter).
 constexpr std::string_view kRetryReasons[] = {reason::kNotSent, reason::kNoEffect,
@@ -47,6 +54,8 @@ constexpr const char* kCorrelation = "outbound-sender";
 constexpr const char* kIntentAction = "outbound.request.send_intent";
 constexpr const char* kOutcomeAction = "outbound.request.outcome";
 constexpr const char* kRevokedAction = "outbound.request.authorization_revoked";
+constexpr const char* kCircuitOpenedAction = "outbound.request.circuit_opened";
+constexpr const char* kCircuitClosedAction = "outbound.request.circuit_closed";
 
 constexpr std::string_view kStatusClasses[] = {"2xx", "3xx", "4xx", "5xx", "none"};
 
@@ -154,6 +163,54 @@ private:
     yuzu::MetricsRegistry* metrics_;
 };
 
+/// The closed, lower case names of a circuit state (log text, audit detail, metric label).
+[[nodiscard]] constexpr std::string_view circuit_state_name(CircuitState state) noexcept {
+    switch (state) {
+    case CircuitState::Closed:
+        return "closed";
+    case CircuitState::Open:
+        return "open";
+    case CircuitState::HalfOpen:
+        return "half_open";
+    }
+    return "closed";
+}
+
+/// The closed, lower case names of a breaker signal (the label of the signals counter).
+[[nodiscard]] constexpr std::string_view circuit_signal_name(BreakerSignal signal) noexcept {
+    switch (signal) {
+    case BreakerSignal::Success:
+        return "success";
+    case BreakerSignal::Failure:
+        return "failure";
+    case BreakerSignal::Neutral:
+        return "neutral";
+    }
+    return "neutral";
+}
+
+/// Sets the two states of the circuit gauge from the breaker's counts. Two threads can read
+/// different counts, so after writing a thread reads again and repeats while the counts moved
+/// (at most eight rounds): an older reading does not stay in the gauge. Never throws.
+void refresh_circuit_gauge(const OutboundCircuitBreaker& breaker,
+                           yuzu::MetricsRegistry* metrics) noexcept {
+    if (metrics == nullptr)
+        return;
+    try {
+        for (int round = 0; round < 8; ++round) {
+            const auto c = breaker.counts();
+            metrics->gauge(kCircuitConnectionsMetric, {{"state", "open"}})
+                .set(static_cast<double>(c.open));
+            metrics->gauge(kCircuitConnectionsMetric, {{"state", "half_open"}})
+                .set(static_cast<double>(c.half_open));
+            const auto again = breaker.counts();
+            if (again.open == c.open && again.half_open == c.half_open)
+                return;
+        }
+    } catch (...) { // a metric failure never stops a send
+    }
+}
+
 /// Zeroes the credential header an attempt injected, once, on every route out of the attempt, and
 /// then tells the test observer (empty in production) what the request holds. The header value is
 /// the only credential byte the sender still holds after the opened credential is dropped.
@@ -235,6 +292,7 @@ public:
                 settle_with(exception_result());
             } catch (...) { // the claim then expires and is reclaimed as ambiguous
             }
+            report_circuit();
         }
     }
 
@@ -366,6 +424,138 @@ private:
                          rec_.id, request_error_name(released.error()));
     }
 
+    /// Give the claim back unsent because the connection's circuit is open (the claim reached
+    /// the check although the claim loop leaves an open connection's work alone: the circuit opened
+    /// in between). The twin of `release_paced`: the same reason, no audit row, the delay is the
+    /// wait rounded up to whole seconds, at least one.
+    void release_circuit(std::chrono::milliseconds wait) {
+        if (deps_.metrics)
+            deps_.metrics->counter(kCircuitDeferredMetric).increment();
+        const auto f = fence();
+        if (!f) {
+            spdlog::warn("outbound_sender: request {}: no leadership to release the claim",
+                         rec_.id);
+            return;
+        }
+        ReleaseSpec spec;
+        spec.to = RequestState::RetryWait;
+        spec.reason = std::string{reason::kPaced};
+        spec.delay =
+            std::max(std::chrono::seconds{1}, std::chrono::ceil<std::chrono::seconds>(wait));
+        const auto released = deps_.backend.release_unsent(rec_.id, token_, spec, *f);
+        if (!released)
+            spdlog::warn("outbound_sender: request {}: release failed ({}); the claim will expire",
+                         rec_.id, request_error_name(released.error()));
+    }
+
+    /// Asks the breaker whether this connection may be sent to. False means the claim was given
+    /// back unsent. Otherwise the permit, if the breaker issued one, is kept until the send's
+    /// result is noted; a permit that is never resolved gives a trial slot back when this attempt
+    /// ends. A breaker that is not there admits everything.
+    [[nodiscard]] bool admit_circuit() {
+        if (!deps_.circuit)
+            return true;
+        const auto f = fence();
+        auto admission = deps_.circuit->admit(
+            CircuitKey{rec_.connection_id, f ? f->epoch : std::int64_t{0}}, now());
+        report_transition(admission.transition);
+        if (admission.kind == CircuitAdmission::Kind::Deferred) {
+            release_circuit(admission.wait);
+            return false;
+        }
+        permit_ = std::move(admission.permit);
+        circuit_tracked_ = admission.kind == CircuitAdmission::Kind::Closed ||
+                           admission.kind == CircuitAdmission::Kind::Trial;
+        return true;
+    }
+
+    /// Records what the send came to. Once per attempt, and only when the breaker issued a permit
+    /// (not when there is no breaker, no fence or the term is older). Calls nothing that can
+    /// block; what the transition means for metrics, log and audit is reported after the settle by
+    /// `report_circuit`.
+    void note_circuit(BreakerSignal signal) noexcept {
+        if (!circuit_tracked_)
+            return;
+        circuit_tracked_ = false;
+        try {
+            circuit_signal_ = signal;
+            circuit_transition_ = permit_.resolve(signal, now());
+        } catch (...) { // the signal is dropped
+        }
+    }
+
+    /// Reports what `note_circuit` recorded: the signal counter, then the transition (counter, log
+    /// line, throttled audit row, gauge). Called after the settle, so a slow audit store cannot
+    /// delay it. Does nothing when nothing was recorded. Never throws.
+    void report_circuit() noexcept {
+        try {
+            const auto signal = std::exchange(circuit_signal_, std::nullopt);
+            const auto transition = std::exchange(circuit_transition_, CircuitTransition{});
+            if (signal && deps_.metrics)
+                deps_.metrics
+                    ->counter(kCircuitSignalsMetric,
+                              {{"signal", std::string{circuit_signal_name(*signal)}}})
+                    .increment();
+            report_transition(transition);
+        } catch (...) { // reporting never stops an attempt
+        }
+    }
+
+    /// Metrics, log line, throttled audit row and gauge for one breaker transition. The audit rows
+    /// are for open and closed; a move to half-open has a counter and a log line only.
+    void report_transition(const CircuitTransition& t) {
+        if (!deps_.circuit)
+            return;
+        if (!t.changed) {
+            if (t.cleared)
+                refresh_circuit_gauge(*deps_.circuit, deps_.metrics);
+            return;
+        }
+        const std::string_view to = circuit_state_name(t.to);
+        if (deps_.metrics)
+            deps_.metrics->counter(kCircuitTransitionsMetric, {{"to", std::string{to}}})
+                .increment();
+        const auto id = rec_.connection_id;
+        const bool after_trial = t.from == CircuitState::HalfOpen;
+        switch (t.to) {
+        case CircuitState::Open:
+            if (after_trial)
+                spdlog::warn("outbound_sender: connection {}: circuit open again after a failed "
+                             "trial, no sends for {} s",
+                             id, t.open_for.count());
+            else
+                spdlog::warn("outbound_sender: connection {}: circuit open after {} consecutive "
+                             "failures, no sends for {} s",
+                             id, t.failures, t.open_for.count());
+            break;
+        case CircuitState::HalfOpen:
+            spdlog::info("outbound_sender: connection {}: circuit half open, one trial send is "
+                         "allowed",
+                         id);
+            break;
+        case CircuitState::Closed:
+            spdlog::info("outbound_sender: connection {}: circuit closed after a successful trial",
+                         id);
+            break;
+        }
+        if (t.to == CircuitState::Open || t.to == CircuitState::Closed) {
+            const bool opened = t.to == CircuitState::Open;
+            const char* const action = opened ? kCircuitOpenedAction : kCircuitClosedAction;
+            // One row per connection and action per window; the counter and the log line above are
+            // never throttled.
+            const std::string key =
+                std::string{opened ? "circuit_opened:" : "circuit_closed:"} + std::to_string(id);
+            if (throttle_.admit(key, now())) {
+                (void)audit(action, "recorded",
+                            base_detail() + " from=" + std::string{circuit_state_name(t.from)} +
+                                " to=" + std::string{to} +
+                                " failures=" + std::to_string(t.failures) +
+                                " open_seconds=" + std::to_string(t.open_for.count()));
+            }
+        }
+        refresh_circuit_gauge(*deps_.circuit, deps_.metrics);
+    }
+
     /// What follows a classified answer, in order: the quota engine reads the answer (the budget
     /// the vendor declared; a send that never reached the vendor gives its unit back), a throttle
     /// holds the whole quota group, and a refused credential holds the connection in the pacer.
@@ -433,6 +623,10 @@ private:
             release_paced(wait);
             return BeforeSend::Stop;
         }
+        // 2b. The circuit check: a connection whose circuit is open gets the claim back unsent;
+        // nothing is read or written for it.
+        if (!admit_circuit())
+            return BeforeSend::Stop;
         // 3. Reauthorise on one snapshot of the connection. A federated submitter (its id contains
         // a colon) cannot submit: the first release is local administrators only. A stored one is
         // a request the authority is not asked about: it ends dead with the usual denial row.
@@ -627,7 +821,9 @@ private:
             pacer_.note_send_end(rec_.connection_id, now());
             wipe_.wipe();
             spdlog::error("outbound_sender: request {}: the transport threw; ambiguous", rec_.id);
+            note_circuit(BreakerSignal::Failure);
             settle_with(exception_result());
+            report_circuit();
             return;
         }
         pacer_.note_send_end(rec_.connection_id, now());
@@ -657,6 +853,8 @@ private:
             in.expired = ctx.now >= ctx.expires_at;
             in.attempt_no = rec_.attempt_no;
             const MappedResult mapped = map_result(in, jitter_);
+            note_circuit(breaker_signal(result.core.outcome, result.core.reason, result.core.status,
+                                        mapped.throttled));
             spec = mapped.spec;
             throttled_ = mapped.throttled;
             apply_holds(mapped, observed, result.core.outcome);
@@ -666,6 +864,7 @@ private:
         count_status(result.core.status);
         if (settle_with(spec))
             count_settled(spec);
+        report_circuit();
     }
 
     /// The counters of a settle that took effect: retries by reason, throttles.
@@ -769,6 +968,10 @@ private:
     std::string quota_group_;
     std::optional<QuotaTicket> ticket_;
     bool intent_tried_ = false;
+    CircuitPermit permit_;         ///< the breaker's permit for this attempt, if it issued one
+    bool circuit_tracked_ = false; ///< permit_ is waiting for the send's result
+    std::optional<BreakerSignal> circuit_signal_; ///< noted, not yet reported
+    CircuitTransition circuit_transition_;        ///< noted, not yet reported
 };
 
 } // namespace
@@ -983,6 +1186,7 @@ void OutboundSender::seed_metrics() {
     auto* m = deps_.metrics;
     if (m == nullptr)
         return;
+    OutboundCircuitBreaker::seed_metrics(*m);
     m->describe(kRefusedMetric, "Outbound requests refused or held by a send-time check, by reason",
                 "counter");
     m->describe(kStaleMetric, "Outbound settlements refused as stale (a former leader's result)",
@@ -1084,9 +1288,16 @@ std::size_t OutboundSender::claim_loop() {
         // than the database's.
         const auto claimed_at = now();
         // The connections whose quota group a throttle answer holds are not claimed: they would
-        // only be given back unsent, one claim and one release for each queued request.
-        const std::vector<std::int64_t> held = groups_.held(quota_, claimed_at);
-        const auto claimed = deps_.backend.claim_next(*f, kClaimTtl, held);
+        // only be given back unsent, one claim and one release for each queued request. The
+        // connections whose circuit is open are left out too, so their requests are neither
+        // claimed nor given back.
+        std::vector<std::int64_t> excluded = groups_.held(quota_, claimed_at);
+        if (deps_.circuit) {
+            // A claim under a newer leader term empties the breaker before the list is read.
+            if (deps_.circuit->append_open(excluded, f->epoch, claimed_at).cleared)
+                refresh_circuit_gauge(*deps_.circuit, deps_.metrics);
+        }
+        const auto claimed = deps_.backend.claim_next(*f, kClaimTtl, excluded);
         if (!claimed) {
             spdlog::warn("outbound_sender: claiming failed ({})",
                          request_error_name(claimed.error()));
@@ -1111,8 +1322,13 @@ void OutboundSender::worker_loop(bool with_housekeeping) {
         try {
             // The leader gate: a replica that is not the leader does nothing, not even the
             // housekeeping. No gate function means "not the leader" (fail closed).
-            if (deps_.leader_ok && deps_.leader_ok())
+            if (deps_.leader_ok && deps_.leader_ok()) {
                 attempted = with_housekeeping ? tick() : work();
+            } else if (deps_.circuit) {
+                // Not the leader: the breaker state is not kept, and its gauge reads 0.
+                (void)deps_.circuit->clear();
+                refresh_circuit_gauge(*deps_.circuit, deps_.metrics);
+            }
         } catch (const std::exception& e) {
             spdlog::error("outbound_sender: a pass threw ({}) - continuing", e.what());
         } catch (...) {
