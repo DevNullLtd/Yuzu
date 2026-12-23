@@ -13463,7 +13463,44 @@ Read one Baseline in full. `baseline_id` is the 12 lowercase hexadecimal charact
   {"data":{"baseline_id":"a1b2c3d4e5f6","name":"Workstations","description":"","lifecycle":"deployed","deployed_by":"alice","created_by":"alice","updated_by":"alice","deployed_at":1765000000,"created_at":1764900000,"updated_at":1765000000,"member_count":1,"drifted":false,"snapshot_state":"ok","include_group_count":1,"exclude_group_count":0,"members":[{"rule_id":"disable-smb1","name":"Disable SMBv1","severity":"high","enforcement_mode":"enforce","rule_resolved":true,"census":{"compliant":9,"drifted":1,"errored":0,"unknown":0,"uncertain":0,"total":10}}],"deployed_snapshot_members":["disable-smb1"],"assignment":{"include_groups":["g-prod"],"exclude_groups":[]},"census":{"compliant":9,"drifted":1,"errored":0,"unknown":0,"uncertain":0,"total":10},"census_basis":"raw","census_member_set":"live"},"meta":{"api_version":"v1"}}
   ```
 
-- **Scope:** read only. Creating, editing, deploying and deleting a Baseline remain dashboard-only, and no REST or MCP route for them is shipped here.
+- **Scope:** read only. Creating and editing are the two routes below; deploying and deleting a Baseline remain dashboard-only, and no REST or MCP route for them is shipped here.
+
+#### `POST /api/v1/guaranteed-state/baselines`
+
+Create a draft Baseline. A draft is a named set of Guards that reaches no agent until it is deployed from the dashboard.
+
+- **Permission:** global `GuaranteedState:Write` plus a fresh MFA step-up (the same gate as the rule routes; a bearer token is not asked for one). A Baseline is fleet-wide configuration, so a management-group-confined grant and a service-scoped API token are refused with `403`, and for the service-scoped case the error body names no `.permission`. A cookie session from another site is refused with `403` (`csrf.denied`).
+- **Body:** a JSON object, strict (an unknown field is a `400`). `name` (required): 1 to 200 bytes, no control character, unique among Baselines. `description` (optional): at most 2048 bytes. `member_rule_ids` (optional): at most 500 rule ids, each 1 to 256 characters from `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`, each naming an existing Guard; duplicates collapse. Ids that name no Guard are a `400` that lists them, and nothing is created.
+- **Response:** `201` with `data` `{baseline_id, name, description, lifecycle, member_rule_ids, members_changed_since_deploy, redeploy_required}`, read back from the store after the write. `lifecycle` is `draft`; `member_rule_ids` is sorted. `audit_persisted: false` is added only when the success audit row could not be stored (see Audit).
+- **4xx:** `400` for malformed JSON, an unknown field, a value outside its bound or unknown rule ids; `401` not authenticated or step-up not satisfied; `403` as above; `409` when another Baseline already has the name.
+- **5xx:** `503` (A4 envelope, `retry_after_ms: 5000`) when the Baseline or Guard store is degraded, when the `attempted` audit row cannot be stored (nothing is changed), or when the Baseline row was stored but its members could not be saved (the message names the new `baseline_id`; set the members with `PUT`). `503` without `retry_after_ms` when the Baseline store is not wired.
+- **Audit:** `guaranteed_state.baseline.create`, `target_type=GuaranteedState`. An `attempted` row (empty `target_id`, `detail` `name=<name> [description_bytes=<n>] [members=<n>]`) is written before anything changes and is the gate: no `attempted` row, no change. One closing row follows: `success` (`target_id=<baseline_id>`), `denied` for a refused body or unknown rule ids, or `failure` for a name conflict or a store fault. A lost `success` row leaves the Baseline in place, sets `Sec-Audit-Failed: true` and adds `audit_persisted: false` to `data`.
+- **Example:**
+
+  ```bash
+  curl -sS -X POST "$YUZU_URL/api/v1/guaranteed-state/baselines" \
+    -H "Authorization: Bearer $YUZU_TOKEN" -H "Content-Type: application/json" \
+    -d '{"name":"Workstations","member_rule_ids":["disable-smb1"]}'
+  ```
+
+  ```json
+  {"data":{"baseline_id":"a1b2c3d4e5f6","name":"Workstations","description":"","lifecycle":"draft","member_rule_ids":["disable-smb1"],"members_changed_since_deploy":false,"redeploy_required":false},"meta":{"api_version":"v1"}}
+  ```
+
+- **MCP twin:** none yet.
+
+#### `PUT /api/v1/guaranteed-state/baselines/{baseline_id}`
+
+Update a Baseline's name, description and members. `baseline_id` is the 12 lowercase hexadecimal characters the list returns.
+
+- **Permission, gates and body:** as for the create route, except that at least one of `name`, `description` and `member_rule_ids` must be present. An absent `member_rule_ids` leaves the members as they are; a present one replaces the whole member set, and an empty array clears it. An absent `name` or `description` is kept.
+- **An edit never changes what agents enforce.** A deployed Baseline stays deployed and keeps its snapshot, deploy stamps and the policy generation; only a deploy applies edited members. The response says so: `members_changed_since_deploy` is `true` when the Baseline is deployed, its snapshot is readable and the live members differ from it, and `redeploy_required` is `true` in that case and also when the snapshot cannot be read. Both are `false` for a draft.
+- **Response:** `200` with `data` as for the create route.
+- **4xx:** `400` for a `baseline_id` that is not 12 lowercase hex characters (no audit row), or a body error as for create; `401`, `403` as for create; `404` when no Baseline has the id (also when it is removed while the request runs); `409` when another Baseline already has the name.
+- **5xx:** as for create. When the name or description was stored but the members could not be replaced, the `503` says so and repeating the same `PUT` is safe: it is idempotent.
+- **Audit:** `guaranteed_state.baseline.update`, `target_id=<baseline_id>` on every row of a well-formed id. The `attempted` row (`detail` as for create) is written after the Baseline and the member ids have been checked and before the first change; the closing row is `success` (`detail` `name=<name> members=<n> deployed=<bool>`), `denied` (refused body, unknown rule ids, no such Baseline) or `failure` (name conflict, store fault, members not replaced). A service-scoped denial writes `guaranteed_state.baseline.update` (`denied`) before any of this.
+- **MCP twin:** none yet.
+
 
 #### `GET /api/v1/guaranteed-state/events`
 
@@ -17593,6 +17630,8 @@ The server refuses to start (exit status `1`) if a mutating route is registered 
 - `POST /api/v1/guaranteed-state/rules` (create Guardian rule)
 - `PUT /api/v1/guaranteed-state/rules/{id}` (update Guardian rule)
 - `DELETE /api/v1/guaranteed-state/rules/{id}` (delete Guardian rule)
+- `POST /api/v1/guaranteed-state/baselines` (create a Guardian Baseline)
+- `PUT /api/v1/guaranteed-state/baselines/{baseline_id}` (update a Guardian Baseline)
 - `POST /api/v1/guaranteed-state/push` (fan out Guardian rules)
 - `POST /api/v1/guaranteed-state/policy-generation/raise` (raise the Guardian policy generation)
 - `POST /api/v1/inventory/removals/epoch-bump` (bump the removals feed epoch)

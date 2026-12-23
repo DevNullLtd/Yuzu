@@ -79,6 +79,17 @@ BaselineOpResult deploy_baseline(const BaselineOpsDeps& deps, const std::string&
 /// push (`was_deployed`, `push_result`).
 BaselineOpResult delete_baseline(const BaselineOpsDeps& deps, const std::string& baseline_id);
 
+/// Read one Baseline back as a `BaselineView` (the row, then its members with the degrade-
+/// distinguishable member read). The inner optional is empty when no such Baseline exists; the
+/// unexpected text is the store's (or "Baseline store unavailable.") when a read degraded.
+std::expected<std::optional<BaselineView>, std::string>
+read_baseline_view(const BaselineOpsDeps& deps, const std::string& baseline_id);
+
+/// The view's JSON object, keys in this order: baseline_id, name, description, lifecycle,
+/// member_rule_ids, members_changed_since_deploy, redeploy_required. The ONE projection the REST
+/// and MCP twins share.
+nlohmann::ordered_json baseline_view_json(const BaselineView& view);
+
 enum class BaselineWriteMode { Create, Update };
 
 /// Pure parse and bounds check of a twin request body. Strict: an unknown field is refused.

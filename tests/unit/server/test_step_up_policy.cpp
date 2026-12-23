@@ -63,10 +63,10 @@ TEST_CASE("step-up policy: kExempt and kOwnGate rows carry a reason, kRequired a
     }
 }
 
-TEST_CASE("step-up policy: the gated set is exactly the 49 kRequired and 2 kFactorCredential "
+TEST_CASE("step-up policy: the gated set is exactly the 51 kRequired and 2 kFactorCredential "
           "routes with an in-handler call",
           "[stepup][policy]") {
-    CHECK(count_class(StepUpClass::kRequired) == 49);
+    CHECK(count_class(StepUpClass::kRequired) == 51);
     CHECK(count_class(StepUpClass::kFactorCredential) == 2);
     CHECK(count_class(StepUpClass::kOwnGate) == 3);
     CHECK(count_class(StepUpClass::kStrong) == 0);
@@ -105,7 +105,7 @@ TEST_CASE("step-up policy: kFactorCredential is exactly the two factor-credentia
 
 TEST_CASE("step-up policy: the table's total and per-class row counts are pinned",
           "[stepup][policy]") {
-    // Executable pins for the table counts (277 mutating REST routes: 49 required, 2
+    // Executable pins for the table counts (279 mutating REST routes: 51 required, 2
     // factor-credential, 3 own-gate, 150 exempt, 73 pending; #2146 batch C added the eight v1
     // instruction-definition and instruction-set authoring rows (create, update, delete, import,
     // yaml, validate-yaml, set create, set delete); #2146 batch B added the two v1 execution
@@ -119,10 +119,11 @@ TEST_CASE("step-up policy: the table's total and per-class row counts are pinned
     // POST row, the query-parameter form of the RBAC role unassign added its DELETE row, and the
     // policy fragment re-approve route added its POST row, the DEX per-device perf and procperf
     // reads added two read-shaped POST rows, the file search job routes added the create and
-    // cancel POST rows, and the v1 tag query added one read-shaped POST row). A row added or
+    // cancel POST rows, the v1 tag query added one read-shaped POST row, and the Guardian Baseline
+    // create and update routes added two required rows). A row added or
     // reclassified without
     // these numbers moving together fails here.
-    CHECK(kStepUpPolicyCount == 277);
+    CHECK(kStepUpPolicyCount == 279);
     CHECK(count_class(StepUpClass::kExempt) == 150);
     CHECK(count_class(StepUpClass::kPendingRuling) == 73);
     CHECK(count_class(StepUpClass::kRequired) + count_class(StepUpClass::kFactorCredential) +

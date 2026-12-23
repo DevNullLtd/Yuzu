@@ -90,6 +90,22 @@ struct BaselineOpResult {
     std::vector<std::string> unknown_rule_ids;
 };
 
+/// What a twin answers after a create or an update: the Baseline as stored once the write
+/// completed. `members_changed_since_deploy` is true when the Baseline is deployed, its snapshot
+/// is readable and its live members differ from that snapshot. `redeploy_required` is true in
+/// that case and also when the snapshot cannot be read (agents cannot be confirmed to enforce the
+/// live members); both are false for a draft. An edit never changes what agents enforce: only a
+/// deploy does.
+struct BaselineView {
+    std::string baseline_id;
+    std::string name;
+    std::string description;
+    std::string lifecycle;                    // "draft" | "deployed"
+    std::vector<std::string> member_rule_ids; // sorted
+    bool members_changed_since_deploy{false};
+    bool redeploy_required{false};
+};
+
 /// A stable lower-case token for a status, for logs and audit detail.
 constexpr std::string_view baseline_op_status_name(BaselineOpStatus s) noexcept {
     switch (s) {

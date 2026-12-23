@@ -2,6 +2,7 @@
 
 #include "baseline_store.hpp"
 #include "guaranteed_state_store.hpp"
+#include "guardian_baseline_model.hpp"
 #include "store_errors.hpp"
 
 #include <nlohmann/json.hpp>
@@ -252,6 +253,50 @@ BaselineOpResult delete_baseline(const BaselineOpsDeps& d, const std::string& ba
     if (r.was_deployed)
         r.push_result = converge_fleet(d);
     return r;
+}
+
+std::expected<std::optional<BaselineView>, std::string>
+read_baseline_view(const BaselineOpsDeps& d, const std::string& baseline_id) {
+    using Err = std::unexpected<std::string>;
+    if (!baseline_store_ready(d))
+        return Err(std::string(kBaselineStoreUnavailableMessage));
+    bool store_ok = true;
+    auto b = d.baselines->get_baseline(baseline_id, &store_ok);
+    if (!b) {
+        if (!store_ok)
+            return Err("baseline read degraded");
+        return std::optional<BaselineView>{};
+    }
+    auto members = d.baselines->get_members_checked(baseline_id);
+    if (!members)
+        return Err(std::move(members.error()));
+    BaselineView v;
+    v.baseline_id = b->baseline_id;
+    v.name = b->name;
+    v.description = b->description;
+    v.lifecycle = b->lifecycle;
+    v.member_rule_ids = std::move(*members);
+    std::ranges::sort(v.member_rule_ids);
+    v.member_rule_ids.erase(std::unique(v.member_rule_ids.begin(), v.member_rule_ids.end()),
+                            v.member_rule_ids.end());
+    v.redeploy_required =
+        baseline_members_drifted(b->lifecycle, b->deployed_snapshot, v.member_rule_ids);
+    v.members_changed_since_deploy =
+        v.redeploy_required &&
+        baseline_snapshot_state(b->lifecycle, b->deployed_snapshot) == kBaselineSnapshotOk;
+    return std::optional<BaselineView>{std::move(v)};
+}
+
+nlohmann::ordered_json baseline_view_json(const BaselineView& v) {
+    nlohmann::ordered_json j = nlohmann::ordered_json::object();
+    j["baseline_id"] = v.baseline_id;
+    j["name"] = v.name;
+    j["description"] = v.description;
+    j["lifecycle"] = v.lifecycle;
+    j["member_rule_ids"] = v.member_rule_ids;
+    j["members_changed_since_deploy"] = v.members_changed_since_deploy;
+    j["redeploy_required"] = v.redeploy_required;
+    return j;
 }
 
 namespace {

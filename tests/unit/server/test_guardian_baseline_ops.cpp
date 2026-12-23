@@ -814,3 +814,91 @@ TEST_CASE("delete_baseline: a degraded Baseline read is ReadDegraded",
     h.bl_db->drop_now();
     CHECK(delete_baseline(h.deps(), id).status == Status::ReadDegraded);
 }
+
+// ── read_baseline_view / baseline_view_json ────────────────────────────────────────────────────
+
+TEST_CASE("read_baseline_view: a draft reads back with sorted members and no redeploy",
+          "[pg][guardian_baseline_ops][view]") {
+    OpsHarness h;
+    h.seed_guard("g.b");
+    h.seed_guard("g.a");
+    const auto id = h.seed_baseline("Core", {"g.b", "g.a"});
+
+    auto v = read_baseline_view(h.deps(), id);
+    REQUIRE(v.has_value());
+    REQUIRE(v->has_value());
+    CHECK((*v)->baseline_id == id);
+    CHECK((*v)->name == "Core");
+    CHECK((*v)->description == "seed");
+    CHECK((*v)->lifecycle == "draft");
+    CHECK((*v)->member_rule_ids == std::vector<std::string>{"g.a", "g.b"});
+    CHECK_FALSE((*v)->members_changed_since_deploy);
+    CHECK_FALSE((*v)->redeploy_required);
+
+    const auto j = baseline_view_json(**v);
+    CHECK(j.dump() ==
+          std::string(R"({"baseline_id":")") + id +
+              R"(","name":"Core","description":"seed","lifecycle":"draft",)" +
+              R"("member_rule_ids":["g.a","g.b"],"members_changed_since_deploy":false,)" +
+              R"("redeploy_required":false})");
+}
+
+TEST_CASE("read_baseline_view: a deployed Baseline whose members changed needs a re-deploy",
+          "[pg][guardian_baseline_ops][view]") {
+    OpsHarness h;
+    h.seed_guard("g.a");
+    h.seed_guard("g.b");
+    const auto id = h.seed_baseline("Core", {"g.a"});
+    REQUIRE(deploy_baseline(h.deps(), id).status == Status::Ok);
+
+    auto in_sync = read_baseline_view(h.deps(), id);
+    REQUIRE(in_sync.has_value());
+    CHECK((*in_sync)->lifecycle == "deployed");
+    CHECK_FALSE((*in_sync)->members_changed_since_deploy);
+    CHECK_FALSE((*in_sync)->redeploy_required);
+
+    BaselineWriteInput in;
+    in.member_rule_ids = std::vector<std::string>{"g.a", "g.b"};
+    REQUIRE(update_baseline(h.deps(), id, in).status == Status::Ok);
+    auto changed = read_baseline_view(h.deps(), id);
+    REQUIRE(changed.has_value());
+    CHECK((*changed)->members_changed_since_deploy);
+    CHECK((*changed)->redeploy_required);
+    // An edit never changes the lifecycle.
+    CHECK((*changed)->lifecycle == "deployed");
+}
+
+TEST_CASE("read_baseline_view: an unreadable snapshot needs a re-deploy but is not a member change",
+          "[pg][guardian_baseline_ops][view]") {
+    OpsHarness h;
+    h.seed_guard("g.a");
+    const auto id = h.seed_baseline("Core", {"g.a"});
+    h.bl_exec("UPDATE baseline_store.baselines SET lifecycle = 'deployed', deployed_snapshot = '' "
+              "WHERE baseline_id = '" +
+              id + "'");
+    auto v = read_baseline_view(h.deps(), id);
+    REQUIRE(v.has_value());
+    REQUIRE(v->has_value());
+    CHECK((*v)->redeploy_required);
+    CHECK_FALSE((*v)->members_changed_since_deploy);
+}
+
+TEST_CASE("read_baseline_view: unknown id, unwired store and a degraded read",
+          "[pg][guardian_baseline_ops][view]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("Core");
+
+    auto missing = read_baseline_view(h.deps(), "000000000000");
+    REQUIRE(missing.has_value());
+    CHECK_FALSE(missing->has_value());
+
+    auto d = h.deps();
+    d.baselines = nullptr;
+    auto unwired = read_baseline_view(d, id);
+    REQUIRE_FALSE(unwired.has_value());
+    CHECK(unwired.error() == kBaselineStoreUnavailableMessage);
+
+    h.bl_db->drop_now();
+    auto degraded = read_baseline_view(h.deps(), id);
+    REQUIRE_FALSE(degraded.has_value());
+}

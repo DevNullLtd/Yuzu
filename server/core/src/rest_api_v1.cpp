@@ -102,6 +102,7 @@
 #include "rest_admin_session_denials.hpp" // the ONE copy of the service-scoped / engine / MCP-tier denials
 #include "rest_audit.hpp"            // detail::emit_behavioral_audit (Sec-Audit-Failed, #1647)
 #include "audited_write.hpp"        // detail::audit_attempted (the `attempted` row written before a mutation)
+#include "guardian_baseline_ops.hpp" // the shared Baseline write operations (REST + MCP + dashboard)
 #include "guardian_generation_raise.hpp" // parse_raise_request / raise_result_json / kRaiseAuditAction
 #include "guardian_push_builder.hpp" // kPushEmitVerdictsNote (the flagged-push 202 note)
 #include "password_policy.hpp"       // #5342 — check_password_policy for the password routes
@@ -458,6 +459,199 @@ static bool refuse_cross_site_cookie_write(const auth::Session& s, const httplib
     res.status = 403;
     res.set_content(detail::a4_error(res, "cross-site request refused"), "application/json");
     return true;
+}
+
+// ---- Guardian Baseline write twins: POST /api/v1/guaranteed-state/baselines and
+// PUT /api/v1/guaranteed-state/baselines/{baseline_id} ---------------------------------------
+//
+// The gates (service-scope deny, authentication, GuaranteedState:Write, step-up, same-site) stay
+// inline in each route, so a lexical reader sees them in registration order; everything after the
+// gates is this one function. The store sequence is guardian::create_baseline / update_baseline,
+// the same code the dashboard form runs. Audit order is "no audit row, no change": an `attempted`
+// row is written by the operation's attempt hook after every read and before the first write, and
+// a refused row answers 503 with nothing changed; refusals and failures write one closing row
+// (`denied` for input and lookup refusals, `failure` for a conflict or a store fault); a success
+// writes `success`, and a lost closing row leaves the change in place and marks the response
+// `Sec-Audit-Failed` (the Baseline is stored and cannot be un-created).
+//
+// The text of a `rename_baseline` refusal when the row is gone between the operation's read and
+// its write (baseline_store.cpp). It is the only StoreFailure of an update that proves the row is
+// absent, so only that prefix answers 404; any other store failure is a retryable 503.
+constexpr std::string_view kBaselineRowGonePrefix = "not found: baseline_id";
+
+bool guardian_baseline_id_is_wellformed(const std::string& id) {
+    return id.size() == 12 && std::all_of(id.begin(), id.end(), [](char c) {
+               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+           });
+}
+
+// What the attempted row says was asked for: names the fields and counts, and carries the name
+// through audit_token (the parse bounds it to 200 bytes with no control byte).
+std::string guardian_baseline_request_summary(const guardian::BaselineWriteInput& in) {
+    std::string out;
+    const auto add = [&](const std::string& part) {
+        if (!out.empty())
+            out += ' ';
+        out += part;
+    };
+    if (in.name)
+        add("name=" + audit_token(*in.name));
+    if (in.description)
+        add("description_bytes=" + std::to_string(in.description->size()));
+    if (in.member_rule_ids)
+        add("members=" + std::to_string(in.member_rule_ids->size()));
+    return out;
+}
+
+void guardian_baseline_write(const guardian::BaselineWriteMode mode, const std::string& baseline_id,
+                             const auth::Session& session, const httplib::Request& req,
+                             httplib::Response& res, const RestApiV1::AuditFn& audit_fn,
+                             GuaranteedStateStore* guards, BaselineStore* baselines) {
+    const bool create = mode == guardian::BaselineWriteMode::Create;
+    const std::string action =
+        create ? "guaranteed_state.baseline.create" : "guaranteed_state.baseline.update";
+    const std::string target_type = "GuaranteedState";
+    // A create has no id until the store mints it; the closing row of a success names it.
+    const std::string request_target = create ? std::string{} : baseline_id;
+
+    const auto refuse = [&](int status, const std::string& message,
+                            detail::A4ErrorOpts opts = {}) {
+        res.status = status;
+        res.set_content(detail::a4_error(res, message, opts), "application/json");
+    };
+    const auto row = [&](const char* result, const std::string& target, const std::string& text) {
+        return detail::emit_behavioral_audit(audit_fn, req, res, action, result, target_type,
+                                             target, text);
+    };
+    const detail::A4ErrorOpts retry{.retry_after_ms = mcp::kMcpStoreFaultRetryMs,
+                                    .remediation = "retry shortly"};
+
+    // A store that is not wired is a boot-time configuration fault, not a transient one: the 503
+    // carries no retry advice and nothing is attempted.
+    if (!baselines) {
+        refuse(503, "service unavailable");
+        return;
+    }
+    // The nesting check runs on the raw text before any allocation, as the rule routes do.
+    if (mcp::json_exceeds_depth(req.body, mcp::kMcpMaxJsonDepth)) {
+        refuse(400, "request body nests too deeply");
+        (void)row("denied", request_target, "request body nests too deeply");
+        return;
+    }
+    const auto body = nlohmann::json::parse(req.body, nullptr, false);
+    if (body.is_discarded() || !body.is_object()) {
+        refuse(400, "invalid JSON", {.remediation = "send a JSON object request body"});
+        (void)row("denied", request_target, "invalid JSON body");
+        return;
+    }
+    auto parsed = guardian::parse_baseline_write(body, mode);
+    if (!parsed) {
+        refuse(400, parsed.error(),
+               {.remediation = create ? "send name (required), description and member_rule_ids"
+                                      : "send at least one of name, description, member_rule_ids"});
+        // The audit detail is a fixed literal: the parse text can echo a caller's field name.
+        (void)row("denied", request_target, "invalid request body");
+        return;
+    }
+
+    guardian::BaselineOpsDeps deps;
+    deps.baselines = baselines;
+    deps.guards = guards;
+    deps.actor_fn = [&session]() -> std::optional<std::string> { return session.username; };
+    // audit_attempted answers the 503 itself when the row cannot be stored.
+    deps.attempt_fn = [&]() {
+        return detail::audit_attempted(audit_fn, req, res, action, target_type, request_target,
+                                       guardian_baseline_request_summary(*parsed));
+    };
+    const auto result = create ? guardian::create_baseline(deps, *parsed)
+                               : guardian::update_baseline(deps, baseline_id, *parsed);
+
+    using Status = guardian::BaselineOpStatus;
+    switch (result.status) {
+    case Status::AuditRefused:
+        return; // the 503 is already written; nothing was changed
+    case Status::Invalid: {
+        refuse(400, result.error,
+               {.remediation = result.unknown_rule_ids.empty()
+                                   ? "correct the request and resend"
+                                   : "create the Guards first (POST /api/v1/guaranteed-state/rules)"
+                                     " or remove them from member_rule_ids"});
+        (void)row("denied", request_target,
+                  result.unknown_rule_ids.empty()
+                      ? std::string("invalid request")
+                      : "unknown rule ids count=" +
+                            std::to_string(result.unknown_rule_ids.size()));
+        return;
+    }
+    case Status::NotFound:
+        refuse(404, "baseline not found");
+        (void)row("denied", request_target, "no such baseline");
+        return;
+    case Status::Conflict:
+        refuse(409, std::string(strip_conflict_prefix(result.error)),
+               {.remediation = "choose a name no other Baseline uses"});
+        (void)row("failure", request_target, "name conflict");
+        return;
+    case Status::StoreFailure:
+        if (!create && result.error.starts_with(kBaselineRowGonePrefix)) {
+            // The Baseline was deleted between the read and the write: nothing was changed.
+            refuse(404, "baseline not found");
+            (void)row("denied", request_target, "baseline removed during the request");
+            return;
+        }
+        [[fallthrough]];
+    case Status::StoreUnavailable:
+    case Status::ReadDegraded:
+    case Status::MemberReadDegraded:
+        spdlog::warn("{}: {} ({})", action, guardian::baseline_op_status_name(result.status),
+                     ::yuzu::log_key_token(result.error));
+        refuse(503, "Guardian Baseline store unavailable; nothing was changed", retry);
+        (void)row("failure", request_target, "store unavailable");
+        return;
+    case Status::ActorUnavailable:
+        refuse(500, "acting principal unavailable; nothing was changed");
+        (void)row("failure", request_target, "acting principal unavailable");
+        return;
+    case Status::MembersFailedAfterWrite: {
+        spdlog::warn("{}: members not written: {}", action, ::yuzu::log_key_token(result.error));
+        refuse(503,
+               create ? "Baseline " + result.baseline_id +
+                            " was created but its members could not be saved; set them with "
+                            "PUT /api/v1/guaranteed-state/baselines/" +
+                            result.baseline_id
+                      : "the Baseline's name and description were updated but its members were "
+                        "not replaced; repeat the PUT, which is idempotent",
+               retry);
+        (void)row("failure", result.baseline_id,
+                  create ? "created without members" : "members not replaced");
+        return;
+    }
+    case Status::Ok:
+        break;
+    }
+
+    const bool audit_persisted = row(
+        "success", result.baseline_id,
+        "name=" + audit_token(result.name) + " members=" + std::to_string(result.member_count) +
+            (create ? "" : (result.was_deployed ? " deployed=true" : " deployed=false")));
+
+    // The operation returns no read-back: the response is the Baseline as stored now.
+    auto view = guardian::read_baseline_view(deps, result.baseline_id);
+    if (!view || !*view) {
+        spdlog::warn("{}: read-back after the change failed", action);
+        refuse(503,
+               "the change was applied (baseline_id " + result.baseline_id +
+                   ") but the Baseline could not be read back; read it with GET "
+                   "/api/v1/guaranteed-state/baselines/" +
+                   result.baseline_id + " before changing it again",
+               retry);
+        return;
+    }
+    auto out = guardian::baseline_view_json(**view);
+    if (!audit_persisted)
+        out["audit_persisted"] = false;
+    res.status = create ? 201 : 200;
+    res.set_content(ok_json(baseline_json_text(out)), "application/json");
 }
 
 // The apply function's view of a PUT or DELETE /api/v1/dex/score-policy request: the RAW
@@ -1037,6 +1231,23 @@ const std::string& openapi_spec() {
           }
         ]
       },)json"
+        // Own segment so each raw-string literal stays under MSVC's C2026 cap.
+        R"json(
+      "GuaranteedStateBaselineWriteResult": {
+        "type": "object",
+        "required": ["baseline_id", "name", "description", "lifecycle", "member_rule_ids", "members_changed_since_deploy", "redeploy_required"],
+        "properties": {
+          "baseline_id": {"type": "string", "pattern": "^[0-9a-f]{12}$", "description": "Server-generated 12-character lowercase hex id."},
+          "name": {"type": "string"},
+          "description": {"type": "string"},
+          "lifecycle": {"type": "string", "enum": ["draft", "deployed"]},
+          "member_rule_ids": {"type": "array", "items": {"type": "string"}, "description": "The live member Guards after the change, sorted. The fleet enforces the deployed snapshot, not this set."},
+          "members_changed_since_deploy": {"type": "boolean", "description": "True when the Baseline is deployed, its snapshot is readable and the live members differ from it."},
+          "redeploy_required": {"type": "boolean", "description": "True when members_changed_since_deploy is true, and also when the deployed snapshot cannot be read. False for a draft."},
+          "audit_persisted": {"type": "boolean", "enum": [false], "description": "Present, and false, only when the success audit row could not be stored; the change stands and Sec-Audit-Failed: true is set."}
+        }
+      },
+)json"
         R"json(
       "GuaranteedStateEvent": {
         "type": "object",
@@ -2732,10 +2943,16 @@ const std::string& openapi_spec() {
 )json"
         R"json(
     "/guaranteed-state/baselines": {
-      "get": {"operationId": "getGuaranteedStateBaselines", "summary": "List Guardian Baselines", "tags": ["Guaranteed State"], "description": "Requires global GuaranteedState:Read. A Baseline is a named set of Guards with an assignment of management groups. Each row is configuration only: lifecycle, the live member count, whether the live members have drifted from the deployed snapshot, and the include and exclude group counts. No status census, no rule spec and no event is returned, and the read is not audited. Ordered by name and capped at 500 rows: pagination.total is the number of Baselines that exist, pagination.page_size the number returned, and pagination.truncated is true when the cap cut the list. A management-group-confined grant and a service-scoped API token are refused with 403, because a Baseline is fleet-wide configuration. A degraded store answers 503 with retry_after_ms, never a short or empty list. MCP twin: list_guardian_baselines. Read one Baseline with GET /guaranteed-state/baselines/{baseline_id}.", "responses": {"200": {"description": "{data:[baseline], pagination, meta}", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "pagination", "meta"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/GuaranteedStateBaselineSummary"}}, "pagination": {"type": "object", "required": ["total", "start", "page_size", "truncated"], "properties": {"total": {"type": "integer", "description": "Baselines that exist, before the cap."}, "start": {"type": "integer", "enum": [0]}, "page_size": {"type": "integer", "description": "Rows returned."}, "truncated": {"type": "boolean", "description": "True when total exceeds the rows returned."}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "401": {"description": "Not authenticated"}, "403": {"description": "No global GuaranteedState:Read grant (including a management-group-confined grant), or a service-scoped API token (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "503": {"description": "Guaranteed-state or Baseline store degraded, retryable (standard error envelope, retry_after_ms: 5000)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
+      "get": {"operationId": "getGuaranteedStateBaselines", "summary": "List Guardian Baselines", "tags": ["Guaranteed State"], "description": "Requires global GuaranteedState:Read. A Baseline is a named set of Guards with an assignment of management groups. Each row is configuration only: lifecycle, the live member count, whether the live members have drifted from the deployed snapshot, and the include and exclude group counts. No status census, no rule spec and no event is returned, and the read is not audited. Ordered by name and capped at 500 rows: pagination.total is the number of Baselines that exist, pagination.page_size the number returned, and pagination.truncated is true when the cap cut the list. A management-group-confined grant and a service-scoped API token are refused with 403, because a Baseline is fleet-wide configuration. A degraded store answers 503 with retry_after_ms, never a short or empty list. MCP twin: list_guardian_baselines. Read one Baseline with GET /guaranteed-state/baselines/{baseline_id}.", "responses": {"200": {"description": "{data:[baseline], pagination, meta}", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "pagination", "meta"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/GuaranteedStateBaselineSummary"}}, "pagination": {"type": "object", "required": ["total", "start", "page_size", "truncated"], "properties": {"total": {"type": "integer", "description": "Baselines that exist, before the cap."}, "start": {"type": "integer", "enum": [0]}, "page_size": {"type": "integer", "description": "Rows returned."}, "truncated": {"type": "boolean", "description": "True when total exceeds the rows returned."}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "401": {"description": "Not authenticated"}, "403": {"description": "No global GuaranteedState:Read grant (including a management-group-confined grant), or a service-scoped API token (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "503": {"description": "Guaranteed-state or Baseline store degraded, retryable (standard error envelope, retry_after_ms: 5000)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}},
+)json"
+        // Own segment for the write operations (MSVC C2026 cap); adjacent literals concatenate,
+        // so the emitted JSON is byte-identical to the unsplit form.
+        R"json(      "post": {"operationId": "postGuaranteedStateBaselines", "summary": "Create a Guardian Baseline", "tags": ["Guaranteed State"], "description": "Create a draft Baseline: a named set of Guards. Requires global GuaranteedState:Write and a fresh MFA step-up for a browser session. A Baseline is fleet-wide configuration, so a management-group-confined grant and a service-scoped API token are refused with 403. The body is strict: an unknown field is a 400. name is 1 to 200 bytes with no control character, description is at most 2048 bytes, and member_rule_ids holds at most 500 rule ids of 1 to 256 characters from A-Z, a-z, 0-9, '.', '_' and '-', each naming an existing Guard (unknown ids are a 400 that lists them). Audited as guaranteed_state.baseline.create: an attempted row is written before anything changes, and when it cannot be stored the route answers 503 with Sec-Audit-Failed: true and changes nothing; a refusal or a store failure writes one denied or failure row, and a success writes a success row. When the success row cannot be stored the change stands, the response carries Sec-Audit-Failed: true and its body adds audit_persisted: false. The response is the Baseline as stored after the change. An edit never changes what agents enforce: only a deploy does, so a deployed Baseline whose members changed reports redeploy_required true until it is deployed again. A name another Baseline already uses is a 409. If the Baseline is stored but its members cannot be saved, the answer is a retryable 503 whose message names the new baseline_id; set the members with PUT. MCP twin: create_guardian_baseline.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["name"], "additionalProperties": false, "properties": {"name": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Unique, no control characters."}, "description": {"type": "string", "maxLength": 2048}, "member_rule_ids": {"type": "array", "maxItems": 500, "items": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,256}$"}, "description": "Rule ids of existing Guards; duplicates collapse. On update an absent field keeps the members and a present one replaces them all."}}}}}}, "responses": {"201": {"description": "{data:Baseline as stored, meta}", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"$ref": "#/components/schemas/GuaranteedStateBaselineWriteResult"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}, "headers": {"Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}, "description": "Present when an audit row could not persist."}}}, "400": {"description": "Malformed JSON, an unknown field, a value outside its bound, member rule ids that name no Guard (listed in the message), or a baseline_id that is not 12 lowercase hex characters (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "401": {"description": "Not authenticated"}, "403": {"description": "No global GuaranteedState:Write grant (including a management-group-confined grant), a service-scoped API token, a cross-site browser write, or a step-up that is required (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "409": {"description": "Another Baseline already uses that name (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "503": {"description": "The Baseline or Guard store is degraded or the change was applied but could not be read back (retryable, retry_after_ms: 5000), the attempted audit row could not be stored so nothing was changed (retryable, Sec-Audit-Failed: true), or the Baseline store is not wired (no retry advice)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}, "headers": {"Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}, "description": "Present when an audit row could not persist."}}}}}
     },
     "/guaranteed-state/baselines/{baseline_id}": {
-      "get": {"operationId": "getGuaranteedStateBaselinesByBaselineId", "summary": "Get a Guardian Baseline in full", "tags": ["Guaranteed State"], "description": "Requires global GuaranteedState:Read. One Baseline: its summary fields, the live member Guards (rule_id, name, severity, enforcement_mode and a per-member status census), the deployed snapshot members, the assignment (include and exclude management groups) and the census summed over the live members. The fleet enforces the deployed snapshot, not the live members: drifted is true when the two differ or when the snapshot is unreadable (snapshot_state unreadable). census_member_set live means the census covers the live members, not the deployed snapshot. The census is raw (census_basis raw): it counts each member's stored per-device state as is, so it can differ from the dashboard percentage, which folds an offline device to unknown and accounts for rules a platform cannot arm. No rule spec and no event is returned; read events with GET /guaranteed-state/events. Every read that reaches the store and resolves is audited as guaranteed_state.baseline.view (success or not_found) before any 404, and FAILS CLOSED: if the audit row cannot persist the route answers 503 with Sec-Audit-Failed: true. A management-group-confined grant and a service-scoped API token are refused with 403. A degraded store answers 503 with retry_after_ms, never a 404 or a partial detail; the same retryable 503 is answered when the Baseline is edited or re-deployed while the detail is being read (the check compares updated_at and deployed_at at one-second resolution). MCP twin: get_guardian_baseline.", "parameters": [{"name": "baseline_id", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[0-9a-f]{12}$"}}], "responses": {"200": {"description": "{data:baseline detail, meta}", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"$ref": "#/components/schemas/GuaranteedStateBaselineDetail"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "baseline_id is not 12 lowercase hex characters (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "401": {"description": "Not authenticated"}, "403": {"description": "No global GuaranteedState:Read grant (including a management-group-confined grant), or a service-scoped API token (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "404": {"description": "No such Baseline (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "503": {"description": "Guaranteed-state or Baseline store degraded, or the Baseline edited or re-deployed while the detail was being read (retryable, retry_after_ms: 5000), or the guaranteed_state.baseline.view audit row could not persist so the read is refused without durable evidence (retryable, Sec-Audit-Failed: true) (standard error envelope)", "headers": {"Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}, "description": "Present when the read was refused because the audit row could not persist."}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
+      "get": {"operationId": "getGuaranteedStateBaselinesByBaselineId", "summary": "Get a Guardian Baseline in full", "tags": ["Guaranteed State"], "description": "Requires global GuaranteedState:Read. One Baseline: its summary fields, the live member Guards (rule_id, name, severity, enforcement_mode and a per-member status census), the deployed snapshot members, the assignment (include and exclude management groups) and the census summed over the live members. The fleet enforces the deployed snapshot, not the live members: drifted is true when the two differ or when the snapshot is unreadable (snapshot_state unreadable). census_member_set live means the census covers the live members, not the deployed snapshot. The census is raw (census_basis raw): it counts each member's stored per-device state as is, so it can differ from the dashboard percentage, which folds an offline device to unknown and accounts for rules a platform cannot arm. No rule spec and no event is returned; read events with GET /guaranteed-state/events. Every read that reaches the store and resolves is audited as guaranteed_state.baseline.view (success or not_found) before any 404, and FAILS CLOSED: if the audit row cannot persist the route answers 503 with Sec-Audit-Failed: true. A management-group-confined grant and a service-scoped API token are refused with 403. A degraded store answers 503 with retry_after_ms, never a 404 or a partial detail; the same retryable 503 is answered when the Baseline is edited or re-deployed while the detail is being read (the check compares updated_at and deployed_at at one-second resolution). MCP twin: get_guardian_baseline.", "parameters": [{"name": "baseline_id", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[0-9a-f]{12}$"}}], "responses": {"200": {"description": "{data:baseline detail, meta}", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"$ref": "#/components/schemas/GuaranteedStateBaselineDetail"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "baseline_id is not 12 lowercase hex characters (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "401": {"description": "Not authenticated"}, "403": {"description": "No global GuaranteedState:Read grant (including a management-group-confined grant), or a service-scoped API token (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "404": {"description": "No such Baseline (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "503": {"description": "Guaranteed-state or Baseline store degraded, or the Baseline edited or re-deployed while the detail was being read (retryable, retry_after_ms: 5000), or the guaranteed_state.baseline.view audit row could not persist so the read is refused without durable evidence (retryable, Sec-Audit-Failed: true) (standard error envelope)", "headers": {"Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}, "description": "Present when the read was refused because the audit row could not persist."}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}},
+)json"
+        R"json(      "put": {"operationId": "putGuaranteedStateBaselinesByBaselineId", "summary": "Update a Guardian Baseline", "tags": ["Guaranteed State"], "description": "Update a Baseline's name, description and members. At least one of the three must be present. Requires global GuaranteedState:Write and a fresh MFA step-up for a browser session. A Baseline is fleet-wide configuration, so a management-group-confined grant and a service-scoped API token are refused with 403. The body is strict: an unknown field is a 400. name is 1 to 200 bytes with no control character, description is at most 2048 bytes, and member_rule_ids holds at most 500 rule ids of 1 to 256 characters from A-Z, a-z, 0-9, '.', '_' and '-', each naming an existing Guard (unknown ids are a 400 that lists them). Audited as guaranteed_state.baseline.update: an attempted row is written before anything changes, and when it cannot be stored the route answers 503 with Sec-Audit-Failed: true and changes nothing; a refusal or a store failure writes one denied or failure row, and a success writes a success row. When the success row cannot be stored the change stands, the response carries Sec-Audit-Failed: true and its body adds audit_persisted: false. The response is the Baseline as stored after the change. An edit never changes what agents enforce: only a deploy does, so a deployed Baseline whose members changed reports redeploy_required true until it is deployed again. An absent member_rule_ids leaves the members as they are; a present one replaces the whole member set (an empty array clears it). A name another Baseline uses is a 409. If the name or description is stored but the members cannot be replaced, the answer is a retryable 503: repeat the same PUT, which is idempotent. MCP twin: update_guardian_baseline.", "parameters": [{"name": "baseline_id", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[0-9a-f]{12}$"}}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "minProperties": 1, "additionalProperties": false, "properties": {"name": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Unique, no control characters."}, "description": {"type": "string", "maxLength": 2048}, "member_rule_ids": {"type": "array", "maxItems": 500, "items": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,256}$"}, "description": "Rule ids of existing Guards; duplicates collapse. On update an absent field keeps the members and a present one replaces them all."}}}}}}, "responses": {"200": {"description": "{data:Baseline as stored, meta}", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"$ref": "#/components/schemas/GuaranteedStateBaselineWriteResult"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}, "headers": {"Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}, "description": "Present when an audit row could not persist."}}}, "400": {"description": "Malformed JSON, an unknown field, a value outside its bound, member rule ids that name no Guard (listed in the message), or a baseline_id that is not 12 lowercase hex characters (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "401": {"description": "Not authenticated"}, "403": {"description": "No global GuaranteedState:Write grant (including a management-group-confined grant), a service-scoped API token, a cross-site browser write, or a step-up that is required (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "404": {"description": "No such Baseline (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "409": {"description": "Another Baseline already uses that name (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "503": {"description": "The Baseline or Guard store is degraded or the change was applied but could not be read back (retryable, retry_after_ms: 5000), the attempted audit row could not be stored so nothing was changed (retryable, Sec-Audit-Failed: true), or the Baseline store is not wired (no retry advice)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}, "headers": {"Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}, "description": "Present when an audit row could not persist."}}}}}
     },
 )json"
         R"json(
@@ -20901,6 +21118,78 @@ void RestApiV1::register_routes(
             res.set_content(ok_json(baseline_json_text(baseline_detail_json(**row))),
                             "application/json");
         });
+
+    // Guardian Baseline writes (create and update; deploy and delete have no REST twin yet). Both
+    // are GLOBAL `GuaranteedState:Write` behind MFA step-up: a Baseline is fleet-wide
+    // configuration, so a service-scoped token and a management-group-confined caller are refused,
+    // and the A4 body names no `.permission` (Write would not admit a service-scoped caller). An
+    // update never changes what agents enforce: only a deploy does. Gate order matches the push
+    // route; the sequence after the gates is guardian_baseline_write above.
+    sink.Post("/api/v1/guaranteed-state/baselines",
+              [auth_fn, perm_fn, audit_fn, step_up_fn, guaranteed_state_store, baseline_store,
+               deny_fleet_wide_service_scoped,
+               trusted_origins = csrf_trusted_origins_](const httplib::Request& req,
+                                                        httplib::Response& res) {
+                  if (deny_fleet_wide_service_scoped(
+                          req, res, "guaranteed_state.baseline.create", "GuaranteedState",
+                          "Guaranteed State Baseline create denied to a service-scoped token",
+                          "service-scoped tokens may not create Guaranteed State Baselines", "",
+                          ""))
+                      return;
+                  auto session = auth_fn(req, res);
+                  if (!session)
+                      return;
+                  if (!perm_fn(req, res, "GuaranteedState", "Write"))
+                      return;
+                  if (step_up_fn &&
+                      !step_up_fn(req, res, *session, "POST /api/v1/guaranteed-state/baselines"))
+                      return;
+                  if (refuse_cross_site_cookie_write(*session, req, res, audit_fn, trusted_origins,
+                                                     "guaranteed_state_baseline_create"))
+                      return;
+                  guardian_baseline_write(guardian::BaselineWriteMode::Create, std::string{},
+                                          *session, req, res, audit_fn, guaranteed_state_store,
+                                          baseline_store);
+              });
+
+    sink.Put(R"(/api/v1/guaranteed-state/baselines/([^/]+))",
+             [auth_fn, perm_fn, audit_fn, step_up_fn, guaranteed_state_store, baseline_store,
+              deny_fleet_wide_service_scoped,
+              trusted_origins = csrf_trusted_origins_](const httplib::Request& req,
+                                                       httplib::Response& res) {
+                 const auto baseline_id = req.matches[1].str();
+                 // The segment is attacker-shaped (the route regex is `[^/]+`), so it reaches an
+                 // audit row only after it passes the same 12-lowercase-hex check as the read.
+                 const bool id_ok = guardian_baseline_id_is_wellformed(baseline_id);
+                 if (deny_fleet_wide_service_scoped(
+                         req, res, "guaranteed_state.baseline.update", "GuaranteedState",
+                         "Guaranteed State Baseline update denied to a service-scoped token",
+                         "service-scoped tokens may not update Guaranteed State Baselines",
+                         id_ok ? baseline_id : std::string{}, ""))
+                     return;
+                 auto session = auth_fn(req, res);
+                 if (!session)
+                     return;
+                 if (!perm_fn(req, res, "GuaranteedState", "Write"))
+                     return;
+                 if (step_up_fn &&
+                     !step_up_fn(req, res, *session,
+                                 "PUT /api/v1/guaranteed-state/baselines/{baseline_id}"))
+                     return;
+                 if (refuse_cross_site_cookie_write(*session, req, res, audit_fn, trusted_origins,
+                                                    "guaranteed_state_baseline_update"))
+                     return;
+                 if (!id_ok) {
+                     res.status = 400;
+                     res.set_content(detail::a4_error(res, "baseline_id must be 12 lowercase hex "
+                                                           "characters"),
+                                     "application/json");
+                     return;
+                 }
+                 guardian_baseline_write(guardian::BaselineWriteMode::Update, baseline_id,
+                                         *session, req, res, audit_fn, guaranteed_state_store,
+                                         baseline_store);
+             });
 
     sink.Put(R"(/api/v1/guaranteed-state/rules/([A-Za-z0-9._\-]+))",
              [auth_fn, perm_fn, audit_fn, step_up_fn, guaranteed_state_store, iso_now,
