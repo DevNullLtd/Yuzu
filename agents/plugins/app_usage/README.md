@@ -164,7 +164,7 @@ Pipe-delimited rows via `write_output()`. `foreground` emits, on Windows, `state
 | `row` | string | - | Windows, Linux, macOS | `foreground` | What the row is. state says whether collection is on, listing says the session list was too large or unreadable, session reports one signed-in session, foreground is time with a named application in front, unobserved is time with no application attributed, gap is time that was not collected, and constrained is the Linux and macOS answer. Values: state, listing, session, foreground, unobserved, gap, constrained, error. |
 | `day` | string | - | Windows | `2026-12-23` | For foreground, unobserved and gap rows, the UTC day the seconds belong to. A state row carries on or off here, a listing row carries too_many or unavailable, and a session row carries the session id. Values: YYYY-MM-DD, on, off, too_many, unavailable, or a session id. |
 | `user_key` | string | - | Windows | `S-1-5-21-1111111111-2222222222-3333333333-1001` | Which signed-in user the row is about, as the account's security identifier (SID) on Windows; never the account name. A state row carries the epoch second collection was switched on (0 when off), and a session row carries that session's collection status. Values: SID, epoch seconds, or one of collecting, waiting, not_reachable, user_cap, store_full, store_failed. |
-| `subject` | string | - | Windows | `chrome.exe` | On a foreground row, the application's executable name only (lower case, no path). On an unobserved row, why no application is attributed: no_foreground_window, secure_desktop, access_denied, process_gone, immersive_host_unresolved or subject_cap (the day's application limit was reached, or the name could not be carried). On a gap row, why the stretch was not collected: slice_lost (a collection slice was lost before it was stored), slice_refused (the agent refused a slice that did not validate), subject_cap, not_collected, or unreadable (the stored day could not be read). Values: executable name, or one of the reason tokens above. |
+| `subject` | string | - | Windows | `chrome.exe` | On a foreground row, the application's executable name only (lower case, no path). On an unobserved row, why no application is attributed: no_foreground_window, secure_desktop, access_denied, process_gone, immersive_host_unresolved or subject_cap (the day's application limit was reached, or the name could not be carried). On a gap row, why the stretch was not collected: slice_lost (a collection slice was lost before it was stored), slice_refused (the agent refused a slice that did not validate or carried no row), subject_cap, not_collected, or unreadable (the stored day could not be read). Values: executable name, or one of the reason tokens above. |
 | `seconds` | int64 | - | Windows | `5400` | Whole seconds of foreground time, or of the gap, for that user and UTC day. Values: non-negative integer. |
 
 **`crossplatform.app_usage.foreground_switch` — `row|state|since`**
@@ -279,7 +279,7 @@ constrained|foreground_not_captured|foreground time is not collected on this OS
 [result_status] CONSTRAINED / PARTIAL / foreground time is not collected on this OS
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-15 · euid 0 · leg-hash pending
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-23 · euid 0 · leg-hash pending
 
 ```
 == action=summary
@@ -293,11 +293,12 @@ constrained|echo_db_unavailable|/var/lib/yuzu/agent/echo.db|unable to open datab
 [rc] 1
 
 == action=foreground
-constrained|foreground_not_captured|user-context-bridge roadmap (session-scope attribution)
-[result_status] CONSTRAINED / PARTIAL / foreground/focus attribution not captured by this source
+constrained|foreground_not_captured|foreground time is not collected on this OS
+[result_status] CONSTRAINED / PARTIAL / foreground time is not collected on this OS
 
 == action=foreground_switch
-[not captured] Mutating/Reversible: not executed on a live host
+constrained|foreground_not_captured|foreground time is not collected on this OS
+[result_status] CONSTRAINED / PARTIAL / foreground time is not collected on this OS
 ```
 <!-- END GENERATED -->
 
