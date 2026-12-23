@@ -2344,8 +2344,11 @@ TEST_CASE("sender[security]: no secret, title, wire key or vendor text reaches a
     rig.backend.queue.push_back(rig.record());
     rig.tick();
     rig.transport.throws = true; // the transport throws after the intent
-    rig.backend.queue.push_back(rig.record());
+    auto other_connection = rig.record();
+    other_connection.connection_id = 8; // connection 7's circuit is open by now: use another
+    rig.backend.queue.push_back(other_connection);
     rig.tick();
+    CHECK(rig.transport.sends == 6);
     spdlog::set_default_logger(previous);
     logger->flush();
     const auto wire_key = derive_wire_key(kId, 1);
@@ -2557,4 +2560,572 @@ TEST_CASE("sender: the metrics are seeded at zero before any tick, and the audit
     rig.backend.owed = 1;
     rig.tick();
     CHECK(rig.metrics.serialize().find("yuzu_server_outbound_audit_owed 1") != std::string::npos);
+}
+
+TEST_CASE("sender: the retry delay follows the claim's attempt number, grows and stops at the cap",
+          "[outbound_sender]") {
+    // One fresh Rig per attempt number, so each row has its own sender and no other attempt's
+    // history can shape the answer. The Rig's jitter answers the ceiling, so the delay is exact.
+    // The map_result cases above pass explicit numbers; this one proves the sender hands the
+    // claimed record's own attempt number to the backoff.
+    const int attempts[] = {1, 2, 3, 5, 8, 9, 10, 12, 2'000'000'000};
+    std::chrono::seconds previous{0};
+    for (const int k : attempts) {
+        INFO("claimed attempt_no " << k);
+        Rig rig;
+        rig.backend.queue.front().attempt_no = k;
+        rig.transport.result = {};
+        rig.transport.result.core.outcome = SendOutcome::NotSent;
+        rig.transport.result.core.reason = OutcomeReason::PreWriteError;
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.backend.settles.size() == 1);
+        const auto& spec = rig.backend.settles.front();
+        CHECK(spec.to == S::RetryWait);
+        CHECK(spec.delay == backoff_ceiling(k));
+        CHECK(spec.delay <= kBackoffCap);
+        CHECK(spec.delay >= previous); // never shrinks as the attempt number rises
+        if (k >= 9)
+            CHECK(spec.delay == kBackoffCap);
+        previous = spec.delay;
+    }
+}
+
+// ---- the circuit breaker in the sender ------------------------------------------------------
+
+namespace {
+
+/// The Rig's fake store behind a claim that records the connections it was asked to leave out. The
+/// claim leaves them out as the real store does, unless `honour` is false: that is a claim that
+/// reaches the sender although the circuit opened after the list was read.
+class ExclusionBackend final : public SenderBackend {
+public:
+    explicit ExclusionBackend(FakeBackend& inner) : inner_(inner) {}
+    bool honour = true;
+    std::vector<std::vector<std::int64_t>> excluded_seen;
+
+    bool open() const override { return inner_.open(); }
+    RequestResult<std::vector<std::string>> expire_due(std::size_t limit) override {
+        return inner_.expire_due(limit);
+    }
+    RequestResult<ReclaimCounts> reclaim_expired(std::size_t limit, const LeaderFence& f) override {
+        return inner_.reclaim_expired(limit, f);
+    }
+    RequestResult<std::optional<RequestRecord>>
+    claim_next(const LeaderFence& f, std::chrono::seconds,
+               std::span<const std::int64_t> excluded) override {
+        excluded_seen.emplace_back(excluded.begin(), excluded.end());
+        inner_.note("claim");
+        inner_.last_fence = f;
+        if (inner_.claim_error)
+            return std::unexpected(*inner_.claim_error);
+        const auto it = std::ranges::find_if(inner_.queue, [&](const RequestRecord& r) {
+            return !honour || std::ranges::find(excluded, r.connection_id) == excluded.end();
+        });
+        if (it == inner_.queue.end())
+            return std::optional<RequestRecord>{};
+        auto record = *it;
+        inner_.queue.erase(it);
+        if (inner_.on_claim)
+            inner_.on_claim();
+        return std::optional<RequestRecord>{std::move(record)};
+    }
+    RequestResult<bool> record_send_intent(std::string_view id, std::string_view token,
+                                           const LeaderFence& f) override {
+        return inner_.record_send_intent(id, token, f);
+    }
+    RequestResult<bool> settle(std::string_view id, std::string_view token, const SettleSpec& spec,
+                               const LeaderFence& f) override {
+        return inner_.settle(id, token, spec, f);
+    }
+    RequestResult<bool> release_unsent(std::string_view id, std::string_view token,
+                                       const ReleaseSpec& spec, const LeaderFence& f) override {
+        return inner_.release_unsent(id, token, spec, f);
+    }
+    RequestResult<bool> record_late_result(std::string_view id, std::string_view token,
+                                           std::string_view result) override {
+        return inner_.record_late_result(id, token, result);
+    }
+    RequestResult<bool> mark_audit_written(std::string_view id, std::int32_t attempt_no) override {
+        return inner_.mark_audit_written(id, attempt_no);
+    }
+    RequestResult<std::int64_t> count_audit_owed() const override {
+        return inner_.count_audit_owed();
+    }
+    std::expected<Connection, ConnectionError> connection(std::int64_t id) const override {
+        return inner_.connection(id);
+    }
+    std::expected<OpenedCredential, ConnectionError>
+    open_credential(const Connection& snapshot) const override {
+        return inner_.open_credential(snapshot);
+    }
+
+private:
+    FakeBackend& inner_;
+};
+
+/// A Rig whose sender holds a breaker the test can read, and whose claim records the list it
+/// was given. The clock is the Rig's `clock`; a test moves it by hand.
+struct BreakerRig : Rig {
+    ExclusionBackend wrapped;
+    std::shared_ptr<OutboundCircuitBreaker> circuit;
+    std::function<bool()> stop_fn; ///< empty: the Rig's stop flag
+
+    explicit BreakerRig(CircuitBreakerConfig config = {})
+        : Rig{}, wrapped(backend), circuit(std::make_shared<OutboundCircuitBreaker>(config)) {
+        SenderDeps deps{wrapped,
+                        catalogue,
+                        transport,
+                        authority,
+                        [this](const SubmitAuditRow& row) {
+                            log.push_back("audit:" + row.action);
+                            rows.push_back(row);
+                            return audit_ok;
+                        },
+                        [this] { return fence; },
+                        [this] { return leader; },
+                        [this] { return stop_fn ? stop_fn() : stop.load(); },
+                        [this] { return clock; },
+                        {},
+                        &metrics,
+                        JitterFn{[](std::int64_t ceiling) {
+                            return ceiling;
+                        }},
+                        0ms,
+                        1,
+                        circuit};
+        sender = std::make_unique<OutboundSender>(std::move(deps));
+        sender->seed_metrics();
+        backend.queue.clear();
+    }
+    ~BreakerRig() { sender.reset(); }
+    BreakerRig(const BreakerRig&) = delete;
+    BreakerRig& operator=(const BreakerRig&) = delete;
+};
+
+/// Replaces the queue with `n` claimed-looking requests of connection 7.
+void queue_requests(Rig& rig, std::size_t n) {
+    rig.backend.queue.clear();
+    for (std::size_t i = 0; i < n; ++i)
+        rig.backend.queue.push_back(rig.record());
+}
+
+/// Sends `n` requests that the vendor answers with a 503 (a Failure for the breaker), one tick.
+void send_failures(BreakerRig& rig, std::size_t n) {
+    rig.transport.result = definite(503, "{}");
+    queue_requests(rig, n);
+    rig.tick();
+}
+
+std::size_t rows_with(const Rig& rig, std::string_view action) {
+    return static_cast<std::size_t>(std::ranges::count_if(
+        rig.rows, [&](const SubmitAuditRow& row) { return row.action == action; }));
+}
+
+const SubmitAuditRow* first_row(const Rig& rig, std::string_view action) {
+    const auto it = std::ranges::find_if(
+        rig.rows, [&](const SubmitAuditRow& row) { return row.action == action; });
+    return it == rig.rows.end() ? nullptr : &*it;
+}
+
+constexpr const char* kCircuitTransitions = "yuzu_server_outbound_circuit_transitions_total";
+constexpr const char* kCircuitSignals = "yuzu_server_outbound_circuit_signals_total";
+constexpr const char* kCircuitDeferred = "yuzu_server_outbound_circuit_deferred_total";
+constexpr const char* kCircuitOpened = "outbound.request.circuit_opened";
+constexpr const char* kCircuitClosed = "outbound.request.circuit_closed";
+
+} // namespace
+
+TEST_CASE("sender: five failures in a row open the circuit, and the rest of the queue is left "
+          "unclaimed",
+          "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    queue_requests(rig, 7);
+    rig.transport.result = definite(503, "{}");
+    CHECK(rig.tick() == 5);
+    CHECK(rig.transport.sends == 5);
+    CHECK(rig.backend.settles.size() == 5);
+    CHECK(rig.circuit->counts().open == 1);
+    // The two requests behind the open circuit were neither claimed nor given back.
+    CHECK(rig.backend.queue.size() == 2);
+    CHECK(rig.backend.releases.empty());
+    // The claim loop gave the claim no connection to leave out until the circuit opened.
+    REQUIRE(rig.wrapped.excluded_seen.size() == 6);
+    for (std::size_t i = 0; i < 5; ++i)
+        CHECK(rig.wrapped.excluded_seen[i].empty());
+    CHECK(rig.wrapped.excluded_seen[5] == std::vector<std::int64_t>{7});
+    // Nothing more is claimed while the window runs.
+    rig.clock += 29s;
+    CHECK(rig.tick() == 0);
+    CHECK(rig.transport.sends == 5);
+    // The counters and the one audit row of the opening.
+    CHECK(rig.counter(kCircuitTransitions, "to", "open") == 1.0);
+    CHECK(rig.counter(kCircuitSignals, "signal", "failure") == 5.0);
+    CHECK(rig.counter(kCircuitDeferred) == 0.0);
+    CHECK(rig.metrics.serialize().find(
+              "yuzu_server_outbound_circuit_connections{state=\"open\"} 1") != std::string::npos);
+    REQUIRE(rows_with(rig, kCircuitOpened) == 1);
+    const auto* row = first_row(rig, kCircuitOpened);
+    CHECK(row->result == "recorded");
+    CHECK(row->principal == "system:outbound-sender");
+    CHECK(row->target_id == kId);
+    CHECK(row->detail.find("connection=7 ") != std::string::npos);
+    CHECK(row->detail.find("from=closed to=open failures=5 open_seconds=30") != std::string::npos);
+}
+
+TEST_CASE("sender: four failures do not open the circuit", "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    send_failures(rig, 4);
+    CHECK(rig.transport.sends == 4);
+    CHECK(rig.circuit->counts().open == 0);
+    CHECK(rig.counter(kCircuitTransitions, "to", "open") == 0.0);
+    CHECK(rows_with(rig, kCircuitOpened) == 0);
+}
+
+TEST_CASE("sender: a claim that reaches an open circuit is given back unsent, with no attempt",
+          "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    send_failures(rig, 5);
+    REQUIRE(rig.circuit->counts().open == 1);
+    const auto intents = std::ranges::count(rig.log, "intent");
+    const auto intent_rows = rows_with(rig, "outbound.request.send_intent");
+    const auto reads = rig.backend.connection_reads;
+    const auto opens = rig.backend.credential_opens;
+    const auto settles = rig.backend.settles.size();
+
+    // The circuit opened after the claim loop read its list: the claim reaches the check.
+    rig.wrapped.honour = false;
+    rig.clock += 10s;
+    queue_requests(rig, 1);
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 5);
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].to == S::RetryWait);
+    CHECK(rig.backend.releases[0].reason == "paced");
+    CHECK(rig.backend.releases[0].delay == 20s); // the 20 s of the window left
+    CHECK_FALSE(rig.backend.releases[0].audit_owed);
+    // Nothing was read, opened, written or sent for it.
+    CHECK(rig.backend.connection_reads == reads);
+    CHECK(rig.backend.credential_opens == opens);
+    CHECK(std::ranges::count(rig.log, "intent") == intents);
+    CHECK(rows_with(rig, "outbound.request.send_intent") == intent_rows);
+    CHECK(rig.backend.settles.size() == settles);
+    CHECK(rig.counter(kCircuitDeferred) == 1.0);
+}
+
+TEST_CASE("sender: a throttled answer is neither a failure nor a success",
+          "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    SECTION("it does not reset a run of failures") {
+        send_failures(rig, 4);
+        rig.transport.result = definite(429, "{}");
+        queue_requests(rig, 1);
+        rig.tick();
+        rig.clock += 10s; // the throttle holds the connection for 5 s
+        CHECK(rig.circuit->counts().open == 0);
+        CHECK(rig.counter(kCircuitSignals, "signal", "neutral") == 1.0);
+        send_failures(rig, 1);
+        CHECK(rig.circuit->counts().open == 1);
+        CHECK(rig.counter(kCircuitSignals, "signal", "failure") == 5.0);
+    }
+    SECTION("it is not counted as a failure") {
+        rig.transport.result = definite(429, "{}");
+        for (int i = 0; i < 10; ++i) {
+            queue_requests(rig, 1);
+            CHECK(rig.tick() == 1);
+            rig.clock += 10s;
+        }
+        CHECK(rig.transport.sends == 10);
+        CHECK(rig.circuit->counts().open == 0);
+        CHECK(rig.circuit->tracked() == 0);
+        CHECK(rig.counter(kCircuitSignals, "signal", "neutral") == 10.0);
+        CHECK(rig.counter(kCircuitSignals, "signal", "failure") == 0.0);
+    }
+}
+
+TEST_CASE(
+    "sender: an answer other than a throttle or a 5xx is a success and ends a run of failures",
+    "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    send_failures(rig, 4);
+    CHECK(rig.circuit->tracked() == 1);
+    rig.transport.result = definite(404, "{}"); // the vendor answered: the path works
+    queue_requests(rig, 1);
+    rig.tick();
+    CHECK(rig.circuit->tracked() == 0);
+    CHECK(rig.counter(kCircuitSignals, "signal", "success") == 1.0);
+    send_failures(rig, 4);
+    CHECK(rig.circuit->counts().open == 0);
+    send_failures(rig, 1);
+    CHECK(rig.circuit->counts().open == 1);
+}
+
+TEST_CASE("sender: a transport that throws counts as a failure",
+          "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    rig.transport.throws = true;
+    queue_requests(rig, 5);
+    CHECK(rig.tick() == 5);
+    CHECK(rig.transport.sends == 5);
+    CHECK(rig.circuit->counts().open == 1);
+    CHECK(rig.counter(kCircuitSignals, "signal", "failure") == 5.0);
+    REQUIRE(rig.backend.settles.size() == 5);
+    CHECK(rig.backend.settles[0].to == S::NeedsResolution);
+}
+
+TEST_CASE("sender: after the window one trial goes out, and a success closes the circuit",
+          "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    send_failures(rig, 5);
+    REQUIRE(rig.circuit->counts().open == 1);
+    rig.clock += 29s;
+    queue_requests(rig, 3);
+    CHECK(rig.tick() == 0);
+    CHECK(rig.transport.sends == 5);
+    rig.clock += 1s; // 30 s since it opened
+    rig.transport.result = definite(201);
+    CHECK(rig.tick() == 3); // the trial, then the two behind it: the circuit is closed again
+    CHECK(rig.transport.sends == 8);
+    CHECK(rig.circuit->counts().open == 0);
+    CHECK(rig.circuit->counts().half_open == 0);
+    CHECK(rig.circuit->tracked() == 0);
+    CHECK(rig.counter(kCircuitTransitions, "to", "half_open") == 1.0);
+    CHECK(rig.counter(kCircuitTransitions, "to", "closed") == 1.0);
+    REQUIRE(rows_with(rig, kCircuitClosed) == 1);
+    CHECK(first_row(rig, kCircuitClosed)->detail.find("from=half_open to=closed") !=
+          std::string::npos);
+    CHECK(rig.metrics.serialize().find(
+              "yuzu_server_outbound_circuit_connections{state=\"open\"} 0") != std::string::npos);
+}
+
+TEST_CASE("sender: a failed trial opens the circuit again for twice as long, one trial per window",
+          "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    send_failures(rig, 5);
+    REQUIRE(rig.transport.sends == 5);
+    rig.clock += 30s;
+    queue_requests(rig, 4);
+    CHECK(rig.tick() == 1); // exactly one trial
+    CHECK(rig.transport.sends == 6);
+    CHECK(rig.circuit->counts().open == 1);
+    CHECK(rig.counter(kCircuitTransitions, "to", "open") == 2.0);
+    // The second opening is inside the audit window of the first: a counter, no second row.
+    CHECK(rows_with(rig, kCircuitOpened) == 1);
+    rig.clock += 59s;
+    CHECK(rig.tick() == 0);
+    CHECK(rig.transport.sends == 6);
+    rig.clock += 1s; // 60 s
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 7);
+    rig.clock += 119s;
+    CHECK(rig.tick() == 0); // the third window is 120 s
+    CHECK(rig.transport.sends == 7);
+    rig.clock += 1s;
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 8);
+    CHECK(rig.counter(kCircuitTransitions, "to", "open") == 4.0);
+    CHECK(rig.counter(kCircuitTransitions, "to", "half_open") == 3.0);
+    // Every request that was claimed was one of the trials: none was burned in between.
+    CHECK(rig.backend.queue.size() == 1);
+    CHECK(rig.backend.releases.empty());
+}
+
+TEST_CASE("sender: a second claim during a trial is told to wait",
+          "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    send_failures(rig, 5);
+    rig.clock += 30s;
+    queue_requests(rig, 1);
+    rig.transport.result = definite(201);
+    CircuitAdmission::Kind other = CircuitAdmission::Kind::Untracked;
+    std::chrono::milliseconds wait{0};
+    rig.backend.on_intent = [&] {
+        // Runs inside the trial's intent insert: the trial is in flight.
+        const auto second = rig.circuit->admit(CircuitKey{7, 77}, rig.clock);
+        other = second.kind;
+        wait = second.wait;
+    };
+    CHECK(rig.tick() == 1);
+    CHECK(other == CircuitAdmission::Kind::Deferred);
+    CHECK(wait == 5000ms);
+}
+
+TEST_CASE("sender: a trial that is held before the send gives its slot back",
+          "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    send_failures(rig, 5);
+    rig.clock += 30s;
+    rig.backend.conn->paused = true;
+    queue_requests(rig, 1);
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 5);
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].reason == "connection_paused");
+    // Held, not failed: the circuit is half open and the slot is free.
+    CHECK(rig.circuit->counts().half_open == 1);
+    CHECK(rig.counter(kCircuitTransitions, "to", "open") == 1.0);
+    rig.backend.conn->paused = false;
+    rig.transport.result = definite(201);
+    queue_requests(rig, 1);
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 6); // the next claim is the next trial, not a wait of 5 s
+    CHECK(rig.circuit->counts().half_open == 0);
+    CHECK(rig.circuit->tracked() == 0);
+}
+
+TEST_CASE("sender: a trial that is not sent after its intent gives its slot back, not a failure",
+          "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    send_failures(rig, 5);
+    rig.clock += 30s;
+    // The pre-send recheck fails after the intent: nothing is sent, the claim is left to expire.
+    rig.backend.on_intent = [&] {
+        rig.leader = false;
+    };
+    queue_requests(rig, 1);
+    rig.tick();
+    CHECK(rig.transport.sends == 5);
+    CHECK(rig.counter(kCircuitTransitions, "to", "open") == 1.0); // no new opening
+    rig.backend.on_intent = nullptr;
+    rig.leader = true;
+    rig.transport.result = definite(201);
+    queue_requests(rig, 1);
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 6);
+    CHECK(rig.circuit->tracked() == 0);
+}
+
+TEST_CASE("sender: a request that is claimed under a newer leader term finds the circuit empty",
+          "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    send_failures(rig, 5);
+    REQUIRE(rig.circuit->counts().open == 1);
+    // The store leaves the open connection out of the claim, as it does in production
+    // (`honour` stays true). Under the same term the request waits.
+    rig.transport.result = definite(201);
+    queue_requests(rig, 1);
+    CHECK(rig.tick() == 0);
+    CHECK(rig.wrapped.excluded_seen.back() == std::vector<std::int64_t>{7});
+    // The leader term changes and no worker pass saw the loss: the claim loop itself empties the
+    // breaker, so the list is empty and the request is claimed and sent.
+    rig.fence = LeaderFence{"server_background_leader", 78};
+    CHECK(rig.tick() == 1);
+    CHECK(rig.wrapped.excluded_seen.back().empty());
+    CHECK(rig.transport.sends == 6); // sent although 30 s have not passed
+    CHECK(rig.circuit->counts().open == 0);
+    CHECK(rig.metrics.serialize().find(
+              "yuzu_server_outbound_circuit_connections{state=\"open\"} 0") != std::string::npos);
+}
+
+TEST_CASE("sender: losing leadership empties the breaker and reads 0 on its gauge",
+          "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    send_failures(rig, 5);
+    REQUIRE(rig.circuit->counts().open == 1);
+    REQUIRE(rig.metrics.serialize().find(
+                "yuzu_server_outbound_circuit_connections{state=\"open\"} 1") != std::string::npos);
+    // run() on a replica that is not the leader: the worker clears the table, then the stop
+    // function (asked three times: the loop, the idle wait, the idle wait again) ends it.
+    rig.leader = false;
+    std::atomic<int> asked{0};
+    rig.stop_fn = [&] {
+        return asked.fetch_add(1) >= 2;
+    };
+    rig.sender->run();
+    CHECK(rig.circuit->tracked() == 0);
+    CHECK(rig.circuit->counts().open == 0);
+    CHECK(rig.metrics.serialize().find(
+              "yuzu_server_outbound_circuit_connections{state=\"open\"} 0") != std::string::npos);
+    CHECK(rig.transport.sends == 5);
+}
+
+TEST_CASE("sender[security]: no secret, title, wire key or vendor text reaches a circuit log line, "
+          "audit row or metric",
+          "[outbound_sender][outbound_breaker][security]") {
+    std::ostringstream log;
+    auto logger = std::make_shared<spdlog::logger>(
+        "outbound_circuit_test", std::make_shared<spdlog::sinks::ostream_sink_mt>(log));
+    logger->set_level(spdlog::level::trace);
+    const auto previous = spdlog::default_logger();
+    spdlog::set_default_logger(logger);
+    BreakerRig rig;
+    rig.transport.result =
+        definite(503, std::string{R"({"id":"abc","msg":")"} + kVendorText + "\"}");
+    queue_requests(rig, 5);
+    rig.tick(); // opens
+    rig.clock += 30s;
+    queue_requests(rig, 1);
+    rig.tick(); // a failed trial: opens again
+    rig.clock += 60s;
+    rig.transport.result = definite(201, R"({"id":"abc"})");
+    queue_requests(rig, 1);
+    rig.tick(); // closes
+    spdlog::set_default_logger(previous);
+    logger->flush();
+    REQUIRE(rows_with(rig, kCircuitOpened) == 1);
+    REQUIRE(rows_with(rig, kCircuitClosed) == 1);
+    const auto wire_key = derive_wire_key(kId, 1);
+    REQUIRE(wire_key.has_value());
+    std::string text = log.str() + rig.metrics.serialize();
+    for (const auto& row : rig.rows)
+        text += row.principal + "|" + row.action + "|" + row.result + "|" + row.target_id + "|" +
+                row.detail + "\n";
+    CHECK(text.find("circuit open after 5 consecutive failures") != std::string::npos);
+    CHECK(text.find("circuit open again after a failed trial") != std::string::npos);
+    CHECK(text.find("circuit closed after a successful trial") != std::string::npos);
+    CHECK(text.find(kSecret) == std::string::npos);
+    CHECK(text.find(kTitle) == std::string::npos);
+    CHECK(text.find(kVendorText) == std::string::npos);
+    CHECK(text.find(*wire_key) == std::string::npos);
+    CHECK(text.find("alice") == std::string::npos);
+}
+
+TEST_CASE("sender: the circuit metrics are seeded at zero before any tick",
+          "[outbound_sender][outbound_breaker][metrics]") {
+    Rig rig;
+    // Read from the serialised registry, never through counter()/gauge(): a lookup creates a
+    // missing series at 0, so it would pass with the seed call deleted.
+    const std::string text = rig.metrics.serialize();
+    for (const char* to : {"open", "half_open", "closed"})
+        CHECK(text.find(std::string{kCircuitTransitions} + "{to=\"" + to + "\"} 0") !=
+              std::string::npos);
+    for (const char* signal : {"failure", "success", "neutral"})
+        CHECK(text.find(std::string{kCircuitSignals} + "{signal=\"" + signal + "\"} 0") !=
+              std::string::npos);
+    CHECK(text.find(std::string{kCircuitDeferred} + " 0") != std::string::npos);
+    for (const char* state : {"open", "half_open"})
+        CHECK(text.find(std::string{"yuzu_server_outbound_circuit_connections{state=\""} + state +
+                        "\"} 0") != std::string::npos);
+}
+
+TEST_CASE("sender: with no breaker every send goes out and nothing is counted",
+          "[outbound_sender][outbound_breaker]") {
+    Rig rig;
+    SenderDeps deps{rig.backend,
+                    rig.catalogue,
+                    rig.transport,
+                    rig.authority,
+                    [&rig](const SubmitAuditRow& row) {
+                        rig.rows.push_back(row);
+                        return true;
+                    },
+                    [&rig] { return rig.fence; },
+                    [&rig] { return rig.leader; },
+                    [&rig] { return rig.stop.load(); },
+                    [&rig] { return rig.clock; },
+                    {},
+                    &rig.metrics,
+                    JitterFn{[](std::int64_t ceiling) {
+                        return ceiling;
+                    }},
+                    0ms,
+                    1,
+                    nullptr};
+    OutboundSender sender{std::move(deps)};
+    rig.transport.result = definite(503, "{}");
+    rig.backend.queue.clear();
+    for (int i = 0; i < 8; ++i)
+        rig.backend.queue.push_back(rig.record());
+    CHECK(sender.tick() == 8);
+    CHECK(rig.transport.sends == 8);
+    CHECK(rig.counter(kCircuitSignals, "signal", "failure") == 0.0);
 }

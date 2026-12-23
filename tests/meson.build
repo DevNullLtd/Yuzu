@@ -2323,6 +2323,7 @@ if build_server
       'unit/server/test_outbound_submitter_authority.cpp', # outbound REST engine (PR 1.8): the send-time submitter check over fakes (no PG)
       'unit/server/test_outbound_submitter_authority_reads.cpp', # outbound REST engine (PR 1.8): the production reads behind that check over a real AuthDB + RbacStore, [pg][auth_db][outbound_authority_reads]
       'unit/server/test_outbound_backoff.cpp', # outbound REST engine (PR 1.7): retry delay (pure, no PG)
+      'unit/server/test_outbound_circuit_breaker.cpp', # outbound REST engine (PR 2.2): circuit breaker (pure, no PG)
       'unit/server/test_outbound_send_pacer.cpp', # outbound REST engine (PR 1.7): per-connection spacing (pure, no PG)
       'unit/server/test_outbound_quota_groups.cpp', # outbound REST engine (PR 2.1): quota group holds, learned budgets, tickets, bounds (pure, no PG)
       'unit/server/test_outbound_audit_reconciler.cpp', # outbound REST engine (PR 1.7): audit_owed reconciler over a fake store (no PG)
@@ -2456,6 +2457,7 @@ if build_server
       'unit/server/test_device_routes.cpp',
       'unit/server/test_device_lens_routes.cpp', # ADR-0031 WS-A4 wave 2: DEX/Guardian device lenses (no public twin — outside the seam)
       'unit/server/test_hardware_list_model.cpp', # round-3: Hardware CI list/record pure model
+      'unit/server/test_hardware_derived_facts.cpp', # pure device type / CPU lineage / marketing name derivation
       'unit/server/test_hardware_actions_model.cpp', # the action catalogue shared by the lens and its twins
       'unit/server/test_bulk_ci_page_model.cpp', # bulk device-CI keyset page: params, cursor, scope walk, JSON
       'unit/server/test_device_removals_page_model.cpp', # device removals feed page model: params, cursor, page walk, refusals, JSON
@@ -5637,6 +5639,17 @@ test('outbound REST engine seam lexical gate (PR 1.1a)',
 test('outbound REST engine retention lexical gate (PR 1.10)',
   _python3_test,
   args: [files('test_outbound_retention_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# The outbound circuit breaker (PR 2.2): the breaker files are a pure leaf (no I/O, no clock read,
+# no thread), its defaults and names are pinned, and the sender admits each send through it before
+# the send intent and leaves open connections out of the claim. Lexical; carries its own mutation
+# self-tests.
+test('outbound REST engine circuit breaker lexical gate (PR 2.2)',
+  _python3_test,
+  args: [files('test_outbound_circuit_breaker_lexical.py')],
   suite: 'docs',
   timeout: 60,
 )
