@@ -2140,6 +2140,26 @@ account policy)"* — this ships **both** halves.
   at `kMaxBuckets` keys: an at-cap miss runs at most one batch per second, and a still-full
   map serves a NEW key from one shared overflow bucket (never an unconditional refusal of every new key, never
   a scan per miss). Counted in `yuzu_rate_limiter_overflow_total{limiter}`.
+- **Reserved sources: the break-glass path (#10879).** The pre-routing limiter cannot know the
+  submitted name, and a path open to every address can be flooded, so admission that survives a
+  flood has to depend on where the request comes from. `--auth-reserved-source-cidr` (default
+  loopback; `ReservedSources` in `client_key.hpp`) gives such a source its own limiter instances
+  (`admit_rate_limit` / `limiter_for`, `client_key_http.hpp`) and `kReservedLaneSlots` (2) PBKDF2
+  slots outside the cap (`Pbkdf2Class::kReserved`, tried first by `acquire_pbkdf2` for the `login`
+  and `mfa_recovery` routes, falling back to the ordinary class). Standing invariants:
+  (1) reservedness only ADDS capacity; it never skips authentication, lockout, MFA, the arm check
+  or audit; (2) it is a property of the address the bucket is keyed on: the login bucket judges
+  the resolved client, the API and probe buckets judge the TCP peer and never read
+  `X-Forwarded-For`; (3) a trusted, reserved peer with no claim is keyed on the peer
+  (`no_claim_reserved_peer`, counted and WARNed), never reserved on `unattributed`; (4) the list
+  is width-bounded (/16, /48; loopback excepted) and each reserved limiter is capped at
+  `kReservedMaxBuckets`; (5) the lane does not depend on the submitted name, so it adds no name
+  oracle; (6) with every client on one loopback address no bound is looser than for one source,
+  apart from the 2 slots. Rejected alternatives: a separate break-glass login path or limiter
+  (floodable by many keys), deferring the overflow `429` until the body names the user (a name
+  oracle and pre-auth body reads), a separate listener (much more surface), a larger cap (does
+  not admit an unseen address). Limits and operator guidance:
+  [user manual](user-manual/authentication.md#reserved-sources-break-glass-during-a-login-flood).
 - **The second-factor failure budget is NOT exempted for break-glass (WP03).** The
   lockout exemption above covers failed *passwords* only. Wrong TOTP/recovery codes
   count against the durable per-account MFA budget (`auth.users.mfa_failed_count` /
