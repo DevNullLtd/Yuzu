@@ -120,16 +120,23 @@ void OutboundQuotaGroups::decide_locked(QuotaAdmission& out, std::string_view gr
                 kMinWait, std::chrono::ceil<std::chrono::milliseconds>(bucket.reset_at - now));
             return;
         }
+    }
+    // The key copies can throw (allocation), so they are made before any counter changes: a throw
+    // changes no counter and leaves the ticket empty. After the counters change, only steps that
+    // cannot throw run, and the ticket becomes live (owner_, state_) last.
+    std::string ticket_group = found->first.first;
+    std::string ticket_scope = found->first.second;
+    if (bucket.state == BucketState::Budgeted) {
         --bucket.avail;
         ++bucket.sent;
     }
     ++bucket.outstanding;
-    out.ticket.owner_ = this;
-    out.ticket.state_ = QuotaTicket::State::Reserved;
-    out.ticket.group_ = found->first.first;
-    out.ticket.scope_ = found->first.second;
+    out.ticket.group_ = std::move(ticket_group);
+    out.ticket.scope_ = std::move(ticket_scope);
     out.ticket.seq_ = ++seq_;
     out.ticket.generation_ = bucket.generation;
+    out.ticket.owner_ = this;
+    out.ticket.state_ = QuotaTicket::State::Reserved;
 }
 
 void OutboundQuotaGroups::mark_sent(QuotaTicket& ticket) {
@@ -285,8 +292,7 @@ void OutboundQuotaGroups::seed_metrics(yuzu::MetricsRegistry& metrics) {
     metrics.describe(kObservationsMetric,
                      "Outbound responses read for a declared budget, by result", "counter");
     metrics.describe(kGroupHoldsMetric,
-                     "Outbound quota group holds started or extended by a throttle answer",
-                     "counter");
+                     "Outbound throttle answers that called for a quota group hold", "counter");
     for (const auto why : {QuotaWhy::GroupHeld, QuotaWhy::BudgetExhausted, QuotaWhy::Learning})
         metrics.counter(kDeferredMetric, {{"reason", std::string{quota_why_name(why)}}});
     for (const auto name : kReadingNames)

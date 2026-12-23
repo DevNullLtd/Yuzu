@@ -425,8 +425,9 @@ private:
     /// Steps 3 to 8 of the attempt. `intent_tried_` is set once the intent insert was tried: an
     /// exception from then on is ambiguous, never "not sent".
     BeforeSend before_send() {
-        // 2. Spacing: a connection inside its minimum interval, or held after a throttle or a
-        // refused credential, gets the claim back unsent; nothing is read or written for it.
+        // 2. Spacing: a connection inside its minimum interval, or held after a refused
+        // credential, gets the claim back unsent; nothing is read or written for it. (A throttle
+        // holds the quota group, which is checked at admission, not here.)
         if (const auto wait = pacer_.wait_needed(rec_.connection_id, now());
             wait > std::chrono::milliseconds{0}) {
             release_paced(wait);
@@ -614,7 +615,9 @@ private:
                          rec_.id, leading, stopping, room);
             return;
         }
-        // 10. Send. From here the quota unit is spent: it is not given back, whatever happens.
+        // 10. Send. From here the quota unit counts as spent: the ticket's destructor does not give
+        // it back. Only an answer that says no byte left (a transport result of not sent) does,
+        // in apply_holds.
         if (ticket_)
             quota_.mark_sent(*ticket_);
         SendResult result;

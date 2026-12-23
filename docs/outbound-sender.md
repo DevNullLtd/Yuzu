@@ -42,7 +42,7 @@ step 8 leaves no `attempt` row.
 | 7 | **Prepare and inject**: the transport request is built and the credential header added. The transport still vets every resolved address. |
 | 8 | **Claim room, then send intent**: first the claim must have room for a whole send (the send deadline, the transport's drain wait and a margin must all fit before the claim ends); if not, the request is held (`claim_too_short`): the claim is released to `retry_wait` and the throttled held row (`outbound.request.authorization_revoked`, result `held`) is written, but no `send_intent` audit row and no `attempt` row. Then the audit row `outbound.request.send_intent` is written first (if it cannot be stored, nothing is sent), then the `attempt` row. The insert checks the token, the claim's expiry and the epoch; zero rows means no send. |
 | 9 | **Pre-send recheck**: still leader, no stop request, and the claim still has room for a whole send, by the same arithmetic as the check before step 8 (the clock moves between the two). This is stricter than the spec, which only needs the claim to be live: a request that starts late is held, not sent. The narrow case where the room runs out only after the intent was written is not a hold: the `attempt` row exists, so the claim expires and the request ends `needs_resolution`. |
-| 10 | **Send** with a 30 second deadline. The unit reserved in step 4a is spent from here on, whatever happens. |
+| 10 | **Send** with a 30 second deadline. The unit reserved in step 4a counts as spent from here on; only a transport answer of not sent gives it back. |
 | 11 | **Wipe** the injected header value as soon as the send returns. The next attempt rebuilds and injects again from scratch. |
 | 12 | **Classify** the result and map it to a state and a wait (below). For a definite answer of a pack that declares budget headers they are read here; then the holds are applied: a throttle holds the quota group, a refused credential holds the connection (see "Quota groups" and "Spacing"). |
 | 13 | **Settle**: the new state, the attempt's result and `audit_owed` are written in one transaction. A settle that cannot run, or is stale, writes only the late result to the `attempt` row and counts `stale_settlements_total`; this includes a sender that knows it has lost leadership. |
@@ -217,10 +217,13 @@ what the sender does with them).
 - **A reset header as a delay.** A throttled answer that carries no readable Retry-After, from a
   pack that declares a reset header, is treated as a Retry-After of that time: a time longer than the request's life (at most 72
   hours) ends the request `dead` with the reason `throttle_beyond_horizon`, and a shorter one is a
-  floor under the wait. The budget is taken as used up until then, at most 72 hours. The group is
-  held for the same time, at most 72 hours.
-- **Counters.** `yuzu_server_outbound_quota_group_holds_total` counts the throttle answers applied to
-  a group. No quota series carries a connection, group, pack or definition label.
+  floor under the wait. The group is held for the same time, at most 72 hours.
+- **A throttled answer and the budget.** A throttled answer from a pack that declares budget headers
+  and carries a readable reset header marks the budget used up until that reset, at most 72 hours,
+  whether or not the answer also carries a Retry-After and whatever remaining count it states.
+- **Counters.** `yuzu_server_outbound_quota_group_holds_total` counts the throttle answers that
+  called for a group hold, including one that changes nothing because it asks for less than the
+  current hold or because the table of holds is full. No quota series carries a connection, group, pack or definition label.
 
 The quota state is kept in memory on the leader. After a restart or a change of leader the first
 answers learn each window again, and a request can meet one more throttle answer before the group is

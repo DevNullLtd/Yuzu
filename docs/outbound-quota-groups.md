@@ -64,7 +64,9 @@ the reset. What the engine does with it:
   An answer that carried a declared header the reader could not use is not passed to the engine as
   an answer: its ticket ends unobserved (below), and what was learned stays.
 - **Anything in between** (a count with no reset, or a reset with no count) is ignored: the bucket
-  keeps its state.
+  keeps its state. The exception is a throttled answer that carries a readable reset: the sender
+  reads it as a remaining count of zero, so the budget is used up until that reset (at most 72
+  hours), whether or not the answer also carries a Retry-After and whatever count it states.
 - When `now` reaches the end of a Budgeted window, the bucket goes back to Unknown and the next
   send learns the new window.
 
