@@ -40,6 +40,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <yuzu/agent/cert_page_budget.hpp>
 #include <yuzu/agent/win_cert_store_read.hpp>
 
 #include "test_helpers.hpp"
@@ -101,6 +102,7 @@ struct FakeStore {
     std::size_t at = 0;
     int props_read = 0;
     bool wants_props = true;
+    std::size_t prop_bytes = 0; ///< when set, every item also carries one property value of this many bytes
 
     win::CertStoreOps ops() {
         win::CertStoreOps o;
@@ -119,6 +121,8 @@ struct FakeStore {
             ++props_read;
             if (wants_props)
                 item.props.push_back({11, 4, false, {'t', 'e', 's', 't'}});
+            if (prop_bytes != 0)
+                item.props.push_back({12, static_cast<std::uint32_t>(prop_bytes), false, std::vector<std::uint8_t>(prop_bytes, 0x61)});
         };
         return o;
     }
@@ -552,6 +556,155 @@ TEST_CASE("identical certificates are never split across pages, and a run over t
     const auto stuck = win::detail::page_cert_store(o3, "", 3, 1u << 20, "", 0);
     CHECK(stuck.items.empty());
     CHECK(stuck.more);
+}
+
+TEST_CASE("the page rule holds a run that fits, the first item whatever it weighs, and never a run of several that does not fit",
+          "[agent][cert_store][page_budget]") {
+    using yuzu::agent::PageHold;
+    using yuzu::agent::page_run_held;
+    CHECK(page_run_held(PageHold{}, 1, 1u << 30, 100)); // nothing held: the first item, however much it weighs
+    CHECK(page_run_held(PageHold{}, 2, 100, 100));
+    CHECK_FALSE(page_run_held(PageHold{}, 2, 101, 100)); // a run of several that does not fit is held by no page, the first included
+    CHECK(page_run_held(PageHold{1, 60}, 1, 40, 100));
+    CHECK_FALSE(page_run_held(PageHold{1, 60}, 1, 41, 100));
+    CHECK_FALSE(page_run_held(PageHold{1, 60}, 1, 1u << 30, 100)); // one item is held past the first only while it fits
+    CHECK_FALSE(page_run_held(PageHold{1, 200}, 1, 0, 100));       // over budget already: nothing more, and no subtraction wraps
+    CHECK(page_run_held(PageHold{1, 100}, 1, 0, 100));
+}
+
+namespace {
+
+/// Six small certificates in id order, each of which the fake store gives one property value of `prop_bytes`.
+struct HeavyStore {
+    std::vector<Der> sorted;
+    FakeStore store;
+
+    explicit HeavyStore(std::size_t prop_bytes, std::size_t n = 6) {
+        sorted = store_of(n);
+        std::ranges::sort(sorted, [](const Der& a, const Der& b) { return id_of(a) < id_of(b); });
+        store.wants_props = false;
+        store.prop_bytes = prop_bytes;
+    }
+};
+
+} // namespace
+
+TEST_CASE("a page is charged the property values of its items and ends at a run boundary, a value is never cut",
+          "[bounded_os_call][agent][cert_store][page_budget]") {
+    constexpr std::size_t kProp = 100u << 10;
+    HeavyStore heavy(kProp);
+    heavy.store.first = heavy.sorted;
+    auto ops = heavy.store.ops();
+    // the windows are a few dozen bytes: only the values fill the page. Two items are 200 KiB, a third would make it 300 KiB.
+    const auto page = win::detail::page_cert_store(ops, "", 256, 250u << 10, "", 0);
+    REQUIRE(page.items.size() == 2);
+    CHECK(page.more);
+    CHECK_FALSE(page.changed);
+    CHECK(page.items[0].id == id_of(heavy.sorted[0]));
+    CHECK(page.items[1].id == id_of(heavy.sorted[1]));
+    for (const auto& item : page.items) {
+        REQUIRE(item.props.size() == 1);
+        CHECK(item.props[0].bytes.size() == kProp); // whole
+        CHECK_FALSE(item.props[0].over_bound);
+    }
+
+    // the first item is a page whatever its values weigh
+    HeavyStore alone(kProp);
+    alone.store.first = alone.sorted;
+    auto alone_ops = alone.store.ops();
+    const auto one = win::detail::page_cert_store(alone_ops, "", 256, 10, "", 0);
+    REQUIRE(one.items.size() == 1);
+    CHECK(one.items[0].id == id_of(alone.sorted[0]));
+    CHECK(one.more);
+
+    // the page after it goes on from its id, and the pages cover the store once
+    std::set<std::string> ids;
+    std::string floor;
+    for (int guard = 0; guard < 10; ++guard) {
+        HeavyStore again(kProp);
+        again.store.first = again.sorted;
+        auto o = again.store.ops();
+        const auto next = win::detail::page_cert_store(o, floor, 256, 250u << 10, "", 0);
+        for (const auto& item : next.items)
+            CHECK(ids.insert(item.id).second);
+        if (!next.more)
+            break;
+        REQUIRE_FALSE(next.items.empty());
+        floor = next.items.back().id;
+    }
+    CHECK(ids.size() == 6);
+}
+
+TEST_CASE("a page copies nothing of the ids past the one that took it over the budget",
+          "[bounded_os_call][agent][cert_store][page_budget]") {
+    constexpr std::size_t kProp = 100u << 10;
+    // the store gives its contexts in id order: id 0 and 1 are held (200 KiB), id 2 takes the copies to 300 KiB over 250 KiB and is
+    // given up, and the ids after it are never copied: three property reads of ten contexts
+    HeavyStore heavy(kProp, 10);
+    heavy.store.first = heavy.sorted;
+    auto ops = heavy.store.ops();
+    const auto page = win::detail::page_cert_store(ops, "", 256, 250u << 10, "", 0);
+    REQUIRE(page.items.size() == 2);
+    CHECK(page.more);
+    CHECK_FALSE(page.changed);
+    CHECK(heavy.store.props_read == 3);
+
+    // in descending order the largest id is met first: the page is the same two items, and no more than three copies are ever held
+    HeavyStore reversed(kProp, 10);
+    reversed.store.first.assign(reversed.sorted.rbegin(), reversed.sorted.rend());
+    auto rops = reversed.store.ops();
+    const auto last = win::detail::page_cert_store(rops, "", 256, 250u << 10, "", 0);
+    REQUIRE(last.items.size() == 2);
+    CHECK(last.items[0].id == id_of(reversed.sorted[0]));
+    CHECK(last.items[1].id == id_of(reversed.sorted[1]));
+    CHECK(last.more);
+    CHECK_FALSE(last.changed);
+}
+
+TEST_CASE("a run of identical certificates is held with its values or left whole for the next page",
+          "[bounded_os_call][agent][cert_store][page_budget]") {
+    constexpr std::size_t kProp = 100u << 10;
+    HeavyStore heavy(kProp, 2); // two distinct certificates, the smaller id first
+    const Der& low = heavy.sorted[0];
+    const Der& high = heavy.sorted[1];
+    // three of the larger id and one of the smaller: the run of three is 300 KiB
+    heavy.store.first = {high, low, high, high};
+    {
+        auto ops = heavy.store.ops();
+        const auto page = win::detail::page_cert_store(ops, "", 256, 350u << 10, "", 0);
+        REQUIRE(page.items.size() == 1); // the smaller id, then 300 KiB more is 400 KiB over 350 KiB: the run is left whole
+        CHECK(page.items[0].id == id_of(low));
+        CHECK(page.more);
+        CHECK_FALSE(page.changed);
+    }
+    HeavyStore fits(kProp, 2);
+    fits.store.first = {high, low, high, high};
+    {
+        auto ops = fits.store.ops();
+        const auto page = win::detail::page_cert_store(ops, "", 256, 450u << 10, "", 0);
+        REQUIRE(page.items.size() == 4);
+        CHECK_FALSE(page.more);
+        CHECK(page.items[1].dup_index == 0);
+        CHECK(page.items[3].dup_index == 2);
+    }
+}
+
+TEST_CASE("a run of several that no page holds is an empty page with more set, whatever its values",
+          "[bounded_os_call][agent][cert_store][page_budget]") {
+    constexpr std::size_t kProp = 100u << 10;
+    HeavyStore heavy(kProp, 1);
+    const Der& only = heavy.sorted[0];
+    // three identical certificates: 300 KiB of values over a 250 KiB page, at the head of the store
+    heavy.store.first = {only, only, only};
+    auto ops = heavy.store.ops();
+    const auto page = win::detail::page_cert_store(ops, "", 256, 250u << 10, "", 0);
+    CHECK(page.items.empty());
+    CHECK(page.more);
+    // two of them fit: the same store with a bigger page holds the run
+    HeavyStore two(kProp, 1);
+    two.store.first = {only, only};
+    auto ops2 = two.store.ops();
+    CHECK(win::detail::page_cert_store(ops2, "", 256, 250u << 10, "", 0).items.size() == 2);
 }
 
 TEST_CASE("read_cert_store_page_for_test and read_cert_store_names_for_test return the injected answer",

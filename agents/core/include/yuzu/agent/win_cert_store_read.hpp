@@ -32,9 +32,15 @@
  * under another certificate's identity. `changed` is set when a selected identity was not met the same
  * number of times in pass 2, or the two passes counted different numbers of contexts: the store changed
  * between them, and the caller reads the page once more. The page always carries at least one item when
- * one exists above the floor, even when that item alone is over `max_bytes` (up to kMaxCertObjectBytes of
- * certificate); a run of identical certificates longer than `max_items`, or one whose bytes no page holds,
+ * one exists above the floor, even when that item alone is over `max_bytes` (one window of a certificate and its
+ * properties); a run of identical certificates longer than `max_items`, or one whose bytes no page holds,
  * is not split and gives an empty page with `more` set, which the caller reports as duplicate_run_over_page.
+ *
+ * WHAT A PAGE HOLDS (cert_page_budget.hpp, one rule for this reader and the keychain's). `max_bytes` is charged the window
+ * of every certificate AND every property value the page copied (cert_item_bytes). Pass 1 selects the ids whose windows fit;
+ * pass 2 charges the properties as it copies, in store order, and gives up the largest copied id (and every id above it,
+ * which it then copies no more) whenever what it holds is over `max_bytes`, so the page ends at a run boundary and its
+ * memory is `max_bytes` and at most one certificate's place beyond it. A property value is never cut to fit.
  *
  * PIECES. A certificate over kMaxCertObjectBytes and at most kMaxCertPiecedBytes is returned as ONE WINDOW of
  * kCertPieceBytes: `der` holds the window, `der_len` the whole object's length and `piece_offset` the window's
@@ -59,6 +65,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <span>
@@ -70,6 +77,7 @@
 #include <sha256.hpp>
 
 #include <yuzu/agent/bounded_status.hpp>
+#include <yuzu/agent/cert_page_budget.hpp>
 #include <yuzu/plugin.h> // YUZU_EXPORT
 
 namespace yuzu::agent::win {
@@ -239,6 +247,14 @@ struct CertStoreItem {
     std::optional<std::uint32_t> key_spec;
 };
 
+/// The bytes an item charges its page: its window and every property value it copied (cert_page_budget.hpp). Pure.
+[[nodiscard]] inline std::uint64_t cert_item_bytes(const CertStoreItem& item) noexcept {
+    std::uint64_t n = item.der.size() + item.key_provider.size() + item.key_container.size();
+    for (const CertStoreProp& p : item.props)
+        n += p.bytes.size();
+    return n;
+}
+
 struct CertStorePage {
     BoundedStatus status = BoundedStatus::Rejected;
     std::uint32_t win_error = 0; ///< the store could not be opened, or enumeration failed; 120 off Windows
@@ -397,12 +413,12 @@ namespace detail {
     fw::ListResult listing = selector.finish();
     page.more = listing.truncated;
 
-    // the bytes cap: keep whole runs of equal ids, at least the first. A run is counted by the bytes its items carry (a
-    // window of an object over kMaxCertObjectBytes, none of one over kMaxCertPiecedBytes); a run of several such objects
-    // whose windows alone are over `max_bytes` is not held by any page, whatever its place: an empty page with `more` set.
+    // the bytes cap: keep whole runs of equal ids by the one page rule (cert_page_budget.hpp). A run is counted here by the bytes
+    // its items carry as windows (a window of an object over kMaxCertObjectBytes, none of one over kMaxCertPiecedBytes); pass 2
+    // adds the properties. A run of several that the page cannot hold is held by no page, whatever its place: an empty page
+    // with `more` set.
     std::map<std::string, std::uint32_t> expected; // id -> how many contexts carry it
-    std::size_t bytes = 0;
-    std::size_t keep = 0;
+    PageHold planned;
     for (std::size_t i = 0; i < listing.entries.size();) {
         std::size_t j = i, run_bytes = 0;
         const std::size_t window_asked = listing.entries[i].name == piece_id ? piece_offset : 0;
@@ -410,26 +426,38 @@ namespace detail {
             run_bytes += cert_window(static_cast<std::size_t>(listing.entries[j].file_id), window_asked).length;
             ++j;
         }
-        const bool several_pieced = j - i > 1 && listing.entries[i].file_id > kMaxCertObjectBytes;
-        if ((keep != 0 || several_pieced) && bytes + run_bytes > max_bytes) {
+        if (!page_run_held(planned, j - i, run_bytes, max_bytes)) {
             page.more = true;
             break;
         }
-        bytes += run_bytes;
+        planned.items += j - i;
+        planned.bytes += run_bytes;
         expected[listing.entries[i].name] = static_cast<std::uint32_t>(j - i);
-        keep = j;
         i = j;
     }
 
-    // pass 2: the same handle again; copy by recomputed identity only, never by ordinal
+    // pass 2: the same handle again; copy by recomputed identity only, never by ordinal. The copies are kept by id, a run of
+    // one id together, and charged their windows and their properties. The page is the runs from the smallest id that the
+    // rule holds, so when what is held is over `max_bytes` the largest id held cannot be in the page: it is given up, with
+    // everything above it, and nothing of those ids is copied from then on. Only the first id of the page is kept whatever it
+    // weighs (it is the one the rule holds a page for), so the copies never hold more than `max_bytes` and one place.
     ops.rewind();
+    struct Run {
+        std::vector<CertStoreItem> items;
+        std::uint64_t bytes = 0;
+    };
+    std::map<std::string, Run> runs;
     std::map<std::string, std::uint32_t> seen;
+    std::uint64_t copied = 0;
+    std::optional<std::string> cut; // the first id the page does not reach
     std::size_t counted_again = 0;
     bool surplus = false;
     while (const auto der = ops.next()) {
         ++counted_again;
         const std::string id = ::yuzu::shared::sha256_hex(
             std::string_view(reinterpret_cast<const char*>(der->data()), der->size()));
+        if (cut && id >= *cut)
+            continue;
         const auto want = expected.find(id);
         if (want == expected.end())
             continue;
@@ -449,15 +477,37 @@ namespace detail {
             item.der.assign(der->begin() + static_cast<std::ptrdiff_t>(window.offset),
                             der->begin() + static_cast<std::ptrdiff_t>(window.offset + window.length));
         ops.read_props(item);
-        page.items.push_back(std::move(item));
+        const std::uint64_t cost = cert_item_bytes(item);
+        Run& run = runs[id];
+        run.bytes += cost;
+        copied += cost;
+        run.items.push_back(std::move(item));
+        while (copied > max_bytes && !runs.empty() && std::prev(runs.end())->first != expected.begin()->first) {
+            const auto last = std::prev(runs.end());
+            copied -= last->second.bytes;
+            cut = last->first;
+            runs.erase(last);
+            page.more = true;
+        }
     }
     page.changed = counted_again != counted || surplus;
-    for (const auto& [id, want] : expected)
+    for (const auto& [id, want] : expected) {
+        if (cut && id >= *cut)
+            break; // the ids from the cut on are not this page's, whatever they gave
         if (seen[id] != want)
             page.changed = true;
-    std::ranges::sort(page.items, [](const CertStoreItem& a, const CertStoreItem& b) {
-        return a.id != b.id ? a.id < b.id : a.dup_index < b.dup_index;
-    });
+    }
+    PageHold held;
+    for (auto& [id, run] : runs) { // id order, a run of identical ids in dup_index order: the order they were copied in
+        if (!page_run_held(held, run.items.size(), run.bytes, max_bytes)) {
+            page.more = true;
+            break;
+        }
+        held.items += run.items.size();
+        held.bytes += run.bytes;
+        for (CertStoreItem& item : run.items)
+            page.items.push_back(std::move(item));
+    }
     return page;
 }
 
