@@ -361,7 +361,7 @@ What this means in use:
   While four-eyes is enforcing, a fix that changes a device, that the action check admits, that the
   person may run and whose stored pair matches is refused with `403` `fix_blocked_four_eyes` (a
   retryable `503` `four_eyes_state_unknown` when the four-eyes state cannot be read, which writes
-  no status), before anything is claimed. If four-eyes starts enforcing after that check, the
+  no status and comes before the person and stored-pair checks), before anything is claimed. If four-eyes starts enforcing after that check, the
   person check or the send refuses with the same `403` after the claim: every claimed device
   shows `blocked` and the claims are released. If the state cannot be read at the person check,
   the answer is the person's retryable `503` `fix_instruction_authorization_unavailable`; at the

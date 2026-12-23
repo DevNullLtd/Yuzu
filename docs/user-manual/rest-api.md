@@ -8232,7 +8232,9 @@ ticket flow); this route never accepted an operator-tier one.
 |---|---|---|---|
 | `agent_ids` | array of strings | Yes | The agents to run the workflow against (`400` if missing or empty). There is no `scope` field. |
 
-The per-step approval check (a step whose instruction is not `auto` is refused with `403`) and the
+The per-step approval check (a step whose instruction is not `auto` is refused with `403`,
+`error.reason` `approval_required`, and a `workflow.execute` `denied` row; nothing is created or
+sent) and the
 unknown-instruction `400` run only when the approval manager and the instruction store are both
 wired and open; if either is not, this legacy route skips them and goes on to dispatch. The v1 twin
 refuses with `503` instead. The route replies `202` after the steps have been dispatched.

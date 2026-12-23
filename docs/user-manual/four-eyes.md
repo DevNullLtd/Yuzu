@@ -29,7 +29,8 @@ can reach today. Read-only actions are not affected.
 
 The refusal applies to every caller that passes the permission check: an administrator, an
 elevated operator, an API token of any kind, every MCP tier, an approved request, and the
-server's own background work (policy remediation, schedules, workflows). It is made at the one
+server's own background work (see [Automations that stop while four-eyes is
+enforcing](#automations-that-stop-while-four-eyes-is-enforcing)). It is made at the one
 dispatch check every surface shares. For an operator caller the permission check still runs
 first, so a caller who lacks the grant is told `forbidden`, not `second_person_required`.
 
@@ -47,11 +48,12 @@ is also switched off for every OS by its kill switch, the shared dry run answers
 instead: four-eyes allowing the action would not make it run. That dry run is read by
 `POST /api/v1/commands`, the instruction execute routes, MCP `execute_instruction`, bundles,
 the workflow pre-checks, the remediation pre-check, and policy fragment and product pack
-authoring, so all of them answer the kill switch for such an action; `/api/command` and a refusal at the send itself still answer the four-eyes reason
-first. Only a switch the server read as off counts: when the switch cannot be read, the four-eyes
+authoring, so all of them answer the kill switch for such an action. `/api/command`, schedules,
+scheduled and post-fix policy checks, `/auto` Deploy steps and a refusal at the send itself still
+answer the four-eyes reason first; nothing is sent either way. Only a switch the server read as off counts: when the switch cannot be read, the four-eyes
 reason stands. A remediation request whose fix changes a device answers `four_eyes_state_unknown` (`503`,
-retryable) while the four-eyes state cannot be read, before the operator's permission and the kill
-switch are checked; a fix that is missing, or that the dispatch gate refuses, keeps its own answer.
+retryable) while the four-eyes state cannot be read, before the operator's permission, the stored
+pair and the kill switch are checked; a fix that is missing, or that the dispatch gate refuses, keeps its own answer.
 
 ### Refusals while you author
 
@@ -105,8 +107,8 @@ convergence: `__guard__.push_rules` (the Guardian rule push), `asset_tags.sync` 
 operator's edit of a Guardian rule, a tag or a collection setting is not gated by this preview,
 and the next push carries it to the device. Closing those three gaps belongs to later releases;
 until then four-eyes does not stop an operator who can edit them. It also does not cover a
-gateway management-port command, an agent update, or anyone with access to the host or the
-database.
+gateway management-port command, an agent update, an outbound REST request (a call to a vendor's
+HTTP service, never a device action), or anyone with access to the host or the database.
 
 ### MCP approved requests
 
@@ -124,7 +126,7 @@ with four-eyes not enforcing all five behave as before.
 
 | Automation | What stops | Where the cause shows |
 |---|---|---|
-| Schedules | At each due time a schedule whose action changes a device is refused before its occurrence is queued, and the schedule moves to its next due time (the occurrence is missed). An occurrence already in the outbox is not sent either, whatever approval it carries and even if it was queued before four-eyes was turned on: it is marked failed. | An `instruction.schedule_fired` `denied` row whose detail begins `four_eyes_schedule_refused schedule_id=<id> plugin=<plugin> action=<action>`; for a queued occurrence, a `command.outbox_delivered` `denied` row and the outbox cause `four_eyes_schedule_refused`. |
+| Schedules | At each due time a schedule whose action changes a device is refused before its occurrence is queued, and the schedule moves to its next due time (the occurrence is missed). Creating or enabling such a schedule is still accepted while four-eyes is enforcing; it then misses every due time. An occurrence already in the outbox is not sent either, whatever approval it carries and even if it was queued before four-eyes was turned on: it is marked failed. | An `instruction.schedule_fired` `denied` row whose detail begins `four_eyes_schedule_refused reason=second_person_required schedule_id=<id> plugin=<plugin> action=<action>`; for a queued occurrence, a `command.outbox_delivered` `denied` row whose detail carries `four_eyes_schedule_refused reason=second_person_required`, and the outbox cause `four_eyes_schedule_refused`. |
 | Policy remediation (`POST /api/policies/{id}/remediate`) and policy checks | A manual remediation is refused before the fix is claimed (if four-eyes starts enforcing after that check, the claimed fix is refused at the operator check or the send with the same answer, every claimed device shows `blocked`, and the claims are released). A check or post-fix check whose action changes a device (policy evaluation runs four such actions: `tags.set`, `tags.delete`, `agent_actions.set_log_level` and `chargen.chargen_stop`) is refused before it is sent, whether a scheduled tick, `POST /api/policies/{id}/evaluate` or a remediation's post-fix check sends it; a post-fix check refused this way does not undo the fix that already ran. A check or post-fix check that only reads still runs. | For a check: the devices show `blocked`, phase `check` or `verify`, reason `check_blocked_four_eyes`, with a `policy.dispatch` `denied` row, and `/evaluate` answers `403` with that reason. For a remediation: `403` with `error.reason` `fix_blocked_four_eyes`. The targeted devices that are `non_compliant` (or already `blocked`), that no other remediation owns, and that are below the retry cap, show `blocked`, phase `fix`, reason `fix_blocked_four_eyes`; a device named in `agent_ids` that is compliant, unknown, in error or never checked keeps its status before the claim, since nothing was sent. `policy.remediate` and `policy.dispatch` `denied` rows. A fix that policy evaluation refuses for another reason (for example `gated` or `destructive`) keeps that reason, and so does one whose stored action no longer matches the one approved for it (`409` `instruction_pair_mismatch`, or `snapshot_missing` when the fragment holds no record): four-eyes allowing it would not make it run. |
 | `/auto` Deploy | Nothing is staged and nothing is run: devices waiting to be staged or run stay as they are, an installer already sent still reports its result, and the deployment stays `running`. If four-eyes starts refusing during a poll, after the deployment was checked, the devices claimed in that poll go back to waiting, and nothing is sent. | `four_eyes_hold` on `GET /api/v1/deployments/{id}` and MCP `get_deployment` (an object with `reason` and `message`, `null` when the deployment is not held), and a note on the deploy panel and on the deployment's detail on the Deployments tab. Each tick of the deploy page writes a `deployment.advance` row with result `held` and `reason=<token>`. |
 | Bundles (`POST /api/v1/bundles`, MCP `execute_bundle`) | Refused before step one when any step changes a device. | On REST `403` `second_person_required`, or `500` `four_eyes_state_unknown` (retryable); on MCP the error names the same token. Nothing is sent. |
