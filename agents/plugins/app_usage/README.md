@@ -221,6 +221,7 @@ Pipe-delimited rows via `write_output()`. `foreground` emits, on Windows, `state
 | `CONSTRAINED` | partial | `bridge:too_many_sessions`, `bridge:sessions_unavailable` | `foreground` with collection on: the host reports more sessions than the agent tracks (`listing\|too_many`), or the session list could not be read (`listing\|unavailable`). |
 | `CONSTRAINED` | partial | `bridge:bad_request` | `foreground`: `days` is not a whole number from 1 to 31 (`error\|bad_param\|days`); `foreground_switch`: `state` is neither `on` nor `off` (`error\|bad_param\|state`). rc 1. |
 | `CONSTRAINED` | partial | `bridge:store_full` | `foreground_switch` `state=on`: four standing collectors are already switched on (`too many standing collectors (limit 4)`). rc 1. |
+| `CONSTRAINED` | partial | `bridge:store_reset` | `foreground` on Windows, after a start at which the agent moved its store aside: the answer holds no switch and no stored day (`state\|off\|0` alone), so the device cannot tell a switch or a day it never held from one that went with the old store. |
 | `UNAVAILABLE` | partial | `bridge:no_backend`, `bridge:store_unavailable` | `foreground` or `foreground_switch` on Windows: no session bridge on this agent (`status\|not_reachable`), or the agent's store could not be read or written. rc 1. |
 
 ### Where the data goes

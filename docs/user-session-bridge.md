@@ -821,7 +821,10 @@ user (`days` 1 to 31, default 1; anything else is `error|bad_param|days`, `bridg
 
 An answer is `OK` + `FULL` only when nothing is missing. A gap, a session that is not collecting or
 waiting, an unreadable record or a failed listing is `CONSTRAINED` + `PARTIAL` (`bridge:rows_limited`,
-or the more specific provenance above), never an empty success.
+or the more specific provenance above), never an empty success. After a start at which the agent moved
+its store aside (section 9), an answer that holds no switch and no stored day is `CONSTRAINED` +
+`PARTIAL` with `bridge:store_reset`: the device cannot tell a switch or a day it never held from one
+that went with the old store. A switch or a day the store does hold reads as itself.
 
 **What a stop loses.** Up to 300 s at each stop of the collector, of the session or of the agent: the
 slice in flight is settled as a `slice_lost` gap and nothing of it is counted. Time while the agent is
