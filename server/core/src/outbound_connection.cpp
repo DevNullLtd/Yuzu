@@ -108,6 +108,8 @@ std::optional<ConnectionError> validate_connection(const ConnectionSpec& spec,
     if (spec.auth >= AuthScheme::kCount ||
         (keyed ? !connection_header_allowed(spec.api_key_header) : !spec.api_key_header.empty()))
         return Error::BadAuthHeader;
+    if (!spec.quota_group.empty() && !is_identifier(spec.quota_group))
+        return Error::BadQuotaGroup;
     if (spec.allowed.size() > kMaxAllowedDefinitions)
         return Error::TooManyDefinitions;
     std::set<DefinitionRef> seen;

@@ -7,11 +7,15 @@
  *
  * Dates are written out as epoch seconds, never computed by the code under test. The anchor:
  * "Sun, 06 Nov 1994 08:49:37 GMT" is 784111777.
+ *
+ * It also covers the budget headers a pack declares (read_budget): a limit, a remaining count and
+ * a reset in one of three forms, read as facts, with a duplicate or garbled header ignored.
  */
 #include "outbound_retry_after.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -48,6 +52,42 @@ std::optional<std::int64_t> delay_of(const std::string& value, std::int64_t now 
 }
 
 constexpr std::int64_t kSaturated = 366LL * 24 * 3600; // 31622400
+constexpr std::int64_t kCap72h = 72LL * 3600;          // 259200
+
+using Hdrs = std::vector<std::pair<std::string, std::string>>;
+
+/// A declaration of the three conventional names, with the reset in `form`.
+BudgetHeaders declared(ResetForm form = ResetForm::EpochSeconds) {
+    BudgetHeaders d;
+    d.limit = "X-RateLimit-Limit";
+    d.remaining = "X-RateLimit-Remaining";
+    d.reset = "X-RateLimit-Reset";
+    d.form = form;
+    return d;
+}
+
+/// The reading of `h` under `d`, `now` seconds after the epoch (a request with an hour to live).
+std::optional<BudgetReading> budget(const Hdrs& h, const BudgetHeaders& d = declared(),
+                                    std::int64_t now = kT0) {
+    return read_budget(d, h, ctx(now));
+}
+
+/// The reset, in whole seconds, of a reset header alone in `form` (nullopt when unreadable).
+std::optional<std::int64_t> reset_of(const std::string& value, ResetForm form,
+                                     std::int64_t now = kT0) {
+    const auto r = budget({{"X-RateLimit-Reset", value}}, declared(form), now);
+    if (!r || !r->reset_in)
+        return std::nullopt;
+    return r->reset_in->count();
+}
+
+/// A count header alone: the limit's number (nullopt when unreadable).
+std::optional<std::int64_t> limit_of(const std::string& value) {
+    const auto r = budget({{"X-RateLimit-Limit", value}});
+    if (!r || !r->limit)
+        return std::nullopt;
+    return *r->limit;
+}
 
 } // namespace
 
@@ -461,4 +501,301 @@ TEST_CASE("contract rows: the Retry-After table is complete and names real tests
     REQUIRE(std::size(kRowsThrottleSource) == 1);
     CHECK(kRowsThrottleSource[0].positive_test == "T-SWEEP throttle source: every source reads");
     CHECK(kRowsThrottleSource[0].negative_test == "T-THR throttle source: unreadable and absent");
+}
+
+// --- declared budget headers -----------------------------------------------------------------
+
+TEST_CASE("T-BUD read_budget: limit, remaining and an epoch reset are read together",
+          "[outbound_retry_after]") {
+    const Hdrs h{{"X-RateLimit-Limit", "100"},
+                 {"X-RateLimit-Remaining", "7"},
+                 {"X-RateLimit-Reset", std::to_string(kT0 + 90)},
+                 {"X-Other", "9"}};
+    const auto r = budget(h);
+    REQUIRE(r.has_value());
+    REQUIRE(r->limit.has_value());
+    REQUIRE(r->remaining.has_value());
+    REQUIRE(r->reset_in.has_value());
+    CHECK(*r->limit == 100);
+    CHECK(*r->remaining == 7);
+    CHECK(*r->reset_in == seconds{90});
+    // Each field alone: only that field is set.
+    const auto only_limit = budget({{"X-RateLimit-Limit", "5"}});
+    REQUIRE(only_limit.has_value());
+    CHECK(only_limit->limit == 5);
+    CHECK_FALSE(only_limit->remaining.has_value());
+    CHECK_FALSE(only_limit->reset_in.has_value());
+    const auto only_remaining = budget({{"X-RateLimit-Remaining", "0"}});
+    REQUIRE(only_remaining.has_value());
+    CHECK(only_remaining->remaining == 0);
+    CHECK_FALSE(only_remaining->limit.has_value());
+    const auto only_reset = budget({{"X-RateLimit-Reset", std::to_string(kT0 + 3)}});
+    REQUIRE(only_reset.has_value());
+    CHECK(only_reset->reset_in == seconds{3});
+    CHECK_FALSE(only_reset->limit.has_value());
+    CHECK_FALSE(only_reset->remaining.has_value());
+}
+
+TEST_CASE("T-BUD read_budget: nothing declared, absent or unreadable gives no reading",
+          "[outbound_retry_after]") {
+    CHECK_FALSE(budget({}).has_value());
+    CHECK_FALSE(budget({{"X-Other", "1"}, {"Retry-After", "30"}}).has_value());
+    // A header that is present but unreadable is not a reading.
+    CHECK_FALSE(budget({{"X-RateLimit-Limit", "many"}, {"X-RateLimit-Reset", "soon"}}).has_value());
+    // A declaration that names nothing reads nothing, whatever the headers hold; an empty name
+    // never matches a header of an empty name.
+    const BudgetHeaders none;
+    CHECK_FALSE(budget({{"X-RateLimit-Limit", "5"}, {"", "5"}}, none).has_value());
+    // A name that only looks like a declared one is not it.
+    CHECK_FALSE(budget({{"X-RateLimit-Limit ", "5"}}).has_value());
+    CHECK_FALSE(budget({{"X-RateLimit-Limits", "5"}}).has_value());
+    CHECK_FALSE(budget({{"X-RateLimit-Limi", "5"}}).has_value());
+    CHECK_FALSE(budget({{"Y-X-RateLimit-Limit", "5"}}).has_value());
+}
+
+TEST_CASE("T-BUD read_budget: a header name is found in any letter case",
+          "[outbound_retry_after]") {
+    const auto r = budget({{"x-ratelimit-limit", "10"},
+                           {"X-RATELIMIT-REMAINING", "4"},
+                           {"X-Ratelimit-Reset", std::to_string(kT0 + 5)}});
+    REQUIRE(r.has_value());
+    CHECK(r->limit == 10);
+    CHECK(r->remaining == 4);
+    CHECK(r->reset_in == seconds{5});
+    // The declared name is compared without regard to case too.
+    BudgetHeaders d;
+    d.limit = "x-ratelimit-limit";
+    const auto lower = budget({{"X-RateLimit-Limit", "3"}}, d);
+    REQUIRE(lower.has_value());
+    CHECK(lower->limit == 3);
+}
+
+TEST_CASE("T-BUD read_budget: a count is digits only, held at the bound",
+          "[outbound_retry_after]") {
+    CHECK(limit_of("0") == 0);
+    CHECK(limit_of("1") == 1);
+    CHECK(limit_of("007") == 7);
+    CHECK(limit_of("999999999") == 999999999);
+    CHECK(limit_of("1000000000") == kMaxBudgetCount);
+    CHECK(limit_of("1000000001") == kMaxBudgetCount);
+    CHECK(limit_of("99999999999999999999999999") == kMaxBudgetCount);
+    CHECK(limit_of(std::string(100, '9')) == kMaxBudgetCount);
+    // SP and HTAB are trimmed at both ends.
+    CHECK(limit_of(" 5") == 5);
+    CHECK(limit_of("5 ") == 5);
+    CHECK(limit_of("\t 5\t ") == 5);
+    // The 128-byte limit is on the trimmed value.
+    CHECK(limit_of(std::string(127, '0') + "5") == 5);
+    CHECK(limit_of("  " + std::string(127, '0') + "5  ") == 5);
+    CHECK_FALSE(limit_of(std::string(128, '0') + "5").has_value());
+    CHECK_FALSE(limit_of(std::string(129, '0')).has_value());
+    for (const char* bad : {"", " ", "\t", "-1", "+1", "1.5", "1e3", "0x10", "12a", "a12", "1 2",
+                            "1,2", "5\r", "5\n", "\xEF\xBC\x95" /* a full-width five */})
+        CHECK_FALSE(limit_of(bad).has_value());
+    // The remaining count reads the same way.
+    const auto r = budget({{"X-RateLimit-Remaining", "1000000001"}});
+    REQUIRE(r.has_value());
+    CHECK(r->remaining == kMaxBudgetCount);
+    CHECK_FALSE(budget({{"X-RateLimit-Remaining", "-3"}}).has_value());
+}
+
+TEST_CASE("T-BUD read_budget: a header sent more than once is unreadable",
+          "[outbound_retry_after]") {
+    // Two values of one name: that field is absent, whichever they are and in any letter case.
+    CHECK_FALSE(budget({{"X-RateLimit-Limit", "5"}, {"X-RateLimit-Limit", "9"}}).has_value());
+    CHECK_FALSE(budget({{"X-RateLimit-Limit", "5"}, {"x-ratelimit-limit", "5"}}).has_value());
+    CHECK_FALSE(budget({{"X-RateLimit-Limit", "5"}, {"X-RateLimit-Limit", "junk"}}).has_value());
+    CHECK_FALSE(
+        budget({{"X-RateLimit-Remaining", "1"}, {"X-RateLimit-Remaining", "1"}}).has_value());
+    CHECK_FALSE(budget({{"X-RateLimit-Reset", std::to_string(kT0 + 5)},
+                        {"X-RateLimit-Reset", std::to_string(kT0 + 6)}})
+                    .has_value());
+    // The other fields are still read.
+    const auto r = budget({{"X-RateLimit-Limit", "5"},
+                           {"X-RateLimit-Limit", "9"},
+                           {"X-RateLimit-Remaining", "2"},
+                           {"X-RateLimit-Reset", std::to_string(kT0 + 8)}});
+    REQUIRE(r.has_value());
+    CHECK_FALSE(r->limit.has_value());
+    CHECK(r->remaining == 2);
+    CHECK(r->reset_in == seconds{8});
+    // An unreadable value in one field leaves the others alone.
+    const auto partial = budget({{"X-RateLimit-Limit", "many"}, {"X-RateLimit-Remaining", "3"}});
+    REQUIRE(partial.has_value());
+    CHECK_FALSE(partial->limit.has_value());
+    CHECK(partial->remaining == 3);
+}
+
+TEST_CASE("T-BUD read_budget: an epoch reset is the time from now, held between 0 and 366 days",
+          "[outbound_retry_after]") {
+    const auto E = ResetForm::EpochSeconds;
+    CHECK(reset_of(std::to_string(kT0 + 90), E) == 90);
+    CHECK(reset_of(std::to_string(kT0 + 1), E) == 1);
+    CHECK(reset_of(std::to_string(kT0), E) == 0);     // equal to now
+    CHECK(reset_of(std::to_string(kT0 - 1), E) == 0); // in the past
+    CHECK(reset_of("0", E) == 0);
+    CHECK(reset_of("0000" + std::to_string(kT0 + 4), E) == 4); // leading zeros
+    // Not cut at 72 hours: a reset further away than the horizon reads as further than it.
+    CHECK(reset_of(std::to_string(kT0 + kCap72h + 1), E) == kCap72h + 1);
+    CHECK(reset_of(std::to_string(kT0 + 80 * 3600), E) == 80 * 3600);
+    // Held at 366 days, however far the reset is, as Retry-After is.
+    CHECK(reset_of(std::to_string(kT0 + kSaturated - 1), E) == kSaturated - 1);
+    CHECK(reset_of(std::to_string(kT0 + kSaturated), E) == kSaturated);
+    CHECK(reset_of(std::to_string(kT0 + kSaturated + 1), E) == kSaturated);
+    CHECK(reset_of("99999999999999999999999999999999", E) == kSaturated);
+    CHECK(reset_of(std::string(128, '9'), E) == kSaturated);
+    // A time in milliseconds is read as the far future and held at the cap.
+    CHECK(reset_of(std::to_string((kT0 + 5) * 1000), E) == kSaturated);
+    // The seconds from now are measured from `now` cut toward negative infinity to a whole second.
+    const auto frac = [&](std::int64_t reset, milliseconds into) {
+        const EvalContext c{at(kT0) + into, at(kT0) + into + seconds{3600}};
+        const auto r =
+            read_budget(declared(), Hdrs{{"X-RateLimit-Reset", std::to_string(reset)}}, c);
+        return r && r->reset_in ? std::optional<std::int64_t>{r->reset_in->count()} : std::nullopt;
+    };
+    CHECK(frac(kT0 + 10, milliseconds{0}) == 10);
+    CHECK(frac(kT0 + 10, milliseconds{900}) == 10);
+    CHECK(frac(kT0 + 10, milliseconds{-100}) == 11);
+    CHECK(frac(kT0, milliseconds{-500}) == 1);
+    CHECK(frac(kT0, milliseconds{500}) == 0);
+    // A reset that is not digits is unreadable.
+    for (const char* bad : {"", "-5", "+5", "1.5", "5s", "soon", "Sun, 06 Nov 1994 08:49:37 GMT"})
+        CHECK_FALSE(reset_of(bad, E).has_value());
+    CHECK_FALSE(reset_of(std::string(129, '1'), E).has_value());
+}
+
+TEST_CASE("T-BUD read_budget: a delta reset is whole seconds, held at 366 days",
+          "[outbound_retry_after]") {
+    const auto D = ResetForm::DeltaSeconds;
+    CHECK(reset_of("0", D) == 0);
+    CHECK(reset_of("30", D) == 30);
+    CHECK(reset_of("0030", D) == 30);
+    CHECK(reset_of(" 30 ", D) == 30);
+    CHECK(reset_of(std::to_string(kCap72h), D) == kCap72h);
+    CHECK(reset_of(std::to_string(kCap72h + 1), D) == kCap72h + 1);
+    CHECK(reset_of(std::to_string(kSaturated), D) == kSaturated);
+    CHECK(reset_of(std::to_string(kSaturated + 1), D) == kSaturated);
+    CHECK(reset_of("99999999999999999999999999999999", D) == kSaturated);
+    for (const char* bad : {"", "-1", "+1", "1.5", "5s", "soon", "Sun, 06 Nov 1994 08:49:37 GMT"})
+        CHECK_FALSE(reset_of(bad, D).has_value());
+    CHECK_FALSE(reset_of(std::string(129, '1'), D).has_value());
+    // The delta does not depend on the clock.
+    CHECK(reset_of("30", D, 0) == 30);
+    CHECK(reset_of("30", D, kT0 + 1000000) == 30);
+}
+
+TEST_CASE("T-BUD read_budget: a date reset reads the three date forms as Retry-After does",
+          "[outbound_retry_after]") {
+    const auto H = ResetForm::HttpDate;
+    const std::int64_t now = kT0 - 100; // each date below is 100 s away
+    CHECK(reset_of("Sun, 06 Nov 1994 08:49:37 GMT", H, now) == 100);
+    CHECK(reset_of("Sunday, 06-Nov-94 08:49:37 GMT", H, now) == 100);
+    CHECK(reset_of("Sun Nov  6 08:49:37 1994", H, now) == 100);
+    CHECK(reset_of(" Sun, 06 Nov 1994 08:49:37 GMT\t", H, now) == 100);
+    // At or before now is 0.
+    CHECK(reset_of("Sun, 06 Nov 1994 08:49:37 GMT", H, kT0) == 0);
+    CHECK(reset_of("Sun, 06 Nov 1994 08:49:37 GMT", H, kT0 + 1) == 0);
+    // A date further away than 72 hours reads as that far; the hold is at 366 days, as in
+    // Retry-After.
+    CHECK(reset_of("Sun, 06 Nov 1994 08:49:37 GMT", H, kT0 - kCap72h) == kCap72h);
+    CHECK(reset_of("Sun, 06 Nov 1994 08:49:37 GMT", H, kT0 - kCap72h - 1) == kCap72h + 1);
+    CHECK(reset_of("Sun, 06 Nov 1994 08:49:37 GMT", H, kT0 - kCap72h + 1) == kCap72h - 1);
+    CHECK(reset_of("Fri, 31 Dec 9999 23:59:59 GMT", H, kT0) == kSaturated);
+    // The date rounds up to a whole second, as in Retry-After.
+    const auto at_ms = [&](std::int64_t ms_before) {
+        const auto n = at(kT0) - milliseconds{ms_before};
+        const auto r =
+            read_budget(declared(H), Hdrs{{"X-RateLimit-Reset", "Sun, 06 Nov 1994 08:49:37 GMT"}},
+                        EvalContext{n, n + seconds{3600}});
+        return r && r->reset_in ? std::optional<std::int64_t>{r->reset_in->count()} : std::nullopt;
+    };
+    CHECK(at_ms(1500) == 2);
+    CHECK(at_ms(250) == 1);
+    CHECK(at_ms(0) == 0);
+    // Refusals: the same as Retry-After's date refusals; a number is not a date.
+    for (const char* bad : {"", "120", "Sun, 30 Feb 1994 08:49:37 GMT",
+                            "Sun, 06 Nov 1994 08:49:60 GMT", "Sun, 06 Nov 1994 08:49:37 UTC",
+                            "sun, 06 Nov 1994 08:49:37 GMT", "Sun, 06 Nov 1994 08:49:37",
+                            "Sun, 06 Nov 1994 08:49:37 GMT, Sun, 06 Nov 1994 08:49:37 GMT"})
+        CHECK_FALSE(reset_of(bad, H, now).has_value());
+    CHECK_FALSE(reset_of(std::string(129, 'x'), H, now).has_value());
+    // The two readers agree on every date value.
+    for (const char* v : {"Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT",
+                          "Sun Nov  6 08:49:37 1994", "Sun, 06 Nov 1994 08:49:37 GMT",
+                          "Sun, 06 Nov 1994 08:47:37 GMT", "Wed, 29 Feb 1995 00:00:00 GMT"}) {
+        for (const std::int64_t n : {kT0 - 100, kT0 - 7200, kT0 + 5}) {
+            INFO(v << " at " << n);
+            const auto retry = delay_of(v, n);
+            const auto reset = reset_of(v, H, n);
+            REQUIRE(retry.has_value() == reset.has_value());
+            if (retry)
+                CHECK(*reset == *retry);
+        }
+    }
+}
+
+TEST_CASE("T-BUD read_budget: a form outside the enum reads no reset", "[outbound_retry_after]") {
+    const Hdrs h{{"X-RateLimit-Remaining", "3"}, {"X-RateLimit-Reset", "30"}};
+    for (const ResetForm f :
+         {ResetForm::kCount, static_cast<ResetForm>(77), static_cast<ResetForm>(255)}) {
+        const auto r = budget(h, declared(f));
+        REQUIRE(r.has_value());
+        CHECK(r->remaining == 3);
+        CHECK_FALSE(r->reset_in.has_value());
+    }
+    CHECK_FALSE(budget({{"X-RateLimit-Reset", "30"}}, declared(ResetForm::kCount)).has_value());
+}
+
+TEST_CASE("T-BUD read_budget: the scope is declared data and does not change the reading",
+          "[outbound_retry_after]") {
+    const Hdrs h{{"X-RateLimit-Remaining", "3"}, {"X-RateLimit-Reset", std::to_string(kT0 + 9)}};
+    BudgetHeaders group = declared();
+    BudgetHeaders definition = declared();
+    group.scope = ThrottleScope::Group;
+    definition.scope = ThrottleScope::Definition;
+    const auto a = budget(h, group);
+    const auto b = budget(h, definition);
+    REQUIRE(a.has_value());
+    REQUIRE(b.has_value());
+    CHECK(a->remaining == b->remaining);
+    CHECK(a->reset_in == b->reset_in);
+}
+
+TEST_CASE("T-SWEEP reset form: every form reads", "[outbound_retry_after]") {
+    // 08:50:19 is 42 s after the anchor. One value per form, in enumerator order.
+    const std::string values[] = {std::to_string(kT0 + 42), "42", "Sun, 06 Nov 1994 08:50:19 GMT"};
+    REQUIRE(std::size(values) == static_cast<std::size_t>(ResetForm::kCount));
+    const auto failed = test::sweep_failures<ResetForm>([&](ResetForm f) {
+        const auto r =
+            budget({{"X-RateLimit-Reset", values[static_cast<std::size_t>(f)]}}, declared(f), kT0);
+        return r.has_value() && r->reset_in == seconds{42};
+    });
+    CHECK(failed.empty());
+}
+
+TEST_CASE("T-BUD reset form: unreadable and absent", "[outbound_retry_after]") {
+    const auto failed = test::sweep_failures<ResetForm>([&](ResetForm f) {
+        // Absent, empty and garbled each read no reset in every form.
+        const bool absent = !budget({{"X-Other", "42"}}, declared(f)).has_value();
+        const bool empty = !reset_of("", f).has_value();
+        const bool garbled = !reset_of("soon", f).has_value();
+        const bool doubled =
+            !budget({{"X-RateLimit-Reset", "42"}, {"X-RateLimit-Reset", "42"}}, declared(f))
+                 .has_value();
+        return absent && empty && garbled && doubled;
+    });
+    CHECK(failed.empty());
+    // kCount and a value outside the enum read nothing, however good the header.
+    CHECK_FALSE(reset_of("42", ResetForm::kCount).has_value());
+    CHECK_FALSE(reset_of("42", static_cast<ResetForm>(77)).has_value());
+}
+
+TEST_CASE("contract rows: the reset form table is complete and names real tests",
+          "[outbound_retry_after]") {
+    STATIC_REQUIRE(rows_complete<ResetForm>(kRowsResetForm));
+    REQUIRE(std::size(kRowsResetForm) == 3);
+    for (const auto& row : kRowsResetForm) {
+        CHECK(row.positive_test == "T-SWEEP reset form: every form reads");
+        CHECK(row.negative_test == "T-BUD reset form: unreadable and absent");
+    }
 }
