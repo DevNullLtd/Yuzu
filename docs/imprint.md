@@ -180,9 +180,10 @@ unloading the plugin does not wait out a pause.
 
 **After the switch is turned off.** Every baseline write is checked against the settings it ran under, in
 the same transaction. A step that was running when the switch went off, or when the list changed, stores
-nothing more: the write is refused and the next step reads the new settings. A file already being hashed is
-read on to its end or its deadline (at most about an hour on Linux and macOS, 30 minutes on Windows), and the
-worker does no other work, budget eviction included, until that read returns; its result is then refused.
+nothing more: the write is refused and the next step reads the new settings. The step's cancel flag, set by a
+committed `configure` and by a shutdown, ends a file being hashed at its next read, and the wait for a read
+stalled in the operating system within the agent's give-up grace; the result of a hash that a settings change
+overtook is refused.
 
 **Reconciliation.** A volume whose pass has ended is walked again once a day: when 24 hours have passed
 since the pass ended (`kReconcileIntervalSeconds`, a choice of this build, not ADR text), or at once when the
@@ -498,7 +499,8 @@ before any is removed (this build's bounds); a group beyond either bound is not 
 and the volume reads `capped`. Eviction and merging never name a volume root in a coverage row, and a volume
 that cannot be coalesced further reads `capped`. For the same reason a name directly in a volume's root is
 never evicted (a decision of this build): a store over its budget that holds nothing else is left as it is, and
-the worker logs that there is nothing left to evict.
+the worker logs that there is nothing left to evict, once on entering that state, once an hour while it holds and
+once on leaving it.
 
 **An unread root.** A volume whose root cannot be read at the start of a step gains a `failed` row named
 `root_unreadable` for its mount path. A volume never read before is stored with that row alone, and its walk
@@ -521,8 +523,7 @@ Imprint is on by default and has its own switch, `enabled`, per device. It does 
 gate, and it is separate from the server's plugin kill switch (section 7).
 
 - `enabled=false` stops every index write, the walk, the hashing and all maintenance on that device from
-  the next step: nothing is stored after it, but a file already being hashed is read on to its end or its
-  deadline and holds the worker, budget eviction included, until then (section 4). The
+  the next step: nothing is stored after it, and a file being hashed ends at its next read (section 4). The
   store file and its contents stay on disk and are inert while it is off. Switching it on again resumes
   maintenance and the baseline from its last committed position.
 - **Retention.** An entry stays in the store until it is evicted under the byte budget, removed because its
@@ -619,7 +620,8 @@ trailer.
 | Row | Meaning |
 |---|---|
 | `match\|<digest>\|<path>\|<size>\|<hashed_at>\|vol=\|gen=\|at=<file row>.<path row>\|<indexed or verified>\|more=<0 or 1>` | A stored name of a file hashed to the digest, with its size and hash time as stored. `indexed`: the digest is the one the index stored. `verified`: the device read the file again to that digest. `more=1` on the last shown row of a digest that has further stored names. The path is empty when it does not fit a row; `at=` finds it. |
-| `unverified\|<digest>\|<path>\|-\|-\|vol=\|gen=\|at=\|<reason>\|more=` | With `rehash`: a file the index holds under the digest that was not read again to it. It carries no size. The reason is one of `mismatch`, `unstable`, `unreadable`, `busy`, `timeout`, `volume_not_attached`, `scope_unavailable`, `excluded`, `budget`, `interrupted` or `not_running`. |
+| `unverified\|<digest>\|<path>\|-\|-\|vol=\|gen=\|at=\|<reason>\|more=` | With `rehash`: a file the index holds under the digest that was not read again to it. It carries no size. The reason is one of `mismatch`, `unstable`, `unreadable`, `busy`, `timeout`, `volume_not_attached`, `scope_unavailable`, `excluded`, `budget`, `interrupted` or `not_running`. `not_running` also answers a lookup posted to a queue that was closed (the plugin is stopping). |
+| `resume\|<digest>\|\|-\|-\|-\|-\|at=\|excluded\|more=1` | One row for a digest whose read went past its share and whose every row an exclusion hid, so none is shown: it carries the position of the last row read in `at=` and no path, size, time, volume or generation. It counts in `cut`. |
 | `volume\|<mount>\|<fstype>\|<state>\|gen=\|reconciled=\|changed=` | One volume the index knows, at most 16 shown, then `volumes_dropped\|<n>`. |
 | `gap\|<scope>\|<reason>\|entries=<n or unknown>` | One scope the answer cannot vouch for, at most 24 shown, then `gaps_dropped\|<n>`. |
 | `not_indexed\|other_streams` | One row, after `gaps_dropped`, when any volume the index stores keeps content streams other than the default data stream. The index holds each file's default data stream and no other. It is a fact about the index, not a gap, so it never makes `coverage` partial. An `ok` answer carries it; a refused or failed answer is the trailer alone. |
@@ -655,10 +657,11 @@ never the row a cap drops, and under the 2 MiB the server keeps for one stored r
 (245 rows of at most 4 KiB, a newline after each). The 256 rows are the server's default per device and
 instruction: where that cap is set lower, the tail of an answer is dropped, the trailer with it, and the answer
 reads unknown, never whole. A row longer than 4 KiB is not written and is counted as cut. A digest with more
-stored names than its share ends on a row marked `more=1`, and the answer reads partial (`truncated`).
+stored names than its share ends on a row marked `more=1`, and the answer reads partial (`truncated`). A cut digest
+always carries such a row: the last shown name, or, when an exclusion hid every row the read held, a `resume` row.
 
 **Continuing a cut digest.** Send the request again with that one digest and `after` set to the `at=` of its
-last shown row. It is a request of its own and is approved on its own, because `after` is part of what is
+last shown row (a `resume` row included). It is a request of its own and is approved on its own, because `after` is part of what is
 approved; this build declares no continuation parameter for `find`.
 
 **With the switch off.** While Imprint is switched off on the device (`enabled=false`) nothing is read from
@@ -675,8 +678,10 @@ pending files of exactly those sizes under the same bounds, exclusions and
 load rules; the lookup holds its place in a queue of four. With `rehash`, the worker reads each file held under
 a digest asked for again, a batch of at most 32 files, and the answer says what became of each one: a match row
 marked `verified`, or an `unverified` row with its reason. A file read again goes back to waiting for a hash
-until the device has hashed it, and the device's own pass finishes it if the lookup was cut short; an
-in-flight hash that the lookup abandons runs to its own deadline. A lookup is held to 60 seconds: it waits
+until the device has hashed it. When the batch is cut short (a stop, a busy device or a committed settings
+change), the file it ended on is hashed at the worker's next free step; at most 32 such files are held, none
+twice, a file beyond that waits for the device's own pass, and a restart leaves them to the pass, which a fresh
+load runs at once. An in-flight hash that the lookup abandons runs to its own deadline. A lookup is held to 60 seconds: it waits
 up to 30 seconds for the worker and then reads the store, one store call of at most 30 seconds. The 60 seconds
 is not absolute: a store call on a disk that does not answer lies outside it, because a system call blocked
 inside SQLite or the file system is ended by neither the call's deadline nor the lookup's. A worker that does

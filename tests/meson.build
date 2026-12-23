@@ -2324,6 +2324,7 @@ if build_server
       'unit/server/test_outbound_submitter_authority.cpp', # outbound REST engine (PR 1.8): the send-time submitter check over fakes (no PG)
       'unit/server/test_outbound_submitter_authority_reads.cpp', # outbound REST engine (PR 1.8): the production reads behind that check over a real AuthDB + RbacStore, [pg][auth_db][outbound_authority_reads]
       'unit/server/test_outbound_backoff.cpp', # outbound REST engine (PR 1.7): retry delay (pure, no PG)
+      'unit/server/test_outbound_circuit_breaker.cpp', # outbound REST engine (PR 2.2): circuit breaker (pure, no PG)
       'unit/server/test_outbound_send_pacer.cpp', # outbound REST engine (PR 1.7): per-connection spacing (pure, no PG)
       'unit/server/test_outbound_quota_groups.cpp', # outbound REST engine (PR 2.1): quota group holds, learned budgets, tickets, bounds (pure, no PG)
       'unit/server/test_outbound_audit_reconciler.cpp', # outbound REST engine (PR 1.7): audit_owed reconciler over a fake store (no PG)
@@ -2457,6 +2458,7 @@ if build_server
       'unit/server/test_device_routes.cpp',
       'unit/server/test_device_lens_routes.cpp', # ADR-0031 WS-A4 wave 2: DEX/Guardian device lenses (no public twin — outside the seam)
       'unit/server/test_hardware_list_model.cpp', # round-3: Hardware CI list/record pure model
+      'unit/server/test_hardware_derived_facts.cpp', # pure device type / CPU lineage / marketing name derivation
       'unit/server/test_hardware_actions_model.cpp', # the action catalogue shared by the lens and its twins
       'unit/server/test_bulk_ci_page_model.cpp', # bulk device-CI keyset page: params, cursor, scope walk, JSON
       'unit/server/test_device_removals_page_model.cpp', # device removals feed page model: params, cursor, page walk, refusals, JSON
@@ -5642,6 +5644,17 @@ test('outbound REST engine retention lexical gate (PR 1.10)',
   timeout: 60,
 )
 
+# The outbound circuit breaker (PR 2.2): the breaker files are a pure leaf (no I/O, no clock read,
+# no thread), its defaults and names are pinned, and the sender admits each send through it before
+# the send intent and leaves open connections out of the claim. Lexical; carries its own mutation
+# self-tests.
+test('outbound REST engine circuit breaker lexical gate (PR 2.2)',
+  _python3_test,
+  args: [files('test_outbound_circuit_breaker_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
 # The shipped outbound packs' content rules (PR 1.11): strict JSON, every mutation declares class
 # none with no repeat_safe, no credential-named key or URL in a pack, plain path segments. Lexical;
 # carries its own self-tests.
@@ -5765,9 +5778,14 @@ test('HKEY_USERS listing callers refuse a failed listing lexical gate (#7035)',
   timeout: 30,
 )
 
-# Row-12 mount-table consumers: source-text gate that remote_access_audit, virtualization, runtimes,
+# Mount-table consumers: source-text gate that remote_access_audit, virtualization, runtimes,
 # middleware and files each read the mount table through the shared reader composition and hold no
-# reader of their own (the unit tests rebuild the composition, so only this gate fails when a binding changes).
+# reader of their own, and that the three Linux certificates shells bind the strict read and hand its
+# optional on unchanged (the unit tests rebuild the composition, so only this gate fails when a binding changes).
+# It also pins the direct calls of the shared reader and matchers (agent core's own_proc_visibility,
+# disk_actions, the virtualization matchers, the ioc and procfetch checked opens built from the guard's
+# refused mounts), the macOS reader (privacy_permissions' seam, and the one getmntinfo_r_np call), and scans
+# agents/, server/, sdk/ and common/ for any other direct mount-table read against a frozen, shrink-only list.
 test('mount-table consumers read through the shared reader lexical gate (ADR-3013)',
   _python3_test,
   args: [files('test_mount_guard_sibling_pin_lexical.py')],

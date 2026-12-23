@@ -110,8 +110,8 @@ MUTANTS = [
         ('(spec.external_ref ? " has_ref=true" : " has_ref=false");',
          '(spec.external_ref ? " has_ref=true ref=" + *spec.external_ref : std::string{" has_ref=false"});')]),
     ("20-paced-release-has-no-delay", "outbound_sender.cpp", [
-        ("spec.delay =\n            std::max(std::chrono::seconds{1}, std::chrono::ceil<std::chrono::seconds>(wait));",
-         "spec.delay = std::chrono::seconds{0};")]),
+        ("void give_back_waiting(std::chrono::milliseconds wait) {\n        const auto f = fence();\n        if (!f) {\n            spdlog::warn(\"outbound_sender: request {}: no leadership to release the claim\",\n                         rec_.id);\n            return;\n        }\n        ReleaseSpec spec;\n        spec.to = RequestState::RetryWait;\n        spec.reason = std::string{reason::kPaced};\n        spec.delay =\n            std::max(std::chrono::seconds{1}, std::chrono::ceil<std::chrono::seconds>(wait));",
+         "void give_back_waiting(std::chrono::milliseconds wait) {\n        const auto f = fence();\n        if (!f) {\n            spdlog::warn(\"outbound_sender: request {}: no leadership to release the claim\",\n                         rec_.id);\n            return;\n        }\n        ReleaseSpec spec;\n        spec.to = RequestState::RetryWait;\n        spec.reason = std::string{reason::kPaced};\n        spec.delay = std::chrono::seconds{0};")]),
     ("21-minimum-interval-ignored", "outbound_sender.cpp", [
         ("pacer_(deps_.min_send_interval)", "pacer_(std::chrono::milliseconds{0})")]),
     # --- the pacer ---
@@ -211,7 +211,7 @@ MUTANTS = [
          'if (true)\n                        quota_.observe')]),
     # --- the claim leaves out the connections of a held quota group ---
     ("62-held-connections-not-left-out-of-the-claim", "outbound_sender.cpp", [
-        ("deps_.backend.claim_next(*f, kClaimTtl, held)",
+        ("deps_.backend.claim_next(*f, kClaimTtl, excluded)",
          "deps_.backend.claim_next(*f, kClaimTtl, {})")]),
     ("63-connection-group-not-noted", "outbound_sender.cpp", [
         ("        groups_.note(rec_.connection_id, quota_group_);\n", "")]),

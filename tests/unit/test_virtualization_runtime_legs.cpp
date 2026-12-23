@@ -996,6 +996,51 @@ TEST_CASE("runtime seam: a data root on a network mount is never stat'd", "[virt
     CHECK(std::count(unreadable.stat_calls.begin(), unreadable.stat_calls.end(), "/etc/containerd/config.toml") >= 1);
 }
 
+TEST_CASE("runtime seam: a data root is skipped when a network mount is on it, above it or below it, on a '/' boundary",
+          "[virtualization][runtime][mounts]") {
+    struct Case {
+        const char* mount;
+        bool skipped;
+    };
+    for (const Case c : {Case{"/var/lib/docker", true},          // equal
+                         Case{"/var/lib", true},                 // the root lies under the mount
+                         Case{"/var/lib/docker/overlay2", true}, // the mount lies under the root
+                         Case{"/", true},
+                         Case{"/var/lib/dockerx", false}, // beside it: a shared prefix is not a component
+                         Case{"/srv/data", false}}) {
+        CAPTURE(c.mount);
+        Fake f;
+        f.network_mounts = {c.mount};
+        const Posture p = f.run("");
+        CHECK(has_token(p, "docker:network_fs_skipped") == c.skipped);
+        CHECK(std::count(f.stat_calls.begin(), f.stat_calls.end(), "/var/lib/docker") == (c.skipped ? 0 : 1));
+    }
+}
+
+TEST_CASE("runtime seam: a bind source exposes the runtime socket when it is, or contains, a default socket",
+          "[virtualization][runtime][mounts]") {
+    struct Case {
+        const char* source;
+        const char* exposed;
+    };
+    for (const Case c : {Case{"/run/docker.sock", "yes"}, Case{"/run", "yes"}, Case{"/var/run", "yes"}, Case{"/", "yes"},
+                         Case{"/run/docker.sock/x", "no"}, // under the socket
+                         Case{"/run/dock", "no"},          // a shared prefix is not a component
+                         Case{"/data", "no"}}) {
+        CAPTURE(c.source);
+        Fake f;
+        f.with_docker_socket();
+        f.happy_version();
+        f.reply("/info", http(200, kInfo));
+        f.reply("/containers/json?all=1", http(200, list_of({'a'})));
+        f.reply("/containers/" + id('a') + "/json", http(200, inspect_body(false, c.source)));
+        const Posture p = f.run(kEndpoint);
+        const auto containers = rows_with(p, "container|");
+        REQUIRE(containers.size() == 1);
+        CHECK(containers[0].substr(containers[0].rfind('|') + 1) == c.exposed);
+    }
+}
+
 #if !defined(_WIN32)
 TEST_CASE("runtime seam: a table with a row that does not parse leaves the mounts unreadable, the rest of it fills the guard",
           "[virtualization][runtime][network_mount]") {
