@@ -3,7 +3,7 @@
 # plugin TU plus three per-OS leg TUs, each #ifdef-gated internally for its own
 # target so all four are listed unconditionally. The Linux leg reads config files
 # in-process; the macOS leg runs one argv through the bounded runner (yuzu_agent_core_dep);
-# the Windows leg is a PLANNED placeholder that reads nothing.
+# the Windows leg reads the join status and two HKLM keys through agent-core's bounded calls.
 mgmt_posture_deps = [yuzu_sdk_dep, yuzu_agent_core_dep, spdlog_dep]
 
 # Assigned (not anonymous) so tests/meson.build's link_depends can name this
