@@ -65,7 +65,10 @@ struct YuzuStreamContext {
         cancelled = true;
         if (on_cancel != nullptr) {
             const auto fn = std::exchange(on_cancel, nullptr); // at most once
-            fn(user);
+            try { // a plugin's callback never unwinds into the frame handler or the shutdown sweep
+                fn(user);
+            } catch (...) { // NOLINT(bugprone-empty-catch) -- the run is cancelled either way
+            }
         }
     }
 };

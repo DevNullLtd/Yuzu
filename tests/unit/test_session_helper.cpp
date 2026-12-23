@@ -431,6 +431,17 @@ TEST_CASE("session helper: a collector's rows, budgets and cancellation", "[sess
         CHECK(run.rows_until_end(1).second == YUZU_COLLECT_DONE);
         CHECK(run.call(3, "ask").rc == 0); // the helper still serves
     }
+    SECTION("a callback that throws when the Cancel arrives does not end the helper") {
+        run.start(1, "cb_throws_later");
+        REQUIRE(run.take<wire::Row>([](std::uint32_t id, const wire::Row& r) {
+            return id == 1 && r.text == "ready|1";
+        }));
+        run.send(1, wire::Cancel{});
+        CHECK(run.call(2, "ask", {{"mode", "release"}}).rc == 0);
+        CHECK(run.rows_until_end(1).second == YUZU_COLLECT_DONE);
+        run.start(3, "answer"); // the helper still serves a run
+        CHECK(run.rows_until_end(3).first == std::vector<std::string>{"answer|yes"});
+    }
     SECTION("a Cancel fires the registered callback once, and the collector then ends in RETRY") {
         run.start(1, "cancel");
         REQUIRE(run.take<wire::Row>([](std::uint32_t id, const wire::Row& r) {

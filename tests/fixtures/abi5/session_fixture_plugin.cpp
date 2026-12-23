@@ -208,6 +208,16 @@ int ask_collector(YuzuPluginContext* plugin, YuzuStreamContext* stream, const Yu
                    ? YUZU_COLLECT_RETRY
                    : YUZU_COLLECT_DONE;
     }
+    if (mode == "cb_throws_later") { // a callback that throws when the Cancel arrives
+        const auto seen = g_releases.now();
+        s.on_cancel([](void*) { throw std::runtime_error{"cancel callback"}; }, nullptr);
+        s.emit("ready|1");
+        // the test cancels this run, then releases it; the wait is bounded so a failed check
+        // before the release cannot hold the harness's teardown
+        g_releases.wait_past_for(seen, std::chrono::seconds{30});
+        s.on_cancel(nullptr, nullptr);
+        return YUZU_COLLECT_DONE;
+    }
     if (mode == "bytes") { // 4000-byte rows: eight fit in 32768 bytes, the ninth does not
         const std::string row = "k|" + std::string(3998, 'x');
         for (int i = 0; i < 10; ++i)
