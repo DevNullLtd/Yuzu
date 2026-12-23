@@ -5822,6 +5822,31 @@ TEST_CASE("keyed pieces: a store with a 5 MiB certificate is read through small 
     CHECK(answers.back().trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
 }
 
+TEST_CASE("pieces: three 5 MiB certificates through the production slice budgets are byte for byte what the store holds",
+          "[certificates_discover][pieces][keyed]") {
+    OsStore os;
+    os.objects = {grown_cert(5u << 20), grown_cert(5u << 20, 0x66), grown_cert(5u << 20, 0x77)};
+    std::vector<cd::Source> plan = {os.source("win:Fake")};
+    const auto req = request_of();
+    const auto answers = run_all(env_for(req, &plan, sc::kSliceBytes, sc::kTailReserve), {}, 20);
+    REQUIRE(answers.size() == 3);
+    const std::vector<std::string> states = {"continuing", "continuing", "complete"};
+    for (std::size_t i = 0; i < answers.size(); ++i)
+        CHECK(coverage_by_source(answers[i]).at("win:Fake")[1] == states[i]);
+    for (const PieceBytes& object : os.objects) {
+        const std::string id = id_of_bytes(object);
+        const Assembled got = assembled(answers, id);
+        CHECK((got.bytes == as_text(object)));
+        CHECK(got.contiguous);
+        CHECK(id_of_bytes(PieceBytes(got.bytes.begin(), got.bytes.end())) == id); // the bytes hash to the id the rows carry
+    }
+    CHECK(rows_of_kind(answers, "occ") == 3);
+    for (const auto& a : answers)
+        for (const auto& r : a.rows)
+            CHECK(r.find("over_object_bound") == std::string::npos);
+    CHECK(answers.back().trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+}
+
 // ---- a PEM list delivers a block over 4 MiB in pieces ----
 
 namespace {
