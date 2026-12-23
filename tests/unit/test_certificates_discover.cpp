@@ -5343,7 +5343,7 @@ TEST_CASE("pieces: three pieces of one certificate are one object, in order, wit
     REQUIRE(answers.size() > 3);
     const std::string id = sc::object_id(*whole);
     const Assembled got = assembled(answers, id);
-    CHECK(got.bytes == as_text(*whole));
+    CHECK((got.bytes == as_text(*whole)));
     CHECK(got.contiguous);
     CHECK(got.totals == std::set<std::string>{std::to_string(whole->size())});
     CHECK(got.rows == (whole->size() + sc::kBytesChunkRaw - 1) / sc::kBytesChunkRaw);
@@ -5387,7 +5387,7 @@ TEST_CASE("pieces: a slice full inside a piece ends at the same row of the same 
     }
     CHECK(inside);
     const Assembled got = assembled(answers, sc::object_id(*whole));
-    CHECK(got.bytes == as_text(*whole)); // byte for byte, whichever row a slice ended at
+    CHECK((got.bytes == as_text(*whole))); // byte for byte, whichever row a slice ended at
     CHECK(got.contiguous);
 }
 
@@ -5397,7 +5397,7 @@ TEST_CASE("pieces: a predicate that matches nothing does not hide a pieced objec
     const auto req = request_of({{"issuer", "nobody"}});
     const auto answers = run_all(env_for(req, &plan, 8u << 20, 512u << 10), {{"issuer", "nobody"}}, 20);
     CHECK(rows_of_kind(answers, "occ") == 1);
-    CHECK(assembled(answers, sc::object_id(*whole)).bytes == as_text(*whole));
+    CHECK((assembled(answers, sc::object_id(*whole)).bytes == as_text(*whole)));
     CHECK(coverage_by_source(answers.back()).at("p")[3] == "objects=1");
 }
 
@@ -5454,7 +5454,7 @@ TEST_CASE("pieces: a later piece is written only for the occurrence the cursor h
         std::vector<cd::Source> plan = {piece_source("p", {a, b}, {{0, 0}, {1, sc::kPieceBytes}})};
         const auto answers = run_all(env(plan), {}, 10);
         CHECK(assembled(answers, sc::object_id(*b)).rows == 0);
-        CHECK(assembled(answers, sc::object_id(*a)).bytes == as_text(*a).substr(0, sc::kPieceBytes));
+        CHECK((assembled(answers, sc::object_id(*a)).bytes == as_text(*a).substr(0, sc::kPieceBytes)));
         CHECK(coverage_by_source(answers.back()).at("p")[2] == "changed");
         CHECK(coverage_by_source(answers.back()).at("p")[3] == "objects=0");
     }
@@ -5462,8 +5462,8 @@ TEST_CASE("pieces: a later piece is written only for the occurrence the cursor h
         // the piece after the first is of another object whose first piece was written: only one object's bytes are written
         std::vector<cd::Source> plan = {piece_source("p", {a, b}, {{0, 0}, {1, 0}, {0, sc::kPieceBytes}})};
         const auto answers = run_all(env(plan), {}, 10);
-        CHECK(assembled(answers, sc::object_id(*b)).bytes == as_text(*b).substr(0, sc::kPieceBytes));
-        CHECK(assembled(answers, sc::object_id(*a)).bytes == as_text(*a).substr(0, sc::kPieceBytes)); // A's tail is not written
+        CHECK((assembled(answers, sc::object_id(*b)).bytes == as_text(*b).substr(0, sc::kPieceBytes)));
+        CHECK((assembled(answers, sc::object_id(*a)).bytes == as_text(*a).substr(0, sc::kPieceBytes))); // A's tail is not written
     }
 }
 
@@ -5527,7 +5527,7 @@ TEST_CASE("pieces: a carried piece keeps its window and its bytes are charged, a
     // a request has no row and no byte of it, carried or not; the object's two pieces are one object
     CHECK(assembled(answers, csr_id).rows == 0);
     const Assembled got = assembled(answers, whole_id);
-    CHECK(got.bytes == as_text(*whole));
+    CHECK((got.bytes == as_text(*whole)));
     CHECK(got.contiguous);
     CHECK(rows_of_kind(answers, "occ") == 1);
     // the slice that wrote the request's pieces says what it met: the first piece is unreadable, the later one not the cursor's
@@ -5808,10 +5808,10 @@ TEST_CASE("keyed pieces: a store with a 5 MiB certificate is read through small 
     REQUIRE(answers.size() > 3);
     const std::string big_id = id_of_bytes(os.objects[0]);
     const Assembled got = assembled(answers, big_id);
-    CHECK(got.bytes == as_text(os.objects[0]));
+    CHECK((got.bytes == as_text(os.objects[0])));
     CHECK(got.contiguous);
-    CHECK(assembled(answers, id_of_bytes(os.objects[1])).bytes == as_text(os.objects[1]));
-    CHECK(assembled(answers, id_of_bytes(os.objects[2])).bytes == as_text(os.objects[2]));
+    CHECK((assembled(answers, id_of_bytes(os.objects[1])).bytes == as_text(os.objects[1])));
+    CHECK((assembled(answers, id_of_bytes(os.objects[2])).bytes == as_text(os.objects[2])));
     CHECK(coverage_by_source(answers.back()).at("win:Fake")[1] == "complete");
     std::size_t counted = 0;
     for (const auto& a : answers)
