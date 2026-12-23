@@ -88,12 +88,12 @@ struct Job {
     FixOutcome result;    ///< set with `returned`
     bool recorded{false}; ///< its result record is already queued
     bool owes_alert{false}; ///< a would_report signal is waiting for this write's record
-    /// The policy as it was before this write was admitted: put back if the worker writes
-    /// nothing, so a skipped write costs no attempt.
+    /// The policy as it was before this write was admitted: put back if the write is
+    /// not made after all, so a skipped or withdrawn write costs no attempt.
     std::optional<ResilienceStrategy> prior_strategy;
     std::optional<TimePoint> prior_last_write;
-    bool reserved{false}; ///< a queued write: the two above are to give back
-    std::optional<TimePoint> admitted; ///< the `last_write` this queued write set
+    bool reserved{false}; ///< the two above are recorded, to give back
+    std::optional<TimePoint> admitted; ///< the `last_write` this write set
 };
 
 using FixReport = std::function<void(const FixPreRead&)>;
@@ -348,8 +348,26 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         if (s.verdict != ComplianceVerdict::Drifted || s.repushed || // judge it afresh
             !t_pass->judged.contains({s.rule_id, s.generation}))
             return false;
+        queue_owed_drift(s.rule_id);
         alert_if_due(s); // the gate refused it, and has set any wake
         return true;
+    }
+
+    /// A newer drift of this rule is about to be queued: one an overdue write still owes
+    /// goes first, so that the retry cannot put it after. Under state_mu.
+    void queue_owed_drift(const std::string& rule_id) noexcept {
+        const auto rit = rules.find(rule_id);
+        if (rit == rules.end())
+            return;
+        const auto it = jobs.find(rit->second.job);
+        if (it == jobs.end() || !it->second.overdue || !std::exchange(it->second.owes_alert, false))
+            return;
+        Job& j = it->second;
+        try {
+            queue_record(j.rule_id, j.generation, j.drift, j.detected_wall_ns);
+        } catch (...) {
+            count_lost(j.rule_id);
+        }
     }
 
     /// A signal the policy could not handle still owes its drift report. No lock held.
@@ -421,8 +439,20 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         FixPreRead pre;
         for (const Target& t : *current) {
             std::uint64_t job = 0;
+            bool asked = false;
             FixOutcome out = actions->apply(
-                t.spec, t.assertion, [this, &t, &pass, &job](const FixObservation& seen) {
+                t.spec, t.assertion, [this, &t, &pass, &job, &asked](const FixObservation& seen) {
+                    // A repeat must not run admit_write again: it would find this job,
+                    // refuse, and mark the rule dirty. It only asks whether the write is
+                    // still wanted.
+                    if (std::exchange(asked, true)) {
+                        try {
+                            return job != 0 && !stopping.load() && enabled.load() &&
+                                   port->still_current(t.rule_id, t.generation);
+                        } catch (...) {
+                            return false; // as the first ask: unsure means no write
+                        }
+                    }
                     job = admit_write(t.rule_id, t.generation, seen, pass);
                     return job != 0;
                 });
@@ -473,7 +503,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             stalled.fetch_sub(1);
         if (j.overdue)
             drop_stall_report(j);
-        // The deadline has already passed, so fire_due() will not look at this job again.
+        // Overdue: queued here at once; fire_due() retries it each tick if this fails.
         if (!j.overdue || j.recorded || !j.result.attempted)
             return;
         try {
@@ -481,7 +511,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             j.recorded = true;
             j.owes_alert = false;
             poke();
-        } catch (...) {} // not recorded: the pass records it when it ends
+        } catch (...) {} // not recorded: a later tick or the pass's end records it
     }
 
     void restate(const std::string& rule_id, std::uint64_t generation) noexcept {
@@ -702,8 +732,16 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                 pass.done.pop_back();
                 throw;
             }
+            const auto write_before = r.last_write;
             r.last_write = now;
             refund.armed = false;
+            // Handed back if the gate's repeat refuses and nothing is written.
+            if (const auto jit = jobs.find(pass.done.back().job); jit != jobs.end()) {
+                jit->second.prior_strategy = strategy_before;
+                jit->second.prior_last_write = write_before;
+                jit->second.reserved = true;
+                jit->second.admitted = r.last_write;
+            }
             return pass.done.back().job;
         } catch (...) {
             return 0;
@@ -865,6 +903,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                     r.drift = std::move(drift);
                     if (!recheck_key.empty())
                         r.recheck_key = std::move(recheck_key);
+                    r.restate = r.restate || restate_after;
                     supersede_stall(rule_id, generation, true);
                     return;
                 }
@@ -1078,10 +1117,12 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             r.dirty = true;
             if (s.would_report) {
                 const auto it = jobs.find(r.job);
-                if (it != jobs.end() && !it->second.overdue)
+                if (it != jobs.end() && !it->second.overdue) {
                     it->second.owes_alert = true;
-                else
+                } else {
+                    queue_owed_drift(s.rule_id);
                     alert_if_due(s);
+                }
             }
             note_held(s.rule_id, r);
             return;
@@ -1390,19 +1431,39 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                              "service is not written again until it does",
                              yuzu::log_id_token(j.rule_id));
             } catch (...) {}
-            if (j.returned && j.result.attempted) {
-                // Back, but its pass is not: send what it did, not an unfixed drift.
-                queue_result(j, j.result);
-                j.recorded = true;
-                j.owes_alert = false;
-            } else if (std::exchange(j.owes_alert, false))
-                queue_record(j.rule_id, j.generation, j.drift, j.detected_wall_ns);
+        }
+        // What an overdue job has to say. Owed until it is queued, so the next tick tries
+        // again after a failed allocation.
+        for (auto& [id, j] : jobs) {
+            if (!j.overdue || j.recorded)
+                continue;
+            // One job's failure must not end the tick: the rules below still get their
+            // wake and report.
+            try {
+                if (j.returned && j.result.attempted) {
+                    // Back, but its pass is not: send what it did, not an unfixed drift.
+                    queue_result(j, j.result);
+                    j.recorded = true;
+                    j.owes_alert = false;
+                } else if (j.owes_alert) {
+                    // Read compliant since: the drift still goes, and compliant is sent
+                    // again after it.
+                    const auto rit = rules.find(j.rule_id);
+                    const bool stale = rit != rules.end() &&
+                                       rit->second.generation == j.generation &&
+                                       rit->second.last_verdict == ComplianceVerdict::Compliant;
+                    queue_record(j.rule_id, j.generation, j.drift, j.detected_wall_ns,
+                                 stale ? j.key : std::string{}, stale);
+                    j.owes_alert = false;
+                }
+            } catch (...) {} // still owed: the next tick tries again
         }
         // After the drift records, so "errored" replaces them. A later verdict of the rule
         // replaces "errored" in turn; the stalled count stays until the call returns. Still
         // owed if it could not be queued, so the next tick tries again.
         for (auto& [id, j] : jobs) {
-            if (!j.stall_owed || j.returned)
+            // Not ahead of the job's own drift record, or that would replace "errored".
+            if (!j.stall_owed || j.returned || j.owes_alert)
                 continue;
             if (fail_stall.exchange(false))
                 throw std::bad_alloc{}; // test seam

@@ -5235,6 +5235,37 @@ TEST_CASE("REAL AgentHealthStore: guardian volume rows reject 2^53 and above, co
     CHECK(unlabelled_series(out, "yuzu_fleet_guardian_health_tag_rejected") == 5.0);
 }
 
+TEST_CASE("REAL AgentHealthStore: the valve-forced Reapply volume row sums, is sparse, rejects 2^53, "
+          "and does not count an agent as reporting a guardian health fault (#10475)",
+          "[guardian][spark_fault][fleet][real][10475]") {
+    constexpr const char* kValve = "yuzu.guardian_valve_forced_reapplies";
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "a", "linux", {{kValve, "12"}});
+    fault_beat(store, "b", "linux", {{kValve, "30"}, {kVolSkipped, "5"}});
+    fault_beat(store, "c", "linux", {});
+    fault_beat(store, "big", "linux", {{kValve, "9007199254740992"}}); // 2^53: rejected
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    auto out = metrics.serialize();
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_valve_forced_reapplies") == 42.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_rules_skipped") == 5.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_health_tag_rejected") == 1.0);
+    // A volume row is routine, so an agent reporting only it is not "reporting" a health problem.
+    yuzu::server::detail::AgentHealthStore only;
+    yuzu::MetricsRegistry m_only;
+    fault_beat(only, "v", "linux", {{kValve, "3"}});
+    only.recompute_metrics(m_only, std::chrono::seconds{300});
+    out = m_only.serialize();
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_valve_forced_reapplies") == 3.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_health_reporting") == 0.0);
+
+    yuzu::server::detail::AgentHealthStore none;
+    yuzu::MetricsRegistry m_none;
+    fault_beat(none, "c", "linux", {});
+    none.recompute_metrics(m_none, std::chrono::seconds{300});
+    CHECK_FALSE(has_unlabelled_series(m_none.serialize(), "yuzu_fleet_guardian_valve_forced_reapplies"));
+}
+
 TEST_CASE("REAL AgentHealthStore: guardian volume fleet sum saturates at 2^53-1 and is monotonic "
           "in the agent set",
           "[guardian][spark_fault][fleet][real]") {
