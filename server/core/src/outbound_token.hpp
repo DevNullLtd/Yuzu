@@ -25,17 +25,21 @@
 /// (`scope`, `refresh_token`, `instance_url`, ...) is ignored: it is never stored and never
 /// logged, and a URL the vendor returns never selects a destination.
 ///
-/// WHAT A FAILURE LOOKS LIKE. Nothing is sent to the resource when no token can be had, so a fault
-/// is a hold, not a request failure:
+/// WHAT A FAILURE LOOKS LIKE. Nothing is sent to the resource when no token can be had. A fault
+/// other than `Credential` is a hold on the request; a `Credential` fault gets the refusal the
+/// sender gives for that credential error, which ends the request when the credential is missing
+/// or does not match:
 ///   - `Credential`: the sealed credential could not be opened; `credential_error` says why.
 ///   - `Unavailable`: the endpoint was unreachable or slow, answered 5xx, 408, 425 or 429, or the
 ///     call's outcome is not known. The wait is the engine's backoff (kBackoffBase doubling to
-///     kBackoffCap, with the injected jitter), raised to the answer's Retry-After when it gave one.
+///     kBackoffCap, with the injected jitter), raised to the answer's Retry-After when it gave one
+///     (only an answer with one of these statuses is read for it).
 ///   - `Refused`: any other 4xx (the client credentials or a policy of the endpoint), or a stored
 ///     credential that the connection's client authentication cannot send (no call is made then).
 ///     The wait is kAuthHold. The status alone decides, never an error code or text in the body.
 ///   - `InvalidResponse`: a 200 whose body the parser refuses, or any other status the table does
-///     not name (a 2xx other than 200, a 3xx). The wait is the backoff, as for `Unavailable`.
+///     not name (a 2xx other than 200, a 3xx). The wait is the backoff alone: the answer's
+///     Retry-After is not read.
 /// A failure other than `Credential` is remembered per connection until its wait is over: a caller
 /// that arrives inside the wait is given the stored fault and the time left without any call, so a
 /// queue of requests behind a broken endpoint makes one call per wait, not one per request. A

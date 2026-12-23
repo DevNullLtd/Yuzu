@@ -166,11 +166,11 @@ an audit row or an error text. A fixed fault name and the status class are all t
 
 ### A rejected token
 
-For an OAuth connection, when the response to a send is `401` **and a rule of the pack decided it**
-(an unmatched `401` keeps the 15-minute hold above):
+For an OAuth connection, when the contract outcome of the response to a send is `auth_failed`
+**decided by a rule of the pack** (a `401` that no rule decided keeps the 15-minute hold above):
 
 - If the token had been **accepted before** (an earlier response with that token was complete and
-  was not a `401`) and it is still the cached one, the token is dropped and the request goes to
+  its outcome was not `auth_failed`) and it is still the cached one, the token is dropped and the request goes to
   `retry_wait` with the reason `auth_failed` for one second, with no hold on the connection. The
   next attempt fetches a new token.
 - If the token was **never accepted** (it is new), it is dropped and the usual 15-minute wait and

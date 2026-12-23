@@ -180,8 +180,9 @@ every cached token when it stops.
 
 **What a failed token call does.** The request is held, nothing is sent to the destination, and no
 `attempt` row is written. The wait depends on the answer ([outbound sender](outbound-sender.md#a-token-call-that-fails)):
-a transport failure, a timeout, a `5xx`, `408`, `425` or `429`, or an answer the rules above refuse,
-waits for a backoff (and for `Retry-After` when the endpoint gave one); a `401`, `403` or any other
+a transport failure, a timeout, a `5xx`, `408`, `425` or `429` waits for a backoff (and for
+`Retry-After` when the endpoint gave one); an answer the rules above refuse waits for the backoff
+alone; a `401`, `403` or any other
 `4xx` is a refused client and waits 15 minutes. The decision uses the status only, never the
 `error` text or description the endpoint sent, and none of that text is logged or audited.
 
