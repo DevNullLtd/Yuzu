@@ -6,11 +6,20 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include "bounded_collectors.hpp"
+#include "sync_canonical.hpp" // sha256_hex
+#include "sync_scheduler.hpp"
 #include "sync_source_protection.hpp"
 
 #include <protection_row_schema.hpp>
+#include <yuzu/plugin.h>
 
 #include <array>
+#include <chrono>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -24,6 +33,14 @@ using yuzu::agent::LocalDispatcher;
 using yuzu::agent::render_protection_blob;
 using yuzu::agent::kProtectionMaxBlobBytes;
 using yuzu::agent::kProtectionWorstCaseBlobBytes;
+using yuzu::agent::CollectorCallResult;
+using yuzu::agent::CollectorEnabledSet;
+using yuzu::agent::CollectorRunner;
+using yuzu::agent::CollectorWorkers;
+using yuzu::agent::kProtectionActionLimit;
+using yuzu::agent::make_protection_source;
+using yuzu::agent::ProtectionPlugins;
+using yuzu::shared::BoundedCallStatus;
 
 TEST_CASE("protection schema: volume ids a plugin may report", "[sync][protection][schema]") {
     const auto id = GENERATE(as<std::string>{}, "C:", "z:", "sda3", "dm-0", "disk3s1",
@@ -541,4 +558,187 @@ TEST_CASE("protection blob: the worst case stays under the cap", "[sync][protect
     const std::string blob = render_protection_blob(sections);
     CHECK(blob.size() <= kProtectionWorstCaseBlobBytes);
     CHECK(blob.size() * 10 <= kProtectionMaxBlobBytes * 8);
+}
+
+// ── collect() through fake plugin descriptors ───────────────────────────────
+
+namespace {
+// Scripted answer of one action: its captured text and typed result.
+struct Scripted {
+    std::string text;
+    YuzuResultStatus status{YUZU_RESULT_STATUS_OK};
+    YuzuResultCompleteness completeness{YUZU_RESULT_COMPLETENESS_FULL};
+    int rc{0};
+};
+std::map<std::string, Scripted> g_pa[2]; // 0 antivirus, 1 bitlocker, by action
+std::vector<std::string> g_pa_dispatched;
+
+template <int I>
+int pa_execute(YuzuCommandContext* ctx, const char* action, const YuzuParam*, std::size_t) {
+    g_pa_dispatched.emplace_back(action);
+    const auto it = g_pa[I].find(action);
+    if (it == g_pa[I].end())
+        return 1;
+    yuzu_ctx_write_output(ctx, it->second.text.c_str());
+    yuzu_ctx_set_result_status(ctx, it->second.status, it->second.completeness, "");
+    return it->second.rc;
+}
+
+const char* const kAvActions[] = {"products", "status", nullptr};
+const char* const kBlActions[] = {"state", nullptr};
+#define YUZU_PA_FAKE(var, plugin_name, actions, idx)                                           \
+    const YuzuPluginDescriptor var = {YUZU_PLUGIN_ABI_VERSION, plugin_name, "1.0.0",          \
+                                      "test fake",             actions,     nullptr,           \
+                                      nullptr,                 pa_execute<idx>, nullptr}
+YUZU_PA_FAKE(kFakeAv, "antivirus", kAvActions, 0);
+YUZU_PA_FAKE(kFakeBl, "bitlocker", kBlActions, 1);
+#undef YUZU_PA_FAKE
+
+void reset_protection_fakes() {
+    g_pa[0].clear();
+    g_pa[1].clear();
+    g_pa_dispatched.clear();
+    g_pa[0]["products"] = {std::string(kProductsOk) + "av_product|Acme Guard|enabled\n"};
+    g_pa[0]["status"] = {std::string(kStatusOk) + "av_status|enabled|2026-12-01\n"};
+    g_pa[1]["state"] = {std::string(kStateOk) + "encryption|C:|encrypted|XTS-AES 128\n"};
+}
+
+// A scripted bounded call: every limit it was handed, and a fixed outcome per call number.
+struct Calls {
+    std::vector<std::chrono::milliseconds> limits;
+    std::map<std::size_t, BoundedCallStatus> outcome; // call number (1-based) -> not Completed
+    CollectorRunner runner() {
+        return [this](std::chrono::milliseconds limit,
+                      std::function<LocalDispatcher::Result()> fn) -> CollectorCallResult {
+            limits.push_back(limit);
+            const auto it = outcome.find(limits.size());
+            if (it != outcome.end())
+                return {std::nullopt, it->second};
+            return {fn(), BoundedCallStatus::Completed};
+        };
+    }
+};
+
+struct Rig {
+    std::shared_ptr<CollectorWorkers> workers = std::make_shared<CollectorWorkers>();
+    std::shared_ptr<CollectorEnabledSet> enabled = std::make_shared<CollectorEnabledSet>();
+    Calls calls;
+    yuzu::agent::SyncSource source(ProtectionPlugins p = {&kFakeAv, &kFakeBl}) {
+        return make_protection_source(p, workers, enabled, calls.runner());
+    }
+};
+bool dispatched(const char* action) {
+    for (const auto& a : g_pa_dispatched)
+        if (a == action)
+            return true;
+    return false;
+}
+} // namespace
+
+TEST_CASE("protection collect: rows from all three actions reach the blob",
+          "[sync][protection][collect]") {
+    reset_protection_fakes();
+    Rig rig;
+    const auto got = rig.source().collect();
+    REQUIRE(got.has_value());
+    CHECK(got->first ==
+          "cfg\x1f" "schema\x1f" "1\x1e"
+          "st\x1f" "av_product\x1f" "ok\x1f" "-\x1e"
+          "av_product\x1f" "Acme Guard\x1f" "enabled\x1e"
+          "st\x1f" "av_status\x1f" "ok\x1f" "-\x1e"
+          "av_status\x1f" "enabled\x1f" "2026-12-01\x1e"
+          "st\x1f" "encryption\x1f" "ok\x1f" "-\x1e"
+          "encryption\x1f" "C:\x1f" "encrypted\x1f" "XTS-AES 128\x1e");
+    CHECK(got->second == yuzu::agent::sha256_hex(got->first));
+    CHECK(rig.workers->outstanding() == 0);
+}
+
+TEST_CASE("protection collect: the runner is called three times, each with the action limit",
+          "[sync][protection][collect]") {
+    reset_protection_fakes();
+    Rig rig;
+    REQUIRE(rig.source().collect().has_value());
+    REQUIRE(rig.calls.limits.size() == 3);
+    for (const auto limit : rig.calls.limits)
+        CHECK(limit == std::chrono::milliseconds{kProtectionActionLimit});
+    CHECK(std::chrono::seconds{kProtectionActionLimit} == std::chrono::seconds{60});
+}
+
+TEST_CASE("protection collect: swapped descriptors dispatch nothing", "[sync][protection][collect]") {
+    reset_protection_fakes();
+    Rig rig;
+    const auto got = rig.source({&kFakeBl, &kFakeAv}).collect();
+    REQUIRE(got.has_value());
+    CHECK(g_pa_dispatched.empty());
+    CHECK(rig.calls.limits.empty());
+    CHECK(got->first.find("st\x1f" "av_product\x1f" "unavailable\x1f" "agent:plugin_not_loaded") !=
+          std::string::npos);
+    CHECK(got->first.find("st\x1f" "encryption\x1f" "unavailable\x1f" "agent:plugin_not_loaded") !=
+          std::string::npos);
+}
+
+TEST_CASE("protection collect: a missing plugin reports not loaded and the other still sends",
+          "[sync][protection][collect]") {
+    reset_protection_fakes();
+    Rig rig;
+    const auto got = rig.source({&kFakeAv, nullptr}).collect();
+    REQUIRE(got.has_value());
+    CHECK(got->first.find("av_product\x1f" "Acme Guard") != std::string::npos);
+    CHECK(got->first.find("st\x1f" "encryption\x1f" "unavailable\x1f" "agent:plugin_not_loaded") !=
+          std::string::npos);
+    CHECK_FALSE(dispatched("state"));
+}
+
+TEST_CASE("protection collect: both plugins missing send a status-only report",
+          "[sync][protection][collect]") {
+    reset_protection_fakes();
+    Rig rig;
+    const auto got = rig.source({nullptr, nullptr}).collect();
+    REQUIRE(got.has_value());
+    for (const char* section : {"av_product", "av_status", "encryption"})
+        CHECK(got->first.find(std::string("st\x1f") + section +
+                              "\x1f" "unavailable\x1f" "agent:plugin_not_loaded\x1e") !=
+              std::string::npos);
+    CHECK(rig.calls.limits.empty());
+}
+
+TEST_CASE("protection collect: a switched-off plugin is read as disabled and never dispatched",
+          "[sync][protection][collect]") {
+    reset_protection_fakes();
+    Rig rig;
+    rig.enabled->set({{"antivirus", false}});
+    const auto got = rig.source().collect();
+    REQUIRE(got.has_value());
+    CHECK(got->first.find("st\x1f" "av_product\x1f" "disabled\x1f" "switched_off\x1e") !=
+          std::string::npos);
+    CHECK(got->first.find("st\x1f" "av_status\x1f" "disabled\x1f" "switched_off\x1e") !=
+          std::string::npos);
+    CHECK(got->first.find("st\x1f" "encryption\x1f" "ok\x1f") != std::string::npos);
+    CHECK_FALSE(dispatched("products"));
+    CHECK_FALSE(dispatched("status"));
+    CHECK(dispatched("state"));
+    CHECK(rig.calls.limits.size() == 1);
+
+    reset_protection_fakes();
+    Rig rig2;
+    rig2.enabled->set({{"bitlocker", false}});
+    const auto got2 = rig2.source().collect();
+    REQUIRE(got2.has_value());
+    CHECK(got2->first.find("st\x1f" "encryption\x1f" "disabled\x1f" "switched_off\x1e") !=
+          std::string::npos);
+    CHECK_FALSE(dispatched("state"));
+    CHECK(rig2.calls.limits.size() == 2);
+}
+
+TEST_CASE("protection collect: a plugin that answers outside the schema gives a status-only section",
+          "[sync][protection][collect]") {
+    reset_protection_fakes();
+    g_pa[1]["state"] = {"volume|C:|Fully Encrypted|100|XTS-AES 128|On\n", YUZU_RESULT_STATUS_UNDECLARED,
+                        YUZU_RESULT_COMPLETENESS_UNKNOWN};
+    Rig rig;
+    const auto got = rig.source().collect();
+    REQUIRE(got.has_value());
+    CHECK(got->first.find("st\x1f" "encryption\x1f" "unavailable\x1f" "agent:result_undeclared\x1e") !=
+          std::string::npos);
+    CHECK(got->first.find("encryption\x1f" "C:") == std::string::npos);
 }

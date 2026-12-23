@@ -1,7 +1,9 @@
 #include "sync_source_protection.hpp"
 
-#include "sync_canonical.hpp" // clamp_field
+#include "sync_canonical.hpp" // clamp_field, sha256_hex
 #include "sync_scheduler.hpp" // sanitize_skip_reason
+
+#include <yuzu/agent/bounded_status.hpp> // carries_bounded_cause
 
 #include <inventory_status_row.hpp>
 
@@ -9,8 +11,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -252,6 +256,58 @@ std::string render_protection_blob(const std::array<ProtectionSection, 3>& secti
         }
     }
     return blob;
+}
+
+SyncSource make_protection_source(ProtectionPlugins plugins,
+                                  std::shared_ptr<CollectorWorkers> workers,
+                                  std::shared_ptr<CollectorEnabledSet> enabled,
+                                  CollectorRunner runner) {
+    SyncSource src;
+    src.name = "protection";
+    src.interval = std::chrono::hours{24};
+    src.collect = [plugins, workers = std::move(workers), enabled = std::move(enabled),
+                   runner = std::move(runner)]() -> std::optional<std::pair<std::string,
+                                                                          std::string>> {
+        struct Leg {
+            const YuzuPluginDescriptor* descriptor;
+            std::string_view plugin;
+            std::string_view section;
+            std::string_view action;
+        };
+        const std::array<Leg, 3> legs = {{
+            {plugins.antivirus, "antivirus", yuzu::shared::kProtectionSections[0], "products"},
+            {plugins.antivirus, "antivirus", yuzu::shared::kProtectionSections[1], "status"},
+            {plugins.bitlocker, "bitlocker", yuzu::shared::kProtectionSections[2], "state"},
+        }};
+        std::array<ProtectionSection, 3> sections;
+        for (std::size_t i = 0; i < legs.size(); ++i) {
+            const Leg& leg = legs[i];
+            const YuzuPluginDescriptor* d =
+                leg.descriptor != nullptr && leg.plugin == leg.descriptor->name ? leg.descriptor
+                                                                                 : nullptr;
+            const bool on = enabled->enabled(leg.plugin);
+            LocalDispatcher::Result result;
+            if (on && d != nullptr) {
+                CollectorCall call = bounded_collector_call(
+                    workers, leg.plugin, d, leg.action, {}, kProtectionActionLimit,
+                    LocalDispatcher::kCaptureMaxBytes, runner);
+                // A call that did not answer, or whose own bounded read did not complete, leaves
+                // the section unknown: nothing is sent and the stored report stands.
+                if (call.outcome != CollectorCall::Outcome::completed ||
+                    carries_bounded_cause(call.result.result_provenance)) {
+                    spdlog::warn("sync: protection {}.{} did not answer — skipping this cycle",
+                                 leg.plugin, leg.action);
+                    return std::nullopt;
+                }
+                result = std::move(call.result);
+            }
+            sections[i] = protection_section_of(d != nullptr, on, result, leg.section, leg.action);
+        }
+        std::string blob = render_protection_blob(sections);
+        std::string hash = sha256_hex(blob);
+        return std::make_pair(std::move(blob), std::move(hash));
+    };
+    return src;
 }
 
 } // namespace yuzu::agent

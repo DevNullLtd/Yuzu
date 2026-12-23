@@ -10,12 +10,17 @@
 /// A section is `{level, reason, rows}`. Rows travel only at level `ok`, so a section that could
 /// not be read in full is status-only and the server keeps the rows it already holds.
 
+#include "bounded_collectors.hpp"
 #include "local_dispatcher.hpp"
+#include "sync_scheduler.hpp"
+#include "sync_source_installed_software.hpp" // CollectorEnabledSet
 
 #include <protection_row_schema.hpp>
 
 #include <array>
+#include <chrono>
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -85,5 +90,29 @@ YUZU_EXPORT ProtectionSection protection_section_of(bool loaded, bool enabled,
 /// sections give equal bytes whatever order their rows arrived in, so the raw-byte hash is stable.
 /// Debug-logs the reason token of each section that is not `ok`. Pure.
 YUZU_EXPORT std::string render_protection_blob(const std::array<ProtectionSection, 3>& sections);
+
+/// The limit of one plugin call of the source. The three actions run one after another, so a report
+/// whose calls each answer just inside it takes up to three times this on the sync thread.
+inline constexpr std::chrono::seconds kProtectionActionLimit{60};
+
+/// The two plugins the source reads. A descriptor whose name is not the plugin's own counts as not
+/// loaded, so two swapped arguments dispatch nothing.
+struct ProtectionPlugins {
+    const YuzuPluginDescriptor* antivirus{nullptr};
+    const YuzuPluginDescriptor* bitlocker{nullptr};
+};
+
+/// Build the `protection` SyncSource (24 h). Each of `antivirus.products`, `antivirus.status` and
+/// `bitlocker.state` runs on a detached worker under kProtectionActionLimit through `workers` (the
+/// agent-lifetime CollectorWorkers every collector shares: one single-flight flag per plugin), and
+/// answers one section through protection_section_of. A plugin the fleet settings switch off
+/// (`enabled`, keyed by plugin name; absent = on) is not dispatched and reads `disabled`; a plugin
+/// that is not loaded reads `unavailable|agent:plugin_not_loaded`, so a host without either plugin
+/// still sends a status-only report. `runner`, when set, replaces the real bounded call (a test
+/// seam). `workers` and `enabled` must be non-null.
+YUZU_EXPORT SyncSource make_protection_source(ProtectionPlugins plugins,
+                                              std::shared_ptr<CollectorWorkers> workers,
+                                              std::shared_ptr<CollectorEnabledSet> enabled,
+                                              CollectorRunner runner = {});
 
 } // namespace yuzu::agent
