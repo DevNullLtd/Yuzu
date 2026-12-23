@@ -573,6 +573,8 @@ namespace ya = ::yuzu::agent;
 // The keychain reads and the row layer each state the same bounds; a change to one that is not made to the other
 // must fail the build, not drift.
 static_assert(ya::kMaxTrustConstraintBytes == sc::kMaxPropBytes, "a trust constraint is a property: bounded alike");
+static_assert(ya::kMaxKeychainPiecedPropBytes == sc::kMaxPiecedPropBytes,
+              "the keychain reader and the row layer bound the long properties of one certificate alike");
 static_assert(ya::kMaxKeychainObjectBytes == sc::kMaxObjectBytes, "the keychain reader and the row layer bound an object alike");
 static_assert(sc::BudgetLimits{}.object == sc::kMaxObjectBytes, "the read budget and the row layer bound an object alike");
 static_assert(kCursorPieceBytes == sc::kPieceBytes && kCursorMaxPiecedBytes == sc::kMaxPiecedObjectBytes,
@@ -627,10 +629,11 @@ template <class OsItem>
                                              const std::string& source_id, const std::string& path) {
     KeyedItem k = keyed_item_of(it, kind, source_id, path);
     k.occ.alias = it.label;
+    std::uint64_t kept = 0; // bytes of the long values of this certificate kept so far
     if (it.label_over_bound) // a property over its bound: its real length and no value
         k.occ.props.push_back({"mac.label", sc::FieldType::text, {}, static_cast<std::size_t>(it.label_length), true});
     else if (!it.label.empty())
-        k.occ.props.push_back({"mac.label", sc::FieldType::text, it.label, it.label.size(), false});
+        k.occ.props.push_back(sc::fitted_prop("mac.label", sc::FieldType::text, it.label, kept));
     add_time_prop(k.occ, "occ.added", it.created);
     add_time_prop(k.occ, "occ.modified", it.modified);
     for (auto& p : key_answer(key_association_name(it.key_association)))
@@ -642,8 +645,9 @@ template <class OsItem>
 [[nodiscard]] inline KeyedItem trust_item(const ya::TrustSettingsItem& it, const std::string& domain,
                                           const std::string& source_id) {
     KeyedItem k = keyed_item_of(it, "trust", source_id, "TrustSettings\\" + domain);
+    std::uint64_t kept = 0; // bytes of the long values of this certificate kept so far
     for (const std::string& c : it.constraints)
-        k.occ.props.push_back({"mac.trust." + domain, sc::FieldType::text, c, c.size(), false});
+        k.occ.props.push_back(sc::fitted_prop("mac.trust." + domain, sc::FieldType::text, c, kept));
     return k;
 }
 

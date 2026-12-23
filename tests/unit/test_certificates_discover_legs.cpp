@@ -1957,22 +1957,72 @@ TEST_CASE("discover macos mapping: a keychain certificate carries its label, dat
     CHECK(none.occ.source_kind == "trust");
     it.key_association = ya::KeychainKeyAssociation::unknown;
     CHECK(prop_of(cd::keychain_item(it, "machine", "mac:x", "/x").occ, "key.association")->value == "unknown");
-    // a label the read found over the property bound follows the one rule: its real length, no value, over_bound set. The
+    // a label the read found past the long-property ceiling follows the one rule: its real length, no value, over_bound set. The
     // read builds no text for it, so the label is empty and the flag and the length are what the mapping sees
     it.label.clear();
     it.label_over_bound = true;
-    it.label_length = sc::kMaxPropBytes + 1;
+    it.label_length = sc::kMaxPiecedPropBytes + 1;
     const auto big = cd::keychain_item(it, "machine", "mac:x", "/x");
     REQUIRE(prop_of(big.occ, "mac.label") != nullptr);
     CHECK(prop_of(big.occ, "mac.label")->over_bound);
+    CHECK_FALSE(prop_of(big.occ, "mac.label")->pieced);
     CHECK(prop_of(big.occ, "mac.label")->value.empty());
-    CHECK(prop_of(big.occ, "mac.label")->len == sc::kMaxPropBytes + 1);
+    CHECK(prop_of(big.occ, "mac.label")->len == sc::kMaxPiecedPropBytes + 1);
     it.label_over_bound = false;
     it.label = std::string(sc::kMaxPropBytes, 'L'); // exactly the bound is still a value
     it.label_length = sc::kMaxPropBytes;
     const auto whole = cd::keychain_item(it, "machine", "mac:x", "/x");
     CHECK_FALSE(prop_of(whole.occ, "mac.label")->over_bound);
     CHECK(prop_of(whole.occ, "mac.label")->value.size() == sc::kMaxPropBytes);
+}
+
+TEST_CASE("discover macos mapping: a label over 64 KiB is kept whole as raw text, up to the long-property ceiling",
+          "[certificates_discover_legs][props]") {
+    namespace ya = yuzu::agent;
+    ya::KeychainItem it;
+    it.id = std::string(64, 'c');
+    it.der = {1};
+    it.der_len = 1;
+    it.label = std::string(sc::kMaxPropBytes + 1, 'L');
+    it.label_length = it.label.size();
+    const auto over = cd::keychain_item(it, "machine", "mac:x", "/x");
+    const auto* p = prop_of(over.occ, "mac.label");
+    REQUIRE(p != nullptr);
+    CHECK((p->over_bound && p->pieced && p->len == sc::kMaxPropBytes + 1 && p->value == it.label));
+    it.label = std::string(sc::kMaxPiecedPropBytes, 'M'); // the whole ceiling in one label
+    it.label_length = it.label.size();
+    const auto whole = cd::keychain_item(it, "machine", "mac:x", "/x");
+    CHECK((prop_of(whole.occ, "mac.label")->pieced && prop_of(whole.occ, "mac.label")->value == it.label));
+}
+
+TEST_CASE("discover macos mapping: constraint texts over 64 KiB are kept whole while the certificate's long ones fit the ceiling",
+          "[certificates_discover_legs][props]") {
+    namespace ya = yuzu::agent;
+    ya::TrustSettingsItem it;
+    it.id = std::string(64, 'd');
+    it.der = {9};
+    it.der_len = 1;
+    it.constraints = {"result=1", std::string(sc::kMaxPropBytes + 1, 'a'), std::string(3u * 1024 * 1024, 'b'),
+                      std::string(sc::kMaxPiecedPropBytes, 'c')}; // the last no longer fits next to the two before it
+    const auto k = cd::trust_item(it, "system", "mac:trust:system");
+    REQUIRE(k.occ.props.size() == 4);
+    CHECK((!k.occ.props[0].over_bound && k.occ.props[0].value == "result=1"));
+    CHECK((k.occ.props[1].pieced && k.occ.props[1].len == sc::kMaxPropBytes + 1));
+    CHECK((k.occ.props[2].pieced && k.occ.props[2].len == 3u * 1024 * 1024));
+    CHECK((k.occ.props[3].over_bound && !k.occ.props[3].pieced && k.occ.props[3].value.empty() &&
+           k.occ.props[3].len == sc::kMaxPiecedPropBytes));
+}
+
+TEST_CASE("discover macos mapping: the keychain reader's text rule and the row layer's property rule agree",
+          "[certificates_discover_legs][props]") {
+    namespace ya = yuzu::agent;
+    const std::uint64_t sizes[] = {0, 1, sc::kMaxPropBytes, sc::kMaxPropBytes + 1, 1u << 20, 3u << 20, sc::kMaxPiecedPropBytes - 1,
+                                   sc::kMaxPiecedPropBytes, sc::kMaxPiecedPropBytes + 1};
+    for (const std::uint64_t kept : sizes)
+        for (const std::uint64_t len : sizes) {
+            INFO("len " << len << " kept " << kept);
+            CHECK((ya::keychain_text_kept(len, kept) == (sc::prop_fit(len, kept) != sc::PropFit::over_bound)));
+        }
 }
 
 TEST_CASE("discover macos mapping: a trust-settings certificate carries one property per constraint",
