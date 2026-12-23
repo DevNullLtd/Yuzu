@@ -161,7 +161,8 @@ def build_and_run(args, name, target, patches):
                "-I", str(REPO / "sdk/include"), "-I", str(REPO / "server/core/include"),
                "-I", str(REPO / "common/include"), "-isystem", str(vcpkg / "include"), *units,
                str(vcpkg / "lib/manual-link/libCatch2Main.a"), str(vcpkg / "lib/libCatch2.a"),
-               "-o", str(work / "t")]
+               # outbound_pack.cpp hashes with OpenSSL EVP; libcrypto goes last so it resolves them
+               str(vcpkg / "lib/libcrypto.a"), "-ldl", "-o", str(work / "t")]
         build = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
         if build.returncode != 0:
             raise RuntimeError(f"{name}: build failed:\n{build.stderr[:3000]}")
