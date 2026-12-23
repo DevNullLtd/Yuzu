@@ -31,11 +31,11 @@ constexpr char kRecord = '\x1e';
 constexpr std::array<std::string_view, 6> kLevels = {"ok",          "constrained", "unsupported",
                                                      "unavailable", "permission_denied",
                                                      "disabled"};
-constexpr std::array<std::string_view, 4> kProductStates = {"enabled", "disabled", "snoozed",
-                                                            "unknown"};
+constexpr std::array<std::string_view, 5> kProductStates = {"active", "snoozed", "inactive",
+                                                            "installed", "unknown"};
 constexpr std::array<std::string_view, 3> kRealtimeStates = {"enabled", "disabled", "unknown"};
 constexpr std::array<std::string_view, 6> kEncryptionStates = {
-    "encrypted", "decrypted", "encrypting", "decrypting", "paused", "unknown"};
+    "encrypted", "suspended", "encrypting", "decrypting", "not_encrypted", "unknown"};
 
 template <std::size_t N>
 bool in(const std::array<std::string_view, N>& vocabulary, std::string_view v) {
@@ -56,10 +56,12 @@ bool volume_ok(std::string_view v) {
 }
 
 bool method_ok(std::string_view v) {
-    if (v.empty() || v.size() > kProtectionMaxMethodBytes || !alnum(v[0]))
+    if (v == "-")
+        return true;
+    if (v.empty() || v.size() > kProtectionMaxMethodBytes)
         return false;
     return std::ranges::all_of(
-        v, [](char c) { return alnum(c) || c == ' ' || c == '.' || c == '_' || c == '+' || c == '-'; });
+        v, [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; });
 }
 
 bool reason_ok(std::string_view v) {
@@ -198,7 +200,8 @@ std::expected<ProtectionReport, std::string> parse_protection_blob(std::string_v
                 return refuse("duplicate_row");
             if (out.volumes.size() >= kProtectionMaxVolumes)
                 return refuse("row_cap");
-            out.volumes.push_back({std::string(f[1]), std::string(f[2]), std::string(f[3])});
+            out.volumes.push_back({std::string(f[1]), std::string(f[2]),
+                                   f[3] == "-" ? std::string{} : std::string(f[3])});
         }
     }
     if (section != kProtectionSectionNames.size())

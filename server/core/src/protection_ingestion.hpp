@@ -58,9 +58,9 @@ inline constexpr std::size_t kProtectionMaxRecords =
     1 + 3 + kProtectionMaxAvProducts + 1 + kProtectionMaxVolumes;
 static_assert(((3 + 1 + 6 + 1 + 1 + 1) +
                3 * (2 + 1 + 10 + 1 + 17 + 1 + kProtectionMaxReasonBytes + 1) +
-               kProtectionMaxAvProducts * (10 + 1 + kProtectionMaxNameBytes + 1 + 8 + 1) +
+               kProtectionMaxAvProducts * (10 + 1 + kProtectionMaxNameBytes + 1 + 9 + 1) +
                (9 + 1 + 8 + 1 + 10 + 1) +
-               kProtectionMaxVolumes * (10 + 1 + kProtectionMaxVolumeBytes + 1 + 10 + 1 +
+               kProtectionMaxVolumes * (10 + 1 + kProtectionMaxVolumeBytes + 1 + 13 + 1 +
                                         kProtectionMaxMethodBytes + 1)) *
                       10 <=
                   kProtectionMaxBlobBytes * 8,
@@ -81,7 +81,7 @@ struct ProtectionAvStatus {
 struct ProtectionVolume {
     std::string volume;
     std::string state;
-    std::string method;
+    std::string method; ///< empty when the wire carried `-`
 };
 
 /// One parsed report. A section's rows are present only when its level is `ok`.

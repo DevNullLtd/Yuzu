@@ -53,8 +53,8 @@ const std::string kEmptyReport = kCfg + rec({"st", "av_product", "unavailable", 
 constexpr std::string_view kAgentPinned =
     "cfg\x1f" "schema\x1f" "1\x1e"
     "st\x1f" "av_product\x1f" "ok\x1f" "-\x1e"
-    "av_product\x1f" "Acme Guard\x1f" "enabled\x1e"
-    "av_product\x1f" "Zed AV\x1f" "disabled\x1e"
+    "av_product\x1f" "Acme Guard\x1f" "active\x1e"
+    "av_product\x1f" "Zed AV\x1f" "inactive\x1e"
     "st\x1f" "av_status\x1f" "ok\x1f" "-\x1e"
     "av_status\x1f" "enabled\x1f" "2026-12-01\x1e"
     "st\x1f" "encryption\x1f" "constrained\x1f" "host:limited\x1e";
@@ -82,9 +82,9 @@ TEST_CASE("protection ingest: the report the agent pins parses to its sections a
     CHECK(r->sections[0].reason.empty());
     REQUIRE(r->av_products.size() == 2);
     CHECK(r->av_products[0].name == "Acme Guard");
-    CHECK(r->av_products[0].state == "enabled");
+    CHECK(r->av_products[0].state == "active");
     CHECK(r->av_products[1].name == "Zed AV");
-    CHECK(r->av_products[1].state == "disabled");
+    CHECK(r->av_products[1].state == "inactive");
     REQUIRE(r->av_status.has_value());
     CHECK(r->av_status->realtime == "enabled");
     CHECK(r->av_status->definitions_date == "2026-12-01");
@@ -145,7 +145,7 @@ TEST_CASE("protection ingest: an unknown level, or rows under a non-ok level, re
     CHECK(refusal(kCfg + rec({"st", "av_product", "OK", "-"}) + b + c) == "bad_level");
     CHECK(refusal(kCfg + rec({"st", "av_product", "partial", "-"}) + b + c) == "bad_level");
     CHECK(refusal(kCfg + rec({"st", "av_product", "constrained", "-"}) +
-                  rec({"av_product", "A", "enabled"}) + b + c) == "rows_under_non_ok");
+                  rec({"av_product", "A", "active"}) + b + c) == "rows_under_non_ok");
     CHECK(refusal(kCfg + rec({"st", "av_product", "unavailable", "-"}) + b + c +
                   rec({"encryption", "C:", "encrypted", "aes"})) == "rows_under_non_ok");
 }
@@ -173,6 +173,46 @@ TEST_CASE("protection ingest: volumes use the agent's grammar", "[protection_ing
         CHECK(refusal(volumes(id)) == "bad_row");
 }
 
+TEST_CASE("protection ingest: every state of the three vocabularies is accepted and no other",
+          "[protection_ingest][parse]") {
+    // The same lists as the agent's kProtectionProductStates, kProtectionRealtimeStates and
+    // kProtectionEncryptionStates (agents/shared/protection_row_schema.hpp).
+    for (const char* v : {"active", "snoozed", "inactive", "installed", "unknown"})
+        CHECK(refusal(ok_report(rec({"av_product", "A", v}), "", "")) == "ACCEPTED");
+    for (const char* v : {"enabled", "disabled", "unknown"})
+        CHECK(refusal(ok_report("", rec({"av_status", v, "-"}), "")) == "ACCEPTED");
+    for (const char* v :
+         {"encrypted", "suspended", "encrypting", "decrypting", "not_encrypted", "unknown"})
+        CHECK(refusal(ok_report("", "", rec({"encryption", "C:", v, "aes"}))) == "ACCEPTED");
+    for (const char* v : {"enabled", "disabled", "running", ""})
+        CHECK(refusal(ok_report(rec({"av_product", "A", v}), "", "")) == "bad_row");
+    for (const char* v : {"on", "active", ""})
+        CHECK(refusal(ok_report("", rec({"av_status", v, "-"}), "")) == "bad_row");
+    for (const char* v : {"decrypted", "paused", "full", ""})
+        CHECK(refusal(ok_report("", "", rec({"encryption", "C:", v, "aes"}))) == "bad_row");
+}
+
+TEST_CASE("protection ingest: a method is `-` or 1 to 32 bytes of [a-z0-9_]",
+          "[protection_ingest][parse]") {
+    const auto method = [](const std::string& m) {
+        return ok_report("", "", rec({"encryption", "C:", "encrypted", m}));
+    };
+    for (const auto& m : std::vector<std::string>{"aes", "xts_aes_128", "aes_xts_plain64",
+                                                  std::string(32, 'a')})
+        CHECK(refusal(method(m)) == "ACCEPTED");
+    for (const auto& m : std::vector<std::string>{"AES", "xts aes", "aes-xts", "--", "a.b", "a+b",
+                                                  "", std::string(33, 'a')})
+        CHECK(refusal(method(m)) == "bad_row");
+    // `-` is the wire spelling of no method; the parsed row carries it empty.
+    const auto none = parse_protection_blob(method("-"));
+    REQUIRE(none.has_value());
+    REQUIRE(none->volumes.size() == 1);
+    CHECK(none->volumes[0].method.empty());
+    const auto named = parse_protection_blob(method("aes"));
+    REQUIRE(named.has_value());
+    CHECK(named->volumes[0].method == "aes");
+}
+
 TEST_CASE("protection ingest: out-of-vocabulary, bad date and duplicate keys refuse the report",
           "[protection_ingest][parse]") {
     CHECK(refusal(ok_report(rec({"av_product", "A", "running"}), "", "")) == "bad_row");
@@ -184,12 +224,12 @@ TEST_CASE("protection ingest: out-of-vocabulary, bad date and duplicate keys ref
     CHECK(refusal(ok_report("", "", rec({"encryption", "C:", "encrypted", ""}))) == "bad_row");
     CHECK(refusal(ok_report("", "", rec({"encryption", "C:", "encrypted", "aes", "x"}))) ==
           "bad_row");
-    CHECK(refusal(ok_report(rec({"av_product", "A", "enabled"}) + rec({"av_product", "A", "disabled"}),
+    CHECK(refusal(ok_report(rec({"av_product", "A", "active"}) + rec({"av_product", "A", "inactive"}),
                             "", "")) == "duplicate_row");
     CHECK(refusal(ok_report("", rec({"av_status", "enabled", "-"}) + rec({"av_status", "disabled", "-"}),
                             "")) == "duplicate_row");
     CHECK(refusal(ok_report("", "", rec({"encryption", "C:", "encrypted", "aes"}) +
-                                       rec({"encryption", "C:", "decrypted", "aes"}))) ==
+                                       rec({"encryption", "C:", "not_encrypted", "aes"}))) ==
           "duplicate_row");
     // A row of another section's kind, an unknown kind and an empty record in the middle.
     CHECK(refusal(ok_report(rec({"encryption", "C:", "encrypted", "aes"}), "", "")) == "bad_row");
@@ -203,7 +243,7 @@ TEST_CASE("protection ingest: row caps hold at 16 and 64 and refuse one more",
     const auto products = [](int n) {
         std::string out;
         for (int i = 0; i < n; ++i)
-            out += rec({"av_product", "P" + std::to_string(i), "enabled"});
+            out += rec({"av_product", "P" + std::to_string(i), "active"});
         return ok_report(out, "", "");
     };
     const auto volumes = [](int n) {
@@ -222,21 +262,21 @@ TEST_CASE("protection ingest: a product name is scrubbed to UTF-8 before the cla
           "[protection_ingest][parse]") {
     // 0xFF is not UTF-8: it becomes U+FFFD (three bytes) before the 128-byte cut.
     const std::string bad = std::string("Acme") + '\xff' + "Guard";
-    const auto r = parse_protection_blob(ok_report(rec({"av_product", bad, "enabled"}), "", ""));
+    const auto r = parse_protection_blob(ok_report(rec({"av_product", bad, "active"}), "", ""));
     REQUIRE(r.has_value());
     CHECK(r->av_products[0].name == "Acme\xEF\xBF\xBD" "Guard");
     // 50 invalid bytes grow to 150 bytes, so the clamp must see the grown field.
     const auto grown =
-        parse_protection_blob(ok_report(rec({"av_product", std::string(50, '\xff'), "enabled"}), "", ""));
+        parse_protection_blob(ok_report(rec({"av_product", std::string(50, '\xff'), "active"}), "", ""));
     REQUIRE(grown.has_value());
     CHECK(grown->av_products[0].name.size() <= kProtectionMaxNameBytes);
     CHECK(grown->av_products[0].name.size() % 3 == 0); // whole codepoints only
     // Exactly 128 bytes is kept whole; 129 is cut to 128.
     const auto at = parse_protection_blob(
-        ok_report(rec({"av_product", std::string(128, 'n'), "enabled"}), "", ""));
+        ok_report(rec({"av_product", std::string(128, 'n'), "active"}), "", ""));
     CHECK(at->av_products[0].name.size() == 128);
     const auto over = parse_protection_blob(
-        ok_report(rec({"av_product", std::string(129, 'n'), "enabled"}), "", ""));
+        ok_report(rec({"av_product", std::string(129, 'n'), "active"}), "", ""));
     CHECK(over->av_products[0].name.size() == 128);
 }
 
@@ -297,9 +337,9 @@ void exec(PgPool& pool, const char* sql) {
     REQUIRE(store.is_open())
 
 std::string valid_blob(const std::string& product = "Acme Guard") {
-    return ok_report(rec({"av_product", product, "enabled"}),
+    return ok_report(rec({"av_product", product, "active"}),
                      rec({"av_status", "enabled", "2026-12-01"}),
-                     rec({"encryption", "C:", "encrypted", "XtsAes256"}));
+                     rec({"encryption", "C:", "encrypted", "xts_aes_256"}));
 }
 
 agentpb::InventoryReport full_payload(const std::string& claim, const std::string& blob) {
@@ -348,7 +388,7 @@ TEST_CASE("ingest_protection_report: a full report stores the raw-byte hash, nev
     CHECK(stored_hash(pool) == protection_raw_hash(blob));
     CHECK(outcome(m, "stored") == 1);
     CHECK(scalar(pool, "SELECT name || '=' || state FROM protection_store.av_product") ==
-          "Acme Guard=enabled");
+          "Acme Guard=active");
 }
 
 TEST_CASE("ingest_protection_report: a hash-only report with the stored hash touches and keeps "
