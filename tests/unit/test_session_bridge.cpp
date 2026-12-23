@@ -3679,10 +3679,6 @@ TEST_CASE("standing: a fold still held when the bridge goes leaves its marker, r
 
 // ── Standing collectors: stopping a slice ────────────────────────────────────
 
-namespace {
-
-} // namespace
-
 TEST_CASE("standing: off before the start is sent takes the marker back and sends nothing",
           "[session_bridge][standing]") {
     Harness h;
