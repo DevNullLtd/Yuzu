@@ -79,13 +79,14 @@ RENDER = "outbound_panel_render.cpp"
 ROUTES = "outbound_panel_routes.cpp"
 
 # ---- shared anchors: health ------------------------------------------------------------------
-PAUSED = "    if (c.paused)\n        return Health::Paused;\n"
-OPEN = ("    if (c.circuit.known && c.circuit.state == CircuitState::Open)\n"
-        "        return Health::CircuitOpen;\n")
-HALF = ("    if (c.circuit.known && c.circuit.state == CircuitState::HalfOpen)\n"
-        "        return Health::CircuitHalfOpen;\n")
-HELD = "    if (c.queue.needs_resolution > 0)\n        return Health::NeedsResolution;\n"
-UNKNOWN = "    if (!circuit_known)\n        return Health::Unknown;\n"
+PAUSED = "    if (c.paused) {\n        return Health::Paused;\n    }\n"
+OPEN = ("    if (c.circuit.known && c.circuit.state == CircuitState::Open) {\n"
+        "        return Health::CircuitOpen;\n    }\n")
+HALF = ("    if (c.circuit.known && c.circuit.state == CircuitState::HalfOpen) {\n"
+        "        return Health::CircuitHalfOpen;\n    }\n")
+HELD = ("    if (c.queue.needs_resolution > 0) {\n        return Health::NeedsResolution;\n"
+        "    }\n")
+UNKNOWN = "    if (!circuit_known) {\n        return Health::Unknown;\n    }\n"
 OPENFLAG = "        if (circuit_known) {\n            h.circuit.known = true;\n"
 
 # name, file, [(old, new), ...]
@@ -100,7 +101,7 @@ CORE_MUTANTS = [
                                        PAUSED + HELD + OPEN + HALF)]),
     ("h07-held-after-unknown", HEALTH, [(HELD + UNKNOWN, UNKNOWN + HELD)]),
     ("h08-held-ignored", HEALTH, [(HELD, "")]),
-    ("h09-unknown-reads-ok", HEALTH, [(UNKNOWN, "    if (!circuit_known)\n        return Health::Ok;\n")]),
+    ("h09-unknown-reads-ok", HEALTH, [(UNKNOWN, "    if (!circuit_known) {\n        return Health::Ok;\n    }\n")]),
     ("h10-unknown-dropped", HEALTH, [(UNKNOWN, "")]),
     ("h11-circuit-known-always", HEALTH, [(OPENFLAG, "        {\n            h.circuit.known = true;\n")]),
     # ---- the figures
@@ -169,10 +170,10 @@ CORE_MUTANTS = [
         ('"<span class=\\"pill " + std::string{cls}',
          '"<span style=\\"x\\" class=\\"pill " + std::string{cls}')]),
     ("r26-inline-handler", RENDER, [
-        ('type=\\"button\\" data-ob-action=\\"', 'type=\\"button\\" onclick=\\"x()\\" data-ob-action=\\"')]),
+        ('type="button" data-ob-action="', 'type="button" onclick="x()" data-ob-action="')]),
     ("r27-action-url-written", RENDER, [
-        ('type=\\"button\\" data-ob-action=\\"',
-         'type=\\"button\\" hx-post=\\"/api/x\\" data-ob-action=\\"')]),
+        ('type="button" data-ob-action="',
+         'type="button" hx-post="/api/x" data-ob-action="')]),
     # ---- the routes: the gate
     ("p01-admin-gate-skipped", ROUTES, [
         ("if (!d->admin_fn(req, res))", "if (false && !d->admin_fn(req, res))")]),

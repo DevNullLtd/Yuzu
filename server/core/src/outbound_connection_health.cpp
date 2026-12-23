@@ -25,16 +25,21 @@ std::int64_t queue_total(const QueueDepth& q) noexcept {
 }
 
 Health derive(const ConnectionHealth& c, bool circuit_known) noexcept {
-    if (c.paused)
+    if (c.paused) {
         return Health::Paused;
-    if (c.circuit.known && c.circuit.state == CircuitState::Open)
+    }
+    if (c.circuit.known && c.circuit.state == CircuitState::Open) {
         return Health::CircuitOpen;
-    if (c.circuit.known && c.circuit.state == CircuitState::HalfOpen)
+    }
+    if (c.circuit.known && c.circuit.state == CircuitState::HalfOpen) {
         return Health::CircuitHalfOpen;
-    if (c.queue.needs_resolution > 0)
+    }
+    if (c.queue.needs_resolution > 0) {
         return Health::NeedsResolution;
-    if (!circuit_known)
+    }
+    if (!circuit_known) {
         return Health::Unknown;
+    }
     return Health::Ok;
 }
 
@@ -53,8 +58,9 @@ HealthReport build_health(std::span<const Connection> connections,
     }
     std::unordered_map<std::int64_t, const CircuitSnapshotRow*> circuit;
     if (circuit_known) {
-        for (const auto& row : snapshot)
+        for (const auto& row : snapshot) {
             circuit.try_emplace(row.connection_id, &row);
+        }
     }
 
     HealthReport report;
@@ -68,8 +74,9 @@ HealthReport build_health(std::span<const Connection> connections,
         h.auth_scheme = std::string{name(c.spec.auth)};
         h.paused = c.paused;
         h.quota_group = c.spec.quota_group;
-        if (const auto found = depth.find(c.id); found != depth.end())
+        if (const auto found = depth.find(c.id); found != depth.end()) {
             h.queue = found->second;
+        }
         if (circuit_known) {
             h.circuit.known = true;
             if (const auto found = circuit.find(c.id); found != circuit.end()) {

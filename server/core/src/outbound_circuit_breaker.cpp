@@ -298,8 +298,9 @@ std::vector<CircuitSnapshotRow> OutboundCircuitBreaker::snapshot(std::int64_t ep
     std::vector<CircuitSnapshotRow> rows;
     const std::lock_guard<std::mutex> lock{mutex_};
     // A table holds entries only under a term above 0, so epoch 0 and below never match.
-    if (epoch != epoch_)
+    if (epoch != epoch_) {
         return rows;
+    }
     rows.reserve(entries_.size());
     for (const auto& [id, entry] : entries_) {
         CircuitSnapshotRow row;
@@ -307,8 +308,9 @@ std::vector<CircuitSnapshotRow> OutboundCircuitBreaker::snapshot(std::int64_t ep
         row.state = entry.state;
         row.failures = entry.failures;
         row.trips = entry.trips;
-        if (entry.state == CircuitState::Open && entry.open_until > now)
+        if (entry.state == CircuitState::Open && entry.open_until > now) {
             row.retry_in = std::chrono::ceil<std::chrono::seconds>(entry.open_until - now);
+        }
         rows.push_back(row);
     }
     std::ranges::sort(rows, {}, &CircuitSnapshotRow::connection_id);

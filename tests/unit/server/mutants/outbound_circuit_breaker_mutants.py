@@ -127,8 +127,9 @@ APPEND_OLDER = ("        if (epoch < epoch_)\n"
                 "            return t; // a late worker of an older term: lists nothing\n")
 
 # snapshot
-SNAP_EPOCH = ("    if (epoch != epoch_)\n"
-              "        return rows;\n")
+SNAP_EPOCH = ("    if (epoch != epoch_) {\n"
+              "        return rows;\n"
+              "    }\n")
 
 # name, property pinned, expect ("run"), target ("hpp" | "cpp"), [(old, new), ...]
 MUTANTS = [
@@ -310,9 +311,9 @@ MUTANTS = [
     # ---- snapshot (read only)
     ("60-snapshot-epoch-not-compared", "snapshot", "run", "cpp", [(SNAP_EPOCH, "")]),
     ("61-snapshot-newer-reader-answered", "snapshot", "run", "cpp", [
-        (SNAP_EPOCH, "    if (epoch < epoch_)\n        return rows;\n")]),
+        (SNAP_EPOCH, "    if (epoch < epoch_) {\n        return rows;\n    }\n")]),
     ("62-snapshot-older-reader-answered", "snapshot", "run", "cpp", [
-        (SNAP_EPOCH, "    if (epoch > epoch_)\n        return rows;\n")]),
+        (SNAP_EPOCH, "    if (epoch > epoch_) {\n        return rows;\n    }\n")]),
     ("63-snapshot-retry-in-floors", "snapshot", "run", "cpp", [
         ("std::chrono::ceil<std::chrono::seconds>(entry.open_until - now)",
          "std::chrono::floor<std::chrono::seconds>(entry.open_until - now)")]),
@@ -320,9 +321,9 @@ MUTANTS = [
         ("std::chrono::ceil<std::chrono::seconds>(entry.open_until - now)",
          "std::chrono::round<std::chrono::seconds>(entry.open_until - now)")]),
     ("65-snapshot-retry-in-not-clamped", "snapshot", "run", "cpp", [
-        ("if (entry.state == CircuitState::Open && entry.open_until > now)\n"
+        ("if (entry.state == CircuitState::Open && entry.open_until > now) {\n"
          "            row.retry_in",
-         "if (entry.state == CircuitState::Open)\n"
+         "if (entry.state == CircuitState::Open) {\n"
          "            row.retry_in")]),
     ("66-snapshot-state-always-closed", "snapshot", "run", "cpp", [
         ("row.state = entry.state;", "row.state = CircuitState::Closed;")]),

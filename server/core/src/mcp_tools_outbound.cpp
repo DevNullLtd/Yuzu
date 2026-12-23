@@ -208,8 +208,9 @@ void handle_list_outbound_connection_health(const ToolCallContext& ctx) {
     // the request's.
     // The second read is spelled out with literals so the REST and MCP gates can be compared.
     if (!admitted(ctx) || !tier_admitted(ctx, "OutboundRequest", "Read") ||
-        !ctx.perm_fn(ctx.req, ctx.res, "OutboundRequest", "Read"))
+        !ctx.perm_fn(ctx.req, ctx.res, "OutboundRequest", "Read")) {
         return;
+    }
     if (!ctx.args.empty()) {
         refuse_arguments(ctx, "list_outbound_connection_health takes no arguments");
         return;

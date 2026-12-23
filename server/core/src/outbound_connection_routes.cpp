@@ -300,14 +300,18 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     sink.Get("/api/v1/outbound/connections/health",
              [this, unwired](const httplib::Request& req, httplib::Response& res) {
                  (void)prepare(res);
-                 if (unwired(res))
+                 if (unwired(res)) {
                      return;
-                 if (!deps_.auth_fn(req, res))
+                 }
+                 if (!deps_.auth_fn(req, res)) {
                      return;
-                 if (!deps_.perm_fn(req, res, "OutboundConnection", "Read"))
+                 }
+                 if (!deps_.perm_fn(req, res, "OutboundConnection", "Read")) {
                      return;
-                 if (!deps_.perm_fn(req, res, "OutboundRequest", "Read"))
+                 }
+                 if (!deps_.perm_fn(req, res, "OutboundRequest", "Read")) {
                      return;
+                 }
                  if (!deps_.health_fn) {
                      store_error(res, ob::ConnectionError::StoreUnavailable);
                      return;

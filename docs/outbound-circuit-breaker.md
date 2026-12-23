@@ -149,11 +149,16 @@ database.
   whatever it counted. A lower epoch (a late worker of an older term) is let through untracked and
   its result is not counted, and a call with no fence is let through untracked and stopped later by
   the fence check.
-- A replica that is not the leader clears the breaker and sets its gauge to 0, so a follower never
-  exports a stale count of open circuits.
+- A replica that is not the leader clears the breaker and sets its gauge to 0, so a follower does not
+  keep exporting a count of open circuits. The clear happens when the replica's sender next finds it
+  is no longer the leader, not at the instant the lease is lost.
 - The health read and the panel (see "Seeing it") show the **leader's** breaker only. The server reads
-  a snapshot of the table on the replica that holds leadership, with its epoch; on any other replica
-  the circuit is unavailable, never closed.
+  a snapshot of the table only while this replica believes it holds leadership, and passes that
+  leadership's epoch; a snapshot for any other epoch is empty. On a replica that does not believe it
+  is the leader, the circuit is unavailable, not closed. The one window is between a lost lease and
+  the replica's next leadership check: until that check notices the loss, the replica still answers
+  from its old table. The server supports one replica today, so no second replica can hold the
+  lease and the window has no reader.
 
 ## Safety properties
 
@@ -185,8 +190,11 @@ seconds until the next test), the failure count of a run that is going, and one 
 snapshot of the moment it is read.
 
 The figures are the **leader's**: the breaker is in the leader replica's memory and nothing is stored.
-On a replica that is not the leader the circuit is unavailable (the panel says "Not available on this
-replica") and the health word is `unknown`, unless the connection is paused or holds a request. After a
+A replica that does not believe it holds leadership reads the circuit as unavailable (the panel says
+"Not available on this replica") and the health word is `unknown`, unless the connection is paused or
+holds a request. A replica that has just lost leadership still answers from its old table until its
+next leadership check notices the loss; with the one replica supported today, that window has no
+reader. After a
 change of leader the new leader's figures start closed, as described in "Leadership and restarts".
 The snapshot is one lock and a copy of the table; it is not `noexcept`, and a failure to take it is
 shown as an unavailable circuit. See [the connections guide](outbound-connections.md#health-and-the-panel).

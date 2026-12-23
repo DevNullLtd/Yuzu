@@ -12,18 +12,22 @@ namespace yuzu::server::outbound {
 void register_outbound_panel_routes(HttpRouteSink& sink, PanelDeps deps) {
     // A fragment without its admin gate, either securable gate or a data source would be a
     // silent hole: refuse to register rather than serve one.
-    if (!deps.admin_fn || !deps.perm_fn || !deps.health_fn || !deps.held_fn || !deps.now_fn)
+    if (!deps.admin_fn || !deps.perm_fn || !deps.health_fn || !deps.held_fn || !deps.now_fn) {
         throw std::invalid_argument("register_outbound_panel_routes: every closure is required");
+    }
     const auto d = std::make_shared<const PanelDeps>(std::move(deps));
 
     sink.Get("/fragments/settings/outbound",
              [d](const httplib::Request& req, httplib::Response& res) {
-                 if (!d->admin_fn(req, res))
+                 if (!d->admin_fn(req, res)) {
                      return;
-                 if (!d->perm_fn(req, res, "OutboundConnection", "Read"))
+                 }
+                 if (!d->perm_fn(req, res, "OutboundConnection", "Read")) {
                      return;
-                 if (!d->perm_fn(req, res, "OutboundRequest", "Read"))
+                 }
+                 if (!d->perm_fn(req, res, "OutboundRequest", "Read")) {
                      return;
+                 }
                  const HealthResult health = d->health_fn();
                  // One more than is shown, so the renderer can tell "exactly the cap" from "more
                  // exist".
