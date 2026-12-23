@@ -20,6 +20,7 @@
 #include <fs_read.hpp>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -275,6 +276,81 @@ namespace walk_tag_detail {
     if (confirm_kind != WalkHashKind::ok)
         return confirm_kind;
     return (confirm_hex == first_hex && confirm_stamp == tag_stamp) ? WalkHashKind::ok : WalkHashKind::changed;
+}
+
+namespace walk_tag_detail {
+
+/// A hash that did not stand: its kind, and no digest and no stamp.
+inline void drop_digest(WalkHashRead& out, WalkHashKind kind) noexcept {
+    out.kind = kind;
+    out.hex.clear();
+    out.before = {};
+    out.after = {};
+}
+
+} // namespace walk_tag_detail
+
+/// What the hash taken again after a tag was set answered: its kind, its digest and the stamp it ended on.
+struct WalkTagConfirm {
+    WalkHashKind kind = WalkHashKind::read_failure;
+    std::string hex;
+    yuzu::shared::fs_read::FileStamp stamp;
+};
+
+/// The tag leg of a hash that answered `ok` into `out` (ADR-3019 D10), the same order on every system. A tag never
+/// backs a digest: the tag is written after the hash, and a file whose tag was SET is hashed once more on the
+/// same open file, because the tag call's compare-then-set is not atomic and the stamp it returns is the file's
+/// after a set that moved its change time. Only that second hash's digest and stamp are recorded, and only when
+/// its digest is the first one and its stamp the write's. Any other answer keeps the first digest with the first
+/// hash's stamp, or drops the digest when the file moved or the stop flag was seen. Never throws.
+///
+/// `binding` goes to the seal and nowhere else. `hook` is called with each phase (`before_write`, then
+/// `before_confirm`); `write(value)` makes the one tag write and answers a WalkTagWrite; `confirm()` hashes the
+/// file again and answers a WalkTagConfirm. A write or a confirm that throws leaves the first digest standing
+/// with the tag `failed`.
+template <class Key, class Hook, class Write, class Confirm>
+void run_walk_tag_leg(WalkHashRead& out, const Key& key, const yuzu::shared::file_tag::Binding& binding,
+                      const std::atomic<bool>* cancel, Hook&& hook, Write&& write, Confirm&& confirm) noexcept {
+    try {
+        hook(detail::WalkTagPhase::before_write);
+        if (cancel != nullptr && cancel->load(std::memory_order_acquire)) { // no tag call starts: a later run
+            walk_tag_detail::drop_digest(out, WalkHashKind::interrupted);
+            out.tag = WalkTagKind::interrupted;
+            return;
+        }
+        const auto tag = seal_walk_tag(key, out.hex, binding);
+        if (!tag) {
+            out.tag = WalkTagKind::failed;
+            return;
+        }
+        const WalkTagWrite wrote = write(std::string_view{reinterpret_cast<const char*>(tag->data()), tag->size()});
+        out.tag = wrote.kind;
+        if (out.tag == WalkTagKind::changed) {
+            walk_tag_detail::drop_digest(out, WalkHashKind::changed);
+            return;
+        }
+        if (out.tag == WalkTagKind::interrupted) {
+            walk_tag_detail::drop_digest(out, WalkHashKind::interrupted);
+            return;
+        }
+        if (out.tag != WalkTagKind::written)
+            return; // kept or refused: the digest stands with the hash's own stamp
+        hook(detail::WalkTagPhase::before_confirm);
+        const WalkTagConfirm again = confirm();
+        const WalkHashKind kind = walk_confirm_kind_of(out.hex, wrote.stamp, again.kind, again.hex, again.stamp);
+        if (kind != WalkHashKind::ok) {
+            walk_tag_detail::drop_digest(out, kind);
+            if (kind == WalkHashKind::changed)
+                out.tag = WalkTagKind::changed;
+            else if (kind == WalkHashKind::interrupted)
+                out.tag = WalkTagKind::interrupted;
+            return;
+        }
+        out.before = again.stamp; // the stamp a hash held stable after the set
+        out.after = again.stamp;
+    } catch (...) { // the digest stands with the hash's own stamp
+        out.tag = WalkTagKind::failed;
+    }
 }
 
 /// The longest one tag attribute call (a read or a write) is given, on either system: one allowance.

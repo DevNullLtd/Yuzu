@@ -34,6 +34,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace ag = yuzu::agent;
 namespace ft = yuzu::shared::file_tag;
@@ -505,4 +507,239 @@ TEST_CASE("walk tag: a binding made with a volume id changes the volume field on
     CHECK(under(kVolume ^ (std::uint64_t{1} << 63)) == WalkTagKind::mismatch);
     // the stamp form of the seal is the binding form with the device number
     CHECK(ag::seal_walk_tag(key, kHex, stamp) == ag::seal_walk_tag(key, kHex, plain));
+}
+
+// ---- the tag leg: its order over fakes (no file, no clock, no thread) ------------------------------------------
+
+namespace {
+
+using ag::WalkHashKind;
+using ag::detail::WalkTagPhase;
+
+/// One run of the shared tag leg: a hash that answered ok for kHex over `first`, a write and a confirming hash
+/// the test scripts, and counters that say which of them the leg made.
+struct LegRun {
+    FileStamp first = stamp_of();
+    ag::WalkTagWrite wrote{WalkTagKind::written, {}};
+    ag::WalkTagConfirm again{WalkHashKind::ok, kHex, {}};
+    bool throw_write = false;
+    bool throw_confirm = false;
+    bool stop_before_write = false;
+    int writes = 0;
+    int confirms = 0;
+    std::string value; ///< the bytes handed to the write
+    std::vector<WalkTagPhase> phases;
+    ag::WalkHashRead out;
+
+    LegRun() {
+        wrote.stamp = first;
+        wrote.stamp.ctime_s += 1; // a set moves the change time
+        again.stamp = wrote.stamp;
+    }
+
+    template <class Key>
+    void run(const Key& key, const ft::Binding& binding) {
+        out = {};
+        out.kind = WalkHashKind::ok;
+        out.hex = kHex;
+        out.before = first;
+        out.after = first;
+        const std::atomic<bool> stop{stop_before_write};
+        ag::run_walk_tag_leg(
+            out, key, binding, &stop, [this](WalkTagPhase p) { phases.push_back(p); },
+            [this](std::string_view v) {
+                ++writes;
+                value.assign(v);
+                if (throw_write)
+                    throw std::runtime_error("write");
+                return wrote;
+            },
+            [this]() {
+                ++confirms;
+                if (throw_confirm)
+                    throw std::runtime_error("confirm");
+                return again;
+            });
+    }
+};
+
+} // namespace
+
+TEST_CASE("walk tag leg: a stop flag before the write makes no write and drops the digest", "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    LegRun leg;
+    leg.stop_before_write = true;
+    leg.run(key, ag::tag_binding_of(leg.first));
+    CHECK(leg.writes == 0);
+    CHECK(leg.confirms == 0);
+    CHECK(leg.out.kind == WalkHashKind::interrupted);
+    CHECK(leg.out.tag == WalkTagKind::interrupted);
+    CHECK(leg.out.hex.empty());
+    CHECK(leg.phases == std::vector<WalkTagPhase>{WalkTagPhase::before_write});
+}
+
+TEST_CASE("walk tag leg: a tag that cannot be sealed is failed and the digest stands", "[walk_tag][agent]") {
+    LegRun leg;
+    leg.run(ThrowingKey{.throw_mac = true}, ag::tag_binding_of(leg.first));
+    CHECK(leg.writes == 0);
+    CHECK(leg.out.tag == WalkTagKind::failed);
+    CHECK(leg.out.kind == WalkHashKind::ok);
+    CHECK(leg.out.hex == kHex);
+    CHECK(leg.out.before == leg.first);
+
+    // a digest that is not 64 lower-case hex digits is not sealed either
+    const auto key = make_key(0, 1);
+    LegRun bad;
+    bad.out.kind = WalkHashKind::ok;
+    bad.out.hex = "zz";
+    ag::run_walk_tag_leg(
+        bad.out, key, ag::tag_binding_of(bad.first), nullptr, [](WalkTagPhase) {},
+        [&bad](std::string_view) {
+            ++bad.writes;
+            return bad.wrote;
+        },
+        [&bad]() {
+            ++bad.confirms;
+            return bad.again;
+        });
+    CHECK(bad.writes == 0);
+    CHECK(bad.out.tag == WalkTagKind::failed);
+    CHECK(bad.out.hex == "zz");
+}
+
+TEST_CASE("walk tag leg: equal bytes are kept with no second hash", "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    LegRun leg;
+    leg.wrote = {WalkTagKind::kept, leg.first};
+    leg.run(key, ag::tag_binding_of(leg.first));
+    CHECK(leg.writes == 1);
+    CHECK(leg.confirms == 0);
+    CHECK(leg.out.tag == WalkTagKind::kept);
+    CHECK(leg.out.kind == WalkHashKind::ok);
+    CHECK(leg.out.hex == kHex);
+    CHECK(leg.out.before == leg.first); // the hash's own stamp: no set moved the file
+    CHECK(leg.out.after == leg.first);
+    CHECK(leg.phases == std::vector<WalkTagPhase>{WalkTagPhase::before_write});
+}
+
+TEST_CASE("walk tag leg: each refusal keeps the digest and the hash's own stamp", "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    for (const auto kind : {WalkTagKind::access_denied, WalkTagKind::read_only, WalkTagKind::ea_limit,
+                            WalkTagKind::unsupported, WalkTagKind::timeout, WalkTagKind::busy, WalkTagKind::failed}) {
+        CAPTURE(static_cast<int>(kind));
+        LegRun leg;
+        leg.wrote = {kind, {}};
+        leg.run(key, ag::tag_binding_of(leg.first));
+        CHECK(leg.writes == 1);
+        CHECK(leg.confirms == 0);
+        CHECK(leg.out.tag == kind);
+        CHECK(leg.out.kind == WalkHashKind::ok);
+        CHECK(leg.out.hex == kHex);
+        CHECK(leg.out.before == leg.first);
+    }
+}
+
+TEST_CASE("walk tag leg: a set tag is confirmed by a second hash whose stamp is the write's", "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    LegRun leg;
+    leg.run(key, ag::tag_binding_of(leg.first));
+    CHECK(leg.writes == 1);
+    CHECK(leg.confirms == 1);
+    CHECK(leg.out.tag == WalkTagKind::written);
+    CHECK(leg.out.kind == WalkHashKind::ok);
+    CHECK(leg.out.hex == kHex);
+    CHECK(leg.out.before == leg.wrote.stamp); // the stored stamp is the post-write one
+    CHECK(leg.out.after == leg.wrote.stamp);
+    CHECK_FALSE(leg.out.before == leg.first);
+    CHECK(leg.phases == std::vector<WalkTagPhase>{WalkTagPhase::before_write, WalkTagPhase::before_confirm});
+    CHECK(leg.value.size() == ft::kTagBytes); // the bytes handed to the write are a whole tag
+}
+
+TEST_CASE("walk tag leg: a confirming hash that is not the first answers its own kind", "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    const auto run = [&](WalkHashKind kind, std::string hex, bool moved) {
+        LegRun leg;
+        leg.again.kind = kind;
+        leg.again.hex = std::move(hex);
+        if (moved)
+            leg.again.stamp.size += 1;
+        leg.run(key, ag::tag_binding_of(leg.first));
+        return leg.out;
+    };
+    std::string other = kHex;
+    other[0] = '1';
+
+    const auto digest = run(WalkHashKind::ok, other, false);
+    CHECK(digest.kind == WalkHashKind::changed);
+    CHECK(digest.tag == WalkTagKind::changed);
+    CHECK(digest.hex.empty());
+    const auto stamp = run(WalkHashKind::ok, kHex, true);
+    CHECK(stamp.kind == WalkHashKind::changed);
+    CHECK(stamp.tag == WalkTagKind::changed);
+
+    const auto interrupted = run(WalkHashKind::interrupted, "", false);
+    CHECK(interrupted.kind == WalkHashKind::interrupted);
+    CHECK(interrupted.tag == WalkTagKind::interrupted);
+    CHECK(interrupted.hex.empty());
+
+    // a confirming hash that timed out drops the digest and leaves the tag as written: it is on the file
+    const auto timeout = run(WalkHashKind::timeout, "", false);
+    CHECK(timeout.kind == WalkHashKind::timeout);
+    CHECK(timeout.tag == WalkTagKind::written);
+    CHECK(timeout.hex.empty());
+    CHECK(timeout.before == FileStamp{});
+}
+
+TEST_CASE("walk tag leg: a write that moved the file or saw the stop flag drops the digest", "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    for (const auto& [wrote, want] : {std::pair{WalkTagKind::changed, WalkHashKind::changed},
+                                       std::pair{WalkTagKind::interrupted, WalkHashKind::interrupted}}) {
+        LegRun leg;
+        leg.wrote = {wrote, {}};
+        leg.run(key, ag::tag_binding_of(leg.first));
+        CHECK(leg.confirms == 0);
+        CHECK(leg.out.kind == want);
+        CHECK(leg.out.tag == wrote);
+        CHECK(leg.out.hex.empty());
+        CHECK(leg.out.after == FileStamp{});
+    }
+}
+
+TEST_CASE("walk tag leg: a write or a confirming hash that throws leaves the digest standing, tag failed",
+          "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    LegRun write;
+    write.throw_write = true;
+    write.run(key, ag::tag_binding_of(write.first));
+    CHECK(write.out.tag == WalkTagKind::failed);
+    CHECK(write.out.kind == WalkHashKind::ok);
+    CHECK(write.out.hex == kHex);
+    CHECK(write.confirms == 0);
+
+    LegRun confirm;
+    confirm.throw_confirm = true;
+    confirm.run(key, ag::tag_binding_of(confirm.first));
+    CHECK(confirm.out.tag == WalkTagKind::failed);
+    CHECK(confirm.out.kind == WalkHashKind::ok);
+    CHECK(confirm.out.hex == kHex);
+    CHECK(confirm.out.before == confirm.first);
+}
+
+TEST_CASE("walk tag leg: a binding whose volume differs from the write stamp's device number still confirms",
+          "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    LegRun leg;
+    REQUIRE(leg.wrote.stamp.dev != kVolume);
+    const auto binding = ag::tag_binding_of(leg.first, kVolume);
+    leg.run(key, binding);
+    CHECK(leg.out.tag == WalkTagKind::written);
+    CHECK(leg.out.kind == WalkHashKind::ok);
+    CHECK(leg.out.before == leg.wrote.stamp);
+    // the bytes written are sealed for the binding, not for the stamp's device number
+    ag::WalkTagAttr read;
+    read.state = ag::WalkTagAttrState::value;
+    read.value = leg.value;
+    read.stamp = leg.first;
+    CHECK(ag::walk_tag_lead_of(read, leg.first, binding, key).kind == WalkTagKind::lead);
+    CHECK(ag::walk_tag_lead_of(read, leg.first, ag::tag_binding_of(leg.first), key).kind == WalkTagKind::mismatch);
 }
