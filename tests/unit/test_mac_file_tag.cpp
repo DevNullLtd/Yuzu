@@ -17,6 +17,7 @@
 
 #include "mac_file_tag.hpp" // agents/core/src
 
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <functional>
@@ -24,6 +25,19 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#if defined(__APPLE__)
+#include "test_helpers.hpp"
+
+#include <yuzu/agent/scoped_fd.hpp>
+
+#include <fcntl.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+
+#include <filesystem>
+#include <fstream>
+#endif
 
 namespace ag = yuzu::agent;
 namespace mt = yuzu::agent::mac_tag;
@@ -450,3 +464,127 @@ TEST_CASE("mac file tag: a set or stamp that throws, or a post-set stamp that ca
     CHECK(lost.stamp == FileStamp{});
     CHECK(after.set_calls == 1);
 }
+
+TEST_CASE("mac file tag: a volume's UUID folds to one non-zero 64-bit identity", "[mac_file_tag][agent]") {
+    std::array<unsigned char, 16> zero{};
+    CHECK(mt::fold_volume_uuid(zero) == 0); // no UUID: no identity, so the volume is not tagged
+    std::array<unsigned char, 16> uuid{0x6B, 0xA7, 0xB8, 0x10, 0x9D, 0xAD, 0x41, 0xD1,
+                                       0x80, 0xB4, 0x00, 0xC0, 0x4F, 0xD4, 0x30, 0xC8};
+    CHECK(mt::fold_volume_uuid(uuid) == (0x6BA7B8109DAD41D1ULL ^ 0x80B400C04FD430C8ULL));
+    // either half moves the identity
+    auto first = uuid;
+    first[0] ^= 1;
+    auto second = uuid;
+    second[15] ^= 1;
+    CHECK(mt::fold_volume_uuid(first) != mt::fold_volume_uuid(uuid));
+    CHECK(mt::fold_volume_uuid(second) != mt::fold_volume_uuid(uuid));
+}
+
+#if defined(__APPLE__)
+
+namespace {
+
+/// A temp directory and one file in it, held open read-write. `apfs` is false when the directory's volume is not
+/// APFS (the real rows then SKIP, naming the filesystem: a temp directory is not always APFS and the unit tests
+/// never require one).
+struct RealFile {
+    yuzu::test::TempDir dir{"yuzu_test_mac_tag_"};
+    std::filesystem::path path;
+    ag::ScopedFd fd;
+    std::string fs;
+
+    RealFile() {
+        std::filesystem::create_directories(dir.path);
+        path = dir.path / "tagged.bin";
+        std::ofstream{path, std::ios::binary} << "some file content";
+        fd = ag::ScopedFd{::open(path.c_str(), O_RDWR)};
+        fs = mt::FdTagOps{fd.get()}.volume().fs;
+    }
+    [[nodiscard]] mt::FdTagOps ops() const { return mt::FdTagOps{fd.get()}; }
+    [[nodiscard]] bool apfs() const { return fs == "apfs"; }
+};
+
+} // namespace
+
+TEST_CASE("mac file tag [real]: the descriptor's volume facts for a file and a directory", "[mac_file_tag][real]") {
+    RealFile f;
+    REQUIRE(f.fd.get() >= 0);
+    if (!f.apfs())
+        SKIP("the temp directory is on " + f.fs + ", not apfs");
+    const auto file = f.ops().volume();
+    CHECK(file.read);
+    CHECK(file.regular);
+    CHECK(file.fs == "apfs");
+    CHECK_FALSE(file.read_only);
+    CHECK(file.id != 0);
+    CHECK(mt::mac_tag_refusal_of(file, true) == WalkTagKind::none);
+
+    ag::ScopedFd dir{::open(f.dir.path.c_str(), O_RDONLY)};
+    REQUIRE(dir.get() >= 0);
+    const auto directory = mt::FdTagOps{dir.get()}.volume();
+    CHECK(directory.read);
+    CHECK_FALSE(directory.regular);
+    CHECK(directory.id == file.id); // the same volume: the identity is the volume's, not the file's
+    CHECK(mt::mac_tag_refusal_of(directory, false) == WalkTagKind::failed);
+
+    // a descriptor that is not open is not read
+    CHECK_FALSE(mt::FdTagOps{-1}.volume().read);
+}
+
+TEST_CASE("mac file tag [real]: a tag round-trips and a foreign attribute beside it is unchanged",
+          "[mac_file_tag][real]") {
+    RealFile f;
+    REQUIRE(f.fd.get() >= 0);
+    if (!f.apfs())
+        SKIP("the temp directory is on " + f.fs + ", not apfs");
+    const std::string foreign = "com.yuzu.test.foreign";
+    const std::string foreign_bytes = "not ours \x01\x02";
+    REQUIRE(::fsetxattr(f.fd.get(), foreign.c_str(), foreign_bytes.data(), foreign_bytes.size(), 0, 0) == 0);
+
+    auto ops = f.ops();
+    CHECK(mt::read_tag(ops).state == WalkTagAttrState::absent);
+
+    const auto hashed = *ops.stamp();
+    const auto wrote = mt::write_tag(ops, kValue, hashed, nullptr, ops.now() + std::chrono::seconds{30});
+    REQUIRE(wrote.kind == WalkTagKind::written);
+    CHECK(wrote.stamp == *ops.stamp()); // the post-set stamp is the file's stamp now, change time included
+    CHECK(wrote.stamp.ctime_s * 1000000000 + wrote.stamp.ctime_ns >= hashed.ctime_s * 1000000000 + hashed.ctime_ns);
+
+    const auto read = mt::read_tag(ops);
+    CHECK(read.state == WalkTagAttrState::value);
+    CHECK(read.value == kValue);
+    CHECK(read.stamp == wrote.stamp);
+
+    // the attribute beside ours is byte-equal
+    std::array<char, 64> back{};
+    const auto n = ::fgetxattr(f.fd.get(), foreign.c_str(), back.data(), back.size(), 0, 0);
+    REQUIRE(n == static_cast<ssize_t>(foreign_bytes.size()));
+    CHECK(std::string(back.data(), static_cast<std::size_t>(n)) == foreign_bytes);
+
+    // the retry over the file as it is now sets nothing
+    const auto kept = mt::write_tag(ops, kValue, *ops.stamp(), nullptr, ops.now() + std::chrono::seconds{30});
+    CHECK(kept.kind == WalkTagKind::kept);
+}
+
+TEST_CASE("mac file tag [real]: an over-cap value under the tag's name reads oversize and a write replaces it",
+          "[mac_file_tag][real]") {
+    RealFile f;
+    REQUIRE(f.fd.get() >= 0);
+    if (!f.apfs())
+        SKIP("the temp directory is on " + f.fs + ", not apfs");
+    const std::string big(200, 'b');
+    REQUIRE(::fsetxattr(f.fd.get(), std::string{mt::kMacFileTagName}.c_str(), big.data(), big.size(), 0, 0) == 0);
+
+    auto ops = f.ops();
+    const auto read = mt::read_tag(ops);
+    CHECK(read.state == WalkTagAttrState::oversize);
+    CHECK(read.value.empty());
+
+    const auto wrote = mt::write_tag(ops, kValue, *ops.stamp(), nullptr, ops.now() + std::chrono::seconds{30});
+    CHECK(wrote.kind == WalkTagKind::written);
+    const auto again = mt::read_tag(ops);
+    CHECK(again.state == WalkTagAttrState::value);
+    CHECK(again.value == kValue);
+}
+
+#endif // __APPLE__

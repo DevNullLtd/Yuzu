@@ -45,8 +45,20 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+
+#if defined(__APPLE__)
+#include <bounded_file_hash.hpp> // HashClock: the clock a hash's deadline reads
+#include <fs_walk_posix.hpp>     // content_stamp: the device number as fstat reports it
+
+#include <sys/attr.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/xattr.h>
+#include <type_traits>
+#endif
 
 namespace yuzu::agent::mac_tag {
 
@@ -93,6 +105,18 @@ struct MacTagVolume {
     if (writing && volume.read_only)
         return WalkTagKind::read_only;
     return WalkTagKind::none;
+}
+
+/// A volume's 16-byte UUID as the 64-bit identity a tag's binding carries: the two halves, each read big-endian,
+/// xor-ed. 0 is never an identity (a volume with no UUID reads as 0 and is not tagged).
+[[nodiscard]] constexpr std::uint64_t fold_volume_uuid(std::span<const unsigned char, 16> uuid) noexcept {
+    std::uint64_t high = 0;
+    std::uint64_t low = 0;
+    for (std::size_t i = 0; i < 8; ++i) {
+        high = (high << 8) | uuid[i];
+        low = (low << 8) | uuid[8 + i];
+    }
+    return high ^ low;
 }
 
 /// The closed kind of the errno of a refused set: the account's rights (EACCES, EPERM), a read-only volume
@@ -200,5 +224,58 @@ template <class Ops>
         return {};
     }
 }
+
+#if defined(__APPLE__)
+
+static_assert(std::is_same_v<Clock, yuzu::shared::HashClock>);
+
+/// The real calls, on the descriptor the walk's worker holds: fgetxattr, fsetxattr, fstat, fstatfs and
+/// fgetattrlist take the descriptor and never a path, and neither the name nor a flag is a parameter. The
+/// descriptor is the caller's: this type owns nothing and closes nothing.
+struct FdTagOps {
+    int fd = -1;
+
+    [[nodiscard]] XattrGet get(unsigned char* buffer, std::size_t size) const noexcept {
+        const ssize_t n = ::fgetxattr(fd, kMacFileTagName.data(), buffer, size, 0, 0);
+        return {static_cast<std::ptrdiff_t>(n), n < 0 ? errno : 0};
+    }
+
+    /// 0, or the errno of the refused set.
+    [[nodiscard]] int set(std::string_view value) const noexcept {
+        return ::fsetxattr(fd, kMacFileTagName.data(), value.data(), value.size(), 0, 0) == 0 ? 0 : errno;
+    }
+
+    [[nodiscard]] std::optional<yuzu::shared::fs_read::FileStamp> stamp() const {
+        return yuzu::shared::fs_walk::content_stamp(fd);
+    }
+
+    [[nodiscard]] Clock::time_point now() const noexcept { return yuzu::shared::HashClock::now(); }
+
+    /// What the descriptor says about its volume. `read` is false when fstat or fstatfs failed. `id` is the
+    /// volume's UUID (fgetattrlist on the descriptor) folded to 64 bits, 0 when it cannot be read.
+    [[nodiscard]] MacTagVolume volume() const noexcept {
+        MacTagVolume out;
+        struct stat st {};
+        struct statfs fs {};
+        if (::fstat(fd, &st) != 0 || ::fstatfs(fd, &fs) != 0)
+            return out;
+        out.read = true;
+        out.regular = S_ISREG(st.st_mode);
+        out.fs = fs.f_fstypename;
+        out.read_only = (fs.f_flags & MNT_RDONLY) != 0;
+        struct attrlist wanted {};
+        wanted.bitmapcount = ATTR_BIT_MAP_COUNT;
+        wanted.volattr = ATTR_VOL_INFO | ATTR_VOL_UUID;
+        struct {
+            std::uint32_t length;
+            unsigned char uuid[16];
+        } reply{};
+        if (::fgetattrlist(fd, &wanted, &reply, sizeof reply, 0) == 0 && reply.length >= sizeof reply)
+            out.id = fold_volume_uuid(std::span<const unsigned char, 16>{reply.uuid});
+        return out;
+    }
+};
+
+#endif // __APPLE__
 
 } // namespace yuzu::agent::mac_tag
