@@ -39,7 +39,7 @@ three signals.
 | A 2xx status line was read but the body was over the cap, truncated, unreadable or encoded | Success |
 | A complete 429 response, or any answer the sender read as a throttle (for example a 503 that carries a `Retry-After`) | Neutral |
 | A refusal by the sender's own policy or capacity (an invalid request, a destination the guard refused, a busy resolver, a local resource limit, a deadline that ran out before the connect) | Neutral |
-| A 2xx answer before the body was acknowledged, an unrecognised outcome, or a status outside 100 to 599 | Neutral |
+| A 2xx answer before the body was acknowledged, an unrecognised outcome, or a status outside 200 to 599 | Neutral |
 | Anything that stops a send before it starts: a paused or denied connection, an unknown authority, a claim that is too short, an unavailable audit store, a spacing or quota hold, a lost leadership, a stop request | no signal |
 
 What the three signals do:
@@ -109,15 +109,16 @@ read or opened. A deferred request:
   open out of the claim, so no attempt number is added, no due time is rewritten and the request
   keeps the state and reason its last attempt gave it;
 - can still be claimed and given back in one rare race: the breaker opens between the moment the
-  claim loop reads its list and the moment the claim is made, or a connection has more than one
-  claim in flight in a later release. That claim is returned unsent to `retry_wait` with the reason
-  `paced`, due when the wait ends (at least one second), with no audit row. This case does add one
+  claim loop reads its list and the moment the claim is made. That claim is returned unsent to
+  `retry_wait` with the reason `paced` (the stored reason is kept when an audit row is still owed),
+  due when the wait ends (at least one second), with no audit row. This case does add one
   to the attempt number, as every claim does; it is not refunded. See the attempt counter in the
   [sender's known limits](outbound-sender.md).
 
 A paused connection that is also open is deferred as open. When the wait ends, the test request
 meets the pause and goes back unsent, without counting; pause and resume do not
-reset the breaker, and a pause wins over it.
+reset the breaker. While the breaker is open and its wait has not ended, the breaker answers
+first; once the wait has ended, the pause wins.
 
 A host or credential edit does not reset the breaker either. The worst case is the longest open wait
 of four minutes.

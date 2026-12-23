@@ -209,7 +209,7 @@ seconds), then sends one request to test the vendor. A request left waiting is n
 attempted and gets no `attempt` row. There is nothing to configure and no manual reset. See
 [outbound circuit breaker](../outbound-circuit-breaker.md).
 
-- **Metrics:** four series are created at 0 on every replica:
+- **Metrics:** four metrics (nine series) are created at 0 on every replica:
   `yuzu_server_outbound_circuit_transitions_total{to}`,
   `yuzu_server_outbound_circuit_signals_total{signal}`,
   `yuzu_server_outbound_circuit_deferred_total` and the gauge

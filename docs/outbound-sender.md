@@ -241,7 +241,7 @@ else is sent to that connection until the test has a result; a success closes th
 throttle answer (429, or any answer read as a throttle) counts for nothing. The check sits at step 2b,
 before anything is read, so nothing is sent while the breaker is open.
 
-Pause wins over the breaker, and a pause, a resume or an edit does not reset it. The state is lost
+A pause, a resume or an edit does not reset the breaker. While the breaker is open and its wait has not ended, the breaker answers first; once the wait has ended, a pause wins over it. The state is lost
 on a restart or a change of leader (the new leader starts closed), and a request's own expiry still
 ends it `expired` while it waits. The breaker is checked once per claim and never held across a send
 or a store call. If it fails itself, the send goes ahead as if there were no breaker. The page
