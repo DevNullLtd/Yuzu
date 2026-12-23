@@ -845,6 +845,24 @@ TEST_CASE("a trust settings dictionary flattens to canonical text and an empty a
     CHECK(text.size() <= yuzu::agent::kMaxKeychainPiecedPropBytes);
     CHECK(text.starts_with("k00="));
     CHECK(text.back() == 'v');
+    // the bound is on the text: a pair that fills it alone is whole (the first pair has no `;` before it), one octet more is cut
+    constexpr std::size_t kCeiling = yuzu::agent::kMaxKeychainPiecedPropBytes;
+    cut = false;
+    const std::string exact = flatten_trust_constraint(KV{{"k", std::string(kCeiling - 2, 'v')}}, &cut);
+    CHECK_FALSE(cut);
+    CHECK(exact.size() == kCeiling);
+    cut = false;
+    CHECK(flatten_trust_constraint(KV{{"k", std::string(kCeiling - 1, 'v')}}, &cut).empty());
+    CHECK(cut);
+    // the second pair is charged its `;`: two pairs that fill the bound exactly are whole, one octet more drops the second
+    cut = false;
+    const std::string both = flatten_trust_constraint(KV{{"a", std::string(1000, 'v')}, {"b", std::string(kCeiling - 1000 - 5, 'v')}}, &cut);
+    CHECK_FALSE(cut);
+    CHECK(both.size() == kCeiling);
+    cut = false;
+    const std::string first_only = flatten_trust_constraint(KV{{"a", std::string(1000, 'v')}, {"b", std::string(kCeiling - 1000 - 4, 'v')}}, &cut);
+    CHECK(cut);
+    CHECK(first_only == "a=" + std::string(1000, 'v'));
 }
 
 TEST_CASE("keychain text rule: a text up to 64 KiB is always kept, a longer one while the certificate's long texts fit 4 MiB",

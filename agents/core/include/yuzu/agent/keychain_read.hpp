@@ -527,14 +527,15 @@ struct ListCut {
 }
 
 /// One constraint dictionary as canonical text: its keys in alphabetical order, `key=value` joined by `;`,
-/// at most kMaxKeychainPiecedPropBytes (cut at a pair boundary; `cut` says so).
+/// at most kMaxKeychainPiecedPropBytes (cut at a pair boundary; `cut` says so). A pair is charged its own bytes and the
+/// `;` before it, which the first pair has none of: a text of exactly the ceiling is whole.
 [[nodiscard]] inline std::string flatten_trust_constraint(std::vector<std::pair<std::string, std::string>> kv,
                                                           bool* cut = nullptr) {
     std::ranges::sort(kv, [](const auto& a, const auto& b) { return a.first < b.first; });
     std::string out;
     for (const auto& [k, v] : kv) {
         const std::string pair = k + "=" + escape_trust_value(v);
-        if (out.size() + pair.size() + 1 > kMaxKeychainPiecedPropBytes) {
+        if (out.size() + pair.size() + (out.empty() ? 0 : 1) > kMaxKeychainPiecedPropBytes) {
             if (cut)
                 *cut = true;
             break;
