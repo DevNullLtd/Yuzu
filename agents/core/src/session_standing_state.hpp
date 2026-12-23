@@ -304,6 +304,9 @@ inline constexpr std::string_view kRetentionAnchorKey = "standing_retention";
 inline constexpr std::size_t kMaxUserKeyBytes = 128;
 inline constexpr std::int64_t kSecondsPerDay = 86400;
 
+/// Standing collectors switched on at once on one device; one more is refused.
+inline constexpr std::size_t kMaxStandingCollectors = 4;
+
 /// What the switch action was asked for.
 enum class Switch { on, off };
 

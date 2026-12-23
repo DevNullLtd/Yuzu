@@ -13,6 +13,7 @@
 
 #include "command_frames.hpp"
 #include "session_bridge_win_rules.hpp"
+#include "session_standing_state.hpp"
 #include "session_stream_state.hpp"
 
 #include <session_bridge_wire.hpp>
@@ -50,6 +51,7 @@ static_assert(std::size(kBridgeEventNames) ==
 namespace {
 
 namespace wire = yuzu::shared::session_wire;
+namespace standing = yuzu::agent::standing;
 using SteadyTime = std::chrono::steady_clock::time_point;
 
 constexpr std::string_view kStreamPrefix = "stream/";
@@ -380,6 +382,10 @@ struct SessionBridge::Impl {
     std::int64_t last_list_w{0}; // the wall second of that listing
     bool listed_once{false};
 
+    // Standing collectors: guarded by smu.
+    standing::Wants standing_wanted;       // the switches that are on, by `<plugin>.<collector>`
+    std::size_t standing_unreadable{0};    // stored switches that could not be read: kept, counted, off
+
     SteadyTime now() const { return env.steady(); }
 
     void count(BridgeEvent event, std::size_t n = 1) {
@@ -418,6 +424,8 @@ struct SessionBridge::Impl {
     RouteReply not_found(const stream::Selector& sel) const;
     RouteReply result(const RouteRequest& request);
     RouteReply cancel(const RouteRequest& request);
+    RouteReply standing_switch(const RouteRequest& request, const YuzuSessionCollector& collector);
+    bool delete_key_locked(const std::string& key);
     std::vector<std::string> replay_rows(std::string_view command_id, bool is_replay_stored);
 
     bool await_loaded(std::unique_lock<std::mutex>& lock, SteadyTime until);
@@ -1003,6 +1011,34 @@ stream::OpenSet SessionBridge::Impl::refresh_open_locked(std::int64_t now_w) {
 }
 
 bool SessionBridge::Impl::try_load_locked(std::int64_t now_w, SteadyTime now_s) {
+    // The switches first: a store that cannot be read at all is not loaded.
+    const auto switches = store.list_keys_sized(kBridgeKvNamespace, standing::kStandingPrefix);
+    if (!switches) {
+        count(BridgeEvent::store_failed);
+        return false;
+    }
+    standing::Wants wanted;
+    std::size_t unreadable = 0;
+    for (const auto& k : *switches) {
+        const auto body = store.get_entry(kBridgeKvNamespace, k.key);
+        if (!body) {
+            count(BridgeEvent::store_failed);
+            return false;
+        }
+        if (!*body)
+            continue;
+        const std::string name = k.key.substr(standing::kStandingPrefix.size());
+        const auto w = standing::wanted_from_json(**body);
+        if (w && wanted.size() < standing::kMaxStandingCollectors)
+            wanted.emplace(name, *w);
+        else {
+            count(BridgeEvent::store_failed); // kept in the store, counted, and the collector is off
+            ++unreadable;
+        }
+    }
+    standing_wanted = std::move(wanted);
+    standing_unreadable = unreadable;
+
     const auto keys = store.list_keys_sized(kBridgeKvNamespace, kStreamPrefix);
     if (!keys) {
         count(BridgeEvent::store_failed);
@@ -1791,7 +1827,70 @@ RouteReply SessionBridge::Impl::result(const RouteRequest& request) {
     return reply;
 }
 
+/// A key deleted, or found not to be there. del_keys answers the count it deleted: zero is a failure
+/// or an absent key, and a read says which.
+bool SessionBridge::Impl::delete_key_locked(const std::string& key) {
+    if (store.del_keys(kBridgeKvNamespace, {key}) > 0)
+        return true;
+    const auto left = store.get_entry(kBridgeKvNamespace, key);
+    return left && !*left;
+}
+
+/// The switch of a standing collector: state=on writes its key and state=off deletes it, and the
+/// bridge looks at the sessions again. The store is changed first: a failure changes nothing here
+/// and answers a typed error, and what the store holds is what a restart resumes.
+RouteReply SessionBridge::Impl::standing_switch(const RouteRequest& request,
+                                                const YuzuSessionCollector& collector) {
+    const auto state = standing::parse_switch(request.params);
+    if (!state)
+        return {1, {"error|bad_param|state"}, YUZU_RESULT_STATUS_CONSTRAINED,
+                YUZU_RESULT_COMPLETENESS_PARTIAL, "bridge:bad_request"};
+    const std::string name = standing::collector_name(request.descriptor->name, collector.name);
+    RouteReply reply;
+    {
+        std::unique_lock lock(smu);
+        if (!await_loaded(lock, now() + kStoreWait))
+            return store_unavailable_reply();
+        const auto it = standing_wanted.find(name);
+        const bool was_on = it != standing_wanted.end();
+        if (*state == standing::Switch::on) {
+            if (!was_on) {
+                if (standing_wanted.size() >= standing::kMaxStandingCollectors) {
+                    count(BridgeEvent::admission_refused);
+                    return error_reply("too many standing collectors (limit 4)",
+                                       YUZU_RESULT_STATUS_CONSTRAINED,
+                                       YUZU_RESULT_COMPLETENESS_PARTIAL, "bridge:store_full");
+                }
+                const standing::Wanted wanted{env.wall()};
+                if (!store.set(kBridgeKvNamespace, standing::standing_key(name),
+                               standing::wanted_to_json(wanted))) {
+                    count(BridgeEvent::store_failed);
+                    return store_unavailable_reply();
+                }
+                standing_wanted.emplace(name, wanted);
+            }
+            reply = ok_reply({"state|on|" + std::to_string(standing_wanted.at(name).since),
+                              was_on ? "status|unchanged" : "status|changed"});
+        } else {
+            if (was_on) {
+                if (!delete_key_locked(standing::standing_key(name))) {
+                    count(BridgeEvent::store_failed);
+                    return store_unavailable_reply();
+                }
+                standing_wanted.erase(name);
+            }
+            reply = ok_reply({"state|off|0", was_on ? "status|changed" : "status|unchanged"});
+        }
+    }
+    wake_timer(true);
+    return reply;
+}
+
 RouteReply SessionBridge::Impl::cancel(const RouteRequest& request) {
+    const SessionDeclarations decl = session_declarations(request.descriptor);
+    if (const auto* c = find_collector_for_action(decl, request.action, kHostSessionOs);
+        c != nullptr && is_standing_collector(decl, *c))
+        return standing_switch(request, *c);
     const auto sel = stream::parse_selector(request.params);
     if (!sel)
         return bad_request_reply("give stream_id or survey_command_id");

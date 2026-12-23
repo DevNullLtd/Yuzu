@@ -11,6 +11,7 @@
 #include "local_dispatcher.hpp"
 #include "session_bridge.hpp"
 #include "session_helper.hpp"
+#include "session_standing_state.hpp"
 #include "session_stream_state.hpp"
 #include "test_helpers.hpp"
 #include "test_getenv.hpp"
@@ -46,6 +47,7 @@
 using namespace yuzu::agent;
 using namespace std::chrono_literals;
 namespace wire = yuzu::shared::session_wire;
+namespace standing = yuzu::agent::standing;
 
 namespace {
 
@@ -309,13 +311,16 @@ SessionListing console_and_background() {
 }
 
 // A plugin with a survey: the action `ask` may take an answer window, and `ask_collector` serves it.
-const char* const kSurveyActions[] = {"ask", "local", "ask_result", "ask_cancel", nullptr};
+const char* const kSurveyActions[] = {"ask",         "local",       "ask_result",
+                                      "ask_cancel",  "tick_result", "tick_switch", nullptr};
 const YuzuSessionAction kSurveyActionTable[] = {{"ask", kHostSessionOs, 30, "ask_collector"}};
 int unused_collect(YuzuPluginContext*, YuzuStreamContext*, const YuzuParam*, size_t) {
     return YUZU_COLLECT_DONE; // only a helper ever runs it
 }
+// `tick` is a standing collector: no session action names it, and its cancel action is its switch.
 const YuzuSessionCollector kSurveyCollectors[] = {
-    {"ask_collector", kHostSessionOs, unused_collect, "ask_result", "ask_cancel"}};
+    {"ask_collector", kHostSessionOs, unused_collect, "ask_result", "ask_cancel"},
+    {"tick", kHostSessionOs, unused_collect, "tick_result", "tick_switch"}};
 
 const YuzuPluginDescriptor* survey_plugin() {
     static const YuzuPluginDescriptor descriptor = [] {
@@ -327,7 +332,7 @@ const YuzuPluginDescriptor* survey_plugin() {
         d.session_actions = kSurveyActionTable;
         d.session_action_count = 1;
         d.session_collectors = kSurveyCollectors;
-        d.session_collector_count = 1;
+        d.session_collector_count = 2;
         d.session_storage_keys = kStorageKeys;
         return d;
     }();
@@ -421,6 +426,19 @@ struct Harness {
     }
     RouteReply cancel(std::vector<YuzuParam> selector) {
         return bridge->route({RouteKind::stream_cancel, survey_plugin(), "ask_cancel", selector, "cmd-c"});
+    }
+    // ── Standing collector `tick` of the survey plugin ──
+    RouteReply tick_switch(std::vector<YuzuParam> params) {
+        return bridge->route({RouteKind::stream_cancel, survey_plugin(), "tick_switch", params, "cmd-t"});
+    }
+    RouteReply tick_on() { return tick_switch({{"state", "on"}}); }
+    RouteReply tick_off() { return tick_switch({{"state", "off"}}); }
+    RouteReply tick_result(std::vector<YuzuParam> params = {}) {
+        return bridge->route({RouteKind::stream_result, survey_plugin(), "tick_result", params, "cmd-tr"});
+    }
+    std::optional<std::string> stored(const std::string& key) {
+        const auto body = store.get_entry(kBridgeKvNamespace, key);
+        return body ? *body : std::optional<std::string>{};
     }
     RouteReply result_of(const std::string& id) { return result({{"stream_id", id.c_str()}}); }
     RouteReply cancel_of(const std::string& id) { return cancel({{"stream_id", id.c_str()}}); }
@@ -2950,4 +2968,120 @@ TEST_CASE("session bridge: the daemon never runs a session action itself",
     CHECK(g_executed == 1);
     h.bridge.reset(); // the router never outlives its bridge
     CHECK(session_router() == nullptr);
+}
+
+
+// ── Standing collectors: the switch ──────────────────────────────────────────
+
+namespace {
+constexpr const char* kTickKey = "standing/survey_plugin.tick";
+} // namespace
+
+TEST_CASE("standing: switch on writes the key; on twice is unchanged", "[session_bridge][standing]") {
+    Harness h;
+    CHECK_FALSE(h.stored(kTickKey));
+    const auto first = h.tick_on();
+    CHECK(first.rc == 0);
+    CHECK(first.status == YUZU_RESULT_STATUS_OK);
+    CHECK(first.lines == std::vector<std::string>{"state|on|1800000000", "status|changed"});
+    const auto stored = h.stored(kTickKey);
+    REQUIRE(stored);
+    CHECK(standing::wanted_from_json(*stored)->since == 1'800'000'000);
+    advance(60s);
+    const auto again = h.tick_on();
+    CHECK(again.lines == std::vector<std::string>{"state|on|1800000000", "status|unchanged"});
+    CHECK(h.stored(kTickKey) == stored);
+}
+
+TEST_CASE("standing: switch off deletes the key; off twice is unchanged", "[session_bridge][standing]") {
+    Harness h;
+    const auto never = h.tick_off();
+    CHECK(never.lines == std::vector<std::string>{"state|off|0", "status|unchanged"});
+    REQUIRE(h.tick_on().rc == 0);
+    const auto off = h.tick_off();
+    CHECK(off.rc == 0);
+    CHECK(off.lines == std::vector<std::string>{"state|off|0", "status|changed"});
+    CHECK_FALSE(h.stored(kTickKey));
+    CHECK(h.tick_off().lines == std::vector<std::string>{"state|off|0", "status|unchanged"});
+}
+
+TEST_CASE("standing: a bad state parameter is error|bad_param|state and changes nothing",
+          "[session_bridge][standing]") {
+    Harness h;
+    for (auto params : {std::vector<YuzuParam>{}, std::vector<YuzuParam>{{"state", "maybe"}},
+                        std::vector<YuzuParam>{{"state", "on"}, {"x", "1"}}}) {
+        const auto reply = h.tick_switch(params);
+        CHECK(reply.rc == 1);
+        CHECK(reply.lines == std::vector<std::string>{"error|bad_param|state"});
+        CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK_FALSE(h.stored(kTickKey));
+    }
+}
+
+TEST_CASE("standing: a fifth standing collector is refused", "[session_bridge][standing]") {
+    Harness h{one_user(), {}, [](yuzu::test::FakeJournalStore& store) {
+                  for (const char* name : {"a.one", "a.two", "a.three", "a.four"})
+                      REQUIRE(store.set(std::string{kBridgeKvNamespace},
+                                        std::string{"standing/"} + name,
+                                        standing::wanted_to_json({1'700'000'000})));
+              }};
+    const auto refused = h.tick_on();
+    CHECK(refused.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(refused.rc == 1);
+    CHECK(h.events("admission_refused") == 1);
+    CHECK_FALSE(h.stored(kTickKey));
+}
+
+TEST_CASE("standing: a store failure on the switch changes nothing", "[session_bridge][standing]") {
+    Harness h;
+    h.store.on_set = [](std::string_view, std::string_view key) -> std::optional<bool> {
+        return key == kTickKey ? std::optional<bool>{false} : std::nullopt;
+    };
+    const auto failed = h.tick_on();
+    CHECK(failed.rc == 1);
+    CHECK(failed.status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    CHECK_FALSE(h.stored(kTickKey));
+    CHECK(h.events("store_failed") >= 1);
+    h.store.on_set = nullptr;
+    CHECK(h.tick_on().lines.back() == "status|changed"); // the failure left no half-state
+
+    // A delete the store refuses leaves the switch on.
+    h.store.on_del_keys = [](std::string_view) -> std::optional<int> { return 0; };
+    const auto stuck = h.tick_off();
+    CHECK(stuck.status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    CHECK(h.stored(kTickKey));
+    h.store.on_del_keys = nullptr;
+    CHECK(h.tick_off().lines.back() == "status|changed");
+}
+
+TEST_CASE("standing: a restart of the bridge on the same store resumes the switch",
+          "[session_bridge][standing]") {
+    Harness h;
+    REQUIRE(h.tick_on().rc == 0);
+    h.restart();
+    const auto again = h.tick_on();
+    CHECK(again.lines == std::vector<std::string>{"state|on|1800000000", "status|unchanged"});
+    h.restart();
+    REQUIRE(h.tick_off().lines.back() == "status|changed");
+    h.restart();
+    CHECK(h.tick_off().lines.back() == "status|unchanged");
+}
+
+TEST_CASE("standing: an unreadable stored switch is kept and counted, and the collector is off",
+          "[session_bridge][standing]") {
+    Harness h{one_user(), {}, [](yuzu::test::FakeJournalStore& store) {
+                  REQUIRE(store.set(std::string{kBridgeKvNamespace}, kTickKey, "garbage"));
+              }};
+    CHECK(h.events("store_failed") >= 1);
+    CHECK(h.stored(kTickKey) == std::optional<std::string>{"garbage"});
+    CHECK(h.tick_off().lines.back() == "status|unchanged"); // off, and left as it was
+    CHECK(h.tick_on().lines.back() == "status|changed");    // a fresh switch replaces it
+}
+
+TEST_CASE("standing: a survey collector's cancel action is not the switch", "[session_bridge][standing]") {
+    Harness h;
+    const auto reply = h.cancel({{"state", "on"}});
+    CHECK(reply.rc == 1);
+    CHECK(reply.lines == std::vector<std::string>{"status|error|give stream_id or survey_command_id"});
+    CHECK_FALSE(h.stored(kTickKey));
 }
