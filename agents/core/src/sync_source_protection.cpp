@@ -179,4 +179,36 @@ ProtectionSection parse_protection_rows(std::string_view section, std::string_vi
     return out;
 }
 
+ProtectionSection protection_section_of(bool loaded, bool enabled,
+                                        const LocalDispatcher::Result& r, std::string_view section,
+                                        std::string_view action) {
+    if (!enabled)
+        return status_only("disabled", "switched_off");
+    if (!loaded)
+        return status_only("unavailable", "agent:plugin_not_loaded");
+    if (r.rc != 0)
+        return status_only("unavailable", std::string_view(r.captured).starts_with("unknown action")
+                                              ? "agent:action_absent"
+                                              : "agent:rc=" + std::to_string(r.rc));
+    if (r.truncated)
+        return status_only("unavailable", "agent:truncated");
+    switch (r.result_status) {
+    case YUZU_RESULT_STATUS_UNAVAILABLE:
+        return status_only("unavailable", r.result_provenance);
+    case YUZU_RESULT_STATUS_PERMISSION_DENIED:
+        return status_only("permission_denied", r.result_provenance);
+    case YUZU_RESULT_STATUS_CONSTRAINED:
+        return status_only("constrained", r.result_provenance);
+    default:
+        break;
+    }
+    if (r.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL)
+        return status_only("constrained",
+                           r.result_provenance.empty() ? "agent:partial" : r.result_provenance);
+    if (r.result_status != YUZU_RESULT_STATUS_OK ||
+        r.result_completeness != YUZU_RESULT_COMPLETENESS_FULL)
+        return status_only("unavailable", "agent:result_undeclared");
+    return parse_protection_rows(section, action, r.captured);
+}
+
 } // namespace yuzu::agent

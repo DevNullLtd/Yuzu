@@ -12,11 +12,14 @@
 
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace yuzu::shared;
 using yuzu::agent::parse_protection_rows;
 using yuzu::agent::ProtectionSection;
+using yuzu::agent::protection_section_of;
+using yuzu::agent::LocalDispatcher;
 
 TEST_CASE("protection schema: volume ids a plugin may report", "[sync][protection][schema]") {
     const auto id = GENERATE(as<std::string>{}, "C:", "z:", "sda3", "dm-0", "disk3s1",
@@ -344,4 +347,107 @@ TEST_CASE("protection parse: constrained and unsupported encryption answers are 
     CHECK(u.level == "unsupported");
     CHECK(u.reason == "os:no_encryption");
     CHECK(u.rows.empty());
+}
+
+// ── typed result precedence ─────────────────────────────────────────────────
+
+namespace {
+LocalDispatcher::Result answer(std::string text, YuzuResultStatus st, YuzuResultCompleteness c,
+                               std::string provenance = {}) {
+    LocalDispatcher::Result r;
+    r.captured = std::move(text);
+    r.result_status = st;
+    r.result_completeness = c;
+    r.result_provenance = std::move(provenance);
+    return r;
+}
+const std::string kGoodProducts = std::string(kProductsOk) + "av_product|A|enabled\n";
+ProtectionSection products_of(const LocalDispatcher::Result& r, bool loaded = true,
+                              bool enabled = true) {
+    return protection_section_of(loaded, enabled, r, "av_product", "products");
+}
+void expect(const ProtectionSection& s, std::string_view level, std::string_view reason,
+            bool rows = false) {
+    CHECK(s.level == level);
+    CHECK(s.reason == reason);
+    CHECK(s.rows.empty() == !rows);
+}
+} // namespace
+
+TEST_CASE("protection section: the rungs of the typed result, one case each",
+          "[sync][protection][typed]") {
+    const auto ok_full = answer(kGoodProducts, YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL);
+    expect(products_of(ok_full, true, false), "disabled", "switched_off");
+    expect(products_of(ok_full, false, true), "unavailable", "agent:plugin_not_loaded");
+
+    auto rc = ok_full;
+    rc.rc = 3;
+    expect(products_of(rc), "unavailable", "agent:rc=3");
+    rc.rc = 1;
+    rc.captured = "unknown action: products";
+    expect(products_of(rc), "unavailable", "agent:action_absent");
+
+    auto cut = ok_full;
+    cut.truncated = true;
+    expect(products_of(cut), "unavailable", "agent:truncated");
+
+    expect(products_of(answer(kGoodProducts, YUZU_RESULT_STATUS_UNAVAILABLE,
+                              YUZU_RESULT_COMPLETENESS_FULL, "wmi:down")),
+           "unavailable", "wmi:down");
+    expect(products_of(answer(kGoodProducts, YUZU_RESULT_STATUS_PERMISSION_DENIED,
+                              YUZU_RESULT_COMPLETENESS_FULL, "host:denied")),
+           "permission_denied", "host:denied");
+    expect(products_of(answer(kGoodProducts, YUZU_RESULT_STATUS_CONSTRAINED,
+                              YUZU_RESULT_COMPLETENESS_FULL, "host:limited")),
+           "constrained", "host:limited");
+    expect(products_of(answer(kGoodProducts, YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              "wsc:truncated")),
+           "constrained", "wsc:truncated");
+    expect(products_of(answer(kGoodProducts, YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_PARTIAL)),
+           "constrained", "agent:partial");
+    expect(products_of(answer(kGoodProducts, YUZU_RESULT_STATUS_UNDECLARED,
+                              YUZU_RESULT_COMPLETENESS_UNKNOWN)),
+           "unavailable", "agent:result_undeclared");
+    expect(products_of(answer(kGoodProducts, YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_UNKNOWN)),
+           "unavailable", "agent:result_undeclared");
+    expect(products_of(answer(kGoodProducts, YUZU_RESULT_STATUS_UNDECLARED,
+                              YUZU_RESULT_COMPLETENESS_FULL)),
+           "unavailable", "agent:result_undeclared");
+}
+
+TEST_CASE("protection section: only OK with FULL completeness reaches the rows",
+          "[sync][protection][typed]") {
+    const auto s = products_of(answer(kGoodProducts, YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL));
+    expect(s, "ok", "", true);
+    CHECK(s.rows == Rows{{"A", "enabled"}});
+    // OK + FULL with an unsupported status row is unsupported; with no status row it is unavailable.
+    expect(products_of(answer("status|products|unsupported|os:none\n", YUZU_RESULT_STATUS_OK,
+                              YUZU_RESULT_COMPLETENESS_FULL)),
+           "unsupported", "os:none");
+    expect(products_of(answer("av|ClamAV|running\n", YUZU_RESULT_STATUS_OK,
+                              YUZU_RESULT_COMPLETENESS_FULL)),
+           "unavailable", "agent:no_status_row");
+}
+
+TEST_CASE("protection section: a typed result outranks a supported status row",
+          "[sync][protection][typed]") {
+    // PARTIAL with a `supported` row and valid rows: constrained, no rows.
+    expect(products_of(answer(kGoodProducts, YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              "x:y")),
+           "constrained", "x:y");
+    // CONSTRAINED with `supported`: constrained, no rows.
+    expect(products_of(answer(kGoodProducts, YUZU_RESULT_STATUS_CONSTRAINED,
+                              YUZU_RESULT_COMPLETENESS_FULL)),
+           "constrained", "");
+    // A failure outranks a typed OK + FULL.
+    auto failed = answer(kGoodProducts, YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL);
+    failed.rc = 2;
+    expect(products_of(failed), "unavailable", "agent:rc=2");
+}
+
+TEST_CASE("protection section: a provenance outside the reason grammar is sanitised",
+          "[sync][protection][typed]") {
+    const auto s = products_of(answer("", YUZU_RESULT_STATUS_UNAVAILABLE,
+                                      YUZU_RESULT_COMPLETENESS_FULL, std::string("a b|c\x1f") + std::string(80, 'x')));
+    CHECK(protection_reason_ok(s.reason));
 }

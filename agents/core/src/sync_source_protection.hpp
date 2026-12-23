@@ -10,6 +10,8 @@
 /// A section is `{level, reason, rows}`. Rows travel only at level `ok`, so a section that could
 /// not be read in full is status-only and the server keeps the rows it already holds.
 
+#include "local_dispatcher.hpp"
+
 #include <protection_row_schema.hpp>
 
 #include <cstddef>
@@ -41,5 +43,19 @@ struct ProtectionSection {
 YUZU_EXPORT ProtectionSection parse_protection_rows(std::string_view section,
                                                      std::string_view action,
                                                      std::string_view text);
+
+/// One section from one bounded plugin call. The plugin's typed result outranks its text, in this
+/// order: switched off (`disabled|switched_off`), plugin absent (`unavailable|agent:plugin_not_loaded`),
+/// rc != 0 (`agent:action_absent` for an `unknown action` answer, else `agent:rc=<n>`), a truncated
+/// capture (`agent:truncated`), a typed UNAVAILABLE / PERMISSION_DENIED / CONSTRAINED, completeness
+/// PARTIAL (`constrained`), an UNDECLARED status or UNKNOWN completeness
+/// (`unavailable|agent:result_undeclared`), and only then the text status row
+/// (parse_protection_rows). Rows reach the section only when the plugin declared OK with FULL
+/// completeness and its status row says `supported`. A typed reason is the plugin's provenance.
+/// Pure.
+YUZU_EXPORT ProtectionSection protection_section_of(bool loaded, bool enabled,
+                                                    const LocalDispatcher::Result& result,
+                                                    std::string_view section,
+                                                    std::string_view action);
 
 } // namespace yuzu::agent
