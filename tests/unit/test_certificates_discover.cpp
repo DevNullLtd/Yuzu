@@ -43,6 +43,7 @@
 #include <certificates_walk.hpp>
 #include <protocols_action.hpp>
 
+#include "cert_corpus_fixtures.hpp"
 #include "certificates_counting_fakes.hpp"
 #include "secret_wipe_probe.hpp"
 
@@ -5197,4 +5198,326 @@ TEST_CASE("carry: a tail over the bound is carried to the bound and the source i
     const std::vector<Answer> again = run_all(env);
     CHECK(list.reads.size() == again.size());
     CHECK(cc::scan_equal(rows_of(kept), rows_of(again)));
+}
+
+// ---- an object over 4 MiB is delivered in pieces, behind one admission gate ----
+
+namespace {
+
+using PieceBytes = std::vector<unsigned char>;
+namespace corpus = yuzu::test::certcorpus;
+
+/// A certificate of exactly `target` bytes: one unknown extension grown to fit, filled with `fill`.
+PieceBytes grown_cert(std::size_t target, unsigned char fill = 0x5a) {
+    std::size_t n = target - 400;
+    for (int i = 0; i < 8; ++i) {
+        const PieceBytes b = corpus::synthetic_cert(
+            corpus::tlv(0x30, corpus::cat({corpus::oid_of({0x55, 0x1D, 0x63}), corpus::tlv(0x04, PieceBytes(n, fill))})));
+        if (b.size() == target)
+            return b;
+        n = n + target - b.size();
+    }
+    FAIL("no extension size gives the certificate size");
+    return {};
+}
+
+/// A key (a PKCS#8 shape) of `target` bytes: an opening that does not read as a certificate or a list.
+PieceBytes grown_key(std::size_t target) {
+    return corpus::tlv(0x30, corpus::cat({corpus::tlv(0x02, PieceBytes{0}), corpus::tlv(0x30, corpus::oid_of({0x2B, 0x65, 0x70})),
+                                          corpus::tlv(0x04, PieceBytes(target - 40, 0x33))}));
+}
+
+/// One piece to deliver: `object` of the source's objects, from `offset`.
+struct Step {
+    std::size_t object = 0;
+    std::size_t offset = 0;
+};
+
+/// A source that delivers the pieces of `objects` one per read, in the order of `steps`; its position is the step's index.
+/// Every item is one occurrence of its object (the same store and discriminator), as a store hands out its copy.
+cd::Source piece_source(const std::string& id, std::vector<std::shared_ptr<const PieceBytes>> objects, std::vector<Step> steps,
+                        sc::Kind kind = sc::Kind::x509) {
+    cd::Source s;
+    s.id = id;
+    s.kind = "machine";
+    std::vector<std::string> ids;
+    for (const auto& o : objects)
+        ids.push_back(sc::object_id(*o));
+    s.read = [objects = std::move(objects), ids = std::move(ids), steps = std::move(steps), kind](const std::string& position,
+                                                                                                    std::size_t, std::size_t) {
+        cd::Chunk c;
+        const std::size_t at = position.empty() ? 0 : std::stoul(position);
+        const Step& step = steps[at];
+        const PieceBytes& whole = *objects[step.object];
+        cd::Item it;
+        it.id = ids[step.object];
+        it.kind = kind;
+        it.der_len = whole.size();
+        it.piece_offset = step.offset;
+        it.bytes.assign({whole.data() + step.offset, (std::min)(sc::kPieceBytes, whole.size() - step.offset)});
+        it.occ.source_kind = "machine";
+        it.occ.source_id = "fake";
+        it.occ.store_id = "Fake\\Store";
+        it.occ.store_or_path = "Fake\\Store";
+        it.occ.discriminator = "0";
+        it.position_before = position;
+        c.items.push_back(std::move(it));
+        c.finished = at + 1 >= steps.size();
+        c.end_position = std::to_string(at + 1);
+        return c;
+    };
+    return s;
+}
+
+/// The pieces of one object, front to back.
+std::vector<Step> every_piece(const PieceBytes& whole, std::size_t object = 0) {
+    std::vector<Step> out;
+    for (std::size_t off = 0; off < whole.size(); off += sc::kPieceBytes)
+        out.push_back({object, off});
+    return out;
+}
+
+/// The bytes of `id` the `bytes` rows of some answers hold, in the order written, and whether every row began where the
+/// one before it ended and named one total.
+struct Assembled {
+    std::string bytes;
+    bool contiguous = true;
+    std::set<std::string> totals;
+    std::size_t rows = 0;
+};
+
+Assembled assembled(const std::vector<Answer>& answers, const std::string& id) {
+    Assembled out;
+    for (const auto& a : answers)
+        for (const auto& r : a.rows)
+            if (r.starts_with("bytes|")) {
+                const auto c = col(r);
+                if (c[1] != id)
+                    continue;
+                ++out.rows;
+                out.contiguous = out.contiguous && std::stoull(c[2]) == out.bytes.size();
+                out.totals.insert(c[3]);
+                const auto raw = yuzu::shared::base64_decode(c[4]);
+                REQUIRE(raw.has_value());
+                out.bytes += *raw;
+            }
+    return out;
+}
+
+std::size_t rows_of_kind(const std::vector<Answer>& answers, std::string_view kind) {
+    std::size_t n = 0;
+    for (const auto& a : answers)
+        n += a.count(kind);
+    return n;
+}
+
+std::string as_text(const PieceBytes& b) {
+    return std::string(b.begin(), b.end());
+}
+
+} // namespace
+
+TEST_CASE("pieces: three pieces of one certificate are one object, in order, with no gap or overlap and no over_object_bound",
+          "[certificates_discover][pieces]") {
+    const auto whole = std::make_shared<const PieceBytes>(grown_cert(9u << 20));
+    REQUIRE(whole->size() > 2 * sc::kPieceBytes);
+    std::vector<cd::Source> plan = {piece_source("p", {whole}, every_piece(*whole))};
+    const auto req = request_of();
+    const auto answers = run_all(env_for(req, &plan, 3u << 20, 512u << 10), {}, 40);
+    REQUIRE(answers.size() > 3);
+    const std::string id = sc::object_id(*whole);
+    const Assembled got = assembled(answers, id);
+    CHECK(got.bytes == as_text(*whole));
+    CHECK(got.contiguous);
+    CHECK(got.totals == std::set<std::string>{std::to_string(whole->size())});
+    CHECK(got.rows == (whole->size() + sc::kBytesChunkRaw - 1) / sc::kBytesChunkRaw);
+    CHECK(rows_of_kind(answers, "occ") == 1); // the first piece writes the group, a later piece no occ or cert row
+    CHECK(rows_of_kind(answers, "cert") == 1);
+    for (const auto& a : answers)
+        for (const auto& r : a.rows) {
+            CHECK(r.find("over_object_bound") == std::string::npos);
+            if (r.starts_with("cert|")) {
+                const auto c = col(r);
+                CHECK(c[3] == "skipped");
+                CHECK(c[11] == "delivered_in_pieces");
+            }
+        }
+    // counted once, on the last piece
+    CHECK(coverage_by_source(answers.back()).at("p")[1] == "complete");
+    CHECK(coverage_by_source(answers.back()).at("p")[3] == "objects=1");
+    for (std::size_t i = 0; i + 1 < answers.size(); ++i)
+        CHECK(coverage_by_source(answers[i]).at("p")[3] == "objects=0");
+    CHECK(answers.back().trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+}
+
+TEST_CASE("pieces: a slice full inside a piece ends at the same row of the same piece and the next slice goes on from it",
+          "[certificates_discover][pieces]") {
+    const auto whole = std::make_shared<const PieceBytes>(grown_cert(9u << 20));
+    std::vector<cd::Source> plan = {piece_source("p", {whole}, every_piece(*whole))};
+    const auto req = request_of();
+    const auto answers = run_all(env_for(req, &plan, 2u << 20, 512u << 10), {}, 60);
+    REQUIRE(answers.size() > 5);
+    bool inside = false;
+    std::string last_row;
+    for (const auto& a : answers) {
+        const std::string token = a.cursor();
+        if (token.empty())
+            continue;
+        const auto state = cd::decode_cursor(token, test_key());
+        REQUIRE(state.has_value());
+        inside = inside || state->pending_row != 0;
+        // a cursor that ends the slice in a piece holds the occurrence and the row; one that ends between two pieces the first row
+        CHECK_FALSE(cd::detail::all_zero(state->pending_occ));
+    }
+    CHECK(inside);
+    const Assembled got = assembled(answers, sc::object_id(*whole));
+    CHECK(got.bytes == as_text(*whole)); // byte for byte, whichever row a slice ended at
+    CHECK(got.contiguous);
+}
+
+TEST_CASE("pieces: a predicate that matches nothing does not hide a pieced object", "[certificates_discover][pieces]") {
+    const auto whole = std::make_shared<const PieceBytes>(grown_cert(5u << 20));
+    std::vector<cd::Source> plan = {piece_source("p", {whole}, every_piece(*whole))};
+    const auto req = request_of({{"issuer", "nobody"}});
+    const auto answers = run_all(env_for(req, &plan, 8u << 20, 512u << 10), {{"issuer", "nobody"}}, 20);
+    CHECK(rows_of_kind(answers, "occ") == 1);
+    CHECK(assembled(answers, sc::object_id(*whole)).bytes == as_text(*whole));
+    CHECK(coverage_by_source(answers.back()).at("p")[3] == "objects=1");
+}
+
+TEST_CASE("pieces: a first piece whose opening is not the kind it is offered as writes no row and no byte, and the source is partial",
+          "[certificates_discover][pieces][gate]") {
+    const auto key = std::make_shared<const PieceBytes>(grown_key(5u << 20));
+    const auto foreign = std::make_shared<const PieceBytes>(corpus::tlv(0x30, PieceBytes(5u << 20, 0x11)));
+    const auto certificate = std::make_shared<const PieceBytes>(grown_cert(5u << 20));
+    const auto over = std::make_shared<const PieceBytes>(grown_cert(sc::kMaxPiecedObjectBytes + 1));
+    struct Case {
+        std::shared_ptr<const PieceBytes> object;
+        sc::Kind kind;
+    };
+    for (const Case& c : {Case{key, sc::Kind::x509}, Case{key, sc::Kind::crl}, Case{foreign, sc::Kind::x509},
+                          Case{foreign, sc::Kind::crl}, Case{certificate, sc::Kind::crl}, Case{over, sc::Kind::x509},
+                          Case{certificate, sc::Kind::csr}}) {
+        INFO(sc::kind_name(c.kind) << " " << c.object->size());
+        // the source offers the first piece only: a source that checks the opening itself (the keyed and file readers do)
+        // offers no more, and the gate is what holds a source that does not
+        std::vector<cd::Source> plan = {piece_source("p", {c.object}, {{0, 0}}, c.kind)};
+        const auto req = request_of();
+        const Answer a = run(env_for(req, &plan, 8u << 20, 512u << 10), req);
+        CHECK(a.count("occ") == 0);
+        CHECK(a.count("cert") == 0);
+        CHECK(a.count("bytes") == 0);
+        CHECK(a.count("prop") == 0);
+        const auto cov = coverage_by_source(a).at("p");
+        CHECK(cov[1] == "partial");
+        CHECK(cov[2] == "unreadable_file");
+        CHECK(cov[3] == "objects=0");
+    }
+}
+
+TEST_CASE("pieces: a later piece is written only for the occurrence the cursor holds, else no row and the source is partial changed",
+          "[certificates_discover][pieces][gate]") {
+    const auto a = std::make_shared<const PieceBytes>(grown_cert(5u << 20, 0x41));
+    const auto b = std::make_shared<const PieceBytes>(grown_cert(5u << 20, 0x42));
+    REQUIRE(sc::object_id(*a) != sc::object_id(*b));
+    const auto req = request_of();
+    const auto env = [&](std::vector<cd::Source>& plan) { return env_for(req, &plan, 8u << 20, 512u << 10); };
+    {
+        // a later piece with no first piece before it
+        std::vector<cd::Source> plan = {piece_source("p", {a}, {{0, sc::kPieceBytes}})};
+        const Answer one = run(env(plan), req);
+        CHECK(one.count("bytes") == 0);
+        CHECK(one.count("occ") == 0);
+        const auto cov = coverage_by_source(one).at("p");
+        CHECK(cov[1] == "partial");
+        CHECK(cov[2] == "changed");
+        CHECK(cov[3] == "objects=0");
+    }
+    {
+        // the first piece of A, then a later piece of B: B's piece is not A's, and A is not counted (its last piece never came)
+        std::vector<cd::Source> plan = {piece_source("p", {a, b}, {{0, 0}, {1, sc::kPieceBytes}})};
+        const auto answers = run_all(env(plan), {}, 10);
+        CHECK(assembled(answers, sc::object_id(*b)).rows == 0);
+        CHECK(assembled(answers, sc::object_id(*a)).bytes == as_text(*a).substr(0, sc::kPieceBytes));
+        CHECK(coverage_by_source(answers.back()).at("p")[2] == "changed");
+        CHECK(coverage_by_source(answers.back()).at("p")[3] == "objects=0");
+    }
+    {
+        // the piece after the first is of another object whose first piece was written: only one object's bytes are written
+        std::vector<cd::Source> plan = {piece_source("p", {a, b}, {{0, 0}, {1, 0}, {0, sc::kPieceBytes}})};
+        const auto answers = run_all(env(plan), {}, 10);
+        CHECK(assembled(answers, sc::object_id(*b)).bytes == as_text(*b).substr(0, sc::kPieceBytes));
+        CHECK(assembled(answers, sc::object_id(*a)).bytes == as_text(*a).substr(0, sc::kPieceBytes)); // A's tail is not written
+    }
+}
+
+TEST_CASE("pieces: a carried piece keeps its window and its bytes are charged, and a carried request piece writes no row",
+          "[certificates_discover][pieces][carry]") {
+    // text rows fill the slice, so the pieces behind them are carried to the slice that goes on
+    const auto whole = std::make_shared<const PieceBytes>(grown_cert(5u << 20));
+    const auto csr = std::make_shared<const PieceBytes>(grown_cert(5u << 20, 0x77));
+    cd::Source s;
+    s.id = "m";
+    s.kind = "machine";
+    s.unit = "rows";
+    const std::string whole_id = sc::object_id(*whole);
+    const std::string csr_id = sc::object_id(*csr);
+    s.read = [=](const std::string& position, std::size_t, std::size_t) {
+        cd::Chunk c;
+        if (!position.empty())
+            return c; // everything came in the first read
+        for (std::size_t i = 0; i < 12; ++i) {
+            cd::Item it;
+            it.row = "text|" + std::to_string(i) + "|" + std::string(40u << 10, 'x');
+            it.position_before = "t" + std::to_string(i);
+            c.items.push_back(std::move(it));
+        }
+        const auto piece = [&](const PieceBytes& object, const std::string& id, sc::Kind kind, std::size_t offset,
+                               const std::string& at) {
+            cd::Item it;
+            it.id = id;
+            it.kind = kind;
+            it.der_len = object.size();
+            it.piece_offset = offset;
+            it.bytes.assign({object.data() + offset, (std::min)(sc::kPieceBytes, object.size() - offset)});
+            it.occ.source_kind = "machine";
+            it.occ.source_id = "fake";
+            it.occ.store_id = "Fake\\Store";
+            it.occ.store_or_path = "Fake\\Store";
+            it.occ.discriminator = "0";
+            it.position_before = at;
+            c.items.push_back(std::move(it));
+        };
+        piece(*csr, csr_id, sc::Kind::csr, 0, "r0");
+        piece(*csr, csr_id, sc::Kind::csr, sc::kPieceBytes, "r1");
+        piece(*whole, whole_id, sc::Kind::x509, 0, "w0");
+        piece(*whole, whole_id, sc::Kind::x509, sc::kPieceBytes, "w1");
+        c.finished = true;
+        return c;
+    };
+    std::vector<cd::Source> plan = {s};
+    const auto req = request_of();
+    cc::CountingCarry carry;
+    auto env = env_for(req, &plan, 400u << 10, 200u << 10);
+    env.carry = &carry;
+    const auto answers = run_all(env, {}, 200);
+    CHECK(carry.hits > 0);
+    // the carry holds the pieces whole: the window of each is charged, and the bound that holds a carry holds them
+    REQUIRE_FALSE(carry.kept.empty());
+    cd::Item probe;
+    probe.bytes.assign({whole->data(), sc::kPieceBytes});
+    CHECK(cd::carry_charge(probe) >= sc::kPieceBytes);
+    CHECK(cd::carry_charge(probe) <= cd::kMaxCarryBytes);
+    // a request has no row and no byte of it, carried or not; the object's two pieces are one object
+    CHECK(assembled(answers, csr_id).rows == 0);
+    const Assembled got = assembled(answers, whole_id);
+    CHECK(got.bytes == as_text(*whole));
+    CHECK(got.contiguous);
+    CHECK(rows_of_kind(answers, "occ") == 1);
+    // the slice that wrote the request's pieces says what it met: the first piece is unreadable, the later one not the cursor's
+    std::set<std::string> reasons;
+    for (const auto& a : answers)
+        if (const auto c = coverage_by_source(a).at("m"); c[1] == "partial")
+            reasons.insert(c[2]);
+    CHECK(reasons == std::set<std::string>{"unreadable_file,changed"});
 }

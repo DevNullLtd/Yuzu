@@ -178,6 +178,11 @@ struct Item {
     yuzu::shared::SecretOctets bytes; ///< owned in the wiping type from the first byte
     std::uint64_t der_len = 0;
     bool over_object_bound = false;
+    /// Where `bytes` start in the object: 0 for a whole object or the first piece of one, a multiple of sc::kPieceBytes for a
+    /// later piece. An item whose `der_len` is over sc::kMaxObjectBytes and that is not `over_object_bound` is a piece: its
+    /// `bytes` are the window [piece_offset, piece_offset + bytes.size()) of an object of `der_len` bytes, and `id` is the
+    /// whole object's.
+    std::uint64_t piece_offset = 0;
     sc::Occurrence occ;
     std::string position_before;
     /// A text item: one finished row, written as it is (charged to the slice and written like any row of an object),
@@ -187,6 +192,11 @@ struct Item {
     /// The text item's own gap (a binding the source could not resolve): added to the source's status when the row is
     /// written, never when it is left for the next slice.
     std::optional<SourceStatus> gap;
+
+    /// The item is a piece of an object over the object bound (see `piece_offset`).
+    [[nodiscard]] bool pieced() const noexcept { return !over_object_bound && der_len > sc::kMaxObjectBytes; }
+    /// The piece is the last of its object (a whole object is its own last piece).
+    [[nodiscard]] bool last_piece() const noexcept { return piece_offset + bytes.size() >= der_len; }
 };
 
 struct Chunk {
@@ -514,6 +524,8 @@ namespace ya = ::yuzu::agent;
 static_assert(ya::kMaxTrustConstraintBytes == sc::kMaxPropBytes, "a trust constraint is a property: bounded alike");
 static_assert(ya::kMaxKeychainObjectBytes == sc::kMaxObjectBytes, "the keychain reader and the row layer bound an object alike");
 static_assert(sc::BudgetLimits{}.object == sc::kMaxObjectBytes, "the read budget and the row layer bound an object alike");
+static_assert(kCursorPieceBytes == sc::kPieceBytes && kCursorMaxPiecedBytes == sc::kMaxPiecedObjectBytes,
+              "the cursor's piece offsets and the row layer's pieces are one size and one ceiling");
 
 [[nodiscard]] inline std::string_view key_association_name(ya::KeychainKeyAssociation a) noexcept {
     switch (a) {
@@ -2601,12 +2613,21 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
             run.tally.add(CoverageState::partial, "prop_over_bound");
         }
         sc::ObjectRecord rec;
+        std::optional<sc::Window> window;
         if (item.over_object_bound) {
             rec.id = item.id;
             rec.kind = item.kind;
             rec.decode = sc::DecodeStatus::skipped;
             rec.notes.push_back("over_object_bound");
             run.tally.add(CoverageState::partial, "over_object_bound");
+        } else if (item.pieced()) {
+            // A piece of an object over the object bound: not decoded, no predicate and no filter hides it. Its id is the
+            // whole object's, its `bytes` the window the item names.
+            rec.id = item.id;
+            rec.kind = item.kind;
+            rec.decode = sc::DecodeStatus::skipped;
+            rec.notes.push_back("delivered_in_pieces");
+            window = sc::Window{item.piece_offset, item.der_len};
         } else {
             // the object's own budget: the action's stop, the production limits, and nothing else
             sc::Budget decode_budget = sc::production_budget(owed ? sc::Budget::StopFn{} : [&env] { return env.stop && env.stop(); });
@@ -2633,8 +2654,20 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
         const std::string occ_hex = sc::occ_id(rec.id, item.occ);
         const auto occ_bytes = detail::occ_raw(occ_hex);
         const bool resuming = !detail::all_zero(at.pending) && at.pending == occ_bytes;
+        if (window) {
+            // ADMISSION. The first piece is written only when the object's opening reads as the kind the source offered; a
+            // later piece only when the cursor holds the occurrence the first piece was written for, so the pieces of one
+            // object are one object's bytes and a piece without its first is never written.
+            if (item.piece_offset == 0 ? sc::oversize_ruling(item.kind, {item.bytes.data(), item.bytes.size()}, item.der_len) !=
+                                             sc::Oversize::pieces
+                                       : !resuming) {
+                run.tally.add(CoverageState::partial, item.piece_offset == 0 ? "unreadable_file" : "changed");
+                return;
+            }
+        }
         const std::size_t first_row = resuming ? at.pending_row : 0;
-        const bool identity = resuming || !s.seen_ids.contains(rec.id);
+        // an object seen in this slice writes no identity rows again, and the pieces of an object follow the same rule
+        const bool identity = window ? !s.seen_ids.contains(rec.id) : resuming || !s.seen_ids.contains(rec.id);
         std::size_t stopped_at = 0;
         const bool whole = sc::for_each_row(rec, {item.bytes.data(), item.bytes.size()}, item.occ, identity, first_row,
                                             [&](std::size_t index, std::string_view row) {
@@ -2644,9 +2677,16 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
                                                 }
                                                 s.write(row);
                                                 return true;
-                                            });
+                                            },
+                                            window);
         if (!whole) { // the slice is full inside this object's group
             end_in_source(s, run, si, item.position_before, {{}, occ_bytes, static_cast<std::uint32_t>(stopped_at)});
+            return;
+        }
+        if (window && !item.last_piece()) {
+            // more pieces follow: the cursor holds this occurrence, at its first row, until the last piece is written
+            at.pending = occ_bytes;
+            at.pending_row = 0;
             return;
         }
         if (resuming) {
