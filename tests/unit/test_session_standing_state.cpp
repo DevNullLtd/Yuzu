@@ -513,3 +513,152 @@ TEST_CASE("plan: backoff steps follow the survey schedule and an early DONE coun
     CHECK_FALSE(standing::ended_early(kNowW + 2, kNowW));
     CHECK_FALSE(standing::ended_early(kNowW + 1, kNowW));
 }
+
+// ── Rendering ────────────────────────────────────────────────────────────────
+
+namespace {
+
+standing::StoredDay stored(std::string day, std::string user, std::optional<standing::DayRecord> rec) {
+    return {{standing::collector_name("app_usage", "foreground"), std::move(day), std::move(user)},
+            std::move(rec)};
+}
+
+standing::View view_on() {
+    standing::View v;
+    v.wanted = standing::Wanted{1'800'000'000};
+    return v;
+}
+
+} // namespace
+
+TEST_CASE("parse_days: 1 and 31 accepted, 0, 32 and text refused", "[session_bridge][standing]") {
+    const auto days = [](std::initializer_list<YuzuParam> p) {
+        const std::vector<YuzuParam> v{p};
+        return standing::parse_days(v);
+    };
+    CHECK(days({}) == 1);
+    CHECK(days({{"days", "1"}}) == 1);
+    CHECK(days({{"days", "31"}}) == 31);
+    for (const char* bad : {"0", "32", "-1", "+3", "3.5", "x", "", "1 ", "0x5"})
+        CHECK_FALSE(days({{"days", bad}}));
+    CHECK_FALSE(days({{"days", "2"}, {"days", "3"}}));
+    CHECK_FALSE(days({{"other", "2"}}));
+    CHECK_FALSE(days({{"days", nullptr}}));
+    const auto window = standing::window_days(kMidnight + 5, 3);
+    CHECK(window == std::vector<std::string>{"20270116", "20270115", "20270114"});
+}
+
+TEST_CASE("render: off and empty is state|off|0 with OK", "[session_bridge][standing]") {
+    const auto reply = standing::render({}, {});
+    CHECK(reply.lines == std::vector<std::string>{"state|off|0"});
+    CHECK(reply.status == YUZU_RESULT_STATUS_OK);
+    CHECK(reply.completeness == YUZU_RESULT_COMPLETENESS_FULL);
+    CHECK(reply.rc == 0);
+    CHECK(reply.provenance.empty());
+}
+
+TEST_CASE("render: two users, two days, newest first, seconds floored", "[session_bridge][standing]") {
+    standing::DayRecord a, b, c;
+    a.ms["foreground|notepad.exe"] = 61'999;
+    b.ms["foreground|calc.exe"] = 1000;
+    b.ms["unobserved|secure_desktop"] = 5000;
+    c.ms["foreground|a\\|b.exe"] = 2000;
+    auto view = view_on();
+    view.sessions = {{{"app_usage.foreground", 2}, standing::SessionStatus::collecting},
+                     {{"app_usage.foreground", 3}, standing::SessionStatus::waiting}};
+    const auto reply = standing::render(
+        view, {stored("20270114", "uid:502", c), stored("20270115", "uid:502", b),
+               stored("20270115", "uid:501", a)});
+    CHECK(reply.lines == std::vector<std::string>{
+                             "state|on|1800000000",
+                             "session|2|collecting",
+                             "session|3|waiting",
+                             "foreground|2027-01-15|uid:501|notepad.exe|61",
+                             "foreground|2027-01-15|uid:502|calc.exe|1",
+                             "unobserved|2027-01-15|uid:502|secure_desktop|5",
+                             "foreground|2027-01-14|uid:502|a\\|b.exe|2"});
+    CHECK(reply.status == YUZU_RESULT_STATUS_OK); // waiting alone does not constrain
+    CHECK(reply.completeness == YUZU_RESULT_COMPLETENESS_FULL);
+}
+
+TEST_CASE("render: a gap, an unsettled marker, a failed listing or a not_reachable session gives CONSTRAINED/PARTIAL",
+          "[session_bridge][standing]") {
+    standing::DayRecord gap;
+    gap.ms["foreground|a.exe"] = 1000;
+    standing::add_gap(gap, standing::GapReason::slice_lost, 42'000);
+    standing::add_gap(gap, standing::GapReason::not_collected, 7'000);
+    auto reply = standing::render(view_on(), {stored("20270115", "uid:501", gap)});
+    CHECK(reply.lines.back() == "gap|2027-01-15|uid:501|not_collected|7");
+    CHECK(reply.lines[reply.lines.size() - 2] == "gap|2027-01-15|uid:501|slice_lost|42");
+    CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(reply.provenance == "bridge:rows_limited");
+
+    // A marker with no live run adds its slice to slice_lost; a live one does not.
+    standing::DayRecord marked;
+    marked.open[4] = kMidnight - 7200;
+    reply = standing::render(view_on(), {stored("20270115", "uid:501", marked)});
+    CHECK(reply.lines.back() == "gap|2027-01-15|uid:501|slice_lost|300");
+    CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    auto live = view_on();
+    live.live_sessions = {4};
+    reply = standing::render(live, {stored("20270115", "uid:501", marked)});
+    CHECK(reply.status == YUZU_RESULT_STATUS_OK);
+
+    // An unreadable record, never an empty answer.
+    reply = standing::render(view_on(), {stored("20270115", "uid:501", std::nullopt)});
+    CHECK(reply.lines.back() == "gap|2027-01-15|uid:501|unreadable|0");
+    CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+
+    // A failed listing, with the provenance the call path already answers.
+    auto failed = view_on();
+    failed.listing = yuzu::agent::ListingState::unavailable;
+    reply = standing::render(failed, {});
+    CHECK(reply.lines == std::vector<std::string>{"state|on|1800000000", "listing|unavailable"});
+    CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(reply.provenance == "bridge:sessions_unavailable");
+    failed.listing = yuzu::agent::ListingState::too_many;
+    reply = standing::render(failed, {});
+    CHECK(reply.provenance == "bridge:too_many_sessions");
+    CHECK(reply.lines.back() == "listing|too_many");
+
+    // Each session status that means data is missing constrains the answer.
+    for (const auto s : {standing::SessionStatus::not_reachable, standing::SessionStatus::user_cap,
+                         standing::SessionStatus::store_full, standing::SessionStatus::store_failed}) {
+        auto v = view_on();
+        v.sessions = {{{"app_usage.foreground", 2}, s}};
+        reply = standing::render(v, {});
+        CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK(reply.provenance == "bridge:rows_limited");
+        CHECK(reply.lines.back() == "session|2|" + std::string{standing::name_of(s)});
+    }
+    // A switched-off collector shows no sessions.
+    standing::View off;
+    off.sessions = {{{"app_usage.foreground", 2}, standing::SessionStatus::not_reachable}};
+    reply = standing::render(off, {});
+    CHECK(reply.lines == std::vector<std::string>{"state|off|0"});
+    CHECK(reply.status == YUZU_RESULT_STATUS_OK);
+}
+
+TEST_CASE("render: the 4097th row caps the answer", "[session_bridge][standing]") {
+    // 16 users on one day, 256 subjects each, and the state row: 4097 rows, one over.
+    std::vector<standing::StoredDay> days;
+    for (int u = 0; u < 16; ++u) {
+        standing::DayRecord rec;
+        for (std::size_t i = 0; i < standing::kMaxSubjectsPerUserDay; ++i)
+            rec.ms["foreground|app" + std::to_string(i)] = 1000;
+        days.push_back(stored("20270115", "uid:" + std::to_string(500 + u), rec));
+    }
+    auto reply = standing::render(view_on(), days);
+    CHECK(reply.lines.size() == standing::kMaxResultRows);
+    CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(reply.provenance == "bridge:result_capped");
+    // With one row fewer the state row and the rest are exactly 4096: whole, not capped.
+    days.back().rec->ms.erase(days.back().rec->ms.begin());
+    reply = standing::render(view_on(), days);
+    CHECK(reply.lines.size() == standing::kMaxResultRows);
+    CHECK(reply.status == YUZU_RESULT_STATUS_OK);
+    days.back().rec->ms.erase(days.back().rec->ms.begin());
+    reply = standing::render(view_on(), days);
+    CHECK(reply.lines.size() == standing::kMaxResultRows - 1);
+    CHECK(reply.status == YUZU_RESULT_STATUS_OK);
+}

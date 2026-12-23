@@ -666,4 +666,130 @@ struct Plan {
     return ended_w < slice_end_w - 2;
 }
 
+// ── The result action ────────────────────────────────────────────────────────
+
+inline constexpr std::size_t kMaxResultRows = 4096;
+inline constexpr int kMaxDays = 31;
+
+/// The `days` parameter: 1 to 31, default 1 when absent. Anything else (text, a sign, zero, 32, a
+/// repeated or other parameter) is nullopt.
+[[nodiscard]] inline std::optional<int> parse_days(std::span<const YuzuParam> params) {
+    std::optional<int> days;
+    for (const auto& p : params) {
+        if (p.key == nullptr || std::string_view{p.key} != "days" || days)
+            return std::nullopt;
+        const std::string_view text{p.value ? p.value : ""};
+        int v = 0;
+        const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), v);
+        if (text.empty() || ec != std::errc{} || end != text.data() + text.size() || text[0] == '+' ||
+            v < 1 || v > kMaxDays)
+            return std::nullopt;
+        days = v;
+    }
+    return days.value_or(1);
+}
+
+/// The UTC days a read of `days` days covers, today first, as YYYYMMDD.
+[[nodiscard]] inline std::vector<std::string> window_days(std::int64_t now_w, int days) {
+    std::vector<std::string> out;
+    for (int i = 0; i < days; ++i)
+        out.push_back(day_of(now_w - static_cast<std::int64_t>(i) * kSecondsPerDay));
+    return out;
+}
+
+/// One stored day record as the read found it; `rec` is empty when it could not be read.
+struct StoredDay {
+    UsageKey key;
+    std::optional<DayRecord> rec;
+};
+
+/// What the read says besides the stored days.
+struct View {
+    std::optional<Wanted> wanted;                    ///< the switch
+    ListingState listing{ListingState::usable};      ///< the last listing
+    std::vector<SessionRow> sessions;                ///< this collector's, from the last plan
+    std::set<std::uint32_t> live_sessions;           ///< sessions with a slice running
+};
+
+[[nodiscard]] inline std::string dashed_day(std::string_view day) {
+    return std::string{day.substr(0, 4)} + "-" + std::string{day.substr(4, 2)} + "-" +
+           std::string{day.substr(6, 2)};
+}
+
+/// The rows of the result action. Flat and self-contained: every row names its day and its user, and
+/// no field is a name or a title. Constrained, never an empty success, when anything is missing: a
+/// gap, a marker nobody settled, an unreadable record, a failed listing, a session that is not
+/// reachable or refused a write, or a capped answer. A session that is only waiting is not.
+[[nodiscard]] inline RouteReply render(const View& view, std::vector<StoredDay> days) {
+    RouteReply out;
+    out.rc = 0;
+    bool partial = false;
+    bool capped = false;
+    const auto push = [&](std::string line) {
+        if (out.lines.size() >= kMaxResultRows) {
+            capped = true;
+            return false;
+        }
+        out.lines.push_back(std::move(line));
+        return true;
+    };
+    push(view.wanted ? "state|on|" + std::to_string(view.wanted->since) : std::string{"state|off|0"});
+    if (view.wanted && view.listing != ListingState::usable)
+        push(view.listing == ListingState::too_many ? "listing|too_many" : "listing|unavailable");
+    if (view.wanted)
+        for (const auto& row : view.sessions) {
+            push("session|" + std::to_string(row.run.session_id) + "|" + std::string{name_of(row.status)});
+            partial = partial || (row.status != SessionStatus::collecting &&
+                                  row.status != SessionStatus::waiting);
+        }
+    std::ranges::sort(days, [](const StoredDay& a, const StoredDay& b) {
+        return std::tie(b.key.day, a.key.user_key) < std::tie(a.key.day, b.key.user_key);
+    });
+    for (const auto& stored : days) {
+        const std::string day = dashed_day(stored.key.day);
+        const auto gap = [&](std::string_view reason, std::uint64_t ms) {
+            partial = true;
+            return push("gap|" + day + "|" + stored.key.user_key + "|" + std::string{reason} + "|" +
+                        std::to_string(ms / 1000));
+        };
+        if (!stored.rec) {
+            gap("unreadable", 0);
+            continue;
+        }
+        for (const auto& [name, ms] : stored.rec->ms) {
+            const std::size_t bar = name.find('|'); // a stored name always has one
+            if (!push(name.substr(0, bar) + "|" + day + "|" + stored.key.user_key + "|" +
+                      name.substr(bar + 1) + "|" + std::to_string(ms / 1000)))
+                break;
+        }
+        const std::uint64_t unsettled = unsettled_ms(*stored.rec, view.live_sessions);
+        for (const auto reason : kGapReasonNames) {
+            const auto it = stored.rec->gaps.find(std::string{reason});
+            std::uint64_t ms = it == stored.rec->gaps.end() ? 0 : it->second;
+            if (reason == name_of(GapReason::slice_lost))
+                ms = sat_add(ms, unsettled);
+            if (ms != 0 && !gap(reason, ms))
+                break;
+        }
+    }
+    if (capped) {
+        out.status = YUZU_RESULT_STATUS_CONSTRAINED;
+        out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+        out.provenance = "bridge:result_capped";
+    } else if (view.wanted && view.listing != ListingState::usable) {
+        out.status = YUZU_RESULT_STATUS_CONSTRAINED;
+        out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+        out.provenance = view.listing == ListingState::too_many ? "bridge:too_many_sessions"
+                                                                : "bridge:sessions_unavailable";
+    } else if (partial) {
+        out.status = YUZU_RESULT_STATUS_CONSTRAINED;
+        out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+        out.provenance = "bridge:rows_limited";
+    } else {
+        out.status = YUZU_RESULT_STATUS_OK;
+        out.completeness = YUZU_RESULT_COMPLETENESS_FULL;
+    }
+    return out;
+}
+
 } // namespace yuzu::agent::standing
