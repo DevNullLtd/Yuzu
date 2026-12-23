@@ -641,8 +641,9 @@ std::optional<TickOutcome> serve_lookup(const StepCtx& ctx, const std::vector<Sy
 /// pending (a row that is not is dropped), then the pass's own body for the rest under the held digest position. A
 /// row leaves the list only once its result is stored, so one that was cut, found busy or refused as stale stays.
 /// Answers the tick's outcome when this step is spent on the list, and nothing when it is free to go on. A drain that
-/// ended on a busy device is not the step's end: a volume whose read stalled holds back no other volume's walk, so
-/// the listed rows stay and the step goes on to the walk and the pass.
+/// yielded (the governor asked for room, the filesystem scope was refused or another read held the volume's hash
+/// slot) is not the step's end: it holds back no other volume's walk, so the listed rows stay and the step goes on
+/// to the walk and the pass.
 std::optional<TickOutcome> drain_rehash_left(const StepCtx& ctx, const std::vector<SyncedUnit>& synced,
                                              const ExclusionPolicy& policy, const fsr::GovernorLimits& limits,
                                              fsr::LoadTracker* load, std::vector<int64_t>& left) {
