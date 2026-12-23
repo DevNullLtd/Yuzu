@@ -1,7 +1,10 @@
 /**
- * test_mgmt_posture_legs.cpp -- fault tests for the OS-free `posture_linux` / `posture_macos`:
+ * test_mgmt_posture_legs.cpp -- fault tests for the OS-free `posture_linux` / `posture_macos` /
+ * `posture_windows`:
  * every boundary is a canned fake (no disk, no spawn, no uid dependence). Provenance: the
- * unenrolled `profiles` text is a REAL capture; every other specimen is SYNTHETIC.
+ * unenrolled `profiles` text and the Windows not-enrolled shape (a workgroup host, no
+ * CloudDomainJoin key, three OS-internal Enrollments children with no discovery URL) are REAL
+ * captures; every other specimen is SYNTHETIC.
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -399,4 +402,303 @@ TEST_CASE("M7 the real unenrolled capture is supported with four rows", "[mgmt_p
     CHECK(p.status == StatusState::supported);
     CHECK(p.reason.empty());
     CHECK(p.rows == std::vector<std::string>{"plane|-", "mdm_enrolled|false", "mdm_provider|-", "tenant_id|-"});
+}
+
+// ---------------------------------------------------------------------------
+// Windows: posture_windows over canned JoinInfoRead / RegRead values. Per-value and per-child
+// cases keep the root result clean (win_error 0, not truncated), as the bounded reader does.
+// ---------------------------------------------------------------------------
+namespace {
+
+using yuzu::agent::BoundedStatus;
+using yuzu::agent::win::JoinInfoRead;
+using yuzu::agent::win::RegKeyValues;
+using yuzu::agent::win::RegRead;
+using yuzu::agent::win::RegValue;
+
+constexpr std::uint32_t kWorkgroup = 2, kDomain = 3;
+
+RegValue val(std::string name, std::uint32_t type, std::string text, std::uint64_t n = 0) {
+    RegValue v;
+    v.name = std::move(name);
+    v.present = true;
+    v.type = type;
+    v.text = std::move(text);
+    v.number = n;
+    return v;
+}
+RegValue miss(std::string name, std::uint32_t err = 2) {
+    RegValue v;
+    v.name = std::move(name);
+    v.win_error = err;
+    return v;
+}
+RegKeyValues kid(std::string name, std::vector<RegValue> values, std::uint32_t err = 0) {
+    RegKeyValues k;
+    k.child = std::move(name);
+    k.win_error = err;
+    k.values = std::move(values);
+    return k;
+}
+RegKeyValues enrolled(std::string name, std::string url = "https://mdm.example.com/enroll") {
+    return kid(std::move(name), {val("DiscoveryServiceFullURL", 1, std::move(url)),
+                                 val("EnrollmentState", 4, "", 1)});
+}
+/// The real not-enrolled shape: an OS-internal child with a state and no discovery URL.
+RegKeyValues internal_child(std::string name) {
+    return kid(std::move(name), {miss("DiscoveryServiceFullURL"), val("EnrollmentState", 4, "", 1)});
+}
+RegKeyValues tenant_child(std::string t) { return kid("t", {val("TenantId", 1, std::move(t))}); }
+RegRead reg_ok(std::vector<RegKeyValues> keys) {
+    RegRead r;
+    r.status = BoundedStatus::Completed;
+    r.keys = std::move(keys);
+    return r;
+}
+RegRead reg_root(std::uint32_t err) {
+    RegRead r;
+    r.status = BoundedStatus::Completed;
+    r.win_error = err;
+    return r;
+}
+RegRead reg_status(BoundedStatus s) {
+    RegRead r;
+    r.status = s;
+    return r;
+}
+
+struct FakeWin {
+    JoinInfoRead join;
+    RegRead cloud = reg_root(2);
+    RegRead enrol = reg_root(2);
+    std::vector<std::string> subkeys; // every subkey asked for
+    std::map<std::string, std::vector<std::string>> value_names; // the names asked for, per subkey
+
+    FakeWin(std::uint32_t join_status = kWorkgroup) {
+        join.status = BoundedStatus::Completed;
+        join.join_status = join_status;
+    }
+    Posture run() {
+        const WindowsOs os{[this] { return join; },
+                           [this](const yuzu::agent::win::RegRequest& r) {
+                               subkeys.push_back(r.hklm_subkey);
+                               value_names[r.hklm_subkey] = r.value_names;
+                               CHECK(r.each_child);
+                               return r.hklm_subkey == kCloudJoinKey ? cloud : enrol;
+                           }};
+        const Posture p = posture_windows(os);
+        CHECK(p.rows.size() == 4); // every arm: exactly four data rows
+        return p;
+    }
+};
+
+using V = std::vector<std::string>;
+
+} // namespace
+
+TEST_CASE("W1 the real not-enrolled shape: workgroup, no cloud key, internal children only",
+          "[mgmt_posture][windows]") {
+    FakeWin f;
+    f.enrol = reg_ok({internal_child("A"), internal_child("B"),
+                      kid("Context", {miss("DiscoveryServiceFullURL"), miss("EnrollmentState")})});
+    const auto p = f.run();
+    CHECK(p.status == StatusState::supported);
+    CHECK(p.reason.empty());
+    CHECK(p.rows == V{"plane|workgroup", "mdm_enrolled|false", "mdm_provider|-", "tenant_id|-"});
+    CHECK(f.subkeys == V{kCloudJoinKey, kEnrollmentsKey});
+    // the privacy contract: only these values are ever requested (no user name, no e-mail)
+    CHECK(f.value_names.size() == 2);
+    CHECK(f.value_names[kCloudJoinKey] == V{"TenantId"});
+    CHECK(f.value_names[kEnrollmentsKey] == V{"EnrollmentState", "DiscoveryServiceFullURL"});
+}
+
+TEST_CASE("W1b workgroup host, both keys absent: supported, nothing disclosed",
+          "[mgmt_posture][windows]") {
+    FakeWin f; // both roots answer win_error 2
+    const auto p = f.run();
+    CHECK(p.status == StatusState::supported);
+    CHECK(p.reason.empty());
+    CHECK(p.rows == V{"plane|workgroup", "mdm_enrolled|false", "mdm_provider|-", "tenant_id|-"});
+}
+
+TEST_CASE("W2 domain plus Entra plus an enrolment is hybrid", "[mgmt_posture][windows]") {
+    FakeWin f{kDomain};
+    f.cloud = reg_ok({tenant_child("aaaa-bbbb")});
+    f.enrol = reg_ok({enrolled("A")});
+    const auto p = f.run();
+    CHECK(p.status == StatusState::supported);
+    CHECK(p.rows == V{"plane|hybrid", "mdm_enrolled|true", "mdm_provider|mdm.example.com", "tenant_id|aaaa-bbbb"});
+}
+
+TEST_CASE("W3 Entra-joined only is aad; domain-joined only is ad", "[mgmt_posture][windows]") {
+    FakeWin a;
+    a.cloud = reg_ok({tenant_child("aaaa")});
+    CHECK(a.run().rows[0] == "plane|aad");
+    FakeWin d{kDomain};
+    CHECK(d.run().rows[0] == "plane|ad");
+}
+
+TEST_CASE("W4 bounded outcomes map to their cause tokens, the plane is never guessed",
+          "[mgmt_posture][windows]") {
+    FakeWin f;
+    f.join.status = BoundedStatus::TimedOut;
+    auto p = f.run();
+    expect(p, StatusState::constrained, "windows:mgmt_posture:join_info:deadline_exceeded");
+    CHECK(p.rows[0] == "plane|unknown");
+
+    FakeWin b;
+    b.cloud = reg_status(BoundedStatus::Busy);
+    b.enrol = reg_status(BoundedStatus::Abandoned);
+    p = b.run();
+    CHECK(p.status == StatusState::constrained);
+    CHECK(p.reason == "windows:mgmt_posture:cloud_join:call_in_progress,"
+                      "windows:mgmt_posture:enrollments:abandoned_call_pending");
+    CHECK(p.rows == V{"plane|unknown", "mdm_enrolled|-", "mdm_provider|-", "tenant_id|-"});
+}
+
+TEST_CASE("W5 refusals are permission_denied and never absence", "[mgmt_posture][windows]") {
+    FakeWin j;
+    j.join.nerr = 5;
+    expect(j.run(), StatusState::permission_denied, "windows:mgmt_posture:join_info:permission_denied");
+
+    FakeWin c;
+    c.cloud = reg_root(5);
+    auto p = c.run();
+    expect(p, StatusState::permission_denied, "windows:mgmt_posture:cloud_join:permission_denied");
+    CHECK(p.rows[0] == "plane|unknown");
+    CHECK(p.rows[1] == "mdm_enrolled|false"); // the other read still answers
+
+    FakeWin e;
+    e.enrol = reg_root(5);
+    p = e.run();
+    expect(p, StatusState::permission_denied, "windows:mgmt_posture:enrollments:permission_denied");
+    CHECK(p.rows[0] == "plane|workgroup"); // classified from the other two reads
+    CHECK(p.rows[1] == "mdm_enrolled|-");
+}
+
+TEST_CASE("W6 truncation and other registry errors are constrained", "[mgmt_posture][windows]") {
+    FakeWin t;
+    t.enrol = reg_ok({});
+    t.enrol.truncated = true;
+    auto p = t.run();
+    expect(p, StatusState::constrained, "windows:mgmt_posture:enrollments:too_many");
+    CHECK(p.rows[1] == "mdm_enrolled|-");
+
+    FakeWin t2;
+    t2.enrol = reg_ok({enrolled("A")});
+    t2.enrol.truncated = true;
+    CHECK(t2.run().rows[1] == "mdm_enrolled|true");
+
+    FakeWin w;
+    w.cloud = reg_root(1450);
+    p = w.run();
+    expect(p, StatusState::constrained, "windows:mgmt_posture:cloud_join:win32_1450");
+    CHECK(p.rows[0] == "plane|unknown");
+
+    FakeWin n;
+    n.join.nerr = 1722;
+    expect(n.run(), StatusState::constrained, "windows:mgmt_posture:join_info:nerr_1722");
+}
+
+TEST_CASE("W7 enrolments, root clean: a refused or failed value is never `not enrolled`",
+          "[mgmt_posture][windows]") {
+    FakeWin u;
+    u.enrol = reg_ok({kid("A", {miss("DiscoveryServiceFullURL", 5), val("EnrollmentState", 4, "", 1)})});
+    auto p = u.run();
+    expect(p, StatusState::permission_denied, "windows:mgmt_posture:enrollments:permission_denied");
+    CHECK(p.rows[1] == "mdm_enrolled|-");
+
+    FakeWin c;
+    c.enrol = reg_ok({enrolled("A"), kid("B", {}, 5)});
+    p = c.run();
+    expect(p, StatusState::permission_denied, "windows:mgmt_posture:enrollments:permission_denied");
+    CHECK(p.rows[1] == "mdm_enrolled|true");
+
+    FakeWin s;
+    RegValue bad = val("EnrollmentState", 4, "", 1);
+    bad.win_error = 13;
+    s.enrol = reg_ok({kid("A", {val("DiscoveryServiceFullURL", 1, "https://m.example.com"), bad})});
+    p = s.run();
+    expect(p, StatusState::constrained, "windows:mgmt_posture:enrollments:win32_13");
+    CHECK(p.rows[1] == "mdm_enrolled|-");
+}
+
+TEST_CASE("W8 cloud join, root clean: a refused TenantId never reads as not joined",
+          "[mgmt_posture][windows]") {
+    for (const std::uint32_t js : {kWorkgroup, kDomain}) {
+        FakeWin f{js};
+        f.cloud = reg_ok({kid("t", {miss("TenantId", 5)})});
+        const auto p = f.run();
+        expect(p, StatusState::permission_denied, "windows:mgmt_posture:cloud_join:permission_denied");
+        CHECK(p.rows[0] == "plane|unknown");
+        CHECK(p.rows[3] == "tenant_id|-");
+    }
+    FakeWin s;
+    s.cloud = reg_ok({tenant_child("aaaa"), kid("u", {}, 1450)});
+    const auto p = s.run();
+    expect(p, StatusState::constrained, "windows:mgmt_posture:cloud_join:win32_1450");
+    CHECK(p.rows[0] == "plane|aad");
+    CHECK(p.rows[3] == "tenant_id|aaaa");
+}
+
+TEST_CASE("W9 a child deleted since it was listed changes nothing", "[mgmt_posture][windows]") {
+    FakeWin f;
+    f.cloud = reg_ok({kid("t", {}, 2)});
+    f.enrol = reg_ok({kid("A", {}, 3), internal_child("B")});
+    const auto p = f.run();
+    CHECK(p.status == StatusState::supported);
+    CHECK(p.reason.empty());
+    CHECK(p.rows == V{"plane|workgroup", "mdm_enrolled|false", "mdm_provider|-", "tenant_id|-"});
+}
+
+TEST_CASE("W10 a refusal token is added once", "[mgmt_posture][windows]") {
+    FakeWin f;
+    f.enrol = reg_ok({kid("A", {}, 5), kid("B", {}, 5)});
+    CHECK(f.run().reason == "windows:mgmt_posture:enrollments:permission_denied");
+}
+
+TEST_CASE("W11 a root error after children were returned keeps the positives, never clean",
+          "[mgmt_posture][windows]") {
+    FakeWin e;
+    e.enrol = reg_ok({enrolled("A")});
+    e.enrol.win_error = 1450; // the reader cut the walk
+    e.enrol.truncated = true;
+    auto p = e.run();
+    expect(p, StatusState::constrained, "windows:mgmt_posture:enrollments:win32_1450");
+    CHECK(p.rows[1] == "mdm_enrolled|true");
+    CHECK(p.rows[2] == "mdm_provider|mdm.example.com");
+
+    FakeWin c;
+    c.cloud = reg_ok({tenant_child("aaaa")});
+    c.cloud.win_error = 1450;
+    c.cloud.truncated = true;
+    p = c.run();
+    expect(p, StatusState::constrained, "windows:mgmt_posture:cloud_join:win32_1450");
+    CHECK(p.rows[0] == "plane|aad");
+    CHECK(p.rows[3] == "tenant_id|aaaa");
+
+    FakeWin r;
+    r.enrol = reg_ok({enrolled("A")});
+    r.enrol.win_error = 5;
+    r.enrol.truncated = true;
+    p = r.run();
+    expect(p, StatusState::permission_denied, "windows:mgmt_posture:enrollments:permission_denied");
+    CHECK(p.rows[1] == "mdm_enrolled|true");
+
+    FakeWin n; // no enrolment among the children read: the cut walk is not "not enrolled"
+    n.enrol = reg_ok({internal_child("A")});
+    n.enrol.win_error = 1450;
+    n.enrol.truncated = true;
+    p = n.run();
+    expect(p, StatusState::constrained, "windows:mgmt_posture:enrollments:win32_1450");
+    CHECK(p.rows[1] == "mdm_enrolled|-");
+}
+
+TEST_CASE("W12 an absent root the reader cut is not absence", "[mgmt_posture][windows]") {
+    FakeWin f;
+    f.cloud = reg_root(3);
+    f.cloud.truncated = true;
+    const auto p = f.run();
+    expect(p, StatusState::constrained, "windows:mgmt_posture:cloud_join:win32_3");
+    CHECK(p.rows[0] == "plane|unknown");
 }
