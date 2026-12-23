@@ -3413,7 +3413,8 @@ std::string AuthManager::create_saml_session(const std::string& name_id,
     // configures --saml-name-attribute/--saml-email-attribute renders exactly
     // as before). `display_name` is UI/audit-detail only, NEVER authz
     // (auth.hpp Session contract), and `saml_email` — like OIDC — is used only
-    // as a display fallback + logged, never stored as a durable session field.
+    // as a display fallback + logged, never written to the account row (it is only the session's
+    // display name for the life of that session).
     const std::string resolved_display =
         !saml_display_name.empty() ? saml_display_name
                                    : (!saml_email.empty() ? saml_email : name_id);

@@ -135,8 +135,9 @@ struct SamlAssertion {
     /// from the SAME XSW-verified assertion node as `name_id` (N2 parity —
     /// never a second document-wide search). Empty when `name_attribute` is
     /// unset or the assertion carries no such attribute/value. PURELY
-    /// descriptive session-enrichment: the login site uses it (with `email`)
-    /// only to render `Session::display_name`; it is NEVER an identity, authz,
+    /// descriptive: the login site uses it (with `email`) to render
+    /// `Session::display_name` and, without the email, as the display name of the
+    /// SAML account row; it is NEVER an identity, authz,
     /// or SCIM-linkage input (identity remains NameID-only, `saml_principal.hpp`).
     std::string display_name;
 

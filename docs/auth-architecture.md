@@ -2683,7 +2683,7 @@ mapping below).
 | `--saml-group-attribute` *(optional)* | `YUZU_SAML_GROUP_ATTRIBUTE` | `<Attribute Name="...">` in the assertion's `<AttributeStatement>` whose `<AttributeValue>`s are group identifiers (e.g. Entra's `http://schemas.microsoft.com/ws/2008/06/identity/claims/groups`) |
 | `--saml-admin-group` *(optional)* | `YUZU_SAML_ADMIN_GROUP` | Group value (from `--saml-group-attribute`) that grants `role=admin` |
 | `--saml-name-attribute` *(optional)* | `YUZU_SAML_NAME_ATTRIBUTE` | `<Attribute Name="...">` whose first `<AttributeValue>` is the user's human display name (e.g. Entra's `http://schemas.microsoft.com/identity/claims/displayname`). Empty leaves the display as the raw NameID. See "Attribute-based display" below |
-| `--saml-email-attribute` *(optional)* | `YUZU_SAML_EMAIL_ATTRIBUTE` | `<Attribute Name="...">` whose first `<AttributeValue>` is the user's email (e.g. Entra's `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress`). Used only as a display fallback and logged |
+| `--saml-email-attribute` *(optional)* | `YUZU_SAML_EMAIL_ATTRIBUTE` | `<Attribute Name="...">` whose first `<AttributeValue>` is the user's email (e.g. Entra's `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress`). Used only as a display fallback (session display name for the life of that session) and logged; never written to the SAML account row |
 | `--saml-sp-key` *(optional)* | `YUZU_SAML_SP_KEY` | Filesystem path to an SP AuthnRequest signing private key (PEM, **RSA only**); when set, AuthnRequests are signed (see AuthnRequest signing below) |
 
 Example startup:
@@ -2797,9 +2797,11 @@ a human name instead. The session display is derived exactly like OIDC's
   namespace-checked walk — a signature-wrapping attack cannot inject a display
   name or email the IdP didn't attest to. The first non-empty `<AttributeValue>`
   wins; empty values are skipped.
-- They are **session-enrichment only**. Email is used as a display fallback and
-  logged; it is **not** stored as a durable session field (mirroring OIDC,
-  which has no session email field either). Neither value is ever an identity,
+- They are **display enrichment only**. The name attribute is also kept as the
+  display name of the SAML account row (else the raw NameID). Email is used as a
+  display fallback and logged; it is never written to the account row and has no
+  session field of its own, so it persists only as the session's display name
+  for the life of that session. Neither value is ever an identity,
   authz, or SCIM-linkage input — the SAML identity key stays `NameID`-only
   (`saml_principal_id`), and admin is still granted **only** from the group
   attribute, never from the name/email attributes (the security note above

@@ -1524,6 +1524,20 @@ TEST_CASE("SAML ACS — display-name/email attributes set the session display (n
     // breaks the no-Postgres Linux SAML test leg (adversarial-review CDX-C1).
     SamlRoutesFixture fix(&provider);
     fix.cfg.saml_idp_entity_id = f.idp_entity_id;
+    // The sign-in also writes the account row, which outlives the session: its display name is
+    // the name attribute, else the NameID, and never the email.
+    yuzu::test::AuthDbPg authdb;
+    fix.auth_mgr.set_auth_db(authdb.get());
+    const auto row_display_name = [&]() -> std::string {
+        auto lease = authdb.pool().acquire();
+        REQUIRE(lease);
+        auto r = yuzu::server::pg::exec_params(
+            lease.get(), "SELECT display_name FROM auth.users WHERE username = $1",
+            std::vector<std::string>{saml::saml_principal_id(f.idp_entity_id, name_id)});
+        REQUIRE(r.status() == PGRES_TUPLES_OK);
+        REQUIRE(PQntuples(r.get()) == 1);
+        return PQgetvalue(r.get(), 0, 0);
+    };
 
     auto mint_display = [&](const std::string& attr_stmt) -> std::string {
         auto start_res = fix.sink.Get("/auth/saml/start");
@@ -1579,10 +1593,13 @@ TEST_CASE("SAML ACS — display-name/email attributes set the session display (n
             SamlTestFixture::make_attribute_statement("displayName", {"Ada Lovelace"}) +
             SamlTestFixture::make_attribute_statement("email", {"ada@example.com"});
         CHECK(mint_display(stmt) == "Ada Lovelace");
+        CHECK(row_display_name() == "Ada Lovelace");
     }
     SECTION("email only -> display falls back to the email") {
         const auto stmt = SamlTestFixture::make_attribute_statement("email", {"grace@example.com"});
         CHECK(mint_display(stmt) == "grace@example.com");
+        // The row keeps the NameID: the email is a session display fallback only.
+        CHECK(row_display_name() == name_id);
     }
     SECTION("no enrichment attributes -> display stays the raw NameID (backward-compat)") {
         CHECK(mint_display("") == name_id);
