@@ -305,7 +305,7 @@ spec:
         type: string
         description: >-
           Which signed-in user the row is about, as the account's security identifier (SID) on Windows; never the account name. A state row carries the epoch second collection was switched on (0 when off), and a session row carries that session's collection status. Values: SID, epoch seconds, or one of collecting, waiting, not_reachable, user_cap, store_full, store_failed.
-        example: "S-1-5-21-1000-1000-1000-1001"
+        example: "S-1-5-21-1111111111-2222222222-3333333333-1001"
         platforms: [windows]
       - name: subject
         type: string
