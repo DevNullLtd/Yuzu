@@ -3085,3 +3085,59 @@ TEST_CASE("standing: a survey collector's cancel action is not the switch", "[se
     CHECK(reply.lines == std::vector<std::string>{"status|error|give stream_id or survey_command_id"});
     CHECK_FALSE(h.stored(kTickKey));
 }
+
+// ── Standing collectors: looking at the sessions with no survey open ─────────
+
+TEST_CASE("standing: switching on lists the sessions at once, although a listing already happened",
+          "[session_bridge][standing]") {
+    Harness h;
+    std::atomic<int> lists{0};
+    h.backend->on_list = [&] { ++lists; };
+    h.bridge->poke(); // nothing is on: nothing is looked at
+    CHECK(h.tick_on().rc == 0);
+    REQUIRE(yuzu::test::spin_until([&] { return lists >= 1; }, kHang));
+    const int first = lists;
+    // Off, then on again with the clock hardly moved: the switch asks for a new look.
+    REQUIRE(h.tick_off().rc == 0);
+    advance(10s);
+    REQUIRE(h.tick_on().rc == 0);
+    REQUIRE(yuzu::test::spin_until([&] { return lists > first; }, kHang));
+    CHECK(h.events("helper_started") == 0); // the slice start itself is a later step
+}
+
+TEST_CASE("standing: enabled before anybody signs in, then a poke looks again",
+          "[session_bridge][standing]") {
+    Harness h{SessionListing{ListingState::usable, {}}};
+    std::atomic<int> lists{0};
+    h.backend->on_list = [&] { ++lists; };
+    REQUIRE(h.tick_on().rc == 0);
+    REQUIRE(yuzu::test::spin_until([&] { return lists >= 1; }, kHang));
+    const int before = lists;
+    h.bridge->poke(); // a session change: the macOS console watch, the Windows session notification
+    REQUIRE(yuzu::test::spin_until([&] { return lists > before; }, kHang));
+}
+
+TEST_CASE("standing: the sessions are listed again every kRelistSeconds while on, with every run live",
+          "[session_bridge][standing]") {
+    Harness h;
+    std::atomic<int> lists{0};
+    h.backend->on_list = [&] { ++lists; };
+    REQUIRE(h.tick_on().rc == 0);
+    REQUIRE(yuzu::test::spin_until([&] { return lists >= 1; }, kHang));
+    const int first = lists;
+    advance(std::chrono::seconds{stream::kRelistSeconds + 1});
+    h.bridge->poke(); // any wake: the thread finds that it is time
+    REQUIRE(yuzu::test::spin_until([&] { return lists > first; }, kHang));
+}
+
+TEST_CASE("standing: a listing that fails is tried again at the next poke", "[session_bridge][standing]") {
+    Harness h{SessionListing{ListingState::unavailable, {}}};
+    std::atomic<int> lists{0};
+    h.backend->on_list = [&] { ++lists; };
+    REQUIRE(h.tick_on().rc == 0);
+    REQUIRE(yuzu::test::spin_until([&] { return lists >= 1; }, kHang));
+    h.backend->listing = {ListingState::usable, {{1, "CORP\\jsmith", kSidA}}};
+    const int failed = lists;
+    h.bridge->poke();
+    REQUIRE(yuzu::test::spin_until([&] { return lists > failed; }, kHang));
+}

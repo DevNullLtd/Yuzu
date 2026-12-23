@@ -385,6 +385,14 @@ struct SessionBridge::Impl {
     // Standing collectors: guarded by smu.
     standing::Wants standing_wanted;       // the switches that are on, by `<plugin>.<collector>`
     std::size_t standing_unreadable{0};    // stored switches that could not be read: kept, counted, off
+    // The sessions a switched-on collector runs in: the targets of the last USABLE listing, kept so a
+    // slice starts without a new listing, and the state of the last listing, whatever it was.
+    std::vector<SessionTarget> standing_targets;
+    ListingState standing_listing{ListingState::usable};
+    standing::Runs standing_runs;
+    standing::Held standing_held;
+    standing::Writes standing_writes;
+    std::vector<standing::SessionRow> standing_sessions; // what the last plan made of each session
 
     SteadyTime now() const { return env.steady(); }
 
@@ -440,6 +448,7 @@ struct SessionBridge::Impl {
     void run_purge_locked(std::int64_t now_w);
     void retry_commits_locked(std::int64_t now_w, SteadyTime& next);
     void step_streams(bool relist_now, SteadyTime& next);
+    standing::Plan step_standing_locked(std::int64_t now_w, SteadyTime now_s, SteadyTime& next);
     bool start_member(const std::string& stream_id, const stream::Action& action, bool helper_down);
     StartAttempt send_stream_start(
         const SessionTarget& target, const std::string& plugin, const std::string& collector,
@@ -874,8 +883,9 @@ void SessionBridge::Impl::notify_channels() {
 }
 
 /// The bridge thread. It sleeps until the earliest deadline of anything it must do (a stop grace, a
-/// backoff, a window's end, a retried write or claim, the next purge), or until it is woken, and has
-/// nothing to do when no survey is open and none of those is pending.
+/// backoff, a window's end, a retried write or claim, the next purge, the next look at the sessions
+/// while a standing collector is on), or until it is woken, and has nothing to do when no survey is
+/// open, no standing collector is on and none of those is pending.
 void SessionBridge::Impl::timer_loop() {
     std::unique_lock lock(mu);
     while (!stopping) {
@@ -1601,10 +1611,14 @@ void SessionBridge::Impl::step_streams(bool relist_now, SteadyTime& next) {
                                                last_list_w, now_w);
         });
     };
+    // A switched-on standing collector looks at the sessions by itself, with no survey open and with
+    // every run live: a session that signs in later is found by the next look.
+    const bool looks = waiting() || standing::wants_sessions(standing_wanted);
     std::vector<stream::ActiveSession> sessions;
     bool have_sessions = false;
-    if (waiting() && (relist_now || !listed_once || backoff_ended() ||
-                      now_s >= last_list + std::chrono::seconds{stream::kRelistSeconds})) {
+    if (looks && (relist_now || !listed_once || backoff_ended() ||
+                  standing::backoff_ended_since(standing_runs, last_list_w, now_w) ||
+                  now_s >= last_list + std::chrono::seconds{stream::kRelistSeconds})) {
         if (halted.load())
             return;
         sl.unlock();
@@ -1615,7 +1629,9 @@ void SessionBridge::Impl::step_streams(bool relist_now, SteadyTime& next) {
         listed_once = true;
         last_list = now();
         last_list_w = env.wall();
+        standing_listing = listing.state;
         if (listing.state == ListingState::usable) {
+            standing_targets = listing.targets; // a listing that is not usable leaves the last as it was
             have_sessions = true;
             // `.targets` only: a survey never reaches a background session (SessionListing::background).
             for (const auto& t : listing.targets)
@@ -1628,6 +1644,7 @@ void SessionBridge::Impl::step_streams(bool relist_now, SteadyTime& next) {
 
     std::vector<std::pair<std::string, stream::Action>> starts;
     std::vector<std::pair<std::shared_ptr<Channel>, std::uint32_t>> cancels;
+    step_standing_locked(now_w, now_s, next);
     for (auto& [id, o] : open) {
         for (auto& action : stream::reconcile(o.rec, runtime_of(o), have_sessions ? &sessions : nullptr,
                                               now_w)) {
@@ -1673,7 +1690,7 @@ void SessionBridge::Impl::step_streams(bool relist_now, SteadyTime& next) {
             if (run.live && run.stop_by)
                 next = (std::min)(next, *run.stop_by);
     }
-    if (waiting())
+    if (waiting() || standing::wants_sessions(standing_wanted))
         next = (std::min)(next, last_list + std::chrono::seconds{stream::kRelistSeconds});
     // A start that did not get a form on its way leaves a backoff in the record; and a body that
     // could not be read is tried again soon.
@@ -1681,6 +1698,19 @@ void SessionBridge::Impl::step_streams(bool relist_now, SteadyTime& next) {
         if (!entry.unreadable && !open.contains(id) && stream::is_candidate(entry, false, now_w) &&
             !deferred.contains(id))
             next = (std::min)(next, after_seconds(now_s, stream::kBackoffBaseSeconds));
+}
+
+/// The standing half of a pass, under smu: which runs the switches and the kept targets call for, the
+/// status of every session the read shows, and when the bridge must look again.
+standing::Plan SessionBridge::Impl::step_standing_locked(std::int64_t now_w, SteadyTime now_s,
+                                                         SteadyTime& next) {
+    auto plan = standing::plan_runs(standing_wanted, standing_targets, standing_runs, standing_held,
+                                    standing_writes, now_w);
+    standing_sessions = plan.sessions;
+    if (const auto at = standing::next_wake(standing_runs, standing_held, now_w,
+                                            std::chrono::duration_cast<std::chrono::seconds>(kStopGrace).count()))
+        next = (std::min)(next, after_seconds(now_s, (std::max)(std::int64_t{1}, *at - now_w)));
+    return plan;
 }
 
 // ── Surveys: the actions ─────────────────────────────────────────────────────
