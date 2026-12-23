@@ -3734,7 +3734,9 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     int plugin_reject_unknown = 0;
     int plugin_reject_malformed = 0;
     int plugin_reject_over_cap = 0;
-    int sync_skipping = 0; // #5332: agents whose installed_software daily sync is skipping
+    // #5332: agents whose daily sync of each source in kSyncSkipSources is skipping.
+    static constexpr std::array<std::string_view, 2> kSyncSkipSources{"installed_software", "protection"};
+    std::array<int, 2> sync_skipping{};
 
     // #3663: agent command-dedup store telemetry. Counts of AGENTS (not sums of per-process
     // counters), published every sweep including 0, so a flat 0 is a measurement;
@@ -3873,12 +3875,17 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
         // #5332: agents whose daily-sync source is skipping (skip_streak > 0). Same
         // digits-only/>0 rule as the echo total above; its 18-char cap vs the emitter's 6 is
         // harmless - the value is only counted, never summed or labelled.
-        // One source today (the agent emitter, #5327, is generic over every registered sync
-        // source, but only installed_software sets skip_reason); make this a table when a
-        // second source emits skip_streak.
-        static const std::string kKeySyncSkip{"yuzu.sync.installed_software.skip_streak"};
-        if (parse_echo_corruption_total(get_view(kKeySyncSkip)))
-            ++sync_skipping;
+        // Two sources set skip_reason (the agent emitter, #5327, is generic over every registered
+        // sync source): installed_software and protection. Each has its own series.
+        static const std::array<std::string, 2> kKeysSyncSkip = [] {
+            std::array<std::string, 2> keys;
+            for (std::size_t i = 0; i < keys.size(); ++i)
+                keys[i] = "yuzu.sync." + std::string{kSyncSkipSources[i]} + ".skip_streak";
+            return keys;
+        }();
+        for (std::size_t i = 0; i < kKeysSyncSkip.size(); ++i)
+            if (parse_echo_corruption_total(get_view(kKeysSyncSkip[i])))
+                ++sync_skipping[i];
 
         // #3663: agent command-dedup store. Absent tag = this agent does not report it (an
         // older agent): skipped, neither counted nor rejected. A PRESENT tag is classified once
@@ -4402,8 +4409,10 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     // #5332: published every sweep, 0 included (a server-owned count over the reporting
     // population, like yuzu_fleet_echo_db_corruption_agents above), so the fixed label set
     // needs no clear_gauge_family.
-    metrics.gauge("yuzu_fleet_inventory_sync_skipping", {{"source", "installed_software"}})
-        .set(static_cast<double>(sync_skipping));
+    for (std::size_t i = 0; i < kSyncSkipSources.size(); ++i)
+        metrics.gauge("yuzu_fleet_inventory_sync_skipping",
+                      {{"source", std::string{kSyncSkipSources[i]}}})
+            .set(static_cast<double>(sync_skipping[i]));
     // #3663: agent command-dedup store. The agent COUNTS and the two meta-gauges are
     // server-owned counts over the reporting population, published every sweep, 0 included
     // (no clear needed). Only the capacity MAX is absent-not-zero: cleared at the top, set

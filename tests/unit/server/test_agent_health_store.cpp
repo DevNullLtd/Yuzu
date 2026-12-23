@@ -3924,6 +3924,30 @@ TEST_CASE("REAL AgentHealthStore: yuzu_fleet_inventory_sync_skipping counts vali
     CHECK(series_val(metrics.serialize(), gauge) == 0.0);
 }
 
+TEST_CASE("REAL AgentHealthStore: yuzu_fleet_inventory_sync_skipping counts each source on its own series",
+          "[health_store][sync][skip][real]") {
+    AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    // The wire keys the agent writes, pinned literally (not re-derived through a builder).
+    const char* const sw = "yuzu.sync.installed_software.skip_streak";
+    const char* const prot = "yuzu.sync.protection.skip_streak";
+    const char* const sw_gauge = "yuzu_fleet_inventory_sync_skipping{source=\"installed_software\"} ";
+    const char* const prot_gauge = "yuzu_fleet_inventory_sync_skipping{source=\"protection\"} ";
+    beat_tags(store, "only-protection", {{prot, "3"}});
+    beat_tags(store, "both", {{sw, "2"}, {prot, "1"}});
+    beat_tags(store, "zero", {{sw, "0"}, {prot, "0"}});
+    beat_tags(store, "none", {});
+    beat_tags(store, "bad", {{prot, "x"}});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    CHECK(series_val(metrics.serialize(), sw_gauge) == 1.0);
+    CHECK(series_val(metrics.serialize(), prot_gauge) == 2.0);
+
+    // Every snapshot pruned: both series are still published, at 0.
+    store.recompute_metrics(metrics, std::chrono::seconds{0});
+    CHECK(series_val(metrics.serialize(), sw_gauge) == 0.0);
+    CHECK(series_val(metrics.serialize(), prot_gauge) == 0.0);
+}
+
 // ── #5403: pending-Spark-Disarm age (fleet MAX) and deadline count (fleet SUM) ────────────
 //
 // Driven through the REAL AgentHealthStore (see the journal block above for why). The age
