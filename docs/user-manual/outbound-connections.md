@@ -183,7 +183,7 @@ button. The state shows **Paused** when the connection is paused, and beside it 
 **The circuit is the leader's.** The circuit breaker lives in the memory of the leader replica. When
 the page is served by a replica that does not believe it holds leadership, the state reads **Not
 available on this replica** (the panel shows no health word; the `health` of the REST route and the MCP
-tool is `unknown`); the leader replica shows the circuit. A replica
+tool is `unknown` unless the connection is paused or holds a request); the leader replica shows the circuit. A replica
 that has just lost leadership keeps answering from its old table until its next leadership check
 notices the loss; with the one replica supported today there is no such second replica. A paused
 connection and its held requests are still shown on every replica. After a
