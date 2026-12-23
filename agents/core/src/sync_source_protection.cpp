@@ -99,6 +99,15 @@ std::optional<std::vector<std::string>> read_row(std::string_view section,
             return std::nullopt;
         return std::vector<std::string>{std::string(t[1]), std::string(t[2])};
     }
+    if (section == schema::kProtectionSections[2]) { // encryption|<volume>|<state>|<method>
+        // The volume id is judged as the plugin wrote it, before any clamp or hash: a path, a
+        // label or a UNC name never becomes a row.
+        if (t.size() != 4 || !schema::protection_volume_id_ok(t[1]) ||
+            !schema::protection_in(schema::kProtectionEncryptionStates, t[2]) ||
+            !schema::protection_method_ok(t[3]))
+            return std::nullopt;
+        return std::vector<std::string>{std::string(t[1]), std::string(t[2]), std::string(t[3])};
+    }
     return std::nullopt;
 }
 

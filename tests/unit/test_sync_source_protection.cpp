@@ -252,3 +252,96 @@ TEST_CASE("protection parse: rows of a kind outside the schema are skipped",
     REQUIRE(s.level == "ok");
     CHECK(s.rows == Rows{{"enabled", "2026-12-01"}});
 }
+
+// ── disk encryption answers ─────────────────────────────────────────────────
+
+namespace {
+ProtectionSection parse_state(const std::string& text) {
+    return parse_protection_rows("encryption", "state", text);
+}
+constexpr const char* kStateOk = "status|state|supported|-\n";
+} // namespace
+
+TEST_CASE("protection parse: encryption rows are read and sorted by volume",
+          "[sync][protection][parse]") {
+    const auto s = parse_state(std::string(kStateOk) +
+                               "encryption|D:|decrypted|XTS-AES 256\nencryption|C:|encrypted|XTS-AES 128\n");
+    REQUIRE(s.level == "ok");
+    CHECK(s.rows == Rows{{"C:", "encrypted", "XTS-AES 128"}, {"D:", "decrypted", "XTS-AES 256"}});
+    for (const auto st : kProtectionEncryptionStates) {
+        const auto one =
+            parse_state(std::string(kStateOk) + "encryption|sda3|" + std::string(st) + "|aes-xts\n");
+        CHECK(one.level == "ok");
+    }
+}
+
+TEST_CASE("protection parse: a refused volume id never reaches the row set",
+          "[sync][protection][parse]") {
+    for (const char* vol : {"/Volumes/x", "C:foo", "a:b", "..", "my disk", "C:\\Users\\x"}) {
+        const auto s = parse_state(std::string(kStateOk) + "encryption|C:|encrypted|aes\nencryption|" +
+                                   vol + "|encrypted|aes\n");
+        CHECK(s.level == "unavailable");
+        CHECK(s.reason == "agent:rows_dropped=1");
+        CHECK(s.rows.empty());
+    }
+    const auto long_id = parse_state(std::string(kStateOk) + "encryption|" + std::string(65, 'a') +
+                                     "|encrypted|aes\n");
+    CHECK(long_id.rows.empty());
+    const auto exact = parse_state(std::string(kStateOk) + "encryption|" + std::string(64, 'a') +
+                                   "|encrypted|aes\n");
+    CHECK(exact.rows.size() == 1);
+}
+
+TEST_CASE("protection parse: encryption state, method and duplicate volumes",
+          "[sync][protection][parse]") {
+    CHECK(parse_state(std::string(kStateOk) + "encryption|C:|bogus|aes\n").reason ==
+          "agent:rows_dropped=1");
+    CHECK(parse_state(std::string(kStateOk) + "encryption|C:|encrypted|a|b\n").reason ==
+          "agent:rows_dropped=1");
+    CHECK(parse_state(std::string(kStateOk) + "encryption|C:|encrypted|\n").reason ==
+          "agent:rows_dropped=1");
+    const auto dup = parse_state(std::string(kStateOk) +
+                                 "encryption|C:|encrypted|aes\nencryption|C:|decrypted|aes\n");
+    CHECK(dup.level == "unavailable");
+    CHECK(dup.reason == "agent:rows_dropped=1");
+    CHECK(dup.rows.empty());
+}
+
+TEST_CASE("protection parse: the volume row cap holds at 64 and refuses 65",
+          "[sync][protection][parse]") {
+    const auto answer = [](int n) {
+        std::string t = kStateOk;
+        for (int i = 0; i < n; ++i)
+            t += "encryption|vol" + std::to_string(i) + "|encrypted|aes\n";
+        return t;
+    };
+    CHECK(parse_state(answer(64)).rows.size() == 64);
+    const auto over = parse_state(answer(65));
+    CHECK(over.reason == "agent:row_cap");
+    CHECK(over.rows.empty());
+}
+
+TEST_CASE("protection parse: the bitlocker answers of this build carry no schema rows",
+          "[sync][protection][parse]") {
+    for (const char* text :
+         {"volume|C:|Fully Encrypted|100|XTS-AES 128|On\n", "volume|none|no_encrypted_volumes\n",
+          "filevault|enabled\nvolume|Macintosh HD|APFS|Encrypted\n",
+          "error|permission_denied: administrator privilege required\n"}) {
+        const auto s = parse_state(text);
+        CHECK(s.level == "unavailable");
+        CHECK(s.reason == "agent:no_status_row");
+        CHECK(s.rows.empty());
+    }
+}
+
+TEST_CASE("protection parse: constrained and unsupported encryption answers are status-only",
+          "[sync][protection][parse]") {
+    const auto c = parse_state("status|state|constrained|wmi:denied\nencryption|C:|encrypted|aes\n");
+    CHECK(c.level == "constrained");
+    CHECK(c.reason == "wmi:denied");
+    CHECK(c.rows.empty());
+    const auto u = parse_state("status|state|unsupported|os:no_encryption\nencryption|C:|encrypted|aes\n");
+    CHECK(u.level == "unsupported");
+    CHECK(u.reason == "os:no_encryption");
+    CHECK(u.rows.empty());
+}
