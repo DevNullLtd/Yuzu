@@ -159,6 +159,66 @@ TEST_CASE("session route: declaration validation", "[session_bridge][route]") {
     CHECK(says(validate_session_declarations(&null_table.descriptor).value_or(""), "null"));
 }
 
+TEST_CASE("session route: a collector no action names is a standing collector",
+          "[session_bridge][route][standing]") {
+    Tables t;
+    const auto d = session_declarations(t.get());
+    CHECK_FALSE(is_standing_collector(d, d.collectors[0])); // "survey" is named by action "ask"
+
+    // A standing collector: one no session action names, with its switch and its read action.
+    Tables s;
+    s.actions = {"ask", "local", "ask_result", "ask_cancel", "tick_result", "tick_switch", nullptr};
+    s.collectors.push_back({"tick", kWin, collect, "tick_result", "tick_switch"});
+    const auto sd = session_declarations(s.get());
+    CHECK_FALSE(validate_session_declarations(s.get()).has_value());
+    CHECK_FALSE(is_standing_collector(sd, sd.collectors[0]));
+    CHECK(is_standing_collector(sd, sd.collectors[1]));
+
+    // Without a switch action it is refused with the fixed text.
+    CHECK(says(refusal([](Tables& x) {
+                   x.actions = {"ask", "local", "ask_result", "ask_cancel", "tick_result", nullptr};
+                   x.collectors.push_back({"tick", kWin, collect, "tick_result", nullptr});
+               }),
+               "a standing collector needs a switch action"));
+
+    // A named collector may still go without a cancel action (the first case of the validation test).
+    CHECK(refusal([](Tables& x) { x.collectors[0].cancel_action = nullptr; }).empty());
+}
+
+TEST_CASE("session route: a standing collector's actions route to the bridge",
+          "[session_bridge][route][standing]") {
+    Tables s;
+    s.actions = {"ask", "local", "ask_result", "ask_cancel", "tick_result", "tick_switch", nullptr};
+    s.collectors.push_back({"tick", kWin, collect, "tick_result", "tick_switch"});
+    const auto* desc = s.get();
+    const auto d = session_declarations(desc);
+    CHECK(decide_route(desc, "tick_result", false, kWin, RouteMode::daemon) ==
+          RouteKind::stream_result);
+    CHECK(decide_route(desc, "tick_switch", false, kWin, RouteMode::daemon) ==
+          RouteKind::stream_cancel);
+    // Another OS gives them no role.
+    CHECK(decide_route(desc, "tick_switch", false, kLin, RouteMode::daemon) ==
+          RouteKind::in_process);
+    CHECK(find_collector_for_action(d, "tick_result", kWin) == &d.collectors[1]);
+    CHECK(find_collector_for_action(d, "tick_switch", kWin) == &d.collectors[1]);
+    CHECK(find_collector_for_action(d, "tick_switch", kLin) == nullptr);
+    CHECK(find_collector_for_action(d, "local", kWin) == nullptr);
+}
+
+TEST_CASE("session route: ABI 3 and 4 descriptors never read a standing table",
+          "[session_bridge][route][standing]") {
+    // A standing collector is read only where the session tables are (ABI 5 and above).
+    Tables s;
+    s.collectors.push_back({"tick", kWin, collect, "tick_result", nullptr});
+    for (const std::uint32_t abi : {3u, 4u}) {
+        const auto* desc = s.get();
+        YuzuPluginDescriptor old = *desc;
+        old.abi_version = abi;
+        CHECK_FALSE(validate_session_declarations(&old).has_value());
+        CHECK(session_declarations(&old).collectors.empty());
+    }
+}
+
 TEST_CASE("session route: one routing role per action and OS", "[session_bridge][route]") {
     CHECK(says(refusal([](Tables& t) {
                    t.session_actions.push_back({"ask", kWin, 30, nullptr});
