@@ -581,7 +581,7 @@ struct Plan {
 
 /// The runs to start and stop given the switches and the targets of the last usable listing. A
 /// start needs a wanted collector, a target with a proven user key, no live run, no held fold and an
-/// elapsed backoff. A run whose collector is no longer wanted, or whose session left the targets, is
+/// elapsed backoff. A run whose collector is not wanted, or whose session is not among the targets, is
 /// stopped. A target with no usable user key is `not_reachable`, never left out. What is not
 /// decided here: the caps; the day-record writer is the authority and a refusal sets the ordinary
 /// backoff.
