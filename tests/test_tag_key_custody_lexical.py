@@ -20,7 +20,9 @@ not caught. Checks:
      semantics flag on its drive-root directory open, which every directory open needs;
   4. consumers: no file under agents/, server/, common/ or sdk/ outside the key's own files names the key
      store (tag_key_store, tag_key_format, TagKey and its companion types) except the files in CONSUMERS; a
-     change that reads the key adds its file there on purpose, in the same change as its own review;
+     change that reads the key adds its file there on purpose, in the same change as its own review; and no
+     file outside the key's own files spells a call to `TagKey::rotate` (across whitespace or a comment) or
+     aliases `TagKey` with a using-declaration or a typedef, which would hide one;
   5. verify answers: `TagMacCheck` has exactly the two enumerators, so no "trusted" value can appear;
   6. create-side protection (Windows): every `CreateFileW` that asks for CREATE_NEW passes `dacl.sa()`, so the
      key file exists with the owner-only descriptor from its first moment, and `dacl.apply(` comes before the
@@ -298,16 +300,31 @@ def check_consumer(rel: str, raw: str):
 
 
 ROTATE_CALL = re.compile(r"\bTagKey\s*::\s*rotate\w*")
+KEY_NAME = re.compile(r"\bTagKey\b")
+ROTATE_NAME = re.compile(r"\brotate")
+# `using K = [const] [ns::]TagKey;` and `typedef [const] [ns::]TagKey K;`: a name for the key type itself. A
+# smart pointer or container of it is not one, because `rotate` is a static member of TagKey alone.
+KEY_ALIAS = re.compile(r"\busing\s+\w+\s*=\s*(?:const\s+)?(?:\w+\s*::\s*)*TagKey\s*;"
+                       r"|\btypedef\s+(?:const\s+)?(?:\w+\s*::\s*)*TagKey\s+\w+\s*;")
 
 
 def check_rotate(rel: str, raw: str):
-    """Check 5: `TagKey::rotate` (and its test seam) is named only by the key's own files. The consumer list above
-    lets a file read the key, never replace it: the custody row makes a rotate caller a security decision, and the
-    two Imprint files are listed consumers whole, so check 4 alone cannot see one."""
-    if rel in OWNING or ROTATE_CALL.search(raw) is None:  # raw is a superset of code_only: skip the slow lexer
+    """Check 4, second half: `TagKey::rotate` (and its test seam) is named only by the key's own files. The
+    consumer list above lets a file read the key, never replace it: the custody row makes a rotate caller a
+    security decision, and the two Imprint files are listed consumers whole, so check 4 alone cannot see one.
+    The raw text is a superset of the lexed code, so a file that does not name `TagKey` is skipped before the
+    slow lexer runs. The match is on the lexed code, so a comment between the tokens does not hide a call. A name
+    for the key type outside its own files is refused whether or not `rotate` is spelled beside it, because the
+    alias can sit in a header and the call in a file that never writes `TagKey`."""
+    if rel in OWNING or KEY_NAME.search(raw) is None:
         return []
-    return [f"{rel}: names {m.group(0)!r}: no production caller of the key's replacement is allowed"
-            for m in list(ROTATE_CALL.finditer(lexh.code_only(raw)))[:1]]
+    code = lexh.code_only(raw)
+    errs = [f"{rel}: gives TagKey another name ({m.group(0)!r}): a call to its replacement would not be seen"
+            for m in list(KEY_ALIAS.finditer(code))[:1]]
+    if ROTATE_NAME.search(raw) is not None:
+        errs += [f"{rel}: names {m.group(0)!r}: no production caller of the key's replacement is allowed"
+                 for m in list(ROTATE_CALL.finditer(code))[:1]]
+    return errs
 
 
 def self_check():
@@ -441,6 +458,29 @@ def self_check():
     expect("rotate in a comment", check_rotate("agents/core/src/walk_read.cpp", "// TagKey::rotate has no caller\n"), False)
     expect("rotate in an owning file", check_rotate(COMMON_TU, "TagKey::rotate(d);"), False)
     expect("an unrelated rotate", check_rotate("agents/core/src/walk_read.cpp", "void f(){ Log::rotate(); }"), False)
+    walk = "agents/core/src/walk_read.cpp"
+    expect("a comment between the tokens", check_rotate(walk, "void f(){ TagKey /* x */ :: rotate(d); }"), True)
+    expect("a comment after the scope operator", check_rotate(walk, "void f(){ TagKey::/* x */rotate(d); }"), True)
+    expect("a line comment splitting the call", check_rotate(walk, "void f(){ TagKey // x\n :: rotate(d); }"), True)
+    expect("a line break between the tokens", check_rotate(walk, "void f(){ yuzu::agent::TagKey\n::\nrotate(d); }"), True)
+    expect("a using-alias then its rotate", check_rotate(walk, "using K = TagKey;\nvoid f(){ K::rotate(d); }"), True)
+    expect("a qualified using-alias then its rotate",
+           check_rotate(walk, "using K = yuzu::agent::TagKey;\nvoid f(){ K::rotate(d); }"), True)
+    expect("a using-alias alone", check_rotate(walk, "using K = yuzu::agent::TagKey;"), True)
+    expect("a using-alias split over lines", check_rotate(walk, "using K =\n    TagKey;"), True)
+    expect("a const using-alias", check_rotate(walk, "using K = const TagKey;"), True)
+    expect("a typedef then its rotate", check_rotate(walk, "typedef yuzu::agent::TagKey K;\nvoid f(){ K::rotate(d); }"), True)
+    expect("a typedef alone", check_rotate(walk, "typedef TagKey K;"), True)
+    expect("a using-alias in a plugin header", check_rotate("agents/plugins/imprint/src/imprint_fs.hpp",
+                                                           "using K = TagKey;"), True)
+    expect("an alias in a comment", check_rotate(walk, "// using K = TagKey;\nint x;"), False)
+    expect("an alias in a string", check_rotate(walk, 'const char* s = "using K = TagKey;"; // TagKey'), False)
+    expect("an alias in an owning file", check_rotate(COMMON_TU, "using K = TagKey; K::rotate(d);"), False)
+    expect("a pointer alias", check_rotate(walk, "using KeyPtr = std::shared_ptr<const TagKey>;\nvoid f(){}"), False)
+    expect("a typedef of a pointer", check_rotate(walk, "typedef std::shared_ptr<const TagKey> KeyPtr;"), False)
+    expect("a using-declaration of the name", check_rotate(walk, "using yuzu::agent::TagKey;\nvoid f(){}"), False)
+    expect("TagKey beside an unrelated rotate", check_rotate(walk, "std::shared_ptr<const TagKey> key;\nvoid f(){ Log::rotate(); }"), False)
+    expect("rotate named with no TagKey", check_rotate(walk, "void f(){ Log::rotate(); }"), False)
     return errs
 
 
