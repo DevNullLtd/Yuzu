@@ -17208,6 +17208,15 @@ TEST_CASE("MCP service-scoped token: set_tag, delete_tag, quarantine_device, exe
         CHECK_FALSE(status->has_value());
         CHECK(probe.calls == 0);
     };
+    // A gate refusal reaches the client as REST's A4 `error` object or as the JSON-RPC error
+    // whose `data` carries the same keys (`reason`, `permission`, `retry_after_ms`): read both.
+    const auto refusal = [](const std::string& body) {
+        auto error = nlohmann::json::parse(body).value("error", nlohmann::json::object());
+        if (const auto data = error.find("data"); data != error.end() && data->is_object())
+            for (const auto& [key, value] : data->items())
+                error[key] = value;
+        return error;
+    };
     const auto check_refused = [&](const std::string& reason) {
         using Tool = std::function<std::unique_ptr<httplib::Response>()>;
         for (const auto& [name, tool] :
@@ -17219,8 +17228,7 @@ TEST_CASE("MCP service-scoped token: set_tag, delete_tag, quarantine_device, exe
             const auto res = tool();
             CAPTURE(res->body);
             CHECK(res->status == 403);
-            const auto body = nlohmann::json::parse(res->body);
-            CHECK(body.value("error", nlohmann::json::object()).value("reason", "") == reason);
+            CHECK(refusal(res->body).value("reason", "") == reason);
         }
         CHECK(live_domain_rows(ts).empty());
         // The bundle answers with the same scoped gate as its REST twin, and reaches no device.
@@ -17230,8 +17238,7 @@ TEST_CASE("MCP service-scoped token: set_tag, delete_tag, quarantine_device, exe
         const auto res = bundle();
         CAPTURE(res->body);
         CHECK(res->status == 403);
-        const auto body = nlohmann::json::parse(res->body);
-        CHECK(body.value("error", nlohmann::json::object()).value("reason", "") == reason);
+        CHECK(refusal(res->body).value("reason", "") == reason);
         CHECK(refused(counted) == before + 1.0);
         nothing_written_or_sent();
     };
@@ -17257,8 +17264,7 @@ TEST_CASE("MCP service-scoped token: set_tag, delete_tag, quarantine_device, exe
         const auto res = bundle();
         CAPTURE(res->body);
         CHECK(res->status == 503);
-        const auto error =
-            nlohmann::json::parse(res->body).value("error", nlohmann::json::object());
+        const auto error = refusal(res->body);
         CHECK(error.value("retry_after_ms", 0) == 5000);
         CHECK_FALSE(error.contains("permission"));
         CHECK(refused("read_degraded") == 1.0);
@@ -17283,8 +17289,7 @@ TEST_CASE("MCP service-scoped token: set_tag, delete_tag, quarantine_device, exe
         const auto res = set_tag();
         CAPTURE(res->body);
         CHECK(res->status == 503);
-        const auto error =
-            nlohmann::json::parse(res->body).value("error", nlohmann::json::object());
+        const auto error = refusal(res->body);
         CHECK(error.value("message", "") ==
               "authorization store degraded, cannot verify the token minter's authority");
         CHECK(error.value("retry_after_ms", 0) == 5000);
