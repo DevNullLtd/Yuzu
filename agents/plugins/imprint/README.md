@@ -84,7 +84,7 @@ A link at the store file or at one of its three sidecar names (`-wal`, `-shm`, `
 | Definition | Parameter | Type | Required | Default | Constraints | Description |
 |---|---|---|---|---|---|---|
 | `crossplatform.imprint.configure` | `enabled` | string | no | - | pattern: ^(true\|false)$ | "true" (default) keeps Imprint on; "false" stops every index write and all maintenance on the device, except that a file already being hashed is read on to its deadline (up to about an hour) and holds maintenance until then. Valid: "true" \| "false". |
-| `crossplatform.imprint.configure` | `tags_enabled` | string | no | - | pattern: ^(true\|false)$ | Whether Imprint may write and rely on its tag on a file (ADR-3019 D14). "true" is the default. On Windows, with "true" a file Imprint hashes on an NTFS volume also gets a tag, and a tag read while a volume is built is a lead for the hash, never a proof; with "false" the device tag key is never opened and no tag is read or written. Other OSes write no tag. Valid: "true" \| "false". |
+| `crossplatform.imprint.configure` | `tags_enabled` | string | no | - | pattern: ^(true\|false)$ | Whether Imprint may write and rely on its tag on a file (ADR-3019 D14). "true" is the default. On Windows and macOS, with "true" a file Imprint hashes on an NTFS (Windows) or APFS (macOS) volume also gets a tag, and a tag read while a volume is built is a lead for the hash, never a proof; with "false" the device tag key is never opened and no tag is read or written. Linux writes no tag. Valid: "true" \| "false". |
 | `crossplatform.imprint.configure` | `budget_bytes` | string | no | - | pattern: ^[0-9]+$ | Cap on what imprint.db holds (used pages plus the write-ahead log), in whole bytes. Default 4294967296 (4 GiB). A value that is not a whole number is refused with an error\| line and nothing changes. A value under 67108864 (64 MiB) is stored, stops admission and reads disabled_budget_too_small, and the store is still trimmed to it: 16777216 (16 MiB) or less every directory below a volume root is evicted. Use enabled=false to stop indexing and keep the index. Lowering it makes maintenance evict the coldest directories until the store fits; raising it again does not restore what was evicted. |
 | `crossplatform.imprint.configure` | `free_disk_floor_bytes` | string | no | - | pattern: ^[0-9]+$ | Free bytes the volume holding the store must keep. Below it, Imprint admits no new entry (the state reads paused_low_disk); eviction and trimming carry on. Default 1073741824 (1 GiB). Whole bytes; zero turns the floor off. |
 | `crossplatform.imprint.configure` | `excluded_dirs` | string | no | - | pattern: ^\s*\[[\s\S]*\]\s*$ | A JSON array of absolute directory paths Imprint leaves out of the index, for example ["/srv/backups","D:/scratch"]; "[]" clears the list. Default "[]". At most 256 paths, each at most 4096 bytes: a Linux or macOS path starts with / and a Windows path with a drive letter, and a relative path, a UNC path, a path with a . or .. component and a NUL are refused. The list replaces the stored one, repeated and trailing separators are dropped, a path is matched on whole components and compared by the device's own case rule (the invariant upper-case on Windows). A listed directory and everything below it is never entered, is reported as excluded, and loses any entry already stored under it before a new list takes effect. Network mounts, cloud placeholders, pseudo filesystems and the macOS system and data duplicates are always left out and have no setting. A malformed list stores nothing and the call answers an error\| line. |
@@ -196,7 +196,7 @@ status|ok|-|volumes=0|gaps=0|exclusions=0|rows=9
 [result_status] OK / PARTIAL
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-21 · euid 501 · leg-hash 4414b4b0579d
+**macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-23 · euid 501 · leg-hash 4414b4b0579d
 
 ```
 == action=configure
@@ -206,8 +206,8 @@ setting|budget_bytes|4294967296
 setting|free_disk_floor_bytes|1073741824
 setting|excluded_dirs|[]
 indexing|state|active
-store|data_bytes|94208
-store|physical_bytes|189000
+store|data_bytes|98304
+store|physical_bytes|197216
 store|entries|0
 [result_status] OK / FULL
 
@@ -220,15 +220,16 @@ find|ok|-|digests=1|matches=0|unverified=0|cut=0|unnamed=0|volumes=0|gaps=0|rows
 
 == action=status
 indexing|state|active
-store|data_bytes|94208
-store|physical_bytes|189000
+store|data_bytes|98304
+store|physical_bytes|197216
 store|entries|0
 baseline|starting
+tags|key|pending
 exclusions_dropped|0
 volumes_dropped|0
 gaps_dropped|0
 coverage|partial|no_volume=1
-status|ok|-|volumes=0|gaps=0|exclusions=0|rows=9
+status|ok|-|volumes=0|gaps=0|exclusions=0|rows=10
 [result_status] OK / PARTIAL
 ```
 
