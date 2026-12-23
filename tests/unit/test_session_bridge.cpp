@@ -3854,6 +3854,42 @@ TEST_CASE("standing result: off and empty is a complete answer", "[session_bridg
     CHECK(reply.completeness == YUZU_RESULT_COMPLETENESS_FULL);
 }
 
+TEST_CASE("standing result: after a store reset an answer with no switch and no day is not the whole story",
+          "[session_bridge][standing]") {
+    SECTION("nothing held: off and empty says so") {
+        Harness h;
+        h.store_reset = true;
+        h.restart();
+        const auto reply = h.tick_result();
+        CHECK(reply.rc == 0);
+        CHECK(reply.lines == std::vector<std::string>{"state|off|0"});
+        CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK(reply.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+        CHECK(reply.provenance == "bridge:store_reset");
+    }
+    SECTION("a switch the reset store holds reads as itself") {
+        Harness h;
+        h.store_reset = true;
+        h.restart();
+        REQUIRE(h.tick_on().rc == 0);
+        const auto reply = tick_result_when(h, [](const RouteReply& r) { return has_line(r, "session|1|collecting"); });
+        CHECK(reply.status == YUZU_RESULT_STATUS_OK);
+        CHECK(reply.provenance.empty());
+    }
+    SECTION("a day the reset store holds reads as itself") {
+        Harness h{one_user(), {}, [](yuzu::test::FakeJournalStore& store) {
+                      seed_day(store, tick_day_key(kSidA),
+                               standing::day_record_to_json(day_with({{"foreground|a.exe", 2000}})));
+                  }};
+        h.store_reset = true;
+        h.restart();
+        const auto reply = h.tick_result();
+        CHECK(has_line(reply, "foreground|2027-01-15|" + std::string{kSidA} + "|a.exe|2"));
+        CHECK(reply.status == YUZU_RESULT_STATUS_OK);
+        CHECK(reply.provenance.empty());
+    }
+}
+
 TEST_CASE("standing result: on, one session collecting, rows after a slice", "[session_bridge][standing]") {
     Harness h;
     REQUIRE(h.tick_on().rc == 0);

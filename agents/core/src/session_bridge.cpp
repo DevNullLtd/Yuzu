@@ -2395,7 +2395,17 @@ RouteReply SessionBridge::Impl::standing_result(const RouteRequest& request,
             continue; // purged since the index was read
         stored.push_back({std::move(parts), standing::day_record_from_json(**body)});
     }
-    return standing::render(view, std::move(stored));
+    // After a store reset a switch and day records that went with the old store cannot be told from
+    // ones this device never held, so an answer that holds neither says it is not the whole story,
+    // as a survey read that finds none does (not_found).
+    const bool nothing_held = !view.wanted && stored.empty();
+    auto reply = standing::render(view, std::move(stored));
+    if (nothing_held && env.store_reset) {
+        reply.status = YUZU_RESULT_STATUS_CONSTRAINED;
+        reply.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+        reply.provenance = "bridge:store_reset";
+    }
+    return reply;
 }
 
 /// The ONE call that stores a day record, under smu. Every cap is decided here, before anything is

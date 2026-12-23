@@ -145,6 +145,8 @@ struct BridgeEnv {
     ClaimRecorder record_claim;
     /// The agent's store was moved aside and started empty at this start, so a survey stored
     /// before it is gone from this device: a read that finds none says so (`bridge:store_reset`).
+    /// The same holds for a standing collector's switch and day records: a read that holds neither
+    /// says so.
     bool store_reset{false};
 };
 
