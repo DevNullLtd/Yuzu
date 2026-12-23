@@ -11,6 +11,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -233,4 +234,162 @@ TEST_CASE("foreground: a slice has room for 56 applications and every reason, an
         for (int i = 0; i < 56; ++i)
             CHECK(ms_of(totals, app(i)) == 10);
     }
+}
+
+// ── classify ─────────────────────────────────────────────────────────────────
+
+namespace {
+
+ForegroundFacts facts_for(std::string image) {
+    ForegroundFacts f;
+    f.has_window = true;
+    f.image_path = std::move(image);
+    return f;
+}
+
+} // namespace
+
+TEST_CASE("foreground: classify names the application, or says why it cannot",
+          "[app_usage][foreground]") {
+    SECTION("an executable path reduces to its normalised name") {
+        CHECK(classify(facts_for(R"(C:\Program Files\Some App\Tool.EXE)")) == application("tool.exe"));
+        CHECK(classify(facts_for("C:/Program Files/My App\\mixed/Slashes.exe")) ==
+              application("slashes.exe"));
+        CHECK(classify(facts_for("notepad.exe")) == application("notepad.exe"));
+    }
+    SECTION("no input desktop of ours is the secure desktop, whatever else was seen") {
+        auto f = facts_for(R"(C:\Windows\system32\LogonUI.exe)");
+        f.input_desktop_ours = false;
+        CHECK(classify(f) == unobserved(Unobserved::secure_desktop));
+    }
+    SECTION("no foreground window") {
+        ForegroundFacts f;
+        f.has_window = false;
+        f.image_path = "stale.exe"; // never read when there is no window
+        CHECK(classify(f) == unobserved(Unobserved::no_foreground_window));
+    }
+    SECTION("a process that could not be opened") {
+        auto f = facts_for("a.exe");
+        f.open_error = OpenError::access_denied;
+        CHECK(classify(f) == unobserved(Unobserved::access_denied));
+        f.open_error = OpenError::process_gone;
+        CHECK(classify(f) == unobserved(Unobserved::process_gone));
+    }
+    SECTION("an opened process whose image could not be read is access_denied") {
+        CHECK(classify(facts_for("")) == unobserved(Unobserved::access_denied));
+    }
+    SECTION("a Store-app frame host is named by its child, or is unresolved") {
+        auto f = facts_for(R"(C:\Windows\System32\ApplicationFrameHost.exe)");
+        CHECK(classify(f) == unobserved(Unobserved::immersive_host_unresolved));
+        f.child_image_path = R"(C:\Program Files\WindowsApps\Calc\CalculatorApp.exe)";
+        CHECK(classify(f) == application("calculatorapp.exe"));
+        f.child_image_path = R"(C:\Windows\System32\applicationframehost.exe)";
+        CHECK(classify(f) == unobserved(Unobserved::immersive_host_unresolved));
+    }
+    SECTION("a child path is ignored for any other application") {
+        auto f = facts_for("a.exe");
+        f.child_image_path = "b.exe";
+        CHECK(classify(f) == application("a.exe"));
+    }
+    SECTION("a name the row cannot carry is credited as subject_cap") {
+        const std::string limit(standing::kMaxSubjectBytes, 'a');
+        CHECK(fits_row(limit));
+        CHECK_FALSE(fits_row(limit + "a"));
+        CHECK(classify(facts_for(limit)) == application(limit));
+        CHECK(classify(facts_for(limit + "a")) == unobserved(Unobserved::subject_cap));
+        // an escaped pipe takes two bytes in the row
+        CHECK(fits_row(std::string(standing::kMaxSubjectBytes - 1, 'a') + "|") == false);
+        CHECK(fits_row(std::string(standing::kMaxSubjectBytes - 2, 'a') + "|"));
+        CHECK(classify(facts_for(std::string("a\x01.exe"))) == unobserved(Unobserved::subject_cap));
+        CHECK(classify(facts_for(std::string("a\x7f.exe"))) == unobserved(Unobserved::subject_cap));
+    }
+}
+
+// ── rows ─────────────────────────────────────────────────────────────────────
+
+namespace {
+
+/// A row as the daemon takes it: one frame, sanitised, then parsed.
+std::optional<standing::SliceRow> daemon_reads(const std::string& row) {
+    const auto frame = standing::wire::sanitize_row(row);
+    if (frame.dropped != 0 || frame.lines.size() != 1)
+        return std::nullopt;
+    return standing::parse_slice_row(frame.lines.front());
+}
+
+} // namespace
+
+TEST_CASE("foreground: a row is one line of three fields, whatever the name holds",
+          "[app_usage][foreground]") {
+    CHECK(slice_row(application("a.exe"), 1234) == "foreground|a.exe|1234");
+    CHECK(slice_row(unobserved(Unobserved::secure_desktop), 7) == "unobserved|secure_desktop|7");
+
+    const std::vector<std::pair<std::string, std::string>> names{
+        {"plain.exe", "plain.exe"},
+        {"line\nbreak.exe", "line break.exe"},
+        {"carriage\rreturn.exe", "carriage return.exe"},
+        {"ends-with-backslash\\", "ends-with-backslash/"},
+        {"back\\slash.exe", "back/slash.exe"},
+        {"pi|pe.exe", "pi\\|pe.exe"},
+        {"ends-with-pipe|", "ends-with-pipe\\|"},
+        {"|", "\\|"},
+        {"backslash-pipe\\|x", "backslash-pipe/\\|x"},
+        {"\xe6\x97\xa5\xe6\x9c\xac.exe", "\xe6\x97\xa5\xe6\x9c\xac.exe"}, // UTF-8 passes through
+    };
+    for (const auto& [raw, expected] : names) {
+        INFO("name: " << raw);
+        const auto row = slice_row(application(raw), 4321);
+        const auto parsed = daemon_reads(row);
+        REQUIRE(parsed);
+        CHECK(parsed->key == "foreground");
+        CHECK(parsed->subject == expected);
+        CHECK(parsed->ms == 4321);
+    }
+    for (std::size_t i = 0; i < kUnobservedCount; ++i) {
+        const auto parsed = daemon_reads(slice_row(unobserved(static_cast<Unobserved>(i)), 1));
+        REQUIRE(parsed);
+        CHECK(parsed->key == "unobserved");
+        CHECK(parsed->subject == name_of(static_cast<Unobserved>(i)));
+    }
+}
+
+TEST_CASE("foreground: the slice clock", "[app_usage][foreground]") {
+    constexpr std::int64_t kEndSeconds = 1'800'000'300;
+    constexpr std::int64_t kEndMs = kEndSeconds * 1000;
+    CHECK(time_left_ms(kEndSeconds, kEndMs) == 0);
+    CHECK(time_left_ms(kEndSeconds, kEndMs - 1) == 1);
+    CHECK(time_left_ms(kEndSeconds, kEndMs - 299'999) == 299'999);
+    CHECK(time_left_ms(kEndSeconds, kEndMs - 300'000) == 300'000);
+    CHECK(time_left_ms(kEndSeconds, kEndMs - 300'001) == 300'000); // never more than a slice
+    CHECK(time_left_ms(kEndSeconds, kEndMs + 1) == 0);             // past: nothing left
+    CHECK(time_left_ms(kEndSeconds, kEndMs - 1'500) == 1'500);     // not rounded to a second
+    CHECK(time_left_ms(0, 1'000) == 0);
+    CHECK(time_left_ms(-5, 1'000) == 0);
+    CHECK(time_left_ms(INT64_MAX, 1'000) == 300'000);
+    CHECK(time_left_ms(kEndSeconds, -1'000) == 300'000);
+}
+
+TEST_CASE("foreground: a full slice passes the daemon's checks", "[app_usage][foreground]") {
+    Timeline timeline;
+    std::uint64_t t = kStart;
+    // 56 applications and the six reasons: 61 of them hold 4,800 ms, the last the rest of 300,000
+    for (int i = 0; i < 56; ++i) {
+        timeline.change(t, app(i));
+        t += 4'800;
+    }
+    for (std::size_t i = 0; i < kUnobservedCount; ++i) {
+        timeline.change(t, unobserved(static_cast<Unobserved>(i)));
+        t += (i + 1 == kUnobservedCount) ? 7'200 : 4'800;
+    }
+    const auto totals = timeline.close(t);
+    REQUIRE(totals.size() == kSliceRowsMax);
+    REQUIRE(sum(totals) == 300'000);
+
+    standing::StagedSlice staged;
+    for (const auto& total : totals)
+        standing::stage_frame(staged, standing::wire::sanitize_row(slice_row(total.subject, total.ms)));
+    CHECK_FALSE(staged.poisoned);
+    CHECK(staged.rows.size() == 62);
+    CHECK(staged.total_ms == 300'000);
+    CHECK(standing::acceptable(staged));
 }

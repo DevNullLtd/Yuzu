@@ -22,11 +22,16 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <iterator>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include <yuzu/string_utils.hpp>
+
+#include "app_usage_parsers.hpp" // normalise_exe_key: the one executable-name rule
 
 namespace yuzu::app_usage::foreground {
 
@@ -169,5 +174,95 @@ private:
     Subject current_;
     std::vector<Total> totals_;
 };
+
+// ── One observation of the foreground ────────────────────────────────────────
+
+/// Why the foreground process could not be opened: the shell maps the OS error to one of these.
+enum class OpenError : std::uint8_t {
+    none,          ///< opened
+    access_denied, ///< any refusal (the process is protected, or the agent may not open it)
+    process_gone,  ///< the process id named no process any longer
+};
+
+/// What the shell saw at one foreground change. Paths are read once, reduced to an executable name
+/// by classify() and dropped; nothing else about the process is ever gathered.
+struct ForegroundFacts {
+    bool input_desktop_ours{true}; ///< the input desktop could be opened and is this session's
+    bool has_window{false};        ///< the desktop had a foreground window
+    OpenError open_error{OpenError::none};
+    std::string image_path;       ///< the foreground window's process image; empty when unreadable
+    std::string child_image_path; ///< for a Store-app frame host: the real application's image
+};
+
+/// The Store-app frame host: it owns the foreground window of a packaged app, whose own process is
+/// one of the window's children.
+inline constexpr std::string_view kImmersiveHost = "applicationframehost.exe";
+
+/// True when a normalised name goes into a row as it stands: the escaped form (a pipe takes one more
+/// byte, a backslash and a line break keep their length) is at most the daemon's subject limit and
+/// holds no control byte. A slice with one row the daemon cannot read is refused WHOLE.
+[[nodiscard]] inline bool fits_row(std::string_view exe_key) noexcept {
+    constexpr std::size_t kSubjectBytesMax = 128; // the daemon's kMaxSubjectBytes
+    std::size_t escaped = exe_key.size();
+    for (const char c : exe_key) {
+        const auto u = static_cast<unsigned char>(c);
+        if (c == '|')
+            ++escaped;
+        else if ((u < 0x20 && c != '\r' && c != '\n') || u == 0x7F)
+            return false;
+    }
+    return escaped <= kSubjectBytesMax;
+}
+
+/// The subject a foreground observation is credited to. The order is the order of the facts: no
+/// input desktop of ours, no window, a process that could not be opened, a Store-app frame host, and
+/// last a name the row cannot carry.
+[[nodiscard]] inline Subject classify(const ForegroundFacts& facts) {
+    if (!facts.input_desktop_ours)
+        return unobserved(Unobserved::secure_desktop);
+    if (!facts.has_window)
+        return unobserved(Unobserved::no_foreground_window);
+    if (facts.open_error == OpenError::process_gone)
+        return unobserved(Unobserved::process_gone);
+    if (facts.open_error != OpenError::none || facts.image_path.empty())
+        return unobserved(Unobserved::access_denied);
+    std::string exe_key = normalise_exe_key(facts.image_path);
+    if (exe_key == kImmersiveHost) {
+        if (!facts.child_image_path.empty())
+            exe_key = normalise_exe_key(facts.child_image_path);
+        if (exe_key == kImmersiveHost)
+            return unobserved(Unobserved::immersive_host_unresolved);
+    }
+    if (!fits_row(exe_key))
+        return unobserved(Unobserved::subject_cap);
+    return application(std::move(exe_key));
+}
+
+// ── Rows and the slice clock ─────────────────────────────────────────────────
+
+/// One row of a slice: `foreground|<exe_key>|<ms>` for an application, `unobserved|<reason>|<ms>` for
+/// a reason. The ONLY writer of a row: the name goes through safe_output_field, so it can add no
+/// field and no line to the pipe grammar.
+[[nodiscard]] inline std::string slice_row(const Subject& subject, std::uint64_t ms) {
+    return std::format("{}|{}|{}", subject.observed ? "foreground" : "unobserved",
+                       yuzu::util::safe_output_field(subject.name), ms);
+}
+
+/// Milliseconds from `now_ms` to the slice's end (`expires_at_s`, whole seconds, both on the wall
+/// clock): unrounded, 0 when the end has passed and never more than a whole slice.
+[[nodiscard]] constexpr std::uint64_t time_left_ms(std::int64_t expires_at_s,
+                                                   std::int64_t now_ms) noexcept {
+    constexpr std::int64_t kMaxSeconds = INT64_MAX / 1000;
+    if (expires_at_s <= 0)
+        return 0;
+    if (expires_at_s >= kMaxSeconds)
+        return kSliceMaxMs;
+    const std::int64_t end_ms = expires_at_s * 1000;
+    if (now_ms < 0)
+        now_ms = 0;
+    if (end_ms <= now_ms)
+        return 0;
+    return (std::min)(static_cast<std::uint64_t>(end_ms - now_ms), kSliceMaxMs);
+}
 
 } // namespace yuzu::app_usage::foreground
