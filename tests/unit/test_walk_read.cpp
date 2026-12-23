@@ -37,6 +37,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
+#include <unistd.h>
 #endif
 
 #if defined(_WIN32)
@@ -1171,6 +1172,91 @@ TEST_CASE("walk read (macOS): a dataless file answers placeholder with no tag ph
     CHECK(r.tag == WalkTagKind::none);
     CHECK(g_mac_phases.load() == 0);
     CHECK(f.attribute().empty());
+}
+
+TEST_CASE("walk read (macOS): a stamp gives the lead the hash wrote, and its stamp equals a plain stamp of the file",
+          "[walk_read][mac_file_tag][agent]") {
+    YUZU_MAC_TAG_FIXTURE(f);
+    const auto hashed = yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, nullptr, 30s);
+    REQUIRE(hashed.tag == WalkTagKind::written);
+    const auto r = f.stamp();
+    REQUIRE(r.kind == yuzu::agent::WalkStampKind::stamped);
+    CHECK(r.tag == WalkTagKind::lead);
+    CHECK(r.lead == hashed.hex);
+    CHECK(r.lead == kSha256OfAbc);
+    // the answer's stamp is the held stamp, device number as the OS reports it: a stamp read with no key says the same
+    const auto plain = yuzu::agent::read_walk_stamp(f.volume, f.dir.string(), "a", nullptr, 30s);
+    REQUIRE(plain.kind == yuzu::agent::WalkStampKind::stamped);
+    CHECK(plain.tag == WalkTagKind::none);
+    CHECK(r.stamp == plain.stamp);
+    CHECK(r.stamp == hashed.after);
+}
+
+TEST_CASE("walk read (macOS): a file with no attribute is absent, and a stamp with reads off makes no tag call",
+          "[walk_read][mac_file_tag][agent]") {
+    YUZU_MAC_TAG_FIXTURE(f);
+    const auto absent = f.stamp();
+    REQUIRE(absent.kind == yuzu::agent::WalkStampKind::stamped);
+    CHECK(absent.tag == WalkTagKind::absent);
+    CHECK(absent.lead.empty());
+
+    REQUIRE(yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, nullptr, 30s).tag == WalkTagKind::written);
+    auto off = f.tagged();
+    off.read_tags = false;
+    const auto r = yuzu::agent::read_walk_stamp(off, f.dir.string(), "a", nullptr, 30s);
+    REQUIRE(r.kind == yuzu::agent::WalkStampKind::stamped);
+    CHECK(r.tag == WalkTagKind::none);
+    CHECK(r.lead.empty());
+}
+
+TEST_CASE("walk read (macOS): tag bytes copied onto another file, or made under another key, are a mismatch and "
+          "never a lead",
+          "[walk_read][mac_file_tag][agent]") {
+    YUZU_MAC_TAG_FIXTURE(f);
+    REQUIRE(yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, nullptr, 30s).tag == WalkTagKind::written);
+    const std::string tag = f.attribute();
+    REQUIRE(tag.size() == yuzu::shared::file_tag::kTagBytes);
+
+    // the same tag on another file of the same bytes: another file id
+    const auto other = f.dir / "copy";
+    std::ofstream(other, std::ios::binary) << "abc";
+    REQUIRE(::setxattr(other.c_str(), mtag::kMacFileTagName.data(), tag.data(), tag.size(), 0, 0) == 0);
+    const auto copied = yuzu::agent::read_walk_stamp(f.tagged(), f.dir.string(), "copy", nullptr, 30s);
+    REQUIRE(copied.kind == yuzu::agent::WalkStampKind::stamped);
+    CHECK(copied.tag == WalkTagKind::mismatch);
+    CHECK(copied.lead.empty());
+
+    // a flipped byte of the digest
+    std::string flipped = tag;
+    flipped[5] = static_cast<char>(flipped[5] ^ 0x01);
+    REQUIRE(::setxattr(f.path.c_str(), mtag::kMacFileTagName.data(), flipped.data(), flipped.size(), 0, 0) == 0);
+    CHECK(f.stamp().tag == WalkTagKind::mismatch);
+    REQUIRE(::setxattr(f.path.c_str(), mtag::kMacFileTagName.data(), tag.data(), tag.size(), 0, 0) == 0);
+    CHECK(f.stamp().tag == WalkTagKind::lead); // the genuine bytes put back read as a lead again
+
+    // read under a second key
+    std::filesystem::create_directories(f.tmp.path / "key2");
+    auto second = yuzu::agent::TagKey::open_or_create(f.tmp.path / "key2");
+    REQUIRE(second.key.has_value());
+    auto other_key = f.tagged();
+    other_key.tag_key = std::make_shared<const yuzu::agent::TagKey>(std::move(*second.key));
+    const auto foreign = yuzu::agent::read_walk_stamp(other_key, f.dir.string(), "a", nullptr, 30s);
+    CHECK(foreign.tag == WalkTagKind::mismatch);
+    CHECK(foreign.lead.empty());
+}
+
+TEST_CASE("walk read (macOS): a hard link to a tagged file gives the same lead", "[walk_read][mac_file_tag][agent]") {
+    YUZU_MAC_TAG_FIXTURE(f);
+    const auto hashed = yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, nullptr, 30s);
+    REQUIRE(hashed.tag == WalkTagKind::written);
+    if (::link(f.path.c_str(), (f.dir / "linked").c_str()) != 0)
+        SKIP("hard links are unavailable on this volume");
+    // the attribute belongs to the file, not to a name: the tag binds the file id and is a lead under both
+    const auto linked = yuzu::agent::read_walk_stamp(f.tagged(), f.dir.string(), "linked", nullptr, 30s);
+    REQUIRE(linked.kind == yuzu::agent::WalkStampKind::stamped);
+    CHECK(linked.tag == WalkTagKind::lead);
+    CHECK(linked.lead == hashed.hex);
+    CHECK(f.stamp().lead == hashed.hex);
 }
 
 #endif // __APPLE__

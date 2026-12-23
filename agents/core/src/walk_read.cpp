@@ -211,12 +211,31 @@ WalkPageRead page_os(const WalkVolume& volume, const std::string& dir, const fsw
     return out;
 }
 
+#if defined(__APPLE__)
+/// The lead the tag attribute of the open file gives, for the stamp `held` this call took from the same descriptor.
+/// The attribute read makes one call and one more stamp, and the lead is the rule of walk_tag.hpp over the read, the
+/// held stamp exactly as the OS reported it, and the binding with the volume's UUID in place of the device number.
+/// A volume that takes no tag call (not APFS, no identity) makes none and answers `none`. Never throws.
+[[nodiscard]] WalkTagLead mac_lead_of(const TagKey& key, int fd, const fsr::FileStamp& held) noexcept {
+    mac_tag::FdTagOps ops{fd};
+    const mac_tag::MacTagVolume volume = ops.volume();
+    const WalkTagKind refused = mac_tag::mac_tag_refusal_of(volume, false);
+    if (refused == WalkTagKind::unsupported)
+        return {WalkTagKind::none, {}};
+    if (refused != WalkTagKind::none)
+        return {WalkTagKind::failed, {}};
+    return walk_tag_lead_of(mac_tag::read_tag(ops), held, tag_binding_of(held, volume.id), key);
+}
+#endif
+
 /// Read from the descriptor of the leaf's own open. Not opened (a link, a FIFO, a device node, gone, refused),
 /// or on a network, FUSE or pseudo filesystem, is unreadable; a dataless file (macOS) is a placeholder.
 WalkStampRead stamp_os(const WalkVolume& volume, const std::string& dir, const std::string& name) {
     const fsw::PosixFs posix{volume.prune};
     std::optional<fsr::FileStamp> stamp;
     bool dataless = false;
+    WalkTagLead lead; // macOS: what the file's tag attribute gave, read on this descriptor
+    lead.kind = WalkTagKind::none;
     const fsw::MatchFacts facts = posix.match_facts(dir, name, [&](int fd, const struct stat& st) {
         int fs_err = 0; // a share mounted on the directory since it was listed is judged on the opened file
         if (yuzu::shared::local_path::posix_fd_refusal(fd, fs_err) != yuzu::shared::local_path::Refusal::none)
@@ -226,6 +245,10 @@ WalkStampRead stamp_os(const WalkVolume& volume, const std::string& dir, const s
             return 0;
         });
         dataless = is_dataless(st);
+#if defined(__APPLE__)
+        if (stamp && !dataless && volume.tag_key && volume.read_tags)
+            lead = mac_lead_of(*volume.tag_key, fd, *stamp);
+#endif
     });
     WalkStampRead out;
     if (!facts.opened || !stamp)
@@ -236,6 +259,8 @@ WalkStampRead stamp_os(const WalkVolume& volume, const std::string& dir, const s
     }
     out.kind = WalkStampKind::stamped;
     out.stamp = *stamp;
+    out.tag = lead.kind;
+    out.lead = std::move(lead.hex);
     return out;
 }
 
@@ -734,7 +759,7 @@ WalkStampRead read_walk_stamp(const WalkVolume& volume, const std::string& dir, 
     SingleFlightSlot* const slot = volume_slot(Kind::stamp, volume.walk_root);
     if (slot == nullptr)
         return {};
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
     const bool reads_tag = volume.tag_key && volume.read_tags; // a stamp that also reads the tag waits for that call too
 #else
     const bool reads_tag = false; // no tag is read on this build
