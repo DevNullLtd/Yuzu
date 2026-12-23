@@ -30,7 +30,7 @@ every refusal before step 8 leaves no `attempt` row.
 
 | Step | What happens |
 |---|---|
-| 1 | The job runs on the leader only (`outbound_request.deliver`, its own thread, which runs four workers). One worker's pass expires requests past their time and reclaims expired claims; every worker then claims, each pass handling at most 20 requests. |
+| 1 | The job runs on the leader only (`outbound_request.deliver`, its own thread, which runs four workers). One worker's pass expires requests past their time (when any ended `expired`, the server logs one warning with their number and nothing else: no id, connection or vendor text) and reclaims expired claims; every worker then claims, each pass handling at most 20 requests. |
 | 2 | **Claim**: one statement moves the oldest due `pending` or `retry_wait` request of a connection that has nothing `sending` to `sending`, gives it a new attempt token and a claim that ends two minutes later, and returns it. The statement carries the leader epoch fence, so a former leader claims nothing. See "One request in flight per connection". |
 | 2a | **Spacing**: when the connection is inside its minimum interval, or is held after a throttle or a refused credential (see "Spacing"), the claim is given back unsent: the request goes to `retry_wait` with the reason `paced` (the stored reason is kept when an audit row is still owed, see "The audit reconciler"), due when the wait ends (rounded up to whole seconds, at least one). No audit row, no `attempt` row, nothing read or sent. |
 | 3 | **Reauthorise** on one snapshot of the connection (below). |
@@ -349,7 +349,11 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
   rows and an `attempt` row per request for each retry until the request expires. The `attempt`
   rows are deleted with their request, 30 days after it ended (see [outbound
   requests](outbound-requests.md#retention)); the audit rows stay on the audit store's retention.
-- **No alert rule ships with this release.** The metrics and the audit rows are the signals; an
+- **Alert rules are samples.** `docs/prometheus/yuzu-alerts.yml` carries a group `yuzu-outbound`
+  (dead and expired requests, requests waiting for an operator, a filling queue, a sender that is
+  not claiming, an owed audit row, a refused credential, retention); it fires only when an operator
+  loads that file and routes the alerts, and the [runbook](outbound-runbook.md#alerts-and-what-to-do)
+  says what to do for each. Without it the metrics and the audit rows are the signals; an
   operator cancels or resolves a stuck or `needs_resolution` request through the REST routes or MCP
   tools described in [outbound requests](outbound-requests.md#cancel-and-resolve). A request waiting for an operator holds queue slots until then.
 - **A send in flight is not stopped.** Pausing or deleting a connection lands for the next request,

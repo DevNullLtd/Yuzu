@@ -434,7 +434,11 @@ metadata:
     are not the ones it was issued over are one coverage row of their own (plan, partial with plan_changed, counted
     once), and the call reads on at the next source; a source added before the cursor is read by the next
     discovery, not this one. A source that three slices in a row leave where they found it is partial with
-    no_progress, and the next source is read. A slice is not a snapshot. The same certificate
+    no_progress, and the next source is read. A file source whose directory or file is replaced before each of three slices
+    in a row gives up the changed directory as partial with walk_budget and reads on above it. A slice resumed from a
+    cursor does not read again what the slice before it paid for: the rest of a read that filled the slice is written by
+    the next slice from memory the agent keeps for at most five minutes, so a certificate added or a file changed after
+    that read is seen by the next discovery. A slice is not a snapshot. The same certificate
     found in several places is one cert row with several occ rows (join on id and occ_id). On by
     default on every OS, dispatched under Security:Read with no approval; what it stores is
     readable only with a global Forensics:Read, as is every certificates action's stored result.
@@ -747,7 +751,9 @@ metadata:
     was given, and reads nothing. The report is read one source at a time, a cursor is valid only in the agent
     process that issued it and names the source it stands in (a source that left the list ends with its own
     coverage row, partial with plan_changed, and the report reads on), a source that three slices in a row leave
-    where they found it is partial with no_progress, and a slice is not a snapshot. On by default on every OS, dispatched under Security:Read with no approval;
+    where they found it is partial with no_progress, and a slice is not a snapshot. A source is collected once and
+    its next slices are served from the collection (at most 20,000 rows and 16 MiB): a source over that bound is read
+    in windows, and one a slice cannot reach the cursor's row of within its 30 seconds is partial with source_work_budget. On by default on every OS, dispatched under Security:Read with no approval;
     what it stores is readable only with a global Forensics:Read, as is every certificates action's
     stored result. Connection, site, instance and listener names and certificate paths appear in
     the rows as written (a profile file name of NetworkManager or OpenVPN is replaced by its
@@ -1008,8 +1014,8 @@ metadata:
     reason format_unsupported and never parsed: NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and the
     Windows serialized store (sst). A PKCS#12 safe that needs a legacy cipher is reported partial with
     legacy_cipher_unavailable on every OS, and a keystore no candidate password opens is partial with
-    keystore_locked. Key derivation work is bounded for each file, and a file that would exceed the
-    bound is partial with kdf_over_bound (one derivation over the per-derivation limit) or resource_exhausted (the file's total or safe count); at most 4,096 certificates are read from one file (past
+    keystore_locked. Key derivation work is bounded for each file and for the whole scan, and a file that would exceed the
+    bound is partial with kdf_over_bound (one derivation over the per-derivation limit), resource_exhausted (the file's total or safe count) or walk_budget (the scan has spent all its derivation work); at most 4,096 certificates are read from one file (past
     that the file is partial with resource_exhausted, a PKCS#12 file included), the nested reads and
     delivered octets of one file are bounded by the same read budget (resource_exhausted), and a
     directory over its entry cap is partial with walk_budget. A file whose content changed while it was
@@ -1029,7 +1035,10 @@ metadata:
     cursor is valid only in the agent process that issued it and names the root it stands in: a root added or
     removed since it was issued (a changed list of local users) is reported as plan_changed in the coverage rows
     and the scan reads on, and a root that three slices in a row leave where they found it is partial with
-    no_progress and the next is read. A slice is not a snapshot. The same certificate found in several places is one cert row with several
+    no_progress and the next is read. A directory or file replaced before each of three slices in a row is given up
+    as partial with walk_budget and the scan reads on above it. A slice resumed from a cursor does not read again what the
+    slice before it paid for: the rest of a read that filled the slice is written by the next slice from memory the agent
+    keeps for at most five minutes. A slice is not a snapshot. The same certificate found in several places is one cert row with several
     occ rows (join on id and occ_id). On by default on every OS; dispatched under Security:Read, or under PluginSecret:Read
     when keystore_secret_ref is named, and gated to an administrator or an approval; what it stores is readable only with a global
     Forensics:Read, as is every certificates action's stored result. File paths, aliases and
@@ -1407,7 +1416,7 @@ metadata:
     format_unsupported and never parsed: NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and the Windows
     serialized store (sst). A PKCS#12 safe that needs a legacy cipher is reported partial with
     legacy_cipher_unavailable on every OS, a keystore no candidate password opens is partial with
-    keystore_locked, and a file that would exceed the key derivation bound is partial with kdf_over_bound or resource_exhausted. A
+    keystore_locked, and a file that would exceed the key derivation bound is partial with kdf_over_bound or resource_exhausted, or with walk_budget when the walk has spent all its derivation work. A
     file whose content changed while it was read is partial with store_changed_during_read and nothing from
     it is reported. One walk runs at a time on a device: a second call, or a device that is busy, answers
     busy with the cursor it was given, the reason action_in_progress or device_busy, and reads nothing (the call that is the first use of an approval
@@ -1419,8 +1428,12 @@ metadata:
     difference is reported as plan_changed.
     A slice ends after 60 seconds: a file the clock cut as the first read of a slice is read again by the next
     slice, and its third such cut is partial with deadline_exceeded (a cut after other files of the slice were read,
-    and one the device's load made, spends no try); a directory whose listing cannot finish in
-    time is skipped after three tries: the source is partial with no_progress and a gap row names the directory.
+    after the slice held files, and one the device's load made, spends no try); a directory whose listing cannot finish in
+    time is skipped after three tries: the source is partial with no_progress and a gap row names the directory. A directory
+    a pass of the walk keeps reading across slices is progress for sixteen slices in a row and then partial with walk_budget,
+    and a directory or file replaced before each of three slices in a row is given up as partial with walk_budget with the walk
+    going on above it. The rest of a read that filled a slice is written by the next slice from memory the agent keeps for
+    at most five minutes.
     A source that three slices in a row leave where they found it is partial with no_progress, and the next source is
     read; a slice the device's load cuts before it has moved is answered busy with the reason device_busy and the cursor
     it was given, and counts toward none of the three. Filters run on the
