@@ -147,28 +147,24 @@ template <class Ops>
     try {
         std::array<unsigned char, kBufferBytes> buffer{};
         const XattrGet got = ops.get(buffer.data(), buffer.size());
+        WalkTagAttr out; // failed until classified
         if (got.count < 0) {
-            WalkTagAttr out;
-            if (got.err == kErrnoNoAttr)
-                out.state = WalkTagAttrState::absent;
-            else if (got.err == ERANGE)
-                out.state = WalkTagAttrState::oversize;
-            if (out.state == WalkTagAttrState::oversize) {
-                const auto stamp = ops.stamp();
-                if (!stamp)
-                    return {};
-                out.stamp = *stamp;
+            if (got.err == kErrnoNoAttr) {
+                out.state = WalkTagAttrState::absent; // no attribute: no stamp to hold it at
+                return out;
             }
-            return out;
-        }
-        if (static_cast<std::size_t>(got.count) > buffer.size())
+            if (got.err != ERANGE)
+                return {};
+            out.state = WalkTagAttrState::oversize;
+        } else if (static_cast<std::size_t>(got.count) > buffer.size()) {
             return {}; // a count past the buffer is a failure, never a clamp
-        const auto stamp = ops.stamp();
+        } else {
+            out.state = WalkTagAttrState::value;
+            out.value.assign(reinterpret_cast<const char*>(buffer.data()), static_cast<std::size_t>(got.count));
+        }
+        const auto stamp = ops.stamp(); // after the get: the answer holds at the stamp the file had when it returned
         if (!stamp)
             return {};
-        WalkTagAttr out;
-        out.state = WalkTagAttrState::value;
-        out.value.assign(reinterpret_cast<const char*>(buffer.data()), static_cast<std::size_t>(got.count));
         out.stamp = *stamp;
         return out;
     } catch (...) {
