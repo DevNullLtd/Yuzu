@@ -82,6 +82,12 @@ inline constexpr std::size_t kMaxPropBytes = 64u * 1024;
 inline constexpr std::size_t kMaxObjectBytes = 4u * 1024 * 1024;
 /// The raw bytes of one `bytes` row: 48 KiB, 64 KiB as base64.
 inline constexpr std::size_t kBytesChunkRaw = 48u * 1024;
+/// The bytes of one piece of an object over kMaxObjectBytes: 85 rows of kBytesChunkRaw (4,080 KiB), so every `bytes` row of
+/// a piece is full and a piece is never over the object bound.
+inline constexpr std::size_t kPieceBytes = 85 * kBytesChunkRaw;
+/// The most one object delivered in pieces is: 16 MiB, the window the file source reads a file through. Over it a store
+/// object is `over_object_bound` and a file is `walk_budget`.
+inline constexpr std::size_t kMaxPiecedObjectBytes = 16u * 1024 * 1024;
 /// The whole answer of one slice.
 inline constexpr std::size_t kSliceBytes = 8u * 1024 * 1024;
 /// Reserved for the cursor row and the trailer.
@@ -118,6 +124,10 @@ static_assert(kMaxRowBytes + kTailReserve <= kSliceBytes,
               "a fresh slice must always have room for one row after the tail reserve");
 static_assert(2 * kInlineValueBytes + 4096 <= kMaxRowBytes, "an inline value escaped fits a row");
 static_assert(kBytesChunkRaw % 3 == 0, "a chunk of 48 KiB encodes with no padding but the last");
+static_assert(kPieceBytes % kBytesChunkRaw == 0 && kPieceBytes <= kMaxObjectBytes,
+              "a piece is whole `bytes` rows and holds no more than an object within the bound");
+static_assert(kMaxPiecedObjectBytes > kMaxObjectBytes && kMaxPiecedObjectBytes / kPieceBytes + 1 <= 5,
+              "an object in pieces is at most five pieces");
 
 // ---- the key table ----
 
@@ -553,6 +563,13 @@ struct TrailerCounts {
     return row;
 }
 
+/// The part of an object one group delivers when the object is over kMaxObjectBytes: `bytes` are `size` bytes that start at
+/// `offset` of an object of `total` bytes (a piece, `offset` a multiple of kPieceBytes).
+struct Window {
+    std::uint64_t offset = 0;
+    std::uint64_t total = 0;
+};
+
 /// Writes one occurrence's row group, one row at a time, in the fixed order (see the banner). `fn` is called
 /// as `fn(index, row)` with the row text (no newline) and returns false to stop; for_each_row returns false
 /// when it was stopped, true when the whole group was written. A row whose index is below `first_row` is not
@@ -560,9 +577,13 @@ struct TrailerCounts {
 /// certificate request (kind csr): a request holds its challenge password in clear text and its signature covers
 /// it, so it gets no `bytes` row, and a field, name or san value of it over kInlineValueBytes is written `-` with
 /// the cert row's note `value_unlocated` (no range of bytes is delivered for a span to name).
+/// `window`: `bytes` are one piece of an object over kMaxObjectBytes. The piece at offset 0 writes the group as for any
+/// object, its `bytes` rows written although the object is not decoded (decode `skipped`); a later piece writes `bytes` rows
+/// only, their offsets absolute and their total the object's, and the row index counts from its first row. A request (kind
+/// csr) gets no `bytes` row in any window.
 template <class Fn>
 bool for_each_row(const ObjectRecord& rec, std::span<const unsigned char> bytes, const Occurrence& occ,
-                  bool with_identity_rows, std::size_t first_row, Fn&& fn) {
+                  bool with_identity_rows, std::size_t first_row, Fn&& fn, const std::optional<Window>& window = std::nullopt) {
     std::size_t index = 0;
     const std::string occ_hash = occ_id(rec.id, occ);
     const auto emit = [&](auto&& build) -> bool {
@@ -572,6 +593,31 @@ bool for_each_row(const ObjectRecord& rec, std::span<const unsigned char> bytes,
         const std::string row = build();
         return static_cast<bool>(fn(i, std::string_view(row)));
     };
+
+    const bool withhold_bytes = rec.kind == Kind::csr; // see the banner: ROW GENERATION
+    // The `bytes` rows of the group: none for an object that was skipped (unless `bytes` are a piece of it) or a request.
+    const auto write_bytes = [&]() -> bool {
+        if ((rec.decode == DecodeStatus::skipped && !window) || withhold_bytes)
+            return true;
+        const std::uint64_t base = window ? window->offset : 0;
+        const std::uint64_t total = window ? window->total : bytes.size();
+        for (std::size_t off = 0; off < bytes.size(); off += kBytesChunkRaw) {
+            if (!emit([&] {
+                    const std::size_t n = (std::min)(kBytesChunkRaw, bytes.size() - off);
+                    std::string row = "bytes";
+                    detail::put_raw(row, rec.id);
+                    detail::put_num(row, base + off);
+                    detail::put_num(row, total);
+                    detail::put_raw(row,
+                                    base64_encode(std::string_view(reinterpret_cast<const char*>(bytes.data()) + off, n)));
+                    return row;
+                }))
+                return false;
+        }
+        return true;
+    };
+    if (window && window->offset != 0) // a later piece: its `bytes` rows and nothing else
+        return write_bytes();
 
     if (!emit([&] {
             std::string row = "occ";
@@ -625,7 +671,6 @@ bool for_each_row(const ObjectRecord& rec, std::span<const unsigned char> bytes,
     if (!with_identity_rows)
         return true;
 
-    const bool withhold_bytes = rec.kind == Kind::csr; // see the banner: ROW GENERATION
     const auto over_bound = [](const std::string& v) { return v.size() > kInlineValueBytes; };
     bool unlocated = false;
     for (const Field& f : rec.fields)
@@ -713,22 +758,7 @@ bool for_each_row(const ObjectRecord& rec, std::span<const unsigned char> bytes,
             }))
             return false;
     }
-    if (rec.decode != DecodeStatus::skipped && !withhold_bytes) {
-        for (std::size_t off = 0; off < bytes.size(); off += kBytesChunkRaw) {
-            if (!emit([&] {
-                    const std::size_t n = (std::min)(kBytesChunkRaw, bytes.size() - off);
-                    std::string row = "bytes";
-                    detail::put_raw(row, rec.id);
-                    detail::put_num(row, off);
-                    detail::put_num(row, bytes.size());
-                    detail::put_raw(row,
-                                    base64_encode(std::string_view(reinterpret_cast<const char*>(bytes.data()) + off, n)));
-                    return row;
-                }))
-                return false;
-        }
-    }
-    return true;
+    return write_bytes();
 }
 
 } // namespace yuzu::shared::cert
