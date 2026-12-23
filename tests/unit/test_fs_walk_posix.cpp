@@ -1286,6 +1286,29 @@ TEST_CASE("fs_walk_posix: open_checked path-only mode opens any leaf for its siz
     CHECK(fs.open_checked_detail(fifo).error().status == ReadStatus::not_regular);
 }
 
+TEST_CASE("fs_walk_posix: the path-only leaf open refuses a link it landed on", "[fs_walk][fs_posix]") {
+    namespace pd = yuzu::shared::fs_walk::posix_detail;
+    Tree t;
+    write_file(t.root / "plain.txt", "12345");
+    REQUIRE(fs::create_directories(t.root / "dir"));
+    fs::create_symlink(t.root / "plain.txt", t.root / "link_leaf");
+    fs::create_symlink(t.root / "gone", t.root / "dangling");
+    const yuzu::shared::ScopedFile parent{::open(t.root.c_str(), O_RDONLY | O_DIRECTORY)};
+    REQUIRE(parent.valid());
+
+    for (const char* leaf : {"link_leaf", "dangling"}) {
+        INFO("leaf " << leaf);
+        const auto opened = pd::open_leaf_path_only(parent.fd(), leaf);
+        CHECK_FALSE(opened.opened());
+        CHECK(opened.error == yuzu::shared::ReadError::symlink_refused);
+    }
+    // Control: a regular file and a directory open.
+    const auto file = pd::open_leaf_path_only(parent.fd(), "plain.txt");
+    REQUIRE(file.opened());
+    CHECK(file.size == 5);
+    CHECK(pd::open_leaf_path_only(parent.fd(), "dir").opened());
+}
+
 TEST_CASE("fs_walk_posix: open_checked refuses a dot segment, and a pseudo-filesystem spelling when asked, before any open",
           "[fs_walk][fs_posix]") {
     using fs_read::ReadStatus;

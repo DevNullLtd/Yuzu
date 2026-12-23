@@ -45,6 +45,24 @@ TagKeyOpen unavailable(TagKeyReason reason) {
     return TagKeyOpen{TagKeyStatus::unavailable, reason, false, std::nullopt};
 }
 
+/// The one barrier of the key's entry points: an operation (an injected one, an OS one, an allocation) that
+/// throws answers unavailable/io_error, with the file as it was; no exception leaves the store.
+template <typename Fn>
+TagKeyOpen contained(Fn&& fn) noexcept {
+    try {
+        return fn();
+    } catch (...) {
+        return unavailable(TagKeyReason::io_error);
+    }
+}
+
+/// Whether every operation a call makes is there: an empty one would throw std::bad_function_call mid-call.
+/// check_volume may be empty (no volume rule); wrap and unwrap are both set or both empty.
+bool complete(const TagKeyOps& ops) noexcept {
+    return ops.read_file && ops.random && ops.write_temp && ops.publish && ops.remove_temp &&
+           static_cast<bool>(ops.wrap) == static_cast<bool>(ops.unwrap);
+}
+
 /// Reads and decodes the key file. Never creates, repairs, moves or deletes: it calls no operation that
 /// could.
 Loaded load(const TagKeyOps& ops, const std::filesystem::path& file) {
@@ -83,8 +101,14 @@ public:
     TempRemover(const TempRemover&) = delete;
     TempRemover& operator=(const TempRemover&) = delete;
     ~TempRemover() {
-        if (armed_)
+        if (!armed_)
+            return;
+        try {
             ops_.remove_temp(temp_);
+        } catch (...) {
+            // A throw that leaves a destructor ends the process, and an outer barrier cannot catch it: the
+            // temporary file stays, holding a key that was never published.
+        }
     }
     void dismiss() noexcept { armed_ = false; }
 
@@ -110,6 +134,11 @@ TagKeyReason create(const TagKeyOps& ops, const std::filesystem::path& data_dir,
         const auto blob = ops.wrap(payload.view());
         if (!blob)
             return TagKeyReason::io_error;
+        // What is published must load back as this key: a wrap that does not unwrap to the payload is refused
+        // before any file is written.
+        const auto back = ops.unwrap(blob->view());
+        if (!back || back->view() != payload.view())
+            return TagKeyReason::io_error;
         envelope = tk::encode_envelope(blob->view());
         to_write = envelope.view();
     }
@@ -133,29 +162,25 @@ TagKeyReason create(const TagKeyOps& ops, const std::filesystem::path& data_dir,
 } // namespace
 
 TagKey::TagKey(std::uint8_t generation, const std::array<unsigned char, 32>& key) noexcept
-    : key_(key), generation_(generation) {}
+    : key_{key}, generation_(generation) {}
 
-TagKey::TagKey(TagKey&& other) noexcept : key_(other.key_), generation_(other.generation_) {
+TagKey::TagKey(TagKey&& other) noexcept : key_{other.key_.value}, generation_(other.generation_) {
     yuzu::shared::SecretArray<tk::kKeyBytes> source; // takes the key out of `other` and wipes it at the end of the scope
-    source.value.swap(other.key_);
+    source.value.swap(other.key_.value);
 }
 
 TagKey& TagKey::operator=(TagKey&& other) noexcept {
     if (this != &other) {
-        key_ = other.key_;
+        key_.value = other.key_.value;
         generation_ = other.generation_;
         yuzu::shared::SecretArray<tk::kKeyBytes> source;
-        source.value.swap(other.key_);
+        source.value.swap(other.key_.value);
     }
     return *this;
 }
 
-TagKey::~TagKey() {
-    tk::wipe(key_.data(), key_.size());
-}
-
 std::array<unsigned char, 16> TagKey::mac(std::span<const std::byte> message) const {
-    return tk::mac16(key_, std::string_view(reinterpret_cast<const char*>(message.data()), message.size()));
+    return tk::mac16(key_.value, std::string_view(reinterpret_cast<const char*>(message.data()), message.size()));
 }
 
 TagMacCheck TagKey::verify(std::span<const std::byte> message,
@@ -179,6 +204,8 @@ struct TagKeyOpener {
     }
 
     static TagKeyOpen open_or_create(const std::filesystem::path& data_dir, const TagKeyOps& ops) {
+        if (!complete(ops))
+            return unavailable(TagKeyReason::io_error);
         if (const TagKeyReason reason = volume_reason(ops, data_dir); reason != TagKeyReason::none)
             return unavailable(reason);
         const std::filesystem::path file = data_dir / std::filesystem::path(kTagKeyFileName);
@@ -197,6 +224,8 @@ struct TagKeyOpener {
     }
 
     static TagKeyOpen rotate(const std::filesystem::path& data_dir, const TagKeyOps& ops) {
+        if (!complete(ops))
+            return unavailable(TagKeyReason::io_error);
         if (const TagKeyReason reason = volume_reason(ops, data_dir); reason != TagKeyReason::none)
             return unavailable(reason);
         const std::filesystem::path file = data_dir / std::filesystem::path(kTagKeyFileName);
@@ -226,11 +255,11 @@ private:
 };
 
 TagKeyOpen TagKey::open_or_create_for_test(const std::filesystem::path& data_dir, const TagKeyOps& ops) {
-    return TagKeyOpener::open_or_create(data_dir, ops);
+    return contained([&] { return TagKeyOpener::open_or_create(data_dir, ops); });
 }
 
 TagKeyOpen TagKey::rotate_for_test(const std::filesystem::path& data_dir, const TagKeyOps& ops) {
-    return TagKeyOpener::rotate(data_dir, ops);
+    return contained([&] { return TagKeyOpener::rotate(data_dir, ops); });
 }
 
 namespace {
@@ -265,13 +294,17 @@ TagKeyOpen unsupported() {
 } // namespace
 
 TagKeyOpen TagKey::open_or_create(const std::filesystem::path& data_dir) {
-    const std::optional<TagKeyOps> ops = platform_ops();
-    return ops ? TagKeyOpener::open_or_create(data_dir, *ops) : unsupported();
+    return contained([&]() -> TagKeyOpen {
+        const std::optional<TagKeyOps> ops = platform_ops();
+        return ops ? TagKeyOpener::open_or_create(data_dir, *ops) : unsupported();
+    });
 }
 
 TagKeyOpen TagKey::rotate(const std::filesystem::path& data_dir) {
-    const std::optional<TagKeyOps> ops = platform_ops();
-    return ops ? TagKeyOpener::rotate(data_dir, *ops) : unsupported();
+    return contained([&]() -> TagKeyOpen {
+        const std::optional<TagKeyOps> ops = platform_ops();
+        return ops ? TagKeyOpener::rotate(data_dir, *ops) : unsupported();
+    });
 }
 
 } // namespace yuzu::agent

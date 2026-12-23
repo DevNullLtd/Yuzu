@@ -7,7 +7,7 @@ string contents kept or blanked as each check needs): a name built at run time o
 not caught. Checks:
   1. no key accessor: every member function of `class TagKey` returns one of a frozen set of types (the
      TagKeyOpen answer, the 16-byte MAC, the verify answer, the generation), the only data members are the
-     32-byte key and the generation, the only friend is TagKeyOpener, and `key_` is named once in the whole
+     32-byte key (held in the shared wiping array type) and the generation, the only friend is TagKeyOpener, and `key_` is named once in the whole
      header (its declaration, so no inline body reads it);
   2. logging: every spdlog call in the key's files is a bare string literal from a frozen set (no format
      arguments at all, so no value can reach a log line), and no other output channel (printf family,
@@ -17,8 +17,8 @@ not caught. Checks:
      shared opener (agents/shared/win_no_reparse_open.hpp) is not one of them, and it passes the backup
      semantics flag on its drive-root directory open, which every directory open needs;
   4. consumers: no file under agents/, server/, common/ or sdk/ outside the key's own files names the key
-     store (tag_key_store, tag_key_format, TagKey and its companion types). CONSUMERS is empty; a later change
-     that reads the key adds its file here on purpose, in the same change as its own review;
+     store (tag_key_store, tag_key_format, TagKey and its companion types) except the files in CONSUMERS; a
+     change that reads the key adds its file there on purpose, in the same change as its own review;
   5. verify answers: `TagMacCheck` has exactly the two enumerators, so no "trusted" value can appear;
   6. create-side protection (Windows): every `CreateFileW` that asks for CREATE_NEW passes `dacl.sa()`, so the
      key file exists with the owner-only descriptor from its first moment, and `dacl.apply(` comes before the
@@ -45,15 +45,23 @@ MACOS_TU = "agents/core/src/tag_key_store_mac.cpp"
 KEY_FILES = (HEADER, FORMAT, RANDOM, COMMON_TU, WINDOWS_TU, MACOS_TU)
 # Files that name the key store without being a consumer of it: the key's own files and the build list.
 OWNING = set(KEY_FILES) | {"agents/core/meson.build"}
-# Files that may read the key. Empty: the first consumer adds its file here, on purpose.
-CONSUMERS: set[str] = set()
+# Files that may read the key, each added on purpose with its own review: the walk's pure tag rules and the
+# agent-core reads that open the key and hold it for the walk, and the two Imprint files that hold the opened key
+# and hand it to the walk (neither calls the key: tests/test_imprint_source_tripwire.py pins that).
+CONSUMERS: set[str] = {
+    "agents/core/include/yuzu/agent/walk_tag.hpp",
+    "agents/core/include/yuzu/agent/walk_read.hpp",
+    "agents/core/src/walk_read.cpp",
+    "agents/plugins/imprint/src/imprint_baseline.hpp",
+    "agents/plugins/imprint/src/imprint_baseline.cpp",
+}
 CONSUMER_ROOTS = ("agents", "server", "common", "sdk")
 SKIPPED_DIRS = {".git", "vcpkg_installed", "subprojects", "node_modules", "__pycache__"}
 
 # The return types of the members of TagKey: the open answer, the 16-byte MAC, the verify answer, the
 # generation. A new accessor of any other type fails here.
 ALLOWED_RETURNS = {"TagKeyOpen", "std::array<unsigned char, 16>", "TagMacCheck", "std::uint8_t"}
-ALLOWED_DATA = {"std::array<unsigned char, 32> key_", "std::uint8_t generation_"}
+ALLOWED_DATA = {"yuzu::shared::SecretArray<32> key_", "std::uint8_t generation_"}
 ALLOWED_FRIENDS = {"friend struct TagKeyOpener"}
 SPECIFIERS = re.compile(r"\[\[nodiscard\]\]|\bstatic\b|\bconstexpr\b|\binline\b|\bexplicit\b|\bYUZU_EXPORT\b")
 
@@ -243,6 +251,19 @@ def check_consumer(rel: str, raw: str):
             for m in list(CONSUMER_NAMES.finditer(raw))[:1]]
 
 
+ROTATE_CALL = re.compile(r"\bTagKey\s*::\s*rotate\w*")
+
+
+def check_rotate(rel: str, raw: str):
+    """Check 5: `TagKey::rotate` (and its test seam) is named only by the key's own files. The consumer list above
+    lets a file read the key, never replace it: the custody row makes a rotate caller a security decision, and the
+    two Imprint files are listed consumers whole, so check 4 alone cannot see one."""
+    if rel in OWNING or ROTATE_CALL.search(raw) is None:  # raw is a superset of code_only: skip the slow lexer
+        return []
+    return [f"{rel}: names {m.group(0)!r}: no production caller of the key's replacement is allowed"
+            for m in list(ROTATE_CALL.finditer(lexh.code_only(raw)))[:1]]
+
+
 def self_check():
     errs = []
 
@@ -254,14 +275,14 @@ def self_check():
         "enum class TagMacCheck { mismatch, authentic_needs_continuity };\n"
         "class YUZU_EXPORT TagKey {\npublic:\n"
         "  TagKey(const TagKey&) = delete;\n  TagKey& operator=(const TagKey&) = delete;\n"
-        "  TagKey(TagKey&& other) noexcept;\n  TagKey& operator=(TagKey&& other) noexcept;\n  ~TagKey();\n"
+        "  TagKey(TagKey&& other) noexcept;\n  TagKey& operator=(TagKey&& other) noexcept;\n"
         "  [[nodiscard]] static TagKeyOpen open_or_create(const std::filesystem::path& d);\n"
         "  [[nodiscard]] std::array<unsigned char, 16> mac(std::span<const std::byte> m) const;\n"
         "  [[nodiscard]] TagMacCheck verify(std::span<const std::byte> m,\n"
         "                                   std::span<const unsigned char, 16> mac) const;\n"
         "  [[nodiscard]] std::uint8_t generation() const noexcept { return generation_; }\n"
         "private:\n  friend struct TagKeyOpener;\n  TagKey(std::uint8_t g, const std::array<unsigned char, 32>& k) noexcept;\n"
-        "  std::array<unsigned char, 32> key_;\n  std::uint8_t generation_;\n};\n")
+        "  yuzu::shared::SecretArray<32> key_;\n  std::uint8_t generation_;\n};\n")
     expect("the clean header", check_accessors("h", clean_header), False)
     plants = {
         "span accessor": "  [[nodiscard]] std::span<const unsigned char> key_bytes() const;\n",
@@ -271,9 +292,13 @@ def self_check():
         "hex accessor": "  [[nodiscard]] std::string hex() const;\n",
         "extra data member": "  std::string cache_;\n",
         "extra friend": "  friend struct Consumer;\n",
+        "a raw array as the key member": "  std::array<unsigned char, 32> other_;\n",
     }
     for label, plant in plants.items():
         expect(label, check_accessors("h", clean_header.replace("private:\n", plant + "private:\n")), True)
+    expect("the key held in a raw array, not the wiping type",
+           check_accessors("h", clean_header.replace("yuzu::shared::SecretArray<32> key_;",
+                                                      "std::array<unsigned char, 32> key_;")), True)
     expect("a comment naming an accessor",
            check_accessors("h", clean_header.replace("private:\n", "// const unsigned char* data() const;\nprivate:\n")),
            False)
@@ -334,6 +359,15 @@ def self_check():
     expect("a server file naming it in a comment", check_consumer("server/core/src/a.cpp", "// reads TagKey"), True)
     expect("an unrelated tag key name", check_consumer("server/core/src/a.cpp", "constexpr auto kMaxTagKeyLength = 64; kTagKeyword"), False)
     expect("an owning file", check_consumer(COMMON_TU, "TagKey"), False)
+    expect("a listed consumer", check_consumer("agents/core/include/yuzu/agent/walk_tag.hpp", "TagKey"), False)
+    expect("a file beside the listed consumer", check_consumer("agents/core/include/yuzu/agent/walk_tag2.hpp", "TagKey"), True)
+    expect("a listed consumer calling rotate",
+           check_rotate("agents/plugins/imprint/src/imprint_baseline.cpp", "void f(){ TagKey::rotate(dir); }"), True)
+    expect("rotate across a space", check_rotate("agents/core/src/walk_read.cpp", "void f(){ yuzu::agent::TagKey :: rotate (d); }"), True)
+    expect("the test seam", check_rotate("agents/core/src/walk_read.cpp", "void f(){ TagKey::rotate_for_test(d, ops); }"), True)
+    expect("rotate in a comment", check_rotate("agents/core/src/walk_read.cpp", "// TagKey::rotate has no caller\n"), False)
+    expect("rotate in an owning file", check_rotate(COMMON_TU, "TagKey::rotate(d);"), False)
+    expect("an unrelated rotate", check_rotate("agents/core/src/walk_read.cpp", "void f(){ Log::rotate(); }"), False)
     return errs
 
 
@@ -369,8 +403,9 @@ def main() -> int:
             for fn in filenames:
                 path = pathlib.Path(dirpath) / fn
                 scanned += 1
-                errs += check_consumer(path.relative_to(ROOT).as_posix(),
-                                       path.read_text(encoding="utf-8", errors="replace"))
+                text = path.read_text(encoding="utf-8", errors="replace")
+                errs += check_consumer(path.relative_to(ROOT).as_posix(), text)
+                errs += check_rotate(path.relative_to(ROOT).as_posix(), text)
     if scanned < 100:
         errs.append(f"consumer scan read {scanned} files: the walk found nothing to check")
     for e in errs:

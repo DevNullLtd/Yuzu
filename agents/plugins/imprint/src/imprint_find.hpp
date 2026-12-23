@@ -334,12 +334,15 @@ struct RehashRow {
     Sha256Digest digest{};
 };
 
-/// The work of the head ticket: the sizes whose pending files are to be hashed past the position, and the rows to
-/// be re-hashed. A copy: the ticket may end, or its waiter leave, while the worker holds it.
+/// The work of the head ticket: the sizes whose pending files are to be hashed past the position, the rows to
+/// be re-hashed, and the digests asked for, whose tag leads are hashed first (ADR-3019 D10). A copy: the ticket may
+/// end, or its waiter leave, while the worker holds it.
 struct LookupWork {
     std::uint64_t ticket{0};
     std::vector<int64_t> sizes;
     std::vector<RehashRow> rows;
+    std::vector<Sha256Digest> digests; ///< empty: no lead phase
+    int64_t after_lead_row{0};         ///< the lead phase's own position: moved by `report_lead` only
     std::vector<TicketRowResult> results; ///< what the worker has reported for the rows so far
     int64_t after_size{-1};
     int64_t after_row{0};
@@ -363,7 +366,9 @@ public:
     explicit LookupQueue(bool closed = false) : closed_{closed} {}
 
     /// The ticket's sequence, or nothing when kMaxLookupTickets are waiting or the queue is closed.
-    [[nodiscard]] std::optional<std::uint64_t> post(std::vector<int64_t> sizes, std::vector<RehashRow> rows) {
+    /// `digests`: the asked digests whose tag leads the worker reads first (none: no lead phase).
+    [[nodiscard]] std::optional<std::uint64_t> post(std::vector<int64_t> sizes, std::vector<RehashRow> rows,
+                                                    std::vector<Sha256Digest> digests = {}) {
         const std::scoped_lock lock{mu_};
         if (closed_ || slots_.size() >= kMaxLookupTickets)
             return std::nullopt;
@@ -371,6 +376,7 @@ public:
         slot.work.ticket = ++last_;
         slot.work.sizes = std::move(sizes);
         slot.work.rows = std::move(rows);
+        slot.work.digests = std::move(digests);
         slots_.push_back(std::move(slot));
         return last_;
     }
@@ -400,6 +406,14 @@ public:
             for (auto& r : results)
                 slot->work.results.push_back(std::move(r));
         }
+    }
+
+    /// Notes that the lead phase has taken the file at `file_row`: the lead position moves, and the size phase's
+    /// position, which the lead phase never writes, stays where it is.
+    void report_lead(std::uint64_t ticket, int64_t file_row) {
+        const std::scoped_lock lock{mu_};
+        if (Slot* slot = find(ticket); slot != nullptr && slot->end == TicketEnd::open)
+            slot->work.after_lead_row = std::max(slot->work.after_lead_row, file_row);
     }
 
     void finish(std::uint64_t ticket) { end(ticket, TicketEnd::finished); }
@@ -535,7 +549,7 @@ static_assert(kFindBudget >= 2 * kStoreCallDeadline, "a read after the wait must
 /// What a lookup calls, injected so the time it takes is a number the tests set.
 struct LookupOps {
     std::function<std::expected<AnswerSnapshot, std::string>(const AnswerRead&)> read;
-    std::function<std::optional<std::uint64_t>(std::vector<int64_t>, std::vector<RehashRow>)> post;
+    std::function<std::optional<std::uint64_t>(std::vector<int64_t>, std::vector<RehashRow>, std::vector<Sha256Digest>)> post;
     std::function<LookupAnswer(std::uint64_t, std::chrono::steady_clock::time_point)> wait;
     std::function<std::chrono::steady_clock::time_point()> now;
 };
@@ -670,32 +684,42 @@ struct LookupOutcome {
     return answered;
 }
 
-/// Asks the worker, within the budget, to hash the pending files of the request's sizes and, with a rehash, to read
-/// again each file the index holds under a digest asked for; then reads the answer's snapshot. A rehash reads the
-/// candidates first, so the wait for the worker begins after that read and still ends one store call short of the
-/// budget. With nothing to ask the worker is not asked and the lookup is one read.
+/// Asks the worker, within the budget, to hash the pending files of the request's sizes, the pending files a tag
+/// names as leading to an asked digest and, with a rehash, to read again each file the index holds under a digest
+/// asked for; then reads the answer's snapshot. A ticket carries the asked digests whatever it was posted for; with no
+/// sizes and no rehash, the one read that precedes the answer says whether a lead waits (the switch for tags is on
+/// and a pending file's tag names an asked digest), and only then is a ticket posted. A rehash reads the candidates
+/// first, so the wait for the worker begins after that read and still ends one store call short of the budget. With
+/// nothing to ask the worker is not asked.
 [[nodiscard]] inline LookupOutcome run_lookup(const FindRequest& request, const LookupOps& ops) {
     const auto last_wait = ops.now() + kFindBudget - kStoreCallDeadline;
     LookupOutcome out;
     std::optional<AnswerSnapshot> candidates;
     std::vector<RehashRow> rows;
-    if (request.rehash) {
+    bool leads = false;
+    const bool lead_probe = !request.rehash && request.sizes.empty() && !request.digests.empty();
+    if (request.rehash || lead_probe) {
         auto read = ops.read(answer_read_of(request));
         if (!read) {
             out.snapshot = std::unexpected(std::move(read.error()));
             return out;
         }
-        if (read->settings.enabled)
+        if (read->settings.enabled && request.rehash)
             rows = rehash_rows_of(*read, request);
+        leads = read->settings.enabled && read->leads_pending;
         candidates = std::move(*read);
     }
-    if (!request.sizes.empty() || !rows.empty()) {
-        if (const auto ticket = ops.post(request.sizes, rows))
+    if (!request.sizes.empty() || !rows.empty() || leads) {
+        if (const auto ticket = ops.post(request.sizes, rows, request.digests))
             out.worker = ops.wait(*ticket, last_wait);
         else
             out.refused = true;
+        out.snapshot = ops.read(answer_read_of(request));
+    } else if (lead_probe && candidates) {
+        out.snapshot = std::move(*candidates); // nothing was asked of the worker: the one read is the answer
+    } else {
+        out.snapshot = ops.read(answer_read_of(request));
     }
-    out.snapshot = ops.read(answer_read_of(request));
     if (out.snapshot && !rows.empty()) {
         out.rehash = rehash_status_of(rows, out.refused, out.worker, *out.snapshot, request);
         out.snapshot = merge_rehash(*candidates, std::move(*out.snapshot), out.rehash, answer_read_of(request).quota);

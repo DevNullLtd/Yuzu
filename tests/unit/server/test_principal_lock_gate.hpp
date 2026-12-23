@@ -290,6 +290,31 @@ public:
                    "ALTER TABLE session_store.sessions_gone RENAME TO sessions") {}
 };
 
+/// A target read that ends in SQLSTATE 57014 (query_canceled), the state a statement time limit
+/// raises, with no clock involved: `execution_tracker.execution_target` is moved aside and a view
+/// of that name selects from a function that raises 57014. Both directions are one DO block, as
+/// SqlFault runs one statement each way. The undo leaves the schema as it found it.
+class TargetReadTimeoutFault : public SqlFault {
+public:
+    explicit TargetReadTimeoutFault(yuzu::server::pg::PgPool& pool)
+        : SqlFault(
+              pool,
+              "DO $$ BEGIN "
+              "ALTER TABLE execution_tracker.execution_target RENAME TO target_timeout_aside; "
+              "CREATE FUNCTION execution_tracker.target_read_timeout() "
+              "RETURNS SETOF execution_tracker.target_timeout_aside LANGUAGE plpgsql AS $f$ "
+              "BEGIN RAISE EXCEPTION 'canceling statement due to statement timeout' "
+              "USING ERRCODE = '57014'; END $f$; "
+              "CREATE VIEW execution_tracker.execution_target AS "
+              "SELECT * FROM execution_tracker.target_read_timeout(); "
+              "END $$",
+              "DO $$ BEGIN "
+              "DROP VIEW execution_tracker.execution_target; "
+              "DROP FUNCTION execution_tracker.target_read_timeout(); "
+              "ALTER TABLE execution_tracker.target_timeout_aside RENAME TO execution_target; "
+              "END $$") {}
+};
+
 /// A DELAYED fault on the durable session table: a deferred constraint trigger (the
 /// `ProvenanceFaultAfterDeactivation` pattern) renames `session_store.sessions` away when the
 /// transaction that DEACTIVATES an account commits, and it stays away until `repair()`. The

@@ -2395,8 +2395,15 @@ struct ActionCall {
 template <class MakePlan>
 yuzu::certificates_discover::SliceResult run_plan_slice(const ActionCall& call, const yuzu::certificates_discover::Request& req,
                                                         std::string_view action, const yuzu::certificates_discover::CursorShape& cursor,
-                                                        MakePlan make_plan) {
+                                                        yuzu::certificates_discover::CarryHolder& kept, MakePlan make_plan) {
     namespace cd = yuzu::certificates_discover;
+    // The rest of the read the last slice ended inside of is touched only by the call that holds the action's slot: the guard
+    // drops it at construction when this call starts a new pass or finds it expired, and at the end of the call unless the
+    // slice's answer carries a cursor to continue; a refused cursor, a failed slice and a throw drop it too.
+    cd::KeptRelease<cd::CarryHolder> release(kept, static_cast<bool>(call.hold),
+                                             cd::release_before_slice(!call.hold, req.cursor.empty(),
+                                                                      [&kept] { return kept.expired(cd::CarryHolder::Clock::now()); }));
+    cd::HeldCarry carry(kept);
     const auto deadline = std::chrono::steady_clock::now() + kDiscoverActionBudget;
     const cd::PlatformCtx platform = slice_platform(deadline);
     cd::SliceEnv env;
@@ -2409,13 +2416,16 @@ yuzu::certificates_discover::SliceResult run_plan_slice(const ActionCall& call, 
     };
     env.stop = platform.stop;
     env.decode = yuzu::certificates_ssh_openpgp::decode_object;
-    return cd::run_slice(env, call.write);
+    env.carry = &carry;
+    const cd::SliceResult result = cd::run_slice(env, call.write);
+    release.settle(cd::leaves_carry_to_continue(result.status, result.continues));
+    return result;
 }
 
 yuzu::certificates_discover::SliceResult run_discover(const ActionCall& call) {
     namespace cd = yuzu::certificates_discover;
     const cd::Request req = cd::parse_request(call.param(), std::span<const std::string_view>(cd::kSourceKinds));
-    return run_plan_slice(call, req, "discover", cd::CursorShape{},
+    return run_plan_slice(call, req, "discover", cd::CursorShape{}, cd::discover_carry(),
                           [](const cd::PlatformCtx& platform) { return cd::build_platform_plan(platform); });
 }
 
@@ -2432,7 +2442,7 @@ yuzu::certificates_discover::SliceResult run_scan(const ActionCall& call) {
     const auto make_plan = [operator_password](const cd::PlatformCtx& platform) {
         return yuzu::certificates_scan::build_scan_plan(platform, operator_password);
     };
-    return run_plan_slice(call, req, "scan", yuzu::certificates_scan::kScanCursor, make_plan);
+    return run_plan_slice(call, req, "scan", yuzu::certificates_scan::kScanCursor, cd::scan_carry(), make_plan);
 }
 
 /// One slice of `walk` (ADR-3010 D12): the same driver, cursor key and rows, over the stages of certificates_walk.hpp
@@ -2457,6 +2467,12 @@ yuzu::certificates_discover::SliceResult run_walk(const ActionCall& call) {
     cd::HeldLegRelease release(held, static_cast<bool>(hold),
                                cd::release_before_slice(!hold, req.cursor.empty(),
                                                         [&held] { return held.expired(cd::HeldLeg::Clock::now()); }));
+    // the rest of the read the last slice ended inside of, kept and released by the same rule under the same slot
+    cd::CarryHolder& kept = cd::walk_carry();
+    cd::KeptRelease<cd::CarryHolder> carry_release(
+        kept, static_cast<bool>(hold),
+        cd::release_before_slice(!hold, req.cursor.empty(), [&kept] { return kept.expired(cd::CarryHolder::Clock::now()); }));
+    cd::HeldCarry carry(kept);
 #if defined(__APPLE__)
     const yuzu::shared::DatalessMaterializationOff dataless;
     const bool view_ok = dataless.engaged();
@@ -2490,6 +2506,7 @@ yuzu::certificates_discover::SliceResult run_walk(const ActionCall& call) {
     env.stop = stop;
     env.decode = yuzu::certificates_ssh_openpgp::decode_object;
     env.cursor = cw::kWalkCursor;
+    env.carry = &carry;
     env.busy_reason = [&] {
         return yuzu::certificates_governor::admit(static_cast<bool>(hold), [&] {
             return yuzu::certificates_governor::refused_by_load("walk", load.precheck(sleep), watch);
@@ -2509,6 +2526,7 @@ yuzu::certificates_discover::SliceResult run_walk(const ActionCall& call) {
         [](const cw::WalkUnit& unit, const std::function<bool()>& unit_stop) { return cw::make_walk_leg(unit, unit_stop); });
     const cd::SliceResult result = cd::run_slice(env, call.write);
     release.settle(result.status);
+    carry_release.settle(cd::leaves_carry_to_continue(result.status, result.continues));
     yuzu::certificates_governor::log_load("walk", load.report(), result.status);
     if (load.report().yielded)
         g_heartbeat.count(yuzu::certificates_governor::Outcome::load_yield);
@@ -2518,11 +2536,27 @@ yuzu::certificates_discover::SliceResult run_walk(const ActionCall& call) {
 /// The protocols action: the sources of this OS, one slice at a time under a sealed cursor (protocols_action.hpp).
 /// The cursor key is discover's: one key per process. The family slot is held for the whole call and the device-load
 /// check is the one discover and scan make: a second call or a busy device answers `busy` ahead of any boundary.
+/// What a slice of `protocols` keeps of the source it stands in (protocols_action.hpp), one per process.
+yuzu::certificates_protocols::CollectionHolder& protocols_collection() {
+    static yuzu::certificates_protocols::CollectionHolder held{yuzu::certificates_discover::kWalkHeldIdleLimit};
+    return held;
+}
+
 yuzu::certificates_discover::SliceResult run_protocols(const ActionCall& call) {
+    namespace cd = yuzu::certificates_discover;
     namespace cp = yuzu::certificates_protocols;
     const cp::ProtoRequest req = cp::parse_protocols_request(call.param());
+    // The collection is touched only by the call that holds the action's slot: the guard drops it at construction when this
+    // call starts a new report or finds it expired, and at the end of the call unless the answer carries a cursor to continue
+    // (a refused cursor, a failed slice and a throw drop it too).
+    cp::CollectionHolder& kept = protocols_collection();
+    cd::KeptRelease<cp::CollectionHolder> release(kept, static_cast<bool>(call.hold),
+                                                  cd::release_before_slice(!call.hold, req.cursor.empty(),
+                                                                           [&kept] { return kept.expired(cp::CollectionHolder::Clock::now()); }));
+    cp::HeldCollection collection(kept);
     cp::ProtoEnv env;
     env.request = &req;
+    env.collection = &collection;
 #if defined(_WIN32)
     env.plan = cp::plan_windows();
     env.windows = true;
@@ -2538,7 +2572,9 @@ yuzu::certificates_discover::SliceResult run_protocols(const ActionCall& call) {
     };
     env.make_boundaries = [](std::chrono::steady_clock::time_point deadline) { return cp::make_os_boundaries(deadline); };
     env.clock = [] { return std::chrono::steady_clock::now(); };
-    return yuzu::certificates_discover::run_slice(cp::protocols_slice_env(env), call.write);
+    const cd::SliceResult result = cd::run_slice(cp::protocols_slice_env(env), call.write);
+    release.settle(cd::leaves_carry_to_continue(result.status, result.continues));
+    return result;
 }
 
 /// One paged action: its name, the family slot it holds, the kind its trailer carries and the body that parses its request,
@@ -2848,10 +2884,21 @@ public:
     // publishing: nothing below writes through the context again. The held walker leg is dropped only when shutdown
     // takes the walk slot: a walk still running owns the leg, and it ends with the process.
     void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {
+        namespace cd = yuzu::certificates_discover;
         g_heartbeat.unbind();
+        // what an action's slice kept of a read is dropped the same way: only when shutdown takes that action's slot
+        for (const auto& [slot, kept] : {std::pair{yuzu::agent::ActionSlotId::certificates_discover, &cd::discover_carry()},
+                                         std::pair{yuzu::agent::ActionSlotId::certificates_scan, &cd::scan_carry()}}) {
+            const yuzu::agent::ActionSlotHold hold = yuzu::agent::try_hold_action_slot(slot);
+            const cd::KeptRelease<cd::CarryHolder> release(*kept, static_cast<bool>(hold));
+        }
+        {
+            const yuzu::agent::ActionSlotHold hold = yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_protocols);
+            const cd::KeptRelease<yuzu::certificates_protocols::CollectionHolder> release(protocols_collection(), static_cast<bool>(hold));
+        }
         const yuzu::agent::ActionSlotHold hold = yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_walk);
-        const yuzu::certificates_discover::HeldLegRelease release(yuzu::certificates_discover::walk_held_leg(),
-                                                                  static_cast<bool>(hold));
+        const cd::HeldLegRelease release(cd::walk_held_leg(), static_cast<bool>(hold));
+        const cd::KeptRelease<cd::CarryHolder> carry_release(cd::walk_carry(), static_cast<bool>(hold));
     }
 
     int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {

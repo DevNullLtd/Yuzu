@@ -230,6 +230,15 @@ std::string mcp_error_message(const httplib::Response& r) {
     return j["error"].value("message", "");
 }
 
+// The permission gate's refusal as the POST handler answers it: HTTP 403, a JSON-RPC error with the
+// gate's own text ("forbidden") and the request's id (the harness sends id 1).
+void check_gate_forbidden(const httplib::Response& r) {
+    CHECK(r.status == 403);
+    CHECK(mcp_error_code(r) == yuzu::server::mcp::kPermissionDenied);
+    CHECK(mcp_error_message(r) == "forbidden");
+    CHECK(json::parse(r.body)["id"] == 1);
+}
+
 } // namespace
 
 // ═════════════════════════════════════════════════════════════════════════════════════════════
@@ -1474,10 +1483,11 @@ TEST_CASE("revocation source MCP: a DENY on the grant is honoured as on REST (se
     CHECK(fx.h.sink.Get(kBase)->status == 403);
     // MCP must agree: the harness' permission gate honours perm_override.
     fx.h.perm_override = [](const std::string& t, const std::string&) { return t != "RevocationSource"; };
-    // The harness' permission gate answers {"error":"forbidden"}: seeing exactly that body proves the
-    // REFUSAL CAME FROM THE SECURABLE CHECK in the tool handler (the predicate alone would admit).
-    CHECK(fx.h.mcp_call_tool(kList, json::object())->body == R"({"error":"forbidden"})");
-    CHECK(fx.h.mcp_call_tool(kGet, {{"id", id}})->body == R"({"error":"forbidden"})");
+    // The harness' permission gate refuses with {"error":"forbidden"}, which the POST handler answers
+    // as a JSON-RPC error with that text: seeing it proves the REFUSAL CAME FROM THE SECURABLE CHECK
+    // in the tool handler (the predicate alone would admit).
+    check_gate_forbidden(*fx.h.mcp_call_tool(kList, json::object()));
+    check_gate_forbidden(*fx.h.mcp_call_tool(kGet, {{"id", id}}));
     CHECK(json::parse(fx.h.mcp_call_tool_approved(kRemove, {{"id", id}})->body).contains("error"));
     CHECK(json::parse(fx.h.mcp_call_tool_approved(kReset, {{"id", id}})->body).contains("error"));
     CHECK(fx.store.list()->size() == 1);
@@ -1986,9 +1996,8 @@ TEST_CASE("revocation source MCP: a DENY on the grant refuses register and updat
     json upd = rstest::valid_body("Deny CA");
     upd["id"] = id;
     upd["expected_config_version"] = 1;
-    CHECK(fx.h.mcp_call_tool_approved(kRegister, rstest::valid_body("New CA"))->body ==
-          R"({"error":"forbidden"})");
-    CHECK(fx.h.mcp_call_tool_approved(kUpdate, upd)->body == R"({"error":"forbidden"})");
+    check_gate_forbidden(*fx.h.mcp_call_tool_approved(kRegister, rstest::valid_body("New CA")));
+    check_gate_forbidden(*fx.h.mcp_call_tool_approved(kUpdate, upd));
     CHECK(fx.store.list()->size() == 1);
     CHECK(fx.store.get(id)->config_version == 1);
     for (const char* verb : {"crypto.revocation_source.register", "crypto.revocation_source.update"})

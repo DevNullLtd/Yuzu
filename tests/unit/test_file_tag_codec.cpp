@@ -290,6 +290,7 @@ TEST_CASE("[file_tag] a change of volume, file id, incarnation, size or mtime is
         CHECK(r.error() == ft::TagError::mac_mismatch);
     };
     refused([](ft::Binding& b) { b.volume ^= 1; });
+    refused([](ft::Binding& b) { b.volume ^= std::uint64_t{1} << 32; }); // the high half of a 64-bit serial
     for (std::size_t i = 0; i < 16; ++i)
         refused([i](ft::Binding& b) { b.file_id[i] ^= 1; });
     refused([](ft::Binding& b) { b.incarnation ^= 1; });
