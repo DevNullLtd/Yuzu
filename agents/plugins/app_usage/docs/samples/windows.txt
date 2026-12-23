@@ -10,6 +10,7 @@ constrained|echo_db_unavailable|C:\ProgramData\yuzu\agent\echo.db|unable to open
 [rc] 1
 
 == action=foreground
-constrained|foreground_not_captured|user-context-bridge roadmap (session-scope attribution)
-[result_status] CONSTRAINED / PARTIAL / foreground/focus attribution not captured by this source
+[not captured] agent-context: the answer comes from the agent's user-session bridge and the helper in a signed-in session, which plugin-capture does not provide; its own dispatch answers status|not_reachable
 
+== action=foreground_switch
+[not captured] Mutating/Reversible: not executed on a live host

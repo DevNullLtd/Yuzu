@@ -13,3 +13,5 @@ constrained|echo_db_unavailable|/var/lib/yuzu/agent/echo.db|unable to open datab
 constrained|foreground_not_captured|user-context-bridge roadmap (session-scope attribution)
 [result_status] CONSTRAINED / PARTIAL / foreground/focus attribution not captured by this source
 
+== action=foreground_switch
+[not captured] Mutating/Reversible: not executed on a live host
