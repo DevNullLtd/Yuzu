@@ -671,7 +671,7 @@ bool has_gap(const std::vector<cd::SourceStatus>& gaps, std::string_view reason,
 } // namespace
 
 TEST_CASE("discover file leg: a DER certificate file over 4 MiB is delivered in pieces, one read of the file for each",
-          "[certificates_discover_legs][pieces]") {
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
     const std::string whole = grown_cert_of(5u << 20);
     yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
     fs::create_directories(tmp.path / "certs");
@@ -702,7 +702,7 @@ TEST_CASE("discover file leg: a DER certificate file over 4 MiB is delivered in 
     CHECK(*spy.widest_chunk == sc::kPieceBytes);
 }
 
-TEST_CASE("discover file leg: the same position twice gives the same piece", "[certificates_discover_legs][pieces]") {
+TEST_CASE("discover file leg: the same position twice gives the same piece", "[certificates_discover_legs][pieces][pieces_heavy]") {
     const std::string whole = grown_cert_of(5u << 20);
     yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
     fs::create_directories(tmp.path / "certs");
@@ -725,7 +725,7 @@ TEST_CASE("discover file leg: the same position twice gives the same piece", "[c
 }
 
 TEST_CASE("discover file leg: an oversize PEM block among others is delivered in pieces between its whole neighbours",
-          "[certificates_discover_legs][pieces]") {
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
     const std::string big = grown_cert_of(5u << 20);
     const std::string a = raw_of(corpus::kEd25519Hex), b = raw_of(corpus::kEcCaHex);
     yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
@@ -759,7 +759,7 @@ TEST_CASE("discover file leg: an oversize PEM block among others is delivered in
 }
 
 TEST_CASE("discover file leg: a CERTIFICATE block over 4 MiB whose opening is a key gives no item and a gap, its neighbours are delivered",
-          "[certificates_discover_legs][pieces]") {
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
     const std::string key = grown_key_of(5u << 20);
     const std::string a = raw_of(corpus::kEd25519Hex), b = raw_of(corpus::kEcCaHex);
     yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
@@ -779,7 +779,7 @@ TEST_CASE("discover file leg: a CERTIFICATE block over 4 MiB whose opening is a 
 }
 
 TEST_CASE("discover file leg: an object over 4 MiB of a kind that is not pieced is an item with over_object_bound and no bytes, never a gap",
-          "[certificates_discover_legs][pieces]") {
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
     // the smallest size over the bound, read by a parser that offers the file as one OpenPGP object
     const std::string whole(sc::kMaxObjectBytes + 1, 'p');
     yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
@@ -806,7 +806,7 @@ TEST_CASE("discover file leg: an object over 4 MiB of a kind that is not pieced 
 }
 
 TEST_CASE("discover file leg: a batch holds the property values of its files, and ends at a file boundary once the bytes and values reach the cap",
-          "[certificates_discover_legs][pieces]") {
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
     // six files of one small certificate each and a 1 MiB property: the bytes alone are a few hundred, the values are 6 MiB
     const std::string small = raw_of(corpus::kEd25519Hex);
     yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
@@ -842,7 +842,7 @@ TEST_CASE("discover file leg: a batch holds the property values of its files, an
 }
 
 TEST_CASE("discover file leg: a DER file over 4 MiB that is a key is no certificate file at all",
-          "[certificates_discover_legs][pieces]") {
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
     yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
     fs::create_directories(tmp.path / "certs");
     const fs::path root = fs::canonical(tmp.path / "certs");
@@ -853,7 +853,7 @@ TEST_CASE("discover file leg: a DER file over 4 MiB that is a key is no certific
 }
 
 TEST_CASE("discover file leg: a file rewritten between two pieces restarts from its start with a changed gap that names it",
-          "[certificates_discover_legs][pieces]") {
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
     const std::string big = grown_cert_of(5u << 20);
     const std::string a = raw_of(corpus::kEd25519Hex);
     yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
@@ -889,7 +889,7 @@ TEST_CASE("discover file leg: a file rewritten between two pieces restarts from 
 }
 
 TEST_CASE("discover file leg: a file that is a different size by the time its pieces are asked for is read from its start",
-          "[certificates_discover_legs][pieces]") {
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
     // the same walk as above, with the count of objects (not the size of the file) the thing that moved
     const std::string big = grown_cert_of(5u << 20);
     const std::string a = raw_of(corpus::kEd25519Hex);
@@ -926,7 +926,7 @@ std::string forged_position(const std::string& end, std::size_t skip, std::size_
 } // namespace
 
 TEST_CASE("discover file leg: a piece offset past the end of the object at the position restarts the file, never a copy past the object",
-          "[certificates_discover_legs][pieces]") {
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
     const std::string big = grown_cert_of(sc::kMaxObjectBytes + 1);
     yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
     fs::create_directories(tmp.path / "certs");
@@ -955,7 +955,7 @@ TEST_CASE("discover file leg: a piece offset past the end of the object at the p
 }
 
 TEST_CASE("discover file leg: a piece offset is applied to the object at the position's skip and to no later object",
-          "[certificates_discover_legs][pieces]") {
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
     // the position names the small certificate and an offset into it: the pieced object after it is not that object
     const std::string big = grown_cert_of(sc::kMaxObjectBytes + 1);
     const std::string a = raw_of(corpus::kEd25519Hex);
@@ -988,7 +988,7 @@ TEST_CASE("discover file leg: a piece offset is applied to the object at the pos
 }
 
 TEST_CASE("discover file leg: a piece offset into an object whose opening is no certificate restarts the file and delivers none of it",
-          "[certificates_discover_legs][pieces]") {
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
     // the object at the position is over the bound and its opening is a key: no piece of it is offered at any offset
     const std::string key = grown_key_of(sc::kMaxObjectBytes + 64); // the key's own framing is a few dozen bytes
     REQUIRE(key.size() > sc::kMaxObjectBytes);
@@ -1014,7 +1014,7 @@ TEST_CASE("discover file leg: a piece offset into an object whose opening is no 
 }
 
 TEST_CASE("discover file leg: a DER file up to the 16 MiB window is pieced, one octet more is a walk_budget gap with nothing delivered",
-          "[certificates_discover_legs][pieces]") {
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
     yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
     fs::create_directories(tmp.path / "certs");
     const fs::path root = fs::canonical(tmp.path / "certs");
@@ -1048,7 +1048,7 @@ TEST_CASE("discover file leg: a DER file up to the 16 MiB window is pieced, one 
 }
 
 TEST_CASE("discover file leg: a PEM block over 16 MiB is not pieced, its neighbours still are delivered",
-          "[certificates_discover_legs][pieces]") {
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
     // the framing budget ends at 16 MiB of decoded octets: the block cuts the scan, the blocks before it are delivered
     const std::string a = raw_of(corpus::kEd25519Hex);
     yuzu::test::TempDir tmp("yuzu_test_certdiscover_");

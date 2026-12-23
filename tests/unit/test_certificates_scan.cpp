@@ -6728,7 +6728,7 @@ TEST_CASE("scan relatives: a list file over 4 MiB with a byte after the list, or
     }
 }
 
-TEST_CASE("scan relatives: a list of exactly 16 MiB is in pieces, a byte more is no object", "[certificates_scan][relatives][pieces]") {
+TEST_CASE("scan relatives: a list of exactly 16 MiB is in pieces, a byte more is no object", "[certificates_scan][relatives][pieces][pieces_heavy]") {
     const std::string at = big_crl(sc::kMaxPiecedObjectBytes);
     FakeTree tree;
     tree.files["/r/big.crl"] = at;

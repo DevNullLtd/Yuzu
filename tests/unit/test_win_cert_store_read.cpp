@@ -482,7 +482,7 @@ TEST_CASE("an object over 4 MiB is a window of it, at the offset asked for the i
 }
 
 TEST_CASE("the ceiling of an object in pieces is exactly 16 MiB, and its last piece is the short one",
-          "[bounded_os_call][agent][cert_store][pieces]") {
+          "[bounded_os_call][agent][cert_store][pieces][pieces_heavy]") {
     const Der at = patterned(win::kMaxCertPiecedBytes);
     const std::string id = id_of(at);
     Der joined;

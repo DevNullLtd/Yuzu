@@ -960,7 +960,7 @@ TEST_CASE("cert_der: a certificate is admitted from its opening only once the va
     CHECK_FALSE(cert::x509_head_admits({}, 1000));
 }
 
-TEST_CASE("cert_der: a certificate grown past 4 MiB is admitted from its opening, and only at its own length", "[cert_der][head]") {
+TEST_CASE("cert_der: a certificate grown past 4 MiB is admitted from its opening, and only at its own length", "[cert_der][head][pieces]") {
     const Bytes b = grown_certificate();
     REQUIRE(b.size() > kGrown);
     CHECK(cert::x509_head_admits(opening_of(b), b.size()));
@@ -969,7 +969,7 @@ TEST_CASE("cert_der: a certificate grown past 4 MiB is admitted from its opening
     CHECK_FALSE(cert::crl_head_admits(opening_of(b), b.size()));
 }
 
-TEST_CASE("cert_der: a key, a request and a list over 4 MiB are not admitted as a certificate", "[cert_der][head]") {
+TEST_CASE("cert_der: a key, a request and a list over 4 MiB are not admitted as a certificate", "[cert_der][head][pieces]") {
     for (const auto& s : over_bound_shapes()) {
         INFO(s.name);
         REQUIRE(s.der.size() > kGrown);
@@ -992,7 +992,7 @@ TEST_CASE("cert_der: a head whose issuer name spends the record budget is refuse
     CHECK_FALSE(cert::x509_head_admits(sp(spent), spent.size())); // a head that never reaches its validity period is not admitted
 }
 
-TEST_CASE("cert_der: a head with an indefinite length, a short head and a cut element are refused", "[cert_der][head]") {
+TEST_CASE("cert_der: a head with an indefinite length, a short head and a cut element are refused", "[cert_der][head][pieces]") {
     const Bytes b = grown_certificate();
     // 0x30 0x80 ...: an indefinite outer length
     Bytes indefinite = b;
@@ -1012,7 +1012,7 @@ TEST_CASE("cert_der: a head with an indefinite length, a short head and a cut el
     CHECK_FALSE(cert::x509_head_admits(sp(small), small.size() - 1));
 }
 
-TEST_CASE("cert_der: the opening check of a revocation list agrees with decode_crl", "[cert_der][head]") {
+TEST_CASE("cert_der: the opening check of a revocation list agrees with decode_crl", "[cert_der][head][pieces]") {
     for (const auto* hex : {&rv::kCrlHex, &rv::kCrlAkiIssuerHex, &rv::kCrlDeltaHex}) {
         const Bytes b = from_hex(*hex);
         REQUIRE(cert::decode_crl(sp(b)).walked_as_object);

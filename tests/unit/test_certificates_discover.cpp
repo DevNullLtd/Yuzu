@@ -5789,7 +5789,7 @@ TEST_CASE("keyed pieces: an object over 4 MiB whose opening is not a certificate
     CHECK(one.gaps[0].reason == "unreadable_file");
 }
 
-TEST_CASE("keyed pieces: an object of exactly 16 MiB is in pieces and one byte more is over_object_bound", "[certificates_discover][pieces][keyed]") {
+TEST_CASE("keyed pieces: an object of exactly 16 MiB is in pieces and one byte more is over_object_bound", "[certificates_discover][pieces][keyed][pieces_heavy]") {
     OsStore at;
     at.objects = {grown_cert(sc::kMaxPiecedObjectBytes)};
     const cd::Chunk c = at.reader()("", 256, 8u << 20);
@@ -5963,7 +5963,7 @@ TEST_CASE("pem list pieces: a piece asked of an object that is not at the place 
 }
 
 TEST_CASE("pem list pieces: a block of exactly 16 MiB is in pieces, one byte more is cut by the scan's budget",
-          "[certificates_discover][pieces][list]") {
+          "[certificates_discover][pieces][list][pieces_heavy]") {
     const PemList at({grown_cert(sc::kMaxPiecedObjectBytes)});
     const cd::Chunk c = at.read("");
     REQUIRE(c.items.size() == 1);
@@ -6016,7 +6016,7 @@ std::vector<Answer> answers_of(const std::vector<RestartRig::Out>& outs, std::si
 } // namespace
 
 TEST_CASE("file pieces: a certificate over 4 MiB in a PEM file is delivered over slices, byte for byte, with no restart",
-          "[certificates_discover][pieces][file]") {
+          "[certificates_discover][pieces][file][pieces_heavy]") {
     const PieceBytes big = grown_cert(kPieced);
     RestartRig rig;
     rig.tree.add("/r/a.pem", RestartRig::pem(1));
@@ -6042,7 +6042,7 @@ TEST_CASE("file pieces: a certificate over 4 MiB in a PEM file is delivered over
 }
 
 TEST_CASE("file pieces: a file rewritten after its first piece is read from its start, with one changed gap that names it",
-          "[certificates_discover][pieces][file]") {
+          "[certificates_discover][pieces][file][pieces_heavy]") {
     const PieceBytes big = grown_cert(kPieced);
     RestartRig rig;
     rig.tree.add("/r/big.pem", pem_block(big));
@@ -6062,7 +6062,7 @@ TEST_CASE("file pieces: a file rewritten after its first piece is read from its 
 }
 
 TEST_CASE("file pieces: a file rewritten after every piece is given up at the third restart as a walk_budget gap",
-          "[certificates_discover][pieces][file][restart_cap]") {
+          "[certificates_discover][pieces][file][restart_cap][pieces_heavy]") {
     const PieceBytes big = grown_cert(kPieced);
     RestartRig rig;
     rig.stop_rows = 2; // a slice that restarts goes on to the first piece of the file as the second read finds it: the gap is one row, the piece is not
@@ -6089,7 +6089,7 @@ TEST_CASE("file pieces: a file rewritten after every piece is given up at the th
 }
 
 TEST_CASE("file pieces: a directory replaced where a read stands is restarted once, and the pieces after it stand in the new directory",
-          "[certificates_discover][pieces][file][restart_cap]") {
+          "[certificates_discover][pieces][file][restart_cap][pieces_heavy]") {
     const PieceBytes big = grown_cert(kPieced);
     RestartRig rig;
     rig.tree.add("/r/a/x/a0.pem", RestartRig::pem(1));
@@ -6114,7 +6114,7 @@ TEST_CASE("file pieces: a directory replaced where a read stands is restarted on
 }
 
 TEST_CASE("file pieces: a directory replaced between two pieces of a file is read again from the first piece, with no gap",
-          "[certificates_discover][pieces][file][restart_cap]") {
+          "[certificates_discover][pieces][file][restart_cap][pieces_heavy]") {
     const PieceBytes big = grown_cert(kPieced);
     RestartRig rig;
     rig.tree.add("/r/a/x/a0.pem", RestartRig::pem(1));

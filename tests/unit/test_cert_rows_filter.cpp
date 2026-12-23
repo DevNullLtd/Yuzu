@@ -1340,7 +1340,7 @@ TEST_CASE("cert_rows: an object over 4 MiB is ruled pieces only when its opening
     }
 }
 
-TEST_CASE("cert_rows: the ceiling of an object in pieces is exactly 16 MiB", "[cert_rows][pieces]") {
+TEST_CASE("cert_rows: the ceiling of an object in pieces is exactly 16 MiB", "[cert_rows][pieces][pieces_heavy]") {
     const Bytes at = grown_certificate(cert::kMaxPiecedObjectBytes);
     REQUIRE(at.size() == cert::kMaxPiecedObjectBytes);
     CHECK(cert::oversize_ruling(cert::Kind::x509, first_piece(at), at.size()) == cert::Oversize::pieces);
