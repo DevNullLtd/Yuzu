@@ -47,7 +47,7 @@ namespace wire = yuzu::shared::session_wire;
 inline constexpr std::int64_t kSliceSeconds = 300; ///< the longest a slice runs
 /// What one row's value and a whole slice's total may reach: the slice plus two seconds of slack for
 /// the helper's clock against the daemon's.
-inline constexpr std::uint32_t kSliceCeilingMs = 302000;
+inline constexpr std::uint32_t kSliceCeilingMs = static_cast<std::uint32_t>(kSliceSeconds * 1000 + 2000);
 /// Rows in one slice. A slice also fits the run's own budgets (wire::kStreamRowsPerRun rows); 62
 /// leaves room for the foreground collector's 56 applications and its six unobserved reasons.
 inline constexpr std::size_t kMaxSliceRows = 62;
@@ -163,7 +163,7 @@ inline constexpr std::size_t kMaxDayRecordBytes = 96 * 1024;
 inline constexpr std::uint64_t kDayMs = 86'400'000; ///< a sum never passes one UTC day
 inline constexpr int kDayRecordVersion = 1;
 /// The latest time a stored record may carry (9999-12-31T23:59:59Z), as the survey record's own.
-inline constexpr std::int64_t kMaxStoredTime = 253402300799;
+inline constexpr std::int64_t kMaxStoredTime = stream::kMaxStoredTime;
 
 /// Why time of a signed-in session is not in the rows. A closed set: the reader names no other.
 enum class GapReason { slice_lost, slice_refused, subject_cap, not_collected };
