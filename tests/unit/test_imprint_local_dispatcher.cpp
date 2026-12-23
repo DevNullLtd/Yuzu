@@ -1089,8 +1089,9 @@ TEST_CASE("imprint plugin: status while the switch is off reads partial and says
     INFO("first answer's note: " << note_of(first_rows));
     check_switch_rows(first, first_rows);
     // `baseline|<note>` is what the worker's latest step found, and `configure` only wakes the worker, so the note
-    // reads `off` once the woken step has run: until then it can still read `starting` or `running`. The bound
-    // outlasts one tick interval, so a woken step that fails is followed by the next tick's step, not a flake.
+    // reads `off` once the woken step has run: until then it reads the earlier step's note (`starting`, `running`,
+    // ...). The bound outlasts one tick interval, so a woken step that fails is followed by the next tick's step, not
+    // a flake.
     Result last = first;
     auto last_rows = first_rows;
     const bool off = yuzu::test::spin_until(
