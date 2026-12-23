@@ -348,8 +348,8 @@ On macOS the same rules hold, with these differences:
 - **What it tags.** A regular file on APFS only. A volume on another file system (macOS keeps the attributes of
   a file system without native ones in separate `._` files), a volume that reports no UUID and a file that is not
   regular get no tag and no attribute call, and a read-only volume takes no write. Those, a file the agent's
-  account may not write (a file with the user-immutable flag, for one) and an attribute space
-  with no room are counted on the volume (`refused=`); the file is hashed and indexed as usual.
+  account may not write (a file with the user-immutable flag, for one) and a volume with no space
+  left (`ea_limit`) are counted on the volume (`refused=`); the file is hashed and indexed as usual.
 - **The binding.** The tag binds the volume's UUID, not the device number: the sealed system volume and the Data
   volume of one measured Mac report the same device number, so the number names no volume
   ([darwin-compat](darwin-compat.md)). A tag on a file moved to another volume, or copied there by a tool that

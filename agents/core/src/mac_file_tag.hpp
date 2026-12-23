@@ -120,8 +120,8 @@ struct MacTagVolume {
 }
 
 /// The closed kind of the errno of a refused set: the account's rights (EACCES, EPERM), a read-only volume
-/// (EROFS), a full attribute space or a value too large for it (ENOSPC, E2BIG), and a volume that keeps no
-/// attribute (ENOTSUP). Any other errno is `failed`.
+/// (EROFS), a volume with no space left or a value too large for an attribute (ENOSPC, E2BIG), and a volume
+/// that keeps no attribute (ENOTSUP). Any other errno is `failed`.
 [[nodiscard]] constexpr WalkTagKind tag_kind_of_errno(int err) noexcept {
     switch (err) {
     case EACCES:
