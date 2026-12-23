@@ -57,6 +57,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
+#include <unistd.h> // fgetattrlist
 #endif
 
 namespace yuzu::agent::mac_tag {
