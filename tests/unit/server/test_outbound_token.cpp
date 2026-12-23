@@ -1036,6 +1036,38 @@ namespace {
 
 using Result = std::expected<TokenLease, TokenFault>;
 
+/// Leaves a test with no thread running. Declare it after the threads it adopts and after the gate
+/// they may wait on. When the scope ends, including by a failed REQUIRE, it opens the gate (if one
+/// was given) and joins every adopted thread that is still joinable, so a failed assertion cannot
+/// destroy a joinable `std::thread`.
+class ThreadJoiner {
+public:
+    explicit ThreadJoiner(Gate* gate = nullptr) : gate_(gate) {}
+    ThreadJoiner(const ThreadJoiner&) = delete;
+    ThreadJoiner& operator=(const ThreadJoiner&) = delete;
+    ~ThreadJoiner() {
+        if (gate_ != nullptr)
+            gate_->release();
+        for (auto* t : singles_) {
+            if (t->joinable())
+                t->join();
+        }
+        for (auto* v : groups_) {
+            for (auto& t : *v) {
+                if (t.joinable())
+                    t.join();
+            }
+        }
+    }
+    void adopt(std::thread& t) { singles_.push_back(&t); }
+    void adopt(std::vector<std::thread>& v) { groups_.push_back(&v); }
+
+private:
+    Gate* gate_;
+    std::vector<std::thread*> singles_;
+    std::vector<std::vector<std::thread>*> groups_;
+};
+
 /// Runs `n` callers of `acquire(c)` at once and returns their results once `release` was called
 /// after the first transport call began.
 [[nodiscard]] std::vector<std::optional<Result>> run_callers(Rig& rig, Gate& gate,
@@ -1043,6 +1075,8 @@ using Result = std::expected<TokenLease, TokenFault>;
     std::vector<std::optional<Result>> results(static_cast<std::size_t>(n));
     std::atomic<int> entered{0};
     std::vector<std::thread> threads;
+    ThreadJoiner joiner(&gate);
+    joiner.adopt(threads);
     for (int i = 0; i < n; ++i) {
         threads.emplace_back([&, i] {
             ++entered;
@@ -1121,6 +1155,8 @@ TEST_CASE("T-TOK single-flight: a caller that waits too long is told to wait, an
     };
     std::optional<Result> first;
     std::thread fetcher([&] { first.emplace(rig.source->acquire(make_connection())); });
+    ThreadJoiner joiner(&gate);
+    joiner.adopt(fetcher);
     REQUIRE(wait_for([&] { return rig.transport.calls == 1; }));
 
     const auto started = Clk::now();
@@ -1149,6 +1185,8 @@ TEST_CASE("T-TOK single-flight: an exception in the call resets the entry and wa
         throw std::runtime_error("transport blew up");
     };
     std::atomic<bool> threw{false};
+    std::optional<Result> waiter_result;
+    std::thread waiter; // started below; declared here so the joiner is destroyed first
     std::thread fetcher([&] {
         try {
             (void)rig.source->acquire(make_connection());
@@ -1156,9 +1194,11 @@ TEST_CASE("T-TOK single-flight: an exception in the call resets the entry and wa
             threw = true;
         }
     });
+    ThreadJoiner joiner(&gate);
+    joiner.adopt(fetcher);
+    joiner.adopt(waiter);
     REQUIRE(wait_for([&] { return rig.transport.calls == 1; }));
-    std::optional<Result> waiter_result;
-    std::thread waiter([&] { waiter_result.emplace(rig.source->acquire(make_connection())); });
+    waiter = std::thread([&] { waiter_result.emplace(rig.source->acquire(make_connection())); });
     std::this_thread::sleep_for(100ms);
     gate.release();
     fetcher.join();
@@ -1198,6 +1238,9 @@ TEST_CASE("T-TOK single-flight: two connections fetch at the same time", "[outbo
     std::optional<Result> b;
     std::thread ta([&] { a.emplace(rig.source->acquire(make_connection(1))); });
     std::thread tb([&] { b.emplace(rig.source->acquire(make_connection(2))); });
+    ThreadJoiner joiner;
+    joiner.adopt(ta);
+    joiner.adopt(tb);
     ta.join();
     tb.join();
     REQUIRE(a.has_value());
