@@ -1408,6 +1408,25 @@ TEST_CASE("cert_rows: fitted_prop keeps a value inline, in pieces or over the bo
     CHECK(kept == cert::kMaxPiecedPropBytes);
 }
 
+TEST_CASE("cert_filter: no value filter matches a long property, whole or past the ceiling, and an inline one still matches",
+          "[cert_rows][pieces][props][cert_filter]") {
+    cert::ObjectRecord rec;
+    rec.id = std::string(64, 'f');
+    cert::Occurrence occ = an_occurrence();
+    const std::string whole(cert::kMaxPropBytes + 1, 'a');
+    occ.props.push_back({"win.eku_prop", cert::FieldType::bytes, whole, whole.size(), true, true});                 // kept whole
+    occ.props.push_back({"win.key_identifier", cert::FieldType::bytes, "", cert::kMaxPiecedPropBytes + 1, true, false}); // past the ceiling
+    occ.props.push_back({"win.auto_enroll", cert::FieldType::bytes, "0a0b", 2, false});
+    const auto hit = [&](const std::string& where) {
+        const auto parsed = cert::parse_where(where);
+        REQUIRE(parsed.error.empty());
+        return cert::matches_all(parsed.predicates, rec, {}, occ);
+    };
+    CHECK(hit("win.auto_enroll eq 0a0b"));
+    CHECK_FALSE(hit("win.eku_prop contains 6161")); // the raw octets 'aa' as hex: the value is not matched
+    CHECK_FALSE(hit("win.key_identifier contains 6161"));
+}
+
 TEST_CASE("cert_rows: a property over 64 KiB is its prop row and propbytes rows that reassemble it byte for byte",
           "[cert_rows][pieces][props]") {
     cert::ObjectRecord rec;
