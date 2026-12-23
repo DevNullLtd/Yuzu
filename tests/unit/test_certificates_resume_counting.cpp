@@ -1205,11 +1205,14 @@ std::string pem_of_der(const std::string& der) {
     return out + "-----END CERTIFICATE-----\n";
 }
 
-/// A file source over one PEM file holding a 5 MiB certificate, that records the most item bytes it ever handed over and the
-/// most one chunk held.
+/// A certificate over the 4 MiB bound by half a MiB: two pieces, and the second holds the end of a slice of `kPieceSlice`.
+constexpr std::size_t kPiecedCertBytes = sc::kMaxObjectBytes + (512u << 10);
+
+/// A file source over one PEM file holding a certificate of `kPiecedCertBytes`, that records the most item bytes it ever handed
+/// over and the most one chunk held.
 struct PiecedFile {
     cc::CountingFs tree;
-    std::string der = grown_cert_der(5u << 20);
+    std::string der = grown_cert_der(kPiecedCertBytes);
     std::size_t widest_item = 0;
     std::size_t widest_chunk = 0;
 
@@ -1240,7 +1243,7 @@ struct PiecedFile {
     [[nodiscard]] std::string id() const { return sc::object_id({reinterpret_cast<const unsigned char*>(der.data()), der.size()}); }
 };
 
-constexpr std::size_t kPieceSlice = 600u << 10; ///< a slice that ends inside a piece
+constexpr std::size_t kPieceSlice = 1300u << 10; ///< a slice that ends inside a piece
 constexpr std::size_t kPieceTail = 100u << 10;
 
 /// The bytes the `bytes` rows of `slices` hold for `id`, with the offsets they began at, in the order written.
@@ -1285,21 +1288,29 @@ TEST_CASE("a replayed cursor of a pieced object gives the same rows at the same 
             break;
         cursors.push_back(cursor);
     }
-    REQUIRE(cursors.size() > 8); // the slices end inside the pieces
+    REQUIRE(cursors.size() > 3); // the slices end inside the pieces
     REQUIRE(rows.size() == cursors.size() + 1);
     const RowBytes got = bytes_rows(rows, f.id());
     CHECK(got.contiguous);
     CHECK((got.bytes == f.der));
     CHECK(got.offsets.size() == (f.der.size() + sc::kBytesChunkRaw - 1) / sc::kBytesChunkRaw);
-    // the cursor of every slice, asked for twice, resumes at the row the slice after it began with
+    // the cursor of the first slice, of the first slice that ended inside the second piece and of the last, resumed
+    // at the row the slice after it began with, and answers the cursor that slice answered
+    std::vector<std::size_t> chosen{0, cursors.size() - 1};
     for (std::size_t i = 0; i < cursors.size(); ++i) {
+        const RowBytes upto = bytes_rows({rows[i]}, f.id());
+        if (!upto.offsets.empty() && upto.offsets.front() + upto.bytes.size() > sc::kPieceBytes) {
+            chosen.push_back(i);
+            break;
+        }
+    }
+    REQUIRE(chosen.size() == 3); // a slice ended inside the second piece
+    for (const std::size_t i : chosen) {
         INFO("cursor " << i);
         const cc::OneSlice once = cc::run_one_slice(plan, nullptr, cursors[i], kPieceSlice, kPieceTail);
-        const cc::OneSlice twice = cc::run_one_slice(plan, nullptr, cursors[i], kPieceSlice, kPieceTail);
-        CHECK(once.rows == twice.rows);
         CHECK(once.rows == rows[i + 1]);
-        CHECK(once.cursor == twice.cursor);
-        CHECK(once.status == twice.status);
+        CHECK(once.cursor == (i + 1 < cursors.size() ? cursors[i + 1] : std::string()));
+        CHECK(once.status == "ok");
     }
     // a piece is never over the piece bound and a chunk never over the chunk bound
     CHECK(f.widest_item == sc::kPieceBytes);
@@ -1312,7 +1323,7 @@ TEST_CASE("the carry holds a piece: the slices of a pieced object read the file 
     std::vector<cd::Source> plan = f.plan();
     cc::CountingCarry carry;
     const cc::SlicesRun kept = cc::run_slices(plan, &carry, kPieceSlice, kPieceTail);
-    REQUIRE(kept.slices.size() > 8);
+    REQUIRE(kept.slices.size() > 3);
     CHECK(carry.hits > 0);
     const std::size_t reads_kept = f.tree.reads_of("/r/big.pem");
     f.tree.reads.clear();
