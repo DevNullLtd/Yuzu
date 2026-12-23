@@ -5,8 +5,8 @@
  * that throws, and that unloading joins the maintenance worker.
  *
  * Unguarded TU on all three platforms; only the plugin's file extension is #if'd. No test sleeps:
- * the store is observed through a second connection after each call returns, and the two cases
- * that wait on the worker poll through `yuzu::test::spin_until` (liveness only, a bound and no
+ * the store is observed through a second connection after each call returns, and every case
+ * that waits on the worker polls through `yuzu::test::spin_until` (liveness only, a bound and no
  * timing property).
  */
 #include <catch2/catch_test_macros.hpp>
@@ -1047,7 +1047,16 @@ TEST_CASE("imprint plugin: status answers the state, the store and the volumes w
 TEST_CASE("imprint plugin: status names each excluded directory no walk has reached", "[imprint][actions][status]") {
     Running r;
     r.seed_roots = false;
-    exclude_host_roots(r.store());
+    {
+        // The switch is off before the plugin loads, so no walk runs: a walk records each excluded root it meets,
+        // and status then counts that root as reached, so with the switch on this case raced the worker's first sync.
+        auto db = ImprintDb::open(r.store());
+        REQUIRE(db.has_value());
+        SettingsChange change;
+        change.enabled = false;
+        change.excluded_dirs = host_roots();
+        REQUIRE((*db)->update_settings(change).has_value());
+    }
     r.start();
     const auto rows = captured_rows(r.status().captured);
     const auto roots = host_roots();
@@ -1064,14 +1073,37 @@ TEST_CASE("imprint plugin: status while the switch is off reads partial and says
     exclude_host_roots(r.store());
     r.start();
     REQUIRE(r.run({{"enabled", "false"}}).rc == 0);
-    const auto result = r.status();
-    CHECK(result.rc == 0);
-    CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
-    const auto rows = captured_rows(result.captured);
-    CHECK(rows.front() == "indexing|state|off");
-    CHECK(std::ranges::any_of(rows, [](const std::string& row) { return row == "baseline|off"; }));
-    CHECK(std::ranges::any_of(rows, [](const std::string& row) { return row.rfind("tags|key|", 0) == 0; }));
-    CHECK(std::ranges::any_of(rows, [](const std::string& row) { return row.rfind("coverage|partial|", 0) == 0 && row.find("off=1") != std::string::npos; }));
+    const auto note_of = [](const std::vector<std::string>& rows) {
+        const auto it = std::ranges::find_if(rows, [](const std::string& row) { return row.rfind("baseline|", 0) == 0; });
+        return it == rows.end() ? std::string{"(no baseline row)"} : *it;
+    };
+    // The switch's rows are read from the stored settings, so they hold on the first answer after the configure.
+    const auto check_switch_rows = [](const Result& result, const std::vector<std::string>& rows) {
+        CHECK(result.rc == 0);
+        CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+        REQUIRE_FALSE(rows.empty());
+        CHECK(rows.front() == "indexing|state|off");
+        CHECK(std::ranges::any_of(rows, [](const std::string& row) { return row.rfind("tags|key|", 0) == 0; }));
+        CHECK(std::ranges::any_of(rows, [](const std::string& row) { return row.rfind("coverage|partial|", 0) == 0 && row.find("off=1") != std::string::npos; }));
+    };
+    const auto first = r.status();
+    const auto first_rows = captured_rows(first.captured);
+    INFO("first answer's note: " << note_of(first_rows));
+    check_switch_rows(first, first_rows);
+    // `baseline|<note>` is what the worker's latest step found, and `configure` only wakes the worker, so the note
+    // reads `off` once the woken step has run: until then it can still read `starting` or `running`.
+    Result last = first;
+    auto last_rows = first_rows;
+    const bool off = yuzu::test::spin_until(
+        [&] {
+            last = r.status();
+            last_rows = captured_rows(last.captured);
+            return std::ranges::any_of(last_rows, [](const std::string& row) { return row == "baseline|off"; });
+        },
+        std::chrono::seconds{30});
+    INFO("last answer's note: " << note_of(last_rows));
+    CHECK(off);
+    check_switch_rows(last, last_rows);
 }
 
 TEST_CASE("imprint plugin: status with no store answers a failed trailer", "[imprint][actions][status]") {

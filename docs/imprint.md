@@ -657,7 +657,7 @@ of any digests, and a scheduled `imprint.find` is refused, since its digests wou
 its rows are read at `Forensics:Read`. It starts no walk and hashes nothing. It reads the store and asks once,
 through agent core's bounded call, for the free space of the store's volume, which the `indexing|state` row
 needs. Its rows are `indexing|state`, the store's `data_bytes`, `physical_bytes` and `entries` (`unknown` when a
-figure could not be read), `baseline|<note>` (why the baseline is not indexing; the note is one of `starting`,
+figure could not be read), `baseline|<note>` (why the baseline is not indexing, as the latest maintenance step found it, so it can trail a `configure` by one step; the note is one of `starting`,
 `running`, `off`, `store_dir_unnamed`, `fs_scope_unavailable`, `plan_unreadable`, `plan_partial` and
 `store_error`), one `exclusion` row for each excluded directory no walk has reached (32 at most, then
 `exclusions_dropped`), the `volume`, `gap`, `not_indexed` and
