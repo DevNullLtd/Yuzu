@@ -464,6 +464,34 @@ TEST_CASE("session helper: a collector's rows, budgets and cancellation", "[sess
     }
 }
 
+TEST_CASE("session helper: a standing collector runs one slice and answers a Cancel once",
+          "[session_helper][stream][standing]") {
+    Run run;
+    run.hello({listed("session_fixture_plugin")});
+
+    SECTION("a slice sends its rows and ends in DONE, run after run") {
+        const std::vector<std::string> slice{"foreground|a.exe|1000", "foreground|b.exe|2000"};
+        run.start(1, "slice", {}, "tick_collector");
+        CHECK(run.rows_until_end(1) == std::pair{slice, std::int32_t{YUZU_COLLECT_DONE}});
+        run.start(2, "slice", {}, "tick_collector");
+        CHECK(run.rows_until_end(2) == std::pair{slice, std::int32_t{YUZU_COLLECT_DONE}});
+    }
+    SECTION("a Cancel after the callback is registered runs it once and refuses the later row") {
+        run.start(1, "cancel_then_emit", {}, "tick_collector");
+        REQUIRE(run.take<wire::Row>([](std::uint32_t id, const wire::Row& r) {
+            return id == 1 && r.text == "ready|1";
+        }));
+        run.send(1, wire::Cancel{}); // after the row: ordered by frames
+        CHECK(run.call(2, "ask", {{"mode", "release"}}).rc == 0);
+        // DONE: the callback ran exactly once and the emit after the cancel was refused
+        CHECK(run.rows_until_end(1) ==
+              std::pair{std::vector<std::string>{}, std::int32_t{YUZU_COLLECT_DONE}});
+
+        run.start(3, "slice", {}, "tick_collector"); // the helper serves a second run
+        CHECK(run.rows_until_end(3).first.size() == 2);
+    }
+}
+
 TEST_CASE("session helper: it leaves when idle, when told, or when the channel closes",
           "[session_helper][exit]") {
     SECTION("with nothing to do it says Bye and returns") {
