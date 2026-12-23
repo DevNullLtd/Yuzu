@@ -247,9 +247,12 @@ implementation is.
 | app_usage | last_used | linux | supported | 1 | echo.db usage_daily (derived from Echo process/procfs) | - |
 | app_usage | last_used | macos | constrained | 1 | echo.db usage_daily (derived from Echo process/endpoint_security or sysctl poll) | inherits the process source's names-only constraint; ES entitlement absent -> poll granularity |
 | app_usage | last_used | windows | supported | 1 | echo.db usage_daily (derived from Echo process/etw) | - |
-| app_usage | foreground | linux | constrained | 1 | not captured | foreground/focus time and per-session attribution are not captured; promoted by the user-context-bridge roadmap without a schema change |
-| app_usage | foreground | macos | constrained | 1 | not captured | foreground/focus time and per-session attribution are not captured; promoted by the user-context-bridge roadmap without a schema change |
-| app_usage | foreground | windows | constrained | 1 | not captured | foreground/focus time and per-session attribution are not captured; promoted by the user-context-bridge roadmap without a schema change |
+| app_usage | foreground | linux | constrained | 1 | not captured | foreground time is not collected on this OS |
+| app_usage | foreground | macos | constrained | 1 | not captured | foreground time is not collected on this OS |
+| app_usage | foreground | windows | supported | 1 | focus-change notifications in the user's session | application name only, per signed-in user; off until foreground_switch turns it on |
+| app_usage | foreground_switch | linux | constrained | 1 | not captured | foreground time is not collected on this OS, so there is nothing to switch |
+| app_usage | foreground_switch | macos | constrained | 1 | not captured | foreground time is not collected on this OS, so there is nothing to switch |
+| app_usage | foreground_switch | windows | supported | 1 | focus-change notifications in the user's session | starts or stops foreground collection on this device; off until switched on |
 | asset_tags | sync | linux | supported | 1 | local_json_store | - |
 | asset_tags | sync | macos | supported | 1 | local_json_store | - |
 | asset_tags | sync | windows | supported | 1 | local_json_store | - |
