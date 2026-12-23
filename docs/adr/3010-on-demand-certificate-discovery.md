@@ -338,7 +338,8 @@ operating system.
   of 16 MiB is read five times. Where a count or byte cap can be enforced before a copy it is (the Windows page
   copies no more contexts than its first pass counted, the trust-settings page has a byte budget, and a
   p11-kit value is measured before it is copied); where it cannot, the peak is a small multiple
-  of the read window. The long properties of a place are held whole while its page is read: at most 4 MiB for each place.
+  of the read window. The long properties of a place are held whole while its page is read: at most 4 MiB for each place,
+  and the page's byte budget counts them.
 - One walk keeps at most 65,536 records (`kMaxWalkRecords`: fields, name attributes, alternative
   names and extension records counted together), because a record costs several times the bytes it
   came from. Past it the walk stops with note `walk_stopped:record_cap`, decode is `failed`, and the
@@ -403,8 +404,11 @@ operating system.
   with reason `prop_over_bound`; an object neither reader reads as a certificate through its validity
   period is not delivered (D9).
 
-Delivery is by pieces and `propbytes` rows, so the memory of a read and of a carried tail is bounded by one piece, the
-place's 4 MiB of long properties and the chunk bounds.
+Delivery is by pieces and `propbytes` rows. A carried tail holds at most one piece. A store page holds at most its byte
+budget, which counts each place's window of the object and the values of its long properties, and the one place that
+opens the page when that place alone is over the budget: one piece and up to 4 MiB of long properties. A file source
+holds the read window of a file (at most 16 MiB, above) and the piece cut from it, and a batch of files counts the
+property values of its files.
 
 ### D8. Paging is replayable, not a snapshot
 
