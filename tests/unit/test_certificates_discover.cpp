@@ -5227,6 +5227,9 @@ namespace {
 using PieceBytes = std::vector<unsigned char>;
 namespace corpus = yuzu::test::certcorpus;
 
+/// The size of an object that is pieced and no larger than it must be: a quarter MiB over the 4 MiB bound, two pieces.
+constexpr std::size_t kPieced = sc::kMaxObjectBytes + (256u << 10);
+
 /// A certificate of exactly `target` bytes: one unknown extension grown to fit, filled with `fill`.
 PieceBytes grown_cert(std::size_t target, unsigned char fill = 0x5a) {
     std::size_t n = target - 400;
@@ -5396,7 +5399,7 @@ TEST_CASE("pieces: a slice full inside a piece ends at the same row of the same 
 }
 
 TEST_CASE("pieces: a predicate that matches nothing does not hide a pieced object", "[certificates_discover][pieces]") {
-    const auto whole = std::make_shared<const PieceBytes>(grown_cert(5u << 20));
+    const auto whole = std::make_shared<const PieceBytes>(grown_cert(kPieced));
     std::vector<cd::Source> plan = {piece_source("p", {whole}, every_piece(*whole))};
     const auto req = request_of({{"issuer", "nobody"}});
     const auto answers = run_all(env_for(req, &plan, 8u << 20, 512u << 10), {{"issuer", "nobody"}}, 20);
@@ -5407,9 +5410,9 @@ TEST_CASE("pieces: a predicate that matches nothing does not hide a pieced objec
 
 TEST_CASE("pieces: a first piece whose opening is not the kind it is offered as writes no row and no byte, and the source is partial",
           "[certificates_discover][pieces][gate]") {
-    const auto key = std::make_shared<const PieceBytes>(grown_key(5u << 20));
-    const auto foreign = std::make_shared<const PieceBytes>(corpus::tlv(0x30, PieceBytes(5u << 20, 0x11)));
-    const auto certificate = std::make_shared<const PieceBytes>(grown_cert(5u << 20));
+    const auto key = std::make_shared<const PieceBytes>(grown_key(kPieced));
+    const auto foreign = std::make_shared<const PieceBytes>(corpus::tlv(0x30, PieceBytes(kPieced, 0x11)));
+    const auto certificate = std::make_shared<const PieceBytes>(grown_cert(kPieced));
     const auto over = std::make_shared<const PieceBytes>(grown_cert(sc::kMaxPiecedObjectBytes + 1));
     struct Case {
         std::shared_ptr<const PieceBytes> object;
@@ -5437,8 +5440,8 @@ TEST_CASE("pieces: a first piece whose opening is not the kind it is offered as 
 
 TEST_CASE("pieces: a later piece is written only for the occurrence the cursor holds, else no row and the source is partial changed",
           "[certificates_discover][pieces][gate]") {
-    const auto a = std::make_shared<const PieceBytes>(grown_cert(5u << 20, 0x41));
-    const auto b = std::make_shared<const PieceBytes>(grown_cert(5u << 20, 0x42));
+    const auto a = std::make_shared<const PieceBytes>(grown_cert(kPieced, 0x41));
+    const auto b = std::make_shared<const PieceBytes>(grown_cert(kPieced, 0x42));
     REQUIRE(sc::object_id(*a) != sc::object_id(*b));
     const auto req = request_of();
     const auto env = [&](std::vector<cd::Source>& plan) { return env_for(req, &plan, 8u << 20, 512u << 10); };
@@ -5474,8 +5477,8 @@ TEST_CASE("pieces: a later piece is written only for the occurrence the cursor h
 TEST_CASE("pieces: a carried piece keeps its window and its bytes are charged, and a carried request piece writes no row",
           "[certificates_discover][pieces][carry]") {
     // text rows fill the slice, so the pieces behind them are carried to the slice that goes on
-    const auto whole = std::make_shared<const PieceBytes>(grown_cert(5u << 20));
-    const auto csr = std::make_shared<const PieceBytes>(grown_cert(5u << 20, 0x77));
+    const auto whole = std::make_shared<const PieceBytes>(grown_cert(kPieced));
+    const auto csr = std::make_shared<const PieceBytes>(grown_cert(kPieced, 0x77));
     cd::Source s;
     s.id = "m";
     s.kind = "machine";
@@ -5613,7 +5616,7 @@ std::string piece_at(std::size_t offset, const std::string& id) {
 TEST_CASE("keyed pieces: a read delivers one piece, its position ends at the next piece, and the last piece goes to the floor",
           "[certificates_discover][pieces][keyed]") {
     OsStore os;
-    os.objects = {grown_cert(5u << 20)};
+    os.objects = {grown_cert(kPieced)};
     const std::string id = id_of_bytes(os.objects[0]);
     const auto read = os.reader();
 
@@ -5648,7 +5651,7 @@ TEST_CASE("keyed pieces: a piece ends its chunk wherever it stands in the page, 
     {
         // a small certificate before the piece: it is delivered whole, the piece ends the chunk, and the position names the floor
         OsStore os;
-        const PieceBytes big = grown_cert_beside(5u << 20, small_id, /*after=*/true);
+        const PieceBytes big = grown_cert_beside(kPieced, small_id, /*after=*/true);
         os.objects = {big, small};
         const std::string id = id_of_bytes(big);
         const cd::Chunk c = os.reader()("", 256, 8u << 20);
@@ -5663,7 +5666,7 @@ TEST_CASE("keyed pieces: a piece ends its chunk wherever it stands in the page, 
     {
         // a small certificate after the last piece: it is read from the floor
         OsStore os;
-        const PieceBytes big = grown_cert_beside(5u << 20, small_id, /*after=*/false);
+        const PieceBytes big = grown_cert_beside(kPieced, small_id, /*after=*/false);
         os.objects = {big, small};
         const std::string id = id_of_bytes(big);
         const auto read = os.reader();
@@ -5682,7 +5685,7 @@ TEST_CASE("keyed pieces: a piece ends its chunk wherever it stands in the page, 
 TEST_CASE("keyed pieces: copies of one object are delivered one after the other, each by its own pieces",
           "[certificates_discover][pieces][keyed]") {
     OsStore os;
-    os.objects = {grown_cert(5u << 20), grown_cert(5u << 20)}; // two copies of one certificate
+    os.objects = {grown_cert(kPieced), grown_cert(kPieced)}; // two copies of one certificate
     const std::string id = id_of_bytes(os.objects[0]);
     const auto read = os.reader();
     const std::size_t piece = sc::kPieceBytes;
@@ -5721,8 +5724,8 @@ TEST_CASE("keyed pieces: copies of one object are delivered one after the other,
 
 TEST_CASE("keyed pieces: a store that changed since the last piece is delivered from its first piece, with one gap and one page call",
           "[certificates_discover][pieces][keyed]") {
-    const PieceBytes was = grown_cert(5u << 20, 0x41);
-    const PieceBytes now = grown_cert(5u << 20, 0x42);
+    const PieceBytes was = grown_cert(kPieced, 0x41);
+    const PieceBytes now = grown_cert(kPieced, 0x42);
     const std::string was_id = id_of_bytes(was);
     {
         // the object the position names is gone and another is in the store
@@ -5764,7 +5767,7 @@ TEST_CASE("keyed pieces: an object over 4 MiB whose opening is not a certificate
           "[certificates_discover][pieces][keyed][gate]") {
     const PieceBytes small = corpus::synthetic_cert(PieceBytes{});
     OsStore os;
-    os.objects = {grown_key(5u << 20), small};
+    os.objects = {grown_key(kPieced), small};
     const auto read = os.reader();
     const cd::Chunk c = read("", 256, 8u << 20);
     REQUIRE(c.ok);
@@ -5778,7 +5781,7 @@ TEST_CASE("keyed pieces: an object over 4 MiB whose opening is not a certificate
     CHECK(os.page_calls == 1); // one read, the floor goes past the refused object
     // the refused object is alone: an empty finished read with the gap
     OsStore alone;
-    alone.objects = {grown_key(5u << 20)};
+    alone.objects = {grown_key(kPieced)};
     const cd::Chunk one = alone.reader()("", 256, 8u << 20);
     CHECK(one.items.empty());
     CHECK(one.finished);
@@ -5802,13 +5805,13 @@ TEST_CASE("keyed pieces: an object of exactly 16 MiB is in pieces and one byte m
     CHECK(o.items[0].bytes.size() == 0);
 }
 
-TEST_CASE("keyed pieces: a store with a 5 MiB certificate is read through small slices, byte for byte, and counted once",
+TEST_CASE("keyed pieces: a store with a certificate over 4 MiB is read through small slices, byte for byte, and counted once",
           "[certificates_discover][pieces][keyed]") {
     OsStore os;
-    os.objects = {grown_cert(5u << 20), corpus::synthetic_cert(PieceBytes{}), grown_cert(1u << 20, 0x66)};
+    os.objects = {grown_cert(kPieced), corpus::synthetic_cert(PieceBytes{}), grown_cert(1u << 20, 0x66)};
     std::vector<cd::Source> plan = {os.source("win:Fake")};
     const auto req = request_of();
-    const auto answers = run_all(env_for(req, &plan, 3u << 20, 512u << 10), {}, 60);
+    const auto answers = run_all(env_for(req, &plan, 2u << 20, 512u << 10), {}, 60);
     REQUIRE(answers.size() > 3);
     const std::string big_id = id_of_bytes(os.objects[0]);
     const Assembled got = assembled(answers, big_id);
@@ -5826,10 +5829,10 @@ TEST_CASE("keyed pieces: a store with a 5 MiB certificate is read through small 
     CHECK(answers.back().trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
 }
 
-TEST_CASE("pieces: three 5 MiB certificates through the production slice budgets are byte for byte what the store holds",
+TEST_CASE("pieces: three certificates over 4 MiB through the production slice budgets are byte for byte what the store holds",
           "[certificates_discover][pieces][keyed]") {
     OsStore os;
-    os.objects = {grown_cert(5u << 20), grown_cert(5u << 20, 0x66), grown_cert(5u << 20, 0x77)};
+    os.objects = {grown_cert(kPieced), grown_cert(kPieced, 0x66), grown_cert(kPieced, 0x77)};
     std::vector<cd::Source> plan = {os.source("win:Fake")};
     const auto req = request_of();
     const auto answers = run_all(env_for(req, &plan, sc::kSliceBytes, sc::kTailReserve), {}, 20);
@@ -5885,7 +5888,7 @@ struct PemList {
 TEST_CASE("pem list pieces: a block over 4 MiB is one piece a read, its position names the next, and its neighbours are whole",
           "[certificates_discover][pieces][list]") {
     const PieceBytes a = corpus::synthetic_cert(PieceBytes{});
-    const PieceBytes big = grown_cert(5u << 20);
+    const PieceBytes big = grown_cert(kPieced);
     const PieceBytes b = grown_cert(300u << 10, 0x31);
     const PemList list({a, big, b});
     REQUIRE(list.scan.blocks.size() == 3);
@@ -5925,7 +5928,7 @@ TEST_CASE("pem list pieces: a block over 4 MiB is one piece a read, its position
 TEST_CASE("pem list pieces: a block whose body is not a certificate is a gap and no bytes, and the blocks around it are read",
           "[certificates_discover][pieces][list][gate]") {
     const PieceBytes a = corpus::synthetic_cert(PieceBytes{});
-    const PemList list({a, grown_key(5u << 20), grown_cert(300u << 10, 0x31)});
+    const PemList list({a, grown_key(kPieced), grown_cert(300u << 10, 0x31)});
     REQUIRE(list.scan.blocks.size() == 3);
     const cd::Chunk c = list.read("");
     REQUIRE(c.items.size() == 2); // the two certificates; the key is no item
@@ -5940,8 +5943,8 @@ TEST_CASE("pem list pieces: a block whose body is not a certificate is a gap and
 
 TEST_CASE("pem list pieces: a piece asked of an object that is not at the place is read from its first piece, with a gap",
           "[certificates_discover][pieces][list]") {
-    const PieceBytes big = grown_cert(5u << 20, 0x41);
-    const PieceBytes other = grown_cert(5u << 20, 0x42);
+    const PieceBytes big = grown_cert(kPieced, 0x41);
+    const PieceBytes other = grown_cert(kPieced, 0x42);
     const PemList list({other});
     const std::string was = id_of_bytes(big);
     const cd::Chunk c = list.read("0@" + std::string(64, 'f') + piece_at(sc::kPieceBytes, was));
@@ -6014,7 +6017,7 @@ std::vector<Answer> answers_of(const std::vector<RestartRig::Out>& outs, std::si
 
 TEST_CASE("file pieces: a certificate over 4 MiB in a PEM file is delivered over slices, byte for byte, with no restart",
           "[certificates_discover][pieces][file]") {
-    const PieceBytes big = grown_cert(5u << 20);
+    const PieceBytes big = grown_cert(kPieced);
     RestartRig rig;
     rig.tree.add("/r/a.pem", RestartRig::pem(1));
     rig.tree.add("/r/b.pem", pem_block(big));
@@ -6040,7 +6043,7 @@ TEST_CASE("file pieces: a certificate over 4 MiB in a PEM file is delivered over
 
 TEST_CASE("file pieces: a file rewritten after its first piece is read from its start, with one changed gap that names it",
           "[certificates_discover][pieces][file]") {
-    const PieceBytes big = grown_cert(5u << 20);
+    const PieceBytes big = grown_cert(kPieced);
     RestartRig rig;
     rig.tree.add("/r/big.pem", pem_block(big));
     RestartRig::Out first = rig.slice({});
@@ -6060,7 +6063,7 @@ TEST_CASE("file pieces: a file rewritten after its first piece is read from its 
 
 TEST_CASE("file pieces: a file rewritten after every piece is given up at the third restart as a walk_budget gap",
           "[certificates_discover][pieces][file][restart_cap]") {
-    const PieceBytes big = grown_cert(5u << 20);
+    const PieceBytes big = grown_cert(kPieced);
     RestartRig rig;
     rig.stop_rows = 2; // a slice that restarts goes on to the first piece of the file as the second read finds it: the gap is one row, the piece is not
     rig.tree.add("/r/big.pem", pem_block(big));
@@ -6087,7 +6090,7 @@ TEST_CASE("file pieces: a file rewritten after every piece is given up at the th
 
 TEST_CASE("file pieces: a directory replaced where a read stands is restarted once, and the pieces after it stand in the new directory",
           "[certificates_discover][pieces][file][restart_cap]") {
-    const PieceBytes big = grown_cert(5u << 20);
+    const PieceBytes big = grown_cert(kPieced);
     RestartRig rig;
     rig.tree.add("/r/a/x/a0.pem", RestartRig::pem(1));
     rig.tree.add("/r/a/x/f2.pem", pem_block(big));
@@ -6112,7 +6115,7 @@ TEST_CASE("file pieces: a directory replaced where a read stands is restarted on
 
 TEST_CASE("file pieces: a directory replaced between two pieces of a file is read again from the first piece, with no gap",
           "[certificates_discover][pieces][file][restart_cap]") {
-    const PieceBytes big = grown_cert(5u << 20);
+    const PieceBytes big = grown_cert(kPieced);
     RestartRig rig;
     rig.tree.add("/r/a/x/a0.pem", RestartRig::pem(1));
     rig.tree.add("/r/a/x/f2.pem", pem_block(big));
