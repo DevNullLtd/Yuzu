@@ -257,30 +257,12 @@ WalkStampRead stamp_os(const WalkVolume& volume, const std::string& dir, const s
     }
 }
 
-WalkHashRead hash_os(const WalkVolume& volume, const std::string& path,
-                     const yuzu::shared::file_search::GovernorLimits& pace, const std::atomic<bool>* cancel,
-                     std::chrono::milliseconds deadline) {
+/// One paced pass over the open descriptor from its current offset to its end, inside `deadline`. `kind` is `ok`
+/// (with `hex` and the stamp the descriptor has after the last read in `after`), `interrupted` (the stop flag was
+/// seen), `timeout`, or `read_failure`.
+WalkHashRead hash_pass(int fd, const yuzu::shared::file_search::GovernorLimits& pace, const std::atomic<bool>* cancel,
+                       std::chrono::milliseconds deadline) {
     WalkHashRead out;
-    const fsw::PosixFs posix{volume.prune};
-    const auto opened = posix.open_checked(path);
-    if (!opened) {
-        out.kind = hash_kind_of_open(opened.error());
-        return out;
-    }
-    const int fd = opened->file.fd();
-    struct stat st {};
-    const auto before = fsw::content_stamp_with(fd, [&st, fd](struct stat& s) {
-        const int rc = ::fstat(fd, &s);
-        st = s;
-        return rc;
-    });
-    if (!before)
-        return out; // read_failure
-    out.before = *before;
-    if (is_dataless(st)) { // before any read: the read is what would download it
-        out.kind = WalkHashKind::placeholder;
-        return out;
-    }
     bool stopped = false;
     const auto stopping = [cancel] { return cancel != nullptr && cancel->load(std::memory_order_acquire); };
     detail::HashPacer pacer{pace, deadline, cancel};
@@ -314,6 +296,39 @@ WalkHashRead hash_os(const WalkVolume& volume, const std::string& path,
     out.kind = WalkHashKind::ok;
     out.hex = hashed.hex;
     out.after = *after;
+    return out;
+}
+
+WalkHashRead hash_os(const WalkVolume& volume, const std::string& path,
+                     const yuzu::shared::file_search::GovernorLimits& pace, const std::atomic<bool>* cancel,
+                     std::chrono::milliseconds deadline) {
+    WalkHashRead out;
+    const fsw::PosixFs posix{volume.prune};
+    const auto opened = posix.open_checked(path);
+    if (!opened) {
+        out.kind = hash_kind_of_open(opened.error());
+        return out;
+    }
+    const int fd = opened->file.fd();
+    struct stat st {};
+    const auto before = fsw::content_stamp_with(fd, [&st, fd](struct stat& s) {
+        const int rc = ::fstat(fd, &s);
+        st = s;
+        return rc;
+    });
+    if (!before)
+        return out; // read_failure
+    out.before = *before;
+    if (is_dataless(st)) { // before any read: the read is what would download it
+        out.kind = WalkHashKind::placeholder;
+        return out;
+    }
+    const WalkHashRead pass = hash_pass(fd, pace, cancel, deadline);
+    out.kind = pass.kind;
+    if (pass.kind == WalkHashKind::ok) {
+        out.hex = pass.hex;
+        out.after = pass.after;
+    }
     return out;
 }
 
