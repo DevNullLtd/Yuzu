@@ -2032,11 +2032,26 @@ private:
             window.assign(whole.subspan(offset, (std::min)(sc::kPieceBytes, whole.size() - offset)));
             return window;
         };
+        // Whether a piece at `offset` of the object at `at` is one this file still has: the object is there, is over the object
+        // bound and within the ceiling, `offset` is inside it and its opening still reads as the kind it is read as, by the
+        // row layer's one ruling. A stamp and a count that match say the file is the one the piece was read from; they say
+        // nothing of which object sits at the skip, so the object is judged here and not taken on the position's word.
+        const auto piece_belongs = [&](const Found& f, std::size_t at, std::size_t offset) {
+            if (at >= f.parsed.objects.size() || !f.stamp)
+                return false;
+            const FileObject& o = f.parsed.objects[at];
+            const std::uint64_t total = o.over_bound ? o.over_bound->octets : o.der.size();
+            if (total <= sc::kMaxObjectBytes || total > sc::kMaxPiecedObjectBytes || offset >= total)
+                return false;
+            const auto head = window_of(f, o, 0);
+            return head && sc::oversize_ruling(o.kind, {head->data(), head->size()}, total) == sc::Oversize::pieces;
+        };
         // The items and the gaps of one file read to the end. The skip of the position goes to the first file that gives
-        // anything: its stamp and its count of objects must be the ones the position was made at, else it is read from
-        // its start. An object over the object bound is delivered one piece of it at a time (the position's piece for the
-        // object the skip names): the piece is an item and ends the chunk, whose end position is the next piece or the next
-        // object of the file (`inside_end`).
+        // anything: its stamp and its count of objects must be the ones the position was made at, and the object the skip
+        // names must be one a piece goes on in (`piece_belongs`), else it is read from its start. An object over the object
+        // bound is delivered one piece of it at a time (the position's piece for the object the skip names, and for no
+        // other): the piece is an item and ends the chunk, whose end position is the next piece or the next object of the
+        // file (`inside_end`).
         const auto deliver = [&](Found& f, std::size_t index) {
             for (auto& g : f.parsed.gaps) { // each gap of a file names the file
                 if (g.at.empty())
@@ -2048,17 +2063,21 @@ private:
             if (std::exchange(first_found, false)) {
                 skip = resume->skip;
                 piece = resume->piece;
-                if ((skip != 0 || piece != 0) && (!resume->stamp || !f.stamp || *resume->stamp != *f.stamp ||
-                                                  resume->count != f.parsed.objects.size())) {
+                const auto restart = [&] {
                     file_restarted = true; // the file, or what it gives, changed since a block of it was delivered: from its start
                     file_give_up = Chunk::GiveUp{detail::encode_file_pos({resume->pos, 0, std::nullopt, 0, 0, index + 1, guard_of(f.path)}), f.path};
                     if (piece != 0) // the pieces already delivered are of a file that is not this one: never silent
                         held_gaps.push_back({CoverageState::partial, "changed", f.path});
                     skip = 0;
                     piece = 0;
-                }
+                };
+                if ((skip != 0 || piece != 0) && (!resume->stamp || !f.stamp || *resume->stamp != *f.stamp ||
+                                                  resume->count != f.parsed.objects.size()))
+                    restart();
                 if (replaced->depth()) // the walk restarts and the driver drops the occurrence a piece went on from: from the first piece
                     piece = 0;
+                if (piece != 0 && !piece_belongs(f, skip, piece)) // the same stamp and count, another object at the skip
+                    restart();
             }
             const std::string guard = guard_before(index);
             const auto position_at = [&](std::size_t k, std::size_t at_piece) {
@@ -2079,7 +2098,7 @@ private:
                 const bool over = total > sc::kMaxObjectBytes;
                 // a piece needs the stamp of the file it was read from to name it; an object over the ceiling is not offered in pieces
                 const bool offered = over && total <= sc::kMaxPiecedObjectBytes && f.stamp.has_value();
-                const std::size_t offset = offered ? std::exchange(piece, 0) : 0;
+                const std::size_t offset = std::exchange(piece, 0); // the position's piece is the object at the skip's, never a later one's
                 Item item;
                 item.id = o.over_bound ? o.over_bound->id : sc::object_id(o.der.view());
                 item.kind = o.kind;

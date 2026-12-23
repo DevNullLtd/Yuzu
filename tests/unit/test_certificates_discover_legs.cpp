@@ -874,6 +874,109 @@ TEST_CASE("discover file leg: a file that is a different size by the time its pi
     CHECK(after.items[0].piece_offset == 0);
 }
 
+namespace {
+
+/// `end` (a position a read of a file ended at) with the object it names and the byte offset into it replaced, the stamp and
+/// the count of objects kept: a position that says the file is the one it was made at, and names another object, or an offset
+/// past the one it holds. The file is as it was and so its stamp is, as it is when two files of one size and time swap.
+std::string forged_position(const std::string& end, std::size_t skip, std::size_t piece_offset) {
+    auto pos = cd::detail::decode_file_pos(end);
+    REQUIRE(pos.has_value());
+    pos->skip = skip;
+    pos->piece = piece_offset;
+    return cd::detail::encode_file_pos(*pos);
+}
+
+} // namespace
+
+TEST_CASE("discover file leg: a piece offset past the end of the object at the position restarts the file, never a copy past the object",
+          "[certificates_discover_legs][pieces]") {
+    const std::string big = grown_cert_of(sc::kMaxObjectBytes + 1);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    const std::string path = (root / "big.der").string();
+    write_file(root / "big.der", big);
+    const auto read = cd::file_reader(root_of(root), real_leg());
+    const cd::Chunk first = read("", 256, 1u << 24);
+    REQUIRE(first.items.size() == 1);
+    REQUIRE_FALSE(first.finished);
+
+    // control: the position as it was gives the rest of the object
+    const cd::Chunk rest = read(first.end_position, 256, 1u << 24);
+    REQUIRE(rest.items.size() == 1);
+    CHECK(rest.items[0].piece_offset == sc::kPieceBytes);
+    CHECK_FALSE(rest.restarted);
+
+    // the same stamp and count, an offset that is past the end of the object that is there
+    const cd::Chunk past = read(forged_position(first.end_position, 0, 2 * sc::kPieceBytes), 256, 1u << 24);
+    REQUIRE(past.ok);
+    CHECK(past.restarted);
+    CHECK(has_gap(past.gaps, "changed", path));
+    REQUIRE(past.items.size() == 1); // from the start of the file
+    CHECK(past.items[0].id == object_id_of(big));
+    CHECK(past.items[0].piece_offset == 0);
+}
+
+TEST_CASE("discover file leg: a piece offset is applied to the object at the position's skip and to no later object",
+          "[certificates_discover_legs][pieces]") {
+    // the position names the small certificate and an offset into it: the pieced object after it is not that object
+    const std::string big = grown_cert_of(sc::kMaxObjectBytes + 1);
+    const std::string a = raw_of(corpus::kEd25519Hex);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    const std::string path = (root / "bundle.pem").string();
+    write_file(root / "bundle.pem", pem("CERTIFICATE", a) + pem("CERTIFICATE", big));
+    const auto read = cd::file_reader(root_of(root), real_leg());
+    const cd::Chunk first = read("", 256, 1u << 24);
+    REQUIRE(first.items.size() == 2); // the small certificate, then the first piece of the big one
+    REQUIRE_FALSE(first.finished);
+
+    // control: the position as it was gives the rest of the big one, as its second piece
+    const cd::Chunk rest = read(first.end_position, 256, 1u << 24);
+    REQUIRE(rest.items.size() == 1);
+    CHECK(rest.items[0].id == object_id_of(big));
+    CHECK(rest.items[0].piece_offset == sc::kPieceBytes);
+    CHECK_FALSE(rest.restarted);
+
+    const cd::Chunk swapped = read(forged_position(first.end_position, 0, sc::kPieceBytes), 256, 1u << 24);
+    REQUIRE(swapped.ok);
+    CHECK(swapped.restarted);
+    CHECK(has_gap(swapped.gaps, "changed", path));
+    REQUIRE(swapped.items.size() == 2); // from the start of the file: the small certificate, then the big one's first piece
+    CHECK(swapped.items[0].id == object_id_of(a));
+    CHECK(swapped.items[0].piece_offset == 0);
+    CHECK(swapped.items[1].id == object_id_of(big));
+    CHECK(swapped.items[1].piece_offset == 0); // never a later piece of it without its first
+}
+
+TEST_CASE("discover file leg: a piece offset into an object whose opening is no certificate restarts the file and delivers none of it",
+          "[certificates_discover_legs][pieces]") {
+    // the object at the position is over the bound and its opening is a key: no piece of it is offered at any offset
+    const std::string key = grown_key_of(sc::kMaxObjectBytes + 64); // the key's own framing is a few dozen bytes
+    REQUIRE(key.size() > sc::kMaxObjectBytes);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    const std::string path = (root / "key.pem").string();
+    write_file(root / "key.pem", pem("CERTIFICATE", key));
+    const auto leg = real_leg();
+    const auto stamp = leg.read_chunk(path, 0, 1).stamp; // the file is as it is: the stamp a position of it carries
+    cd::detail::FilePos pos{};
+    pos.skip = 0;
+    pos.stamp = stamp;
+    pos.count = 1;
+    pos.piece = sc::kPieceBytes;
+    const auto read = cd::file_reader(root_of(root), real_leg());
+    const cd::Chunk chunk = read(cd::detail::encode_file_pos(pos), 256, 1u << 24);
+    REQUIRE(chunk.ok);
+    CHECK(chunk.restarted);
+    CHECK(has_gap(chunk.gaps, "changed", path));
+    CHECK(has_gap(chunk.gaps, "unreadable_file", path)); // read from its start, the opening is ruled and refused
+    CHECK(chunk.items.empty());                           // no byte of the key at any offset
+}
+
 TEST_CASE("discover file leg: a DER file up to the 16 MiB window is pieced, one octet more is a walk_budget gap with nothing delivered",
           "[certificates_discover_legs][pieces]") {
     yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
