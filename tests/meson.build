@@ -625,6 +625,7 @@ agent_test_exe = executable(
     'unit/test_certificates_pipeline_table.cpp', # cert actions: every source state through discover, scan, walk and protocols, one verdict column, pure
     'unit/test_sealed_token.cpp',             # cert discover: the keyed mac, keystream and whole-token seal (agents/shared/sealed_token.hpp), pure
     'unit/test_certificates_cursor.cpp',      # cert actions: the sealed cursor (certificates_cursor.hpp), the body codec apart from the seal, pure
+    'unit/test_certificates_resume_counting.cpp', # cert actions: what a resumed read does not pay again, counted at the listing, file, page and row boundaries (exact counts, pure)
     'unit/test_tag_key_store.cpp',            # Imprint tag key custody: the key file format (agents/shared/tag_key_format.hpp) and the key store (agents/core) over injected and real file operations
     'unit/test_file_tag_codec.cpp',           # Imprint file tag: the 50-byte tag layout and the keyed MAC binding (agents/shared/file_tag_codec.hpp), pure
     'unit/test_ntfs_ea_parsers.cpp',          # NTFS extended attribute record encode and decode, the returned-count rule and the status table (agents/shared/ntfs_ea_parsers.hpp), pure
@@ -727,6 +728,7 @@ agent_test_exe = executable(
     'unit/test_win_account_sid.cpp',            # agent-core bounded account-name to SID lookup (injected reader on every OS; one real-API case on Windows)
     'unit/test_win_session_task.cpp',           # agent-core bounded Task Scheduler calls for the session helper (injected runner on every OS; one real-API case on a task nobody registered)
     'unit/test_mac_gui_sessions.cpp',           # agent-core bounded macOS graphical-session read for the session bridge (injected reader on every OS; the real read answers Rejected off macOS)
+    'unit/test_mac_session_watch.cpp',          # macOS console-user watch: the portable gate (fire only while live, close waits for a fire in flight) on every OS; the system subscription on macOS
     'unit/test_linux_login_sessions.cpp',       # agent-core bounded Linux login-session read for the session bridge (injected reader on every OS; the real read answers Rejected off Linux and is skipped by name without logind or libsystemd)
     'unit/test_win_share_enum.cpp',             # agent-core bounded share enumeration
     'unit/test_win_ntfs_enum.cpp',              # agent-core bounded NTFS enumeration (injected readers and the names loop on every OS; real-API cases on Windows)
@@ -2642,6 +2644,7 @@ if build_server
       'unit/server/test_default_certs.cpp',
       'unit/server/test_mcp_route_registration.cpp', # #2542 PR-6: McpServer register_routes(HttpRouteSink&, ...) seam — registration shape + kill-switch-before-auth ordering + server.cpp wiring tripwire
       'unit/server/test_mcp_admission.cpp', # #4309: /mcp/v1/ refuses an empty-tier credential - predicate matrix, admit() effects, and the real routes behind make_admission_auth_fn on all three verbs
+      'unit/server/test_mcp_gate_refusal.cpp', # #10831: the pure rewrite of a REST gate refusal into a JSON-RPC error on /mcp/v1/ - id, status to code, carried fields, answers left alone
       'unit/server/test_mcp_server.cpp',
       'unit/server/test_mcp_session.cpp',
       'unit/server/test_mcp_stream.cpp',
@@ -4132,25 +4135,27 @@ test('macOS Endpoint Security app packaging',
   _python3_test,
   args: [files('test_macos_app_packaging.py')],
   suite: 'agent',
-  # ~25 s on the macOS CI runner with 81 cases; more since (governance bci-2).
-  timeout: 90,
+  # 159 cases: 45 s measured on a Mac at load average 6, and 86 s with 157 cases at load average 22; the
+  # bound leaves room for a loaded CI runner.
+  timeout: 240,
 )
 # The user-session bridge's Objective-C++ targets must carry the project's deployment target (their
 # link needs apple_objcpp_link_args, which the loose-lane package builder does not check): agent-core,
-# the session helper and the interaction plugin. No binary named is an error, never a pass (the second
+# the session helper and the interaction plugin, checked by build-app.py's own
+# --check-deployment-target mode. No binary named is an error, never a pass (the second
 # case must fail).
 if host_machine.system() == 'darwin' and build_agent
   test('macOS deployment target of the session bridge binaries',
     _python3_test,
-    args: [files('test_macos_deployment_target.py'), yuzu_agent_core_lib, yuzu_session_helper_exe,
-           interaction_plugin_lib],
+    args: [files('../deploy/packaging/macos/build-app.py'), '--check-deployment-target', yuzu_agent_core_lib,
+           yuzu_session_helper_exe, interaction_plugin_lib],
     depends: [yuzu_agent_core_lib, yuzu_session_helper_exe, interaction_plugin_lib],
     suite: 'agent',
     timeout: 30,
   )
   test('macOS deployment target check refuses an empty list',
     _python3_test,
-    args: [files('test_macos_deployment_target.py')],
+    args: [files('../deploy/packaging/macos/build-app.py'), '--check-deployment-target'],
     should_fail: true,
     suite: 'agent',
     timeout: 30,
@@ -6532,6 +6537,15 @@ test('alert runbook anchors resolve',
 test('leader alert metric names match the exporter',
   _python3_test,
   args: [files('test_leader_alert_metric_names.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# Outbound request alert rules: every metric an outbound alert references must be an exported name.
+# Source-text only, so Python.
+test('outbound alert metric names match the exporter',
+  _python3_test,
+  args: [files('test_outbound_alert_metric_names.py')],
   suite: 'docs',
   timeout: 30,
 )

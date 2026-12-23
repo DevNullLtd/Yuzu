@@ -9,12 +9,20 @@
 // application and waits a bounded time for the main thread to say it has; past the bound it ends the
 // process itself (hard_exit), so a main thread that never returns costs the exit nothing. AppKit links
 // into this executable only, never into agent-core.
+//
+// Its lifecycle goes to the unified log, subsystem com.yuzu.session-helper, category lifecycle: a default-level
+// line at the start, and the exit code at the end, at error level when it is not zero. A per-user job cannot
+// write a file under a root-owned directory, so the log is the helper's one trail. The text is fixed and the
+// arguments are integers: no user name, no path.
 
 #import <AppKit/AppKit.h>
 
 #include "hard_exit.hpp"
 #include "session_bridge_mac_state.hpp" // contained()
 #include "session_helper.hpp"
+
+#include <os/log.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <condition_variable>
@@ -27,6 +35,11 @@
 namespace {
 
 using yuzu::agent::contained;
+
+os_log_t lifecycle_log() {
+    static const os_log_t log = os_log_create("com.yuzu.session-helper", "lifecycle");
+    return log;
+}
 
 constexpr int kExitBadArguments = 2; // as the Windows helper's
 constexpr int kExitLoopLost = 6;     // [NSApp run] returned with no exit code from the loop
@@ -64,6 +77,10 @@ private:
 /// The session loop, then the stop of the main thread's event loop.
 void run_loop(const std::shared_ptr<Handoff>& handoff) {
     const int code = yuzu::agent::run_mac_session_helper();
+    if (code == 0)
+        os_log(lifecycle_log(), "session helper ended: the daemon's channel closed or the helper was idle");
+    else
+        os_log_error(lifecycle_log(), "session helper ended with exit code %d", code);
     {
         const std::lock_guard lock{handoff->mu};
         handoff->code = code;
@@ -95,9 +112,12 @@ void run_loop(const std::shared_ptr<Handoff>& handoff) {
 
 int main(int argc, char** argv) {
     (void)argv;
-    if (argc != 1)
+    if (argc != 1) {
+        os_log_error(lifecycle_log(), "session helper refused its arguments: exit code %d", kExitBadArguments);
         return kExitBadArguments;
+    }
     @autoreleasepool {
+        os_log(lifecycle_log(), "session helper started, pid %d", static_cast<int>(getpid()));
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
 
@@ -114,8 +134,11 @@ int main(int argc, char** argv) {
             code = handoff->code;
         }
         handoff->cv.notify_all();
-        if (!code)
+        if (!code) {
+            os_log_error(lifecycle_log(), "session helper's event loop returned with the session loop still running: exit code %d",
+                         kExitLoopLost);
             yuzu::agent::hard_exit(kExitLoopLost); // the loop thread is still running: nothing can join it
+        }
         return *code;
     }
 }
