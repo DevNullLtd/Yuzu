@@ -1226,7 +1226,7 @@ The generic blob store (`InventoryStore`) holds one stored JSON text per device 
 
 Confinement of these reads to a caller's own devices applies only while RBAC enforcement is on (it is off by default); with it off, every authenticated non-engine caller reads unconfined. A service-scoped token is refused in both states.
 
-**On a stock deployment this store is empty, and an empty answer from those reads is normal, not a fault.** The agent's daily sync registers five sources (`installed_software`, `app_perf`, `device_ci`, `software_licensing` and `app_usage`), and every one of them is a typed source that is skipped by this store. The only writer of the generic store is the gateway-proxied inventory report (`ProxyInventory`), and it stores only a report key that is not a typed source (the direct `ReportInventory` path has no generic write). So rows appear only when a source outside the typed set reports through a gateway. Typed software data is read through the software routes and `query_installed_software`, not these.
+**On a stock deployment this store is empty, and an empty answer from those reads is normal, not a fault.** The agent's daily sync registers six sources (`installed_software`, `app_perf`, `device_ci`, `software_licensing`, `app_usage` and `protection`), and every one of them is a typed source that is skipped by this store. The only writer of the generic store is the gateway-proxied inventory report (`ProxyInventory`), and it stores only a report key that is not a typed source (the direct `ReportInventory` path has no generic write). So rows appear only when a source outside the typed set reports through a gateway. Typed software data is read through the software routes and `query_installed_software`, not these.
 
 Reads of this store are confined to the caller's own devices (the scope is applied inside the query, on every page and before `limit`), the MCP tools are gated on `Inventory:Read`, and a row whose stored text nests deeper than the shared depth bound is left out of a read and counted (see Troubleshooting below).
 
@@ -2490,6 +2490,37 @@ seconds, first/last-seen, and a distinct-user count over a 30-day sliding window
   `get_agent_app_usage`), scoped to the device and floored to Administrator under
   RBAC-off. See `docs/authz-model.md` §4 and the `execution_artifacts`/`app_usage`
   rows in `.claude/routed-concerns.md`.
+
+## Protection state (`protection`)
+
+A further daily-sync source, **`protection`**, reports each device's anti-virus and disk-encryption
+state and persists it in the typed Postgres schema **`protection_store`** (five tables: a device
+header, one status row per section, anti-virus products, the real-time status and per-volume
+encryption). The agent's side (what is read, the caps, the opt-out) is in
+[The Daily Sync](daily-sync.md#protection-state-protection).
+
+- **What is stored.** Per device: the products (name, state), the real-time state and definitions
+  date, and per volume its encryption state and method. Each of the three sections also keeps its
+  own status (`ok`, `constrained`, `unsupported`, `unavailable`, `permission_denied` or
+  `disabled`), a reason token and a `confirmed_at` time. Definition versions, scan timestamps and
+  the percentage encrypted are not stored.
+- **A status-only section keeps its rows.** When a section is not `ok` the server records the new
+  status and reason and leaves the rows it holds for that section; `confirmed_at` moves only when
+  the section is `ok`, so a reader sees how old the rows are. A hash-only report touches the
+  device's last-seen time and leaves every row alone.
+- **Times** are the database clock at receipt, never the agent's `collected_at`.
+- **Read surface.** The records are written and erased with the device; this build adds no REST
+  route, MCP tool or dashboard page that reads them, and the generic inventory read endpoints do
+  not return them.
+- **Decommission.** `DELETE /api/v1/sle/agents/{agent_id}` removes the device's protection records
+  with its other stores.
+- **Observability.** Ingest uses `yuzu_inventory_ingest_total{source="protection"}` and
+  `yuzu_inventory_ingest_duration_seconds{source="protection"}`; a failed read of the store counts on
+  `yuzu_inventory_read_degrade_total{source="protection",reason}` (`store_not_open`,
+  `pool_acquire_timeout` or `query_error`); devices that have not synced in two
+  missed cycles are on `yuzu_inventory_stale_agents{source="protection"}`. The store is a
+  `protection_store` entry on `/readyz` and `/healthz`, and the server does not start when it
+  cannot open it.
 
 ## Certificate inventory (`certificate_inventory`) - server side
 
