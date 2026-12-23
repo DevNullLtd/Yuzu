@@ -7,13 +7,18 @@
 
 #include "disk_actions_linux_parsers.hpp"
 
+#include "mount_table_fixtures.hpp"
+
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <optional>
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ll = yuzu::disk_actions::linuxleg;
@@ -91,10 +96,10 @@ struct FakeReader {
     std::map<std::string, ll::RawRead> files; ///< "<name>/<rel>"
     std::map<std::string, ll::RawRead> links; ///< "<name>"
     std::map<std::string, ll::Listing> slave_lists;
-    ll::RawRead mountinfo_raw{ll::RawRead::Kind::ok, ""};
+    std::optional<yuzu::shared::MountTable> mount_table{yuzu::shared::MountTable{}};
     ll::Listing block_list{ll::Read::ok, {}, false};
 
-    ll::RawRead mountinfo() const { return mountinfo_raw; }
+    std::optional<yuzu::shared::MountTable> mounts() const { return mount_table; }
     ll::Listing blocks(std::size_t limit) const {
         ll::Listing out = block_list;
         if (out.names.size() > limit)
@@ -708,10 +713,9 @@ TEST_CASE("linux assemble_device: a failed slaves listing is unread", "[disk_act
 TEST_CASE("linux assemble_snapshot: the mount table and every listed device are read",
           "[disk_actions_linux]") {
     FakeReader rd;
-    rd.mountinfo_raw = {ll::RawRead::Kind::ok,
-                        "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n"
-                        "23 22 8:2 / /data rw,relatime - xfs /dev/sda2 rw\n"
-                        "24 22 0:21 / /proc rw - proc proc rw\n"};
+    rd.mount_table = yuzu::shared::mount_entries("22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n"
+                                                 "23 22 8:2 / /data rw,relatime - xfs /dev/sda2 rw\n"
+                                                 "24 22 0:21 / /proc rw - proc proc rw\n");
     rd.add_disk("sda", "8:0", "20971520");
     rd.add_part("sda1", "8:1", "2048", "1", "sda");
     rd.add_part("sda2", "8:2", "4096", "2", "sda");
@@ -766,7 +770,7 @@ TEST_CASE("linux assemble_snapshot: an unlistable block directory is unavailable
           "[disk_actions_linux]") {
     for (const auto read : {ll::Read::absent, ll::Read::unread}) {
         FakeReader rd;
-        rd.mountinfo_raw = {ll::RawRead::Kind::ok, kMountinfo};
+        rd.mount_table = yuzu::shared::mount_entries(kMountinfo);
         rd.block_list = {read, {}, false};
         const auto s = ll::assemble_snapshot(rd);
         CHECK(s.sysfs_unread);
@@ -782,14 +786,16 @@ TEST_CASE("linux assemble_snapshot: an unlistable block directory is unavailable
 
 TEST_CASE("linux assemble_snapshot: an unread mount table leaves topology unaffected",
           "[disk_actions_linux]") {
-    for (const auto kind : {ll::RawRead::Kind::missing, ll::RawRead::Kind::failed,
-                            ll::RawRead::Kind::over_cap}) {
+    // nullopt: the table could not be had in full. A table with a line the parser refused is kept and read as
+    // unread by the builders, so both end in the same token.
+    for (const bool refused_line : {false, true}) {
         FakeReader rd;
-        rd.mountinfo_raw = {kind, {}};
+        rd.mount_table = refused_line ? std::optional{yuzu::shared::mount_entries("not a mount line\n")}
+                                      : std::nullopt;
         rd.add_disk("sda", "8:0", "2048");
         rd.block_list = {ll::Read::ok, {"sda"}, false};
         const auto s = ll::assemble_snapshot(rd);
-        CHECK(s.mountinfo_unread);
+        CHECK(s.mountinfo_unread == !refused_line);
         const auto topo = ll::build_topology(s);
         CHECK(topo.level == dp::Level::Ok);
         CHECK(topo.data_rows.empty());
@@ -799,6 +805,71 @@ TEST_CASE("linux assemble_snapshot: an unread mount table leaves topology unaffe
         CHECK(ll::build_partitions(s).reason == "linux:partitions:mountinfo_unread");
     }
 }
+
+#if !defined(_WIN32)
+
+namespace {
+
+/// A table served in reads of at most `slice` bytes, then end of table or a failed read with errno = err.
+yuzu::shared::fs_walk::ReadChunk served(std::string table, std::size_t slice, int err = 0) {
+    return [table = std::move(table), pos = std::size_t{0}, slice, err](char* buf, std::size_t len) mutable -> ssize_t {
+        if (pos >= table.size()) {
+            if (err == 0)
+                return 0;
+            errno = err;
+            return -1;
+        }
+        const std::size_t n = std::min({slice, len, table.size() - pos});
+        std::memcpy(buf, table.data() + pos, n);
+        pos += n;
+        return static_cast<ssize_t>(n);
+    };
+}
+
+} // namespace
+
+TEST_CASE("linux assemble_snapshot: more than 16,384 distinct mount points is an unread table",
+          "[disk_actions_linux]") {
+    namespace fw = yuzu::shared::fs_walk;
+    for (const std::size_t count : {fw::kMaxKeptMounts, fw::kMaxKeptMounts + 1}) {
+        CAPTURE(count);
+        FakeReader rd;
+        rd.mount_table = fw::read_mount_entries_stream(served(yuzu::test::network_mount_lines(count), 4096), {});
+        rd.block_list = {ll::Read::ok, {}, false};
+        CHECK(ll::assemble_snapshot(rd).mountinfo_unread == (count > fw::kMaxKeptMounts));
+    }
+}
+
+TEST_CASE("linux assemble_snapshot: a read error after the first chunk is an unread table", "[disk_actions_linux]") {
+    namespace fw = yuzu::shared::fs_walk;
+    FakeReader rd;
+    rd.mount_table = fw::read_mount_entries_stream(served(kMountinfo, 16, EIO), {});
+    rd.block_list = {ll::Read::ok, {}, false};
+    CHECK(ll::assemble_snapshot(rd).mountinfo_unread);
+}
+
+TEST_CASE("linux volumes: two entries at one mount point list only the later device as mounted",
+          "[disk_actions_linux]") {
+    namespace fw = yuzu::shared::fs_walk;
+    FakeReader rd;
+    rd.mount_table = fw::read_mount_entries_stream(
+        served("22 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+               "23 22 8:2 / /data rw - xfs /dev/sda2 rw\n"
+               "24 22 8:3 / /data rw - xfs /dev/sda3 rw\n",
+               7),
+        {});
+    rd.add_disk("sda", "8:0", "20971520");
+    rd.add_part("sda1", "8:1", "2048", "1", "sda");
+    rd.add_part("sda2", "8:2", "4096", "2", "sda");
+    rd.add_part("sda3", "8:3", "4096", "3", "sda");
+    rd.block_list = {ll::Read::ok, {"sda", "sda1", "sda2", "sda3"}, false};
+    const auto rep = ll::build_volumes(ll::assemble_snapshot(rd));
+    REQUIRE(rep.data_rows.size() == 2);
+    CHECK(rep.data_rows[0] == "volume|sda1|/|sda|ext4|1048576|sysfs");
+    CHECK(rep.data_rows[1] == "volume|sda3|/data|sda|xfs|2097152|sysfs");
+}
+
+#endif
 
 namespace {
 

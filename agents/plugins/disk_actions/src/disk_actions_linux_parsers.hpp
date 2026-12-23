@@ -15,7 +15,7 @@
  *   RawRead link(name)                  the target of /sys/class/block/<name>
  *   Listing slaves(name, limit)         the entry names of <name>/slaves, at most `limit` of them
  *   Listing blocks(limit)               the entry names of /sys/class/block, at most `limit` of them
- *   RawRead mountinfo()                 /proc/self/mountinfo, at most the shell's byte cap
+ *   optional<MountTable> mounts()       the host's mount table, nullopt when it cannot be had in full
  * A device name is a directory entry, never a path, and `rel` is one of the fixed attribute names
  * below.
  *
@@ -26,8 +26,9 @@
  * also says whether the /sys/class/block listing was cut short. Per action, with ConstraintAccumulator
  * tokens `linux:<action>:<token>`:
  *   mountinfo_unread / sysfs_unread   the source could not be read: UNAVAILABLE, no rows. A mount
- *                                     table with a line that does not parse is unread; topology
- *                                     does not use the mount table and never emits mountinfo_unread.
+ *                                     table that is not had in full or has a line that does not
+ *                                     parse is unread; topology does not use the mount table and
+ *                                     never emits mountinfo_unread.
  *   enumeration_incomplete            the listing was cut short: rows read are kept, CONSTRAINED.
  *   attr_unread                       a device attribute is unread, or its dev or size is absent or
  *                                     does not parse: CONSTRAINED; a device without a usable dev and
@@ -138,7 +139,7 @@ inline constexpr std::size_t kMaxMountPointsPerRow = 32;
 
 struct Snapshot {
     yuzu::shared::MountTable mounts;
-    bool mountinfo_unread = false;        ///< /proc/self/mountinfo unreadable or over its cap
+    bool mountinfo_unread = false;        ///< the mount table could not be had in full
     bool sysfs_unread = false;            ///< /sys/class/block could not be listed at all
     bool enumeration_incomplete = false;  ///< the listing errored part-way or reached its entry cap
     std::vector<BlockDev> devs;
@@ -508,9 +509,8 @@ template <class Reader>
 template <class Reader>
 [[nodiscard]] Snapshot assemble_snapshot(Reader& rd) {
     Snapshot s;
-    const RawRead mountinfo = rd.mountinfo();
-    if (mountinfo.kind == RawRead::Kind::ok)
-        s.mounts = yuzu::shared::mount_entries(mountinfo.text);
+    if (auto table = rd.mounts())
+        s.mounts = std::move(*table);
     else
         s.mountinfo_unread = true;
 

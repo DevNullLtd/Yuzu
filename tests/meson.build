@@ -5794,9 +5794,14 @@ test('HKEY_USERS listing callers refuse a failed listing lexical gate (#7035)',
   timeout: 30,
 )
 
-# Row-12 mount-table consumers: source-text gate that remote_access_audit, virtualization, runtimes,
+# Mount-table consumers: source-text gate that remote_access_audit, virtualization, runtimes,
 # middleware and files each read the mount table through the shared reader composition and hold no
-# reader of their own (the unit tests rebuild the composition, so only this gate fails when a binding changes).
+# reader of their own, and that the three Linux certificates shells bind the strict read and hand its
+# optional on unchanged (the unit tests rebuild the composition, so only this gate fails when a binding changes).
+# It also pins the direct calls of the shared reader and matchers (agent core's own_proc_visibility,
+# disk_actions, the virtualization matchers, the ioc and procfetch checked opens built from the guard's
+# refused mounts), the macOS reader (privacy_permissions' seam, and the one getmntinfo_r_np call), and scans
+# agents/, server/, sdk/ and common/ for any other direct mount-table read against a frozen, shrink-only list.
 test('mount-table consumers read through the shared reader lexical gate (ADR-3013)',
   _python3_test,
   args: [files('test_mount_guard_sibling_pin_lexical.py')],
