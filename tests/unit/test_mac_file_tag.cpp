@@ -324,6 +324,37 @@ TEST_CASE("mac file tag: a stamp that differs before the compare answers changed
     CHECK(none.set_calls == 0);
 }
 
+TEST_CASE("mac file tag: a file that moves after the comparison read answers changed with no set",
+          "[mac_file_tag][agent]") {
+    // No attribute: the stamp taken after the comparison read (the second stamp) is the guard before the set.
+    FileOps absent;
+    const auto expected = absent.hashed();
+    absent.on_stamp = [&absent](int n) {
+        if (n == 2)
+            absent.file.size += 1;
+    };
+    const auto after_get = mt::write_tag(absent, kValue, expected, nullptr, kStop);
+    CHECK(after_get.kind == WalkTagKind::changed);
+    CHECK(after_get.stamp == FileStamp{});
+    CHECK(absent.get_calls == 1);
+    CHECK(absent.set_calls == 0);
+
+    // Equal bytes: the stamp the comparison read took (the second stamp) must still be the hash's, or the
+    // answer is changed and not kept.
+    FileOps equal;
+    equal.attr = kValue;
+    const auto expected_equal = equal.hashed();
+    equal.on_stamp = [&equal](int n) {
+        if (n == 2)
+            equal.file.mtime_s += 1;
+    };
+    const auto kept_moved = mt::write_tag(equal, kValue, expected_equal, nullptr, kStop);
+    CHECK(kept_moved.kind == WalkTagKind::changed);
+    CHECK(kept_moved.stamp == FileStamp{});
+    CHECK(equal.get_calls == 1);
+    CHECK(equal.set_calls == 0);
+}
+
 TEST_CASE("mac file tag: equal bytes answer kept with no set", "[mac_file_tag][agent]") {
     FileOps ops;
     ops.attr = kValue;
