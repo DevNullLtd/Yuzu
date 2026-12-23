@@ -21,6 +21,9 @@
  *    the scan kept, so a decoded body held in a plain string (it leaves no record) or in a buffer that is not
  *    zeroed when the scan goes fails it. A copy of a body held outside the scan's blocks in a plain string leaves no
  *    record either, and that case does not see it.
+ *  - windows of an oversize body: windows that overlap or leave a gap, count a line break or a padding character as
+ *    an octet, or accept text that hash_pem_body refuses, fail the window cases; a body held whole instead of one window
+ *    of text at a time fails the wipe-record count of the 5 MiB case.
  *  - the read budget: charging a block ahead of its framing, charging a malformed block, or taking no step for a
  *    marker whose label the scan skips fails the budget cases; holding a body over the object limit whole, not in
  *    a window, fails the oversize case's count of wiped blocks.
@@ -646,4 +649,101 @@ TEST_CASE("cert_object: an oversize body that is not strict base64 is a malforme
     std::string ragged = b64;
     ragged.pop_back(); // not a whole number of groups
     CHECK_FALSE(framed(ragged).blocks.at(0).oversize.has_value());
+}
+
+// ---- a window of an oversize body ----
+
+namespace {
+
+struct Oversize {
+    std::string text;
+    cert::PemOversize id;
+};
+
+/// `text` is scanned under an object limit of `limit` and its one block is oversize.
+Oversize oversize_of(std::string text, std::size_t limit) {
+    auto budget = limited({.object = limit});
+    const auto scan = cert::scan_pem(text, budget);
+    REQUIRE(scan.blocks.size() == 1);
+    REQUIRE(scan.blocks[0].oversize.has_value());
+    return {std::move(text), *scan.blocks[0].oversize};
+}
+
+std::string window_text(const Oversize& o, std::uint64_t offset, std::size_t max) {
+    const auto w = cert::decode_pem_window(o.text, o.id.body_from, o.id.body_to, offset, max);
+    REQUIRE(w.has_value());
+    return std::string(reinterpret_cast<const char*>(w->data()), w->size());
+}
+
+} // namespace
+
+TEST_CASE("cert_object: the windows of a 5 MiB PEM body are the body, byte for byte, and hash to its id",
+          "[cert_object][pieces]") {
+    std::string body(5u << 20, '\0');
+    for (std::size_t i = 0; i < body.size(); ++i)
+        body[i] = static_cast<char>((i * 7 + (i >> 11)) & 0xFF);
+    const auto scan_text = pem("CERTIFICATE", body, "\r\n");
+    const auto scan = cert::scan_pem(scan_text);
+    REQUIRE(scan.blocks.size() == 1);
+    REQUIRE(scan.blocks[0].oversize.has_value());
+    const auto& ov = *scan.blocks[0].oversize;
+    CHECK(ov.id == cert::object_id(bytes_of(body)));
+    CHECK(ov.octets == body.size());
+    CHECK(scan_text.substr(0, ov.body_from) == "-----BEGIN CERTIFICATE-----"); // the body's text runs from the BEGIN dashes
+    CHECK(scan_text.substr(ov.body_to).starts_with("-----END CERTIFICATE-----"));
+
+    std::string joined;
+    for (std::uint64_t off = 0; off < ov.octets; off += cert::kPieceBytes) {
+        const auto w = cert::decode_pem_window(scan_text, ov.body_from, ov.body_to, off, cert::kPieceBytes);
+        REQUIRE(w.has_value());
+        CHECK(w->size() == (std::min<std::uint64_t>)(cert::kPieceBytes, ov.octets - off));
+        joined.append(reinterpret_cast<const char*>(w->data()), w->size());
+    }
+    CHECK(joined == body);
+    CHECK(cert::object_id(bytes_of(joined)) == ov.id);
+}
+
+TEST_CASE("cert_object: a window of a PEM body is the same whatever its line width, line ending and alignment",
+          "[cert_object][pieces]") {
+    std::string body(20'000, '\0');
+    for (std::size_t i = 0; i < body.size(); ++i)
+        body[i] = static_cast<char>(i % 251);
+    const auto lf = oversize_of(pem("CERTIFICATE", body), 8'000);
+    const auto crlf = oversize_of(pem("CERTIFICATE", body, "\r\n"), 8'000);
+    // one line, and a block whose line breaks fall inside every decode window
+    std::string one_line = "-----BEGIN CERTIFICATE-----\n" + yuzu::shared::base64_encode(body) + "\n-----END CERTIFICATE-----\n";
+    const auto flat = oversize_of(std::move(one_line), 8'000);
+    // offsets that do not fall on a group of three octets or a 4,096-character window (3,072 octets), and lengths across them
+    for (const std::uint64_t off : {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{3071}, std::uint64_t{3072},
+                                    std::uint64_t{3073}, std::uint64_t{6144}, std::uint64_t{19'999}}) {
+        for (const std::size_t max : {std::size_t{1}, std::size_t{2}, std::size_t{3}, std::size_t{3073}, std::size_t{9000}}) {
+            INFO(off << " " << max);
+            const std::string expected = body.substr(off, max);
+            CHECK(window_text(lf, off, max) == expected);
+            CHECK(window_text(crlf, off, max) == expected);
+            CHECK(window_text(flat, off, max) == expected);
+        }
+    }
+    // the end of the body: a window past its last octet is cut there, one that starts there is empty, one past it is refused
+    CHECK(window_text(lf, 19'990, 100) == body.substr(19'990));
+    CHECK(window_text(lf, 20'000, 100).empty());
+    CHECK_FALSE(cert::decode_pem_window(lf.text, lf.id.body_from, lf.id.body_to, 20'001, 100).has_value());
+    CHECK(window_text(lf, 100, 0).empty());
+}
+
+TEST_CASE("cert_object: a window of a PEM body refuses what hash_pem_body refuses", "[cert_object][pieces]") {
+    const std::string b64 = yuzu::shared::base64_encode(std::string(20'000, 'x'));
+    const auto decode = [&](const std::string& body_text) {
+        return cert::decode_pem_window(body_text, 0, body_text.size(), 0, 100);
+    };
+    REQUIRE(decode(b64).has_value()); // the control: the same text, well formed
+    std::string bad_char = b64;
+    bad_char[15'000] = '@'; // past the window asked for: the whole body is still checked
+    CHECK_FALSE(decode(bad_char).has_value());
+    std::string early_padding = b64;
+    early_padding[4'095] = '=';
+    CHECK_FALSE(decode(early_padding).has_value());
+    std::string ragged = b64;
+    ragged.pop_back();
+    CHECK_FALSE(decode(ragged).has_value());
 }
