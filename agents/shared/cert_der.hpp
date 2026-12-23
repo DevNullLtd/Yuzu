@@ -2151,4 +2151,79 @@ inline std::string_view walk_to_validity(CertWalk& w, Builder& bd, std::span<con
     return w;
 }
 
+namespace detail {
+
+/// The outer SEQUENCE of an object whose first bytes are `head` and whose whole length is `total`: one
+/// definite-length constructed SEQUENCE whose end is exactly `total`. `head` is a prefix of the object, so a
+/// byte of it after that end is a refusal. The second member is the tbs-level SEQUENCE header that follows it
+/// (its content may run past `head`), also bounded by the outer end.
+struct Opening {
+    d::Tlv frame;
+    d::Tlv tbs;
+};
+
+[[nodiscard]] inline std::optional<Opening> read_opening(std::span<const unsigned char> head, std::size_t total) {
+    if (head.size() > total)
+        return std::nullopt;
+    const auto frame = d::read_header(head, 0, head.size());
+    if (!frame || !frame->constructed || !frame->is_universal(d::kSequence) || frame->end() != total)
+        return std::nullopt;
+    const auto tbs = d::read_header(head, frame->content_off, head.size());
+    if (!tbs || !tbs->constructed || !tbs->is_universal(d::kSequence) || tbs->end() > frame->end())
+        return std::nullopt;
+    return Opening{*frame, *tbs};
+}
+
+} // namespace detail
+
+/// Whether `head`, the first bytes of an object `total` bytes long, open as a certificate: the same test a
+/// certificate within the bound gets (`CertWalk::certificate_shaped`), run by the walk's own code on the part
+/// the head holds, the version through the validity period. An indefinite length, an element cut by the end of
+/// `head`, a byte after the outer SEQUENCE and a head that is not a prefix of the object are refusals. Reads
+/// nothing outside `head`; `head` must hold at least the opening, which is a few hundred bytes for a
+/// certificate.
+[[nodiscard]] inline bool x509_head_admits(std::span<const unsigned char> head, std::size_t total) {
+    namespace d = der;
+    const auto open = detail::read_opening(head, total);
+    if (!open)
+        return false;
+    CertWalk scratch;
+    std::vector<Field> fields;
+    std::vector<San> sans;
+    detail::Builder bd{head, &fields, &sans};
+    d::Reader tr = d::Reader::children(head, open->tbs);
+    std::optional<d::Tlv> issuer;
+    return detail::walk_to_validity(scratch, bd, head, tr, issuer).empty() || bd.budget.capped;
+}
+
+/// Whether `head`, the first bytes of an object `total` bytes long, open as a certificate revocation list
+/// (RFC 5280, 5.1): the tbsCertList, an optional version that is 1, an AlgorithmIdentifier, an issuer Name and a
+/// thisUpdate time. Only the opening is read: the rest of a list this large is never held whole, so this is a
+/// lighter test than the full structure `decode_crl` checks for a list within the bound. The same refusals as
+/// `x509_head_admits`.
+[[nodiscard]] inline bool crl_head_admits(std::span<const unsigned char> head, std::size_t total) {
+    namespace d = der;
+    const auto open = detail::read_opening(head, total);
+    if (!open)
+        return false;
+    d::Reader tr = d::Reader::children(head, open->tbs);
+    auto t = tr.next();
+    if (t && t->is_universal(d::kInteger) && !t->constructed) { // the optional version, which is v2 (value 1)
+        const auto v = d::small_int(d::content_of(head, *t));
+        if (!v || *v != 1)
+            return false;
+        t = tr.next();
+    }
+    if (!t || !detail::read_algid(head, *t))
+        return false;
+    const auto issuer = tr.next();
+    std::string dn;
+    d::RecordBudget budget;
+    if (!issuer || !d::walk_name(head, *issuer, "issuer", nullptr, dn, &budget))
+        return false;
+    const auto this_update = tr.next();
+    return this_update && this_update->cls == d::kUniversal && !this_update->constructed &&
+           d::parse_time(this_update->tag, d::content_of(head, *this_update)).has_value();
+}
+
 } // namespace yuzu::shared::cert

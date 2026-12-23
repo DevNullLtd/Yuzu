@@ -16,14 +16,21 @@
  *    rule changes; a leap second, month 13, a non-minimal OID and a lone surrogate must each stay refused.
  *  - sweep: every prefix of a certificate, and every single byte of it flipped, walks without a crash, an
  *    exception or a span outside the object (sanitized on the Linux leg).
+ *  - opening check (an object over 4 MiB): a head that is accepted although it is cut before the validity
+ *    period or thisUpdate, or a length that is not the head's whole object, or an object that is a key, a
+ *    request or the other relative, fails the opening cases; the check agreeing with `certificate_shaped`
+ *    fails if it drifts from the walk.
  */
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <cert_der.hpp>
+#include <cert_revocation.hpp>
 #include <sha256.hpp>
 
 #include "cert_corpus_fixtures.hpp"
+#include "cert_request_fixtures.hpp"
+#include "cert_revocation_fixtures.hpp"
 
 #include <algorithm>
 #include <initializer_list>
@@ -833,4 +840,193 @@ TEST_CASE("cert_der: named curves of SEC 2, X9.62 and RFC 5639 have a name and a
     for (std::size_t i = 0; i < std::size(der::kCurves); ++i)
         for (std::size_t j = i + 1; j < std::size(der::kCurves); ++j)
             CHECK(der::kCurves[i].oid != der::kCurves[j].oid);
+}
+
+// ---- the opening check of an object over 4 MiB (x509_head_admits, crl_head_admits) ----
+
+namespace {
+
+namespace rv = yuzu::test::revocation_fixtures;
+
+constexpr std::size_t kGrown = std::size_t{5} << 20;  // an object over the 4 MiB bound
+constexpr std::size_t kOpening = std::size_t{1} << 20; // the part of it a check is handed
+
+std::span<const unsigned char> opening_of(const Bytes& b) {
+    return sp(b).first((std::min)(kOpening, b.size()));
+}
+
+Bytes octets(std::size_t n) {
+    return Bytes(n, 0x5a);
+}
+
+const Bytes kEd25519Alg = tlv(0x30, oid_of({0x2B, 0x65, 0x70}));
+const Bytes kName = tlv(0x30, tlv(0x31, cn_attr()));
+const Bytes kUtcTime = tlv(0x17, Bytes{'2', '6', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', 'Z'});
+const Bytes kSignature = tlv(0x03, cat({Bytes{0x00}, Bytes(8, 0x22)}));
+
+/// A certificate grown past 4 MiB by one unknown extension.
+Bytes grown_certificate() {
+    return synthetic_cert(tlv(0x30, cat({oid_of({0x55, 0x1D, 0x63}), tlv(0x04, octets(kGrown))})));
+}
+
+/// A CertificateList (RFC 5280) grown by one revokedCertificates list; `version` and `this_update` as given.
+Bytes crl_of(const Bytes& version, const Bytes& this_update) {
+    const Bytes revoked = tlv(0x30, octets(kGrown));
+    return tlv(0x30, cat({tlv(0x30, cat({version, kEd25519Alg, kName, this_update, revoked})), kEd25519Alg, kSignature}));
+}
+
+Bytes sequence_of(std::initializer_list<Bytes> parts) {
+    return tlv(0x30, cat(parts));
+}
+
+} // namespace
+
+TEST_CASE("cert_der: the opening check of a certificate is the walk's own certificate_shaped", "[cert_der][head]") {
+    const std::string* const hexes[] = {
+        &corpus::kRsaLeafHex,    &corpus::kRsaCaHex,          &corpus::kEcCaHex,         &corpus::kEd25519Hex,
+        &corpus::kRsaPssHex,     &corpus::kMlDsa44Hex,        &corpus::kDsa1024Hex,      &corpus::kEcExplicitHex,
+        &corpus::kV1Hex,         &corpus::kExoticExtsHex,     &corpus::kManySansHex,     &corpus::kLongSanHex,
+        &corpus::kNegativeSerialHex, &corpus::kEmptySerialHex, &corpus::kBadExpiryHex,   &corpus::kBerLengthHex,
+        &corpus::kDuplicateExtHex, &corpus::kUniqueIdsHex,    &corpus::kCdpPolicyVariantsHex,
+        &corpus::kBrokenExtensionHex, &corpus::kOverrunExtensionHex, &corpus::kOddExtensionsHex,
+        &corpus::kTrailingBytesHex, &corpus::kIndefiniteLengthHex};
+    std::size_t admitted = 0;
+    for (const auto* hex : hexes) {
+        const Bytes b = from_hex(*hex);
+        const auto w = cert::walk_certificate(sp(b));
+        if (w.object_len != b.size()) { // a byte after the outer SEQUENCE: the length the caller names is the object's
+            CHECK_FALSE(cert::x509_head_admits(sp(b), b.size()));
+            CHECK(cert::x509_head_admits(sp(b).first(w.object_len), w.object_len) == w.certificate_shaped());
+            continue;
+        }
+        INFO(b.size());
+        CHECK(cert::x509_head_admits(sp(b), b.size()) == w.certificate_shaped());
+        admitted += cert::x509_head_admits(sp(b), b.size()) ? 1 : 0;
+    }
+    CHECK(admitted >= 20); // the corpus is certificates: a check that refused them all would agree with a broken walk
+}
+
+TEST_CASE("cert_der: a certificate is admitted from its opening only once the validity period is in the head", "[cert_der][head]") {
+    for (const auto* hex : {&corpus::kRsaLeafHex, &corpus::kEd25519Hex, &corpus::kV1Hex}) {
+        const Bytes b = from_hex(*hex);
+        const auto w = cert::walk_certificate(sp(b));
+        REQUIRE(w.complete);
+        const auto na = std::ranges::find(w.fields, "x509.not_after", &cert::Field::key);
+        REQUIRE(na != w.fields.end());
+        const std::size_t through_validity = na->span->off + na->span->len;
+        for (std::size_t n = 0; n <= b.size(); ++n) {
+            INFO(n);
+            // a head cut at n bytes, in a buffer of exactly n bytes: a read past the head would be seen by a sanitizer
+            const Bytes head(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(n));
+            CHECK(cert::x509_head_admits(sp(head), b.size()) == (n >= through_validity));
+        }
+    }
+    CHECK_FALSE(cert::x509_head_admits({}, 0));
+    CHECK_FALSE(cert::x509_head_admits({}, 1000));
+}
+
+TEST_CASE("cert_der: a certificate grown past 4 MiB is admitted from its opening, and only at its own length", "[cert_der][head]") {
+    const Bytes b = grown_certificate();
+    REQUIRE(b.size() > kGrown);
+    CHECK(cert::x509_head_admits(opening_of(b), b.size()));
+    CHECK_FALSE(cert::x509_head_admits(opening_of(b), b.size() - 1)); // the outer length is not the object's
+    CHECK_FALSE(cert::x509_head_admits(opening_of(b), b.size() + 1));
+    CHECK_FALSE(cert::crl_head_admits(opening_of(b), b.size()));
+}
+
+TEST_CASE("cert_der: a key, a request and a list over 4 MiB are not admitted as a certificate", "[cert_der][head]") {
+    const Bytes ed25519 = oid_of({0x2B, 0x65, 0x70});
+    const Bytes rsa_oid = oid_of({0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01});
+    const Bytes pbes2 = oid_of({0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x05, 0x0D});
+    const Bytes pkcs7 = oid_of({0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01});
+    const Bytes spki = sequence_of({kEd25519Alg, tlv(0x03, Bytes(33, 0x11))});
+    struct Shape {
+        const char* name;
+        Bytes der;
+    };
+    const Shape shapes[] = {
+        {"PKCS#8", sequence_of({tlv(0x02, Bytes{0}), tlv(0x30, ed25519), tlv(0x04, octets(kGrown))})},
+        {"encrypted PKCS#8", sequence_of({sequence_of({pbes2, tlv(0x30, Bytes{})}), tlv(0x04, octets(kGrown))})},
+        {"PKCS#1", sequence_of({tlv(0x02, Bytes{0}), tlv(0x02, Bytes{1, 0, 1}), tlv(0x02, octets(kGrown))})},
+        {"SEC1", sequence_of({tlv(0x02, Bytes{1}), tlv(0x04, Bytes(32, 7)), tlv(0xA1, tlv(0x03, octets(kGrown)))})},
+        {"PKCS#12", sequence_of({tlv(0x02, Bytes{3}), sequence_of({pkcs7, tlv(0xA0, tlv(0x04, octets(kGrown)))})})},
+        {"request", sequence_of({sequence_of({tlv(0x02, Bytes{0}), kName, spki, tlv(0xA0, tlv(0x30, octets(kGrown)))}),
+                                 kEd25519Alg, kSignature})},
+        {"revocation list", crl_of(tlv(0x02, Bytes{1}), kUtcTime)},
+        {"foreign SEQUENCE", sequence_of({tlv(0x04, octets(kGrown))})},
+        {"RSA algorithm only", sequence_of({tlv(0x30, rsa_oid), tlv(0x04, octets(kGrown))})},
+    };
+    for (const auto& s : shapes) {
+        INFO(s.name);
+        REQUIRE(s.der.size() > kGrown);
+        CHECK_FALSE(cert::x509_head_admits(opening_of(s.der), s.der.size()));
+    }
+}
+
+TEST_CASE("cert_der: a head with an indefinite length, a short head and a cut element are refused", "[cert_der][head]") {
+    const Bytes b = grown_certificate();
+    // 0x30 0x80 ...: an indefinite outer length
+    Bytes indefinite = b;
+    indefinite[1] = 0x80;
+    CHECK_FALSE(cert::x509_head_admits(opening_of(indefinite), indefinite.size()));
+    // a head of 0, 1 and 2 bytes
+    for (std::size_t n = 0; n < 3; ++n)
+        CHECK_FALSE(cert::x509_head_admits(sp(b).first(n), b.size()));
+    // a head that stops inside the issuer name
+    const Bytes small = synthetic_cert({});
+    const auto w = cert::walk_certificate(sp(small));
+    REQUIRE(w.complete);
+    const auto issuer = std::ranges::find(w.fields, "x509.issuer_name", &cert::Field::key);
+    REQUIRE(issuer != w.fields.end());
+    CHECK_FALSE(cert::x509_head_admits(sp(small).first(issuer->span->off + issuer->span->len - 1), small.size()));
+    // a head longer than the object it claims to open
+    CHECK_FALSE(cert::x509_head_admits(sp(small), small.size() - 1));
+}
+
+TEST_CASE("cert_der: the opening check of a revocation list agrees with decode_crl", "[cert_der][head]") {
+    for (const auto* hex : {&rv::kCrlHex, &rv::kCrlAkiIssuerHex, &rv::kCrlDeltaHex}) {
+        const Bytes b = from_hex(*hex);
+        REQUIRE(cert::decode_crl(sp(b)).walked_as_object);
+        CHECK(cert::crl_head_admits(sp(b), b.size()));
+        CHECK_FALSE(cert::x509_head_admits(sp(b), b.size())); // a list is not a certificate
+    }
+    // what is not a list: a certificate, a request, the other relatives, a foreign SEQUENCE
+    for (const auto* hex : {&rv::kCaCertHex, &rv::kOcspHex, &corpus::kRsaLeafHex, &corpus::kEd25519Hex,
+                            &yuzu::test::certrequest::kRealCsrHex}) {
+        const Bytes b = from_hex(*hex);
+        CHECK_FALSE(cert::crl_head_admits(sp(b), b.size()));
+    }
+    // a list needs its time: cut before thisUpdate it is refused, cut after it is admitted
+    const Bytes crl = from_hex(rv::kCrlHex);
+    std::size_t admitted_from = 0;
+    for (std::size_t n = 0; n <= crl.size(); ++n)
+        if (cert::crl_head_admits(sp(crl).first(n), crl.size())) {
+            admitted_from = n;
+            break;
+        }
+    REQUIRE(admitted_from > 0);
+    CHECK(admitted_from < crl.size() / 2); // the opening is a small part of the list
+    for (std::size_t n = admitted_from; n <= crl.size(); ++n)
+        CHECK(cert::crl_head_admits(sp(crl).first(n), crl.size()));
+    // the version is 1 or absent, never another value
+    CHECK(cert::crl_head_admits(opening_of(crl_of(tlv(0x02, Bytes{1}), kUtcTime)), crl_of(tlv(0x02, Bytes{1}), kUtcTime).size()));
+    const Bytes v1 = crl_of(Bytes{}, kUtcTime);
+    CHECK(cert::crl_head_admits(opening_of(v1), v1.size()));
+    const Bytes v_zero = crl_of(tlv(0x02, Bytes{0}), kUtcTime);
+    CHECK_FALSE(cert::crl_head_admits(opening_of(v_zero), v_zero.size()));
+    const Bytes v_three = crl_of(tlv(0x02, Bytes{3}), kUtcTime);
+    CHECK_FALSE(cert::crl_head_admits(opening_of(v_three), v_three.size()));
+    // thisUpdate is a time with a real date
+    const Bytes bad_time = crl_of(tlv(0x02, Bytes{1}), tlv(0x17, Bytes{'2', '6', '1', '3', '0', '1', '0', '0', '0', '0', '0', '0', 'Z'}));
+    CHECK_FALSE(cert::crl_head_admits(opening_of(bad_time), bad_time.size()));
+    const Bytes not_a_time = crl_of(tlv(0x02, Bytes{1}), tlv(0x04, Bytes{1}));
+    CHECK_FALSE(cert::crl_head_admits(opening_of(not_a_time), not_a_time.size()));
+    // an indefinite length, a head of 0, 1 and 2 bytes, a length that is not the object's
+    Bytes indefinite = v1;
+    indefinite[1] = 0x80;
+    CHECK_FALSE(cert::crl_head_admits(opening_of(indefinite), indefinite.size()));
+    for (std::size_t n = 0; n < 3; ++n)
+        CHECK_FALSE(cert::crl_head_admits(sp(v1).first(n), v1.size()));
+    CHECK_FALSE(cert::crl_head_admits(opening_of(v1), v1.size() + 1));
+    CHECK_FALSE(cert::crl_head_admits(opening_of(v1), v1.size() - 1));
 }
