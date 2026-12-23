@@ -5093,9 +5093,13 @@ TEST_CASE("legacy workflow execute (#6065 C5): a step whose instruction requires
     CHECK(nlohmann::json::parse(res->body).at("error").value("reason", "") == "approval_required");
     CHECK(h.dispatch_calls == 0);
     const ExecHarness::AuditCall* row = nullptr;
+    int rows = 0;
     for (const auto& c : h.audit_calls)
-        if (c.action == "workflow.execute")
+        if (c.action == "workflow.execute") {
             row = &c;
+            ++rows;
+        }
+    REQUIRE(rows == 1); // one refusal row, nothing after it
     REQUIRE(row != nullptr);
     CHECK(row->result == "denied");
     CHECK(row->detail == "reason=approval_required step=def-C5 action=test.list sent=none");

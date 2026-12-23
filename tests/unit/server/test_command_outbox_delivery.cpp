@@ -2296,7 +2296,8 @@ TEST_CASE("CommandOutboxDelivery[pg]: four-eyes P2 (B2): a refused occurrence wh
 
     CHECK(fx.raw_state("occ-4e-resp") == "failed");
     const auto detail = only_outbox_audit_detail(audit);
-    CHECK(detail.find("four_eyes_schedule_refused") != std::string::npos);
+    CHECK(detail.find("four_eyes_schedule_refused reason=second_person_required") !=
+          std::string::npos);
     CHECK(detail.find("exec_not_cancelled=prior_agent_response_or_degraded") != std::string::npos);
 }
 
@@ -2335,7 +2336,8 @@ TEST_CASE("CommandOutboxDelivery[pg]: four-eyes P2 (B2): a refused occurrence wh
 
     CHECK(fx.raw_state("occ-4e-lock") == "failed");
     const auto detail = only_outbox_audit_detail(audit);
-    CHECK(detail.find("four_eyes_schedule_refused") != std::string::npos);
+    CHECK(detail.find("four_eyes_schedule_refused reason=second_person_required") !=
+          std::string::npos);
     CHECK(detail.find("exec_not_cancelled=mark_cancelled_failed") != std::string::npos);
 }
 
@@ -2366,7 +2368,8 @@ TEST_CASE("CommandOutboxDelivery[pg]: four-eyes P2 (UP-3): a state unreadable at
     CHECK(fx.raw_state("occ-4e-flip") == "failed");
     CHECK(fx.raw_cause("occ-4e-flip") == "four_eyes_schedule_refused");
     const auto detail = only_outbox_audit_detail(audit);
-    CHECK(detail.find("four_eyes_schedule_refused") != std::string::npos);
+    CHECK(detail.find("four_eyes_schedule_refused reason=second_person_required") !=
+          std::string::npos);
     CHECK(detail.find("no_agents_reached") == std::string::npos);
     CHECK(metrics
               .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),

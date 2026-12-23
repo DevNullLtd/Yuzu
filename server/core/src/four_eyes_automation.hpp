@@ -55,8 +55,8 @@ four_eyes_automation_refusal(const CommandCapabilityRegistry& registry, std::str
 /// The seam an automation is given: server.cpp binds it to `four_eyes_automation_refusal` over
 /// its own registry and `four_eyes_mode()`. An UNSET seam answers `nullopt`, so the automation's
 /// early check admits, and the chokepoint still refuses at send time: an unwired seam loses the
-/// early report, never the refusal itself. A refusal at the send is still settled as a four-eyes
-/// refusal wherever the automation reads it (the outbox delivery does, wired seam or not).
+/// early report, never the refusal itself. The outbox delivery settles a refusal at the send as a
+/// four-eyes refusal, wired seam or not.
 using FourEyesRefusalFn = std::function<std::optional<detail::DispatchDenialReason>(
     const std::string& plugin, const std::string& action)>;
 
