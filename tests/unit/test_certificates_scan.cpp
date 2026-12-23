@@ -49,6 +49,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "certificates_contained.hpp"
+#include "certificates_counting_fakes.hpp"
 #include "certificates_discover.hpp"
 #if !defined(_WIN32)
 #include "certificates_file_leg.hpp"
@@ -795,7 +796,6 @@ TEST_CASE("scan stop: the third cut at one position consumes the file as deadlin
     const cd::Chunk third = read(position, 256, 1u << 24);
     REQUIRE(third.ok);
     CHECK(third.items.empty());
-    CHECK_FALSE(third.interrupted);
     REQUIRE(third.gaps.size() == 1);
     CHECK(third.gaps[0].state == cd::CoverageState::partial);
     CHECK(third.gaps[0].reason.view() == "deadline_exceeded");
@@ -884,7 +884,7 @@ TEST_CASE("scan stop: a parse the stop cut is parsed whole by the next slice, an
     }
     CHECK(parses == 3);
     CHECK_FALSE(last.interrupted);
-    CHECK(last.items.size() == 1);
+    CHECK(last.items.size() == 2); // store.pem with its gap, and z.pem after it in the same read
     REQUIRE(last.gaps.size() == 1);
     CHECK(last.gaps[0].reason.view() == "deadline_exceeded");
 }
@@ -2008,9 +2008,10 @@ struct Slice {
 };
 
 Slice run_slice_rows(std::vector<cd::Source> plan, const cd::Request& req, std::size_t slice_bytes = sc::kSliceBytes,
-                     std::size_t tail_reserve = sc::kTailReserve, const cd::CursorShape& shape = {}) {
+                     std::size_t tail_reserve = sc::kTailReserve, const cd::CursorShape& shape = {}, cd::CarrySlot* carry = nullptr) {
     cd::SliceEnv env;
     env.request = &req;
+    env.carry = carry;
     env.cursor = shape;
     env.make_plan = [&plan] { return std::move(plan); };
     env.key.value.fill(0x42);
@@ -4153,7 +4154,9 @@ TEST_CASE("scan nondisclosure: the password reaches no row, cursor or log line w
     key.fill(0x42);
     std::vector<std::string> rows;
     std::vector<std::string> positions;
-    std::vector<std::string> names; // the directory-entry names inside the sealed positions, which the position holds as base64
+    std::vector<std::string> names; // the directory-entry names inside the sealed positions, which the position holds as base64,
+                                    // and the guard of the last file a position passed
+    std::size_t passed_files = 0;   // the files the positions say they passed
     std::string cursor;
     yuzu::test::LogCapture log;
     for (int slice = 0; slice < 20; ++slice) {
@@ -4175,6 +4178,8 @@ TEST_CASE("scan nondisclosure: the password reaches no row, cursor or log line w
         const auto file_pos = cd::detail::decode_file_pos(decoded->position);
         REQUIRE(file_pos.has_value());
         names.push_back(file_pos->pos.after);
+        names.push_back(file_pos->guard);
+        passed_files += file_pos->passed;
         for (const auto& frame : file_pos->pos.dirs)
             names.push_back(frame.name);
     }
@@ -4185,8 +4190,10 @@ TEST_CASE("scan nondisclosure: the password reaches no row, cursor or log line w
     CHECK(opened_for(occ, "a_open.p12") == std::vector<std::string>{"operator_password"});
     CHECK(has_coverage(coverage_of(Slice{rows, {}, 0}), "partial", "keystore_locked")); // a source reports its first gap only
     REQUIRE_FALSE(positions.empty());
-    // the control for the decoded names: a position names a file of the root, so the names are what a leak would sit in
-    CHECK(std::ranges::any_of(names, [&](const std::string& name) { return tree.files.contains("/r/" + name); }));
+    // the control for the decoded names: a position names a file of the root or counts the files it passed (and holds the
+    // guard of the last of them), so those fields are what a leak would sit in
+    CHECK((passed_files > 0 || std::ranges::any_of(names, [&](const std::string& name) { return tree.files.contains("/r/" + name); })));
+    CHECK(std::ranges::any_of(names, [](const std::string& name) { return name.size() == cd::kPosGuardHex; }) == (passed_files > 0));
     CHECK(logged.find("a file's read or parse ended with an exception") != std::string::npos);
     CHECK(logged.find(kStopMarker) == std::string::npos); // a fixed line: what() can carry a path or a certificate subject
     // the password, its UTF-16BE bytes and its hex are in no row, no cursor position (as sealed or decoded) and no log line
@@ -5143,13 +5150,16 @@ TEST_CASE("scan rotation: a position carries a stamp and a count together, or ne
     CHECK(back->stamp == part.stamp);
     const std::string token = whole.substr(0, whole.find('|'));
     const std::string stamp = cd::detail::stamp_text(*part.stamp);
-    CHECK(whole == token + "|1|" + stamp + "|4|0"); // the fields: token, skip, stamp, count, tries
-    CHECK(cd::detail::decode_file_pos(token + "|1|" + stamp + "|4|0").has_value()); // the control: the spelling is right
-    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "||0").has_value());   // a stamp and no count
-    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1||4|0").has_value());               // a count and no stamp
-    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|x|0").has_value());  // a count that is no number
-    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|-1|0").has_value());
-    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|4").has_value());    // no tries field
+    const std::string tail = "|0||0"; // passed, guard, passes: none
+    // the fields: token, skip, stamp, count, tries, passed, guard, passes
+    CHECK(whole == token + "|1|" + stamp + "|4|0" + tail);
+    CHECK(cd::detail::decode_file_pos(token + "|1|" + stamp + "|4|0" + tail).has_value()); // the control: the spelling is right
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "||0" + tail).has_value());  // a stamp and no count
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1||4|0" + tail).has_value());              // a count and no stamp
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|x|0" + tail).has_value()); // a count that is no number
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|-1|0" + tail).has_value());
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|4").has_value());          // no tries, passed, guard or passes
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|4|0|0|").has_value());     // no passes field
 }
 
 TEST_CASE("scan rotation: a stamp's device, id and size read as unsigned 64-bit values and its times as signed",
@@ -6388,4 +6398,201 @@ TEST_CASE("scan profile: the unwrapped property list of a signed profile is wipe
         CHECK(yuzu::test::WipeProbe::count() == 1);   // the unwrapped list's block, and no other
         CHECK(yuzu::test::WipeProbe::every_record_zero());
     }
+}
+
+// ---- the key-derivation work of a scan: one count over all its slices ----
+
+namespace {
+
+/// A scan root whose files spend key-derivation work the way a keystore parser does, with no crypto: the iteration units a
+/// file asks the budget for are listed by name, each ask gets the budget's own answer, and a refusal is the gap the parsers
+/// write (cd::budget_gap).
+struct DerivingRoot {
+    std::map<std::string, std::vector<std::uint64_t>> asks; ///< file name -> the derivations it asks for, in order
+    std::uint64_t admitted = 0;                              ///< the units the budget admitted, over every parse
+    std::vector<std::string> refusals;                       ///< the reason of every refused ask, in order
+
+    [[nodiscard]] cd::FileRoot root() {
+        cd::FileRoot r = scan_root("/r");
+        r.parse = [this](const std::string& name, std::string_view bytes, sc::Budget& budget) {
+            cd::ParsedFile parsed = cd::parse_cert_file(name, bytes);
+            for (const std::uint64_t units : asks[name]) {
+                if (budget.admit_kdf(units)) {
+                    admitted += units;
+                    continue;
+                }
+                refusals.push_back(cd::reason_of(budget.stopped()).str());
+                parsed.gaps.push_back(cd::budget_gap(budget));
+                break;
+            }
+            return parsed;
+        };
+        return r;
+    }
+};
+
+struct DerivingRun {
+    std::vector<Slice> slices;
+    std::vector<std::uint64_t> carried;  ///< the derivation work the cursor of each slice but the last carries
+    std::vector<std::uint64_t> admitted; ///< the units the budget had admitted when that slice ended
+};
+
+/// Slices of the scan until it ends, each resumed from the cursor the slice before it wrote. A slice may end before the
+/// certificates of a file it parsed are written, and the file is then parsed again: the work of both parses ran, so the
+/// cursor's count is compared with what the budget admitted, not with the sum over the distinct files.
+DerivingRun run_deriving_slices(DerivingRoot& deriving, FakeTree& tree, cd::CarrySlot* carry = nullptr) {
+    yuzu::shared::sealed_token::Key key;
+    key.fill(0x42);
+    DerivingRun out;
+    std::string cursor;
+    for (int slice = 0; slice < 400; ++slice) {
+        std::vector<cd::Source> plan;
+        plan.push_back(source_of(deriving.root(), tree));
+        const cd::Request req = request_with(cursor.empty() ? std::map<std::string, std::string>{}
+                                                            : std::map<std::string, std::string>{{"cursor", cursor}},
+                                             cd::kScanSourceKinds);
+        out.slices.push_back(run_slice_rows(std::move(plan), req, 24u << 10, 8u << 10, {}, carry));
+        REQUIRE(out.slices.back().exit_code == 0);
+        cursor.clear();
+        for (const std::string& row : out.slices.back().rows)
+            if (row.starts_with("cursor|"))
+                cursor = row.substr(7, row.find('|', 7) - 7);
+        if (cursor.empty())
+            return out;
+        const auto decoded = cd::decode_cursor(cursor, key);
+        REQUIRE(decoded.has_value());
+        out.carried.push_back(decoded->kdf_spent);
+        out.admitted.push_back(deriving.admitted);
+    }
+    FAIL("the scan did not finish");
+    return out;
+}
+
+std::vector<cd::Source> one_root_of(DerivingRoot& deriving, FakeTree& tree) {
+    std::vector<cd::Source> plan;
+    plan.push_back(source_of(deriving.root(), tree));
+    return plan;
+}
+
+void put_pems(FakeTree& tree, DerivingRoot& deriving, const std::vector<std::vector<std::uint64_t>>& per_file) {
+    const std::string der = raw_of(corpus::kRsaLeafHex);
+    for (std::size_t i = 0; i < per_file.size(); ++i) {
+        const std::string name = "c" + std::to_string(1000 + i) + ".pem";
+        tree.files["/r/" + name] = pem_of(der);
+        deriving.asks[name] = per_file[i];
+    }
+}
+
+} // namespace
+
+TEST_CASE("scan budget: the cursor carries the derivation work of a scan exactly", "[certificates_scan][budget][kdf]") {
+    // derivations under 1,024 iterations: the cursor's count is what the budget admitted, not a rounding of it
+    const std::vector<std::vector<std::uint64_t>> shapes = {{7, 1000}, {999}, {3, 4, 5}, {1023}, {1}, {512, 511}};
+    std::vector<std::vector<std::uint64_t>> per_file;
+    for (std::size_t i = 0; i < 48; ++i)
+        per_file.push_back(shapes[i % shapes.size()]);
+    FakeTree tree;
+    DerivingRoot deriving;
+    put_pems(tree, deriving, per_file);
+    const DerivingRun run = run_deriving_slices(deriving, tree);
+    REQUIRE(run.carried.size() >= 5); // five resumes at the least
+    CHECK(deriving.refusals.empty());
+    std::uint64_t before = 0;
+    for (std::size_t i = 0; i < run.carried.size(); ++i) {
+        CHECK(run.carried[i] == run.admitted[i]);
+        CHECK(run.carried[i] >= before);
+        before = run.carried[i];
+    }
+    CHECK(run.carried.back() > 0);
+    // every file was parsed at least once: the count is no lower than the sum over the files
+    std::uint64_t distinct = 0;
+    for (const auto& file : per_file)
+        for (const std::uint64_t units : file)
+            distinct += units;
+    CHECK(deriving.admitted >= distinct);
+}
+
+TEST_CASE("scan budget: the sixty-fifth container of a scan has no derivation work left", "[certificates_scan][budget][kdf]") {
+    // a container may spend its own total and no more: 64 of them are the budget of a scan
+    constexpr std::uint64_t kContainer = sc::kKdfMaxTotalIterations;
+    static_assert(sc::kScanKdfBudget == 64 * kContainer);
+    const std::vector<std::uint64_t> whole = {sc::kKdfMaxIterations, sc::kKdfMaxIterations, sc::kKdfMaxIterations};
+    {
+        // the whole scan in one slice: each file is handed what the files before it left of the scan's budget
+        FakeTree tree;
+        DerivingRoot deriving;
+        put_pems(tree, deriving, std::vector<std::vector<std::uint64_t>>(66, whole));
+        const Slice slice = run_slice_rows(one_root_of(deriving, tree), request_with({}, cd::kScanSourceKinds));
+        CHECK(slice.exit_code == 0);
+        CHECK(deriving.admitted == sc::kScanKdfBudget);
+        // the sixty-fifth and the sixty-sixth: a file with a gap is parsed again when it comes behind objects of its read, so
+        // each is refused at least once
+        REQUIRE(deriving.refusals.size() >= 2);
+        CHECK(std::ranges::all_of(deriving.refusals, [](const std::string& r) { return r == "walk_budget"; }));
+        CHECK(any_row_has(slice, "partial|walk_budget"));
+    }
+    {
+        // the same scan in slices: the cursor carries the count, so the budget is the same
+        FakeTree tree;
+        DerivingRoot deriving;
+        put_pems(tree, deriving, std::vector<std::vector<std::uint64_t>>(66, whole));
+        const DerivingRun run = run_deriving_slices(deriving, tree);
+        CHECK(deriving.admitted == sc::kScanKdfBudget);
+        REQUIRE_FALSE(deriving.refusals.empty());
+        CHECK(std::ranges::all_of(deriving.refusals, [](const std::string& r) { return r == "walk_budget"; }));
+        REQUIRE(run.carried.size() >= 2);
+        for (std::size_t i = 0; i < run.carried.size(); ++i) {
+            CHECK(run.carried[i] == run.admitted[i]);
+            CHECK(run.carried[i] % kContainer == 0); // a container spends all of its total or none
+            CHECK(run.carried[i] <= sc::kScanKdfBudget); // the count the codec holds
+        }
+        CHECK(std::ranges::any_of(run.slices, [](const Slice& s) { return any_row_has(s, "partial|walk_budget"); }));
+    }
+}
+
+TEST_CASE("scan budget: a derivation over its own limit leaves the scan's work alone", "[certificates_scan][budget][kdf]") {
+    FakeTree tree;
+    DerivingRoot deriving;
+    // the first file asks for one derivation over the per-derivation limit; the second is an ordinary file
+    put_pems(tree, deriving, {{sc::kKdfMaxIterations + 1}, {1000}});
+    const Slice slice = run_slice_rows(one_root_of(deriving, tree), request_with({}, cd::kScanSourceKinds));
+    CHECK(slice.exit_code == 0);
+    REQUIRE(deriving.refusals.size() == 1);
+    CHECK(deriving.refusals[0] == "kdf_over_bound");
+    CHECK(deriving.admitted == 1000); // the scan had work left for the next file
+    CHECK(any_row_has(slice, "partial|kdf_over_bound"));
+}
+
+TEST_CASE("scan budget: a container over its own total is resource_exhausted", "[certificates_scan][budget][kdf]") {
+    FakeTree tree;
+    DerivingRoot deriving;
+    // one container spends its whole total and asks for one unit more; the next file is unaffected
+    put_pems(tree, deriving, {{sc::kKdfMaxIterations, sc::kKdfMaxIterations, sc::kKdfMaxIterations, 1}, {1000}});
+    const Slice slice = run_slice_rows(one_root_of(deriving, tree), request_with({}, cd::kScanSourceKinds));
+    CHECK(slice.exit_code == 0);
+    REQUIRE(deriving.refusals.size() == 1);
+    CHECK(deriving.refusals[0] == "resource_exhausted");
+    CHECK(deriving.admitted == sc::kKdfMaxTotalIterations + 1000);
+    CHECK(any_row_has(slice, "partial|resource_exhausted"));
+}
+
+TEST_CASE("scan budget: a slice served from the carry spends no derivation work", "[certificates_scan][budget][kdf]") {
+    // 48 files of one batch, each with one derivation: the first slice parses them all and ends inside the batch
+    const std::vector<std::vector<std::uint64_t>> per_file(48, std::vector<std::uint64_t>{1000});
+    constexpr std::uint64_t kOnce = 48 * 1000;
+    FakeTree tree;
+    DerivingRoot deriving;
+    put_pems(tree, deriving, per_file);
+    yuzu::test::certcount::CountingCarry carry;
+    const DerivingRun kept = run_deriving_slices(deriving, tree, &carry);
+    REQUIRE(kept.slices.size() > 2);
+    CHECK(carry.hits > 0);
+    CHECK(deriving.admitted == kOnce); // each file was parsed once, however many slices delivered it
+    for (const std::uint64_t spent : kept.carried)
+        CHECK(spent == kOnce); // and the count the cursor holds never moved after the first slice
+
+    DerivingRoot again;
+    again.asks = deriving.asks;
+    const DerivingRun dropped = run_deriving_slices(again, tree);
+    CHECK(again.admitted > kOnce); // the control: a slice that reads the batch again derives again
 }

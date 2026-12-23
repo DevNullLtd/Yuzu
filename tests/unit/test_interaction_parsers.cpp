@@ -24,6 +24,15 @@ TEST_CASE("classify_notify_add: an icon that was not added is never reported as 
     CHECK(refused.unavailable);
 }
 
+TEST_CASE("classify_notify_no_time: a notification with no time left to show says so",
+          "[interaction]") {
+    const auto none = classify_notify_no_time();
+    CHECK(none.output_line == "status|error|no time left to show the notification");
+    CHECK(none.rc == 1);
+    CHECK(none.unavailable); // UNAVAILABLE, reported PARTIAL by the caller
+    CHECK(none.provenance == "interaction:notify_no_time");
+}
+
 TEST_CASE("dnd_active: only a value the writer produces is on", "[interaction]") {
     constexpr std::int64_t now = 1'800'000'000;
     for (const char* off : {"", "false", "TRUE 0", "true", "true soon", "true 18000x", "true  0"})

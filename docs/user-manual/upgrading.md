@@ -132,7 +132,10 @@ The server now runs two extra background threads, on the leader only: the outbou
   counters `yuzu_server_outbound_credential_unavailable_total` and
   `yuzu_server_outbound_credential_binding_mismatch_total`, and from the delivery handling the
   retries by reason, throttles, throttles beyond the horizon, the in-flight gauge, the paced claims
-  and the reconciler's results (see [metrics](metrics.md)). There is no alert rule for them yet.
+  and the reconciler's results (see [metrics](metrics.md)). The sample rule file
+  `docs/prometheus/yuzu-alerts.yml` reads some of them: the `audit_owed` gauge, the two credential
+  counters and the `auth_failed` retries. The others have no alert rule. See
+  [Alerts and what to do](../outbound-runbook.md#alerts-and-what-to-do).
 - **Audit:** four new audit actions (`outbound.request.send_intent`, `outbound.request.outcome`,
   `outbound.request.authorization_revoked`, `outbound_connection.credential.binding_mismatch`) for a
   SIEM mapping. They are written once requests are submitted. See
@@ -185,13 +188,17 @@ ended. There is nothing to configure and no switch to turn the prune off. What t
   already old enough to delete. A
   server that was stopped for a day or more declines on restart in the same way, but only when
   requests are due.
-  This is expected and is not an alert.
+  This is expected and needs no action. A declined pass raises the information-level alert
+  `YuzuOutboundRetentionDeclined` when the sample rule file is loaded (see
+  [Alerts and what to do](../outbound-runbook.md#alerts-and-what-to-do)).
 - **Metrics:** new series, per replica and created at 0:
   `yuzu_server_outbound_retention_passes_total{target,result}`,
   `yuzu_server_outbound_retention_deleted_total{target}` and the gauge
   `yuzu_server_outbound_tombstones` (see [metrics](metrics.md)). The
-  `yuzu_server_outbound_queue_depth{state}` gauges for the ended states fall after a pass. There is no
-  alert rule for them yet.
+  `yuzu_server_outbound_queue_depth{state}` gauges for the ended states fall after a pass. The sample rule file
+  `docs/prometheus/yuzu-alerts.yml` has two rules that read the passes counter
+  (`YuzuOutboundRetentionPassFailed` and `YuzuOutboundRetentionDeclined`); the deleted counter and
+  the tombstones gauge have no alert rule.
 - **Background job:** a new hourly job, `outbound_request_store.run_retention_prune`, runs on every
   replica beside the other hourly prunes, under a database advisory lock, so one replica runs a pass
   at a time.
@@ -593,8 +600,16 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 - **What changed:** the follow-up garbage-collection pass of `yuzu_gw_mem_reclaim` now runs once the agent count has settled, not a fixed `followup_ms` after the first pass. `followup_ms` is now the earliest it runs (with the defaults it runs 30 to 40 seconds after the first pass for a drain, after the agents are back for a storm, and by 90 seconds at the latest). A reconnect storm too short for the count to show (every agent back before the next reading) now arms that pass too, from the number of agents that registered since the previous reading, and so does a fast first connection ramp when the gateway starts: expect two extra `gateway memory reclaim` notice lines after a fast start: an arm notice when the ramp is seen, and the pass line about 40 seconds later (up to 90 seconds while agents are still arriving). Each pass line now carries `trigger`.
 - **What you need to do:** nothing. No shipped configuration sets `mem_reclaim`. If you set `followup_ms` yourself, it now means "no sooner than"; `settle_ticks => 0` restores the fixed timing, and `followup_ms => 0` now also turns the new storm trigger off. A timer value above 4294967295 ms is now ignored with a warning.
-- **What it does not do:** memory two minutes after a storm still sits above its pre-storm level (7.4% to 11.5% at 5,000 agents, measured 2026-12-04; not measured at 20,000 or above). Size for that level; see "Giving memory back after a drop" under [gRPC listeners](gateway.md#grpc-listeners) in the Gateway guide.
+- **What it does not do:** memory two minutes after a storm still sits above its pre-storm level (7.4% to 11.5% at 5,000 agents, measured 2026-12-04 with `+MBas aobf` and `+MEas aobf`, which the release `vm.args` no longer sets: a separate three-run comparison on 2026-12-06 measured about 10% with them and about 0% without them at 5,000 agents; at 20,000 agents the runs could not be judged because the pre-storm level was still rising). Size for that level; see "Giving memory back after a drop" under [gRPC listeners](gateway.md#grpc-listeners) in the Gateway guide.
 - **Not breaking:** no key is removed or renamed.
+
+## Behaviour change: the gateway's binary and ETS allocators use the VM default (2026-12-07)
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every gateway runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+- **What changed:** the release `vm.args` (`gateway/config/vm.args.src`) no longer sets `+MBas aobf` and `+MEas aobf`, so the binary and ETS allocators use the Erlang VM's default strategy. After a reconnect storm the gateway gives back more of the memory those allocators grew; at 5,000 agents on the test host, memory two minutes after the storm was level with its pre-storm level instead of about 10% above it. The figures come from one host and a development build; read "What a pass cannot return" in the [Gateway guide](gateway.md) before using them.
+- **What you need to do:** nothing on a standard image or package. A `VMARGS_PATH` override file keeps whatever it sets; delete any `+MBas aobf` and `+MEas aobf` lines from it to adopt this change.
+- **Not breaking:** no configuration key or interface changes. To roll back, start the gateway from a `VMARGS_PATH` file holding this release's full flag set with the two lines added (in a container, mount a copy of `vm.args.src` as `<file>.src` and point `VMARGS_PATH` at `<file>`, so the start script renders it): the file replaces the whole `vm.args`, so a file holding only those two lines would drop every other flag. Follow "Running without a flag" in the [Gateway guide](gateway.md) and the `VMARGS_PATH` bullet in the next section (cookie and file permissions).
 
 ## Behaviour change: the gateway's release VM flags (idle memory and CPU fall)
 
@@ -609,6 +624,20 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - **Mixed gateways:** the flags are node-local VM settings, not part of the distribution protocol, so they add no constraint of their own on gateways with and without them running side by side; the deployment contract still governs the build as a whole.
 - **Not breaking:** nothing is removed or renamed. Size container memory limits for the storm peak; the per-agent figures are idle steady state.
 - Details, measurements and how to run without a flag: [Gateway guide](gateway.md#idle-memory-and-cpu-the-vm-settings).
+
+## ⚠️ Breaking: the gateway holds Guardian events it cannot forward at once, and `yuzu_gw_guardian_forward_dropped_total` is retired
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every gateway runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+- **What changed:** a Guardian drift event that the gateway cannot forward at once (every slot busy, the circuit breaker not closed, or the call failed) used to be dropped and counted in `yuzu_gw_guardian_forward_dropped_total`. The gateway now holds it in memory and sends it again, up to 250,000 events for the node, 256 MiB of encoded frames (clamped to 0.15 of the gateway's memory limit when that is smaller and you set no value, but never below 8 MiB: `guardian_hold_max_bytes` accepts 8 MiB to 1 GiB only), 512 events and a share of the bytes (1/16, at least 1 MiB) for one agent, and 10 minutes. A report over 128 KiB (its payload, or the whole encoded frame past 128 KiB plus 4 KiB) is refused at once (`too_large`). The hold is a short shock absorber, not storage for a long server outage. When a cap is hit the newest event is refused and the older ones are kept, so after a long outage the server can show a superseded verdict until the agent reports again.
+- **What you need to do about alerts:** `yuzu_gw_guardian_forward_dropped_total` stays at 0 and is retired. Move any alert or dashboard that read it to `yuzu_gw_guardian_forward_returned_total` and `yuzu_gw_guardian_forward_lost_total` (all reasons of both, or the ones you mean: `returned` is the give-ups the agent can send again, `ttl`, `attempts`, `poison` and `crashed` after acceptance and `queue_full`, `bytes_full`, `agent_full` and `peer_full` refused at arrival; `lost` is the ones it cannot, `rejected` and `no_custody` after acceptance and `too_large`, `unavailable` and `no_custody_refused` refused at arrival (`no_custody` is a report given up for an agent that answered a gateway signal with a failure that says it keeps no copy: every agent before a later agent release that keeps a copy, so keep the two `no_custody` reasons off a page until that release is out); until your agents keep their own copy a returned report is as gone as a lost one), and watch `yuzu_gw_guardian_forward_held` and `yuzu_gw_guardian_forward_oldest_age_seconds`. The gateway also sends its own connected agents a fixed `hold` and later `replay` command (the `__guard__` plugin) when it gave up on a returned report: an agent that keeps its own copy of its recent reports resends them on a `replay`; an agent whose failure answer starts with "unknown __guard__ action" or "guardian engine not initialised" (what every agent answers today) is recorded as keeping no copy (`yuzu_gw_guardian_no_custody_total`), and the gateway sends it no further signal that session; the answer is never forwarded to the server. An agent that does not answer at all is asked again at growing intervals (`yuzu_gw_guardian_signal_unanswered_total`), and its row is never deleted for silence while its session lasts. The gauges `yuzu_gw_guardian_owed_agents` and `yuzu_gw_guardian_owed_oldest_age_seconds` fall as agents are asked or end their session. No alert ships for these series yet.
+- **What you need to do before you restart a gateway:** the hold is in memory, so a restart, a crash or a kill of the gateway discards what it holds, and the owed rows with it, and does not count it. Before a planned restart, wait for `yuzu_gw_guardian_forward_held` and `yuzu_gw_guardian_owed_agents` to reach 0, or accept the loss. Changing any of the new keys (`guardian_hold_max`, `guardian_hold_max_bytes`, `guardian_hold_max_per_agent`, `guardian_hold_ttl_ms`, `guardian_hold_peer_divisor`, `guardian_forward_max_inflight`) needs that restart. None is set in a shipped `sys.config`, so the defaults apply.
+- **What you need to do about the per-address share:** one source address may now hold at most a quarter of the hold (`guardian_hold_peer_divisor`, default 4, `1` turns it off); a frame over it is refused as `peer_full` and returned, and the agent is owed a replay. Agents behind one NAT address or an address-hiding balancer share that quarter, so set the divisor to 1 or configure the listener's origin to see real addresses if you run that way. See the Gateway guide, "Per-address share".
+- **What you need to do about `guardian_hold_max_per_agent`:** its lowest valid value is 384 (one replay tail). A value from 1 to 383 is raised to 384 at start, with a warning that names the key, the value and the tail (it is not replaced by the default 512), and an explicit `guardian_hold_max_bytes` below 8 MiB is raised to 8 MiB the same way; a value that is not a positive integer, or is above the top of the range, still falls back to the default. Reports given up on the gateway's own inference (the `poison` label) are returned and the agent is owed a replay, not lost: they appear on `yuzu_gw_guardian_forward_returned_total{reason="poison"}`.
+- **Memory:** at the defaults the hold can add about 390 MB resident to a gateway during a long server outage, and it counts toward the memory shedder's limit. Give the gateway container about 1.5 GiB as a starting point for a fleet of a few thousand agents (an estimate, with every buffer full at once; the assumptions are in the Gateway guide, and a larger fleet needs its own sizing). See "Memory" under [Guardian forward hold](gateway.md#guardian-forward-hold).
+- **A delivered event is not proof of storage:** `yuzu_gw_guardian_forward_delivered_total` counts events the server answered `acknowledged=true`. Until the server change that answers each of these honestly the server can acknowledge an event it did not store (a payload it cannot read, an empty rule id, a store error, an event id that collides with a stored event of different fields, a `__guard__` frame whose action is not `event`, or a server with no Guardian store wired). It never answers `INVALID_ARGUMENT` on this call, so `lost{rejected}` stays at 0 until then.
+- **Mass rejection and the replay path:** the gateway ends a report the server answers `INVALID_ARGUMENT` as `lost{rejected}`, counted, and has no defence against a server that rejects reports in bulk; the server never answers `INVALID_ARGUMENT` on this call today, and the server change that would may not do so until that defence has shipped (design document section 7.4). **A replay answered `done` or `busy` has not been run against a real device client** (only the hold, which today's agents answer with a failure, has), and a report that arrives while an agent's owner process restarts (up to 5 seconds) is discarded and not counted. See "Pilot residuals" in the Gateway guide.
+- **Breaking:** `yuzu_gw_guardian_forward_dropped_total` is kept but stays at 0, so an alert or dashboard on it goes quiet without an error; move it as described under alerts above. No key or flag is removed or renamed.
 
 ## New: a plugin secret reaches a plugin only with the command that names it, over a directly connected agent's own certificate (#9310)
 
