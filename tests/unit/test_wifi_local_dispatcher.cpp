@@ -211,11 +211,19 @@ TEST_CASE("wifi plugin: capability descriptors state the rung this binary can ac
     // sd-bus body compiled out and declares rung 2; every other build declares rung 1.
 #if defined(__linux__) && !defined(YUZU_HAVE_LIBSYSTEMD)
     constexpr int kExpectedLinuxRung = 2;
+    constexpr std::string_view kExpectedLinuxMechanism =
+        "nmcli via the argv runner (built without libsystemd)";
 #else
     constexpr int kExpectedLinuxRung = 1;
+    constexpr std::string_view kExpectedLinuxMechanism = "NetworkManager D-Bus (sd-bus)";
 #endif
     CHECK(list_networks->linux_leg.rung == kExpectedLinuxRung);
     CHECK(connected->linux_leg.rung == kExpectedLinuxRung);
+    // The mechanism text names the same rung the number does.
+    REQUIRE(list_networks->linux_leg.mechanism != nullptr);
+    REQUIRE(connected->linux_leg.mechanism != nullptr);
+    CHECK(std::string_view{list_networks->linux_leg.mechanism} == kExpectedLinuxMechanism);
+    CHECK(std::string_view{connected->linux_leg.mechanism} == kExpectedLinuxMechanism);
 
     // Both Linux legs are CONSTRAINED, not SUPPORTED: the AP-property
     // traversal has never returned a real access point on any host (the
