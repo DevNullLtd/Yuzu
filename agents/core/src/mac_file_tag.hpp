@@ -36,6 +36,7 @@
 #include <yuzu/agent/walk_tag.hpp>
 #include <yuzu/agent/win_file_ea.hpp> // kFileTagEaMaxValueBytes: the one cap of a tag's value, on every system
 
+#include <bounded_file_hash.hpp> // HashClock: the clock a hash's deadline reads
 #include <fs_read.hpp>
 
 #include <array>
@@ -50,14 +51,12 @@
 #include <string_view>
 
 #if defined(__APPLE__)
-#include <bounded_file_hash.hpp> // HashClock: the clock a hash's deadline reads
-#include <fs_walk_posix.hpp>     // content_stamp: the device number as fstat reports it
+#include <fs_walk_posix.hpp> // content_stamp: the device number as fstat reports it
 
 #include <sys/attr.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
-#include <type_traits>
 #endif
 
 namespace yuzu::agent::mac_tag {
@@ -76,7 +75,7 @@ inline constexpr int kErrnoNoAttr = ENOATTR;
 inline constexpr int kErrnoNoAttr = 93;
 #endif
 
-using Clock = std::chrono::steady_clock; // yuzu::shared::HashClock, the clock a hash's deadline reads
+using Clock = yuzu::shared::HashClock; // the clock a hash's deadline reads
 
 /// What one fgetxattr answered: its return value (the attribute's size, or -1) and, for -1, errno.
 struct XattrGet {
@@ -226,8 +225,6 @@ template <class Ops>
 }
 
 #if defined(__APPLE__)
-
-static_assert(std::is_same_v<Clock, yuzu::shared::HashClock>);
 
 /// The real calls, on the descriptor the walk's worker holds: fgetxattr, fsetxattr, fstat, fstatfs and
 /// fgetattrlist take the descriptor and never a path, and neither the name nor a flag is a parameter. The
