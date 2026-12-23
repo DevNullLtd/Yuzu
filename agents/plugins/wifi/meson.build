@@ -3,7 +3,7 @@ wifi_sources = files('src/wifi_plugin.cpp')
 wifi_objcpp_args = []
 wifi_cpp_args = []
 
-# Windows: the WLAN service is read by agent-core (win_wlan.cpp links wlanapi); this plugin
+# Windows: the WLAN service is read by agent-core (win_wlan.cpp loads wlanapi on first use); this plugin
 # includes wlanapi.h for its SDK static_asserts and links nothing.
 if host_machine.system() == 'linux'
   # Linux rung 1: list_networks/connected primary via a bounded sd-bus
