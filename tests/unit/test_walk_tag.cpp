@@ -386,3 +386,123 @@ TEST_CASE("walk tag: a key whose MAC throws seals nothing and gives no lead", "[
     CHECK(lead.kind == WalkTagKind::failed);
     CHECK(lead.hex.empty());
 }
+
+namespace {
+
+/// A neutral attribute read holding `tag` over `stamp`.
+ag::WalkTagAttr attr_of(const ft::TagBytes& tag, const FileStamp& stamp) {
+    ag::WalkTagAttr a;
+    a.state = ag::WalkTagAttrState::value;
+    a.value.assign(reinterpret_cast<const char*>(tag.data()), tag.size());
+    a.stamp = stamp;
+    return a;
+}
+
+constexpr std::uint64_t kVolume = 0xA1B2C3D4E5F60718ULL; // a volume identity that is not the stamp's device number
+
+} // namespace
+
+TEST_CASE("walk tag: the lead of each attribute state", "[walk_tag][agent]") {
+    using ag::WalkTagAttrState;
+    const auto key = make_key(0, 1);
+    const auto stamp = stamp_of();
+    const auto binding = ag::tag_binding_of(stamp, kVolume);
+    const auto tag = ag::seal_walk_tag(key, kHex, binding);
+    REQUIRE(tag.has_value());
+
+    const auto lead_of = [&](ag::WalkTagAttr a) { return ag::walk_tag_lead_of(a, stamp, binding, key); };
+
+    auto value = attr_of(*tag, stamp);
+    CHECK(lead_of(value).kind == WalkTagKind::lead);
+    CHECK(lead_of(value).hex == kHex);
+
+    ag::WalkTagAttr none;
+    none.state = WalkTagAttrState::none;
+    CHECK(lead_of(none).kind == WalkTagKind::none);
+
+    ag::WalkTagAttr absent;
+    absent.state = WalkTagAttrState::absent;
+    CHECK(lead_of(absent).kind == WalkTagKind::absent);
+
+    CHECK(lead_of(ag::WalkTagAttr{}).kind == WalkTagKind::failed); // the default is a call that gave no answer
+
+    auto oversize = attr_of(*tag, stamp);
+    oversize.state = WalkTagAttrState::oversize;
+    oversize.value.clear();
+    const auto over = lead_of(oversize);
+    CHECK(over.kind == WalkTagKind::mismatch);
+    CHECK(over.hex.empty());
+
+    // a value that does not open is a mismatch, never a lead
+    auto cut = attr_of(*tag, stamp);
+    cut.value.resize(cut.value.size() - 1);
+    CHECK(lead_of(cut).kind == WalkTagKind::mismatch);
+}
+
+TEST_CASE("walk tag: a read whose stamp equals the held stamp gives the lead under a binding whose volume differs "
+          "from the stamp's device number",
+          "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    const auto stamp = stamp_of();
+    REQUIRE(stamp.dev != kVolume);
+    const auto binding = ag::tag_binding_of(stamp, kVolume);
+    const auto tag = ag::seal_walk_tag(key, kHex, binding);
+    REQUIRE(tag.has_value());
+    const auto lead = ag::walk_tag_lead_of(attr_of(*tag, stamp), stamp, binding, key);
+    CHECK(lead.kind == WalkTagKind::lead);
+    CHECK(lead.hex == kHex);
+    // the same tag judged under the stamp's own device number is not for this file: the binding decides
+    CHECK(ag::walk_tag_lead_of(attr_of(*tag, stamp), stamp, ag::tag_binding_of(stamp), key).kind ==
+          WalkTagKind::mismatch);
+}
+
+TEST_CASE("walk tag: a read whose stamp differs from the held stamp is failed whatever the binding",
+          "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    const auto stamp = stamp_of();
+    const auto binding = ag::tag_binding_of(stamp, kVolume);
+    const auto tag = ag::seal_walk_tag(key, kHex, binding);
+    REQUIRE(tag.has_value());
+    FileStamp moved = stamp;
+    moved.ctime_ns += 1; // a change time moves with the file's metadata, and it is part of the comparison
+    for (const auto& b : {binding, ag::tag_binding_of(stamp), ag::tag_binding_of(moved, kVolume)}) {
+        const auto lead = ag::walk_tag_lead_of(attr_of(*tag, moved), stamp, b, key);
+        CHECK(lead.kind == WalkTagKind::failed);
+        CHECK(lead.hex.empty());
+    }
+    // the device number is part of the stamp: a read stamp with another one is failed, not rewritten to match
+    FileStamp other_device = stamp;
+    other_device.dev = kVolume;
+    CHECK(ag::walk_tag_lead_of(attr_of(*tag, other_device), stamp, binding, key).kind == WalkTagKind::failed);
+    // an oversize read of a file that moved is failed too
+    auto oversize = attr_of(*tag, moved);
+    oversize.state = ag::WalkTagAttrState::oversize;
+    CHECK(ag::walk_tag_lead_of(oversize, stamp, binding, key).kind == WalkTagKind::failed);
+}
+
+TEST_CASE("walk tag: a binding made with a volume id changes the volume field only, and a value sealed under "
+          "another volume id is a mismatch",
+          "[walk_tag][agent]") {
+    const auto stamp = stamp_of();
+    const auto plain = ag::tag_binding_of(stamp);
+    const auto volume = ag::tag_binding_of(stamp, kVolume);
+    CHECK(volume.volume == kVolume);
+    CHECK(plain.volume == stamp.dev);
+    CHECK(volume.file_id == plain.file_id);
+    CHECK(volume.incarnation == plain.incarnation);
+    CHECK(volume.size == plain.size);
+    CHECK(volume.mtime_s == plain.mtime_s);
+    CHECK(volume.mtime_ns == plain.mtime_ns);
+
+    const auto key = make_key(0, 1);
+    const auto tag = ag::seal_walk_tag(key, kHex, volume);
+    REQUIRE(tag.has_value());
+    const auto under = [&](std::uint64_t id) {
+        return ag::walk_tag_lead_of(attr_of(*tag, stamp), stamp, ag::tag_binding_of(stamp, id), key).kind;
+    };
+    CHECK(under(kVolume) == WalkTagKind::lead);
+    CHECK(under(kVolume ^ 1) == WalkTagKind::mismatch);
+    CHECK(under(kVolume ^ (std::uint64_t{1} << 63)) == WalkTagKind::mismatch);
+    // the stamp form of the seal is the binding form with the device number
+    CHECK(ag::seal_walk_tag(key, kHex, stamp) == ag::seal_walk_tag(key, kHex, plain));
+}

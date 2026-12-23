@@ -83,18 +83,28 @@ tag_binding_of(const yuzu::shared::fs_read::FileStamp& stamp) noexcept {
     return out;
 }
 
-/// The tag for the file whose SHA-256 is `digest_hex` (64 lower-case hex digits), bound to `stamp`, under the
+/// The binding of `stamp` with `volume` in the volume field, for a system whose device number is not the volume's
+/// identity (macOS: the volume's UUID folded to 64 bits). The stamp is never rewritten: it keeps the device number
+/// the OS reported, and only the binding carries `volume`.
+[[nodiscard]] inline yuzu::shared::file_tag::Binding
+tag_binding_of(const yuzu::shared::fs_read::FileStamp& stamp, std::uint64_t volume) noexcept {
+    auto out = tag_binding_of(stamp);
+    out.volume = volume;
+    return out;
+}
+
+/// The tag for the file whose SHA-256 is `digest_hex` (64 lower-case hex digits), bound to `binding`, under the
 /// key and its generation. Empty when the digest is not that, or when the key's MAC throws. `Key` is a TagKey in
 /// production; a test hands in a key whose MAC throws, to prove the seam answers empty and never lets it out.
 template <class Key>
 [[nodiscard]] std::optional<yuzu::shared::file_tag::TagBytes>
-seal_walk_tag(const Key& key, std::string_view digest_hex, const yuzu::shared::fs_read::FileStamp& stamp) noexcept {
+seal_walk_tag(const Key& key, std::string_view digest_hex, const yuzu::shared::file_tag::Binding& binding) noexcept {
     try {
         const auto digest = walk_tag_detail::digest_of_hex(digest_hex);
         if (!digest)
             return std::nullopt;
         const auto sealed = yuzu::shared::file_tag::seal(
-            key.generation(), *digest, tag_binding_of(stamp),
+            key.generation(), *digest, binding,
             [&key](std::span<const std::byte> message) { return key.mac(message); });
         if (!sealed)
             return std::nullopt;
@@ -104,6 +114,31 @@ seal_walk_tag(const Key& key, std::string_view digest_hex, const yuzu::shared::f
     }
 }
 
+/// The same, bound to the file's own stamp (the device number as the stamp holds it).
+template <class Key>
+[[nodiscard]] std::optional<yuzu::shared::file_tag::TagBytes>
+seal_walk_tag(const Key& key, std::string_view digest_hex, const yuzu::shared::fs_read::FileStamp& stamp) noexcept {
+    return seal_walk_tag(key, digest_hex, tag_binding_of(stamp));
+}
+
+/// What a read of a file's tag attribute answered, from either system, as a value the rules below judge: `failed`
+/// (the call did not give an answer), `none` (no read was made), `absent` (the file carries no attribute),
+/// `value` (its bytes, and the file's stamp at which they were read) or `oversize` (the attribute is longer than a
+/// tag may be; no bytes are kept).
+enum class WalkTagAttrState { failed, none, absent, value, oversize };
+
+struct WalkTagAttr {
+    WalkTagAttrState state = WalkTagAttrState::failed;
+    std::string value;                      ///< `value` only
+    yuzu::shared::fs_read::FileStamp stamp; ///< `value` and `oversize`: the stamp the answer holds at
+};
+
+/// What a tag write answered: its closed kind and, for `written` and `kept`, the file's stamp after it.
+struct WalkTagWrite {
+    WalkTagKind kind = WalkTagKind::failed;
+    yuzu::shared::fs_read::FileStamp stamp;
+};
+
 /// What a read of a file's tag gave: `kind` is lead, absent, mismatch or failed, and `hex` is the digest the tag
 /// carries only for `lead`.
 struct WalkTagLead {
@@ -111,22 +146,34 @@ struct WalkTagLead {
     std::string hex;
 };
 
-/// The lead a tag read gives for the file the walk holds `stamp` for. A lead only from a read that Completed
-/// with `ok`, over the same stamp the walk holds (a file that moved between the two is `failed`), whose bytes
-/// are a tag for this binding and generation and whose MAC verifies under `key`. A file with no attribute is
-/// `absent`; a tag that does not open or verify is `mismatch`; any other answer, a throw included, is `failed`.
+/// The lead a tag read gives for the file the walk holds `held` for. A lead only from a read whose stamp is `held`,
+/// both exactly as the OS reported them (a file that moved between the two is `failed`), and whose bytes are a tag
+/// for `binding` and the key's generation and whose MAC verifies under `key`. `binding` is compared with nothing:
+/// it is the argument the tag was sealed for, which a system whose device number is not a volume identity builds
+/// with tag_binding_of(held, volume). No read made is `none`; a file with no attribute is `absent`; a tag that
+/// does not open or verify, or an attribute longer than a tag, is `mismatch`; any other answer, a throw included,
+/// is `failed`.
 template <class Key>
-[[nodiscard]] WalkTagLead walk_tag_lead_of(const win::FileEaResult& read, const yuzu::shared::fs_read::FileStamp& stamp,
-                                           const Key& key) noexcept {
+[[nodiscard]] WalkTagLead walk_tag_lead_of(const WalkTagAttr& read, const yuzu::shared::fs_read::FileStamp& held,
+                                           const yuzu::shared::file_tag::Binding& binding, const Key& key) noexcept {
     namespace ft = yuzu::shared::file_tag;
     try {
-        if (read.status != BoundedStatus::Completed)
-            return {};
-        if (read.outcome == win::FileEaOutcome::absent)
+        switch (read.state) {
+        case WalkTagAttrState::none:
+            return {WalkTagKind::none, {}};
+        case WalkTagAttrState::absent:
             return {WalkTagKind::absent, {}};
-        if (read.outcome != win::FileEaOutcome::ok || !(read.stamp == stamp))
+        case WalkTagAttrState::failed:
             return {};
-        const auto opened = ft::open(read.value, tag_binding_of(stamp), key.generation(),
+        case WalkTagAttrState::oversize:
+        case WalkTagAttrState::value:
+            break;
+        }
+        if (!(read.stamp == held))
+            return {};
+        if (read.state == WalkTagAttrState::oversize)
+            return {WalkTagKind::mismatch, {}};
+        const auto opened = ft::open(read.value, binding, key.generation(),
                                      [&key](std::span<const std::byte> message, std::span<const unsigned char, 16> mac) {
                                          return key.verify(message, mac) == TagMacCheck::authentic_needs_continuity;
                                      });
@@ -136,6 +183,28 @@ template <class Key>
     } catch (...) {
         return {};
     }
+}
+
+/// The lead of a Windows attribute read: a Completed `ok` is a `value`, a Completed `absent` is `absent`, and every
+/// other answer is `failed`. The binding is the file's own stamp.
+template <class Key>
+[[nodiscard]] WalkTagLead walk_tag_lead_of(const win::FileEaResult& read, const yuzu::shared::fs_read::FileStamp& stamp,
+                                           const Key& key) noexcept {
+    WalkTagAttr attr;
+    if (read.status == BoundedStatus::Completed) {
+        if (read.outcome == win::FileEaOutcome::absent) {
+            attr.state = WalkTagAttrState::absent;
+        } else if (read.outcome == win::FileEaOutcome::ok) {
+            try {
+                attr.value = read.value;
+            } catch (...) {
+                return {};
+            }
+            attr.state = WalkTagAttrState::value;
+            attr.stamp = read.stamp;
+        }
+    }
+    return walk_tag_lead_of(attr, stamp, tag_binding_of(stamp), key);
 }
 
 namespace walk_tag_detail {
@@ -208,11 +277,14 @@ namespace walk_tag_detail {
     return (confirm_hex == first_hex && confirm_stamp == tag_stamp) ? WalkHashKind::ok : WalkHashKind::changed;
 }
 
+/// The longest one tag attribute call (a read or a write) is given, on either system: one allowance.
+inline constexpr std::chrono::milliseconds kWalkTagCallDeadline = win::kFileEaDeadline;
+
 /// The outer wait of a walk's stamp read (ADR-3008 D6: the outer wait covers the inner calls it makes): the walk's
 /// `deadline`, and with a tag read the tag call's own deadline on top.
 [[nodiscard]] constexpr std::chrono::milliseconds walk_stamp_wait(std::chrono::milliseconds deadline,
                                                                    bool reads_tag) noexcept {
-    return deadline + (reads_tag ? win::kFileEaDeadline : std::chrono::milliseconds{0});
+    return deadline + (reads_tag ? kWalkTagCallDeadline : std::chrono::milliseconds{0});
 }
 
 /// The outer wait of a walk's hash (ADR-3008 D6): the walk's `deadline`, the stamp read that comes first, and with a
@@ -220,7 +292,7 @@ namespace walk_tag_detail {
 [[nodiscard]] constexpr std::chrono::milliseconds walk_hash_wait(std::chrono::milliseconds deadline,
                                                                   bool has_key) noexcept {
     return deadline + kWalkStampDeadline +
-           (has_key ? win::kFileEaDeadline + deadline : std::chrono::milliseconds{0});
+           (has_key ? kWalkTagCallDeadline + deadline : std::chrono::milliseconds{0});
 }
 
 } // namespace yuzu::agent
