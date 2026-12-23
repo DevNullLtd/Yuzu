@@ -10,7 +10,7 @@
 // covered by a truncate-and-flip sweep in the unit suite instead.
 //
 // The first input byte modulo 5 picks the target, the rest is its input: 0 the object framing, 1 the whole
-// certificate walk, 2 PEM framing over the bytes as text, 3 the small value decoders (the second byte picks
+// certificate walk, 2 PEM framing over the bytes as text (and the windows of a body it names oversize, which must hash to its id), 3 the small value decoders (the second byte picks
 // one: OID, time, string, address, name), 4 the opening check of an object over 4 MiB (the next three bytes
 // are the object's claimed length, the rest is the head the check is handed).
 //
@@ -21,6 +21,7 @@
 
 #include "../../agents/shared/cert_object.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -91,6 +92,24 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
             require(b.offset >= last && b.offset < text.size() && b.length <= text.size() - b.offset);
             require(b.label == "CERTIFICATE" || b.label == "TRUSTED CERTIFICATE" || b.label == "X509 CERTIFICATE");
             last = b.offset + 1;
+        }
+        // an object limit of 64 octets makes a short body oversize: its windows are the body, whatever the text
+        cert::BudgetLimits small;
+        small.object = 64;
+        cert::Budget small_budget(small, {}, std::nullopt, {});
+        for (const auto& b : cert::scan_pem(text, small_budget).blocks) {
+            if (!b.oversize || b.oversize->octets > 4096)
+                continue;
+            const auto& ov = *b.oversize;
+            yuzu::shared::Sha256 hash;
+            std::uint64_t got = 0;
+            for (std::uint64_t off = 0; off < ov.octets; off += 48) {
+                const auto w = cert::decode_pem_window(text, ov.body_from, ov.body_to, off, 48);
+                require(w.has_value() && w->size() == (std::min<std::uint64_t>)(48, ov.octets - off));
+                hash.update(w->data(), w->size());
+                got += w->size();
+            }
+            require(got == ov.octets && hash.hex_digest() == ov.id);
         }
         break;
     }
