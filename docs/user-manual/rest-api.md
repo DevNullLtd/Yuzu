@@ -13487,7 +13487,7 @@ Create a draft Baseline. A draft is a named set of Guards that reaches no agent 
   {"data":{"baseline_id":"a1b2c3d4e5f6","name":"Workstations","description":"","lifecycle":"draft","member_rule_ids":["disable-smb1"],"members_changed_since_deploy":false,"redeploy_required":false},"meta":{"api_version":"v1"}}
   ```
 
-- **MCP twin:** none yet.
+- **MCP twin:** `create_guardian_baseline` (`GuaranteedState:Write` held outright, supervised tier only, a service-scoped token refused). The same checks, bounds and audit rows apply; the MCP twin applies no MFA step-up, and a failed closing audit row is reported as `audit_persisted: false` instead of a `503`. See the [MCP tool table](mcp.md#available-tools).
 
 #### `PUT /api/v1/guaranteed-state/baselines/{baseline_id}`
 
@@ -13499,7 +13499,7 @@ Update a Baseline's name, description and members. `baseline_id` is the 12 lower
 - **4xx:** `400` for a `baseline_id` that is not 12 lowercase hex characters (no audit row), or a body error as for create; `401`, `403` as for create; `404` when no Baseline has the id (also when it is removed while the request runs); `409` when another Baseline already has the name.
 - **5xx:** as for create. When the name or description was stored but the members could not be replaced, the `503` says so and repeating the same `PUT` is safe: it is idempotent.
 - **Audit:** `guaranteed_state.baseline.update`, `target_id=<baseline_id>` on every row of a well-formed id. The `attempted` row (`detail` as for create) is written after the Baseline and the member ids have been checked and before the first change; the closing row is `success` (`detail` `name=<name> members=<n> deployed=<bool>`), `denied` (refused body, unknown rule ids, no such Baseline) or `failure` (name conflict, store fault, members not replaced). A service-scoped denial writes `guaranteed_state.baseline.update` (`denied`) before any of this.
-- **MCP twin:** none yet.
+- **MCP twin:** `update_guardian_baseline` (`GuaranteedState:Write` held outright, supervised tier only, a service-scoped token refused). The same checks, bounds and audit rows apply; the MCP twin applies no MFA step-up, and a failed closing audit row is reported as `audit_persisted: false` instead of a `503`. See the [MCP tool table](mcp.md#available-tools).
 
 
 #### `GET /api/v1/guaranteed-state/events`
