@@ -22,7 +22,7 @@ int run_linux(yuzu::CommandContext& ctx) {
     p.home_parents = {"/home"};
     p.single_homes = {"/root"};
     // The shared reader (agents/shared/mount_table_read.hpp): nullopt when the table cannot be had in full or has a row the
-    // parser cannot take, which the listing reports as `keys:mounts_unreadable` with nothing guarded.
+    // parser cannot take, which the listing reports as `keys:mounts_unreadable` and answers with no config and no home read.
     p.mounts = [] { return yuzu::shared::fs_walk::whole_mounts(yuzu::shared::fs_walk::read_network_mounts()); };
     p.run = [](const std::vector<std::string>& args, const yuzu::agent::SubprocessOptions& opts) {
         // The tool path comes from probing the two absolute locations; an unresolvable tool

@@ -1788,8 +1788,9 @@ groups:
             (yuzu_gw_upstream_permit_refused_total{class="register"}). A
             notification is held while its slots are full and lost only when
             the held store is full (yuzu_gw_upstream_notify_dropped_total); a
-            Guardian forward past its slots is dropped. The circuit breakers
-            stay closed, because the calls succeed. FIRST: is it
+            Guardian forward past its slots is held in gateway memory
+            (yuzu_gw_guardian_forward_held) and sent when a slot frees. The
+            circuit breakers stay closed, because the calls succeed. FIRST: is it
             every gateway? avg(yuzu_gw_upstream_slow) near 1 means the server or
             its database is slow (check PostgreSQL, including a failover that
             slowed both servers); one gateway among many at 0 means that gateway
@@ -1800,7 +1801,8 @@ groups:
             the gateway is carrying more work than its permits drain at a
             healthy server's pace (a restarted fleet registering at once looks
             the same). Nothing is wrong with the gateway's readiness;
-            do not restart it, which disconnects its agents.
+            do not restart it, which disconnects its agents and discards the
+            held Guardian forwards without counting them.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/gateway.md"
 
       # yuzu_gw_upstream_notify_unacked_keys (NOTIFY-ACK, #5695) is the number
@@ -9085,9 +9087,9 @@ groups:
             that raises no alert while the latch is set.
       # The window gauge is the configured --mfa-step-up-window-secs. 0 or less
       # is the documented recovery lever (it disables the stale-proof requirement
-      # on the 41 ordinary step-up routes, and also lets SAML sessions through
+      # on the 46 ordinary step-up routes, and also lets SAML sessions through
       # them and skips the store read there; engine denials and the unwired-store
-      # 503 still apply; approve and reject are two of the 41, and the central
+      # 503 still apply; approve and reject are two of the 46, and the central
       # check passes them at 0 but the approver gate still refuses for them; the
       # two factor-credential rows and the JIT-elevation routes keep their own
       # windows); it must not be left on.
@@ -9101,11 +9103,11 @@ groups:
           summary: "MFA step-up stale-proof requirement is disabled (--mfa-step-up-window-secs <= 0)"
           description: >-
             The server was started with --mfa-step-up-window-secs 0 (or less),
-            so the stale-proof requirement is disabled on the 41 ordinary
+            so the stale-proof requirement is disabled on the 46 ordinary
             step-up routes: no stale proof is refused (so none is recorded),
             and SAML sessions and the authentication-store read are skipped
             too, while engine denials and unwired-store refusals still apply
-            and are recorded. Approval approve and reject are two of the 41:
+            and are recorded. Approval approve and reject are two of the 46:
             the central check passes them at 0, but the approver gate still
             refuses a stale proof, a SAML session and an unenrolled account.
             The two factor-credential rows and the JIT-elevation routes keep
@@ -10403,3 +10405,314 @@ groups:
             refusal writes no audit row. Check that the running build matches the intended release
             and the server start-up log. Tokens that are not service-scoped are not affected.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md"
+  - name: yuzu-four-eyes
+    # Four-eyes (two-person integrity) P1, ADR-1009 (four_eyes_state.hpp). The critical-event
+    # counter is pre-seeded at 0 per event when the state object is built, and the gauges are set at
+    # boot and at every refresh (every 60 s, every 10 s after a failed read).
+    rules:
+      - alert: YuzuFourEyesDisabled
+        # A server was started with --four-eyes-acknowledge-disable and turned the durable state OFF
+        # (the four_eyes.disabled critical audit row committed). The counter moves at boot, before
+        # the first scrape, so `increase` cannot see it: the rule reads the counter itself, which
+        # stays at 1 for the life of that server process. It therefore fires until that server is
+        # restarted (a later start finds the row already off and counts nothing). Deliberate: a
+        # disable is a rare, audited act and should stay visible until someone has looked at it.
+        expr: |
+          max by (instance) (yuzu_four_eyes_critical_events_total{event="four_eyes.disabled"}) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Four-eyes was turned off on {{ $labels.instance }}"
+          description: >-
+            {{ $labels.instance }} started with --four-eyes-acknowledge-disable and turned the
+            durable four-eyes state off, so actions that change a device no longer need a second
+            person. The change is recorded as a four_eyes.disabled critical audit row. Check that
+            the change was intended and approved. The alert stays on until that server restarts.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
+      - alert: YuzuFourEyesStateMismatch
+        # The server's own --four-eyes-mandatory flag differs from the durable state it last read:
+        # either the flag is on and turning the row on failed (it enforces anyway and retries at
+        # every refresh), or the flag is off and another server turned the row on (it enforces). A
+        # 5 minute hold covers one boot and a few refresh rounds.
+        expr: |
+          max by (instance) (yuzu_four_eyes_state_mismatch) == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Four-eyes flag and durable state disagree on {{ $labels.instance }}"
+          description: >-
+            On {{ $labels.instance }} the --four-eyes-mandatory flag and the durable four-eyes
+            state have disagreed for 5 minutes. The server enforces four-eyes either way. If its
+            flag is on, writing the state failed: check the database and the audit store. If its
+            flag is off, another server turned four-eyes on: start this one with the flag too, or
+            turn four-eyes off deliberately with --four-eyes-acknowledge-disable.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
+      - alert: YuzuFourEyesStateUnknown
+        # No read of the durable state has succeeded for more than 180 s. A server whose own flag is
+        # off then enforces with four_eyes_state_unknown at every dispatch; a server whose flag is on
+        # already refuses with second_person_required, so for it this only says the state cannot be
+        # read. The gauge is set by the refresh thread (every 60 s, every 10 s after a failed read),
+        # not at scrape time: the alert can fire later than 180 s after the last good read, and a
+        # read that hangs delays it further.
+        expr: |
+          max by (instance) (yuzu_four_eyes_state_stale) > 180
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Four-eyes state unreadable on {{ $labels.instance }}; every change is refused"
+          description: >-
+            {{ $labels.instance }} has not read the durable four-eyes state for
+            {{ $value | printf "%.0f" }} seconds. With its own --four-eyes-mandatory flag off it refuses
+            every action that changes a device with four_eyes_state_unknown; with the flag on it
+            already refuses them with second_person_required and this alert only says the state cannot
+            be read. Check the database connection (YuzuPgPoolSaturated, YuzuPgAcquireWaitHigh). The
+            server returns to normal on the next successful read, which it retries every 10 seconds.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
+  - name: yuzu-outbound
+    # Outbound request engine (docs/outbound-runbook.md, "Alerts and what to do"). A request that
+    # ends `dead` or `expired` is never sent again (there is no replay), and a `needs_resolution`
+    # request waits for a person, so these rules exist to make sure a person looks.
+    # The requests counter is pre-seeded at 0 for every state, so `increase` is right across a
+    # restart; an event in the first scrape interval after a restart is not seen (the first sample
+    # after a restart is the baseline). The state-based rules (age, depth, owed) have no such gap.
+    # `queue_depth` and the due-age gauge are refreshed on a 30-second tick on every replica, so a
+    # follower's value is current. `audit_owed` is set only inside the leader's sender housekeeping
+    # and is not refreshed elsewhere: a replica that lost leadership keeps its last value, so that
+    # rule reads only the replica that currently leads.
+    # No metric carries a submitter or connection label, and `dead` has no reason label: the
+    # runbook sends the operator to GET /api/v1/outbound/requests?state=<state> for the detail.
+    rules:
+      - alert: YuzuOutboundRequestDead
+        # A request ended `dead`, for example because the vendor refused it, a throttle outlasted
+        # it, its pack changed or its submitter lost the right. It is not sent again. The 15 minute window gives one
+        # alert for a burst and clears 15 minutes after the last one.
+        expr: |
+          sum by (job) (increase(yuzu_server_outbound_requests_total{state="dead"}[15m])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "An outbound request ended dead ({{ $labels.job }})"
+          description: >-
+            One or more outbound requests ended dead in the last 15 minutes. A dead request is not
+            sent again. Read them with GET /api/v1/outbound/requests?state=dead for the reason, then
+            decide whether to submit a new request.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundRequestExpiredUnsent
+        # A request passed its expiry before it was delivered: it was never sent, or it was sent
+        # without effect and was waiting in retry_wait for another try. It is not sent again; the
+        # submitter's action did not happen.
+        expr: |
+          sum by (job) (increase(yuzu_server_outbound_requests_total{state="expired"}[15m])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "An outbound request expired before it was delivered ({{ $labels.job }})"
+          description: >-
+            In the last 15 minutes one or more outbound requests passed their expiry before they
+            were delivered. Read them with GET /api/v1/outbound/requests?state=expired. A connection that
+            stays paused, held or unreachable for longer than the request lifetime can cause this.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundNeedsResolutionOverdue
+        # A send whose outcome is unknown waits for a person: sending again could create a second
+        # record, so the server does not. Four hours is a working half day. Past it the operator is
+        # probably not looking, a duplicate or a lost record is aging, and the row holds queue
+        # capacity.
+        expr: |
+          max by (job) (yuzu_server_outbound_needs_resolution_oldest_age_seconds) > 14400
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "An outbound request has waited over 4 hours for an operator ({{ $labels.job }})"
+          description: >-
+            The oldest outbound request waiting for resolution is {{ $value | printf "%.0f" }}
+            seconds old. Its send outcome is unknown. Find it with
+            GET /api/v1/outbound/requests?state=needs_resolution, check the vendor for the record,
+            and resolve it.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundNeedsResolution
+        # Informational: at least one request is waiting for an operator, which is the designed
+        # outcome of an ambiguous send. 30 minutes lets the rows of a short vendor blip be looked
+        # at before this is raised. It covers 1 to 99 waiting requests; 100 or more is the
+        # YuzuOutboundNeedsResolutionBacklog band, so only one of the two fires at a time. It
+        # does not fire while the oldest waiting request has waited over 4 hours: the critical
+        # YuzuOutboundNeedsResolutionOverdue alert covers that case.
+        expr: |
+          (
+            max by (job) (yuzu_server_outbound_needs_resolution) > 0
+            and max by (job) (yuzu_server_outbound_needs_resolution) < 100
+          )
+          unless on (job)
+          (max by (job) (yuzu_server_outbound_needs_resolution_oldest_age_seconds) > 14400)
+        for: 30m
+        labels:
+          severity: info
+        annotations:
+          summary: "Outbound requests are waiting for an operator ({{ $labels.job }})"
+          description: >-
+            {{ $value | printf "%.0f" }} outbound requests are waiting for resolution, and for at
+            least the last 30 minutes the count has stayed between 1 and 99. Read them with GET
+            /api/v1/outbound/requests?state=needs_resolution and resolve each one.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundNeedsResolutionBacklog
+        # 100 waiting requests is 1 percent of the global queue cap (10,000) and 4 percent of one
+        # submitter's cap (2,500): many sends are ending ambiguously at once, which is a vendor
+        # outage or a network fault rather than a few unlucky requests.
+        expr: |
+          max by (job) (yuzu_server_outbound_needs_resolution) >= 100
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "100 or more outbound requests are waiting for an operator ({{ $labels.job }})"
+          description: >-
+            {{ $value | printf "%.0f" }} outbound requests are waiting for resolution. Many sends
+            ended with an unknown outcome at once: check the vendor and the network path before
+            resolving them one by one.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundQueueNearCap
+        # 80 percent of the global cap of 10,000 queued requests. The four states summed are the
+        # ones the cap counts. Each replica sums its own gauges (every replica refreshes them on
+        # its 30-second tick) and the rule takes the largest.
+        expr: |
+          max by (job) (
+            sum by (job, instance) (yuzu_server_outbound_queue_depth{state=~"pending|sending|retry_wait|needs_resolution"})
+          ) > 8000
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The outbound queue is over 80 percent of its cap ({{ $labels.job }})"
+          description: >-
+            {{ $value | printf "%.0f" }} outbound requests are queued against a cap of 10,000. At
+            the cap new submits are refused. Find what is holding the queue (a paused or unreachable
+            connection, or requests waiting for an operator).
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundSubmitsRefusedQueueFull
+        # Submits are being refused because a cap is full (one submitter's 2,500 requests, the
+        # global 10,000 requests, or the 64 MiB of queued body bytes). This counter is the only
+        # place the per-submitter cap shows, since no metric carries a submitter label.
+        expr: |
+          sum by (job) (increase(yuzu_server_outbound_submit_refused_total{reason="queue_full"}[10m])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Outbound submits are being refused because the queue is full ({{ $labels.job }})"
+          description: >-
+            Outbound submits were refused with queue_full in the last 10 minutes. Read the queue
+            with GET /api/v1/outbound/requests and find what is holding it.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundSenderStalled
+        # Work is due and older than 5 minutes AND nothing was claimed for sending in the last 5
+        # minutes. The claim lease is 120 s and a send deadline 30 s, so a healthy sender claims
+        # within seconds; a long backlog drains slowly (pacing) but keeps claiming, so the second
+        # leg keeps a legitimate backlog from paging. With no leader or a dead sender thread the
+        # gauge keeps rising and nothing is claimed, so it fires. If the store cannot be read, the
+        # gauge keeps its last value, so this rule may not fire for that. It overlaps YuzuLeaderNoLeader on purpose (that one says why, this
+        # one says the effect); the runbook says to check leadership first. The due-age gauge
+        # counts only due, unexpired work, so a paused connection or an authentication hold does
+        # not raise it.
+        expr: |
+          max by (job) (yuzu_server_outbound_oldest_due_age_seconds) > 300
+          and on (job)
+          sum by (job) (increase(yuzu_server_outbound_requests_total{state="sending"}[5m])) == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The outbound sender is not claiming due work ({{ $labels.job }})"
+          description: >-
+            Outbound work has been due for {{ $value | printf "%.0f" }} seconds and nothing has been
+            claimed for sending in 5 minutes. Check yuzu_server_leader_is_leader and
+            YuzuLeaderNoLeader first, then the server log for the sender.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundAuditOwed
+        # The leader's reconcile pass runs every 30 seconds and writes the outcome audit row of a
+        # request that settled; 15 minutes of an owed row means the audit store is failing. An
+        # owed row never causes a second send (a request waiting in retry_wait is still retried as
+        # usual), but the trail is incomplete. Only the replica that currently leads
+        # is read: a former leader's gauge is frozen at its last value.
+        expr: |
+          max by (job) (
+            yuzu_server_outbound_audit_owed
+            and on (job, instance) (yuzu_server_leader_is_leader == 1)
+          ) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Outbound audit rows are owed ({{ $labels.job }})"
+          description: >-
+            {{ $value | printf "%.0f" }} outbound requests currently have an audit row that could
+            not be written, and for at least the last 15 minutes there has been at least one.
+            Check that the audit store is reachable and writable. The owed row does not cause a
+            second send; a request waiting in retry_wait is retried as usual.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundCredentialRefused
+        # A credential was refused by the vendor (the connection is then held for 15 minutes) or
+        # the server could not use it: the stored secret could not be opened or was missing, or
+        # the stored binding no longer matches the connection row (a tampered or mis-restored
+        # row). Each counter is summed to the job on its own before the three are combined,
+        # because their label sets differ.
+        expr: |
+          (sum by (job) (increase(yuzu_server_outbound_retries_total{reason="auth_failed"}[30m])) > 0)
+          or (sum by (job) (increase(yuzu_server_outbound_credential_unavailable_total[30m])) > 0)
+          or (sum by (job) (increase(yuzu_server_outbound_credential_binding_mismatch_total[30m])) > 0)
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "An outbound credential was refused or could not be used ({{ $labels.job }})"
+          description: >-
+            An outbound connection's credential was refused by the vendor or could not be used in
+            the last 30 minutes. Check the connection's credential and its status.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundRetentionPassFailed
+        # An outbound retention pass failed (the store call errored). Old requests and dedup
+        # tombstones are then not pruned until a pass succeeds; nothing is sent or lost because of
+        # it.
+        expr: |
+          sum by (job) (increase(yuzu_server_outbound_retention_passes_total{result="error"}[1h])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "An outbound retention pass failed ({{ $labels.job }})"
+          description: >-
+            An outbound retention pass ended in error in the last hour. Old requests and dedup
+            tombstones are not pruned until one succeeds. Check the database and the server log.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundRetentionDeclined
+        # A retention pass declined to delete because the clock reading was not trusted
+        # (declined_clock) or the pass has no anchor yet (declined_bootstrap). Nothing is deleted
+        # on a declined pass, and the next pass with the same facts deletes. Informational: a
+        # declined pass is the guard working.
+        expr: |
+          sum by (job) (increase(yuzu_server_outbound_retention_passes_total{result=~"declined_.*"}[24h])) > 0
+        for: 0m
+        labels:
+          severity: info
+        annotations:
+          summary: "An outbound retention pass declined to delete ({{ $labels.job }})"
+          description: >-
+            An outbound retention pass declined to delete in the last 24 hours, because the clock
+            reading was not trusted or the pass has no anchor yet. Check the host and database
+            clocks if it repeats.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"

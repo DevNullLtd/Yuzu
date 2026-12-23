@@ -1,0 +1,386 @@
+#include "outbound_connection_admin.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <expected>
+#include <initializer_list>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <yuzu/secure_zero.hpp>
+
+#include "bounded_resolver.hpp"
+#include "outbound_destination_guard.hpp"
+#include "outbound_pack.hpp"
+#include "outbound_strict_json.hpp"
+#include "outbound_url_policy.hpp"
+#include "web_utils.hpp" // audit_token
+
+namespace yuzu::server::outbound {
+namespace {
+
+using json = nlohmann::json;
+
+/// Definitions named in one audit detail, added and removed each.
+constexpr std::size_t kAuditNamedDefinitions = 8;
+/// Longest slug a refusal row keeps; a stored slug is at most 64 bytes.
+constexpr std::size_t kAuditSlugBytes = 64;
+
+[[nodiscard]] std::unexpected<BodyFault> refuse(std::string_view message) {
+    return std::unexpected(BodyFault{message});
+}
+
+/// Zeroes every string of the parsed credential object when the read ends, whatever it answered.
+struct WipeCredential {
+    json& doc;
+    explicit WipeCredential(json& d) : doc(d) {}
+    WipeCredential(const WipeCredential&) = delete;
+    WipeCredential& operator=(const WipeCredential&) = delete;
+    ~WipeCredential() { wipe(); }
+    void wipe() noexcept {
+        if (!doc.is_object())
+            return;
+        const auto it = doc.find("credential");
+        if (it == doc.end())
+            return;
+        if (auto* text = it->get_ptr<std::string*>())
+            ::yuzu::secure_zero(*text);
+        if (!it->is_object() && !it->is_array())
+            return;
+        for (auto& value : *it) {
+            if (auto* text = value.get_ptr<std::string*>())
+                ::yuzu::secure_zero(*text);
+        }
+    }
+};
+
+/// A wiping copy of `text`. The cast views the string's `char` storage as `uint8_t` (both may alias
+/// any object) for the length of the call only: SecureBuffer copies the bytes before this returns,
+/// so nothing keeps a pointer into `text`. The caller's string is not wiped here.
+[[nodiscard]] SecureBuffer buffer_of(const std::string& text) {
+    return SecureBuffer{std::span{reinterpret_cast<const std::uint8_t*>(text.data()), text.size()}};
+}
+
+/// `key` as a string, or nullptr when it is absent or not a string.
+[[nodiscard]] const std::string* string_at(const json& object, const char* key) {
+    const auto it = object.find(key);
+    return it == object.end() ? nullptr : it->get_ptr<const std::string*>();
+}
+
+[[nodiscard]] bool only_keys(const json& object, std::initializer_list<std::string_view> allowed) {
+    for (const auto& item : object.items()) {
+        if (std::ranges::find(allowed, std::string_view{item.key()}) == allowed.end())
+            return false;
+    }
+    return true;
+}
+
+[[nodiscard]] std::optional<AuthScheme> scheme_named(std::string_view text) {
+    for (std::size_t i = 0; i < static_cast<std::size_t>(AuthScheme::kCount); ++i) {
+        if (name(static_cast<AuthScheme>(i)) == text)
+            return static_cast<AuthScheme>(i);
+    }
+    return std::nullopt;
+}
+
+/// An integer in [1, max], or nullopt.
+[[nodiscard]] std::optional<std::int64_t> positive_integer(const json& value, std::int64_t max) {
+    if (!value.is_number_integer())
+        return std::nullopt;
+    if (value.is_number_unsigned()) {
+        const auto v = value.get<std::uint64_t>();
+        if (v < 1 || v > static_cast<std::uint64_t>(max))
+            return std::nullopt;
+        return static_cast<std::int64_t>(v);
+    }
+    const auto v = value.get<std::int64_t>();
+    if (v < 1 || v > max)
+        return std::nullopt;
+    return v;
+}
+
+[[nodiscard]] std::string host_port_of(const ConnectionSpec& spec) {
+    const bool v6 = spec.host.find(':') != std::string::npos;
+    return (v6 ? "[" + spec.host + "]" : spec.host) + ":" + std::to_string(spec.port);
+}
+
+[[nodiscard]] json definitions_json(const std::vector<DefinitionRef>& refs) {
+    json out = json::array();
+    for (const auto& ref : refs)
+        out.push_back(json{{"pack", ref.pack}, {"definition_id", ref.id}});
+    return out;
+}
+
+/// `pack:id` of the refs in `of` that `other` does not hold, the first few and how many more.
+[[nodiscard]] std::string difference(const std::vector<DefinitionRef>& of,
+                                     const std::vector<DefinitionRef>& other) {
+    const std::set<DefinitionRef> held(other.begin(), other.end());
+    std::string out;
+    std::size_t found = 0;
+    for (const auto& ref : of) {
+        if (held.contains(ref))
+            continue;
+        if (++found > kAuditNamedDefinitions)
+            continue;
+        if (!out.empty())
+            out += ',';
+        out += audit_token(ref.pack) + ':' + audit_token(ref.id);
+    }
+    if (found == 0)
+        return "none";
+    if (found > kAuditNamedDefinitions)
+        out += ",+" + std::to_string(found - kAuditNamedDefinitions) + "-more";
+    return out;
+}
+
+} // namespace
+
+std::expected<ConnectionRequest, BodyFault> parse_connection_body(std::string_view body,
+                                                                  BodyMode mode) {
+    auto parsed = parse_strict(body, kConnectionBodyMaxBytes);
+    if (!parsed)
+        return refuse("the body is not one JSON object with unique keys");
+    json& doc = *parsed;
+    const WipeCredential wipe{doc};
+    if (!doc.is_object())
+        return refuse("the body is not one JSON object with unique keys");
+
+    const bool replace = mode == BodyMode::Replace;
+    for (const auto& item : doc.items()) {
+        const std::string_view key = item.key();
+        if (key != "slug" && key != "host" && key != "port" && key != "path_prefix" &&
+            key != "auth_scheme" && key != "api_key_header" && key != "allowed_definitions" &&
+            key != "credential" && !(replace && key == "revision"))
+            return refuse("the body holds an unknown field");
+    }
+
+    ConnectionRequest out;
+    ConnectionSpec& spec = out.spec;
+
+    const auto* slug = string_at(doc, "slug");
+    if (slug == nullptr)
+        return refuse("slug is required and must be a string");
+    spec.slug = *slug;
+    const auto* host = string_at(doc, "host");
+    if (host == nullptr)
+        return refuse("host is required and must be a string");
+    spec.host = *host;
+
+    if (const auto it = doc.find("port"); it != doc.end()) {
+        const auto port = positive_integer(*it, 65535);
+        if (!port)
+            return refuse("port must be an integer from 1 to 65535");
+        spec.port = static_cast<std::uint16_t>(*port);
+    } else if (replace) {
+        return refuse("port is required");
+    }
+
+    if (doc.contains("path_prefix")) {
+        const auto* prefix = string_at(doc, "path_prefix");
+        if (prefix == nullptr)
+            return refuse("path_prefix must be a string");
+        spec.path_prefix = *prefix;
+    } else if (replace) {
+        return refuse("path_prefix is required");
+    }
+
+    const auto* scheme = string_at(doc, "auth_scheme");
+    const auto auth = scheme == nullptr ? std::nullopt : scheme_named(*scheme);
+    if (!auth)
+        return refuse("auth_scheme must be none, basic, bearer_static or api_key_header");
+    spec.auth = *auth;
+
+    if (doc.contains("api_key_header")) {
+        const auto* header = string_at(doc, "api_key_header");
+        if (header == nullptr)
+            return refuse("api_key_header must be a string");
+        spec.api_key_header = *header;
+    }
+
+    if (const auto it = doc.find("allowed_definitions"); it != doc.end()) {
+        constexpr std::string_view kShape =
+            "allowed_definitions must be a list of {pack, definition_id} strings";
+        if (!it->is_array())
+            return refuse(kShape);
+        // Bounded here so the list is never built past the limit validate_connection applies.
+        if (it->size() > kMaxAllowedDefinitions)
+            return refuse("allowed_definitions is limited to 256 entries");
+        for (const auto& entry : *it) {
+            if (!entry.is_object() || !only_keys(entry, {"pack", "definition_id"}))
+                return refuse(kShape);
+            const auto* pack = string_at(entry, "pack");
+            const auto* id = string_at(entry, "definition_id");
+            if (pack == nullptr || id == nullptr)
+                return refuse(kShape);
+            spec.allowed.push_back({*pack, *id});
+        }
+    } else if (replace) {
+        return refuse("allowed_definitions is required");
+    }
+
+    if (replace) {
+        const auto it = doc.find("revision");
+        const auto revision = it == doc.end()
+                                  ? std::nullopt
+                                  : positive_integer(*it, std::numeric_limits<std::int64_t>::max());
+        if (!revision)
+            return refuse("revision is required and must be a positive integer");
+        out.revision = *revision;
+    }
+
+    if (const auto it = doc.find("credential"); it != doc.end()) {
+        constexpr std::string_view kShape =
+            "credential must be an object with a string secret and an optional string user";
+        if (!it->is_object() || !only_keys(*it, {"user", "secret"}))
+            return refuse(kShape);
+        const auto* secret = string_at(*it, "secret");
+        if (secret == nullptr || (it->contains("user") && string_at(*it, "user") == nullptr))
+            return refuse(kShape);
+        BodyCredential credential;
+        credential.secret = buffer_of(*secret);
+        if (const auto* user = string_at(*it, "user"))
+            credential.user = buffer_of(*user);
+        out.credential.emplace(std::move(credential));
+    }
+    return out;
+}
+
+Refusal refusal_of(ConnectionError error) noexcept {
+    using E = ConnectionError;
+    const auto caller = [](int status, std::string_view message,
+                           std::string_view remediation = {}) {
+        return Refusal{status, message, remediation, false, true};
+    };
+    const Refusal store_unavailable{
+        503, "the outbound connection store is unavailable", {}, true, false};
+    switch (error) {
+    case E::BadSlug:
+        return caller(400, "slug must be a lower-case identifier of at most 64 characters");
+    case E::BadHost:
+        return caller(400, "host must be a lower-case DNS name or an IP address literal");
+    case E::DestinationRefused:
+        return caller(400, "destination refused: the host must be a public address");
+    case E::BadPort:
+        return caller(400, "port must be from 1 to 65535");
+    case E::BadPathPrefix:
+        return caller(400, "path_prefix must be empty or a canonical path");
+    case E::BadAuthHeader:
+        return caller(400, "api_key_header is not allowed for this auth_scheme or name");
+    case E::BadCredential:
+        return caller(400, "credential is not valid for this auth_scheme");
+    case E::CredentialRequired:
+        return caller(400, "credential is required");
+    case E::CredentialNotWanted:
+        return caller(400, "auth_scheme none takes no credential");
+    case E::UnknownDefinition:
+        return caller(400, "allowed_definitions names a definition this server does not ship");
+    case E::DuplicateDefinition:
+        return caller(400, "allowed_definitions names a definition twice");
+    case E::TooManyDefinitions:
+        return caller(400, "allowed_definitions is limited to 256 entries");
+    case E::AuthHeaderClash:
+        return caller(400, "api_key_header is also a header of an allowed definition");
+    case E::SlugImmutable:
+        return caller(400, "slug cannot be changed");
+    case E::SlugTaken:
+        return caller(409, "slug is already used by another connection");
+    case E::TooManyConnections:
+        return caller(409, "the connection limit is reached");
+    case E::Changed:
+        return caller(409, "the connection has changed since it was read",
+                      "read the connection and resend with its revision");
+    case E::NotFound:
+        return caller(404, "no such outbound connection");
+    case E::StoreUnavailable:
+    case E::CredentialUnavailable: // never returned by a REST write; the sender's codes
+    case E::CredentialMismatch:
+    case E::CredentialMissing:
+        return store_unavailable;
+    case E::DbError:
+        return {503, "the outbound connection store failed",
+                "read the connection to see whether the change was applied", true, false};
+    case E::kCount:
+        break;
+    }
+    return store_unavailable;
+}
+
+HostVerdict judge_host(const ConnectionSpec& spec, net::LookupFn lookup,
+                       const std::shared_ptr<net::ResolverPool>& pool) {
+    const auto vetted =
+        vet_delivery_destination("https://" + host_port_of(spec), DestinationPolicy::public_only(),
+                                 kHostLookupTimeout, std::move(lookup), pool);
+    switch (vetted.verdict) {
+    case DestinationVerdict::Allow:
+        return HostVerdict::Allowed;
+    case DestinationVerdict::Refused:
+        return HostVerdict::Refused;
+    case DestinationVerdict::ResolverBusy:
+        return HostVerdict::Busy;
+    case DestinationVerdict::Unresolved:
+        break;
+    }
+    return HostVerdict::Unresolved;
+}
+
+nlohmann::json connection_view(const Connection& c, const DefinitionCatalogue& catalogue) {
+    json allowed = json::array();
+    for (const auto& ref : c.spec.allowed)
+        allowed.push_back(json{{"pack", ref.pack},
+                               {"definition_id", ref.id},
+                               {"available", catalogue.find(ref.pack, ref.id) != nullptr}});
+    return json{{"id", c.id},
+                {"slug", c.spec.slug},
+                {"host", c.spec.host},
+                {"port", c.spec.port},
+                {"path_prefix", c.spec.path_prefix},
+                {"auth_scheme", std::string{name(c.spec.auth)}},
+                {"api_key_header", c.spec.api_key_header},
+                {"has_credential", c.spec.auth != AuthScheme::None},
+                {"paused", c.paused},
+                {"revision", c.revision},
+                {"allowed_definitions", std::move(allowed)},
+                {"created_at", c.created_at},
+                {"updated_at", c.updated_at}};
+}
+
+nlohmann::json connection_projection(const Connection& c) {
+    return json{{"id", c.id},
+                {"slug", c.spec.slug},
+                {"paused", c.paused},
+                {"auth_scheme", std::string{name(c.spec.auth)}},
+                {"origin", "https://" + host_port_of(c.spec)},
+                {"allowed_definitions", definitions_json(c.spec.allowed)}};
+}
+
+std::string connection_audit_detail(std::string_view cid, const ConnectionSpec& spec,
+                                    CredentialChange credential, const ConnectionSpec* before) {
+    const char* change = credential == CredentialChange::Set    ? "set"
+                         : credential == CredentialChange::Kept ? "kept"
+                                                                : "none";
+    std::string out = "cid=" + std::string{cid} + " slug=" + audit_token(spec.slug) + " " +
+                      url_audit_detail("https://" + host_port_of(spec) + spec.path_prefix) +
+                      " auth=" + std::string{name(spec.auth)} + " credential=" + change +
+                      " definitions=" + std::to_string(spec.allowed.size());
+    if (before != nullptr)
+        out += " added=" + difference(spec.allowed, before->allowed) +
+               " removed=" + difference(before->allowed, spec.allowed);
+    return out;
+}
+
+std::string refusal_audit_detail(std::string_view cid, std::string_view reason,
+                                 std::string_view slug) {
+    std::string out = "cid=" + std::string{cid} + " reason=" + std::string{reason};
+    if (!slug.empty())
+        out += " slug=" + audit_token(slug.substr(0, kAuditSlugBytes));
+    return out;
+}
+
+} // namespace yuzu::server::outbound

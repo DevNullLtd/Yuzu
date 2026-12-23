@@ -1,6 +1,6 @@
 // certificates_keystore_pkcs.hpp -- the libcrypto half of the certificates `scan` action's keystore readers
 // (ADR-3010): the PKCS#7 certificates, the PKCS#12 safe walker, the integrity checks of the Java keystores (JKS,
-// JCEKS, BKS), and KdfBudget, the work budget that stands in front of every key derivation among them. The layout of
+// JCEKS, BKS), each key derivation among them asked of the one read budget first (cert_budget.hpp). The layout of
 // JKS, JCEKS and BKS is read by the OpenSSL-free headers certificates_keystore_{java,bks}.hpp; this is the one file
 // that owns libcrypto for keystores, and tests/test_certificates_no_key_material.py names what it may call.
 //
@@ -21,7 +21,7 @@
 // string, a property or a throw (tests/test_certificates_no_key_material.py).
 //
 // KEY-DERIVATION WORK IS BOUNDED IN TOTAL. Every derivation (a PKCS#12 MAC check, each safe decrypt, the BKS
-// integrity key) goes through one wrapper whose first act is KdfBudget::admit with the iteration count READ FROM THE
+// integrity key) goes through one wrapper whose first act is Budget::admit_kdf with the iteration count READ FROM THE
 // STRUCTURE first (budgeted_verify_mac, budgeted_decrypt, budgeted_bks_mac); a scheme whose cost cannot be read that
 // way (scrypt, an unknown PBES2 key function) is never run. The lexical gate allows the derivation entry points
 // inside those wrappers only.
@@ -45,10 +45,13 @@
 // password-based decrypt calls (the password's BMPString form and the derived key and IV): the plugin cannot reach
 // those buffers, so it does not own or wipe them and no claim is made about them.
 //
-// BOUNDS. At most cd::kMaxCertsPerContainer certificates are taken from one file IN ALL: every safe's walk is given
-// the allowance the file has left, and a certificate that does not fit makes the file partial with `walk_budget`
-// (exactly the cap is complete). Every length is judged by the DER reader against the bytes that remain, so nothing
-// is allocated from a length a file claims.
+// BOUNDS. The file is one container and spends the one read budget: every bag of every safe is one nested read and every
+// certificate one delivered object (sc::kMaxCertsPerSource in all), so a certificate or a read the budget refuses ends
+// the file's walk as `partial` with the budget's reason (`resource_exhausted` at the cap, `deadline_exceeded` at the
+// action's stop), the certificates before it kept, and exactly the cap is complete. Every length is judged by the DER
+// reader against the bytes that remain, so nothing is allocated from a length a file claims. A PKCS#7 set is counted
+// before OpenSSL decodes any certificate of it: a DER one is framed (parse_pkcs7_der), and one the framing cannot read is
+// handed over only up to kPkcs7UnframedBytes.
 //
 // THE KEY ANSWER (`key.association`) is `none` only when every safe was read and every key bag could be matched: a
 // key bag with no localKeyID, a safe of another type, a certificate of another type, a nested safe, a refusal and
@@ -82,73 +85,15 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace yuzu::certificates_keystore {
 
 namespace cd = ::yuzu::certificates_discover;
+namespace sc = ::yuzu::shared::cert;
 namespace der = ::yuzu::shared::cert::der;
-
-// ---- the key-derivation work budget ----
-
-/// One derivation at most this many iterations (every real-tool default is 2,000 to 100,000).
-inline constexpr std::uint64_t kKdfMaxIterations = 1'000'000;
-/// One file's derivations together at most this many iteration units.
-inline constexpr std::uint64_t kKdfMaxTotalIterations = 3'000'000;
-/// One file at most this many encrypted safes.
-inline constexpr std::size_t kKdfMaxEncryptedSafes = 16;
-
-/// Stands in front of EVERY derivation a reader of one file makes (a PKCS#12 MAC check, each decrypt, a BKS
-/// integrity key). The reader reads the iteration count from the structure BEFORE the call and asks `admit`; a
-/// scheme whose cost cannot be read that way is never run. The first refusal is final: every later `admit` of the
-/// same file answers it again, so a reader that goes on after a refusal still derives nothing.
-class KdfBudget {
-public:
-    enum class Verdict { ok, over_bound, stopped };
-    enum class Use { check, safe }; ///< `safe` is a decrypt of one encrypted safe and counts against the safe limit
-
-    explicit KdfBudget(std::function<bool()> stop = {}) : stop_(std::move(stop)) {}
-
-    /// The checks, in this order: one derivation over the per-call limit, the file's running total, the
-    /// encrypted-safe count, then the action's stop predicate. Only `ok` is charged.
-    [[nodiscard]] Verdict admit(std::uint64_t iterations, Use use = Use::check) {
-        if (refused_)
-            return *refused_;
-        if (iterations > kKdfMaxIterations || iterations > kKdfMaxTotalIterations - total_ ||
-            (use == Use::safe && safes_ >= kKdfMaxEncryptedSafes))
-            return refuse(Verdict::over_bound);
-        if (stop_ && stop_())
-            return refuse(Verdict::stopped);
-        total_ += iterations;
-        ++derivations_;
-        if (use == Use::safe)
-            ++safes_;
-        return Verdict::ok;
-    }
-
-    /// The action's stop predicate, for a reader that has no derivation to gate but must end between two rows.
-    [[nodiscard]] const std::function<bool()>& stop() const noexcept { return stop_; }
-
-    /// How many derivations were admitted: the work actually done, since a reader derives only after an `ok`.
-    [[nodiscard]] std::size_t derivations() const noexcept { return derivations_; }
-
-    /// The refusal that ended this file's derivations, if one did.
-    [[nodiscard]] std::optional<Verdict> refused() const noexcept { return refused_; }
-
-private:
-    Verdict refuse(Verdict v) {
-        refused_ = v;
-        return v;
-    }
-
-    std::function<bool()> stop_;
-    std::uint64_t total_ = 0;
-    std::size_t safes_ = 0;
-    std::size_t derivations_ = 0;
-    std::optional<Verdict> refused_;
-};
-
 
 // ---- the passwords a keystore is tried with ----
 
@@ -199,32 +144,148 @@ inline constexpr std::array<OpenedWith, 4> kCandidates = {OpenedWith::operator_p
 
 // ---- PKCS#7 ----
 
+/// The most octets of a SignedData that framing cannot read (a BER length form, a shape the framing does not take) that
+/// OpenSSL is handed: it decodes every certificate of the set before the count is known, so its input is bounded instead.
+/// A larger one is cut as a refused allocation is, with the budget's own reason. A DER set is counted by framing and needs
+/// no such bound.
+inline constexpr std::size_t kPkcs7UnframedBytes = 1u << 20;
+
 namespace detail {
 
 struct Pkcs7Deleter {
     void operator()(PKCS7* p) const noexcept { PKCS7_free(p); }
 };
 
+/// What framing alone says of a PKCS#7: `other`, the bytes are shown not to be a ContentInfo that carries SignedData (the
+/// first octet is not a SEQUENCE's, or the contentType was read and is not signedData); `unframed`, any other bytes the
+/// framing cannot take down to the end of the certificate set (a length it cannot read, a field it does not expect), which
+/// reach OpenSSL only up to kPkcs7UnframedBytes; `framed`, a DER one whose certificate set was read whole (or has none) and
+/// `certs` holds the elements of the set, each the exact bytes of its own SEQUENCE, at most the number asked for.
+struct Pkcs7Framing {
+    enum class Kind { other, unframed, framed } kind = Kind::other;
+    std::vector<std::span<const unsigned char>> certs;
+};
+
+/// The content octets of the signedData object identifier (1.2.840.113549.1.7.2).
+inline constexpr std::array<unsigned char, 9> kSignedDataOid = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02};
+
+/// Frames a PKCS#7 without OpenSSL: ContentInfo, signedData, [0] SignedData, then the version, the digest algorithms, the
+/// encapsulated content and the optional [0] certificate set, definite lengths only, every read bounded by its parent
+/// (cert_der.hpp). At most `take` certificates are returned, so a set of any size costs that many spans and no allocation of
+/// what the set holds. Only a read that shows the bytes are no SignedData gives `other`; a field that is there and cannot
+/// be read, and a set entry that is not a SEQUENCE, give `unframed`.
+[[nodiscard]] inline Pkcs7Framing frame_pkcs7(std::span<const unsigned char> b, std::size_t take) {
+    Pkcs7Framing out;
+    if (b.empty() || b[0] != 0x30)
+        return out;
+    out.kind = Pkcs7Framing::Kind::unframed;
+    const bool indefinite = b.size() > 1 && b[1] == 0x80;
+    const auto ci = indefinite ? std::nullopt : der::read(b, 0, b.size());
+    if (!ci && !indefinite)
+        return out;
+    const auto type = der::read(b, indefinite ? 2 : ci->content_off, indefinite ? b.size() : ci->end());
+    if (!type)
+        return out;
+    if (type->constructed || !type->is_universal(der::kOid) || !std::ranges::equal(b.subspan(type->content_off, type->content_len), kSignedDataOid)) {
+        out.kind = Pkcs7Framing::Kind::other;
+        return out;
+    }
+    if (!ci)
+        return out;
+    const auto content = der::read(b, type->end(), ci->end());
+    if (!content || !content->constructed || !content->is(der::kContext, 0))
+        return out;
+    const auto sd = der::read(b, content->content_off, content->end());
+    if (!sd || !sd->constructed || !sd->is_universal(der::kSequence))
+        return out;
+    std::size_t at = sd->content_off;
+    for (const std::uint32_t tag : {der::kInteger, der::kSet, der::kSequence}) { // version, digestAlgorithms, encapContentInfo
+        const auto part = der::read(b, at, sd->end());
+        if (!part || !part->is_universal(tag))
+            return out;
+        at = part->end();
+    }
+    if (at < sd->end()) { // the field after them: the certificate set, or the one that follows it
+        const auto set = der::read(b, at, sd->end());
+        if (!set)
+            return out;
+        if (set->constructed && set->is(der::kContext, 0)) {
+            for (std::size_t p = set->content_off; p < set->end() && out.certs.size() < take;) {
+                const auto cert = der::read(b, p, set->end());
+                if (!cert || !cert->constructed || !cert->is_universal(der::kSequence)) {
+                    out.certs.clear();
+                    return out;
+                }
+                out.certs.push_back(b.subspan(cert->off, cert->end() - cert->off));
+                p = cert->end();
+            }
+        }
+    }
+    out.kind = Pkcs7Framing::Kind::framed;
+    return out;
+}
+
 } // namespace detail
 
 /// The certificates of one DER or BER PKCS#7, or nullopt when `bytes` is not a SignedData OpenSSL reads.
-/// `offset` is where the PKCS#7 starts in its file (0, or a PEM block's offset).
-[[nodiscard]] inline std::optional<cd::ParsedFile> parse_pkcs7_der(std::string_view bytes, std::uint64_t offset = 0) {
+/// `offset` is where the PKCS#7 starts in its file (0, or a PEM block's offset). Each certificate is one object of
+/// `budget`, charged with its octets: a refusal ends the set with `partial` and the budget's reason, the certificates
+/// before it kept. A certificate the caller admitted on `budget` already is listed without a second charge, a refusal
+/// notwithstanding. `admitted` names such certificates by their bytes, one entry per admission (signed_data_objects,
+/// whose walker passes over some entries of a set). `charged` counts them as the first entries of the set (the signed
+/// sniff of a DER file, parse_scan_file: its strict reader admits the outer set first and stops at the first entry it
+/// does not take).
+/// THE SET IS COUNTED BEFORE OPENSSL SEES IT. A DER SignedData is framed first (detail::frame_pkcs7): over the budget's
+/// cap of certificates, the first kMaxCertsPerSource + 1 elements are listed by their framed bytes and the refusal of the
+/// budget is the file's gap; OpenSSL is never given the blob. A SignedData the framing cannot read is handed to OpenSSL only
+/// up to kPkcs7UnframedBytes; a larger one ends the read as a refused allocation does. A blob the framing shows is no
+/// SignedData (its first octet is no SEQUENCE's, or its contentType is another) goes to OpenSSL as it is: it fails at its
+/// first element.
+[[nodiscard]] inline std::optional<cd::ParsedFile>
+parse_pkcs7_der(std::string_view bytes, std::uint64_t offset, sc::Budget& budget, std::size_t charged = 0,
+                std::unordered_multiset<std::string_view> admitted = {}) {
     if (bytes.empty() || bytes.size() > static_cast<std::size_t>(LONG_MAX))
         return std::nullopt;
+    cd::ParsedFile out;
+    // one certificate of the set, `len` octets long: listed when the budget has it admitted, or admits it now
+    const auto admit = [&](cd::FileObject& o, std::size_t i, bool encoded, std::size_t len) {
+        const auto paid = encoded ? admitted.find({reinterpret_cast<const char*>(o.der.data()), o.der.size()}) : admitted.end();
+        if (paid != admitted.end()) {
+            admitted.erase(paid);
+        } else if (i >= charged && !budget.admit_object(len)) {
+            cd::detail::push_unique(out.gaps, cd::budget_gap(budget));
+            return; // an admitted certificate can follow
+        }
+        if (!encoded) {
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
+            return;
+        }
+        o.offset = offset;
+        o.index = i;
+        out.objects.push_back(std::move(o));
+    };
+    const auto framing = detail::frame_pkcs7({reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size()}, sc::kMaxCertsPerSource + 1);
+    if (framing.kind == detail::Pkcs7Framing::Kind::framed && framing.certs.size() > sc::kMaxCertsPerSource) {
+        for (std::size_t i = 0; i < framing.certs.size(); ++i) {
+            cd::FileObject o;
+            o.der.assign(framing.certs[i]);
+            admit(o, i, true, o.der.size());
+        }
+        return out;
+    }
+    if (framing.kind == detail::Pkcs7Framing::Kind::unframed && bytes.size() > kPkcs7UnframedBytes) {
+        budget.note_memory();
+        cd::detail::push_unique(out.gaps, cd::budget_gap(budget));
+        return out;
+    }
     const unsigned char* p = reinterpret_cast<const unsigned char*>(bytes.data());
     const std::unique_ptr<PKCS7, detail::Pkcs7Deleter> p7(d2i_PKCS7(nullptr, &p, static_cast<long>(bytes.size())));
     ERR_clear_error(); // the failed decode leaves its error on this thread's queue
     if (!p7 || OBJ_obj2nid(p7->type) != NID_pkcs7_signed || p7->d.sign == nullptr)
         return std::nullopt;
-    cd::ParsedFile out;
     STACK_OF(X509)* certs = p7->d.sign->cert;
     const int n = certs ? sk_X509_num(certs) : 0;
     for (int i = 0; i < n; ++i) {
-        if (out.objects.size() >= cd::kMaxCertsPerContainer) {
-            cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
-            break;
-        }
         // sized first and encoded into the object's own buffer: no OpenSSL allocation is ever left to free by hand
         const X509* x = sk_X509_value(certs, i);
         const int len = i2d_X509(x, nullptr);
@@ -232,28 +293,28 @@ struct Pkcs7Deleter {
         if (len > 0)
             o.der.resize(static_cast<std::size_t>(len));
         unsigned char* at = o.der.data();
-        if (len <= 0 || i2d_X509(x, &at) != len) {
-            cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
-            continue;
-        }
-        o.offset = offset;
-        o.index = static_cast<std::size_t>(i);
-        out.objects.push_back(std::move(o));
+        const bool encoded = len > 0 && i2d_X509(x, &at) == len;
+        admit(o, static_cast<std::size_t>(i), encoded, len > 0 ? static_cast<std::size_t>(len) : 0);
     }
     return out;
 }
 
 /// The certificates of every `PKCS7` PEM block of `text` (the label `scan_pem` leaves alone). A block that is not
-/// base64 or not a SignedData is a gap, never a silent skip.
-[[nodiscard]] inline cd::ParsedFile parse_pkcs7_pem(std::string_view text) {
+/// base64 or not a SignedData is a gap, never a silent skip. Each block is one step and each certificate one object
+/// of `budget`, so the blocks of a file share the one cap: a refusal ends the read with the budget's reason.
+[[nodiscard]] inline cd::ParsedFile parse_pkcs7_pem(std::string_view text, sc::Budget& budget) {
     constexpr std::string_view kBegin = "-----BEGIN PKCS7-----";
     constexpr std::string_view kEnd = "-----END PKCS7-----";
     cd::ParsedFile out;
     for (std::size_t at = text.find(kBegin); at != std::string_view::npos; at = text.find(kBegin, at + kBegin.size())) {
+        if (!budget.step()) {
+            cd::detail::push_unique(out.gaps, cd::budget_gap(budget));
+            break;
+        }
         const std::size_t body = at + kBegin.size();
         const std::size_t end = text.find(kEnd, body);
         if (end == std::string_view::npos) {
-            cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
             break;
         }
         yuzu::shared::SecretBytes stripped; // the body's base64 text
@@ -262,20 +323,17 @@ struct Pkcs7Deleter {
             if (const char c = text[i]; c != ' ' && c != '\t' && c != '\r' && c != '\n')
                 stripped.push_back(c);
         const auto der = ::yuzu::shared::base64_decode<yuzu::shared::SecretBytes>(stripped.view());
-        auto parsed = der && !der->empty() ? parse_pkcs7_der(der->view(), at) : std::nullopt;
+        auto parsed = der && !der->empty() ? parse_pkcs7_der(der->view(), at, budget) : std::nullopt;
         if (!parsed) {
-            cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
             continue;
         }
-        for (cd::FileObject& o : parsed->objects) {
-            if (out.objects.size() >= cd::kMaxCertsPerContainer) {
-                cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
-                break;
-            }
+        for (cd::FileObject& o : parsed->objects)
             out.objects.push_back(std::move(o));
-        }
         for (cd::SourceStatus& g : parsed->gaps)
             cd::detail::push_unique(out.gaps, std::move(g));
+        if (!budget.ok()) // a refusal inside the block ends the file's read
+            break;
     }
     return out;
 }
@@ -305,17 +363,22 @@ struct PlainDeleter {
 
 /// JKS and JCEKS: SHA-1 over the password as UTF-16BE, the fixed string "Mighty Aphrodite" and everything before
 /// the stored value, equal to it. One pass of SHA-1 over a file that is at most the 16 MiB window per candidate:
-/// no derivation, so no budget. The candidates are tried in order, none skipped (a Java store has no "none"), and
+/// no derivation, so no KDF charge. The candidates are tried in order, none skipped (a Java store has no "none"), and
 /// the UTF-16BE form comes from OpenSSL's own conversion, so a non-ASCII password reads as it does for a PKCS#12
 /// (a byte string that is not valid UTF-8 is read as Latin-1 by that conversion, the same letters as for a PKCS#12:
-/// test_certificates_keystore_java.cpp pins it; agreement with keytool is not measured).
+/// test_certificates_keystore_java.cpp pins it; agreement with keytool is not measured). The budget is asked before
+/// each candidate, so a stop or an expired deadline hashes no further candidate (the file is not_verified, its
+/// certificates are still read, and the caller reports the refusal).
 /// Returns the candidate that matched, or not_verified.
-[[nodiscard]] inline OpenedWith verify_java_integrity(const JavaStore& store, const char* operator_password) {
+[[nodiscard]] inline OpenedWith verify_java_integrity(sc::Budget& budget, const JavaStore& store,
+                                                      const char* operator_password) {
     if (store.digest.size() != kJavaDigestBytes)
         return OpenedWith::not_verified;
     for (const OpenedWith candidate : candidates(operator_password)) {
         if (candidate == OpenedWith::no_password)
             continue;
+        if (budget.halted())
+            return OpenedWith::not_verified;
         unsigned char* raw = nullptr;
         int len = 0; // the bytes the conversion returned: the password's UTF-16BE form and its two-byte terminator
         OPENSSL_utf82uni(password_of(candidate, operator_password), -1, &raw, &len);
@@ -347,12 +410,12 @@ struct PlainDeleter {
 /// salt and the file's iteration count. The key is 20 bytes in version 2 and 2 bytes in version 1 (the 2011 writer
 /// asked for 20 BITS: read from its files, not from memory). An empty password is an empty byte string here, not
 /// the two-zero-byte string a PKCS#12 MAC uses. THE one BKS derivation: budget first.
-[[nodiscard]] inline KdfBudget::Verdict budgeted_bks_mac(KdfBudget& budget, const BksStore& store, const char* pw,
-                                                         bool& matched) {
+[[nodiscard]] inline bool budgeted_bks_mac(sc::Budget& budget, const BksStore& store, const char* pw, bool& matched) {
     matched = false;
-    const KdfBudget::Verdict verdict = budget.admit(store.iterations);
-    if (verdict != KdfBudget::Verdict::ok || store.mac.size() != kBksMacBytes || store.salt.empty())
-        return verdict;
+    if (!budget.admit_kdf(store.iterations))
+        return false;
+    if (store.mac.size() != kBksMacBytes || store.salt.empty())
+        return true;
     const std::size_t key_len = store.version == 2 ? 20 : 2;
     yuzu::shared::SecretArray<20> key; // the derived key: key_len of its 20 bytes
     yuzu::shared::SecretArray<EVP_MAX_MD_SIZE> mac; // the HMAC under the derived key
@@ -367,13 +430,13 @@ struct PlainDeleter {
                       store.signed_part.size(), mac.value.data(), &mac_len) != nullptr)
         matched = mac_len == kBksMacBytes && CRYPTO_memcmp(mac.value.data(), store.mac.data(), kBksMacBytes) == 0;
     ERR_clear_error();
-    return verdict;
+    return true;
 }
 
 /// Tries the delivered password, then the empty one and the default (a BKS store has no "none"), against a BKS
 /// file's HMAC. A budget refusal (or the action's stop) ends the check: the file is not_verified, its certificates
 /// are still read, and the caller reports the refusal.
-[[nodiscard]] inline OpenedWith verify_bks_integrity(KdfBudget& budget, const BksStore& store,
+[[nodiscard]] inline OpenedWith verify_bks_integrity(sc::Budget& budget, const BksStore& store,
                                                      const char* operator_password) {
     for (const OpenedWith candidate : candidates(operator_password)) {
         if (candidate == OpenedWith::no_password)
@@ -381,7 +444,7 @@ struct PlainDeleter {
         bool matched = false;
         // the empty candidate is an empty byte string here (null), the other candidates are C strings
         const char* pw = candidate == OpenedWith::empty_password ? nullptr : password_of(candidate, operator_password);
-        if (budgeted_bks_mac(budget, store, pw, matched) != KdfBudget::Verdict::ok)
+        if (!budgeted_bks_mac(budget, store, pw, matched))
             return OpenedWith::not_verified;
         if (matched)
             return candidate;
@@ -447,22 +510,20 @@ struct SafeCert {
 struct SafeWalk {
     std::vector<SafeCert> certs;
     std::vector<std::string> key_ids; ///< hex of the localKeyID of each key bag, bounded
-    bool capped = false;              ///< a certificate was left out: the certificate cap was reached
     bool keys_cut = false;            ///< a key bag no certificate can be matched to (no localKeyID) or more than the cap: the key answer is unknown
     bool nested = false;              ///< a safeContentsBag: not read
     bool foreign = false;             ///< a certificate bag of a type other than X.509 (an sdsi certificate): not read
 
-    /// Takes what another walk (one encrypted safe's) found. The certificates and key ids of the whole file stay
-    /// within the caller's cap: a certificate or key id that does not fit is left out and says so.
+    /// Takes what another walk (one encrypted safe's) found. The key ids of the whole file stay within the one cap: a
+    /// key id that does not fit is left out and says so (the certificates are held to the cap by the budget).
     void absorb(SafeWalk&& o) {
         std::ranges::move(o.certs, std::back_inserter(certs));
         for (std::string& k : o.key_ids) {
-            if (key_ids.size() < cd::kMaxCertsPerContainer)
+            if (key_ids.size() < sc::kMaxCertsPerSource)
                 key_ids.push_back(std::move(k));
             else
                 keys_cut = true;
         }
-        capped = capped || o.capped;
         keys_cut = keys_cut || o.keys_cut;
         nested = nested || o.nested;
         foreign = foreign || o.foreign;
@@ -497,17 +558,20 @@ inline void read_attributes(std::span<const unsigned char> b, const der::Tlv& se
     }
 }
 
-/// Walks one SafeContents (a SEQUENCE OF SafeBag), taking at most `max_certs` certificates in all (the allowance the
-/// file has left: one more is left out and `w.capped` says so). A certificate bag gives its certificate; a key bag is
-/// counted, and one with no localKeyID makes the key answer unknown; every other bag is skipped. False when the
-/// structure is not a SafeContents (also how a wrong password on a safe that has no MAC shows itself: the decrypt
-/// "succeeds" into noise).
-[[nodiscard]] inline bool walk_safe_contents(std::span<const unsigned char> b, SafeWalk& w, std::size_t max_certs) {
+/// Walks one SafeContents (a SEQUENCE OF SafeBag) under the file's `budget`: each bag is one nested read and each
+/// certificate one delivered object, charged with its octets. A refusal ends the walk with what it took kept and the
+/// budget holding the reason (the caller names it); the answer is then true, since the structure was not found
+/// malformed. A certificate bag gives its certificate; a key bag is counted, and one with no localKeyID makes the key
+/// answer unknown; every other bag is skipped. False when the structure is not a SafeContents (also how a wrong
+/// password on a safe that has no MAC shows itself: the decrypt "succeeds" into noise).
+[[nodiscard]] inline bool walk_safe_contents(std::span<const unsigned char> b, SafeWalk& w, sc::Budget& budget) {
     const auto root = der::read(b, 0, b.size());
     if (!root || !root->is_universal(der::kSequence) || root->end() != b.size())
         return false;
     der::Reader bags = der::Reader::children(b, *root);
     while (!bags.empty()) {
+        if (!budget.step())
+            return true;
         const auto bag = bags.next();
         if (!bag || !bag->is_universal(der::kSequence))
             return false;
@@ -521,7 +585,7 @@ inline void read_attributes(std::span<const unsigned char> b, const der::Tlv& se
             read_attributes(b, *attrs, friendly, key_id);
         const std::string oid = oid_text(b, *id);
         if (oid == kOidKeyBag || oid == kOidShroudedKeyBag) { // counted, never parsed
-            if (key_id && w.key_ids.size() < cd::kMaxCertsPerContainer)
+            if (key_id && w.key_ids.size() < sc::kMaxCertsPerSource)
                 w.key_ids.push_back(*key_id);
             else
                 w.keys_cut = true; // no localKeyID: no certificate can be matched to this key, so "none" is not proven
@@ -545,11 +609,9 @@ inline void read_attributes(std::span<const unsigned char> b, const der::Tlv& se
             const auto octets = o.next();
             if (!octets || !octets->is_universal(der::kOctetString))
                 return false;
-            if (w.certs.size() >= max_certs) {
-                w.capped = true;
-                return true;
-            }
             const auto der_bytes = der::content_of(b, *octets);
+            if (!budget.admit_object(der_bytes.size()))
+                return true;
             w.certs.push_back({yuzu::shared::SecretOctets(der_bytes), std::move(friendly), std::move(key_id)});
         }
     }
@@ -706,31 +768,29 @@ struct PbeInfo {
 }
 
 /// THE one PKCS#12 MAC derivation: budget first.
-[[nodiscard]] inline KdfBudget::Verdict budgeted_verify_mac(KdfBudget& budget, PKCS12* p12, const char* pw,
-                                                            std::uint64_t iterations, bool& matched) {
+[[nodiscard]] inline bool budgeted_verify_mac(sc::Budget& budget, PKCS12* p12, const char* pw, std::uint64_t iterations,
+                                              bool& matched) {
     matched = false;
-    const KdfBudget::Verdict verdict = budget.admit(iterations);
-    if (verdict != KdfBudget::Verdict::ok)
-        return verdict;
+    if (!budget.admit_kdf(iterations))
+        return false;
     matched = PKCS12_verify_mac(p12, pw, pw ? -1 : 0) == 1;
     ERR_clear_error();
-    return verdict;
+    return true;
 }
 
 /// THE one PKCS#12 safe decrypt: budget first, then the private context's `PKCS12_pbe_crypt_ex`. The plaintext is
 /// copied into `scratch` and OpenSSL's copy is cleansed and freed at once. `decrypted` is false when OpenSSL could
 /// not decrypt (a wrong password, a cipher it lacks).
-[[nodiscard]] inline KdfBudget::Verdict budgeted_decrypt(KdfBudget& budget, OSSL_LIB_CTX* ctx, const PKCS7* safe,
-                                                         std::uint64_t iterations, KdfBudget::Use use, const char* pw,
-                                                         yuzu::shared::SecretBytes& scratch, bool& decrypted) {
+[[nodiscard]] inline bool budgeted_decrypt(sc::Budget& budget, OSSL_LIB_CTX* ctx, const PKCS7* safe,
+                                          std::uint64_t iterations, sc::KdfUse use, const char* pw,
+                                          yuzu::shared::SecretBytes& scratch, bool& decrypted) {
     decrypted = false;
-    const KdfBudget::Verdict verdict = budget.admit(iterations, use);
-    if (verdict != KdfBudget::Verdict::ok)
-        return verdict;
+    if (!budget.admit_kdf(iterations, use))
+        return false;
     const PKCS7_ENC_CONTENT* enc = safe->d.encrypted->enc_data;
     const ASN1_OCTET_STRING* cipher = enc->enc_data;
     if (cipher == nullptr || cipher->length <= 0)
-        return verdict;
+        return true;
     unsigned char* raw = nullptr;
     int plain_len = 0;
     const bool crypted = PKCS12_pbe_crypt_ex(enc->algorithm, pw, pw ? -1 : 0, cipher->data, cipher->length, &raw, &plain_len,
@@ -742,7 +802,7 @@ struct PbeInfo {
         decrypted = true;
     }
     ERR_clear_error();
-    return verdict;
+    return true;
 }
 
 } // namespace detail
@@ -753,11 +813,12 @@ struct PbeInfo {
 ///   keystore_locked          an encrypted safe no candidate password opened (its certificates are not read)
 ///   legacy_cipher_unavailable  a safe that needs the legacy provider, never decrypted
 ///   format_unsupported       a key function whose cost cannot be read, or an unknown cipher
-///   kdf_over_bound           the budget refused a derivation (the file's walk ends there)
+///   kdf_over_bound           one derivation asked for more than the per-call limit (the file's walk ends there)
+///   resource_exhausted       the file passed the budget's cap on certificates, nested reads or octets, or its
+///                            derivations passed their total or their safe count (the walk ends there)
 ///   deadline_exceeded        the action's stop predicate ended the file's walk
 ///   unreadable_file          a structure that does not parse
-///   walk_budget              more certificates than the cap
-[[nodiscard]] inline std::optional<cd::ParsedFile> parse_pkcs12(std::string_view bytes, KdfBudget& budget,
+[[nodiscard]] inline std::optional<cd::ParsedFile> parse_pkcs12(std::string_view bytes, sc::Budget& budget,
                                                                 yuzu::shared::SecretBytes& scratch, const char* operator_password) {
     if (bytes.empty() || bytes.size() > static_cast<std::size_t>(LONG_MAX))
         return std::nullopt;
@@ -773,19 +834,19 @@ struct PbeInfo {
     const std::unique_ptr<STACK_OF(PKCS7), detail::SafesDeleter> safes(PKCS12_unpack_authsafes(p12.get()));
     ERR_clear_error();
     cd::ParsedFile out;
-    const auto gap = [&](std::string_view state, std::string_view reason) {
-        cd::detail::push_unique(out.gaps, {std::string(state), std::string(reason)});
+    const auto gap = [&](cd::CoverageState state, cd::Reason reason) {
+        cd::detail::push_unique(out.gaps, {state, reason});
     };
     if (!safes) {
-        gap("partial", "unreadable_file");
+        gap(cd::CoverageState::partial, "unreadable_file");
         return out;
     }
 
     // the password: the MAC says which candidate opens the file
     bool refused = false;
-    const auto note_refusal = [&](KdfBudget::Verdict v) {
+    const auto note_refusal = [&] {
         refused = true;
-        gap("partial", v == KdfBudget::Verdict::stopped ? "deadline_exceeded" : "kdf_over_bound");
+        gap(cd::CoverageState::partial, cd::reason_of(budget.stopped()));
     };
     const bool has_mac = PKCS12_mac_present(p12.get()) == 1;
     std::optional<OpenedWith> password; // the candidate that opens the safes, once known
@@ -794,15 +855,14 @@ struct PbeInfo {
         const detail::PbeInfo mac = detail::mac_info(p12.get());
         mac_unreadable = mac.kind != detail::PbeKind::supported;
         if (mac_unreadable)
-            gap("partial", "format_unsupported");
+            gap(cd::CoverageState::partial, "format_unsupported");
         for (const OpenedWith candidate : candidates(operator_password)) {
             if (mac_unreadable)
                 break;
             bool matched = false;
-            if (const auto v = detail::budgeted_verify_mac(budget, p12.get(), password_of(candidate, operator_password),
-                                                           mac.iterations, matched);
-                v != KdfBudget::Verdict::ok) {
-                note_refusal(v);
+            if (!detail::budgeted_verify_mac(budget, p12.get(), password_of(candidate, operator_password), mac.iterations,
+                                             matched)) {
+                note_refusal();
                 break;
             }
             if (matched) {
@@ -814,24 +874,24 @@ struct PbeInfo {
     bool guessed = false; // no MAC: the candidates were tried once, on the first encrypted safe
     detail::SafeWalk walk;
     bool all_read = !refused;
-    for (int i = 0; i < sk_PKCS7_num(safes.get()) && !refused && !walk.capped; ++i) {
+    for (int i = 0; i < sk_PKCS7_num(safes.get()) && !refused; ++i) {
         PKCS7* safe = sk_PKCS7_value(safes.get(), i);
         const int type = OBJ_obj2nid(safe->type);
         if (type == NID_pkcs7_data && safe->d.data != nullptr) {
             if (!detail::walk_safe_contents({safe->d.data->data, static_cast<std::size_t>(safe->d.data->length)}, walk,
-                                            cd::kMaxCertsPerContainer)) {
-                gap("partial", "unreadable_file");
+                                            budget)) {
+                gap(cd::CoverageState::partial, "unreadable_file");
                 all_read = false;
             }
         } else if (type == NID_pkcs7_encrypted && safe->d.encrypted != nullptr && safe->d.encrypted->enc_data != nullptr) {
             const detail::PbeInfo info = detail::pbe_info(safe->d.encrypted->enc_data->algorithm);
             if (info.kind != detail::PbeKind::supported) {
-                gap("partial", info.kind == detail::PbeKind::legacy_cipher ? "legacy_cipher_unavailable" : "format_unsupported");
+                gap(cd::CoverageState::partial, info.kind == detail::PbeKind::legacy_cipher ? cd::Reason{"legacy_cipher_unavailable"} : cd::Reason{"format_unsupported"});
                 all_read = false;
                 continue;
             }
             if (!password && (has_mac || guessed)) { // no candidate opens this file's safes
-                gap("partial", mac_unreadable ? "format_unsupported" : "keystore_locked");
+                gap(cd::CoverageState::partial, mac_unreadable ? cd::Reason{"format_unsupported"} : cd::Reason{"keystore_locked"});
                 all_read = false;
                 continue;
             }
@@ -840,19 +900,18 @@ struct PbeInfo {
                                                                : candidates(operator_password);
             for (std::size_t t = 0; t < tries.size() && !opened; ++t) {
                 bool decrypted = false;
-                const auto v = detail::budgeted_decrypt(budget, ctx.get(), safe, info.iterations,
-                                                        t == 0 ? KdfBudget::Use::safe : KdfBudget::Use::check,
-                                                        password_of(tries[t], operator_password), scratch, decrypted);
-                if (v != KdfBudget::Verdict::ok) {
-                    note_refusal(v);
+                if (!detail::budgeted_decrypt(budget, ctx.get(), safe, info.iterations,
+                                              t == 0 ? sc::KdfUse::safe : sc::KdfUse::check,
+                                              password_of(tries[t], operator_password), scratch, decrypted)) {
+                    note_refusal();
                     all_read = false;
                     break;
                 }
-                // a fresh walk per attempt (a wrong password that half-parses never pollutes the file's walk), given
-                // the certificate allowance the file has left
+                // a fresh walk per attempt (a wrong password that half-parses never pollutes the file's walk), under
+                // the file's one budget
                 detail::SafeWalk probe;
                 if (decrypted && detail::walk_safe_contents({reinterpret_cast<const unsigned char*>(scratch.data()), scratch.size()},
-                                                            probe, cd::kMaxCertsPerContainer - walk.certs.size())) {
+                                                            probe, budget)) {
                     opened = true;
                     if (!password)
                         password = tries[t];
@@ -861,20 +920,20 @@ struct PbeInfo {
             }
             guessed = guessed || !has_mac;
             if (!opened && !refused) {
-                gap("partial", has_mac ? "unreadable_file" : "keystore_locked");
+                gap(cd::CoverageState::partial, has_mac ? cd::Reason{"unreadable_file"} : cd::Reason{"keystore_locked"});
                 all_read = false;
             }
         } else { // a safe of any other type (enveloped, signed, ...) is not read: the walk is not whole
-            gap("partial", "format_unsupported");
+            gap(cd::CoverageState::partial, "format_unsupported");
+            all_read = false;
+        }
+        if (!budget.ok() && !refused) { // a certificate or a read the budget refused, and so was whatever follows: nothing after it is known
+            note_refusal();
             all_read = false;
         }
     }
-    if (walk.capped) { // a certificate was left out, and so was whatever follows: nothing after the cap is known
-        gap("partial", "walk_budget");
-        all_read = false;
-    }
     if (walk.nested || walk.foreign) {
-        gap("partial", "format_unsupported");
+        gap(cd::CoverageState::partial, "format_unsupported");
         all_read = false;
     }
 

@@ -31,7 +31,7 @@
 /// exclusion, the same `response.forensics.read` audit row). The tier of a stored row is decided
 /// when it is read, by the plugin that wrote it. Dispatch is judged on the row's own securable, parameter escalation
 /// and gate, so none of this changes who can launch an action. There is no second read tier and no second permission
-/// check; `tests/test_file_search_read_tier_tripwire.py` pins the flag to this fragment.
+/// check; `tests/test_stored_row_tier_tripwire.py` pins the flag to this fragment.
 namespace yuzu::server::capdecls {
 
 namespace detail {
@@ -127,7 +127,7 @@ inline constexpr std::array<CommandCapability, 7> kPluginActionCatalogueCertific
         // keystores (ADR-3010 D12), and reports the certificates in them. It writes nothing, never parses or
         // returns a private key and fetches no secret. Gated AdminOrApproval like `scan`, at High risk: it opens
         // files on every local disk nobody named. It declares `cursor` as its continuation parameter, like
-        // `file_search.search`: the sealed cursor is agent-issued and checked by the agent (a sealed token under
+        // `files.search`: the sealed cursor is agent-issued and checked by the agent (a sealed token under
         // the walk's own label, bound to this walk's request and plan), the server never retains it
         // (`kUnretainedInstructionParamKeys`), so one approval covers the slices of one walk for the cover
         // window and no approval record holds a resume token.

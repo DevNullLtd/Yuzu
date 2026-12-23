@@ -324,9 +324,8 @@ TEST_CASE("build_linux_disk_rows: missing removable/rotational files -> unknown 
 TEST_CASE("build_linux_disk_rows: loop/ram/zram/dm/md/sr/fd devices are excluded",
           "[hardware][linux][disks]") {
     FakeSysfs fs;
-    for (const std::string& name :
-         {"loop0", "ram0", "zram0", "dm-0", "md0", "sr0", "fd0"}) {
-        fs.files["/sys/block/" + name + "/size"] = "2097152"; // nonzero, would otherwise pass
+    for (const char* name : {"loop0", "ram0", "zram0", "dm-0", "md0", "sr0", "fd0"}) {
+        fs.files["/sys/block/" + std::string{name} + "/size"] = "2097152"; // nonzero, would otherwise pass
     }
     auto rows =
         build_linux_disk_rows({"loop0", "ram0", "zram0", "dm-0", "md0", "sr0", "fd0"}, fs.reader(),

@@ -13,6 +13,7 @@
 #include "session_helper.hpp"
 #include "session_stream_state.hpp"
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <session_bridge_wire.hpp>
 #include <yuzu/agent/command_dedup_store.hpp>
@@ -1285,9 +1286,9 @@ TEST_CASE("session bridge: a survey is stored, started in every session and answ
     CHECK(has_line(done, "user|CORP\\adoe"));
     CHECK(std::ranges::count(done.lines, "status|answered") == 2);
     CHECK(std::ranges::count(done.lines, "answer|yes") == 2);
-    // The delivery trail: written before each form was shown, and the way each one ended.
-    const std::string shown = "trail|shown " + stream::utc_text(created);
-    CHECK(std::ranges::count(done.lines, shown) == 2);
+    // The delivery trail: written before each form was sent to a helper, and the way each one ended.
+    const std::string requested = "trail|requested " + stream::utc_text(created);
+    CHECK(std::ranges::count(done.lines, requested) == 2);
     CHECK(std::ranges::count(done.lines, "trail|closed answered " + stream::utc_text(created)) == 2);
 
     SECTION("the same survey is found by its command id") {
@@ -1573,7 +1574,7 @@ TEST_CASE("session bridge: a collector, one greeting per helper, and the reads i
         for (const auto& start : second->sent_of<wire::StreamStart>())
             CHECK(start.second.kv == std::vector<wire::KeyValue>{{"pref", "two"}});
         const auto lines = h.result_of(a).lines;
-        CHECK(std::ranges::count_if(lines, [](const auto& l) { return l.starts_with("trail|re_shown"); }) == 1);
+        CHECK(std::ranges::count_if(lines, [](const auto& l) { return l.starts_with("trail|re_requested"); }) == 1);
         CHECK(std::ranges::any_of(lines, [](const auto& l) { return l.find(" disconnect") != std::string::npos; }));
     }
 }
@@ -1649,7 +1650,7 @@ TEST_CASE("session bridge: a store that cannot be written keeps nothing and show
         advance(5s);
         h.bridge->poke();
         REQUIRE(wait_stream_starts(h.backend->pipe(0), 1));
-        CHECK(has_line(h.result_of(id), "trail|shown " + stream::utc_text(test_wall())));
+        CHECK(has_line(h.result_of(id), "trail|requested " + stream::utc_text(test_wall())));
     }
     SECTION("an outcome the store will not take is held, and the collector is not restarted") {
         const std::string id = stream_id_in(h.defer());
@@ -1793,6 +1794,35 @@ TEST_CASE("session bridge: a member waiting for a sign-in is looked for every fi
     signed_in = true;
     advance(301s);
     CHECK(h.cancel_of(other).lines[1] == "state|cancelled");
+    REQUIRE(yuzu::test::spin_until([&] { return h.backend->starts() == 1; }, kHang));
+    REQUIRE(wait_stream_starts(h.backend->pipe(0), 1));
+    CHECK(h.backend->started.at(0).account == "CORP\\late");
+    CHECK(h.backend->started.at(0).session_id == 2);
+}
+
+TEST_CASE("session bridge: a poke with no session change starts no survey member, and one after it starts the waiting member at once",
+          "[session_bridge][stream][reconcile]") {
+    // The macOS console-user watch calls poke() on every change of the console user; the 300 s relist is
+    // only its backstop. Nothing here advances the clock.
+    Harness h{SessionListing{ListingState::usable, {{1, "CORP\\jsmith", kSidA}}}};
+    std::atomic<int> lists{0};
+    std::atomic<bool> signed_in{false};
+    h.backend->on_list = [&] {
+        ++lists;
+        h.backend->listing.targets = {{1, "CORP\\jsmith", kSidA}};
+        if (signed_in)
+            h.backend->listing.targets.push_back({2, "CORP\\late", kSidB});
+    };
+    REQUIRE_FALSE(stream_id_in(h.defer({{"session_user", "CORP\\late"}}, "cmd-late")).empty());
+    REQUIRE(yuzu::test::spin_until([&] { return lists >= 2; }, kHang)); // the creation's look and the bridge's own
+
+    const int before = lists;
+    h.bridge->poke(); // nobody signed in or out
+    REQUIRE(yuzu::test::spin_until([&] { return lists > before; }, kHang)); // the poke made it look again
+    CHECK(h.backend->starts() == 0);
+
+    signed_in = true;
+    h.bridge->poke();
     REQUIRE(yuzu::test::spin_until([&] { return h.backend->starts() == 1; }, kHang));
     REQUIRE(wait_stream_starts(h.backend->pipe(0), 1));
     CHECK(h.backend->started.at(0).account == "CORP\\late");
@@ -2514,7 +2544,11 @@ TEST_CASE("session bridge: a purge of rows that are already gone clears them fro
 
 TEST_CASE("session bridge: the least that fits 500 surveys and 32 MiB, and no more",
           "[session_bridge][stream][capacity]") {
-    // A real store, in memory (no disk, no clock): 500 records of about 66 KB each.
+    // A real store, in memory (no disk, no clock): 500 records of about 66 KB each. Their ids start
+    // with "f", which the counting test_random() never produces (its ids start with sixteen zeros):
+    // a new survey must never overwrite one of these, or the store holds one record fewer than
+    // the test expects, and which limit is reached depends on how many ids earlier cases took
+    // (#10023).
     auto kv = KvStore::open(":memory:");
     REQUIRE(kv);
     g_clock_offset = 0;
@@ -2522,7 +2556,7 @@ TEST_CASE("session bridge: the least that fits 500 surveys and 32 MiB, and no mo
     std::vector<std::string> ids;
     std::size_t total = 0;
     for (int i = 0; i < 500; ++i) {
-        ids.push_back(std::format("{:032x}", i + 1));
+        ids.push_back(std::format("f{:031x}", i + 1));
         auto rec = stream::make_record(ids.back(), "", "survey_plugin", "ask", "ask_collector", {},
                                        {{.account = "CORP\\jsmith", .user_key = kSidA}}, now - 7200, 10);
         rec.members[0].state = stream::MemberState::answered;
@@ -2573,9 +2607,11 @@ TEST_CASE("session bridge: the least that fits 500 surveys and 32 MiB, and no mo
     CHECK(result(*bridge, ids.front()).lines[1] == "state|complete");
     bridge.reset();
 
-    // One record purged: the room left is what the exact total says, and not a byte more.
-    REQUIRE(kv->del_keys("__bridge__", {"stream/" + ids[7]}) == 1);
-    const std::uint64_t after = exact - listed->at(7).bytes; // the keys are sorted: ids[7] is 8th
+    // Two records purged, so that 499 are stored once the survey that fits is in and the last
+    // refusal can only be the byte limit. The room left is what the exact total says, and not a
+    // byte more.
+    REQUIRE(kv->del_keys("__bridge__", {"stream/" + ids[7], "stream/" + ids[8]}) == 2);
+    const std::uint64_t after = exact - listed->at(7).bytes - listed->at(8).bytes; // sorted keys
     const std::size_t left = stream::kMaxRetainedBytes - static_cast<std::size_t>(after);
     const std::size_t members_that_fit = (left - 4096) / stream::kMemberGrowthMax;
     REQUIRE(members_that_fit >= 1);
@@ -2593,10 +2629,13 @@ TEST_CASE("session bridge: the least that fits 500 surveys and 32 MiB, and no mo
     CHECK(too_big.provenance == "bridge:store_full");
     const auto after_big = kv->list_keys_sized("__bridge__", "stream/");
     REQUIRE(after_big);
-    CHECK(after_big->size() == 499); // the refusal stored nothing and evicted nothing
+    CHECK(after_big->size() == 498); // the refusal stored nothing and evicted nothing
     bridge.reset();
     bridge = make(users(members_that_fit));
     CHECK(defer(*bridge, "cmd-fits").rc == 0);
+    const auto after_fits = kv->list_keys_sized("__bridge__", "stream/");
+    REQUIRE(after_fits);
+    CHECK(after_fits->size() == 499); // stored beside the others, overwriting none
     // And now there is no room for even one more.
     bridge.reset();
     bridge = make(users(2));
@@ -2725,7 +2764,7 @@ constexpr const char* kPluginExt = ".so";
 
 std::filesystem::path fixture_path(std::string_view base_name) {
     std::filesystem::path directory;
-    if (const auto* build_root = std::getenv("MESON_BUILD_ROOT"))
+    if (const auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT"))
         directory = std::filesystem::path{build_root} / "tests";
     else
         directory = current_executable_path().parent_path();

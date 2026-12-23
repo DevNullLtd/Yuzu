@@ -1,7 +1,7 @@
 /**
  * file_search_volume_plan.hpp -- the volume plan of an on-demand disk search and the path rules it shares with the
  * rows of a search. Pure: it reads a mount table the caller already parsed, never the filesystem. It lives in
- * agents/shared so a second plugin that walks local disks plans them with the same rule; the file_search plugin
+ * agents/shared so a second plugin that walks local disks plans them with the same rule; the files plugin
  * re-exports every name (file_search_rows.hpp, file_search_volumes.hpp) and keeps its own fsv1 cursor, which binds
  * a search to the plan's hashes.
  *

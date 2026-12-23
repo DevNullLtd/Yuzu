@@ -8,7 +8,9 @@ Owner: `server/core/src/outbound_pack.{hpp,cpp}` (`parse_pack`, `load_packs`). W
 may hold is judged by `validate_definitions`; the rules are in
 [`outbound-delivery-contract.md`](outbound-delivery-contract.md).
 
-No pack ships yet, and nothing sends a request.
+One pack ships, [`servicenow_table`](outbound-servicenow-pack.md). A request is sent only when an
+administrator has created a connection that allows one of its definitions and has submitted a request
+for it.
 
 ## Adding a pack
 
@@ -32,12 +34,12 @@ the outbound engine disabled. The log line is:
 
 `<fault>` is a `PackFaultCode` name, `<place>` a path of key or member names and array indexes, `<id>` the definition id when it is a valid identifier (else empty), and `<detail>` the
 JSON fault or definition fault name when there is one (else `none`). Apart from that id, no value
-and no unknown key from the pack is logged. With no shipped pack the server starts as before and logs that 0 packs
-were validated.
+and no unknown key from the pack is logged. On success the server logs how many shipped
+packs were validated.
 
 ## Schema
 
-Apart from the placeholder keys `$var` and `$wire_key`, the keys inside a definition are the member
+Apart from the placeholder keys `$var`, `$wire_key` and `$request_id`, the keys inside a definition are the member
 names of the definition model, except `window_seconds` (the member is `window`) and
 `guarantee.class` (the model holds the class as the declaration's type). Enumerator values
 are the registry names, exact case. Every object refuses a key that is not listed for it. Nothing
@@ -66,7 +68,7 @@ and inside a body template (not as the whole template).
 | `path_segments` | array of Part | optional | at most 32 |
 | `query` | array of `{name, value: Part}` | optional | at most 32 |
 | `headers` | array of `{name, value: array of Part}` | optional | at most 32 headers, 16 parts each, worst-case value 4,096 bytes; `value` may be empty |
-| `body_template` | any JSON but a root `null` | optional | placeholders `{"$var":"<name>"}` and `{"$wire_key":true}`; at most 256 KiB serialised |
+| `body_template` | any JSON but a root `null` | optional | placeholders `{"$var":"<name>"}`, `{"$wire_key":true}` and `{"$request_id":true}` (the last in a body leaf only); at most 256 KiB serialised |
 | `variables` | array of Variable | optional | at most 32; each must be used |
 | `rules` | array of Rule | optional | at most 32 |
 | `not_processed` | array of integers | optional | at most 16, mutation only; allow-listed 4xx except 401 and 429; no repeats |
@@ -75,7 +77,10 @@ and inside a body template (not as the whole template).
 
 **Part** (a path segment, a query value, an element of a header value): a JSON string is a constant
 (at most 256 bytes); an object with exactly one key is a placeholder, `{"$var":"<name>"}` or
-`{"$wire_key":true}`.
+`{"$wire_key":true}`. `{"$request_id":true}` is not a Part placeholder: it is accepted only as a whole
+leaf of the body template, where the renderer writes the Yuzu request id as a string, for the
+vendor to store as a trace. Its value must be `true`. It needs no variable, no guarantee class and
+no `pack_format` or registry change.
 
 **Variable**: `name`, `type` (`string`, `integer`, `boolean`) and `data_class` (`operational`,
 `personal`) are required. A `string` also requires `max_len` (1 to 4096); an `integer` requires

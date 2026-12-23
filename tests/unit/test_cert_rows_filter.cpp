@@ -27,6 +27,7 @@
 #include <cert_jwk.hpp>
 #include <cert_openpgp.hpp>
 #include <cert_request.hpp>
+#include "cert_budget_shims.hpp"
 #include <cert_revocation.hpp>
 #include <cert_signed_relatives.hpp>
 #include <cert_ssh.hpp>
@@ -135,7 +136,7 @@ std::string kind_of(const std::string& row) {
 
 cert::ObjectRecord decode(const std::string& hex, std::optional<std::int64_t> as_of = std::nullopt) {
     const Bytes b = from_hex(hex);
-    return yuzu::certificates_x509::decode_x509({b.data(), b.size()}, as_of);
+    return yuzu::cert_x509::decode_x509({b.data(), b.size()}, as_of);
 }
 
 cert::Occurrence an_occurrence() {
@@ -443,17 +444,64 @@ TEST_CASE("cert_rows: no row exceeds kMaxRowBytes, and a fresh slice always has 
     CHECK(cov.size() <= cert::kCoverageRowBytes);
 }
 
+TEST_CASE("cert_rows: a coverage row carries every reason the source met, counted, and its unit is sanitised",
+          "[cert_rows]") {
+    cert::CoverageTally t;
+    t.add(cert::CoverageState::partial, "read_failed");
+    t.add(cert::CoverageState::inaccessible, "permission_denied");
+    t.add(cert::CoverageState::partial, "read_failed");
+    CHECK(cert::coverage_row("linux:/etc/ssl", "file", cert::token(t.state()), t.reasons(), 4) ==
+          "coverage|linux:/etc/ssl|file|partial|read_failed*2,permission_denied|objects=4");
+
+    // a ninth distinct reason stands for itself as `more_reasons`, and the widest tally still fits the reservation
+    cert::CoverageTally worst;
+    std::size_t n = 0;
+    for (const auto r : cert::kReasons) {
+        if (n++ == 8)
+            break;
+        worst.add(cert::CoverageState::partial, *cert::reason_from(r), 4294967295u);
+    }
+    worst.add(cert::CoverageState::partial, *cert::reason_from(cert::kReasons[8]));
+    REQUIRE(worst.more());
+    const std::string cov = cert::coverage_row(std::string(5000, '|'), std::string(500, 'x'), "not_attempted",
+                                               worst.reasons(), 18446744073709551615ull, std::string(500, '|'));
+    CHECK(cov.size() <= cert::kCoverageRowBytes);
+    CHECK(worst.reasons().size() <= cert::kMaxReasonsListBytes);
+    CHECK(worst.reasons().ends_with(",more_reasons"));
+
+    // a unit that is not a token cannot add a column or a line
+    CHECK(cert::coverage_row("a", "file", "complete", "", 2, "ro|ws\nx") == "coverage|a|file|complete|-|ro\\|ws x=2");
+}
+
+TEST_CASE("cert_rows: a gap row names the source, the reason and the place, and clamps the place", "[cert_rows]") {
+    CHECK(cert::gap_row("walk:/home", "permission_denied", "/home/jsmith/b.pem") ==
+          "gap|walk:/home|permission_denied|/home/jsmith/b.pem");
+    CHECK(cert::gap_row("walk:/home", "unreadable_file", "/a|b\nc") == "gap|walk:/home|unreadable_file|/a\\|b c");
+    const std::string longest = cert::gap_row(std::string(5000, '|'), std::string(500, 'x'), std::string(5000, '|'));
+    CHECK(longest.size() <= cert::kMaxRowBytes);
+    CHECK(cert::gap_row("a", "r", std::string(cert::kMaxGapAtBytes + 100, 'p')).size() ==
+          std::string("gap|a|r|").size() + cert::kMaxGapAtBytes);
+    CHECK(std::ranges::count(cert::kRowKinds, std::string_view{"gap"}) == 1);
+}
+
 TEST_CASE("cert_rows: the coverage, cursor and trailer rows have the stated shapes", "[cert_rows]") {
     CHECK(cert::coverage_row("win:LocalMachine\\Root", "machine", "complete", "", 12) ==
           "coverage|win:LocalMachine\\Root|machine|complete|-|objects=12");
     CHECK(cert::coverage_row("linux:/etc/ssl/certs", "trust", "inaccessible", "permission_denied", 0) ==
           "coverage|linux:/etc/ssl/certs|trust|inaccessible|permission_denied|objects=0");
     CHECK(cert::cursor_row("cd1.abc.def") == "cursor|cd1.abc.def");
-    CHECK(cert::trailer_row("ok", "", 3, "0123456789abcdef", std::nullopt, true) ==
-          "discover|ok|-|seq=3|q=01234567|as_of=-|coverage=complete");
-    CHECK(cert::trailer_row("invalid", "bad_cursor", 0, "deadbeef", 1767225600, false) ==
-          "discover|invalid|bad_cursor|seq=0|q=deadbeef|as_of=2026-01-01T00:00:00Z|coverage=partial");
-    CHECK(cert::kRowKinds.size() == 11);
+    CHECK(cert::trailer_row("discover", "ok", "", 3, "0123456789abcdef", std::nullopt, {true, 0, 0}) ==
+          "discover|ok|-|seq=3|q=01234567|as_of=-|coverage=complete|gaps=0|not_attempted=0");
+    CHECK(cert::trailer_row("discover", "invalid", "bad_cursor", 0, "deadbeef", 1767225600, {}) ==
+          "discover|invalid|bad_cursor|seq=0|q=deadbeef|as_of=2026-01-01T00:00:00Z|coverage=partial|gaps=0|not_attempted=0");
+    // protocols has no time: as_of is "-"; a finished plan is complete only with both counts zero
+    CHECK(cert::trailer_row("protocols", "ok", "", 2, "00ff00ff", std::nullopt, {true, 2, 1}) ==
+          "protocols|ok|-|seq=2|q=00ff00ff|as_of=-|coverage=partial|gaps=2|not_attempted=1");
+    CHECK(cert::trailer_row("protocols", "ok", "", 2, "00ff00ff", std::nullopt, {true, 0, 1}).contains("|coverage=partial|"));
+    CHECK(cert::trailer_row("protocols", "ok", "", 2, "00ff00ff", std::nullopt, {true, 1, 0}).contains("|coverage=partial|"));
+    CHECK(cert::trailer_row("protocols", "ok", "", 2, "00ff00ff", std::nullopt, {false, 0, 0}).contains("|coverage=partial|")); // more slices follow
+    CHECK(cert::trailer_row("protocols", "ok", "", 2, "00ff00ff", std::nullopt, {true, 0, 0}).contains("|coverage=complete|"));
+    CHECK(cert::kRowKinds.size() == 12);
 }
 
 TEST_CASE("cert_rows: every key in the table is matched by at least one predicate", "[cert_rows][cert_filter]") {
@@ -537,7 +585,7 @@ TEST_CASE("cert_rows: the key table is the closed set of keys a decode emits", "
         for (const auto& c : split.certs)
             for (const auto& f : cert::decode_openpgp({reinterpret_cast<const unsigned char*>(c.bytes.data()), c.bytes.size()},
                                                       [](std::span<const unsigned char> d) {
-                                                          return yuzu::certificates_x509::detail::digest_hex(EVP_sha1(), d);
+                                                          return yuzu::cert_x509::digest_hex(EVP_sha1(), d);
                                                       }).fields)
                 emitted.insert(f.key);
     }
@@ -555,7 +603,7 @@ TEST_CASE("cert_rows: the key table is the closed set of keys a decode emits", "
     // the decoders of the relatives: every record is an accepted object, and its keys are the table's
     for (const auto& rec : relative_records()) {
         INFO("relative " << rec.id);
-        REQUIRE(rec.walked_as_certificate);
+        REQUIRE(rec.walked_as_object);
         for (const auto& f : rec.fields)
             emitted.insert(f.key);
     }

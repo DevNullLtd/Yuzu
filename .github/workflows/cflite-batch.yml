@@ -4,7 +4,8 @@
 #
 #   batch    - fuzzes ALL targets on a longer budget and UPLOADS the evolved
 #              corpus as repository artifacts (cifuzz-corpus-<target>).
-#              Later PR runs download these by name - the artifact search is
+#              Later runs fetch these by name
+#              (scripts/ci/cflite_fetch_corpora.py) - artifact search is
 #              repository-wide, so cross-workflow sharing works on the
 #              built-in GITHUB_TOKEN alone.
 #   coverage - replays that corpus under a coverage build and publishes
@@ -47,7 +48,7 @@
 # this cadence is a reason to revisit that constant); if 90 quiet days ever
 # pass, the corpus and coverage report
 # expire and the system degrades to seeds + keep-all pruning until the next
-# batch run - visible only as the download-miss warnings in the job logs.
+# batch run - visible only as "no stored corpus" notices on the runs.
 # A dedicated storage repo was considered and rejected: it needs admin
 # (new repo + PAT + secret), and the cifuzz git filestore full-clones the
 # storage repo in both action containers on every PR run.
@@ -66,9 +67,10 @@ on:
     # KEEP IN SYNC with cflite-pr.yml's paths (and .clusterfuzzlite/build.sh).
     paths:
       - 'agents/shared/file_search_*'
-      - 'agents/plugins/file_search/src/file_search_*'
+      - 'agents/plugins/files/src/file_search_*'
       - 'agents/plugins/components/src/component_walk*'
       - 'agents/shared/fs_walk*'
+      - 'agents/shared/fs_read*'
       - 'agents/shared/base64*'
       - 'agents/shared/wire_utf8*'
       - 'agents/shared/session_bridge_wire*'
@@ -86,7 +88,9 @@ on:
       - 'agents/shared/cert_signed_relatives*'
       - 'agents/shared/cert_efi_siglist*'
       - 'agents/plugins/certificates/src/certificates_keystore_*'
+      - 'agents/plugins/certificates/src/certificates_cursor*'
       - 'agents/shared/cert_jwk*'
+      - 'agents/shared/cert_budget*'
       - 'agents/shared/network_fstype*'
       - 'agents/shared/mount_table_read*'
       - 'agents/shared/posix_secure_read*'
@@ -109,6 +113,7 @@ on:
       - 'agents/shared/ntfs_usn_*'
       - 'tests/fuzz/**'
       - '.clusterfuzzlite/**'
+      - 'scripts/ci/cflite_fetch_corpora.py'
       - '.github/workflows/cflite-batch.yml'
   workflow_dispatch:
     inputs:
@@ -151,16 +156,41 @@ jobs:
           # push touched; the build-action default prunes.
           keep-unaffected-fuzz-targets: true
 
+      # #10137: fetch each corpus by name, and stop here if one that exists
+      # cannot be fetched. run_fuzzers only logs a failed download, then uploads
+      # what it grew from seeds as the newest corpus: that shrank several
+      # corpora on 2026-12-13 and 2026-12-18 while the run stayed green. Full
+      # reasoning: the script's header.
+      - name: Get the corpus fetch script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: cflite-tools
+          sparse-checkout: scripts/ci/cflite_fetch_corpora.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Fetch stored corpora
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 cflite-tools/scripts/ci/cflite_fetch_corpora.py --on-error fail
+
       - name: Run fuzzers (batch)
         uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
         with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+          github-token: not-a-token-corpora-already-fetched  # uploads do not use it
           mode: batch
           sanitizer: address
           # Total budget split evenly across the retained targets;
           # parallel-fuzzing multiplies throughput within each slice.
           fuzz-seconds: 1800
           parallel-fuzzing: true
+
+      # run_fuzzers only logs a failed corpus upload, so the run would stay
+      # green with nothing stored. One named lookup per target.
+      - name: Check every corpus was uploaded
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 cflite-tools/scripts/ci/cflite_fetch_corpora.py --verify-uploads
 
   coverage:
     name: Coverage report (for PR-side pruning)
@@ -179,10 +209,25 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           keep-unaffected-fuzz-targets: true
 
+      # As in the batch job: a report replayed without the corpus would misdirect
+      # PR-side pruning.
+      - name: Get the corpus fetch script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: cflite-tools
+          sparse-checkout: scripts/ci/cflite_fetch_corpora.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Fetch stored corpora
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 cflite-tools/scripts/ci/cflite_fetch_corpora.py --on-error fail
+
       - name: Run fuzzers (coverage)
         uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
         with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+          github-token: not-a-token-corpora-already-fetched  # uploads do not use it
           mode: coverage
           sanitizer: coverage
           fuzz-seconds: 600
@@ -213,10 +258,24 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           keep-unaffected-fuzz-targets: true
 
+      # As in the batch job: a prune replaces the stored corpus wholesale.
+      - name: Get the corpus fetch script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: cflite-tools
+          sparse-checkout: scripts/ci/cflite_fetch_corpora.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Fetch stored corpora
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 cflite-tools/scripts/ci/cflite_fetch_corpora.py --on-error fail
+
       - name: Run fuzzers (prune)
         uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
         with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+          github-token: not-a-token-corpora-already-fetched  # uploads do not use it
           mode: prune
           sanitizer: address
           fuzz-seconds: 600
@@ -224,7 +283,7 @@ jobs:
   # A red batch/coverage/prune has no other consumer: the workflow is not a
   # required check and nobody watches push-triggered runs, so a persistent
   # failure would silently stop corpus/coverage growth (the PR job then
-  # degrades to seeds + keep-all pruning with no signal). Mirror
+  # degrades to seeds + keep-all pruning, with only a notice). Mirror
   # nightly.yml's nightly-broken pattern: open or comment on a
   # cflite-batch-broken issue. Unlike nightly-broken there is NO merge
   # discipline attached - the issue is a repair prompt, not a gate.
@@ -268,6 +327,10 @@ jobs:
               `coverage can mis-prune an affected target) until those`,
               `artifacts expire, then falls back to seed corpora + keep-all`,
               `pruning. Not a merge gate.`,
+              ``,
+              `If the "Fetch stored corpora" step failed, it stopped on purpose`,
+              `before a good corpus could be overwritten. Its annotations say why;`,
+              `docs/ci-architecture.md (ClusterFuzzLite) says what to do for each.`,
               ``,
               `(auto-posted by .github/workflows/cflite-batch.yml — close after a green run.)`,
             ].join('\n');

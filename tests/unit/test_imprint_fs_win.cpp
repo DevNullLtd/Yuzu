@@ -5,14 +5,19 @@
  * rules are tested with it. What is here is what the OS says to the shell's calls.
  *
  * The body is Windows-only; one always-run case keeps the TU from being empty elsewhere. Cases that need
- * NTFS (hard links) say so and skip with a message on another filesystem; none passes by skipping silently.
+ * NTFS (hard links, the tag chain) say so and skip with a message on another filesystem; none passes by skipping silently.
  *
  * MUTATION NOTES (each case FAILS if the named production rule is removed):
  *  - stamp: reading the id from anything but the opened handle, or opening a file whose listing carries a
  *    recall bit, fails the hard-link and the placeholder cases (the placeholder's name does not exist, so
  *    an open would answer unreadable); judging the handle's attributes again fails the junction case.
+ *  - device: a stamp that spells the device differently from the listing (a 32-bit volume serial against the 64-bit one)
+ *    fails the listing-device case: the row would read volume_mismatch and no file would be hashed.
  *  - scope: not ending background mode on release fails the scope case (a second BEGIN is refused while
  *    the first is in force).
+ *  - tags: dropping the key or the read flag between Boundary::open_unit and the WalkVolume fails the
+ *    production-chain case (no attribute is written, or the stamp carries no lead); a tag leg that runs on
+ *    an empty UnitTags fails its last two checks.
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -20,20 +25,26 @@
 #include "test_helpers.hpp"
 #include "win_junction_test_support.hpp"
 
+#include <win_upcase.hpp>
+
 #include <yuzu/agent/win_file_hash.hpp>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
+#include <vector>
 
 #if !defined(_WIN32)
 
@@ -60,18 +71,33 @@ namespace stdfs = std::filesystem;
 /// A temp directory reached by its canonical path, with the unit that walks its drive.
 struct WinTree : yuzu::test::TempDir {
     stdfs::path root;
-    WinTree() : yuzu::test::TempDir("yuzu_test_imprint_fs_") {
+    /// `want_ntfs`: when the temp directory is not on NTFS, root the tree under %ProgramData% (the system volume, NTFS)
+    /// under the same salted name. A host with neither leaves the tree where it was and `on_ntfs()` reports false.
+    explicit WinTree(bool want_ntfs = false) : yuzu::test::TempDir("yuzu_test_imprint_fs_") {
+        if (want_ntfs && !volume_is_ntfs(stdfs::temp_directory_path())) {
+            if (const char* pd = std::getenv("ProgramData"); pd != nullptr && *pd != '\0' &&
+                                                              volume_is_ntfs(stdfs::path{pd})) {
+                const stdfs::path moved = stdfs::path{pd} / path.filename();
+                std::error_code ec;
+                stdfs::create_directories(moved, ec);
+                if (!ec)
+                    path = moved; // an unwritable %ProgramData% leaves the tree in the temp directory
+            }
+        }
         stdfs::create_directories(path);
         root = stdfs::canonical(path);
     }
-    [[nodiscard]] static std::string walk(const stdfs::path& p) { return fsw::walk_path_from_native(p.string()); }
-    [[nodiscard]] std::string drive_root() const { return walk(root.root_path()); }
-    [[nodiscard]] bool on_ntfs() const {
+    [[nodiscard]] static bool volume_is_ntfs(const stdfs::path& p) {
         wchar_t name[MAX_PATH + 1] = {};
-        const std::wstring volume = root.root_path().wstring();
+        std::error_code ec;
+        const stdfs::path abs = stdfs::weakly_canonical(p, ec);
+        const std::wstring volume = (ec ? p : abs).root_path().wstring();
         return ::GetVolumeInformationW(volume.c_str(), nullptr, 0, nullptr, nullptr, nullptr, name, MAX_PATH) != 0 &&
                std::wstring{name} == L"NTFS";
     }
+    [[nodiscard]] static std::string walk(const stdfs::path& p) { return fsw::walk_path_from_native(p.string()); }
+    [[nodiscard]] std::string drive_root() const { return walk(root.root_path()); }
+    [[nodiscard]] bool on_ntfs() const { return volume_is_ntfs(root); }
     [[nodiscard]] ImprintUnit unit() const {
         const std::string drive = drive_root();
         return {"test-volume", drive, on_ntfs() ? "NTFS" : "other", drive, {}};
@@ -127,7 +153,7 @@ TEST_CASE("imprint fs win: every answer of the bounded handle hash maps to its o
 TEST_CASE("imprint fs win: a file is stamped from its own handle", "[imprint][fs]") {
     WinTree t;
     t.write("a.txt", "hello");
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     const StampAnswer a = fs.stamp(WinTree::walk(t.root), file_entry("a.txt"));
     REQUIRE(a.kind == StampAnswer::Kind::stamped);
     CHECK(a.stamp.size == 5);
@@ -142,7 +168,7 @@ TEST_CASE("imprint fs win: two hard links stamp one file id", "[imprint][fs]") {
     }
     t.write("one", "same bytes");
     REQUIRE(::CreateHardLinkW((t.root / "two").c_str(), (t.root / "one").c_str(), nullptr) != 0);
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     const StampAnswer a = fs.stamp(WinTree::walk(t.root), file_entry("one"));
     const StampAnswer b = fs.stamp(WinTree::walk(t.root), file_entry("two"));
     REQUIRE(a.kind == StampAnswer::Kind::stamped);
@@ -155,21 +181,24 @@ TEST_CASE("imprint fs win: a junction is typed a link and is never stamped", "[i
     WinTree t;
     t.write("target/inner.txt");
     REQUIRE(yuzu::test::create_junction(t.root / "junction", t.root / "target"));
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     const fsw::ListResult r = fs.ops.list(WinTree::walk(t.root), 100);
     REQUIRE_FALSE(r.error);
     const auto it = std::ranges::find(r.entries, "junction", &fsw::DirEntry::name);
     REQUIRE(it != r.entries.end());
     CHECK(it->type == fsw::DirEntry::Type::link);
-    // The listing said "file" (an entry swapped after it): the handle's own tag decides.
-    CHECK(fs.stamp(WinTree::walk(t.root), file_entry("junction")).kind == StampAnswer::Kind::unreadable);
+    // The listing said "file" (an entry swapped after it): the open's own answer decides, and it is a link.
+    CHECK(fs.stamp(WinTree::walk(t.root), file_entry("junction")).kind == StampAnswer::Kind::link);
+    // a plain directory at a file's name is not a regular file and not a link
+    t.write("dir/inner.txt");
+    CHECK(fs.stamp(WinTree::walk(t.root), file_entry("dir")).kind == StampAnswer::Kind::unreadable);
 }
 
 TEST_CASE("imprint fs win: an entry the listing marks recall-on-data-access is a placeholder and is not opened",
           "[imprint][fs]") {
     WinTree t;
     constexpr std::uint64_t kRecallOnDataAccess = 0x00400000; // FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     // The name does not exist: an open would answer unreadable, so a placeholder answer proves none was made.
     const StampAnswer a = fs.stamp(WinTree::walk(t.root), file_entry("never-opened", kRecallOnDataAccess << 32));
     CHECK(a.kind == StampAnswer::Kind::placeholder);
@@ -181,7 +210,7 @@ TEST_CASE("imprint fs win: a listing names the entries by type and the directory
     t.write("b.txt");
     t.write("a.txt");
     stdfs::create_directories(t.root / "d");
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     const fsw::ListResult page = fs.ops.list_page(WinTree::walk(t.root), {}, 100, [] { return false; });
     REQUIRE_FALSE(page.error);
     REQUIRE(page.entries.size() == 3);
@@ -246,7 +275,7 @@ TEST_CASE("imprint fs win: the digest of a file is its SHA-256 and the stamps ar
           "[imprint][fs][hash]") {
     WinTree t;
     t.write("abc", "abc");
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     const HashAnswer a = fs.hash(WinTree::walk(t.root / "abc"), std::chrono::seconds{10});
     REQUIRE(a.kind == HashKind::ok);
     CHECK(hex_of(a.sha256) == kAbcSha256);
@@ -258,11 +287,36 @@ TEST_CASE("imprint fs win: the digest of a file is its SHA-256 and the stamps ar
     CHECK(a.before.id == enumerated.stamp.id);
 }
 
+TEST_CASE("imprint fs win: a file the listing names and the boundary stamps and hashes is on the listing's device",
+          "[imprint][fs][hash]") {
+    WinTree t;
+    t.write("abc", "abc");
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
+    const fsw::ListResult listing = fs.ops.list(WinTree::walk(t.root), 100);
+    REQUIRE_FALSE(listing.error);
+    REQUIRE(listing.dev != 0);
+    const StampAnswer enumerated = fs.stamp(WinTree::walk(t.root), file_entry("abc"));
+    REQUIRE(enumerated.kind == StampAnswer::Kind::stamped);
+    const HashAnswer a = fs.hash(WinTree::walk(t.root / "abc"), std::chrono::seconds{10});
+    REQUIRE(a.kind == HashKind::ok);
+    const FileInfo stored = file_info_of(0, enumerated.stamp);
+    PendingFile row;
+    row.file_id = stored.file_id;
+    row.incarnation = stored.incarnation;
+    row.incarnation_known = stored.incarnation_known;
+    row.continuity = stored.continuity;
+    // the baseline judges every stamp and every digest against the device the volume's listing named
+    CHECK_FALSE(judge_before_hash(row, enumerated, listing.dev).has_value());
+    const Verdict v = classify(row, a, listing.dev);
+    CHECK(v.reason != "volume_mismatch");
+    CHECK(v.kind == Verdict::Kind::hashed);
+}
+
 TEST_CASE("imprint fs win: a file another handle holds with no sharing is a sharing violation and stays pending",
           "[imprint][fs][hash]") {
     WinTree t;
     t.write("held", "data");
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     const StampAnswer enumerated = fs.stamp(WinTree::walk(t.root), file_entry("held"));
     REQUIRE(enumerated.kind == StampAnswer::Kind::stamped);
     const HeldNoSharing held{t.root / "held"};
@@ -272,7 +326,7 @@ TEST_CASE("imprint fs win: a file another handle holds with no sharing is a shar
     PendingFile row;
     row.file_id = file_id_of(enumerated.stamp.id);
     row.size = static_cast<int64_t>(enumerated.stamp.size);
-    const Verdict v = classify(row, a);
+    const Verdict v = classify(row, a, enumerated.stamp.dev);
     CHECK(v.kind == Verdict::Kind::pending);
     CHECK(v.reason == "sharing_violation");
 }
@@ -282,7 +336,7 @@ TEST_CASE("imprint fs win: the cancel flag ends a hash with no digest", "[imprin
     t.write("abc", "abc");
     // the plugin's cancel flag reaches the bounded call, which reads it before its first query
     const auto cancel = std::make_shared<std::atomic<bool>>(true);
-    const HashAnswer a = make_unit_fs(t.unit(), cancel).hash(WinTree::walk(t.root / "abc"), std::chrono::seconds{10});
+    const HashAnswer a = make_unit_fs(t.unit(), UnitTags{}, cancel).hash(WinTree::walk(t.root / "abc"), std::chrono::seconds{10});
     CHECK(a.kind == HashKind::interrupted);
     CHECK(hex_of(a.sha256) == std::string(64, '0'));
 }
@@ -292,12 +346,13 @@ TEST_CASE("imprint fs win: a directory junction at a file's name, and a missing 
     WinTree t;
     t.write("target/inner.txt");
     REQUIRE(yuzu::test::create_junction(t.root / "junction", t.root / "target"));
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
-    // The one open is attribute-only and refuses a directory reparse point, so the junction is a refused open
-    // (access_denied: the shell does not tell a refused open from a link there) and nothing is read.
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
+    // The one open is attribute-only and refuses a directory reparse point: the refused open is told apart
+    // from a refused right by opening the name as a directory, so the junction is a link and nothing is read.
     const HashAnswer junction = fs.hash(WinTree::walk(t.root / "junction"), std::chrono::seconds{10});
-    CHECK(junction.kind == HashKind::access_denied);
+    CHECK(junction.kind == HashKind::link);
     CHECK(hex_of(junction.sha256) == std::string(64, '0'));
+    CHECK(fs.hash(WinTree::walk(t.root / "target"), std::chrono::seconds{10}).kind == HashKind::not_regular);
     CHECK(fs.hash(WinTree::walk(t.root / "gone"), std::chrono::seconds{10}).kind == HashKind::read_failure);
 }
 
@@ -308,10 +363,73 @@ TEST_CASE("imprint fs win: a file symbolic link is a link and is never read", "[
     stdfs::create_symlink(t.root / "target.txt", t.root / "link", ec);
     if (ec)
         SKIP("a symbolic link needs the create-symbolic-link privilege or developer mode: " << ec.message());
-    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{}, nullptr);
     const HashAnswer a = fs.hash(WinTree::walk(t.root / "link"), std::chrono::seconds{10});
     CHECK(a.kind == HashKind::link);
     CHECK(hex_of(a.sha256) == std::string(64, '0'));
+}
+
+TEST_CASE("imprint fs win: the boundary's production chain tags a real file after its hash and reads the tag back as a lead",
+          "[imprint][fs][tag]") {
+    using namespace std::chrono_literals;
+    WinTree t{true};
+    if (!t.on_ntfs()) {
+        SKIP("a tag is an NTFS extended attribute and neither the temp directory nor %ProgramData% is on NTFS");
+    }
+    yuzu::test::TempDir data{"yuzu_test_imprint_keydir_"};
+    stdfs::create_directories(data.path);
+    // The same Boundary the plugin builds: its key open and its unit open, never unit_fs_of directly.
+    const Boundary b = make_boundary(std::vector<std::string>{}, data.path, [](std::chrono::milliseconds) {},
+                                     [] { return std::optional<std::int64_t>{1}; }, nullptr);
+    REQUIRE(b.open_tag_key);
+    const TagKeyOpened opened = b.open_tag_key();
+    REQUIRE(opened.state == "ready");
+    REQUIRE(opened.key);
+    t.write("a.txt", "hello");
+    t.write("b.txt", "world");
+    const ImprintUnit unit = t.unit();
+    const std::string dir = WinTree::walk(t.root);
+    const std::string a_path = WinTree::walk(t.root / "a.txt");
+
+    const UnitFs tagged = b.open_unit(unit, UnitTags{opened.key, true});
+    const HashAnswer first = tagged.hash(a_path, 10s);
+    REQUIRE(first.kind == HashKind::ok);
+    CHECK(first.tag == "written");
+    // The next stamp is the stamp the hash answered: the file's own tag write is not a change of it.
+    const StampAnswer stamped = tagged.stamp(dir, file_entry("a.txt"));
+    REQUIRE(stamped.kind == StampAnswer::Kind::stamped);
+    CHECK(continuity_of(stamped.stamp) == continuity_of(first.before));
+    REQUIRE(stamped.lead.has_value());
+    CHECK(*stamped.lead == first.sha256);
+    // Hashed again, the attribute already holds the right bytes: nothing is set and the change time does not move.
+    const HashAnswer second = tagged.hash(a_path, 10s);
+    REQUIRE(second.kind == HashKind::ok);
+    CHECK(second.tag == "kept");
+    CHECK(continuity_of(second.before) == continuity_of(first.before));
+
+    // The same calls with an empty UnitTags leave a file with no attribute and no lead.
+    const UnitFs plain = b.open_unit(unit, UnitTags{});
+    const HashAnswer untagged = plain.hash(WinTree::walk(t.root / "b.txt"), 10s);
+    REQUIRE(untagged.kind == HashKind::ok);
+    CHECK(untagged.tag == "none");
+    CHECK_FALSE(tagged.stamp(dir, file_entry("b.txt")).lead.has_value()); // nothing was written, so nothing leads
+    CHECK_FALSE(plain.stamp(dir, file_entry("a.txt")).lead.has_value());  // and an empty UnitTags reads no tag
+}
+
+TEST_CASE("imprint fs win: the name fold is the shared windows_upcase and folds the same names as the file search",
+          "[imprint][fs]") {
+    // The expected spellings are the ones the file search pins for its own name rule
+    // (test_file_search_win_shell.cpp): the two compare names through one function.
+    const auto fold = fold_for(Os::windows);
+    CHECK(fold("Report.docx") == "REPORT.DOCX");
+    CHECK(fold("caf\xC3\xA9") == "CAF\xC3\x89");
+    CHECK(fold("caf\xC3\x89") == fold("caf\xC3\xA9"));
+    CHECK(fold("\xCE\xB1\xCE\xB2") == "\xCE\x91\xCE\x92");
+    const std::string broken = "a\xC3";
+    CHECK(fold(broken) == broken);
+    CHECK(fold("").empty());
+    for (const std::string_view name : {"Report.docx", "caf\xC3\xA9", "\xCE\xB1\xCE\xB2"})
+        CHECK(fold(name) == yuzu::shared::windows_upcase(name));
 }
 
 #endif // _WIN32

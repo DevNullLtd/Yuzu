@@ -146,7 +146,9 @@ fault is reported.
 - Body template: JSON; depth at most 32 (counted as for strict JSON) and at most 100,000 nodes
   (`kMaxJsonValues`; every value counts once); strings and keys are constants; no non-finite
   number; at most 256 KiB when serialised. A key beginning `$` is allowed only as a placeholder
-  object with exactly that one key. The walk keeps a lower bound of the serialised size and
+  object with exactly that one key: `{"$var":"<name>"}`, `{"$wire_key":true}` or `{"$request_id":true}`.
+  `$request_id` is a body leaf only and its value must be `true` (else `BadPlaceholder`); it needs no
+  variable and no guarantee class. The walk keeps a lower bound of the serialised size and
   stops as soon as it passes the bound; the exact size is then checked for the rest.
 - JSON pointer text must be well-formed UTF-8 without control bytes, NUL included
   (`BadPointer`).
@@ -250,7 +252,8 @@ it is total on one that was never validated, and a definition it cannot render a
   and the `Proxy-` and `X-Forwarded-` prefixes), else `BadDefinition`.
 - Body: present exactly when the definition has a body template; `{"$var":"<name>"}` is a JSON
   string, number or boolean by the variable's type, `{"$wire_key":true}` is the wire key as a
-  string, every other part is copied, except that a number is written in the canonical form of the
+  string, `{"$request_id":true}` is the Yuzu request id as a string (a body leaf only; the id must
+  pass the wire-key check, else `BadServerValue`), every other part is copied, except that a number is written in the canonical form of the
   JSON library (`1.10` becomes `1.1`, `1e2` becomes `100.0`). Keys are sorted and the text is
   compact, so equal input gives equal bytes. A body that is one placeholder is allowed. The
   256 KiB bound is on the RENDERED bytes, escapes counted: the writer keeps a running size and
@@ -260,7 +263,10 @@ it is total on one that was never validated, and a definition it cannot render a
   writes it. With the `header` carrier the renderer adds `<header>: <key>` after the definition's
   headers, once. A wire key where the validator would refuse one (a path segment of a
   header-carrier definition, a header or query value, `$wire_key` outside a body carrier) gives
-  `BadDefinition`.
+  `BadDefinition`. The request id is the server's own identifier of the request, given to the
+  renderer with the wire key; it is written only where a definition has `{"$request_id":true}`, and
+  an id that is not 1 to 64 bytes of `A-Za-z0-9-_` gives `BadServerValue`. The request id is not
+  part of the digest bytes (below).
 - Auth check: `None`, `Basic` and `BearerStatic` take no header name here (`BadAuthHeader` if one
   is given). `ApiKeyHeader` takes a name of letters, digits and `-` that is not reserved, or
   `X-Api-Key` (`connection_header_allowed`; otherwise `BadAuthHeader`) and is
@@ -269,7 +275,7 @@ it is total on one that was never validated, and a definition it cannot render a
   no secret.
 - Digest bytes: `canonical_variable_bytes` runs the value checks, then for each variable in name
   order writes `u32be(len) name`, `u32be(len) type-name` (`string`, `integer` or `boolean`) and
-  `u32be(len) value`. The wire key, the auth, the definition id and the registry version are not
+  `u32be(len) value`. The wire key, the request id, the auth, the definition id and the registry version are not
   in it.
 - Which fault wins: the phases run in this order and the first failure is returned: variables
   (declared ones in declaration order, then undeclared names in name order), wire key, auth,
@@ -281,6 +287,11 @@ it is total on one that was never validated, and a definition it cannot render a
 Owner: `server/core/src/outbound_retry_after.{hpp,cpp}` (`parse_retry_after`, `read_throttle`,
 `retry_horizon`). It reports facts about one response: it never retries, waits or gives up, and
 `now` is passed in, never read.
+
+The sender (`outbound_sender.cpp`, `docs/outbound-sender.md`) is its caller: it reads the stated delay
+from every response and turns it into a wait (a floor under the backoff), a connection hold, or an
+end of the request with the reason `throttle_beyond_horizon`. At or past the request's expiry the
+reader states a horizon of 0, so the sender checks the expiry itself.
 
 - One header value, SP and HTAB trimmed at both ends; empty, or over 128 bytes after the trim, is
   unreadable. Several values ("120, 130") are unreadable. A date holds a comma of its own, so a
@@ -319,6 +330,9 @@ The steps, in order:
 
 0. Retry-After is read from the headers of every response (see Retry-After). It is a fact beside
    the outcome and never changes it.
+   The sender reads `Extracted::reference` of a delivered response and stores it as the request's
+   `external_ref` (at most 256 bytes; a longer one is not stored), and acts on the outcome as the
+   table in `docs/outbound-sender.md` says.
 1. The rules, in order. A rule is considered when its status range holds the status (both ends
    included). A rule with no pointer matches. A rule with a pointer needs the body as strict JSON
    (`parse_strict`, at most 1 MiB), read at most once; the rules read it only when such a rule is
@@ -462,7 +476,10 @@ secret; this is the one place a credential is put into a request.
 - The function does not look at the URL: a credential is attached to an `http` request as readily
   as to an `https` one. A connection has no scheme field and is `https` by rule
   (`docs/outbound-connections.md`); a sender must build its URL that way, and nothing enforces
-  that yet, since there is no sender.
+  that: the sender builds every URL `https` (`outbound_sender.cpp`). The sender is reached only
+  through the submit surface: data leaves only when an account holding `OutboundConnection:Write` creates a connection that
+  allows a definition from a loaded pack and a local account holding `OutboundRequest:Execute`
+  (an Administrator by default) submits a request for it.
 
 ## Known limits
 
@@ -493,7 +510,8 @@ secret; this is the one place a credential is put into a request.
   the request body.
 - The evaluator reports facts. It does not retry, wait, probe or give up, and it does not check a
   request's expiry itself.
-- No retention rule and no queue cap exist in this code.
+- The evaluator and the renderer hold no retention rule and no queue cap. The request store keeps
+  both ([outbound requests](outbound-requests.md#retention)).
 
 ## Neutrality floor
 

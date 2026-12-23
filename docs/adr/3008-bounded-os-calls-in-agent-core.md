@@ -15,7 +15,7 @@ scope: >-
 builds-on: >-
   ADR-3002 (acquisition ladder; the in-process native calls these reads make)
 related: ["3002-acquisition-ladder", "0016-agent-daily-sync-framework"]
-context-refs: ["agents/core/include/yuzu/agent/bounded_single_flight.hpp", "agents/core/include/yuzu/agent/bounded_status.hpp", "agents/core/src/win_bounded_run.hpp", "agents/shared/bounded_wait.hpp", "tests/test_bounded_os_call_lexical.py", "docs/cpp-conventions.md"]
+context-refs: ["agents/core/include/yuzu/agent/bounded_single_flight.hpp", "agents/core/include/yuzu/agent/bounded_status.hpp", "agents/core/src/bounded_run.hpp", "agents/shared/bounded_wait.hpp", "tests/test_bounded_os_call_lexical.py", "docs/cpp-conventions.md"]
 ---
 
 # ADR-3008: bounded OS calls live in agent-core
@@ -62,6 +62,13 @@ call together.
 
 - At most one thread per function is ever abandoned.
 - Recovery is automatic: the worker releases the slot when the OS call returns.
+- Update (2026-12-15): a worker that returns after its caller gave up writes one line. `release()` reports whether
+  the slot was abandoned, read under the slot's own mutex so it cannot race a caller timing out, and the driver
+  takes an optional late-return callable that it calls once on the worker when it was. The shared bounded read
+  (`run_bounded_read`) supplies one that logs `<read>: the abandoned read returned after <n> ms`: the read's name and
+  the elapsed time, owned by value because the worker outlives the caller's frame, and never a path, a handle or an
+  id. An operator can tell a read that stayed blocked from one that recovered. The line is written at information
+  level; a callable that throws does not compile.
 - The agent-core reads in D6 wait behind a healthy call, inside their own deadline. Several callers
   can want the same read (operator dispatch, Echo, daily sync), and an immediate `Busy` would turn
   a healthy overlap into a degraded answer on an unchanged host.
@@ -77,18 +84,35 @@ call together.
   wait behind another file's hash would spend the caller's budget and mark a healthy slot abandoned.
   Reversal: switch the call to `SlotWait::within_deadline`.
 - Update (2026-12-15): a setup that fails on the calling thread (an allocation that throws, or ops that
-  cannot be built) is `Rejected` in `hash_file_handle_bounded` and in `read_tag_ea_bounded` and
-  `write_tag_ea_bounded`: no worker starts, and the duplicate of the handle closes on the calling thread.
-  The tag attribute calls wait behind a healthy call inside their own deadline (`SlotWait::within_deadline`).
+  cannot be built) is `Rejected` in `hash_file_handle_bounded`, in `read_tag_ea_bounded` and
+  `write_tag_ea_bounded`, and in `write_file_content`: no worker starts, and a handle call's duplicate closes
+  on the calling thread. The tag attribute calls wait behind a healthy call inside their own deadline
+  (`SlotWait::within_deadline`); `write_file_content` answers `Busy` at once, since one write runs for as long
+  as its bytes need.
 - Update (2026-12-16, ADR-3012): `read_open_descriptors` on Windows also uses a probe lane, one thread
   per listing that runs the queries on each duplicated handle. A query that does not answer inside its
   stall wait parks that thread and the listing starts another; at most 32 threads are parked across
   listings, each counted until its duplicate is closed. A parked thread is never joined, holds only its
   own state and its duplicate, ends when the OS answers, and nothing waits for it at process exit. A
   handle is duplicated only once a probe thread can take it, and that thread, not the slot's worker,
-  closes the duplicate (D3): closing one can block for as long as the query could. The listing's worker
+  closes the duplicate (D3): closing one can block for as long as the operation that holds the object
+  (a pipe or a socket with a read pending, a file another process locked), which the agent cannot bound.
+  That was measured on duplicates of a probe program's own handles, with the longest wait ending when the
+  owning process ended; it was not measured on a duplicate the reader made. The listing's worker
   releases the slot as usual. This is an exception to "at most one thread per function is ever
   abandoned" for this function only.
+- Update (2026-12-18, ADR-3012): `hash_open_descriptor` on Windows runs one more kind of job on that
+  lane, the reopen of a handle: one duplicate of another process's File handle, one attribute-only
+  `ReOpenFile` of it (`FILE_READ_ATTRIBUTES` and `SYNCHRONIZE`, no data right), then the duplicate is closed
+  on the probe thread. The lane's registry is the listing's, so the cap of 32 parked threads and the
+  same-object comparison cover both, and an ask takes its place from the registry before any job exists:
+  the parked threads and the asks in flight are counted together under the registry's lock, so two lanes
+  cannot park past the cap. The stall wait `kDescriptorReopenStall` is 1000 ms and is held under
+  `kDescriptorHashBaseDeadline` by a `static_assert`, so a reopen that does not answer reads `stalled`, not a
+  driver timeout; it has not yet been measured alone (D6). A handle with the same process id, creation stamp and
+  value as one a parked probe holds is not duplicated again and reads `stalled`; another value of the same object
+  is duplicated, compared with the parked probes' duplicates on the probe thread and closed there, and reads
+  `stalled` when a stuck probe holds that object. The exception above covers this function too.
 
 ### D3. The worker owns every resource
 
@@ -105,6 +129,12 @@ call together.
   handles on Windows are owned by the probe thread that queries each, never by the slot's worker or the
   caller: every duplicate is closed on a probe thread, so a close that blocks holds that thread, counted
   against the cap of D2, and not the slot.
+- Update (2026-12-18, ADR-3012): the duplicate `hash_open_descriptor` makes of another process's handle
+  on Windows is owned by the probe thread of the reopen and closed there before the answer is posted. What
+  the answer carries is the agent's own file object, opened with attribute rights only: the worker owns it
+  from then on, every later handle of the hash (the data reopen made from it) is the worker's, and each is
+  closed on the worker's thread inside its body before the slot is freed. A reopen whose answer comes too
+  late is closed where it was made. No handle of another process is held once the reopen has answered.
 
 ### D4. Reporting
 
@@ -115,7 +145,8 @@ call together.
   same cause token through their own status writers.
 - Echo skips the tick on a user or mapped-drive read that did not complete, and keeps its baseline.
 - The `device_ci` daily-sync source skips the cycle on a section action whose answer's provenance ends
-  in one of these causes (`carries_bounded_cause()`), and the stored record stands (ADR-0016).
+  in one of these causes (`carries_bounded_cause()`), and on the required `memory` action whose answer's
+  provenance ends in one, and the stored record stands (ADR-0016).
 - The `CONSTRAINED` rule above covers reporting actions. A dispatched Echo collect reports the
   events it recorded and sets no status; the skip shows in `echo.status` health and in `snapshot`.
 - The return code follows each plugin's existing convention: an unanswered read returns 1 in
@@ -150,9 +181,20 @@ call together.
 ### D5. The plugin boundary
 
 - Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`,
-  `process_detail_read.hpp`, `open_descriptor_read.hpp` and `macos_firmlinks_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
-  `file_content_read.hpp`, `efi_variable_read.hpp`, `walk_read.hpp` and the `win_*.hpp` headers only. It does not include
-  `bounded_single_flight.hpp`.
+  `process_detail_read.hpp`, `account_name_read.hpp`, `open_descriptor_read.hpp` and `macos_firmlinks_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
+  `file_content_read.hpp`, `file_content_write.hpp`, `efi_variable_read.hpp`, `walk_read.hpp`, `action_slot.hpp` and the `win_*.hpp` headers only (among them
+  `win_profile_list_read.hpp`, read by the certificates `discover` and `scan` Windows shells). It does not include
+  `bounded_single_flight.hpp`. `action_slot.hpp` is not a bounded read: it keeps one process-wide slot per certificates
+  action, held for a whole call by a guard whose destructor is the only release, with the slot built on the driver's
+  single-flight slot and never destroyed, so it outlives every plugin image that touches it. Its two exported
+  functions take no default argument and no `std::function`, and an id that names no action is not admitted.
+- The Windows ProfileList and the `HKEY_USERS` subkey names are one read, `read_profile_list`: the walk of the list
+  and a checked listing of the hive names, whose error is empty exactly when two consecutive walks listed the same
+  names. The certificates plugin calls nothing else for them (`tests/test_bounded_os_call_lexical.py` refuses the
+  unbounded helpers there). The plugins that still reach them through `enumerate_profile_list`,
+  `enumerate_hku_subkeys_checked` or `with_user_hive` are `autoruns`, `echo`, `file_search`, `installed_apps`,
+  `license_scan`, `msi_packages`, `privacy_permissions`, `registry`, `virtualization` and `vuln_scan`: each moves to
+  the bounded read in its own change.
 - One transitive exception: `process_introspect` includes `proc_snapshot_read.hpp` for its status
   type, and that header includes the driver. Instantiating the driver there does not compile
   (`YUZU_AGENT_CORE_CONSUMER`).
@@ -171,13 +213,19 @@ call together.
   spelling of `FSCTL_ENUM_USN_DATA`, `FSCTL_QUERY_USN_JOURNAL`, `FSCTL_GET_NTFS_VOLUME_DATA` or
   `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`, a
   direct include of the driver, a `_for_test` seam in plugin sources and any spelling of
-  `read_file_content_chunk` in a plugin (its allow-list names three files, all in the certificates plugin:
+  `read_file_content_chunk` in a plugin (its allow-list names three files of the certificates plugin:
   `certificates_file_leg.hpp`, the POSIX leg the `discover` and `scan` shells share, and
-  `certificates_scan_win.cpp`, the Windows shell of `scan` (ADR-3010, the first consumers), and `protocols_reader.cpp`, which reads the protocol configuration files and types a
-  directory by one byte; a plugin that reads a file's content adds its file to the gate, on purpose).
+  `certificates_file_leg_win.cpp`, the Windows leg both shells share (ADR-3010, the first consumers), and `protocols_reader.cpp`, which reads the protocol configuration files and types a
+  directory by one byte; and three files of the `files` plugin: `files_actions.cpp`, and
+  `file_search_posix.cpp` and `file_search_win.cpp`, the two OS shells that take a matched file's digest; a
+  plugin that reads a file's content adds its file to the gate, on purpose).
+- `write_file_content` (`file_content_write.hpp`) is the one write of a file's content. The gate allow-lists one
+  plugin file for it, `files/src/files_actions.cpp`, and refuses in that file a direct write of its own
+  (`ofstream`, `write_file_atomic`, a `std::filesystem` rename, remove, create-directory or copy): gate rule (o).
 - The gate allow-lists no plugin for `hash_file_handle_bounded`, `read_tag_ea_bounded` or
   `write_tag_ea_bounded`: the file that first names one adds itself to the gate, on purpose, in the change
-  that adds the consumer. Over `win_file_ea.hpp` and `win_file_ea.cpp` the gate also refuses a privilege or
+  that adds the consumer. The one caller of the two tag calls is `walk_read.cpp`, the walk's own translation unit,
+  and the gate holds that: the write passes the stamp the walk's hash returned and the walk's stop flag. Over `win_file_ea.hpp` and `win_file_ea.cpp` the gate also refuses a privilege or
   backup spelling, any `CreateFile`, `spdlog`, a second `NtSetEaFile` call, `NtQueryEaFile` call or
   `FILE_WRITE_EA` spelling, a `std::function` or a default argument on the two functions, a second owner made
   from another owner's `get()`, and a `run` call that does not hand `os_ops` a moved handle. It refuses every
@@ -188,8 +236,22 @@ call together.
   `FILE_DELETE_CHILD`, `FILE_CREATE_PIPE_INSTANCE`, `WRITE_DAC`, `WRITE_OWNER`, `READ_CONTROL`,
   `ACCESS_SYSTEM_SECURITY`, `DELETE`, `MAXIMUM_ALLOWED` and `FILE_ALL_ACCESS`, and refuses the same access-right
   and open spellings in `win_held_file.hpp`, which makes the duplicate and opens nothing of its own. The gate is
-  a best-effort lexical pin on the spellings it lists: a numeric mask, or a right reached through a macro or a
-  variable, is not seen.
+  a best-effort lexical pin on the spellings it lists, read after the compiler's line splice: a numeric mask, or
+  a right reached through a macro or a variable, is not seen, nor is an open, write or security call under a
+  spelling the list does not name (it names the `Nt` and `Zw` forms of `CreateFile`, `OpenFile`, `WriteFile` and
+  `SetInformationFile`, `SetFileSecurity*` and `SetSecurityInfo`), nor a call made through a pointer.
+- The gate allow-lists no plugin for `hash_open_descriptor`: the file that first names it adds itself to the
+  gate, on purpose, in the change that adds the consumer. A plugin that spells one of its test seams
+  (`open_descriptor_hash_seam.hpp`, `hash_open_descriptor_for_test`, `hash_pinned_source_for_test`) is refused,
+  and over `open_descriptor_hash.hpp` and `open_descriptor_hash.cpp` the gate refuses a default argument or a
+  `std::function` on the exported function and on `hash_held_file_on_worker`, the body it shares with
+  `hash_file_handle_bounded`. Over
+  `open_descriptor_hash.cpp` it also pins the calls the POSIX legs make (one `open`, one `openat`, one
+  `O_PATH`, one `O_RDONLY`, the two reads on the data descriptor and no other read, write, seek, map, lock or
+  control call) and the text order of the Windows leg's steps (volume, trusted volume, name, stream, file index,
+  reopen, own handle, refusal, hash, with the cache passed only for a non-zero action token). The checks of the
+  agent's own handle are written ahead of the function that runs them, so the text order is not the run order,
+  which is the reopen, the judgment of its answer, those checks in the order named, then the hash.
 
 ### D6. Deadline sizing
 
@@ -211,6 +273,7 @@ call together.
 | `read_volumes` | `win_volumes.hpp` | `kVolumesDeadline` | 15000 ms | `g_volumes_slot` | the whole walk: the volume names (up to 256) and, for each volume, its mount points, filesystem and backing-drive extents (up to 32) |
 | `read_volume_names` | `win_volumes.hpp` | `kVolumeNamesDeadline` | 5000 ms | `g_names_slot` (in `win_volumes.cpp`, apart from `g_volumes_slot`) | the listing of up to 256 volume names and their mount points; it opens no volume, so a dead volume cannot hold it |
 | `read_hklm_values` | `win_registry_read.hpp` | `kRegistryReadDeadline` | 5000 ms | `g_registry_slot` | one request |
+| `read_profile_list` | `win_profile_list_read.hpp` | `kProfileListDeadline` | 10000 ms | `g_profile_list_slot` | the ProfileList walk up to its record cap and the two walks of the `HKEY_USERS` names |
 | `read_smb_sessions` | `win_session_enum.hpp` | `kSmbSessionsDeadline` | 5000 ms | `g_smb_slot` | all pages at one level |
 | `read_share_page` | `win_share_enum.hpp` | `kShareEnumDeadline` | 5000 ms | `g_share_slot` | one page |
 | `read_vss_snapshots` | `win_vss_snapshots.hpp` | `kVssDeadline` | 15000 ms | `g_vss_slot` | the whole walk, up to 1,024 entries |
@@ -222,7 +285,7 @@ call together.
 | `read_cert_store_page` | `win_cert_store_read.hpp` | `kCertStorePageDeadline` | 15000 ms | `g_cert_page_slot` | the open of one system store (read-only, existing-only) and both enumeration passes of one page: every identity into the page selector, then the bytes and the properties of the selected contexts, up to 256 items |
 | `read_cert_store_item_by_sha1` | `win_cert_store_read.hpp` | `kCertStoreFindDeadline` | 5000 ms | `g_cert_find_slot` | the read-only, existing-only open of one system store and one find by SHA-1 thumbprint; only the SHA-256 identity of the certificate found comes back (the protocols action's binding resolver, ADR-3010 D11). The store name is host data (the HTTP.sys `SslCertStoreName` value, an IIS store name), so a name that is not `valid_cert_store_name` (valid UTF-8 of 1 to 255 UTF-16 units, the length of a registry key name, with no backslash (so no computer prefix and no path), no control byte below 0x20, no DEL, no NUL and not a name made only of dots) is refused before the worker starts, on every OS, as `open_error` 123. The open and the find keep their own errors (`open_error`, `find_error`): not found is only no such store (2) or `CRYPT_E_NOT_FOUND` from the find, and any other failure of either is a read that could not find out |
 | `hash_file_handle_bounded` | `win_file_hash.hpp` | `kHandleHashBaseDeadline`, `kHandleHashFloorBytesPerSecond`, `kHandleHashDeadlineCeiling`, through `handle_hash_deadline(size)` | 2000 ms plus the file size at 4 MiB/s, at most 1,800,000 ms | `g_hash_slot` | one SHA-256 of a file the caller holds open: the duplicate of the handle (made on the calling thread, then the worker's own), one re-open with the data right (a separate file object, so the caller's position and the file's bytes do not move), the stamp before and after, and the reads of up to `max_bytes` in 64 KiB chunks. A second call while one is in flight answers `Busy` at once and does not wait: one hash runs as long as its own file needs, so a wait behind another file's hash would spend the caller's deadline. The worker takes its own stop point before the driver does and checks it, and the caller's cancel flag, before the data-right open and between two chunks (the flag also before the first query); a cancel after the last chunk does not discard a finished digest. The worker closes the duplicate and the data handle on its own thread, inside its body, before it frees the slot, however late the OS returns; a call whose worker never runs (`Busy`, `Abandoned`, `Rejected`, a spent budget) closes its unused duplicate on the calling thread. A directory, a device, a placeholder and a link are refused on the held handle before any data-right open, and a data handle that is not the same file, a stamp that moved or a file that ended short is `changed`, never a digest. The call enables no privilege and logs nothing per failure |
-| `read_tag_ea_bounded`, `write_tag_ea_bounded` | `win_file_ea.hpp` | `kFileEaDeadline` | 5000 ms | `g_file_ea_slot` | one read or one write of the one extended attribute `YUZU.IMPRINT` (at most 128 bytes) of a file the caller holds open: the duplicate of the handle (made on the calling thread, then the worker's own), one re-open with `ReOpenFile` asking read EA, read attributes and synchronize (a write adds write EA; no data right, no backup semantics, no privilege), the stamp on the held handle and on the attribute handle, one `NtQueryEaFile` into a fixed, zeroed buffer of 512 bytes that decodes only the bytes the OS reports it returned (a record that does not fit, or a value over the cap, is `truncated` with no bytes returned), and the stamp again after it. A write is one `NtSetEaFile` of one record, made only when the stamp the caller's hash returned still matches on the held handle, on the attribute handle and after the comparison read, and only when the stored bytes differ (equal bytes are `unchanged`, with no set); a full attribute space is `ea_limit` and nothing is removed to make room, and an empty value is refused with no OS call, because a zero-length set deletes the attribute. A read and a write share one slot and wait behind a healthy call inside their own deadline. The worker checks its own stop point before the re-open and before the set, and closes both handles on its own thread, inside its body, before it frees the slot, however late the OS returns; a call whose worker never runs closes its unused duplicate on the calling thread, and a setup that fails is `Rejected`. A write that answers `TimedOut` can still land: it moves the change time, so the retry with the same stamp is `changed`, the file is hashed again, and the write that follows finds the stored bytes equal and sets nothing; a write that did not land is written by the retry. The caller's handle is on the file's default data stream: a handle on a named stream is a precondition on the caller and the call does not check it. The Windows test pins what the read answers through such a handle (`query_failed`, NTSTATUS `0xC000000D`, no value), that the write sets nothing and that every stream is left as it was. Before the attribute-right open the held handle is judged: a directory, a device, a handle that is not a disk file, a link, and an offline or recall-marked file are refused there, and the same judgment is made again on the attribute handle before its first query. One slot serves the whole process, so a call blocked on one volume answers `Abandoned` to the tag calls on every volume until the OS returns. The calls log nothing: `status`, `outcome`, `os_error` and `nt_status` are the whole record of a call, so a caller that drops them leaves no trace of it. No plugin names either function in this build |
+| `read_tag_ea_bounded`, `write_tag_ea_bounded` | `win_file_ea.hpp` | `kFileEaDeadline` | 5000 ms | `g_file_ea_slot` | one read or one write of the one extended attribute `YUZU.IMPRINT` (at most 128 bytes) of a file the caller holds open: the duplicate of the handle (made on the calling thread, then the worker's own), one re-open with `ReOpenFile` asking read EA, read attributes and synchronize (a write adds write EA; no data right, no backup semantics, no privilege), the stamp on the held handle and on the attribute handle, one `NtQueryEaFile` into a fixed, zeroed buffer of 512 bytes that decodes only the bytes the OS reports it returned (a record that does not fit, or a value over the cap, is `truncated` with no bytes returned), and the stamp again after it. A write is one `NtSetEaFile` of one record, made only when the stamp the caller's hash returned still matches on the held handle, on the attribute handle and after the comparison read, and only when the stored bytes differ (equal bytes are `unchanged`, with no set); a full attribute space is `ea_limit` and nothing is removed to make room, and an empty value is refused with no OS call, because a zero-length set deletes the attribute. A read and a write share one slot and wait behind a healthy call inside their own deadline. The worker checks its own stop point before the re-open and before the set, and closes both handles on its own thread, inside its body, before it frees the slot, however late the OS returns; a call whose worker never runs closes its unused duplicate on the calling thread, and a setup that fails is `Rejected`. A write that answers `TimedOut` can still land: it moves the change time, so the retry with the same stamp is `changed`, the file is hashed again, and the write that follows finds the stored bytes equal and sets nothing; a write that did not land is written by the retry. The caller's handle is on the file's default data stream: a handle on a named stream is a precondition on the caller and the call does not check it. The Windows test pins what the read answers through such a handle (`query_failed`, NTSTATUS `0xC000000D`, no value), that the write sets nothing and that every stream is left as it was. Before the attribute-right open the held handle is judged: a directory, a device, a handle that is not a disk file, a link, and an offline or recall-marked file are refused there, and the same judgment is made again on the attribute handle before its first query. One slot serves the whole process, so a call blocked on one volume answers `Abandoned` to the tag calls on every volume until the OS returns. The calls log nothing: `status`, `outcome`, `os_error` and `nt_status` are the whole record of a call, so a caller that drops them leaves no trace of it. The one caller of either is the walk (`walk_read.cpp`): the write takes the walk's stop flag, which it reads immediately before its one set (a flag already raised answers `cancelled` with nothing written, and a set already issued to the OS completes), and the walk's stamp reads wait for the read, and its hash for the write and the second hash, inside their own deadlines (below). No plugin names either function |
 
 Three macOS reads of the certificates `discover` action (`yuzu::agent`, `keychain_read.hpp`, ADR-3010) run on the same driver, each on its own slot, beside the older `read_keychain_bounded`, which stays on `bounded_call_ex` and is not touched:
 
@@ -249,6 +312,8 @@ One macOS call of the user-session bridge, `read_gui_sessions` (`yuzu::agent`, i
 | the helper's first message (`MacSessionBackend::start_helper`) | `session_bridge_mac_rules.hpp` | `kMacConnectBound` | 10000 ms | one wait slot per uid (`PeerWaiters`), a condition wait | the wait for the helper to dial in after launchd was told to start it |
 
 The measured worst healthy times, all stand-in measurements on one Mac (macOS 27.2.1, arm64): `read_gui_sessions` 70 microseconds on a fresh store and 18 on a reused one over 100 reads; a `kickstart` of a job that is not running returned in 4.2 ms with the helper's first message after 27.5 ms (20 runs); a `kickstart -k` that replaces a running instance took 1.04 s to the first message with `ThrottleInterval` 1 (10 runs; 10.03 s with launchd's default interval, which is why the plist sets 1). `kSessionKickDeadline` is about five times the replacing `kickstart` and `kMacConnectBound` about ten times it; `kGuiSessionsDeadline` is far above its figure. The reading with the shipped helper on a real host is recorded in the pull request.
+
+Dated 2026-12-21: the macOS console-user watch (`MacSessionWatch`, `mac_session_watch.hpp`) is not a driver call. It is set up on its own serial dispatch queue; no agent thread waits on it, one watch exists per process, and a notification only pokes the user-session bridge, so the 300 s relist is the backstop when a notification is missed.
 
 One Linux call of the user-session bridge, `read_login_sessions` (`yuzu::agent`, internal to agent-core, not in the include directory a plugin sees), runs on the driver on its own slot, `g_login_sessions_slot`. Its worker owns every sd-login string and passwd buffer and the caller receives copied rows only; a read that did not complete, or that stopped at its caps, is never an empty list (a build without libsystemd answers Rejected). The two waits beside it are not driver calls: the rendezvous wait is a `poll` on the listening descriptor that ends at the call's deadline or at `kLinuxConnectBound`, whichever is first, and wakes every `kLinuxRepublishEvery` to publish the socket's name again; and the helper's dial is a blocking `connect` whose send timeout (`SO_SNDTIMEO`) is `kLinuxHelperConnectBound`, which also bounds a full queue, tried again for `kLinuxHelperDialSettle` while the name is not there. The daemon runs no subprocess to start the helper.
 
@@ -282,6 +347,20 @@ entry judged in both its Data-volume spellings), so the reader keeps the D7 resi
 for a spelling that fold does not equate: a hang on a mount nothing refused abandons the worker and holds
 `g_content_slot` until the OS returns, and every call in between answers `Abandoned`.
 
+`yuzu::agent::write_file_content` (`agents/core/include/yuzu/agent/file_content_write.hpp`, `g_write_slot`) is
+the one bounded write of a file's content, on every OS: replace, exclusive create, append, or a new temporary file
+or directory. Its deadline is `file_write_deadline(bytes)`: `kFileWriteBaseDeadline` (5000 ms) plus the bytes at
+`kFileWriteFloorBytesPerSecond` (4 MiB/s). One deadline covers the open of the parent directory (no link or
+reparse point followed at any component; no refused mount on Linux and macOS, a fixed local volume on Windows),
+the stamp checks, the writes, the flush and the rename. A second write while one is in flight answers `Busy` at
+once. The worker starts no chunk and no rename at or after its stop point, three quarters of the deadline. Two
+operations read the stop point once instead: an append before its first byte, so its later chunks can be written
+after the caller stopped waiting, and a temporary entry before its create. After `TimedOut`, a replaced target
+holds either the complete old content or the complete new content, and which is not known. A newly created target
+is written at its own name: part of it can be there while the worker is blocked, and it is absent or complete once
+the worker ends. An append may have added some or all of the bytes or may still add them, and a temporary entry
+may remain. `Busy`, `Abandoned` and `Rejected` started no write. The caller's content caps bound the bytes.
+
 `yuzu::agent::read_efi_variable` (`agents/core/include/yuzu/agent/efi_variable_read.hpp`, `kEfiVariableDeadline` 5000 ms,
 `g_efi_slot`) bounds one read of one UEFI firmware variable of a closed set of six (`PK`, `KEK`, `db`, `dbx`,
 `MokListRT` and `MokListXRT`), on Linux only: macOS and Windows answer `unsupported` before any worker starts, with no
@@ -303,12 +382,59 @@ returns, and every call in between answers `Abandoned`.
 
 `yuzu::agent::read_process_details` (`agents/core/include/yuzu/agent/process_detail_read.hpp`,
 `kProcessDetailDeadline` 10000 ms, `g_process_detail_slot`) bounds one listing of every process on every OS, up to
-16,384 rows. One deadline covers, on Linux, the `/proc` walk and for each process the directory open, the two `stat`
-reads, `status`, `io` and the descriptor count; on macOS, the one pid listing and for each process the bracketing
-resource-usage reads, the task and BSD info, the descriptor list and the architecture; on Windows, the one system
-snapshot and for each process one limited open, its times, its token queries and its machine query. A listing that
-stops at the row cap is `Completed` with `truncated` set and its rows; a listing whose OS enumeration did not finish
-is `Completed` with `listed` false and no rows. The measured worst healthy time is reported in the pull request.
+16,384 rows. One deadline covers the wait for the slot and, on Linux, the `/proc` walk and for each process the
+directory open, the two `stat` reads, `status`, `io` and the descriptor count (taken through a thread that still runs
+where the first thread is a zombie); on macOS, the one pid listing and for each process the bracketing resource-usage
+reads, the task info, the descriptor list, the architecture and the session id (`getsid`), and the BSD info record
+(`PROC_PIDTBSDINFO`) where the task read or the first resource-usage read is refused or finds no process, with one
+`sysctlbyname("sysctl.proc_translated")` that makes CPU time `unsupported` in a translated agent; on Windows, the one
+system snapshot and for each process one limited open, its times, its token queries and its machine query. The worker
+takes no new process after three quarters of the deadline, so a listing the budget cut is `Completed` with
+`cut_time_budget` and the rows read before the cut. A listing that stops at the row cap is `Completed` with `truncated`
+set and its rows. A listing whose OS enumeration did not finish, or held no process, is `Completed` with `listed`
+false, no rows and a `fault` that says why (`os_error` with its code, `empty`, `malformed`, `over_ceiling` or
+`exception`). One plugin file may name the function, the `processes` plugin's for its `detail` action; that, the
+`getsid` call and the one `sysctl` name are pinned by `tests/test_process_detail_read_lexical.py`.
+
+`yuzu::agent::read_account_names` bounds the lookups of the account names behind process owner ids: `getpwuid_r` and
+`LookupAccountSidW` can reach a directory service and have no timeout of their own.
+
+| Function (`yuzu::agent`) | Header | Constant | Deadline | Slot | One deadline covers |
+|---|---|---|---|---|---|
+| `read_account_names` | `account_name_read.hpp` | `kAccountNameDeadline` | 5000 ms | `g_account_name_slot` | the wait for the slot and one batch of up to 1,024 ids, one OS lookup per id: a decimal uid on Linux and macOS, an `S-1-...` SID on Windows |
+
+The worker takes no new id after three quarters of the deadline: an id it did not reach, and an id past the cap, is
+`not_attempted`, and `cut_time_budget` says that the budget stopped it. Only `not_found` says that no account has the
+id: a failed lookup is `lookup_failed` with its OS code and a name over 256 bytes is `oversized`. Text that is not an id
+of this OS is `invalid_id` and reaches no OS call. A call that did not complete returns no names; a lookup that never
+returns holds the slot until it does, and the calls in between answer `Abandoned`. Its test seam is declared in
+`agents/core/src/account_name_read_seam.hpp`. The `processes` plugin's `detail` action is its consumer;
+`tests/test_account_name_read_lexical.py` fails on an account lookup or a seam name in that plugin and on a new
+lookup by id in agent-core outside the files it lists.
+
+Measurement for `read_process_details` and `read_account_names` (2026-12-17, one macOS 27.2.1 arm64 host, a debug
+build of agent-core, a non-root account, 932 processes; a throwaway program with the same calls, not committed): 40
+pairs of calls, each `Completed` with no time-budget cut. A listing took 3.7 ms at the fastest, 4.1 ms at the median
+and 9.1 ms at the slowest, so `kProcessDetailDeadline` is about 1,100 times the slowest. The name read for the owner
+ids of each listing took 0.020 ms at the fastest, 0.029 ms at the median and 1.6 ms at the slowest, the first call, so
+`kAccountNameDeadline` is about 3,000 times the slowest; one distinct owner id was readable by that account, so this is
+the time of one local lookup.
+
+Further figures for the name lookup (2026-12-17, local accounts only):
+
+- Windows, a debug build with an elevated token on a host that was not idle: 40 calls of `read_account_names` over 9
+  distinct owner ids, each `Completed`; the first took 1.083 ms, which was also the slowest, and the median was
+  0.475 ms.
+- Linux, an Ubuntu 26.04 VM at euid 0 with `files systemd` as its name service, `getpwuid_r` called from a throwaway
+  program: the first call in a process took at most 0.119 ms for a uid that exists and 0.623 ms for a uid that no
+  account has (100 processes each), and a warm pass over 29 local uids at most 0.285 ms. The whole `detail` action on
+  that VM, process start included, took at most 53 ms over 30 runs of 13 rows.
+- macOS 27.2.1 arm64, a non-root account, `getpwuid_r` called from a throwaway program: the first call took 1.737 ms
+  for the account's own uid, 0.590 ms for uid 0 and 1.162 ms for a uid that no account has. A whole unfiltered `detail`
+  answer, process start included, took 183 to 285 ms.
+
+Not measured: a directory service or a directory-joined host, root on macOS and a Windows service account. A host that
+measures a healthy listing over 2,500 ms or a healthy batch over 1,250 ms raises the constant.
 
 `yuzu::agent::read_open_descriptors` (`agents/core/include/yuzu/agent/open_descriptor_read.hpp`,
 `kOpenDescriptorsDeadline` 30000 ms, `g_open_descriptor_slot`) bounds one listing of what one process, or every
@@ -333,6 +459,120 @@ administrator with the debug privilege and 5,859 ms as LocalSystem, of which 5,5
 22 stuck objects, and later listings by the administrator's process took 104 to 439 ms. The 30,000 ms deadline is
 5.1 times the worst first listing at that wait. With a 1,000 ms stall wait the first listing took 21,318 and
 22,358 ms. A host that measures a healthy listing over 7,500 ms raises the constant.
+
+`yuzu::agent::hash_open_descriptor` (`agents/core/include/yuzu/agent/open_descriptor_hash.hpp`, ADR-3012) is the
+SHA-256 of the regular file behind one descriptor of another process, on Linux, macOS and Windows. It has a slot
+of its own and runs under D1 to D4.
+
+| Function (`yuzu::agent`) | Header | Constants | Deadline | Slot | One deadline covers |
+|---|---|---|---|---|---|
+| `hash_open_descriptor` | `open_descriptor_hash.hpp` | `kDescriptorHashBaseDeadline`, `kDescriptorHashFloorBytesPerSecond`, `kDescriptorHashDeadlineCeiling`, `kDescriptorHashByteCeiling`, through `descriptor_hash_deadline(size)` | 2000 ms plus the file size at 4 MiB/s, at most 130,000 ms; a request's byte limit is clamped to 512 MiB | `g_descriptor_hash_slot` | the wait for the slot and the whole hash of one file (below) |
+
+The deadline is read before the driver is asked, so a call queued behind another hash spends its own deadline, and it
+is clamped to the ceiling before it becomes a time point; a zero or negative one starts no body and answers
+`TimedOut`. The byte ceiling is the image-hash cap already in use (512 MiB), and a `static_assert` ties the longest
+deadline to it at the floor rate (2000 ms plus 128,000 ms is within 130,000 ms), so one hash holds the slot for at most the
+longest deadline. A caller that knows the file's size passes `descriptor_hash_deadline(size)`.
+
+One deadline covers, on Linux, the held `/proc/<pid>` directory, the start stamp of the process, the `O_PATH` pin of
+the descriptor (which grants no right to read it) with its `fstat`, `fstatfs` and link text, the one data open of
+`/proc/self/fd/<pin>` (`O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC`, a new open file description, so the target's file
+position and flags are untouched), the cache lookup and the 64 KiB reads with a stat before and one after; on macOS, the
+start stamp, the one libproc vnode record of the descriptor, the one data open of the record's path by the checked
+opener (`PosixFs::open_checked_detail`: no link followed at any hop, the opened file's filesystem judged on the descriptor)
+and the same reads and stats, with dataless materialisation switched off for the worker's thread from before the first
+libproc call to after the last read (a switch that fails is `failed` before anything is asked); on Windows, the system
+handle snapshot, the process binding, the one duplicate and the one attribute-only reopen on a probe thread (D2 update),
+the checks of the agent's own handle (the volume is NTFS, the name is the file's default data stream and, when the
+request carries an object id, the file's index is that id), then the held-file
+hash body, which makes its own data reopen from that handle (`FILE_READ_DATA`, full sharing), takes the stamp, asks the
+cache, reads in 64 KiB chunks and takes the stamp again.
+
+The worker owns every descriptor and handle it opens (D3) and the caller gets copied values: an outcome, the digest, the
+bytes read, the stamp of the file as it was hashed and whether the digest came from the cache. A call that did not
+complete is never an empty success.
+
+What is refused before the first byte is read, in this order: a process that is not the one listed (`pid_reused`; the
+start stamp is checked first, and nothing else is asked), a descriptor that is not open (`descriptor_closed`), anonymous
+memory (`memfd`), a named stream or a named fork of a file (`named_stream`: on Windows the agent's own handle's name
+carries a `:stream` part, and on macOS the path carries a named-fork component), anything that is not a regular file
+(`not_regular`: a directory, pipe, socket or device is never opened for its data), a descriptor that names another object
+than the listing saw (`descriptor_reused`, from the listing's `object_id`: an inode, or on Windows the file index of a disk
+file; a request that carries 0 is not checked), a filesystem whose stamp is not trusted (`unverifiable_filesystem`), a file
+over the request's limit (`too_large`) and a stamp too fresh to be believed (`changed`; the whole-second rule below). A
+cloud placeholder is `placeholder` and is never read, and on Windows a file another holder opened without read sharing is
+`sharing_violation`, refused at the data reopen with `ERROR_SHARING_VIOLATION` and no digest. The data open's stat must equal
+the pin's: a swap between the two is `changed`. After the read the stat is taken again, and a digest is given only when it
+equals the stat before and the bytes read are the size the file had; otherwise the answer is `changed` and no digest.
+
+The filesystems whose stamp is trusted to move with every write, and the basis of each:
+
+| OS | Trusted | Basis |
+|---|---|---|
+| Linux | ext2, ext3 and ext4 (statfs magic `0xEF53`), xfs, btrfs, f2fs, zfs | the filesystem's documented sub-second inode times; ext2, ext3 and an ext4 with small inodes keep whole seconds, which the whole-second rule covers |
+| macOS | `apfs` (the filesystem type name) | APFS keeps nanosecond times |
+| Windows | `NTFS` (the volume's own file system name) | NTFS keeps 100 ns times; a same-size write through the owner's handle was seen to move both times (Residuals) |
+
+Overlayfs, tmpfs, FAT, ReFS, HFS+ and every network and FUSE filesystem are off the list and read
+`unverifiable_filesystem`: none has been measured, and one is added only when a measurement shows that its stamp moves with
+every write. A hash of a file on an excluded filesystem is the refusal, never a digest of unproven stability. The whole-second
+rule: a stamp whose modification and change times both have no sub-second part is believed only when its change time is at
+least `kWholeSecondSettle` (2 s) behind the wall clock; a fresher stamp, or one dated after the clock, is `changed` with no
+read, because a second write inside the same second would leave an equal stamp. Once the change time is two seconds old, every
+later write is stamped in a later second and the check after the read sees it.
+
+The cache is keyed on the identity of the file the data open returned (device, id, size, modification and change time),
+never on a descriptor number or a path, and belongs to one action: a request carries an action token, a different token empties
+it before it is asked, and a request with token 0 neither reads nor writes it. It is asked at one point only, after every
+refusal above and the data open's own checks and before the first read, so a hit never skips an answer a read would have
+given; a hit is `ok` with no byte read and `from_cache` set. It stores only `ok`. On Windows it is asked inside the held-file
+hash body, after the admission and the data reopen.
+
+Residuals, stated as they are:
+
+- A same-size rewrite that lands inside one timestamp tick of the volume, between the stamp before the read and the stamp
+  after it, leaves an equal stamp and is not seen. The owner accepts this residual. The tick is the stamp resolution of the
+  filesystem (D6 measurement below). A digest taken inside that window stays in the cache under the unchanged stamp and is
+  served for the life of the action token.
+- A write through a shared mapping of the file need not move its times until the pages are flushed, so a mapped writer can
+  change bytes the hash reads without moving the stamp.
+- On Windows a holder with the right to write attributes can set the file's times, the change time included, back to an
+  earlier value, and the stamp then equals the earlier one.
+- A same-size in-place write through the owner's own open handle moved both the last-write time and the change time at
+  once on the Windows host measured (2026-12-18, one Windows host, OS build 26300, NTFS, an elevated administrator
+  token). The measurement says nothing of a host or a filesystem it did not cover, and LocalSystem was not measured.
+- The data open and the reads can move the file's access time where the filesystem records it; they never move the
+  modification or change time.
+- On Windows a parked duplicate of the owner's handle did not block the owner's delete or rename of the file, except where
+  the owner had opened the file with `FILE_SHARE_NONE`, where it held them until the duplicate was released (measured on the
+  same host and token; ADR-3012 D4). The attribute-only reopen of the agent's own handle asks no data right, so it does not
+  block another holder.
+- One slot serves the whole process: a hash blocked on one volume answers `Abandoned` to every other hash until the OS
+  returns.
+
+Measurement for `hash_open_descriptor`: a lab program that is not committed calls the function on a regular file of 1 MiB,
+64 MiB and 512 MiB (five calls each, warm, then with the page cache dropped, then under a 100 MB/s and 150 IOPS throttle),
+checks each digest against `sha256sum`, rewrites a one-byte file 200,000 times to count the distinct change times, and
+hashes a file straight after a write on a whole-second filesystem. On Windows it also times the reopen alone. The figures
+are filled in from one lab run per OS and stay marked until it is made.
+
+Linux (one host: Ubuntu 26.04 under WSL2, kernel 6.18, debug build with `-g1`, ext4 on a virtual disk, run as root, the host
+otherwise idle): the worst healthy call took 13.2 ms for 1 MiB, 892 ms for 64 MiB and 6,771 ms for 512 MiB across the warm,
+cold and throttled runs, about 80 MiB/s, and every digest matched `sha256sum`. Against the deadlines the function gives
+those sizes (2,250 ms, 18 s and 130 s) every D6 ratio holds, the tightest being about 19 times (512 MiB), and the
+4 MiB/s floor is about a twentieth of the measured rate. Stamp resolution on ext4: 200,000 same-size rewrites gave 200,000
+distinct change times. Whole-second rule on a loop-mounted ext3 image: a 1 MiB file hashed straight after it was written
+read `changed` three times out of three.
+
+macOS (Apple M4, 10 cores, 32 GiB, macOS 27.2.1, unoptimised debug build, run unprivileged, file warm in the page cache, 10 calls per size on a quiet host): worst healthy call 14.1 ms for 1 MiB, 907.5 ms for 64 MiB and 7141 ms for 512 MiB (about 72 MB/s); each deadline is at least 18 times the worst.
+Windows: the healthy call times for 1 MiB, 64 MiB and 512 MiB and the reopen alone are not measured; the Windows deadlines rest on the Linux and macOS rates; any figure is for the token the run used, and LocalSystem and a service account are not measured.
+Stamp resolution on APFS: 20,000 same-size rewrites gave 20,000 distinct modification times and 20,000 distinct change times, the smallest step 1166 ns. On NTFS it is not measured.
+
+D6 needs `kDescriptorHashBaseDeadline` to be at least four times the slowest healthy 1 MiB call, the floor rate at most a
+quarter of the slowest healthy rate, the longest deadline at least four times the slowest healthy 512 MiB call and
+`kDescriptorReopenStall` at least four times the slowest healthy reopen; a constant under that margin is raised in its own
+commit. Not covered by any figure: a cold file on a spinning disk, a loaded volume, a network or FUSE filesystem (refused),
+and on Windows a non-administrator service account.
 
 The time of `read_usn_enum_page` grows with the unused records one call passes, not with its buffer,
 so its constant covers a limited gap only: the header states how large, and a caller that must cover
@@ -362,15 +602,18 @@ Measurement for `hash_file_handle_bounded`, cold and loaded (2026-12-14, the sam
 
 Measurement for `read_tag_ea_bounded` and `write_tag_ea_bounded` (2026-12-15, one Windows 11 host, MSVC debug build, a local NTFS volume with volume flags `0x3e72eff`, an elevated administrator token; the hidden case `[win_file_ea_measure]` in `tests/unit/test_win_file_ea.cpp`, run by hand once, on a file the case had just made): 200 sequential reads and 200 sequential writes of the 50-byte tag on a held handle, every write a different value so every write set; every call answered `Completed` and every write `ok`. A read took 0.148 ms at the fastest, 0.162 ms at the median, 0.218 ms at the 99th percentile and 0.647 ms at the slowest; a write took 0.169, 0.184, 0.283 and 0.309 ms. `kFileEaDeadline` holds only if the worst healthy time is 1,250 ms or less (4x, D6): the slowest call is under a thousandth of that bar, and the 5000 ms deadline is more than 7,700 times the slowest read and more than 16,000 times the slowest write, so the constant stays at 5000 ms. Not measured: a pass under load, ReFS, a network share, a release build and a standard-user token (no standard account exists on the host); a host that measures a healthy call over 1,250 ms raises the constant. `[win_file_ea_volume]` reports each answer on one volume named by `YUZU_TEST_FILE_EA_DIR`: a volume that keeps no extended attributes answers `unsupported`, and a saturated volume times out and is a recorded limit, as for the handle hash.
 
+Measurement for `open_walk_tag_key` (2026-12-22, one Windows 11 host, MSVC debug build, a local NTFS volume with real-time antivirus protection on, an elevated administrator token): 40 consecutive opens through `open_walk_tag_key`, deadline 10,000 ms, each create in a fresh directory, then the reopen of the key it made. Idle, a create took a median of 27 ms, 76 ms at the 95th percentile and 93 ms at the slowest; under load (six spinning threads and a 128 MiB write and read loop on the same volume) a create took a median of 60 ms, 138 ms at the 95th percentile and 147 ms at the slowest. A reopen took 1.3 ms at the slowest idle and 1.7 ms at the slowest under load. Every open answered ready. `kWalkTagKeyDeadline` holds only if the worst healthy time is 2,500 ms or less (4x, D6): 4 x 147 ms is 588 ms, and the 10,000 ms deadline is about 68 times the slowest healthy create, so the constant stays at 10,000 ms. Not measured: a release build, the agent's service account, a rotating disk and ReFS; a host that measures a healthy open over 2,500 ms raises the constant.
+
 The walk reads of the Imprint baseline (`yuzu::agent`, `walk_read.hpp`, ADR-3019) run on the same driver on
 every OS. Each takes the caller's stop flag: once it is set, the wait ends within `kGiveUpGrace` (2000 ms) and
-the call reads `TimedOut`. The page, stamp and hash reads below have one slot per volume each, keyed by the volume's walk root, so a call that never returns holds its own volume's slot only; past 384 distinct (read, root) pairs the later roots share one slot per read.
+the call reads `TimedOut`. The page, stamp and hash reads below have one slot per volume each, keyed by the volume's walk root, so a call that never returns holds its own volume's slot only; past 384 distinct (read, root) pairs the later roots share one slot per read. Windows holds four slots for a root (page, stamp, hash and the handle hash inside it), so 96 roots fit before slots are shared; the other systems hold three, 128 roots.
 
 | Function (`yuzu::agent`) | Constant | Deadline | Slot | One deadline covers |
 |---|---|---|---|---|
 | `read_walk_page` | `kWalkPageDeadline` | 60000 ms | one per volume | one directory acquired hop by hop (Windows: the volume root and each directory below it) and one page of at most the caller's cap of names |
-| `read_walk_stamp` | `kWalkStampDeadline` | 10000 ms | one per volume | the no-follow open of one entry and its stamp; no byte is read |
-| `hash_walk_file` | the caller's deadline plus `kWalkStampDeadline` | Imprint: `handle_hash_deadline(size)` times 100/50 (its duty percent), at most 3590000 ms, plus 10000 ms | one per volume | the open, the two stamps and the reads of one file; on Windows the reads are `hash_file_handle_bounded`, whose own ceiling applies |
+| `read_walk_stamp` | `kWalkStampDeadline`, plus `kFileEaDeadline` when the volume carries a key and reads tags (Windows) | 10000 ms, plus 5000 ms | one per volume | the no-follow open of one entry and its stamp; no byte of the file is read; with a key and tag reads, one `read_tag_ea_bounded` on the held handle after the stamp, and the tag's lead from it |
+| `hash_walk_file` | the caller's deadline plus `kWalkStampDeadline`, plus `kFileEaDeadline` and the caller's deadline again when the volume carries a key (Windows) | Imprint: `handle_hash_deadline(size)` times 100/50 (its duty percent), at most 3590000 ms, plus 10000 ms | one per volume | the open, the two stamps and the reads of one file; on Windows the reads are `hash_file_handle_bounded` under a second per-volume slot of its own, whose own ceiling applies; with a key, after a hash that answered `hashed` and unless the stop flag is set, one `write_tag_ea_bounded` on the same handle, and, when that set a tag, the file is hashed once more on the same handle and the answer carries the second hash's digest and stamp |
+| `open_walk_tag_key` | `kWalkTagKeyDeadline` | 10000 ms | `g_tag_key_slot` | one `TagKey::open_or_create` of the agent's data directory on the worker: it opens the key file, creates it only when absent and wraps or unwraps it; the answer carries the key in a control block made in agent core, so the last reference may be dropped on any thread; the measured worst healthy time is in the paragraph "Measurement for `open_walk_tag_key`" above |
 | `read_walk_mounts` (Linux, macOS) | `kWalkMountsDeadline` | 10000 ms | `g_mounts_slot` | the whole mount table |
 | `read_free_space` | `kWalkSpaceDeadline` | 5000 ms | `g_space_slot` | one free-space query of the volume holding one directory |
 | `walk_thread_scope` | none | none | none | the calling thread's priority and cloud-file settings; no file or device is read |
@@ -380,20 +623,71 @@ Measurement for the walk reads (2026-12-15, one Mac, macOS 27.2.1, arm64, 10 cor
 cache, not guaranteed idle; a temporary test case, not committed): `read_walk_page` of a directory of 50,000
 files, worst of 10 calls, 211 ms; `read_walk_stamp`, worst of 50,000 calls, 3.4 ms; `read_walk_mounts`, worst of
 100 calls, 1.2 ms; `hash_walk_file` at duty 50, a 1 GiB file, worst of 3 calls, 36.4 s, and a 1-byte file, worst
-of 1,000 calls, 0.26 ms; `read_free_space` of the temporary directory, worst of 1,000 calls, 0.27 ms. Linux:
-not measured. Windows: not measured. A cold file and a spinning disk are not measured.
+of 1,000 calls, 0.26 ms; `read_free_space` of the temporary directory, worst of 1,000 calls, 0.27 ms. A cold
+file and a spinning disk are not measured there.
+
+Measurement on Windows (2026-12-18, one Windows 11 host, native MSVC debug build, SYSTEM account, an NTFS
+volume on a virtual disk, warm cache unless stated; probe programs, not committed; the stamp and hash figures
+were taken at commit 1b3665a84b): `read_walk_page` of a directory of 50,000 names, 405 ms on the first read and about
+366 ms warm (deadline 60,000 ms); `read_walk_stamp`, worst of 20 calls, 0.61 ms (deadline 10,000 ms); `hash_walk_file`
+at duty 50, a 1 GiB file, 33.3 s and 33.6 s in two runs; a directory of 100,000 names, 1.17 s for its raw listing in
+two pages of 50,000, and 604.7 s for the baseline's enumeration of the tree holding it (real boundary, duty-paced
+with real naps, 103,609 entries over 260 steps). Store calls at the default 4 GiB budget, on a store filled to
+10,700,000 files (a 3.5 GB file): `ImprintDb::open`, integrity check included, 362.8 s against the 515 s deadline
+computed for that file size (a ratio of 1.42, below four times). Owner ruling 2026-12-19: the ratio stays recorded as
+measured and the constant is unchanged; the integrity check alone was not timed. The slowest store call, `evict_coldest`
+of a batch of 1,000, 4.93 s against its 30 s deadline.
+
+Measurement on Linux (2026-12-18, one Linux host: WSL2, ext4 on a virtual disk, root, debug build, load average 0.4 at
+the start and the Windows run above going on beside it; a probe program, not committed; "cold" is the guest's page
+cache dropped, the Windows host's cache was not): `read_walk_page` of 50,000 names, worst of 10 calls, 178 ms warm and
+228 ms cold; of a directory of 100,000 names, one page of 50,000 378 ms warm and 449 ms cold, and the whole directory
+in three pages 584 ms warm and 616 ms cold; `read_walk_stamp`, worst of 50,000 calls, 13.3 ms warm and 2.1 ms cold;
+`hash_walk_file` at duty 50, a 1 GiB file, worst of 3 calls, 27.4 s warm and 27.5 s cold. Under a cgroup `io.max`
+limit of 100 MB/s and 150 IOPS on the disk (an emulation of a slow disk on a virtual one, not a rotating disk), the
+page of 50,000 names took at worst 267 ms and the hash 27.3 s; the paced hash reads about 39 MiB/s, below that limit,
+so the limit did not slow it.
+
+Not measured: a physical rotating disk, a Windows cold cache, the length of a reconcile pass, a network
+filesystem, a 4 GiB file, a saturating concurrent load, a release build, and a non-root uid.
+
+The Imprint hash is paced: the pacer reads the device's load between reads and naps so that the file is read
+for the duty percent of the time (Imprint passes 50), which is why the deadline above is the handle hash's
+deadline stretched by 100/duty. The deadline and the stretch come from one pace limit, so a change to the duty
+changes both. Owner ruling 2026-12-18: the walk and hash deadlines on a real rotating disk, and on a Windows
+cold cache, stay unmeasured and are recorded as such; the D6 four-times rule is not shown for them.
 
 ### D7. Not covered; stays in #3925
 
 - File reads on dead network mounts (including a `read_file_content_chunk` of a path on a mount nothing
   refused).
 - The reconnect thread-pool join.
+- Three reads the certificates plugin makes on its action thread, under the action's cooperative deadline and
+  never interrupted, so a call that blocks overshoots the deadline by its own duration: the mount table
+  (`read_mount_table`, shared with the file search; the kernel's table, no path an operator named), the four
+  known-folder lookups of the Windows scan (`SHGetKnownFolderPath` for ProgramData, Program Files, Program Files
+  (x86) and the Windows directory: fixed local folders) and the walker's directory listings (a network mount is refused
+  before a listing opens it, so only a dead filesystem of another kind can block one; the action's stop is asked between
+  entries). ADR-3010 D7 states each.
 - The busy-worker and queue-depth metric.
 - The `disk_actions` `smart` action's `DeviceIoControl` reads.
 - Blocking plugin calls not in the D6 table, for example the firewall plugin's own
   `GetAdaptersAddresses` and Echo's outbound mapped-drive (`WNet*`) enumeration.
+- The account-name lookups of agent-core's process enumerator (`agents/core/src/process_enum.cpp`:
+  `LookupAccountSidW` on Windows, `getpwuid_r` on Linux and macOS). `enumerate_processes()` runs them on its
+  caller's thread with no deadline; `read_account_names` does not bound them.
 - `device_identity.ou` (`GetComputerObjectNameA`), which the daily sync runs right after the
   bounded `domain` read.
+- Reads of a fixed local path no operator or caller named, on the plugin's action thread with no deadline.
+  The `os_info` plugin makes these: the `/etc/localtime` link read (Linux and macOS), and on Linux
+  `/etc/os-release`, `/etc/timezone`, `/proc/version`, `/proc/uptime`, `/proc/stat` and the `statx` of `/` for
+  the install date; on macOS the `/System/Library/CoreServices/SystemVersion.plist` read and the
+  `/var/db/.AppleSetupDone` stat. They are files of the kernel or the base system, not network mounts, so the
+  residual is the one #4875 tracks for a hang on a local filesystem. `os-release`, `timezone` and `proc/stat`
+  go through the byte-capped shared readers (`read_file`, `read_file_no_follow`); the `proc/version`,
+  `proc/uptime` and `SystemVersion.plist` reads are plain stream reads with no byte cap. A new fixed-path
+  read of the same kind joins this entry only when the file belongs to the kernel or the base system and no
+  path comes from a caller; any other path needs its own agent-core function (D1).
 - The frozen plugin-local `bounded_call` sites (the gate's table; a wrapper definition counts):
 
 | File under `agents/plugins/` | Sites |
@@ -402,8 +696,8 @@ not measured. Windows: not measured. A cold file and a spinning disk are not mea
 | `discovery/src/discovery_plugin.cpp` | 1 |
 | `echo/src/echo_mapdrive_collector.cpp` | 1 |
 | `echo/src/echo_registry_source.cpp` | 2 |
-| `file_search/src/file_search_shell.cpp` | 1 |
-| `file_search/src/file_search_win.cpp` | 1 |
+| `files/src/file_search_shell.cpp` | 1 |
+| `files/src/file_search_win.cpp` | 1 |
 | `installed_apps/src/installed_apps_pkgdb_read.hpp` | 1 |
 | `ioc/src/ioc_plugin.cpp` | 1 |
 | `power_health/src/power_health_plugin.cpp` | 10 |

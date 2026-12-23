@@ -43,6 +43,8 @@
  *  - refusing a bare root in a listing fails the root-listing and root-page cases; opening a root by the
  *    below-root route (the relative open) fails the same cases, since that open refuses a root.
  *  - treating a bare root as a file fails the root-is-not-a-file case: the three file opens must refuse it.
+ *  - spelling the device of a stamp (content_stamp) differently from the listing's (win_detail::device_of) fails the
+ *    same-spelling case: a file's stamp and its directory's listing would name one volume with two values.
  *  - deleting any one of the three checks on the bare root's own handle (the query succeeded, it is a
  *    directory, it is not a reparse point) from root_attributes_accepted fails the case that names it: a
  *    root that is a reparse point or a plain file would be listed, or a failed query would be trusted.
@@ -1076,6 +1078,20 @@ TEST_CASE("fs_walk_win: the components of a walk path below its drive", "[fs_wal
     }
 }
 
+TEST_CASE("fs_walk_win: the components of a walk path are WTF-8 or there are none", "[fs_walk][fs_win]") {
+    using V = std::vector<std::string>;
+    for (const std::string_view path :
+         {std::string_view{"C:/a/\x80"}, std::string_view{"C:/\xC0\xAF"}, std::string_view{"C:/a\xE2\x82"},
+          std::string_view{"C:/\xF4\x90\x80\x80"}, std::string_view{"C:/\xED\xA0\x80\xED\xB0\x80"},
+          std::string_view{"C:/\xFF"}}) {
+        INFO("path of " << path.size() << " bytes");
+        CHECK_FALSE(walk_components(path).has_value());
+    }
+    CHECK(walk_components("C:/caf\xC3\xA9/x") == V{"caf\xC3\xA9", "x"});
+    CHECK(walk_components("C:/\xF0\x9F\x98\x80/x") == V{"\xF0\x9F\x98\x80", "x"}); // a 4-byte sequence
+    CHECK(walk_components("C:/\xED\xA0\x80") == V{"\xED\xA0\x80"});                  // an unpaired surrogate is WTF-8
+}
+
 TEST_CASE("fs_walk_win: the creation time of a directory is the microseconds its identity carries",
           "[fs_walk][fs_win]") {
     constexpr std::uint64_t kEpoch = 116444736000000000; // 1970-01-01 in FILETIME ticks
@@ -1636,14 +1652,48 @@ TEST_CASE("fs_walk_win: list and list_page report the identity of the held direc
     CHECK(cut.file_id == 0);
 }
 
-TEST_CASE("fs_walk_win: a directory replaced between two slices of a paged walk is walked again from its start (P2)",
+TEST_CASE("fs_walk_win: a file's stamp and its directory's listing name the device in one spelling, whole or paged",
           "[fs_walk][fs_win]") {
     WinTree t;
-    // The walker pages only a directory whose volume reports stable ids (NTFS: win_rules::fs_has_stable_ids); on any
-    // other filesystem a truncated page is skipped as dir_truncated and the slice ends complete, so there is no
-    // row-cap stop to observe.
-    if (!volume_says(t.root).stable)
-        SKIP("the temporary directory is not on a volume with stable listing ids (not NTFS)");
+    write_file(t.root / "a.txt", "alpha");
+    write_file(t.root / "b.txt", "bravo");
+    const auto wide = native_path_from_walk(walk_of(t.root / "a.txt"));
+    REQUIRE(wide.has_value());
+    // an attribute-only handle, the way the walk's stamp opens a file
+    const auto probe = yuzu::win::open_file_no_reparse(win_detail::to_wstring(*wide),
+                                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                                       FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+    REQUIRE(probe.status == yuzu::win::NoReparseOpen::ok);
+    const auto stamp = content_stamp(probe.file.get());
+    REQUIRE(stamp.has_value());
+    CHECK(stamp->dev != 0);
+
+    const FsOps ops = real_ops();
+    const std::string dir = walk_of(t.root);
+    const ListResult whole = ops.list(dir, 1000);
+    REQUIRE_FALSE(whole.error);
+    CHECK(whole.dev == stamp->dev);
+    const ListResult page = ops.list_page(dir, {}, 1, {});
+    REQUIRE_FALSE(page.error);
+    CHECK(page.dev == stamp->dev);
+}
+
+namespace {
+/// FsOps over ONE Windows leg, as the walker uses a leg: list, list_page and the clock. Nothing is opened as a file.
+[[nodiscard]] FsOps ops_over(std::shared_ptr<WinDirLeg> leg) {
+    FsOps ops;
+    ops.list = [leg](const std::string& dir, std::size_t cap) { return leg->list(dir, cap); };
+    ops.list_page = [leg](const std::string& dir, const ListFloor& floor, std::size_t cap,
+                          const std::function<bool()>& stop) { return leg->list_page(dir, floor, cap, stop); };
+    ops.now = [] { return std::chrono::steady_clock::now(); };
+    return ops;
+}
+
+/// The paged-replacement walk (P2): the first slice of a 30-entry directory stops at its row cap with 8 visits; the
+/// directory is then replaced by another with the same name, and the second slice, on the FsOps of a new leg, walks
+/// it again from its start (restarted, 30 visits). `make_ops` builds the FsOps of one slice; the first slice's leg is
+/// gone before the directory is replaced. `real_ids` asks that the first position carries the volume's own file id.
+void check_paged_walk_restarts_on_replacement(WinTree& t, const std::function<FsOps()>& make_ops, bool real_ids) {
     const auto make = [&](const char* prefix) {
         REQUIRE(fs::create_directory(t.root / "d"));
         for (int i = 0; i < 30; ++i) {
@@ -1653,7 +1703,6 @@ TEST_CASE("fs_walk_win: a directory replaced between two slices of a paged walk 
         }
     };
     make("n");
-    const FsOps ops = real_ops();
     const std::string root = walk_of(t.root / "d");
     std::vector<std::string> visits;
     const OrderedVisit visit = [&](const std::string& dir, const DirEntry& e, std::uint64_t) {
@@ -1664,22 +1713,56 @@ TEST_CASE("fs_walk_win: a directory replaced between two slices of a paged walk 
     lim.paged_dirs = true;
     lim.max_dir_entries = 8;
     lim.max_rows = 8;
-    const auto first = walk_ordered(root, {}, lim, ops, std::chrono::steady_clock::now() + std::chrono::hours{1}, visit);
+    const auto first = [&] {
+        const FsOps ops = make_ops();
+        return walk_ordered(root, {}, lim, ops, std::chrono::steady_clock::now() + std::chrono::hours{1}, visit);
+    }();
     REQUIRE(first.stop == Stop::section_rows);
     REQUIRE(visits.size() == 8);
-    REQUIRE(first.position.root_file_id != 0); // the real shell reports the identity, not an injected one
+    if (real_ids)
+        REQUIRE(first.position.root_file_id != 0); // the real shell reports the identity, not an injected one
 
     fs::rename(t.root / "d", t.root / "d_old");
     make("a"); // every name sorts below the stale floor
     visits.clear();
     lim.max_rows = 1000;
-    // The second slice is a new walk, so it builds a new leg (the first one holds the directory it opened) and meets
-    // the newcomer, whose identity is not the position's.
-    const FsOps next = real_ops();
+    // The second slice is a new walk, so it builds a new leg and meets the newcomer, whose identity is not the
+    // position's.
+    const FsOps next = make_ops();
     const auto second = walk_ordered(root, first.position, lim, next, std::chrono::steady_clock::now() + std::chrono::hours{1}, visit);
     CHECK(second.stop == Stop::complete);
     CHECK(second.restarted);
     CHECK(visits.size() == 30);
+}
+} // namespace
+
+TEST_CASE("fs_walk_win: a directory replaced between two slices of a paged walk is walked again from its start (P2)",
+          "[fs_walk][fs_win]") {
+    WinTree t;
+    // The walker pages only a directory whose volume reports stable ids (NTFS: win_rules::fs_has_stable_ids); on any
+    // other filesystem a truncated page is skipped as dir_truncated and the slice ends complete, so there is no
+    // row-cap stop to observe. The next case runs the same walk on every volume.
+    if (!volume_says(t.root).stable)
+        SKIP("the temporary directory is not on a volume with stable listing ids (not NTFS)");
+    check_paged_walk_restarts_on_replacement(t, [] { return real_ops(); }, true);
+}
+
+TEST_CASE("fs_walk_win: the paged walk reaches its row cap and restarts on a replaced directory on any volume (P2)",
+          "[fs_walk][fs_win]") {
+    WinTree t;
+    int built = 0;
+    check_paged_walk_restarts_on_replacement(
+        t,
+        [&] {
+            const std::uint64_t id = 7 + static_cast<std::uint64_t>(built++); // the replaced directory has another id
+            WinDirLegOptions options;
+            options.fs_name = "NTFS"; // the name decides that ids are stable, on whatever volume the test drive is
+            options.identity = [id](const std::string&, const ListedIdentity& read) {
+                return ListedIdentity{read.dev, id, read.birth};
+            };
+            return ops_over(std::shared_ptr<WinDirLeg>(leg_over(t.root, std::move(options))));
+        },
+        false);
 }
 
 namespace {
@@ -1706,6 +1789,8 @@ namespace {
 TEST_CASE("fs_walk_win: a big directory is walked completely across slices (real host)", "[.fs_walk_bigdir]") {
     const std::size_t count = bigdir_entries();
     WinTree t;
+    if (!volume_says(t.root).stable)
+        SKIP("the temporary directory is not on a volume with stable listing ids (not NTFS)");
     REQUIRE(fs::create_directory(t.root / "big"));
     for (std::size_t i = 0; i < count; ++i) {
         char name[16];
@@ -2025,6 +2110,79 @@ TEST_CASE("fs_walk_win leg: the pages of a directory are one enumeration per pag
     CHECK(small_passes > 1);
 }
 
+TEST_CASE("fs_walk_win leg: a held page set answers only the identity it was recorded under (identity seam)",
+          "[fs_walk][fs_win][leg]") {
+    WinTree t;
+    REQUIRE(fs::create_directory(t.root / "d"));
+    constexpr std::size_t kFiles = 10;
+    for (int i = 0; i < 10; ++i) {
+        char name[16];
+        std::snprintf(name, sizeof name, "n%06d", i);
+        write_file(t.root / "d" / name, "");
+    }
+    const std::string dir = walk_of(t.root / "d");
+    std::uint64_t file_id = 7;
+    std::uint64_t birth = 100;
+    int passes = 0;
+    WinDirLegOptions options;
+    options.fs_name = "NTFS"; // the name decides that ids are stable, on whatever volume the test drive is
+    options.batch_source = [&passes](HANDLE h, win_detail::Scan& scan) {
+        ++passes;
+        return win_detail::batch_source(h, scan);
+    };
+    options.identity = [&](const std::string&, const ListedIdentity& read) {
+        return ListedIdentity{read.dev, file_id, birth};
+    };
+    const auto leg = leg_over(t.root, std::move(options));
+    const auto names_of = [](const ListResult& page) {
+        std::vector<std::string> names;
+        for (const DirEntry& e : page.entries)
+            names.push_back(e.name);
+        return names;
+    };
+    const ListResult first = leg->list_page(dir, {}, 4, {});
+    REQUIRE_FALSE(first.error);
+    REQUIRE(first.entries.size() == 4);
+    CHECK(first.file_id == 7);
+    CHECK(first.birth == 100);
+    CHECK(passes == 1);
+    write_file(t.root / "d" / "zzz", ""); // not in the set recorded by the first pass
+    const ListFloor after_first{first.entries.back().name, false};
+
+    SECTION("the same identity: the next page is served from the held set") {
+        const ListResult second = leg->list_page(dir, after_first, 100, {});
+        REQUIRE_FALSE(second.error);
+        CHECK(passes == 1);
+        CHECK(second.entries.size() == kFiles - 4); // the set, without the file added since
+    }
+    SECTION("the same file id and a new creation stamp: a new pass, the directory as it is on disk") {
+        birth = 200;
+        const ListResult second = leg->list_page(dir, after_first, 100, {});
+        REQUIRE_FALSE(second.error);
+        CHECK(passes == 2);
+        CHECK(second.entries.size() == kFiles - 4 + 1);
+        CHECK(second.entries.back().name == "zzz");
+    }
+    SECTION("a creation stamp that becomes unknown, and then known again, is a miss each time") {
+        birth = 0;
+        const ListResult second = leg->list_page(dir, after_first, 4, {});
+        REQUIRE_FALSE(second.error);
+        CHECK(passes == 2);
+        REQUIRE(second.entries.size() == 4);
+        birth = 100;
+        const ListResult third = leg->list_page(dir, {second.entries.back().name, false}, 100, {});
+        REQUIRE_FALSE(third.error);
+        CHECK(passes == 3);
+        std::vector<std::string> joined = names_of(first);
+        for (const auto& n : names_of(second))
+            joined.push_back(n);
+        for (const auto& n : names_of(third))
+            joined.push_back(n);
+        CHECK(std::set<std::string>(joined.begin(), joined.end()).size() == joined.size()); // every name once
+        CHECK(joined.size() == kFiles + 1);
+    }
+}
+
 TEST_CASE("fs_walk_win leg: a filesystem without stable ids reports id 0 and the directory is not paged",
           "[fs_walk][fs_win][leg]") {
     WinTree t;
@@ -2055,6 +2213,79 @@ TEST_CASE("fs_walk_win leg: the drive rule is asked once, and a refusal is kept 
     CHECK(leg->list(walk_of(t.root), 10).error);
     CHECK(leg->list_page(walk_of(t.root), {}, 10, {}).error);
     CHECK(leg->acquire(walk_of(t.root)).failure.has_value());
+    CHECK(asked == 1);
+}
+
+TEST_CASE("fs_walk_win leg: a failed root open is tried again by the next call", "[fs_walk][fs_win][leg]") {
+    WinTree t;
+    // leg_over fixes the walk root at the volume root, so the leg is built here with a walk root that is not there yet.
+    const std::string dir = walk_of(t.root / "later");
+    const auto drive = drive_of_walk_path(dir);
+    REQUIRE(drive.has_value());
+    const auto hops = walk_components(dir);
+    REQUIRE(hops.has_value());
+    int asked = 0;
+    WinDirLegOptions options;
+    options.admit = [&asked] {
+        ++asked;
+        return true;
+    };
+    WinDirLeg leg(
+        std::string{*drive, ':', '\\'}, *hops, [](const std::string&) { return std::vector<std::string>{}; },
+        std::move(options));
+    CHECK(leg.root_state() == RootState::not_found); // attempt 1
+    CHECK(asked == 1);
+    CHECK(leg.list(dir, 10).error); // attempt 2: the failure was not kept
+    CHECK(asked == 2);
+
+    REQUIRE(fs::create_directory(t.root / "later"));
+    write_file(t.root / "later" / "f.txt", "x");
+    const ListResult listed = leg.list(dir, 10); // attempt 3
+    REQUIRE_FALSE(listed.error);
+    REQUIRE(listed.entries.size() == 1);
+    CHECK(listed.entries.front().name == "f.txt");
+    CHECK(asked == 3);
+    CHECK_FALSE(leg.list(dir, 10).error); // the open is kept: nothing is asked again
+    CHECK(leg.root_state() == RootState::ok);
+    CHECK(asked == 3);
+}
+
+TEST_CASE("fs_walk_win leg: a directory cannot be renamed while the leg holds a handle below it", "[fs_walk][fs_win][leg]") {
+    WinTree t;
+    REQUIRE(fs::create_directories(t.root / "d" / "sub"));
+    REQUIRE(fs::create_directory(t.root / "s"));
+    const auto leg = leg_over(t.root);
+    REQUIRE_FALSE(leg->list(walk_of(t.root / "d" / "sub"), 10).error);
+    std::error_code ec;
+    fs::rename(t.root / "d", t.root / "d2", ec);
+    CHECK(ec); // the leg holds d and d/sub
+
+    // Control: a call that moves off the path releases the frames below the common prefix, with the leg still alive.
+    REQUIRE_FALSE(leg->list(walk_of(t.root / "s"), 10).error);
+    ec.clear();
+    fs::rename(t.root / "d", t.root / "d2", ec);
+    REQUIRE_FALSE(ec);
+    CHECK(fs::exists(t.root / "d2" / "sub"));
+}
+
+TEST_CASE("fs_walk_win leg: a spelling the leg does not serve opens nothing and asks nothing",
+          "[fs_walk][fs_win][leg]") {
+    WinTree t;
+    int asked = 0;
+    WinDirLegOptions options;
+    options.admit = [&asked] {
+        ++asked;
+        return true;
+    };
+    const auto leg = leg_over(t.root, std::move(options));
+    const std::string bad = std::string{*drive_of_walk_path(walk_of(t.root)), ':', '/', '\xFF'}; // not WTF-8
+    const ListResult listed = leg->list(bad, 10);
+    CHECK(listed.error);
+    CHECK(listed.cause == ListError::unreadable);
+    CHECK(leg->list_page(bad, {}, 10, {}).error);
+    CHECK(leg->acquire(bad).failure.has_value());
+    CHECK(asked == 0); // admit is asked before the root open, so no open was attempted
+    CHECK_FALSE(leg->list(walk_of(t.root), 10).error); // control: a served path opens the root
     CHECK(asked == 1);
 }
 

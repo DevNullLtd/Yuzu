@@ -27,9 +27,6 @@
 ///
 /// Unwired means present-empty: `tier_filter_for` turns a missing resolver into `deny_all()`, and a
 /// missing plugin set into a filter that refuses every row.
-///
-/// A stored principal with no request is answered by `resolve_forensics_visible_stored` in
-/// `forensics_visibility_stored.hpp`; this header and its `.cpp` hold no store.
 
 #include <cstdint>
 #include <expected>
@@ -92,8 +89,7 @@ struct ForensicsVisibilityDeps {
 
 /// `yuzu_server_forensics_tier_withheld_total{reason}`: one increment per resolver call that
 /// answered Unknown, i.e. a read whose Forensics rows were withheld because the caller's authority
-/// could not be determined (the read was refused with a 503 or showed a notice, or the background
-/// job that asked through `resolve_forensics_visible_stored` was held). `reason` is the
+/// could not be determined (the read was refused with a 503 or showed a notice). `reason` is the
 /// CLOSED set `kForensicsUnknownReasons` (`to_string`): `rbac_unavailable`, `unwired`. A
 /// definitive refusal (Denied) is correct behavior and is never counted, so the series stays flat
 /// on a healthy server whatever the callers' roles. Operational, not `event="security"`.

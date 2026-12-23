@@ -15,6 +15,7 @@
 #include "local_dispatcher.hpp"
 
 #include "platform_security_legs.hpp"
+#include "test_getenv.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -86,7 +87,7 @@ Rows captured_rows(const std::string& captured) {
 fs::path find_plugin() {
     const std::string lib = std::string{"platform_security"} + kPluginExt;
     std::vector<fs::path> candidates;
-    if (auto* root = std::getenv("MESON_BUILD_ROOT"))
+    if (auto* root = yuzu::test::get_env("MESON_BUILD_ROOT"))
         candidates.emplace_back(fs::path{root} / "agents" / "plugins" / "platform_security" / lib);
     candidates.emplace_back(fs::path{"agents"} / "plugins" / "platform_security" / lib);
     candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "platform_security" / lib);
@@ -100,7 +101,7 @@ fs::path find_plugin() {
 /// Under `meson test` (MESON_BUILD_ROOT always set) a missing plugin means the build is
 /// genuinely broken and must NOT report "All tests passed".
 void require_plugin_or_skip() {
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
         FAIL("platform_security plugin library not found under meson test -- the plugin did not "
              "build, or link_depends is not forcing it to build before this test runs");
     WARN("platform_security plugin library not found -- skipping the LocalDispatcher round-trip");

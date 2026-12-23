@@ -21,7 +21,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(sys.argv[1]) if len(sys.argv) > 1 and Path(sys.argv[1]).is_dir() else Path(__file__).resolve().parent.parent
-DIRS = ["agents/plugins/tags/src", "agents/plugins/users/src", "agents/plugins/filesystem/src"]
+DIRS = ["agents/plugins/tags/src", "agents/plugins/users/src", "agents/plugins/files/src"]
 FORBIDDEN = ("getpwuid", "getpwnam", "getgrnam", "getgrgid", "getpwent", "getgrent")
 _N = "|".join(FORBIDDEN)
 CALL = re.compile(

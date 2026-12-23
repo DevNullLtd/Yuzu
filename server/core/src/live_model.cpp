@@ -121,6 +121,7 @@ const std::vector<KindEntry>& kind_table() {
         // rows it has.
         LiveKind netconfig{"network_config", "ip_addresses", "Adapters & IP", "device.live.netconfig",
                            "", "", "ip", {"adapter", "address", "prefix_len", "gateway"}};
+        netconfig.escaped_rows = true; // the adapter name is written through row_field
         netconfig.empty_is_normal = true;
         netconfig.no_output_is_normal = true;
         netconfig.rest_v1 = true;
@@ -132,15 +133,20 @@ const std::vector<KindEntry>& kind_table() {
         // `-` for iface and type. Third-party addresses: neighbour MACs and IPs on the local network.
         LiveKind arp{"network_config", "arp", "ARP", "device.live.arp", "", "", "arp",
                      {"iface", "ip", "mac", "type"}};
+        arp.escaped_rows = true; // the interface name is written through row_field
         arp.empty_is_normal = true;
         arp.no_output_is_normal = true;
         arp.rest_v1 = true;
         add("arp", std::move(arp));
         // network_config/dns_cache: Windows `cache_entry|name|type|0|` (the literal 0 and the empty
-        // fourth cell are placeholders; parse_generic_rows trims them to the two columns), always at
-        // least one line (`dns_cache|empty` or `dns_cache|not_available|...` are sentinels outside the
-        // `cache_entry` prefix, so they surface as raw rows and notes with count 0). A Linux line is
-        // `cache_entry|<raw resolvectl line>` (one cell, the name column; record_type is then empty).
+        // fourth cell are placeholders; parse_generic_rows trims them to the two columns; the name is
+        // written through row_field, so a pipe in it stays in its cell), always at least one line
+        // (`dns_cache|empty` or `dns_cache|not_available|...` are sentinels outside the `cache_entry`
+        // prefix, so they surface as raw rows and notes with count 0). A Windows read that could not run
+        // (dnsapi.dll or its export missing, the query failing) writes `dns_cache|not_available|<reason>`
+        // AND declares `result_status` unavailable, as the Linux leg does when no resolver cache tool
+        // exists: a 200 count 0 whose status says "could not read". A Linux line is
+        // `cache_entry|<resolvectl line>` (one cell, the name column; record_type is then empty).
         // KNOWN AGENT-SIDE DEFECTS, not fixed here (ledger residuals): (1) on the one host observed (systemd 259) the
         // Linux leg runs `resolvectl cache`, which is not a verb ("Unknown command verb"), and the
         // fallback `systemd-resolve --statistics` no longer exists, so the leg ends in the UNAVAILABLE
@@ -156,6 +162,7 @@ const std::vector<KindEntry>& kind_table() {
         // slow: two 15 s tools on Linux and an undeadlined `DnsGetCacheDataTable` on Windows.
         LiveKind dns_cache{"network_config", "dns_cache", "DNS cache", "device.live.dns_cache", "", "",
                            "cache_entry", {"name", "record_type"}};
+        dns_cache.escaped_rows = true; // the cached name is written through row_field
         dns_cache.empty_is_normal = true;
         dns_cache.slow = true;
         dns_cache.rest_v1 = true;
@@ -336,10 +343,12 @@ const std::vector<KindEntry>& kind_table() {
         volumes.rest_v1 = true;
         volumes.slow = true; // see RETRY CLASS above
         add("volumes", std::move(volumes));
-        // Adapters: `adapter|name|mac|speed_mbps|status` on every OS (the name is written raw, so
-        // `escaped_rows` is false). Windows writes two status rows, matched on the NAME alone because
+        // Adapters: `adapter|name|mac|speed_mbps|status|kind` on every OS. The name is written
+        // through row_field, so `escaped_rows` is true and a pipe in it stays in the name cell. The
+        // declared columns are the first four: the kind (the last cell) is not shown on this card, so
+        // the generic parser cuts it. Windows writes two status rows, matched on the NAME alone because
         // a Linux tun or wireguard device legitimately reads `-|0|unknown` after its name:
-        // `adapter|No adapters found|-|0|unknown` (rc 0) and `adapter|Error enumerating adapters|-|0|unknown`
+        // `adapter|No adapters found|-|0|unknown|-` (rc 0) and `adapter|Error enumerating adapters|-|0|unknown|-`
         // (rc 1, so a device_failed before parsing). Every reachable device has an adapter, so no data
         // row stays a device_error (this also covers a macOS getifaddrs failure, which writes nothing
         // with rc 0, and a Linux network namespace with only loopback). mcp_max_rows 256: a container
@@ -349,6 +358,7 @@ const std::vector<KindEntry>& kind_table() {
         // macOS write unknown. 0 therefore means "no speed known" on every OS (owner ruling, X1).
         LiveKind adapters{"network_config", "adapters", "Network adapters", "device.live.adapters",
                           "", "", "adapter", {"name", "mac", "speed_mbps", "status"}};
+        adapters.escaped_rows = true;
         adapters.status_rows = {{{0, "No adapters found", true}},
                                 {{0, "Error enumerating adapters", true}}};
         adapters.unknown_speed_column = 2;
@@ -886,7 +896,7 @@ std::vector<LiveNetAddr> parse_netconfig(const std::string& output) {
     for (const auto& l : split_lines(output)) {
         if (!l.starts_with("ip|"))
             continue;
-        auto f = pipe_fields(l);
+        auto f = split_cells(l, true, 0);
         if (f.size() < 3)
             continue;
         LiveNetAddr a;
@@ -912,7 +922,7 @@ std::vector<LiveArpEntry> parse_arp(const std::string& output) {
     for (const auto& l : split_lines(output)) {
         if (!l.starts_with("arp|"))
             continue;
-        auto f = pipe_fields(l);
+        auto f = split_cells(l, true, 0);
         if (f.size() < 5)
             continue;
         LiveArpEntry a{f[1], f[2], (f[3] == "-" ? "" : f[3]), f[4]};
@@ -928,7 +938,7 @@ std::vector<LiveDnsEntry> parse_dns_cache(const std::string& output) {
     for (const auto& l : split_lines(output)) {
         if (!l.starts_with("cache_entry|"))
             continue;
-        auto f = pipe_fields(l);
+        auto f = split_cells(l, true, 0);
         if (f.size() < 3 || f[1] == "not_available")
             continue;
         rows.push_back(LiveDnsEntry{f[1], f[2]});

@@ -142,17 +142,17 @@ RequestDefinition mutation_a_header() {
 using Vals = VariableValues;
 
 /// render() with the inputs spelled out one by one.
-std::expected<RenderedRequest, RenderFault> go(const RequestDefinition& d, const Vals& v,
-                                               std::string_view prefix = "",
-                                               std::string_view key = "",
-                                               const AuthInjection& auth = {}) {
-    return render(d, RenderInput{prefix, auth, v, key});
+std::expected<RenderedRequest, RenderFault>
+go(const RequestDefinition& d, const Vals& v, std::string_view prefix = "",
+   std::string_view key = "", const AuthInjection& auth = {}, std::string_view request_id = "") {
+    return render(d, RenderInput{prefix, auth, v, key, request_id});
 }
 
 std::optional<RenderFault> fault_of(const RequestDefinition& d, const Vals& v,
                                     std::string_view prefix = "", std::string_view key = "",
-                                    const AuthInjection& auth = {}) {
-    const auto r = go(d, v, prefix, key, auth);
+                                    const AuthInjection& auth = {},
+                                    std::string_view request_id = "") {
+    const auto r = go(d, v, prefix, key, auth, request_id);
     return r ? std::nullopt : std::optional<RenderFault>{r.error()};
 }
 
@@ -735,6 +735,103 @@ TEST_CASE("T33r render wire key: path, body pointer, header carrier", "[outbound
     }
 }
 
+TEST_CASE("T33r render request id: a body leaf the server fills", "[outbound_render]") {
+    const std::string id = "11111111-2222-3333-4444-555555555555"; // 36 bytes, a canonical id
+    const auto with_trace = [] {
+        RequestDefinition d = mutation_d();
+        d.body_template =
+            json::parse(R"({"name":{"$var":"item"},"trace":{"$request_id":true},"kind":"fixed"})");
+        return d;
+    };
+
+    // The value is written as a JSON string at the declared leaf; keys are sorted.
+    const RequestDefinition d = with_trace();
+    REQUIRE_FALSE(validate_definition(d).has_value());
+    const auto r = go(d, kHello, "", "", {}, id);
+    REQUIRE(r.has_value());
+    CHECK(r->body ==
+          R"({"kind":"fixed","name":"hello","trace":"11111111-2222-3333-4444-555555555555"})");
+    // Nowhere else: not the path, the query or a header.
+    CHECK(r->path_and_query == "/records/hello?mode=strict");
+    CHECK(r->headers == HeaderList{{"X-Request-Id", "req-hello"}});
+    // Byte-identical on repeat.
+    CHECK(go(d, kHello, "", "", {}, id)->body == r->body);
+
+    // A whole body that is the placeholder alone.
+    RequestDefinition root = bare();
+    root.body_template = json::parse(R"({"$request_id":true})");
+    CHECK(go(root, {}, "", "", {}, id)->body == R"("11111111-2222-3333-4444-555555555555")");
+
+    // Twice: both leaves hold the same value.
+    RequestDefinition twice = bare();
+    twice.body_template = json::parse(R"({"a":{"$request_id":true},"b":{"$request_id":true}})");
+    CHECK(go(twice, {}, "", "", {}, "abc")->body == R"({"a":"abc","b":"abc"})");
+
+    // The accepted shapes: 1 to 64 bytes of A-Za-z0-9-_ (a wire key shape).
+    for (const std::string& ok : {"a"s, std::string(64, 'Z'), "A-z_0-9"s, id}) {
+        INFO("id of " << ok.size() << " bytes");
+        const auto g = go(d, kHello, "", "", {}, ok);
+        REQUIRE(g.has_value());
+        CHECK(g->body.find("\"trace\":\"" + ok + "\"") != std::string::npos);
+    }
+    // Refused: empty (never an empty string written), too long, and any other byte.
+    for (const std::string& bad : {""s, std::string(65, 'a'), "a/b"s, "a b"s, "a.b"s, "a\"b"s,
+                                   "a\\b"s, "a\n"s, "caf\xC3\xA9"s, "a\0b"s}) {
+        INFO("id of " << bad.size() << " bytes");
+        CHECK(fault_of(d, kHello, "", "", {}, bad) == Fault::BadServerValue);
+    }
+    // The default input holds no id: a definition that uses the placeholder is refused, not
+    // rendered with an empty value.
+    CHECK(fault_of(d, kHello) == Fault::BadServerValue);
+
+    // A definition without the placeholder ignores the id, valid or not, and never writes it.
+    const RequestDefinition plain = mutation_d();
+    for (const std::string& any : {""s, id, "not a valid id!"s}) {
+        const auto g = go(plain, kHello, "", "", {}, any);
+        REQUIRE(g.has_value());
+        CHECK(g->body == R"({"kind":"fixed","n":3,"name":"hello"})");
+        CHECK(g->path_and_query == "/records/hello?mode=strict");
+        CHECK(g->headers == HeaderList{{"X-Request-Id", "req-hello"}});
+    }
+
+    // Beside a wire key: the two are separate values. A new wire key (a send again) leaves the
+    // request id as it was.
+    RequestDefinition keyed = mutation_a_body();
+    keyed.body_template = json::parse(
+        R"({"ref":{"$wire_key":true},"name":{"$var":"item"},"trace":{"$request_id":true}})");
+    REQUIRE_FALSE(validate_definition(keyed).has_value());
+    const auto first = go(keyed, kHello, "", "key-one", {}, id);
+    const auto second = go(keyed, kHello, "", "key-two", {}, id);
+    REQUIRE(first.has_value());
+    REQUIRE(second.has_value());
+    CHECK(first->body ==
+          R"({"name":"hello","ref":"key-one","trace":"11111111-2222-3333-4444-555555555555"})");
+    CHECK(second->body ==
+          R"({"name":"hello","ref":"key-two","trace":"11111111-2222-3333-4444-555555555555"})");
+    // A keyed definition still needs a valid wire key, and a valid wire key does not stand in for
+    // the id.
+    CHECK(fault_of(keyed, kHello, "", "bad key!", {}, id) == Fault::BadWireKey);
+    CHECK(fault_of(keyed, kHello, "", "key-one", {}, "") == Fault::BadServerValue);
+
+    // The id is not a variable: it is not part of the canonical variable bytes.
+    CHECK(canonical_variable_bytes(d, kHello) == canonical_variable_bytes(plain, kHello));
+
+    // The fault comes with the body phase: an earlier phase's fault wins.
+    RequestDefinition bad_header = with_trace();
+    bad_header.headers[0].value = {Constant{"bad "}};
+    CHECK(fault_of(bad_header, kHello, "", "", {}, "") == Fault::HeaderValue);
+    CHECK(fault_of(d, Vals{{"item", std::string(65, 'x')}}, "", "", {}, "") == Fault::BadValue);
+
+    // An unvalidated definition: the placeholder with a value other than true is not rendered.
+    for (const char* text : {R"({"a":{"$request_id":false}})", R"({"a":{"$request_id":"x"}})",
+                             R"({"a":{"$request_id":true,"b":1}})"}) {
+        RequestDefinition h = with_trace();
+        h.body_template = json::parse(text);
+        INFO(text);
+        CHECK(fault_of(h, kHello, "", "", {}, id) == Fault::BadDefinition);
+    }
+}
+
 TEST_CASE("T33r render wire key: refusals", "[outbound_render]") {
     // A keyed definition needs a well-formed key: 1 to 64 bytes of A-Za-z0-9-_.
     for (const RequestDefinition& d : {mutation_a_body(), mutation_a_header()}) {
@@ -1122,6 +1219,7 @@ TEST_CASE("T19 render faults carry no input", "[outbound_render]") {
         {Fault::HeaderValue, "header_value"},
         {Fault::AuthHeaderClash, "auth_header_clash"},
         {Fault::BadAuthHeader, "bad_auth_header"},
+        {Fault::BadServerValue, "bad_server_value"},
         {Fault::BadDefinition, "bad_definition"},
         {Fault::Unimplemented, "unimplemented"},
     };
@@ -1362,6 +1460,18 @@ TEST_CASE("render is total: hostile unvalidated definitions", "[outbound_render]
          [](RequestDefinition& d) {
              d.body_template = json::parse(R"({"a":{"$var":"zzz"}})");
          }},
+        {"body with a $request_id that is false",
+         [](RequestDefinition& d) {
+             d.body_template = json::parse(R"({"a":{"$request_id":false}})");
+         }},
+        {"body with a $request_id that is a string",
+         [](RequestDefinition& d) {
+             d.body_template = json::parse(R"({"a":{"$request_id":"x"}})");
+         }},
+        {"body with a $request_id beside another key",
+         [](RequestDefinition& d) {
+             d.body_template = json::parse(R"({"a":{"$request_id":true,"b":1}})");
+         }},
         {"body with an unknown $ key",
          [](RequestDefinition& d) {
              d.body_template = json::parse(R"({"a":{"$other":1}})");
@@ -1455,4 +1565,20 @@ TEST_CASE("contract rows: render tables are complete and name real tests", "[out
     CHECK(kRowsBodyEncoding[0].positive_test ==
           "T-SWEEP body encoding: every encoding sets its content type");
     CHECK(kRowsBodyEncoding[0].negative_test == "T-ENC body encoding: no body, no content type");
+}
+
+TEST_CASE("decode_canonical_variables: the inverse of canonical_variable_bytes, strict",
+          "[outbound_render]") {
+    const std::string one = std::string{"\0\0\0\1a\0\0\0\6string\0\0\0\2hi", 21};
+    const auto decoded = decode_canonical_variables(one);
+    REQUIRE(decoded.has_value());
+    CHECK(*decoded == VariableValues{{"a", "hi"}});
+    CHECK(decode_canonical_variables("") == VariableValues{});
+    CHECK_FALSE(decode_canonical_variables(one.substr(0, one.size() - 1)).has_value());
+    CHECK_FALSE(decode_canonical_variables(one + "x").has_value());
+    // names must strictly increase: the same name twice, or out of order, is refused
+    CHECK_FALSE(decode_canonical_variables(one + one).has_value());
+    const std::string b = std::string{"\0\0\0\1b\0\0\0\6string\0\0\0\2hi", 21};
+    CHECK(decode_canonical_variables(one + b).has_value());
+    CHECK_FALSE(decode_canonical_variables(b + one).has_value());
 }

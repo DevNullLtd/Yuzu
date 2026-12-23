@@ -14,6 +14,7 @@
 #include <cert_cms.hpp>
 #include <cert_signed_relatives.hpp>
 
+#include "cert_budget_shims.hpp"
 #include "cert_signed_relatives_fixtures.hpp"
 
 #include <algorithm>
@@ -326,7 +327,7 @@ bool accepted(const cert::ObjectRecord& r) {
 
 /// True when the decode is refused: failed, no certificate walked, no field.
 bool refused(const cert::ObjectRecord& r) {
-    return r.decode == cert::DecodeStatus::failed && !r.walked_as_certificate && r.fields.empty();
+    return r.decode == cert::DecodeStatus::failed && !r.walked_as_object && r.fields.empty();
 }
 
 } // namespace
@@ -337,7 +338,7 @@ TEST_CASE("decode_ctl: a trust list decodes with every field", "[cert][cms][ctl]
     const Bytes der = fx::ctl_token(3);
     const auto rec = cert::decode_ctl(span_of(der));
     REQUIRE(accepted(rec));
-    CHECK(rec.walked_as_certificate);
+    CHECK(rec.walked_as_object);
     CHECK(rec.kind == cert::Kind::x509); // the caller sets the kind
     CHECK(rec.id == cert::object_id(span_of(der)));
     CHECK(field(rec, "ctl.usage") == "1.3.6.1.5.5.7.3.3,1.3.6.1.5.5.7.3.8");
@@ -376,7 +377,7 @@ TEST_CASE("decode_timestamp_token: a timestamp token decodes with every field", 
     const Bytes der = fx::tst_token();
     const auto rec = cert::decode_timestamp_token(span_of(der));
     REQUIRE(accepted(rec));
-    CHECK(rec.walked_as_certificate);
+    CHECK(rec.walked_as_object);
     CHECK(rec.kind == cert::Kind::x509);
     CHECK(rec.id == cert::object_id(span_of(der)));
     CHECK(field(rec, "tst.policy") == "1.2.3.4.1");
@@ -417,7 +418,53 @@ TEST_CASE("decode_timestamp_token: the optional tsa and a fractional genTime", "
     }
 }
 
-// Pins `sd->econtent_type != type` in sr_content, the one content-type compare both decoders share. Each token
+// The decoders spend the budget of the caller and build none of their own (cert_signed_relatives.hpp): a budget the
+// caller has already stopped reads nothing, whatever the token, and the refusal is recorded on that budget.
+TEST_CASE("decode_ctl and decode_timestamp_token: a budget the caller stopped reads nothing and keeps its own reason",
+          "[cert][cms][budget]") {
+    const auto stopped_budget = [] { return cert::Budget(cert::BudgetLimits{}, {}, std::nullopt, [] { return true; }); };
+    cert::Budget ctl = stopped_budget();
+    CHECK(refused(cert::decode_ctl(span_of(fx::ctl_token()), ctl)));
+    CHECK(ctl.stopped() == cert::BudgetStop::stop);
+    cert::Budget tst = stopped_budget();
+    CHECK(refused(cert::decode_timestamp_token(span_of(fx::tst_token()), tst)));
+    CHECK(tst.stopped() == cert::BudgetStop::stop);
+    // a budget with no nested read left is the steps cap, not the stop: the decoder reads what the caller allows
+    cert::BudgetLimits none;
+    none.steps = 0;
+    cert::Budget exhausted(none, {}, std::nullopt, {});
+    CHECK(refused(cert::decode_ctl(span_of(fx::ctl_token()), exhausted)));
+    CHECK(exhausted.stopped() == cert::BudgetStop::steps);
+    // the control: the production budget reads the same token
+    cert::Budget production = cert::production_budget({});
+    CHECK(accepted(cert::decode_ctl(span_of(fx::ctl_token()), production)));
+    CHECK(production.ok());
+}
+
+// The content type is judged before the certificate set: a token of another type is refused with none of its
+// certificates admitted, so a probe of a certificate bundle charges the caller's object cap nothing.
+TEST_CASE("decode_ctl and decode_timestamp_token: a SignedData of another content type admits none of its certificates",
+          "[cert][cms][budget]") {
+    const Bytes carried = fx::cat({fx::sequence(fx::integer({1})), fx::sequence(fx::integer({2}))});
+    const Bytes encap = fx::sequence(fx::cat({fx::oid("1.2.840.113549.1.7.1"), fx::tlv(0xA0, fx::octets(Bytes{1}))}));
+    const Bytes sd = fx::sequence(
+        fx::cat({fx::integer({3}), fx::tlv(0x31, Bytes{}), encap, fx::tlv(0xA0, carried), fx::tlv(0x31, Bytes{})}));
+    const Bytes der = fx::sequence(fx::cat({fx::oid("1.2.840.113549.1.7.2"), fx::tlv(0xA0, sd)}));
+    // the control: a reader that names no type takes it and admits the two certificates
+    cert::Budget any = cert::production_budget({});
+    REQUIRE(cms::read_signed_data(span_of(der), any));
+    CHECK(any.objects() == 2);
+    cert::Budget ctl = cert::production_budget({});
+    CHECK(refused(cert::decode_ctl(span_of(der), ctl)));
+    CHECK(ctl.objects() == 0);
+    CHECK(ctl.ok());
+    cert::Budget tst = cert::production_budget({});
+    CHECK(refused(cert::decode_timestamp_token(span_of(der), tst)));
+    CHECK(tst.objects() == 0);
+    CHECK(tst.ok());
+}
+
+// Pins the wanted content type sr_content gives the SignedData reader, the one compare both decoders share. Each token
 // that pins it holds the other kind's WELL-FORMED content, so a decoder without the compare would accept it:
 // `ctl_as_tst` for decode_ctl, `tst_as_ctl` for decode_timestamp_token. The other refusals below are also made by
 // the shape of the content (a trust list read as a TSTInfo fails its policy test, a TSTInfo read as a trust list its

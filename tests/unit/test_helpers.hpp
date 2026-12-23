@@ -41,6 +41,8 @@
 #include <thread>
 #include <type_traits>
 
+#include "test_getenv.hpp"
+
 #if defined(_WIN32)
 #include <process.h> // _getpid — part of the process-salt seed (#486 UP-R12)
 #else
@@ -98,7 +100,7 @@ inline std::uint64_t process_random_salt() {
 /// concurrent job's on the same box (two test phases may share one runner machine); the per-process salt the fixtures
 /// append is unchanged. The scope must be registry-name-safe (no backslash). `scope` is a parameter only so a pure
 /// test can feed it (nullptr and "" both mean unset); every caller takes the default, the environment.
-inline std::string registry_scratch_prefix(const char* scope = std::getenv("YUZU_TEST_REGISTRY_SCOPE")) {
+inline std::string registry_scratch_prefix(const char* scope = yuzu::test::get_env("YUZU_TEST_REGISTRY_SCOPE")) {
     if (scope == nullptr || scope[0] == '\0') return "YuzuTest-";
     return std::string{"YuzuTest-"} + scope + "-";
 }
@@ -151,6 +153,27 @@ struct TempDir {
     TempDir(const TempDir&) = delete;
     TempDir& operator=(const TempDir&) = delete;
 };
+
+/// Whether CI requires the cases whose fixture needs a filesystem or volume feature to run:
+/// YUZU_REQUIRE_OVERSIZE_IMAGE_TESTS set to a non-empty value other than "0". The oversize-image cases (a sparse
+/// executable over the cap) use it, and so do the descriptor hash's cases that need a trusted filesystem stamp or
+/// alternate data streams. The Linux, macOS and Windows unit-test steps of ci.yml set it.
+inline bool oversize_image_tests_required() noexcept {
+    const char* req = std::getenv("YUZU_REQUIRE_OVERSIZE_IMAGE_TESTS");
+    return req != nullptr && req[0] != '\0' && std::string_view{req} != "0";
+}
+
+/// A case whose fixture cannot be made or run here (no sparse file, no exec from the temp directory, a
+/// filesystem or volume outside the trusted list, no alternate data streams) SKIPs with `why`, unless CI
+/// requires it: then it FAILs with the same reason, so a skipped proof is red on the legs that set the
+/// variable and never silently green. SKIP and FAIL throw, so the statement after the macro is reached by neither.
+#define YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE(why)                                                      \
+    do {                                                                                           \
+        if (yuzu::test::oversize_image_tests_required()) {                                         \
+            FAIL(std::string(why) + " (YUZU_REQUIRE_OVERSIZE_IMAGE_TESTS is set)");                \
+        }                                                                                          \
+        SKIP(why);                                                                                 \
+    } while (0)
 
 /// RAII guard for a per-test SQLite database file. Cleans up the base
 /// `.db` plus the `-wal`, `-shm` and `-journal` companion files on destruction. Declare
@@ -282,7 +305,7 @@ template <typename F> ScopeExit(F) -> ScopeExit<F>;
 
 /// The operator/CI-provided admin DSN, or nullptr when unset/empty.
 inline const char* pg_admin_dsn_env() {
-    const char* v = std::getenv("YUZU_TEST_POSTGRES_DSN");
+    const char* v = yuzu::test::get_env("YUZU_TEST_POSTGRES_DSN");
     return (v != nullptr && v[0] != '\0') ? v : nullptr;
 }
 
@@ -659,7 +682,7 @@ public:
     /// "0", or when the thread cannot be started (drops stay synchronous).
     static void enable() noexcept {
         try {
-            const char* knob = std::getenv("YUZU_TEST_PG_DEFERRED_DROP");
+            const char* knob = yuzu::test::get_env("YUZU_TEST_PG_DEFERRED_DROP");
             const std::string_view value = knob != nullptr ? knob : "";
             if (value == "0")
                 return;
@@ -999,7 +1022,7 @@ private:
             create += " TEMPLATE \"" + *tpl_name + "\"";
             // Clone-strategy knob: unset -> no clause, SQL unchanged.
             const PgCloneStrategy strategy =
-                parse_pg_clone_strategy(std::getenv("YUZU_TEST_PG_CLONE_STRATEGY"));
+                parse_pg_clone_strategy(yuzu::test::get_env("YUZU_TEST_PG_CLONE_STRATEGY"));
             if (!strategy.ok) {
                 error_ = strategy.error;
                 return;
@@ -1628,7 +1651,7 @@ inline bool is_migration_ddl_opt_in(const char* env_value) noexcept {
 /// is_migration_ddl_opt_in() above.
 inline bool pg_fresh_db_migration_skipped_here() noexcept {
 #ifdef _WIN32
-    return !is_migration_ddl_opt_in(std::getenv("YUZU_TEST_PG_MIGRATION_DDL"));
+    return !is_migration_ddl_opt_in(yuzu::test::get_env("YUZU_TEST_PG_MIGRATION_DDL"));
 #else
     return false;
 #endif
