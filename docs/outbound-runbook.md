@@ -46,10 +46,9 @@ audit or `attempt` row is written for them. A throttle answer (429) does not cou
 
 What you see: the gauge `yuzu_server_outbound_circuit_connections{state="open"}` above 0, the
 `warn` log line "circuit open" with the connection id, and an `outbound.request.circuit_opened` audit
-row. The age of the oldest due request does not show it. The gauge counts a circuit as `open`
+row unless the same connection already wrote one in the last 5 minutes. The age of the oldest due request does not show it. The gauge counts a circuit as `open`
 until the connection's next claim finds its wait over, so a connection with nothing queued can keep
-it above 0; the log line (not throttled) and, within the 5 minute throttle, the audit row show when
-the circuit opened. What to do:
+it above 0. The log line is not throttled and shows each time the circuit opened. What to do:
 
 1. Find the connection from the audit row or the log line, and check the vendor.
 2. Fix the cause (the vendor's outage, the network path, the connection's host). Nothing needs

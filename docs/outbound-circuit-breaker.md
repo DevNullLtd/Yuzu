@@ -210,8 +210,9 @@ no audit row.
 Each action is written at most once per connection every 5 minutes, and the two actions are counted
 apart, so a breaker that flaps leaves a trail without filling the log. For a connection that flaps,
 the last row is not always its current state: the log lines below are not throttled and show it;
-the gauge counts connections in total and the counters count events. A refused or failed audit write never blocks a send or a transition,
-and is not retried. See the [audit log reference](user-manual/audit-log.md).
+the gauge counts connections in total and the counters count events. A refused or failed audit
+write never blocks a send or a transition, and is not retried. See the
+[audit log reference](user-manual/audit-log.md).
 
 ### Log lines
 
