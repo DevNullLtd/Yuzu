@@ -145,6 +145,22 @@ TEST_CASE("parse_sssd_conf_domain: ad_domain wins, else the section name under i
     CHECK(parse_sssd_conf_domain("") == std::nullopt);
 }
 
+TEST_CASE("parse_sssd_conf_domain: only the sections `[sssd] domains=` lists are considered",
+          "[device_identity][linux][parser]") {
+    // an AD section that sssd does not start is no join
+    CHECK(parse_sssd_conf_domain("[sssd]\ndomains = ipa.example\n[domain/ipa.example]\nid_provider = ipa\n"
+                                 "[domain/old.corp]\nid_provider = ad\n") == std::nullopt);
+    // the listed section is the AD one; separators are commas and/or blanks
+    CHECK(parse_sssd_conf_domain("[sssd]\ndomains = ipa.example, corp.test\n"
+                                 "[domain/ipa.example]\nid_provider = ipa\n"
+                                 "[domain/corp.test]\nid_provider = ad\n"
+                                 "[domain/old.corp]\nid_provider = ad\n") == "corp.test");
+    CHECK(parse_sssd_conf_domain("[sssd]\ndomains = a.test\tb.test\n[domain/b.test]\nid_provider = ad\n") ==
+          "b.test");
+    // an empty list enables nothing
+    CHECK(parse_sssd_conf_domain("[sssd]\ndomains =\n[domain/a.test]\nid_provider = ad\n") == std::nullopt);
+}
+
 TEST_CASE("linux_domain_rows: InfoPipe names the domain", "[device_identity][linux][ladder]") {
     const auto a = rows_of(Paths{ad(kPrefix + "corp_2eexample_2ecom")}, kAdRealm,
                                      "[domain/y.test]\nid_provider = ad\n");

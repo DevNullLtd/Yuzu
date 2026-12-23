@@ -10,6 +10,7 @@
 #include <charconv>
 #include <cstddef>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -104,12 +105,31 @@ inline std::optional<std::string> parse_realm_list_domain(std::string_view outpu
 }
 
 /// The domain of the first `[domain/<name>]` section of sssd.conf that names one: its `ad_domain`,
-/// else its own name when `id_provider = ad`. None is nullopt.
+/// else its own name when `id_provider = ad`. When `[sssd] domains=` is present (comma and/or
+/// blank separated, names compared exactly) only the sections it lists are considered, as sssd
+/// itself starts only those; a file without that line considers every section. None is nullopt.
 inline std::optional<std::string> parse_sssd_conf_domain(std::string_view text) {
     constexpr std::string_view prefix = "domain/";
     const auto doc = yuzu::shared::parse_ini(text);
+    std::optional<std::set<std::string>> enabled;
+    if (const auto sssd = doc.sections.find("sssd"); sssd != doc.sections.end()) {
+        if (const auto list = sssd->second.find("domains"); list != sssd->second.end()) {
+            enabled.emplace();
+            std::string name;
+            for (const char c : list->second + ',') {
+                if (c == ',' || c == ' ' || c == '\t') {
+                    if (!name.empty())
+                        enabled->insert(std::exchange(name, {}));
+                } else {
+                    name += c;
+                }
+            }
+        }
+    }
     for (const auto& section : doc.section_order) {
         if (!section.starts_with(prefix))
+            continue;
+        if (enabled && !enabled->contains(section.substr(prefix.size())))
             continue;
         const auto& keys = doc.sections.at(section);
         if (const auto ad = keys.find("ad_domain"); ad != keys.end() && detail::is_name(ad->second))
