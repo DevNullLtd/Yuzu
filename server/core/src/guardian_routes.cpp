@@ -1773,15 +1773,19 @@ void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
         }
     }
     auto created = baseline_store_->create_baseline(b);
-    if (!created)
+    if (!created) {
+        write_lock.unlock();
         return fail_after_attempt(
             "", "Create failed: " + std::string(strip_conflict_prefix(created.error())));
+    }
     const std::string id = *created;
 
     if (!member_ids.empty())
-        if (auto r = baseline_store_->set_members(id, member_ids); !r)
+        if (auto r = baseline_store_->set_members(id, member_ids); !r) {
+            write_lock.unlock();
             return fail_after_attempt(id,
                                       "Baseline created, but adding Guards failed: " + r.error());
+        }
 
     write_lock.unlock(); // not held while the list fragments render
 
@@ -1852,6 +1856,10 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
         return;
     }
 
+    const auto session = auth_fn_(req, res);
+    if (!session)
+        return; // 401 written: the gate's credential is gone, so nothing is deployed
+
     // Read the live member set via the degrade-DISTINGUISHABLE twin
     // (get_members_checked, not the plain get_members()) — this read is about
     // to be written into a DURABLE enforced snapshot below, so a pool-lease
@@ -1885,9 +1893,6 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     // it, clearing the flag and converging the fleet to the new set. Format: a JSON
     // array of rule_id strings (parsed back in baseline_store.cpp).
     b->deployed_snapshot = nlohmann::json(*members_result).dump();
-    const auto session = auth_fn_(req, res);
-    if (!session)
-        return; // 401 written: the gate's credential is gone, so nothing is deployed
     b->deployed_by = session->username;
     b->updated_by = session->username;
     auto recorded = baseline_store_->record_deploy(*b);
@@ -1928,7 +1933,7 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
         audit_fn_, req, res, "guaranteed_state.baseline.deploy", degraded ? "degraded" : "success",
         "GuaranteedState", baseline_id,
         b->name + " deployed fleet-wide (" + deploy +
-            ", members=" + std::to_string(baseline_store_->member_count(baseline_id)) + ")");
+            ", members=" + std::to_string(members_result->size()) + ")");
 
     if (degraded)
         res.set_header(
@@ -2036,8 +2041,10 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
     }
     // Name and members in one transaction: a failure leaves the Baseline as it was.
     if (auto r = baseline_store_->update_name_and_members(baseline_id, b->name, b->updated_by,
-                                                          member_ids); !r)
+                                                          member_ids); !r) {
+        write_lock.unlock();
         return fail_after_attempt("Save failed: " + std::string(strip_conflict_prefix(r.error())));
+    }
 
     write_lock.unlock();
     const bool deployed = b->lifecycle == kBaselineDeployed;

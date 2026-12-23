@@ -59,6 +59,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <utility>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -3359,8 +3360,11 @@ TEST_CASE("deploy_baseline keeps a rename saved while the deploy was running",
     h.seed_rule(make_audit_rule("a1", "AuditOne"));
     h.seed_baseline("bl1", "Before", {"a1"});
     // The deploy reads the session after it has read the Baseline and before it writes.
+    // The first look-up is the route's own, before the read; the second is the deploy's.
     h.on_auth = [&h] {
-        REQUIRE(h.baselines->update_name_and_members("bl1", "After", "bob", {"a1"}));
+        h.on_auth = [&h] {
+            REQUIRE(h.baselines->update_name_and_members("bl1", "After", "bob", {"a1"}));
+        };
     };
 
     auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
@@ -3370,6 +3374,35 @@ TEST_CASE("deploy_baseline keeps a rename saved while the deploy was running",
     REQUIRE(bl);
     CHECK(bl->lifecycle == kBaselineDeployed);
     CHECK(bl->name == "After");
+    CHECK_FALSE(h.on_auth); // the rename ran
+}
+
+TEST_CASE("audit-only fragments: an edit whose posted Guard becomes enforced after the admission "
+          "is not saved",
+          "[pg][guardian_routes][baseline][audit_only][security]") {
+    Harness h;
+    h.mirror_supervised_gate = true;
+    h.session_mcp_tier = "supervised";
+    h.seed_rule(make_audit_rule("a1", "AuditOne"));
+    h.seed_rule(make_audit_rule("a2", "AuditTwo", "SOFTWARE\\Policies\\Microsoft\\Windows Defender",
+                                "PUAProtection"));
+    h.seed_baseline("bl-ok", "BLOk", {"a1"});
+    h.on_audit = [&h](const std::string& result) {
+        if (result != "attempted")
+            return;
+        auto rule = h.store->get_rule("a2");
+        REQUIRE(rule);
+        REQUIRE(*rule);
+        const auto read = **rule;
+        (*rule)->enforcement_mode = "enforce";
+        REQUIRE(h.store->update_rule(**rule, &read));
+    };
+
+    auto edit = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl-ok",
+                                "name=Renamed&guards=AuditTwo", "application/x-www-form-urlencoded");
+    REQUIRE(edit != nullptr);
+    CHECK(h.baselines->get_members("bl-ok") == std::vector<std::string>{"a1"});
+    CHECK(h.audit_count("guaranteed_state.baseline.update", "failure") == 1);
 }
 
 TEST_CASE("audit-only fragments: a caller without GuaranteedState:Read cannot edit either",

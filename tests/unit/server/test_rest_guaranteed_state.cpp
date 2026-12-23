@@ -14905,6 +14905,10 @@ TEST_CASE("REST gs.rules create: a deploy that lists the rule id after the admis
     auto res = h.sink.Post("/api/v1/guaranteed-state/rules", audit_rule_body("r-late", "L").dump());
     REQUIRE(res);
     CHECK(res->status == 403);
+    bool rechecked = false;
+    for (const auto& r : h.audit_log)
+        rechecked = rechecked || r.detail == "rule id deployed since admission";
+    CHECK(rechecked);
     auto none = h.store->get_rule("r-late");
     REQUIRE(none.has_value());
     CHECK_FALSE(none->has_value());

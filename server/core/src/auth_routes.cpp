@@ -263,7 +263,7 @@ std::string approval_gated_remediation(std::string_view securable_type, std::str
                "registry value, service or file path on the server's exact lists; this call held "
                "an enforce-mode rule, an audit rule whose target is not on those lists (or a file "
                "hash), an empty set, a Baseline with no enabled rule that can be armed, an edit of a "
-               "Baseline that holds a rule outside those terms, a new rule under an id a deployed "
+               "Baseline that holds a rule outside those terms, an unknown guard name or more than 1000 guard names, a new rule under an id a deployed "
                "Baseline still lists, or it came from a principal without GuaranteedState:Read. "
                "Use audit-mode rules on ordinary targets or a credential without an MCP tier; a "
                "rule create or update (not the Baseline routes, which have no MCP twin) can "

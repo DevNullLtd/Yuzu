@@ -5,8 +5,8 @@ admission decision is called.
 
 BEST-EFFORT TRIPWIRE, not proof. The scope is a request-scoped, thread-local fact that lets a
 supervised token's call past the ticket gate; it is only as strong as the set of places that can
-construct it. The unit tests drive the scope directly, so a new handler that builds one, a second
-mirror site that asks a different question would leave them
+construct it. The unit tests drive the scope directly, so a new handler that builds one, or a second
+mirror site that asks a different question, would leave them
 green. This pins, on comment-stripped text:
 
   1. `AuditOnlyAdmissionScope` is CONSTRUCTED (a declaration or an `.emplace(`) only in
