@@ -450,8 +450,8 @@ its slice and never skips.
 A pieced object (D7) is read one piece at a time and its position names the next piece: a keyed or indexed position
 carries `+<offset>@<object id>` after its identity, and a file source's position carries the piece's index beside its
 file stamp and count. A replayed cursor resumes at the same offset and never skips a piece. A position whose stamp,
-count or object no longer matches the file or store reads the object again from its first piece: a file source counts
-a restart and reports `changed`, and a keyed store that no longer holds the object at that offset answers from the first
+count or object does not match the file or store reads the object again from its first piece: a file source counts
+a restart and reports `changed`, and a keyed store that does not hold the object at that offset answers from the first
 piece and adds `store_changed_during_read`. A later piece is written only when the cursor holds the place its first
 piece was written for, so a piece never travels without its first. The cursor is version 6; the one format carries
 every position.
