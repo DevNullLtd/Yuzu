@@ -366,27 +366,25 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .action      = */ "foreground",
         /* .linux_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 1, "not captured",
-         "foreground/focus time and per-session attribution are not captured; promoted by the "
-         "user-context-bridge roadmap without a schema change"},
+         "foreground time is not collected on this OS"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 1, "not captured",
-         "foreground/focus time and per-session attribution are not captured; promoted by the "
-         "user-context-bridge roadmap without a schema change"},
+         "foreground time is not collected on this OS"},
         /* .windows_leg = */
-        {YUZU_SUPPORT_CONSTRAINED, 1, "not captured",
-         "foreground/focus time and per-session attribution are not captured; promoted by the "
-         "user-context-bridge roadmap without a schema change"},
-    },    {
+        {YUZU_SUPPORT_SUPPORTED, 1, "focus-change notifications in the user's session",
+         "application name only, per signed-in user; off until foreground_switch turns it on"},
+    },
+    {
         /* .action      = */ "foreground_switch",
         /* .linux_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 1, "not captured",
-         "foreground/focus time is not collected on this OS, so there is nothing to switch"},
+         "foreground time is not collected on this OS, so there is nothing to switch"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 1, "not captured",
-         "foreground/focus time is not collected on this OS, so there is nothing to switch"},
+         "foreground time is not collected on this OS, so there is nothing to switch"},
         /* .windows_leg = */
-        {YUZU_SUPPORT_CONSTRAINED, 1, "not captured",
-         "foreground/focus time is not collected on this OS, so there is nothing to switch"},
+        {YUZU_SUPPORT_SUPPORTED, 1, "focus-change notifications in the user's session",
+         "starts or stops foreground collection on this device; off until switched on"},
     },
 };
 
