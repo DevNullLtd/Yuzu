@@ -115,14 +115,17 @@ struct ObjectRecord {
 };
 
 /// One property of an occurrence: metadata the source holds about the place, never read from the object.
-/// Always inline: text as text, bytes as lowercase hex, `len` the raw length. A property over the reader's
-/// bound has value "-", its real `len` and `over_bound` set.
+/// Inline up to kMaxPropBytes: text as text, bytes as lowercase hex, `len` the raw length. A longer one has `over_bound`
+/// set and its real `len` and is written with the value "-": `value` is empty when it was not read (past the occurrence's
+/// ceiling, `prop_over_bound`), and holds the raw octets of the whole value when `pieced` is set (it is written as
+/// `propbytes` rows). No value filter matches an `over_bound` property.
 struct Prop {
     std::string key;
     FieldType type{FieldType::text};
     std::string value;
     std::size_t len{0};
     bool over_bound{false};
+    bool pieced{false};
 };
 
 /// One place an object sits: a store, a keychain, a file.

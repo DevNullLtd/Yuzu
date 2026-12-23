@@ -14,6 +14,7 @@
  *   field|id|key|type|value|off|len
  *   occ|id|occ_id|source_kind|source_id|store_id|store_or_path|user|container|alias|ordinal|offset
  *   prop|id|occ_id|key|type|value|len
+ *   propbytes|id|occ_id|key|offset|total|base64
  *   bytes|id|offset|total|base64
  *   coverage|source_id|source_kind|state|reasons|objects=n
  *   gap|source_id|reason|at
@@ -29,8 +30,11 @@
  * request, see ROW GENERATION) has no range for a span to name: such a value is written `-` and the cert row
  * carries `value_unlocated`, for a name or a san value as for a field. (2) External metadata that is not in the
  * object (every `prop`: store properties, labels, trust settings, file times) is ALWAYS inline: text as text,
- * bytes as lowercase hex, `len` the raw length. The reader bounds one property at kMaxPropBytes (64 KiB
- * raw); a larger one is a prop row with value `-` and its real `len`, followed by the prop row
+ * bytes as lowercase hex, `len` the raw length. A property is inline up to kMaxPropBytes (64 KiB raw). A longer one
+ * is read whole while the long properties of its occurrence total at most kMaxPiecedPropBytes (4 MiB): its prop row
+ * has the value `-` and its real `len`, and `propbytes` rows follow, each the raw value's next 48 KiB as base64 with
+ * its `offset` and the value's `total` (the key names the property: text and bytes alike are written as the raw
+ * octets). Past that ceiling it is a prop row with value `-` and its real `len`, followed by the prop row
  * `note` = `prop_over_bound:<key>`.
  *
  * ROW GENERATION. `for_each_row` produces one object occurrence's row group ONE ROW AT A TIME, in a fixed
@@ -78,6 +82,9 @@ namespace yuzu::shared::cert {
 inline constexpr std::size_t kInlineValueBytes = 4096;
 /// The most one property is read at: 64 KiB raw.
 inline constexpr std::size_t kMaxPropBytes = 64u * 1024;
+/// The most the properties of one occurrence that are over kMaxPropBytes hold in all: 4 MiB, the worst case of 64
+/// properties of 64 KiB the readers keep. Past it a long property is `prop_over_bound`.
+inline constexpr std::size_t kMaxPiecedPropBytes = 4u * 1024 * 1024;
 /// The most one object is held in memory to hash and decode.
 inline constexpr std::size_t kMaxObjectBytes = 4u * 1024 * 1024;
 /// The raw bytes of one `bytes` row: 48 KiB, 64 KiB as base64.
@@ -117,8 +124,9 @@ inline constexpr std::size_t kFieldRowMax = kIdBytes + kEscape * kMaxKeyBytes + 
 inline constexpr std::size_t kNameRowMax = kIdBytes + kEscape * kInlineValueBytes + 2 * kEscape * kToken + 4 * kNumberBytes + 2 * kToken;
 inline constexpr std::size_t kExtRowMax = kIdBytes + der::kMaxOidChars + kInlineValueBytes + 3 * kNumberBytes + 2 * kToken;
 inline constexpr std::size_t kBytesRowMax = kIdBytes + 2 * kNumberBytes + (kBytesChunkRaw / 3 + 1) * 4 + 16;
+inline constexpr std::size_t kPropBytesRowMax = kIdBytes + kOccIdBytes + kEscape * kMaxKeyBytes + 2 * kNumberBytes + (kBytesChunkRaw / 3 + 1) * 4 + 16;
 inline constexpr std::size_t kLargestRow = (std::max)({kOccRowMax, kPropRowMax, kCertRowMax, kFieldRowMax,
-                                                       kNameRowMax, kExtRowMax, kBytesRowMax});
+                                                       kNameRowMax, kExtRowMax, kBytesRowMax, kPropBytesRowMax});
 static_assert(kLargestRow <= kMaxRowBytes, "every row a group can produce must fit kMaxRowBytes");
 static_assert(kMaxRowBytes + kTailReserve <= kSliceBytes,
               "a fresh slice must always have room for one row after the tail reserve");
@@ -422,8 +430,8 @@ inline constexpr std::string_view kDynamicKeyPrefixes[] = {
     return false;
 }
 
-inline constexpr std::array<std::string_view, 12> kRowKinds = {
-    "cert", "ext", "name", "san", "field", "occ", "prop", "bytes", "coverage", "gap", "cursor", "discover"};
+inline constexpr std::array<std::string_view, 13> kRowKinds = {
+    "cert", "ext", "name", "san", "field", "occ", "prop", "propbytes", "bytes", "coverage", "gap", "cursor", "discover"};
 
 // ---- row text ----
 
@@ -563,6 +571,24 @@ struct TrailerCounts {
     return row;
 }
 
+// ---- a property over kMaxPropBytes ----
+
+/// What a reader does with a property of a given length.
+enum class PropFit : std::uint8_t {
+    inline_value, ///< at most kMaxPropBytes: the value is in its prop row
+    pieces,       ///< over it and within the occurrence's ceiling: read whole, written as `propbytes` rows
+    over_bound,   ///< past the ceiling: not read, `prop_over_bound`
+};
+
+/// The one rule on a property of `len` bytes, when the properties of the occurrence that are over kMaxPropBytes and were
+/// kept hold `kept` bytes already. Every reader asks it before it copies the value and adds `len` to `kept` when the answer
+/// is `pieces`.
+[[nodiscard]] constexpr PropFit prop_fit(std::uint64_t len, std::uint64_t kept) noexcept {
+    if (len <= kMaxPropBytes)
+        return PropFit::inline_value;
+    return kept <= kMaxPiecedPropBytes && len <= kMaxPiecedPropBytes - kept ? PropFit::pieces : PropFit::over_bound;
+}
+
 // ---- an object over kMaxObjectBytes ----
 
 /// What a source may do with an object over kMaxObjectBytes, ruled before a byte of it leaves the device.
@@ -679,7 +705,20 @@ bool for_each_row(const ObjectRecord& rec, std::span<const unsigned char> bytes,
                 return row;
             }))
             return false;
-        if (p.over_bound &&
+        if (p.pieced) // the raw value, next to its prop row
+            for (std::size_t off = 0; off < p.value.size(); off += kBytesChunkRaw)
+                if (!emit([&] {
+                        std::string row = "propbytes";
+                        detail::put_raw(row, rec.id);
+                        detail::put_raw(row, occ_hash);
+                        detail::put(row, p.key, kMaxKeyBytes);
+                        detail::put_num(row, off);
+                        detail::put_num(row, p.value.size());
+                        detail::put_raw(row, base64_encode(std::string_view(p.value).substr(off, kBytesChunkRaw)));
+                        return row;
+                    }))
+                    return false;
+        if (p.over_bound && !p.pieced &&
             !emit([&] {
                 std::string row = "prop";
                 detail::put_raw(row, rec.id);
