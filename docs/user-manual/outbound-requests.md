@@ -92,7 +92,8 @@ written to the audit row.
 
 A throttled answer puts the request in `retry_wait` with the reason `throttled`; it is tried again
 after the larger of the retry backoff and the wait the vendor states. A wait longer than the
-request's life ends it `dead` with the reason `throttle_beyond_horizon`.
+request's remaining life or longer than 72 hours, whichever is shorter, or an answer that arrives
+after the request's own expiry, ends it `dead` with the reason `throttle_beyond_horizon`.
 
 The throttle also holds the connection's quota group (every connection with the same `quota_group`;
 a connection with none is its own group) for the same time, never more than 72 hours. Requests of a

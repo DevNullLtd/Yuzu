@@ -121,9 +121,9 @@ void OutboundQuotaGroups::decide_locked(QuotaAdmission& out, std::string_view gr
             return;
         }
     }
-    // The key copies can throw (allocation), so they are made before any counter changes: a throw
-    // changes no counter and leaves the ticket empty. After the counters change, only steps that
-    // cannot throw run, and the ticket becomes live (owner_, state_) last.
+    // The key copies can throw (allocation), so they are made before the charge: a throw leaves no
+    // unit charged (avail, sent and outstanding unchanged) and the ticket empty. After the charge,
+    // only steps that cannot throw run, and the ticket becomes live (owner_, state_) last.
     std::string ticket_group = found->first.first;
     std::string ticket_scope = found->first.second;
     if (bucket.state == BucketState::Budgeted) {

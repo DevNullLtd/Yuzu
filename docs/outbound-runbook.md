@@ -40,9 +40,9 @@ There is no replay of a `dead` request in this release.
 
 A throttled answer (HTTP `429`, or a Retry-After on an answer that otherwise had no effect) puts the
 request in `retry_wait` with the reason `throttled`. It is due again after the larger of the retry
-backoff and the wait the vendor states. If the vendor's wait is longer than the request's life, or
-the answer came after the request's own expiry, the request ends `dead` with the reason
-`throttle_beyond_horizon`.
+backoff and the wait the vendor states. If the vendor's wait is longer than the request's
+remaining life or longer than 72 hours, whichever is shorter, or the answer came after the
+request's own expiry, the request ends `dead` with the reason `throttle_beyond_horizon`.
 
 The throttle also holds the connection's **quota group**: every connection with the same
 `quota_group` (a connection with none is its own group) for the same time, never more than 72 hours.
