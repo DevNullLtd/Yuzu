@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <type_traits>
 
 #include "win_str.hpp" // yuzu::win::from_wide (agents/shared)
 
@@ -37,6 +38,9 @@ SingleFlightSlot& g_wlan_test_slot = bounded_run::new_slot();
 #ifdef _WIN32
 
 /// RAII owners of what the WLAN calls hand out.
+struct WlanApiUnload {
+    void operator()(HMODULE m) const noexcept { ::FreeLibrary(m); }
+};
 struct WlanClose {
     void operator()(HANDLE h) const noexcept { ::WlanCloseHandle(h, nullptr); }
 };
@@ -113,6 +117,17 @@ void read_connection(HANDLE client, const WLAN_INTERFACE_INFO& info, WlanInterfa
 
 WlanRead read_raw(bool with_connections) {
     WlanRead out;
+    // wlanapi.dll is delay-loaded (agents/core/meson.build), so a host without the Wireless LAN
+    // Service feature still loads agent-core. Loading it from System32 here, before the first
+    // WLAN call, is what the delay-load helper then finds by name; a host without it answers
+    // through open_error. The helper's own load keeps the module resident after this guard.
+    HMODULE raw_module = ::LoadLibraryExW(L"wlanapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const DWORD load_error = raw_module ? ERROR_SUCCESS : ::GetLastError();
+    const std::unique_ptr<std::remove_pointer_t<HMODULE>, WlanApiUnload> wlanapi{raw_module};
+    if (!wlanapi) {
+        out.open_error = load_error != ERROR_SUCCESS ? load_error : ERROR_MOD_NOT_FOUND;
+        return out;
+    }
     HANDLE raw_client = nullptr;
     DWORD negotiated_version = 0;
     out.open_error = ::WlanOpenHandle(2, nullptr, &negotiated_version, &raw_client);

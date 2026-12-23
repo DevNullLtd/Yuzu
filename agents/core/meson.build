@@ -105,6 +105,14 @@ endif
 agent_core_mm_sources = []
 agent_core_objcpp_args = []
 agent_core_link_args = []
+if host_machine.system() == 'windows' and cxx.get_id() == 'msvc'
+  # wlanapi.dll is imported late: Windows Server carries it only with the Wireless LAN Service
+  # feature, and a load-time import would stop agent-core itself from loading without it.
+  # win_wlan.cpp loads it from System32 before the first WLAN call and answers a host without it
+  # through open_error; delayimp.lib supplies the helper that binds the delay imports.
+  agent_core_link_args += ['/DELAYLOAD:wlanapi.dll']
+  agent_platform_deps += cxx.find_library('delayimp')
+endif
 if host_machine.system() == 'darwin'
   agent_core_mm_sources += files('src/session_bridge_mac.mm')
   agent_core_objcpp_args += ['-DYUZU_AGENT_CORE_BUILDING'] + agent_platform_args + apple_objcpp_args
