@@ -3,12 +3,12 @@
 <!-- BEGIN GENERATED: plugin-doc-gen header -->
 | | |
 |---|---|
-| **What it does** | Read-only machine-scope app usage inventory derived from Echo's usage fold (no pid, command line, or user names in output) |
+| **What it does** | Machine-scope app usage derived from Echo's usage fold (no pid, command line, or user names in output), and per-user foreground time on Windows once switched on |
 | **Version** | 1.0.0 |
-| **Kind** | Collector · read-only · gathered (crossplatform.app_usage.summary, crossplatform.app_usage.last_used, crossplatform.app_usage.foreground) |
+| **Kind** | Action · mutating · gathered (crossplatform.app_usage.summary, crossplatform.app_usage.last_used, crossplatform.app_usage.foreground, crossplatform.app_usage.foreground_switch) |
 | **Platforms** | Windows ✅ · macOS 🟡 constrained · Linux ✅ |
-| **Actions** | `foreground` (definition `crossplatform.app_usage.foreground`) · `last_used` (definition `crossplatform.app_usage.last_used`) · `summary` (definition `crossplatform.app_usage.summary`) |
-| **Security** | securable `Forensics` · operation Read · risk Medium · dispatch ReadOnly · approval gate AdminOrApproval |
+| **Actions** | `foreground` (definition `crossplatform.app_usage.foreground`) · `foreground_switch` (definition `crossplatform.app_usage.foreground_switch`) · `last_used` (definition `crossplatform.app_usage.last_used`) · `summary` (definition `crossplatform.app_usage.summary`) |
+| **Security** | `summary`: securable `Forensics` · operation Read · risk Medium · dispatch ReadOnly · approval gate AdminOrApproval; `last_used`: securable `Forensics` · operation Read · risk Medium · dispatch ReadOnly · approval gate AdminOrApproval; `foreground`: securable `Forensics` · operation Read · risk Medium · dispatch ReadOnly · approval gate AdminOrApproval; `foreground_switch`: securable `Forensics` · operation Write · risk Medium · dispatch Mutating · approval gate AdminOrApproval |
 | **Roles** | execute: endpoint-admin, security-admin · author: content-author |
 <!-- END GENERATED -->
 
@@ -110,15 +110,19 @@ Echo is the only writer; `app_usage` only reads aggregates, so a pid, command li
 <!-- BEGIN GENERATED: plugin-doc-gen capability -->
 | Action | Windows | macOS | Linux |
 |---|---|---|---|
-| `foreground` | 🟡 constrained · rung 1 · not captured | 🟡 constrained · rung 1 · not captured | 🟡 constrained · rung 1 · not captured |
+| `foreground` | ✅ supported · rung 1 · focus-change notifications in the user's session | 🟡 constrained · rung 1 · not captured | 🟡 constrained · rung 1 · not captured |
+| `foreground_switch` | ✅ supported · rung 1 · focus-change notifications in the user's session | 🟡 constrained · rung 1 · not captured | 🟡 constrained · rung 1 · not captured |
 | `last_used` | ✅ supported · rung 1 · echo.db usage_daily (derived from Echo process/etw) | 🟡 constrained · rung 1 · echo.db usage_daily (derived from Echo process/endpoint_security or sysctl poll) | ✅ supported · rung 1 · echo.db usage_daily (derived from Echo process/procfs) |
 | `summary` | ✅ supported · rung 1 · echo.db usage_daily (derived from Echo process/etw) | 🟡 constrained · rung 1 · echo.db usage_daily (derived from Echo process/endpoint_security or sysctl poll) | ✅ supported · rung 1 · echo.db usage_daily (derived from Echo process/procfs) |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
 
-- **`foreground` / Windows** — foreground/focus time and per-session attribution are not captured; promoted by the user-context-bridge roadmap without a schema change
-- **`foreground` / macOS** — foreground/focus time and per-session attribution are not captured; promoted by the user-context-bridge roadmap without a schema change
-- **`foreground` / Linux** — foreground/focus time and per-session attribution are not captured; promoted by the user-context-bridge roadmap without a schema change
+- **`foreground` / Windows** — application name only, per signed-in user; off until foreground_switch turns it on
+- **`foreground` / macOS** — foreground time is not collected on this OS
+- **`foreground` / Linux** — foreground time is not collected on this OS
+- **`foreground_switch` / Windows** — starts or stops foreground collection on this device; off until switched on
+- **`foreground_switch` / macOS** — foreground time is not collected on this OS, so there is nothing to switch
+- **`foreground_switch` / Linux** — foreground time is not collected on this OS, so there is nothing to switch
 - **`last_used` / macOS** — inherits the process source's names-only constraint; ES entitlement absent -> poll granularity
 - **`summary` / macOS** — inherits the process source's names-only constraint; ES entitlement absent -> poll granularity
 <!-- END GENERATED -->
@@ -140,6 +144,8 @@ No external binaries, no subprocesses, no network access. `summary` and `last_us
 <!-- BEGIN GENERATED: plugin-doc-gen inputs -->
 | Definition | Parameter | Type | Required | Default | Constraints | Description |
 |---|---|---|---|---|---|---|
+| `crossplatform.app_usage.foreground` | `days` | int32 | no | 1 | minimum 1 · maximum 31 | Number of trailing UTC days to return, 1-31, counting today. Defaults to 1. Any other value is refused with error\|bad_param\|days. |
+| `crossplatform.app_usage.foreground_switch` | `state` | string | yes | - | enum: on, off | on starts foreground-time collection and off stops it. Any other value is refused with error\|bad_param\|state. |
 | `crossplatform.app_usage.last_used` | `exe` | string | no | - | - | Optional executable name (or path — only the basename is used) to narrow the result to. Omit to return every executable Echo has recorded within its retained usage window. |
 | `crossplatform.app_usage.summary` | `days` | int32 | no | 30 | - | Number of trailing days to summarise. Clamped to 1-365. |
 | `crossplatform.app_usage.summary` | `top` | int32 | no | 25 | - | Maximum number of executables to return. Clamped to 1-500. |
@@ -151,13 +157,23 @@ No external binaries, no subprocesses, no network access. `summary` and `last_us
 Pipe-delimited rows via `write_output()`. `foreground` emits, on Windows, `state|on|<since epoch s>` or `state|off|0`, then (collection on) `listing|too_many` or `listing|unavailable` when the session list is not usable, one `session|<session id>|<status>` row per session, then per stored user and UTC day, newest day first, the `foreground|<day>|<user>|<application>|<seconds>`, `unobserved|<day>|<user>|<reason>|<seconds>` and `gap|<day>|<user>|<reason>|<seconds>` rows; `<user>` is the account SID and `<day>` is `YYYY-MM-DD`. Seconds are whole seconds, rounded down from the milliseconds the day record holds. `foreground_switch` emits the `state` row and `status|changed` or `status|unchanged`. `summary` emits exactly one `meta` row (fold health counters) followed by zero or more `usage` rows, most-active-first. `last_used` emits zero or more `last_used` rows, one per executable, ordered by `exe_key`. Every action's failure path instead emits a single row in the shared `<class>|<reason>[|<detail>]` shape (`constrained|...`, `unavailable|...`, `error|...`) — described row-by-row in Result status below — never mixed with a `meta`/`usage`/`last_used` row in the same call.
 
 <!-- BEGIN GENERATED: plugin-doc-gen outputs -->
-**`crossplatform.app_usage.foreground` — `status|reason|detail`**
+**`crossplatform.app_usage.foreground` — `row|day|user_key|subject|seconds`**
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `status` | string | - | Windows, Linux, macOS | `constrained` | Always "constrained" — this action never returns a success row. Values: constrained. |
-| `reason` | string | - | Windows, Linux, macOS | `foreground_not_captured` | Always "foreground_not_captured". Values: foreground_not_captured. |
-| `detail` | string | - | Windows, Linux, macOS | `user-context-bridge roadmap (session-scope attribution)` | Free-text pointer to the roadmap item that will fill this action in. Values: human-readable text. |
+| `row` | string | - | Windows, Linux, macOS | `foreground` | What the row is. state says whether collection is on, listing says the session list was too large or unreadable, session reports one signed-in session, foreground is time with a named application in front, unobserved is time with no application attributed, gap is time that was not collected, and constrained is the Linux and macOS answer. Values: state, listing, session, foreground, unobserved, gap, constrained, error. |
+| `day` | string | - | Windows | `2026-12-23` | For foreground, unobserved and gap rows, the UTC day the seconds belong to. A state row carries on or off here, a listing row carries too_many or unavailable, and a session row carries the session id. Values: YYYY-MM-DD, on, off, too_many, unavailable, or a session id. |
+| `user_key` | string | - | Windows | `S-1-5-21-1111111111-2222222222-3333333333-1001` | Which signed-in user the row is about, as the account's security identifier (SID) on Windows; never the account name. A state row carries the epoch second collection was switched on (0 when off), and a session row carries that session's collection status. Values: SID, epoch seconds, or one of collecting, waiting, not_reachable, user_cap, store_full, store_failed. |
+| `subject` | string | - | Windows | `chrome.exe` | On a foreground row, the application's executable name only (lower case, no path). On an unobserved row, why no application is attributed: no_foreground_window, secure_desktop, access_denied, process_gone, immersive_host_unresolved or subject_cap (the day's application limit was reached, or the name could not be carried). On a gap row, why the stretch was not collected: slice_lost (a collection slice was lost before it was stored), slice_refused (the agent refused a slice that did not validate), subject_cap, not_collected, or unreadable (the stored day could not be read). Values: executable name, or one of the reason tokens above. |
+| `seconds` | int64 | - | Windows | `5400` | Whole seconds of foreground time, or of the gap, for that user and UTC day. Values: non-negative integer. |
+
+**`crossplatform.app_usage.foreground_switch` — `row|state|since`**
+
+| Field | Type | Values | Available | Example | Description |
+|---|---|---|---|---|---|
+| `row` | string | - | Windows, Linux, macOS | `state` | Which part of the reply the row is: state is the collection state after the call, status says whether the call changed it, and constrained is the Linux and macOS answer. Values: state, status, constrained, error. |
+| `state` | string | - | Windows | `on` | On the state row, whether collection is on or off after the call. On the status row, whether the call changed it. Values: on, off, changed, unchanged. |
+| `since` | int64 | - | Windows | `1766448000` | On the state row, the epoch second collection was switched on; 0 when it is off. Values: epoch seconds, or 0. |
 
 **`crossplatform.app_usage.last_used` — `exe_key|last_seen|first_seen|run_count_30d|total_seconds_30d`**
 
@@ -234,11 +250,13 @@ constrained|echo_db_unavailable|C:\ProgramData\yuzu\agent\echo.db|unable to open
 [rc] 1
 
 == action=foreground
-constrained|foreground_not_captured|user-context-bridge roadmap (session-scope attribution)
-[result_status] CONSTRAINED / PARTIAL / foreground/focus attribution not captured by this source
+[not captured] agent-context: the answer comes from the agent's user-session bridge and the helper in a signed-in session, which plugin-capture does not provide; its own dispatch answers status|not_reachable
+
+== action=foreground_switch
+[not captured] Mutating/Reversible: not executed on a live host
 ```
 
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-15 · euid 501 · leg-hash abdc9bc615f2
+**macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-23 · euid 501 · leg-hash f695d66bea46
 
 ```
 == action=summary
@@ -252,8 +270,12 @@ constrained|echo_db_unavailable|/var/lib/yuzu/agent/echo.db|unable to open datab
 [rc] 1
 
 == action=foreground
-constrained|foreground_not_captured|user-context-bridge roadmap (session-scope attribution)
-[result_status] CONSTRAINED / PARTIAL / foreground/focus attribution not captured by this source
+constrained|foreground_not_captured|foreground time is not collected on this OS
+[result_status] CONSTRAINED / PARTIAL / foreground time is not collected on this OS
+
+== action=foreground_switch state=on
+constrained|foreground_not_captured|foreground time is not collected on this OS
+[result_status] CONSTRAINED / PARTIAL / foreground time is not collected on this OS
 ```
 
 **Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-15 · euid 0 · leg-hash pending
@@ -272,6 +294,9 @@ constrained|echo_db_unavailable|/var/lib/yuzu/agent/echo.db|unable to open datab
 == action=foreground
 constrained|foreground_not_captured|user-context-bridge roadmap (session-scope attribution)
 [result_status] CONSTRAINED / PARTIAL / foreground/focus attribution not captured by this source
+
+== action=foreground_switch
+[not captured] Mutating/Reversible: not executed on a live host
 ```
 <!-- END GENERATED -->
 
@@ -286,9 +311,9 @@ constrained|foreground_not_captured|user-context-bridge roadmap (session-scope a
 ## Source and tests
 
 <!-- BEGIN GENERATED: plugin-doc-gen source -->
-- Plugin: `agents/plugins/app_usage/src/app_usage_parsers.hpp` · `agents/plugins/app_usage/src/app_usage_plugin.cpp`
+- Plugin: `agents/plugins/app_usage/src/app_usage_foreground.hpp` · `agents/plugins/app_usage/src/app_usage_foreground_win.cpp` · `agents/plugins/app_usage/src/app_usage_parsers.hpp` · `agents/plugins/app_usage/src/app_usage_plugin.cpp`
 - Definitions: `content/definitions/app_usage.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_app_usage.hpp`
-- Tests: `tests/unit/server/test_app_usage_ingestion.cpp` · `tests/unit/server/test_app_usage_routes.cpp` · `tests/unit/server/test_app_usage_store.cpp` · `tests/unit/test_app_usage_local_dispatcher.cpp` · `tests/unit/test_app_usage_parsers.cpp`
+- Tests: `tests/test_app_usage_no_window_text_lexical.py` · `tests/unit/server/test_app_usage_ingestion.cpp` · `tests/unit/server/test_app_usage_routes.cpp` · `tests/unit/server/test_app_usage_store.cpp` · `tests/unit/test_app_usage_foreground.cpp` · `tests/unit/test_app_usage_local_dispatcher.cpp` · `tests/unit/test_app_usage_parsers.cpp`
 - Privilege row: `docs/agent-privilege-model.md` (no row yet)
 <!-- END GENERATED -->
