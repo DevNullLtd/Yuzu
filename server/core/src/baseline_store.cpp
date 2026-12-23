@@ -381,6 +381,74 @@ std::expected<void, std::string> BaselineStore::update_baseline(const Baseline& 
     return {};
 }
 
+std::expected<void, std::string>
+BaselineStore::rename_baseline(const std::string& baseline_id, const std::string& name,
+                               const std::optional<std::string>& description,
+                               const std::string& updated_by) {
+    if (!open_)
+        return std::unexpected("database not open");
+    if (name.empty())
+        return std::unexpected("baseline name cannot be empty");
+    auto lease = pool_.try_acquire_for(kWriteTimeout);
+    if (!lease)
+        return std::unexpected("no database connection: " + pool_.last_error());
+    PGconn* conn = lease.get();
+    const int64_t now = now_epoch();
+
+    // Only the columns a rename owns; RETURNING carries the affected-row test (CLAUDE.md #1033).
+    std::vector<std::string> params{sanitize_pg_text(name), sanitize_pg_text(updated_by),
+                                    std::to_string(now), sanitize_pg_text(baseline_id)};
+    std::string sql = "UPDATE baseline_store.baselines SET name = $1, updated_by = $2, "
+                      "updated_at = $3::bigint";
+    if (description) {
+        sql += ", description = $5";
+        params.push_back(sanitize_pg_text(*description));
+    }
+    sql += " WHERE baseline_id = $4 RETURNING baseline_id";
+    pg::PgResult res = pg::exec_params(conn, sql.c_str(), params);
+    if (res.status() != PGRES_TUPLES_OK) {
+        const char* sqlstate_p = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE);
+        const std::string sqlstate = sqlstate_p ? sqlstate_p : "";
+        if (sqlstate == "23505")
+            return std::unexpected(format_conflict("baseline name '" + name + "' already exists"));
+        return std::unexpected("update failed: " + std::string(PQresultErrorMessage(res.get())));
+    }
+    if (PQntuples(res.get()) == 0)
+        return std::unexpected("not found: baseline_id '" + baseline_id + "'");
+    lease.reset(); // no pool lease held while the hook runs
+    notify_baseline_mutation();
+    return {};
+}
+
+std::expected<void, std::string> BaselineStore::mark_deployed(const std::string& baseline_id,
+                                                              const std::string& deployed_snapshot,
+                                                              const std::string& deployed_by) {
+    if (!open_)
+        return std::unexpected("database not open");
+    auto lease = pool_.try_acquire_for(kWriteTimeout);
+    if (!lease)
+        return std::unexpected("no database connection: " + pool_.last_error());
+    PGconn* conn = lease.get();
+    const int64_t now = now_epoch();
+
+    // Only the columns a deploy owns; RETURNING carries the affected-row test (CLAUDE.md #1033).
+    const std::string by = sanitize_pg_text(deployed_by);
+    pg::PgResult res = pg::exec_params(
+        conn,
+        "UPDATE baseline_store.baselines SET lifecycle = $1, deployed_snapshot = $2, "
+        "deployed_by = $3, deployed_at = $4::bigint, updated_by = $3, updated_at = $4::bigint "
+        "WHERE baseline_id = $5 RETURNING baseline_id",
+        std::vector<std::string>{kBaselineDeployed, sanitize_pg_text(deployed_snapshot), by,
+                                 std::to_string(now), sanitize_pg_text(baseline_id)});
+    if (res.status() != PGRES_TUPLES_OK)
+        return std::unexpected("update failed: " + std::string(PQresultErrorMessage(res.get())));
+    if (PQntuples(res.get()) == 0)
+        return std::unexpected("not found: baseline_id '" + baseline_id + "'");
+    lease.reset(); // no pool lease held while the hook runs
+    notify_baseline_mutation();
+    return {};
+}
+
 std::expected<void, std::string> BaselineStore::delete_baseline(const std::string& baseline_id) {
     if (!open_)
         return std::unexpected("database not open");

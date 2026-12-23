@@ -51,6 +51,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1049,4 +1050,181 @@ TEST_CASE("BaselineStore: a create fires the baseline-mutation hook only when th
     bad.lifecycle = "bogus";
     CHECK_FALSE(store.create_baseline(bad).has_value());
     CHECK(fired == 1);
+}
+
+// ── Narrow writers: rename_baseline and mark_deployed ──────────────────────────────────────────
+
+TEST_CASE("rename_baseline leaves deploy state untouched", "[pg][baseline_store][narrow_writes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    auto created = store.create_baseline(make_baseline("before"));
+    REQUIRE(created.has_value());
+    const std::string id = *created;
+    REQUIRE(store.set_members(id, {"r1", "r2"}).has_value());
+    REQUIRE(store.mark_deployed(id, R"(["r1","r2"])", "bob").has_value());
+    auto deployed = store.get_baseline(id);
+    REQUIRE(deployed.has_value());
+
+    REQUIRE(store.rename_baseline(id, "after", std::nullopt, "carol").has_value());
+
+    auto got = store.get_baseline(id);
+    REQUIRE(got.has_value());
+    CHECK(got->name == "after");
+    CHECK(got->updated_by == "carol");
+    CHECK(got->description == "desc"); // nullopt leaves it alone
+    CHECK(got->lifecycle == kBaselineDeployed);
+    CHECK(got->deployed_snapshot == R"(["r1","r2"])");
+    CHECK(got->deployed_by == "bob");
+    CHECK(got->deployed_at == deployed->deployed_at);
+    CHECK(got->created_by == "alice");
+    CHECK(got->created_at == deployed->created_at);
+    CHECK(store.get_members(id) == std::vector<std::string>{"r1", "r2"});
+}
+
+TEST_CASE("rename_baseline writes the description only when one is given",
+          "[pg][baseline_store][narrow_writes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    auto created = store.create_baseline(make_baseline("named"));
+    REQUIRE(created.has_value());
+
+    REQUIRE(store.rename_baseline(*created, "named", std::string{"new text"}, "carol").has_value());
+    CHECK(store.get_baseline(*created)->description == "new text");
+
+    REQUIRE(store.rename_baseline(*created, "named", std::string{}, "carol").has_value());
+    CHECK(store.get_baseline(*created)->description.empty()); // an empty value is a value
+
+    REQUIRE(store.rename_baseline(*created, "named", std::nullopt, "dave").has_value());
+    CHECK(store.get_baseline(*created)->description.empty());
+    CHECK(store.get_baseline(*created)->updated_by == "dave");
+}
+
+TEST_CASE("mark_deployed leaves name and description untouched", "[pg][baseline_store][narrow_writes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    auto created = store.create_baseline(make_baseline("first"));
+    REQUIRE(created.has_value());
+    const std::string id = *created;
+
+    // A rename lands after the caller last read the row; the deploy that follows must not undo it.
+    REQUIRE(store.rename_baseline(id, "second", std::string{"edited"}, "carol").has_value());
+    REQUIRE(store.mark_deployed(id, R"(["r1"])", "bob").has_value());
+
+    auto got = store.get_baseline(id);
+    REQUIRE(got.has_value());
+    CHECK(got->name == "second");
+    CHECK(got->description == "edited");
+    CHECK(got->lifecycle == kBaselineDeployed);
+    CHECK(got->deployed_snapshot == R"(["r1"])");
+    CHECK(got->deployed_by == "bob");
+    CHECK(got->updated_by == "bob");
+    CHECK(got->deployed_at > 0);
+    CHECK(got->created_by == "alice");
+
+    // A re-deploy refreshes the snapshot and the deploying principal.
+    REQUIRE(store.mark_deployed(id, R"(["r1","r2"])", "erin").has_value());
+    auto again = store.get_baseline(id);
+    REQUIRE(again.has_value());
+    CHECK(again->deployed_snapshot == R"(["r1","r2"])");
+    CHECK(again->deployed_by == "erin");
+    CHECK(again->name == "second");
+}
+
+TEST_CASE("mark_deployed feeds the enforced set the same way update_baseline did",
+          "[pg][baseline_store][narrow_writes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    auto created = store.create_baseline(make_baseline("enforced"));
+    REQUIRE(created.has_value());
+    REQUIRE(store.set_members(*created, {"r1", "r2", "r3"}).has_value());
+
+    auto before = store.deployed_member_rule_ids();
+    REQUIRE(before.has_value());
+    CHECK(before->empty());
+
+    REQUIRE(store.mark_deployed(*created, R"(["r1","r3"])", "bob").has_value());
+    auto after = store.deployed_member_rule_ids();
+    REQUIRE(after.has_value());
+    CHECK(after->size() == 2);
+    CHECK(after->count("r1") == 1);
+    CHECK(after->count("r3") == 1);
+    CHECK(store.list_deployed_baselines().size() == 1);
+}
+
+TEST_CASE("rename_baseline and mark_deployed report an unknown id and a bad name",
+          "[pg][baseline_store][narrow_writes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    auto created = store.create_baseline(make_baseline("present"));
+    REQUIRE(created.has_value());
+    auto other = store.create_baseline(make_baseline("taken"));
+    REQUIRE(other.has_value());
+
+    auto missing_rename = store.rename_baseline("no-such", "x", std::nullopt, "carol");
+    REQUIRE_FALSE(missing_rename.has_value());
+    CHECK_FALSE(is_conflict_error(missing_rename.error()));
+    CHECK(missing_rename.error().rfind("not found:", 0) == 0);
+
+    auto missing_deploy = store.mark_deployed("no-such", "[]", "bob");
+    REQUIRE_FALSE(missing_deploy.has_value());
+    CHECK_FALSE(is_conflict_error(missing_deploy.error()));
+    CHECK(missing_deploy.error().rfind("not found:", 0) == 0);
+
+    auto empty_name = store.rename_baseline(*created, "", std::nullopt, "carol");
+    REQUIRE_FALSE(empty_name.has_value());
+    CHECK_FALSE(is_conflict_error(empty_name.error()));
+
+    auto clash = store.rename_baseline(*created, "taken", std::nullopt, "carol");
+    REQUIRE_FALSE(clash.has_value());
+    CHECK(is_conflict_error(clash.error()));
+    auto got = store.get_baseline(*created);
+    REQUIRE(got.has_value());
+    CHECK(got->name == "present"); // the refused rename wrote nothing
+    CHECK(got->updated_by == "alice");
+}
+
+TEST_CASE("rename_baseline and mark_deployed fire the mutation hook once per committed write",
+          "[pg][baseline_store][narrow_writes][baseline_hook]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    BaselineStore store{pool};
+    int fired = 0;
+    std::vector<std::string> deployed_seen;
+    store.set_on_baseline_mutation([&] {
+        ++fired;
+        // Reads through the single pooled connection: the lease is already released.
+        const auto d = store.deployed_member_rule_ids();
+        deployed_seen.push_back(d.has_value() ? std::to_string(d->size()) : std::string("degraded"));
+    });
+    auto created = store.create_baseline(make_baseline("hooked"));
+    REQUIRE(created.has_value());
+    CHECK(fired == 0);
+
+    REQUIRE(store.rename_baseline(*created, "renamed", std::nullopt, "carol").has_value());
+    CHECK(fired == 1);
+
+    REQUIRE(store.mark_deployed(*created, R"(["r1","r2"])", "bob").has_value());
+    CHECK(fired == 2);
+    REQUIRE(deployed_seen.size() == 2);
+    CHECK(deployed_seen[1] == "2"); // after commit: the new deployed set is already readable
+
+    // Writes that did not commit fire nothing.
+    CHECK_FALSE(store.rename_baseline("no-such", "x", std::nullopt, "carol").has_value());
+    CHECK_FALSE(store.rename_baseline(*created, "", std::nullopt, "carol").has_value());
+    CHECK_FALSE(store.mark_deployed("no-such", "[]", "bob").has_value());
+    CHECK(fired == 2);
+}
+
+TEST_CASE("rename_baseline and mark_deployed on a closed store are errors, not silent no-ops",
+          "[pg][baseline_store][narrow_writes]") {
+    PgPool bad_pool{{.conninfo = "host=192.0.2.1 port=1 connect_timeout=1", .size = 1}};
+    BaselineStore store{bad_pool};
+    REQUIRE_FALSE(store.is_open());
+    CHECK_FALSE(store.rename_baseline("x", "y", std::nullopt, "carol").has_value());
+    CHECK_FALSE(store.mark_deployed("x", "[]", "bob").has_value());
 }

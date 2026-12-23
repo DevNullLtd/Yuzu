@@ -186,11 +186,31 @@ public:
     // Members + assignment are managed by their own methods. Unknown id is a
     // non-conflict error; a name collision is a kConflictPrefix error.
     std::expected<void, std::string> update_baseline(const Baseline& b);
+    // Narrow writers: each writes only the columns its action owns, so one action never
+    // writes back a value another action set. update_baseline above writes every scalar
+    // column from a previously read row; these two do not read the row first.
+    //
+    // rename_baseline writes `name`, `updated_by` and `updated_at`, plus `description` when
+    // one is given (nullopt leaves the stored description alone). It never touches
+    // lifecycle, deployed_snapshot, deployed_by or deployed_at. An empty name, an unknown id
+    // (non-conflict "not found:" error) and a name collision (kConflictPrefix error) behave
+    // as in update_baseline, and a committed rename fires the mutation hook.
+    std::expected<void, std::string> rename_baseline(const std::string& baseline_id,
+                                                     const std::string& name,
+                                                     const std::optional<std::string>& description,
+                                                     const std::string& updated_by);
+    // mark_deployed writes `lifecycle` (deployed), `deployed_snapshot`, `deployed_by`,
+    // `deployed_at` (now), `updated_by` (the same principal) and `updated_at`. It never
+    // touches name or description. An unknown id is a non-conflict "not found:" error, and a
+    // committed deploy fires the mutation hook.
+    std::expected<void, std::string> mark_deployed(const std::string& baseline_id,
+                                                   const std::string& deployed_snapshot,
+                                                   const std::string& deployed_by);
     // Deletes the Baseline and (via ON DELETE CASCADE) its member + assignment
     // rows. Unknown id is a non-conflict error.
     std::expected<void, std::string> delete_baseline(const std::string& baseline_id);
 
-    /// Post-mutation hook (#5513). Called by update_baseline, delete_baseline and a deployed
+    /// Post-mutation hook (#5513). Called by update_baseline, rename_baseline, mark_deployed, delete_baseline and a deployed
     /// create_baseline after the change COMMITTED and the pool lease was released: a deploy
     /// writes the new `deployed_snapshot`, a delete tears the Baseline down, and either changes
     /// the deployed member set the heartbeat reconcile pushes. The hook exists so a reconcile

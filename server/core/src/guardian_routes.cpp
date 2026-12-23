@@ -1740,9 +1740,9 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
         return;
     }
 
-    // Mark deployed (lifecycle + deploy stamps). Re-deploy just refreshes them.
-    b->lifecycle = kBaselineDeployed;
-    b->deployed_at = now_epoch_seconds();
+    // Mark deployed (lifecycle + deploy stamps). Re-deploy just refreshes them. Only the
+    // deploy's own columns are written (BaselineStore::mark_deployed), never the whole row read
+    // above, so a name or description change made since that read is not written back.
     // Snapshot exactly the member set being deployed. This is now the AUTHORITATIVE
     // enforced set: BaselineStore::deployed_member_rule_ids() (the push/reconcile
     // gate) reads this snapshot, NOT the live member set — so deploying is the only
@@ -1751,13 +1751,12 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     // deploy — Re-deploy to apply" (baseline_members_drifted); re-deploy refreshes
     // it, clearing the flag and converging the fleet to the new set. Format: a JSON
     // array of rule_id strings (parsed back in baseline_store.cpp).
-    b->deployed_snapshot = nlohmann::json(*members_result).dump();
+    const std::string deployed_snapshot = nlohmann::json(*members_result).dump();
     const auto session = auth_fn_(req, res);
     if (!session)
         return; // 401 written: the gate's credential is gone, so nothing is deployed
-    b->deployed_by = session->username;
-    b->updated_by = session->username;
-    if (auto r = baseline_store_->update_baseline(*b); !r) {
+    if (auto r = baseline_store_->mark_deployed(baseline_id, deployed_snapshot, session->username);
+        !r) {
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
                                             "failure", "GuaranteedState", baseline_id,
                                             "update failed: " + r.error());
@@ -1863,14 +1862,14 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
             return fail("Unknown Guard(s): " + unknown + ". Pick from the dropdown.");
     }
 
-    // Rename only — preserve lifecycle + deploy stamps + description (the form has
-    // no description field, so don't let an absent value wipe it).
-    b->name = name;
+    // Rename only: BaselineStore::rename_baseline writes just the name and the updater, so
+    // lifecycle, the deploy stamps and the snapshot stay as they are, and the description is
+    // left alone (the form has no description field, so an absent value must not wipe it).
     const auto session = auth_fn_(req, res);
     if (!session)
         return; // as the Guard create: nothing is saved
-    b->updated_by = session->username;
-    if (auto r = baseline_store_->update_baseline(*b); !r)
+    if (auto r = baseline_store_->rename_baseline(baseline_id, name, std::nullopt, session->username);
+        !r)
         return fail("Save failed: " + std::string(strip_conflict_prefix(r.error())));
     if (auto r = baseline_store_->set_members(baseline_id, member_ids); !r)
         return fail("Saved name, but updating Guards failed: " + r.error());
