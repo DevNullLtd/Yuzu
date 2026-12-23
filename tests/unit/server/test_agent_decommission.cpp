@@ -300,7 +300,7 @@ yuzu::test::PgTestTemplate decommission_tpl{"decommission", [](const std::string
     yuzu::server::CertificateInventoryStore certificate_inventory{pool};
     yuzu::server::ProtectionStore protection{pool};
     yuzu::server::GuaranteedStateStore guaranteed_state{pool}; // #5675: the ninth store
-    yuzu::server::ManagementGroupStore management_groups{pool}; // #6352: the tenth store
+    yuzu::server::ManagementGroupStore management_groups{pool}; // #6352: last in the cascade
     if (!management_groups.is_open() || !guaranteed_state.is_open() ||
         !certificate_inventory.is_open() || !protection.is_open() || !inventory.is_open() ||
         !software_inventory.is_open() || !app_perf_daily.is_open() || !device_inventory.is_open() ||
