@@ -237,8 +237,29 @@ inline constexpr std::size_t kMaxKeychainPageCerts = 20000;
 inline constexpr std::size_t kMaxTrustConstraintBytes = 64u * 1024;
 /// The most keychains the search-list read names.
 inline constexpr std::size_t kMaxKeychainListPaths = 64;
-/// An object over this many bytes is returned with its id and length and no bytes (kMaxObjectBytes).
+/// An object over this many bytes is returned as one window of it, or with its id and length and no bytes when it is also
+/// over kMaxKeychainPiecedBytes (kMaxObjectBytes).
 inline constexpr std::size_t kMaxKeychainObjectBytes = 4u * 1024 * 1024;
+/// The most one certificate delivered in pieces is, and the bytes of one piece (85 rows of 48 KiB): the row layer's
+/// kMaxPiecedObjectBytes and kPieceBytes, pinned by certificates_discover.hpp.
+inline constexpr std::size_t kMaxKeychainPiecedBytes = 16u * 1024 * 1024;
+inline constexpr std::size_t kKeychainPieceBytes = 85u * 48 * 1024;
+
+/// The bytes of an object of `size` that one item carries, and where they start: the whole object up to
+/// kMaxKeychainObjectBytes; over it and up to kMaxKeychainPiecedBytes the piece of kKeychainPieceBytes at `asked`, or at 0
+/// when `asked` is not the start of a piece inside the object; none past kMaxKeychainPiecedBytes. Pure.
+struct KeychainWindow {
+    std::size_t offset = 0;
+    std::size_t length = 0;
+};
+[[nodiscard]] constexpr KeychainWindow keychain_window(std::size_t size, std::size_t asked) noexcept {
+    if (size <= kMaxKeychainObjectBytes)
+        return {0, size};
+    if (size > kMaxKeychainPiecedBytes)
+        return {0, 0};
+    const std::size_t at = asked < size && asked % kKeychainPieceBytes == 0 ? asked : 0;
+    return {at, (std::min)(kKeychainPieceBytes, size - at)};
+}
 
 /// Whether a private key with the certificate's public key hash is in the keychain, read from attributes
 /// only: the key itself is never read.
@@ -246,9 +267,10 @@ enum class KeychainKeyAssociation { present, none, unknown };
 
 struct KeychainItem {
     std::string id;                     ///< SHA-256 of the DER, 64 lowercase hex digits
-    std::vector<unsigned char> der;     ///< empty when over_object_bound
-    std::uint64_t der_len = 0;
-    bool over_object_bound = false;
+    std::vector<unsigned char> der;     ///< the DER, or the window of it at piece_offset; empty when over_object_bound
+    std::uint64_t der_len = 0;          ///< the whole DER's length
+    std::uint64_t piece_offset = 0;     ///< where `der` starts: 0, or the start of a piece of an object over kMaxKeychainObjectBytes
+    bool over_object_bound = false;     ///< der_len is over kMaxKeychainPiecedBytes: not copied
     std::uint32_t dup_index = 0;        ///< among items of the same id in the keychain, in result order
     std::string label;                  ///< kSecAttrLabel, UTF-8; empty when over_bound
     std::uint64_t label_length = 0;     ///< the label's length in UTF-8 octets (0: no label)
@@ -285,8 +307,9 @@ enum class TrustDomain { System, Admin };
 
 struct TrustSettingsItem {
     std::string id;
-    std::vector<unsigned char> der;
+    std::vector<unsigned char> der;     ///< the DER, or the window of it at piece_offset; empty when over_object_bound
     std::uint64_t der_len = 0;
+    std::uint64_t piece_offset = 0;
     bool over_object_bound = false;
     std::uint32_t dup_index = 0;
     /// One canonical `key=value;...` text per constraint dictionary; an empty settings array is the single
@@ -308,18 +331,24 @@ struct TrustSettingsRead {
 
 /// One page of `keychain_path`'s certificates (attributes included) with ids above `floor_id` (empty: from
 /// the start), at most `max_items` and, past the first, about `max_bytes` of DER. `max_items` of 0 reads one.
-/// Off macOS, or without the Security framework: Completed with keychain OpenFailed.
+/// `piece_id` and `piece_offset` name the window of a certificate over kMaxKeychainObjectBytes that the caller goes on
+/// from: the window at `piece_offset` is copied only for a certificate whose RECOMPUTED id is `piece_id`, and the window at
+/// offset 0 for any other (empty and 0: none). Off macOS, or without the Security framework: Completed with keychain
+/// OpenFailed.
 YUZU_EXPORT KeychainPage read_keychain_page_bounded(const std::string& keychain_path, const std::string& floor_id,
                                                     std::size_t max_items, std::size_t max_bytes,
+                                                    const std::string& piece_id, std::size_t piece_offset,
                                                     std::chrono::milliseconds deadline);
 
 /// The keychains of the system and common search-list domains.
 YUZU_EXPORT KeychainList read_keychain_search_list_bounded(std::chrono::milliseconds deadline);
 
 /// One page of the certificates that carry trust settings in `domain`, each with its constraints: at most
-/// `max_items` and, past the first, about `max_bytes` of DER (the same page rule as the keychain page).
+/// `max_items` and, past the first, about `max_bytes` of DER (the same page rule as the keychain page, and the same
+/// `piece_id` and `piece_offset`).
 YUZU_EXPORT TrustSettingsRead read_trust_settings_page_bounded(TrustDomain domain, const std::string& floor_id,
                                                                std::size_t max_items, std::size_t max_bytes,
+                                                               const std::string& piece_id, std::size_t piece_offset,
                                                                std::chrono::milliseconds deadline);
 
 /// Test seams: same driver and process-wide slot of the read, injected reader. The reader must own
@@ -343,8 +372,10 @@ struct PageCandidate {
 /// The page of a snapshot: the indexes (into the candidates' `index`) of the certificates above `floor_id`
 /// in id order, whole runs of equal ids only, at most `max_items` of them and, past the first run, about
 /// `max_bytes`. `dup[i]` is the position of selected[i] in its run. `more` is set when a candidate above the
-/// floor was left for the next page. A run longer than `max_items` yields an empty page with `more` set
-/// (the caller reports duplicate_run_over_page). Pure.
+/// floor was left for the next page. A run longer than `max_items`, or of several certificates over
+/// kMaxKeychainObjectBytes whose windows alone are over `max_bytes`, yields an empty page with `more` set (the caller
+/// reports duplicate_run_over_page). A run is counted by the bytes its items carry: the window of a certificate over
+/// kMaxKeychainObjectBytes, at `piece_offset` for the id `piece_id` and at 0 for any other. Pure.
 struct PagePlan {
     std::vector<std::size_t> selected;
     std::vector<std::uint32_t> dup;
@@ -352,7 +383,8 @@ struct PagePlan {
 };
 
 [[nodiscard]] inline PagePlan plan_page(std::vector<PageCandidate> candidates, const std::string& floor_id,
-                                        std::size_t max_items, std::size_t max_bytes) {
+                                        std::size_t max_items, std::size_t max_bytes, const std::string& piece_id,
+                                        std::size_t piece_offset) {
     PagePlan plan;
     if (max_items == 0)
         max_items = 1;
@@ -365,12 +397,14 @@ struct PagePlan {
     std::size_t bytes = 0;
     while (at < candidates.size()) {
         std::size_t end = at, run_bytes = 0;
+        const std::size_t window_asked = candidates[at].id == piece_id ? piece_offset : 0;
         while (end < candidates.size() && candidates[end].id == candidates[at].id) {
-            run_bytes += static_cast<std::size_t>(candidates[end].der_len);
+            run_bytes += keychain_window(static_cast<std::size_t>(candidates[end].der_len), window_asked).length;
             ++end;
         }
         const std::size_t run = end - at;
-        if (plan.selected.size() + run > max_items || (!plan.selected.empty() && bytes + run_bytes > max_bytes)) {
+        const bool several_pieced = run > 1 && candidates[at].der_len > kMaxKeychainObjectBytes;
+        if (plan.selected.size() + run > max_items || ((!plan.selected.empty() || several_pieced) && bytes + run_bytes > max_bytes)) {
             plan.more = true;
             break;
         }
@@ -387,20 +421,25 @@ struct PagePlan {
 /// A selected certificate's second copy of its DER, filled into its item (KeychainItem or TrustSettingsItem). `bytes` is
 /// nullopt when the copy failed or answered nothing: the item is left untouched and the answer is false, because the plan
 /// chose the certificate under an id these bytes do not carry, and the caller leaves the item out and reports its page
-/// changed. `id` is the SHA-256 of `bytes` as 64 lowercase hex digits. A certificate over kMaxKeychainObjectBytes is
-/// measured and named, never copied. Pure.
+/// changed. `id` is the SHA-256 of `bytes` as 64 lowercase hex digits. A certificate over kMaxKeychainObjectBytes is copied
+/// as one window (keychain_window): the one at `piece_offset` when `id` is `piece_id`, the one at 0 for any other id. One
+/// over kMaxKeychainPiecedBytes is measured and named, never copied. Pure.
 template <class Item>
 [[nodiscard]] bool take_certificate_copy(Item& item, const std::optional<std::span<const unsigned char>>& bytes,
-                                         std::string id, std::uint32_t dup_index) {
+                                         std::string id, std::uint32_t dup_index, const std::string& piece_id,
+                                         std::size_t piece_offset) {
     if (!bytes)
         return false;
+    const KeychainWindow window = keychain_window(bytes->size(), id == piece_id ? piece_offset : 0);
     item.id = std::move(id);
     item.der_len = bytes->size();
     item.dup_index = dup_index;
-    if (bytes->size() > kMaxKeychainObjectBytes)
+    item.piece_offset = window.offset;
+    if (bytes->size() > kMaxKeychainPiecedBytes)
         item.over_object_bound = true;
     else
-        item.der.assign(bytes->begin(), bytes->end());
+        item.der.assign(bytes->begin() + static_cast<std::ptrdiff_t>(window.offset),
+                        bytes->begin() + static_cast<std::ptrdiff_t>(window.offset + window.length));
     return true;
 }
 

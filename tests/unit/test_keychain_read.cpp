@@ -461,34 +461,34 @@ TEST_CASE("keychain page plan: ids above an exclusive floor, in order, whole run
     };
     const auto c = candidates_of({"d", "a", "c", "b", "e"});
     // the whole keychain in id order
-    auto all = plan_page(c, "", 10, 1u << 20);
+    auto all = plan_page(c, "", 10, 1u << 20, "", 0);
     CHECK(ids(all, c) == std::vector<std::string>{"a", "b", "c", "d", "e"});
     CHECK_FALSE(all.more);
     // the floor is exclusive
-    auto above_b = plan_page(c, "b", 10, 1u << 20);
+    auto above_b = plan_page(c, "b", 10, 1u << 20, "", 0);
     CHECK(ids(above_b, c) == std::vector<std::string>{"c", "d", "e"});
     // a cap of items: the next page starts above the last id of this one, so pages are disjoint and cover
-    auto p1 = plan_page(c, "", 2, 1u << 20);
+    auto p1 = plan_page(c, "", 2, 1u << 20, "", 0);
     CHECK(ids(p1, c) == std::vector<std::string>{"a", "b"});
     CHECK(p1.more);
-    auto p2 = plan_page(c, "b", 2, 1u << 20);
+    auto p2 = plan_page(c, "b", 2, 1u << 20, "", 0);
     CHECK(ids(p2, c) == std::vector<std::string>{"c", "d"});
     CHECK(p2.more);
-    auto p3 = plan_page(c, "d", 2, 1u << 20);
+    auto p3 = plan_page(c, "d", 2, 1u << 20, "", 0);
     CHECK(ids(p3, c) == std::vector<std::string>{"e"});
     CHECK_FALSE(p3.more);
     // above the last id: empty and complete
-    auto none = plan_page(c, "e", 2, 1u << 20);
+    auto none = plan_page(c, "e", 2, 1u << 20, "", 0);
     CHECK(none.selected.empty());
     CHECK_FALSE(none.more);
     // max_items of 0 reads one
-    CHECK(plan_page(c, "", 0, 1u << 20).selected.size() == 1);
+    CHECK(plan_page(c, "", 0, 1u << 20, "", 0).selected.size() == 1);
     // the byte cap keeps the first item whatever it weighs and then stops
     const auto heavy = candidates_of({"a", "b", "c"}, 5000);
-    auto by_bytes = plan_page(heavy, "", 10, 100);
+    auto by_bytes = plan_page(heavy, "", 10, 100, "", 0);
     CHECK(by_bytes.selected.size() == 1);
     CHECK(by_bytes.more);
-    auto fits = plan_page(heavy, "", 10, 10000);
+    auto fits = plan_page(heavy, "", 10, 10000, "", 0);
     CHECK(fits.selected.size() == 2);
     CHECK(fits.more);
 }
@@ -501,7 +501,7 @@ TEST_CASE("keychain second copy: a failed copy leaves the item untouched and is 
 
     // a copy that failed: false, and nothing of the item is set (the caller leaves it out and reports the page changed)
     KeychainItem failed;
-    CHECK_FALSE(take_certificate_copy(failed, std::nullopt, "ab", 3));
+    CHECK_FALSE(take_certificate_copy(failed, std::nullopt, "ab", 3, "", 0));
     CHECK(failed.id.empty());
     CHECK(failed.der.empty());
     CHECK(failed.der_len == 0);
@@ -510,7 +510,7 @@ TEST_CASE("keychain second copy: a failed copy leaves the item untouched and is 
 
     // a copy that answered: the id the caller hashed, the length, the bytes and the run position
     KeychainItem item;
-    CHECK(take_certificate_copy(item, std::optional<std::span<const unsigned char>>(std::span<const unsigned char>(der)), "cd", 2));
+    CHECK(take_certificate_copy(item, std::optional<std::span<const unsigned char>>(std::span<const unsigned char>(der)), "cd", 2, "", 0));
     CHECK(item.id == "cd");
     CHECK(item.der == der);
     CHECK(item.der_len == der.size());
@@ -519,38 +519,135 @@ TEST_CASE("keychain second copy: a failed copy leaves the item untouched and is 
 
     // the trust-settings item takes the same copy
     TrustSettingsItem trust;
-    CHECK_FALSE(take_certificate_copy(trust, std::nullopt, "ef", 0));
+    CHECK_FALSE(take_certificate_copy(trust, std::nullopt, "ef", 0, "", 0));
     CHECK(trust.id.empty());
-    CHECK(take_certificate_copy(trust, std::optional<std::span<const unsigned char>>(std::span<const unsigned char>(der)), "ef", 1));
+    CHECK(take_certificate_copy(trust, std::optional<std::span<const unsigned char>>(std::span<const unsigned char>(der)), "ef", 1, "", 0));
     CHECK(trust.der == der);
 
-    // over the object bound: measured and named, never copied
-    const std::vector<unsigned char> big(yuzu::agent::kMaxKeychainObjectBytes + 1, 0x41);
+    // over the ceiling of an object in pieces: measured and named, never copied
+    const std::vector<unsigned char> big(yuzu::agent::kMaxKeychainPiecedBytes + 1, 0x41);
     KeychainItem over;
-    CHECK(take_certificate_copy(over, std::optional<std::span<const unsigned char>>(std::span<const unsigned char>(big)), "ff", 0));
+    CHECK(take_certificate_copy(over, std::optional<std::span<const unsigned char>>(std::span<const unsigned char>(big)), "ff", 0, "", 0));
     CHECK(over.over_object_bound);
     CHECK(over.der.empty());
     CHECK(over.der_len == big.size());
+}
+
+namespace {
+
+std::vector<unsigned char> patterned(std::size_t n) {
+    std::vector<unsigned char> d(n);
+    for (std::size_t i = 0; i < n; ++i)
+        d[i] = static_cast<unsigned char>((i * 131 + (i >> 12)) & 0xFF);
+    return d;
+}
+
+std::optional<std::span<const unsigned char>> view(const std::vector<unsigned char>& v) {
+    return std::span<const unsigned char>(v);
+}
+
+} // namespace
+
+TEST_CASE("keychain_window: an object at the bound is whole, over it one piece at a time, over the ceiling none",
+          "[keychain][agent][cert_store][pieces]") {
+    using yuzu::agent::keychain_window;
+    namespace ya = yuzu::agent;
+    const auto same = [](ya::KeychainWindow a, std::size_t offset, std::size_t length) { return a.offset == offset && a.length == length; };
+    CHECK(same(keychain_window(0, 0), 0, 0));
+    CHECK(same(keychain_window(ya::kMaxKeychainObjectBytes, ya::kKeychainPieceBytes), 0, ya::kMaxKeychainObjectBytes));
+    const std::size_t over = ya::kMaxKeychainObjectBytes + 1;
+    CHECK(same(keychain_window(over, 0), 0, ya::kKeychainPieceBytes));
+    CHECK(same(keychain_window(over, ya::kKeychainPieceBytes), ya::kKeychainPieceBytes, over - ya::kKeychainPieceBytes));
+    CHECK(same(keychain_window(over, 1), 0, ya::kKeychainPieceBytes)); // not the start of a piece: the first piece
+    CHECK(same(keychain_window(over, 2 * ya::kKeychainPieceBytes), 0, ya::kKeychainPieceBytes)); // past the end
+    CHECK(same(keychain_window(ya::kMaxKeychainPiecedBytes, 4 * ya::kKeychainPieceBytes), 4 * ya::kKeychainPieceBytes,
+               ya::kMaxKeychainPiecedBytes - 4 * ya::kKeychainPieceBytes));
+    CHECK(same(keychain_window(ya::kMaxKeychainPiecedBytes + 1, 0), 0, 0));
+    CHECK(ya::kKeychainPieceBytes <= ya::kMaxKeychainObjectBytes);
+}
+
+TEST_CASE("keychain second copy: an object over 4 MiB is one window, the asked one only for the asked id",
+          "[keychain][agent][cert_store][pieces]") {
+    using yuzu::agent::TrustSettingsItem;
+    using yuzu::agent::detail::take_certificate_copy;
+    namespace ya = yuzu::agent;
+    const auto whole = patterned(5u << 20);
+    KeychainItem first;
+    REQUIRE(take_certificate_copy(first, view(whole), "aa", 0, "", 0));
+    CHECK_FALSE(first.over_object_bound);
+    CHECK(first.der_len == whole.size());
+    CHECK(first.piece_offset == 0);
+    CHECK(first.der == std::vector<unsigned char>(whole.begin(), whole.begin() + static_cast<std::ptrdiff_t>(ya::kKeychainPieceBytes)));
+
+    TrustSettingsItem second;
+    REQUIRE(take_certificate_copy(second, view(whole), "aa", 0, "aa", ya::kKeychainPieceBytes));
+    CHECK(second.piece_offset == ya::kKeychainPieceBytes);
+    CHECK(second.der_len == whole.size());
+    CHECK(second.der == std::vector<unsigned char>(whole.begin() + static_cast<std::ptrdiff_t>(ya::kKeychainPieceBytes), whole.end()));
+    std::vector<unsigned char> joined = first.der;
+    joined.insert(joined.end(), second.der.begin(), second.der.end());
+    CHECK(joined == whole);
+
+    // the copy now carries another id than the one the caller went on from: the first window, not that offset
+    KeychainItem changed;
+    REQUIRE(take_certificate_copy(changed, view(whole), "bb", 0, "aa", ya::kKeychainPieceBytes));
+    CHECK(changed.piece_offset == 0);
+    CHECK(changed.der.size() == ya::kKeychainPieceBytes);
+
+    // an object of exactly the ceiling is five windows, the last the short one; one byte more is named, never copied
+    const auto at = patterned(ya::kMaxKeychainPiecedBytes);
+    std::vector<unsigned char> assembled;
+    for (std::size_t off = 0; off < at.size(); off += ya::kKeychainPieceBytes) {
+        KeychainItem piece;
+        REQUIRE(take_certificate_copy(piece, view(at), "cc", 0, "cc", off));
+        CHECK(piece.piece_offset == off);
+        CHECK_FALSE(piece.over_object_bound);
+        assembled.insert(assembled.end(), piece.der.begin(), piece.der.end());
+    }
+    CHECK(assembled == at);
+}
+
+TEST_CASE("keychain page plan: windows are what a run weighs, and a run of several that no page holds is reported",
+          "[keychain][agent][cert_store][pieces]") {
+    namespace ya = yuzu::agent;
+    const std::uint64_t big = 5u << 20;
+    std::vector<PageCandidate> two = {{"a", big, 0}, {"a", big, 1}};
+    // two windows of 4,080 KiB are under 8 MiB
+    CHECK(plan_page(two, "", 10, 8u << 20, "", 0).selected.size() == 2);
+    std::vector<PageCandidate> three = {{"a", big, 0}, {"a", big, 1}, {"a", big, 2}};
+    const auto none = plan_page(three, "", 10, 8u << 20, "", 0);
+    CHECK(none.selected.empty());
+    CHECK(none.more);
+    // one copy is a page of its own however small the byte cap; the window of a later piece weighs what it carries
+    CHECK(plan_page({{"a", big, 0}}, "", 10, 100, "", 0).selected.size() == 1);
+    std::vector<PageCandidate> tail_pair = {{"a", big, 0}, {"a", big, 1}, {"a", big, 2}};
+    const std::size_t tail = big - ya::kKeychainPieceBytes;
+    CHECK(plan_page(tail_pair, "", 10, 3 * tail, "a", ya::kKeychainPieceBytes).selected.size() == 3);
+    // a small run after the first is cut by bytes as before
+    std::vector<PageCandidate> small = {{"a", 100, 0}, {"b", big, 1}, {"b", big, 2}};
+    const auto cut = plan_page(small, "", 10, 5u << 20, "", 0);
+    CHECK(cut.selected.size() == 1);
+    CHECK(cut.more);
 }
 
 TEST_CASE("keychain page plan: identical certificates are one run, never split, and a run over the page is reported",
           "[keychain][agent][cert_store]") {
     const auto c = candidates_of({"b", "a", "a", "c", "a"});
     // three of "a" in result order: dup indexes 0, 1, 2
-    auto plan = plan_page(c, "", 10, 1u << 20);
+    auto plan = plan_page(c, "", 10, 1u << 20, "", 0);
     REQUIRE(plan.selected.size() == 5);
     CHECK(plan.dup == std::vector<std::uint32_t>{0, 1, 2, 0, 0});
     CHECK(plan.selected[0] == 1); // the first "a" in result order
     CHECK(plan.selected[1] == 2);
     CHECK(plan.selected[2] == 4);
     // a cap of 2 would end inside the run of three: the whole run waits for the next page
-    auto cut = plan_page(c, "", 2, 1u << 20);
+    auto cut = plan_page(c, "", 2, 1u << 20, "", 0);
     CHECK(cut.selected.empty());
     CHECK(cut.more); // a run longer than the page: an empty page that says there is more
-    auto cap3 = plan_page(c, "", 3, 1u << 20);
+    auto cap3 = plan_page(c, "", 3, 1u << 20, "", 0);
     CHECK(cap3.selected.size() == 3);
     CHECK(cap3.more);
-    auto after = plan_page(c, "a", 3, 1u << 20);
+    auto after = plan_page(c, "a", 3, 1u << 20, "", 0);
     CHECK(after.selected.size() == 2); // b, c
     CHECK_FALSE(after.more);
 }
@@ -766,7 +863,7 @@ TEST_CASE("the shipped macOS reads answer: the search list, a page of the system
     std::string floor;
     std::size_t pages = 0;
     for (;;) {
-        const auto page = yuzu::agent::read_keychain_page_bounded(roots, floor, 40, kPageBudgetBytes,
+        const auto page = yuzu::agent::read_keychain_page_bounded(roots, floor, 40, kPageBudgetBytes, "", 0,
                                                                   yuzu::agent::kKeychainPageDeadline);
         REQUIRE(page.status == yuzu::agent::BoundedStatus::Completed);
         REQUIRE(page.keychain == KeychainReadStatus::Completed);
@@ -792,14 +889,14 @@ TEST_CASE("the shipped macOS reads answer: the search list, a page of the system
 
     // a keychain path that does not exist is an open failure, never an empty success
     const auto missing = yuzu::agent::read_keychain_page_bounded("/nonexistent/yuzu_test_missing.keychain", "", 40,
-                                                                 1u << 20, yuzu::agent::kKeychainPageDeadline);
+                                                                 1u << 20, "", 0, yuzu::agent::kKeychainPageDeadline);
     CHECK(missing.status == yuzu::agent::BoundedStatus::Completed);
     CHECK(missing.keychain != KeychainReadStatus::Completed);
     CHECK(missing.items.empty());
 
     for (const auto domain : {yuzu::agent::TrustDomain::System, yuzu::agent::TrustDomain::Admin}) {
         const auto trust =
-            yuzu::agent::read_trust_settings_page_bounded(domain, "", 40, kPageBudgetBytes, yuzu::agent::kTrustSettingsDeadline);
+            yuzu::agent::read_trust_settings_page_bounded(domain, "", 40, kPageBudgetBytes, "", 0, yuzu::agent::kTrustSettingsDeadline);
         REQUIRE(trust.status == yuzu::agent::BoundedStatus::Completed);
         CHECK(trust.os_status == 0);
         for (const auto& it : trust.items) {

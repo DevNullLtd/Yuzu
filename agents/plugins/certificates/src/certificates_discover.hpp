@@ -526,6 +526,8 @@ static_assert(ya::kMaxKeychainObjectBytes == sc::kMaxObjectBytes, "the keychain 
 static_assert(sc::BudgetLimits{}.object == sc::kMaxObjectBytes, "the read budget and the row layer bound an object alike");
 static_assert(kCursorPieceBytes == sc::kPieceBytes && kCursorMaxPiecedBytes == sc::kMaxPiecedObjectBytes,
               "the cursor's piece offsets and the row layer's pieces are one size and one ceiling");
+static_assert(ya::kMaxKeychainPiecedBytes == sc::kMaxPiecedObjectBytes && ya::kKeychainPieceBytes == sc::kPieceBytes,
+              "the keychain reader and the row layer deliver an object in pieces of one size under one ceiling");
 
 [[nodiscard]] inline std::string_view key_association_name(ya::KeychainKeyAssociation a) noexcept {
     switch (a) {

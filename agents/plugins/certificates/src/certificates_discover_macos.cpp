@@ -38,7 +38,7 @@ Source keychain_source(const std::string& path, const std::string& kind) {
     s.kind = kind;
     s.read = keyed_reader([path, kind, id = s.id](const std::string& floor, std::size_t items, std::size_t bytes) {
         KeyedPage page;
-        const ya::KeychainPage read = ya::read_keychain_page_bounded(path, floor, items, bytes, ya::kKeychainPageDeadline);
+        const ya::KeychainPage read = ya::read_keychain_page_bounded(path, floor, items, bytes, {}, 0, ya::kKeychainPageDeadline);
         if (read.status != ya::BoundedStatus::Completed) {
             page.ok = false;
             page.failure = *bounded_gap(read.status);
@@ -68,7 +68,7 @@ Source trust_source(ya::TrustDomain domain) {
     s.read = keyed_reader([domain, name, id = s.id](const std::string& floor, std::size_t items, std::size_t bytes) {
         KeyedPage page;
         const ya::TrustSettingsRead read =
-            ya::read_trust_settings_page_bounded(domain, floor, items, bytes, ya::kTrustSettingsDeadline);
+            ya::read_trust_settings_page_bounded(domain, floor, items, bytes, {}, 0, ya::kTrustSettingsDeadline);
         if (read.status != ya::BoundedStatus::Completed) {
             page.ok = false;
             page.failure = *bounded_gap(read.status);
