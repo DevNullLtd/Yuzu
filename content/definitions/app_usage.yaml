@@ -310,7 +310,7 @@ spec:
       - name: subject
         type: string
         description: >-
-          On a foreground row, the application's executable name only (lower case, no path). On an unobserved row, why no application is attributed: no_foreground_window, secure_desktop, access_denied, process_gone, immersive_host_unresolved or subject_cap (the day's application limit was reached, or the name could not be carried). On a gap row, why the stretch was not collected: slice_lost (a collection slice was lost before it was stored), slice_refused (the agent refused a slice that did not validate), subject_cap, not_collected, or unreadable (the stored day could not be read). Values: executable name, or one of the reason tokens above.
+          On a foreground row, the application's executable name only (lower case, no path). On an unobserved row, why no application is attributed: no_foreground_window, secure_desktop, access_denied, process_gone, immersive_host_unresolved or subject_cap (the day's application limit was reached, or the name could not be carried). On a gap row, why the stretch was not collected: slice_lost (a collection slice was lost before it was stored), slice_refused (the agent refused a slice that did not validate or carried no row), subject_cap, not_collected, or unreadable (the stored day could not be read). Values: executable name, or one of the reason tokens above.
         example: "chrome.exe"
         platforms: [windows]
       - name: seconds
