@@ -719,7 +719,7 @@ TEST_CASE("discover file leg: the same position twice gives the same piece", "[c
     REQUIRE(twice.items.size() == 1);
     CHECK(once.items[0].piece_offset == sc::kPieceBytes);
     CHECK(twice.items[0].piece_offset == once.items[0].piece_offset);
-    CHECK(twice.items[0].bytes == once.items[0].bytes);
+    CHECK((twice.items[0].bytes == once.items[0].bytes));
     CHECK(twice.end_position == once.end_position);
     CHECK(once.items[0].position_before == first.end_position); // the piece names the place it was read from
 }

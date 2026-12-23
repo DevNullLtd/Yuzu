@@ -399,7 +399,7 @@ TEST_CASE("cert_rows: a 3 MiB object's bytes rows reassemble byte for byte and n
         CHECK(row.size() <= cert::kMaxRowBytes);
     }
     CHECK(chunks == (big.size() + cert::kBytesChunkRaw - 1) / cert::kBytesChunkRaw);
-    CHECK(assembled == big);
+    CHECK((assembled == big));
 
     // a skipped (over the object bound) object has no bytes rows
     rec.decode = cert::DecodeStatus::skipped;
@@ -1187,7 +1187,7 @@ TEST_CASE("cert_rows: the first piece writes the group and its bytes rows, a lat
     CHECK(cert_cols[2] == "x509");
     CHECK(cert_cols[3] == "skipped");
     CHECK(cert_cols[11] == "delivered_in_pieces");
-    CHECK(bytes_of(w0.rows, rec, 0, whole.size()) == first);
+    CHECK((bytes_of(w0.rows, rec, 0, whole.size()) == first));
     for (std::size_t i = 0; i < w0.indexes.size(); ++i)
         CHECK(w0.indexes[i] == i);
 
@@ -1195,20 +1195,20 @@ TEST_CASE("cert_rows: the first piece writes the group and its bytes rows, a lat
     const auto w1 = write(rec, second, occ, true, 0, cert::Window{cert::kPieceBytes, whole.size()});
     REQUIRE(w1.rows.size() == cert::kPieceBytes / cert::kBytesChunkRaw);
     CHECK(std::ranges::all_of(w1.rows, [](const auto& r) { return kind_of(r) == "bytes"; }));
-    CHECK(bytes_of(w1.rows, rec, cert::kPieceBytes, whole.size()) == second);
+    CHECK((bytes_of(w1.rows, rec, cert::kPieceBytes, whole.size()) == second));
 
     // the last piece is short, and its last row is the object's last bytes
     const Bytes last = window_of(whole, 2 * cert::kPieceBytes);
     REQUIRE(last.size() == 12345);
     const auto w2 = write(rec, last, occ, true, 0, cert::Window{2 * cert::kPieceBytes, whole.size()});
     REQUIRE(w2.rows.size() == 1);
-    CHECK(bytes_of(w2.rows, rec, 2 * cert::kPieceBytes, whole.size()) == last);
+    CHECK((bytes_of(w2.rows, rec, 2 * cert::kPieceBytes, whole.size()) == last));
 
     // the three windows are the object, byte for byte
     Bytes joined = first;
     joined.insert(joined.end(), second.begin(), second.end());
     joined.insert(joined.end(), last.begin(), last.end());
-    CHECK(joined == whole);
+    CHECK((joined == whole));
     CHECK(cert::object_id({joined.data(), joined.size()}) == rec.id);
 
     // an occurrence without identity rows writes no bytes row in any piece: the first piece is its occ row alone
@@ -1263,7 +1263,7 @@ TEST_CASE("cert_rows: an object of exactly 4 MiB is one group, one byte more is 
     Bytes joined = bytes_of(wa.rows, pieced, 0, over.size());
     const Bytes tail = bytes_of(wb.rows, pieced, cert::kPieceBytes, over.size());
     joined.insert(joined.end(), tail.begin(), tail.end());
-    CHECK(joined == over);
+    CHECK((joined == over));
     for (const auto& r : wa.rows)
         CHECK(r.size() <= cert::kMaxRowBytes);
 }

@@ -577,16 +577,16 @@ TEST_CASE("keychain second copy: an object over 4 MiB is one window, the asked o
     CHECK_FALSE(first.over_object_bound);
     CHECK(first.der_len == whole.size());
     CHECK(first.piece_offset == 0);
-    CHECK(first.der == std::vector<unsigned char>(whole.begin(), whole.begin() + static_cast<std::ptrdiff_t>(ya::kKeychainPieceBytes)));
+    CHECK((first.der == std::vector<unsigned char>(whole.begin(), whole.begin() + static_cast<std::ptrdiff_t>(ya::kKeychainPieceBytes))));
 
     TrustSettingsItem second;
     REQUIRE(take_certificate_copy(second, view(whole), "aa", 0, "aa", ya::kKeychainPieceBytes));
     CHECK(second.piece_offset == ya::kKeychainPieceBytes);
     CHECK(second.der_len == whole.size());
-    CHECK(second.der == std::vector<unsigned char>(whole.begin() + static_cast<std::ptrdiff_t>(ya::kKeychainPieceBytes), whole.end()));
+    CHECK((second.der == std::vector<unsigned char>(whole.begin() + static_cast<std::ptrdiff_t>(ya::kKeychainPieceBytes), whole.end())));
     std::vector<unsigned char> joined = first.der;
     joined.insert(joined.end(), second.der.begin(), second.der.end());
-    CHECK(joined == whole);
+    CHECK((joined == whole));
 
     // the copy carries another id than the one the caller went on from: the first window, not that offset
     KeychainItem changed;
@@ -604,7 +604,7 @@ TEST_CASE("keychain second copy: an object over 4 MiB is one window, the asked o
         CHECK_FALSE(piece.over_object_bound);
         assembled.insert(assembled.end(), piece.der.begin(), piece.der.end());
     }
-    CHECK(assembled == at);
+    CHECK((assembled == at));
 }
 
 TEST_CASE("keychain page plan: windows are what a run weighs, and a run of several that no page holds is reported",

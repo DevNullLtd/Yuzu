@@ -699,7 +699,7 @@ TEST_CASE("cert_object: the windows of a 5 MiB PEM body are the body, byte for b
         CHECK(w->size() == (std::min<std::uint64_t>)(cert::kPieceBytes, ov.octets - off));
         joined.append(reinterpret_cast<const char*>(w->data()), w->size());
     }
-    CHECK(joined == body);
+    CHECK((joined == body));
     CHECK(cert::object_id(bytes_of(joined)) == ov.id);
 }
 

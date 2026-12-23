@@ -446,7 +446,7 @@ TEST_CASE("an object over 4 MiB is a window of it, at the offset asked for the i
     CHECK_FALSE(a.over_object_bound);
     CHECK(a.der_len == whole.size());
     CHECK(a.piece_offset == 0);
-    CHECK(a.der == Der(whole.begin(), whole.begin() + static_cast<std::ptrdiff_t>(win::kCertPieceBytes)));
+    CHECK((a.der == Der(whole.begin(), whole.begin() + static_cast<std::ptrdiff_t>(win::kCertPieceBytes))));
     CHECK(a.id == id);
 
     const auto second = page_of({whole}, "", 256, 8u << 20, id, win::kCertPieceBytes);
@@ -454,10 +454,10 @@ TEST_CASE("an object over 4 MiB is a window of it, at the offset asked for the i
     const auto& b = second.items[0];
     CHECK(b.piece_offset == win::kCertPieceBytes);
     CHECK(b.der_len == whole.size());
-    CHECK(b.der == Der(whole.begin() + static_cast<std::ptrdiff_t>(win::kCertPieceBytes), whole.end()));
+    CHECK((b.der == Der(whole.begin() + static_cast<std::ptrdiff_t>(win::kCertPieceBytes), whole.end())));
     Der joined = a.der;
     joined.insert(joined.end(), b.der.begin(), b.der.end());
-    CHECK(joined == whole);
+    CHECK((joined == whole));
     CHECK(id_of(joined) == id);
 
     // the store holds another object under the id the caller went on from: the window of it is the first one
@@ -465,7 +465,7 @@ TEST_CASE("an object over 4 MiB is a window of it, at the offset asked for the i
     REQUIRE(changed.items.size() == 1);
     CHECK(changed.items[0].id == other_id);
     CHECK(changed.items[0].piece_offset == 0);
-    CHECK(changed.items[0].der == Der(other.begin(), other.begin() + static_cast<std::ptrdiff_t>(win::kCertPieceBytes)));
+    CHECK((changed.items[0].der == Der(other.begin(), other.begin() + static_cast<std::ptrdiff_t>(win::kCertPieceBytes))));
     // a window asked of the other object's id is not applied to an object that is not that one
     const auto two = page_of({whole, other}, "", 256, 16u << 20, other_id, win::kCertPieceBytes);
     REQUIRE(two.items.size() == 2);
@@ -494,7 +494,7 @@ TEST_CASE("the ceiling of an object in pieces is exactly 16 MiB, and its last pi
         CHECK(page.items[0].der.size() == (std::min)(win::kCertPieceBytes, at.size() - off));
         joined.insert(joined.end(), page.items[0].der.begin(), page.items[0].der.end());
     }
-    CHECK(joined == at);
+    CHECK((joined == at));
     const Der over = patterned(win::kMaxCertPiecedBytes + 1);
     const auto none = page_of({over}, "", 256, 8u << 20, "", 0);
     REQUIRE(none.items.size() == 1);
