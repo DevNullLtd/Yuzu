@@ -887,6 +887,33 @@ Bytes certificate_with_issuer(const Bytes& issuer_attrs) {
     return sequence_of({tbs, kEd25519Alg, kSignature});
 }
 
+struct OverBoundShape {
+    const char* name;
+    Bytes der;
+};
+
+/// Objects over 4 MiB that a source could offer as a certificate or a list: the key encodings, a request, a list, a foreign
+/// SEQUENCE. Each is grown by one octet string past the bound, so its opening is a small part of it.
+std::vector<OverBoundShape> over_bound_shapes() {
+    const Bytes ed25519 = oid_of({0x2B, 0x65, 0x70});
+    const Bytes rsa_oid = oid_of({0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01});
+    const Bytes pbes2 = oid_of({0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x05, 0x0D});
+    const Bytes pkcs7 = oid_of({0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01});
+    const Bytes spki = sequence_of({kEd25519Alg, tlv(0x03, Bytes(33, 0x11))});
+    return {
+        {"PKCS#8", sequence_of({tlv(0x02, Bytes{0}), tlv(0x30, ed25519), tlv(0x04, octets(kGrown))})},
+        {"encrypted PKCS#8", sequence_of({sequence_of({pbes2, tlv(0x30, Bytes{})}), tlv(0x04, octets(kGrown))})},
+        {"PKCS#1", sequence_of({tlv(0x02, Bytes{0}), tlv(0x02, Bytes{1, 0, 1}), tlv(0x02, octets(kGrown))})},
+        {"SEC1", sequence_of({tlv(0x02, Bytes{1}), tlv(0x04, Bytes(32, 7)), tlv(0xA1, tlv(0x03, octets(kGrown)))})},
+        {"PKCS#12", sequence_of({tlv(0x02, Bytes{3}), sequence_of({pkcs7, tlv(0xA0, tlv(0x04, octets(kGrown)))})})},
+        {"request", sequence_of({sequence_of({tlv(0x02, Bytes{0}), kName, spki, tlv(0xA0, tlv(0x30, octets(kGrown)))}),
+                                 kEd25519Alg, kSignature})},
+        {"revocation list", crl_of(tlv(0x02, Bytes{1}), kUtcTime)},
+        {"foreign SEQUENCE", sequence_of({tlv(0x04, octets(kGrown))})},
+        {"RSA algorithm only", sequence_of({tlv(0x30, rsa_oid), tlv(0x04, octets(kGrown))})},
+    };
+}
+
 } // namespace
 
 TEST_CASE("cert_der: the opening check of a certificate is the walk's own certificate_shaped", "[cert_der][head]") {
@@ -943,28 +970,7 @@ TEST_CASE("cert_der: a certificate grown past 4 MiB is admitted from its opening
 }
 
 TEST_CASE("cert_der: a key, a request and a list over 4 MiB are not admitted as a certificate", "[cert_der][head]") {
-    const Bytes ed25519 = oid_of({0x2B, 0x65, 0x70});
-    const Bytes rsa_oid = oid_of({0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01});
-    const Bytes pbes2 = oid_of({0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x05, 0x0D});
-    const Bytes pkcs7 = oid_of({0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01});
-    const Bytes spki = sequence_of({kEd25519Alg, tlv(0x03, Bytes(33, 0x11))});
-    struct Shape {
-        const char* name;
-        Bytes der;
-    };
-    const Shape shapes[] = {
-        {"PKCS#8", sequence_of({tlv(0x02, Bytes{0}), tlv(0x30, ed25519), tlv(0x04, octets(kGrown))})},
-        {"encrypted PKCS#8", sequence_of({sequence_of({pbes2, tlv(0x30, Bytes{})}), tlv(0x04, octets(kGrown))})},
-        {"PKCS#1", sequence_of({tlv(0x02, Bytes{0}), tlv(0x02, Bytes{1, 0, 1}), tlv(0x02, octets(kGrown))})},
-        {"SEC1", sequence_of({tlv(0x02, Bytes{1}), tlv(0x04, Bytes(32, 7)), tlv(0xA1, tlv(0x03, octets(kGrown)))})},
-        {"PKCS#12", sequence_of({tlv(0x02, Bytes{3}), sequence_of({pkcs7, tlv(0xA0, tlv(0x04, octets(kGrown)))})})},
-        {"request", sequence_of({sequence_of({tlv(0x02, Bytes{0}), kName, spki, tlv(0xA0, tlv(0x30, octets(kGrown)))}),
-                                 kEd25519Alg, kSignature})},
-        {"revocation list", crl_of(tlv(0x02, Bytes{1}), kUtcTime)},
-        {"foreign SEQUENCE", sequence_of({tlv(0x04, octets(kGrown))})},
-        {"RSA algorithm only", sequence_of({tlv(0x30, rsa_oid), tlv(0x04, octets(kGrown))})},
-    };
-    for (const auto& s : shapes) {
+    for (const auto& s : over_bound_shapes()) {
         INFO(s.name);
         REQUIRE(s.der.size() > kGrown);
         CHECK_FALSE(cert::x509_head_admits(opening_of(s.der), s.der.size()));
@@ -1018,6 +1024,12 @@ TEST_CASE("cert_der: the opening check of a revocation list agrees with decode_c
                             &yuzu::test::certrequest::kRealCsrHex}) {
         const Bytes b = from_hex(*hex);
         CHECK_FALSE(cert::crl_head_admits(sp(b), b.size()));
+    }
+    // over 4 MiB, from the opening alone: the list is admitted and every key encoding, the request and the foreign SEQUENCE are not
+    for (const auto& s : over_bound_shapes()) {
+        INFO(s.name);
+        REQUIRE(s.der.size() > kGrown);
+        CHECK(cert::crl_head_admits(opening_of(s.der), s.der.size()) == (std::string_view(s.name) == "revocation list"));
     }
     // a list needs its time: cut before thisUpdate it is refused, cut after it is admitted
     const Bytes crl = from_hex(rv::kCrlHex);
