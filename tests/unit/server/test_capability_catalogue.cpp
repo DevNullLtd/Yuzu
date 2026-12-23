@@ -785,6 +785,37 @@ TEST_CASE("capability catalogue: process_introspect.inspect pins its exact class
     check_row(*classified);
 }
 
+/// Exact-row pin for `app_usage.foreground_switch` (ADR-3020): the one switch of the foreground
+/// collector. Mutating and Reversible (the opposite call undoes it), on the single-target
+/// `Forensics` securable at `Write`, `Medium` (the floor for a write), behind `AdminOrApproval`
+/// (which also keeps a policy from dispatching it). Checked on the fragment AND as the composed
+/// registry classifies it. Moving it off the Forensics securable would make it fleet-wide; dropping
+/// the gate would let a policy or an unapproved caller start collecting on a device.
+TEST_CASE("capability catalogue: app_usage.foreground_switch pins its exact classification",
+          "[server][dispatch][capability]") {
+    const auto rows = capdecls::plugin_action_catalogue_app_usage();
+    REQUIRE(rows.size() == 4);
+    const auto check_row = [](const CommandCapability& r) {
+        CHECK(r.plugin == "app_usage");
+        CHECK(r.action == "foreground_switch");
+        CHECK(r.dispatch_class == DispatchClass::Mutating);
+        CHECK(r.mutability == Mutability::Reversible);
+        CHECK(r.securable == "Forensics");
+        CHECK(r.operation == authz::Operation::Write);
+        CHECK(r.risk_tier == authz::RiskTier::Medium);
+        CHECK(r.execute_gate == ExecuteGate::AdminOrApproval);
+        CHECK_FALSE(r.system_reserved);
+    };
+    const auto it = std::ranges::find_if(
+        rows, [](const CommandCapability& r) { return r.action == "foreground_switch"; });
+    REQUIRE(it != rows.end());
+    check_row(*it);
+    auto registry = build_registry(all_labeled_sources());
+    const auto classified = registry.classify("app_usage", "foreground_switch");
+    REQUIRE(classified.has_value());
+    check_row(*classified);
+}
+
 /// Exact-row pin for the `files` rows. `search` and `package_files`: dispatched under the existing
 /// `FileRetrieval` securable with AdminOrApproval (NOT the single-target Forensics securable, so a
 /// search stays launchable at a group or the fleet), High risk, and ordinary stored rows. The
@@ -1467,7 +1498,7 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
     // The row count is pinned too: a new Forensics ACTION on an existing plugin changes no plugin
     // name, so the set below would not notice it, but it widens what the tier's audit and error
     // handling must cover. Update this number in the same change that adds the row.
-    CHECK(forensics_rows == 11);
+    CHECK(forensics_rows == 12);
 
     // A NEW Forensics plugin must be acknowledged HERE (and in test_response_tier_filter.cpp):
     // its stored rows become Forensics-tier on every operator read, which is a user-visible
