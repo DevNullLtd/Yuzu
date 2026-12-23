@@ -22,7 +22,7 @@ is, and the rules the queue keeps.
 | `needs_resolution` | the outcome is unknown; the sender puts a request here, and only an operator moves it on (resolve, below). It never expires |
 | `delivered`, `dead` | finished (the sender settles a request into one of these) |
 | `cancelled`, `abandoned` | finished by an operator: `cancelled` before a send, `abandoned` from `needs_resolution` |
-| `expired` | finished unsent: it was not sent before its expiry |
+| `expired` | finished undelivered: it ran out of life before it was delivered |
 
 A new request is `pending`, and the store's `expire_due` turns a `pending` or `retry_wait` request whose
 expiry has passed into `expired` with the reason `expired_unsent` (a request whose outcome audit row is still owed keeps the stored reason of that outcome); the sender's tick calls it. A request that is `sending` never expires: its attempt
@@ -364,8 +364,11 @@ connection, pack or definition): `yuzu_server_outbound_requests_total{state}`,
 `yuzu_server_outbound_queue_depth{state}`, `yuzu_server_outbound_queue_bytes` and
 `yuzu_server_outbound_submit_refused_total{reason}`, plus the gauges
 `yuzu_server_outbound_needs_resolution` and
-`yuzu_server_outbound_needs_resolution_oldest_age_seconds` and the counter
-`yuzu_server_outbound_operator_actions_total{action,result}`. A read of the store that fails (`get`,
+`yuzu_server_outbound_needs_resolution_oldest_age_seconds`, the gauge
+`yuzu_server_outbound_oldest_due_age_seconds` (seconds the oldest due, unexpired `pending` or
+`retry_wait` request has waited, 0 when none; it is how a sender that is not claiming shows) and the counter
+`yuzu_server_outbound_operator_actions_total{action,result}`. The queue depth gauges and the three gauges above
+are read again every 30 seconds on each replica. A read of the store that fails (`get`,
 `list_by_state`, `count_queue`) is counted in
 `yuzu_server_outbound_request_read_degrade_total{reason}` (`store_not_open`, `pool_acquire_timeout`
 or `query_error`, pre-seeded at 0). `/health` and `/readyz` report the store as
@@ -382,5 +385,5 @@ series are created at 0 at start-up.
 - `yuzu_server_outbound_retention_deleted_total{target}`: rows deleted.
 - `yuzu_server_outbound_tombstones`: dedup records held, read after each dedup-record pass.
 
-No alert rule ships for them. After a pass that deletes requests, the
+Two sample alert rules read the pass counter (see the [runbook](outbound-runbook.md#alerts-and-what-to-do)); no rule reads the other two series. After a pass that deletes requests, the
 `yuzu_server_outbound_queue_depth{state}` gauges for the ended states fall.

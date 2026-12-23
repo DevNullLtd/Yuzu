@@ -16,7 +16,7 @@
  *    action's stop and the deadline, so a long decode ends between two reads and never inside one.
  *  - `admit_object(n)` is one delivered object and its `n` octets, charged together.
  *  - `admit_kdf(iterations)` is asked before EVERY key derivation: one derivation over the per-call limit, the
- *    container's running total, the encrypted-safe count, then the stop.
+ *    container's running total, what is left of the scan's own budget, the encrypted-safe count, then the stop.
  *  - memory has no number: it is a caught allocation failure, recorded with `note_memory()`.
  *
  * A STOP THAT THROWS IS A STOP. The three calls that ask the stop and the clock (`step()`, `admit_kdf()` and `halted()`)
@@ -29,8 +29,10 @@
  * THE REASON TABLE. `budget_reason()` is the only place a stop becomes a coverage reason: the action ran out of time
  * or was told to stop (`deadline_exceeded`); a count, an octet total, a nested-read total, a key-derivation total, a
  * safe count or an allocation ran out (`resource_exhausted`); one derivation asked for more than the per-call limit
- * (`kdf_over_bound`). A container whose candidates were left untried because the derivation total ran out is
- * therefore `resource_exhausted`, distinct from the one derivation that was too large.
+ * (`kdf_over_bound`); the key-derivation work of the whole scan, over all its slices, ran out (`walk_budget`, the
+ * token of every budget a scan's walk spends). A container whose candidates were left untried because the derivation
+ * total ran out is therefore `resource_exhausted`, distinct from the one derivation that was too large and from the
+ * scan's remainder.
  *
  * NOT DONE. A step asks the stop on every call (one predicate call per nested read). ponytail: a stride is the
  * upgrade if profiling shows the predicate cost.
@@ -59,6 +61,10 @@ inline constexpr std::uint64_t kKdfMaxIterations = 1'000'000;
 inline constexpr std::uint64_t kKdfMaxTotalIterations = 3'000'000;
 /// One container at most this many encrypted safes.
 inline constexpr std::size_t kKdfMaxEncryptedSafes = 16;
+/// One SCAN's derivations together at most this many iteration units: 64 containers at their own total. A scan is many
+/// slices; the cursor carries what it has spent (a u32 of exact iteration units, so the value fits it).
+inline constexpr std::uint64_t kScanKdfBudget = 64 * kKdfMaxTotalIterations;
+static_assert(kScanKdfBudget <= 0xFFFFFFFFu, "the scan's derivation work is a u32 of the cursor body");
 
 /// Why a budget stopped. `none` while it has not.
 enum class BudgetStop : std::uint8_t {
@@ -72,6 +78,7 @@ enum class BudgetStop : std::uint8_t {
     kdf_call,  ///< one derivation over the per-call limit
     kdf_total, ///< the container's derivations over the total limit
     kdf_safes, ///< encrypted safes over the safe limit
+    kdf_scan,  ///< the derivations over what is left of the scan's budget (kScanKdfBudget, over all its slices)
 };
 
 /// The coverage reason of a stop; empty for `none`. The one table (see THE REASON TABLE).
@@ -84,6 +91,8 @@ enum class BudgetStop : std::uint8_t {
         return "deadline_exceeded";
     case BudgetStop::kdf_call:
         return "kdf_over_bound";
+    case BudgetStop::kdf_scan:
+        return "walk_budget";
     case BudgetStop::steps:
     case BudgetStop::objects:
     case BudgetStop::bytes:
@@ -102,6 +111,9 @@ struct BudgetLimits {
     std::uint64_t kdf_call = kKdfMaxIterations;
     std::uint64_t kdf_total = kKdfMaxTotalIterations;
     std::size_t kdf_safes = kKdfMaxEncryptedSafes;
+    /// The iteration units the scan has left for this container and every one after it (kScanKdfBudget less what the
+    /// cursor says was spent); a read that is not part of a scan keeps the whole budget.
+    std::uint64_t kdf_scan_left = kScanKdfBudget;
     /// The most octets one object is held whole: a body that decodes to more is hashed in windows and never held (a PEM
     /// framing). It is the row layer's kMaxObjectBytes, pinned equal by a static_assert in certificates_discover.hpp.
     std::uint64_t object = 4u * 1024 * 1024;
@@ -154,6 +166,8 @@ public:
             return refuse(BudgetStop::kdf_call);
         if (iterations > limits_.kdf_total - kdf_total_)
             return refuse(BudgetStop::kdf_total);
+        if (iterations > limits_.kdf_scan_left - kdf_total_) // kdf_total_ never passes kdf_scan_left: both are checked first
+            return refuse(BudgetStop::kdf_scan);
         if (use == KdfUse::safe && safes_ >= limits_.kdf_safes)
             return refuse(BudgetStop::kdf_safes);
         if (!time_left())
@@ -179,6 +193,8 @@ public:
     [[nodiscard]] bool ok() const noexcept { return stopped_ == BudgetStop::none; }
     /// Derivations admitted: the work actually done, since a reader derives only after an `admit_kdf` true.
     [[nodiscard]] std::size_t derivations() const noexcept { return derivations_; }
+    /// The iteration units admitted: what this container adds to the scan's count of work spent.
+    [[nodiscard]] std::uint64_t kdf_spent() const noexcept { return kdf_total_; }
     [[nodiscard]] std::uint64_t steps() const noexcept { return steps_; }
     [[nodiscard]] std::size_t objects() const noexcept { return objects_; }
     [[nodiscard]] std::uint64_t bytes() const noexcept { return bytes_; }
@@ -217,10 +233,12 @@ private:
     BudgetStop stopped_ = BudgetStop::none;
 };
 
-/// The one factory production text builds a Budget with: the production limits and the action's stop, and no clock or
-/// deadline of its own, so a decoder's `deadline_exceeded` always means the action ran out of time.
-[[nodiscard]] inline Budget production_budget(Budget::StopFn stop) {
-    return Budget(BudgetLimits{}, {}, std::nullopt, std::move(stop));
+/// The one factory production text builds a Budget with: the production limits (less the scan's work already spent, when
+/// `scan_left` says so) and the action's stop, and no clock or deadline of its own, so a decoder's `deadline_exceeded` always means the action ran out of time.
+[[nodiscard]] inline Budget production_budget(Budget::StopFn stop, std::uint64_t scan_left = kScanKdfBudget) {
+    BudgetLimits limits;
+    limits.kdf_scan_left = scan_left;
+    return Budget(limits, {}, std::nullopt, std::move(stop));
 }
 
 } // namespace yuzu::shared::cert

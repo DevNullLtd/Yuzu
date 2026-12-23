@@ -137,6 +137,7 @@ public:
     RequestResult<bool> release_result = true;
     RequestResult<ReclaimCounts> reclaim = ReclaimCounts{};
     std::optional<Err> expire_error;        ///< empty: expire_due answers
+    std::vector<std::string> expired_ids;   ///< what expire_due answers when it does not fail
     std::optional<Err> claim_error;         ///< empty: claim_next answers
     RequestResult<bool> late_result = true; ///< what record_late_result answers
     RequestResult<bool> mark_result = true; ///< what mark_audit_written answers
@@ -166,7 +167,7 @@ public:
         note("expire");
         if (expire_error)
             return std::unexpected(*expire_error);
-        return std::vector<std::string>{};
+        return expired_ids;
     }
     RequestResult<ReclaimCounts> reclaim_expired(std::size_t, const LeaderFence& f) override {
         note("reclaim");
@@ -2413,6 +2414,46 @@ TEST_CASE("sender: housekeeping and claim errors are survived and never send",
         CHECK(rig.transport.sends == 0);
         CHECK(rig.backend.releases.empty());
         CHECK(rig.backend.settles.empty());
+    }
+}
+
+TEST_CASE("sender: requests that expired undelivered are logged as a count and nothing else",
+          "[outbound_sender]") {
+    const auto run = [](const std::function<void(Rig&)>& arrange) {
+        std::ostringstream log;
+        auto logger = std::make_shared<spdlog::logger>(
+            "outbound_sender_expired_test", std::make_shared<spdlog::sinks::ostream_sink_mt>(log));
+        logger->set_level(spdlog::level::trace);
+        const auto previous = spdlog::default_logger();
+        spdlog::set_default_logger(logger);
+        {
+            Rig rig;
+            arrange(rig);
+            rig.tick();
+        }
+        spdlog::set_default_logger(previous);
+        logger->flush();
+        return log.str();
+    };
+    const std::string first = "11111111-1111-4111-8111-111111111111";
+    SECTION("three expired: one warning that says 3, and no id") {
+        const std::string text = run([&](Rig& rig) {
+            rig.backend.expired_ids = {first, "22222222-2222-4222-8222-222222222222",
+                                       "33333333-3333-4333-8333-333333333333"};
+        });
+        CHECK(text.find("3 request(s) expired before they were delivered") != std::string::npos);
+        CHECK(text.find("[warning]") != std::string::npos);
+        CHECK(text.find(first) == std::string::npos);
+        CHECK(text.find("alice") == std::string::npos);
+    }
+    SECTION("none expired: nothing is logged about it") {
+        const std::string text = run([](Rig&) {});
+        CHECK(text.find("expired before they were delivered") == std::string::npos);
+    }
+    SECTION("the read fails: today's warning, and no count") {
+        const std::string text = run([](Rig& rig) { rig.backend.expire_error = Err::DbError; });
+        CHECK(text.find("expiring requests failed") != std::string::npos);
+        CHECK(text.find("expired before they were delivered") == std::string::npos);
     }
 }
 

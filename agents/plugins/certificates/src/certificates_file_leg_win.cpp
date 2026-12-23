@@ -80,7 +80,9 @@ FileLeg make_held_win_file_leg(std::function<bool()> stop) {
     std::shared_ptr<void>& legs = walk_held_leg().take("windows", HeldLeg::Clock::now(), [] {
         return std::static_pointer_cast<void>(std::make_shared<fsw::WinVolumeLegs>(fsw::live_drive_class));
     });
-    return win_file_leg(std::static_pointer_cast<fsw::WinVolumeLegs>(legs), std::move(stop));
+    FileLeg leg = win_file_leg(std::static_pointer_cast<fsw::WinVolumeLegs>(legs), std::move(stop));
+    leg.keeps_pass = true; // the volume legs the holder keeps continue the pass a cut page was reading
+    return leg;
 }
 
 } // namespace yuzu::certificates_discover
