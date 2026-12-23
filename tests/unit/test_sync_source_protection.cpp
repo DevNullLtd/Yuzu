@@ -74,11 +74,16 @@ TEST_CASE("protection schema: a definitions date is a real calendar date",
 }
 
 TEST_CASE("protection schema: method and reason shapes", "[sync][protection][schema]") {
-    CHECK(protection_method_ok("XTS-AES 128"));
-    CHECK(protection_method_ok("aes-xts-plain64"));
+    CHECK(protection_method_ok("-")); // the plugin names no method
+    CHECK(protection_method_ok("xts_aes_128"));
+    CHECK(protection_method_ok("aes_xts_plain64"));
     CHECK(protection_method_ok(std::string(32, 'm')));
     CHECK_FALSE(protection_method_ok(std::string(33, 'm')));
     CHECK_FALSE(protection_method_ok(""));
+    CHECK_FALSE(protection_method_ok("--"));
+    CHECK_FALSE(protection_method_ok("XTS_AES_128")); // one lower-case token per method
+    CHECK_FALSE(protection_method_ok("xts-aes-128"));
+    CHECK_FALSE(protection_method_ok("xts aes"));
     CHECK_FALSE(protection_method_ok(" lead"));
     CHECK_FALSE(protection_method_ok("a|b"));
     CHECK_FALSE(protection_method_ok("a\x1f" "b"));
@@ -100,11 +105,17 @@ TEST_CASE("protection schema: the closed vocabularies", "[sync][protection][sche
     CHECK(protection_in(kProtectionLevels, "ok"));
     CHECK(protection_in(kProtectionLevels, "permission_denied"));
     CHECK_FALSE(protection_in(kProtectionLevels, "OK"));
-    CHECK(protection_in(kProtectionProductStates, "snoozed"));
-    CHECK_FALSE(protection_in(kProtectionProductStates, "running"));
-    CHECK(protection_in(kProtectionRealtimeStates, "unknown"));
-    CHECK(protection_in(kProtectionEncryptionStates, "decrypting"));
-    CHECK_FALSE(protection_in(kProtectionEncryptionStates, ""));
+    for (const char* v : {"active", "snoozed", "inactive", "installed", "unknown"})
+        CHECK(protection_in(kProtectionProductStates, v));
+    for (const char* v : {"enabled", "disabled", "running", ""})
+        CHECK_FALSE(protection_in(kProtectionProductStates, v));
+    for (const char* v : {"enabled", "disabled", "unknown"})
+        CHECK(protection_in(kProtectionRealtimeStates, v));
+    for (const char* v :
+         {"encrypted", "suspended", "encrypting", "decrypting", "not_encrypted", "unknown"})
+        CHECK(protection_in(kProtectionEncryptionStates, v));
+    for (const char* v : {"decrypted", "paused", ""})
+        CHECK_FALSE(protection_in(kProtectionEncryptionStates, v));
 }
 
 // ── antivirus answers ───────────────────────────────────────────────────────
@@ -124,9 +135,9 @@ constexpr const char* kStatusOk = "status|status|supported|-\n";
 
 TEST_CASE("protection parse: a product name with an escaped pipe survives split and unescape",
           "[sync][protection][parse]") {
-    const auto s = parse_products(std::string(kProductsOk) + "av_product|Acme\\|Guard|enabled\n");
+    const auto s = parse_products(std::string(kProductsOk) + "av_product|Acme\\|Guard|active\n");
     REQUIRE(s.level == "ok");
-    REQUIRE(s.rows == Rows{{"Acme|Guard", "enabled"}});
+    REQUIRE(s.rows == Rows{{"Acme|Guard", "active"}});
 }
 
 TEST_CASE("protection parse: every product state and realtime state is accepted",
@@ -150,11 +161,11 @@ TEST_CASE("protection parse: every product state and realtime state is accepted"
 TEST_CASE("protection parse: a name is clamped at 128 bytes after the unescape",
           "[sync][protection][parse]") {
     const std::string at(128, 'n');
-    const auto exact = parse_products(std::string(kProductsOk) + "av_product|" + at + "|enabled\n");
+    const auto exact = parse_products(std::string(kProductsOk) + "av_product|" + at + "|active\n");
     REQUIRE(exact.level == "ok");
     CHECK(exact.rows.front().front() == at);
     const auto over =
-        parse_products(std::string(kProductsOk) + "av_product|" + at + "n|enabled\n");
+        parse_products(std::string(kProductsOk) + "av_product|" + at + "n|active\n");
     REQUIRE(over.level == "ok");
     CHECK(over.rows.front().front() == at);
 }
@@ -162,7 +173,7 @@ TEST_CASE("protection parse: a name is clamped at 128 bytes after the unescape",
 TEST_CASE("protection parse: out-of-vocabulary and malformed rows drop the section's rows",
           "[sync][protection][parse]") {
     const auto bad_state = parse_products(std::string(kProductsOk) +
-                                          "av_product|A|enabled\nav_product|B|bogus\n");
+                                          "av_product|A|active\nav_product|B|bogus\n");
     CHECK(bad_state.level == "unavailable");
     CHECK(bad_state.reason == "agent:rows_dropped=1");
     CHECK(bad_state.rows.empty());
@@ -172,16 +183,16 @@ TEST_CASE("protection parse: out-of-vocabulary and malformed rows drop the secti
     const auto stamp =
         parse_status(std::string(kStatusOk) + "av_status|enabled|2026-12-01T10:00:00Z\n");
     CHECK(stamp.reason == "agent:rows_dropped=1");
-    const auto extra = parse_products(std::string(kProductsOk) + "av_product|A|enabled|x\n");
+    const auto extra = parse_products(std::string(kProductsOk) + "av_product|A|active|x\n");
     CHECK(extra.reason == "agent:rows_dropped=1");
-    const auto empty_name = parse_products(std::string(kProductsOk) + "av_product||enabled\n");
+    const auto empty_name = parse_products(std::string(kProductsOk) + "av_product||active\n");
     CHECK(empty_name.reason == "agent:rows_dropped=1");
 }
 
 TEST_CASE("protection parse: the same product twice drops the section's rows",
           "[sync][protection][parse]") {
-    for (const char* second : {"av_product|Dup|enabled\n", "av_product|Dup|disabled\n"}) {
-        const auto s = parse_products(std::string(kProductsOk) + "av_product|Dup|enabled\n" + second);
+    for (const char* second : {"av_product|Dup|active\n", "av_product|Dup|inactive\n"}) {
+        const auto s = parse_products(std::string(kProductsOk) + "av_product|Dup|active\n" + second);
         CHECK(s.level == "unavailable");
         CHECK(s.reason == "agent:rows_dropped=1");
         CHECK(s.rows.empty());
@@ -207,7 +218,7 @@ TEST_CASE("protection parse: the product row cap holds at 16 and refuses 17",
     const auto answer = [](int n) {
         std::string t = kProductsOk;
         for (int i = 0; i < n; ++i)
-            t += "av_product|P" + std::to_string(i) + "|enabled\n";
+            t += "av_product|P" + std::to_string(i) + "|active\n";
         return t;
     };
     const auto at = parse_products(answer(16));
@@ -220,16 +231,16 @@ TEST_CASE("protection parse: the product row cap holds at 16 and refuses 17",
 }
 
 TEST_CASE("protection parse: exactly one status row is required", "[sync][protection][parse]") {
-    const auto none = parse_products("av_product|A|enabled\n");
+    const auto none = parse_products("av_product|A|active\n");
     CHECK(none.level == "unavailable");
     CHECK(none.reason == "agent:no_status_row");
     CHECK(none.rows.empty());
-    const auto two = parse_products(std::string(kProductsOk) + kProductsOk + "av_product|A|enabled\n");
+    const auto two = parse_products(std::string(kProductsOk) + kProductsOk + "av_product|A|active\n");
     CHECK(two.reason == "agent:no_status_row");
     CHECK(two.rows.empty());
-    const auto other_action = parse_products("status|status|supported|-\nav_product|A|enabled\n");
+    const auto other_action = parse_products("status|status|supported|-\nav_product|A|active\n");
     CHECK(other_action.reason == "agent:no_status_row");
-    const auto bad = parse_products("status|products|maybe|-\nav_product|A|enabled\n");
+    const auto bad = parse_products("status|products|maybe|-\nav_product|A|active\n");
     CHECK(bad.level == "unavailable");
     CHECK(bad.reason == "agent:bad_status");
     CHECK(bad.rows.empty());
@@ -238,8 +249,8 @@ TEST_CASE("protection parse: exactly one status row is required", "[sync][protec
 TEST_CASE("protection parse: the answers the plugins give in this build carry no schema rows",
           "[sync][protection][parse]") {
     // Windows, Linux and macOS shapes of antivirus products and status.
-    for (const char* text : {"av|Defender|enabled|current\n", "av|ClamAV|running\nav_count|0\n",
-                             "av|XProtect|active\nxprotect_version|2200\n"}) {
+    for (const char* text : {"av|Acme Guard|enabled|current\n", "av|Zed AV|running\nav_count|0\n",
+                             "av|Orbit Shield|active\nshield_version|2200\n"}) {
         const auto s = parse_products(text);
         CHECK(s.level == "unavailable");
         CHECK(s.rows.empty());
@@ -256,11 +267,11 @@ TEST_CASE("protection parse: the answers the plugins give in this build carry no
 
 TEST_CASE("protection parse: constrained and unsupported answers are status-only",
           "[sync][protection][parse]") {
-    const auto c = parse_products("status|products|constrained|wmi:denied\nav_product|A|enabled\n");
+    const auto c = parse_products("status|products|constrained|wmi:denied\nav_product|A|active\n");
     CHECK(c.level == "constrained");
     CHECK(c.reason == "wmi:denied");
     CHECK(c.rows.empty());
-    const auto u = parse_products("status|products|unsupported|-\nav_product|A|enabled\n");
+    const auto u = parse_products("status|products|unsupported|-\nav_product|A|active\n");
     CHECK(u.level == "unsupported");
     CHECK(u.reason.empty());
     CHECK(u.rows.empty());
@@ -290,12 +301,12 @@ constexpr const char* kStateOk = "status|state|supported|-\n";
 TEST_CASE("protection parse: encryption rows are read and sorted by volume",
           "[sync][protection][parse]") {
     const auto s = parse_state(std::string(kStateOk) +
-                               "encryption|D:|decrypted|XTS-AES 256\nencryption|C:|encrypted|XTS-AES 128\n");
+                               "encryption|D:|not_encrypted|xts_aes_256\nencryption|C:|encrypted|xts_aes_128\n");
     REQUIRE(s.level == "ok");
-    CHECK(s.rows == Rows{{"C:", "encrypted", "XTS-AES 128"}, {"D:", "decrypted", "XTS-AES 256"}});
+    CHECK(s.rows == Rows{{"C:", "encrypted", "xts_aes_128"}, {"D:", "not_encrypted", "xts_aes_256"}});
     for (const auto st : kProtectionEncryptionStates) {
         const auto one =
-            parse_state(std::string(kStateOk) + "encryption|sda3|" + std::string(st) + "|aes-xts\n");
+            parse_state(std::string(kStateOk) + "encryption|sda3|" + std::string(st) + "|aes_xts\n");
         CHECK(one.level == "ok");
     }
 }
@@ -325,8 +336,20 @@ TEST_CASE("protection parse: encryption state, method and duplicate volumes",
           "agent:rows_dropped=1");
     CHECK(parse_state(std::string(kStateOk) + "encryption|C:|encrypted|\n").reason ==
           "agent:rows_dropped=1");
+    // `-` is the method of a volume the plugin names none for; any other shape outside the grammar
+    // drops the row.
+    const auto none = parse_state(std::string(kStateOk) + "encryption|C:|not_encrypted|-\n");
+    CHECK(none.level == "ok");
+    CHECK(none.rows == Rows{{"C:", "not_encrypted", "-"}});
+    for (const char* method : {"AES", "aes xts", "aes-xts", "--"})
+        CHECK(parse_state(std::string(kStateOk) + "encryption|C:|encrypted|" + method + "\n")
+                  .reason == "agent:rows_dropped=1");
+    CHECK(parse_state(std::string(kStateOk) + "encryption|C:|encrypted|" + std::string(32, 'a') + "\n")
+              .level == "ok");
+    CHECK(parse_state(std::string(kStateOk) + "encryption|C:|encrypted|" + std::string(33, 'a') + "\n")
+              .reason == "agent:rows_dropped=1");
     const auto dup = parse_state(std::string(kStateOk) +
-                                 "encryption|C:|encrypted|aes\nencryption|C:|decrypted|aes\n");
+                                 "encryption|C:|encrypted|aes\nencryption|C:|not_encrypted|aes\n");
     CHECK(dup.level == "unavailable");
     CHECK(dup.reason == "agent:rows_dropped=1");
     CHECK(dup.rows.empty());
@@ -350,7 +373,7 @@ TEST_CASE("protection parse: the bitlocker answers of this build carry no schema
           "[sync][protection][parse]") {
     for (const char* text :
          {"volume|C:|Fully Encrypted|100|XTS-AES 128|On\n", "volume|none|no_encrypted_volumes\n",
-          "filevault|enabled\nvolume|Macintosh HD|APFS|Encrypted\n",
+          "vaultx|enabled\nvolume|Data Vol|APFS|Encrypted\n",
           "error|permission_denied: administrator privilege required\n"}) {
         const auto s = parse_state(text);
         CHECK(s.level == "unavailable");
@@ -383,7 +406,7 @@ LocalDispatcher::Result answer(std::string text, YuzuResultStatus st, YuzuResult
     r.result_provenance = std::move(provenance);
     return r;
 }
-const std::string kGoodProducts = std::string(kProductsOk) + "av_product|A|enabled\n";
+const std::string kGoodProducts = std::string(kProductsOk) + "av_product|A|active\n";
 ProtectionSection products_of(const LocalDispatcher::Result& r, bool loaded = true,
                               bool enabled = true) {
     return protection_section_of(loaded, enabled, r, "av_product", "products");
@@ -441,12 +464,12 @@ TEST_CASE("protection section: only OK with FULL completeness reaches the rows",
           "[sync][protection][typed]") {
     const auto s = products_of(answer(kGoodProducts, YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL));
     expect(s, "ok", "", true);
-    CHECK(s.rows == Rows{{"A", "enabled"}});
+    CHECK(s.rows == Rows{{"A", "active"}});
     // OK + FULL with an unsupported status row is unsupported; with no status row it is unavailable.
     expect(products_of(answer("status|products|unsupported|os:none\n", YUZU_RESULT_STATUS_OK,
                               YUZU_RESULT_COMPLETENESS_FULL)),
            "unsupported", "os:none");
-    expect(products_of(answer("av|ClamAV|running\n", YUZU_RESULT_STATUS_OK,
+    expect(products_of(answer("av|Zed AV|running\n", YUZU_RESULT_STATUS_OK,
                               YUZU_RESULT_COMPLETENESS_FULL)),
            "unavailable", "agent:no_status_row");
 }
@@ -493,8 +516,8 @@ ProtectionSection status_section(std::string level, std::string reason) {
 constexpr std::string_view kPinnedBlob =
     "cfg\x1f" "schema\x1f" "1\x1e"
     "st\x1f" "av_product\x1f" "ok\x1f" "-\x1e"
-    "av_product\x1f" "Acme Guard\x1f" "enabled\x1e"
-    "av_product\x1f" "Zed AV\x1f" "disabled\x1e"
+    "av_product\x1f" "Acme Guard\x1f" "active\x1e"
+    "av_product\x1f" "Zed AV\x1f" "inactive\x1e"
     "st\x1f" "av_status\x1f" "ok\x1f" "-\x1e"
     "av_status\x1f" "enabled\x1f" "2026-12-01\x1e"
     "st\x1f" "encryption\x1f" "constrained\x1f" "host:limited\x1e";
@@ -502,7 +525,7 @@ constexpr std::string_view kPinnedBlob =
 
 TEST_CASE("protection blob: the pinned byte literal", "[sync][protection][blob]") {
     const std::array<ProtectionSection, 3> sections = {
-        ok_section({{"Zed AV", "disabled"}, {"Acme Guard", "enabled"}}),
+        ok_section({{"Zed AV", "inactive"}, {"Acme Guard", "active"}}),
         ok_section({{"enabled", "2026-12-01"}}),
         status_section("constrained", "host:limited")};
     CHECK(render_protection_blob(sections) == kPinnedBlob);
@@ -510,17 +533,17 @@ TEST_CASE("protection blob: the pinned byte literal", "[sync][protection][blob]"
 
 TEST_CASE("protection blob: row order does not move the bytes", "[sync][protection][blob]") {
     const std::array<ProtectionSection, 3> a = {
-        ok_section({{"B", "enabled"}, {"A", "enabled"}, {"C", "unknown"}}), ok_section({}),
-        ok_section({{"D:", "encrypted", "aes"}, {"C:", "decrypted", "aes"}})};
+        ok_section({{"B", "active"}, {"A", "active"}, {"C", "unknown"}}), ok_section({}),
+        ok_section({{"D:", "encrypted", "aes"}, {"C:", "not_encrypted", "aes"}})};
     const std::array<ProtectionSection, 3> b = {
-        ok_section({{"C", "unknown"}, {"A", "enabled"}, {"B", "enabled"}}), ok_section({}),
-        ok_section({{"C:", "decrypted", "aes"}, {"D:", "encrypted", "aes"}})};
+        ok_section({{"C", "unknown"}, {"A", "active"}, {"B", "active"}}), ok_section({}),
+        ok_section({{"C:", "not_encrypted", "aes"}, {"D:", "encrypted", "aes"}})};
     CHECK(render_protection_blob(a) == render_protection_blob(b));
 }
 
 TEST_CASE("protection blob: a status-only section carries no rows", "[sync][protection][blob]") {
     ProtectionSection s = status_section("unavailable", "agent:rows_dropped=2");
-    s.rows = {{"A", "enabled"}}; // never reachable from the parser; the renderer still sends none
+    s.rows = {{"A", "active"}}; // never reachable from the parser; the renderer still sends none
     const std::array<ProtectionSection, 3> sections = {s, status_section("disabled", "switched_off"),
                                                        status_section("unsupported", "")};
     const std::string blob = render_protection_blob(sections);
@@ -549,10 +572,10 @@ TEST_CASE("protection blob: a reason outside the grammar is written inside it",
 TEST_CASE("protection blob: the worst case stays under the cap", "[sync][protection][blob]") {
     Rows products;
     for (int i = 0; i < 16; ++i)
-        products.push_back({std::string(127, 'a') + static_cast<char>('a' + i), "disabled"});
+        products.push_back({std::string(127, 'a') + static_cast<char>('a' + i), "installed"});
     Rows volumes;
     for (int i = 0; i < 64; ++i)
-        volumes.push_back({std::string(63, 'v') + static_cast<char>('a' + i % 26), "decrypting",
+        volumes.push_back({std::string(63, 'v') + static_cast<char>('a' + i % 26), "not_encrypted",
                            std::string(32, 'm')});
     const std::array<ProtectionSection, 3> sections = {
         ok_section(products), ok_section({{"unknown", "2026-12-01"}}), ok_section(volumes)};
@@ -601,9 +624,9 @@ void reset_protection_fakes() {
     g_pa[0].clear();
     g_pa[1].clear();
     g_pa_dispatched.clear();
-    g_pa[0]["products"] = {std::string(kProductsOk) + "av_product|Acme Guard|enabled\n"};
+    g_pa[0]["products"] = {std::string(kProductsOk) + "av_product|Acme Guard|active\n"};
     g_pa[0]["status"] = {std::string(kStatusOk) + "av_status|enabled|2026-12-01\n"};
-    g_pa[1]["state"] = {std::string(kStateOk) + "encryption|C:|encrypted|XTS-AES 128\n"};
+    g_pa[1]["state"] = {std::string(kStateOk) + "encryption|C:|encrypted|xts_aes_128\n"};
 }
 
 // A scripted bounded call: every limit it was handed, and a fixed outcome per call number.
@@ -647,11 +670,11 @@ TEST_CASE("protection collect: rows from all three actions reach the blob",
     CHECK(got->first ==
           "cfg\x1f" "schema\x1f" "1\x1e"
           "st\x1f" "av_product\x1f" "ok\x1f" "-\x1e"
-          "av_product\x1f" "Acme Guard\x1f" "enabled\x1e"
+          "av_product\x1f" "Acme Guard\x1f" "active\x1e"
           "st\x1f" "av_status\x1f" "ok\x1f" "-\x1e"
           "av_status\x1f" "enabled\x1f" "2026-12-01\x1e"
           "st\x1f" "encryption\x1f" "ok\x1f" "-\x1e"
-          "encryption\x1f" "C:\x1f" "encrypted\x1f" "XTS-AES 128\x1e");
+          "encryption\x1f" "C:\x1f" "encrypted\x1f" "xts_aes_128\x1e");
     CHECK(got->second == yuzu::agent::sha256_hex(got->first));
     CHECK(rig.workers->outstanding() == 0);
 }

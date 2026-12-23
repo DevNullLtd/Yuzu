@@ -50,12 +50,12 @@ inline constexpr std::size_t kProtectionMaxReasonBytes = 64;  ///< a section's r
 inline constexpr std::array<std::string_view, 6> kProtectionLevels = {
     "ok", "constrained", "unsupported", "unavailable", "permission_denied", "disabled"};
 
-inline constexpr std::array<std::string_view, 4> kProtectionProductStates = {
-    "enabled", "disabled", "snoozed", "unknown"};
+inline constexpr std::array<std::string_view, 5> kProtectionProductStates = {
+    "active", "snoozed", "inactive", "installed", "unknown"};
 inline constexpr std::array<std::string_view, 3> kProtectionRealtimeStates = {
     "enabled", "disabled", "unknown"};
 inline constexpr std::array<std::string_view, 6> kProtectionEncryptionStates = {
-    "encrypted", "decrypted", "encrypting", "decrypting", "paused", "unknown"};
+    "encrypted", "suspended", "encrypting", "decrypting", "not_encrypted", "unknown"};
 
 template <std::size_t N>
 [[nodiscard]] constexpr bool protection_in(const std::array<std::string_view, N>& vocabulary,
@@ -112,15 +112,17 @@ namespace protection_detail {
     return y >= 1970 && year_month_day{year{y}, month{m}, day{d}}.ok();
 }
 
-/// An encryption method: 1 to 32 bytes starting with a letter or digit, then letters, digits,
-/// space, `.`, `_`, `+` and `-` (`XTS-AES 128`, `aes-xts-plain64`). Shape only: the vocabulary
-/// of methods is the OS's, not the schema's.
+/// An encryption method: `-` (the plugin names none) or 1 to 32 bytes of lower-case letters,
+/// digits and `_` (`xts_aes_128`, `aes_xts_plain64`). One lower-case token per method keeps the
+/// report hash and a later fleet search stable. Shape only: the vocabulary of methods is the
+/// OS's, not the schema's.
 [[nodiscard]] constexpr bool protection_method_ok(std::string_view v) noexcept {
-    if (v.empty() || v.size() > kProtectionMaxMethodBytes || !protection_detail::is_alnum(v[0]))
+    if (v == "-")
+        return true;
+    if (v.empty() || v.size() > kProtectionMaxMethodBytes)
         return false;
     for (const char c : v)
-        if (!protection_detail::is_alnum(c) && c != ' ' && c != '.' && c != '_' && c != '+' &&
-            c != '-')
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'))
             return false;
     return true;
 }

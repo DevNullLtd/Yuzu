@@ -50,10 +50,10 @@ inline constexpr std::size_t kProtectionWorstCaseBlobBytes =
     (3 + 1 + 6 + 1 + 1 + 1) +
     3 * (2 + 1 + 10 + 1 + 17 + 1 + yuzu::shared::kProtectionMaxReasonBytes + 1) +
     yuzu::shared::kProtectionMaxAvProducts *
-        (10 + 1 + yuzu::shared::kProtectionMaxNameBytes + 1 + 8 + 1) +
+        (10 + 1 + yuzu::shared::kProtectionMaxNameBytes + 1 + 9 + 1) +
     (9 + 1 + 8 + 1 + 10 + 1) +
     yuzu::shared::kProtectionMaxVolumes *
-        (10 + 1 + yuzu::shared::kProtectionMaxVolumeBytes + 1 + 10 + 1 +
+        (10 + 1 + yuzu::shared::kProtectionMaxVolumeBytes + 1 + 13 + 1 +
          yuzu::shared::kProtectionMaxMethodBytes + 1);
 static_assert(kProtectionWorstCaseBlobBytes * 10 <= kProtectionMaxBlobBytes * 8,
               "the schema's worst-case report must stay within 80 % of the blob cap");
