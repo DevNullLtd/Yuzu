@@ -39468,7 +39468,7 @@ TEST_CASE("Registry held check (real mechanism): a check that finds no fired nod
 }
 
 // A held name that differs is not judged by the held check: it falls through and the by-path check
-// faults with the moved reason, as before. The rename and the re-creation are both made inside the
+// faults with the moved reason. The rename and the re-creation are both made inside the
 // floor, so the check sees the finished state. Mutation pinned: a differing name read as Same ->
 // no fault.
 TEST_CASE("Registry held check (real mechanism): a renamed ancestor falls through to the by-path "
