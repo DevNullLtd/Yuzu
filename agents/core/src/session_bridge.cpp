@@ -196,6 +196,8 @@ struct LiveSlice {
     standing::StagedSlice staged;
     std::weak_ptr<Channel> channel;
     std::uint32_t run_id{0};
+    bool deliberate{false};              ///< told to stop because it is switched off or its session left
+    std::optional<SteadyTime> stop_by;   ///< when a slice told to stop must have ended
 };
 
 /// How a standing slice is settled in its day record.
@@ -486,7 +488,8 @@ struct SessionBridge::Impl {
     void run_purge_locked(std::int64_t now_w);
     void retry_commits_locked(std::int64_t now_w, SteadyTime& next);
     void step_streams(bool relist_now, SteadyTime& next);
-    standing::Plan step_standing_locked(std::int64_t now_w);
+    standing::Plan step_standing_locked(std::int64_t now_w, SteadyTime now_s,
+                                        std::vector<std::pair<std::shared_ptr<Channel>, std::uint32_t>>& cancels);
     bool start_standing(const standing::RunKey& key, bool helper_down);
     standing::WriteResult settle_standing_locked(const LiveSlice& slice, Settle how, std::int64_t ended_w);
     void end_standing_slice_locked(LiveSlice slice, std::int32_t rc, bool disconnect, std::int64_t ended_w);
@@ -1395,6 +1398,12 @@ bool SessionBridge::Impl::stream_end(const Channel& channel, std::uint32_t id, s
 void SessionBridge::Impl::stream_channel_closed(const Channel& channel) {
     {
         const std::lock_guard lock(smu);
+        for (auto it = standing_live.lower_bound({&channel, 0});
+             it != standing_live.end() && it->first.first == &channel;) {
+            LiveSlice slice = std::move(it->second);
+            it = standing_live.erase(it);
+            end_standing_slice_locked(std::move(slice), 0, true, env.wall());
+        }
         for (auto it = by_run.begin(); it != by_run.end();) {
             if (it->first.first != &channel) {
                 ++it;
@@ -1464,6 +1473,17 @@ void SessionBridge::Impl::close_overdue_runs(SteadyTime& next) {
                 if (auto channel = run.channel.lock())
                     overdue.push_back(std::move(channel));
             }
+        for (auto& [run_key, slice] : standing_live) {
+            if (!slice.stop_by)
+                continue;
+            if (*slice.stop_by > at) {
+                next = (std::min)(next, *slice.stop_by);
+                continue;
+            }
+            slice.stop_by.reset();
+            if (auto channel = slice.channel.lock())
+                overdue.push_back(std::move(channel));
+        }
     }
     count(BridgeEvent::stop_ignored, overdue.size()); // one per run that would not stop
     for (const auto& channel : overdue)
@@ -1739,7 +1759,7 @@ void SessionBridge::Impl::step_streams(bool relist_now, SteadyTime& next) {
 
     std::vector<std::pair<std::string, stream::Action>> starts;
     std::vector<std::pair<std::shared_ptr<Channel>, std::uint32_t>> cancels;
-    const standing::Plan standing_plan = step_standing_locked(now_w);
+    const standing::Plan standing_plan = step_standing_locked(now_w, now_s, cancels);
     for (auto& [id, o] : open) {
         for (auto& action : stream::reconcile(o.rec, runtime_of(o), have_sessions ? &sessions : nullptr,
                                               now_w)) {
@@ -1797,6 +1817,9 @@ void SessionBridge::Impl::step_streams(bool relist_now, SteadyTime& next) {
     }
     if (waiting() || standing::wants_sessions(standing_wanted))
         next = (std::min)(next, last_list + std::chrono::seconds{stream::kRelistSeconds});
+    for (const auto& [run_key, slice] : standing_live)
+        if (slice.stop_by)
+            next = (std::min)(next, *slice.stop_by);
     if (const auto at = standing::next_wake(standing_runs, standing_held, now_w,
                                             std::chrono::duration_cast<std::chrono::seconds>(kStopGrace).count()))
         next = (std::min)(next, after_seconds(now_s, (std::max)(std::int64_t{1}, *at - now_w)));
@@ -1811,10 +1834,31 @@ void SessionBridge::Impl::step_streams(bool relist_now, SteadyTime& next) {
 /// The standing half of a pass, under smu: which runs the switches and the kept targets call for, and
 /// the status of every session the read shows. What a run was last doing, and the second its time was
 /// last accounted for, are kept only while its collector is on and its session is a target.
-standing::Plan SessionBridge::Impl::step_standing_locked(std::int64_t now_w) {
+standing::Plan SessionBridge::Impl::step_standing_locked(
+    std::int64_t now_w, SteadyTime now_s,
+    std::vector<std::pair<std::shared_ptr<Channel>, std::uint32_t>>& cancels) {
     auto plan = standing::plan_runs(standing_wanted, standing_targets, standing_runs, standing_held,
                                     standing_writes, now_w);
     standing_sessions = plan.sessions;
+    // Told to stop: the runs the plan names (switched off, session gone: deliberate) and the slices
+    // that did not return within the grace after their end. Each gets kStopGrace to end; the bridge
+    // thread closes the channel of one that does not.
+    const auto grace = std::chrono::duration_cast<std::chrono::seconds>(kStopGrace).count();
+    std::set<standing::RunKey> stopping(plan.stops.begin(), plan.stops.end());
+    for (const auto& [key, run] : standing_runs)
+        if (standing::is_overdue(run, now_w, grace))
+            stopping.insert(key);
+    for (auto& [id, slice] : standing_live) {
+        if (!stopping.contains(slice.key))
+            continue;
+        auto& run = standing_runs[slice.key];
+        const bool deliberate = std::ranges::find(plan.stops, slice.key) != plan.stops.end();
+        run.cancel_sent = true;
+        slice.deliberate = slice.deliberate || deliberate;
+        slice.stop_by = now_s + kStopGrace;
+        if (auto channel = slice.channel.lock())
+            cancels.emplace_back(std::move(channel), slice.run_id);
+    }
     std::set<standing::RunKey> current;
     for (const auto& row : plan.sessions)
         current.insert(row.run);
@@ -1889,16 +1933,20 @@ standing::WriteResult SessionBridge::Impl::settle_standing_locked(const LiveSlic
 void SessionBridge::Impl::end_standing_slice_locked(LiveSlice slice, std::int32_t rc, bool disconnect,
                                                     std::int64_t ended_w) {
     auto& run = standing_runs[slice.key];
+    // A slice the bridge told to stop is not trusted for its rows, whatever it answers: it is a gap.
+    const bool told_to_stop = run.cancel_sent;
     run.live = false;
     run.cancel_sent = false;
-    const bool whole = !disconnect &&
+    const bool whole = !disconnect && !told_to_stop &&
                        stream::outcome_of(wire::clamp_collect_rc(rc)) == stream::Outcome::done;
     const Settle how = !whole ? Settle::lost
                        : standing::acceptable(slice.staged) ? Settle::folded
                                                             : Settle::refused;
     const auto written = settle_standing_locked(slice, how, ended_w);
     standing_writes[slice.key] = written;
-    if (written == standing::WriteResult::ok)
+    if (slice.deliberate) // switched off, or its session left: the time away is no gap
+        standing_covered.erase(slice.key);
+    else if (written == standing::WriteResult::ok)
         standing_covered[slice.key] = ended_w;
     // Rows the store did not take are kept and tried again; no new slice starts for the session
     // meanwhile. A refused or lost slice that cannot be settled leaves its marker, which reads as a

@@ -3586,3 +3586,210 @@ TEST_CASE("standing: a fold still held when the bridge goes leaves its marker, r
     CHECK(next->gaps.at("slice_lost") == 300'000); // the slice nobody settled, in full
     CHECK(next->open == std::map<std::uint32_t, std::int64_t>{{1, 1'800'000'300}});
 }
+
+// ── Standing collectors: stopping a slice ────────────────────────────────────
+
+namespace {
+
+bool wait_cancel(const std::shared_ptr<Pipe>& pipe, std::uint32_t run) {
+    return pipe->wait([run](Pipe& p) {
+        return std::ranges::any_of(p.sent, [run](const auto& f) {
+            return f.id == run && std::holds_alternative<wire::Cancel>(f.body);
+        });
+    });
+}
+
+} // namespace
+
+TEST_CASE("standing: off before the start is sent takes the marker back and sends nothing",
+          "[session_bridge][standing]") {
+    Harness h;
+    const std::string key = tick_day_key(kSidA);
+    std::atomic<bool> switched{false};
+    h.backend->on_start = [&](const SessionTarget&) { // between the marker and the registration
+        if (!switched.exchange(true))
+            REQUIRE(h.tick_off().rc == 0);
+    };
+    REQUIRE(h.tick_on().rc == 0);
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, key);
+        return switched && rec && rec->open.empty();
+    }));
+    CHECK(stream_starts_sent(*h.backend) == 0);
+}
+
+TEST_CASE("standing: off while the start is being sent cancels the run it started",
+          "[session_bridge][standing]") {
+    Harness h;
+    std::atomic<bool> switched{false};
+    h.backend->setup = [&](Pipe& p, std::size_t) {
+        p.helper = [&](Pipe& pipe, const wire::Frame& frame) {
+            answer_ok(pipe, frame);
+            if (std::holds_alternative<wire::StreamStart>(frame.body) && !switched.exchange(true))
+                REQUIRE(h.tick_off().rc == 0); // after the registration, while the frame is out
+        };
+    };
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    CHECK(wait_cancel(pipe, run_of(pipe, 0)));
+}
+
+TEST_CASE("standing: off mid-slice cancels it; its time becomes gap slice_lost and no later gap follows",
+          "[session_bridge][standing]") {
+    Harness h;
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto run = run_of(pipe, 0);
+    advance(100s);
+    REQUIRE(h.tick_off().rc == 0);
+    REQUIRE(wait_cancel(pipe, run));
+    // The collector answers the cancel with what it has: a stopped slice is a gap, never rows.
+    send_slice(pipe, run, {"foreground|notepad.exe|90000"});
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, key);
+        return rec && rec->open.empty() && rec->gaps.contains("slice_lost");
+    }));
+    const auto rec = stored_day(h, key);
+    CHECK(rec->gaps.at("slice_lost") == 100'000);
+    CHECK(rec->ms.empty());
+
+    // An hour with the collector off is not a gap when it is switched on again.
+    advance(1h);
+    REQUIRE(h.tick_on().rc == 0);
+    REQUIRE(wait_stream_starts(pipe, 2));
+    REQUIRE(h.watch.until([&] {
+        const auto again = stored_day(h, key);
+        return again && !again->open.empty();
+    }));
+    CHECK_FALSE(stored_day(h, key)->gaps.contains("not_collected"));
+}
+
+TEST_CASE("standing: a session that goes away is stopped, and no gap covers the time until it returns",
+          "[session_bridge][standing]") {
+    Harness h;
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto run = run_of(pipe, 0);
+    h.backend->listing = {ListingState::usable, {}}; // signed out
+    advance(100s);
+    h.bridge->poke();
+    REQUIRE(wait_cancel(pipe, run));
+    send_slice(pipe, run, {});
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, key);
+        return rec && rec->open.empty() && rec->gaps.contains("slice_lost");
+    }));
+    h.backend->listing = one_user(); // signed back in an hour later
+    advance(1h);
+    h.bridge->poke();
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, key);
+        return rec && !rec->open.empty();
+    }));
+    CHECK_FALSE(stored_day(h, key)->gaps.contains("not_collected"));
+    CHECK(stored_day(h, key)->gaps.at("slice_lost") == 100'000);
+}
+
+TEST_CASE("standing: a helper that crashes mid-slice is a gap, then restarts after the backoff",
+          "[session_bridge][standing]") {
+    Harness h;
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto first = h.backend->pipe(0);
+    (void)run_of(first, 0);
+    advance(100s);
+    first->hang_up(); // the helper is gone
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, key);
+        return rec && rec->open.empty() && rec->gaps.contains("slice_lost");
+    }));
+    advance(5s); // the first backoff
+    h.bridge->poke();
+    const auto second = h.backend->pipe(1); // a new helper
+    REQUIRE(wait_stream_starts(second, 1));
+    const auto rec = stored_day(h, key);
+    REQUIRE(rec);
+    CHECK(rec->gaps.at("slice_lost") == 100'000);
+    CHECK(rec->gaps.at("not_collected") == 5'000);
+    CHECK(rec->open == std::map<std::uint32_t, std::int64_t>{{1, 1'800'000'105}});
+}
+
+TEST_CASE("standing: a slice that returns early still folds, and the next one waits out the backoff",
+          "[session_bridge][standing]") {
+    Harness h;
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto first = run_of(pipe, 0);
+    advance(10s); // 290 s early
+    send_slice(pipe, first, {"foreground|notepad.exe|10000"});
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, key);
+        return rec && rec->open.empty() && !rec->ms.empty();
+    }));
+    advance(5s);
+    h.bridge->poke();
+    REQUIRE(wait_stream_starts(pipe, 2));
+    const auto rec = stored_day(h, key);
+    REQUIRE(rec);
+    // Started when the backoff ended, not when the slice did.
+    CHECK(rec->open == std::map<std::uint32_t, std::int64_t>{{1, 1'800'000'015}});
+    CHECK(rec->gaps.at("not_collected") == 5'000);
+}
+
+TEST_CASE("standing: a slice that does not return is cancelled after its end, then its channel is closed",
+          "[session_bridge][standing]") {
+    Harness h;
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto run = run_of(pipe, 0);
+    advance(310s); // the slice's end plus the grace
+    h.bridge->poke();
+    REQUIRE(wait_cancel(pipe, run));
+    advance(10s); // the grace to stop, with the collector still silent
+    h.bridge->poke();
+    REQUIRE(pipe->wait_closed());
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, key);
+        return rec && rec->gaps.contains("slice_lost");
+    }));
+    CHECK(stored_day(h, key)->gaps.at("slice_lost") == 300'000); // at most the slice's own length
+    CHECK(h.events("stop_ignored") == 1);
+}
+
+TEST_CASE("standing: stop() ends a live slice as a gap", "[session_bridge][standing]") {
+    Harness h;
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    (void)run_of(pipe, 0);
+    advance(100s);
+    h.bridge.reset();
+    const auto rec = stored_day(h, key);
+    REQUIRE(rec);
+    CHECK(rec->open.empty());
+    CHECK(rec->gaps.at("slice_lost") == 100'000);
+}
+
+TEST_CASE("standing: a bridge that goes mid-slice with the store refusing writes leaves a marker the next bridge reads as lost",
+          "[session_bridge][standing]") {
+    UsageWrites writes;
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) { writes.attach(store); }};
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    (void)run_of(h.backend->pipe(0), 0);
+    writes.always = true;
+    h.bridge.reset(); // the settle cannot be written: the stand-in for an agent that was killed
+    CHECK(stored_day(h, key)->open.size() == 1);
+
+    writes.always = false;
+    h.restart();
+    REQUIRE(wait_stream_starts(h.backend->pipe(0), 1));
+    const auto rec = stored_day(h, key);
+    REQUIRE(rec);
+    CHECK(rec->gaps.at("slice_lost") == 300'000);
+    CHECK(rec->open.size() == 1); // only the new bridge's own slice
+}

@@ -739,3 +739,34 @@ TEST_CASE("held folds: 64 at most, a run that already holds one replaces it", "[
     CHECK_FALSE(standing::can_hold(held, {"c.d", 0}));  // one table for every collector
     CHECK(standing::can_hold(held, {"a.b", 5}));        // its own entry is replaced, not added
 }
+
+TEST_CASE("is_overdue: a live slice past its end by the grace and not yet told to stop",
+          "[session_bridge][standing]") {
+    standing::RunState run;
+    run.live = true;
+    run.slice_end_w = 1000;
+    CHECK_FALSE(standing::is_overdue(run, 1009, 10));
+    CHECK(standing::is_overdue(run, 1010, 10));
+    run.cancel_sent = true; // already told: the stop grace is the bridge thread's to enforce
+    CHECK_FALSE(standing::is_overdue(run, 5000, 10));
+    run.cancel_sent = false;
+    run.live = false;
+    CHECK_FALSE(standing::is_overdue(run, 5000, 10));
+}
+
+TEST_CASE("add_gap: no time, no row", "[session_bridge][standing]") {
+    standing::DayRecord rec;
+    standing::add_gap(rec, standing::GapReason::slice_lost, 0);
+    CHECK(rec.gaps.empty());
+}
+
+TEST_CASE("plan_runs: a collector that is switched off starts nothing, whatever its backoff",
+          "[session_bridge][standing]") {
+    standing::Runs runs;
+    runs[{"a.b", 1}].next_attempt_at = 100; // a failed start, waiting
+    const std::vector<yuzu::agent::SessionTarget> targets{{1, "CORP\\u", "S-1-5-21-1-2-3-1001"}};
+    const auto plan = standing::plan_runs({}, targets, runs, {}, {}, 200);
+    CHECK(plan.starts.empty());
+    CHECK(plan.stops.empty()); // nothing live to stop
+    CHECK(plan.sessions.empty());
+}

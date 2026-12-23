@@ -212,6 +212,8 @@ inline void fold_slice(DayRecord& rec, const StagedSlice& slice) {
 }
 
 inline void add_gap(DayRecord& rec, GapReason reason, std::uint64_t ms) {
+    if (ms == 0)
+        return; // no time, no row
     auto& gap = rec.gaps[std::string{name_of(reason)}];
     gap = sat_add(gap, (std::min)(ms, kDayMs));
 }
@@ -642,6 +644,12 @@ struct Plan {
         return !run.live && run.next_attempt_at > listed_at_w &&
                stream::attempt_due(run.next_attempt_at, now_w);
     });
+}
+
+/// A live slice that is past its end by the grace it is given: it did not return, and is told to stop.
+[[nodiscard]] constexpr bool is_overdue(const RunState& run, std::int64_t now_w,
+                                        std::int64_t stop_grace_s) noexcept {
+    return run.live && !run.cancel_sent && now_w >= run.slice_end_w + stop_grace_s;
 }
 
 /// The next wall second the bridge must act, or nullopt: a backoff end, a live slice's end plus the
