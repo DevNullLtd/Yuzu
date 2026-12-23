@@ -949,8 +949,10 @@ private:
             const MappedResult mapped = map_result(in, jitter_);
             note_circuit(breaker_signal(result.core.outcome, result.core.reason, result.core.status,
                                         mapped.throttled));
-            // The circuit signal above is the send's own result. The token feedback only changes
-            // how long a refused token makes the request and the connection wait.
+            // The circuit signal above is the send's own result. The token feedback tells the
+            // token source whether the token was accepted or refused, which can drop the cached
+            // token; the result it returns changes only how long the request and the connection
+            // wait.
             const MappedResult settled =
                 token_generation_
                     ? token_feedback(mapped, verdict.verdict.evaluation, result.core.outcome)
