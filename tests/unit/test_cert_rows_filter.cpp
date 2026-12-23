@@ -1385,6 +1385,29 @@ TEST_CASE("cert_rows: the property rule is inline up to 64 KiB, in pieces up to 
     CHECK(cert::kMaxPiecedPropBytes == 64 * cert::kMaxPropBytes);
 }
 
+TEST_CASE("cert_rows: fitted_prop keeps a value inline, in pieces or over the bound as prop_fit rules, and spends the ceiling",
+          "[cert_rows][pieces][props]") {
+    std::uint64_t kept = 0;
+    const auto inl = cert::fitted_prop("a", cert::FieldType::bytes, std::string_view("\x01\xab", 2), kept);
+    CHECK((inl.value == "01ab" && inl.len == 2 && !inl.over_bound && !inl.pieced));
+    const auto txt = cert::fitted_prop("t", cert::FieldType::text, "plain", kept);
+    CHECK((txt.value == "plain" && txt.len == 5 && !txt.over_bound && !txt.pieced));
+    CHECK(kept == 0); // an inline value spends nothing
+    const std::string edge(cert::kMaxPropBytes, 'e');
+    CHECK(!cert::fitted_prop("e", cert::FieldType::text, edge, kept).over_bound); // 64 KiB: inline
+    const std::string over(cert::kMaxPropBytes + 1, 'o');
+    const auto piece = cert::fitted_prop("o", cert::FieldType::bytes, over, kept);
+    CHECK((piece.over_bound && piece.pieced && piece.len == over.size() && piece.value == over)); // the raw octets
+    CHECK(kept == over.size());
+    const std::string rest(cert::kMaxPiecedPropBytes - kept, 'r');
+    const auto last = cert::fitted_prop("r", cert::FieldType::bytes, rest, kept);
+    CHECK((last.pieced && last.value.size() == rest.size()));
+    CHECK(kept == cert::kMaxPiecedPropBytes);
+    const auto refused = cert::fitted_prop("x", cert::FieldType::bytes, over, kept); // the ceiling is spent
+    CHECK((refused.over_bound && !refused.pieced && refused.value.empty() && refused.len == over.size()));
+    CHECK(kept == cert::kMaxPiecedPropBytes);
+}
+
 TEST_CASE("cert_rows: a property over 64 KiB is its prop row and propbytes rows that reassemble it byte for byte",
           "[cert_rows][pieces][props]") {
     cert::ObjectRecord rec;

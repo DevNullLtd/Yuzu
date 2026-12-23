@@ -589,6 +589,25 @@ enum class PropFit : std::uint8_t {
     return kept <= kMaxPiecedPropBytes && len <= kMaxPiecedPropBytes - kept ? PropFit::pieces : PropFit::over_bound;
 }
 
+/// The prop a reader keeps for a property whose whole value is `raw` (a text property's UTF-8 text, a bytes property's
+/// octets), under prop_fit and the `kept` bytes of long values the occurrence holds so far: inline (bytes as lowercase hex)
+/// up to kMaxPropBytes; over it `pieced` with the raw octets in `value` and `kept` raised by their length; past the
+/// occurrence's ceiling `over_bound` with the real length and no value. Every reader that holds a whole value builds its
+/// prop here, so the one rule is stated once.
+[[nodiscard]] inline Prop fitted_prop(std::string key, FieldType type, std::string_view raw, std::uint64_t& kept) {
+    switch (prop_fit(raw.size(), kept)) {
+    case PropFit::inline_value: {
+        const std::span<const unsigned char> octets(reinterpret_cast<const unsigned char*>(raw.data()), raw.size());
+        return {std::move(key), type, type == FieldType::bytes ? der::hex(octets) : std::string(raw), raw.size(), false, false};
+    }
+    case PropFit::pieces:
+        kept += raw.size();
+        return {std::move(key), type, std::string(raw), raw.size(), true, true};
+    case PropFit::over_bound: break;
+    }
+    return {std::move(key), type, {}, raw.size(), true, false};
+}
+
 // ---- an object over kMaxObjectBytes ----
 
 /// What a source may do with an object over kMaxObjectBytes, ruled before a byte of it leaves the device.
