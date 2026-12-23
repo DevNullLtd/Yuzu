@@ -39366,11 +39366,17 @@ TEST_CASE("Registry held check (real mechanism): a periodic check due with an ev
         REQUIRE(rig.make("A\\B\\sib" + std::to_string(i)));
         REQUIRE(
             eventually([&] { return h.counters().chain_signals > c0.chain_signals; }, kDeafBound));
+        // The periodic check is parked in its by-path open: the event check stays owed and no held
+        // check launches while it is in flight.
+        CHECK_FALSE(eventually(
+            [&] { return h.counters().chain_held_launched > c0.chain_held_launched; }, 300ms));
         std::this_thread::sleep_for(kInterval + 200ms); // the next periodic check is due too
         gate.release();
         REQUIRE(eventually(
             [&] { return h.counters().chain_held_launched > c0.chain_held_launched; }, kDeafBound));
-        // The periodic check of this interval was launched before the held check, not replaced.
+        // The periodic check of this interval was launched before the held check, not replaced. The
+        // counter is read after the held launch was seen, so a launch order of periodic first shows
+        // in it whatever the poll interval.
         CHECK(h.counters().verify_launched >= c0.verify_launched + 1);
         h.apply(ctl(3600s));
         REQUIRE(quiesced(h));
@@ -39403,8 +39409,12 @@ TEST_CASE("Registry held check (real mechanism): a held Same between two undecid
     h.apply(ctl(700ms));
     const auto same0 = h.counters().chain_held_same;
     for (int i = 0; i < 80 && faulted_events(h) == 0; ++i) {
+        const auto same_before = h.counters().chain_held_same;
         REQUIRE(rig.make("A\\B\\sib" + std::to_string(i)));
-        std::this_thread::sleep_for(100ms);
+        // Wait on the held answer (or the fault), not on the clock.
+        REQUIRE(eventually(
+            [&] { return h.counters().chain_held_same > same_before || faulted_events(h) > 0; },
+            kDeafBound));
     }
     REQUIRE(faulted_events(h) >= 1);
     CHECK(first_fault_reason(h) == kRegReasonUnverifiable);
@@ -39684,7 +39694,7 @@ TEST_CASE("Registry held check (real mechanism): a change to the target during a
 // A watch retired, or a mechanism stopped, while its held check is parked: the worker keeps its
 // own references to both handle sets, finishes, and drops them. A watch armed again on the same
 // key while the old worker is still parked is not touched by it. The handle count is read over
-// three cycles of one complete establishment each (eleven held handles a cycle), so a set that is
+// eight cycles of one complete establishment each (eleven held handles a cycle), so a set that is
 // never released shows.
 TEST_CASE("Registry held check (real mechanism): a watch retired or stopped during a held check "
           "releases its handle sets (#9604)",
@@ -39734,11 +39744,12 @@ TEST_CASE("Registry held check (real mechanism): a watch retired or stopped duri
     INFO((stop_while_parked ? "stop while parked" : "disarm and arm again while parked"));
     cycle(stop_while_parked); // warm up: process-wide state created once is not a leak
     const DWORD before = stable_handle_count();
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 8; ++i)
         cycle(stop_while_parked);
     const DWORD after = stable_handle_count();
     INFO("process handles before " << before << ", after " << after);
-    CHECK(after <= before + 6);
+    // A set leaked once a cycle (a handle a cycle at least) adds eight or more over these cycles.
+    CHECK(after <= before + 4);
 }
 
 #endif // _WIN32
