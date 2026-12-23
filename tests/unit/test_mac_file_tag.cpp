@@ -17,6 +17,7 @@
 
 #include "mac_file_tag.hpp" // agents/core/src
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -73,7 +74,7 @@ struct FakeOps {
         calls.emplace_back("get");
         if (throw_get)
             throw std::runtime_error("get");
-        std::memcpy(buffer, bytes.data(), std::min(bytes.size(), size));
+        std::memcpy(buffer, bytes.data(), (std::min)(bytes.size(), size));
         return get_answer;
     }
     std::optional<FileStamp> stamp() {
