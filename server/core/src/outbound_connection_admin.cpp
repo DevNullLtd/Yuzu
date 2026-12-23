@@ -115,49 +115,53 @@ struct WipeCredential {
     return host_port(spec.host, spec.port);
 }
 
-/// The `oauth` object of a body, read into `spec.oauth`; a fault message, or nullopt.
-[[nodiscard]] std::optional<BodyFault> read_oauth(const json& object, ConnectionSpec& spec) {
+/// The `oauth` object of a body as settings (`connection_host` is the default token host), or a
+/// fault message.
+[[nodiscard]] std::expected<OAuthSettings, BodyFault>
+read_oauth(const json& object, const std::string& connection_host) {
     constexpr std::string_view kShape =
         "oauth must be an object with token_path, client_auth and optional token_host, "
         "token_port, scope and extra_fields";
     if (!object.is_object() || !only_keys(object, {"token_host", "token_port", "token_path",
                                                    "client_auth", "scope", "extra_fields"}))
-        return BodyFault{kShape};
-    OAuthSettings& oauth = spec.oauth;
+        return std::unexpected(BodyFault{kShape});
+    OAuthSettings oauth;
 
     if (object.contains("token_host")) {
         const auto* host = string_at(object, "token_host");
         if (host == nullptr)
-            return BodyFault{"oauth.token_host must be a string"};
+            return std::unexpected(BodyFault{"oauth.token_host must be a string"});
         oauth.token_host = *host;
     } else {
-        oauth.token_host = spec.host;
+        oauth.token_host = connection_host;
     }
 
     oauth.token_port = 443;
     if (const auto it = object.find("token_port"); it != object.end()) {
         const auto port = positive_integer(*it, 65535);
         if (!port)
-            return BodyFault{"oauth.token_port must be an integer from 1 to 65535"};
+            return std::unexpected(
+                BodyFault{"oauth.token_port must be an integer from 1 to 65535"});
         oauth.token_port = static_cast<std::uint16_t>(*port);
     }
 
     const auto* path = string_at(object, "token_path");
     if (path == nullptr)
-        return BodyFault{"oauth.token_path is required and must be a string"};
+        return std::unexpected(BodyFault{"oauth.token_path is required and must be a string"});
     oauth.token_path = *path;
 
     const auto* client_auth = string_at(object, "client_auth");
     const auto style =
         client_auth == nullptr ? std::nullopt : oauth_client_auth_from_name(*client_auth);
     if (!style)
-        return BodyFault{"oauth.client_auth is required and must be basic or form"};
+        return std::unexpected(
+            BodyFault{"oauth.client_auth is required and must be basic or form"});
     oauth.client_auth = *style;
 
     if (object.contains("scope")) {
         const auto* scope = string_at(object, "scope");
         if (scope == nullptr)
-            return BodyFault{"oauth.scope must be a string"};
+            return std::unexpected(BodyFault{"oauth.scope must be a string"});
         oauth.scope = *scope;
     }
 
@@ -165,21 +169,21 @@ struct WipeCredential {
         constexpr std::string_view kExtraShape =
             "oauth.extra_fields must be a list of {name, value} strings";
         if (!it->is_array())
-            return BodyFault{kExtraShape};
+            return std::unexpected(BodyFault{kExtraShape});
         // Bounded here so the list is never built past the limit validate_connection applies.
         if (it->size() > kMaxOAuthExtraFields)
-            return BodyFault{"oauth.extra_fields is limited to 8 entries"};
+            return std::unexpected(BodyFault{"oauth.extra_fields is limited to 8 entries"});
         for (const auto& entry : *it) {
             if (!entry.is_object() || !only_keys(entry, {"name", "value"}))
-                return BodyFault{kExtraShape};
+                return std::unexpected(BodyFault{kExtraShape});
             const auto* field = string_at(entry, "name");
             const auto* value = string_at(entry, "value");
             if (field == nullptr || value == nullptr)
-                return BodyFault{kExtraShape};
+                return std::unexpected(BodyFault{kExtraShape});
             oauth.extra.push_back({*field, *value});
         }
     }
-    return std::nullopt;
+    return oauth;
 }
 
 [[nodiscard]] json oauth_json(const OAuthSettings& oauth) {
@@ -297,8 +301,10 @@ std::expected<ConnectionRequest, BodyFault> parse_connection_body(std::string_vi
     if (spec.auth == AuthScheme::OAuth2ClientCredentials) {
         if (oauth == doc.end())
             return refuse("oauth is required for auth_scheme oauth2_client_credentials");
-        if (const auto fault = read_oauth(*oauth, spec))
-            return std::unexpected(*fault);
+        auto settings = read_oauth(*oauth, spec.host);
+        if (!settings)
+            return std::unexpected(settings.error());
+        spec.oauth = std::move(*settings);
     } else if (oauth != doc.end()) {
         return refuse("oauth is only for auth_scheme oauth2_client_credentials");
     }

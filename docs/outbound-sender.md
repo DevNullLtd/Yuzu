@@ -318,7 +318,7 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
   or the hold ends; see "Spacing".
 - **A token is cached per process and per connection.** After a restart or a change of leader the
   first request of each OAuth connection makes one token call; a former leader's tokens stay in its
-  memory until they expire or it stops. Two connections with the same client credentials fetch
+  memory until its cache drops or evicts them or it stops. Two connections with the same client credentials fetch
   separately. The cache is bounded to 1000 connections.
 - **A token that the vendor stops accepting waits at most one early retry** ("A rejected token").
 - **Spacing and holds are memory only.** After a restart or a handover a queued request can get one

@@ -347,8 +347,8 @@ bool insert_allowed(PGconn* conn, std::int64_t id, const std::vector<DefinitionR
     return true;
 }
 
-/// The one insert of a token endpoint row.
-bool insert_oauth(PGconn* conn, std::int64_t id, const OAuthSettings& oauth, Error& fault) {
+/// The one insert of a token endpoint row; the fault `statement_failed` chose on failure.
+std::expected<void, Error> insert_oauth(PGconn* conn, std::int64_t id, const OAuthSettings& oauth) {
     const pg::PgResult res = pg::exec_params(
         conn,
         "INSERT INTO outbound_connection_store.connection_oauth "
@@ -358,9 +358,12 @@ bool insert_oauth(PGconn* conn, std::int64_t id, const OAuthSettings& oauth, Err
                                  std::to_string(oauth.token_port), oauth.token_path,
                                  std::string{name(oauth.client_auth)}, oauth.scope,
                                  oauth_extra_encode(oauth.extra)});
-    if (res.status() != PGRES_COMMAND_OK)
-        return statement_failed(res, "oauth row insert failed", id, fault);
-    return true;
+    if (res.status() != PGRES_COMMAND_OK) {
+        Error fault = Error::DbError;
+        statement_failed(res, "oauth row insert failed", id, fault);
+        return std::unexpected(fault);
+    }
+    return {};
 }
 
 pg::SecretCodec::SecretId secret_id(std::int64_t id) {
@@ -686,9 +689,12 @@ OutboundConnectionStore::create(const ConnectionSpec& spec,
             fault = Error::SlugTaken;
             return false;
         }
-        if (spec.auth == AuthScheme::OAuth2ClientCredentials &&
-            !insert_oauth(conn, id, spec.oauth, fault))
-            return false;
+        if (spec.auth == AuthScheme::OAuth2ClientCredentials) {
+            if (const auto inserted = insert_oauth(conn, id, spec.oauth); !inserted) {
+                fault = inserted.error();
+                return false;
+            }
+        }
         return insert_allowed(conn, id, spec.allowed, fault);
     });
     if (!done)
@@ -812,9 +818,12 @@ OutboundConnectionStore::update(std::int64_t id, std::int64_t revision, const Co
                             std::vector<std::string>{std::to_string(id)});
         if (dropped.status() != PGRES_COMMAND_OK)
             return statement_failed(dropped, "oauth row delete failed", id, fault);
-        if (spec.auth == AuthScheme::OAuth2ClientCredentials &&
-            !insert_oauth(conn, id, spec.oauth, fault))
-            return false;
+        if (spec.auth == AuthScheme::OAuth2ClientCredentials) {
+            if (const auto inserted = insert_oauth(conn, id, spec.oauth); !inserted) {
+                fault = inserted.error();
+                return false;
+            }
+        }
         return insert_allowed(conn, id, spec.allowed, fault);
     });
     if (done)

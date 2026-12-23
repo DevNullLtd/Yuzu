@@ -133,14 +133,18 @@ MUTANTS = [
     ("33-endpoint-row-consistency-removed", "outbound_connection_store.cpp", [
         ("if (has_oauth != (*auth == AuthScheme::OAuth2ClientCredentials)) {", "if (false) {")]),
     ("34-endpoint-row-not-written-on-create", "outbound_connection_store.cpp", [
-        ("!insert_oauth(conn, id, spec.oauth, fault))\n            return false;\n"
+        ("insert_oauth(conn, id, spec.oauth); !inserted) {\n"
+         "                fault = inserted.error();\n                return false;\n            }\n        }\n"
          "        return insert_allowed(conn, id, spec.allowed, fault);\n    });\n    if (!done)",
-         "false)\n            return false;\n"
+         "std::expected<void, Error>{}; !inserted) {\n"
+         "                fault = inserted.error();\n                return false;\n            }\n        }\n"
          "        return insert_allowed(conn, id, spec.allowed, fault);\n    });\n    if (!done)")]),
     ("35-endpoint-row-not-written-on-update", "outbound_connection_store.cpp", [
-        ("!insert_oauth(conn, id, spec.oauth, fault))\n            return false;\n"
+        ("insert_oauth(conn, id, spec.oauth); !inserted) {\n"
+         "                fault = inserted.error();\n                return false;\n            }\n        }\n"
          "        return insert_allowed(conn, id, spec.allowed, fault);\n    });\n    if (done)",
-         "false)\n            return false;\n"
+         "std::expected<void, Error>{}; !inserted) {\n"
+         "                fault = inserted.error();\n                return false;\n            }\n        }\n"
          "        return insert_allowed(conn, id, spec.allowed, fault);\n    });\n    if (done)")]),
     ("36-old-endpoint-row-kept-on-update", "outbound_connection_store.cpp", [
         ('"WHERE connection_id = $1::bigint",\n                            '

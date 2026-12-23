@@ -141,7 +141,8 @@ ASCII and spaces. These names are refused: `grant_type`, `client_id`, `client_se
 `refresh_token`, `code`, `username`, `password`, `assertion`, `client_assertion`,
 `client_assertion_type` and `redirect_uri`, and any name that contains `secret`, `password`,
 `token`, `authorization`, `bearer`, `api_key` or `apikey` in any letter case. A value of 8 bytes or
-more that equals or contains the client secret is refused. Settings sent with another
+more that equals or contains the client secret is refused when the request carries the credential
+(a replace that keeps the stored credential does not read it, so it makes no such check). Settings sent with another
 authentication scheme, or missing with this one, are refused.
 
 **The token request** is `POST` to `https://<token host>:<token port><token path>` with
@@ -164,16 +165,18 @@ Every other member of the answer (`scope`, `refresh_token`, `instance_url`, `id`
 anything else) is ignored and never stored or logged. Refresh tokens are not used.
 
 **How long a token is used.** The lifetime is counted from before the request was sent, so network
-time shortens it and never lengthens it. A token is used until its lifetime less a margin has
-passed; the margin is 2 minutes, or a quarter of the lifetime when that is shorter (for an
+time shortens it and never lengthens it. A cached token is reused until its lifetime less a margin
+has passed, and a token fetched for an attempt is used for that attempt whatever its lifetime; the margin is 2 minutes, or a quarter of the lifetime when that is shorter (for an
 `expires_in` of 1799 seconds, a new token is fetched from 1679 seconds on).
 
 **Memory only.** The access token is held in a wiping buffer in the sender's memory, per connection,
 and is never written to the database, a log, an audit row, a metric or a reply. Two requests for the
 same connection that need a token at the same moment make one token call. A token is dropped when
 the connection is changed, when the row no longer matches what the cache saw (a direct database
-edit; the next send then opens the credential again and its destination check applies), or when the
-connection is deleted; the process wipes every cached token when it stops.
+edit; the next send then opens the credential again and its destination check applies). When the
+connection is deleted, its token is dropped when the sender next meets a request for the removed
+connection, or when the cache bound evicts it; every drop wipes the token, and the process wipes
+every cached token when it stops.
 
 **What a failed token call does.** The request is held, nothing is sent to the destination, and no
 `attempt` row is written. The wait depends on the answer ([outbound sender](outbound-sender.md#a-token-call-that-fails)):

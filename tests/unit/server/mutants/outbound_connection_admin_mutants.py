@@ -64,8 +64,8 @@ MUTANTS = [
     ("07-mcp-tier-refusal-removed", "outbound_connection_routes.cpp", [
         ("if (detail::deny_mcp_token_session(", "if (false && detail::deny_mcp_token_session(")]),
     ("08-host-change-not-checked", "outbound_connection_routes.cpp", [
-        ("if (body->spec.host != current->spec.host &&",
-         "if (false && body->spec.host != current->spec.host &&")]),
+        ("const bool host_moved = body->spec.host != current->spec.host;",
+         "const bool host_moved = false && body->spec.host != current->spec.host;")]),
     ("09-create-host-not-checked", "outbound_connection_routes.cpp", [
         ('if (!body || !host_admitted(req, res, kCreate, "new", body->spec))',
          'if (!body || (false && !host_admitted(req, res, kCreate, "new", body->spec)))')]),

@@ -195,6 +195,7 @@ bool all_unreserved(std::span<const std::uint8_t> bytes) noexcept {
 }
 
 /// `text` followed by its length and a colon, the form oauth_fingerprint writes each field in.
+/// It appends in place so the fingerprint is built in one string, with no temporary per field.
 void append_field(std::string& out, std::string_view text) {
     out += std::to_string(text.size());
     out.push_back(':');

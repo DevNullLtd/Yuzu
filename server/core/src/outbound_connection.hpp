@@ -254,7 +254,8 @@ validate_credential(AuthScheme scheme, const std::optional<CredentialInput>& cre
 /// unreserved characters only (`A-Za-z0-9-._~`, so the form-encoded and the raw reading of them
 /// are the same bytes) and the Authorization header they make is within kMaxHeaderValueBytes;
 /// `form` takes any visible ASCII. An extra field value that holds the client secret (of at least
-/// kOAuthSecretEchoMinBytes bytes) is BadOAuth. Any other scheme: the same answer as above.
+/// kOAuthSecretEchoMinBytes bytes) is BadOAuth, checked only when `credential` is present. Any
+/// other scheme: the same answer as above.
 [[nodiscard]] std::optional<ConnectionError>
 validate_credential(const ConnectionSpec& spec, const std::optional<CredentialInput>& credential);
 

@@ -253,8 +253,9 @@ struct ParsedToken {
 parse_token_response(std::string_view body);
 
 /// How long before its end a token of `lifetime` stops being used: the smaller of
-/// kTokenMarginCap and a quarter of the lifetime. A token is used while the clock is before
-/// `fetched_at + lifetime - margin`.
+/// kTokenMarginCap and a quarter of the lifetime. A cached token is reused while the clock is
+/// before `fetched_at + lifetime - margin`; a token just fetched is used for the attempt that
+/// fetched it, whatever its lifetime.
 [[nodiscard]] constexpr std::chrono::steady_clock::duration
 token_margin(std::chrono::seconds lifetime) noexcept {
     const auto life = std::chrono::duration_cast<std::chrono::steady_clock::duration>(lifetime);
@@ -334,7 +335,9 @@ public:
     /// the token is marked proven.
     void report_accepted(std::int64_t connection_id, std::uint64_t generation);
 
-    /// Drops the entry of a connection that no longer exists (its token is zeroed).
+    /// Drops the entry of a connection that no longer exists (its token is zeroed). The sender
+    /// calls it when it next meets a request for the removed connection; an entry never reached
+    /// that way leaves when the cache bound evicts it or the source is destroyed.
     void forget(std::int64_t connection_id);
 
     /// How many entries hold a token now.

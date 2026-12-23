@@ -57,7 +57,8 @@ constexpr std::string_view kGrantBody = "grant_type=client_credentials";
 }
 
 /// Appends `s` percent-encoded (unreserved bytes as they are, every other byte as %HH in upper
-/// case; the space is %20, never '+') to `out`. `out` is reserved by the caller, so no
+/// case; the space is %20, never '+') to `out`. It appends in place, never through a temporary
+/// string, because `out` may carry the client secret; `out` is reserved by the caller, so no
 /// reallocation copies a secret.
 void append_encoded(std::string& out, std::string_view s) {
     static constexpr char kHex[] = "0123456789ABCDEF";
@@ -465,6 +466,8 @@ OAuthTokenSource::Fetched OAuthTokenSource::fetch(const Connection& snapshot) {
     }
     const int status = core.status;
     if (status == 200) {
+        // The transport reports an encoded 200 (and one over its size cap) as EffectAssumed, which
+        // is counted `unavailable` above, so this check is a second guard.
         if (core.body_not_identity) {
             fail(TokenFaultKind::InvalidResponse);
             return out;
