@@ -82,24 +82,6 @@ TEST_CASE("macos cpu: one package is the single sampled row with no status", "[h
     CHECK(r.rows[0] == format_cpu_row_sampled(0, "Apple M5", 10, 10, 0));
 }
 
-TEST_CASE("macos cpu: an unread core or thread count is constrained, never an ok zero (#10248)",
-          "[hardware][macos_estate]") {
-    using C = std::optional<std::int32_t>;
-    for (const auto& [cores, threads] : {std::pair<C, C>{std::nullopt, std::nullopt},
-                                         std::pair<C, C>{std::nullopt, 8}, std::pair<C, C>{4, std::nullopt},
-                                         std::pair<C, C>{0, 8}, std::pair<C, C>{4, -1}}) {
-        // packages unread too: the counts token takes precedence
-        for (const C packages : {C{}, C{1}, C{2}}) {
-            const auto r = cpu_report_macos("Xeon", packages, cores, threads, 2400u);
-            CHECK(r.outcome == Outcome::constrained);
-            CHECK(r.token == "macos:sysctl_hw_cpu_counts:unread");
-            REQUIRE(r.rows.size() == 1);
-            CHECK(r.rows[0] == format_cpu_row_sampled(0, "Xeon", cores.value_or(0) < 1 ? 0 : *cores,
-                                                      threads.value_or(0) < 1 ? 0 : *threads, 2400u));
-        }
-    }
-}
-
 TEST_CASE("macos cpu: an absent clock writes '-' and stays ok", "[hardware][macos_estate]") {
     const auto r = cpu_report_macos("Apple M5", 1, 10, 10, std::nullopt);
     CHECK(r.outcome == Outcome::ok);
@@ -147,6 +129,56 @@ TEST_CASE("macos cpu: an unread package count is one constrained row", "[hardwar
         REQUIRE(r.rows.size() == 1);
         CHECK(r.rows[0] == "cpu|0|Xeon|16|32|-|-|-");
     }
+}
+
+TEST_CASE("macos cpu: an unread core count is constrained and keeps the other cells",
+          "[hardware][macos_estate]") {
+    for (const std::optional<std::int32_t> cores :
+         {std::optional<std::int32_t>{}, std::optional<std::int32_t>{0}, std::optional<std::int32_t>{-1}}) {
+        const auto r = cpu_report_macos("Apple M5", 1, cores, 10, 0.0);
+        CHECK(r.outcome == Outcome::constrained);
+        CHECK(r.token == "macos:sysctl_hw_physicalcpu:unread");
+        REQUIRE(r.rows.size() == 1);
+        // The cell keeps whatever was read (0 when absent, the value itself when below 1).
+        CHECK(r.rows[0] == format_cpu_row_sampled(0, "Apple M5", cores.value_or(0), 10, 0.0));
+    }
+}
+
+TEST_CASE("macos cpu: an unread thread count is constrained and keeps the other cells",
+          "[hardware][macos_estate]") {
+    for (const std::optional<std::int32_t> threads :
+         {std::optional<std::int32_t>{}, std::optional<std::int32_t>{0}, std::optional<std::int32_t>{-1}}) {
+        const auto r = cpu_report_macos("Apple M5", 1, 10, threads, 0.0);
+        CHECK(r.outcome == Outcome::constrained);
+        CHECK(r.token == "macos:sysctl_hw_logicalcpu:unread");
+        REQUIRE(r.rows.size() == 1);
+        CHECK(r.rows[0] == format_cpu_row_sampled(0, "Apple M5", 10, threads.value_or(0), 0.0));
+    }
+}
+
+TEST_CASE("macos cpu: an empty brand string is constrained and the row names the model unknown",
+          "[hardware][macos_estate]") {
+    const auto r = cpu_report_macos("", 1, 10, 10, 0.0);
+    CHECK(r.outcome == Outcome::constrained);
+    CHECK(r.token == "macos:sysctl_machdep_cpu_brand_string:unread");
+    REQUIRE(r.rows.size() == 1);
+    CHECK(r.rows[0] == format_cpu_row_sampled(0, "unknown", 10, 10, 0.0));
+}
+
+TEST_CASE("macos cpu: the first missing input is the one token, in a fixed order",
+          "[hardware][macos_estate]") {
+    // cores, then threads, then brand, then packages.
+    CHECK(cpu_report_macos("", std::nullopt, std::nullopt, std::nullopt, 0.0).token ==
+          "macos:sysctl_hw_physicalcpu:unread");
+    CHECK(cpu_report_macos("", std::nullopt, 10, std::nullopt, 0.0).token ==
+          "macos:sysctl_hw_logicalcpu:unread");
+    CHECK(cpu_report_macos("", std::nullopt, 10, 10, 0.0).token ==
+          "macos:sysctl_machdep_cpu_brand_string:unread");
+    CHECK(cpu_report_macos("Apple M5", std::nullopt, 10, 10, 0.0).token ==
+          "macos:sysctl_hw_packages:unread");
+    // A missing input outranks an uneven package count.
+    CHECK(cpu_report_macos("Apple M5", 2, 15, std::nullopt, 0.0).token ==
+          "macos:sysctl_hw_logicalcpu:unread");
 }
 
 TEST_CASE("macos cpu: packages that do not divide the counts are one constrained row",

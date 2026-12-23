@@ -504,62 +504,107 @@ TEST_CASE("nominal_clock_mhz: token, then base_frequency, then cpuinfo_max_freq,
     CHECK(nominal_clock_mhz("X @ GHz", "abc", "") == 0);
 }
 
-TEST_CASE("nominal_clock_mhz: the GHz whole part is bounded before it is multiplied (#10289)",
+TEST_CASE("nominal_clock_mhz: a GHz token is range-checked before it is scaled",
           "[hardware][linux][processors]") {
-    CHECK(nominal_clock_mhz("X @ 100GHz", "", "") == 100000);      // at the bound
-    CHECK(nominal_clock_mhz("X @ 101GHz", "", "") == 0);           // bound plus one
-    CHECK(nominal_clock_mhz("X @ 100.5GHz", "", "") == 0);         // the sum is past the bound
-    // 18446744073709552 * 1000 wraps to 384 in 64 bits; it must not read as a 384 MHz clock
-    CHECK(nominal_clock_mhz("X @ 18446744073709552GHz", "", "") == 0);
-    CHECK(nominal_clock_mhz("X @ -2GHz", "", "") == 0);            // negative
-    CHECK(nominal_clock_mhz("X @ twoGHz", "", "") == 0);           // non-numeric
-    CHECK(nominal_clock_mhz("X @ 933MHz", "", "") == 933);         // the MHz form has no multiply
+    const auto ghz = [](std::uint64_t v) { return "X @ " + std::to_string(v) + "GHz"; };
+    constexpr std::uint64_t kMaxGhz = kSaneMaxMhz / 1000;
+    CHECK(nominal_clock_mhz(ghz(kMaxGhz), "", "") == kSaneMaxMhz);
+    // One above the bound is refused and the next rung answers.
+    CHECK(nominal_clock_mhz(ghz(kMaxGhz + 1), "", "") == 0);
+    CHECK(nominal_clock_mhz(ghz(kMaxGhz + 1), "2450000", "") == 2450);
+    // A value whose multiplication by 1000 would wrap, the largest number that still parses, and a
+    // 20-digit number that does not parse are all refused the same way.
+    CHECK(nominal_clock_mhz(ghz(std::numeric_limits<std::uint64_t>::max() / 1000 + 1), "2450000", "") == 2450);
+    CHECK(nominal_clock_mhz(ghz(std::numeric_limits<std::uint64_t>::max()), "2450000", "") == 2450);
+    CHECK(nominal_clock_mhz("X @ 18446744073709552GHz", "3000000", "") == 3000);
+    CHECK(nominal_clock_mhz("X @ 99999999999999999999GHz", "3000000", "") == 3000);
 }
 
-TEST_CASE("nominal_clock_mhz: the kHz operand is bounded before the rounding add (#10289)",
+TEST_CASE("nominal_clock_mhz: a cpufreq value is range-checked before it is rounded",
           "[hardware][linux][processors]") {
-    CHECK(nominal_clock_mhz("X", "100000000", "") == 100000);      // at the bound
-    CHECK(nominal_clock_mhz("X", "100000001", "") == 0);           // bound plus one
-    // UINT64_MAX + 500 wraps to 499; the value is refused and the next rung is tried
-    CHECK(nominal_clock_mhz("X", "18446744073709551615", "2000000") == 2000);
-    CHECK(nominal_clock_mhz("X", "18446744073709551615", "") == 0);
-    CHECK(nominal_clock_mhz("X", "-1", "") == 0);                  // negative
-    CHECK(nominal_clock_mhz("X", "fast", "") == 0);                // non-numeric
+    constexpr std::uint64_t kMax = kSaneMaxKhz;
+    CHECK(nominal_clock_mhz("", std::to_string(kMax), "") == kSaneMaxMhz);
+    CHECK(nominal_clock_mhz("", std::to_string(kMax) + "\n", "") == kSaneMaxMhz);
+    // One above, and a value whose +500 would wrap, are refused; the next rung answers.
+    CHECK(nominal_clock_mhz("", std::to_string(kMax + 1), "3500000") == 3500);
+    CHECK(nominal_clock_mhz("", "18446744073709551615", "3500000") == 3500);
+    CHECK(nominal_clock_mhz("", "", std::to_string(kMax + 1)) == 0);
+    CHECK(nominal_clock_mhz("", "", "18446744073709551615") == 0);
+    // Negative and non-numeric text falls to the next rung; every rung refused is the unknown 0.
+    CHECK(nominal_clock_mhz("", "-1", "3500000") == 3500);
+    CHECK(nominal_clock_mhz("", "n/a", "3500000") == 3500);
+    CHECK(nominal_clock_mhz("", "-1", "n/a") == 0);
 }
 
-TEST_CASE("parse_cpuinfo: ids and counts are bounded before they are narrowed (#10289)",
+TEST_CASE("parse_cpuinfo: a negative or non-numeric processor, physical id, cpu cores or siblings reads as absent",
           "[hardware][linux][processors]") {
-    const auto block = [](std::string_view proc, std::string_view phys, std::string_view cores,
-                          std::string_view sibs) {
-        return "processor\t: " + std::string{proc} + "\nmodel name\t: X\nphysical id\t: " +
-               std::string{phys} + "\nsiblings\t: " + std::string{sibs} + "\ncpu cores\t: " +
-               std::string{cores} + "\n";
+    // One block whose four numeric lines are given as text, so each can be made bad on its own.
+    const auto block = [](std::string_view processor, std::string_view physical, std::string_view cores,
+                          std::string_view siblings) {
+        return "processor\t: " + std::string{processor} + "\nmodel name\t: X\nphysical id\t: " +
+               std::string{physical} + "\nsiblings\t: " + std::string{siblings} +
+               "\ncpu cores\t: " + std::string{cores} + "\n";
     };
-    // at the bound the block is kept; one past it the block is skipped
-    auto at = parse_cpuinfo(block("65536", "65536", "65536", "65536"));
-    REQUIRE(at.size() == 1);
-    CHECK(at[0].physical_id == 65536);
-    CHECK(at[0].cores == 65536u);
-    CHECK(at[0].threads == 65536u);
-    CHECK(at[0].first_cpu == 65536);
-    CHECK(parse_cpuinfo(block("0", "65537", "4", "8")).empty());
-    CHECK(parse_cpuinfo(block("65537", "0", "4", "8")).empty());
-    CHECK(parse_cpuinfo(block("0", "0", "65537", "8")).empty());
-    CHECK(parse_cpuinfo(block("0", "0", "4", "65537")).empty());
-    // 2^32 would narrow to 0 as an unsigned and 4294967296+1 to 1
-    CHECK(parse_cpuinfo(block("0", "0", "4294967297", "8")).empty());
-    // a corrupt block does not take a good one down with it
-    const auto mixed = parse_cpuinfo(block("0", "0", "4", "8") + "\n" + block("1", "99999999999", "4", "8"));
-    REQUIRE(mixed.size() == 1);
-    CHECK(mixed[0].cores == 4u);
-    // every operand negative, then every operand non-numeric: each reads as absent (0)
-    for (const auto* bad : {"-1", "x"}) {
-        const auto parsed = parse_cpuinfo(block(bad, bad, bad, bad));
-        REQUIRE(parsed.size() == 1);
-        CHECK(parsed[0].physical_id == 0);
-        CHECK(parsed[0].first_cpu == 0);
-        CHECK(parsed[0].cores == 0u);
-        CHECK(parsed[0].threads == 0u);
+    // The good values, so a bad line changes only its own field.
+    auto good = parse_cpuinfo(block("5", "1", "4", "8"));
+    REQUIRE(good.size() == 1);
+    CHECK(good[0].first_cpu == 5);
+    CHECK(good[0].physical_id == 1);
+    CHECK(good[0].cores == 4);
+    CHECK(good[0].threads == 8);
+    for (const std::string_view bad : {"-1", "abc", "1x", "+1"}) {
+        INFO(bad);
+        auto pkgs = parse_cpuinfo(block(bad, "1", "4", "8"));
+        REQUIRE(pkgs.size() == 1);
+        CHECK(pkgs[0].first_cpu == 0);
+        CHECK(pkgs[0].physical_id == 1);
+        pkgs = parse_cpuinfo(block("5", bad, "4", "8")); // the block joins package 0
+        REQUIRE(pkgs.size() == 1);
+        CHECK(pkgs[0].physical_id == 0);
+        CHECK(pkgs[0].first_cpu == 5);
+        pkgs = parse_cpuinfo(block("5", "1", bad, "8"));
+        REQUIRE(pkgs.size() == 1);
+        CHECK(pkgs[0].cores == 0);
+        CHECK(pkgs[0].threads == 8);
+        pkgs = parse_cpuinfo(block("5", "1", "4", bad));
+        REQUIRE(pkgs.size() == 1);
+        CHECK(pkgs[0].cores == 4);
+        CHECK(pkgs[0].threads == 0);
+    }
+}
+
+TEST_CASE("parse_cpuinfo: a number outside the target type reads as absent, never wraps",
+          "[hardware][linux][processors]") {
+    const auto block = [](std::uint64_t processor, std::uint64_t physical, std::uint64_t cores,
+                          std::uint64_t siblings) {
+        return "processor\t: " + std::to_string(processor) + "\nmodel name\t: X\nphysical id\t: " +
+               std::to_string(physical) + "\nsiblings\t: " + std::to_string(siblings) +
+               "\ncpu cores\t: " + std::to_string(cores) + "\n";
+    };
+    constexpr auto kIntMax = static_cast<std::uint64_t>(std::numeric_limits<int>::max());
+    constexpr auto kUintMax = static_cast<std::uint64_t>(std::numeric_limits<unsigned>::max());
+    constexpr auto kU64Max = std::numeric_limits<std::uint64_t>::max();
+
+    // At the limit every value is read.
+    auto pkgs = parse_cpuinfo(block(kIntMax, kIntMax, kUintMax, kUintMax));
+    REQUIRE(pkgs.size() == 1);
+    CHECK(pkgs[0].physical_id == std::numeric_limits<int>::max());
+    CHECK(pkgs[0].first_cpu == std::numeric_limits<int>::max());
+    CHECK(pkgs[0].cores == std::numeric_limits<unsigned>::max());
+    CHECK(pkgs[0].threads == std::numeric_limits<unsigned>::max());
+
+    // One above, and the largest 64-bit value, read as absent (0).
+    for (const std::uint64_t over : {kIntMax + 1, kU64Max}) {
+        pkgs = parse_cpuinfo(block(over, over, 2, 2));
+        REQUIRE(pkgs.size() == 1);
+        CHECK(pkgs[0].physical_id == 0);
+        CHECK(pkgs[0].first_cpu == 0);
+    }
+    for (const std::uint64_t over : {kUintMax + 1, kU64Max}) {
+        pkgs = parse_cpuinfo(block(0, 0, over, over));
+        REQUIRE(pkgs.size() == 1);
+        CHECK(pkgs[0].cores == 0);
+        CHECK(pkgs[0].threads == 0);
     }
 }
 

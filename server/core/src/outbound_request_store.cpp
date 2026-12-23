@@ -53,6 +53,7 @@ constexpr const char* kBytesMetric = "yuzu_server_outbound_queue_bytes";
 constexpr const char* kNeedsResolutionMetric = "yuzu_server_outbound_needs_resolution";
 constexpr const char* kNeedsResolutionAgeMetric =
     "yuzu_server_outbound_needs_resolution_oldest_age_seconds";
+constexpr const char* kOldestDueAgeMetric = "yuzu_server_outbound_oldest_due_age_seconds";
 constexpr const char* kDegradeMetric = "yuzu_server_outbound_request_read_degrade_total";
 constexpr const char* kReasonStoreNotOpen = "store_not_open";
 constexpr const char* kReasonPoolTimeout = "pool_acquire_timeout";
@@ -634,6 +635,11 @@ void OutboundRequestStore::set_metrics(yuzu::MetricsRegistry* metrics) {
                        "gauge");
     metrics_->gauge(kNeedsResolutionMetric);
     metrics_->gauge(kNeedsResolutionAgeMetric);
+    metrics_->describe(kOldestDueAgeMetric,
+                       "Seconds the oldest due outbound request has waited past its next attempt "
+                       "time (0 when none is due)",
+                       "gauge");
+    metrics_->gauge(kOldestDueAgeMetric);
 }
 
 void OutboundRequestStore::refresh_depth_gauges() const {
@@ -979,11 +985,18 @@ constexpr const char* kHadIntent =
 } // namespace
 
 OutboundRequestStore::Result<std::optional<RequestRecord>>
-OutboundRequestStore::claim_next(const LeaderFence& fence, std::chrono::seconds ttl) {
+OutboundRequestStore::claim_next(const LeaderFence& fence, std::chrono::seconds ttl,
+                                 std::span<const std::int64_t> excluded_connections) {
     if (!open_)
         return std::unexpected(Error::Unavailable);
     if (ttl < std::chrono::seconds{1})
         return std::unexpected(Error::BadTtl);
+    std::vector<std::string> excluded_text;
+    excluded_text.reserve(excluded_connections.size());
+    for (const std::int64_t id : excluded_connections)
+        excluded_text.push_back(std::to_string(id));
+    const std::vector<std::string_view> excluded_views(excluded_text.begin(), excluded_text.end());
+    const std::string excluded_array = pg::to_text_array(excluded_views);
     std::optional<RequestRecord> claimed;
     const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
         // The claim lock first, so two claimers cannot both pass the "nothing of this connection
@@ -996,7 +1009,8 @@ OutboundRequestStore::claim_next(const LeaderFence& fence, std::chrono::seconds 
         // another transaction holds is skipped), claim it and return it, all under the epoch
         // fence. The check counts ANY sending row, one whose claim has expired included: its
         // sender may still be sending, so the connection is used again only once reclaim has
-        // resolved it. The clock is now().
+        // resolved it. A connection in the caller's exclusion set is never picked, so the row
+        // keeps its attempt count. The clock is now().
         const std::string sql =
             "UPDATE outbound_request_store.request SET state = 'sending', "
             "attempt_token = gen_random_uuid(), "
@@ -1004,13 +1018,15 @@ OutboundRequestStore::claim_next(const LeaderFence& fence, std::chrono::seconds 
             "attempt_no = attempt_no + 1, updated_at = now() WHERE id = ("
             "SELECT r.id FROM outbound_request_store.request r WHERE r.state IN "
             "('pending','retry_wait') AND r.next_attempt_at <= now() AND r.expires_at > now() "
+            "AND r.connection_id <> ALL($2::bigint[]) "
             "AND NOT EXISTS (SELECT 1 FROM outbound_request_store.request s WHERE "
             "s.connection_id = r.connection_id AND s.state = 'sending') ORDER BY "
             "r.next_attempt_at, r.created_at LIMIT 1 FOR UPDATE OF r SKIP LOCKED) AND state IN "
             "('pending','retry_wait') AND " +
             fence_sql(fence) + " RETURNING " + record_columns(true);
-        const pg::PgResult res = pg::exec_params(
-            conn, sql.c_str(), std::vector<std::string>{std::to_string(ttl.count())});
+        const pg::PgResult res =
+            pg::exec_params(conn, sql.c_str(),
+                            std::vector<std::string>{std::to_string(ttl.count()), excluded_array});
         const auto rows = returning_rows(res, "claim failed", fault);
         if (!rows)
             return false;
@@ -1830,6 +1846,42 @@ void OutboundRequestStore::refresh_resolution_gauges() const {
         return;
     metrics_->gauge(kNeedsResolutionMetric).set(static_cast<double>(stats->count));
     metrics_->gauge(kNeedsResolutionAgeMetric).set(static_cast<double>(stats->oldest_age_seconds));
+}
+
+void OutboundRequestStore::refresh_due_gauge() const {
+    if (!metrics_)
+        return;
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return;
+    }
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return;
+    }
+    // The same due test as the claim. Every row counted has next_attempt_at <= now(), so the age
+    // is never negative; no row gives NULL, read as 0.
+    const pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT COALESCE(floor(EXTRACT(EPOCH FROM (now() - min(next_attempt_at))))::bigint, 0) "
+        "FROM outbound_request_store.request WHERE state IN ('pending','retry_wait') "
+        "AND next_attempt_at <= now() AND expires_at > now()",
+        std::vector<std::string>{});
+    const auto age = res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) == 1
+                         ? int_at(res, 0, 0)
+                         : std::nullopt;
+    if (!age) {
+        spdlog::error("outbound_request_store: {}", failure(res, "oldest due age failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return;
+    }
+    metrics_->gauge(kOldestDueAgeMetric).set(static_cast<double>(*age));
+}
+
+void OutboundRequestStore::refresh_liveness_gauges() const {
+    refresh_depth_gauges();
+    refresh_due_gauge();
 }
 
 std::string encode_list_cursor(const ListCursor& cursor) {

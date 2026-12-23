@@ -275,7 +275,7 @@ TEST_CASE("submit: a request the renderer would refuse is refused now", "[outbou
         body += std::string{i ? "," : ""} + "\"" + name + R"(":{"$var":")" + name + "\"}";
     }
     const std::string json =
-        R"({"pack_format":1,"registry_version":4,"name":"example_api","version":1,"definitions":[)"
+        R"({"pack_format":1,"registry_version":5,"name":"example_api","version":1,"definitions":[)"
         R"({"id":"big","effect":"mutation","method":"post","repeat_safe":true,"path_segments":["api"],)"
         R"("variables":[)" +
         vars + R"(],"body_template":{)" + body + "}}]}";
@@ -297,6 +297,52 @@ TEST_CASE("submit: a request the renderer would refuse is refused now", "[outbou
     for (auto& [name, value] : r.variables)
         value = "x";
     CHECK(rig.service.submit(r).has_value());
+}
+
+namespace {
+
+/// A pack whose one definition writes the request id into its body.
+const char* const kTracedPack =
+    R"({"pack_format":1,"registry_version":5,"name":"example_api","version":1,"definitions":[)"
+    R"({"id":"traced","effect":"mutation","method":"post","repeat_safe":true,)"
+    R"("path_segments":["api"],)"
+    R"("variables":[{"name":"title","type":"string","data_class":"operational","max_len":64}],)"
+    R"("body_template":{"title":{"$var":"title"},"trace":{"$request_id":true}}}]})";
+
+} // namespace
+
+TEST_CASE("submit: a definition that writes the request id is accepted, and the queue counts its "
+          "exact size",
+          "[outbound_enqueue]") {
+    Rig rig;
+    rig.catalogue = yuzu::test::request_catalogue(kTracedPack);
+    rig.backend.conn->spec.allowed = {{"example_api", "traced"}};
+    auto r = rig.request();
+    r.definition_id = "traced";
+    r.caller_key.reset();
+    r.variables = {{"title", "hello"}};
+    const auto out = rig.service.submit(r);
+    // The request id does not exist before the store chooses it: the dry render uses a stand-in
+    // of the same length, so the size is the one the sent body will have.
+    REQUIRE(out.has_value());
+    REQUIRE(rig.backend.stored.size() == 1);
+    const auto& row = rig.backend.stored[0];
+    CHECK(
+        static_cast<std::size_t>(row.body_bytes) ==
+        std::string{R"({"title":"hello","trace":"11111111-2222-3333-4444-555555555555"})"}.size());
+    // The stand-in is not in the stored variables and not in an audit row.
+    const std::string stand_in = "00000000-0000-0000-0000-000000000000";
+    CHECK(row.variables.find(stand_in) == std::string::npos);
+    for (const auto& audit : rig.rows) {
+        const std::string all = audit.principal + audit.correlation_id + audit.action +
+                                audit.result + audit.target_id + audit.detail;
+        CHECK(all.find(stand_in) == std::string::npos);
+    }
+    // A dry run counts the same size and stores nothing.
+    const auto dry = rig.service.dry_run(r);
+    REQUIRE(dry.has_value());
+    CHECK(dry->body_bytes == row.body_bytes);
+    CHECK(rig.backend.stored.size() == 1);
 }
 
 TEST_CASE("submit: an attempted-audit failure queues nothing", "[outbound_enqueue]") {
@@ -346,9 +392,8 @@ TEST_CASE("submit and dry run: an answer from a dedup record of a deleted reques
     // original id and final state, existing true. The service passes it on unchanged, whatever the
     // ended state, and a record under another payload is the same key conflict as a live row.
     const std::string old_id = "99999999-2222-3333-4444-555555555555";
-    for (const auto state :
-         {RequestState::Delivered, RequestState::Dead, RequestState::Cancelled,
-          RequestState::Expired, RequestState::Abandoned}) {
+    for (const auto state : {RequestState::Delivered, RequestState::Dead, RequestState::Cancelled,
+                             RequestState::Expired, RequestState::Abandoned}) {
         INFO(state_name(state));
         Rig rig;
         rig.backend.result = EnqueueOutcome{old_id, state, true};

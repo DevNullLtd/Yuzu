@@ -88,6 +88,24 @@ written to the audit row.
 - A read shows `audit_pending`: the audit row for the latest finished attempt is not yet confirmed.
   It is advisory, not a delivery state.
 
+## When a vendor throttles
+
+A throttled answer puts the request in `retry_wait` with the reason `throttled`; it is tried again
+after the larger of the retry backoff and the wait the vendor states. A wait longer than the
+request's remaining life or longer than 72 hours, whichever is shorter, or an answer that arrives
+after the request's own expiry, ends it `dead` with the reason `throttle_beyond_horizon`.
+
+The throttle also holds the connection's quota group (every connection with the same `quota_group`;
+a connection with none is its own group) for the same time, never more than 72 hours. Requests of a
+held connection stay queued in `pending` or `retry_wait` and are tried when the hold ends, unless
+they expire first. Nothing is written for them while they wait, so a queue that is not moving behind
+a throttled vendor is not stuck and needs no action; `cancel` still works on it. The rise of
+`yuzu_server_outbound_throttled_total` and `yuzu_server_outbound_quota_group_holds_total` shows that
+the vendor is throttling, and `yuzu_server_outbound_quota_deferred_total{reason}` counts the claims
+given back by a hold or a budget (see [metrics](metrics.md)). The holds are kept in memory on the
+leader and are dropped by a restart or a change of leader. The
+[runbook](../outbound-runbook.md) has the detail.
+
 ## Limits
 
 - Requests waiting for an operator hold queue slots until an operator cancels, resolves or abandons them.
@@ -95,7 +113,8 @@ written to the audit row.
 - A pack change after a request is queued ends the request `dead`; resubmitting with the same
   caller key then conflicts, so use a new key. A `dead`, `expired`, `cancelled` or `abandoned` request keeps its caller key
   for 60 days after it ended (see "Data kept").
-- One outbound pack ships ([ServiceNow](../outbound-servicenow-pack.md)). Data leaves only when an account holding `OutboundConnection:Write`
+- One outbound pack ships ([ServiceNow](../outbound-servicenow-pack.md): create an incident, or create a
+  normal change request; only normal changes are supported). Data leaves only when an account holding `OutboundConnection:Write`
   creates a connection that allows one of its definitions and a local account holding
   `OutboundRequest:Execute` (an Administrator by default) submits a request for it.
 - Any caller allowed to submit (see the rules at the top of this page) can submit against every

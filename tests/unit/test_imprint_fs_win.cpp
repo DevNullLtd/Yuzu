@@ -75,7 +75,7 @@ struct WinTree : yuzu::test::TempDir {
     /// under the same salted name. A host with neither leaves the tree where it was and `on_ntfs()` reports false.
     explicit WinTree(bool want_ntfs = false) : yuzu::test::TempDir("yuzu_test_imprint_fs_") {
         if (want_ntfs && !volume_is_ntfs(stdfs::temp_directory_path())) {
-            if (const char* pd = std::getenv("ProgramData"); pd != nullptr && *pd != '\0' &&
+            if (const char* pd = yuzu::test::get_env("ProgramData"); pd != nullptr && *pd != '\0' &&
                                                               volume_is_ntfs(stdfs::path{pd})) {
                 const stdfs::path moved = stdfs::path{pd} / path.filename();
                 std::error_code ec;

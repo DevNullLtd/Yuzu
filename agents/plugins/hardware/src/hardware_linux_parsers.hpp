@@ -40,6 +40,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace yuzu::hardware::linuxutil {
@@ -285,17 +286,12 @@ namespace detail {
 
 } // namespace detail
 
-/// The largest value a cpuinfo id or count may carry before it is narrowed to int / unsigned. Real
-/// machines are orders of magnitude below it; a block past it is corrupt and is skipped.
-inline constexpr std::uint64_t kMaxCpuInfoField = 65'536;
-
 /// Groups /proc/cpuinfo blocks (blank-line separated) by "physical id" and returns one package per id,
 /// ascending. Never throws: a numeric field that does not parse reads as absent (0). A block with no
 /// "physical id" belongs to package 0 (non-x86 kernels print none). A block that
 /// carries none of model name, cpu cores, siblings or stepping makes no package, so a kernel whose
 /// cpuinfo has none of them yields {} and the caller writes the sentinel row. The live "cpu MHz" line
-/// is deliberately not read (#6863). A block whose physical id, processor, cpu cores or siblings
-/// is past kMaxCpuInfoField is skipped whole.
+/// is deliberately not read (#6863).
 [[nodiscard]] inline std::vector<CpuPackage> parse_cpuinfo(std::string_view text) {
     struct Block {
         std::optional<std::uint64_t> physical_id, cores, threads, processor;
@@ -303,24 +299,25 @@ inline constexpr std::uint64_t kMaxCpuInfoField = 65'536;
         bool has_data = false;
     };
     std::map<int, CpuPackage> packages;
-    const auto in_range = [](const std::optional<std::uint64_t>& v) {
-        return !v || *v <= kMaxCpuInfoField;
-    };
     auto flush = [&](Block& b) {
-        if (b.has_data && in_range(b.physical_id) && in_range(b.processor) && in_range(b.cores) &&
-            in_range(b.threads)) {
-            const int id = b.physical_id ? static_cast<int>(*b.physical_id) : 0;
+        if (b.has_data) {
+            // A value outside the target type reads as absent, never as a wrapped number.
+            const int id = (b.physical_id && std::in_range<int>(*b.physical_id))
+                               ? static_cast<int>(*b.physical_id)
+                               : 0;
             auto [it, fresh] = packages.try_emplace(id);
             CpuPackage& p = it->second;
             if (fresh) {
                 p.physical_id = id;
-                p.first_cpu = b.processor ? static_cast<int>(*b.processor) : 0;
+                p.first_cpu = (b.processor && std::in_range<int>(*b.processor))
+                                  ? static_cast<int>(*b.processor)
+                                  : 0;
             }
             if (p.model.empty())
                 p.model = b.model;
-            if (p.cores == 0 && b.cores)
+            if (p.cores == 0 && b.cores && std::in_range<unsigned>(*b.cores))
                 p.cores = static_cast<unsigned>(*b.cores);
-            if (p.threads == 0 && b.threads)
+            if (p.threads == 0 && b.threads && std::in_range<unsigned>(*b.threads))
                 p.threads = static_cast<unsigned>(*b.threads);
             if (p.stepping.empty())
                 p.stepping = b.stepping;
@@ -370,6 +367,12 @@ inline constexpr std::uint64_t kMaxCpuInfoField = 65'536;
     return out;
 }
 
+/// The largest clock, in MHz, any rung of `nominal_clock_mhz` accepts; no CPU is near it. A larger
+/// value is refused before any arithmetic on it.
+inline constexpr std::uint64_t kSaneMaxMhz = 100'000;
+/// The same bound in kHz, the unit of the two cpufreq files.
+inline constexpr std::uint64_t kSaneMaxKhz = kSaneMaxMhz * 1000;
+
 /// The package's nominal clock in MHz, by this order: (1) the "@ 2.60GHz" / "@ 2600MHz" token in the
 /// model name, (2) cpufreq `base_frequency` (kHz), (3) cpufreq `cpuinfo_max_freq` (kHz), (4) 0. The
 /// token is static and the same on metal and in a VM; the two sysfs values are hardware limits, not
@@ -378,7 +381,6 @@ inline constexpr std::uint64_t kMaxCpuInfoField = 65'536;
 [[nodiscard]] inline std::uint32_t nominal_clock_mhz(std::string_view model_name,
                                                      std::string_view base_frequency_khz,
                                                      std::string_view cpuinfo_max_freq_khz) {
-    using yuzu::hardware::estate::kSaneMaxMhz;
     if (const auto at = model_name.rfind('@'); at != std::string_view::npos) {
         std::string_view v = detail::trim_blanks(model_name.substr(at + 1));
         std::uint64_t whole = 0;
@@ -407,11 +409,8 @@ inline constexpr std::uint64_t kMaxCpuInfoField = 65'536;
                 return true;
             };
             std::uint64_t mhz = 0;
-            if (ieq(v, "ghz")) {
-                // The multiply is guarded: an operand past the bound would wrap and read as a real clock.
-                if (whole <= kSaneMaxMhz / 1000)
-                    mhz = whole * 1000 + frac_mhz;
-            }
+            if (ieq(v, "ghz") && whole <= kSaneMaxMhz / 1000)
+                mhz = whole * 1000 + frac_mhz;
             else if (ieq(v, "mhz") && !dotted)
                 mhz = whole;
             if (mhz > 0 && mhz <= kSaneMaxMhz)
@@ -420,8 +419,7 @@ inline constexpr std::uint64_t kMaxCpuInfoField = 65'536;
     }
     for (const auto khz_text : {base_frequency_khz, cpuinfo_max_freq_khz}) {
         const auto khz = detail::parse_uint(khz_text);
-        // The bound is checked before the +500, so a value near UINT64_MAX cannot wrap.
-        if (khz && *khz > 0 && *khz <= kSaneMaxMhz * 1000 && (*khz + 500) / 1000 <= kSaneMaxMhz)
+        if (khz && *khz > 0 && *khz <= kSaneMaxKhz)
             return static_cast<std::uint32_t>((*khz + 500) / 1000);
     }
     return 0;

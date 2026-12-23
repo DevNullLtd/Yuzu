@@ -113,6 +113,21 @@ MUTANTS = [
     ("23-stricter-lock-timeout-replaced", "outbound_connection_store.cpp", [
         ("(CASE WHEN s.cur > 0 AND s.cur < s.cap THEN s.cur ELSE s.cap ",
          "(CASE WHEN s.name <> 'lock_timeout' AND s.cur > 0 AND s.cur < s.cap THEN s.cur ELSE s.cap ")]),
+    ("25-quota-group-check-removed", "outbound_connection.cpp", [
+        ("if (!spec.quota_group.empty() && !is_identifier(spec.quota_group))",
+         "if (false && !spec.quota_group.empty() && !is_identifier(spec.quota_group))")]),
+    ("26-quota-group-not-stored-on-create", "outbound_connection_store.cpp", [
+        ("spec.api_key_header, blob, spec.quota_group});", "spec.api_key_header, blob, \"\"});")]),
+    ("27-quota-group-not-stored-on-update", "outbound_connection_store.cpp", [
+        ('keep ? "t" : "f", blob,\n                spec.quota_group});',
+         'keep ? "t" : "f", blob,\n                std::string{}});')]),
+    ("28-quota-group-not-read", "outbound_connection_store.cpp", [
+        ("c.spec.quota_group = text_at(res, row, 13);", "c.spec.quota_group.clear();")]),
+    ("29-quota-group-column-unchecked", "outbound_connection_store.cpp", [
+        ('"  CHECK (quota_group ~ \'^([a-z][a-z0-9_]{0,63})?$\');"}', '";"}')]),
+    ("30-quota-group-column-not-probed", "outbound_connection_store.cpp", [
+        ('"credential, paused, revision, created_at, updated_at, quota_group"}',
+         '"credential, paused, revision, created_at, updated_at"}')]),
 ]
 WIRING_MUTANTS = [
     ("11-codec-enrolment-removed", "out.push_back(outbound_secret_codec_.get());", ""),

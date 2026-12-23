@@ -59,6 +59,7 @@ and resume have no body and must still send `Content-Length: 0`.
 | `auth_scheme` (`none`, `basic`, `bearer_static`, `api_key_header`) | required | required |
 | `api_key_header` | required for `api_key_header`, otherwise absent | same |
 | `allowed_definitions` (list of `{pack, definition_id}`) | default `[]` | required |
+| `quota_group` | default `""` | optional; leaving it out sets it to `""` |
 | `revision` | not accepted | required |
 | `credential` (`{secret, user?}`) | required unless `none` | optional |
 
@@ -79,8 +80,27 @@ Unknown fields and duplicate keys are refused. The rules for each value are in
 The credential is write-only. A replace that omits it keeps the stored one, which is allowed only
 when host, port, path prefix, scheme and key header are unchanged; `none` drops it.
 
+`quota_group` names the vendor account that connections share. It is empty (the connection stands
+alone) or a lower-case letter followed by up to 63 lower-case letters, digits or underscores; any
+other text is refused `400` (`bad_quota_group`). Connections with the same non-empty text are one
+group: a throttle answer on any of them holds all of them, and a request budget that a pack declares
+is counted for the group ([quota groups](../outbound-quota-groups.md)). Changing it does not touch the
+credential and moves the revision like any other replace. Limits to know when you set a group:
+
+- A hold lasts as long as the larger of the retry backoff and the wait the vendor states, and never
+  more than 72 hours. Requests of a held connection stay queued and are tried once the hold ends,
+  unless they expire first.
+- The holds, and any budget the server has learned, are kept in memory on the leader only. After a
+  restart or a change of leader the first answers learn them again, and one more throttle answer can
+  come before the group is held again.
+- A connection moved to another group (or to none) by a replace stays out of claims until the hold
+  of its old group ends, at most 72 hours.
+- The ServiceNow pack that ships with the server declares no budget headers, so a group of its
+  connections has only the throttle hold and no request budget.
+
 A read and a write reply return `id`, `slug`, `host`, `port`, `path_prefix`, `auth_scheme`,
-`api_key_header`, `has_credential`, `paused`, `revision`, `allowed_definitions` (each with
+`api_key_header`, `quota_group` (`""` when none), `has_credential`, `paused`, `revision`,
+`allowed_definitions` (each with
 `available`, false once this build no longer ships it), `created_at` and `updated_at` (seconds since
 the epoch). No secret, user name or sealed value is returned. If a write was stored but cannot be
 read back, `data` holds only `id`.
@@ -117,7 +137,8 @@ later; a sender must judge every address again when it sends.
 ## MCP
 
 `list_outbound_connections` and `get_outbound_connection` only. Each returns `id`, `slug`,
-`paused`, `auth_scheme`, `origin` (scheme, host and port) and `allowed_definitions`. No path prefix,
+`paused`, `auth_scheme`, `origin` (scheme, host and port), `quota_group` and `allowed_definitions`.
+No path prefix,
 header name, `has_credential` or credential. MCP has no tool that creates, changes, pauses or deletes
 a connection (recorded in the ADR-1005 exception ledger).
 
@@ -130,7 +151,7 @@ destination or id before that writes one `denied` or `failure` row; the permissi
 step-up gates write their own rows, and a `413` or a store that is not open writes none. The detail
 of an attempted or success row holds the correlation id, slug, destination origin with a
 fingerprint of the full URL, scheme name, whether the credential was set, kept or absent, the number
-of definitions and, on a replace, up to eight added and eight removed. It never holds a secret, a
+of definitions, the quota group (`quota_group=<name>`, empty when there is none) and, on a replace, up to eight added and eight removed. It never holds a secret, a
 user name or the path prefix in clear. If a success row is lost the reply keeps its status, with
 `Sec-Audit-Failed: true` and `audit_persisted: false`. Successful REST reads write no row; each MCP
 call writes its `mcp.<tool>` row.

@@ -18,7 +18,6 @@
 
 #include <nlohmann/json.hpp>
 
-#include <algorithm>
 #include <cstdint>
 #include <format>
 #include <optional>
@@ -44,33 +43,39 @@ namespace yuzu::hardware::estate {
     return static_cast<std::uint32_t>(mhz);
 }
 
-/// One `cpu` row per processor package, cores and threads divided between them. A core or thread count
-/// that was not read, a package count that was not read, or one that does not divide both counts,
-/// gives ONE row carrying the totals and says so. `brand` is the raw sysctl string.
+/// One `cpu` row per processor package, cores and threads divided between them. An input that was
+/// not read says so: the first of unread cores, unread threads, an empty brand, then an unread or
+/// uneven package count, in that order, is the one token reported, and the row cells keep what
+/// was read. A package count that was not read, or that does not divide both counts, gives ONE
+/// row carrying the totals. `brand` is the raw sysctl string.
 [[nodiscard]] inline Report cpu_report_macos(std::string_view brand,
                                              std::optional<std::int32_t> packages,
                                              std::optional<std::int32_t> cores,
                                              std::optional<std::int32_t> threads,
                                              std::optional<std::uint32_t> mhz) {
     const std::string_view model = brand.empty() ? std::string_view{"unknown"} : brand;
-    const int c = std::max(0, cores.value_or(0)); // a negative count is unread, not a cell value
-    const int t = std::max(0, threads.value_or(0));
+    const int c = cores.value_or(0);
+    const int t = threads.value_or(0);
     Report r;
+    const auto note = [&r](std::string_view token) {
+        if (r.token.empty()) {
+            r.outcome = Outcome::constrained;
+            r.token = token;
+        }
+    };
+    if (!cores || *cores < 1)
+        note("macos:sysctl_hw_physicalcpu:unread");
+    if (!threads || *threads < 1)
+        note("macos:sysctl_hw_logicalcpu:unread");
+    if (brand.empty())
+        note("macos:sysctl_machdep_cpu_brand_string:unread");
     int n = 1;
-    if (!cores || *cores < 1 || !threads || *threads < 1) {
-        // An unread count is not a real zero: the row keeps 0 cells and the section says so. This
-        // outranks the packages tokens, which divide the very counts that were not read.
-        r.outcome = Outcome::constrained;
-        r.token = "macos:sysctl_hw_cpu_counts:unread";
-    } else if (!packages || *packages < 1) {
-        r.outcome = Outcome::constrained;
-        r.token = "macos:sysctl_hw_packages:unread";
-    } else if (c % *packages != 0 || t % *packages != 0) {
-        r.outcome = Outcome::constrained;
-        r.token = "macos:sysctl_hw_packages:uneven";
-    } else {
+    if (!packages || *packages < 1)
+        note("macos:sysctl_hw_packages:unread");
+    else if (c % *packages != 0 || t % *packages != 0)
+        note("macos:sysctl_hw_packages:uneven");
+    else
         n = *packages;
-    }
     for (int i = 0; i < n; ++i)
         r.rows.push_back(format_cpu_row_sampled(i, model, c / n, t / n, mhz.value_or(0)));
     return r;
