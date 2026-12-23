@@ -94,6 +94,40 @@ TEST_CASE("connection: the slug is an identifier", "[outbound_connection]") {
     CHECK_FALSE(check(s).has_value());
 }
 
+TEST_CASE("connection: the quota group is empty or an identifier of at most 64 bytes",
+          "[outbound_connection]") {
+    auto s = base();
+    CHECK(s.quota_group.empty());
+    CHECK_FALSE(check(s).has_value());
+    for (const char* good : {"vendor_a", "a", "g1", "a_b_c"}) {
+        INFO(good);
+        s.quota_group = good;
+        CHECK_FALSE(check(s).has_value());
+    }
+    s.quota_group = std::string(64, 'a');
+    CHECK_FALSE(check(s).has_value());
+    s.quota_group = std::string(65, 'a');
+    CHECK(check(s) == Err::BadQuotaGroup);
+    for (const char* bad : {"Vendor", "1abc", "_a", "a-b", "a b", "a.b", "a:b", "c:1", "a=b", "a,b",
+                            " ", "\xc3\xa9"}) {
+        INFO(bad);
+        s.quota_group = bad;
+        CHECK(check(s) == Err::BadQuotaGroup);
+    }
+    CHECK(connection_error_name(Err::BadQuotaGroup) == "bad_quota_group");
+}
+
+TEST_CASE("connection: a bad quota group does not hide an earlier fault", "[outbound_connection]") {
+    auto s = base();
+    s.quota_group = "Bad";
+    s.slug = "Bad";
+    CHECK(check(s) == Err::BadSlug);
+    s = base();
+    s.quota_group = "Bad";
+    s.host = "Bad.example.com";
+    CHECK(check(s) == Err::BadHost);
+}
+
 TEST_CASE("connection: a host is a lower-case DNS name or an IP literal",
           "[outbound_connection][security]") {
     for (const std::string& bad : std::vector<std::string>{

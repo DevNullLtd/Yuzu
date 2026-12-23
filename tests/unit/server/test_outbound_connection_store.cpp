@@ -362,7 +362,7 @@ TEST_CASE("connection store[pg]: a broken or foreign schema leaves the store clo
     CHECK(codec.registered_columns().empty());
 }
 
-TEST_CASE("connection store[pg]: a database stamped v1 that lost a table or column leaves the "
+TEST_CASE("connection store[pg]: a migrated database that lost a table or column leaves the "
           "store closed",
           "[pg][outbound_connection]") {
     YUZU_REQUIRE_PG_MIGRATION_DB(db);
@@ -384,6 +384,10 @@ TEST_CASE("connection store[pg]: a database stamped v1 that lost a table or colu
     SECTION("a column the runtime reads") {
         run_sql(db.dsn(), "ALTER TABLE outbound_connection_store.connection DROP COLUMN paused");
     }
+    SECTION("the quota group column") {
+        run_sql(db.dsn(),
+                "ALTER TABLE outbound_connection_store.connection DROP COLUMN quota_group");
+    }
     yuzu::test::TempDir keys;
     FileKeyProvider provider(keys.path);
     SecretCodec codec(provider);
@@ -391,6 +395,43 @@ TEST_CASE("connection store[pg]: a database stamped v1 that lost a table or colu
     OutboundConnectionStore store{pool, codec, catalogue()};
     CHECK_FALSE(store.is_open());
     CHECK(codec.registered_columns().empty());
+}
+
+TEST_CASE("connection store[pg]: the quota group column is empty by default and checked",
+          "[pg][outbound_connection]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    yuzu::test::TempDir keys;
+    FileKeyProvider provider(keys.path);
+    SecretCodec codec(provider);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    OutboundConnectionStore store{pool, codec, catalogue()};
+    REQUIRE(store.is_open());
+    CHECK(query(db.dsn(),
+                "SELECT data_type || '/' || is_nullable || '/' || column_default FROM "
+                "information_schema.columns WHERE table_schema = 'outbound_connection_store' "
+                "AND table_name = 'connection' AND column_name = 'quota_group'") ==
+          "text/NO/''::text");
+    const std::string insert =
+        "INSERT INTO outbound_connection_store.connection (slug, host, port, auth_scheme%s) "
+        "VALUES ('s', 'h.example.com', 443, 'none'%s)";
+    const auto with = [&](const char* column, const char* value) {
+        std::string text = insert;
+        text.replace(text.find("%s"), 2, column);
+        text.replace(text.find("%s"), 2, value);
+        return text;
+    };
+    CHECK_FALSE(sql_refused(db.dsn(), with("", "")));
+    CHECK(query(db.dsn(), "SELECT quota_group FROM outbound_connection_store.connection") == "");
+    run_sql(db.dsn(), "DELETE FROM outbound_connection_store.connection");
+    for (const char* bad : {"Vendor", "1a", "_a", "a-b", "a b", "a:b", "c:1"}) {
+        INFO(bad);
+        CHECK(
+            sql_refused(db.dsn(), with(", quota_group", (std::string{", '"} + bad + "'").c_str())));
+    }
+    CHECK(
+        sql_refused(db.dsn(), with(", quota_group", (", '" + std::string(65, 'a') + "'").c_str())));
+    CHECK_FALSE(
+        sql_refused(db.dsn(), with(", quota_group", (", '" + std::string(64, 'a') + "'").c_str())));
 }
 
 // ── writes and reads ───────────────────────────────────────────────────────
@@ -431,6 +472,55 @@ TEST_CASE("connection store[pg]: create, get and list round trip each scheme",
     auto empty = spec_for(AuthScheme::None, "nothing_allowed");
     empty.allowed = {};
     CHECK(f.get(f.create(empty)).spec.allowed.empty());
+}
+
+TEST_CASE("connection store[pg]: the quota group round trips and changes without the credential",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    const auto plain = f.create(spec_for(AuthScheme::None, "alone"));
+    CHECK(f.get(plain).spec.quota_group.empty());
+
+    auto spec = spec_for(AuthScheme::ApiKeyHeader, "grouped");
+    spec.quota_group = "vendor_a";
+    const auto id = f.create(spec, "", "first-key");
+    CHECK(f.get(id).spec == spec);
+    CHECK(f.get(id).spec.quota_group == "vendor_a");
+    const auto listed = f.store->list();
+    REQUIRE(listed.has_value());
+    REQUIRE(listed->size() == 2);
+    CHECK((*listed)[0].spec.quota_group.empty());
+    CHECK((*listed)[1].spec.quota_group == "vendor_a");
+    CHECK(f.value("SELECT quota_group FROM outbound_connection_store.connection ORDER BY id") ==
+          "\nvendor_a");
+
+    // Only the group changes: the stored credential stays, none is asked for, the revision moves.
+    const auto before = f.get(id);
+    auto next = spec;
+    next.quota_group = "vendor_b";
+    REQUIRE(f.store->update(id, before.revision, next, std::nullopt).has_value());
+    const auto after = f.get(id);
+    CHECK(after.spec.quota_group == "vendor_b");
+    CHECK(after.revision == before.revision + 1);
+    CHECK(f.sealed(id)[6] == "first-key");
+    CHECK(f.sealed(id)[0] == spec.host);
+
+    // A replace without the group clears it.
+    next.quota_group.clear();
+    REQUIRE(f.update(id, next, std::nullopt).has_value());
+    CHECK(f.get(id).spec.quota_group.empty());
+    CHECK(f.sealed(id)[6] == "first-key");
+
+    // A refused group stores nothing, on create and on update.
+    auto bad = spec;
+    bad.slug = "refused";
+    bad.quota_group = "Not Allowed";
+    CHECK(error_of(f.store->create(bad, CredentialInput{as_bytes(""), as_bytes("k")})) ==
+          Err::BadQuotaGroup);
+    CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "2");
+    bad = next;
+    bad.quota_group = std::string(65, 'a');
+    CHECK(error_of(f.update(id, bad, std::nullopt)) == Err::BadQuotaGroup);
+    CHECK(f.get(id).spec.quota_group.empty());
 }
 
 TEST_CASE("connection store[pg]: a refused write stores nothing", "[pg][outbound_connection]") {

@@ -62,6 +62,9 @@ struct ConnectionSpec {
     AuthScheme auth = AuthScheme::None;
     std::string api_key_header; ///< ApiKeyHeader only, otherwise empty
     std::vector<DefinitionRef> allowed;
+    /// "" (this connection alone) or `[a-z][a-z0-9_]{0,63}`: connections with the same text share
+    /// one quota group (outbound_quota_groups.hpp). Data an administrator states, never derived.
+    std::string quota_group;
     bool operator==(const ConnectionSpec&) const = default;
 };
 
@@ -103,6 +106,7 @@ enum class ConnectionError : std::uint8_t {
     DuplicateDefinition,
     TooManyDefinitions,
     AuthHeaderClash, ///< the key header is also a header of an allowed definition
+    BadQuotaGroup,   ///< not empty and not `[a-z][a-z0-9_]{0,63}`
     SlugTaken,
     SlugImmutable,
     TooManyConnections,
@@ -147,6 +151,8 @@ enum class ConnectionError : std::uint8_t {
         return "too_many_definitions";
     case E::AuthHeaderClash:
         return "auth_header_clash";
+    case E::BadQuotaGroup:
+        return "bad_quota_group";
     case E::SlugTaken:
         return "slug_taken";
     case E::SlugImmutable:
