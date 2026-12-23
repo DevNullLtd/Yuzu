@@ -345,8 +345,8 @@ struct TrustSettingsRead {
 
 /// One page of `keychain_path`'s certificates (attributes included) with ids above `floor_id` (empty: from
 /// the start), at most `max_items` and, past the first, about `max_bytes` of certificate windows and labels (the one page
-/// rule, cert_page_budget.hpp: whole runs of one id, the page's memory `max_bytes` and one certificate's place beyond it,
-/// a label never cut to fit). `max_items` of 0 reads one.
+/// rule, cert_page_budget.hpp: whole runs of one id, the copies at most `max_bytes` (or the first item when it alone is
+/// more) and one place beyond it, a label never cut to fit). `max_items` of 0 reads one.
 /// `piece_id` and `piece_offset` name the window of a certificate over kMaxKeychainObjectBytes that the caller goes on
 /// from: the window at `piece_offset` is copied only for a certificate whose RECOMPUTED id is `piece_id`, and the window at
 /// offset 0 for any other (empty and 0: none). Off macOS, or without the Security framework: Completed with keychain

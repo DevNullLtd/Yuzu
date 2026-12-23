@@ -39,8 +39,10 @@
  * WHAT A PAGE HOLDS (cert_page_budget.hpp, one rule for this reader and the keychain's). `max_bytes` is charged the window
  * of every certificate AND every property value the page copied (cert_item_bytes). Pass 1 selects the ids whose windows fit;
  * pass 2 charges the properties as it copies, in store order, and gives up the largest copied id (and every id above it,
- * which it then copies no more) whenever what it holds is over `max_bytes`, so the page ends at a run boundary and its
- * memory is `max_bytes` and at most one certificate's place beyond it. A property value is never cut to fit.
+ * which it then copies no more) whenever what it holds is over `max_bytes`, so the page ends at a run boundary and the
+ * copies hold at most `max_bytes` (or the page's first item, when that alone is more) and one place beyond it, the item
+ * whose copy found a run over. The page's first id is given up too when its run is several items that no page holds. A
+ * property value is never cut to fit.
  *
  * PIECES. A certificate over kMaxCertObjectBytes and at most kMaxCertPiecedBytes is returned as ONE WINDOW of
  * kCertPieceBytes: `der` holds the window, `der_len` the whole object's length and `piece_offset` the window's

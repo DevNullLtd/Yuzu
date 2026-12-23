@@ -16,8 +16,9 @@
  * WHAT IT HOLDS. A run is held when it fits the budget with the runs the page already holds. A page that holds nothing yet
  * holds a run of one item whatever it weighs, so a page carries at least one item when one exists above the floor; a page
  * that holds nothing yet does NOT hold a run of several that does not fit, nor does any later page: the caller answers an
- * empty page with `more` set, which the plugin reports as duplicate_run_over_page. The memory of one page is therefore the
- * budget and at most one certificate's place beyond it (the first item alone, or the item whose copy found the run over).
+ * empty page with `more` set, which the plugin reports as duplicate_run_over_page. The copies a reader holds while it builds
+ * a page are therefore at most the budget, or the page's first item when that alone is more, and one place beyond it (the
+ * item whose copy found a run over).
  */
 
 #include <cstddef>
