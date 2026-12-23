@@ -51,9 +51,10 @@ and inside a body template (not as the whole template).
 | Key | Type | Required | Rule |
 |---|---|---|---|
 | `pack_format` | integer | yes | exactly 1 |
-| `registry_version` | integer | yes | exactly the server's registry version (4) |
+| `registry_version` | integer | yes | exactly the server's registry version (5) |
 | `name` | string | yes | `[a-z][a-z0-9_]{0,63}`, unique among the shipped packs |
 | `version` | integer | yes | 1 to 4294967295; the pack author's revision number |
+| `throttle` | object | optional | the response headers that carry a request budget; see Throttle declaration |
 | `evidence` | object | see Evidence | only key: `receiver_dedup` |
 | `definitions` | array of objects | yes | 1 to 64 |
 
@@ -103,6 +104,47 @@ refuses `pointer`; `is_reference` (boolean) is optional.
 (1 to 2,592,000), plus `header` for the `header` carrier or `body_pointer` for the
 `body_pointer` carrier.
 
+## Throttle declaration
+
+A pack may say which response headers carry the vendor's request budget. The key belongs to the
+API's header convention, so it sits at the root of the pack, not in a definition. A pack without it
+declares no budget headers: a throttle answer (a `Retry-After` header, which every response is read
+for) still holds the whole quota group, but no budget is learned from other headers.
+
+| Key | Type | Required | Rule |
+|---|---|---|---|
+| `limit` | string | at least one of `limit` and `remaining` | a response header name: the most requests the vendor allows in a window |
+| `remaining` | string | see `limit` | a response header name: the requests left in the window |
+| `reset` | object | yes, with `limit` or `remaining` | only keys: `header` and `form`, both required |
+| `reset.header` | string | yes | a response header name: when the window ends |
+| `reset.form` | string | yes | `epoch_seconds` (a Unix time in whole seconds), `delta_seconds` (whole seconds from now) or `http_date` (one of the three date forms of `Retry-After`) |
+| `scope` | string | optional (`group`) | `group` keeps one budget for the quota group; `definition` keeps one for each request definition in it |
+
+A header name is 1 to 64 bytes of letters, digits and hyphens. It may not be a reserved request
+header, nor start `Proxy-` or `X-Forwarded-`, nor contain `authorization`, `password`, `secret`,
+`token` or `bearer` in any letter case. The given names (`limit`, `remaining`, `reset.header`) must
+differ from each other, ignoring letter case. A reset or a scope with neither count declares
+nothing and is refused. A fault in a declaration is `throttle`, with the place of the key (for
+example `throttle.reset.header`); a wrong JSON type, a missing key, an unknown key and an unknown
+spelling use the codes of any other object.
+
+How a response is read, for each declared header: the name is found without regard to letter case;
+a header sent more than once, a value that is empty, over 128 bytes or not of the declared form is
+ignored, as if the vendor had not sent it. A count is held at 1,000,000,000. A reset is read as a
+Retry-After is: one further away than the request's life (at most 72 hours) ends a throttled request
+`dead` with the reason `throttle_beyond_horizon`, and a learned window or a group hold is held at 72
+hours from now, so no header holds a group for longer than that. A reset is read against
+the server's clock: a vendor clock a few seconds off moves the end of a window by that much.
+
+```json
+"throttle": {
+  "limit": "X-RateLimit-Limit",
+  "remaining": "X-RateLimit-Remaining",
+  "reset": {"header": "X-RateLimit-Reset", "form": "epoch_seconds"},
+  "scope": "group"
+}
+```
+
 ## Evidence
 
 A pack with a definition of class `receiver_dedup` must have `evidence.receiver_dedup`:
@@ -151,7 +193,8 @@ values.
 ## Faults
 
 `parse_pack` stops at the first fault: the strict JSON parse; the root's type, `pack_format`,
-`registry_version`, unknown keys, required keys, `name`, `version`; the definitions in array order
+`registry_version`, unknown keys, required keys, `name`, `version`; the throttle declaration; the
+definitions in array order
 (within one object: type, unknown keys, required keys, values; a variable, an extraction and a
 guarantee then check which keys their type, source, class or carrier takes); `validate_definitions` over all of
 them; then the evidence. An exception raised while parsing is returned as `internal`.
@@ -160,7 +203,7 @@ them; then the evidence. An exception raised while parsing is returned as `inter
 
 ```json
 {
-  "pack_format": 1, "registry_version": 4, "name": "example_api", "version": 1,
+  "pack_format": 1, "registry_version": 5, "name": "example_api", "version": 1,
   "evidence": {"receiver_dedup": {"source": "vendor_documentation",
       "reference": "Example API guide, section 4", "note": "One effect per key for 24 hours."}},
   "definitions": [{

@@ -284,13 +284,41 @@ TEST_CASE("outbound tools: an oauth connection shows the scheme name and no toke
     // Both answers satisfy the served output schemas, so the schemas list the new scheme name.
     CHECK(yuzu::test::schema_violation(h.served_tool(kList)["outputSchema"], listed) == "");
     CHECK(yuzu::test::schema_violation(h.served_tool(kGet)["outputSchema"], got) == "");
-    // The projection keeps its six keys: the token endpoint, style, scope and fields stay out.
-    CHECK(got.size() == 6);
+    // The projection keeps its seven keys: the token endpoint, style, scope and fields stay out.
+    CHECK(got.size() == 7);
     const auto text = listed.dump() + got.dump();
     for (const std::string needle :
          {"token-host-marker", "9443", "token-path-marker", "scope-marker", "extra-value-marker",
           "client_auth", "has_credential", "oauth\""})
         CHECK(text.find(needle) == std::string::npos);
+}
+
+TEST_CASE("outbound tools: the quota group is read through both twins and named by the schema",
+          "[mcp][outbound_connection]") {
+    Harness h;
+    h.connections[0].spec.quota_group = "vendor_a";
+    h.connections[1].spec.quota_group.clear();
+
+    const auto listed = structured_of(*h.call(kList, json::object()));
+    CHECK(listed["connections"][0]["quota_group"] == "vendor_a");
+    CHECK(listed["connections"][1]["quota_group"] == "");
+    CHECK(yuzu::test::schema_violation(h.served_tool(kList)["outputSchema"], listed) == "");
+
+    const auto got = structured_of(*h.call(kGet, {{"id", 1}}));
+    CHECK(got["quota_group"] == "vendor_a");
+    CHECK(yuzu::test::schema_violation(h.served_tool(kGet)["outputSchema"], got) == "");
+
+    // The field is a required property of both schemas, and the schemas stay closed.
+    for (const char* tool : {kList, kGet}) {
+        INFO(tool);
+        const auto schema = h.served_tool(tool)["outputSchema"];
+        const auto& item =
+            std::string{tool} == kList ? schema["properties"]["connections"]["items"] : schema;
+        CHECK(item["properties"]["quota_group"]["type"] == "string");
+        CHECK(std::find(item["required"].begin(), item["required"].end(), "quota_group") !=
+              item["required"].end());
+        CHECK(item["additionalProperties"] == false);
+    }
 }
 
 TEST_CASE("outbound tools: the permission gate decides", "[mcp][outbound_connection]") {

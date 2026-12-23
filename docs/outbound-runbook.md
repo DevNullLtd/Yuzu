@@ -23,7 +23,7 @@ decision is yours, and the server asks you to confirm it each time.
 |---|---|---|
 | `pending` | queued, not yet claimed | `cancel` if it should not be sent |
 | `sending` | the sender holds it and is sending now | none. `cancel` is refused (`in_flight`); wait for the attempt to finish |
-| `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential, a token endpoint that is down or refuses the client) |
+| `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential, a token endpoint that is down or refuses the client, a vendor that keeps failing: see "When a connection's breaker is open"). A vendor throttle or a quota group hold needs no fix: see "When the vendor throttles". A `pending` or `retry_wait` request behind an open breaker keeps its state until the breaker closes |
 | `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor | decide, then `resolve` (below). Nothing moves this request on its own |
 | `delivered` | finished: sent, or marked delivered by an operator | none |
 | `dead` | finished: refused by the vendor or ended by a send-time check | none. To try again, submit a new request with a new caller key |
@@ -36,6 +36,65 @@ payload again returns that finished request, not a new one. Use a new caller key
 payload again.
 
 There is no replay of a `dead` request in this release.
+
+## When the vendor throttles
+
+A throttled answer (HTTP `429`, or a Retry-After on an answer that otherwise had no effect) puts the
+request in `retry_wait` with the reason `throttled`. It is due again after the larger of the retry
+backoff and the wait the vendor states. If the vendor's wait is longer than the request's
+remaining life or longer than 72 hours, whichever is shorter, or the answer came after the
+request's own expiry, the request ends `dead` with the reason `throttle_beyond_horizon`.
+
+The throttle also holds the connection's **quota group**: every connection with the same
+`quota_group` (a connection with none is its own group) for the same time, never more than 72 hours.
+What that looks like:
+
+- The requests of a held connection are left alone. They stay in `pending` or `retry_wait` with the
+  due time they had, nothing is written for them, and their attempt count does not move, until the
+  hold ends. This is not a stuck queue, and there is no cause to fix. Because they stay due, they
+  count toward `yuzu_server_outbound_oldest_due_age_seconds`, so `YuzuOutboundSenderStalled` can fire
+  during a hold that lasts longer than the alert's threshold when nothing else is claimed (see "The
+  sender is not claiming").
+- A claim that is given back by a hold or a used-up budget it met at admission is a `retry_wait`
+  with the reason `paced`, due when the wait ends.
+- To tell a hold from a stuck queue, look at the counters in [metrics](user-manual/metrics.md):
+  `yuzu_server_outbound_throttled_total` and `yuzu_server_outbound_quota_group_holds_total` rise when
+  a vendor throttles, and `yuzu_server_outbound_quota_deferred_total{reason}` counts the given-back
+  claims by reason (`group_held`, `budget_exhausted`, `learning`). The requests left alone are not
+  counted there.
+- There is no operator action that ends a hold early. `cancel` works on a waiting request as usual.
+  The holds are kept in memory on the leader: a restart or a change of leader drops them (a request
+  already given back keeps its due time), and the first answers then learn the vendor's state again.
+
+## When a connection's breaker is open
+
+After five consecutive failed sends to one connection (the vendor is unreachable, times out, resets
+or answers 5xx), the sender stops sending that connection's queued requests for 30 seconds, then
+sends one request to test the vendor. A failed test doubles the wait, up to 240 seconds. The queued
+requests stay `pending` or `retry_wait`, with their attempt number and reason as they were, and no
+audit or `attempt` row is written for them. A throttle answer (429) does not count. A token endpoint that is down or refuses the client does not count either: that
+is a hold before anything is sent to the vendor.
+
+What you see: the gauge `yuzu_server_outbound_circuit_connections{state="open"}` above 0, the
+`warn` log line "circuit open" with the connection id, and an `outbound.request.circuit_opened` audit
+row unless the same connection already wrote one in the last 5 minutes. The age of the oldest due
+request does not show it. The gauge counts a circuit as `open` until
+the connection's next claim finds its wait over, so a connection with nothing queued can keep it
+above 0. The log line is not throttled and shows each time the circuit opened. What to do:
+
+1. Find the connection from the audit row or the log line, and check the vendor.
+2. Fix the cause (the vendor's outage, the network path, the connection's host). Nothing needs
+   resetting: the next test that gets an answer closes the breaker (`outbound.request.circuit_closed`)
+   and the queue is sent at the connection's usual pace. There is no manual reset, and pausing,
+   resuming or editing the connection does not reset the breaker.
+3. A request that is still queued when its own expiry passes ends `expired`, and until then it holds
+   a queue slot. A long outage can fill the queue, and new submits are then refused.
+4. The test is a real request. If it fails with an ambiguous answer (a timeout or a reset after the
+   request may have been written) it waits in `needs_resolution` for you like any ambiguous send;
+   at the longest wait that is at most about 360 tests a day. A restart or a change of leader starts
+   the breaker closed, so up to five more requests can go to a vendor that was already failing.
+
+See [outbound circuit breaker](outbound-circuit-breaker.md).
 
 ## Why a request waits in needs_resolution
 
@@ -296,9 +355,13 @@ when it began.
   gauge `yuzu_server_outbound_oldest_due_age_seconds` (seconds the oldest due, unexpired
   `pending` or `retry_wait` request has waited, 0 when none) and the server log of the leader.
 - **Do.** Restore leadership or the store first. The sender then claims again by itself; a
-  request whose life ran out meanwhile ends `expired` (see above). A due request is not counted while its connection is paused or
-  held after a throttle or a refused credential (it is dated in the future), so a paused connection
-  does not raise this alert.
+  request whose life ran out meanwhile ends `expired` (see above). A request is not counted while its connection is paused or
+  held after a refused credential (it is dated in the future), so those do not raise this alert.
+  During a quota group hold the queued requests of the held connections stay due, so they count
+  toward the oldest due age. If nothing else is claimed, this alert can fire during a hold that lasts
+  longer than its threshold. To tell the two apart, check that `yuzu_server_outbound_throttled_total`
+  and `yuzu_server_outbound_quota_group_holds_total` have risen and that the hold ends within 72 hours
+  (see "When the vendor throttles").
 
 ### The audit trail is behind
 

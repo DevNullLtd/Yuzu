@@ -75,6 +75,7 @@ Connection stored() {
     Connection c;
     c.id = 7;
     c.spec = spec_for(AuthScheme::ApiKeyHeader);
+    c.spec.quota_group = "vendor_a";
     c.paused = true;
     c.revision = 3;
     c.created_at = 100;
@@ -98,6 +99,47 @@ TEST_CASE("connection body: a create body is read whole", "[outbound_connection_
     REQUIRE(req->credential.has_value());
     CHECK(text_of(req->credential->user) == "svc-user");
     CHECK(text_of(req->credential->secret) == "hunter2-secret");
+}
+
+TEST_CASE("connection body: the quota group is read, defaults to empty and must be a string",
+          "[outbound_connection_admin]") {
+    auto body = full_body();
+    body["quota_group"] = "vendor_a";
+    const auto create = parse_connection_body(body.dump(), BodyMode::Create);
+    REQUIRE(create.has_value());
+    CHECK(create->spec.quota_group == "vendor_a");
+
+    body["revision"] = 4;
+    const auto replace = parse_connection_body(body.dump(), BodyMode::Replace);
+    REQUIRE(replace.has_value());
+    CHECK(replace->spec.quota_group == "vendor_a");
+
+    // Absent means empty, on create and on replace: a replace without the key clears the group.
+    auto bare = full_body();
+    const auto none = parse_connection_body(bare.dump(), BodyMode::Create);
+    REQUIRE(none.has_value());
+    CHECK(none->spec.quota_group.empty());
+    bare["revision"] = 4;
+    const auto cleared = parse_connection_body(bare.dump(), BodyMode::Replace);
+    REQUIRE(cleared.has_value());
+    CHECK(cleared->spec.quota_group.empty());
+
+    // The text itself is judged by validate_connection (BadQuotaGroup), not by the reader.
+    body["quota_group"] = "Not A Group";
+    const auto raw = parse_connection_body(body.dump(), BodyMode::Replace);
+    REQUIRE(raw.has_value());
+    CHECK(raw->spec.quota_group == "Not A Group");
+
+    for (const nlohmann::json& bad :
+         {nlohmann::json(5), nlohmann::json(nullptr), nlohmann::json(true),
+          nlohmann::json::array({"a"}), nlohmann::json::object()}) {
+        INFO(bad.dump());
+        auto b = full_body();
+        b["quota_group"] = bad;
+        const auto req = parse_connection_body(b.dump(), BodyMode::Create);
+        REQUIRE_FALSE(req.has_value());
+        CHECK(req.error().message.find("quota_group") != std::string_view::npos);
+    }
 }
 
 TEST_CASE("connection body: create defaults the port, prefix and allowed list",
@@ -214,6 +256,9 @@ TEST_CASE("refusal_of: every store error has a status, fixed text and an audit c
         CHECK(r.caller_fault == caller);
     }
     CHECK(refusal_of(E::DbError).remediation.find("read the connection") != std::string_view::npos);
+    const auto group = refusal_of(E::BadQuotaGroup);
+    CHECK(group.status == 400);
+    CHECK(group.message.find("quota_group") != std::string_view::npos);
 }
 
 TEST_CASE("judge_host: a literal is judged with no lookup", "[outbound_connection_admin]") {
@@ -276,6 +321,7 @@ TEST_CASE("connection_view: the fields of a read, availability included",
         {"path_prefix", "/a/b"},
         {"auth_scheme", "api_key_header"},
         {"api_key_header", "X-Service-Key"},
+        {"quota_group", "vendor_a"},
         {"has_credential", true},
         {"paused", true},
         {"revision", 3},
@@ -289,6 +335,9 @@ TEST_CASE("connection_view: the fields of a read, availability included",
     CHECK(view == expected);
     c.spec.auth = AuthScheme::None;
     CHECK(connection_view(c, catalogue())["has_credential"] == false);
+    c.spec.quota_group.clear();
+    CHECK(connection_view(c, catalogue())["quota_group"] == "");
+    CHECK(connection_projection(c)["quota_group"] == "");
 }
 
 TEST_CASE("connection_projection: no path, header name or has_credential",
@@ -301,6 +350,7 @@ TEST_CASE("connection_projection: no path, header name or has_credential",
         {"paused", true},
         {"auth_scheme", "api_key_header"},
         {"origin", "https://records.example.com:443"},
+        {"quota_group", "vendor_a"},
         {"allowed_definitions",
          nlohmann::json::array({{{"pack", "example_api"}, {"definition_id", "create_record"}},
                                 {{"pack", "example_api"}, {"definition_id", "get_record"}}})}};
@@ -324,6 +374,7 @@ TEST_CASE("audit detail: origin fingerprint and definition changes, never the pa
     CHECK(detail.find("auth=basic") != std::string::npos);
     CHECK(detail.find("credential=set") != std::string::npos);
     CHECK(detail.find("definitions=2") != std::string::npos);
+    CHECK(detail.find(" quota_group= ") != std::string::npos); // empty: no group
     CHECK(detail.find("added=other_api:ping") != std::string::npos);
     CHECK(detail.find("removed=example_api:create_record") != std::string::npos);
     CHECK(detail.find("secret-prefix-marker") == std::string::npos);
@@ -331,6 +382,23 @@ TEST_CASE("audit detail: origin fingerprint and definition changes, never the pa
           std::string::npos);
     CHECK(connection_audit_detail("c", after, CredentialChange::None).find("credential=none") !=
           std::string::npos);
+}
+
+TEST_CASE("audit detail: a quota group is named, one token, and a change of group shows",
+          "[outbound_connection_admin]") {
+    auto before = spec_for(AuthScheme::Basic);
+    before.quota_group = "vendor_a";
+    auto after = before;
+    after.quota_group = "vendor_b";
+    const auto detail = connection_audit_detail("c", after, CredentialChange::None, &before);
+    CHECK(detail.find(" quota_group=vendor_b ") != std::string::npos);
+    CHECK(detail.find("vendor_a") == std::string::npos);
+    // A value that never passed validation (a refused write) cannot split or forge a field.
+    after.quota_group = "x y=z\nresult=success";
+    const auto hostile = connection_audit_detail("c", after, CredentialChange::None, &before);
+    CHECK(hostile.find('\n') == std::string::npos);
+    CHECK(hostile.find("result=success") == std::string::npos);
+    CHECK(hostile.find("quota_group=x_y_z") != std::string::npos);
 }
 
 TEST_CASE("audit detail: a long definition change is bounded", "[outbound_connection_admin]") {
@@ -604,7 +672,7 @@ TEST_CASE("connection_projection: an oauth connection shows the scheme name and 
     const auto p = connection_projection(c);
     CHECK(p["auth_scheme"] == "oauth2_client_credentials");
     CHECK(p["origin"] == "https://records.example.com:443");
-    CHECK(p.size() == 6); // id, slug, paused, auth_scheme, origin, allowed_definitions
+    CHECK(p.size() == 7); // id, slug, paused, auth_scheme, origin, quota_group, allowed_definitions
     const auto text = p.dump();
     // The slug of oauth_spec() is "tokens", which is shown on purpose; a bare "token" needle would
     // match it, so the token-endpoint key names are searched as "token_".

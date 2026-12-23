@@ -21,6 +21,7 @@ Requests are submitted over REST and MCP; queued requests are described in
 | key header | `api_key_header` only: a request header name (letters, digits and `-`) that is not reserved, or `X-Api-Key`; at most 256 bytes |
 | OAuth settings | `oauth2_client_credentials` only, and required for it: the token endpoint (host, port, path), the client authentication style, an optional scope and optional extra form fields; see [OAuth 2.0 client credentials](#oauth-20-client-credentials) |
 | allowed definitions | (pack name, definition id) pairs from the shipped packs, each once, at most 256; an empty list allows nothing |
+| quota group | empty (the default), or `[a-z][a-z0-9_]{0,63}`; connections with the same non-empty group share one request budget and one throttle pause |
 | paused | a pause flag (stored; nothing reads it yet) |
 
 A key header that equals, ignoring case, a header or the key carrier header of an allowed
@@ -33,6 +34,28 @@ The allowed list and the pause flag are stored data. The sender checks both on t
 on one snapshot of the row: a paused connection holds its requests and its credential is not opened,
 and a definition the connection does not allow ends the request ([outbound
 sender](outbound-sender.md#what-is-checked-at-send-time)). 
+
+## Quota groups
+
+A quota group names the vendor account that connections share. Every connection with the same
+non-empty `quota_group` belongs to one group: a throttle answer on any of them pauses all of them,
+and a request budget a pack declares is counted for the group, or for each definition when the
+pack says so ([quota groups](outbound-quota-groups.md)). An empty group means the connection stands alone.
+
+- The text is stated by an administrator and is never worked out from the host or the port: two
+  accounts on one host stay apart, and two hosts of one account are joined by giving them the same
+  text.
+- It is optional on create and on replace. A replace without the key sets it to empty.
+- A change of group changes only the load: it does not touch the credential, so it needs no new
+  credential and does not count as a change of destination. It moves the revision like any other
+  update.
+- It is written through the same create and replace routes, under the same permission and the same
+  MFA rules, as every other field. There is no separate permission. The admin audit row of a create
+  or an update carries `quota_group=<name>`, so a change of group shows in the trail.
+- A value that is not empty and is not an identifier of the slug form is refused with
+  `bad_quota_group` (HTTP 400).
+- REST reads return the field, and so do the MCP reads `list_outbound_connections` and
+  `get_outbound_connection`. MCP cannot set it.
 
 ## Destination rules
 

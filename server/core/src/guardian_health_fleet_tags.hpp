@@ -11,7 +11,8 @@
 /// pending-Spark-Disarm deadline count, plus the separate MAX-rollup age table below;
 /// #4472 added the 9th row, the compensating-teardown deadline count, and the second age row;
 /// #5404 added rows 10-20, the Spark claim-lifecycle counters and the retained-tombstone count;
-/// #7658 added the two routine Spark-path volume rows (`rules_skipped`, `rules_rebuilt_unhealthy`)
+/// #7658 added the two routine Spark-path volume rows (`rules_skipped`, `rules_rebuilt_unhealthy`),
+/// #10475 a third (`valve_forced_reapplies`)
 /// and, in a THIRD table, the labelled COUNT-OF-AGENTS family for the three Spark runtime catch
 /// counters, `kGuardianSparkFaultMetrics`, bound to the agent's `GuardianSparkFaultStats`).
 /// Single source of truth for the `yuzu.guardian_*` heartbeat tag keys this rollup consumes,
@@ -76,7 +77,7 @@ namespace yuzu::server::detail {
 /// would make every honest agent's contribution a no-op in IEEE-754.
 inline constexpr unsigned long long kMaxPlausibleGuardianHealthCount = 1'000'000'000ULL;
 
-/// #7658: the bound on the two cumulative VOLUME rows (`kNGuardianHealthVolumeRows`, the last rows
+/// #7658, #10475: the bound on the three cumulative VOLUME rows (`kNGuardianHealthVolumeRows`, the last rows
 /// of kGuardianHealthMetrics). They count routine healthy events, not faults, so a long-lived
 /// Spark-path agent legitimately passes the 1e9 fault plausibility ceiling above (10k rules and a
 /// reconnect push every 30 s reach it in about 35 days); rejecting such a value would drop the
@@ -375,6 +376,20 @@ inline constexpr GuardianHealthMetric kGuardianHealthMetrics[] = {
      "restart), sparse, and absent while prefer_spark is false. The exported fleet sum is "
      "rebuilt every sweep per core replica (sum across replicas). No per-agent axis. "
      "MONITOR-ONLY, same posture as the rest of this family"},
+    {"yuzu.guardian_valve_forced_reapplies", "yuzu_fleet_guardian_valve_forced_reapplies",
+     "Fleet sum of pushes the retry-suppression valve turned into a full Reapply (#10475): a "
+     "push that arrived while an application held a retained wedge, and either the application "
+     "had already suppressed 10 identical pushes or it was 270 s old. Each such push is a full "
+     "re-apply decision: it rebuilds every rule whose arm is not healthy and unchanged, and "
+     "writes lifecycle journal records for the rules it rebuilds (none when only the wedge is "
+     "held). The count is decisions, so a decision whose apply then fails before it starts is "
+     "still counted. The value is the held-device Reapply volume (about one per 302 s per "
+     "held device). A "
+     "NORMAL event while a wedge is held: volume, not a fault signal. Cumulative per agent "
+     "process (resets on restart), sparse (an agent omits it at 0), and absent while "
+     "prefer_spark is false (the valve exists only on the Spark path), so absent here is not a "
+     "measurement. The exported fleet sum is rebuilt every sweep per core replica (sum across "
+     "replicas). No per-agent axis. MONITOR-ONLY, same posture as the rest of this family"},
 };
 
 /// Derived with std::size, never a literal - see the sibling table's comment in
@@ -382,19 +397,23 @@ inline constexpr GuardianHealthMetric kGuardianHealthMetrics[] = {
 /// waiting to happen.
 inline constexpr std::size_t kNGuardianHealthMetrics = std::size(kGuardianHealthMetrics);
 
-/// The last `kNGuardianHealthVolumeRows` rows of kGuardianHealthMetrics are the #7658 cumulative
+/// The last `kNGuardianHealthVolumeRows` rows of kGuardianHealthMetrics are the #7658 and #10475
+/// cumulative
 /// VOLUME rows (kMaxGuardianHealthVolumeCount bound, saturating sum, and NOT counted in
 /// kGuardianHealthReportingGauge: an agent that reports only routine volume is not an agent with a
 /// problem, the same exclusion the age rows carry). The static_assert below fails the build if a
 /// row is appended after them or they are reordered, so this positional rule cannot silently drift.
-inline constexpr std::size_t kNGuardianHealthVolumeRows = 2;
+inline constexpr std::size_t kNGuardianHealthVolumeRows = 3;
 static_assert(kNGuardianHealthMetrics >= kNGuardianHealthVolumeRows);
-static_assert(std::string_view{kGuardianHealthMetrics[kNGuardianHealthMetrics - 2].tag} ==
+static_assert(std::string_view{kGuardianHealthMetrics[kNGuardianHealthMetrics - 3].tag} ==
                       "yuzu.guardian_rules_skipped" &&
+                  std::string_view{kGuardianHealthMetrics[kNGuardianHealthMetrics - 2].tag} ==
+                      "yuzu.guardian_rules_rebuilt_unhealthy" &&
                   std::string_view{kGuardianHealthMetrics[kNGuardianHealthMetrics - 1].tag} ==
-                      "yuzu.guardian_rules_rebuilt_unhealthy",
-              "the last two rows of kGuardianHealthMetrics must be the #7658 volume rows; a row "
-              "added after them would silently take the volume bound and the reporting exclusion");
+                      "yuzu.guardian_valve_forced_reapplies",
+              "the last three rows of kGuardianHealthMetrics must be the #7658/#10475 volume rows; "
+              "a row added after them would silently take the volume bound and the reporting "
+              "exclusion");
 
 [[nodiscard]] constexpr bool is_guardian_health_volume_row(std::size_t row) noexcept {
     return row >= kNGuardianHealthMetrics - kNGuardianHealthVolumeRows;
@@ -496,8 +515,9 @@ inline constexpr std::size_t kNGuardianHealthAgeMetrics = std::size(kGuardianHea
 /// guardian_legacy_sink_events_lost/guardian_legacy_sink_gap_rules/
 /// guardian_legacy_sink_dropped_unwired/guardian_disarm_deadline_elapsed/
 /// guardian_compensation_deadline_elapsed tag, or any of the #5404 Spark claim-lifecycle tags (the
-/// #5403 and #4472 pending-age tags and the two #7658 volume tags guardian_rules_skipped /
-/// guardian_rules_rebuilt_unhealthy do not count here: see kGuardianHealthAgeMetrics and
+/// #5403 and #4472 pending-age tags and the three volume tags guardian_rules_skipped /
+/// guardian_rules_rebuilt_unhealthy / guardian_valve_forced_reapplies do not count here: see
+/// kGuardianHealthAgeMetrics and
 /// is_guardian_health_volume_row; the #7658 fault trio is a separate count-of-agents family with
 /// its own `_reporting{os}`).
 inline constexpr const char* kGuardianHealthReportingGauge = "yuzu_fleet_guardian_health_reporting";
@@ -511,7 +531,8 @@ inline constexpr const char* kGuardianHealthReportingHelp =
     "claim-lifecycle tag in this table (yuzu.guardian_orphan_disarms_started through "
     "yuzu.guardian_ack_maint_exceptions), or yuzu.guardian_fix_writes_stalled; the "
     "routine #7658 yuzu.guardian_rules_skipped / "
-    "yuzu.guardian_rules_rebuilt_unhealthy volume tags and the "
+    "yuzu.guardian_rules_rebuilt_unhealthy and #10475 "
+    "yuzu.guardian_valve_forced_reapplies volume tags and the "
     "yuzu.guardian_disarm_pending_age_seconds "
     "and yuzu.guardian_compensation_pending_age_seconds age tags do not count here - the "
     "coverage denominator for this "
@@ -527,7 +548,7 @@ inline constexpr const char* kGuardianHealthTagRejectedGauge =
 inline constexpr const char* kGuardianHealthTagRejectedHelp =
     "Guardian health tags PRESENT on a heartbeat this sweep but rejected by the "
     "forged-value parse (non-numeric, negative, over 10 digits, or above the "
-    "1000000000 plausibility ceiling; the two cumulative volume rows of #7658 instead reject "
+    "1000000000 plausibility ceiling; the three cumulative volume rows (#7658, #10475) instead reject "
     "over 16 digits or above 9007199254740991), including the #5403 pending-Disarm and #4472 "
     "compensation age tags. "
     "An EMPTY value is skipped before the parse and is NOT counted here (the agent never writes "

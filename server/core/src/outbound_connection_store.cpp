@@ -93,7 +93,11 @@ const std::vector<pg::PgMigration>& migrations() {
             "  definition_id  TEXT   NOT NULL,"
             "  PRIMARY KEY (connection_id, pack_name, definition_id)"
             ");"},
-        {2,
+        // The quota group: connections with the same non-empty text share one budget. Empty means
+        // the connection stands alone.
+        {2, "ALTER TABLE connection ADD COLUMN quota_group TEXT NOT NULL DEFAULT ''"
+            "  CHECK (quota_group ~ '^([a-z][a-z0-9_]{0,63})?$');"},
+        {3,
          "ALTER TABLE connection DROP CONSTRAINT connection_auth_scheme_check;"
          "ALTER TABLE connection ADD CONSTRAINT connection_auth_scheme_check"
          "  CHECK (auth_scheme IN"
@@ -163,7 +167,7 @@ bool statement_failed(const pg::PgResult& res, const char* step, std::int64_t id
 }
 
 /// One LIMIT 0 SELECT of every column the runtime statements use, per table: the migration runner
-/// skips a version at or below the stored one, so a database stamped v1 that lost a table or a
+/// skips a version at or below the stored one, so a stamped database that lost a table or a
 /// column would otherwise open and fail on its first request.
 bool schema_readable(PGconn* conn) {
     struct Probe {
@@ -172,7 +176,7 @@ bool schema_readable(PGconn* conn) {
     };
     static constexpr std::array<Probe, 3> kProbes{{
         {"connection", "id, slug, host, port, path_prefix, auth_scheme, api_key_header, "
-                       "credential, paused, revision, created_at, updated_at"},
+                       "credential, paused, revision, created_at, updated_at, quota_group"},
         {"connection_definition", "connection_id, pack_name, definition_id"},
         {"connection_oauth", "connection_id, token_host, token_port, token_path, client_auth, "
                              "scope, extra"},
@@ -261,6 +265,7 @@ std::optional<std::vector<Connection>> read_connections(PGconn* conn,
     std::string sql =
         "SELECT c.id, c.slug, c.host, c.port, c.path_prefix, c.auth_scheme, c.api_key_header, "
         "c.paused, c.created_at, c.updated_at, c.revision, d.pack_name, d.definition_id, "
+        "c.quota_group, "
         "o.connection_id, o.token_host, o.token_port, o.token_path, o.client_auth, o.scope, "
         "o.extra "
         "FROM outbound_connection_store.connection c "
@@ -299,14 +304,15 @@ std::optional<std::vector<Connection>> read_connections(PGconn* conn,
             c.created_at = int_at(res, row, 8);
             c.updated_at = int_at(res, row, 9);
             c.revision = int_at(res, row, 10);
-            const bool has_oauth = PQgetisnull(res.get(), row, 13) == 0;
+            c.spec.quota_group = text_at(res, row, 13);
+            const bool has_oauth = PQgetisnull(res.get(), row, 14) == 0;
             if (has_oauth != (*auth == AuthScheme::OAuth2ClientCredentials)) {
                 spdlog::error("outbound_connection_store: connection {} has {} oauth row", row_id,
                               has_oauth ? "an unexpected" : "no");
                 return std::nullopt;
             }
             if (has_oauth) {
-                auto oauth = oauth_at(res, row, 14);
+                auto oauth = oauth_at(res, row, 15);
                 if (!oauth) {
                     spdlog::error("outbound_connection_store: connection {} has an unreadable "
                                   "oauth row",
@@ -676,13 +682,15 @@ OutboundConnectionStore::create(const ConnectionSpec& spec,
         const pg::PgResult row = pg::exec_params(
             conn,
             "INSERT INTO outbound_connection_store.connection "
-            "(id, slug, host, port, path_prefix, auth_scheme, api_key_header, credential) "
+            "(id, slug, host, port, path_prefix, auth_scheme, api_key_header, credential, "
+            "quota_group) "
             "OVERRIDING SYSTEM VALUE "
-            "VALUES ($1::bigint, $2, $3, $4::integer, $5, $6, $7, decode($8, 'hex')) "
+            "VALUES ($1::bigint, $2, $3, $4::integer, $5, $6, $7, decode($8, 'hex'), $9) "
             "ON CONFLICT (slug) DO NOTHING RETURNING id",
-            std::vector<std::optional<std::string>>{
-                std::to_string(id), spec.slug, spec.host, std::to_string(spec.port),
-                spec.path_prefix, std::string{name(spec.auth)}, spec.api_key_header, blob});
+            std::vector<std::optional<std::string>>{std::to_string(id), spec.slug, spec.host,
+                                                    std::to_string(spec.port), spec.path_prefix,
+                                                    std::string{name(spec.auth)},
+                                                    spec.api_key_header, blob, spec.quota_group});
         if (row.status() != PGRES_TUPLES_OK)
             return statement_failed(row, "insert failed", id, fault);
         if (PQntuples(row.get()) == 0) {
@@ -795,13 +803,14 @@ OutboundConnectionStore::update(std::int64_t id, std::int64_t revision, const Co
         const pg::PgResult changed = pg::exec_params(
             conn,
             "UPDATE outbound_connection_store.connection SET host = $2, port = $3::integer, "
-            "path_prefix = $4, auth_scheme = $5, api_key_header = $6, "
+            "path_prefix = $4, auth_scheme = $5, api_key_header = $6, quota_group = $9, "
             "credential = CASE WHEN $7::boolean THEN credential ELSE decode($8, 'hex') END, "
             "revision = revision + 1, updated_at = (EXTRACT(EPOCH FROM now()))::bigint "
             "WHERE id = $1::bigint",
             std::vector<std::optional<std::string>>{
                 std::to_string(id), spec.host, std::to_string(spec.port), spec.path_prefix,
-                std::string{name(spec.auth)}, spec.api_key_header, keep ? "t" : "f", blob});
+                std::string{name(spec.auth)}, spec.api_key_header, keep ? "t" : "f", blob,
+                spec.quota_group});
         const pg::PgResult cleared =
             pg::exec_params(conn,
                             "DELETE FROM outbound_connection_store.connection_definition "

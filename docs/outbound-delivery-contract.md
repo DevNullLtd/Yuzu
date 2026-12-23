@@ -57,7 +57,7 @@ Owner: `server/core/src/outbound_encoders.hpp`.
 
 ## Registry
 
-Owner: `server/core/src/outbound_registry.hpp`. Registry version 4 (`kOutboundRegistryVersion`).
+Owner: `server/core/src/outbound_registry.hpp`. Registry version 5 (`kOutboundRegistryVersion`).
 Each enum is closed: a fixed number of enumerators, one stable snake_case `name()` each, and
 `"unknown"` for anything else. A pack names an enumerator by that text, except for `AuthScheme`,
 which a pack never names. Adding an enumerator raises the version, unless it is an `AuthScheme`
@@ -77,22 +77,26 @@ in the PR that adds it.
 | `RuleOutcome` | `delivered`, `rejected`, `auth_failed`, `throttled`, `ambiguous`, `effect_assumed` |
 | `ExtractionSource` | `json_pointer`, `response_header` |
 | `ThrottleSource` | `retry_after` |
+| `ResetForm` | `epoch_seconds`, `delta_seconds`, `http_date` |
+| `ThrottleScope` | `group`, `definition` |
 | `EncoderPosition` | `path_segment`, `query_value`, `header_value`, `json_value` |
 | `VariableType` | `string`, `integer`, `boolean` |
 | `DataClass` | `operational`, `personal` |
 | `EvidenceSource` | `vendor_documentation`, `recorded_test` |
 
-Since PR 1.1c-1 the renderer acts on `EncoderPosition` and `BodyEncoding` and checks the auth
-header name for `AuthScheme`, and the Retry-After reader acts on `ThrottleSource`. Since PR
-1.1c-2 the credential injector acts on `AuthScheme`, and the response evaluator acts on
+The renderer acts on `EncoderPosition` and `BodyEncoding` and checks the auth header name for
+`AuthScheme`, and the Retry-After reader acts on `ThrottleSource` and, for a declared budget, on
+`ResetForm`. The credential injector acts on `AuthScheme`, and the response evaluator acts on
 `RuleOutcome` and `ExtractionSource`.
 
 Registry version 2 (PR 1.1c-1) added three bounds (below) and widened what
 `kMaxRequestBodyBytes` bounds, from the serialised body template to the rendered body as well.
 Registry version 3 (PR 1.1c-2) added two bounds (below): the response body the evaluator parses
 and one extracted value. Registry version 4 (PR 1.2) added the pack bounds, `EvidenceSource`,
-more reserved headers and the stricter definition rules below. A change to the list of statuses
-that may be read as "the vendor did not act" (`kNoEffectStatuses`) raises the version too.
+more reserved headers and the stricter definition rules below. Registry version 5 includes the
+throttle declaration of a pack: `ResetForm`, `ThrottleScope` and two bounds (below). A change to
+the list of statuses that may be read as "the vendor did not act" (`kNoEffectStatuses`) raises the
+version too.
 
 Left out of the registry on purpose, because nothing in the first release calls them: a lookup
 or probe read role, an equality filter dialect, a response-cardinality check, and the two
@@ -164,7 +168,10 @@ fault is reported.
   (`kRetryAfterHorizonCap`). Added in registry version 3 (used by the evaluator, below): a
   response body of at most 1 MiB (`kMaxResponseBodyBytes`) and an extracted value of at most 1 KiB
   (`kMaxExtractedBytes`). Added in registry version 4: the pack bounds and the 16 parts of one
-  header value ([`outbound-pack-format.md`](outbound-pack-format.md)).
+  header value ([`outbound-pack-format.md`](outbound-pack-format.md)). Registry version 5 holds, for
+  the budget reader (below): a throttle header name of at most 64 bytes
+  (`kMaxThrottleHeaderNameBytes`) and a declared limit or remaining count held at 1,000,000,000
+  (`kMaxBudgetCount`).
 - Reserved headers (any letter case, plus every name starting `Proxy-` or `X-Forwarded-`):
   Host, Content-Length, Transfer-Encoding, Connection, Expect, Accept-Encoding, Authorization,
   Cookie, Content-Type, TE, Upgrade, Keep-Alive, Trailer, X-HTTP-Method-Override,
@@ -290,7 +297,7 @@ Owner: `server/core/src/outbound_retry_after.{hpp,cpp}` (`parse_retry_after`, `r
 `now` is passed in, never read.
 
 The sender (`outbound_sender.cpp`, `docs/outbound-sender.md`) is its caller: it reads the stated delay
-from every response and turns it into a wait (a floor under the backoff), a connection hold, or an
+from every response and turns it into a wait (a floor under the backoff), a hold on the quota group, or an
 end of the request with the reason `throttle_beyond_horizon`. At or past the request's expiry the
 reader states a horizon of 0, so the sender checks the expiry itself.
 
@@ -317,6 +324,29 @@ reader states a horizon of 0, so the sender checks the expiry itself.
 - `read_throttle` for `retry_after` reads every header named `Retry-After`, ignoring case, and
   returns the readable one with the largest delay; none readable is no result. The evaluator
   (below) reads it from the headers of every response and never lets it change the outcome.
+
+### Budget headers
+
+`read_budget` reads the response headers a pack declares as its budget (`throttle`,
+[`outbound-pack-format.md`](outbound-pack-format.md)): a limit, a remaining count and a reset. Like
+the rest of this file it reports facts and never decides; the quota engine
+([`outbound-quota-groups.md`](outbound-quota-groups.md)) acts on them.
+
+- A declared name is found ignoring letter case. A name sent more than once makes that field
+  unreadable: the reader never chooses between two values. SP and HTAB are trimmed at both ends; a
+  value that is empty, over 128 bytes after the trim, or not of the declared form is unreadable.
+  An unreadable field is left out of the reading, and the reading is empty when no declared field
+  is readable.
+- Limit and remaining: ASCII digits, leading zeros allowed, held at 1,000,000,000.
+- Reset, by `ResetForm`: `delta_seconds` is digits, the seconds from now; `epoch_seconds` is digits,
+  a Unix time, and the seconds from now are that time less `now` cut toward negative infinity to
+  whole seconds (0 when not positive); `http_date` is one of the three date forms of Retry-After,
+  read by the same code, so a date reads the same in both places. Every form is held at 366 days, as
+  Retry-After is, so a reset further away than the horizon reads as further than it. The sender then
+  ends the request exactly as it does for a Retry-After of that time; the quota engine holds a window
+  at 72 hours.
+- A reset is read against the server's clock, so a vendor clock a few seconds off moves the end of
+  a window by that much.
 
 ## Response evaluation
 

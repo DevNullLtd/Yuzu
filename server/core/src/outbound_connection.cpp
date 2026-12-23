@@ -239,6 +239,8 @@ std::optional<ConnectionError> validate_connection(const ConnectionSpec& spec,
     } else if (spec.oauth != OAuthSettings{}) {
         return Error::BadOAuth;
     }
+    if (!spec.quota_group.empty() && !is_identifier(spec.quota_group))
+        return Error::BadQuotaGroup;
     if (spec.allowed.size() > kMaxAllowedDefinitions)
         return Error::TooManyDefinitions;
     std::set<DefinitionRef> seen;

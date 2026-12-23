@@ -21,7 +21,7 @@ namespace outbound = ::yuzu::server::outbound;
 /// A pack with a read that declares the header X-Tenant, a keyed mutation whose carrier header is
 /// Idempotency-Key, and a read with no header.
 inline std::string connection_pack_json(std::string_view name) {
-    return std::string{R"json({"pack_format":1,"registry_version":4,"name":")json"} +
+    return std::string{R"json({"pack_format":1,"registry_version":5,"name":")json"} +
            std::string{name} + R"json(","version":1,
   "evidence":{"receiver_dedup":{"source":"vendor_documentation","reference":"guide 4",
       "note":"One effect per key."}},
@@ -46,7 +46,7 @@ inline outbound::DefinitionCatalogue connection_catalogue() {
     add(connection_pack_json("example_api"));
     add(connection_pack_json("other_api"));
     for (int p = 0; p < 5; ++p) {
-        std::string json = R"json({"pack_format":1,"registry_version":4,"name":"bulk_)json" +
+        std::string json = R"json({"pack_format":1,"registry_version":5,"name":"bulk_)json" +
                            std::to_string(p) + R"json(","version":1,"definitions":[)json";
         for (int i = 0; i < 64; ++i)
             json += std::string{i ? "," : ""} + R"json({"id":"d)json" + std::to_string(i) +
