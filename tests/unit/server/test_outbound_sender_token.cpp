@@ -25,10 +25,12 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -130,8 +132,8 @@ public:
         note("reclaim");
         return ReclaimCounts{};
     }
-    RequestResult<std::optional<RequestRecord>> claim_next(const LeaderFence&,
-                                                           std::chrono::seconds) override {
+    RequestResult<std::optional<RequestRecord>> claim_next(const LeaderFence&, std::chrono::seconds,
+                                                           std::span<const std::int64_t>) override {
         note("claim");
         if (queue.empty())
             return std::optional<RequestRecord>{};
