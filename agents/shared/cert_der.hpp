@@ -172,10 +172,10 @@ struct Tlv {
     [[nodiscard]] bool is_universal(std::uint32_t t) const noexcept { return cls == kUniversal && tag == t; }
 };
 
-/// The TLV that starts at `off`, with its end at or before `limit` (and the buffer's end). nullopt for a
-/// truncated header, an indefinite length, a tag or length over the supported size, or a length that runs
-/// past `limit`. Reads nothing outside [off, limit).
-[[nodiscard]] inline std::optional<Tlv> read(std::span<const unsigned char> b, std::size_t off, std::size_t limit) {
+/// The tag and length of the TLV that starts at `off`, the header inside `limit` (and the buffer's end); the
+/// content may run past `limit`. nullopt for a truncated header, an indefinite length, or a tag or length over
+/// the supported size. Reads nothing outside [off, limit).
+[[nodiscard]] inline std::optional<Tlv> read_header(std::span<const unsigned char> b, std::size_t off, std::size_t limit) {
     limit = (std::min)(limit, b.size());
     if (off >= limit)
         return std::nullopt;
@@ -218,10 +218,19 @@ struct Tlv {
             t.minimal = false;
         p += n;
     }
-    if (len > limit - p)
-        return std::nullopt;
     t.content_off = p;
     t.content_len = len;
+    return t;
+}
+
+/// The TLV that starts at `off`, with its end at or before `limit` (and the buffer's end). nullopt for a
+/// truncated header, an indefinite length, a tag or length over the supported size, or a length that runs
+/// past `limit`. Reads nothing outside [off, limit).
+[[nodiscard]] inline std::optional<Tlv> read(std::span<const unsigned char> b, std::size_t off, std::size_t limit) {
+    limit = (std::min)(limit, b.size());
+    auto t = read_header(b, off, limit);
+    if (!t || t->content_len > limit - t->content_off)
+        return std::nullopt;
     return t;
 }
 
@@ -1934,6 +1943,63 @@ inline void walk_spki(Builder& bd, CertWalk& w, const d::Tlv& spki) {
     }
 }
 
+/// The tbsCertificate from its version through its validity period, read from `tr` (the reader over the
+/// tbsCertificate's children): the part of the walk that tells a certificate from every other SEQUENCE, and the
+/// part the opening check of an object over 4 MiB (`x509_head_admits`) runs on the opening alone. Returns ""
+/// once the validity period is read (`w.through_validity`), otherwise the name of the element it stopped at.
+/// `issuer` is the issuer Name's TLV on return.
+inline std::string_view walk_to_validity(CertWalk& w, Builder& bd, std::span<const unsigned char> obj, d::Reader& tr,
+                                         std::optional<d::Tlv>& issuer) {
+    std::int64_t version = 0;
+    std::optional<Span> version_span;
+    if (const auto v = tr.next_if(d::kContext, 0)) {
+        const auto inner = detail::whole_tlv(obj, v->content_off, v->end());
+        const auto n = inner && inner->is_universal(d::kInteger) ? d::small_int(d::content_of(obj, *inner)) : std::nullopt;
+        if (!n || *n < 0)
+            return "version";
+        version = *n;
+        version_span = inner->content();
+    }
+    if (version == 0)
+        detail::note_once(w, "v1");
+    bd.add("x509.version", FieldType::integer, std::to_string(version + 1), version_span);
+
+    const auto serial = tr.next();
+    if (!serial || !serial->is_universal(d::kInteger))
+        return "serial";
+    const auto serial_bytes = d::content_of(obj, *serial);
+    if (serial_bytes.empty())
+        detail::note_once(w, "empty_serial");
+    else if ((serial_bytes[0] & 0x80u) != 0)
+        detail::note_once(w, "negative_serial");
+    bd.add_content("x509.serial", FieldType::text, d::canonical_hex(serial_bytes), *serial);
+    bd.add_content("x509.serial.raw", FieldType::bytes, d::hex(serial_bytes), *serial);
+
+    const auto tbs_alg = tr.next();
+    const auto tbs_algid = tbs_alg ? detail::read_algid(obj, *tbs_alg) : std::nullopt;
+    if (!tbs_algid)
+        return "tbs_signature_algorithm";
+    detail::algid_fields(bd, *tbs_algid, "x509.tbs_sig_alg", "x509.tbs_sig_alg.params", "x509.tbs_sig_alg");
+
+    issuer = tr.next();
+    if (!issuer || !d::walk_name(obj, *issuer, "issuer", &w.names, w.issuer, &bd.budget))
+        return "issuer";
+    bd.add_content("x509.issuer_name", FieldType::text, w.issuer, *issuer);
+
+    const auto validity = tr.next();
+    if (!validity || !validity->is_universal(d::kSequence) || !validity->constructed)
+        return "validity";
+    d::Reader vr = d::Reader::children(obj, *validity);
+    const auto nb = vr.next();
+    const auto na = vr.next();
+    if (!nb || !na || !vr.empty())
+        return "validity";
+    detail::walk_time(bd, *nb, "x509.not_before", w.not_before, w.not_before_epoch);
+    detail::walk_time(bd, *na, "x509.not_after", w.not_after, w.not_after_epoch);
+    w.through_validity = true;
+    return "";
+}
+
 } // namespace detail
 
 /// Walks one certificate. `bytes` are the object's bytes, trailing bytes after the framed object allowed
@@ -1976,53 +2042,9 @@ inline void walk_spki(Builder& bd, CertWalk& w, const d::Tlv& spki) {
 
     // tbsCertificate
     d::Reader tr = d::Reader::children(obj, *tbs);
-    std::int64_t version = 0;
-    std::optional<Span> version_span;
-    if (const auto v = tr.next_if(d::kContext, 0)) {
-        const auto inner = detail::whole_tlv(obj, v->content_off, v->end());
-        const auto n = inner && inner->is_universal(d::kInteger) ? d::small_int(d::content_of(obj, *inner)) : std::nullopt;
-        if (!n || *n < 0)
-            return fail("version");
-        version = *n;
-        version_span = inner->content();
-    }
-    if (version == 0)
-        detail::note_once(w, "v1");
-    bd.add("x509.version", FieldType::integer, std::to_string(version + 1), version_span);
-
-    const auto serial = tr.next();
-    if (!serial || !serial->is_universal(d::kInteger))
-        return fail("serial");
-    const auto serial_bytes = d::content_of(obj, *serial);
-    if (serial_bytes.empty())
-        detail::note_once(w, "empty_serial");
-    else if ((serial_bytes[0] & 0x80u) != 0)
-        detail::note_once(w, "negative_serial");
-    bd.add_content("x509.serial", FieldType::text, d::canonical_hex(serial_bytes), *serial);
-    bd.add_content("x509.serial.raw", FieldType::bytes, d::hex(serial_bytes), *serial);
-
-    const auto tbs_alg = tr.next();
-    const auto tbs_algid = tbs_alg ? detail::read_algid(obj, *tbs_alg) : std::nullopt;
-    if (!tbs_algid)
-        return fail("tbs_signature_algorithm");
-    detail::algid_fields(bd, *tbs_algid, "x509.tbs_sig_alg", "x509.tbs_sig_alg.params", "x509.tbs_sig_alg");
-
-    const auto issuer = tr.next();
-    if (!issuer || !d::walk_name(obj, *issuer, "issuer", &w.names, w.issuer, &bd.budget))
-        return fail("issuer");
-    bd.add_content("x509.issuer_name", FieldType::text, w.issuer, *issuer);
-
-    const auto validity = tr.next();
-    if (!validity || !validity->is_universal(d::kSequence) || !validity->constructed)
-        return fail("validity");
-    d::Reader vr = d::Reader::children(obj, *validity);
-    const auto nb = vr.next();
-    const auto na = vr.next();
-    if (!nb || !na || !vr.empty())
-        return fail("validity");
-    detail::walk_time(bd, *nb, "x509.not_before", w.not_before, w.not_before_epoch);
-    detail::walk_time(bd, *na, "x509.not_after", w.not_after, w.not_after_epoch);
-    w.through_validity = true;
+    std::optional<d::Tlv> issuer;
+    if (const auto stopped = detail::walk_to_validity(w, bd, obj, tr, issuer); !stopped.empty())
+        return fail(std::string(stopped));
 
     const auto subject = tr.next();
     if (!subject || !d::walk_name(obj, *subject, "subject", &w.names, w.subject, &bd.budget))
