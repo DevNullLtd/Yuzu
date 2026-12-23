@@ -591,6 +591,95 @@ tests:
         eval_time: 89m
         exp_samples: []
 
+  # ── YuzuServiceTokenMinterReadDegraded / YuzuSseStreamAuthUnavailable ────
+  #
+  # Both rules are `increase([10m]) > 0` held `for: 5m`: ONE increment fires about 5 minutes after
+  # it and resolves about 10 minutes after the last one. These cases pin that shape (the
+  # annotations say so), and that the quiet reasons stay quiet. Run with the pinned promtool (v3.13.1):
+  # pass, and mutation-checked.
+
+  # a request-side refusal bump fires, then clears
+  - interval: 1m
+    name: service token minter read degraded - a request-side bump fires then clears
+    input_series:
+      - series: 'yuzu_auth_service_token_minter_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
+        values: "0x5 3x300"
+      - series: 'yuzu_auth_service_token_minter_reach_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
+        values: "0x300"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+
+  # a dispatch-reach bump alone fires
+  - interval: 1m
+    name: service token minter read degraded - a dispatch-reach bump alone fires
+    input_series:
+      - series: 'yuzu_auth_service_token_minter_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
+        values: "0x300"
+      - series: 'yuzu_auth_service_token_minter_reach_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
+        values: "0x5 2x300"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing", severity="warning"}'
+            value: 1
+
+  # an inactive-account refusal is a decision, not an outage: it must not page
+  - interval: 1m
+    name: service token minter read degraded - inactive-account refusals stay quiet
+    input_series:
+      - series: 'yuzu_auth_service_token_minter_refused_total{job="yuzu",instance="s1",reason="account_inactive"}'
+        values: "0x5 9x300"
+      - series: 'yuzu_auth_service_token_minter_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
+        values: "0x300"
+      - series: 'yuzu_auth_service_token_minter_reach_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
+        values: "0x300"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples: []
+
+  # a close wave fires per surface, then clears; lifetime renewals do not count
+  - interval: 1m
+    name: sse stream auth unavailable - a close wave fires per surface then clears
+    input_series:
+      - series: 'yuzu_server_sse_stream_closes_total{job="yuzu",instance="s1",surface="api_events",reason="auth_unavailable"}'
+        values: "0x5 50x300"
+      - series: 'yuzu_server_sse_stream_closes_total{job="yuzu",instance="s1",surface="api_events",reason="lifetime_expired"}'
+        values: "0+1x300"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSseStreamAuthUnavailable", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSseStreamAuthUnavailable", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSseStreamAuthUnavailable", alertstate="firing", surface="api_events", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSseStreamAuthUnavailable", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+
+  - interval: 1m
+    name: sse stream auth unavailable - lifetime renewals alone stay quiet
+    input_series:
+      - series: 'yuzu_server_sse_stream_closes_total{job="yuzu",instance="s1",surface="api_events",reason="lifetime_expired"}'
+        values: "0+1x300"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSseStreamAuthUnavailable", alertstate="firing"}'
+        eval_time: 60m
+        exp_samples: []
+
   # ── YuzuAuditRetentionNotRunning ──────────────────────────────────────────
   #
   # The rule must fire when the reaper completes no passes on a database that
@@ -15248,92 +15337,3 @@ tests:
       - eval_time: 7m
         alertname: YuzuFourEyesStateUnknown
         exp_alerts: []
-
-  # ── YuzuServiceTokenMinterReadDegraded / YuzuSseStreamAuthUnavailable ────
-  #
-  # Both rules are `increase([10m]) > 0` held `for: 5m`: ONE increment fires about 5 minutes after
-  # it and resolves about 10 minutes after the last one. These cases pin that shape (the
-  # annotations say so), and that the quiet reasons stay quiet. Run with the pinned promtool (v3.13.1):
-  # pass, and mutation-checked.
-
-  # a request-side refusal bump fires, then clears
-  - interval: 1m
-    name: service token minter read degraded - a request-side bump fires then clears
-    input_series:
-      - series: 'yuzu_auth_service_token_minter_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
-        values: "0x5 3x300"
-      - series: 'yuzu_auth_service_token_minter_reach_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
-        values: "0x300"
-    promql_expr_test:
-      - expr: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing"}'
-        eval_time: 4m
-        exp_samples: []
-      - expr: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing"}'
-        eval_time: 12m
-        exp_samples:
-          - labels: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing", severity="warning"}'
-            value: 1
-      - expr: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing"}'
-        eval_time: 20m
-        exp_samples: []
-
-  # a dispatch-reach bump alone fires
-  - interval: 1m
-    name: service token minter read degraded - a dispatch-reach bump alone fires
-    input_series:
-      - series: 'yuzu_auth_service_token_minter_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
-        values: "0x300"
-      - series: 'yuzu_auth_service_token_minter_reach_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
-        values: "0x5 2x300"
-    promql_expr_test:
-      - expr: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing"}'
-        eval_time: 12m
-        exp_samples:
-          - labels: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing", severity="warning"}'
-            value: 1
-
-  # an inactive-account refusal is a decision, not an outage: it must not page
-  - interval: 1m
-    name: service token minter read degraded - inactive-account refusals stay quiet
-    input_series:
-      - series: 'yuzu_auth_service_token_minter_refused_total{job="yuzu",instance="s1",reason="account_inactive"}'
-        values: "0x5 9x300"
-      - series: 'yuzu_auth_service_token_minter_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
-        values: "0x300"
-      - series: 'yuzu_auth_service_token_minter_reach_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
-        values: "0x300"
-    promql_expr_test:
-      - expr: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing"}'
-        eval_time: 12m
-        exp_samples: []
-
-  # a close wave fires per surface, then clears; lifetime renewals do not count
-  - interval: 1m
-    name: sse stream auth unavailable - a close wave fires per surface then clears
-    input_series:
-      - series: 'yuzu_server_sse_stream_closes_total{job="yuzu",instance="s1",surface="api_events",reason="auth_unavailable"}'
-        values: "0x5 50x300"
-      - series: 'yuzu_server_sse_stream_closes_total{job="yuzu",instance="s1",surface="api_events",reason="lifetime_expired"}'
-        values: "0+1x300"
-    promql_expr_test:
-      - expr: 'ALERTS{alertname="YuzuSseStreamAuthUnavailable", alertstate="firing"}'
-        eval_time: 4m
-        exp_samples: []
-      - expr: 'ALERTS{alertname="YuzuSseStreamAuthUnavailable", alertstate="firing"}'
-        eval_time: 12m
-        exp_samples:
-          - labels: 'ALERTS{alertname="YuzuSseStreamAuthUnavailable", alertstate="firing", surface="api_events", severity="warning"}'
-            value: 1
-      - expr: 'ALERTS{alertname="YuzuSseStreamAuthUnavailable", alertstate="firing"}'
-        eval_time: 20m
-        exp_samples: []
-
-  - interval: 1m
-    name: sse stream auth unavailable - lifetime renewals alone stay quiet
-    input_series:
-      - series: 'yuzu_server_sse_stream_closes_total{job="yuzu",instance="s1",surface="api_events",reason="lifetime_expired"}'
-        values: "0+1x300"
-    promql_expr_test:
-      - expr: 'ALERTS{alertname="YuzuSseStreamAuthUnavailable", alertstate="firing"}'
-        eval_time: 60m
-        exp_samples: []

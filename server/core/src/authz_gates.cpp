@@ -22,12 +22,15 @@
 #include <string_view>
 #include <unordered_set>
 
-namespace yuzu::server {
-
 namespace {
 constexpr const char* kMinterRefusedMetric = "yuzu_auth_service_token_minter_refused_total";
 constexpr const char* kMinterReachRefusedMetric =
     "yuzu_auth_service_token_minter_reach_refused_total";
+} // namespace
+
+namespace yuzu::server {
+
+namespace {
 
 /// A refusal a gate wrote into `res` as REST's A4 envelope, as the JSON-RPC error of the MCP
 /// request it answers: the request's own id, `error.data` carrying the correlation id, the
