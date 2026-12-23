@@ -1,12 +1,8 @@
 /**
- * mgmt_posture_win.cpp -- Windows leg: PLANNED placeholder.
- *
- * The join/enrolment read (NetGetJoinInformation plus the HKLM Enrollments and
- * CloudDomainJoin\JoinInfo registry keys) is a follow-up that needs a real-host probe
- * first; the descriptor in mgmt_posture_plugin.cpp declares the leg PLANNED. Until
- * then `posture` on Windows answers with exactly one status row
- * (`status|posture|unsupported|windows:planned`) -- never an empty success. The row is
- * formatted by the portable report_unavailable in mgmt_posture_legs.hpp.
+ * mgmt_posture_win.cpp -- Windows leg: the join status and two HKLM registry reads, each
+ * through agent-core's bounded exported call (a plugin never spells NetGetJoinInformation or
+ * a Reg* call: neither has a deadline). This TU is only the binding; the decision is
+ * `posture_windows` in mgmt_posture_legs.hpp.
  */
 #include "mgmt_posture_legs.hpp"
 
@@ -15,7 +11,12 @@
 namespace yuzu::mgmt_posture {
 
 int run_windows(yuzu::CommandContext& ctx) {
-    report_unavailable(ctx, kWindowsPlannedToken);
+    const WindowsOs os{
+        [] { return yuzu::agent::win::read_join_info(yuzu::agent::win::kJoinInfoDeadline); },
+        [](const yuzu::agent::win::RegRequest& req) {
+            return yuzu::agent::win::read_hklm_values(req, yuzu::agent::win::kRegistryReadDeadline);
+        }};
+    report_posture(ctx, posture_windows(os));
     return 0;
 }
 
