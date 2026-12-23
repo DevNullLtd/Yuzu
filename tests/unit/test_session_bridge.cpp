@@ -3293,3 +3293,196 @@ TEST_CASE("standing: the 33rd user of a day is refused and the other 32 are unto
     REQUIRE(wait_stream_starts(h.backend->pipe(0), 1));
     CHECK(h.stored(tick_day_key(kSidA, "20270116")));
 }
+
+// ── Standing collectors: rows and the fold at DONE ───────────────────────────
+
+namespace {
+
+/// The run id of the n-th StreamStart a pipe was sent (0-based), once it has been.
+std::uint32_t run_of(const std::shared_ptr<Pipe>& pipe, std::size_t n) {
+    REQUIRE(wait_stream_starts(pipe, n + 1));
+    return pipe->sent_of<wire::StreamStart>()[n].first;
+}
+
+/// A helper's slice: its row frames and then its end.
+void send_slice(const std::shared_ptr<Pipe>& pipe, std::uint32_t run, const std::vector<std::string>& rows,
+                std::int32_t rc = YUZU_COLLECT_DONE) {
+    for (const auto& row : rows)
+        pipe->push(run, wire::Row{row});
+    pipe->push(run, wire::StreamEnd{rc});
+}
+
+} // namespace
+
+TEST_CASE("standing: a slice folds at DONE, its marker goes, and the next slice starts at once",
+          "[session_bridge][standing]") {
+    Harness h;
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto first = run_of(pipe, 0);
+    advance(300s); // the collector covers its slice, then returns
+    send_slice(pipe, first, {"foreground|notepad.exe|250000", "foreground|calc.exe|50000"});
+    const auto second = run_of(pipe, 1);
+    CHECK(second != first);
+    // The rows are in, the first marker is gone and the second slice is marked: one write each.
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, key);
+        return rec && rec->open == std::map<std::uint32_t, std::int64_t>{{1, 1'800'000'300}};
+    }));
+    const auto rec = stored_day(h, key);
+    REQUIRE(rec);
+    CHECK(rec->ms == std::map<std::string, std::uint64_t>{{"foreground|calc.exe", 50000},
+                                                          {"foreground|notepad.exe", 250000}});
+    CHECK(rec->gaps.empty());
+
+    // The second slice adds to the first's rows.
+    advance(300s);
+    send_slice(pipe, second, {"foreground|notepad.exe|100000"});
+    REQUIRE(h.watch.until([&] {
+        const auto again = stored_day(h, key);
+        return again && again->ms.contains("foreground|notepad.exe") &&
+               again->ms.at("foreground|notepad.exe") == 350000 &&
+               again->open == std::map<std::uint32_t, std::int64_t>{{1, 1'800'000'600}};
+    }));
+    CHECK(stored_day(h, key)->gaps.empty()); // slices that follow each other leave no gap
+}
+
+TEST_CASE("standing: two sessions fold under their own user keys and never cross",
+          "[session_bridge][standing]") {
+    Harness h{two_users()};
+    REQUIRE(h.tick_on().rc == 0);
+    const auto a = h.backend->pipe(0);
+    const auto b = h.backend->pipe(1);
+    const auto run_a = run_of(a, 0);
+    const auto run_b = run_of(b, 0);
+    advance(300s);
+    send_slice(a, run_a, {"foreground|a.exe|1000"});
+    send_slice(b, run_b, {"foreground|b.exe|2000"});
+    REQUIRE(h.watch.until([&] {
+        const auto ra = stored_day(h, tick_day_key(kSidA));
+        const auto rb = stored_day(h, tick_day_key(kSidB));
+        return ra && rb && !ra->ms.empty() && !rb->ms.empty();
+    }));
+    CHECK(stored_day(h, tick_day_key(kSidA))->ms ==
+          std::map<std::string, std::uint64_t>{{"foreground|a.exe", 1000}});
+    CHECK(stored_day(h, tick_day_key(kSidB))->ms ==
+          std::map<std::string, std::uint64_t>{{"foreground|b.exe", 2000}});
+}
+
+TEST_CASE("standing: a slice with a bad row is refused whole and its time becomes gap slice_refused",
+          "[session_bridge][standing]") {
+    Harness h;
+    const std::string key = tick_day_key(kSidA);
+    std::vector<std::string> bad;
+    SECTION("a forged reserved key") {
+        bad = {"foreground|good.exe|1000", "state|x|1"};
+    }
+    SECTION("an embedded newline, although the rows around it are valid") {
+        bad = {"foreground|a.exe|100", "foreground|b.exe|100\nforeground|c.exe|100",
+               "foreground|d.exe|100"};
+    }
+    SECTION("a total over the slice's ceiling") {
+        bad = {"foreground|a.exe|200000", "foreground|b.exe|200000"};
+    }
+    SECTION("a row the grammar does not take") {
+        bad = {"foreground|a.exe|many"};
+    }
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto run = run_of(pipe, 0);
+    advance(300s);
+    send_slice(pipe, run, bad);
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, key);
+        return rec && rec->gaps.contains("slice_refused");
+    }));
+    const auto rec = stored_day(h, key);
+    CHECK(rec->ms.empty()); // not one row of a refused slice is kept
+    CHECK(rec->gaps.at("slice_refused") == 300'000);
+    CHECK(h.events("row_dropped") >= 1);
+}
+
+TEST_CASE("standing: a slice that starts a second before midnight folds into its own day",
+          "[session_bridge][standing]") {
+    Harness h;
+    std::atomic<int> lists{0};
+    h.backend->on_list = [&] { ++lists; };
+    advance(std::chrono::seconds{57599}); // 23:59:59 UTC
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto first = run_of(pipe, 0);
+    CHECK(pipe->sent_of<wire::StreamStart>()[0].second.expires_at == 1'800'057'600); // a one-second slice
+    const int listed = lists;
+    advance(1s);
+    send_slice(pipe, first, {"foreground|late.exe|1000"});
+    const auto second = run_of(pipe, 1);
+    CHECK(second != first);
+    CHECK(lists == listed); // the next slice came from the kept targets: no listing in between
+    REQUIRE(h.watch.until([&] {
+        const auto next_day = stored_day(h, tick_day_key(kSidA, "20270116"));
+        return next_day && next_day->open.size() == 1;
+    }));
+    const auto old_day = stored_day(h, tick_day_key(kSidA, "20270115"));
+    REQUIRE(old_day);
+    CHECK(old_day->ms == std::map<std::string, std::uint64_t>{{"foreground|late.exe", 1000}});
+    CHECK(old_day->open.empty());
+    CHECK(stored_day(h, tick_day_key(kSidA, "20270116"))->ms.empty());
+}
+
+TEST_CASE("standing: at the 16 MiB edge the slice that does not fit is refused, nothing is evicted",
+          "[session_bridge][standing]") {
+    // 62 rows with the longest subjects the slice grammar takes: a fold that grows its record a lot.
+    std::vector<std::string> rows;
+    standing::DayRecord full;
+    for (int i = 0; i < 62; ++i) {
+        std::string subject(120, 'a');
+        subject += std::to_string(1000 + i);
+        rows.push_back("foreground|" + subject + "|1000");
+        full.ms["foreground|" + subject] = 1000;
+    }
+    const std::uint64_t marker =
+        standing::day_record_to_json({{}, {}, {{1, 1'800'000'000}}}).size();
+    const std::uint64_t growth = standing::day_record_to_json(full).size() - marker;
+    // Room for the two markers and one and a half folds, not two.
+    const std::uint64_t seeded =
+        standing::kMaxUsageBytes - 2 * marker - growth - growth / 2;
+    std::vector<std::pair<std::string, std::string>> seed;
+    for (std::uint64_t left = seeded, i = 0; left != 0; ++i) {
+        const std::uint64_t size = (std::min)(left, std::uint64_t{90'000});
+        seed.emplace_back(tick_day_key(("S-1-5-21-9-9-9-" + std::to_string(3000 + i)).c_str(),
+                                       i % 2 == 0 ? "20270101" : "20270102"),
+                          std::string(static_cast<std::size_t>(size), 'x'));
+        left -= size;
+    }
+    Harness h{two_users(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  for (const auto& [key, body] : seed)
+                      REQUIRE(store.set(std::string{kBridgeKvNamespace}, key, body));
+              }};
+    REQUIRE(h.tick_on().rc == 0);
+    const auto a = h.backend->pipe(0);
+    const auto b = h.backend->pipe(1);
+    const auto run_a = run_of(a, 0);
+    const auto run_b = run_of(b, 0);
+    advance(300s);
+    send_slice(a, run_a, rows);
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, tick_day_key(kSidA));
+        return rec && rec->ms.size() == 62 && rec->open.size() == 1; // folded, and the next marked
+    }));
+    send_slice(b, run_b, rows);
+    REQUIRE(yuzu::test::spin_until([&] { return h.events("admission_refused") >= 1; }, kHang));
+
+    const auto refused = stored_day(h, tick_day_key(kSidB));
+    REQUIRE(refused);
+    CHECK(refused->ms.empty());                                   // the fold was not admitted
+    CHECK(refused->open == std::map<std::uint32_t, std::int64_t>{{2, 1'800'000'000}}); // marker kept
+    std::uint64_t total = 0;
+    const auto keys = h.store.list_keys_sized("__bridge__", "usage/");
+    REQUIRE(keys);
+    for (const auto& k : *keys)
+        total += k.bytes;
+    CHECK(total <= standing::kMaxUsageBytes);
+    for (const auto& [key, body] : seed)
+        CHECK(h.stored(key) == std::optional<std::string>{body}); // nothing was evicted
+}

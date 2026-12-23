@@ -198,6 +198,9 @@ struct LiveSlice {
     std::uint32_t run_id{0};
 };
 
+/// How a standing slice is settled in its day record.
+enum class Settle { folded, refused, lost };
+
 /// The plugin, collector and descriptor a standing collector's name stands for.
 struct StandingCollector {
     std::string plugin;
@@ -478,6 +481,8 @@ struct SessionBridge::Impl {
     void step_streams(bool relist_now, SteadyTime& next);
     standing::Plan step_standing_locked(std::int64_t now_w);
     bool start_standing(const standing::RunKey& key, bool helper_down);
+    standing::WriteResult settle_standing_locked(const LiveSlice& slice, Settle how, std::int64_t ended_w);
+    void end_standing_slice_locked(LiveSlice slice, std::int32_t rc, bool disconnect, std::int64_t ended_w);
     void fail_standing_start_locked(const standing::RunKey& key, std::int64_t now_w);
     void unmark_locked(const std::string& record_key, std::uint32_t session_id);
     std::optional<StandingCollector> find_standing_collector(std::string_view name) const;
@@ -1317,6 +1322,15 @@ void SessionBridge::Impl::flush_commits_locked(std::int64_t now_w) {
 bool SessionBridge::Impl::stream_row(const Channel& channel, std::uint32_t id,
                                      std::string_view text) {
     const std::lock_guard lock(smu);
+    if (const auto live = standing_live.find({&channel, id}); live != standing_live.end()) {
+        // One frame is one row of the slice. A frame the stager refuses poisons the whole slice,
+        // which is then refused at its end; every frame that is not taken counts against the helper.
+        standing::stage_frame(live->second.staged, wire::sanitize_row(text));
+        if (!live->second.staged.poisoned)
+            return true;
+        count(BridgeEvent::row_dropped);
+        return false;
+    }
     const auto ref = by_run.find({&channel, id});
     if (ref != by_run.end()) {
         if (const auto it = open.find(ref->second.stream_id); it != open.end()) {
@@ -1336,6 +1350,21 @@ bool SessionBridge::Impl::stream_row(const Channel& channel, std::uint32_t id,
 }
 
 bool SessionBridge::Impl::stream_end(const Channel& channel, std::uint32_t id, std::int32_t rc) {
+    bool standing_ended = false;
+    {
+        const std::lock_guard lock(smu);
+        if (const auto live = standing_live.find({&channel, id}); live != standing_live.end()) {
+            LiveSlice slice = std::move(live->second);
+            standing_live.erase(live);
+            end_standing_slice_locked(std::move(slice), rc, false, env.wall());
+            // Not under smu: wake_timer takes mu. The next slice starts from the kept targets.
+            standing_ended = true;
+        }
+    }
+    if (standing_ended) {
+        wake_timer(false);
+        return true;
+    }
     {
         const std::lock_guard lock(smu);
         const auto ref = by_run.find({&channel, id});
@@ -1813,6 +1842,61 @@ void SessionBridge::Impl::unmark_locked(const std::string& record_key, std::uint
     if (!rec || rec->open.erase(session_id) == 0)
         return;
     (void)write_day_record_locked(record_key, *rec);
+}
+
+/// Settle a slice that ended, in one write of its day record: its rows folded in, or its time
+/// recorded as a gap, and its marker cleared in the same record. The record is the one of the day
+/// the slice STARTED on. An unreadable record is never overwritten.
+standing::WriteResult SessionBridge::Impl::settle_standing_locked(const LiveSlice& slice, Settle how,
+                                                                   std::int64_t ended_w) {
+    const std::string record_key = standing::usage_key(slice.key.collector, slice.day, slice.user_key);
+    standing::DayRecord rec;
+    if (auto stored = read_day_record_locked(record_key))
+        rec = std::move(*stored);
+    else if (stored.error() != ReadError::absent)
+        return standing::WriteResult::store_failed;
+    const std::uint32_t session = slice.key.session_id;
+    const auto elapsed_ms = static_cast<std::uint64_t>((std::max)(std::int64_t{0}, ended_w - slice.started_w)) * 1000;
+    switch (how) {
+    case Settle::folded:
+        standing::settle_folded(rec, session, slice.staged);
+        break;
+    case Settle::refused:
+        standing::settle_lost(rec, session, standing::GapReason::slice_refused, elapsed_ms);
+        break;
+    case Settle::lost:
+        standing::settle_lost(rec, session, standing::GapReason::slice_lost, elapsed_ms);
+        break;
+    }
+    return write_day_record_locked(record_key, rec);
+}
+
+/// A standing slice ended with `rc` (or its channel closed under it). Whole and acceptable: folded. A
+/// slice the stager refused, or one that carries nothing: its time is gap slice_refused. Any other end:
+/// gap slice_lost. A slice that did not fold, or that ended well before its time, counts as a failure
+/// for the backoff, so a collector can never be restarted in a tight loop.
+void SessionBridge::Impl::end_standing_slice_locked(LiveSlice slice, std::int32_t rc, bool disconnect,
+                                                    std::int64_t ended_w) {
+    auto& run = standing_runs[slice.key];
+    run.live = false;
+    run.cancel_sent = false;
+    const bool whole = !disconnect &&
+                       stream::outcome_of(wire::clamp_collect_rc(rc)) == stream::Outcome::done;
+    const Settle how = !whole ? Settle::lost
+                       : standing::acceptable(slice.staged) ? Settle::folded
+                                                            : Settle::refused;
+    const auto written = settle_standing_locked(slice, how, ended_w);
+    standing_writes[slice.key] = written;
+    if (written == standing::WriteResult::ok)
+        standing_covered[slice.key] = ended_w;
+    if (how == Settle::folded && written == standing::WriteResult::ok &&
+        !standing::ended_early(run.slice_end_w, ended_w)) {
+        run.attempts = 0;
+        run.next_attempt_at = 0;
+        return;
+    }
+    ++run.attempts;
+    run.next_attempt_at = standing::next_attempt_at(run.attempts, ended_w);
 }
 
 /// Start one slice of a standing collector in one session. The slice is marked in its day record
