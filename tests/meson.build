@@ -463,6 +463,7 @@ agent_test_exe = executable(
     'unit/test_tls_policy.cpp', # #4722: shared TLS cipher policy (common/include/yuzu/tls_policy.hpp), pure
     'unit/test_enrollment_token_file.cpp', # --enrollment-token-file: shared token shape + text parser (common/include/yuzu/enrollment_token_shape.hpp), the no-follow reader and source precedence (agents/core/include/yuzu/agent/enrollment_token_file.hpp)
     'unit/test_protective_actions.cpp', # shared protective-action predicate (common/include/yuzu/protective_actions.hpp), pure
+    'unit/test_status_tag_digest.cpp', # ADR-0073 D1/D3: shared tag classes, caps and v1 state digest (common/include/yuzu/status_tag_{classes,digest}.hpp), pure; ALSO compiled into yuzu_server_tests so both suites read the same golden vectors (tests/unit/fixtures/status-tags/)
     'unit/test_cert_discovery.cpp',
     'unit/test_env_util.cpp',
     'unit/test_inventory_sync.cpp',
@@ -624,6 +625,7 @@ agent_test_exe = executable(
     'unit/test_certificates_pipeline_table.cpp', # cert actions: every source state through discover, scan, walk and protocols, one verdict column, pure
     'unit/test_sealed_token.cpp',             # cert discover: the keyed mac, keystream and whole-token seal (agents/shared/sealed_token.hpp), pure
     'unit/test_certificates_cursor.cpp',      # cert actions: the sealed cursor (certificates_cursor.hpp), the body codec apart from the seal, pure
+    'unit/test_certificates_resume_counting.cpp', # cert actions: what a resumed read does not pay again, counted at the listing, file, page and row boundaries (exact counts, pure)
     'unit/test_tag_key_store.cpp',            # Imprint tag key custody: the key file format (agents/shared/tag_key_format.hpp) and the key store (agents/core) over injected and real file operations
     'unit/test_file_tag_codec.cpp',           # Imprint file tag: the 50-byte tag layout and the keyed MAC binding (agents/shared/file_tag_codec.hpp), pure
     'unit/test_ntfs_ea_parsers.cpp',          # NTFS extended attribute record encode and decode, the returned-count rule and the status table (agents/shared/ntfs_ea_parsers.hpp), pure
@@ -721,10 +723,12 @@ agent_test_exe = executable(
     'unit/test_action_slot.cpp',                # the certificates action slots: one hold per family, released by its destructor (portable, in memory)
     'unit/test_binary_version_read.cpp',        # agent-core bounded binary version read: the driver over an injected reader, and real files under a temp tree (POSIX; Windows drive and Volume GUID roots); [bounded_os_call][agent]
     'unit/test_walk_read.cpp',                 # agent-core bounded walk reads: a stalled worker and the stop flag; [walk_read][bounded_os_call][agent]
+    'unit/test_walk_tag.cpp',                  # the pure rules of a walk's file tag: binding, lead, write kind, confirming hash; [walk_tag][agent]
     'unit/test_win_wts_sessions.cpp',           # agent-core bounded WTS session read (injected reader on every OS; one real-API case on Windows)
     'unit/test_win_account_sid.cpp',            # agent-core bounded account-name to SID lookup (injected reader on every OS; one real-API case on Windows)
     'unit/test_win_session_task.cpp',           # agent-core bounded Task Scheduler calls for the session helper (injected runner on every OS; one real-API case on a task nobody registered)
     'unit/test_mac_gui_sessions.cpp',           # agent-core bounded macOS graphical-session read for the session bridge (injected reader on every OS; the real read answers Rejected off macOS)
+    'unit/test_mac_session_watch.cpp',          # macOS console-user watch: the portable gate (fire only while live, close waits for a fire in flight) on every OS; the system subscription on macOS
     'unit/test_linux_login_sessions.cpp',       # agent-core bounded Linux login-session read for the session bridge (injected reader on every OS; the real read answers Rejected off Linux and is skipped by name without logind or libsystemd)
     'unit/test_win_share_enum.cpp',             # agent-core bounded share enumeration
     'unit/test_win_ntfs_enum.cpp',              # agent-core bounded NTFS enumeration (injected readers and the names loop on every OS; real-API cases on Windows)
@@ -2241,6 +2245,8 @@ if build_server
       'unit/server/test_command_outbox_store.cpp', # WS-3 3.3: transactional command outbox
       'unit/server/test_command_outbox_delivery.cpp', # WS-3 3.3: leader-gated delivery loop
       'unit/server/test_command_replay_horizon.cpp', # #3678: outbox redelivery horizon < agent dedup ring (compile-time cross-component pin)
+      'unit/test_status_tag_digest.cpp', # ADR-0073 D1/D3: the agent suite's file, compiled here too so the server checks the same golden vectors
+      'unit/server/test_status_tag_classes_server_pins.cpp', # ADR-0073 D1: interval keys == kPerfTag*/kNetTag* (compile-time pin)
       'unit/server/test_gateway_route_store.cpp', # HA WS-4 4.1: fenced agent->cluster routing directory
       'unit/server/test_gateway_route_reap_rules.cpp', # HA WS-4 4.2a: PURE decide_reap decision set (PR #4299 round-3 decide/apply split)
       'unit/server/test_guardian_directory_route.cpp', # HA WS-5 #5685: the route-directory decision behind the Guardian reconcile send (real registry + real GatewayRouteStore)
@@ -2639,6 +2645,7 @@ if build_server
       'unit/server/test_default_certs.cpp',
       'unit/server/test_mcp_route_registration.cpp', # #2542 PR-6: McpServer register_routes(HttpRouteSink&, ...) seam — registration shape + kill-switch-before-auth ordering + server.cpp wiring tripwire
       'unit/server/test_mcp_admission.cpp', # #4309: /mcp/v1/ refuses an empty-tier credential - predicate matrix, admit() effects, and the real routes behind make_admission_auth_fn on all three verbs
+      'unit/server/test_mcp_gate_refusal.cpp', # #10831: the pure rewrite of a REST gate refusal into a JSON-RPC error on /mcp/v1/ - id, status to code, carried fields, answers left alone
       'unit/server/test_mcp_server.cpp',
       'unit/server/test_mcp_session.cpp',
       'unit/server/test_mcp_stream.cpp',
@@ -4129,25 +4136,27 @@ test('macOS Endpoint Security app packaging',
   _python3_test,
   args: [files('test_macos_app_packaging.py')],
   suite: 'agent',
-  # ~25 s on the macOS CI runner with 81 cases; more since (governance bci-2).
-  timeout: 90,
+  # 159 cases: 45 s measured on a Mac at load average 6, and 86 s with 157 cases at load average 22; the
+  # bound leaves room for a loaded CI runner.
+  timeout: 240,
 )
 # The user-session bridge's Objective-C++ targets must carry the project's deployment target (their
 # link needs apple_objcpp_link_args, which the loose-lane package builder does not check): agent-core,
-# the session helper and the interaction plugin. No binary named is an error, never a pass (the second
+# the session helper and the interaction plugin, checked by build-app.py's own
+# --check-deployment-target mode. No binary named is an error, never a pass (the second
 # case must fail).
 if host_machine.system() == 'darwin' and build_agent
   test('macOS deployment target of the session bridge binaries',
     _python3_test,
-    args: [files('test_macos_deployment_target.py'), yuzu_agent_core_lib, yuzu_session_helper_exe,
-           interaction_plugin_lib],
+    args: [files('../deploy/packaging/macos/build-app.py'), '--check-deployment-target', yuzu_agent_core_lib,
+           yuzu_session_helper_exe, interaction_plugin_lib],
     depends: [yuzu_agent_core_lib, yuzu_session_helper_exe, interaction_plugin_lib],
     suite: 'agent',
     timeout: 30,
   )
   test('macOS deployment target check refuses an empty list',
     _python3_test,
-    args: [files('test_macos_deployment_target.py')],
+    args: [files('../deploy/packaging/macos/build-app.py'), '--check-deployment-target'],
     should_fail: true,
     suite: 'agent',
     timeout: 30,
@@ -4197,8 +4206,9 @@ test('gateway OTP pin resolution',
 # leg; see docs/testing/unit-test-conventions.md.
 #
 # scripts/ensure-erlang.sh sourced under `set -euo pipefail`, as
-# release-preflight.sh and integration-test.sh do. POSIX bash; skips itself on
-# Windows.
+# release-preflight.sh and integration-test.sh do, from bash and (where zsh is
+# installed) from zsh. Skips itself on Windows. The Linux CI pool has no zsh,
+# so the zsh cases skip there; YUZU_REQUIRE_ZSH_TESTS=1 makes that a failure.
 test('ensure-erlang strict-mode callers',
   _python3_test,
   args: [files('test_ensure_erlang.py')],
@@ -5997,6 +6007,17 @@ test('agent kv_store owner test wiring lexical gate',
   timeout: 30,
 )
 
+# ADR-0073 D1 completeness: every `"yuzu.` key literal in agents/core is listed in
+# common/include/yuzu/status_tag_classes.hpp (exactly, or as a declared dynamic prefix), so the
+# STATE default never hides a core key. Carries its own in-memory mutation self-test. No build
+# required.
+test('status-tag class table completeness lexical gate (ADR-0073 D1)',
+  _python3_test,
+  args: [files('test_status_tag_classes_complete.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
 # Guardian empty-rule_id sender refusal: the helper sits on two private AgentImpl send paths with
 # no gRPC seam (#1492); this pins that both still call it before the Write, return the
 # disposed-by-design outcome, tokenise the logged id and keep T_wire honest. Carries its own
@@ -6005,6 +6026,17 @@ test('agent guardian sender-refusal wiring lexical gate (#5690)',
   _python3_test,
   args: [files('test_agent_guardian_refusal_wiring_lexical.py')],
   suite: 'agent',
+  timeout: 30,
+)
+
+# PR 3 gate (docs/yuzu-guardian-design-v1.1.md 7.4, owner ruling 2026-12-20): the server's
+# ForwardGuardianMessage handler may not answer INVALID_ARGUMENT until a mass-rejection rule has
+# shipped and been proven on the rig. Lexical over gateway_service_impl.cpp and guardian_ingest.*;
+# carries its own in-memory mutation self-test. No build required.
+test('guardian forward never answers INVALID_ARGUMENT lexical gate (PR 3 gate)',
+  _python3_test,
+  args: [files('test_guardian_forward_no_invalid_argument_lexical.py')],
+  suite: 'docs',
   timeout: 30,
 )
 
@@ -6509,6 +6541,15 @@ test('alert runbook anchors resolve',
 test('leader alert metric names match the exporter',
   _python3_test,
   args: [files('test_leader_alert_metric_names.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# Outbound request alert rules: every metric an outbound alert references must be an exported name.
+# Source-text only, so Python.
+test('outbound alert metric names match the exporter',
+  _python3_test,
+  args: [files('test_outbound_alert_metric_names.py')],
   suite: 'docs',
   timeout: 30,
 )

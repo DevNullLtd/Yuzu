@@ -8,7 +8,11 @@
 ##            and a presence check of /etc/krb5.keytab (never opened).
 ##   macOS:   `/usr/bin/profiles status -type enrollment` through the bounded runner
 ##            (MDM enrolment and the MDM server host). AD binding is device_identity.
-##   Windows: PLANNED, not read yet; one `unsupported` status row, windows:planned.
+##   Windows: the join status (bounded NetGetJoinInformation) and two bounded HKLM reads:
+##            SYSTEM\CurrentControlSet\Control\CloudDomainJoin\JoinInfo (value TenantId)
+##            and SOFTWARE\Microsoft\Enrollments (a child with a DiscoveryServiceFullURL
+##            is an MDM enrolment; the provider is that URL's host). A refused or failed
+##            read is a token and an unknown answer, never "not joined" or "not enrolled".
 ##
 ## The AD domain / OU / joined facts belong to device_identity and are never
 ## re-emitted here. A refused read (a 0600 sssd.conf under an unprivileged agent) is
@@ -27,8 +31,9 @@ metadata:
     Linux, the plane (none, ad, ipa or unknown) from the SSSD active domains
     in sssd.conf and conf.d and the IPA default.conf, plus whether
     /etc/krb5.keytab is present. On macOS, MDM enrolment and the MDM server
-    host from the profiles tool. The Windows leg is planned and not yet read; the
-    plane values workgroup, aad and hybrid and the tenant_id row are reserved for it.
+    host from the profiles tool. On Windows, the plane (none, workgroup, ad, aad,
+    hybrid or unknown) from the join status and the Entra tenant, MDM enrolment
+    and provider host from the enrolment records, and the Entra tenant id.
     The configuration is reported as written, not the live join state, and a
     refused read is permission_denied, never not-joined. Domain, OU and joined
     state are device_identity's and are not repeated here. A leading status row
@@ -53,11 +58,10 @@ spec:
     # row always comes first.
     #
     #   status|posture|<supported|constrained|permission_denied|unsupported>|<reason or ->
-    #   plane|<none|workgroup|ad|aad|hybrid|ipa|unknown>      (Linux; macOS emits "-"; workgroup, aad and hybrid are
-    #                                                          reserved for the Windows leg and never emitted today)
-    #   mdm_enrolled|<true|false|->                           (macOS; Linux emits "-")
-    #   mdm_provider|<MDM server host|->                      (macOS; Linux emits "-")
-    #   tenant_id|-                                           (reserved; always "-" today)
+    #   plane|<none|workgroup|ad|aad|hybrid|ipa|unknown>      (Linux and Windows; macOS emits "-")
+    #   mdm_enrolled|<true|false|->                           (macOS and Windows; Linux emits "-")
+    #   mdm_provider|<MDM server host|->                      (macOS and Windows; Linux emits "-")
+    #   tenant_id|<Entra tenant id|->                         (Windows; "-" elsewhere)
     #   krb5_keytab|<present|absent|->                        (Linux only; "-" = could not be determined)
     columns:
       - name: row_kind
@@ -68,18 +72,18 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_1
         type: string
-        description: 'status: the literal "posture". plane: none, workgroup, ad, aad, hybrid, ipa or unknown (unknown when a read was refused, or the SSSD or IPA configuration could not be read because of a failed read; "-" on macOS). mdm_enrolled: true, false or "-". mdm_provider: the MDM server host, or "-". tenant_id: always "-" today. krb5_keytab: present, absent, or "-" when presence could not be determined.'
+        description: 'status: the literal "posture". plane: none, workgroup, ad, aad, hybrid, ipa or unknown (unknown when a read was refused or failed; "-" on macOS). mdm_enrolled: true, false or "-" when it could not be determined. mdm_provider: the MDM server host, or "-". tenant_id: the Entra tenant id on Windows, or "-". krb5_keytab: present, absent, or "-" when presence could not be determined.'
         example: none
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'status: supported, constrained, permission_denied or unsupported (Windows, a leg that threw, and a macOS tool that could not be started). Not used by the other kinds.'
+        description: 'status: supported, constrained, permission_denied or unsupported (a leg that threw, and a macOS tool that could not be started). Not used by the other kinds.'
         example: supported
         values: [supported, constrained, permission_denied, unsupported]
         platforms: [windows, linux, darwin]
       - name: field_3
         type: string
-        description: 'status: reason token(s) for a non-supported read, "-" when complete; tokens look like linux:mgmt_posture:sssd_conf:permission_denied, macos:mgmt_posture:profiles:exit_nonzero, subprocess_runner:deadline, windows:planned. Not used by the other kinds.'
+        description: 'status: reason token(s) for a non-supported read, "-" when complete; tokens look like linux:mgmt_posture:sssd_conf:permission_denied, macos:mgmt_posture:profiles:exit_nonzero, subprocess_runner:deadline, windows:mgmt_posture:enrollments:permission_denied, windows:mgmt_posture:join_info:deadline_exceeded. Not used by the other kinds.'
         example: '-'
         platforms: [windows, linux, darwin]
     aggregation:

@@ -12,6 +12,8 @@
 
 #include <chrono>
 #include <memory>
+#include <optional>
+#include <string>
 #include <string_view>
 
 namespace yuzu::certificates_discover {
@@ -48,32 +50,96 @@ template <class Expired>
     return status != "invalid" && status != "internal_error";
 }
 
-/// The release of the held leg when a walk call ends, as a destructor: built right after the call took the walk slot,
-/// it drops the leg unless settle() was told a slice left a pass to continue (so a slice that throws drops it too),
-/// and does nothing for a call that does not own the slot. The call that owns the slot is the only one that may touch
-/// the leg (certificates_plugin.cpp), and shutdown builds one with no slice to settle.
-class HeldLegRelease {
+/// Whether a slice that answered `status` leaves the carried rest of a read for the next call: the answer is one that
+/// may continue and it carries a cursor (`continues`), the key the carry is kept under.
+[[nodiscard]] constexpr bool leaves_carry_to_continue(std::string_view status, bool continues) noexcept {
+    return continues && leaves_pass_to_continue(status);
+}
+
+/// The release of a kept holder when a call ends, as a destructor: built right after the call took the slot the holder
+/// belongs to, it drops what the holder keeps unless settle() was told the slice left something to continue (so a slice
+/// that throws drops it too), and does nothing for a call that does not own the slot. The call that owns the slot is the
+/// only one that may touch the holder (certificates_plugin.cpp), and shutdown builds one with no slice to settle.
+/// `Holder` is a `fs_walk::KeptLeg`.
+template <class Holder>
+class KeptRelease {
 public:
-    /// `drop_now`: the call that found the held leg expired, or that starts a new pass, drops it here, at
-    /// construction, so no hand-written release stands beside the guard.
-    HeldLegRelease(HeldLeg& held, bool owns_slot, bool drop_now = false) noexcept : held_(held), owns_(owns_slot) {
+    /// `drop_now`: the call that found the holder expired, or that starts a new pass, drops it here, at construction, so
+    /// no hand-written release stands beside the guard.
+    KeptRelease(Holder& held, bool owns_slot, bool drop_now = false) noexcept : held_(held), owns_(owns_slot) {
         if (drop_now)
             held_.drop();
     }
-    HeldLegRelease(const HeldLegRelease&) = delete;
-    HeldLegRelease& operator=(const HeldLegRelease&) = delete;
-    ~HeldLegRelease() {
+    KeptRelease(const KeptRelease&) = delete;
+    KeptRelease& operator=(const KeptRelease&) = delete;
+    ~KeptRelease() {
         if (owns_ && !keep_)
             held_.drop();
     }
 
-    /// The slice ended with the answer `status`.
-    void settle(std::string_view status) noexcept { keep_ = leaves_pass_to_continue(status); }
+    /// The slice left something for the next call to continue (`keep`), or did not.
+    void settle(bool keep) noexcept { keep_ = keep; }
 
 private:
-    HeldLeg& held_;
+    Holder& held_;
     bool owns_;
     bool keep_{false};
+};
+
+/// The release of the held walker leg: kept when the slice's answer leaves a pass to continue.
+class HeldLegRelease : public KeptRelease<HeldLeg> {
+public:
+    using KeptRelease::KeptRelease;
+
+    /// The slice ended with the answer `status`.
+    void settle(std::string_view status) noexcept { KeptRelease::settle(leaves_pass_to_continue(status)); }
+};
+
+/// What a slice of `discover`, `scan` or `walk` keeps of the read it ended inside of (certificates_carry.hpp), one holder
+/// per action, kept under the digest of the cursor token the answer ended with. Like the walker leg it is touched only by
+/// the call that holds the action's slot and by shutdown, and the next call that finds it unused for kWalkHeldIdleLimit
+/// drops it (ADR-3008 forbids a timer thread that would do it sooner): until then it holds up to kMaxCarryBytes of what the
+/// slice read, in wiping buffers.
+using CarryHolder = ::yuzu::shared::fs_walk::KeptLeg<CarriedChunk>;
+
+[[nodiscard]] inline CarryHolder& discover_carry() {
+    static CarryHolder held{kWalkHeldIdleLimit};
+    return held;
+}
+[[nodiscard]] inline CarryHolder& scan_carry() {
+    static CarryHolder held{kWalkHeldIdleLimit};
+    return held;
+}
+[[nodiscard]] inline CarryHolder& walk_carry() {
+    static CarryHolder held{kWalkHeldIdleLimit};
+    return held;
+}
+
+/// The driver's view of a CarryHolder: the carry under a key is handed over once, and every other key finds nothing and
+/// forgets what the holder kept (KeptLeg replaces the leg of another key).
+class HeldCarry final : public CarrySlot {
+public:
+    explicit HeldCarry(CarryHolder& held) noexcept : held_(held) {}
+
+    [[nodiscard]] std::optional<CarriedChunk> take(const std::string& key) override {
+        CarriedChunk& at = held_.take(key, CarryHolder::Clock::now(), [] { return CarriedChunk{}; });
+        std::optional<CarriedChunk> out;
+        if (!at.items.empty()) // a leg made for a key the holder did not keep is empty
+            out.emplace(std::move(at));
+        return out;
+    }
+    void keep(const std::string& key, CarriedChunk&& carried) override {
+        bool made = false;
+        CarriedChunk& at = held_.take(key, CarryHolder::Clock::now(), [&] {
+            made = true;
+            return std::move(carried);
+        });
+        if (!made) // the holder already stood under this key: what it held is replaced
+            at = std::move(carried);
+    }
+
+private:
+    CarryHolder& held_;
 };
 
 } // namespace yuzu::certificates_discover
@@ -194,7 +260,9 @@ template <class PosixOf>
         });
         return *static_cast<const fsw::PosixFs*>(leg.get());
     };
-    return detail::posix_file_leg(std::move(posix_of), std::move(mounts), std::move(stop));
+    FileLeg leg = detail::posix_file_leg(std::move(posix_of), std::move(mounts), std::move(stop));
+    leg.keeps_pass = true; // the PosixFs the holder keeps continues the pass a cut page was reading
+    return leg;
 }
 
 } // namespace yuzu::certificates_discover
