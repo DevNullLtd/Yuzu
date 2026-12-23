@@ -3793,3 +3793,162 @@ TEST_CASE("standing: a bridge that goes mid-slice with the store refusing writes
     CHECK(rec->gaps.at("slice_lost") == 300'000);
     CHECK(rec->open.size() == 1); // only the new bridge's own slice
 }
+
+// ── Standing collectors: the result action ───────────────────────────────────
+
+namespace {
+
+standing::DayRecord day_with(std::initializer_list<std::pair<const std::string, std::uint64_t>> ms) {
+    standing::DayRecord rec;
+    rec.ms = ms;
+    return rec;
+}
+
+void seed_day(yuzu::test::FakeJournalStore& store, const std::string& key, const std::string& body) {
+    REQUIRE(store.set(std::string{kBridgeKvNamespace}, key, body));
+}
+
+/// The result once its lines satisfy `ready`: the bridge thread's pass is asynchronous.
+template <class Pred> RouteReply tick_result_when(Harness& h, Pred ready, std::vector<YuzuParam> params = {}) {
+    RouteReply reply;
+    REQUIRE(yuzu::test::spin_until([&] { reply = h.tick_result(params); return ready(reply); }, kHang));
+    return reply;
+}
+
+} // namespace
+
+TEST_CASE("standing result: off and empty is a complete answer", "[session_bridge][standing]") {
+    Harness h;
+    const auto reply = h.tick_result();
+    CHECK(reply.rc == 0);
+    CHECK(reply.lines == std::vector<std::string>{"state|off|0"});
+    CHECK(reply.status == YUZU_RESULT_STATUS_OK);
+    CHECK(reply.completeness == YUZU_RESULT_COMPLETENESS_FULL);
+}
+
+TEST_CASE("standing result: on, one session collecting, rows after a slice", "[session_bridge][standing]") {
+    Harness h;
+    REQUIRE(h.tick_on().rc == 0);
+    const auto collecting = tick_result_when(h, [](const RouteReply& r) { return has_line(r, "session|1|collecting"); });
+    CHECK(collecting.lines == std::vector<std::string>{"state|on|1800000000", "session|1|collecting"});
+    CHECK(collecting.status == YUZU_RESULT_STATUS_OK);
+
+    const auto pipe = h.backend->pipe(0);
+    advance(300s);
+    send_slice(pipe, run_of(pipe, 0), {"foreground|notepad.exe|250000", "unobserved|secure_desktop|5000"});
+    const auto rows = tick_result_when(h, [](const RouteReply& r) {
+        return has_line(r, std::string{"foreground|2027-01-15|"} + kSidA + "|notepad.exe|250");
+    });
+    CHECK(has_line(rows, std::string{"unobserved|2027-01-15|"} + kSidA + "|secure_desktop|5"));
+    CHECK(rows.status == YUZU_RESULT_STATUS_OK); // a slice running behind it is not a gap
+}
+
+TEST_CASE("standing result: the days window and its bounds", "[session_bridge][standing]") {
+    Harness h{one_user(), {}, [](yuzu::test::FakeJournalStore& store) {
+                  for (const char* day : {"20270115", "20270114", "20270113", "20270112"})
+                      seed_day(store, tick_day_key(kSidA, day),
+                               standing::day_record_to_json(day_with({{"foreground|a.exe", 2000}})));
+              }};
+    const auto count_days = [&](std::vector<YuzuParam> params) {
+        const auto reply = h.tick_result(params);
+        return std::ranges::count_if(reply.lines, [](const std::string& l) { return l.starts_with("foreground|"); });
+    };
+    CHECK(count_days({}) == 1); // today
+    CHECK(count_days({{"days", "3"}}) == 3);
+    CHECK(count_days({{"days", "31"}}) == 4);
+    for (const char* bad : {"0", "32", "-1", "+3", "x", "", "1.5"}) {
+        const auto reply = h.tick_result({{"days", bad}});
+        CHECK(reply.rc == 1);
+        CHECK(reply.lines == std::vector<std::string>{"error|bad_param|days"});
+        CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    }
+    CHECK(h.tick_result({{"days", "2"}, {"days", "3"}}).rc == 1); // a repeated parameter
+    CHECK(h.tick_result({{"day", "2"}}).rc == 1);                 // another parameter
+}
+
+TEST_CASE("standing result: an unreadable record, a marker nobody settled and a store failure",
+          "[session_bridge][standing]") {
+    Harness h{one_user(), {}, [](yuzu::test::FakeJournalStore& store) {
+                  seed_day(store, tick_day_key(kSidA, "20270114"), "not json");
+                  standing::DayRecord marked;
+                  marked.open[1] = 1'800'000'000 - 3600;
+                  seed_day(store, tick_day_key(kSidB, "20270115"), standing::day_record_to_json(marked));
+              }};
+    const auto reply = h.tick_result({{"days", "2"}});
+    CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(reply.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(has_line(reply, std::string{"gap|2027-01-14|"} + kSidA + "|unreadable|0"));
+    CHECK(has_line(reply, std::string{"gap|2027-01-15|"} + kSidB + "|slice_lost|300")); // no run: lost
+
+    h.store.on_get_entry = [](std::string_view plugin, std::string_view key)
+        -> std::optional<yuzu::test::FakeJournalStore::ReadResult> {
+        if (plugin == "__bridge__" && key.starts_with("usage/"))
+            return std::unexpected(yuzu::agent::KvStoreError{"disk"});
+        return std::nullopt;
+    };
+    const auto failed = h.tick_result({{"days", "2"}});
+    CHECK(failed.rc == 1);
+    CHECK(failed.status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    CHECK(failed.provenance == "bridge:store_unavailable");
+    h.store.on_get_entry = nullptr;
+}
+
+TEST_CASE("standing result: a capped answer says so", "[session_bridge][standing]") {
+    standing::DayRecord big;
+    for (int i = 0; i < 256; ++i)
+        big.ms["foreground|app" + std::to_string(1000 + i)] = 1000;
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  for (const char* day : {"20270115", "20270114", "20270113", "20270112", "20270111",
+                                          "20270110", "20270109", "20270108", "20270107", "20270106",
+                                          "20270105", "20270104", "20270103", "20270102", "20270101",
+                                          "20261231", "20261230"})
+                      seed_day(store, tick_day_key(kSidA, day), standing::day_record_to_json(big));
+              }};
+    const auto reply = h.tick_result({{"days", "17"}});
+    CHECK(reply.lines.size() == standing::kMaxResultRows);
+    CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(reply.provenance == "bridge:result_capped");
+}
+
+TEST_CASE("standing result: a failed listing and a refused user are shown", "[session_bridge][standing]") {
+    SECTION("listing") {
+        Harness h{SessionListing{ListingState::unavailable, {}}};
+        REQUIRE(h.tick_on().rc == 0);
+        const auto reply = tick_result_when(h, [](const RouteReply& r) { return has_line(r, "listing|unavailable"); });
+        CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK(reply.provenance == "bridge:sessions_unavailable");
+    }
+    SECTION("the 33rd user of a day") {
+        Harness h{one_user(), {}, [](yuzu::test::FakeJournalStore& store) {
+                      for (int i = 0; i < 32; ++i)
+                          seed_day(store, tick_day_key(("S-1-5-21-9-9-9-" + std::to_string(2000 + i)).c_str()),
+                                   standing::day_record_to_json({}));
+                  }};
+        REQUIRE(h.tick_on().rc == 0);
+        const auto reply = tick_result_when(h, [](const RouteReply& r) { return has_line(r, "session|1|user_cap"); });
+        CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK(reply.provenance == "bridge:rows_limited");
+    }
+}
+
+TEST_CASE("standing result: a session whose store write failed reads store_failed, then collecting again",
+          "[session_bridge][standing]") {
+    UsageWrites writes;
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) { writes.attach(store); }};
+    writes.always = true;
+    REQUIRE(h.tick_on().rc == 0);
+    const auto reply = tick_result_when(h, [](const RouteReply& r) { return has_line(r, "session|1|store_failed"); });
+    CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    writes.always = false;
+    advance(5s);
+    h.bridge->poke();
+    tick_result_when(h, [](const RouteReply& r) { return has_line(r, "session|1|collecting"); });
+}
+
+TEST_CASE("standing result: a survey's result action still answers by selector", "[session_bridge][standing]") {
+    Harness h;
+    const auto reply = h.result({{"stream_id", "00000000000000000000000000000001"}});
+    CHECK(reply.lines.front() == "stream_id|00000000000000000000000000000001");
+    CHECK(has_line(reply, "state|not_found"));
+    CHECK(h.result({}).rc == 1); // no selector: the survey's own bad request
+}

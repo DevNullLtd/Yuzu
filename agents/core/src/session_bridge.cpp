@@ -471,6 +471,7 @@ struct SessionBridge::Impl {
     RouteReply result(const RouteRequest& request);
     RouteReply cancel(const RouteRequest& request);
     RouteReply standing_switch(const RouteRequest& request, const YuzuSessionCollector& collector);
+    RouteReply standing_result(const RouteRequest& request, const YuzuSessionCollector& collector);
     standing::WriteResult write_day_record_locked(const std::string& key, const standing::DayRecord& rec);
     std::expected<standing::DayRecord, ReadError> read_day_record_locked(const std::string& key);
     bool delete_key_locked(const std::string& key);
@@ -2236,6 +2237,10 @@ RouteReply SessionBridge::Impl::not_found(const stream::Selector& sel) const {
 }
 
 RouteReply SessionBridge::Impl::result(const RouteRequest& request) {
+    const SessionDeclarations decl = session_declarations(request.descriptor);
+    if (const auto* c = find_collector_for_action(decl, request.action, kHostSessionOs);
+        c != nullptr && is_standing_collector(decl, *c))
+        return standing_result(request, *c);
     const auto sel = stream::parse_selector(request.params);
     if (!sel)
         return bad_request_reply("give stream_id or survey_command_id");
@@ -2264,6 +2269,50 @@ RouteReply SessionBridge::Impl::result(const RouteRequest& request) {
         }
     }
     return reply;
+}
+
+/// The result action of a standing collector: the switch, the sessions, the days asked for and
+/// every gap. What it needs from memory is copied under smu; the records are read outside it (one
+/// store write is atomic, so a read beside a fold sees the old record or the new one).
+RouteReply SessionBridge::Impl::standing_result(const RouteRequest& request,
+                                                const YuzuSessionCollector& collector) {
+    const auto days = standing::parse_days(request.params);
+    if (!days)
+        return {1, {"error|bad_param|days"}, YUZU_RESULT_STATUS_CONSTRAINED,
+                YUZU_RESULT_COMPLETENESS_PARTIAL, "bridge:bad_request"};
+    const std::string name = standing::collector_name(request.descriptor->name, collector.name);
+    standing::View view;
+    std::vector<std::pair<std::string, standing::UsageKey>> keys;
+    {
+        std::unique_lock lock(smu);
+        if (!await_loaded(lock, now() + kStoreWait))
+            return store_unavailable_reply();
+        if (const auto it = standing_wanted.find(name); it != standing_wanted.end())
+            view.wanted = it->second;
+        view.listing = standing_listing;
+        for (const auto& row : standing_sessions)
+            if (row.run.collector == name)
+                view.sessions.push_back(row);
+        for (const auto& [id, slice] : standing_live)
+            if (slice.key.collector == name)
+                view.live.insert({slice.day, slice.user_key, slice.key.session_id});
+        const auto window = standing::window_days(env.wall(), *days);
+        for (const auto& [key, entry] : usage_index)
+            if (entry.key.name == name && std::ranges::find(window, entry.key.day) != window.end())
+                keys.emplace_back(key, entry.key);
+    }
+    std::vector<standing::StoredDay> stored;
+    for (auto& [key, parts] : keys) {
+        const auto body = store.get_entry(kBridgeKvNamespace, key);
+        if (!body) {
+            count(BridgeEvent::store_failed);
+            return store_unavailable_reply(); // never an empty success
+        }
+        if (!*body)
+            continue; // purged since the index was read
+        stored.push_back({std::move(parts), standing::day_record_from_json(**body)});
+    }
+    return standing::render(view, std::move(stored));
 }
 
 /// The ONE call that stores a day record, under smu. Every cap is decided here, before anything is

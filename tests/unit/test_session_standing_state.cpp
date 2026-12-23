@@ -600,9 +600,13 @@ TEST_CASE("render: a gap, an unsettled marker, a failed listing or a not_reachab
     CHECK(reply.lines.back() == "gap|2027-01-15|uid:501|slice_lost|300");
     CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
     auto live = view_on();
-    live.live_sessions = {4};
+    live.live = {{"20270115", "uid:501", 4}};
     reply = standing::render(live, {stored("20270115", "uid:501", marked)});
     CHECK(reply.status == YUZU_RESULT_STATUS_OK);
+    // A slice running for another user's record, or another day's, covers nothing here.
+    live.live = {{"20270115", "uid:502", 4}, {"20270114", "uid:501", 4}};
+    reply = standing::render(live, {stored("20270115", "uid:501", marked)});
+    CHECK(reply.lines.back() == "gap|2027-01-15|uid:501|slice_lost|300");
 
     // An unreadable record, never an empty answer.
     reply = standing::render(view_on(), {stored("20270115", "uid:501", std::nullopt)});

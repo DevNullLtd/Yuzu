@@ -722,12 +722,21 @@ struct StoredDay {
     std::optional<DayRecord> rec;
 };
 
+/// A slice that is running: the record it will fold into (its start day and user) and its session.
+struct LiveRef {
+    std::string day;
+    std::string user_key;
+    std::uint32_t session_id{0};
+
+    auto operator<=>(const LiveRef&) const = default;
+};
+
 /// What the read says besides the stored days.
 struct View {
     std::optional<Wanted> wanted;                    ///< the switch
     ListingState listing{ListingState::usable};      ///< the last listing
     std::vector<SessionRow> sessions;                ///< this collector's, from the last plan
-    std::set<std::uint32_t> live_sessions;           ///< sessions with a slice running
+    std::set<LiveRef> live;                          ///< slices running, by the record each folds into
 };
 
 [[nodiscard]] inline std::string dashed_day(std::string_view day) {
@@ -781,7 +790,11 @@ struct View {
                       name.substr(bar + 1) + "|" + std::to_string(ms / 1000)))
                 break;
         }
-        const std::uint64_t unsettled = unsettled_ms(*stored.rec, view.live_sessions);
+        std::set<std::uint32_t> running; // a marker is lost only when no slice for ITS record is running
+        for (const auto& ref : view.live)
+            if (ref.day == stored.key.day && ref.user_key == stored.key.user_key)
+                running.insert(ref.session_id);
+        const std::uint64_t unsettled = unsettled_ms(*stored.rec, running);
         for (const auto reason : kGapReasonNames) {
             const auto it = stored.rec->gaps.find(std::string{reason});
             std::uint64_t ms = it == stored.rec->gaps.end() ? 0 : it->second;
