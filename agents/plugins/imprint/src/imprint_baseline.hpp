@@ -51,7 +51,8 @@ struct GapCoverage {
 };
 
 /// The coverage row of a walk gap. A mount the walk is told not to enter and a cloud placeholder are
-/// excluded (a policy, not a fault); every other cause is a failure to read what the walk wanted.
+/// excluded, and so is the agent's own secret (a policy, not a fault); every other cause is a failure to read
+/// what the walk wanted.
 /// No default: a cause added to the walker fails to compile here until it is mapped.
 [[nodiscard]] constexpr GapCoverage coverage_of(yuzu::shared::file_search::GapCause cause) noexcept {
     using yuzu::shared::file_search::GapCause;
@@ -59,6 +60,7 @@ struct GapCoverage {
     switch (cause) {
     case GapCause::network_mount:
     case GapCause::private_namespace:
+    case GapCause::reserved:
         return {CoverageKind::excluded, to_token(cause)};
     case GapCause::dataless:
         return {CoverageKind::excluded, kReasonPlaceholder.data()}; // a literal: NUL-terminated
@@ -72,6 +74,10 @@ struct GapCoverage {
     case GapCause::match_cap:
     case GapCause::reparse_unknown:
     case GapCause::version_unreadable:
+    case GapCause::hash_unreadable:
+    case GapCause::hash_too_large:
+    case GapCause::hash_timed_out:
+    case GapCause::hash_busy:
         return {CoverageKind::failed, to_token(cause)};
     }
     return {CoverageKind::failed, "unknown"};
@@ -397,6 +403,9 @@ struct DigestOutcome {
 /// A digest batch ends between files after this long, and holds at most this many files.
 inline constexpr std::chrono::milliseconds kDigestBatchWindow{10'000};
 inline constexpr int64_t kDigestBatchFiles = 32;
+/// The files a cut lookup batch leaves waiting that a step keeps to hash at its next free turn: no more than a batch
+/// holds, so the list is bounded like every queue of this plugin (ADR-3019 D6). A file past it waits for the pass.
+inline constexpr std::size_t kRehashLeftMax = static_cast<std::size_t>(kDigestBatchFiles);
 static_assert(kDigestBatchWindow < yuzu::shared::file_search::kMaxSlice);
 
 /// The one pacing value of this plugin's reads: the listing governor, the hash worker's pacer and the stretch of a
@@ -694,6 +703,9 @@ struct StepState {
     std::optional<yuzu::shared::file_search::Clock::time_point> pass_ended_at;
     BaselineNote note{BaselineNote::starting};
     LookupQueue* lookups{nullptr}; ///< set by the owner of the queue; the step only reads from it
+    /// The file rows a cut lookup batch ended on, each waiting for a hash and listed once, in memory only: a restart
+    /// leaves them to the digest pass, which a fresh load runs at once. Never longer than kRehashLeftMax.
+    std::vector<int64_t> rehash_left;
     TagKeyHold tag_key;
     TagKeyCell* tag_key_cell{nullptr}; ///< set by the owner; where the key's state is published (null: nowhere)
 };
