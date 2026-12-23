@@ -2323,6 +2323,7 @@ if build_server
       'unit/server/test_outbound_submitter_authority.cpp', # outbound REST engine (PR 1.8): the send-time submitter check over fakes (no PG)
       'unit/server/test_outbound_submitter_authority_reads.cpp', # outbound REST engine (PR 1.8): the production reads behind that check over a real AuthDB + RbacStore, [pg][auth_db][outbound_authority_reads]
       'unit/server/test_outbound_backoff.cpp', # outbound REST engine (PR 1.7): retry delay (pure, no PG)
+      'unit/server/test_outbound_circuit_breaker.cpp', # outbound REST engine (PR 2.2): circuit breaker (pure, no PG)
       'unit/server/test_outbound_send_pacer.cpp', # outbound REST engine (PR 1.7): per-connection spacing (pure, no PG)
       'unit/server/test_outbound_quota_groups.cpp', # outbound REST engine (PR 2.1): quota group holds, learned budgets, tickets, bounds (pure, no PG)
       'unit/server/test_outbound_audit_reconciler.cpp', # outbound REST engine (PR 1.7): audit_owed reconciler over a fake store (no PG)
@@ -5637,6 +5638,17 @@ test('outbound REST engine seam lexical gate (PR 1.1a)',
 test('outbound REST engine retention lexical gate (PR 1.10)',
   _python3_test,
   args: [files('test_outbound_retention_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# The outbound circuit breaker (PR 2.2): the breaker files are a pure leaf (no I/O, no clock read,
+# no thread), its defaults and names are pinned, and the sender admits each send through it before
+# the send intent and leaves open connections out of the claim. Lexical; carries its own mutation
+# self-tests.
+test('outbound REST engine circuit breaker lexical gate (PR 2.2)',
+  _python3_test,
+  args: [files('test_outbound_circuit_breaker_lexical.py')],
   suite: 'docs',
   timeout: 60,
 )
