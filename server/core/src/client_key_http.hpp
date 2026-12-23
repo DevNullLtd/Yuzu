@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 
 namespace yuzu::server::client_key {
 
@@ -117,15 +118,20 @@ inline void log_client_key_posture(const TrustedProxyConfig& cfg, bool lockout_a
     else if (reserved > 0 || lockout_active)
         spdlog::warn("Login client key: no trusted proxy configured; every client is its TCP peer "
                      "(IPv6 on its /64). Behind a proxy, load balancer or NAT all users share one "
-                     "key, and behind a proxy on this host every client is loopback, so every "
-                     "client counts as a reserved source: set --auth-trusted-proxy-cidr and "
-                     "--auth-trusted-proxy-count if there is one. Ignore this if clients connect "
-                     "to this server directly.");
+                     "key{}: set --auth-trusted-proxy-cidr and --auth-trusted-proxy-count if there "
+                     "is one. Ignore this if clients connect to this server directly.",
+                     is_reserved_peer("127.0.0.1", cfg) || is_reserved_peer("::1", cfg)
+                         ? ", and behind a proxy on this host every client is loopback, so every "
+                           "client counts as a reserved source"
+                         : "");
     else
         spdlog::info("Login client key: no trusted proxy configured; every client is its TCP peer "
                      "(IPv6 on its /64).");
-    spdlog::info("Reserved sources (--auth-reserved-source-cidr): {} range(s){}", reserved,
-                 reserved == 0 ? "; no address keeps login capacity of its own" : "");
+    std::string list;
+    for (const auto& entry : cfg.reserved_sources().entries())
+        list += (list.empty() ? "" : ", ") + entry;
+    spdlog::info("Reserved sources (--auth-reserved-source-cidr): {} range(s): {}", reserved,
+                 reserved == 0 ? "none, so no address keeps login capacity of its own" : list);
 }
 
 /// At most one WARN per 60 s: a trusted, reserved peer sent no X-Forwarded-For entry.

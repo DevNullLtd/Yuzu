@@ -43,8 +43,9 @@
 namespace yuzu::server {
 
 /// Most concurrent break-glass attempts process-wide (the lane is min(this, cap/4), so 1 on
-/// pools of 10-15 workers and 4 from a pool of 64). The lane, taken per source address and
-/// non-blocking, IS the bound on concurrent break-glass guesses; there is no second gate.
+/// pools of 10-15 workers and 4 from a pool of 64). This lane, taken per source address and
+/// non-blocking, plus the reserved lane for reserved sources (kReservedLaneSlots, no per-source
+/// limit), bounds concurrent break-glass guesses; there is no second gate.
 inline constexpr int kBreakGlassLaneMax = 4;
 /// Slots of the reserved-source lane, on top of the cap.
 inline constexpr int kReservedLaneSlots = 2;

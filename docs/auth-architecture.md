@@ -2125,7 +2125,7 @@ account policy)"* — this ships **both** halves.
   places from the right (the NUMBER of proxies, 1 = the last entry; the gateway's
   `trusted_hops` is 0-based, which is why this flag is not called `hops`); entries to
   its left are never examined. A trusted peer's missing or short claim, or an empty or
-  non-IP selected entry, is the single `unattributed` bucket, NEVER the proxy's own address. A peer
+  non-IP selected entry, is the single `unattributed` bucket, NEVER the proxy's own address (the one exception is a reserved proxy that sends no header, below). A peer
   outside the list is keyed on itself (counted `untrusted_source`) and its claim ignored.
   Boot validation (`TrustedProxyConfig::make`, called in `main.cpp` and again in
   `server.cpp`): the count and the CIDRs come together, no `0.0.0.0/0` or `::/0`, count at most 16 (a range wider than /16 or /48 is a boot WARN).

@@ -24,7 +24,8 @@
 ///   - An unusable claim from a trusted peer (no header, too few entries, or a SELECTED entry
 ///     that is empty or not a bare address) is the single `kUnattributed` bucket. A trailing
 ///     comma adds an empty entry, which counts as one place. The bucket is NEVER
-///     the proxy's own address: that would vouch for the proxy as the client.
+///     the proxy's own address: that would vouch for the proxy as the client (one exception: see
+///     RESERVED SOURCES).
 ///
 /// RESERVED SOURCES (#10879). `ReservedSources` is a boot-time list of addresses (loopback by
 /// default, plus any management ranges the operator names) that are not squeezed out when the
@@ -368,6 +369,16 @@ struct Net {
     return true;
 }
 
+/// 127.0.0.0/8 or ::1.
+[[nodiscard]] inline bool is_loopback(const Ip& a) {
+    if (a.v4)
+        return a.b[0] == 127;
+    for (std::size_t k = 0; k < 15; ++k)
+        if (a.b[k] != 0)
+            return false;
+    return a.b[15] == 1;
+}
+
 } // namespace detail
 
 /// The boot-time reserved-source list (#10879). Default-constructed: nothing is reserved.
@@ -375,6 +386,8 @@ class ReservedSources {
 public:
     [[nodiscard]] bool empty() const noexcept { return nets_.empty(); }
     [[nodiscard]] std::size_t network_count() const noexcept { return nets_.size(); }
+    /// The accepted entries as configured, for the boot log.
+    [[nodiscard]] const std::vector<std::string>& entries() const noexcept { return entries_; }
     [[nodiscard]] bool contains(const detail::Ip& a) const {
         for (const auto& n : nets_)
             if (detail::net_contains(n, a))
@@ -404,12 +417,14 @@ public:
                                        "' is too wide: the widest accepted range is /16 (IPv4) "
                                        "or /48 (IPv6)");
             r.nets_.push_back(*net);
+            r.entries_.push_back(std::string(detail::trim(raw)));
         }
         return r;
     }
 
 private:
     std::vector<detail::Net> nets_;
+    std::vector<std::string> entries_;
 };
 
 /// Boot-time trusted-proxy configuration. Default: none trusted (every peer keyed on itself).
@@ -532,7 +547,12 @@ template <class XffFn>
     detail::Ip c;
     if (!detail::parse_ip(detail::trim(entry), c))
         return {std::string(kUnattributed), Note::kBadClaim};
-    return keyed(c, Note::kOk);
+    Result r = keyed(c, Note::kOk);
+    // A loopback address is reserved only when the connection is loopback too: a remote proxy
+    // cannot have a client on this host, so such a claim is a header the client wrote.
+    if (detail::is_loopback(c) && !detail::is_loopback(p))
+        r.reserved = false;
+    return r;
 }
 
 /// `resolve_client_key(peer, xff_header, TrustedProxyConfig)`: the string-header form.

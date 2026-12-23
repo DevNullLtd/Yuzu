@@ -758,7 +758,7 @@ TEST_CASE("reserved sources: boot validation", "[client_key][10879]") {
     CHECK(ReservedSources::make({"none"}).value().empty());
     CHECK(ReservedSources::make({"10.1.0.0/16", "2001:db8:5::/48", "192.0.2.7"}).has_value());
     CHECK(ReservedSources::make({"127.0.0.0/8"}).has_value()); // the loopback exception
-    for (const char* bad : {"10.0.0.0/15", "0.0.0.0/0", "::/0", "2001:db8::/47", "126.0.0.0/7",
+    for (const char* bad : {"10.0.0.0/15", "0.0.0.0/0", "::/0", "2001:db8::/47", "126.0.0.0/7", "127.0.0.0/7", "127.0.0.0/1",
                             "::/8", "10.0.0.1/33", "example.org", "", "10.0.0.0/"}) {
         INFO(bad);
         CHECK_FALSE(ReservedSources::make({bad}).has_value());
@@ -771,6 +771,12 @@ TEST_CASE("reserved sources: the login bucket judges the resolved client", "[cli
     const auto cfg = with_reserved(kDefaultReserved, {"127.0.0.1"}, 1);
     CHECK_FALSE(resolve_client_key("127.0.0.1", "198.51.100.1", cfg).reserved);
     CHECK(resolve_client_key("127.0.0.1", "127.0.0.1", cfg).reserved); // a local client of it
+    // A loopback claim through a proxy that is not on this host is client-written text.
+    const auto remote_proxy = with_reserved({"127.0.0.0/8", "::1/128"}, {"10.0.0.0/24"}, 1);
+    CHECK_FALSE(resolve_client_key("10.0.0.1", "127.0.0.9", remote_proxy).reserved);
+    CHECK_FALSE(resolve_client_key("10.0.0.1", "::1", remote_proxy).reserved);
+    // A direct peer outside the proxy list keeps the reservation.
+    CHECK(resolve_client_key("127.0.0.1", "", remote_proxy).reserved);
     // Header text from a peer outside the proxy list is never read.
     const auto spoof = resolve_client_key("203.0.113.9", "127.0.0.1", cfg);
     CHECK_FALSE(spoof.reserved);
@@ -808,7 +814,9 @@ TEST_CASE("reserved sources: the API bucket judges the TCP peer and never reads 
     CHECK_FALSE(is_reserved_peer("10.0.0.1", cfg));
     CHECK(is_reserved_peer("::1", cfg));
     // The login bucket, through the same trusted proxy, does read it.
-    CHECK(limiter_key_for(make_req("10.0.0.1", "127.0.0.1"), true, cfg).reserved);
+    const auto mgmt = with_reserved({"192.0.2.0/24"}, {"10.0.0.0/24"}, 1);
+    CHECK(limiter_key_for(make_req("10.0.0.1", "192.0.2.5"), true, mgmt).reserved);
+    CHECK_FALSE(limiter_key_for(make_req("10.0.0.1", "192.0.2.5"), false, mgmt).reserved);
 }
 
 TEST_CASE("reserved sources: an unseen reserved address is admitted with the limiters at their cap",

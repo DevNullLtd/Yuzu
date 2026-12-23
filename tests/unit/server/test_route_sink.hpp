@@ -206,7 +206,7 @@ public:
     /// pre-routing resolved.
     std::function<void(const httplib::Request&)> pre_routing;
 
-    /// The TCP peer every dispatched request reports (empty, as before a test sets it).
+    /// The TCP peer every dispatched request reports (empty until a test sets it).
     std::string peer_addr;
 
     /// Sent with every dispatch before per-call headers (which override by name).

@@ -39,7 +39,7 @@ def read(name):
 
 def strip_comments(t):
     # Literals are matched too and kept: a "/static/*" string must not open a block comment.
-    pat = r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'"""
+    pat = r"""(?<=[0-9A-Fa-f])'(?=[0-9A-Fa-f])|//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'"""
     return re.sub(pat, lambda m: "" if m.group(0).startswith("/") else m.group(0), t, flags=re.S)
 
 
@@ -53,7 +53,8 @@ def check(files):
     flat_a = re.sub(r"\s+", " ", a)
     if len(re.findall(r"\.try_acquire\(", a)) != 2:
         errs.append("auth_routes.cpp must have exactly two try_acquire calls (reserved lane, then the class)")
-    if not re.search(r'if \(client\.reserved && \(route == "login" \|\| route == "mfa_recovery"\)\) \{ '
+    if not re.search(r'if \(client\.reserved && \(route == "login" \|\| \(route == "mfa_recovery" && '
+                     r"cls == Pbkdf2Class::kUnauthenticated\)\)\) \{ "
                      r"if \(auto extra = pbkdf2_budget_\.try_acquire\(Pbkdf2Class::kReserved\); "
                      r"extra\.ok\(\)\) return extra; \} auto slot = pbkdf2_budget_\.try_acquire\(cls,", flat_a):
         errs.append("acquire_pbkdf2 must try the reserved lane for a reserved login / recovery hash, "
@@ -103,7 +104,7 @@ def check(files):
         errs.append("the reserved list must be set on the config before the limiter and AuthRoutes copy it")
     if "client_key::ReservedSources::make(cfg_.auth_reserved_source_cidrs)" not in fs:
         errs.append("server.cpp must build the reserved list from cfg_.auth_reserved_source_cidrs")
-    if not re.search(r'add_option\("--auth-reserved-source-cidr", cfg\.auth_reserved_source_cidrs,', files["main.cpp"]):
+    if not re.search(r'add_option\("--auth-reserved-source-cidr", cfg\.auth_reserved_source_cidrs,', strip_comments(files["main.cpp"])):
         errs.append("main.cpp must bind --auth-reserved-source-cidr to cfg.auth_reserved_source_cidrs")
     if not re.search(r"take_overflow_count\(\)", s) or not re.search(r"counter\(\s*\"yuzu_rate_limiter_overflow_total\"\s*,\s*\{\{\"limiter\",\s*name\}\}\s*\)\s*\.increment\(\s*static_cast<double>\(\s*over\s*\)\s*\)", s):
         errs.append("the 15 s sweep must call take_overflow_count() and publish yuzu_rate_limiter_overflow_total")
@@ -170,7 +171,8 @@ def main():
         "set out of order": ("server.cpp", "reserved_login_rate_limiter_,\n                                                       reserved_api_rate_limiter_};", "reserved_api_rate_limiter_,\n                                                       reserved_login_rate_limiter_};"),
         "probe ignores reservedness": ("server.cpp", "client_key::is_reserved_peer(req.remote_addr, client_key_cfg_)", "false"),
         "reserved lane never tried": ("auth_routes.cpp", "client.reserved && (route", "false && (route"),
-        "recovery route left out": ("auth_routes.cpp", ' || route == "mfa_recovery"))', "))"),
+        "recovery route left out": ("auth_routes.cpp", 'route == "mfa_recovery" &&', "false &&"),
+        "step-up takes the reserved lane": ("auth_routes.cpp", "cls == Pbkdf2Class::kUnauthenticated))) {", "true))) {"),
         "reserved list not installed": ("server.cpp", "tp->set_reserved_sources(std::move(*reserved));", ""),
         "reserved list not swept": ("server.cpp", "&reserved_login_rate_limiter_}", "&login_rate_limiter_}"),
         "flag bound elsewhere": ("main.cpp", "cfg.auth_reserved_source_cidrs,", "unused,"),

@@ -1221,7 +1221,8 @@ public:
         for (const char* limiter : {"login", "api", "login_reserved", "api_reserved"})
             metrics_.counter("yuzu_rate_limiter_overflow_total", {{"limiter", limiter}});
         metrics_.describe("yuzu_auth_pbkdf2_budget_in_flight_peak",
-                          "Peak password-hash (PBKDF2) slots in use since the previous periodic sweep",
+                          "Peak password-hash (PBKDF2) slots in use since the previous periodic sweep; "
+                          "excludes the 2 reserved-source slots",
                           "gauge");
         metrics_.describe("yuzu_auth_pbkdf2_budget_break_glass_lane",
                           "Concurrent break-glass password attempts allowed (one per source "
