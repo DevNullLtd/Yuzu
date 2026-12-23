@@ -416,6 +416,12 @@ Owner rulings, 2026-12-23. This Update names each clause it changes; a clause no
 
 **The `app_usage` passages (the context list, the Tier B note, and the consumer table row and the text after it in "Relationship to the plugin-parity effort").** Where they call `app_usage` illustrative, or its measurand unspecified or non-binding, ADR-3020 is the specification. `app_usage` foreground time on Windows is a consumer of the bridge: a standing collector named `foreground`, with the switch `foreground_switch`. The table row says Tier B, resident helper; this consumer is served by the on-demand helper, and item (a) of `effective:` is unaffected.
 
+Three clauses elsewhere in this ADR stand as written and are contradicted by this Update. Each is named here, so a reader of the clause finds the ruling:
+
+- **Consequences, the first bullet:** "per-session usage sampling (`app_usage`, whose measurand this ADR does not specify)". The measurand is specified: ADR-3020 D1 names foreground time, attributed per signed-in user.
+- **Decision 1, Tier B residence:** "A measurand that needs a process resident for the whole session (a stream of focus events) is not served by this design and needs its own decision." Foreground time is read by sampling inside a slice, so it needs no resident process; the helper is on demand and leaves when its slices end. A stream of focus events is still not served: ADR-3020 D2 refuses every event hook. A slice that follows another keeps one helper in a session while the collector is on, which is the helper's normal use, not a resident one.
+- **Consumer table, the last sentence:** "The `app_usage` row (resident helper) is not served by an on-demand helper." The `app_usage` foreground consumer is served by the on-demand helper.
+
 **Effective item (e).** Settled by ADR-3020 D4: foreground time is attributed per signed-in user, stored on the device under the account's SID and read only through the operator's single-target `foreground` action. ADR-3018 Decision 15's machine-scope daily-sync source is unchanged and carries no foreground row.
 
 **Window titles.** The commitment that the helper never reads window titles holds for this consumer and is enforced by `tests/test_app_usage_no_window_text_lexical.py`.
