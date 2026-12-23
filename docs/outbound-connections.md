@@ -47,7 +47,7 @@ The destination must be a public address. The same rules apply to the token endp
 - A numeric spelling that the operating system would read as an address (`2852039166`, `127.1`,
   `0xa9fea9fe`) is refused.
 - The store does not look a DNS name up. The REST surface does when it creates a connection or
-  changes its host, and refuses a name with any non-public answer or none
+  changes its host or, for a client-credentials connection, its token host, and refuses a name with any non-public answer or none
   ([user manual](user-manual/outbound-connections.md#the-host-check)). That check is advisory: the
   tier of a connection (`DestinationPolicy::public_only`) is the one a sender must vet every
   resolved address under, at send time.
@@ -136,7 +136,7 @@ the header (RFC 6749 section 2.3.1) are the same text. A client id or secret wit
 character must use `form`, where both are percent-encoded.
 
 **Extra fields** are public constants, stored and returned in the clear: do not put a secret in one.
-A name is 1 to 64 bytes of `A-Z a-z 0-9 . _ -`, with no repeat; a value is 0 to 256 bytes of visible
+A name is 1 to 64 bytes of `A-Z a-z 0-9 . _ -`, with no repeat (two names that differ only in letter case count as a repeat); a value is 0 to 256 bytes of visible
 ASCII and spaces. These names are refused: `grant_type`, `client_id`, `client_secret`, `scope`,
 `refresh_token`, `code`, `username`, `password`, `assertion`, `client_assertion`,
 `client_assertion_type` and `redirect_uri`, and any name that contains `secret`, `password`,

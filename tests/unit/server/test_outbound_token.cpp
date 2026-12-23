@@ -1068,19 +1068,33 @@ private:
     std::vector<std::vector<std::thread>*> groups_;
 };
 
+/// Runs `body` on a test thread so that no exception leaves the thread: an exception sets
+/// `escaped`, which the test thread checks after the join, so a thread that throws fails an
+/// assertion and never reaches `std::terminate`.
+template <class F> void run_caught(std::atomic<bool>& escaped, F&& body) {
+    try {
+        body();
+    } catch (...) {
+        escaped = true;
+    }
+}
+
 /// Runs `n` callers of `acquire(c)` at once and returns their results once `release` was called
 /// after the first transport call began.
 [[nodiscard]] std::vector<std::optional<Result>> run_callers(Rig& rig, Gate& gate,
                                                              const Connection& c, int n) {
     std::vector<std::optional<Result>> results(static_cast<std::size_t>(n));
     std::atomic<int> entered{0};
+    std::atomic<bool> escaped{false};
     std::vector<std::thread> threads;
     ThreadJoiner joiner(&gate);
     joiner.adopt(threads);
     for (int i = 0; i < n; ++i) {
         threads.emplace_back([&, i] {
             ++entered;
-            results[static_cast<std::size_t>(i)].emplace(rig.source->acquire(c));
+            run_caught(escaped, [&] {
+                results[static_cast<std::size_t>(i)].emplace(rig.source->acquire(c));
+            });
         });
     }
     CHECK(wait_for([&] { return entered == n; }));
@@ -1089,6 +1103,7 @@ private:
     gate.release();
     for (auto& t : threads)
         t.join();
+    CHECK_FALSE(escaped.load());
     return results;
 }
 
@@ -1154,7 +1169,10 @@ TEST_CASE("T-TOK single-flight: a caller that waits too long is told to wait, an
         return answer(200, token_json(kToken));
     };
     std::optional<Result> first;
-    std::thread fetcher([&] { first.emplace(rig.source->acquire(make_connection())); });
+    std::atomic<bool> escaped{false};
+    std::thread fetcher([&] {
+        run_caught(escaped, [&] { first.emplace(rig.source->acquire(make_connection())); });
+    });
     ThreadJoiner joiner(&gate);
     joiner.adopt(fetcher);
     REQUIRE(wait_for([&] { return rig.transport.calls == 1; }));
@@ -1172,6 +1190,7 @@ TEST_CASE("T-TOK single-flight: a caller that waits too long is told to wait, an
 
     gate.release();
     fetcher.join();
+    CHECK_FALSE(escaped.load());
     REQUIRE(first.has_value());
     CHECK(first->has_value());
 }
@@ -1185,26 +1204,35 @@ TEST_CASE("T-TOK single-flight: an exception in the call resets the entry and wa
         throw std::runtime_error("transport blew up");
     };
     std::atomic<bool> threw{false};
+    std::atomic<bool> escaped{false};
+    std::atomic<bool> waiter_threw{false};
     std::optional<Result> waiter_result;
     std::thread waiter; // started below; declared here so the joiner is destroyed first
     std::thread fetcher([&] {
-        try {
-            (void)rig.source->acquire(make_connection());
-        } catch (const std::runtime_error&) {
-            threw = true;
-        }
+        run_caught(escaped, [&] {
+            try {
+                (void)rig.source->acquire(make_connection());
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+        });
     });
     ThreadJoiner joiner(&gate);
     joiner.adopt(fetcher);
     joiner.adopt(waiter);
     REQUIRE(wait_for([&] { return rig.transport.calls == 1; }));
-    waiter = std::thread([&] { waiter_result.emplace(rig.source->acquire(make_connection())); });
+    waiter = std::thread([&] {
+        run_caught(waiter_threw,
+                   [&] { waiter_result.emplace(rig.source->acquire(make_connection())); });
+    });
     std::this_thread::sleep_for(100ms);
     gate.release();
     fetcher.join();
     waiter.join();
 
     CHECK(threw.load());
+    CHECK_FALSE(escaped.load());
+    CHECK_FALSE(waiter_threw.load());
     REQUIRE(waiter_result.has_value());
     REQUIRE_FALSE(waiter_result->has_value());
     CHECK(waiter_result->error().kind == TokenFaultKind::Unavailable);
@@ -1236,13 +1264,17 @@ TEST_CASE("T-TOK single-flight: two connections fetch at the same time", "[outbo
     };
     std::optional<Result> a;
     std::optional<Result> b;
-    std::thread ta([&] { a.emplace(rig.source->acquire(make_connection(1))); });
-    std::thread tb([&] { b.emplace(rig.source->acquire(make_connection(2))); });
+    std::atomic<bool> escaped{false};
+    std::thread ta(
+        [&] { run_caught(escaped, [&] { a.emplace(rig.source->acquire(make_connection(1))); }); });
+    std::thread tb(
+        [&] { run_caught(escaped, [&] { b.emplace(rig.source->acquire(make_connection(2))); }); });
     ThreadJoiner joiner;
     joiner.adopt(ta);
     joiner.adopt(tb);
     ta.join();
     tb.join();
+    CHECK_FALSE(escaped.load());
     REQUIRE(a.has_value());
     REQUIRE(b.has_value());
     CHECK(a->has_value());
