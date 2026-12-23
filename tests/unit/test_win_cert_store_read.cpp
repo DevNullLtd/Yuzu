@@ -707,6 +707,21 @@ TEST_CASE("a run of several that no page holds is an empty page with more set, w
     CHECK(win::detail::page_cert_store(ops2, "", 256, 250u << 10, "", 0).items.size() == 2);
 }
 
+TEST_CASE("a first run of several that the page cannot hold is given up at the item that takes it over, the rest is never copied",
+          "[bounded_os_call][agent][cert_store][page_budget]") {
+    constexpr std::size_t kProp = 100u << 10;
+    HeavyStore heavy(kProp, 1);
+    // ten identical certificates at the head of the store, 100 KiB of values each, under a 250 KiB page: the third copy takes the
+    // run to 300 KiB, a run of three that no page holds, so the seven after it are never copied (three property reads, not ten)
+    heavy.store.first.assign(10, heavy.sorted[0]);
+    auto ops = heavy.store.ops();
+    const auto page = win::detail::page_cert_store(ops, "", 256, 250u << 10, "", 0);
+    CHECK(page.items.empty());
+    CHECK(page.more);
+    CHECK_FALSE(page.changed);
+    CHECK(heavy.store.props_read == 3);
+}
+
 TEST_CASE("read_cert_store_page_for_test and read_cert_store_names_for_test return the injected answer",
           "[bounded_os_call][agent][cert_store]") {
     const auto names = win::read_cert_store_names_for_test(5000ms, [] {

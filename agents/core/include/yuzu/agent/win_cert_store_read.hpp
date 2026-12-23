@@ -439,8 +439,10 @@ namespace detail {
     // pass 2: the same handle again; copy by recomputed identity only, never by ordinal. The copies are kept by id, a run of
     // one id together, and charged their windows and their properties. The page is the runs from the smallest id that the
     // rule holds, so when what is held is over `max_bytes` the largest id held cannot be in the page: it is given up, with
-    // everything above it, and nothing of those ids is copied from then on. Only the first id of the page is kept whatever it
-    // weighs (it is the one the rule holds a page for), so the copies never hold more than `max_bytes` and one place.
+    // everything above it, and nothing of those ids is copied from then on. The page's first id is kept whatever it weighs only
+    // while its run is one item (the rule holds a page for that item); met again, it is a run of several and is given up the
+    // same way, so the copies hold at most `max_bytes` (or that first item when it alone is more) and one place beyond it, the
+    // item whose copy found a run over.
     ops.rewind();
     struct Run {
         std::vector<CertStoreItem> items;
@@ -482,8 +484,11 @@ namespace detail {
         run.bytes += cost;
         copied += cost;
         run.items.push_back(std::move(item));
-        while (copied > max_bytes && !runs.empty() && std::prev(runs.end())->first != expected.begin()->first) {
+        while (copied > max_bytes && !runs.empty()) {
             const auto last = std::prev(runs.end());
+            if (last->first == expected.begin()->first &&
+                page_run_held(PageHold{}, last->second.items.size(), last->second.bytes, max_bytes))
+                break; // the page's first run of one item: held whatever it weighs
             copied -= last->second.bytes;
             cut = last->first;
             runs.erase(last);
