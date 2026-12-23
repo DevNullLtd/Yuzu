@@ -404,8 +404,8 @@ public:
     std::string_view name() const noexcept override { return "app_usage"; }
     std::string_view version() const noexcept override { return "1.0.0"; }
     std::string_view description() const noexcept override {
-        return "Read-only machine-scope app usage inventory derived from Echo's usage fold "
-               "(no pid, command line, or user names in output)";
+        return "Machine-scope app usage derived from Echo's usage fold (no pid, command line, or "
+               "user names in output), and per-user foreground time on Windows once switched on";
     }
 
     const char* const* actions() const noexcept override {
