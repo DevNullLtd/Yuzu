@@ -141,6 +141,9 @@ TEST_CASE("estate: model_name_from_system uses the version for Lenovo, the produ
     CHECK(est::model_name_from_system("LENOVO", "21HM0001US", "ThinkPad X1 Carbon Gen 11") ==
           "ThinkPad X1 Carbon Gen 11");
     CHECK(est::model_name_from_system("Lenovo", "21HM0001US", "ThinkPad X1") == "ThinkPad X1");
+    // a ThinkSystem server carries a revision, not a name, in the version field
+    CHECK(est::model_name_from_system("Lenovo", "ThinkSystem SR650 -[7X06CTO1WW]-", "07") ==
+          "ThinkSystem SR650 -[7X06CTO1WW]-");
     // a placeholder version falls to the product
     CHECK(est::model_name_from_system("LENOVO", "21HM0001US", "To Be Filled By O.E.M.") == "21HM0001US");
     CHECK(est::model_name_from_system("LENOVO", "21HM0001US", "") == "21HM0001US");
