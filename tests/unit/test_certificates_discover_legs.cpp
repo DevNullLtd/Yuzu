@@ -778,6 +778,33 @@ TEST_CASE("discover file leg: a CERTIFICATE block over 4 MiB whose opening is a 
     CHECK(has_gap(walked.gaps, "unreadable_file", path));
 }
 
+TEST_CASE("discover file leg: an object over 4 MiB of a kind that is not pieced is an item with over_object_bound and no bytes, never a gap",
+          "[certificates_discover_legs][pieces]") {
+    // the smallest size over the bound, read by a parser that offers the file as one OpenPGP object
+    const std::string whole(sc::kMaxObjectBytes + 1, 'p');
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    write_file(root / "ring.pgp", whole);
+    cd::FileRoot r = root_of(root);
+    r.parse = [](const std::string&, std::string_view bytes, sc::Budget&) {
+        cd::ParsedFile parsed;
+        cd::FileObject o;
+        o.kind = sc::Kind::openpgp;
+        cd::assign_der(o, bytes);
+        parsed.objects.push_back(std::move(o));
+        return parsed;
+    };
+    const Walked walked = walk_all(cd::file_reader(std::move(r), real_leg()));
+    REQUIRE(walked.failures.empty());
+    REQUIRE(walked.items.size() == 1);
+    CHECK(walked.items[0].over_object_bound);
+    CHECK(walked.items[0].bytes.size() == 0); // not a byte of it
+    CHECK(walked.items[0].der_len == whole.size());
+    CHECK(walked.items[0].id == object_id_of(whole));
+    CHECK(walked.gaps.empty()); // the object bound stands for it: no unreadable_file
+}
+
 TEST_CASE("discover file leg: a DER file over 4 MiB that is a key is no certificate file at all",
           "[certificates_discover_legs][pieces]") {
     yuzu::test::TempDir tmp("yuzu_test_certdiscover_");

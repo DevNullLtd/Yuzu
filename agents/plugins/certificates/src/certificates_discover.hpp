@@ -2022,6 +2022,16 @@ private:
             p.guard = guard_before(index);
             return detail::encode_file_pos(p);
         };
+        // The window of an object over the object bound that starts at `offset`: decoded from the PEM text it was framed in, or cut
+        // from the DER held; nullopt when the text does not read as the body its id was taken from.
+        const auto window_of = [](const Found& f, const FileObject& o, std::size_t offset) -> std::optional<yuzu::shared::SecretOctets> {
+            if (o.over_bound)
+                return sc::decode_pem_window(f.text.view(), o.over_bound->body_from, o.over_bound->body_to, offset, sc::kPieceBytes);
+            const auto whole = o.der.view();
+            yuzu::shared::SecretOctets window;
+            window.assign(whole.subspan(offset, (std::min)(sc::kPieceBytes, whole.size() - offset)));
+            return window;
+        };
         // The items and the gaps of one file read to the end. The skip of the position goes to the first file that gives
         // anything: its stamp and its count of objects must be the ones the position was made at, else it is read from
         // its start. An object over the object bound is delivered one piece of it at a time (the position's piece for the
@@ -2067,34 +2077,36 @@ private:
                 FileObject& o = f.parsed.objects[k];
                 const std::uint64_t total = o.over_bound ? o.over_bound->octets : o.der.size();
                 const bool over = total > sc::kMaxObjectBytes;
-                // a piece needs the stamp of the file it was read from to name it; an object over the ceiling is not pieced
-                const bool pieces = over && total <= sc::kMaxPiecedObjectBytes && f.stamp.has_value();
-                const std::size_t offset = pieces ? std::exchange(piece, 0) : 0;
+                // a piece needs the stamp of the file it was read from to name it; an object over the ceiling is not offered in pieces
+                const bool offered = over && total <= sc::kMaxPiecedObjectBytes && f.stamp.has_value();
+                const std::size_t offset = offered ? std::exchange(piece, 0) : 0;
                 Item item;
                 item.id = o.over_bound ? o.over_bound->id : sc::object_id(o.der.view());
                 item.kind = o.kind;
                 item.der_len = total;
-                item.over_object_bound = over && !pieces;
+                item.over_object_bound = over; // until the ruling says pieces
                 item.piece_offset = offset;
-                if (pieces) {
-                    if (o.over_bound) {
-                        auto window = sc::decode_pem_window(f.text.view(), o.over_bound->body_from, o.over_bound->body_to, offset,
-                                                            sc::kPieceBytes);
-                        if (!window) { // the text does not read as the body its id was taken from
-                            held_gaps.push_back({CoverageState::partial, "unreadable_file", f.path});
-                            continue;
-                        }
-                        item.bytes = std::move(*window);
-                    } else {
-                        const auto whole = o.der.view();
-                        item.bytes.assign(whole.subspan(offset, (std::min)(sc::kPieceBytes, whole.size() - offset)));
-                    }
-                    // ADMISSION: nothing of an object over the bound leaves until its opening reads as the kind it is read as
-                    if (offset == 0 && sc::oversize_ruling(item.kind, {item.bytes.data(), item.bytes.size()}, total) != sc::Oversize::pieces) {
+                bool pieces = false;
+                if (offered) {
+                    auto window = window_of(f, o, offset);
+                    if (!window) { // the text does not read as the body its id was taken from
                         held_gaps.push_back({CoverageState::partial, "unreadable_file", f.path});
                         continue;
                     }
-                } else if (!item.over_object_bound) {
+                    // ADMISSION: nothing of an object over the bound leaves until its opening reads as the kind it is read as, by the
+                    // row layer's one ruling: pieces, the object bound standing for it (an item with no bytes), or a refusal
+                    const sc::Oversize ruling =
+                        offset == 0 ? sc::oversize_ruling(item.kind, {window->data(), window->size()}, total) : sc::Oversize::pieces;
+                    if (ruling == sc::Oversize::refused) {
+                        held_gaps.push_back({CoverageState::partial, "unreadable_file", f.path});
+                        continue;
+                    }
+                    pieces = ruling == sc::Oversize::pieces;
+                    if (pieces) {
+                        item.over_object_bound = false;
+                        item.bytes = std::move(*window);
+                    }
+                } else if (!over) {
                     item.bytes = std::move(o.der);
                 }
                 held_bytes += item.bytes.size();
