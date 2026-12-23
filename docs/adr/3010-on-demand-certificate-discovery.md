@@ -276,7 +276,8 @@ kind of gap row and one trailer, from one model (`agents/shared/cert_coverage.hp
 
 ### D6. Windows certificate properties
 
-A property is copied raw, bounded at 64 KiB, and written as one `prop` row. A property that yields
+A property is copied raw and written as one `prop` row up to 64 KiB; one over that is a long property (D7), kept whole
+while the long properties of the certificate total at most 4 MiB. A property that yields
 or transfers a key handle, or carries smart-card or key-container data, is refused by its id; the
 rule is a pure function (`cert_prop_readable`, `agents/core/include/yuzu/agent/win_cert_store_read.hpp`)
 and the refused ids are the only place their symbols are spelled (`tests/test_certificates_no_key_material.py`).
@@ -297,20 +298,30 @@ Enumerated against the Windows SDK header (`wincrypt.h`):
 | 99 | `CERT_NCRYPT_KEY_HANDLE_TRANSFER_PROP_ID` | refused (key handle transfer) |
 | 100 | `CERT_HCRYPTPROV_TRANSFER_PROP_ID` | refused (key handle transfer) |
 | 2 | `CERT_KEY_PROV_INFO_PROP_ID` | never copied raw (it holds pointers); read once and flattened to provider, container, type and key spec text |
-| every other | | sized first, copied when at most 64 KiB; an id the extractor has no name for is emitted as `win.prop.<id>` with its raw value |
+| every other | | sized first; copied when at most 64 KiB, or when over it and the long properties already copied plus this one are at most 4 MiB (`cert_prop_copied`), else returned with its real length and no value; an id the extractor has no name for is emitted as `win.prop.<id>` with its raw value |
 
 Key association is the presence of id 2 in the enumerated ids. No key API is called on any
 operating system.
 
 ### D7. Bounds
 
-- An object over 4 MiB (`kMaxObjectBytes`) is the most the agent decodes and keeps after hashing it. It is
-  reported with decode `skipped`, note `over_object_bound`, no `bytes` rows, and
-  makes its source's coverage `partial`. An object up to that size is delivered with its exact bytes,
-  except a certificate request (kind `csr`), which is delivered without `bytes` rows (D9). The bytes
-  are as the content reader read them: discover adds no control against a torn read beyond the reader's own
-  stamp check (#9364), so a file over one 1 MiB chunk can be spliced by a rewrite the stamp cannot see,
-  and the `id` and the `bytes` rows then describe the spliced read.
+- An object of at most 4 MiB (`kMaxObjectBytes`) is decoded and delivered with its exact bytes, except a certificate
+  request (kind `csr`), which is delivered without `bytes` rows (D9). A certificate (`x509`) or a revocation list
+  (`crl`) over 4 MiB and at most 16 MiB (`kMaxPiecedObjectBytes`) is delivered in ordered pieces of 4,080 KiB
+  (`kPieceBytes`, 85 chunks of 48 KiB). Each piece is one item and ends its read, so a slice, a chunk and a carried
+  tail hold at most one piece of an object. The first piece writes the `occ`, `prop` and `cert` rows (decode `skipped`,
+  note `delivered_in_pieces`) and its `bytes` rows; a later piece writes `bytes` rows only, at their absolute offsets
+  of the whole length. The object is not decoded and no filter hides it. A piece is delivered only when the
+  object's opening reads as the kind the source offered (`oversize_ruling`: a certificate through its validity period,
+  a revocation list through its `thisUpdate`) and a later piece only when the cursor holds the place its first piece was
+  written for. The ruling reads the opening only: it stops a private key or a foreign file being delivered by accident,
+  not a file built to open like a certificate or a list, which is delivered as one, as a crafted object within 4 MiB
+  is. An object over 4 MiB of any other kind, an object over 16 MiB, and an object whose opening does not read as its
+  kind where the kind is pieced, are not delivered in pieces: the first two are reported with decode `skipped`, note
+  `over_object_bound`, no `bytes` rows, and make their source `partial`; the last is `partial` with `unreadable_file`.
+  The bytes are as the content reader read them: discover adds no control against a torn read beyond the reader's own
+  stamp check (#9364), so a file over one 1 MiB chunk can be spliced by a rewrite the stamp cannot see, and the `id` and
+  the `bytes` rows then describe the spliced read.
 - The bounds limit what is reported, not the transient memory of a read. A reader holds the object it is
   hashing before the bound is judged: a Linux file is read in 1 MiB chunks into a window of at most 16 MiB
   and a PEM body within the object bound is stripped and decoded from that window, while a body whose text can
@@ -321,17 +332,22 @@ operating system.
   hashed, identified and dropped, never walked as X.509 or delivered. The key-attribute query asks for the page
   bound plus one result as the certificate queries do, and the string read (`cfstring_text`) asks CoreFoundation for a
   string's UTF-8 length with no buffer and judges it against the field bound ahead of building one: a label over the bound
-  is reported with its length, no value and `prop_over_bound`, and a policy string or OID over it marks its trust
-  constraint cut. Where a count or byte cap can be enforced before a copy it is (the Windows page
+  is reported with its length, no value and `prop_over_bound` when it is over 4 MiB, and a policy string or OID over
+  it marks its trust constraint cut. A piece of an object is one window of `kPieceBytes`, read again for each piece (a
+  store object is enumerated and hashed again, a PEM body is decoded a window at a time from its text), so an object
+  of 16 MiB is read five times. Where a count or byte cap can be enforced before a copy it is (the Windows page
   copies no more contexts than its first pass counted, the trust-settings page has a byte budget, and a
-  p11-kit value over 64 KiB is measured before it is copied); where it cannot, the peak is a small multiple
-  of the read window.
+  p11-kit value is measured before it is copied); where it cannot, the peak is a small multiple
+  of the read window. The long properties of a place are held whole while its page is read: at most 4 MiB for each place.
 - One walk keeps at most 65,536 records (`kMaxWalkRecords`: fields, name attributes, alternative
   names and extension records counted together), because a record costs several times the bytes it
   came from. Past it the walk stops with note `walk_stopped:record_cap`, decode is `failed`, and the
   object is still delivered with what was read and its exact bytes. The limit is one constant.
-- A property over 64 KiB (`kMaxPropBytes`) is a `prop` row with value `-`, its real length and
-  note `prop_over_bound`, and makes coverage `partial`.
+- A property over 64 KiB (`kMaxPropBytes`) is kept whole while the long properties of its occurrence total at most
+  4 MiB (`kMaxPiecedPropBytes`, decided by `prop_fit` in every reader): its `prop` row has value `-` and its real
+  length, and `propbytes` rows carry its raw value in chunks of 48 KiB. A property past that ceiling is a `prop` row
+  with value `-`, its real length and note `prop_over_bound`, and makes coverage `partial`. No value filter matches a
+  long property.
 - A firmware variable is read whole, at most 1 MiB of data after its four attribute octets (`kMaxEfiVariableBytes`): a
   larger one is `too_large`, gives no row and makes its source `partial` with `walk_budget`, and is never a truncated
   read. The signature lists of one variable give at most 4,096 certificates (`kMaxCertsPerSource`, the one cap of a
@@ -383,11 +399,12 @@ operating system.
   listings, the synchronous parse of each file (PEM, DER, PKCS#7, PKCS#12 with its key derivation, the keystores) and the
   in-memory SQLite image of a cert9, bounded by the deadline the driver checks between two reads and by the bounds of D10
   (one key derivation cannot be interrupted).
-- A property over its bound on any occurrence, whichever shell produced it, makes its source `partial`
+- A property past its ceiling on any occurrence, whichever shell produced it, makes its source `partial`
   with reason `prop_over_bound`; an object neither reader reads as a certificate through its validity
   period is not delivered (D9).
 
-Streaming delivery of objects over 4 MiB and of properties over 64 KiB is a follow-up.
+Delivery is by pieces and `propbytes` rows, so the memory of a read and of a carried tail is bounded by one piece, the
+place's 4 MiB of long properties and the chunk bounds.
 
 ### D8. Paging is replayable, not a snapshot
 
@@ -429,6 +446,15 @@ cannot take, and the Windows leg compares a UTF-16 name with the page's floor wi
 types of a page are those of the pass that read them: an entry created after the pass is not in the pages it serves. A file source resumes by name between two slices, so an entry created below the
 resume point between two slices is not visited, and nothing reports a gap. A replayed cursor repeats
 its slice and never skips.
+
+A pieced object (D7) is read one piece at a time and its position names the next piece: a keyed or indexed position
+carries `+<offset>@<object id>` after its identity, and a file source's position carries the piece's index beside its
+file stamp and count. A replayed cursor resumes at the same offset and never skips a piece. A position whose stamp,
+count or object no longer matches the file or store reads the object again from its first piece: a file source counts
+a restart and reports `changed`, and a keyed store that no longer holds the object at that offset answers from the first
+piece and adds `store_changed_during_read`. A later piece is written only when the cursor holds the place its first
+piece was written for, so a piece never travels without its first. The cursor is version 6; the one format carries
+every position.
 
 A resumed slice does not read again what the cursor already paid for. A `discover`, `scan` or `walk` file source delivers
 a batch from one walk: the walk ends at the first whole file after which 256 objects or 8 MiB are held, or at the 999th
@@ -570,8 +596,9 @@ member) is left out and the file is `partial` with `format_unsupported`; the cer
 read all the same, as is an `x5c` that is not an array or holds an entry that is malformed or over its bound (that entry
 is left out the same way). The keys and certificates that did read are objects. The `id` of a key is the SHA-256 of its RFC 7638 thumbprint input (the required
 members in lexicographic order, no whitespace), so two entries with one thumbprint are two occurrences of one object. The
-`kid`, `use` and `alg` of an entry are properties of the occurrence, copied when printable ASCII text of at most 64 KiB
-(`kMaxPropBytes`); a value over that bound is a `-` property row with its real length, the note `prop_over_bound` and the
+`kid`, `use` and `alg` of an entry are properties of the occurrence, copied when printable ASCII text of at most 4 MiB
+(`kMaxPiecedPropBytes`) and kept whole over 64 KiB under the rule of D7 (the three share the occurrence's 4 MiB); a value
+past that ceiling is a `-` property row with its real length, the note `prop_over_bound` and the
 source `partial`, with none of its bytes, and any other value is left out. `x5u` is never read and nothing is fetched; each `x5c` entry is an `x509` object of
 its own. A file is parsed only up to 8 MiB (`kMaxFileBytes`), 16 levels of nesting, 65,536 values (`kMaxValues`: every
 scalar, array and object) and 1,024 entries of a `keys` member; a file past a bound yields nothing (`unsupported` with
