@@ -129,8 +129,8 @@ request is kept in the `dedup_tombstone` table.
    statement). Each has its own stored clock reading, fact set and advisory lock, so a decline in one
    never marks another. The seven parts and the caps (1,000, 1,000 and 5,000 rows a pass, at most 12
    passes an hour) are decided and recorded in the adoption register of
-   `docs/clock-guarded-retention.md`; a missing stored clock reading declines the first pass that has
-   data, and the next pass drains.
+   `docs/clock-guarded-retention.md`; a missing stored clock reading declines the first pass that finds
+   rows due, and the next pass drains (or the one after it when every dated row is due).
 6. **Counters.** `yuzu_server_outbound_retention_passes_total{target,result}` (`target` gains
    `payload`), `yuzu_server_outbound_retention_deleted_total{target}`,
    `yuzu_server_outbound_retention_payloads_dropped_total`,

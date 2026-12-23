@@ -1284,7 +1284,7 @@ constexpr const char* kHookDroppedCountSql =
 
 } // namespace
 
-// H1. Kills: an update mode that still deletes, changes a row that is not expired, leaves an
+// Kills: an update mode that still deletes, changes a row that is not expired, leaves an
 // expired row alone, rewrites the timestamp, or reports a count other than the rows it changed.
 TEST_CASE("retention guard update mode: changes exactly the expired rows with the SET and keeps "
           "every row",
@@ -1311,7 +1311,7 @@ TEST_CASE("retention guard update mode: changes exactly the expired rows with th
                   "ts < " + std::to_string(db_now_ms(pool) - 60'000) + " AND dropped_at = 1") == 3);
 }
 
-// H2. Kills: a cap that does not apply to the update, and a statement that selects an already
+// Kills: a cap that does not apply to the update, and a statement that selects an already
 // changed row again (the pass would never reach the rest, and the drain would not end).
 TEST_CASE("retention guard update mode: the cap holds and later passes take the rest, never a "
           "changed row again",
@@ -1342,7 +1342,7 @@ TEST_CASE("retention guard update mode: the cap holds and later passes take the 
     CHECK(count_u_intact(pool) == 1);
 }
 
-// H3. Kills: an update that runs on a pass the guard declined, for each of the four anomalies, or a
+// Kills: an update that runs on a pass the guard declined, for each of the four anomalies, or a
 // hook that runs on one. The identical repeat then drains, as for the delete (part 4).
 TEST_CASE(
     "retention guard update mode: a declined pass changes nothing, for each of the four anomalies",
@@ -1409,7 +1409,7 @@ TEST_CASE(
     CHECK(count_u(pool) == total);
 }
 
-// H4. Kills: an update that runs on a pass another replica holds the advisory lock for.
+// Kills: an update that runs on a pass another replica holds the advisory lock for.
 TEST_CASE(
     "retention guard update mode: a held advisory lock makes the pass skip and change nothing",
     "[pg][store][retention-guard][update-mode]") {
@@ -1435,7 +1435,7 @@ TEST_CASE(
     CHECK(unlock.status() == PGRES_TUPLES_OK);
 }
 
-// H5. Kills: a SET that fails halfway and leaves some rows changed, an error reported as success,
+// Kills: a SET that fails halfway and leaves some rows changed, an error reported as success,
 // and an anchor stamped by a pass that rolled back.
 TEST_CASE("retention guard update mode: a SET that violates a constraint fails the whole pass",
           "[pg][store][retention-guard][update-mode]") {
@@ -1494,7 +1494,7 @@ TEST_CASE(
     CHECK(count_u_changed(pool) == 3);
 }
 
-// H6. A row another transaction rewrites between the capped subselect and the UPDATE is left as
+// A row another transaction rewrites between the capped subselect and the UPDATE is left as
 // that transaction wrote it: the UPDATE names rows by ctid and a rewritten row has a new ctid. Here
 // the other transaction makes the row recent, so changing it would be a wrong outcome. The wait is
 // observed in pg_stat_activity, not slept for. Kills: an update that overwrites a row after waiting
@@ -1532,7 +1532,7 @@ TEST_CASE("retention guard update mode: a row rewritten by a concurrent transact
           1); // the other transaction's write stands
 }
 
-// H7. Kills: a hook that runs before the update (it must see the changed rows), more than once,
+// Kills: a hook that runs before the update (it must see the changed rows), more than once,
 // with a cutoff other than the one the statement used, or that survives its own failure.
 TEST_CASE(
     "retention guard update mode: after_delete_sql runs once, after the update, with the cutoff",
@@ -1578,7 +1578,7 @@ TEST_CASE(
     }
 }
 
-// H8. Kills: a default that is not empty, an empty SET that stops deleting, and (pinning the
+// Kills: a default that is not empty, an empty SET that stops deleting, and (pinning the
 // documented contract) the loss of the reselection a SET that leaves the timestamp expression
 // unchanged causes.
 TEST_CASE("retention guard update mode: an empty SET still deletes, and a SET that does not move "

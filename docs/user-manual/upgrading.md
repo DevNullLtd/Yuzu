@@ -251,8 +251,11 @@ the request ended. There is nothing to configure and no switch. What this build 
   times as many ended rows once the build has run for 180 days. This is an estimate from the windows,
   not a measurement; each row is smaller after its values are removed.
 - **The first payload pass can decline.** The pass that removes values keeps its own stored clock
-  reading, so its first pass that finds requests due declines once with a warning in the log and the
-  next hourly pass removes the values. This is expected and needs no action. A declined pass raises
+  reading. If the first pass it ever finishes already finds requests due (for example on a database
+  that holds requests that ended more than 30 days ago), it declines with a warning in the log and
+  changes nothing; the next hourly pass removes the values, or the one after it when every ended
+  request is already due. A first pass that finds nothing due only stores its reading, and later
+  passes are not declined for the missing reading. This is expected and needs no action. A declined pass raises
   the information-level alert `YuzuOutboundRetentionDeclined` when the sample rule file is loaded.
 - **Metrics:** the passes counter `yuzu_server_outbound_retention_passes_total{target,result}` has a
   new `target`, `payload`. Two new series, per replica and created at 0:
