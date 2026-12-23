@@ -5,8 +5,12 @@
 
 #include <inventory_status_row.hpp>
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
+#include <array>
 #include <cstddef>
+#include <initializer_list>
 #include <optional>
 #include <set>
 #include <span>
@@ -209,6 +213,45 @@ ProtectionSection protection_section_of(bool loaded, bool enabled,
         r.result_completeness != YUZU_RESULT_COMPLETENESS_FULL)
         return status_only("unavailable", "agent:result_undeclared");
     return parse_protection_rows(section, action, r.captured);
+}
+
+std::string render_protection_blob(const std::array<ProtectionSection, 3>& sections) {
+    constexpr char kUnit = '\x1f';
+    constexpr char kRecord = '\x1e';
+    const auto record = [](std::string& out, std::initializer_list<std::string_view> fields) {
+        bool first = true;
+        for (const auto f : fields) {
+            if (!first)
+                out += kUnit;
+            out += f;
+            first = false;
+        }
+        out += kRecord;
+    };
+    std::string blob;
+    record(blob, {"cfg", "schema", std::to_string(yuzu::shared::kProtectionSchemaVersion)});
+    for (std::size_t i = 0; i < sections.size(); ++i) {
+        const ProtectionSection& s = sections[i];
+        const std::string_view name = yuzu::shared::kProtectionSections[i];
+        const std::string reason = sanitize_skip_reason(s.reason);
+        record(blob, {"st", name, s.level, reason.empty() ? "-" : reason});
+        if (s.level != "ok") {
+            spdlog::debug("sync: protection {} is {} ({})", name, s.level, reason);
+            continue;
+        }
+        auto rows = s.rows;
+        std::sort(rows.begin(), rows.end());
+        for (const auto& row : rows) {
+            std::string rec{name};
+            for (const auto& f : row) {
+                rec += kUnit;
+                rec += f;
+            }
+            blob += rec;
+            blob += kRecord;
+        }
+    }
+    return blob;
 }
 
 } // namespace yuzu::agent

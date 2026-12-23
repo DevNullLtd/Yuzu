@@ -14,6 +14,7 @@
 
 #include <protection_row_schema.hpp>
 
+#include <array>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -31,6 +32,26 @@ struct ProtectionSection {
     std::string reason;
     std::vector<std::vector<std::string>> rows;
 };
+
+/// The server's cap on one report (protection_ingestion.cpp restates it and must stay equal). The
+/// blob is a `cfg` record, then per section a `st` status record and, at level `ok`, one record per
+/// row: unit separator (0x1F) between fields, record separator (0x1E) after each record.
+inline constexpr std::size_t kProtectionMaxBlobBytes = 16u * 1024;
+
+/// The largest blob the schema's own caps allow: `cfg|schema|1`, three status records with a full
+/// section name, level and reason, 16 products and 64 volumes at their widest, one av_status row.
+/// Each record is its fields plus a separator after every field.
+inline constexpr std::size_t kProtectionWorstCaseBlobBytes =
+    (3 + 1 + 6 + 1 + 1 + 1) +
+    3 * (2 + 1 + 10 + 1 + 17 + 1 + yuzu::shared::kProtectionMaxReasonBytes + 1) +
+    yuzu::shared::kProtectionMaxAvProducts *
+        (10 + 1 + yuzu::shared::kProtectionMaxNameBytes + 1 + 8 + 1) +
+    (9 + 1 + 8 + 1 + 10 + 1) +
+    yuzu::shared::kProtectionMaxVolumes *
+        (10 + 1 + yuzu::shared::kProtectionMaxVolumeBytes + 1 + 10 + 1 +
+         yuzu::shared::kProtectionMaxMethodBytes + 1);
+static_assert(kProtectionWorstCaseBlobBytes * 10 <= kProtectionMaxBlobBytes * 8,
+              "the schema's worst-case report must stay within 80 % of the blob cap");
 
 /// Parse one plugin answer (`text`, the captured output of `action`) into the schema rows of
 /// `section`. The answer must carry exactly one `status|<action>|...` row: none or two give
@@ -57,5 +78,12 @@ YUZU_EXPORT ProtectionSection protection_section_of(bool loaded, bool enabled,
                                                     const LocalDispatcher::Result& result,
                                                     std::string_view section,
                                                     std::string_view action);
+
+/// The three sections in schema order (av_product, av_status, encryption) as the report blob:
+/// a `cfg` record, then per section a `st` record (`st|<section>|<level>|<reason or ->`) and, at
+/// level `ok` only, its rows sorted by key. Every reason goes through sanitize_skip_reason. Equal
+/// sections give equal bytes whatever order their rows arrived in, so the raw-byte hash is stable.
+/// Debug-logs the reason token of each section that is not `ok`. Pure.
+YUZU_EXPORT std::string render_protection_blob(const std::array<ProtectionSection, 3>& sections);
 
 } // namespace yuzu::agent

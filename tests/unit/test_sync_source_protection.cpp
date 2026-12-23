@@ -10,6 +10,7 @@
 
 #include <protection_row_schema.hpp>
 
+#include <array>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -20,6 +21,9 @@ using yuzu::agent::parse_protection_rows;
 using yuzu::agent::ProtectionSection;
 using yuzu::agent::protection_section_of;
 using yuzu::agent::LocalDispatcher;
+using yuzu::agent::render_protection_blob;
+using yuzu::agent::kProtectionMaxBlobBytes;
+using yuzu::agent::kProtectionWorstCaseBlobBytes;
 
 TEST_CASE("protection schema: volume ids a plugin may report", "[sync][protection][schema]") {
     const auto id = GENERATE(as<std::string>{}, "C:", "z:", "sda3", "dm-0", "disk3s1",
@@ -450,4 +454,91 @@ TEST_CASE("protection section: a provenance outside the reason grammar is saniti
     const auto s = products_of(answer("", YUZU_RESULT_STATUS_UNAVAILABLE,
                                       YUZU_RESULT_COMPLETENESS_FULL, std::string("a b|c\x1f") + std::string(80, 'x')));
     CHECK(protection_reason_ok(s.reason));
+}
+
+// ── the report blob ─────────────────────────────────────────────────────────
+
+namespace {
+ProtectionSection ok_section(Rows rows) {
+    ProtectionSection s;
+    s.level = "ok";
+    s.rows = std::move(rows);
+    return s;
+}
+ProtectionSection status_section(std::string level, std::string reason) {
+    ProtectionSection s;
+    s.level = std::move(level);
+    s.reason = std::move(reason);
+    return s;
+}
+// The report whose bytes the server's parser test pins: tests/unit/server/test_protection_ingestion.cpp.
+constexpr std::string_view kPinnedBlob =
+    "cfg\x1f" "schema\x1f" "1\x1e"
+    "st\x1f" "av_product\x1f" "ok\x1f" "-\x1e"
+    "av_product\x1f" "Acme Guard\x1f" "enabled\x1e"
+    "av_product\x1f" "Zed AV\x1f" "disabled\x1e"
+    "st\x1f" "av_status\x1f" "ok\x1f" "-\x1e"
+    "av_status\x1f" "enabled\x1f" "2026-12-01\x1e"
+    "st\x1f" "encryption\x1f" "constrained\x1f" "host:limited\x1e";
+} // namespace
+
+TEST_CASE("protection blob: the pinned byte literal", "[sync][protection][blob]") {
+    const std::array<ProtectionSection, 3> sections = {
+        ok_section({{"Zed AV", "disabled"}, {"Acme Guard", "enabled"}}),
+        ok_section({{"enabled", "2026-12-01"}}),
+        status_section("constrained", "host:limited")};
+    CHECK(render_protection_blob(sections) == kPinnedBlob);
+}
+
+TEST_CASE("protection blob: row order does not move the bytes", "[sync][protection][blob]") {
+    const std::array<ProtectionSection, 3> a = {
+        ok_section({{"B", "enabled"}, {"A", "enabled"}, {"C", "unknown"}}), ok_section({}),
+        ok_section({{"D:", "encrypted", "aes"}, {"C:", "decrypted", "aes"}})};
+    const std::array<ProtectionSection, 3> b = {
+        ok_section({{"C", "unknown"}, {"A", "enabled"}, {"B", "enabled"}}), ok_section({}),
+        ok_section({{"C:", "decrypted", "aes"}, {"D:", "encrypted", "aes"}})};
+    CHECK(render_protection_blob(a) == render_protection_blob(b));
+}
+
+TEST_CASE("protection blob: a status-only section carries no rows", "[sync][protection][blob]") {
+    ProtectionSection s = status_section("unavailable", "agent:rows_dropped=2");
+    s.rows = {{"A", "enabled"}}; // never reachable from the parser; the renderer still sends none
+    const std::array<ProtectionSection, 3> sections = {s, status_section("disabled", "switched_off"),
+                                                       status_section("unsupported", "")};
+    const std::string blob = render_protection_blob(sections);
+    CHECK(blob.find("av_product\x1f" "A") == std::string::npos);
+    CHECK(blob.find("st\x1f" "av_product\x1f" "unavailable\x1f" "agent:rows_dropped=2\x1e") !=
+          std::string::npos);
+    CHECK(blob.find("st\x1f" "encryption\x1f" "unsupported\x1f" "-\x1e") != std::string::npos);
+}
+
+TEST_CASE("protection blob: a reason outside the grammar is written inside it",
+          "[sync][protection][blob]") {
+    const std::string raw = std::string("a\x1f" "b\x1e" "c|d e\n\x01") + std::string(80, 'x');
+    const std::array<ProtectionSection, 3> sections = {
+        status_section("unavailable", raw), status_section("unavailable", ""),
+        status_section("unavailable", "")};
+    const std::string blob = render_protection_blob(sections);
+    const std::string head = "st\x1f" "av_product\x1f" "unavailable\x1f";
+    const auto at = blob.find(head);
+    REQUIRE(at != std::string::npos);
+    const auto from = at + head.size();
+    const auto reason = blob.substr(from, blob.find('\x1e', from) - from);
+    CHECK(protection_reason_ok(reason));
+    CHECK(reason.size() == 64);
+}
+
+TEST_CASE("protection blob: the worst case stays under the cap", "[sync][protection][blob]") {
+    Rows products;
+    for (int i = 0; i < 16; ++i)
+        products.push_back({std::string(127, 'a') + static_cast<char>('a' + i), "disabled"});
+    Rows volumes;
+    for (int i = 0; i < 64; ++i)
+        volumes.push_back({std::string(63, 'v') + static_cast<char>('a' + i % 26), "decrypting",
+                           std::string(32, 'm')});
+    const std::array<ProtectionSection, 3> sections = {
+        ok_section(products), ok_section({{"unknown", "2026-12-01"}}), ok_section(volumes)};
+    const std::string blob = render_protection_blob(sections);
+    CHECK(blob.size() <= kProtectionWorstCaseBlobBytes);
+    CHECK(blob.size() * 10 <= kProtectionMaxBlobBytes * 8);
 }
