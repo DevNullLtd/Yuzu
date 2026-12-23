@@ -521,6 +521,6 @@ driver_inv|tun|-|-|kernel|module|-|-|-|-
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_b.hpp`
 - Tests: `tests/test_hardware_definition.py` · `tests/unit/server/test_hardware_actions_model.cpp` · `tests/unit/server/test_hardware_actions_routes.cpp` · `tests/unit/server/test_hardware_ci_read_cap_pg.cpp` · `tests/unit/server/test_hardware_derived_facts.cpp` · `tests/unit/server/test_hardware_list_model.cpp` · `tests/unit/server/test_hardware_routes.cpp` · `tests/unit/server/test_hardware_sync_routes.cpp` · `tests/unit/server/test_hardware_ui.cpp` · `tests/unit/test_hardware_device_identity_posix_actions.cpp` · `tests/unit/test_hardware_disks_macos.cpp` · `tests/unit/test_hardware_disks_win.cpp` · `tests/unit/test_hardware_drivers_inventory.cpp` · `tests/unit/test_hardware_estate_parsers.cpp` · `tests/unit/test_hardware_linux_estate.cpp` · `tests/unit/test_hardware_linux_parsers.cpp` · `tests/unit/test_hardware_local_dispatcher.cpp` · `tests/unit/test_hardware_macos_bios.cpp` · `tests/unit/test_hardware_macos_estate.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
-- Changelog: `changelog.d/10248-hardware-cpu-counts-and-clock-bounds.fixed.md` · `changelog.d/2026-12-22-hardware-model-name-cpu-clock.changed.md`
+- Changelog: `changelog.d/2026-12-22-hardware-model-name-cpu-clock.changed.md`
 <!-- END GENERATED -->
 

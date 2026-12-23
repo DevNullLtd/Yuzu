@@ -2455,7 +2455,6 @@
       "server/core/src/capability_decls/plugin_action_catalogue_b.hpp"
     ],
     "changelog": [
-      "changelog.d/10248-hardware-cpu-counts-and-clock-bounds.fixed.md",
       "changelog.d/2026-12-22-hardware-model-name-cpu-clock.changed.md"
     ],
     "definitions": [
