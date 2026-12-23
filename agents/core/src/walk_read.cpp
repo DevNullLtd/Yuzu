@@ -759,12 +759,8 @@ WalkStampRead read_walk_stamp(const WalkVolume& volume, const std::string& dir, 
     SingleFlightSlot* const slot = volume_slot(Kind::stamp, volume.walk_root);
     if (slot == nullptr)
         return {};
-#if defined(_WIN32) || defined(__APPLE__)
-    const bool reads_tag = volume.tag_key && volume.read_tags; // a stamp that also reads the tag waits for that call too
-#else
-    const bool reads_tag = false; // no tag is read on this build
-#endif
-    return bounded<WalkStampRead>(*slot, walk_stamp_wait(deadline, reads_tag), cancel,
+    // a stamp that also reads the tag waits for that call too
+    return bounded<WalkStampRead>(*slot, walk_stamp_wait(volume, deadline), cancel,
                                   [volume = volume, dir = dir, name = name] { return stamp_os(volume, dir, name); });
 }
 
@@ -780,19 +776,14 @@ WalkHashRead hash_walk_file(const WalkVolume& volume, const std::string& path,
     if (handle_slot == nullptr)
         return {};
     // With a key the call also writes a tag and may hash a second time: both are inside the wait.
-    return bounded<WalkHashRead>(*slot, walk_hash_wait(deadline, volume.tag_key != nullptr), cancel,
+    return bounded<WalkHashRead>(*slot, walk_hash_wait(volume, deadline), cancel,
                                  [volume = volume, path = path, pace = pace, cancel = cancel, deadline, handle_slot] {
                                      return hash_os(volume, path, *handle_slot, pace, cancel, deadline);
                                  });
 #else
-#if defined(__APPLE__)
-    const bool has_key = volume.tag_key != nullptr; // with a key the call also writes a tag and may hash a second time
-#else
-    const bool has_key = false; // no tag call is made on this build
-#endif
     // The outer wait's end, taken before the driver call: the worker starts no second pass past it.
-    const auto outer_end = yuzu::shared::HashClock::now() + walk_hash_wait(deadline, has_key);
-    return bounded<WalkHashRead>(*slot, walk_hash_wait(deadline, has_key), cancel,
+    const auto outer_end = yuzu::shared::HashClock::now() + walk_hash_wait(volume, deadline);
+    return bounded<WalkHashRead>(*slot, walk_hash_wait(volume, deadline), cancel,
                                  [volume = volume, path = path, pace = pace, cancel = cancel, deadline, outer_end] {
                                      return hash_os(volume, path, pace, cancel.get(), deadline, outer_end);
                                  });

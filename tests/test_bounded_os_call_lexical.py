@@ -66,7 +66,9 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       returned (`hashed.stamp`) and the walk's stop flag (`cancel`) and the unit's deadline, every
       bounded<WalkStampRead> and bounded<WalkHashRead> call of walk_read.cpp takes its outer wait from
       walk_stamp_wait( or walk_hash_wait( (walk_tag.hpp, which test_walk_tag.cpp tests), never a bare deadline,
-      and neither file names a privilege, a token call or a backup flag;
+      every such call is spelled (volume, deadline) so the wait is the volume's own and never a bool the walk
+      computes, the outer end the confirming hash is cut at comes from walk_hash_wait(volume, deadline), and
+      neither file names a privilege, a token call or a backup flag;
   (w) over agent-core's macOS tag attribute unit, agents/core/src/mac_file_tag.hpp (ADR-3019 D10, ADR-3008 D1, D6):
       exactly one `fgetxattr(` and one `fsetxattr(` call, each naming kMacFileTagName and passing no option
       (position 0, options 0), so the attribute name is fixed and the calls are made on a descriptor; no path-form
@@ -373,8 +375,11 @@ WALK_READ_NAME = re.compile(r"\bread_tag_ea_bounded\b")
 WALK_WRITE_CALL = re.compile(
     r"\bwrite_tag_ea_bounded\s*\([^;]*?,\s*hashed\.stamp\s*,\s*cancel\s*,\s*win::kFileEaDeadline\s*\)")
 # The outer waits of the walk's stamp read and hash are the two helpers' (ADR-3008 D6): the allowances they hold are
-# tested in test_walk_tag.cpp, so a call that spells its own sum would leave them untested.
+# tested in test_walk_tag.cpp, so a call that spells its own sum would leave them untested. Each call is spelled with
+# the volume and the deadline: the volume form holds the per-OS rule that test_walk_tag.cpp checks over a WalkVolume,
+# so a bool the walk computes (which no test reads) is not a wait of this build (ADR-3008 D2).
 WALK_WAITS = (("WalkStampRead", "walk_stamp_wait"), ("WalkHashRead", "walk_hash_wait"))
+WALK_OUTER_END = re.compile(r"\bouter_end\s*=[^;]*\bwalk_hash_wait\s*\(\s*volume\s*,\s*deadline\s*\)")
 WALK_PRIVILEGE = re.compile(
     r"\b(FILE_FLAG_BACKUP_SEMANTICS|AdjustTokenPrivileges|LookupPrivilegeValue\w*|OpenProcessToken|OpenThreadToken|"
     r"RtlAdjustPrivilege|Se[A-Z]\w*Privilege|SE_\w+_NAME)\b")
@@ -461,6 +466,12 @@ def blank(text):
 def blank_core(text):
     """`blank` after the compiler's line splice: an identifier split by backslash-newline is one token to it."""
     return blank(re.sub(r"\\\r?\n", "", text))
+
+
+def replace_last(text, old, new):
+    """`text` with the LAST occurrence of `old` replaced: the self-tests aim at the branch that ends the file."""
+    i = text.rindex(old)
+    return text[:i] + new + text[i + len(old):]
 
 
 def sources():
@@ -616,6 +627,15 @@ def walk_tag_problems(core_srcs, outside):
         if calls == 0 or calls != from_helper:
             found.append(f"{WALK_UNIT}: {calls - from_helper} of {calls} bounded<{result}> calls do not take their wait from "
                          f"{helper}(: its allowances are tested in test_walk_tag.cpp and a spelled sum is not (ADR-3008 D6)")
+        named = len(re.findall(rf"\b{helper}\s*\(", walk))
+        spelled = len(re.findall(rf"\b{helper}\s*\(\s*volume\s*,\s*deadline\s*\)", walk))
+        if named != spelled:
+            found.append(f"{WALK_UNIT}: {named - spelled} of {named} {helper}( calls are not spelled (volume, deadline): "
+                         "the wait is the volume's own, never a bool the walk computes (ADR-3008 D2, D6)")
+    if len(WALK_OUTER_END.findall(walk)) != 1:
+        found.append(f"{WALK_UNIT}: the outer end the confirming hash is cut at does not come from "
+                     "walk_hash_wait(volume, deadline): a second pass would start past the wait that covers it "
+                     "(ADR-3008 D2)")
     for rel in WALK_TAG_FILES:
         for m in WALK_PRIVILEGE.finditer(blank_core(core_srcs[rel])):
             found.append(f"{rel}: spells {m[1]}: the tag leg enables no privilege and opens nothing with backup "
@@ -1422,15 +1442,28 @@ class BoundedOsCall(unittest.TestCase):
             ("no stop flag", write.replace(pinned, "hashed.stamp, nullptr,", 1), "does not pass `hashed.stamp`"),
             ("another deadline", write.replace("cancel, win::kFileEaDeadline", "cancel, deadline", 1),
              "does not pass `hashed.stamp`"),
-            ("a bare stamp wait", write.replace("walk_stamp_wait(deadline, reads_tag)", "deadline", 1),
+            ("a bare stamp wait", write.replace("walk_stamp_wait(volume, deadline)", "deadline", 1),
              "do not take their wait from walk_stamp_wait("),
-            ("a bare hash wait", write.replace("walk_hash_wait(deadline, volume.tag_key != nullptr)", "deadline", 1),
+            ("a bare hash wait", write.replace("walk_hash_wait(volume, deadline)", "deadline", 1),
              "do not take their wait from walk_hash_wait("),
-            ("a bare hash wait off Windows", write.replace("bounded<WalkHashRead>(*slot, walk_hash_wait(deadline, has_key)", "bounded<WalkHashRead>(*slot, deadline", 1),
+            ("a bare hash wait off Windows", replace_last(write, "bounded<WalkHashRead>(*slot, walk_hash_wait(volume, deadline)",
+                                                          "bounded<WalkHashRead>(*slot, deadline"),
              "do not take their wait from walk_hash_wait("),
-            ("a spelled hash wait", write.replace("bounded<WalkHashRead>(*slot, walk_hash_wait(deadline, has_key)",
-                          "bounded<WalkHashRead>(*slot, deadline + kWalkStampDeadline", 1),
+            ("a spelled hash wait", replace_last(write, "bounded<WalkHashRead>(*slot, walk_hash_wait(volume, deadline)",
+                                                 "bounded<WalkHashRead>(*slot, deadline + kWalkStampDeadline"),
              "do not take their wait from walk_hash_wait("),
+            ("a bool stamp wait", write.replace("walk_stamp_wait(volume, deadline)",
+                                                "walk_stamp_wait(deadline, volume.read_tags)", 1),
+             "walk_stamp_wait( calls are not spelled (volume, deadline)"),
+            ("a bool hash wait", write.replace("walk_hash_wait(volume, deadline)",
+                                               "walk_hash_wait(deadline, volume.tag_key != nullptr)", 1),
+             "walk_hash_wait( calls are not spelled (volume, deadline)"),
+            ("a bool hash wait off Windows", replace_last(write, "bounded<WalkHashRead>(*slot, walk_hash_wait(volume, deadline)",
+                                                          "bounded<WalkHashRead>(*slot, walk_hash_wait(deadline, false)"),
+             "walk_hash_wait( calls are not spelled (volume, deadline)"),
+            ("a bare outer end", write.replace("HashClock::now() + walk_hash_wait(volume, deadline);",
+                                               "HashClock::now() + deadline;", 1),
+             "the outer end the confirming hash is cut at"),
             ("a backup flag", write + "\nauto f = FILE_FLAG_BACKUP_SEMANTICS;\n", "spells FILE_FLAG_BACKUP_SEMANTICS"),
             ("a privilege call", write + "\nAdjustTokenPrivileges(t, 0, &n, 0, 0, 0);\n", "spells AdjustTokenPrivileges"),
             ("a token open", write + "\nOpenProcessToken(p, 8, &t);\n", "spells OpenProcessToken"),
