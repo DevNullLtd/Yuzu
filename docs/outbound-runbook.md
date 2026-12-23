@@ -151,7 +151,7 @@ to the destination**, the request is not ambiguous, and it has no `attempt` row:
 
 | Hold | What it means | What to do |
 |---|---|---|
-| `token_unavailable` | the token endpoint was unreachable, timed out, answered `5xx`, `408`, `425` or `429`, or answered `200` with something that is not a usable token (not JSON, no `access_token`, a `token_type` other than bearer, a bad `expires_in`) or a redirect | Check that the endpoint is up and the token host, port and path are right. Yuzu retries with a backoff (5 seconds doubling to 15 minutes), longer when the endpoint answered `5xx`, `408`, `425` or `429` with a `Retry-After`. Nothing to resolve |
+| `token_unavailable` | the token endpoint was unreachable, timed out, answered `5xx`, `408`, `425` or `429`, or answered `200` with something that is not a usable token (not JSON, no `access_token`, a `token_type` other than bearer, a bad `expires_in`), a `2xx` other than `200`, or a redirect | Check that the endpoint is up and the token host, port and path are right. Yuzu retries with a backoff (5 seconds doubling to 15 minutes); when the endpoint answered `5xx`, `408`, `425` or `429` with a `Retry-After`, the wait is at least that long. Nothing to resolve |
 | `token_refused` | the token endpoint answered `401`, `403` or another `4xx` to the client | The client id, the client secret, the client authentication style (`basic` or `form`), the scope or an extra field is wrong, or the vendor's policy refuses this client. Fix the connection (replace it with the right credential or settings) and the next attempt uses it. Yuzu waits 15 minutes between calls while the endpoint keeps refusing |
 
 **A `401` can be a policy and not a wrong password.** Some vendors answer `401` with the same body
