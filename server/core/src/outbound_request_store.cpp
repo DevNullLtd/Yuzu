@@ -985,11 +985,18 @@ constexpr const char* kHadIntent =
 } // namespace
 
 OutboundRequestStore::Result<std::optional<RequestRecord>>
-OutboundRequestStore::claim_next(const LeaderFence& fence, std::chrono::seconds ttl) {
+OutboundRequestStore::claim_next(const LeaderFence& fence, std::chrono::seconds ttl,
+                                 std::span<const std::int64_t> excluded_connections) {
     if (!open_)
         return std::unexpected(Error::Unavailable);
     if (ttl < std::chrono::seconds{1})
         return std::unexpected(Error::BadTtl);
+    std::vector<std::string> excluded_text;
+    excluded_text.reserve(excluded_connections.size());
+    for (const std::int64_t id : excluded_connections)
+        excluded_text.push_back(std::to_string(id));
+    const std::vector<std::string_view> excluded_views(excluded_text.begin(), excluded_text.end());
+    const std::string excluded_array = pg::to_text_array(excluded_views);
     std::optional<RequestRecord> claimed;
     const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
         // The claim lock first, so two claimers cannot both pass the "nothing of this connection
@@ -1002,7 +1009,8 @@ OutboundRequestStore::claim_next(const LeaderFence& fence, std::chrono::seconds 
         // another transaction holds is skipped), claim it and return it, all under the epoch
         // fence. The check counts ANY sending row, one whose claim has expired included: its
         // sender may still be sending, so the connection is used again only once reclaim has
-        // resolved it. The clock is now().
+        // resolved it. A connection in the caller's exclusion set is never picked, so the row
+        // keeps its attempt count. The clock is now().
         const std::string sql =
             "UPDATE outbound_request_store.request SET state = 'sending', "
             "attempt_token = gen_random_uuid(), "
@@ -1010,13 +1018,15 @@ OutboundRequestStore::claim_next(const LeaderFence& fence, std::chrono::seconds 
             "attempt_no = attempt_no + 1, updated_at = now() WHERE id = ("
             "SELECT r.id FROM outbound_request_store.request r WHERE r.state IN "
             "('pending','retry_wait') AND r.next_attempt_at <= now() AND r.expires_at > now() "
+            "AND r.connection_id <> ALL($2::bigint[]) "
             "AND NOT EXISTS (SELECT 1 FROM outbound_request_store.request s WHERE "
             "s.connection_id = r.connection_id AND s.state = 'sending') ORDER BY "
             "r.next_attempt_at, r.created_at LIMIT 1 FOR UPDATE OF r SKIP LOCKED) AND state IN "
             "('pending','retry_wait') AND " +
             fence_sql(fence) + " RETURNING " + record_columns(true);
-        const pg::PgResult res = pg::exec_params(
-            conn, sql.c_str(), std::vector<std::string>{std::to_string(ttl.count())});
+        const pg::PgResult res =
+            pg::exec_params(conn, sql.c_str(),
+                            std::vector<std::string>{std::to_string(ttl.count()), excluded_array});
         const auto rows = returning_rows(res, "claim failed", fault);
         if (!rows)
             return false;

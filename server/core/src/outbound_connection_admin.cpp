@@ -157,7 +157,7 @@ std::expected<ConnectionRequest, BodyFault> parse_connection_body(std::string_vi
         const std::string_view key = item.key();
         if (key != "slug" && key != "host" && key != "port" && key != "path_prefix" &&
             key != "auth_scheme" && key != "api_key_header" && key != "allowed_definitions" &&
-            key != "credential" && !(replace && key == "revision"))
+            key != "credential" && key != "quota_group" && !(replace && key == "revision"))
             return refuse("the body holds an unknown field");
     }
 
@@ -202,6 +202,13 @@ std::expected<ConnectionRequest, BodyFault> parse_connection_body(std::string_vi
         if (header == nullptr)
             return refuse("api_key_header must be a string");
         spec.api_key_header = *header;
+    }
+
+    if (doc.contains("quota_group")) {
+        const auto* group = string_at(doc, "quota_group");
+        if (group == nullptr)
+            return refuse("quota_group must be a string");
+        spec.quota_group = *group;
     }
 
     if (const auto it = doc.find("allowed_definitions"); it != doc.end()) {
@@ -287,6 +294,9 @@ Refusal refusal_of(ConnectionError error) noexcept {
         return caller(400, "allowed_definitions is limited to 256 entries");
     case E::AuthHeaderClash:
         return caller(400, "api_key_header is also a header of an allowed definition");
+    case E::BadQuotaGroup:
+        return caller(400, "quota_group must be empty or a lower-case identifier of at most 64 "
+                           "characters");
     case E::SlugImmutable:
         return caller(400, "slug cannot be changed");
     case E::SlugTaken:
@@ -343,6 +353,7 @@ nlohmann::json connection_view(const Connection& c, const DefinitionCatalogue& c
                 {"path_prefix", c.spec.path_prefix},
                 {"auth_scheme", std::string{name(c.spec.auth)}},
                 {"api_key_header", c.spec.api_key_header},
+                {"quota_group", c.spec.quota_group},
                 {"has_credential", c.spec.auth != AuthScheme::None},
                 {"paused", c.paused},
                 {"revision", c.revision},
@@ -357,6 +368,7 @@ nlohmann::json connection_projection(const Connection& c) {
                 {"paused", c.paused},
                 {"auth_scheme", std::string{name(c.spec.auth)}},
                 {"origin", "https://" + host_port_of(c.spec)},
+                {"quota_group", c.spec.quota_group},
                 {"allowed_definitions", definitions_json(c.spec.allowed)}};
 }
 
@@ -368,7 +380,8 @@ std::string connection_audit_detail(std::string_view cid, const ConnectionSpec& 
     std::string out = "cid=" + std::string{cid} + " slug=" + audit_token(spec.slug) + " " +
                       url_audit_detail("https://" + host_port_of(spec) + spec.path_prefix) +
                       " auth=" + std::string{name(spec.auth)} + " credential=" + change +
-                      " definitions=" + std::to_string(spec.allowed.size());
+                      " definitions=" + std::to_string(spec.allowed.size()) +
+                      " quota_group=" + audit_token(spec.quota_group);
     if (before != nullptr)
         out += " added=" + difference(spec.allowed, before->allowed) +
                " removed=" + difference(before->allowed, spec.allowed);

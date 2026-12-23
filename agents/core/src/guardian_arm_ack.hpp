@@ -489,6 +489,22 @@ public:
                                              const std::string& content_id, bool full_sync,
                                              const GuardianSparkRuntime& runtime);
 
+    /// #10475: why the safety valve (kWedgeSuppressMaxDecisions, kWedgeSuppressMaxAge) forced
+    /// a Reapply. `cause` is the FIRST term that held (count is tested before age); the other
+    /// fields are the values read at that decision.
+    struct ValveForce {
+        enum class Cause { Count, Age };
+        Cause cause{Cause::Count};
+        std::size_t suppressed{0};        ///< Application::wedge_suppress_count at the decision
+        std::chrono::seconds age{0};      ///< clock_() - opened_at at the decision
+    };
+
+    /// #10475: the valve force of the MOST RECENT decide_retry() call, or nullopt when that
+    /// call did not return Reapply through the valve (every call clears it first, so it never
+    /// reads a decision from an earlier push). Read it under the same engine lock, straight
+    /// after the call.
+    [[nodiscard]] std::optional<ValveForce> last_valve_force() const { return last_valve_force_; }
+
     /// Stop-time: drop the current application without resolving it further.
     /// Its receipts' claims remain the runtime's own problem exactly as
     /// §R5.5 already describes (in-flight workers finish on their own
@@ -582,6 +598,7 @@ private:
     };
     std::unique_ptr<Application> current_;
     RuntimeClock clock_{[] { return std::chrono::steady_clock::now(); }};
+    std::optional<ValveForce> last_valve_force_;
     std::function<void(BeginFaultSite)> begin_fault_hook_;
     std::function<void(DrainFaultSite, std::string_view)> drain_fault_hook_;
 };

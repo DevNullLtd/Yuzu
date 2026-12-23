@@ -90,7 +90,7 @@ the first 16 characters of the payload digest, the `audit_pending` flag and the 
 variables, the caller key, the attempt token or vendor text. The credential reasons (unavailable,
 mismatch, missing) are all shown as one neutral reason.
 
-`attempt_no` counts every claim by the sender, including claims given back for pacing.
+`attempt_no` counts every claim by the sender, including claims given back for pacing. A connection whose circuit breaker is open is normally not claimed, so its queued requests keep their `attempt_no` (see [outbound circuit breaker](outbound-circuit-breaker.md)).
 `audit_pending` means the audit row for the latest finished attempt is not yet confirmed; rows for
 earlier attempts may be missing. It is advisory and is not a delivery state.
 
