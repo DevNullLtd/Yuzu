@@ -445,6 +445,7 @@ TEST_CASE("read_proc_visibility on a descriptor: a hidepid=2 /proc line is hidde
     }
     SECTION("no <pid> directory") {
         yuzu::test::TempDir dir{"yuzu_test_proc_visibility_nopid_"};
+        std::filesystem::create_directories(dir.path);
         const auto proc = open_dir_no_follow(dir.path.string());
         REQUIRE(proc.opened());
         CHECK(read_proc_visibility(proc.dir.fd()) == ProcVisibility::unknown);
