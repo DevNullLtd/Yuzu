@@ -170,6 +170,7 @@
 #include <sqlite3.h> // direct include per house IWYU convention (baseline_store.cpp, ca_store.cpp, etc.), not relied on transitively via sqlite_raii.hpp
 #include "guaranteed_state_store.hpp"
 #include "baseline_store.hpp"
+#include "guardian_baseline_ops.hpp"
 #include "guardian_online_agents.hpp" // #7553 the online list GuardianApi counts against
 #include "guardian_push_builder.hpp"
 #include "guardian_rule_scope_preflight.hpp"
@@ -27955,12 +27956,13 @@ private:
             // deps is released only after the listener threads join (see stop()). Empty when
             // the deployment has no runtime-config store; the tools then answer an internal
             // error.
+            // The write tools resolve the caller's session once and stamp every domain row
+            // from it, as the REST PUT/DELETE do (audit_as_session_fn, #6065 PR-Q). The DEX
+            // score policy tools and the Guardian Baseline write tools both use the pair.
+            tool_deps.session_fn = [this](const httplib::Request& req)
+                -> std::optional<auth::Session> { return auth_routes_->resolve_session(req); };
+            tool_deps.audit_as_session_fn = auth_routes_->audit_as_session_fn();
             if (dex_score_policy_deps) {
-                // The write tools resolve the caller's session once and stamp every domain row
-                // from it, as the REST PUT/DELETE do (audit_as_session_fn, #6065 PR-Q).
-                tool_deps.session_fn = [this](const httplib::Request& req)
-                    -> std::optional<auth::Session> { return auth_routes_->resolve_session(req); };
-                tool_deps.audit_as_session_fn = auth_routes_->audit_as_session_fn();
                 tool_deps.dex_score_policy_read_fn = dex_score_policy_deps->read_stored;
                 tool_deps.dex_score_policy_apply_fn =
                     [deps = *dex_score_policy_deps](
@@ -27970,6 +27972,31 @@ private:
                         d.audit = std::move(audit);
                         return apply_dex_score_policy(rq, d);
                     };
+            }
+            // create_guardian_baseline / update_guardian_baseline: pure forwards of the shared
+            // Baseline operations (guardian_baseline_ops.hpp) over the SAME stores the REST twin
+            // and the dashboard form use. The stores are read at call time, so a store that is
+            // not open answers StoreUnavailable. Empty when the deployment has no Baseline store.
+            if (baseline_store_) {
+                tool_deps.guardian_baseline_write_fn =
+                    [this](guardian::BaselineWriteMode mode, const std::string& baseline_id,
+                           const guardian::BaselineWriteInput& input, const std::string& actor,
+                           std::function<bool()> attempt) {
+                        guardian::BaselineOpsDeps ops;
+                        ops.baselines = baseline_store_.get();
+                        ops.guards = guaranteed_state_store_.get();
+                        ops.actor_fn = [&actor]() -> std::optional<std::string> { return actor; };
+                        ops.attempt_fn = std::move(attempt);
+                        return mode == guardian::BaselineWriteMode::Create
+                                   ? guardian::create_baseline(ops, input)
+                                   : guardian::update_baseline(ops, baseline_id, input);
+                    };
+                tool_deps.guardian_baseline_read_fn = [this](const std::string& baseline_id) {
+                    guardian::BaselineOpsDeps ops;
+                    ops.baselines = baseline_store_.get();
+                    ops.guards = guaranteed_state_store_.get();
+                    return guardian::read_baseline_view(ops, baseline_id);
+                };
             }
             // The registry path carries no session, and the two dashboard-layout tools key the
             // caller's OWN layout on the session username: re-resolve it from the request, the

@@ -258,12 +258,13 @@ S0_DELIBERATELY_NOT_STORE_DEFINITION_FREE = [
 # is a loud edit here (and to MIN_REGISTRY_FILES in check-api-parity.py and kRegistryDomainFiles in the
 # C++ dispatch test), never a silent widening.
 EXPECTED_MCP_REGISTRY_TU_GLOB = "mcp_tools_*.cpp"
-EXPECTED_MCP_REGISTRY_TU_COUNT = 6
+EXPECTED_MCP_REGISTRY_TU_COUNT = 7
 EXPECTED_MCP_REGISTRY_CPPS = [
     "server/core/src/mcp_tools_containment.cpp",
     "server/core/src/mcp_tools_crypto.cpp",
     "server/core/src/mcp_tools_dex.cpp",
     "server/core/src/mcp_tools_discovery.cpp",
+    "server/core/src/mcp_tools_guardian_baseline.cpp",
     "server/core/src/mcp_tools_hardware.cpp",
     "server/core/src/mcp_tools_outbound.cpp",
 ]
@@ -278,6 +279,7 @@ EXPECTED_MCP_REGISTRY_TYPES_HEADERS = [
     "server/core/src/collation_gate_types.hpp",
     "server/core/src/device_inventory_types.hpp",
     "server/core/src/discover_catalog_types.hpp",
+    "server/core/src/guardian_baseline_ops_types.hpp",
     "server/core/src/inventory_types.hpp",
     "server/core/src/offline_endpoint_types.hpp",
     "server/core/src/quarantine_types.hpp",

@@ -35,6 +35,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace yuzu::server {
@@ -43,6 +44,8 @@ class GuaranteedStateStore;
 } // namespace yuzu::server
 
 namespace yuzu::server::guardian {
+
+enum class BaselineWriteMode { Create, Update };
 
 struct BaselineOpsDeps {
     /// Required. A null or closed store is `StoreUnavailable`.
@@ -90,8 +93,6 @@ read_baseline_view(const BaselineOpsDeps& deps, const std::string& baseline_id);
 /// and MCP twins share.
 nlohmann::ordered_json baseline_view_json(const BaselineView& view);
 
-enum class BaselineWriteMode { Create, Update };
-
 /// Pure parse and bounds check of a twin request body. Strict: an unknown field is refused.
 /// Fields: `name` (string, 1..kBaselineNameMaxBytes bytes, no byte below 0x20), `description`
 /// (string, at most kBaselineDescriptionMaxBytes bytes), `member_rule_ids` (array of at most
@@ -100,5 +101,52 @@ enum class BaselineWriteMode { Create, Update };
 /// surface can put in a 400 / invalid-params message. Does not touch any store.
 std::expected<BaselineWriteInput, std::string> parse_baseline_write(const nlohmann::json& body,
                                                                     BaselineWriteMode mode);
+
+/// True for an id the store mints: exactly 12 lower-case hexadecimal characters. A twin checks it
+/// before any audit row or store read, so a malformed id never reaches either.
+bool baseline_id_is_wellformed(std::string_view id) noexcept;
+
+/// Which twin is answering, so the text a failure carries names that surface's own route or tool.
+enum class BaselineSurface { Rest, Mcp };
+
+/// How a twin refuses a create or an update that did not succeed. The kinds are the answers a
+/// twin gives (REST: 400, 404, 409, 503, 500, 503; MCP: -32602 for the first three, -32603 for
+/// the others); `retryable` kinds are the ones that carry `retry_after_ms`.
+enum class BaselineFailureKind {
+    InvalidInput,
+    NotFound,
+    Conflict,
+    StoreFault,
+    ActorUnavailable,
+    MembersFailedAfterWrite,
+};
+
+/// The one description of a failed create or update that both twins render: the text the caller
+/// sees and the closing audit row, so the two surfaces cannot word or record the same failure
+/// differently.
+struct BaselineFailure {
+    BaselineFailureKind kind{BaselineFailureKind::StoreFault};
+    std::string message;
+    std::string remediation; ///< empty when there is none
+    /// "denied" for an input or lookup refusal, "failure" for a conflict or a store fault.
+    std::string audit_result;
+    std::string audit_target;
+    std::string audit_detail;
+};
+
+/// What the `attempted` audit row says was asked for: the fields present and their sizes, with
+/// the name passed through `audit_token`.
+std::string baseline_request_summary(const BaselineWriteInput& input);
+
+/// The detail of a `success` closing row: name, member count and, for an update, whether the
+/// Baseline was deployed.
+std::string baseline_success_detail(BaselineWriteMode mode, const BaselineOpResult& result);
+
+/// Describe a create or update result that is neither `Ok` nor `AuditRefused` (the attempt hook
+/// already answered that one); nullopt for those two. `request_target` is the id the request
+/// named (empty for a create, which has none until the store mints it).
+std::optional<BaselineFailure> baseline_failure(BaselineSurface surface, BaselineWriteMode mode,
+                                                const std::string& request_target,
+                                                const BaselineOpResult& result);
 
 } // namespace yuzu::server::guardian

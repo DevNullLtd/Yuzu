@@ -473,36 +473,6 @@ static bool refuse_cross_site_cookie_write(const auth::Session& s, const httplib
 // (`denied` for input and lookup refusals, `failure` for a conflict or a store fault); a success
 // writes `success`, and a lost closing row leaves the change in place and marks the response
 // `Sec-Audit-Failed` (the Baseline is stored and cannot be un-created).
-//
-// The text of a `rename_baseline` refusal when the row is gone between the operation's read and
-// its write (baseline_store.cpp). It is the only StoreFailure of an update that proves the row is
-// absent, so only that prefix answers 404; any other store failure is a retryable 503.
-constexpr std::string_view kBaselineRowGonePrefix = "not found: baseline_id";
-
-bool guardian_baseline_id_is_wellformed(const std::string& id) {
-    return id.size() == 12 && std::all_of(id.begin(), id.end(), [](char c) {
-               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-           });
-}
-
-// What the attempted row says was asked for: names the fields and counts, and carries the name
-// through audit_token (the parse bounds it to 200 bytes with no control byte).
-std::string guardian_baseline_request_summary(const guardian::BaselineWriteInput& in) {
-    std::string out;
-    const auto add = [&](const std::string& part) {
-        if (!out.empty())
-            out += ' ';
-        out += part;
-    };
-    if (in.name)
-        add("name=" + audit_token(*in.name));
-    if (in.description)
-        add("description_bytes=" + std::to_string(in.description->size()));
-    if (in.member_rule_ids)
-        add("members=" + std::to_string(in.member_rule_ids->size()));
-    return out;
-}
-
 void guardian_baseline_write(const guardian::BaselineWriteMode mode, const std::string& baseline_id,
                              const auth::Session& session, const httplib::Request& req,
                              httplib::Response& res, const RestApiV1::AuditFn& audit_fn,
@@ -561,79 +531,46 @@ void guardian_baseline_write(const guardian::BaselineWriteMode mode, const std::
     // audit_attempted answers the 503 itself when the row cannot be stored.
     deps.attempt_fn = [&]() {
         return detail::audit_attempted(audit_fn, req, res, action, target_type, request_target,
-                                       guardian_baseline_request_summary(*parsed));
+                                       guardian::baseline_request_summary(*parsed));
     };
     const auto result = create ? guardian::create_baseline(deps, *parsed)
                                : guardian::update_baseline(deps, baseline_id, *parsed);
 
-    using Status = guardian::BaselineOpStatus;
-    switch (result.status) {
-    case Status::AuditRefused:
+    using Kind = guardian::BaselineFailureKind;
+    if (result.status == guardian::BaselineOpStatus::AuditRefused)
         return; // the 503 is already written; nothing was changed
-    case Status::Invalid: {
-        refuse(400, result.error,
-               {.remediation = result.unknown_rule_ids.empty()
-                                   ? "correct the request and resend"
-                                   : "create the Guards first (POST /api/v1/guaranteed-state/rules)"
-                                     " or remove them from member_rule_ids"});
-        (void)row("denied", request_target,
-                  result.unknown_rule_ids.empty()
-                      ? std::string("invalid request")
-                      : "unknown rule ids count=" +
-                            std::to_string(result.unknown_rule_ids.size()));
-        return;
-    }
-    case Status::NotFound:
-        refuse(404, "baseline not found");
-        (void)row("denied", request_target, "no such baseline");
-        return;
-    case Status::Conflict:
-        refuse(409, std::string(strip_conflict_prefix(result.error)),
-               {.remediation = "choose a name no other Baseline uses"});
-        (void)row("failure", request_target, "name conflict");
-        return;
-    case Status::StoreFailure:
-        if (!create && result.error.starts_with(kBaselineRowGonePrefix)) {
-            // The Baseline was deleted between the read and the write: nothing was changed.
-            refuse(404, "baseline not found");
-            (void)row("denied", request_target, "baseline removed during the request");
-            return;
+    if (const auto failure =
+            guardian::baseline_failure(guardian::BaselineSurface::Rest, mode, request_target, result)) {
+        switch (failure->kind) {
+        case Kind::InvalidInput:
+            refuse(400, failure->message, {.remediation = failure->remediation});
+            break;
+        case Kind::NotFound:
+            refuse(404, failure->message);
+            break;
+        case Kind::Conflict:
+            refuse(409, failure->message, {.remediation = failure->remediation});
+            break;
+        case Kind::StoreFault:
+            spdlog::warn("{}: {} ({})", action, guardian::baseline_op_status_name(result.status),
+                         ::yuzu::log_key_token(result.error));
+            refuse(503, failure->message, retry);
+            break;
+        case Kind::ActorUnavailable:
+            refuse(500, failure->message);
+            break;
+        case Kind::MembersFailedAfterWrite:
+            spdlog::warn("{}: members not written: {}", action,
+                         ::yuzu::log_key_token(result.error));
+            refuse(503, failure->message, retry);
+            break;
         }
-        [[fallthrough]];
-    case Status::StoreUnavailable:
-    case Status::ReadDegraded:
-    case Status::MemberReadDegraded:
-        spdlog::warn("{}: {} ({})", action, guardian::baseline_op_status_name(result.status),
-                     ::yuzu::log_key_token(result.error));
-        refuse(503, "Guardian Baseline store unavailable; nothing was changed", retry);
-        (void)row("failure", request_target, "store unavailable");
+        (void)row(failure->audit_result.c_str(), failure->audit_target, failure->audit_detail);
         return;
-    case Status::ActorUnavailable:
-        refuse(500, "acting principal unavailable; nothing was changed");
-        (void)row("failure", request_target, "acting principal unavailable");
-        return;
-    case Status::MembersFailedAfterWrite: {
-        spdlog::warn("{}: members not written: {}", action, ::yuzu::log_key_token(result.error));
-        refuse(503,
-               create ? "Baseline " + result.baseline_id +
-                            " was created but its members could not be saved; set them with "
-                            "PUT /api/v1/guaranteed-state/baselines/" +
-                            result.baseline_id
-                      : "the Baseline's name and description were updated but its members were "
-                        "not replaced; repeat the PUT, which is idempotent",
-               retry);
-        (void)row("failure", result.baseline_id,
-                  create ? "created without members" : "members not replaced");
-        return;
-    }
-    case Status::Ok:
-        break;
     }
 
-    const bool audit_persisted = row(
-        "success", result.baseline_id,
-        "name=" + audit_token(result.name) + " members=" + std::to_string(result.member_count) +
-            (create ? "" : (result.was_deployed ? " deployed=true" : " deployed=false")));
+    const bool audit_persisted =
+        row("success", result.baseline_id, guardian::baseline_success_detail(mode, result));
 
     // The operation returns no read-back: the response is the Baseline as stored now.
     auto view = guardian::read_baseline_view(deps, result.baseline_id);
@@ -21160,7 +21097,7 @@ void RestApiV1::register_routes(
                  const auto baseline_id = req.matches[1].str();
                  // The segment is attacker-shaped (the route regex is `[^/]+`), so it reaches an
                  // audit row only after it passes the same 12-lowercase-hex check as the read.
-                 const bool id_ok = guardian_baseline_id_is_wellformed(baseline_id);
+                 const bool id_ok = guardian::baseline_id_is_wellformed(baseline_id);
                  if (deny_fleet_wide_service_scoped(
                          req, res, "guaranteed_state.baseline.update", "GuaranteedState",
                          "Guaranteed State Baseline update denied to a service-scoped token",

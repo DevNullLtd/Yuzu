@@ -239,7 +239,7 @@ MCP_REGISTRY_DIR = None
 # with the C++ twin constant `kRegistryDomainFiles` in tests/unit/server/test_mcp_dispatch_coverage.cpp;
 # a new mcp_tool*.hpp header needs `kToolHeaderFiles` there instead (this script does not count headers).
 # tests/test_docs_drift_selftest.py builds its --root fixture from this value, so it self-adjusts.
-MIN_REGISTRY_FILES = 6
+MIN_REGISTRY_FILES = 7
 LEDGER_DOC = ROOT / "docs" / "api-parity-ledger.md"
 
 DOC_BEGIN = ("<!-- BEGIN GENERATED: check-api-parity.py - do not hand-edit; "
@@ -567,7 +567,11 @@ VERBS = ("Get", "Post", "Put", "Delete", "Patch", "Options")
 # 187 -> 192 (outbound connections, ADR-1005 2026-12-16 entry): the create, replace, delete, pause and
 # resume routes of /api/v1/outbound/connections are five v1-keyed `exception:#9381 revisit:2027-03-31`
 # rows. MCP has the two reads only, by owner ruling.
-BASELINE_UNTWINNED = 192
+# 192 -> 190 (Guardian baseline create and update twins): post.fragments-guardian-baselines and
+# post.fragments-guardian-baseline-param are twinned (POST /api/v1/guaranteed-state/baselines and
+# PUT .../baselines/{baseline_id}; create_guardian_baseline, update_guardian_baseline). They were the generic
+# placeholder, so BASELINE_GENERIC_PLANNED moves by the same two.
+BASELINE_UNTWINNED = 190
 
 # The generic "planned:#2146" placeholder means "tracked by nobody in particular". It may only
 # SHRINK (a row flipped to a specific issue, a twin, or an exception); a new row names a specific
@@ -589,7 +593,8 @@ GENERIC_PLANNED_ISSUE = 2146
 # rows became twinned.
 # 63 -> 62 (hardware actions read twins): get.fragments-hardware-ci-actions became twinned.
 # 62 -> 61 (tags query on the fleet-read gate): post.api-tags-query became twinned.
-BASELINE_GENERIC_PLANNED = 61
+# 61 -> 59 (Guardian baseline create and update twins, see the BASELINE_UNTWINNED note).
+BASELINE_GENERIC_PLANNED = 59
 
 # A revisit date outside this window is a typo (9999-12-31), a shape error. A date at or before
 # today + REVISIT_WARN_DAYS only produces ONE aggregated warning, never a failure.

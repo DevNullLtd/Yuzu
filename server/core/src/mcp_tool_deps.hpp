@@ -66,6 +66,7 @@
 #include "crypto_widget_catalogue.hpp" // crypto_widgets::Access / WidgetGate
 #include "dex_api.hpp"            // DexApi's usage types (the abstract seam, no store)
 #include "dex_score_policy_writer.hpp"  // DexScorePolicyProvider::ReadFn, the write request / result / audit hook
+#include "guardian_baseline_ops.hpp" // guardian::create_baseline / update_baseline result types (the stores are only forward-declared)
 #include "hardware_ci_page_model.hpp" // hardware_ci_page::Reader
 #include "device_removals_epoch_bump.hpp" // device_removals_epoch_bump::EpochBumpFn (store-free)
 #include "device_removals_page_model.hpp" // device_removals_page::Reader (the removals feed)
@@ -257,6 +258,25 @@ struct ToolDeps {
             const outbound::Actor&, const outbound::ResolveCommand&)>;
     OutboundCancelFn outbound_cancel_fn;
     OutboundResolveFn outbound_resolve_fn;
+
+    // Guardian Baseline create / update (mcp_tools_guardian_baseline.cpp): shape (ii) above. The
+    // write closure is a pure forward of guardian::create_baseline / update_baseline, the same
+    // functions the REST twin and the dashboard form call, with the stores already bound; the
+    // handler passes the caller's username as the actor and the per-request writer of the
+    // `attempted` audit row as `attempt` (the operation calls it after its reads and before its
+    // first write, and a false answer means nothing was written). The handler refuses to call it
+    // without an audit sink. The read closure is guardian::read_baseline_view over the same
+    // stores. Both are EMPTY when the deployment has no Baseline store, and a handler then answers
+    // an internal error.
+    using GuardianBaselineWriteFn = std::function<guardian::BaselineOpResult(
+        guardian::BaselineWriteMode mode, const std::string& baseline_id,
+        const guardian::BaselineWriteInput& input, const std::string& actor,
+        std::function<bool()> attempt)>;
+    using GuardianBaselineReadFn =
+        std::function<std::expected<std::optional<guardian::BaselineView>, std::string>(
+            const std::string& baseline_id)>;
+    GuardianBaselineWriteFn guardian_baseline_write_fn;
+    GuardianBaselineReadFn guardian_baseline_read_fn;
 };
 
 } // namespace yuzu::server::mcp

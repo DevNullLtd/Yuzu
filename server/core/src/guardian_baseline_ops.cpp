@@ -4,6 +4,7 @@
 #include "guaranteed_state_store.hpp"
 #include "guardian_baseline_model.hpp"
 #include "store_errors.hpp"
+#include "web_utils.hpp" // audit_token
 
 #include <nlohmann/json.hpp>
 
@@ -366,6 +367,131 @@ std::expected<BaselineWriteInput, std::string> parse_baseline_write(const nlohma
     if (mode == BaselineWriteMode::Update && !out.name && !out.description && !out.member_rule_ids)
         return Err("at least one of name, description or member_rule_ids is required");
     return out;
+}
+
+namespace {
+
+// The text of a `rename_baseline` refusal when the row is gone between the operation's read and
+// its write (baseline_store.cpp). It is the only StoreFailure of an update that proves the row is
+// absent, so only that prefix is an absent-Baseline answer; any other store failure is a fault.
+constexpr std::string_view kBaselineRowGonePrefix = "not found: baseline_id";
+
+} // namespace
+
+bool baseline_id_is_wellformed(std::string_view id) noexcept {
+    return id.size() == 12 && std::all_of(id.begin(), id.end(), [](char c) {
+               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+           });
+}
+
+std::string baseline_request_summary(const BaselineWriteInput& in) {
+    std::string out;
+    const auto add = [&](const std::string& part) {
+        if (!out.empty())
+            out += ' ';
+        out += part;
+    };
+    if (in.name)
+        add("name=" + audit_token(*in.name));
+    if (in.description)
+        add("description_bytes=" + std::to_string(in.description->size()));
+    if (in.member_rule_ids)
+        add("members=" + std::to_string(in.member_rule_ids->size()));
+    return out;
+}
+
+std::string baseline_success_detail(BaselineWriteMode mode, const BaselineOpResult& result) {
+    return "name=" + audit_token(result.name) + " members=" + std::to_string(result.member_count) +
+           (mode == BaselineWriteMode::Create ? ""
+                                              : (result.was_deployed ? " deployed=true"
+                                                                     : " deployed=false"));
+}
+
+std::optional<BaselineFailure> baseline_failure(BaselineSurface surface, BaselineWriteMode mode,
+                                                const std::string& request_target,
+                                                const BaselineOpResult& result) {
+    const bool create = mode == BaselineWriteMode::Create;
+    const bool rest = surface == BaselineSurface::Rest;
+    BaselineFailure f;
+    f.audit_target = request_target;
+    switch (result.status) {
+    case BaselineOpStatus::Ok:
+    case BaselineOpStatus::AuditRefused:
+        return std::nullopt;
+    case BaselineOpStatus::Invalid:
+        f.kind = BaselineFailureKind::InvalidInput;
+        f.message = result.error;
+        f.audit_result = "denied";
+        if (result.unknown_rule_ids.empty()) {
+            f.remediation = "correct the request and resend";
+            f.audit_detail = "invalid request";
+        } else {
+            f.remediation = rest ? "create the Guards first (POST /api/v1/guaranteed-state/rules) or "
+                                   "remove them from member_rule_ids"
+                                 : "create the Guards first (create_guardian_rule) or remove them "
+                                   "from member_rule_ids";
+            f.audit_detail =
+                "unknown rule ids count=" + std::to_string(result.unknown_rule_ids.size());
+        }
+        return f;
+    case BaselineOpStatus::NotFound:
+        f.kind = BaselineFailureKind::NotFound;
+        f.message = "baseline not found";
+        f.audit_result = "denied";
+        f.audit_detail = "no such baseline";
+        return f;
+    case BaselineOpStatus::Conflict:
+        f.kind = BaselineFailureKind::Conflict;
+        f.message = std::string(strip_conflict_prefix(result.error));
+        f.remediation = "choose a name no other Baseline uses";
+        f.audit_result = "failure";
+        f.audit_detail = "name conflict";
+        return f;
+    case BaselineOpStatus::StoreFailure:
+        if (!create && result.error.starts_with(kBaselineRowGonePrefix)) {
+            // The Baseline was deleted between the read and the write: nothing was changed.
+            f.kind = BaselineFailureKind::NotFound;
+            f.message = "baseline not found";
+            f.audit_result = "denied";
+            f.audit_detail = "baseline removed during the request";
+            return f;
+        }
+        [[fallthrough]];
+    case BaselineOpStatus::StoreUnavailable:
+    case BaselineOpStatus::ReadDegraded:
+    case BaselineOpStatus::MemberReadDegraded:
+        f.kind = BaselineFailureKind::StoreFault;
+        f.message = "Guardian Baseline store unavailable; nothing was changed";
+        f.remediation = "retry shortly";
+        f.audit_result = "failure";
+        f.audit_detail = "store unavailable";
+        return f;
+    case BaselineOpStatus::ActorUnavailable:
+        f.kind = BaselineFailureKind::ActorUnavailable;
+        f.message = "acting principal unavailable; nothing was changed";
+        f.audit_result = "failure";
+        f.audit_detail = "acting principal unavailable";
+        return f;
+    case BaselineOpStatus::MembersFailedAfterWrite:
+        f.kind = BaselineFailureKind::MembersFailedAfterWrite;
+        f.remediation = "retry shortly";
+        f.audit_result = "failure";
+        f.audit_target = result.baseline_id;
+        if (create) {
+            f.message = "Baseline " + result.baseline_id +
+                        " was created but its members could not be saved; set them with " +
+                        (rest ? "PUT /api/v1/guaranteed-state/baselines/" + result.baseline_id
+                              : std::string("update_guardian_baseline"));
+            f.audit_detail = "created without members";
+        } else {
+            f.message = std::string("the Baseline's name and description were updated but its "
+                                    "members were not replaced; repeat the ") +
+                        (rest ? "PUT" : "update_guardian_baseline call") + ", which is idempotent";
+            f.audit_detail = "members not replaced";
+        }
+        return f;
+    }
+    return std::nullopt;
 }
 
 } // namespace yuzu::server::guardian
